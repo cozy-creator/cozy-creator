@@ -17,10 +17,15 @@
 mod estimate;
 mod expr;
 pub use estimate::{Card, Cost, Declared, Estimated, OUTPUTS};
+pub use expr::{MAX_ALLOC_BYTES, MAX_STEPS};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use api::interface::{Field, Struct, Type};
+use estimate::AdmittedEstimate;
 use expr::{BinaryOp, Context, Expr, Literal, MacroKind, MapKey, Program, UnaryOp, Value as ExprValue};
 use serde::Deserialize as _;
 use serde_json::{Map, Value};
@@ -57,22 +62,211 @@ pub fn rules(entry: &Value) -> Vec<(String, String)> {
     slots.chain(calls).collect()
 }
 
+/// One rule or estimate fault found when admitting a package manifest (cl-1364).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleFault {
+    pub function: String,
+    pub slot: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug)]
+struct AdmittedEntry {
+    request: Result<Struct, String>,
+    /// Each declared `needs` rule: `Ok(compiled_program)` if checked & admitted, or `Err(reason)`
+    /// if rejected at admission (kept as no rule -> lands in `Answers::unanswered`).
+    rules: Vec<(String, Result<Program, String>)>,
+    estimate: AdmittedEstimate,
+}
+
+/// A manifest's checked and pre-compiled `needs` and `estimate` rules (cl-1364).
+///
+/// Built once when an interface enters Calcifer or Engine (`Admitted::of`), so raw untrusted CEL
+/// text is never parsed or evaluated on the hot path, and every rule is validated against the
+/// checker's grammar, length cap, and nesting depth before any evaluation runs.
+#[derive(Clone, Debug, Default)]
+pub struct Admitted {
+    entries: BTreeMap<String, AdmittedEntry>,
+    faults: Vec<RuleFault>,
+}
+
+impl Admitted {
+    /// Checks and compiles every `needs` rule and `estimate` expression in `document` once.
+    ///
+    /// A rule with a fault is kept as no rule (its slot lands in `Answers::unanswered` and is
+    /// fetched as if it had no rule) and recorded in [`Admitted::faults`] so callers can warn once
+    /// naming package, function, and slot.
+    pub fn of(document: &Value) -> Self {
+        let mut entries = BTreeMap::new();
+        let mut faults = Vec::new();
+        for entry in api::interface::entrypoints(document) {
+            let Some(function) = api::interface::name(entry) else { continue };
+            let raw_rules = rules(entry);
+            let has_estimate = entry.get("estimate").is_some();
+            let request = Struct::deserialize(&entry["request"])
+                .map_err(|error| format!("its request can't be read: {error}"));
+            let mut compiled_rules = Vec::with_capacity(raw_rules.len());
+            let admitted_estimate = match &request {
+                Ok(schema) => {
+                    for (slot, rule) in raw_rules {
+                        match compile_checked_rule(&rule, schema) {
+                            Ok(program) => compiled_rules.push((slot, Ok(program))),
+                            Err(reason) => {
+                                faults.push(RuleFault {
+                                    function: function.to_owned(),
+                                    slot: slot.clone(),
+                                    reason: reason.clone(),
+                                });
+                                compiled_rules.push((slot, Err(reason)));
+                            }
+                        }
+                    }
+                    if has_estimate {
+                        let declared = Declared::of(entry);
+                        let est = AdmittedEstimate::compile(declared, schema);
+                        for reason in &est.faults {
+                            faults.push(RuleFault {
+                                function: function.to_owned(),
+                                slot: "estimate".to_owned(),
+                                reason: reason.clone(),
+                            });
+                        }
+                        est
+                    } else {
+                        AdmittedEstimate::default()
+                    }
+                }
+                Err(why) => {
+                    for (slot, _) in raw_rules {
+                        faults.push(RuleFault {
+                            function: function.to_owned(),
+                            slot: slot.clone(),
+                            reason: why.clone(),
+                        });
+                        compiled_rules.push((slot, Err(why.clone())));
+                    }
+                    if has_estimate {
+                        faults.push(RuleFault {
+                            function: function.to_owned(),
+                            slot: "estimate".to_owned(),
+                            reason: why.clone(),
+                        });
+                    }
+                    AdmittedEstimate::default()
+                }
+            };
+            entries.insert(
+                function.to_owned(),
+                AdmittedEntry {
+                    request,
+                    rules: compiled_rules,
+                    estimate: admitted_estimate,
+                },
+            );
+        }
+        Self { entries, faults }
+    }
+
+    /// Faults found while admitting this manifest's rules and estimates.
+    pub fn faults(&self) -> &[RuleFault] {
+        &self.faults
+    }
+
+    /// Evaluates admitted `needs` rules for `entrypoint` against `sent` under the crate's step and
+    /// allocation budget (`MAX_STEPS`, `MAX_ALLOC_BYTES`).
+    pub fn answers(&self, entrypoint: &str, sent: &Value) -> Answers {
+        let mut answers = Answers::default();
+        let Some(entry) = self.entries.get(entrypoint) else { return answers };
+        if entry.rules.is_empty() {
+            return answers;
+        }
+        let schema = match &entry.request {
+            Ok(schema) => schema,
+            Err(why) => {
+                answers.unanswered = entry.rules.iter().map(|(name, _)| (name.clone(), why.clone())).collect();
+                return answers;
+            }
+        };
+        let req = fill_request(schema, sent);
+        let mut context = Context::default();
+        context.add_var(REQUEST, value(&req));
+        for (name, rule) in &entry.rules {
+            match rule {
+                Ok(program) => match eval_bool_program(program, &context) {
+                    Ok(true) => {
+                        answers.needed.insert(name.clone());
+                    }
+                    Ok(false) => {
+                        answers.unneeded.insert(name.clone());
+                    }
+                    Err(why) => {
+                        answers.unanswered.push((name.clone(), why));
+                    }
+                },
+                Err(why) => {
+                    answers.unanswered.push((name.clone(), why.clone()));
+                }
+            }
+        }
+        answers
+    }
+
+    /// Evaluates admitted `estimate` size variables for `entrypoint` against `sent` under budget.
+    pub fn cost(&self, entrypoint: &str, sent: &Value) -> Cost {
+        let Some(entry) = self.entries.get(entrypoint) else {
+            return Cost::fallback(sent, vec![]);
+        };
+        match &entry.request {
+            Ok(schema) => Cost::from_admitted(schema, &entry.estimate, sent),
+            Err(why) => Cost::fallback(
+                sent,
+                entry
+                    .estimate
+                    .declared
+                    .size
+                    .iter()
+                    .map(|(name, _)| (name.clone(), why.clone()))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// The plan of a call of `entrypoint` in `document` using this admitted rule set.
+    pub fn plan(&self, document: &Value, others: &[Other<'_>], entrypoint: &str, sent: Option<&Value>) -> Plan {
+        if api::interface::entrypoint(document, entrypoint).is_none() {
+            return Plan::default();
+        }
+        let answers = sent.map(|sent| self.answers(entrypoint, sent)).unwrap_or_default();
+        let wants = wants(document, others, entrypoint, &answers);
+        let cost = sent.map(|sent| self.cost(entrypoint, sent)).unwrap_or_default();
+        Plan { answers, wants, cost }
+    }
+}
+
 /// What `entry`'s rules say of the request `sent`, as its function gets it bound; one sent as nothing is its defaults.
+///
+/// Every rule is checked against `entry`'s request schema before evaluation and runs under the
+/// step and allocation budget (`MAX_STEPS`, `MAX_ALLOC_BYTES`). Prefer [`Admitted::answers`] when
+/// evaluating repeatedly against the same manifest.
 pub fn answers(entry: &Value, sent: &Value) -> Answers {
     let mut answers = Answers::default();
     let rules = rules(entry);
     if rules.is_empty() {
         return answers;
     }
-    let request = match request(entry, sent) {
-        Ok(request) => request,
-        Err(why) => {
+    let schema = match Struct::deserialize(&entry["request"]) {
+        Ok(schema) => schema,
+        Err(error) => {
+            let why = format!("its request can't be read: {error}");
             answers.unanswered = rules.into_iter().map(|(name, _)| (name, why.clone())).collect();
             return answers;
         }
     };
+    let req = fill_request(&schema, sent);
+    let mut context = Context::default();
+    context.add_var(REQUEST, value(&req));
     for (name, rule) in rules {
-        match holds(&rule, &request) {
+        match compile_checked_rule(&rule, &schema).and_then(|program| eval_bool_program(&program, &context)) {
             Ok(true) => answers.needed.insert(name),
             Ok(false) => answers.unneeded.insert(name),
             Err(why) => {
@@ -86,8 +280,7 @@ pub fn answers(entry: &Value, sent: &Value) -> Answers {
 
 /// `sent` as `entry`'s expressions read it: its fields at their declared types, each it leaves out at its default; one sent as nothing
 /// is its defaults.
-fn request(entry: &Value, sent: &Value) -> Result<Value, String> {
-    let request = Struct::deserialize(&entry["request"]).map_err(|error| format!("its request can't be read: {error}"))?;
+fn fill_request(request: &Struct, sent: &Value) -> Value {
     let mut obj = match sent {
         Value::Object(members) => fields(&request.fields, members),
         _ => fields(&request.fields, &Map::new()),
@@ -95,7 +288,7 @@ fn request(entry: &Value, sent: &Value) -> Result<Value, String> {
     if !obj.contains_key("face_identity") || obj.get("face_identity").is_some_and(Value::is_null) {
         obj.insert("face_identity".to_owned(), Value::String("off".to_owned()));
     }
-    Ok(Value::Object(obj))
+    Value::Object(obj)
 }
 
 /// One request's plan of a call (cl-1103, cl-1286; Paul, 11-18: "we give it a prediction, and it says 'I need x models, and inference
@@ -452,7 +645,7 @@ pub fn check_number(expression: &str, request: &Struct, size: Option<&[String]>)
 
 /// The functions whose rows an estimate's `expression` reads: `""` for `measured(machine)`, its own; the name of each
 /// `measured(machine, "function")`.
-fn measured_names(expression: &str) -> Vec<String> {
+pub(crate) fn measured_names_in_expr(root: &Expr) -> Vec<String> {
     fn walk(node: &Expr, found: &mut Vec<String>) {
         match node {
             Expr::Call { target, name, args } => {
@@ -496,9 +689,7 @@ fn measured_names(expression: &str) -> Vec<String> {
         }
     }
     let mut found = vec![];
-    if let Ok(program) = compiled(expression) {
-        walk(program.expr(), &mut found);
-    }
+    walk(root, &mut found);
     found
 }
 
@@ -538,27 +729,26 @@ fn typed(ty: &Type, held: &Value) -> Value {
     }
 }
 
-/// Whether `rule` holds for `request`, its defaults filled. Why not, when it gives no answer: it can't be read, it reads what the request
-/// doesn't hold, or it gives something other than true or false.
-pub fn holds(rule: &str, request: &Value) -> Result<bool, String> {
-    let program = compiled(rule)?;
-    let mut context = Context::default();
-    context.add_var(REQUEST, value(request));
-    match program.eval(&context) {
+fn eval_bool_program(program: &Program, context: &Context) -> Result<bool, String> {
+    match program.eval(context) {
         Ok(ExprValue::Bool(holds)) => Ok(holds),
         Ok(other) => Err(format!("it gives {}, not true or false", named(&other))),
         Err(error) => Err(first_line(&error)),
     }
 }
 
+fn compile_checked_rule(rule: &str, request: &Struct) -> Result<Program, String> {
+    let program = compiled(rule)?;
+    match (Checker { request: &request.fields, mode: Mode::Rule }).of(program.expr(), &[], 0)? {
+        Kind::Bool | Kind::Any => Ok(program),
+        other => Err(format!("it gives {}, not true or false", other.said())),
+    }
+}
+
 /// Checks `rule` against the request it reads: it is CEL, it reads `request` alone, every field it names is one the request
 /// declares, and it gives true or false. Why not, in words.
 pub fn check(rule: &str, request: &Struct) -> Result<(), String> {
-    let program = compiled(rule)?;
-    match (Checker { request: &request.fields, mode: Mode::Rule }).of(program.expr(), &[], 0)? {
-        Kind::Bool | Kind::Any => Ok(()),
-        other => Err(format!("it gives {}, not true or false", other.said())),
-    }
+    compile_checked_rule(rule, request).map(|_| ())
 }
 
 fn compiled(rule: &str) -> Result<Program, String> {
@@ -582,12 +772,12 @@ fn value(json: &Value) -> ExprValue {
             (None, Some(real)) => ExprValue::Float(real),
             (None, None) => ExprValue::Null,
         },
-        Value::String(text) => ExprValue::String(text.clone()),
-        Value::Array(items) => ExprValue::List(items.iter().map(value).collect()),
+        Value::String(text) => ExprValue::String(Arc::from(text.as_str())),
+        Value::Array(items) => ExprValue::List(Arc::new(items.iter().map(value).collect())),
         Value::Object(members) => {
             let held: BTreeMap<MapKey, ExprValue> =
-                members.iter().map(|(name, member)| (MapKey::String(name.clone()), value(member))).collect();
-            ExprValue::Map(held)
+                members.iter().map(|(name, member)| (MapKey::String(Arc::from(name.as_str())), value(member))).collect();
+            ExprValue::Map(Arc::new(held))
         }
     }
 }
@@ -998,6 +1188,97 @@ mod tests {
         machine::JobSize,
     };
     use serde_json::json;
+
+    fn holds(rule: &str, req: &Value) -> Result<bool, String> {
+        let program = compiled(rule)?;
+        let mut context = Context::default();
+        context.add_var(REQUEST, value(req));
+        eval_bool_program(&program, &context)
+    }
+
+    #[test]
+    fn cl_1364_admitted_rejects_nested_comprehensions_and_budget_caps_dos() {
+        // 1. Pathological 10-nested comprehension in a package manifest must be rejected at
+        //    `Admitted::of` (and kept as no rule -> lands in `unanswered`, never evaluated!).
+        let ten_nested = "request.xs.all(a, request.xs.all(b, request.xs.all(c, request.xs.all(d, request.xs.all(e, request.xs.all(f, request.xs.all(g, request.xs.all(h, request.xs.all(i, request.xs.all(j, j >= 0))))))))))";
+        let hostile_doc = json!({
+            "entrypoints": [{
+                "name": "generate",
+                "request": {
+                    "fields": [{"name": "xs", "type": {"list": "int"}, "default": []}]
+                },
+                "models": [{
+                    "path": "generate.models.evil",
+                    "needs": ten_nested
+                }]
+            }]
+        });
+        let admitted = Admitted::of(&hostile_doc);
+        assert_eq!(admitted.faults().len(), 1);
+        assert_eq!(admitted.faults()[0].function, "generate");
+        assert_eq!(admitted.faults()[0].slot, "evil");
+        assert!(admitted.faults()[0].reason.contains("more than 2 deep"));
+
+        let req_10 = json!({"xs": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]});
+        let start = std::time::Instant::now();
+        let ans = admitted.answers("generate", &req_10);
+        assert!(start.elapsed().as_millis() < 100, "admitted rejection must be instantaneous");
+        assert!(ans.needed.is_empty());
+        assert!(ans.unneeded.is_empty());
+        assert_eq!(ans.unanswered.len(), 1);
+        assert_eq!(ans.unanswered[0].0, "evil");
+
+        // Even if the raw 10-nested expression is evaluated directly via `expr::Program::eval`,
+        // the step budget stops it deterministically in milliseconds rather than spinning 10^10 steps!
+        let start = std::time::Instant::now();
+        let direct_err = holds(ten_nested, &req_10).unwrap_err();
+        assert!(start.elapsed().as_millis() < 250, "budget must stop 10^10 blowup fast");
+        assert!(direct_err.contains("evaluation budget"), "got: {direct_err}");
+
+        // 2. Valid 2-nested comprehension over a huge request list (10,000 items -> 10^8 pairs)
+        //    passes admission, then trips the 10,000-step evaluation budget cleanly.
+        let two_nested = "request.xs.all(a, request.xs.all(b, a + b >= 0))";
+        let valid_doc = json!({
+            "entrypoints": [{
+                "name": "generate",
+                "request": {
+                    "fields": [{"name": "xs", "type": {"list": "int"}, "default": []}]
+                },
+                "models": [{
+                    "path": "generate.models.heavy",
+                    "needs": two_nested
+                }]
+            }]
+        });
+        let admitted_valid = Admitted::of(&valid_doc);
+        assert!(admitted_valid.faults().is_empty(), "{:?}", admitted_valid.faults());
+        let big_list: Vec<i64> = (0..10_000).collect();
+        let start = std::time::Instant::now();
+        let ans_big = admitted_valid.answers("generate", &json!({"xs": big_list}));
+        assert!(start.elapsed().as_millis() < 250, "2-nested over 10k items must fail fast");
+        assert!(ans_big.needed.is_empty());
+        assert!(ans_big.unneeded.is_empty());
+        assert_eq!(ans_big.unanswered.len(), 1);
+        assert!(ans_big.unanswered[0].1.contains("evaluation budget"), "got: {:?}", ans_big.unanswered);
+
+        // 3. Memory blowup via string concatenation doubling must trip the 1 MiB allocation cap.
+        let s64 = "a".repeat(64 * 1024);
+        let concat_bomb = "size(request.s + request.s + request.s + request.s + request.s + request.s + request.s + request.s + request.s + request.s + request.s + request.s + request.s + request.s + request.s + request.s + request.s) > 0";
+        let mem_err = holds(concat_bomb, &json!({"s": s64})).unwrap_err();
+        assert!(mem_err.contains("evaluation budget"), "expected alloc budget error, got: {mem_err}");
+
+        // 4. All built-in packages admit with zero faults and well within budget.
+        for builtin in api::builtins::all() {
+            let doc = builtin.interface_value();
+            let adm = Admitted::of(&doc);
+            assert!(
+                adm.faults().is_empty(),
+                "builtin {} has admitted faults: {:?}",
+                builtin.package,
+                adm.faults()
+            );
+        }
+    }
 
     #[test]
     fn real_packages_needs_rules() {

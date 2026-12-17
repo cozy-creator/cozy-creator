@@ -5,10 +5,59 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashMap},
+    sync::Arc,
 };
 
 /// Maximum AST / evaluation nesting depth so adversarial input can never overflow the stack.
 const MAX_DEPTH: usize = 64;
+/// Maximum evaluation steps per CEL expression evaluation (cl-1364).
+pub const MAX_STEPS: usize = 10_000;
+/// Maximum bytes allocated for newly constructed strings, bytes, lists, and maps per evaluation (cl-1364).
+pub const MAX_ALLOC_BYTES: usize = 1024 * 1024;
+/// Error message returned when an evaluation exceeds its step or allocation budget.
+pub(crate) const BUDGET_EXCEEDED: &str = "it took more than its evaluation budget";
+
+/// Per-evaluation CPU step and memory allocation budget (cl-1364).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Budget {
+    pub(crate) steps: usize,
+    pub(crate) max_steps: usize,
+    pub(crate) alloc_bytes: usize,
+    pub(crate) max_alloc_bytes: usize,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            steps: 0,
+            max_steps: MAX_STEPS,
+            alloc_bytes: 0,
+            max_alloc_bytes: MAX_ALLOC_BYTES,
+        }
+    }
+}
+
+impl Budget {
+    pub(crate) fn step(&mut self, n: usize) -> Result<(), String> {
+        self.steps = self.steps.saturating_add(n);
+        if self.steps > self.max_steps {
+            return Err(BUDGET_EXCEEDED.to_owned());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn alloc(&mut self, bytes: usize) -> Result<(), String> {
+        self.alloc_bytes = self.alloc_bytes.saturating_add(bytes);
+        if self.alloc_bytes > self.max_alloc_bytes {
+            return Err(BUDGET_EXCEEDED.to_owned());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        self.steps > self.max_steps || self.alloc_bytes > self.max_alloc_bytes
+    }
+}
 
 /// A compiled CEL expression.
 #[derive(Clone, Debug, PartialEq)]
@@ -32,14 +81,20 @@ impl Program {
         &self.root
     }
 
-    /// Evaluates this expression against `ctx`.
+    /// Evaluates this expression against `ctx` under the default evaluation budget.
     pub(crate) fn eval(&self, ctx: &Context) -> Result<Value, String> {
+        let mut budget = Budget::default();
+        self.eval_budgeted(ctx, &mut budget)
+    }
+
+    /// Evaluates this expression against `ctx`, charging `budget`.
+    pub(crate) fn eval_budgeted(&self, ctx: &Context, budget: &mut Budget) -> Result<Value, String> {
         let mut locals = Vec::new();
-        eval_expr(&self.root, ctx, &mut locals, 0)
+        eval_expr(&self.root, ctx, &mut locals, 0, budget)
     }
 }
 
-type HostFn = Box<dyn Fn(&[Value]) -> Result<Value, String>>;
+type HostFn = Box<dyn Fn(&[Value], &mut Budget) -> Result<Value, String>>;
 
 /// Evaluation environment: bound top-level variables and custom functions.
 #[derive(Default)]
@@ -56,7 +111,7 @@ impl Context {
     pub(crate) fn add_fn(
         &mut self,
         name: impl Into<String>,
-        func: impl Fn(&[Value]) -> Result<Value, String> + 'static,
+        func: impl Fn(&[Value], &mut Budget) -> Result<Value, String> + 'static,
     ) {
         self.funcs.insert(name.into(), Box::new(func));
     }
@@ -68,7 +123,7 @@ pub(crate) enum MapKey {
     Bool(bool),
     Int(i64),
     UInt(u64),
-    String(String),
+    String(Arc<str>),
 }
 
 impl MapKey {
@@ -77,7 +132,7 @@ impl MapKey {
             Value::Bool(b) => Ok(Self::Bool(*b)),
             Value::Int(i) => Ok(Self::Int(*i)),
             Value::UInt(u) => Ok(Self::UInt(*u)),
-            Value::String(s) => Ok(Self::String(s.clone())),
+            Value::String(s) => Ok(Self::String(Arc::clone(s))),
             other => Err(format!("unsupported map key type: {}", other.kind_name())),
         }
     }
@@ -87,12 +142,12 @@ impl MapKey {
             Self::Bool(b) => Value::Bool(*b),
             Self::Int(i) => Value::Int(*i),
             Self::UInt(u) => Value::UInt(*u),
-            Self::String(s) => Value::String(s.clone()),
+            Self::String(s) => Value::String(Arc::clone(s)),
         }
     }
 }
 
-/// Runtime value of a CEL expression.
+/// Runtime value of a CEL expression (reference-counted containers/strings so name reads are O(1)).
 #[derive(Clone, Debug)]
 pub(crate) enum Value {
     Null,
@@ -100,10 +155,10 @@ pub(crate) enum Value {
     Int(i64),
     UInt(u64),
     Float(f64),
-    String(String),
-    Bytes(Vec<u8>),
-    List(Vec<Value>),
-    Map(BTreeMap<MapKey, Value>),
+    String(Arc<str>),
+    Bytes(Arc<[u8]>),
+    List(Arc<Vec<Value>>),
+    Map(Arc<BTreeMap<MapKey, Value>>),
 }
 
 impl Value {
@@ -1045,18 +1100,26 @@ fn eval_expr<'a>(
     ctx: &Context,
     locals: &mut Vec<(&'a str, Value)>,
     depth: usize,
+    budget: &mut Budget,
 ) -> Result<Value, String> {
     if depth > MAX_DEPTH {
         return Err("expression is nested too deeply".into());
     }
+    budget.step(1)?;
     match expr {
         Expr::Literal(lit) => Ok(match lit {
             Literal::Bool(b) => Value::Bool(*b),
             Literal::Int(i) => Value::Int(*i),
             Literal::UInt(u) => Value::UInt(*u),
             Literal::Float(f) => Value::Float(*f),
-            Literal::String(s) => Value::String(s.clone()),
-            Literal::Bytes(b) => Value::Bytes(b.clone()),
+            Literal::String(s) => {
+                budget.alloc(s.len())?;
+                Value::String(Arc::from(s.as_str()))
+            }
+            Literal::Bytes(b) => {
+                budget.alloc(b.len())?;
+                Value::Bytes(Arc::from(b.as_slice()))
+            }
             Literal::Null => Value::Null,
         }),
         Expr::Ident(name) => {
@@ -1066,11 +1129,11 @@ fn eval_expr<'a>(
             ctx.vars.get(name).cloned().ok_or_else(|| format!("undeclared reference to `{name}`"))
         }
         Expr::Select { operand, field, test } => {
-            let base = eval_expr(operand, ctx, locals, depth + 1)?;
+            let base = eval_expr(operand, ctx, locals, depth + 1, budget)?;
             let Value::Map(map) = base else {
                 return Err(format!("cannot select field `{field}` on {}", base.kind_name()));
             };
-            let key = MapKey::String(field.clone());
+            let key = MapKey::String(Arc::from(field.as_str()));
             if *test {
                 Ok(Value::Bool(map.contains_key(&key)))
             } else {
@@ -1078,12 +1141,12 @@ fn eval_expr<'a>(
             }
         }
         Expr::Index { operand, index } => {
-            let base = eval_expr(operand, ctx, locals, depth + 1)?;
-            let idx = eval_expr(index, ctx, locals, depth + 1)?;
+            let base = eval_expr(operand, ctx, locals, depth + 1, budget)?;
+            let idx = eval_expr(index, ctx, locals, depth + 1, budget)?;
             eval_index(&base, &idx)
         }
         Expr::Unary { op, operand } => {
-            let val = eval_expr(operand, ctx, locals, depth + 1)?;
+            let val = eval_expr(operand, ctx, locals, depth + 1, budget)?;
             match (op, val) {
                 (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
                 (UnaryOp::Not, other) => Err(format!("`!` cannot be applied to {}", other.kind_name())),
@@ -1095,58 +1158,70 @@ fn eval_expr<'a>(
             }
         }
         Expr::Binary { op: BinaryOp::And, left, right } => {
-            match eval_expr(left, ctx, locals, depth + 1) {
+            match eval_expr(left, ctx, locals, depth + 1, budget) {
                 Ok(Value::Bool(false)) => Ok(Value::Bool(false)),
-                Ok(Value::Bool(true)) => match eval_expr(right, ctx, locals, depth + 1)? {
+                Ok(Value::Bool(true)) => match eval_expr(right, ctx, locals, depth + 1, budget)? {
                     Value::Bool(b) => Ok(Value::Bool(b)),
                     other => Err(format!("`&&` requires bool, got {}", other.kind_name())),
                 },
                 Ok(other) => Err(format!("`&&` requires bool, got {}", other.kind_name())),
-                Err(err) => match eval_expr(right, ctx, locals, depth + 1) {
-                    Ok(Value::Bool(false)) => Ok(Value::Bool(false)),
-                    _ => Err(err),
-                },
+                Err(err) => {
+                    if budget.exhausted() {
+                        return Err(err);
+                    }
+                    match eval_expr(right, ctx, locals, depth + 1, budget) {
+                        Ok(Value::Bool(false)) => Ok(Value::Bool(false)),
+                        Err(rhs_err) if budget.exhausted() => Err(rhs_err),
+                        _ => Err(err),
+                    }
+                }
             }
         }
         Expr::Binary { op: BinaryOp::Or, left, right } => {
-            match eval_expr(left, ctx, locals, depth + 1) {
+            match eval_expr(left, ctx, locals, depth + 1, budget) {
                 Ok(Value::Bool(true)) => Ok(Value::Bool(true)),
-                Ok(Value::Bool(false)) => match eval_expr(right, ctx, locals, depth + 1)? {
+                Ok(Value::Bool(false)) => match eval_expr(right, ctx, locals, depth + 1, budget)? {
                     Value::Bool(b) => Ok(Value::Bool(b)),
                     other => Err(format!("`||` requires bool, got {}", other.kind_name())),
                 },
                 Ok(other) => Err(format!("`||` requires bool, got {}", other.kind_name())),
-                Err(err) => match eval_expr(right, ctx, locals, depth + 1) {
-                    Ok(Value::Bool(true)) => Ok(Value::Bool(true)),
-                    _ => Err(err),
-                },
+                Err(err) => {
+                    if budget.exhausted() {
+                        return Err(err);
+                    }
+                    match eval_expr(right, ctx, locals, depth + 1, budget) {
+                        Ok(Value::Bool(true)) => Ok(Value::Bool(true)),
+                        Err(rhs_err) if budget.exhausted() => Err(rhs_err),
+                        _ => Err(err),
+                    }
+                }
             }
         }
         Expr::Binary { op, left, right } => {
-            let lhs = eval_expr(left, ctx, locals, depth + 1)?;
-            let rhs = eval_expr(right, ctx, locals, depth + 1)?;
-            eval_binary(*op, &lhs, &rhs)
+            let lhs = eval_expr(left, ctx, locals, depth + 1, budget)?;
+            let rhs = eval_expr(right, ctx, locals, depth + 1, budget)?;
+            eval_binary(*op, &lhs, &rhs, budget)
         }
         Expr::Conditional { cond, then_branch, else_branch } => {
-            match eval_expr(cond, ctx, locals, depth + 1)? {
-                Value::Bool(true) => eval_expr(then_branch, ctx, locals, depth + 1),
-                Value::Bool(false) => eval_expr(else_branch, ctx, locals, depth + 1),
+            match eval_expr(cond, ctx, locals, depth + 1, budget)? {
+                Value::Bool(true) => eval_expr(then_branch, ctx, locals, depth + 1, budget),
+                Value::Bool(false) => eval_expr(else_branch, ctx, locals, depth + 1, budget),
                 other => Err(format!("`? :` condition requires bool, got {}", other.kind_name())),
             }
         }
         Expr::Call { target, name, args } => {
             let target_val = match target {
-                Some(t) => Some(eval_expr(t, ctx, locals, depth + 1)?),
+                Some(t) => Some(eval_expr(t, ctx, locals, depth + 1, budget)?),
                 None => None,
             };
             let mut arg_vals = Vec::with_capacity(args.len());
             for arg in args {
-                arg_vals.push(eval_expr(arg, ctx, locals, depth + 1)?);
+                arg_vals.push(eval_expr(arg, ctx, locals, depth + 1, budget)?);
             }
-            eval_call(target_val.as_ref(), name, &arg_vals, ctx)
+            eval_call(target_val.as_ref(), name, &arg_vals, ctx, budget)
         }
         Expr::Comprehension { range, kind, iter_var, iter_var2, filter, body } => {
-            let container = eval_expr(range, ctx, locals, depth + 1)?;
+            let container = eval_expr(range, ctx, locals, depth + 1, budget)?;
             eval_comprehension(
                 container,
                 *kind,
@@ -1157,27 +1232,30 @@ fn eval_expr<'a>(
                 ctx,
                 locals,
                 depth + 1,
+                budget,
             )
         }
         Expr::List(items) => {
+            budget.alloc(items.len().saturating_mul(std::mem::size_of::<Value>()))?;
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(eval_expr(item, ctx, locals, depth + 1)?);
+                out.push(eval_expr(item, ctx, locals, depth + 1, budget)?);
             }
-            Ok(Value::List(out))
+            Ok(Value::List(Arc::new(out)))
         }
         Expr::Map(entries) => {
+            budget.alloc(entries.len().saturating_mul(std::mem::size_of::<(MapKey, Value)>()))?;
             let mut map = BTreeMap::new();
             for (k_expr, v_expr) in entries {
-                let k = eval_expr(k_expr, ctx, locals, depth + 1)?;
-                let v = eval_expr(v_expr, ctx, locals, depth + 1)?;
+                let k = eval_expr(k_expr, ctx, locals, depth + 1, budget)?;
+                let v = eval_expr(v_expr, ctx, locals, depth + 1, budget)?;
                 if map_get(&map, &k).is_some() {
                     return Err("duplicate map key".into());
                 }
                 let key = MapKey::from_value(&k)?;
                 map.insert(key, v);
             }
-            Ok(Value::Map(map))
+            Ok(Value::Map(Arc::new(map)))
         }
         Expr::Struct => Err("message literals are not supported".into()),
     }
@@ -1201,7 +1279,7 @@ fn eval_index(base: &Value, index: &Value) -> Result<Value, String> {
 
 fn map_get<'a>(map: &'a BTreeMap<MapKey, Value>, key: &Value) -> Option<&'a Value> {
     match key {
-        Value::String(s) => map.get(&MapKey::String(s.clone())),
+        Value::String(s) => map.get(&MapKey::String(Arc::clone(s))),
         Value::Bool(b) => map.get(&MapKey::Bool(*b)),
         Value::Int(i) => map
             .get(&MapKey::Int(*i))
@@ -1213,10 +1291,10 @@ fn map_get<'a>(map: &'a BTreeMap<MapKey, Value>, key: &Value) -> Option<&'a Valu
     }
 }
 
-fn eval_binary(op: BinaryOp, lhs: &Value, rhs: &Value) -> Result<Value, String> {
+fn eval_binary(op: BinaryOp, lhs: &Value, rhs: &Value, budget: &mut Budget) -> Result<Value, String> {
     match op {
-        BinaryOp::Eq => Ok(Value::Bool(values_equal(lhs, rhs))),
-        BinaryOp::Ne => Ok(Value::Bool(!values_equal(lhs, rhs))),
+        BinaryOp::Eq => Ok(Value::Bool(values_equal(lhs, rhs, budget)?)),
+        BinaryOp::Ne => Ok(Value::Bool(!values_equal(lhs, rhs, budget)?)),
         BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
             let ord = compare_values(lhs, rhs)?;
             let holds = match (op, ord) {
@@ -1230,10 +1308,21 @@ fn eval_binary(op: BinaryOp, lhs: &Value, rhs: &Value) -> Result<Value, String> 
             Ok(Value::Bool(holds))
         }
         BinaryOp::In => match rhs {
-            Value::List(items) => Ok(Value::Bool(items.iter().any(|item| values_equal(lhs, item)))),
+            Value::List(items) => {
+                for item in items.iter() {
+                    budget.step(1)?;
+                    if values_equal(lhs, item, budget)? {
+                        return Ok(Value::Bool(true));
+                    }
+                }
+                Ok(Value::Bool(false))
+            }
             Value::Map(map) => Ok(Value::Bool(map_get(map, lhs).is_some())),
             Value::String(haystack) => match lhs {
-                Value::String(needle) => Ok(Value::Bool(haystack.contains(needle.as_str()))),
+                Value::String(needle) => {
+                    budget.step(1 + haystack.len() / 64)?;
+                    Ok(Value::Bool(haystack.contains(needle.as_ref())))
+                }
                 other => Err(format!("cannot check {} in string", other.kind_name())),
             },
             other => Err(format!("`in` requires list or map, got {}", other.kind_name())),
@@ -1247,22 +1336,31 @@ fn eval_binary(op: BinaryOp, lhs: &Value, rhs: &Value) -> Result<Value, String> 
             }
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a + b)),
             (Value::String(a), Value::String(b)) => {
-                let mut out = String::with_capacity(a.len() + b.len());
+                let total = a.len().saturating_add(b.len());
+                budget.alloc(total)?;
+                budget.step(1 + total / 64)?;
+                let mut out = String::with_capacity(total);
                 out.push_str(a);
                 out.push_str(b);
-                Ok(Value::String(out))
+                Ok(Value::String(Arc::from(out)))
             }
             (Value::Bytes(a), Value::Bytes(b)) => {
-                let mut out = Vec::with_capacity(a.len() + b.len());
+                let total = a.len().saturating_add(b.len());
+                budget.alloc(total)?;
+                budget.step(1 + total / 64)?;
+                let mut out = Vec::with_capacity(total);
                 out.extend_from_slice(a);
                 out.extend_from_slice(b);
-                Ok(Value::Bytes(out))
+                Ok(Value::Bytes(Arc::from(out)))
             }
             (Value::List(a), Value::List(b)) => {
-                let mut out = Vec::with_capacity(a.len() + b.len());
+                let total = a.len().saturating_add(b.len());
+                budget.step(total)?;
+                budget.alloc(total.saturating_mul(std::mem::size_of::<Value>()))?;
+                let mut out = Vec::with_capacity(total);
                 out.extend(a.iter().cloned());
                 out.extend(b.iter().cloned());
-                Ok(Value::List(out))
+                Ok(Value::List(Arc::new(out)))
             }
             _ => Err(format!("cannot add {} and {}", lhs.kind_name(), rhs.kind_name())),
         },
@@ -1311,43 +1409,55 @@ fn eval_binary(op: BinaryOp, lhs: &Value, rhs: &Value) -> Result<Value, String> 
     }
 }
 
-fn eval_call(target: Option<&Value>, name: &str, args: &[Value], ctx: &Context) -> Result<Value, String> {
+fn eval_call(target: Option<&Value>, name: &str, args: &[Value], ctx: &Context, budget: &mut Budget) -> Result<Value, String> {
     // Custom functions registered on `Context` (estimate helpers).
     if target.is_none()
         && let Some(func) = ctx.funcs.get(name)
     {
-        return func(args);
+        return func(args, budget);
     }
 
     match (target, name) {
-        (Some(receiver), "size") if args.is_empty() => eval_size(receiver),
-        (None, "size") if args.len() == 1 => eval_size(&args[0]),
+        (Some(receiver), "size") if args.is_empty() => eval_size(receiver, budget),
+        (None, "size") if args.len() == 1 => eval_size(&args[0], budget),
         (Some(Value::String(s)), "contains") if args.len() == 1 => match &args[0] {
-            Value::String(sub) => Ok(Value::Bool(s.contains(sub.as_str()))),
+            Value::String(sub) => {
+                budget.step(1 + s.len() / 64)?;
+                Ok(Value::Bool(s.contains(sub.as_ref())))
+            }
             other => Err(format!("contains() expects string, got {}", other.kind_name())),
         },
         (Some(Value::String(s)), "startsWith") if args.len() == 1 => match &args[0] {
-            Value::String(pre) => Ok(Value::Bool(s.starts_with(pre.as_str()))),
+            Value::String(pre) => {
+                budget.step(1 + pre.len() / 64)?;
+                Ok(Value::Bool(s.starts_with(pre.as_ref())))
+            }
             other => Err(format!("startsWith() expects string, got {}", other.kind_name())),
         },
         (Some(Value::String(s)), "endsWith") if args.len() == 1 => match &args[0] {
-            Value::String(suf) => Ok(Value::Bool(s.ends_with(suf.as_str()))),
+            Value::String(suf) => {
+                budget.step(1 + suf.len() / 64)?;
+                Ok(Value::Bool(s.ends_with(suf.as_ref())))
+            }
             other => Err(format!("endsWith() expects string, got {}", other.kind_name())),
         },
         (None, "int") if args.len() == 1 => eval_int(&args[0]),
         (None, "uint") if args.len() == 1 => eval_uint(&args[0]),
         (None, "double") if args.len() == 1 => eval_double(&args[0]),
-        (None, "string") if args.len() == 1 => eval_string(&args[0]),
+        (None, "string") if args.len() == 1 => eval_string(&args[0], budget),
         (None, "bool") if args.len() == 1 => eval_bool(&args[0]),
-        (None, "min") => eval_minmax(args, Ordering::Less),
-        (None, "max") => eval_minmax(args, Ordering::Greater),
+        (None, "min") => eval_minmax(args, Ordering::Less, budget),
+        (None, "max") => eval_minmax(args, Ordering::Greater, budget),
         _ => Err(format!("unknown function `{name}`")),
     }
 }
 
-fn eval_size(val: &Value) -> Result<Value, String> {
+fn eval_size(val: &Value, budget: &mut Budget) -> Result<Value, String> {
     match val {
-        Value::String(s) => Ok(Value::Int(s.chars().count() as i64)),
+        Value::String(s) => {
+            budget.step(1 + s.len() / 64)?;
+            Ok(Value::Int(s.chars().count() as i64))
+        }
         Value::Bytes(b) => Ok(Value::Int(b.len() as i64)),
         Value::List(items) => Ok(Value::Int(items.len() as i64)),
         Value::Map(map) => Ok(Value::Int(map.len() as i64)),
@@ -1408,16 +1518,35 @@ fn eval_double(val: &Value) -> Result<Value, String> {
     }
 }
 
-fn eval_string(val: &Value) -> Result<Value, String> {
+fn eval_string(val: &Value, budget: &mut Budget) -> Result<Value, String> {
     match val {
-        Value::String(s) => Ok(Value::String(s.clone())),
-        Value::Int(i) => Ok(Value::String(i.to_string())),
-        Value::UInt(u) => Ok(Value::String(u.to_string())),
-        Value::Float(f) => Ok(Value::String(f.to_string())),
-        Value::Bool(b) => Ok(Value::String(b.to_string())),
-        Value::Bytes(b) => String::from_utf8(b.clone())
-            .map(Value::String)
-            .map_err(|_| "bytes are not valid UTF-8".to_owned()),
+        Value::String(s) => Ok(Value::String(Arc::clone(s))),
+        Value::Int(i) => {
+            let s = i.to_string();
+            budget.alloc(s.len())?;
+            Ok(Value::String(Arc::from(s)))
+        }
+        Value::UInt(u) => {
+            let s = u.to_string();
+            budget.alloc(s.len())?;
+            Ok(Value::String(Arc::from(s)))
+        }
+        Value::Float(f) => {
+            let s = f.to_string();
+            budget.alloc(s.len())?;
+            Ok(Value::String(Arc::from(s)))
+        }
+        Value::Bool(b) => {
+            let s = b.to_string();
+            budget.alloc(s.len())?;
+            Ok(Value::String(Arc::from(s)))
+        }
+        Value::Bytes(b) => {
+            budget.alloc(b.len())?;
+            std::str::from_utf8(b)
+                .map(|s| Value::String(Arc::from(s)))
+                .map_err(|_| "bytes are not valid UTF-8".to_owned())
+        }
         other => Err(format!("cannot convert {} to string", other.kind_name())),
     }
 }
@@ -1425,7 +1554,7 @@ fn eval_string(val: &Value) -> Result<Value, String> {
 fn eval_bool(val: &Value) -> Result<Value, String> {
     match val {
         Value::Bool(b) => Ok(Value::Bool(*b)),
-        Value::String(s) => match s.as_str() {
+        Value::String(s) => match s.as_ref() {
             "1" | "t" | "T" | "TRUE" | "true" | "True" => Ok(Value::Bool(true)),
             "0" | "f" | "F" | "FALSE" | "false" | "False" => Ok(Value::Bool(false)),
             _ => Err(format!("cannot parse `{s}` as bool")),
@@ -1434,7 +1563,7 @@ fn eval_bool(val: &Value) -> Result<Value, String> {
     }
 }
 
-fn eval_minmax(args: &[Value], want: Ordering) -> Result<Value, String> {
+fn eval_minmax(args: &[Value], want: Ordering, budget: &mut Budget) -> Result<Value, String> {
     let items: &[Value] = match args {
         [Value::List(list)] => list.as_slice(),
         _ => args,
@@ -1444,6 +1573,7 @@ fn eval_minmax(args: &[Value], want: Ordering) -> Result<Value, String> {
     };
     let mut best = first;
     for item in rest {
+        budget.step(1)?;
         if compare_values(item, best)? == Some(want) {
             best = item;
         }
@@ -1462,17 +1592,45 @@ fn eval_comprehension<'a>(
     ctx: &Context,
     locals: &mut Vec<(&'a str, Value)>,
     depth: usize,
+    budget: &mut Budget,
 ) -> Result<Value, String> {
-    let entries: Vec<(Value, Option<Value>)> = match (container, iter_var2.is_some()) {
-        (Value::List(items), false) => items.into_iter().map(|item| (item, None)).collect(),
-        (Value::List(items), true) => items
-            .into_iter()
-            .enumerate()
-            .map(|(idx, item)| (Value::Int(idx as i64), Some(item)))
-            .collect(),
-        (Value::Map(map), false) => map.into_keys().map(|k| (k.to_value(), None)).collect(),
-        (Value::Map(map), true) => map.into_iter().map(|(k, v)| (k.to_value(), Some(v))).collect(),
-        (other, _) => return Err(format!("comprehension requires list or map, got {}", other.kind_name())),
+    enum Entries<'c> {
+        List { items: &'c [Value], idx: usize, two_var: bool },
+        Map { iter: std::collections::btree_map::Iter<'c, MapKey, Value>, two_var: bool },
+    }
+
+    impl Iterator for Entries<'_> {
+        type Item = (Value, Option<Value>);
+
+        fn next(&mut self) -> Option<Self::Item> {
+            match self {
+                Entries::List { items, idx, two_var } => {
+                    let item = items.get(*idx)?;
+                    let cur = *idx;
+                    *idx += 1;
+                    if *two_var {
+                        Some((Value::Int(cur as i64), Some(item.clone())))
+                    } else {
+                        Some((item.clone(), None))
+                    }
+                }
+                Entries::Map { iter, two_var } => {
+                    let (k, v) = iter.next()?;
+                    if *two_var {
+                        Some((k.to_value(), Some(v.clone())))
+                    } else {
+                        Some((k.to_value(), None))
+                    }
+                }
+            }
+        }
+    }
+
+    let two_var = iter_var2.is_some();
+    let mut entries = match &container {
+        Value::List(items) => Entries::List { items: items.as_slice(), idx: 0, two_var },
+        Value::Map(map) => Entries::Map { iter: map.iter(), two_var },
+        other => return Err(format!("comprehension requires list or map, got {}", other.kind_name())),
     };
 
     let push_pair = |locals: &mut Vec<(&'a str, Value)>, first: Value, second: Option<Value>| {
@@ -1491,9 +1649,10 @@ fn eval_comprehension<'a>(
     match kind {
         MacroKind::All => {
             let mut first_err: Option<String> = None;
-            for (first, second) in entries {
+            for (first, second) in &mut entries {
+                budget.step(1)?;
                 push_pair(locals, first, second);
-                let step = eval_expr(body, ctx, locals, depth + 1);
+                let step = eval_expr(body, ctx, locals, depth + 1, budget);
                 pop_pair(locals);
                 match step {
                     Ok(Value::Bool(false)) => return Ok(Value::Bool(false)),
@@ -1502,6 +1661,9 @@ fn eval_comprehension<'a>(
                         first_err.get_or_insert_with(|| format!("`all()` predicate must return bool, got {}", other.kind_name()));
                     }
                     Err(e) => {
+                        if budget.exhausted() {
+                            return Err(e);
+                        }
                         first_err.get_or_insert(e);
                     }
                 }
@@ -1513,9 +1675,10 @@ fn eval_comprehension<'a>(
         }
         MacroKind::Exists => {
             let mut first_err: Option<String> = None;
-            for (first, second) in entries {
+            for (first, second) in &mut entries {
+                budget.step(1)?;
                 push_pair(locals, first, second);
-                let step = eval_expr(body, ctx, locals, depth + 1);
+                let step = eval_expr(body, ctx, locals, depth + 1, budget);
                 pop_pair(locals);
                 match step {
                     Ok(Value::Bool(true)) => return Ok(Value::Bool(true)),
@@ -1524,6 +1687,9 @@ fn eval_comprehension<'a>(
                         first_err.get_or_insert_with(|| format!("`exists()` predicate must return bool, got {}", other.kind_name()));
                     }
                     Err(e) => {
+                        if budget.exhausted() {
+                            return Err(e);
+                        }
                         first_err.get_or_insert(e);
                     }
                 }
@@ -1535,9 +1701,10 @@ fn eval_comprehension<'a>(
         }
         MacroKind::ExistsOne => {
             let mut count = 0usize;
-            for (first, second) in entries {
+            for (first, second) in &mut entries {
+                budget.step(1)?;
                 push_pair(locals, first, second);
-                let step = eval_expr(body, ctx, locals, depth + 1);
+                let step = eval_expr(body, ctx, locals, depth + 1, budget);
                 pop_pair(locals);
                 match step? {
                     Value::Bool(true) => count += 1,
@@ -1551,27 +1718,32 @@ fn eval_comprehension<'a>(
         }
         MacroKind::Filter => {
             let mut out = Vec::new();
-            for (first, second) in entries {
+            for (first, second) in &mut entries {
+                budget.step(1)?;
                 let keep_val = first.clone();
                 push_pair(locals, first, second);
-                let step = eval_expr(body, ctx, locals, depth + 1);
+                let step = eval_expr(body, ctx, locals, depth + 1, budget);
                 pop_pair(locals);
                 match step? {
-                    Value::Bool(true) => out.push(keep_val),
+                    Value::Bool(true) => {
+                        budget.alloc(std::mem::size_of::<Value>())?;
+                        out.push(keep_val);
+                    }
                     Value::Bool(false) => {}
                     other => {
                         return Err(format!("`filter()` predicate must return bool, got {}", other.kind_name()));
                     }
                 }
             }
-            Ok(Value::List(out))
+            Ok(Value::List(Arc::new(out)))
         }
         MacroKind::Map => {
-            let mut out = Vec::with_capacity(entries.len());
-            for (first, second) in entries {
+            let mut out = Vec::new();
+            for (first, second) in &mut entries {
+                budget.step(1)?;
                 push_pair(locals, first, second);
                 let include = match filter {
-                    Some(pred) => match eval_expr(pred, ctx, locals, depth + 1) {
+                    Some(pred) => match eval_expr(pred, ctx, locals, depth + 1, budget) {
                         Ok(Value::Bool(b)) => Ok(b),
                         Ok(other) => Err(format!("`map()` filter must return bool, got {}", other.kind_name())),
                         Err(e) => Err(e),
@@ -1579,16 +1751,17 @@ fn eval_comprehension<'a>(
                     None => Ok(true),
                 };
                 let step = match include {
-                    Ok(true) => eval_expr(body, ctx, locals, depth + 1).map(Some),
+                    Ok(true) => eval_expr(body, ctx, locals, depth + 1, budget).map(Some),
                     Ok(false) => Ok(None),
                     Err(e) => Err(e),
                 };
                 pop_pair(locals);
                 if let Some(mapped) = step? {
+                    budget.alloc(std::mem::size_of::<Value>())?;
                     out.push(mapped);
                 }
             }
-            Ok(Value::List(out))
+            Ok(Value::List(Arc::new(out)))
         }
     }
 }
@@ -1597,29 +1770,48 @@ fn eval_comprehension<'a>(
 // Exact CEL equality & ordering (including heterogeneous numeric comparisons)
 // ---------------------------------------------------------------------------
 
-fn values_equal(a: &Value, b: &Value) -> bool {
+fn values_equal(a: &Value, b: &Value, budget: &mut Budget) -> Result<bool, String> {
+    budget.step(1)?;
     match (a, b) {
-        (Value::Null, Value::Null) => true,
-        (Value::Bool(x), Value::Bool(y)) => x == y,
-        (Value::String(x), Value::String(y)) => x == y,
-        (Value::Bytes(x), Value::Bytes(y)) => x == y,
-        (Value::Int(x), Value::Int(y)) => x == y,
-        (Value::UInt(x), Value::UInt(y)) => x == y,
-        (Value::Float(x), Value::Float(y)) => x == y,
-        (Value::Int(x), Value::UInt(y)) => u64::try_from(*x).is_ok_and(|x| x == *y),
-        (Value::UInt(x), Value::Int(y)) => u64::try_from(*y).is_ok_and(|y| *x == y),
-        (Value::Int(x), Value::Float(y)) => cmp_int_float(*x, *y) == Some(Ordering::Equal),
-        (Value::Float(x), Value::Int(y)) => cmp_int_float(*y, *x) == Some(Ordering::Equal),
-        (Value::UInt(x), Value::Float(y)) => cmp_uint_float(*x, *y) == Some(Ordering::Equal),
-        (Value::Float(x), Value::UInt(y)) => cmp_uint_float(*y, *x) == Some(Ordering::Equal),
+        (Value::Null, Value::Null) => Ok(true),
+        (Value::Bool(x), Value::Bool(y)) => Ok(x == y),
+        (Value::String(x), Value::String(y)) => Ok(x == y),
+        (Value::Bytes(x), Value::Bytes(y)) => Ok(x == y),
+        (Value::Int(x), Value::Int(y)) => Ok(x == y),
+        (Value::UInt(x), Value::UInt(y)) => Ok(x == y),
+        (Value::Float(x), Value::Float(y)) => Ok(x == y),
+        (Value::Int(x), Value::UInt(y)) => Ok(u64::try_from(*x).is_ok_and(|x| x == *y)),
+        (Value::UInt(x), Value::Int(y)) => Ok(u64::try_from(*y).is_ok_and(|y| *x == y)),
+        (Value::Int(x), Value::Float(y)) => Ok(cmp_int_float(*x, *y) == Some(Ordering::Equal)),
+        (Value::Float(x), Value::Int(y)) => Ok(cmp_int_float(*y, *x) == Some(Ordering::Equal)),
+        (Value::UInt(x), Value::Float(y)) => Ok(cmp_uint_float(*x, *y) == Some(Ordering::Equal)),
+        (Value::Float(x), Value::UInt(y)) => Ok(cmp_uint_float(*y, *x) == Some(Ordering::Equal)),
         (Value::List(x), Value::List(y)) => {
-            x.len() == y.len() && x.iter().zip(y.iter()).all(|(l, r)| values_equal(l, r))
+            if x.len() != y.len() {
+                return Ok(false);
+            }
+            for (l, r) in x.iter().zip(y.iter()) {
+                if !values_equal(l, r, budget)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
         (Value::Map(x), Value::Map(y)) => {
-            x.len() == y.len()
-                && x.iter().all(|(k, v)| map_get(y, &k.to_value()).is_some_and(|rv| values_equal(v, rv)))
+            if x.len() != y.len() {
+                return Ok(false);
+            }
+            for (k, v) in x.iter() {
+                let Some(rv) = map_get(y, &k.to_value()) else {
+                    return Ok(false);
+                };
+                if !values_equal(v, rv, budget)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
-        _ => false,
+        _ => Ok(false),
     }
 }
 

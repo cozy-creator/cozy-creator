@@ -314,14 +314,14 @@ fn others(callees: &[crate::catalog::Callee]) -> Vec<needs::Other<'_>> {
     callees.iter().map(|callee| (callee.distribution.as_str(), &callee.interface)).collect()
 }
 
-/// What the rules of `entrypoint` in `interface` say of the request `input` (`needs::answers`, cl-1103): each model slot or
+/// What the rules of `entrypoint` in `admitted` say of the request `input` (`needs::Admitted::answers`, cl-1103/cl-1364): each model slot or
 /// called function it needs, and each it doesn't. A call sent no request (a warm run, a hint) has no answers: its ruled slots are
 /// as on-demand ones.
-fn ruled(interface: &Value, entrypoint: &str, input: &Value) -> needs::Answers {
-    match (api::interface::entrypoint(interface, entrypoint), input.is_null()) {
-        (Some(entry), false) => needs::answers(entry, input),
-        _ => needs::Answers::default(),
+fn ruled(admitted: &needs::Admitted, entrypoint: &str, input: &Value) -> needs::Answers {
+    if input.is_null() {
+        return needs::Answers::default();
     }
+    admitted.answers(entrypoint, input)
 }
 
 /// The request `spec`'s rules read: the one sent. A warm run sent none names no request, which is not a request of defaults.
@@ -337,7 +337,8 @@ fn asked(spec: &Spec) -> &Value {
 /// (`ruled`), a predicted request's as a sent one's (cl-1123), walked over the functions it calls, its own package's and those of
 /// the others its environment holds (`callees`).
 fn wants_of(interface: &Value, callees: &[crate::catalog::Callee], spec: &Spec) -> needs::Wants {
-    needs::wants(interface, &others(callees), &spec.entrypoint, &ruled(interface, &spec.entrypoint, asked(spec)))
+    let admitted = needs::Admitted::of(interface);
+    needs::wants(interface, &others(callees), &spec.entrypoint, &ruled(&admitted, &spec.entrypoint, asked(spec)))
 }
 
 /// Whether `installation` declares a public entrypoint `name` for a warm set.
@@ -1359,15 +1360,26 @@ impl Runs {
         let interface: Value = serde_json::from_slice(&installation.interface)
             .map_err(|_| refused("package_interface_invalid", "held interface is corrupt"))?;
         let generation = self.service.catalog.resolve(&installation.generation)?;
+        let admitted = needs::Admitted::of(&interface);
+        for fault in admitted.faults() {
+            tracing::warn!(
+                run = id,
+                package = %installation.package,
+                function = %fault.function,
+                slot = %fault.slot,
+                reason = %fault.reason,
+                "package rule fault at admission; treating slot as unruled"
+            );
+        }
         // What its function's rules say this request needs of its models and of the functions it calls (cl-1103), and what it wants
         // of them by slot: its caller's walk of those rules, or the same walk here.
-        let ruled = ruled(&interface, &spec.entrypoint, asked(&spec));
+        let ruled = ruled(&admitted, &spec.entrypoint, asked(&spec));
         for (name, why) in &ruled.unanswered {
             self.warn(id, "needs_rule_unanswered", &format!("{name}: its needs rule gives no answer for this request ({why}), so it is fetched as if it had none."));
         }
         // Its size by its function's own variables (cl-1286): what its time here is kept under. One that gives none is left out, said once.
-        if let (false, Some(entry)) = (spec.warm, api::interface::entrypoint(&interface, &spec.entrypoint)) {
-            let cost = needs::Cost::of(entry, &spec.input);
+        if !spec.warm && api::interface::entrypoint(&interface, &spec.entrypoint).is_some() {
+            let cost = admitted.cost(&spec.entrypoint, &spec.input);
             if let Some(fault) = cost.faults.first() {
                 self.warn(id, "estimate_invalid", &format!("its estimate can't be read ({fault}), so it is sized and timed as if it declared none."));
             }
@@ -1380,7 +1392,7 @@ impl Runs {
                 }
             }
         }
-        let wants = wants_of(&interface, &generation.record.callees, &spec);
+        let wants = needs::wants(&interface, &others(&generation.record.callees), &spec.entrypoint, &ruled);
         // A list item's plan, said: which of its request's fields its rules read, and what they made of them (cl-1123).
         if crate::ahead::hidden(&caller) {
             let fields: Vec<&String> = spec.input.as_object().map(|input| input.keys().collect()).unwrap_or_default();

@@ -6,7 +6,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read as _, Seek as _, SeekFrom, Write};
 use std::path::Path;
 
 use flate2::Compression;
@@ -15,6 +15,604 @@ use flate2::write::ZlibEncoder;
 use serde::{Deserialize, Serialize};
 
 use crate::{MediaError, Result};
+
+// ============================================================================
+// Pixel-Count Limit & Header-First Image Probing (cl-1365)
+// ============================================================================
+
+/// Maximum decoded image/frame pixel count (200 MP): above 200 MP camera sensors
+/// (`16320x12240 = 199.7 MP`) and below WebP's `16384x16384` (`268.4 MP`) bomb ceiling.
+pub const MAX_IMAGE_PIXELS: u64 = 200_000_000;
+/// Maximum raw compressed file size read into memory by pure-Rust image decoders (512 MiB).
+pub const MAX_IMAGE_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// Bounded prefix read from an open `File` when probing image headers (64 KiB).
+const PROBE_HEAD_BYTES: usize = 64 * 1024;
+/// Maximum number of container chunks/segments scanned while probing a header.
+const PROBE_MAX_SEGMENTS: usize = 256;
+
+/// Requested output pixel layout for single-pass image decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelLayout {
+    Rgb,
+    Rgba,
+}
+
+impl PixelLayout {
+    #[inline]
+    pub fn channels(self) -> usize {
+        match self {
+            Self::Rgb => 3,
+            Self::Rgba => 4,
+        }
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[inline]
+    fn ffmpeg_pix_fmt(self) -> &'static str {
+        match self {
+            Self::Rgb => "rgb24",
+            Self::Rgba => "rgba",
+        }
+    }
+}
+
+/// Image container format detected by [`probe_file`] / [`probe_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+    WebpVp8,
+    WebpVp8l,
+    WebpVp8x,
+    Gif,
+    Ppm,
+    Pam,
+}
+
+/// Header metadata probed from an image file or prefix without decoding pixels.
+///
+/// `width` and `height` are the displayed dimensions (already EXIF-swapped for JPEG orientations
+/// `5..=8`, matching browser rendering).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageHeader {
+    pub format: ImageFormat,
+    pub width: u32,
+    pub height: u32,
+    /// EXIF orientation (`1..=8`; `1` when upright or absent).
+    pub orientation: u8,
+    /// `true` when the header indicates the image may contain alpha/transparency.
+    pub alpha: bool,
+}
+
+impl ImageHeader {
+    /// Total pixel count (`width * height`).
+    #[inline]
+    pub fn pixels(self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
+    }
+}
+
+/// Validate `(width, height)` against [`MAX_IMAGE_PIXELS`], refusing oversized headers with
+/// `image_too_large` before any pixel buffer is allocated.
+pub fn check_pixel_limit(width: u32, height: u32, label: &str) -> Result<usize> {
+    if width == 0 || height == 0 {
+        return Err(MediaError::Geometry(format!(
+            "image {label} has zero dimension ({width}x{height})"
+        )));
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_IMAGE_PIXELS {
+        return Err(MediaError::Geometry(format!(
+            "image_too_large: {label} is {width}x{height} ({:.1} MP); images decode up to {} MP",
+            pixels as f64 / 1_000_000.0,
+            MAX_IMAGE_PIXELS / 1_000_000
+        )));
+    }
+    usize::try_from(pixels).map_err(|_| {
+        MediaError::Geometry(format!(
+            "image_too_large: {label} pixel count {width}x{height} overflows usize"
+        ))
+    })
+}
+
+/// Probe image header metadata from an open file without reading the full file into memory
+/// (reads only up to 64 KiB + bounded chunk/segment seeks).
+pub fn probe_file(path: &Path) -> Option<ImageHeader> {
+    let mut file = File::open(path).ok()?;
+    let mut head = [0u8; 32];
+    let mut read = 0usize;
+    while read < head.len() {
+        match file.read(&mut head[read..]).ok()? {
+            0 => break,
+            n => read += n,
+        }
+    }
+    let head = &head[..read];
+    let u16_le = |at: usize| {
+        head.get(at..at + 2)
+            .map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])))
+    };
+    let u24_le = |at: usize| {
+        head.get(at..at + 3)
+            .map(|b| u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16))
+    };
+    let u32_be = |at: usize| {
+        head.get(at..at + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+
+    let header = if head.starts_with(b"\x89PNG\r\n\x1a\n") && head.get(12..16) == Some(b"IHDR") {
+        let ihdr_len = u32_be(8)?;
+        if ihdr_len < 13 {
+            return None;
+        }
+        let width = u32_be(16)?;
+        let height = u32_be(20)?;
+        let color_type = *head.get(25)?;
+        let alpha = match color_type {
+            0 | 2 => png_file_has_trns(&mut file, 8 + 12 + u64::from(ihdr_len)),
+            _ => true,
+        };
+        ImageHeader {
+            format: ImageFormat::Png,
+            width,
+            height,
+            orientation: 1,
+            alpha,
+        }
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        ImageHeader {
+            format: ImageFormat::Gif,
+            width: u16_le(6)?,
+            height: u16_le(8)?,
+            orientation: 1,
+            alpha: true,
+        }
+    } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
+        match head.get(12..16)? {
+            b"VP8 " if head.get(23..26) == Some(&[0x9d, 0x01, 0x2a]) => ImageHeader {
+                format: ImageFormat::WebpVp8,
+                width: u16_le(26)? & 0x3fff,
+                height: u16_le(28)? & 0x3fff,
+                orientation: 1,
+                alpha: false,
+            },
+            b"VP8L" if head.get(20) == Some(&0x2f) => {
+                let bits = u32::from_le_bytes(head.get(21..25)?.try_into().ok()?);
+                ImageHeader {
+                    format: ImageFormat::WebpVp8l,
+                    width: (bits & 0x3fff) + 1,
+                    height: ((bits >> 14) & 0x3fff) + 1,
+                    orientation: 1,
+                    alpha: ((bits >> 28) & 1) != 0,
+                }
+            }
+            b"VP8X" => {
+                let flags = *head.get(20)?;
+                ImageHeader {
+                    format: ImageFormat::WebpVp8x,
+                    width: u24_le(24)? + 1,
+                    height: u24_le(27)? + 1,
+                    orientation: 1,
+                    alpha: (flags & 0x10) != 0,
+                }
+            }
+            _ => return None,
+        }
+    } else if head.starts_with(&[0xff, 0xd8]) {
+        probe_jpeg_file(&mut file)?
+    } else if head.starts_with(b"P6")
+        && head.get(2).is_some_and(u8::is_ascii_whitespace)
+    {
+        file.seek(SeekFrom::Start(0)).ok()?;
+        let mut buf = Vec::with_capacity(1024);
+        (&file).take(PROBE_HEAD_BYTES as u64).read_to_end(&mut buf).ok()?;
+        probe_ppm_p6_bytes(&buf)?
+    } else if head.starts_with(b"P7\n") || head.starts_with(b"P7\r\n") {
+        file.seek(SeekFrom::Start(0)).ok()?;
+        let mut buf = Vec::with_capacity(1024);
+        (&file).take(PROBE_HEAD_BYTES as u64).read_to_end(&mut buf).ok()?;
+        probe_pam_p7_bytes(&buf)?
+    } else {
+        return None;
+    };
+
+    (header.width > 0 && header.height > 0).then_some(header)
+}
+
+/// Probe image header metadata from an in-memory byte slice/prefix.
+pub fn probe_bytes(bytes: &[u8]) -> Option<ImageHeader> {
+    let u16_le = |at: usize| {
+        bytes
+            .get(at..at + 2)
+            .map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])))
+    };
+    let u24_le = |at: usize| {
+        bytes
+            .get(at..at + 3)
+            .map(|b| u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16))
+    };
+    let u32_be = |at: usize| {
+        bytes
+            .get(at..at + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let header = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.get(12..16) == Some(b"IHDR") {
+        let ihdr_len = u32_be(8)?;
+        if ihdr_len < 13 {
+            return None;
+        }
+        let width = u32_be(16)?;
+        let height = u32_be(20)?;
+        let color_type = *bytes.get(25)?;
+        let alpha = match color_type {
+            0 | 2 => png_bytes_has_trns(bytes, 8 + 12 + ihdr_len as usize),
+            _ => true,
+        };
+        ImageHeader {
+            format: ImageFormat::Png,
+            width,
+            height,
+            orientation: 1,
+            alpha,
+        }
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        ImageHeader {
+            format: ImageFormat::Gif,
+            width: u16_le(6)?,
+            height: u16_le(8)?,
+            orientation: 1,
+            alpha: true,
+        }
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        match bytes.get(12..16)? {
+            b"VP8 " if bytes.get(23..26) == Some(&[0x9d, 0x01, 0x2a]) => ImageHeader {
+                format: ImageFormat::WebpVp8,
+                width: u16_le(26)? & 0x3fff,
+                height: u16_le(28)? & 0x3fff,
+                orientation: 1,
+                alpha: false,
+            },
+            b"VP8L" if bytes.get(20) == Some(&0x2f) => {
+                let bits = u32::from_le_bytes(bytes.get(21..25)?.try_into().ok()?);
+                ImageHeader {
+                    format: ImageFormat::WebpVp8l,
+                    width: (bits & 0x3fff) + 1,
+                    height: ((bits >> 14) & 0x3fff) + 1,
+                    orientation: 1,
+                    alpha: ((bits >> 28) & 1) != 0,
+                }
+            }
+            b"VP8X" => {
+                let flags = *bytes.get(20)?;
+                ImageHeader {
+                    format: ImageFormat::WebpVp8x,
+                    width: u24_le(24)? + 1,
+                    height: u24_le(27)? + 1,
+                    orientation: 1,
+                    alpha: (flags & 0x10) != 0,
+                }
+            }
+            _ => return None,
+        }
+    } else if bytes.starts_with(&[0xff, 0xd8]) {
+        probe_jpeg_bytes(bytes)?
+    } else if bytes.starts_with(b"P6") && bytes.get(2).is_some_and(u8::is_ascii_whitespace) {
+        probe_ppm_p6_bytes(bytes)?
+    } else if bytes.starts_with(b"P7\n") || bytes.starts_with(b"P7\r\n") {
+        probe_pam_p7_bytes(bytes)?
+    } else {
+        return None;
+    };
+    (header.width > 0 && header.height > 0).then_some(header)
+}
+
+/// Read a JPEG's EXIF orientation (`1..=8`, defaulting to `1`) from an open file without reading
+/// the full file into memory.
+pub fn probe_jpeg_orientation_file(path: &Path) -> u8 {
+    let Ok(mut file) = File::open(path) else {
+        return 1;
+    };
+    let mut sig = [0u8; 2];
+    if file.read_exact(&mut sig).is_err() || sig != [0xff, 0xd8] {
+        return 1;
+    }
+    probe_jpeg_file(&mut file).map_or(1, |h| h.orientation)
+}
+
+fn png_file_has_trns(file: &mut File, offset: u64) -> bool {
+    if file.seek(SeekFrom::Start(offset)).is_err() {
+        return true;
+    }
+    let mut header = [0u8; 8];
+    for _ in 0..PROBE_MAX_SEGMENTS {
+        if file.read_exact(&mut header).is_err() {
+            return true;
+        }
+        let chunk_len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        match &header[4..8] {
+            b"tRNS" => return true,
+            b"IDAT" | b"IEND" => return false,
+            _ => {
+                if file.seek(SeekFrom::Current(i64::from(chunk_len) + 4)).is_err() {
+                    return true;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn png_bytes_has_trns(bytes: &[u8], mut pos: usize) -> bool {
+    for _ in 0..PROBE_MAX_SEGMENTS {
+        let Some(hdr) = bytes.get(pos..pos + 8) else {
+            return true;
+        };
+        let chunk_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        match &hdr[4..8] {
+            b"tRNS" => return true,
+            b"IDAT" | b"IEND" => return false,
+            _ => {
+                let Some(next) = pos.checked_add(8).and_then(|n| n.checked_add(chunk_len)).and_then(|n| n.checked_add(4)) else {
+                    return true;
+                };
+                pos = next;
+            }
+        }
+    }
+    true
+}
+
+fn parse_exif_orientation(app1_payload: &[u8]) -> Option<u8> {
+    if !app1_payload.starts_with(b"Exif\0\0") {
+        return None;
+    }
+    let tiff = &app1_payload[6..];
+    let little = match tiff.get(..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16_at = |at: usize| {
+        tiff.get(at..at + 2).map(|b| {
+            if little {
+                u16::from_le_bytes([b[0], b[1]])
+            } else {
+                u16::from_be_bytes([b[0], b[1]])
+            }
+        })
+    };
+    let ifd_offset = tiff.get(4..8).map(|b| {
+        if little {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        }
+    })? as usize;
+    let entries = usize::from(u16_at(ifd_offset)?);
+    for i in 0..entries.min(256) {
+        let entry = ifd_offset.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
+        if entry + 12 > tiff.len() {
+            break;
+        }
+        if u16_at(entry) == Some(0x0112) {
+            return u16_at(entry + 8)
+                .and_then(|turn| u8::try_from(turn).ok())
+                .filter(|turn| (1..=8).contains(turn));
+        }
+    }
+    None
+}
+
+fn probe_jpeg_file(file: &mut File) -> Option<ImageHeader> {
+    file.seek(SeekFrom::Start(2)).ok()?;
+    let mut orientation = 1u8;
+    let mut marker = [0u8; 4];
+    for _ in 0..PROBE_MAX_SEGMENTS {
+        file.read_exact(&mut marker[..2]).ok()?;
+        if marker[0] != 0xff {
+            return None;
+        }
+        let mut kind = marker[1];
+        while kind == 0xff {
+            let mut next = [0u8; 1];
+            file.read_exact(&mut next).ok()?;
+            kind = next[0];
+        }
+        match kind {
+            0x01 | 0xd0..=0xd7 => continue,
+            0xd9 | 0xda => return None,
+            _ => {}
+        }
+        file.read_exact(&mut marker[2..]).ok()?;
+        let length = usize::from(u16::from_be_bytes([marker[2], marker[3]]));
+        if length < 2 {
+            return None;
+        }
+        let payload_len = length - 2;
+        if kind == 0xe1 && orientation == 1 && payload_len >= 14 {
+            let to_read = payload_len.min(PROBE_HEAD_BYTES);
+            let mut app1 = vec![0u8; to_read];
+            file.read_exact(&mut app1).ok()?;
+            if let Some(turn) = parse_exif_orientation(&app1) {
+                orientation = turn;
+            }
+            if payload_len > to_read {
+                file.seek(SeekFrom::Current((payload_len - to_read) as i64)).ok()?;
+            }
+            continue;
+        }
+        if (0xc0..=0xcf).contains(&kind) && ![0xc4, 0xc8, 0xcc].contains(&kind) {
+            if payload_len < 5 {
+                return None;
+            }
+            let mut frame = [0u8; 5];
+            file.read_exact(&mut frame).ok()?;
+            let coded_h = u32::from(u16::from_be_bytes([frame[1], frame[2]]));
+            let coded_w = u32::from(u16::from_be_bytes([frame[3], frame[4]]));
+            let (width, height) = if orientation >= 5 {
+                (coded_h, coded_w)
+            } else {
+                (coded_w, coded_h)
+            };
+            return Some(ImageHeader {
+                format: ImageFormat::Jpeg,
+                width,
+                height,
+                orientation,
+                alpha: false,
+            });
+        }
+        file.seek(SeekFrom::Current(payload_len as i64)).ok()?;
+    }
+    None
+}
+
+fn probe_jpeg_bytes(bytes: &[u8]) -> Option<ImageHeader> {
+    if bytes.get(..2) != Some(&[0xff, 0xd8][..]) {
+        return None;
+    }
+    let mut orientation = 1u8;
+    let mut at = 2usize;
+    for _ in 0..PROBE_MAX_SEGMENTS {
+        if at + 2 > bytes.len() || bytes[at] != 0xff {
+            return None;
+        }
+        at += 1;
+        while at < bytes.len() && bytes[at] == 0xff {
+            at += 1;
+        }
+        let kind = *bytes.get(at)?;
+        at += 1;
+        match kind {
+            0x01 | 0xd0..=0xd7 => continue,
+            0xd9 | 0xda => return None,
+            _ => {}
+        }
+        let len_bytes = bytes.get(at..at + 2)?;
+        let length = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+        if length < 2 {
+            return None;
+        }
+        let payload_start = at + 2;
+        let payload_end = payload_start.checked_add(length - 2)?;
+        if kind == 0xe1 && orientation == 1 {
+            let slice_end = payload_end.min(bytes.len());
+            if let Some(turn) = parse_exif_orientation(&bytes[payload_start..slice_end]) {
+                orientation = turn;
+            }
+        } else if (0xc0..=0xcf).contains(&kind) && ![0xc4, 0xc8, 0xcc].contains(&kind) {
+            let frame = bytes.get(payload_start..payload_start + 5)?;
+            let coded_h = u32::from(u16::from_be_bytes([frame[1], frame[2]]));
+            let coded_w = u32::from(u16::from_be_bytes([frame[3], frame[4]]));
+            let (width, height) = if orientation >= 5 {
+                (coded_h, coded_w)
+            } else {
+                (coded_w, coded_h)
+            };
+            return Some(ImageHeader {
+                format: ImageFormat::Jpeg,
+                width,
+                height,
+                orientation,
+                alpha: false,
+            });
+        }
+        at = payload_end;
+    }
+    None
+}
+
+fn probe_ppm_p6_bytes(bytes: &[u8]) -> Option<ImageHeader> {
+    if bytes.len() < 9 || &bytes[0..2] != b"P6" || !bytes[2].is_ascii_whitespace() {
+        return None;
+    }
+    let mut pos = 2usize;
+    let mut tokens = Vec::with_capacity(3);
+    while tokens.len() < 3 && pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < bytes.len() && bytes[pos] == b'#' {
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        let start = pos;
+        while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if start < pos {
+            tokens.push(std::str::from_utf8(&bytes[start..pos]).ok()?);
+        }
+    }
+    if tokens.len() != 3 {
+        return None;
+    }
+    let width: u32 = tokens[0].parse().ok()?;
+    let height: u32 = tokens[1].parse().ok()?;
+    let maxval: u32 = tokens[2].parse().ok()?;
+    if width == 0 || height == 0 || maxval != 255 {
+        return None;
+    }
+    Some(ImageHeader {
+        format: ImageFormat::Ppm,
+        width,
+        height,
+        orientation: 1,
+        alpha: false,
+    })
+}
+
+fn probe_pam_p7_bytes(bytes: &[u8]) -> Option<ImageHeader> {
+    if !bytes.starts_with(b"P7\n") && !bytes.starts_with(b"P7\r\n") {
+        return None;
+    }
+    let mut pos = if bytes.starts_with(b"P7\r\n") { 4 } else { 3 };
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut depth: Option<usize> = None;
+    let mut maxval: Option<u32> = None;
+    let mut saw_endhdr = false;
+    while pos < bytes.len() {
+        let line_start = pos;
+        let nl_rel = bytes[pos..].iter().position(|&b| b == b'\n')?;
+        let line_end = pos + nl_rel;
+        pos = line_end + 1;
+        let line = std::str::from_utf8(&bytes[line_start..line_end]).ok()?.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "ENDHDR" {
+            saw_endhdr = true;
+            break;
+        }
+        let mut parts = line.split_whitespace();
+        let key = parts.next()?;
+        let val = parts.next()?;
+        match key {
+            "WIDTH" => width = Some(val.parse().ok()?),
+            "HEIGHT" => height = Some(val.parse().ok()?),
+            "DEPTH" => depth = Some(val.parse().ok()?),
+            "MAXVAL" => maxval = Some(val.parse().ok()?),
+            _ => {}
+        }
+    }
+    if !saw_endhdr || maxval != Some(255) {
+        return None;
+    }
+    let width = width.filter(|&v| v > 0)?;
+    let height = height.filter(|&v| v > 0)?;
+    let alpha = matches!(depth?, 2 | 4);
+    Some(ImageHeader {
+        format: ImageFormat::Pam,
+        width,
+        height,
+        orientation: 1,
+        alpha,
+    })
+}
 
 // ============================================================================
 // Packed Image Buffers (`RgbImage`, `RgbaImage`)
@@ -827,6 +1425,9 @@ pub fn try_decode_ppm_p6(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if w == 0 || h == 0 || maxval != 255 {
         return None;
     }
+    if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
+        return None;
+    }
     pos += 1; // single whitespace delimiter after maxval
     let expected = (w as usize).checked_mul(h as usize)?.checked_mul(3)?;
     let end = pos.checked_add(expected)?;
@@ -1324,6 +1925,12 @@ fn read_vp8l_image_data(
     pixel_count: usize,
     is_main_image: bool,
 ) -> Result<Vec<u8>> {
+    if (pixel_count as u64) > MAX_IMAGE_PIXELS {
+        return Err(MediaError::Geometry(format!(
+            "image_too_large: VP8L pixel count {pixel_count} exceeds {} MP limit",
+            MAX_IMAGE_PIXELS / 1_000_000
+        )));
+    }
     if br.read_bits(1)? != 0 {
         return Err(MediaError::Codec(
             "decode_webp_lossless_rgba does not support VP8L color cache".into(),
@@ -1517,6 +2124,7 @@ pub fn decode_webp_lossless_header(data: &[u8]) -> Result<WebpHeader> {
 /// transforms (returns interleaved RGBA `[height * width * 4]` + `(width, height)`).
 pub fn decode_webp_lossless_rgba(data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
     let hdr = decode_webp_lossless_header(data)?;
+    let pixel_count = check_pixel_limit(hdr.width, hdr.height, "webp")?;
     let payload = &data[20..20 + hdr.vp8l_payload_len];
     let mut br = BitReader::new(&payload[5..]);
 
@@ -1562,9 +2170,6 @@ pub fn decode_webp_lossless_rgba(data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
         }
     }
 
-    let pixel_count = w
-        .checked_mul(h)
-        .ok_or_else(|| MediaError::Codec("WebP pixel count overflow".into()))?;
     let mut rgba = read_vp8l_image_data(&mut br, pixel_count, true)?;
 
     // RFC 9649 §3: apply inverse transforms in reverse order of appearance in the bitstream.
@@ -2237,34 +2842,52 @@ fn composite_channel_over_white(c: u8, a: u8) -> u8 {
 }
 
 #[cfg(feature = "ffmpeg")]
-fn composite_rgba8_over_white(rgba: &[u8]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-    for px in rgba.as_chunks::<4>().0 {
-        match px[3] {
-            255 => rgb.extend_from_slice(&px[..3]),
-            0 => rgb.extend_from_slice(&[255, 255, 255]),
+fn composite_rgba8_over_white_in_place(mut rgba: Vec<u8>) -> Vec<u8> {
+    let pixels = rgba.len() / 4;
+    for i in 0..pixels {
+        let r = rgba[i * 4];
+        let g = rgba[i * 4 + 1];
+        let b = rgba[i * 4 + 2];
+        let a = rgba[i * 4 + 3];
+        match a {
+            255 => {
+                rgba[i * 3] = r;
+                rgba[i * 3 + 1] = g;
+                rgba[i * 3 + 2] = b;
+            }
+            0 => {
+                rgba[i * 3] = 255;
+                rgba[i * 3 + 1] = 255;
+                rgba[i * 3 + 2] = 255;
+            }
             a => {
-                rgb.push(composite_channel_over_white(px[0], a));
-                rgb.push(composite_channel_over_white(px[1], a));
-                rgb.push(composite_channel_over_white(px[2], a));
+                rgba[i * 3] = composite_channel_over_white(r, a);
+                rgba[i * 3 + 1] = composite_channel_over_white(g, a);
+                rgba[i * 3 + 2] = composite_channel_over_white(b, a);
             }
         }
     }
-    rgb
+    rgba.truncate(pixels * 3);
+    rgba
 }
 
 /// Pure-Rust fast-path decoder for standard 8-bit non-interlaced PNG images (color types
 /// 0=Gray, 2=RGB, 4=GrayAlpha, 6=RGBA; all 5 PNG scanline filters) returning `(width, height,
 /// pixels)` in either 3-channel RGB8 (`want_alpha == false`, compositing straight-alpha
 /// GrayAlpha/RGBA pixels over white `(255, 255, 255)`) or 4-channel RGBA8 (`want_alpha == true`).
-/// Returns `None` for exotic/unsupported PNGs (e.g., palette/16-bit/interlaced/tRNS) so callers
-/// fall back cleanly to `ffmpeg`.
+/// Returns `None` for exotic/unsupported PNGs or oversized images.
 pub fn try_decode_png(bytes: &[u8], want_alpha: bool) -> Option<(u32, u32, Vec<u8>)> {
-    use std::io::Read;
+    decode_png_checked(bytes, want_alpha, "png").ok().flatten()
+}
 
+fn decode_png_checked(
+    bytes: &[u8],
+    want_alpha: bool,
+    label: &str,
+) -> Result<Option<(u32, u32, Vec<u8>)>> {
     const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
     if bytes.len() < 33 || bytes[0..8] != PNG_SIG {
-        return None;
+        return Ok(None);
     }
 
     let mut pos = 8usize;
@@ -2275,42 +2898,48 @@ pub fn try_decode_png(bytes: &[u8], want_alpha: bool) -> Option<(u32, u32, Vec<u
     let mut idat = Vec::new();
 
     while pos + 12 <= bytes.len() {
-        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
+        let Ok(len_arr) = bytes[pos..pos + 4].try_into() else {
+            return Ok(None);
+        };
+        let len = u32::from_be_bytes(len_arr) as usize;
         let ctype = &bytes[pos + 4..pos + 8];
         let data_start = pos + 8;
-        let data_end = data_start.checked_add(len)?;
-        let crc_end = data_end.checked_add(4)?;
+        let Some(data_end) = data_start.checked_add(len) else {
+            return Ok(None);
+        };
+        let Some(crc_end) = data_end.checked_add(4) else {
+            return Ok(None);
+        };
         if crc_end > bytes.len() {
-            return None;
+            return Ok(None);
         }
         let chunk_data = &bytes[data_start..data_end];
         match ctype {
             b"IHDR" => {
                 if len != 13 || saw_ihdr {
-                    return None;
+                    return Ok(None);
                 }
-                width = u32::from_be_bytes(chunk_data[0..4].try_into().ok()?);
-                height = u32::from_be_bytes(chunk_data[4..8].try_into().ok()?);
+                width = u32::from_be_bytes(chunk_data[0..4].try_into().unwrap());
+                height = u32::from_be_bytes(chunk_data[4..8].try_into().unwrap());
+                check_pixel_limit(width, height, label)?;
                 let bit_depth = chunk_data[8];
                 color_type = chunk_data[9];
                 let compression = chunk_data[10];
                 let filter_method = chunk_data[11];
                 let interlace = chunk_data[12];
-                if width == 0
-                    || height == 0
-                    || bit_depth != 8
+                if bit_depth != 8
                     || compression != 0
                     || filter_method != 0
                     || interlace != 0
                     || !matches!(color_type, 0 | 2 | 4 | 6)
                 {
-                    return None;
+                    return Ok(None);
                 }
                 saw_ihdr = true;
             }
             b"tRNS" => {
                 // Fall back to ffmpeg for transparency-keyed RGB/Gray PNGs.
-                return None;
+                return Ok(None);
             }
             b"IDAT" => {
                 idat.extend_from_slice(chunk_data);
@@ -2322,7 +2951,7 @@ pub fn try_decode_png(bytes: &[u8], want_alpha: bool) -> Option<(u32, u32, Vec<u
     }
 
     if !saw_ihdr || idat.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let bpp: usize = match color_type {
@@ -2330,26 +2959,28 @@ pub fn try_decode_png(bytes: &[u8], want_alpha: bool) -> Option<(u32, u32, Vec<u
         2 => 3,
         4 => 2,
         6 => 4,
-        _ => return None,
+        _ => return Ok(None),
     };
     let w = width as usize;
     let h = height as usize;
-    let row_bytes = w.checked_mul(bpp)?;
-    let expected_raw = h.checked_mul(row_bytes.checked_add(1)?)?;
-    // Cap decoded raw allocation to 512 MiB to avoid malformed-header OOMs.
-    if expected_raw > 512 * 1024 * 1024 {
-        return None;
-    }
+    let Some(row_bytes) = w.checked_mul(bpp) else {
+        return Ok(None);
+    };
+    let Some(expected_raw) = row_bytes.checked_add(1).and_then(|r| h.checked_mul(r)) else {
+        return Ok(None);
+    };
 
     let mut raw = Vec::with_capacity(expected_raw);
     let mut decoder = ZlibDecoder::new(idat.as_slice()).take((expected_raw + 1) as u64);
-    decoder.read_to_end(&mut raw).ok()?;
-    if raw.len() != expected_raw {
-        return None;
+    if decoder.read_to_end(&mut raw).is_err() || raw.len() != expected_raw {
+        return Ok(None);
     }
 
     let out_ch = if want_alpha { 4 } else { 3 };
-    let mut out = vec![0u8; w.checked_mul(h)?.checked_mul(out_ch)?];
+    let Some(out_len) = w.checked_mul(h).and_then(|p| p.checked_mul(out_ch)) else {
+        return Ok(None);
+    };
+    let mut out = vec![0u8; out_len];
     let mut prev = vec![0u8; row_bytes];
     let mut cur = vec![0u8; row_bytes];
 
@@ -2385,7 +3016,7 @@ pub fn try_decode_png(bytes: &[u8], want_alpha: bool) -> Option<(u32, u32, Vec<u
                     cur[i] = src[i].wrapping_add(paeth_predictor(left, up, up_left));
                 }
             }
-            _ => return None,
+            _ => return Ok(None),
         }
 
         let dst_row = &mut out[y * w * out_ch..(y + 1) * w * out_ch];
@@ -2455,12 +3086,12 @@ pub fn try_decode_png(bytes: &[u8], want_alpha: bool) -> Option<(u32, u32, Vec<u
                     dst_row[x * 4 + 3] = a;
                 }
             }
-            _ => return None,
+            _ => return Ok(None),
         }
         std::mem::swap(&mut prev, &mut cur);
     }
 
-    Some((width, height, out))
+    Ok(Some((width, height, out)))
 }
 
 /// Pure-Rust decoder for binary PAM (`P7`, `MAXVAL 255`) images with exact depth and length checks.
@@ -2507,6 +3138,9 @@ pub fn try_decode_pam_p7(bytes: &[u8], expected_depth: usize) -> Option<(u32, u3
     }
     let w = width.filter(|&v| v > 0)?;
     let h = height.filter(|&v| v > 0)?;
+    if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
+        return None;
+    }
     if depth != Some(expected_depth) || maxval != Some(255) {
         return None;
     }
@@ -2525,128 +3159,217 @@ pub fn try_decode_pam_p7(bytes: &[u8], expected_depth: usize) -> Option<(u32, u3
 // ============================================================================
 
 #[cfg(feature = "ffmpeg")]
+fn exif_upright_filter(orientation: u8) -> Option<&'static str> {
+    match orientation {
+        2 => Some("hflip"),
+        3 => Some("hflip,vflip"),
+        4 => Some("vflip"),
+        5 => Some("transpose=cclock_flip"),
+        6 => Some("transpose=clock"),
+        7 => Some("transpose=clock_flip"),
+        8 => Some("transpose=cclock"),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
 fn decode_image_via_ffmpeg_pix_fmt(
     path: &Path,
-    pix_fmt: &str,
-    channels: usize,
+    layout: PixelLayout,
+    ffmpeg_bin: Option<&Path>,
+    probed: Option<ImageHeader>,
 ) -> Result<(u32, u32, Vec<u8>)> {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     crate::mux::validate_local_path_no_nul(path)?;
     crate::mux::reject_if_symlink(path)?;
-    let file_arg = crate::mux::ffmpeg_file_arg(path)?;
-    // Decode to PAM (`P7`) instead of rawvideo + `ffprobe` coded dims: `ffmpeg` applies EXIF
-    // orientation autorotation by default, and PAM embeds the exact post-rotation `WIDTH` and
-    // `HEIGHT` right in the stream header so rotated portrait/landscape JPEGs can never suffer
-    // swapped-stride scanline shear.
-    let out = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-nostdin",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-i",
-        ])
-        .arg(&file_arg)
-        .args([
-            "-frames:v",
-            "1",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "pam",
-            "-pix_fmt",
-            pix_fmt,
-            "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| MediaError::Runtime(format!("failed to invoke ffmpeg image decode: {e}")))?;
-    if !out.status.success() {
-        return Err(MediaError::Runtime(format!(
-            "ffmpeg {pix_fmt} decode failed for {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
+
+    let label = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let header = probed.or_else(|| probe_file(path));
+    if let Some(hdr) = header {
+        check_pixel_limit(hdr.width, hdr.height, &label)?;
     }
-    try_decode_pam_p7(&out.stdout, channels).ok_or_else(|| {
+
+    let channels = layout.channels();
+    let pix_fmt = layout.ffmpeg_pix_fmt();
+    let input_args = crate::mux::ffmpeg_input_args(path, true, true)?;
+    let mut cmd = match ffmpeg_bin {
+        Some(bin) => Command::new(bin),
+        None => Command::new("ffmpeg"),
+    };
+    cmd.args(["-v", "error", "-nostdin"]);
+    let orientation = header.map_or(1, |h| h.orientation);
+    let upright = exif_upright_filter(orientation);
+    if upright.is_some() {
+        // Apply EXIF rotation explicitly via `-vf` so behavior is identical across FFmpeg builds.
+        cmd.arg("-noautorotate");
+    }
+    cmd.args(&input_args);
+    cmd.args(["-frames:v", "1"]);
+    if let Some(vf) = upright {
+        cmd.args(["-vf", vf]);
+    }
+    cmd.args([
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "pam",
+        "-pix_fmt",
+        pix_fmt,
+        "pipe:1",
+    ]);
+
+    let max_stdout_bytes = match header {
+        Some(hdr) => hdr
+            .pixels()
+            .saturating_mul(channels as u64)
+            .saturating_add(1024),
+        None => MAX_IMAGE_PIXELS
+            .saturating_mul(channels as u64)
+            .saturating_add(1024),
+    };
+    let out = crate::mux::run_ffmpeg_stdout_bounded(
+        cmd,
+        max_stdout_bytes,
+        &format!("ffmpeg {pix_fmt} decode for {label}"),
+    )?;
+    let (w, h, pixels) = try_decode_pam_p7(&out, channels).ok_or_else(|| {
         MediaError::Runtime(format!(
             "ffmpeg returned invalid PAM ({pix_fmt}, {} bytes) for {}",
-            out.stdout.len(),
+            out.len(),
             path.display()
         ))
-    })
+    })?;
+    check_pixel_limit(w, h, &label)?;
+    Ok((w, h, pixels))
 }
 
 /// Decode a local image file to `(width, height, rgb8)` via hardened `ffmpeg`
-/// (`-protocol_whitelist file,pipe`, explicit `file:<path>`, symlink rejected).
+/// (`-max_pixels 200000000`, `-protocol_whitelist file,pipe`, `-format_whitelist`, bounded stdout).
 #[cfg(feature = "ffmpeg")]
 pub fn decode_image_rgb_via_ffmpeg(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
-    decode_image_via_ffmpeg_pix_fmt(path, "rgb24", 3)
+    decode_image_via_ffmpeg_pix_fmt(path, PixelLayout::Rgb, None, None)
 }
 
 /// Decode a local image file to `(width, height, rgba8)` via hardened `ffmpeg`
-/// (`-protocol_whitelist file,pipe`, explicit `file:<path>`, symlink rejected).
+/// (`-max_pixels 200000000`, `-protocol_whitelist file,pipe`, `-format_whitelist`, bounded stdout).
 #[cfg(feature = "ffmpeg")]
 pub fn decode_image_rgba_via_ffmpeg(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
-    decode_image_via_ffmpeg_pix_fmt(path, "rgba", 4)
+    decode_image_via_ffmpeg_pix_fmt(path, PixelLayout::Rgba, None, None)
 }
 
-/// Decode a local image file to `(width, height, rgb8)`, compositing straight-alpha transparency
-/// over white `(255, 255, 255)`: uses pure-Rust fast paths for PNG, binary PPM `P6`, and lossless
-/// `VP8L` WebP, falling back to hardened `ffmpeg` RGBA decoding.
+/// Header-first, bomb-proof image decoder (cl-1365):
+/// 1. Validates path & rejects symlinks.
+/// 2. Probes header from an open `File` (first ~64 KiB — NEVER `std::fs::read` whole file first)
+///    and enforces [`MAX_IMAGE_PIXELS`] (`image_too_large`).
+/// 3. Decodes supported formats (PNG, VP8L WebP, PPM P6, PAM P7) in pure Rust directly into the
+///    requested [`PixelLayout`] with zero second copy (in-place white-compositing for transparent
+///    RGBA -> RGB).
+/// 4. Falls back to hardened `ffmpeg` (using `ffmpeg_bin` if provided, else `"ffmpeg"` on `PATH`),
+///    preserving EXIF orientation and reading stdout through a header-bounded `take`.
+#[cfg(feature = "ffmpeg")]
+pub fn decode_image_file_with_ffmpeg(
+    path: &Path,
+    layout: PixelLayout,
+    ffmpeg_bin: Option<&Path>,
+) -> Result<(u32, u32, Vec<u8>)> {
+    crate::mux::validate_local_path_no_nul(path)?;
+    crate::mux::reject_if_symlink(path)?;
+    let label = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(MediaError::Config(format!(
+            "image path `{}` is not a regular file",
+            path.display()
+        )));
+    }
+
+    // 1. Header-first probe from an open File before ever reading the file body.
+    let probed = probe_file(path);
+    if let Some(hdr) = probed {
+        check_pixel_limit(hdr.width, hdr.height, &label)?;
+    }
+
+    // 2. Pure-Rust direct decode when header indicates a pure-Rust format and file size is bounded.
+    if let Some(hdr) = probed
+        && matches!(
+            hdr.format,
+            ImageFormat::Png | ImageFormat::WebpVp8l | ImageFormat::Ppm | ImageFormat::Pam
+        )
+        && meta.len() > 0
+        && meta.len() <= MAX_IMAGE_FILE_BYTES
+        && let Ok(file) = File::open(path)
+    {
+        let mut raw = Vec::new();
+        if file.take(MAX_IMAGE_FILE_BYTES + 1).read_to_end(&mut raw).is_ok()
+            && (raw.len() as u64) <= MAX_IMAGE_FILE_BYTES
+        {
+            match hdr.format {
+                ImageFormat::Png => {
+                    if let Some(decoded) =
+                        decode_png_checked(&raw, layout == PixelLayout::Rgba, &label)?
+                    {
+                        return Ok(decoded);
+                    }
+                }
+                ImageFormat::WebpVp8l => match decode_webp_lossless_rgba(&raw) {
+                    Ok((rgba, w, h)) => {
+                        let out = if layout == PixelLayout::Rgb {
+                            composite_rgba8_over_white_in_place(rgba)
+                        } else {
+                            rgba
+                        };
+                        return Ok((w, h, out));
+                    }
+                    Err(e) if e.is_image_too_large() => return Err(e),
+                    Err(_) => {}
+                },
+                ImageFormat::Ppm => {
+                    if let Some((w, h, rgb)) = try_decode_ppm_p6(&raw) {
+                        return Ok(match layout {
+                            PixelLayout::Rgb => (w, h, rgb),
+                            PixelLayout::Rgba => (w, h, rgb8_to_rgba8(&rgb)),
+                        });
+                    }
+                }
+                ImageFormat::Pam => {
+                    if let Some(decoded) = try_decode_pam_p7(&raw, layout.channels()) {
+                        return Ok(decoded);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 3. Hardened ffmpeg fallback (JPEG with EXIF, lossy WebP, VP8X, GIF, TIFF, BMP, 16-bit/palette PNG, LZ77 VP8L).
+    // When RGB is requested for an image that may carry alpha, decode RGBA and white-composite in-place.
+    if layout == PixelLayout::Rgb && !probed.is_some_and(|h| !h.alpha) {
+        let (w, h, rgba) =
+            decode_image_via_ffmpeg_pix_fmt(path, PixelLayout::Rgba, ffmpeg_bin, probed)?;
+        return Ok((w, h, composite_rgba8_over_white_in_place(rgba)));
+    }
+    decode_image_via_ffmpeg_pix_fmt(path, layout, ffmpeg_bin, probed)
+}
+
+/// Decode a local image file to `(width, height, rgb8)` with header-first 200 MP limit enforcement,
+/// compositing straight-alpha transparency over white `(255, 255, 255)`.
 #[cfg(feature = "ffmpeg")]
 pub fn decode_image_file_rgb(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
-    crate::mux::validate_local_path_no_nul(path)?;
-    crate::mux::reject_if_symlink(path)?;
-    if let Ok(raw) = std::fs::read(path) {
-        if let Some(png) = try_decode_png(&raw, false) {
-            return Ok(png);
-        }
-        if let Some(ppm) = try_decode_ppm_p6(&raw) {
-            return Ok(ppm);
-        }
-        if raw.len() >= 12
-            && &raw[0..4] == b"RIFF"
-            && &raw[8..12] == b"WEBP"
-            && let Ok((rgba, w, h)) = decode_webp_lossless_rgba(&raw)
-        {
-            return Ok((w, h, composite_rgba8_over_white(&rgba)));
-        }
-    }
-    let (w, h, rgba) = decode_image_rgba_via_ffmpeg(path)?;
-    Ok((w, h, composite_rgba8_over_white(&rgba)))
+    decode_image_file_with_ffmpeg(path, PixelLayout::Rgb, None)
 }
 
-/// Decode a local image file to `(width, height, rgba8)`: uses pure-Rust fast paths for
-/// lossless `VP8L` WebP and binary PPM `P6`, falling back to hardened `ffmpeg` decoding.
+/// Decode a local image file to `(width, height, rgba8)` with header-first 200 MP limit enforcement.
 #[cfg(feature = "ffmpeg")]
 pub fn decode_image_file_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
-    crate::mux::validate_local_path_no_nul(path)?;
-    crate::mux::reject_if_symlink(path)?;
-    if let Ok(raw) = std::fs::read(path) {
-        if let Some(png) = try_decode_png(&raw, true) {
-            return Ok(png);
-        }
-        if raw.len() >= 12
-            && &raw[0..4] == b"RIFF"
-            && &raw[8..12] == b"WEBP"
-            && let Ok((rgba, w, h)) = decode_webp_lossless_rgba(&raw)
-        {
-            return Ok((w, h, rgba));
-        }
-        if let Some((w, h, rgb)) = try_decode_ppm_p6(&raw) {
-            let mut rgba = Vec::with_capacity((rgb.len() / 3) * 4);
-            for px in rgb.as_chunks::<3>().0 {
-                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-            }
-            return Ok((w, h, rgba));
-        }
-    }
-    decode_image_rgba_via_ffmpeg(path)
+    decode_image_file_with_ffmpeg(path, PixelLayout::Rgba, None)
 }
 
 #[cfg(test)]
@@ -2997,5 +3720,143 @@ mod tests {
             let (_, _, dec_webp_rgba) = decode_image_file_rgba(&webp_path).unwrap();
             assert_eq!(dec_webp_rgba, rgba);
         }
+    }
+
+    #[test]
+    fn cl_1365_decompression_bombs_refused_from_header_without_allocating() {
+        // 1. Crafted ~30-byte WebP VP8L claiming 16384x16384 (268.4 MP > 200 MP).
+        let mut vp8l_payload = vec![VP8L_SIGNATURE];
+        let bits: u32 = 16_383 | (16_383 << 14);
+        vp8l_payload.extend_from_slice(&bits.to_le_bytes());
+        // Zero-bit prefix codes (no transforms, no color cache, no meta) -> would allocate 1 GiB without check!
+        vp8l_payload.extend_from_slice(&[0u8; 8]);
+        let mut webp_bomb = Vec::new();
+        let riff_size = (4 + 8 + vp8l_payload.len() + (vp8l_payload.len() & 1)) as u32;
+        webp_bomb.extend_from_slice(b"RIFF");
+        webp_bomb.extend_from_slice(&riff_size.to_le_bytes());
+        webp_bomb.extend_from_slice(b"WEBP");
+        webp_bomb.extend_from_slice(b"VP8L");
+        webp_bomb.extend_from_slice(&(vp8l_payload.len() as u32).to_le_bytes());
+        webp_bomb.extend_from_slice(&vp8l_payload);
+        if vp8l_payload.len() & 1 == 1 {
+            webp_bomb.push(0);
+        }
+
+        let probed = probe_bytes(&webp_bomb).expect("WebP bomb header must probe cleanly");
+        assert_eq!(probed.format, ImageFormat::WebpVp8l);
+        assert_eq!((probed.width, probed.height), (16_384, 16_384));
+
+        let err = decode_webp_lossless_rgba(&webp_bomb).unwrap_err();
+        assert!(err.is_image_too_large(), "expected image_too_large, got {err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let webp_path = dir.path().join("bomb.webp");
+        std::fs::write(&webp_path, &webp_bomb).unwrap();
+        assert_eq!(probe_file(&webp_path), Some(probed));
+
+        // 2. Crafted tiny PNG claiming 23000x23000 (529 MP > 200 MP).
+        let mut png_bomb = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&23_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&23_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 0, 0, 0, 0]); // 8-bit grayscale
+        write_png_chunk(&mut png_bomb, b"IHDR", &ihdr);
+        write_png_chunk(&mut png_bomb, b"IDAT", &[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        write_png_chunk(&mut png_bomb, b"IEND", &[]);
+
+        let png_probed = probe_bytes(&png_bomb).expect("PNG bomb header must probe cleanly");
+        assert_eq!(png_probed.format, ImageFormat::Png);
+        assert_eq!((png_probed.width, png_probed.height), (23_000, 23_000));
+        assert!(!png_probed.alpha);
+        let png_err = decode_png_checked(&png_bomb, false, "bomb.png").unwrap_err();
+        assert!(png_err.is_image_too_large(), "expected image_too_large, got {png_err}");
+
+        let png_path = dir.path().join("bomb.png");
+        std::fs::write(&png_path, &png_bomb).unwrap();
+
+        // 3. Crafted tiny PPM claiming 20000x20000 (400 MP > 200 MP).
+        let ppm_bomb = b"P6\n20000 20000\n255\n\x00\x00\x00";
+        let ppm_path = dir.path().join("bomb.ppm");
+        std::fs::write(&ppm_path, ppm_bomb).unwrap();
+        assert!(try_decode_ppm_p6(ppm_bomb).is_none());
+
+        #[cfg(feature = "ffmpeg")]
+        {
+            for path in [&webp_path, &png_path, &ppm_path] {
+                let err_rgb = decode_image_file_rgb(path).unwrap_err();
+                assert!(err_rgb.is_image_too_large(), "{}: {err_rgb}", path.display());
+                let err_rgba = decode_image_file_rgba(path).unwrap_err();
+                assert!(err_rgba.is_image_too_large(), "{}: {err_rgba}", path.display());
+            }
+        }
+
+        // 4. 200 MP camera sensor (16320x12240 = 199.7 MP) is allowed by check_pixel_limit.
+        assert_eq!(
+            check_pixel_limit(16_320, 12_240, "camera_200mp.jpg").unwrap(),
+            199_756_800
+        );
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn cl_1365_exif_orientation_preserved_on_probe_and_decode() {
+        if !crate::mux::ffmpeg_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let raw_path = dir.path().join("raw.jpg");
+        // Create 16x8 JPEG: top half red, bottom half blue.
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=16x4:d=1[a];color=c=blue:s=16x4:d=1[b];[a][b]vstack",
+                "-frames:v",
+                "1",
+            ])
+            .arg(&raw_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // Inject minimal little-endian EXIF APP1 with Orientation = 6 (90 deg CW -> 8x16, left=blue, right=red).
+        let raw = std::fs::read(&raw_path).unwrap();
+        assert_eq!(&raw[0..2], &[0xff, 0xd8]);
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation tag
+        tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        tiff.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+        tiff.extend_from_slice(&6u32.to_le_bytes()); // value = 6
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+        let mut app1_payload = b"Exif\0\0".to_vec();
+        app1_payload.extend_from_slice(&tiff);
+        let mut rot6 = vec![0xff, 0xd8, 0xff, 0xe1];
+        rot6.extend_from_slice(&((app1_payload.len() + 2) as u16).to_be_bytes());
+        rot6.extend_from_slice(&app1_payload);
+        rot6.extend_from_slice(&raw[2..]);
+
+        let rot6_path = dir.path().join("rot6.jpg");
+        std::fs::write(&rot6_path, &rot6).unwrap();
+
+        let hdr = probe_file(&rot6_path).expect("probe rot6.jpg");
+        assert_eq!(hdr.format, ImageFormat::Jpeg);
+        assert_eq!(hdr.orientation, 6);
+        assert_eq!((hdr.width, hdr.height), (8, 16));
+        assert!(!hdr.alpha);
+
+        let (w, h, rgba) = decode_image_file_rgba(&rot6_path).expect("decode rot6.jpg upright");
+        assert_eq!((w, h), (8, 16));
+        // After 90 deg CW rotation, left side (x=1) is blue and right side (x=6) is red.
+        let left_idx = (8 * w as usize + 1) * 4;
+        let right_idx = (8 * w as usize + 6) * 4;
+        assert!(rgba[left_idx + 2] > 180 && rgba[left_idx] < 80, "expected blue on left, got {:?}", &rgba[left_idx..left_idx + 4]);
+        assert!(rgba[right_idx] > 180 && rgba[right_idx + 2] < 80, "expected red on right, got {:?}", &rgba[right_idx..right_idx + 4]);
     }
 }

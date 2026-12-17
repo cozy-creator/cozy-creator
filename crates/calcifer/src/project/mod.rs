@@ -2117,7 +2117,7 @@ fn chosen_of(reading: &Reading, i: usize) -> Option<Vec<api::calcifer::project::
     let fields = doc.inputs_of(i);
     let reserved = tags_now(doc, known, i).unwrap_or(heard.tags.as_slice());
     let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[], prefer_cleaned: false, enhanced: doc.active_enhanced(i) };
-    let answers = ::needs::answers(entry, &Value::Object(binder::foreseen(&call)));
+    let answers = heard.package.admitted().answers(&callable.name, &Value::Object(binder::foreseen(&call)));
     let held = doc.assets[i].made.get("models").unwrap_or(&Value::Null);
     let chosen = slots.iter().filter(|slot| ruled(slot)).filter_map(|slot| {
         let slot_name = api::interface::slot_path(slot)?.rsplit_once(".models.")?.1;
@@ -4140,8 +4140,15 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
     let request = asked.and_then(|(asking, name)| asking.request(name, &package, &renderer.function));
     let models = crate::stages::stage("models", fit::checkpoints(&api, hub, &package, &renderer.function, &made, request.as_ref())).await;
     // Its size and cost as its function's estimate reads its render's request (cl-1286); its made fields guessed where none is known.
-    let cost = (request.as_ref().zip(api::interface::entrypoint(package.document(), &renderer.function)))
-        .map(|(request, entry)| Arc::new(::needs::Cost::of(entry, request)));
+    let cost = match request.as_ref() {
+        Some(req) => {
+            let admitted = package.admitted().clone();
+            let function = renderer.function.clone();
+            let req = req.clone();
+            tokio::task::spawn_blocking(move || Arc::new(admitted.cost(&function, &req))).await.ok()
+        }
+        None => None,
+    };
     let size = match cost.as_ref().filter(|cost| cost.sized()) {
         Some(cost) => cost.size.clone(),
         None => v1::JobSize::of(&Value::Object(made)),
@@ -4265,9 +4272,9 @@ pub(super) fn predicted_inputs(folder: &Folder, lock: &Lock, spec: &v1::RunSpec)
 /// (cl-1123): what a machine fetches is its own to plan.
 pub(super) fn wants(package: &Package, function: &str, request: Option<&Value>) -> ::needs::Wants {
     let document = package.document();
-    let answers = match (request, api::interface::entrypoint(document, function)) {
-        (Some(request), Some(entry)) => ::needs::answers(entry, request),
-        _ => ::needs::Answers::default(),
+    let answers = match request {
+        Some(request) => package.admitted().answers(function, request),
+        None => ::needs::Answers::default(),
     };
     // Another package's functions it calls are its machine's to walk, from the environment that holds them (cl-1123).
     ::needs::wants(document, &[], function, &answers)
@@ -6630,8 +6637,12 @@ impl Walk {
                     .is_some_and(|callable| interface.needs_gpu(callable))
             });
         let named = format!("{}/{}@{}", renderer.package, renderer.function, renderer.release);
-        let cost = api::interface::entrypoint(package.document(), &renderer.function)
-            .map(|entry| Arc::new(::needs::Cost::of(entry, &request)));
+        let cost = {
+            let admitted = package.admitted().clone();
+            let function = renderer.function.clone();
+            let req = request.clone();
+            tokio::task::spawn_blocking(move || Arc::new(admitted.cost(&function, &req))).await.ok()
+        };
         let job = placement::Job {
             key: "auto-birefnet".into(),
             target: named.clone(),
@@ -8350,7 +8361,15 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
         Some(v1::Source::Local(local)) => (None, format!("{}/{function}", local.manifest), vec![], !row.spec.models.is_empty()),
         _ => (None, row.target.clone(), vec![], false),
     };
-    let cost = (read.as_ref()).and_then(|read| Some(Arc::new(::needs::Cost::of(api::interface::entrypoint(read.document(), function)?, &payload))));
+    let cost = match read.as_ref() {
+        Some(read) => {
+            let admitted = read.admitted().clone();
+            let function = function.to_owned();
+            let payload = payload.clone();
+            tokio::task::spawn_blocking(move || Arc::new(admitted.cost(&function, &payload))).await.ok()
+        }
+        None => None,
+    };
     let job = placement::Job {
         key: row.id.to_string(),
         target: row.target.clone(),
@@ -8403,7 +8422,15 @@ pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, package: &str,
         None => vec![],
     };
     let named = format!("{package}/{function}@{release}");
-    let cost = (read.as_ref().zip(request)).and_then(|(read, request)| Some(Arc::new(::needs::Cost::of(api::interface::entrypoint(read.document(), function)?, request))));
+    let cost = match read.as_ref().zip(request) {
+        Some((read, req)) => {
+            let admitted = read.admitted().clone();
+            let function = function.to_owned();
+            let req = req.clone();
+            tokio::task::spawn_blocking(move || Arc::new(admitted.cost(&function, &req))).await.ok()
+        }
+        None => None,
+    };
     let jobs: Vec<placement::Job> = (0..count.max(1))
         .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), gpus, gpu, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec() })
         .collect();
