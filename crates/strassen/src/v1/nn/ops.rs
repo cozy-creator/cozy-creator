@@ -3113,24 +3113,12 @@ fn bicubic_keys_weight(d: f64) -> f64 {
     }
 }
 
-#[cfg(feature = "cuda")]
-fn compact_bicubic_enabled() -> bool {
-    match std::env::var("STRASSEN_COMPACT_BICUBIC") {
-        Ok(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        ),
-        Err(_) => true,
-    }
-}
-
 /// Whether the native CUDA compact 4-tap bicubic kernel is active for `dtype` on `ctx`.
 pub fn has_cuda_compact_bicubic(ctx: &StepCtx, dtype: DType) -> bool {
     #[cfg(feature = "cuda")]
     {
         if ctx.engine().is_cuda()
             && matches!(dtype, DType::Bf16 | DType::F32)
-            && compact_bicubic_enabled()
             && let Ok(cuda) = ctx.engine().cuda_inner()
         {
             return cuda
@@ -3189,9 +3177,9 @@ pub fn nchw_to_rgb8_neg1_pos1_cuda_if_supported(
 /// `[B, C, H_in, W_in] -> [B, C, out_h, out_w]`.
 ///
 /// Matches PyTorch's Keys cubic kernel (`a = -0.75`) for both `align_corners = false` and
-/// `align_corners = true`. On CUDA, prefers the compact 4-tap Keys bicubic kernel
-/// (`STRASSEN_COMPACT_BICUBIC=1`, default on, zero scratch, 100% CUDA Graph safe) when exported
-/// by the sidecar, falling back to dense cuBLASLt separable matrices when disabled or absent.
+/// `align_corners = true`. On CUDA, uses the compact 4-tap Keys bicubic kernel (zero scratch,
+/// 100% CUDA Graph safe) when exported by the sidecar, falling back to dense cuBLASLt separable
+/// matrices only on older sidecars that do not export the symbol.
 pub fn interpolate_2d_bicubic(
     ctx: &StepCtx,
     x: &Tensor,
@@ -3228,7 +3216,6 @@ pub fn interpolate_2d_bicubic(
         && b > 0
         && c > 0
         && matches!(x.dtype(), DType::Bf16 | DType::F32)
-        && compact_bicubic_enabled()
     {
         let cuda = ctx.engine().cuda_inner()?;
         if let Some(conv_ops) = cuda.conv_vae_ops()
@@ -3257,7 +3244,7 @@ pub fn interpolate_2d_bicubic(
         }
     }
 
-    // Fast GPU path 2 (fallback when `STRASSEN_COMPACT_BICUBIC=0` or older sidecar): exact FP32
+    // Fast GPU path 2 (fallback on older sidecars without compact bicubic): exact FP32
     // separable bicubic via cached 1D Keys weight matrices + cuBLASLt `linear_f32`.
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda()
