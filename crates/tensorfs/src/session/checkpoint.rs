@@ -505,6 +505,31 @@ impl Checkpoint {
         self.data.tree.as_ref()
     }
 
+    /// Repository side-files attached to this checkpoint's commit [`format::Tree`].
+    pub fn repo_files(&self) -> &BTreeMap<String, ObjectRef> {
+        self.data.raw.repo_files()
+    }
+
+    /// Read a repository side-file (`path`, e.g. `"tables/index.json"`), fetching on demand for
+    /// remote checkpoints.
+    pub fn read_repo_file(&self, path: &str) -> Result<Vec<u8>> {
+        self.data.read_or_fetch(
+            || self.data.raw.read_repo_file(path),
+            || Selection::RepoFiles {
+                paths: vec![path.to_owned()],
+            },
+        )
+    }
+
+    /// Parse this checkpoint's `tables/index.json` (`cozy.tables/1`) if attached to the commit tree.
+    pub fn table_index(&self) -> Result<Option<format::TableIndex>> {
+        if !self.data.raw.repo_files().contains_key(format::TABLE_INDEX_PATH) {
+            return Ok(None);
+        }
+        let bytes = self.read_repo_file(format::TABLE_INDEX_PATH)?;
+        Ok(Some(format::TableIndex::parse(&bytes)?))
+    }
+
     /// Inspect the header and selected full chunk/asset objects without fetching or
     /// changing data. Repository trees and files are outside its scope.
     pub fn verify(&self, selection: &Selection) -> Result<crate::VerificationReport> {

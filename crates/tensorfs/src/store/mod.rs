@@ -19,7 +19,7 @@
 //! - A fetch's bytes keep their place in `tmp/` when it is cut or killed ([`Store::partial`]): the
 //!   next fetch of the object takes them up, and the object's digest judges them with the rest.
 
-mod checkpoint;
+pub mod checkpoint;
 mod borrowed;
 pub use borrowed::BorrowedObjects;
 pub(crate) mod file;
@@ -31,8 +31,8 @@ mod records;
 pub mod retention;
 
 pub use checkpoint::{
-    component_weights_fingerprint, wanted, wanted_components, wanted_exact, Checkpoint,
-    ObjectFetcher, ResidencyPolicy,
+    component_weights_fingerprint, wanted, wanted_components, wanted_exact, wanted_filtered,
+    Checkpoint, ObjectFetcher, ResidencyPolicy, Selection,
 };
 pub(crate) use records::is_name;
 

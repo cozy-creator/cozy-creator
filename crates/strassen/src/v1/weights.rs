@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use tensorfs::format::Header;
+use tensorfs::format::{Header, TableEntry};
+use tensorfs::store::Checkpoint;
+use tensorfs::Selection;
 
 use crate::raw_graph::VmmBudget;
 use crate::kernels::{QuantLane, SmArch};
@@ -31,8 +33,6 @@ use crate::{Error, Result};
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use tensorfs::format::Body;
-#[cfg(any(feature = "cuda", feature = "metal"))]
-use tensorfs::store::Checkpoint;
 #[cfg(feature = "cuda")]
 use std::sync::atomic::AtomicBool;
 #[cfg(feature = "cuda")]
@@ -418,6 +418,133 @@ impl WeightManifest {
         canonical: impl IntoIterator<Item = (&'a str, &'a [u64])>,
     ) -> Result<usize> {
         verify_manifest_bijection(label, &self.to_expected_tensors(), canonical)
+    }
+
+    /// Collect the exact tensor keys discovered during a dry-run [`WeightLoader::manifest`]
+    /// traversal into a declarative [`TensorNeedSet`] for selective download before `varena`
+    /// binding.
+    pub fn to_need_set(&self, component: &str) -> TensorNeedSet {
+        let include_keys = self.weights.iter().map(|w| w.key.clone()).collect();
+        TensorNeedSet {
+            component: component.to_owned(),
+            include_keys,
+            exclude_patterns: Vec::new(),
+            include_assets: false,
+            repo_files: BTreeSet::new(),
+        }
+    }
+}
+
+/// Caller-declared set of tensors, exclude patterns, and repository side-files required from a
+/// TensorFS [`Checkpoint`] before `varena` binding or weight reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TensorNeedSet {
+    pub component: String,
+    pub include_keys: BTreeSet<String>,
+    pub exclude_patterns: Vec<String>,
+    pub include_assets: bool,
+    pub repo_files: BTreeSet<String>,
+}
+
+impl TensorNeedSet {
+    /// Start an empty need set for `component`.
+    pub fn new(component: impl Into<String>) -> Self {
+        Self {
+            component: component.into(),
+            include_keys: BTreeSet::new(),
+            exclude_patterns: Vec::new(),
+            include_assets: false,
+            repo_files: BTreeSet::new(),
+        }
+    }
+
+    /// Append tensor-key glob/range patterns to exclude from download.
+    pub fn with_exclude_patterns(
+        mut self,
+        patterns: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.exclude_patterns
+            .extend(patterns.into_iter().map(Into::into));
+        self
+    }
+
+    /// Append commit repository side-file paths (e.g. `"tables/index.json"`) to include.
+    pub fn with_repo_files(mut self, paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.repo_files.extend(paths.into_iter().map(Into::into));
+        self
+    }
+
+    /// Toggle whether `component`'s companion assets are also required.
+    pub fn with_include_assets(mut self, include_assets: bool) -> Self {
+        self.include_assets = include_assets;
+        self
+    }
+
+    /// Translate this need set into TensorFS [`Selection`] entries:
+    /// - `Selection::ComponentFilter` for `self.component` (when non-empty)
+    /// - optional `Selection::RepoFiles` (when `self.repo_files` is non-empty).
+    pub fn to_selections(&self) -> Vec<Selection> {
+        let mut selections = Vec::new();
+        if !self.component.is_empty() {
+            let include = (!self.include_keys.is_empty())
+                .then(|| self.include_keys.iter().cloned().collect::<Vec<_>>());
+            selections.push(Selection::ComponentFilter {
+                component: self.component.clone(),
+                include,
+                exclude: self.exclude_patterns.clone(),
+                include_assets: self.include_assets,
+            });
+        }
+        if !self.repo_files.is_empty() {
+            selections.push(Selection::RepoFiles {
+                paths: self.repo_files.iter().cloned().collect(),
+            });
+        }
+        selections
+    }
+}
+
+/// Precomputed side-file table loaded from a commit's `tables/index.json` (`cozy.tables/1`).
+#[derive(Debug, Clone)]
+pub struct SideFileTable {
+    pub id: String,
+    pub entry: TableEntry,
+    pub safetensors_bytes: Vec<u8>,
+    pub meta_bytes: Option<Vec<u8>>,
+}
+
+impl SideFileTable {
+    /// Load table `table_id` from `checkpoint`'s `tables/index.json` side-file index.
+    ///
+    /// Returns `Ok(None)` when `checkpoint` has no `tables/index.json` or no entry named
+    /// `table_id`; returns `Err` on format, integrity, or read failures.
+    pub fn load(checkpoint: &Checkpoint, table_id: &str) -> Result<Option<Self>> {
+        let Some(index) = checkpoint.table_index()? else {
+            return Ok(None);
+        };
+        if index.find(table_id).is_none() {
+            return Ok(None);
+        }
+        let (entry, safetensors_bytes, meta_bytes) = checkpoint.read_table_side_file(table_id)?;
+        Ok(Some(Self {
+            id: table_id.to_owned(),
+            entry,
+            safetensors_bytes,
+            meta_bytes,
+        }))
+    }
+
+    /// Parse optional JSON metadata (`entry.meta`) if attached.
+    pub fn meta_json(&self) -> Result<Option<serde_json::Value>> {
+        match &self.meta_bytes {
+            Some(bytes) => Ok(Some(serde_json::from_slice(bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Tensor-key glob patterns in `entry.component` replaced by this precomputed table.
+    pub fn replaced_patterns(&self) -> &[String] {
+        self.entry.replaced_patterns()
     }
 }
 
@@ -1235,6 +1362,17 @@ impl WeightLoader {
             },
             None,
         )
+    }
+
+    /// Ensure only the chunks and repository side-files declared in `needs` are resident locally
+    /// via [`Checkpoint::ensure_selection`] BEFORE any `varena` binding or weight read.
+    pub fn prefetch_needed(checkpoint: &Checkpoint, needs: &TensorNeedSet) -> Result<()> {
+        let selections = needs.to_selections();
+        if selections.is_empty() {
+            return Ok(());
+        }
+        checkpoint.ensure_selection(&selections)?;
+        Ok(())
     }
 
     /// Live GPU checkpoint loader binding every `pinned_group` and `streamed_blocks` sequence
@@ -5494,5 +5632,186 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn weight_manifest_to_need_set_and_to_selections_emit_exact_keys_and_side_files() {
+        let loader = WeightLoader::manifest();
+        let _q = loader.linear("transformer_blocks.0.attn.to_q", 16, 16).unwrap();
+        let _n = loader.rms_norm("norm_out.norm", 16, 1e-6).unwrap();
+        let manifest = loader.finish_manifest();
+
+        let needs = manifest
+            .to_need_set("transformer")
+            .with_exclude_patterns(["transformer_blocks.*.adaln_proj.*", "time_embedder.*"])
+            .with_include_assets(true)
+            .with_repo_files([
+                tensorfs::TABLE_INDEX_PATH,
+                "tables/adaln_fl2va_default.safetensors",
+            ]);
+
+        assert_eq!(needs.component, "transformer");
+        assert!(needs.include_keys.contains("transformer_blocks.0.attn.to_q.weight"));
+        assert!(needs.include_keys.contains("norm_out.norm.weight"));
+        assert_eq!(needs.include_keys.len(), 2);
+
+        let sels = needs.to_selections();
+        assert_eq!(sels.len(), 2);
+        assert_eq!(
+            sels[0],
+            Selection::ComponentFilter {
+                component: "transformer".into(),
+                include: Some(vec![
+                    "norm_out.norm.weight".into(),
+                    "transformer_blocks.0.attn.to_q.weight".into(),
+                ]),
+                exclude: vec![
+                    "transformer_blocks.*.adaln_proj.*".into(),
+                    "time_embedder.*".into(),
+                ],
+                include_assets: true,
+            }
+        );
+        assert_eq!(
+            sels[1],
+            Selection::RepoFiles {
+                paths: vec![
+                    "tables/adaln_fl2va_default.safetensors".into(),
+                    tensorfs::TABLE_INDEX_PATH.into(),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn prefetch_needed_and_side_file_table_skip_excluded_adaln_proj_chunks() {
+        use tensorfs::format::{
+            Body, ClassRef, Component, Dtype as TfsDtype, Location, ObjectRef, TableIndex,
+            Tensor as TfsTensor, Tree, TABLE_INDEX_PATH,
+        };
+        use tensorfs::store::{ObjectFetcher, Store};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let attn_bytes = vec![0x11u8; 4096];
+        let adaln_bytes = vec![0x22u8; 4096];
+        let st_bytes = b"ST_ADALN_TABLE_BYTES".to_vec();
+        let meta_bytes = br#"{"final_normalization":{"table_key":"norm_out.table"}}"#.to_vec();
+
+        let c_attn = ObjectRef::of(&attn_bytes);
+        let c_adaln = ObjectRef::of(&adaln_bytes);
+        let o_table = ObjectRef::of(&st_bytes);
+        let o_meta = ObjectRef::of(&meta_bytes);
+
+        let mut idx = TableIndex::new();
+        idx.tables.insert(
+            "adaln/transformer/default".into(),
+            TableEntry {
+                file: "tables/adaln_fl2va_default.safetensors".into(),
+                meta: Some("tables/adaln_fl2va_default.json".into()),
+                component: "transformer".into(),
+                replaces: vec!["transformer_blocks.*.adaln_proj.*".into()],
+                kind: "adaln_table".into(),
+                schedule_fingerprint: Some("fp-h3".into()),
+            },
+        );
+        let idx_bytes = idx.to_bytes().unwrap();
+        let o_idx = ObjectRef::of(&idx_bytes);
+
+        let header = Header::new(
+            vec![c_attn.clone(), c_adaln.clone()],
+            None,
+            vec![Component {
+                name: "transformer".into(),
+                class: ClassRef::new("diffusers", "0", "MiniMaxH3"),
+                tensors: vec![
+                    TfsTensor {
+                        key: "transformer_blocks.0.attn.to_q.weight".into(),
+                        dtype: TfsDtype::U8,
+                        shape: vec![4096],
+                        body: Body::Data(Location { chunk: 0, offset: 0, length: 4096 }),
+                    },
+                    TfsTensor {
+                        key: "transformer_blocks.0.adaln_proj.linear.weight".into(),
+                        dtype: TfsDtype::U8,
+                        shape: vec![4096],
+                        body: Body::Data(Location { chunk: 1, offset: 0, length: 4096 }),
+                    },
+                ],
+                ..Default::default()
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let mut repo_files = BTreeMap::new();
+        repo_files.insert(TABLE_INDEX_PATH.to_owned(), o_idx.clone());
+        repo_files.insert("tables/adaln_fl2va_default.safetensors".to_owned(), o_table.clone());
+        repo_files.insert("tables/adaln_fl2va_default.json".to_owned(), o_meta.clone());
+        let tree_ref = store
+            .put_tree(&Tree::of("bf16", header_ref, &repo_files).unwrap())
+            .unwrap();
+
+        struct SelectiveMockFetcher {
+            store: Store,
+            attn_bytes: Vec<u8>,
+            idx_bytes: Vec<u8>,
+            st_bytes: Vec<u8>,
+            meta_bytes: Vec<u8>,
+        }
+        impl ObjectFetcher for SelectiveMockFetcher {
+            fn ensure_component(&self, _: &str, _: Option<&str>, _: &str) -> tensorfs::store::Result<()> {
+                panic!("full ensure_component must not be called")
+            }
+            fn ensure_selection(&self, _: &str, _: &[Selection]) -> tensorfs::store::Result<()> {
+                self.store.put_bytes(&self.attn_bytes)?;
+                self.store.put_bytes(&self.idx_bytes)?;
+                self.store.put_bytes(&self.st_bytes)?;
+                self.store.put_bytes(&self.meta_bytes)?;
+                Ok(())
+            }
+        }
+
+        let ck = store
+            .at_checkpoint(&tree_ref)
+            .unwrap()
+            .with_fetcher(Arc::new(SelectiveMockFetcher {
+                store: store.clone(),
+                attn_bytes: attn_bytes.clone(),
+                idx_bytes: idx_bytes.clone(),
+                st_bytes: st_bytes.clone(),
+                meta_bytes: meta_bytes.clone(),
+            }));
+
+        let needs = TensorNeedSet::new("transformer")
+            .with_exclude_patterns(["transformer_blocks.*.adaln_proj.*"])
+            .with_repo_files([
+                TABLE_INDEX_PATH,
+                "tables/adaln_fl2va_default.safetensors",
+                "tables/adaln_fl2va_default.json",
+            ]);
+
+        let wanted = tensorfs::store::checkpoint::wanted_filtered(
+            ck.header(),
+            Some(ck.repo_files()),
+            &needs.to_selections(),
+        )
+        .unwrap();
+        assert!(wanted.contains(&c_attn));
+        assert!(!wanted.contains(&c_adaln), "adaln_proj chunk must be excluded");
+        assert!(wanted.contains(&o_table));
+
+        WeightLoader::prefetch_needed(&ck, &needs).unwrap();
+        assert!(store.holds(&c_attn));
+        assert!(!store.holds(&c_adaln), "excluded adaln_proj chunk must never be downloaded");
+
+        let loaded = SideFileTable::load(&ck, "adaln/transformer/default")
+            .unwrap()
+            .expect("side-file table must load");
+        assert_eq!(loaded.safetensors_bytes, st_bytes);
+        assert_eq!(loaded.replaced_patterns(), &["transformer_blocks.*.adaln_proj.*"]);
+        let meta = loaded.meta_json().unwrap().expect("meta json");
+        assert_eq!(meta["final_normalization"]["table_key"], "norm_out.table");
     }
 }

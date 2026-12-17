@@ -1103,6 +1103,18 @@ pub struct ModelNeed {
     /// named component (or to ensure the missed object is always included alongside `components`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub object: String,
+    /// Optional tensor-key include patterns/names restricting which tensor chunks of `components`
+    /// are downloaded (`Owner decision 2026-12-17`). Empty means all tensors in `components`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_tensors: Vec<String>,
+    /// Optional tensor-key exclude patterns skipping chunks spanned exclusively by excluded
+    /// tensors (`Owner decision 2026-12-17`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_tensors: Vec<String>,
+    /// Optional commit repository side-file paths (e.g. `"tables/index.json"`,
+    /// `"tables/adaln_fl2va_default.safetensors"`) to download (`Owner decision 2026-12-17`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repo_files: Vec<String>,
 }
 
 /// One product to show now: the result file field it belongs to, its spool file or `parts`, its kind.
@@ -1566,6 +1578,9 @@ mod tests {
                 manifest: "sha256:abcd".into(),
                 components: vec!["transformer_ref".into()],
                 object: String::new(),
+                include_tensors: Vec::new(),
+                exclude_tensors: Vec::new(),
+                repo_files: Vec::new(),
             })
         );
 
@@ -1583,8 +1598,53 @@ mod tests {
                 manifest: "abcd".into(),
                 components: vec![],
                 object: "deadbeef".into(),
+                include_tensors: Vec::new(),
+                exclude_tensors: Vec::new(),
+                repo_files: Vec::new(),
             })
         );
+
+        let filtered = serde_json::json!({
+            "event": "request",
+            "seq": 9,
+            "kind": "model_need",
+            "manifest": "sha256:abcd",
+            "components": ["transformer"],
+            "include_tensors": ["transformer_blocks.*.attn.*"],
+            "exclude_tensors": ["transformer_blocks.*.adaln_proj.*", "time_embedder.*"],
+            "repo_files": ["tables/index.json", "tables/adaln_fl2va.safetensors"],
+        });
+        let decoded = Request::decode(filtered).unwrap();
+        assert_eq!(
+            decoded,
+            Request::ModelNeed(ModelNeed {
+                manifest: "sha256:abcd".into(),
+                components: vec!["transformer".into()],
+                object: String::new(),
+                include_tensors: vec!["transformer_blocks.*.attn.*".into()],
+                exclude_tensors: vec![
+                    "transformer_blocks.*.adaln_proj.*".into(),
+                    "time_embedder.*".into(),
+                ],
+                repo_files: vec![
+                    "tables/index.json".into(),
+                    "tables/adaln_fl2va.safetensors".into(),
+                ],
+            })
+        );
+        // Empty selective fields must be omitted on the wire for backward compatibility.
+        let minimal_json = serde_json::to_value(Request::ModelNeed(ModelNeed {
+            manifest: "sha256:abcd".into(),
+            components: vec!["transformer".into()],
+            object: String::new(),
+            include_tensors: Vec::new(),
+            exclude_tensors: Vec::new(),
+            repo_files: Vec::new(),
+        }))
+        .unwrap();
+        assert!(minimal_json.get("include_tensors").is_none());
+        assert!(minimal_json.get("exclude_tensors").is_none());
+        assert!(minimal_json.get("repo_files").is_none());
     }
 
     #[test]

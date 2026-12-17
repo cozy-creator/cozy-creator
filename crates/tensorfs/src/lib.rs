@@ -13,6 +13,9 @@ pub mod err;
 pub mod failure;
 pub use failure::{Failure, Kind, Result};
 pub mod format;
+pub use format::{
+    tensor_key_matches_pattern, TableEntry, TableIndex, TABLE_INDEX_FORMAT, TABLE_INDEX_PATH,
+};
 /// Bidirectional GGUF ↔ HuggingFace tensor-name maps (`import/gguf_names.json`).
 pub mod gguf_names;
 pub mod home;
@@ -25,6 +28,7 @@ pub mod precision;
 pub mod repack;
 pub mod sha256;
 pub mod store;
+pub use store::Selection;
 pub mod writer;
 /// A checkpoint's objects held to their digests.
 #[cfg(feature = "net")]
@@ -53,7 +57,7 @@ pub use session::{
     bearer, Boxed, Checkpoint, CheckpointFile, Client, Component, ComponentWriter, Config, Convert,
     ConversionControl, ConvertProgress, Download, Endpoint, Fetched, Format, HeaderMap, Open, Progress,
     LoadPlan, LoadTicket, LoadOutcome, LoadPolicy, LoadProgress, Ready,
-    Read, ReadInto, Ref, Request, Selection, TokenProvider, Writer, WriterOptions,
+    Read, ReadInto, Ref, Request, TokenProvider, Writer, WriterOptions,
 };
 #[cfg(all(feature = "net", feature = "quantize"))]
 pub use session::{

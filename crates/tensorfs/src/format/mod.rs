@@ -12,6 +12,7 @@ pub use json::config_json;
 pub mod layout;
 mod model;
 mod role;
+pub mod tables;
 mod value;
 
 pub use decode::{check, decode, grid::ScaleLayout, PartBytes, SCHEMES};
@@ -25,6 +26,9 @@ pub use model::{check_file, model_name};
 pub use dtype::Dtype;
 pub use encode::{GlobalScale, NibbleOrder};
 pub use doc::{Pipeline, CONFIG_FILE};
+pub use tables::{
+    tensor_key_matches_pattern, TableEntry, TableIndex, TABLE_INDEX_FORMAT, TABLE_INDEX_PATH,
+};
 pub use value::{Config, ConfigValue, Value};
 
 pub(crate) const HEADER_FORMAT: &str = "cozytensors/1";

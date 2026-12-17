@@ -36,7 +36,9 @@ pub use crate::graph::StepGraph;
 pub use crate::internal::kernels::{QuantLane, SmArch};
 pub use crate::internal::models::{DenoiseGeometry, DitArchitecture};
 pub use crate::tensor::{DType, Layout, Tensor};
-pub use crate::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
+pub use crate::weights::{
+    PinnedModule, SideFileTable, StreamedBlocks, TensorNeedSet, WeightLoader, WeightManifest,
+};
 
 /// Convenient prelude of core `strassen` types and traits.
 pub mod prelude {
@@ -50,7 +52,9 @@ pub mod prelude {
     pub use crate::internal::kernels::{QuantLane, SmArch};
     pub use crate::model::{GenerateOutput, RunCallbacks, TaskKind};
     pub use crate::tensor::{DType, Layout, Tensor};
-    pub use crate::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
+    pub use crate::weights::{
+        PinnedModule, SideFileTable, StreamedBlocks, TensorNeedSet, WeightLoader, WeightManifest,
+    };
     pub use crate::{Error, Result};
 }
 

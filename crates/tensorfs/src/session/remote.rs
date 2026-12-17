@@ -292,7 +292,7 @@ impl Remote {
         let header = tree.header()?.1.clone();
         let _header_hold = self.store.hold(std::slice::from_ref(&header))?;
         self.fetch(std::slice::from_ref(&header), &metadata).await?;
-        let payload = super::selection::objects(&self.store.checkpoint(&header)?, &want.selection)?;
+        let payload = super::selection::objects(&self.store.at_checkpoint(&commit)?, &want.selection)?;
         let mut objects: Vec<_> = tree.repo_files().map(|(_, r)| r.clone()).collect();
         objects.extend(payload.iter().cloned());
         let _object_hold = self.store.hold(&objects)?;

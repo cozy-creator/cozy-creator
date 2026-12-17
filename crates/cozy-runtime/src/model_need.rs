@@ -14,6 +14,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 
 use executor_api::{Answer, write_frame};
 use serde_json::{Value, json};
+use tensorfs::Selection;
 use tensorfs::store::{Error as StoreError, ObjectFetcher, Result as StoreResult};
 
 /// Frame-level writer sink shared between the main command loop and `IpcObjectFetcher`.
@@ -148,6 +149,14 @@ enum FetchKey {
         checkpoint_id: String,
         object: String,
     },
+    Selection {
+        checkpoint_id: String,
+        spec: String,
+    },
+    RepoFiles {
+        checkpoint_id: String,
+        paths: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -256,7 +265,9 @@ impl Drop for InFlightGuard<'_> {
             self.entry.finish(Err(FetchError::Io {
                 checkpoint_id: match &self.key {
                     FetchKey::Component { checkpoint_id, .. }
-                    | FetchKey::Object { checkpoint_id, .. } => checkpoint_id.clone(),
+                    | FetchKey::Object { checkpoint_id, .. }
+                    | FetchKey::Selection { checkpoint_id, .. }
+                    | FetchKey::RepoFiles { checkpoint_id, .. } => checkpoint_id.clone(),
                 },
                 message: "model_need leader aborted unexpectedly".into(),
             }));
@@ -313,11 +324,14 @@ impl IpcObjectFetcher {
             .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
-    fn run_rpc(
+    fn run_rpc_filtered(
         &self,
         checkpoint_id: &str,
-        component: Option<&str>,
+        components: &[String],
         object: &str,
+        include_tensors: &[String],
+        exclude_tensors: &[String],
+        repo_files: &[String],
     ) -> std::result::Result<(), FetchError> {
         if self.is_cancelled() {
             return Err(FetchError::Cancelled {
@@ -331,8 +345,12 @@ impl IpcObjectFetcher {
                 message: "engine IPC closed before model_need request".into(),
             });
         };
-        let components: Vec<&str> = component.into_iter().filter(|c| !c.is_empty()).collect();
-        let req = json!({
+        let components: Vec<&str> = components
+            .iter()
+            .map(String::as_str)
+            .filter(|c| !c.is_empty())
+            .collect();
+        let mut req = json!({
             "event": "request",
             "seq": seq,
             "kind": "model_need",
@@ -340,6 +358,15 @@ impl IpcObjectFetcher {
             "components": components,
             "object": object,
         });
+        if !include_tensors.is_empty() {
+            req["include_tensors"] = json!(include_tensors);
+        }
+        if !exclude_tensors.is_empty() {
+            req["exclude_tensors"] = json!(exclude_tensors);
+        }
+        if !repo_files.is_empty() {
+            req["repo_files"] = json!(repo_files);
+        }
         if let Err(err) = self.sink.send_frame(&req) {
             self.demux.cancel_waiter(seq);
             return Err(FetchError::Io {
@@ -386,14 +413,12 @@ impl IpcObjectFetcher {
             }),
         }
     }
-}
 
-impl ObjectFetcher for IpcObjectFetcher {
-    fn ensure_component(
+    fn single_flight(
         &self,
         checkpoint_id: &str,
-        component: Option<&str>,
-        object: &str,
+        key: FetchKey,
+        run: impl FnOnce() -> std::result::Result<(), FetchError>,
     ) -> StoreResult<()> {
         if self.is_cancelled() {
             return Err(FetchError::Cancelled {
@@ -401,17 +426,6 @@ impl ObjectFetcher for IpcObjectFetcher {
             }
             .into_store_error());
         }
-        let key = match component.filter(|c| !c.is_empty()) {
-            Some(comp) => FetchKey::Component {
-                checkpoint_id: checkpoint_id.to_owned(),
-                component: comp.to_owned(),
-            },
-            None => FetchKey::Object {
-                checkpoint_id: checkpoint_id.to_owned(),
-                object: object.to_owned(),
-            },
-        };
-
         let (entry, is_leader) = {
             let mut table = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = table.get(&key) {
@@ -435,9 +449,150 @@ impl ObjectFetcher for IpcObjectFetcher {
             entry,
             completed: false,
         };
-        let outcome = self.run_rpc(checkpoint_id, component, object);
+        let outcome = run();
         guard.complete(outcome.clone());
         outcome.map_err(FetchError::into_store_error)
+    }
+}
+
+impl ObjectFetcher for IpcObjectFetcher {
+    fn ensure_component(
+        &self,
+        checkpoint_id: &str,
+        component: Option<&str>,
+        object: &str,
+    ) -> StoreResult<()> {
+        let key = match component.filter(|c| !c.is_empty()) {
+            Some(comp) => FetchKey::Component {
+                checkpoint_id: checkpoint_id.to_owned(),
+                component: comp.to_owned(),
+            },
+            None => FetchKey::Object {
+                checkpoint_id: checkpoint_id.to_owned(),
+                object: object.to_owned(),
+            },
+        };
+        let comps: Vec<String> = component
+            .filter(|c| !c.is_empty())
+            .map(|c| vec![c.to_owned()])
+            .unwrap_or_default();
+        self.single_flight(checkpoint_id, key, || {
+            self.run_rpc_filtered(checkpoint_id, &comps, object, &[], &[], &[])
+        })
+    }
+
+    fn ensure_repo_files(&self, checkpoint_id: &str, paths: &[String]) -> StoreResult<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut sorted: Vec<String> = paths.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        let key = FetchKey::RepoFiles {
+            checkpoint_id: checkpoint_id.to_owned(),
+            paths: sorted.clone(),
+        };
+        self.single_flight(checkpoint_id, key, || {
+            self.run_rpc_filtered(checkpoint_id, &[], "", &[], &[], &sorted)
+        })
+    }
+
+    fn ensure_selection(&self, checkpoint_id: &str, selections: &[Selection]) -> StoreResult<()> {
+        if selections.is_empty() {
+            return Ok(());
+        }
+        let mut repo_files: Vec<String> = Vec::new();
+        for sel in selections {
+            if let Selection::RepoFiles { paths } = sel {
+                repo_files.extend(paths.iter().cloned());
+            }
+        }
+        repo_files.sort();
+        repo_files.dedup();
+
+        let mut sent_repo_files = false;
+        for sel in selections {
+            let attach_repo: &[String] = if !sent_repo_files && !repo_files.is_empty() {
+                sent_repo_files = true;
+                &repo_files
+            } else {
+                &[]
+            };
+            match sel {
+                Selection::MetadataOnly | Selection::RepoFiles { .. } => {
+                    if !attach_repo.is_empty() {
+                        sent_repo_files = false;
+                    }
+                }
+                Selection::All => {
+                    let key = FetchKey::Selection {
+                        checkpoint_id: checkpoint_id.to_owned(),
+                        spec: format!("all:{attach_repo:?}"),
+                    };
+                    self.single_flight(checkpoint_id, key, || {
+                        self.run_rpc_filtered(checkpoint_id, &[], "", &[], &[], attach_repo)
+                    })?;
+                }
+                Selection::Components(comps) | Selection::ExactComponents(comps) => {
+                    let key = FetchKey::Selection {
+                        checkpoint_id: checkpoint_id.to_owned(),
+                        spec: format!("comps:{comps:?}:{attach_repo:?}"),
+                    };
+                    self.single_flight(checkpoint_id, key, || {
+                        self.run_rpc_filtered(checkpoint_id, comps, "", &[], &[], attach_repo)
+                    })?;
+                }
+                Selection::ComponentFilter {
+                    component,
+                    include,
+                    exclude,
+                    ..
+                } => {
+                    let include_slice = include.as_deref().unwrap_or(&[]);
+                    let key = FetchKey::Selection {
+                        checkpoint_id: checkpoint_id.to_owned(),
+                        spec: format!(
+                            "filter:{component}:{include_slice:?}:{exclude:?}:{attach_repo:?}"
+                        ),
+                    };
+                    let comps = [component.clone()];
+                    self.single_flight(checkpoint_id, key, || {
+                        self.run_rpc_filtered(
+                            checkpoint_id,
+                            &comps,
+                            "",
+                            include_slice,
+                            exclude,
+                            attach_repo,
+                        )
+                    })?;
+                }
+                Selection::Tensors { component, keys } => {
+                    let key = FetchKey::Selection {
+                        checkpoint_id: checkpoint_id.to_owned(),
+                        spec: format!("tensors:{component}:{keys:?}:{attach_repo:?}"),
+                    };
+                    let comps = [component.clone()];
+                    self.single_flight(checkpoint_id, key, || {
+                        self.run_rpc_filtered(checkpoint_id, &comps, "", keys, &[], attach_repo)
+                    })?;
+                }
+                Selection::Assets { component, .. } | Selection::Part { component, .. } => {
+                    let key = FetchKey::Selection {
+                        checkpoint_id: checkpoint_id.to_owned(),
+                        spec: format!("comp:{component}:{attach_repo:?}"),
+                    };
+                    let comps = [component.clone()];
+                    self.single_flight(checkpoint_id, key, || {
+                        self.run_rpc_filtered(checkpoint_id, &comps, "", &[], &[], attach_repo)
+                    })?;
+                }
+            }
+        }
+        if !sent_repo_files && !repo_files.is_empty() {
+            self.ensure_repo_files(checkpoint_id, &repo_files)?;
+        }
+        Ok(())
     }
 }
 
@@ -529,6 +684,53 @@ impl ObjectFetcher for SwappableObjectFetcher {
         match active {
             Some(fetcher) => fetcher.ensure_component(checkpoint_id, component, object),
             None => Err(StoreError::Absent(object.to_owned())),
+        }
+    }
+
+    fn ensure_components(
+        &self,
+        checkpoint_id: &str,
+        components: &[(String, String)],
+    ) -> StoreResult<()> {
+        let active = {
+            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        match active {
+            Some(fetcher) => fetcher.ensure_components(checkpoint_id, components),
+            None => Err(StoreError::Absent(
+                components
+                    .first()
+                    .map(|(_, obj)| obj.clone())
+                    .unwrap_or_else(|| checkpoint_id.to_owned()),
+            )),
+        }
+    }
+
+    fn ensure_selection(&self, checkpoint_id: &str, selections: &[Selection]) -> StoreResult<()> {
+        let active = {
+            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        match active {
+            Some(fetcher) => fetcher.ensure_selection(checkpoint_id, selections),
+            None => Err(StoreError::Absent(checkpoint_id.to_owned())),
+        }
+    }
+
+    fn ensure_repo_files(&self, checkpoint_id: &str, paths: &[String]) -> StoreResult<()> {
+        let active = {
+            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        match active {
+            Some(fetcher) => fetcher.ensure_repo_files(checkpoint_id, paths),
+            None => Err(StoreError::Absent(
+                paths
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| checkpoint_id.to_owned()),
+            )),
         }
     }
 }
@@ -864,5 +1066,96 @@ mod tests {
         drop(shared_writer);
         engine_thread.join().unwrap();
         reader_thread.join().unwrap();
+    }
+
+    #[test]
+    fn ipc_ensure_selection_and_repo_files_emit_filtered_model_need_frames() {
+        let (mut engine_stream, runtime_stream) = platform::ipc::pair().unwrap();
+        let mut runtime_reader = runtime_stream.try_clone().unwrap();
+        let runtime_shutdown = runtime_stream.try_clone().unwrap();
+        let shared_writer = SharedWriter::new(runtime_stream);
+        let demux = Arc::new(AnswerDemux::new(None));
+        let swappable = Arc::new(SwappableObjectFetcher::new());
+        let fetcher = Arc::new(IpcObjectFetcher::new(
+            shared_writer.frame_sink(),
+            Arc::clone(&demux),
+            Arc::new(AtomicU64::new(1)),
+        ));
+        let _guard = swappable.scoped(Arc::clone(&fetcher) as Arc<dyn ObjectFetcher>);
+
+        let reader_demux = Arc::clone(&demux);
+        let reader_thread = std::thread::spawn(move || {
+            while let Ok(Some(raw)) = read_frame(&mut runtime_reader) {
+                if let Ok(val) = serde_json::from_slice::<Value>(&raw)
+                    && val.get("event").and_then(Value::as_str) == Some("answer")
+                    && let Ok(ans) = serde_json::from_value::<Answer>(val)
+                {
+                    reader_demux.deliver(ans);
+                }
+            }
+            reader_demux.close();
+        });
+
+        let seen = Arc::new(Mutex::new(Vec::<executor_api::ModelNeed>::new()));
+        let seen_bg = Arc::clone(&seen);
+        let engine_thread = std::thread::spawn(move || {
+            while let Ok(Some(raw)) = read_frame(&mut engine_stream) {
+                let val: Value = serde_json::from_slice(&raw).unwrap();
+                let seq = val["seq"].as_u64().unwrap();
+                let Request::ModelNeed(need) = Request::decode(val).unwrap() else {
+                    panic!("expected Request::ModelNeed");
+                };
+                seen_bg.lock().unwrap().push(need);
+                write_frame(&mut engine_stream, &Answer::ok(seq)).unwrap();
+            }
+        });
+
+        swappable
+            .ensure_selection(
+                "deadbeef",
+                &[
+                    Selection::ComponentFilter {
+                        component: "transformer".into(),
+                        include: None,
+                        exclude: vec![
+                            "transformer_blocks.*.adaln_proj.*".into(),
+                            "time_embedder.*".into(),
+                        ],
+                        include_assets: true,
+                    },
+                    Selection::RepoFiles {
+                        paths: vec![
+                            "tables/index.json".into(),
+                            "tables/adaln_fl2va.safetensors".into(),
+                        ],
+                    },
+                ],
+            )
+            .unwrap();
+        swappable
+            .ensure_repo_files("deadbeef", &["tables/index.json".into()])
+            .unwrap();
+
+        let _ = runtime_shutdown.shutdown(std::net::Shutdown::Both);
+        drop(runtime_shutdown);
+        drop(_guard);
+        drop(fetcher);
+        drop(shared_writer);
+        engine_thread.join().unwrap();
+        reader_thread.join().unwrap();
+
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].components, vec!["transformer"]);
+        assert_eq!(
+            captured[0].exclude_tensors,
+            vec!["transformer_blocks.*.adaln_proj.*", "time_embedder.*"]
+        );
+        assert_eq!(
+            captured[0].repo_files,
+            vec!["tables/adaln_fl2va.safetensors", "tables/index.json"]
+        );
+        assert!(captured[1].components.is_empty());
+        assert_eq!(captured[1].repo_files, vec!["tables/index.json"]);
     }
 }

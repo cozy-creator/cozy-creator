@@ -72,6 +72,8 @@ use minimax_h3::video_vae::encoder::H3VaeEncoderConfig;
 use minimax_h3::video_vae::tiling::{
     CONDITION_POSTERIOR_SEED, H3SpatialDecodePlan, LatentStats, normalize_rgb8_frames_to_ncthw,
 };
+#[cfg(feature = "cuda")]
+use minimax_h3::MinimaxH3Modulation;
 use minimax_h3::{
     H3_AUDIO_CHANNELS, H3_AUDIO_SAMPLING_RATE, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT,
     H3_DEFAULT_WIDTH, H3_FPS, H3_VAE_SPATIAL_COMPRESSION, H3DualSchedule, KeyframeAnchor,
@@ -99,7 +101,8 @@ use strassen::engine::ProcessGroup;
 use strassen::{DenoiseGeometry, SmArch};
 use strassen::model::RunCallbacks;
 use crate::dispatch::ModelFamily;
-#[cfg(feature = "cuda")]
+use strassen::weights::{SideFileTable, TensorNeedSet};
+#[cfg(any(feature = "cuda", test))]
 use strassen::weights::WeightLoader;
 use strassen::{Error, Result};
 use tensorfs::sha256::hex_digest;
@@ -1749,15 +1752,137 @@ pub fn load_pdd8_overlay_from_checkpoint(
         .map_err(|e| Error::Config(format!("invalid PDD-8 Turbo TensorFS checkpoint: {e}")))
 }
 
-/// Load baked `AdalnPrunedHostTables` directly from a base TensorFS transformer component
-/// (e.g. `transformer_ref` or `transformer` in `minimaxai/minimax-h3@1.0.0-rc.8`) when
-/// `norm_out.table` is present so non-turbo `AdaLN-Pruned` checkpoints receive full AdaLN
-/// conditioning.
+/// Canonical MiniMax-H3 AdaLN projection tensor patterns skipped when a precomputed side-file
+/// AdaLN table (`tables/index.json` -> `adaln/{trunk}/default`) covers the requested schedule.
+pub const H3_ADALN_EXCLUDE_PATTERNS: &[&str] = &[
+    "transformer_blocks.*.adaln_proj.*",
+    "time_embedder.*",
+    "norm_out.linear.*",
+];
+
+fn find_h3_adaln_side_file_entry(
+    checkpoint: &Checkpoint,
+    comp_name: &str,
+    schedule_tag: &str,
+) -> Result<Option<(String, tensorfs::format::TableEntry)>> {
+    let Some(index) = checkpoint
+        .table_index()
+        .map_err(|e| Error::Weights(format!("read {}: {e}", tensorfs::TABLE_INDEX_PATH)))?
+    else {
+        return Ok(None);
+    };
+    let mut candidates = vec![format!("adaln/{comp_name}/{schedule_tag}")];
+    match comp_name {
+        "transformer" => candidates.push(format!("adaln/fl2va/{schedule_tag}")),
+        "transformer_ref" => candidates.push(format!("adaln/ref2va/{schedule_tag}")),
+        _ => {}
+    }
+    for cand in candidates {
+        if let Some(entry) = index.find(&cand) {
+            return Ok(Some((cand, entry.clone())));
+        }
+    }
+    if schedule_tag == "default" {
+        for (id, entry) in index.for_component(comp_name) {
+            if entry.kind == "adaln_table" {
+                return Ok(Some((id.to_owned(), entry.clone())));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Build a selective [`TensorNeedSet`] for MiniMax-H3 trunk `comp_name` when `checkpoint`'s
+/// `tables/index.json` attaches a precomputed side-file AdaLN table covering the default schedule.
+///
+/// Returns `Ok(None)` for checkpoints without a side-file AdaLN table so legacy full and embedded
+/// `rc.8` checkpoints keep their existing loading path.
+pub fn h3_trunk_need_set(
+    checkpoint: &Checkpoint,
+    comp_name: &str,
+) -> Result<Option<TensorNeedSet>> {
+    let Some((_table_id, entry)) = find_h3_adaln_side_file_entry(checkpoint, comp_name, "default")?
+    else {
+        return Ok(None);
+    };
+    let exclude_patterns: Vec<String> = if !entry.replaces.is_empty() {
+        entry.replaces.clone()
+    } else {
+        H3_ADALN_EXCLUDE_PATTERNS
+            .iter()
+            .map(|p| (*p).to_owned())
+            .collect()
+    };
+    let mut repo_files = BTreeSet::new();
+    repo_files.insert(tensorfs::TABLE_INDEX_PATH.to_owned());
+    repo_files.insert(entry.file);
+    if let Some(meta) = entry.meta {
+        repo_files.insert(meta);
+    }
+    Ok(Some(TensorNeedSet {
+        component: comp_name.to_owned(),
+        include_keys: BTreeSet::new(),
+        exclude_patterns,
+        include_assets: true,
+        repo_files,
+    }))
+}
+
+fn load_side_file_adaln_tables(
+    checkpoint: &Checkpoint,
+    comp_name: &str,
+    schedule_tag: &str,
+    cfg: &MinimaxH3Config,
+) -> Result<Option<Arc<AdalnPrunedHostTables>>> {
+    let Some((table_id, _)) = find_h3_adaln_side_file_entry(checkpoint, comp_name, schedule_tag)?
+    else {
+        return Ok(None);
+    };
+    let Some(side) = SideFileTable::load(checkpoint, &table_id)? else {
+        return Ok(None);
+    };
+    let layout = if let Some(doc) = side.meta_json()?
+        && json_has_adaln_layout_keys(&doc)
+    {
+        AdalnTableLayout::from_config_json(&doc).map_err(|e| {
+            Error::Config(format!("invalid side-file table {table_id:?} metadata layout: {e}"))
+        })?
+    } else if let Some(fallback) = parse_pdd8_adaln_layout(checkpoint, comp_name)? {
+        fallback
+    } else {
+        return Err(Error::Config(format!(
+            "side-file AdaLN table {table_id:?} for `{comp_name}` is missing AdaLN layout metadata (meta JSON or component timestep-plan)"
+        )));
+    };
+    let tables = AdalnPrunedHostTables::from_safetensors_bytes(
+        comp_name,
+        &side.safetensors_bytes,
+        layout,
+        cfg.num_layers,
+        cfg.hidden_size as usize,
+    )
+    .map_err(|e| {
+        Error::Config(format!(
+            "invalid side-file AdaLN table {table_id:?} in `{comp_name}`: {e}"
+        ))
+    })?;
+    Ok(Some(Arc::new(tables)))
+}
+
+/// Load baked `AdalnPrunedHostTables` for a MiniMax-H3 trunk component (`transformer` or
+/// `transformer_ref`).
+///
+/// Checks first-class repository side-file tables (`tables/index.json` -> `adaln/{trunk}/default`)
+/// via [`SideFileTable`] FIRST, falling back seamlessly to legacy embedded component tables
+/// (`norm_out.table` / `*.adaln_proj.table` in `rc.8` checkpoints).
 pub fn load_base_adaln_tables_from_checkpoint(
     checkpoint: &Checkpoint,
     comp_name: &str,
     cfg: &MinimaxH3Config,
 ) -> Result<Option<Arc<AdalnPrunedHostTables>>> {
+    if let Some(side_tables) = load_side_file_adaln_tables(checkpoint, comp_name, "default", cfg)? {
+        return Ok(Some(side_tables));
+    }
     let comp = checkpoint
         .component(comp_name)
         .map_err(|e| Error::Weights(e.to_string()))?;
@@ -2877,8 +3002,12 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
                             let comp = follower_ck
                                 .component(follower_trunk)
                                 .map_err(|e| Error::Weights(e.to_string()))?;
-                            let f_cfg = MinimaxH3Config::from_component(comp)
+                            let mut f_cfg = MinimaxH3Config::from_component(comp)
                                 .map_err(|e| Error::Config(e.to_string()))?;
+                            if let Some(needs) = h3_trunk_need_set(&follower_ck, follower_trunk)? {
+                                WeightLoader::prefetch_needed(&follower_ck, &needs)?;
+                                f_cfg.modulation = MinimaxH3Modulation::AdalnPruned;
+                            }
                             let loader = WeightLoader::from_checkpoint_live(
                                 Arc::clone(&f_eng),
                                 Arc::clone(&follower_ck),
@@ -3774,7 +3903,11 @@ fn load_warm_minimax_h3_runner(
     let comp = primary_ck
         .component(trunk_name)
         .map_err(|e| Error::Weights(e.to_string()))?;
-    let cfg = MinimaxH3Config::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
+    let mut cfg = MinimaxH3Config::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
+    if let Some(needs) = h3_trunk_need_set(primary_ck, trunk_name)? {
+        WeightLoader::prefetch_needed(primary_ck, &needs)?;
+        cfg.modulation = MinimaxH3Modulation::AdalnPruned;
+    }
 
     let engine = Engine::cuda(
         EngineConfig::new()
@@ -4007,6 +4140,9 @@ pub(crate) fn execute_minimax_h3_on_warm_runner<W: Write + Send + ?Sized>(
         if !req.turbo && built.adaln_tables.is_none() {
             built.adaln_tables =
                 load_base_adaln_tables_from_checkpoint(primary_ck, trunk_name, cfg)?;
+        } else if req.turbo && built.adaln_tables.is_none() {
+            built.adaln_tables =
+                load_side_file_adaln_tables(primary_ck, trunk_name, "turbo", cfg)?;
         }
         if let Some(ref set) = built.lora_set
             && set.has_dora()
@@ -9191,6 +9327,162 @@ mod tests {
         assert!((tables.block_tables[0][0] - 0.25).abs() < 1e-6);
         assert!((tables.block_tables[1][0] - 0.5).abs() < 1e-6);
         assert!((tables.norm_out_table[0] - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn load_base_adaln_tables_prefers_repo_side_file_and_h3_trunk_need_set_excludes_adaln_proj() {
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, ObjectRef,
+            TableEntry, TableIndex, Tensor, Tree, TABLE_INDEX_PATH,
+        };
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let mut tiny_cfg = MinimaxH3Config::fl2va();
+        tiny_cfg.num_layers = 2;
+        tiny_cfg.hidden_size = 16;
+        let h = tiny_cfg.hidden_size as usize;
+
+        let sched = minimax_h3::pdd::Pdd8Schedule::canonical().unwrap();
+        let layout = sched.default_table_layout(true, true).unwrap();
+        let block_rows = layout.num_block_rows();
+        let ts_rows = layout.num_timesteps();
+
+        // Build side-file `.safetensors` bytes for the precomputed AdaLN tables.
+        let mut st_hdr = BTreeMap::<String, Value>::new();
+        let mut st_data = Vec::<u8>::new();
+        let mut push_st = |key: &str, shape: Vec<usize>, vals: &[f32]| {
+            let start = st_data.len();
+            for &v in vals {
+                st_data.extend_from_slice(&v.to_le_bytes());
+            }
+            let end = st_data.len();
+            st_hdr.insert(
+                key.to_owned(),
+                json!({
+                    "dtype": "F32",
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        };
+        push_st(
+            "transformer_blocks.0.adaln_proj.table",
+            vec![block_rows, 6, h],
+            &vec![1.25f32; block_rows * 6 * h],
+        );
+        push_st(
+            "transformer_blocks.1.adaln_proj.table",
+            vec![block_rows, 6, h],
+            &vec![2.5f32; block_rows * 6 * h],
+        );
+        push_st(
+            "norm_out.table",
+            vec![ts_rows, 2, h],
+            &vec![3.75f32; ts_rows * 2 * h],
+        );
+        let st_hdr_bytes = serde_json::to_vec(&st_hdr).unwrap();
+        let mut st_bytes = Vec::with_capacity(8 + st_hdr_bytes.len() + st_data.len());
+        st_bytes.extend_from_slice(&(st_hdr_bytes.len() as u64).to_le_bytes());
+        st_bytes.extend_from_slice(&st_hdr_bytes);
+        st_bytes.extend_from_slice(&st_data);
+
+        let meta_bytes = serde_json::to_vec(&layout.to_config_json().unwrap()).unwrap();
+
+        let table_obj = store.put_bytes(&st_bytes).unwrap();
+        let meta_obj = store.put_bytes(&meta_bytes).unwrap();
+
+        let mut idx = TableIndex::new();
+        idx.tables.insert(
+            "adaln/transformer/default".into(),
+            TableEntry {
+                file: "tables/adaln_fl2va_default.safetensors".into(),
+                meta: Some("tables/adaln_fl2va_default.json".into()),
+                component: "transformer".into(),
+                replaces: vec![
+                    "transformer_blocks.*.adaln_proj.*".into(),
+                    "time_embedder.*".into(),
+                    "norm_out.linear.*".into(),
+                ],
+                kind: "adaln_table".into(),
+                schedule_fingerprint: Some("fp-default".into()),
+            },
+        );
+        let idx_obj = store.put_bytes(&idx.to_bytes().unwrap()).unwrap();
+
+        // Full checkpoint header still has `adaln_proj.linear.weight` on chunk 1 (NOT downloaded!),
+        // and core attention weight on chunk 0.
+        let c_core = store.put_bytes(&vec![0x11u8; 4096]).unwrap();
+        let c_adaln = ObjectRef::of(&vec![0x22u8; 4096]);
+        let header = Header::new(
+            vec![c_core.clone(), c_adaln.clone()],
+            None,
+            vec![Component {
+                name: "transformer".into(),
+                class: ClassRef::new("diffusers", "0.36.0", "MiniMaxH3Transformer3DModel"),
+                config: Config::new(),
+                tensors: vec![
+                    Tensor {
+                        key: "transformer_blocks.0.attn.to_q.weight".into(),
+                        dtype: Dtype::U8,
+                        shape: vec![4096],
+                        body: Body::Data(Location { chunk: 0, offset: 0, length: 4096 }),
+                    },
+                    Tensor {
+                        key: "transformer_blocks.0.adaln_proj.linear.weight".into(),
+                        dtype: Dtype::U8,
+                        shape: vec![4096],
+                        body: Body::Data(Location { chunk: 1, offset: 0, length: 4096 }),
+                    },
+                ],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let mut repo_files = BTreeMap::new();
+        repo_files.insert(TABLE_INDEX_PATH.to_owned(), idx_obj.clone());
+        repo_files.insert("tables/adaln_fl2va_default.safetensors".to_owned(), table_obj.clone());
+        repo_files.insert("tables/adaln_fl2va_default.json".to_owned(), meta_obj.clone());
+        let tree_ref = store
+            .put_tree(&Tree::of("bf16", header_ref, &repo_files).unwrap())
+            .unwrap();
+        let ck = store.at_checkpoint(&tree_ref).unwrap();
+
+        // 1. `h3_trunk_need_set` emits exclude patterns + side-file paths and skips c_adaln!
+        let needs = h3_trunk_need_set(&ck, "transformer")
+            .unwrap()
+            .expect("side-file table must produce selective TensorNeedSet");
+        assert_eq!(needs.component, "transformer");
+        assert_eq!(
+            needs.exclude_patterns,
+            vec![
+                "transformer_blocks.*.adaln_proj.*",
+                "time_embedder.*",
+                "norm_out.linear.*",
+            ]
+        );
+        assert!(needs.repo_files.contains(TABLE_INDEX_PATH));
+        assert!(needs.repo_files.contains("tables/adaln_fl2va_default.safetensors"));
+        assert!(needs.repo_files.contains("tables/adaln_fl2va_default.json"));
+
+        // `prefetch_needed` succeeds offline without c_adaln ever being downloaded!
+        WeightLoader::prefetch_needed(&ck, &needs).unwrap();
+        assert!(!store.holds(&c_adaln));
+
+        // 2. `load_base_adaln_tables_from_checkpoint` loads from side-file table FIRST!
+        let tables = load_base_adaln_tables_from_checkpoint(&ck, "transformer", &tiny_cfg)
+            .unwrap()
+            .expect("side-file AdaLN table must load cleanly");
+        assert_eq!(tables.block_tables.len(), 2);
+        assert_eq!(tables.hidden_size, h);
+        assert!((tables.block_tables[0][0] - 1.25).abs() < 1e-6);
+        assert!((tables.block_tables[1][0] - 2.5).abs() < 1e-6);
+        assert!((tables.norm_out_table[0] - 3.75).abs() < 1e-6);
     }
 
     #[test]

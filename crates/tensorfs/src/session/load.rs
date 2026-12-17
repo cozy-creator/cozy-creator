@@ -169,9 +169,16 @@ fn validate_selections(selections: &[Selection]) -> Result<()> {
             Selection::ExactComponents(names)
             | Selection::Components(names)
             | Selection::Tensors { keys: names, .. }
+            | Selection::RepoFiles { paths: names }
             | Selection::Assets {
                 names: Some(names), ..
             } => names.is_empty(),
+            Selection::ComponentFilter {
+                component,
+                include: Some(patterns),
+                ..
+            } => component.is_empty() || patterns.is_empty(),
+            Selection::ComponentFilter { component, .. } => component.is_empty(),
             _ => false,
         };
         if empty {

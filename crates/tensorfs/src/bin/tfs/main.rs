@@ -5,6 +5,7 @@
 mod dev;
 mod quantize;
 mod repack;
+mod table;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,8 @@ const VERBS: &[&str] = &[
     "inspect <ref>",
     "verify <ref>",
     "repack <src-ref> <dst-ref> [--lane <lane>]  lossless CPU repack into block-scoped 64 MiB slabs",
+    "table list <ref> [--lane <lane>]            list side-file precomputed tables in tables/index.json",
+    "table attach <src-ref> <dst-ref> --id <id> --component <c> --kind <k> --file <path> [--meta <path>] [--replaces <glob>]... [--schedule-fingerprint <fp>] [--table-path <repo-path>] [--meta-path <repo-path>] [--lane <lane>]",
     "quantize <ref> [--scheme <int8.convrot|fp8.rowwise|nvfp4|w4a8.convrot|ggml.q8_0|ggml.q4_k|ggml.q5_k|ggml.q6_k>] [--component <c>]... [--include <glob>]... [--exclude <glob>]... [--lane <lane>] (--upload <org/name> | --name local/<name> | --dest <path.cozytensors>) [--max-buffer-mib <n>] [--max-relative-frobenius <f>] [--resume <key>]",
     "ceiling [<path>] [--gpu <n>]              measure what reads from <path>'s volume (and to GPU n) reach",
     "conform endpoint <url> [--write] [--token-env <VAR>]",
@@ -58,7 +61,8 @@ const SWITCHES: &[&str] = &["help", "json", "safetensors", "decode", "gguf", "pl
 const VALUED: &[&str] = &[
     "store", "endpoint", "name", "converter", "lane", "source-variant", "blocks", "scale",
     "token-env", "dir", "gpu", "scheme", "component", "include", "exclude", "upload", "dest",
-    "max-buffer-mib", "max-relative-frobenius", "resume",
+    "max-buffer-mib", "max-relative-frobenius", "resume", "id", "kind", "file", "meta",
+    "replaces", "schedule-fingerprint", "table-path", "meta-path",
 ];
 
 pub(crate) struct Args {
@@ -101,7 +105,6 @@ impl Args {
         self.flags.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
 
-    #[cfg_attr(not(feature = "quantize"), allow(dead_code))]
     pub(crate) fn all(&self, name: &str) -> Vec<&str> {
         self.flags
             .iter()
@@ -322,6 +325,8 @@ async fn run(args: &Args) -> Done {
         }
         ["inspect", reference] => inspect(&open(&client, args, reference).await?),
         ["repack", src_ref, dst_ref] => repack::run(&client, args, src_ref, dst_ref).await,
+        ["table", "list", reference] => table::list(&client, args, reference).await,
+        ["table", "attach", src_ref, dst_ref] => table::attach(&client, &root, args, src_ref, dst_ref).await,
         ["quantize", _] => quantize::run(&client, &root, args).await,
         ["verify", reference] => {
             let ck = open(&client, args, reference).await?;
