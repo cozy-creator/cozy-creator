@@ -231,6 +231,25 @@ try {
         }
     }
     $HaveCutlass = (-not [string]::IsNullOrWhiteSpace($CutlassDir)) -and (Test-Path -LiteralPath (Join-Path $CutlassDir "include\cutlass\cutlass.h") -PathType Leaf)
+    $HaveStrassenCutlassEvtSm120 = $false
+    $CutlassEvtSm120Src = Join-Path $CsrcDir "strassen_cutlass_evt_sm120.cu"
+    if (($NormArch -eq "120" -or $NormArch -eq "121") -and $HaveCutlass -and (Test-Path -LiteralPath $CutlassEvtSm120Src -PathType Leaf)) {
+        Write-Host "[strassen-kernels] compiling strassen_cutlass_evt_sm120.cu (CUTLASS 4.x sm_${NormArch}a FP8 GEMM + Fused Residual/Gate EVT, CUTLASS=$CutlassDir)..."
+        $ObjCutlassEvt = Join-Path $BuildTmp "strassen_cutlass_evt_sm120.obj"
+        Invoke-Nvcc ($CommonAFlags + @(
+            "--expt-relaxed-constexpr",
+            "-Xcompiler", "/Zc:__cplusplus",
+            "-Xcompiler", "/Zc:preprocessor",
+            "-DCUTLASS_ENABLE_GDC_FOR_SM90",
+            "-DCUTLASS_ENABLE_GDC_FOR_SM100",
+            "-I$(Join-Path $CutlassDir 'include')",
+            "-I$(Join-Path $CutlassDir 'tools\util\include')",
+            "-c", $CutlassEvtSm120Src,
+            "-o", $ObjCutlassEvt
+        ))
+        $Objs.Add($ObjCutlassEvt)
+        $HaveStrassenCutlassEvtSm120 = $true
+    }
     $KitchenCudaDir = if (-not [string]::IsNullOrWhiteSpace($ComfyKitchenDir)) { Join-Path $ComfyKitchenDir "comfy_kitchen\backends\cuda" } else { "" }
     $HaveComfyKitchenNa3d = $false
     $HaveComfyKitchenSageSol = $false
@@ -632,6 +651,16 @@ try {
         }
         if ($HaveComfyKitchenCutlassInt8) {
             $ExpectedSyms.Add("strassen_ck_int8_gemm")
+        }
+        if (Test-Path -LiteralPath $MoeSrc -PathType Leaf) {
+            $ExpectedSyms.Add("strassen_moe_route_topk_f32")
+            $ExpectedSyms.Add("strassen_moe_permute_indices_i32")
+            $ExpectedSyms.Add("strassen_moe_grouped_gemm_bf16")
+            $ExpectedSyms.Add("strassen_moe_grouped_gemm_swiglu_bf16")
+        }
+        if ($HaveStrassenCutlassEvtSm120) {
+            $ExpectedSyms.Add("strassen_cutlass_fp8_gemm_evt_workspace_bytes")
+            $ExpectedSyms.Add("strassen_cutlass_fp8_gemm_evt_res_gate_sm120")
         }
         foreach ($Sym in $ExpectedSyms) {
             if ($ExportLines -notmatch "\b$([regex]::Escape($Sym))\b") {

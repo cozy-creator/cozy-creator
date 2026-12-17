@@ -265,6 +265,41 @@ pub type FnStrassenFp8Gemm = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
+/// cr-371: Deterministic workspace byte sizing for `strassen_cutlass_evt_sm120.cu` (`varena` / CUDA Graph safe).
+pub type FnStrassenCutlassFp8GemmEvtWorkspaceBytes = unsafe extern "C" fn(
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    out_half: bool,
+    has_residual: bool,
+    tanh_gate: bool,
+    out_bytes: *mut usize,
+) -> CuResult;
+
+/// cr-371: Native CUTLASS 4.x `sm_120a` TMA warp-specialized FP8 E4M3 rowwise GEMM with fused
+/// `Sm90TreeVisitor` EVT residual + gate epilogue (`strassen_cutlass_evt_sm120.cu`).
+pub type FnStrassenCutlassFp8GemmEvtResGateSm120 = unsafe extern "C" fn(
+    a_fp8: *const c_void,
+    b_fp8: *const c_void,
+    scale_a: *const f32,
+    scale_b: *const f32,
+    bias: *const c_void,
+    gate: *const c_void,
+    residual: *const c_void,
+    out: *mut c_void,
+    ldr: i64,
+    ldo: i64,
+    out_half: bool,
+    tanh_gate: bool,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    sms: c_int,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    stream: CuStream,
+) -> CuResult;
+
 /// xs-234 Slice 3: TMA INT8 Tensor Core GEMM (`strassen_int8_tma_gemm`, wrapping
 /// `cozy_int8::{wgmma,tcgen05}::gemm` from `gemm/gemm_tma.cu` for `sm_90a`/`sm_100a`).
 pub type FnStrassenInt8TmaGemm = unsafe extern "C" fn(
@@ -1371,6 +1406,24 @@ pub type FnStrassenMoeGroupedGemmBf16 = unsafe extern "C" fn(
     total_tokens: c_int,
     n_out: c_int,
     k_in: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// cr-372: Persistent Tensor Core BF16 Grouped GEMM with fused exact IEEE FP32 SwiGLU epilogue
+/// (`gate_first=0`: Hunyuan Image 3 `[up|gate]`, `gate_first=1`: standard `[gate|up]`, `strassen_moe.cu`).
+pub type FnStrassenMoeGroupedGemmSwigluBf16 = unsafe extern "C" fn(
+    x_sorted: *const c_void,
+    weights_stacked: *const c_void,
+    weight_ptrs: *const *const c_void,
+    biases_stacked: *const c_void,
+    bias_ptrs: *const *const c_void,
+    expert_offsets: *const i32,
+    y_sorted: *mut c_void,
+    num_experts: c_int,
+    total_tokens: c_int,
+    inter_dim: c_int,
+    k_in: c_int,
+    gate_first: c_int,
     stream: CuStream,
 ) -> CuResult;
 
@@ -2501,6 +2554,7 @@ pub(crate) struct StrassenElementwiseBundle {
     pub(crate) moe_route_topk_f32: Option<FnStrassenMoeRouteTopkF32>,
     pub(crate) moe_permute_indices_i32: Option<FnStrassenMoePermuteIndicesI32>,
     pub(crate) moe_grouped_gemm_bf16: Option<FnStrassenMoeGroupedGemmBf16>,
+    pub(crate) moe_grouped_gemm_swiglu_bf16: Option<FnStrassenMoeGroupedGemmSwigluBf16>,
     // Optional cr-369 / cr-370 CUDA C++20 fused block kernels (`strassen_fused_blocks.cu`).
     pub(crate) fused_blocks_workspace_bytes: Option<FnStrassenFusedBlocksWorkspaceBytes>,
     pub(crate) fused_qkv_norm_rope_bf16: Option<FnStrassenFusedQkvNormRopeBf16>,
@@ -2624,6 +2678,12 @@ impl StrassenElementwiseBundle {
                     .map(|s| *s),
                 moe_grouped_gemm_bf16: lib
                     .get::<FnStrassenMoeGroupedGemmBf16>(b"strassen_moe_grouped_gemm_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                moe_grouped_gemm_swiglu_bf16: lib
+                    .get::<FnStrassenMoeGroupedGemmSwigluBf16>(
+                        b"strassen_moe_grouped_gemm_swiglu_bf16\0",
+                    )
                     .ok()
                     .map(|s| *s),
                 fused_blocks_workspace_bytes: lib
@@ -2808,6 +2868,10 @@ pub(crate) struct StrassenQuantOpsBundle {
     pub(crate) int8_gemv: Option<FnCozyInt8Gemv>,
     pub(crate) fp8_quantize: Option<FnCozyFp8Quantize>,
     pub(crate) fp8_gemm: Option<FnStrassenFp8Gemm>,
+    pub(crate) cutlass_fp8_gemm_evt_workspace_bytes:
+        Option<FnStrassenCutlassFp8GemmEvtWorkspaceBytes>,
+    pub(crate) cutlass_fp8_gemm_evt_res_gate_sm120:
+        Option<FnStrassenCutlassFp8GemmEvtResGateSm120>,
     pub(crate) svdq_quantize: Option<FnCozySvdqQuantize>,
     pub(crate) svdq_gemm: Option<FnCozySvdqGemm>,
     pub(crate) w4a8_gemm: Option<FnStrassenW4A8Gemm>,
@@ -2985,6 +3049,18 @@ impl StrassenQuantOpsBundle {
                 fp8_quantize,
                 fp8_gemm: lib
                     .get::<FnStrassenFp8Gemm>(b"strassen_fp8_gemm\0")
+                    .ok()
+                    .map(|s| *s),
+                cutlass_fp8_gemm_evt_workspace_bytes: lib
+                    .get::<FnStrassenCutlassFp8GemmEvtWorkspaceBytes>(
+                        b"strassen_cutlass_fp8_gemm_evt_workspace_bytes\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                cutlass_fp8_gemm_evt_res_gate_sm120: lib
+                    .get::<FnStrassenCutlassFp8GemmEvtResGateSm120>(
+                        b"strassen_cutlass_fp8_gemm_evt_res_gate_sm120\0",
+                    )
                     .ok()
                     .map(|s| *s),
                 svdq_quantize,
@@ -3356,6 +3432,24 @@ impl KernelSidecarBundle {
     #[inline]
     pub fn has_fp8_gemm(&self) -> bool {
         self.quant.fp8_quantize.is_some() && self.quant.fp8_gemm.is_some()
+    }
+
+    /// Whether the loaded sidecar exports the native CUTLASS 4.x `sm_120a` FP8 GEMM + Fused
+    /// Residual/Gate EVT epilogue (`strassen_cutlass_fp8_gemm_evt_res_gate_sm120` +
+    /// `strassen_cutlass_fp8_gemm_evt_workspace_bytes`, cr-371).
+    #[inline]
+    pub fn has_cutlass_fp8_gemm_evt_sm120(&self) -> bool {
+        self.quant.cutlass_fp8_gemm_evt_workspace_bytes.is_some()
+            && self.quant.cutlass_fp8_gemm_evt_res_gate_sm120.is_some()
+    }
+
+    /// Whether the loaded sidecar exports the fused SwiGLU MoE Grouped GEMM
+    /// (`strassen_moe_grouped_gemm_swiglu_bf16`, cr-372).
+    #[inline]
+    pub fn has_moe_grouped_gemm_swiglu(&self) -> bool {
+        self.elementwise
+            .as_ref()
+            .is_some_and(|e| e.moe_grouped_gemm_swiglu_bf16.is_some())
     }
 
     /// Whether the loaded sidecar exports TMA INT8 GEMM (`strassen_int8_tma_gemm` + rotate quantizer).
@@ -3953,10 +4047,34 @@ mod tests {
             "STRASSEN_EXPORT int strassen_moe_route_topk_f32(",
             "STRASSEN_EXPORT int strassen_moe_permute_indices_i32(",
             "STRASSEN_EXPORT int strassen_moe_grouped_gemm_bf16(",
+            "STRASSEN_EXPORT int strassen_moe_grouped_gemm_swiglu_bf16(",
         ] {
             assert!(
                 moe_src.contains(sym),
                 "strassen_moe.cu is missing expected STRASSEN_EXPORT C-ABI entrypoint `{sym}`"
+            );
+        }
+        for forbidden in ["cudaMalloc(", "cudaMallocAsync(", "cudaFree(", "cudaFreeAsync("] {
+            assert!(
+                !moe_src.contains(forbidden),
+                "strassen_moe.cu must not allocate raw CUDA memory (found `{forbidden}`)"
+            );
+        }
+
+        let cutlass_evt_src = include_str!("../../csrc/strassen_cutlass_evt_sm120.cu");
+        for sym in [
+            "STRASSEN_EXPORT int strassen_cutlass_fp8_gemm_evt_workspace_bytes(",
+            "STRASSEN_EXPORT int strassen_cutlass_fp8_gemm_evt_res_gate_sm120(",
+        ] {
+            assert!(
+                cutlass_evt_src.contains(sym),
+                "strassen_cutlass_evt_sm120.cu is missing expected STRASSEN_EXPORT C-ABI entrypoint `{sym}`"
+            );
+        }
+        for forbidden in ["cudaMalloc(", "cudaMallocAsync(", "cudaFree(", "cudaFreeAsync("] {
+            assert!(
+                !cutlass_evt_src.contains(forbidden),
+                "strassen_cutlass_evt_sm120.cu must route all workspace through varena (found `{forbidden}`)"
             );
         }
 
@@ -4383,6 +4501,8 @@ mod tests {
             assert!(quant.int8_gemv.is_none());
             assert!(quant.fp8_quantize.is_none());
             assert!(quant.fp8_gemm.is_none());
+            assert!(quant.cutlass_fp8_gemm_evt_workspace_bytes.is_none());
+            assert!(quant.cutlass_fp8_gemm_evt_res_gate_sm120.is_none());
             assert!(quant.svdq_quantize.is_none());
             assert!(quant.svdq_gemm.is_none());
             assert!(quant.w4a8_gemm.is_none());
@@ -4428,6 +4548,8 @@ mod tests {
             assert!(!bundle.has_int8_convrot());
             assert!(!bundle.has_fp8_quantize());
             assert!(!bundle.has_fp8_gemm());
+            assert!(!bundle.has_cutlass_fp8_gemm_evt_sm120());
+            assert!(!bundle.has_moe_grouped_gemm_swiglu());
             assert!(!bundle.has_int8_tma_gemm());
             assert!(!bundle.has_int8_gemv());
             assert!(!bundle.has_svdq());
