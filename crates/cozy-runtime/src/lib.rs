@@ -47,6 +47,7 @@ pub mod qwen_image_2_app;
 pub mod relayvsr_app;
 pub mod sdxl_app;
 pub mod server;
+pub mod stage_memo;
 pub mod te_placement;
 pub mod ulysses_runtime;
 pub mod upscale_dat2_app;

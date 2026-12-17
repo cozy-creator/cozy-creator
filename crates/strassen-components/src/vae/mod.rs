@@ -26,5 +26,5 @@ pub use qwen_image::{
     RowStripConfig, VaeRowStripPlan, VaeRowStripStage, avg_down_3d_lone_frame,
     denormalize_latents_nchw, dup_up_3d_lone_frame, normalize_latents_nchw, pack_latents,
     postprocess_decoded_nchw_f32, postprocess_decoded_tensor, preprocess_rgba8_to_nchw_f32,
-    unpack_latents, validate_vae_dtype,
+    unpack_latents, validate_vae_dtype, validate_vae_dtype_for_config,
 };

@@ -902,6 +902,12 @@ impl VaeEncoder {
         })
     }
 
+    /// Stored weight dtype of the encoder (`encoder.conv_in.weight`, e.g. `Bf16`, `Fp16`, or `F32`).
+    #[inline]
+    pub fn weight_dtype(&self) -> DType {
+        self.inner.conv_in.weight.dtype
+    }
+
     fn forward_moments_inner(
         enc: &VaeEncoderInner,
         ctx: &StepCtx,
@@ -1241,12 +1247,16 @@ impl VaeEncoder {
                                 &tile_rgb_host,
                                 [n, in_c, tile_ph, tile_pw],
                             )?,
+                            DType::Fp16 => s.from_host_f32_as_fp16(
+                                &tile_rgb_host,
+                                [n, in_c, tile_ph, tile_pw],
+                            )?,
                             DType::F32 => {
                                 s.from_host_f32(&tile_rgb_host, [n, in_c, tile_ph, tile_pw])?
                             }
                             other => {
                                 return Err(strassen::Error::Unsupported(format!(
-                                    "VaeEncoder::encode_tiled_to_host_f32 requires BF16 or F32 pixels, got {other}"
+                                    "VaeEncoder::encode_tiled_to_host_f32 requires BF16, FP16, or F32 pixels, got {other}"
                                 )));
                             }
                         }
@@ -1526,6 +1536,12 @@ impl VaeDecoder {
         })
     }
 
+    /// Stored weight dtype of the decoder (`decoder.conv_in.weight`, e.g. `Bf16`, `Fp16`, or `F32`).
+    #[inline]
+    pub fn weight_dtype(&self) -> DType {
+        self.inner.conv_in.weight.dtype
+    }
+
     fn decode_nchw_inner(
         cfg: &VaeConfig,
         dec: &VaeDecoderInner,
@@ -1656,9 +1672,10 @@ impl VaeDecoder {
     ) -> strassen::Result<Tensor> {
         match dtype {
             DType::Bf16 => s.from_host_f32_as_bf16(z_host, shape),
+            DType::Fp16 => s.from_host_f32_as_fp16(z_host, shape),
             DType::F32 => s.from_host_f32(z_host, shape),
             other => Err(strassen::Error::Unsupported(format!(
-                "VaeDecoder::decode_tiled requires BF16 or F32 latents, got {other}"
+                "VaeDecoder::decode_tiled requires BF16, FP16, or F32 latents, got {other}"
             ))),
         }
         .map(|t| t.with_layout(Layout::Nchw))
@@ -1961,10 +1978,11 @@ impl VaeDecoder {
 
         let out = match dtype {
             DType::Bf16 => ctx.from_host_f32_as_bf16(&out_f32, [n, out_c, out_h, out_w])?,
+            DType::Fp16 => ctx.from_host_f32_as_fp16(&out_f32, [n, out_c, out_h, out_w])?,
             DType::F32 => ctx.from_host_f32(&out_f32, [n, out_c, out_h, out_w])?,
             other => {
                 return Err(strassen::Error::Unsupported(format!(
-                    "VaeDecoder::decode_tiled requires BF16 or F32 latents, got {other}"
+                    "VaeDecoder::decode_tiled requires BF16, FP16, or F32 latents, got {other}"
                 )));
             }
         };
@@ -2458,6 +2476,7 @@ impl Flux2Vae {
         width: u32,
         height: u32,
         tile: Option<VaeTileConfig>,
+        exec_dtype: Option<DType>,
     ) -> Result<(Vec<u8>, u32, u32)> {
         let encoder = self.encoder.as_ref().ok_or_else(|| {
             Error::Unsupported("Flux2Vae was loaded without an encoder".into())
@@ -2480,10 +2499,20 @@ impl Flux2Vae {
         }
         let chw = rgba8_to_nchw_neg1_1(rgba8, in_c, width, height).map_err(map_media_err)?;
 
+        let enc_dtype = match exec_dtype.unwrap_or_else(|| encoder.weight_dtype()) {
+            DType::Fp16 => DType::Fp16,
+            DType::F32 => DType::F32,
+            _ => DType::Bf16,
+        };
         let mean_f32 = ctx.scope(|s| {
-            let img_t = s
-                .from_host_f32_as_bf16(&chw, [1, in_c, height as usize, width as usize])?
-                .with_layout(Layout::Nchw);
+            let img_t = match enc_dtype {
+                DType::Fp16 => {
+                    s.from_host_f32_as_fp16(&chw, [1, in_c, height as usize, width as usize])?
+                }
+                DType::F32 => s.from_host_f32(&chw, [1, in_c, height as usize, width as usize])?,
+                _ => s.from_host_f32_as_bf16(&chw, [1, in_c, height as usize, width as usize])?,
+            }
+            .with_layout(Layout::Nchw);
             if let Some(tile_cfg) = tile {
                 encoder.encode_tiled_to_host_f32(s, &img_t, false, tile_cfg)
             } else {
@@ -2521,7 +2550,20 @@ impl Flux2Vae {
         width: u32,
         height: u32,
     ) -> Result<(Vec<u8>, u32, u32)> {
-        self.encode_rgba8_to_tokens_inner(ctx, rgba8, width, height, None)
+        self.encode_rgba8_to_tokens_inner(ctx, rgba8, width, height, None, None)
+    }
+
+    /// Explicit execution-dtype variant of [`Self::encode_rgba8_to_tokens`] supporting
+    /// `DType::Bf16`, `DType::Fp16`, and `DType::F32`.
+    pub fn encode_rgba8_to_tokens_with_dtype(
+        &self,
+        ctx: &StepCtx,
+        rgba8: &[u8],
+        width: u32,
+        height: u32,
+        dtype: DType,
+    ) -> Result<(Vec<u8>, u32, u32)> {
+        self.encode_rgba8_to_tokens_inner(ctx, rgba8, width, height, None, Some(dtype))
     }
 
     /// Spatial overlap-tiled variant of [`Self::encode_rgba8_to_tokens`] using
@@ -2535,7 +2577,7 @@ impl Flux2Vae {
         height: u32,
         tile: VaeTileConfig,
     ) -> Result<(Vec<u8>, u32, u32)> {
-        self.encode_rgba8_to_tokens_inner(ctx, rgba8, width, height, Some(tile))
+        self.encode_rgba8_to_tokens_inner(ctx, rgba8, width, height, Some(tile), None)
     }
 
     /// Encode one interleaved RGB8 image (`[height, width, 3]`) by lifting to opaque RGBA8
@@ -2556,7 +2598,7 @@ impl Flux2Vae {
             )));
         }
         let rgba8 = rgb8_to_rgba8(rgb8);
-        self.encode_rgba8_to_tokens_inner(ctx, &rgba8, width, height, None)
+        self.encode_rgba8_to_tokens_inner(ctx, &rgba8, width, height, None, None)
     }
 
     /// Spatial overlap-tiled variant of [`Self::encode_rgb8_to_tokens`] using
@@ -2578,7 +2620,7 @@ impl Flux2Vae {
             )));
         }
         let rgba8 = rgb8_to_rgba8(rgb8);
-        self.encode_rgba8_to_tokens_inner(ctx, &rgba8, width, height, Some(tile))
+        self.encode_rgba8_to_tokens_inner(ctx, &rgba8, width, height, Some(tile), None)
     }
 
     /// Encode up to 10 RGB8 reference images into one concatenated BF16 token sequence with 4D
@@ -2635,6 +2677,28 @@ impl Flux2Vae {
         let decoder = self.decoder.as_ref().ok_or_else(|| {
             Error::Unsupported("Flux2Vae was loaded without a decoder".into())
         })?;
+        let dec_dtype = match decoder.weight_dtype() {
+            DType::Fp16 => DType::Fp16,
+            DType::F32 => DType::F32,
+            _ => DType::Bf16,
+        };
+        self.decode_tokens_to_rgba8_with_dtype(ctx, tokens_bf16, rows, cols, tile, dec_dtype)
+    }
+
+    /// Explicit execution-dtype variant of [`Self::decode_tokens_to_rgba8`] supporting
+    /// `DType::Bf16`, `DType::Fp16`, and `DType::F32`.
+    pub fn decode_tokens_to_rgba8_with_dtype(
+        &self,
+        ctx: &StepCtx,
+        tokens_bf16: &[u8],
+        rows: u32,
+        cols: u32,
+        tile: VaeTileConfig,
+        dtype: DType,
+    ) -> Result<DecodedFlux2Image> {
+        let decoder = self.decoder.as_ref().ok_or_else(|| {
+            Error::Unsupported("Flux2Vae was loaded without a decoder".into())
+        })?;
         let out_c = self.config.out_channels as usize;
         if out_c != 3 && out_c != 4 {
             return Err(Error::Config(format!(
@@ -2673,7 +2737,7 @@ impl Flux2Vae {
             ctx,
             &unpatched,
             [1, z_c, h_lat, w_lat],
-            DType::Bf16,
+            dtype,
             false,
             Some(tile),
         )?;
@@ -4103,5 +4167,97 @@ mod tests {
         assert!(dec_opaque.rgba8.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         let png_compact = dec_opaque.to_png_bytes().unwrap();
         assert_eq!(png_compact[25], 2); // opaque RGBA8 encodes compact RGB PNG!
+    }
+
+    #[test]
+    fn autoencoder_kl_fp16_encode_decode_tiled_and_flux2_vae_round_trip() {
+        let cfg = VaeConfig {
+            variant: VaeVariant::Flux2,
+            in_channels: 3,
+            latent_channels: 4,
+            out_channels: 3,
+            block_out_channels: vec![8, 8],
+            decoder_block_out_channels: None,
+            layers_per_block: 1,
+            norm_num_groups: 4,
+            norm_eps: 1e-6,
+            scaling_factor: 1.0,
+            shift_factor: 0.0,
+            has_quant_conv: true,
+            has_post_quant_conv: true,
+            has_batch_norm: true,
+            batch_norm_eps: 1e-4,
+            patch_size: 2,
+        };
+        let engine = Engine::cpu();
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
+
+        let enc_fp16 = VaeEncoder::load(
+            cfg.clone(),
+            &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 311),
+        )
+        .unwrap();
+        let dec_fp16 = VaeDecoder::load(
+            cfg.clone(),
+            &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 312),
+        )
+        .unwrap();
+
+        // 1. Direct + tiled FP16 VaeEncoder & VaeDecoder execution.
+        let rgb_f32: Vec<f32> = (0..(3 * 8 * 8))
+            .map(|i| ((i as f32) * 0.07).sin() * 0.5)
+            .collect();
+        let rgb_fp16 = ctx
+            .from_host_f32_as_fp16(&rgb_f32, [1, 3, 8, 8])
+            .unwrap()
+            .with_layout(Layout::Nchw);
+        let lat_untiled = enc_fp16.encode_nchw(&ctx, &rgb_fp16, false).unwrap();
+        assert_eq!(lat_untiled.dtype(), DType::Fp16);
+        let lat_tiled_f32 = enc_fp16
+            .encode_tiled_to_host_f32(&ctx, &rgb_fp16, false, VaeTileConfig::new(2, 0).unwrap())
+            .unwrap();
+        assert!(lat_tiled_f32.iter().all(|v| v.is_finite()));
+
+        let dec_untiled = dec_fp16.decode_nchw(&ctx, &lat_untiled, false).unwrap();
+        assert_eq!(dec_untiled.dtype(), DType::Fp16);
+        let dec_tiled = dec_fp16
+            .decode_tiled(&ctx, &lat_untiled, false, VaeTileConfig::new(2, 0).unwrap())
+            .unwrap();
+        assert_eq!(dec_tiled.dtype(), DType::Fp16);
+        assert!(
+            ctx.to_host_f32(&dec_tiled)
+                .unwrap()
+                .iter()
+                .all(|v| v.is_finite())
+        );
+
+        // 2. End-to-end Flux2Vae wrapper explicitly running FP16 encode + decode.
+        let vae_fp16 = Flux2Vae::new(
+            cfg,
+            Some(enc_fp16),
+            Some(dec_fp16),
+            Some(vec![0.0_f32; 16]),
+            Some(vec![1.0_f32; 16]),
+        )
+        .unwrap();
+        let rgba8: Vec<u8> = (0..(8 * 8))
+            .flat_map(|i| [((i * 19) % 251) as u8, ((i * 37) % 251) as u8, ((i * 53) % 251) as u8, 255])
+            .collect();
+        let (tokens, rows, cols) = vae_fp16
+            .encode_rgba8_to_tokens_with_dtype(&ctx, &rgba8, 8, 8, DType::Fp16)
+            .unwrap();
+        assert_eq!((rows, cols), (2, 2));
+        let out = vae_fp16
+            .decode_tokens_to_rgba8_with_dtype(
+                &ctx,
+                &tokens,
+                rows,
+                cols,
+                VaeTileConfig::new(4, 0).unwrap(),
+                DType::Fp16,
+            )
+            .unwrap();
+        assert_eq!((out.width, out.height), (8, 8));
+        assert_eq!(out.rgba8.len(), 8 * 8 * 4);
     }
 }

@@ -226,10 +226,14 @@ pub const QWEN_IMAGE_RGB_LATENTS_STD: [f32; 16] = [
     1.5579, 1.6382, 1.1253, 2.8251, 1.9160,
 ];
 
-/// Enforce BF16 or F32 execution dtype for `AutoencoderKLQwenImage21` (loudly refuses FP16).
+/// Enforce BF16 or F32 execution dtype for `AutoencoderKLQwenImage21` RGBA VAEs (loudly refuses FP16).
 ///
 /// On transparent RGBA canvases, Qwen-Image 2.1's final decoder up-blocks carry activations up to
 /// `~3.7e6`, overflowing FP16's `65504` maximum to `Inf`/`NaN`.
+///
+/// For config-aware validation that permits `DType::Fp16` on standard 3-channel RGB
+/// `AutoencoderKLQwenImage` VAEs (Anima / Krea-2 / Qwen-Image-1), use
+/// [`validate_vae_dtype_for_config`] or [`QwenImage21VaeConfig::validate_dtype`].
 pub fn validate_vae_dtype(dtype: DType) -> Result<()> {
     match dtype {
         DType::Bf16 | DType::F32 => Ok(()),
@@ -240,6 +244,29 @@ pub fn validate_vae_dtype(dtype: DType) -> Result<()> {
         )),
         other => Err(Error::Config(format!(
             "AutoencoderKLQwenImage21 requires DType::Bf16 or DType::F32, got {other}"
+        ))),
+    }
+}
+
+/// Config-aware dtype guard for Qwen-Image VAEs:
+/// - **4-channel RGBA `AutoencoderKLQwenImage21`** (`config.is_rgba()`): loudly refuses
+///   `DType::Fp16` because transparent RGBA activations reach `~3.7e6` (> FP16 max `65504`).
+/// - **3-channel RGB `AutoencoderKLQwenImage`** (Anima / Krea-2 / Qwen-Image-1): allows
+///   `DType::Fp16`, `DType::Bf16`, and `DType::F32` (FP16 delivers +9.5 dB decode PSNR vs BF16).
+pub fn validate_vae_dtype_for_config(config: &QwenImage21VaeConfig, dtype: DType) -> Result<()> {
+    if config.is_rgba() {
+        validate_vae_dtype(dtype)
+    } else {
+        validate_vae_dtype_allowing_fp16(dtype)
+    }
+}
+
+#[inline]
+fn validate_vae_dtype_allowing_fp16(dtype: DType) -> Result<()> {
+    match dtype {
+        DType::Bf16 | DType::Fp16 | DType::F32 => Ok(()),
+        other => Err(Error::Config(format!(
+            "AutoencoderKLQwenImage requires DType::Bf16, DType::Fp16, or DType::F32, got {other}"
         ))),
     }
 }
@@ -331,6 +358,21 @@ impl QwenImage21VaeConfig {
             latents_mean: QWEN_IMAGE_RGB_LATENTS_MEAN.to_vec(),
             latents_std: QWEN_IMAGE_RGB_LATENTS_STD.to_vec(),
         }
+    }
+
+    /// Returns `true` for 4-channel RGBA `AutoencoderKLQwenImage21` VAEs whose transparent
+    /// decoder activations reach `~3.7e6` and therefore MUST refuse `DType::Fp16`.
+    #[inline]
+    pub fn is_rgba(&self) -> bool {
+        self.variant == QwenImageVaeVariant::QwenImage21 || self.out_channels == 4
+    }
+
+    /// Validate an execution [`DType`] against this VAE configuration (refusing `DType::Fp16`
+    /// strictly for RGBA `AutoencoderKLQwenImage21` while allowing `DType::Fp16` on 3-channel RGB
+    /// `AutoencoderKLQwenImage`).
+    #[inline]
+    pub fn validate_dtype(&self, dtype: DType) -> Result<()> {
+        validate_vae_dtype_for_config(self, dtype)
     }
 
     /// Spatial downsampling / upsampling factor (`2^(dim_mult.len() - 1) * patch_size.unwrap_or(1)`).
@@ -886,7 +928,7 @@ pub fn pack_latents(ctx: &StepCtx, z_nchw: &Tensor) -> Result<Tensor> {
             z_nchw.shape()
         )));
     }
-    validate_vae_dtype(z_nchw.dtype())?;
+    validate_vae_dtype_allowing_fp16(z_nchw.dtype())?;
     let (b, c, h, w) = (
         z_nchw.dim(0)?,
         z_nchw.dim(1)?,
@@ -911,7 +953,7 @@ pub fn unpack_latents(
             packed.shape()
         )));
     }
-    validate_vae_dtype(packed.dtype())?;
+    validate_vae_dtype_allowing_fp16(packed.dtype())?;
     let (b, s, c) = (packed.dim(0)?, packed.dim(1)?, packed.dim(2)?);
     let expected_s = latent_height
         .checked_mul(latent_width)
@@ -937,8 +979,9 @@ fn upload_channel_vec(ctx: &StepCtx, vals: &[f32], dtype: DType) -> strassen::Re
             Ok(dst)
         }
         DType::Bf16 => ctx.from_host_f32_as_bf16(vals, [vals.len()]),
+        DType::Fp16 => ctx.from_host_f32_as_fp16(vals, [vals.len()]),
         other => Err(strassen::Error::Config(format!(
-            "AutoencoderKLQwenImage21 requires DType::Bf16 or DType::F32, got {other}"
+            "AutoencoderKLQwenImage requires DType::Bf16, DType::Fp16, or DType::F32, got {other}"
         ))),
     }
 }
@@ -956,7 +999,7 @@ pub fn normalize_latents_nchw(
             z_nchw.shape()
         )));
     }
-    validate_vae_dtype(z_nchw.dtype())?;
+    validate_vae_dtype_allowing_fp16(z_nchw.dtype())?;
     let (b, c, h, w) = (
         z_nchw.dim(0)?,
         z_nchw.dim(1)?,
@@ -997,7 +1040,7 @@ pub fn denormalize_latents_nchw(
             z_nchw.shape()
         )));
     }
-    validate_vae_dtype(z_nchw.dtype())?;
+    validate_vae_dtype_allowing_fp16(z_nchw.dtype())?;
     let (b, c, h, w) = (
         z_nchw.dim(0)?,
         z_nchw.dim(1)?,
@@ -1109,7 +1152,7 @@ pub fn avg_down_3d_lone_frame(
             x_nchw.shape()
         )));
     }
-    validate_vae_dtype(x_nchw.dtype())?;
+    validate_vae_dtype_allowing_fp16(x_nchw.dtype())?;
     let (n, c, h, w) = (
         x_nchw.dim(0)?,
         x_nchw.dim(1)?,
@@ -1225,7 +1268,7 @@ pub fn dup_up_3d_lone_frame(
             x_nchw.shape()
         )));
     }
-    validate_vae_dtype(x_nchw.dtype())?;
+    validate_vae_dtype_allowing_fp16(x_nchw.dtype())?;
     let (n, c, h, w) = (
         x_nchw.dim(0)?,
         x_nchw.dim(1)?,
@@ -1378,7 +1421,7 @@ pub fn avg_down_3d_lone_frame_nhwc(
             x_nhwc.shape()
         )));
     }
-    validate_vae_dtype(x_nhwc.dtype())?;
+    validate_vae_dtype_allowing_fp16(x_nhwc.dtype())?;
     let (n, h, w, c) = (
         x_nhwc.dim(0)?,
         x_nhwc.dim(1)?,
@@ -1450,7 +1493,7 @@ pub fn dup_up_3d_lone_frame_nhwc(
             x_nhwc.shape()
         )));
     }
-    validate_vae_dtype(x_nhwc.dtype())?;
+    validate_vae_dtype_allowing_fp16(x_nhwc.dtype())?;
     let (n, h, w, c) = (
         x_nhwc.dim(0)?,
         x_nhwc.dim(1)?,
@@ -1555,8 +1598,9 @@ fn upload_f32_as_dtype(
             Ok(dst)
         }
         DType::Bf16 => Ok(ctx.from_host_f32_as_bf16(vals, shape)?),
+        DType::Fp16 => Ok(ctx.from_host_f32_as_fp16(vals, shape)?),
         other => {
-            validate_vae_dtype(other)?;
+            validate_vae_dtype_allowing_fp16(other)?;
             unreachable!()
         }
     }
@@ -1959,8 +2003,12 @@ fn single_head_sdpa_large_dim(
             let uploaded = ctx.from_host_f32_as_bf16(&out_f32, [n, seq, 1, d])?;
             nn::copy_into(ctx, &uploaded, out)
         }
+        DType::Fp16 => {
+            let uploaded = ctx.from_host_f32_as_fp16(&out_f32, [n, seq, 1, d])?;
+            nn::copy_into(ctx, &uploaded, out)
+        }
         other => Err(strassen::Error::Config(format!(
-            "single_head_sdpa_large_dim requires BF16 or F32, got {other}"
+            "single_head_sdpa_large_dim requires BF16, FP16, or F32, got {other}"
         ))),
     }
 }
@@ -2575,7 +2623,7 @@ where
 #[inline]
 fn x_nchw_dtype_checked(t: &Tensor) -> Result<DType> {
     let dt = t.dtype();
-    validate_vae_dtype(dt)?;
+    validate_vae_dtype_allowing_fp16(dt)?;
     Ok(dt)
 }
 
@@ -2634,7 +2682,7 @@ impl QwenImage21Vae {
     }
 
     fn validate_encode_input(&self, pixels_nchw: &Tensor) -> Result<(usize, usize, usize)> {
-        validate_vae_dtype(pixels_nchw.dtype())?;
+        self.config.validate_dtype(pixels_nchw.dtype())?;
         if pixels_nchw.ndim() != 4 {
             return Err(Error::Config(format!(
                 "QwenImage21Vae encoder expects 4D [N, C, H, W], got {:?}",
@@ -2663,7 +2711,7 @@ impl QwenImage21Vae {
     }
 
     fn validate_decode_input(&self, z_nchw: &Tensor) -> Result<(usize, usize, usize)> {
-        validate_vae_dtype(z_nchw.dtype())?;
+        self.config.validate_dtype(z_nchw.dtype())?;
         if z_nchw.ndim() != 4 {
             return Err(Error::Config(format!(
                 "QwenImage21Vae decoder expects 4D [N, z_dim, H_lat, W_lat], got {:?}",
@@ -3281,7 +3329,7 @@ impl QwenImage21Vae {
         height: u32,
         strip_cfg: Option<&RowStripConfig>,
     ) -> Result<Tensor> {
-        validate_vae_dtype(packed_latents.dtype())?;
+        self.config.validate_dtype(packed_latents.dtype())?;
         let scale = self.config.spatial_scale_factor();
         if width == 0
             || height == 0
@@ -4375,5 +4423,71 @@ mod tests {
             QwenImage21Vae::select_row_strip_config_for_free_vram(1024, 1024, Some(4 * GIB)),
             None
         );
+    }
+
+    #[test]
+    fn fp16_allowed_for_3ch_rgb_qwen_image_vae_while_refused_for_4ch_rgba() {
+        let rgba_cfg = QwenImage21VaeConfig::qwen_image_21();
+        let rgb_cfg = QwenImage21VaeConfig::qwen_image_rgb();
+        assert!(rgba_cfg.is_rgba());
+        assert!(!rgb_cfg.is_rgba());
+        assert!(validate_vae_dtype_for_config(&rgba_cfg, DType::Fp16).is_err());
+        assert!(validate_vae_dtype_for_config(&rgba_cfg, DType::Bf16).is_ok());
+        assert!(validate_vae_dtype_for_config(&rgb_cfg, DType::Fp16).is_ok());
+        assert!(validate_vae_dtype_for_config(&rgb_cfg, DType::Bf16).is_ok());
+        assert!(validate_vae_dtype_for_config(&rgb_cfg, DType::F32).is_ok());
+
+        // Build a tiny 3-channel RGB `AutoencoderKLQwenImage` (Anima / Krea-2 / Qwen-Image-1)
+        // and verify end-to-end FP16 encode, pack, unpack, untiled decode, and row-strip decode.
+        let tiny_rgb = QwenImage21VaeConfig {
+            variant: QwenImageVaeVariant::QwenImageRgb,
+            in_channels: 3,
+            out_channels: 3,
+            z_dim: 4,
+            base_dim: 4,
+            decoder_base_dim: 4,
+            dim_mult: vec![1, 2, 2],
+            num_res_blocks: 1,
+            temperal_downsample: vec![false, true],
+            is_residual: false,
+            conv_weights_2d: false,
+            patch_size: None,
+            norm_eps: QWEN2_VAE_RMS_NORM_EPS,
+            latents_mean: vec![0.1, -0.2, 0.3, -0.4],
+            latents_std: vec![1.5, 2.0, 0.8, 1.2],
+        };
+        assert!(!tiny_rgb.is_rgba());
+        let loader = WeightLoader::synthetic(QuantLane::Bf16, 17);
+        let vae = QwenImage21Vae::load(tiny_rgb, &loader).unwrap();
+        let ctx = StepCtx::new(16 * 1024 * 1024);
+
+        let pixels_f32: Vec<f32> = (0..(3 * 8 * 8))
+            .map(|i| ((i as f32) * 0.05).sin() * 0.5)
+            .collect();
+        let fp16_pixels = ctx
+            .from_host_f32_as_fp16(&pixels_f32, [1, 3, 8, 8])
+            .unwrap()
+            .with_layout(Layout::Nchw);
+        let moments = vae.encode_moments_nchw(&ctx, &fp16_pixels).unwrap();
+        assert_eq!(moments.dtype(), DType::Fp16);
+        let latents = vae.encode_nchw(&ctx, &fp16_pixels).unwrap();
+        assert_eq!(latents.dtype(), DType::Fp16);
+        let packed = vae.encode_and_pack(&ctx, &fp16_pixels).unwrap();
+        assert_eq!(packed.dtype(), DType::Fp16);
+
+        let dec_untiled = vae.decode_nchw(&ctx, &latents).unwrap();
+        assert_eq!(dec_untiled.dtype(), DType::Fp16);
+        let dec_strips = vae
+            .decode_nchw_row_strips(&ctx, &latents, &RowStripConfig::default().with_max_strip_rows(1))
+            .unwrap();
+        assert_eq!(dec_strips.dtype(), DType::Fp16);
+        let dec_unpacked = vae
+            .unpack_and_decode(&ctx, &packed, 8, 8, Some(&RowStripConfig::default()))
+            .unwrap();
+        assert_eq!(dec_unpacked.dtype(), DType::Fp16);
+
+        let vals = ctx.to_host_f32(&dec_unpacked).unwrap();
+        assert_eq!(vals.len(), 3 * 8 * 8);
+        assert!(vals.iter().all(|v| v.is_finite()));
     }
 }

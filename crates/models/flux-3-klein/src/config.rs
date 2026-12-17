@@ -28,6 +28,9 @@ pub const FLUX3_ROPE_AXES_DIMS: [usize; 4] = [32, 32, 32, 32];
 pub const FLUX3_NORM_EPS: f32 = 1e-6;
 /// Qwen3-VL conditioning hidden-state layer indices (`TEXT_LAYERS`, 8 layers × 2560 = 20480).
 pub const FLUX3_TEXT_LAYERS: [usize; 8] = [4, 8, 12, 16, 20, 24, 28, 32];
+/// Early-exit `max_layer` passed to `cozy-llama` (exclusive 0-based count cap: evaluates decoder
+/// layers `0..32`, stopping right after HF hidden state `32` = `l_out-31`, pruning layers `32..35`).
+pub const FLUX3_TEXT_MAX_LAYER: usize = 32;
 /// Prompt token padding multiple (`PAD_MULTIPLE = 80`).
 pub const FLUX3_PAD_MULTIPLE: usize = 80;
 /// Maximum prompt token count (`MAX_TOKENS = 4096`).
