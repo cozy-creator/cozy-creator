@@ -389,30 +389,33 @@ export class RewriteStore {
             return
           }
           const activeTarget = entry.target
-          if (isAccordion) {
-            const nextMap = withFinalEnhancedEntry(
-              activeTarget?.readValue("enhanced"),
-              modelKey,
-              finalPrompt,
-              finalNeg,
-            )
-            activeTarget?.commitEnhanced(nextMap)
+          try {
+            if (isAccordion) {
+              const nextMap = withFinalEnhancedEntry(
+                activeTarget?.readValue("enhanced"),
+                modelKey,
+                finalPrompt,
+                finalNeg,
+              )
+              activeTarget?.commitEnhanced(nextMap)
+            }
+          } finally {
+            clearHandle()
+            this.updateState(entry, {
+              status: "idle",
+              streamPrompt: "",
+              receivedDelta: true,
+              done: result,
+              error: null,
+              ...(isAccordion
+                ? {
+                    viewMode: "enhanced" as const,
+                    streamNegative: "",
+                    ...(finalNeg ? { receivedNegativeDelta: true } : {}),
+                  }
+                : {}),
+            })
           }
-          clearHandle()
-          this.updateState(entry, {
-            status: "idle",
-            streamPrompt: "",
-            receivedDelta: true,
-            done: result,
-            error: null,
-            ...(isAccordion
-              ? {
-                  viewMode: "enhanced" as const,
-                  streamNegative: "",
-                  ...(finalNeg ? { receivedNegativeDelta: true } : {}),
-                }
-              : {}),
-          })
           if (!isAccordion) activeTarget?.commitInlineDraft(finalPrompt, true)
         },
         onError: (err) => {
@@ -440,7 +443,7 @@ export class RewriteStore {
         this.updateState(entry, { status: "error", error: message, ...failPatch() })
       }
     } finally {
-      if (entry.requestId === reqId && entry.controller === controller) {
+      if (entry.requestId === reqId && (entry.controller === controller || entry.state.status === "rewriting")) {
         clearHandle()
         if (entry.state.status === "rewriting") {
           this.updateState(entry, {

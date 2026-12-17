@@ -16,7 +16,6 @@ import {
   shouldResetToOriginal,
   shouldShowEnhancedNegative,
   showEnhancedFallbackCue,
-  showUsingOriginalHint,
   truncatePromptPreview,
   withEnhancedEntry,
   withoutEnhancedEntry,
@@ -106,7 +105,6 @@ export interface PromptRewriteFieldProps {
   onDraft: (next: string) => void
   onSave: () => void
   onSubmit?: () => void
-  onInsertExample?: () => void
   children: (hooks: PromptEditorHooks) => ReactNode
 }
 
@@ -129,7 +127,6 @@ export function PromptRewriteField({
   onDraft,
   onSave,
   onSubmit,
-  onInsertExample,
   children,
 }: PromptRewriteFieldProps) {
   const store = useCanvasStore()
@@ -230,7 +227,7 @@ export function PromptRewriteField({
     },
   })
 
-  const buildRewriteRequest = (inputPrompt: string, mode: "auto" | "polish"): RewritePromptRequest => {
+  const buildRewriteRequest = (inputPrompt: string): RewritePromptRequest => {
     const tools = store.tools.get()
     const fields = view.asset ? fieldsOf(view.asset, tools) : []
     const shapeField = fields.find((field) => field.type === "shape")?.field
@@ -243,7 +240,7 @@ export function PromptRewriteField({
       ...(model ? { model } : {}),
       field: place,
       prompt: inputPrompt,
-      mode,
+      mode: "auto",
       ...(aspectRatio ? { aspect_ratio: aspectRatio } : {}),
       include_images: true,
     }
@@ -254,16 +251,13 @@ export function PromptRewriteField({
     rewriteStore.stopRewrite(projectId, nodeId, place, createTargetAdapter())
   }
 
-  const startAccordionRewrite = async (source: "original" | "enhanced") => {
+  const startAccordionRewrite = async () => {
     if (streaming || !accordionEnabled) return
-    const inputPrompt = source === "original" ? value : enhancedPrompt
-    if (!projectId || !inputPrompt.trim()) return
+    if (!projectId || !value.trim()) return
 
     // Flush any pending typing step before starting the rewrite so CRDT Undo cleanly separates typing from Rewrite.
-    if (source === "original") boundRef.current.onSave()
-    else void store.save(name)
+    boundRef.current.onSave()
 
-    const mode = source === "original" ? "auto" : "polish"
     const hadPriorEntry = hasAnyEnhanced(savedEntry)
     await rewriteStore.startAccordionRewrite({
       projectId,
@@ -272,7 +266,7 @@ export function PromptRewriteField({
       modelKey,
       hadPriorEntry,
       client,
-      request: buildRewriteRequest(inputPrompt, mode),
+      request: buildRewriteRequest(value),
       target: createTargetAdapter(),
     })
   }
@@ -344,7 +338,7 @@ export function PromptRewriteField({
     event.preventDefault()
     event.stopPropagation()
     if (accordionEnabled) {
-      void startAccordionRewrite("original")
+      void startAccordionRewrite()
     } else if (!autoTool) {
       void startInlineRewrite()
     }
@@ -367,7 +361,7 @@ export function PromptRewriteField({
       place,
       original,
       client,
-      request: buildRewriteRequest(original, "auto"),
+      request: buildRewriteRequest(original),
       target: createTargetAdapter(),
     })
   }
@@ -390,7 +384,6 @@ export function PromptRewriteField({
     : undefined
 
   const empty = !value.trim()
-  const profileLabel = done ? done.profile_label || done.profile : ""
   const displayedEnhancedPrompt = streaming && streamPreview !== null ? streamPreview.prompt : enhancedPrompt
   const displayedEnhancedNegative = streaming && streamPreview !== null ? streamPreview.negative_prompt : enhancedNegative
   const displayedEntry =
@@ -400,7 +393,6 @@ export function PromptRewriteField({
           ...(streamPreview.negative_prompt ? { negative_prompt: streamPreview.negative_prompt } : {}),
         }
       : savedEntry
-  const usingOriginalHint = accordionEnabled && showUsingOriginalHint(viewMode, savedEntry, value, streaming)
 
   if (autoTool) {
     return (
@@ -516,40 +508,22 @@ export function PromptRewriteField({
                 Stop
               </button>
             ) : (
-              <>
-                <button
-                  type="button"
-                  className="prompt-rewrite-btn canvas-control"
-                  disabled={empty || !store.projectId}
-                  aria-label={`Regenerate enhanced ${label} from original`}
-                  title={
-                    empty
-                      ? "Write an original prompt first to regenerate"
-                      : "Regenerate enhanced prompt from original (Cmd/Ctrl+Shift+E)"
-                  }
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => void startAccordionRewrite("original")}
-                >
-                  <Icon name="orbit" />
-                  Regenerate
-                </button>
-                <button
-                  type="button"
-                  className="prompt-rewrite-btn canvas-control"
-                  disabled={!enhancedPrompt.trim() || !store.projectId}
-                  aria-label={`Polish enhanced ${label}`}
-                  title={
-                    !enhancedPrompt.trim()
-                      ? "Write or generate an enhanced prompt first"
-                      : "Polish current enhanced prompt"
-                  }
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => void startAccordionRewrite("enhanced")}
-                >
-                  <Icon name="touch" />
-                  Polish
-                </button>
-              </>
+              <button
+                type="button"
+                className="prompt-rewrite-btn canvas-control"
+                disabled={empty || !store.projectId}
+                aria-label={`Regenerate enhanced ${label} from original`}
+                title={
+                  empty
+                    ? "Write an original prompt first to regenerate"
+                    : "Regenerate enhanced prompt from original (Cmd/Ctrl+Shift+E)"
+                }
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => void startAccordionRewrite()}
+              >
+                <Icon name="orbit" />
+                Regenerate
+              </button>
             )}
             <button
               type="button"
@@ -565,11 +539,6 @@ export function PromptRewriteField({
             {streaming && (
               <span className="prompt-rewrite-status" role="status">
                 Rewriting…
-              </span>
-            )}
-            {!streaming && profileLabel && (
-              <span className="prompt-rewrite-pill" title={done?.profile || profileLabel}>
-                Rewritten with {profileLabel}
               </span>
             )}
             {!streaming && done && done.warnings.length > 0 && (
@@ -616,45 +585,22 @@ export function PromptRewriteField({
             onUserSave: onSave,
             onUserSubmit,
           })}
-          {usingOriginalHint && (
-            <div
-              className="prompt-original-hint prompt-original-hint-block"
-              role="status"
-              title="Enhanced prompt is blank — the original prompt will run on Render"
-            >
-              Using original prompt
-            </div>
-          )}
-          {((empty && onInsertExample) || error) && (
+          {error && (
             <div className="prompt-rewrite-bar canvas-control" role="group" aria-label={`${label} rewrite controls`}>
-              {empty && onInsertExample && (
+              <span className="prompt-rewrite-error" role="alert">
+                <span>{error}</span>
                 <button
                   type="button"
-                  className="prompt-rewrite-btn prompt-example-btn canvas-control"
-                  aria-label={`Insert example for ${label}`}
-                  title="Insert an example prompt"
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={onInsertExample}
-                >
-                  Insert example
-                </button>
-              )}
-              {error && (
-                <span className="prompt-rewrite-error" role="alert">
-                  <span>{error}</span>
-                  <button
-                    type="button"
-                    className="prompt-rewrite-dismiss canvas-control"
-                    aria-label="Dismiss rewrite error"
-                    title="Dismiss"
-                    onClick={() => {
+                  className="prompt-rewrite-dismiss canvas-control"
+                  aria-label="Dismiss rewrite error"
+                  title="Dismiss"
+                  onClick={() => {
                     if (projectId) rewriteStore.clearError(projectId, nodeId, place)
                   }}
-                  >
-                    <Icon name="close" />
-                  </button>
-                </span>
-              )}
+                >
+                  <Icon name="close" />
+                </button>
+              </span>
             </div>
           )}
           <div className="prompt-accordion-bar prompt-accordion-bottom canvas-control">
@@ -714,7 +660,7 @@ export function PromptRewriteField({
                     onMouseDown={(event) => event.preventDefault()}
                     onClick={(event) => {
                       event.stopPropagation()
-                      void startAccordionRewrite("original")
+                      void startAccordionRewrite()
                     }}
                   >
                     Regenerate
@@ -784,32 +730,11 @@ export function PromptRewriteField({
                   : "Rewrite prompt for this tool (Cmd/Ctrl+Shift+E)"
               }
               onMouseDown={(event) => event.preventDefault()}
-              onClick={() => void startAccordionRewrite("original")}
+              onClick={() => void startAccordionRewrite()}
             >
               <Icon name="touch" />
               Rewrite
             </button>
-          )}
-          {!streaming && empty && onInsertExample && (
-            <button
-              type="button"
-              className="prompt-rewrite-btn prompt-example-btn canvas-control"
-              aria-label={`Insert example for ${label}`}
-              title="Insert an example prompt"
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={onInsertExample}
-            >
-              Insert example
-            </button>
-          )}
-          {usingOriginalHint && (
-            <span
-              className="prompt-original-hint"
-              role="status"
-              title="No enhanced prompt for this model — the original prompt will run on Render"
-            >
-              Using original prompt
-            </span>
           )}
           {error && (
             <span className="prompt-rewrite-error" role="alert">
@@ -873,18 +798,6 @@ export function PromptRewriteField({
             Rewrite
           </button>
         )}
-        {!streaming && empty && onInsertExample && (
-          <button
-            type="button"
-            className="prompt-rewrite-btn prompt-example-btn canvas-control"
-            aria-label={`Insert example for ${label}`}
-            title="Insert an example prompt"
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={onInsertExample}
-          >
-            Insert example
-          </button>
-        )}
         {!streaming && preRewrite !== null && (
           <button
             type="button"
@@ -901,11 +814,6 @@ export function PromptRewriteField({
         {streaming && (
           <span className="prompt-rewrite-status" role="status">
             Rewriting…
-          </span>
-        )}
-        {!streaming && profileLabel && (
-          <span className="prompt-rewrite-pill" title={done?.profile || profileLabel}>
-            Rewritten with {profileLabel}
           </span>
         )}
         {!streaming && done && done.warnings.length > 0 && (

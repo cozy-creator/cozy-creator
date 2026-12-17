@@ -186,3 +186,48 @@ test("runCancelTarget, operationCancelTargets, and isTargetCanceling resolve can
   assert.equal(isTargetCanceling(target, confirmedDoing, new Set()), true)
 })
 
+test("runName and workWords label standalone qwen4/ask prompt rewrites cleanly on the machine", async () => {
+  const { runName, doingOf } = await loadTs("panels/machines/activity.ts")
+  const { workWords } = await loadTs("panels/runs/words.ts")
+
+  const rewriteRun = {
+    id: "run-rewrite-9",
+    project_id: "proj-1",
+    number: 9,
+    name: "FIR-9",
+    kind: "call",
+    status: "in_progress",
+    machine_state: "running",
+    started_at_ms: 10_000,
+    cancel_requested: false,
+    target: "_/qwen4/ask",
+    created_at_ms: 9_000,
+    output: [],
+  }
+
+  assert.equal(runName(rewriteRun, new Map()), "Prompt rewrite")
+  assert.equal(runName(rewriteRun, new Map([[9, "hero-shot"]])), "hero-shot")
+  assert.equal(workWords(rewriteRun, 14_000), "Running · 4s")
+  assert.equal(
+    workWords({ ...rewriteRun, progress: { stage: "answering", completed: 0, total: 0, bytes_done: 0, bytes_total: 0, step_ms: 0, step_steady_ms: 0, at_ms: 11_000 } }, 14_000),
+    "Writing · 4s",
+  )
+
+  const machine = {
+    name: "h100-pod",
+    kind: "rental",
+    state: "ready",
+    running: 1,
+    queued: 0,
+    status: {
+      runs: [{ id: "run-rewrite-9", state: "running", waiting: "", run: rewriteRun, locked: false }],
+      activity: [],
+      others: [],
+    },
+  }
+  const doing = doingOf(machine, "proj-1", false)
+  assert.equal(doing.length, 1)
+  assert.equal(doing[0].kind, "run")
+  assert.equal(doing[0].run.id, "run-rewrite-9")
+})
+

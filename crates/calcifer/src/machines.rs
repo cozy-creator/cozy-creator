@@ -1520,11 +1520,15 @@ impl Machines {
             let listed: HashSet<String> = held.iter().map(|run| crate::store::calcifer_id(&run.id).to_owned()).collect();
             status.runs = held.into_iter().filter_map(|run| self.held(run, projects)).collect();
             let mut waiters = vec![];
-            // A project's runs execute in its own engine: listed from its journal, as the machine holds them (cl-811).
+            // A project's runs execute in its own engine (or wait to be sent): listed from its journal, as the machine holds them (cl-811).
             for project_run in self.calcifer.project_runs_on(&row.name).into_iter().filter(|run| !listed.contains(run.id.as_str())) {
+                let default_state = match project_run.state {
+                    crate::store::State::Accepted => "running",
+                    _ => "queued",
+                };
                 // A locked project's (cl-1130): its state there, nothing of its project's.
                 if crate::project::vault::hidden(&project_run.out_dir) {
-                    status.runs.push(wire::LiveRun::locked(project_run.machine_state.clone().unwrap_or_else(|| "running".into())));
+                    status.runs.push(wire::LiveRun::locked(project_run.machine_state.clone().unwrap_or_else(|| default_state.into())));
                     continue;
                 }
                 let Ok(run) = self.calcifer.record(&project_run) else { continue };
@@ -1540,7 +1544,7 @@ impl Machines {
                 let outside = outside(&project_run, projects);
                 status.runs.push(wire::LiveRun {
                     id: project_run.id.to_string(),
-                    state: run.machine_state.clone().unwrap_or_else(|| "running".into()),
+                    state: run.machine_state.clone().unwrap_or_else(|| default_state.into()),
                     waiting: if outside { String::new() } else { run.waiting.clone().unwrap_or_default() },
                     run: Some(if outside { run.outsider() } else { run }),
                     locked: false,
@@ -1640,6 +1644,9 @@ impl Machines {
     fn held(&self, run:v1::RunState, projects:&[String])->Option<wire::LiveRun> {
         // A run sent again (cl-935) is `<id>~<attempt>` there.
         let row=self.calcifer.active_run(crate::store::calcifer_id(&run.id))?;
+        if row.state == crate::store::State::Settled {
+            return None;
+        }
         // A locked project's (cl-1130): its state there, nothing of its project's.
         if crate::project::vault::hidden(&row.out_dir) { return Some(wire::LiveRun::locked(run.state)); }
         if outside(&row, projects) {

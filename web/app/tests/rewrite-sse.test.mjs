@@ -199,6 +199,54 @@ test("consumeRewriteStream aborts cleanly mid-stream via AbortSignal", async () 
   assert.deepEqual(deltas, ["first"])
 })
 
+test("consumeRewriteStream resolves immediately on done or error without waiting for HTTP EOF", async () => {
+  const encoder = new TextEncoder()
+  let doneCanceled = false
+  const openAfterDone = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode('event: delta\ndata: {"delta":"Crisp shot"}\n\n'))
+      controller.enqueue(
+        encoder.encode(
+          'event: done\ndata: {"text":"Crisp shot","prompt":"Crisp shot","profile":"qwen-image-2","profile_label":"Qwen-Image 2.1","warnings":[]}\n\n',
+        ),
+      )
+      // Deliberately do NOT call controller.close() — simulates keep-alive / lingering HTTP stream.
+    },
+    cancel() {
+      doneCanceled = true
+    },
+  })
+
+  let donePayload = null
+  const result = await consumeRewriteStream(openAfterDone, {
+    onDone: (d) => {
+      donePayload = d
+    },
+  })
+  assert.equal(doneCanceled, true, "reader must be canceled immediately after done")
+  assert.equal(result?.text, "Crisp shot")
+  assert.deepEqual(donePayload, result)
+
+  let errCanceled = false
+  const openAfterError = new ReadableStream({
+    start(controller) {
+      controller.enqueue(
+        encoder.encode('event: error\ndata: {"code":"vlm_failed","message":"Backend failed"}\n\n'),
+      )
+    },
+    cancel() {
+      errCanceled = true
+    },
+  })
+  const errors = []
+  const errResult = await consumeRewriteStream(openAfterError, {
+    onError: (e) => errors.push(e),
+  })
+  assert.equal(errCanceled, true, "reader must be canceled immediately after error")
+  assert.equal(errResult, null)
+  assert.deepEqual(errors, [{ code: "vlm_failed", message: "Backend failed" }])
+})
+
 test("Client.rewritePromptStream and Client.captionAsset wire exact Calcifer routes and surface refusals", async () => {
   const encoder = new TextEncoder()
   const calls = []

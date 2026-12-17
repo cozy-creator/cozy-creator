@@ -21,7 +21,7 @@ import { Answer, Thumb, useWords } from "./Media"
 import { partitionAssetEditFields } from "./megapixelsBar"
 import { MentionText } from "./MentionText"
 import { PromptRewriteField } from "./PromptRewriteBar"
-import { promptPlaceholder, promptStarter } from "./promptTemplates"
+import { promptPlaceholder } from "./promptTemplates"
 import { effectivePromptText, toolSupportsNegativePrompt } from "./enhancedPrompts"
 import { enhancedModelKey, isRewritablePromptField } from "./rewrite"
 import { angleOf, baseOf, degrees, FPS, framesIn, rangeOf, ranged, timecode } from "./ranges"
@@ -107,9 +107,6 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
   const inFrame = sections || Boolean(framed)
   const value = said(bound.value)
   const placeholder = promptPlaceholder(view.asset?.tool, place, field.placeholder) ?? (named ? "" : undefined)
-  const starter = promptStarter(view.asset?.tool, place)
-  const canInsertExample = Boolean(starter && !value.trim())
-  const insertExample = starter ? () => bound.write(starter) : undefined
   const missing = view.asset?.missing ?? []
   const allFields = view.asset ? fieldsOf(view.asset, tools) : []
   const mainField = place === field.field && view.asset ? mainText(allFields)?.field : undefined
@@ -130,7 +127,6 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
       onDraft={bound.draft}
       onSave={bound.save}
       onSubmit={submit}
-      onInsertExample={canInsertExample ? insertExample : undefined}
     >
       {({ editorKey, value: activeValue, label: activeLabel, placeholder: activePlaceholder, onUserDraft, onUserSave, onUserSubmit }) => (
         <MentionText
@@ -150,37 +146,6 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
         />
       )}
     </PromptRewriteField>
-  ) : starter && insertExample ? (
-    <div className={`prompt-field ${Boolean(framed) && !sections ? "framed" : ""}`}>
-      <MentionText
-        asset={name}
-        place={place}
-        field={field}
-        value={value}
-        label={label}
-        placeholder={placeholder}
-        missing={missing}
-        focus={focus}
-        thumbs={!inFrame}
-        onDraft={bound.draft}
-        onSave={bound.save}
-        onSubmit={submit}
-      />
-      {canInsertExample && (
-        <div className="prompt-rewrite-bar canvas-control">
-          <button
-            type="button"
-            className="prompt-rewrite-btn prompt-example-btn canvas-control"
-            aria-label={`Insert example for ${label}`}
-            title="Insert an example prompt"
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={insertExample}
-          >
-            Insert example
-          </button>
-        </div>
-      )}
-    </div>
   ) : (
     <MentionText
       asset={name}

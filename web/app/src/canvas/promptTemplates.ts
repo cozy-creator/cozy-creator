@@ -49,23 +49,10 @@ const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
     },
     blankOnly: ["soundscape", "music"],
     placeholders: {
-      summary: [
-        "subject_definitions:",
-        "<asset> is the character shown in <Picture 1>.",
-        "summary:",
-        "[reference generation] One-sentence overview of the target shot and how each <asset> is used.",
-        "retention_analysis:",
-        "<asset>: fully_preserved - keep the subject's identity and look; place them in the new scene and motion.",
-        "(Optional: leave blank for plain text-to-video, or omit subject_definitions/retention_analysis to let Cozy auto-fill them from <asset> mentions.)",
-      ].join("\n"),
-      "beats.description": [
-        "[Shot 1] Style, initial composition, subjects, action, and camera motion (e.g. pushes in with small amplitude at slow speed). Speaker (S1) says: <d>[English] verbatim dialogue.</d>",
-        "[Shot 2] At 00:05.000, the camera cuts to ... (use <scenetrans> across cuts, <cutoff> if truncated, \"quoted text\" for visible signs)",
-      ].join("\n"),
-      soundscape:
-        "1–4 sentences of ambient sound, physical action sounds, and non-verbal human sounds across the video (no dialogue or music; leave blank for N/A).",
-      music:
-        "1–3 sentences of audience-only background music: instrumentation, tempo, rhythm, and dynamics (no abstract mood words; leave blank for N/A).",
+      summary: "Optional scene summary or character references…",
+      "beats.description": "Describe shots, action, camera motion, and dialogue…",
+      soundscape: "Ambient and action sounds (optional)…",
+      music: "Background music (optional)…",
     },
   },
   "minimax-h3/edit": {
@@ -86,19 +73,8 @@ const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
       ],
     },
     placeholders: {
-      summary: [
-        "subject_definitions:",
-        "<asset> is the character shown in <Picture 1>.",
-        "summary:",
-        "[video editing + reference generation] Summarize what changes over the guide plate, what stays preserved, and how each <asset> is used (or [video editing] for plate-only edits with no image refs).",
-        "retention_analysis:",
-        "<asset>: fully_preserved - keep the subject's identity and look while following the guide plate's motion and framing.",
-        "(Optional: omit subject_definitions/retention_analysis to let Cozy auto-fill them from <asset> mentions.)",
-      ].join("\n"),
-      "beats.description": [
-        "[Shot 1] Describe visual style, visible changes over the plate, preserved elements, and synchronized sound.",
-        "At 00:05.000, continuous timed change (or [Shot 2] At 00:05.000, the shot cuts to ...; speaker (S1) says: <d>[English] verbatim dialogue.</d>)",
-      ].join("\n"),
+      summary: "Describe what changes and what stays the same…",
+      "beats.description": "Describe the edit over time…",
     },
   },
   "minimax-h3-image/generate": {
@@ -109,10 +85,7 @@ const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
         "A naturalistic photograph of a woman potter seated at a pottery wheel in a sunlit workshop, viewed from her left side at hand level. A medium composition frames her profile, shoulders, forearms, hands, and the complete bowl centered on the wheel head. She leans slightly forward and looks down as her left hand supports the outer wall while the fingertips of her right hand shape the inner rim, wet slip catching fine concentric ridges in the clay. Soft sunlight enters from a side window, highlighting the moisture on the clay and casting gentle shadows beneath her wrists, while a worn wooden workbench and shelves recede out of focus behind her. Warm earth tones, natural skin texture, and subtle workshop wear. The image contains no text, letters, or numbers.",
     },
     placeholders: {
-      instructions: [
-        "T2I: State what the image is, layout/viewpoint, subjects and physical action, then concrete materials, lighting, and exact \"quoted text\" (or \"The image contains no text, letters, or numbers.\").",
-        "Edit with <asset> references: Define each <Subject 1> from <asset>, start with \"The target image...\", state what is fully/partially preserved, then describe the changed details.",
-      ].join("\n"),
+      instructions: "Describe what to generate…",
     },
   },
   "fibo-2/image": {
@@ -126,13 +99,7 @@ const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
       ].join("\n"),
     },
     placeholders: {
-      instructions: [
-        "{",
-        '  "short_description": "Scene overview (or type plain text to let Fibo upsample it)",',
-        '  "lighting": { "conditions": "soft natural daylight" },',
-        '  "style_medium": "photograph"',
-        "}",
-      ].join("\n"),
+      instructions: "Describe what to generate (or paste Fibo JSON)…",
     },
   },
   "hy-nomas/generate": {
@@ -146,13 +113,7 @@ const PROMPT_TEMPLATES: Record<string, PromptTemplateSpec> = {
       ].join("\n"),
     },
     placeholders: {
-      prompt: [
-        "{",
-        '  "Style": "cinematic 35mm",',
-        '  "perspective_view": "first-person",',
-        '  "visual_description_long": "Scene description (or plain text, auto-wrapped into JSON)"',
-        "}",
-      ].join("\n"),
+      prompt: "Describe what to generate…",
     },
   },
 }

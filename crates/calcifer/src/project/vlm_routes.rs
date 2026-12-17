@@ -634,7 +634,7 @@ fn rewrite_sse_response(
     keep_alive_interval: Duration,
 ) -> Response {
     struct SseState {
-        inner: futures_util::stream::BoxStream<'static, Result<String, Error>>,
+        inner: Option<futures_util::stream::BoxStream<'static, Result<String, Error>>>,
         original_prompt: String,
         profile_id: &'static str,
         profile_label: &'static str,
@@ -647,7 +647,7 @@ fn rewrite_sse_response(
     }
 
     let state = SseState {
-        inner: vlm_stream,
+        inner: Some(vlm_stream),
         original_prompt,
         profile_id: profile.id,
         profile_label: profile.label,
@@ -667,7 +667,11 @@ fn rewrite_sse_response(
             if st.finished {
                 return None;
             }
-            match st.inner.next().await {
+            let next = match st.inner.as_mut() {
+                Some(inner) => inner.next().await,
+                None => None,
+            };
+            match next {
                 Some(Ok(delta)) => {
                     st.accumulated.push_str(&delta);
                     for chunk in st.parser.push(&delta) {
@@ -675,6 +679,7 @@ fn rewrite_sse_response(
                     }
                 }
                 Some(Err(err)) => {
+                    st.inner = None;
                     st.finished = true;
                     let data = json!({
                         "code": err.code,
@@ -685,6 +690,7 @@ fn rewrite_sse_response(
                         .push_back(sse::Event::default().event("error").data(data));
                 }
                 None => {
+                    st.inner = None;
                     st.finished = true;
                     for chunk in st.parser.finish() {
                         st.pending_events.push_back(sse_delta_event(chunk));
