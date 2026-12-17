@@ -492,6 +492,18 @@ impl ImageInputSource {
         Ok(())
     }
 
+    /// Lightweight header-only dimension probe returning displayed `(width, height)` without
+    /// decoding full pixels (`cr-357`).
+    pub fn probe_dimensions(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::InlineRgb { width, height, .. } | Self::InlineRgba { width, height, .. } => {
+                (*width > 0 && *height > 0).then_some((*width, *height))
+            }
+            Self::Staged(path) => strassen_media::probe_file(path).map(|h| (h.width, h.height)),
+            Self::Ref { .. } => None,
+        }
+    }
+
     /// Decode to `(width, height, rgba8)` bytes.
     pub fn decode_rgba(&self) -> Result<(u32, u32, Vec<u8>)> {
         match self {

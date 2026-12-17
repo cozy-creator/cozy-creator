@@ -166,6 +166,8 @@ pub(crate) struct Engine {
     /// Each running run's text outputs so far (xs-209), by (output, item), dropped at its end:
     /// what its followers are told as `response.output_text.delta`.
     texts: Mutex<HashMap<String, BTreeMap<(String, u32), String>>>,
+    /// Per-run cooperative stop signals for in-flight on-demand `model_need` fetches (`cr-358`).
+    run_stops: Mutex<HashMap<String, Cancel>>,
 }
 
 /// One run's preparation, registered while it lasts: its cancel stops `stop`, which ends the
@@ -369,6 +371,7 @@ impl Engine {
             faults: Mutex::new(HashMap::new()),
             previews: Mutex::new(HashMap::new()),
             texts: Mutex::new(HashMap::new()),
+            run_stops: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -548,6 +551,7 @@ impl Engine {
         let active = self.read_journal(|j| j.private_active_ids(project_id))?;
         let mut stopped = 0;
         for id in &active {
+            self.cancel_run_stop(id);
             let stop = self.active.lock().unwrap().get(id).cloned();
             if let Some(stop) = stop {
                 stopped += usize::from(stop().is_ok());
@@ -564,6 +568,7 @@ impl Engine {
         for id in &active {
             self.progress.lock().remove(id);
             self.active.lock().unwrap().remove(id);
+            self.run_stops.lock().unwrap().remove(id);
         }
         self.private_roots.lock().unwrap().remove(project_id);
         crate::private_io::forget(project_id);
@@ -1243,6 +1248,7 @@ impl Engine {
                     drop(progress);
                     engine.previews.lock().unwrap().remove(&thread_id);
                     engine.texts.lock().unwrap().remove(&thread_id);
+                    engine.run_stops.lock().unwrap().remove(&thread_id);
                     engine.owned.lock().remove(&thread_id);
                     engine.notify_activity();
                 });
@@ -1295,7 +1301,35 @@ impl Engine {
         Ok(record)
     }
 
+    /// Return a cooperative [`Cancel`] (`Stop`) for run `id` that triggers immediately if the run
+    /// is already cancelled/faulted or whenever `cancel` / `cancel_run` / `fault` fires (`cr-358`).
+    pub(crate) fn run_stop(&self, id: &str) -> Cancel {
+        let stop = self
+            .run_stops
+            .lock()
+            .unwrap()
+            .entry(id.to_owned())
+            .or_default()
+            .clone();
+        let already_cancelled = self
+            .get(id)
+            .ok()
+            .is_some_and(|r| r.cancel_actor.is_some() || r.state == State::Canceled)
+            || self.faults.lock().unwrap().contains_key(id);
+        if already_cancelled {
+            stop.cancel();
+        }
+        stop
+    }
+
+    fn cancel_run_stop(&self, id: &str) {
+        if let Some(stop) = self.run_stops.lock().unwrap().get(id).cloned() {
+            stop.cancel();
+        }
+    }
+
     fn deliver_cancellation(&self, record: &Execution) {
+        self.cancel_run_stop(&record.id);
         self.notify_activity();
         if record.state.terminal() {
             return;
@@ -1674,6 +1708,7 @@ impl Engine {
     /// A driver fault on a GPU run `id` holds: it fails with `failure` at once, its executor killed.
     pub(crate) fn fault(&self, id: &str, failure: crate::journal::Failure) {
         self.faults.lock().unwrap().insert(id.into(), failure);
+        self.cancel_run_stop(id);
         let stop = self.active.lock().unwrap().get(id).cloned();
         if let Some(stop) = stop {
             let _ = stop();
@@ -1719,6 +1754,11 @@ impl Engine {
         }
         if record.state.terminal() {
             progress.remove(id);
+            if let Some(stop) = self.run_stops.lock().unwrap().remove(id) {
+                if matches!(record.state, State::Canceled | State::Failed) {
+                    stop.cancel();
+                }
+            }
         }
         drop(progress);
         crate::held_models::changed();

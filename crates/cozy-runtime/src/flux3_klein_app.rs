@@ -1313,33 +1313,17 @@ pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
         Ok(shared_vae)
     };
 
-    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
-    if let Some(ev_dev) = evicted_device {
-        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-    }
-    let mut warm = match cached {
-        Some(WarmRunner::Flux3Klein(mut runner)) => {
-            if !runner.pipeline.has_vae() {
-                let shared_vae = get_or_load_shared_vae()?;
-                runner
-                    .pipeline
-                    .set_shared_vae(shared_vae.vae, shared_vae.engine);
-            }
-            if runner.active_adapters != requested_adapters {
-                let t_swap = Instant::now();
-                let lora_set =
-                    crate::lora_slots::load_transformer_lora_set("FLUX.3 Klein", lora_slots)?;
-                runner.pipeline.set_loras(lora_set);
-                runner.active_adapters = requested_adapters.clone();
-                tracing::info!(
-                    lora_slots = lora_slots.len(),
-                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                    "FLUX.3 Klein hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
-                );
-            }
-            *runner
-        }
-        _ => {
+    let mut lease = warm_cache.acquire_typed_lease(
+        warm_key,
+        |r| match r {
+            WarmRunner::Flux3Klein(b) => Ok(*b),
+            other => Err(other),
+        },
+        |u| WarmRunner::Flux3Klein(Box::new(u)),
+        |ev_dev| {
+            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+        },
+        || -> Result<WarmFlux3KleinRunner> {
             let engine = Engine::cuda(
                 EngineConfig::new()
                     .with_device(device)
@@ -1370,34 +1354,53 @@ pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
             let pipeline = Flux3KleinPipeline::new(Arc::clone(&engine), transformer, true)
                 .with_shared_vae(shared_vae.vae, shared_vae.engine)
                 .with_loras(lora_set);
-            WarmFlux3KleinRunner {
+            Ok(WarmFlux3KleinRunner {
                 pipeline,
-                active_adapters: requested_adapters,
+                active_adapters: requested_adapters.clone(),
                 engine,
-            }
-        }
-    };
+            })
+        },
+    )?;
+    if !lease.pipeline.has_vae() {
+        let shared_vae = get_or_load_shared_vae()?;
+        lease
+            .pipeline
+            .set_shared_vae(shared_vae.vae, shared_vae.engine);
+    }
+    if lease.active_adapters != requested_adapters {
+        let t_swap = Instant::now();
+        let lora_set =
+            crate::lora_slots::load_transformer_lora_set("FLUX.3 Klein", lora_slots)?;
+        lease.pipeline.set_loras(lora_set);
+        lease.active_adapters = requested_adapters.clone();
+        tracing::info!(
+            lora_slots = lora_slots.len(),
+            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+            "FLUX.3 Klein hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+        );
+    }
 
-    // Register the active engine while held out of `warm_cache` so `ensure_vram_for_llm_load` and
+    // Register the active engine while leased so `ensure_vram_for_llm_load` and
     // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
     let _incoming_engine_guard =
-        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
+        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&lease.engine)));
 
-    let res = execute_flux3_klein_with_pipeline(
-        request_id,
-        Arc::clone(&warm.engine),
-        &mut warm.pipeline,
-        params,
-        extras,
-        llm_cfg,
-        expander_slot,
-        llm_cache,
-        cancel_flag,
-        writer,
-    );
-    if res.is_ok() {
-        warm_cache.insert(warm_key, WarmRunner::Flux3Klein(Box::new(warm)));
-    }
+    let res = {
+        let warm = &mut *lease;
+        execute_flux3_klein_with_pipeline(
+            request_id,
+            Arc::clone(&warm.engine),
+            &mut warm.pipeline,
+            params,
+            extras,
+            llm_cfg,
+            expander_slot,
+            llm_cache,
+            cancel_flag,
+            writer,
+        )
+    };
+    lease.finish_result(&res);
     res
 }
 
@@ -1500,6 +1503,7 @@ mod tests {
             num_images: 1,
             turbo: true,
             aspect_ratio: None,
+            adjustments: Vec::new(),
         };
         let mut sink = Vec::new();
         let (images, rewritten, cancelled, _peak) = execute_flux3_klein_with_pipeline(

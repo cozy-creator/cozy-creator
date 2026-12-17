@@ -1239,32 +1239,17 @@ pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
         Ok(shared_vae)
     };
 
-    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
-    if let Some(ev_dev) = evicted_device {
-        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-    }
-    let mut warm = match cached {
-        Some(WarmRunner::Fibo2(mut runner)) => {
-            if !runner.pipeline.has_vae() {
-                let shared_vae = get_or_load_shared_vae()?;
-                runner
-                    .pipeline
-                    .set_shared_vae(shared_vae.vae, shared_vae.engine);
-            }
-            if runner.active_adapters != requested_adapters {
-                let t_swap = Instant::now();
-                let lora_set = load_fibo2_lora_set(lora_slots)?;
-                runner.pipeline.set_loras(lora_set);
-                runner.active_adapters = requested_adapters.clone();
-                tracing::info!(
-                    lora_slots = lora_slots.len(),
-                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                    "Fibo 2.0 hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
-                );
-            }
-            *runner
-        }
-        _ => {
+    let mut lease = warm_cache.acquire_typed_lease(
+        warm_key,
+        |r| match r {
+            WarmRunner::Fibo2(b) => Ok(*b),
+            other => Err(other),
+        },
+        |u| WarmRunner::Fibo2(Box::new(u)),
+        |ev_dev| {
+            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+        },
+        || -> Result<WarmFibo2Runner> {
             let _ = send_stage_frame(writer, request_id, &format!("loading transformer on GPU {device}"));
             let engine = Engine::cuda(
                 EngineConfig::new()
@@ -1294,22 +1279,39 @@ pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
             if let Some(lora_set) = load_fibo2_lora_set(lora_slots)? {
                 pipeline = pipeline.with_loras(lora_set);
             }
-            WarmFibo2Runner {
+            Ok(WarmFibo2Runner {
                 pipeline,
                 active_adapters: requested_adapters.clone(),
                 engine,
-            }
-        }
-    };
+            })
+        },
+    )?;
+    if !lease.pipeline.has_vae() {
+        let shared_vae = get_or_load_shared_vae()?;
+        lease
+            .pipeline
+            .set_shared_vae(shared_vae.vae, shared_vae.engine);
+    }
+    if lease.active_adapters != requested_adapters {
+        let t_swap = Instant::now();
+        let lora_set = load_fibo2_lora_set(lora_slots)?;
+        lease.pipeline.set_loras(lora_set);
+        lease.active_adapters = requested_adapters.clone();
+        tracing::info!(
+            lora_slots = lora_slots.len(),
+            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+            "Fibo 2.0 hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+        );
+    }
 
-    // Register the active engine while held out of `warm_cache` so `ensure_vram_for_llm_load` and
+    // Register the active engine while leased so `ensure_vram_for_llm_load` and
     // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
     let _incoming_engine_guard =
-        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
+        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&lease.engine)));
 
     let res = execute_fibo2_with_pipeline(
         request_id,
-        &mut warm.pipeline,
+        &mut lease.pipeline,
         params,
         extras,
         llm_cfg,
@@ -1319,10 +1321,8 @@ pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
         cancel_flag,
         writer,
     );
-    let peak_vram_bytes = warm.engine.mem_info().map_or(0, |(used, _)| used);
-    if res.is_ok() {
-        warm_cache.insert(warm_key, WarmRunner::Fibo2(Box::new(warm)));
-    }
+    let peak_vram_bytes = lease.engine.mem_info().map_or(0, |(used, _)| used);
+    lease.finish_result(&res);
     res.map(|(images, rewritten_prompt, cancelled, _)| {
         (images, rewritten_prompt, cancelled, peak_vram_bytes)
     })
@@ -1705,6 +1705,7 @@ mod tests {
             num_images: 1,
             turbo: false,
             aspect_ratio: None,
+            adjustments: Vec::new(),
         };
         let t2i_extras = Fibo2RequestExtras {
             prompt_upsampling: true,

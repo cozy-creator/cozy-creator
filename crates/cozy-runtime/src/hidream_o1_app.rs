@@ -730,14 +730,17 @@ pub(crate) fn run_hidream_o1_real_gpu_pipeline<W: Write + Send>(
         quant_policy.clone(),
     );
 
-    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
-    if let Some(ev_dev) = evicted_device {
-        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-    }
-
-    let mut warm = match cached {
-        Some(WarmRunner::HiDreamO1(runner)) => *runner,
-        _ => {
+    let mut lease = warm_cache.acquire_typed_lease(
+        warm_key,
+        |r| match r {
+            WarmRunner::HiDreamO1(b) => Ok(*b),
+            other => Err(other),
+        },
+        |u| WarmRunner::HiDreamO1(Box::new(u)),
+        |ev_dev| {
+            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+        },
+        || -> Result<WarmHiDreamO1Runner> {
             let tokenizer = load_hidream_o1_tokenizer(
                 &checkpoint,
                 cached_tokenizer,
@@ -755,22 +758,20 @@ pub(crate) fn run_hidream_o1_real_gpu_pipeline<W: Write + Send>(
                 quant_policy,
                 true,
             )?;
-            WarmHiDreamO1Runner { pipeline, engine }
-        }
-    };
+            Ok(WarmHiDreamO1Runner { pipeline, engine })
+        },
+    )?;
 
     let res = execute_hidream_o1_with_pipeline(
         request_id,
-        &mut warm.pipeline,
+        &mut lease.pipeline,
         params,
         extras,
         cancel_flag,
         writer,
     );
-    let peak_vram_bytes = warm.engine.mem_info().map_or(0, |(used, _)| used);
-    if res.is_ok() {
-        warm_cache.insert(warm_key, WarmRunner::HiDreamO1(Box::new(warm)));
-    }
+    let peak_vram_bytes = lease.engine.mem_info().map_or(0, |(used, _)| used);
+    lease.finish_result(&res);
     res.map(|(images, cancelled, _)| (images, cancelled, peak_vram_bytes))
 }
 
@@ -894,6 +895,7 @@ mod tests {
             num_images: 1,
             turbo: false,
             aspect_ratio: None,
+            adjustments: Vec::new(),
         };
         let t2i_extras = HiDreamO1RequestExtras {
             explicit_dimensions: true,

@@ -329,13 +329,17 @@ pub(crate) fn run_birefnet_real_gpu_pipeline<W: Write>(
         sidecar_path,
         quant_policy.clone(),
     );
-    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
-    if let Some(ev_dev) = evicted_device {
-        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-    }
-    let warm = match cached {
-        Some(WarmRunner::BiRefNet(runner)) => *runner,
-        _ => {
+    let mut lease = warm_cache.acquire_typed_lease(
+        warm_key,
+        |r| match r {
+            WarmRunner::BiRefNet(b) => Ok(*b),
+            other => Err(other),
+        },
+        |u| WarmRunner::BiRefNet(Box::new(u)),
+        |ev_dev| {
+            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+        },
+        || -> Result<WarmBiRefNetRunner> {
             let engine = Engine::cuda(
                 EngineConfig::new()
                     .with_device(device)
@@ -355,17 +359,22 @@ pub(crate) fn run_birefnet_real_gpu_pipeline<W: Write>(
             };
             let model = BiRefNet::from_loader(&loader, config.clone())?;
             let ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
-            WarmBiRefNetRunner {
+            Ok(WarmBiRefNetRunner {
                 _engine: engine,
                 model,
                 ctx,
-            }
-        }
-    };
-    let res = execute_birefnet_with_model(request_id, req, &warm.model, &warm.ctx, cancel_flag, writer);
-    if res.is_ok() {
-        warm_cache.insert(warm_key, WarmRunner::BiRefNet(Box::new(warm)));
-    }
+            })
+        },
+    )?;
+    let res = execute_birefnet_with_model(
+        request_id,
+        req,
+        &lease.model,
+        &lease.ctx,
+        cancel_flag,
+        writer,
+    );
+    lease.finish_result(&res);
     res
 }
 

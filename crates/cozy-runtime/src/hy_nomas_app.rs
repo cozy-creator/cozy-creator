@@ -46,8 +46,6 @@ use crate::llm_client::{
     LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache, resolve_hidden_states_cached,
 };
 use crate::media_io::{ImageInputSource, StagedInputError, StagedInputs};
-#[cfg(feature = "cuda")]
-use crate::minimax_h3_app::resize_rgb8;
 use crate::server::{
     send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
 };
@@ -81,6 +79,22 @@ pub struct HyNomasRequest {
     pub decoder: DecoderKind,
     pub kv_storage: KvStorageDtype,
     pub first_frame: Option<ImageInputSource>,
+    pub explicit_dimensions: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Resolve Hy-Nomas canvas dimensions from an optional `aspect_ratio` or `first_frame` via
+/// [`strassen_media::fit::video_canvas`] (`cr-357`).
+pub fn resolve_hy_nomas_canvas(
+    aspect: Option<(f64, f64)>,
+    first_frame: Option<(u32, u32)>,
+) -> (u32, u32) {
+    let rule = strassen_media::fit::VideoCanvasRule::new(
+        strassen_media::fit::SizeRule::new(HY_NOMAS_SPATIAL_COMPRESSION, 64, 4096),
+        HY_NOMAS_DEFAULT_WIDTH,
+        HY_NOMAS_DEFAULT_HEIGHT,
+    );
+    strassen_media::fit::video_canvas(rule, aspect, first_frame)
 }
 
 impl HyNomasRequest {
@@ -100,18 +114,71 @@ impl HyNomasRequest {
         let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, staged)?;
         let prompt = extracted_prompt.text;
 
-        let width_raw = obj
-            .get("width")
-            .and_then(Value::as_u64)
-            .map(|v| v as u32)
-            .unwrap_or(HY_NOMAS_DEFAULT_WIDTH);
-        let height_raw = obj
-            .get("height")
-            .and_then(Value::as_u64)
-            .map(|v| v as u32)
-            .unwrap_or(HY_NOMAS_DEFAULT_HEIGHT);
-        let width = snap_multiple(width_raw.max(64), HY_NOMAS_SPATIAL_COMPRESSION);
-        let height = snap_multiple(height_raw.max(64), HY_NOMAS_SPATIAL_COMPRESSION);
+        let first_frame = match obj
+            .get("first_frame")
+            .or_else(|| obj.get("image"))
+            .filter(|v| !v.is_null())
+        {
+            Some(v) => Some(ImageInputSource::from_json(v, staged, "first_frame")?),
+            None => staged
+                .get("first_frame")
+                .or_else(|| staged.get("image"))
+                .map(|p| ImageInputSource::Staged(p.to_path_buf())),
+        };
+        let first_frame_wh = first_frame.as_ref().and_then(ImageInputSource::probe_dimensions);
+
+        let aspect_ratio = match obj.get("aspect_ratio") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+            Some(Value::String(_)) => None,
+            Some(_) => return Err("`aspect_ratio` must be a string like \"16:9\"".into()),
+        };
+        let aspect_pair = match aspect_ratio.as_deref() {
+            Some(ar) => Some(
+                strassen_media::aspect::parse_aspect_pair(ar).map_err(|e| e.to_string())?,
+            ),
+            None => None,
+        };
+        let (default_w, default_h) = resolve_hy_nomas_canvas(aspect_pair, first_frame_wh);
+
+        let explicit_w = match obj.get("width").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let n = v
+                    .as_u64()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| "`width` must be a positive integer".to_owned())?;
+                Some(n)
+            }
+        };
+        let explicit_h = match obj.get("height").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let n = v
+                    .as_u64()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| "`height` must be a positive integer".to_owned())?;
+                Some(n)
+            }
+        };
+        let explicit_dimensions =
+            explicit_w.is_some() || explicit_h.is_some() || aspect_ratio.is_some();
+        let mut warnings = Vec::new();
+        let (width, height) = if explicit_w.is_some() || explicit_h.is_some() {
+            // Safe u64 clamp + snap via shared SizeRule (fixes unbounded `u64 as u32` truncation, cr-366).
+            let rule = strassen_media::fit::SizeRule::new(HY_NOMAS_SPATIAL_COMPRESSION, 64, 4096);
+            let (w, h, warn) = rule.snap_explicit_size(
+                explicit_w.unwrap_or(u64::from(default_w)),
+                explicit_h.unwrap_or(u64::from(default_h)),
+            );
+            if let Some(msg) = warn {
+                tracing::warn!(model = "hy-nomas", "{msg}");
+                warnings.push(msg);
+            }
+            (w, h)
+        } else {
+            (default_w, default_h)
+        };
 
         let fps = obj
             .get("fps")
@@ -177,18 +244,6 @@ impl HyNomasRequest {
 
         let camera = parse_camera_trajectory(obj)?;
 
-        let first_frame = match obj
-            .get("first_frame")
-            .or_else(|| obj.get("image"))
-            .filter(|v| !v.is_null())
-        {
-            Some(v) => Some(ImageInputSource::from_json(v, staged, "first_frame")?),
-            None => staged
-                .get("first_frame")
-                .or_else(|| staged.get("image"))
-                .map(|p| ImageInputSource::Staged(p.to_path_buf())),
-        };
-
         Ok(Self {
             prompt,
             width,
@@ -205,6 +260,8 @@ impl HyNomasRequest {
             decoder,
             kv_storage,
             first_frame,
+            explicit_dimensions,
+            warnings,
         })
     }
 
@@ -214,6 +271,13 @@ impl HyNomasRequest {
     ) -> std::result::Result<(), StagedInputError> {
         if let Some(ref mut ff) = self.first_frame {
             ff.resolve_inputs(staged)?;
+            if !self.explicit_dimensions
+                && let Some(wh) = ff.probe_dimensions()
+            {
+                let (w, h) = resolve_hy_nomas_canvas(None, Some(wh));
+                self.width = w;
+                self.height = h;
+            }
         }
         Ok(())
     }
@@ -612,30 +676,17 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
         quant_policy.clone(),
     );
 
-    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
-    if let Some(ev_dev) = evicted_device {
-        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-    }
-
-    let mut warm = match cached {
-        Some(WarmRunner::HyNomas(mut runner)) => {
-            if runner.active_adapters != requested_adapters {
-                let t_swap = Instant::now();
-                let lora_set =
-                    crate::lora_slots::load_transformer_lora_set("hy-nomas", lora_slots)?;
-                runner
-                    .pipeline
-                    .set_loras((!lora_set.is_empty()).then_some(lora_set));
-                runner.active_adapters = requested_adapters.clone();
-                tracing::info!(
-                    lora_slots = lora_slots.len(),
-                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                    "hy-nomas hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
-                );
-            }
-            *runner
-        }
-        _ => {
+    let mut lease = warm_cache.acquire_typed_lease(
+        warm_key,
+        |r| match r {
+            WarmRunner::HyNomas(b) => Ok(*b),
+            other => Err(other),
+        },
+        |u| WarmRunner::HyNomas(Box::new(u)),
+        |ev_dev| {
+            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+        },
+        || -> Result<WarmHyNomasRunner> {
             let engine = Engine::cuda(
                 EngineConfig::new()
                     .with_device(device)
@@ -774,14 +825,28 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
             .with_quant_policy(quant_policy)
             .with_loras((!lora_set.is_empty()).then_some(lora_set));
 
-            WarmHyNomasRunner {
+            Ok(WarmHyNomasRunner {
                 sessions: BoundedSessionPool::new(HY_NOMAS_MAX_WARM_SESSIONS),
                 pipeline,
-                active_adapters: requested_adapters,
+                active_adapters: requested_adapters.clone(),
                 engine,
-            }
-        }
-    };
+            })
+        },
+    )?;
+    if lease.active_adapters != requested_adapters {
+        let t_swap = Instant::now();
+        let lora_set = crate::lora_slots::load_transformer_lora_set("hy-nomas", lora_slots)?;
+        lease
+            .pipeline
+            .set_loras((!lora_set.is_empty()).then_some(lora_set));
+        lease.active_adapters = requested_adapters.clone();
+        tracing::info!(
+            lora_slots = lora_slots.len(),
+            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+            "hy-nomas hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+        );
+    }
+    let warm = &mut *lease;
 
     // Retrieve or create persistent multi-turn KV session for `req.session_id`.
     if req.reset_session {
@@ -824,7 +889,8 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
         && let Some(ref src) = req.first_frame
     {
         let (iw, ih, irgb) = src.decode_rgb()?;
-        let resized = resize_rgb8(&irgb, iw, ih, req.width, req.height);
+        let resized = strassen_media::fit::cover(&irgb, iw, ih, req.width, req.height)
+            .map_err(|e| Error::Media(format!("Hy-Nomas first_frame cover-crop failed: {e}")))?;
         let _ = warm.pipeline.seed_reference_image(
             &mut session,
             &resized,
@@ -858,12 +924,12 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
         .pipeline
         .generate_turn(&mut session, &turn_params, &cond, Some(&mut cb));
 
-    // Re-insert session and warm runner even on success so multi-turn KV history persists!
+    // Re-insert session so multi-turn KV history persists; the RAII `lease` returns the warm
+    // runner on Ok, Cancel, request error, and OOM automatically.
     warm.sessions.insert(req.session_id.clone(), session);
     let peak_vram_bytes = warm.engine.mem_info().map_or(0, |(used, _)| used);
-    match turn_res {
+    let final_res = match turn_res {
         Ok(res) => {
-            warm_cache.insert(warm_key, WarmRunner::HyNomas(Box::new(warm)));
             let mp4_path = work_dir.join("hy_nomas_out.mp4");
             encode_rgb_frames_to_mp4(
                 &mp4_path,
@@ -892,7 +958,6 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
             })
         }
         Err(err) if cancel_flag.load(Ordering::Acquire) => {
-            warm_cache.insert(warm_key, WarmRunner::HyNomas(Box::new(warm)));
             let _ = err;
             Ok(HyNomasOutput {
                 mp4_bytes: Vec::new(),
@@ -912,7 +977,9 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
             })
         }
         Err(err) => Err(err),
-    }
+    };
+    lease.finish_result(&final_res);
+    final_res
 }
 
 /// Spool Hy-Nomas MP4 video + canonical `result.canonical` JSON document into `invoke.spool`.
@@ -1189,5 +1256,55 @@ mod tests {
         assert_eq!(keys.len(), 1);
         let set = crate::lora_slots::load_transformer_lora_set("hy-nomas", &slots).unwrap();
         assert_eq!(set.len(), 1);
+    }
+
+    #[test]
+    fn cr357_and_cr366_hy_nomas_portrait_first_frame_and_safe_u64_size_clamping() {
+        let dir = tempfile::tempdir().unwrap();
+        let portrait_png = dir.path().join("portrait_1080x1920.png");
+        let rgb = vec![200u8; 1080 * 1920 * 3];
+        let png_bytes = strassen_media::image::encode_png_rgb(&rgb, 1080, 1920).unwrap();
+        std::fs::write(&portrait_png, png_bytes).unwrap();
+
+        let mut inputs = StagedInputs::empty();
+        inputs.insert("first_frame", portrait_png);
+
+        // 1. cr-357: 1080x1920 first_frame with no aspect_ratio resolves to 9:16 portrait canvas.
+        let req = HyNomasRequest::from_payload(
+            &json!({
+                "prompt": "a dancer spinning",
+                "first_frame": "first_frame"
+            }),
+            "generate",
+            &inputs,
+        )
+        .unwrap();
+        assert!(
+            req.height > req.width,
+            "1080x1920 first_frame with no aspect_ratio must resolve to portrait canvas, got {}x{}",
+            req.width,
+            req.height
+        );
+        assert_eq!(req.width % HY_NOMAS_SPATIAL_COMPRESSION, 0);
+        assert_eq!(req.height % HY_NOMAS_SPATIAL_COMPRESSION, 0);
+        let ratio = f64::from(req.width) / f64::from(req.height);
+        assert!((ratio - (9.0 / 16.0)).abs() < 0.03, "got {}x{}", req.width, req.height);
+
+        // 2. cr-366: huge u64 width/height clamps safely to 4096 without u32 truncation wraparound!
+        let huge = (1u64 << 32) + 128; // would truncate to 128 under `as u32`!
+        let clamped = HyNomasRequest::from_payload(
+            &json!({
+                "prompt": "wide shot",
+                "width": huge,
+                "height": 725
+            }),
+            "generate",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        assert_eq!(clamped.width, 4096);
+        // HY_NOMAS_SPATIAL_COMPRESSION is 32 -> nearest multiple to 725 is 736 (23 * 32).
+        assert_eq!(clamped.height, 736);
+        assert!(!clamped.warnings.is_empty());
     }
 }

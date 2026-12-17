@@ -592,13 +592,17 @@ pub(crate) fn run_relayvsr_real_gpu_pipeline<W: Write>(
         quant_policy.clone(),
     );
 
-    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
-    if let Some(ev_dev) = evicted_device {
-        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-    }
-    let mut warm = match cached {
-        Some(WarmRunner::RelayVsr(runner)) => *runner,
-        _ => {
+    let mut lease = warm_cache.acquire_typed_lease(
+        warm_key,
+        |r| match r {
+            WarmRunner::RelayVsr(b) => Ok(*b),
+            other => Err(other),
+        },
+        |u| WarmRunner::RelayVsr(Box::new(u)),
+        |ev_dev| {
+            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+        },
+        || -> Result<WarmRelayVsrRunner> {
             let engine = Engine::cuda(
                 EngineConfig::new()
                     .with_device(device)
@@ -637,38 +641,39 @@ pub(crate) fn run_relayvsr_real_gpu_pipeline<W: Write>(
             )?;
 
             let pipeline = RelayVsrPipeline::load(&wan_loader, &flash_loader, &cfg, DType::Bf16)?;
-            WarmRelayVsrRunner {
+            Ok(WarmRelayVsrRunner {
                 pipeline,
                 ctx: None,
                 engine,
-            }
-        }
-    };
+            })
+        },
+    )?;
 
-    let ctx = match warm.ctx.as_mut() {
-        Some(existing) => {
-            existing.set_cancel(Arc::clone(&cancel_flag));
-            existing.begin_step();
-            existing
-        }
-        None => {
-            let fresh = StepCtx::with_engine(Arc::clone(&warm.engine), 64 * 1024 * 1024)?
-                .with_cancel(Arc::clone(&cancel_flag));
-            warm.ctx.insert(fresh)
-        }
+    let res = {
+        let warm = &mut *lease;
+        let ctx = match warm.ctx.as_mut() {
+            Some(existing) => {
+                existing.set_cancel(Arc::clone(&cancel_flag));
+                existing.begin_step();
+                existing
+            }
+            None => {
+                let fresh = StepCtx::with_engine(Arc::clone(&warm.engine), 64 * 1024 * 1024)?
+                    .with_cancel(Arc::clone(&cancel_flag));
+                warm.ctx.insert(fresh)
+            }
+        };
+        execute_relayvsr_with_pipeline(
+            request_id,
+            req,
+            &mut warm.pipeline,
+            ctx,
+            work_dir,
+            &cancel_flag,
+            writer,
+        )
     };
-    let res = execute_relayvsr_with_pipeline(
-        request_id,
-        req,
-        &mut warm.pipeline,
-        ctx,
-        work_dir,
-        &cancel_flag,
-        writer,
-    );
-    if res.is_ok() {
-        warm_cache.insert(warm_key, WarmRunner::RelayVsr(Box::new(warm)));
-    }
+    lease.finish_result(&res);
     res
 }
 

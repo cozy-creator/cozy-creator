@@ -305,24 +305,6 @@ pub fn rewrite_qwen_image_2_prompt_mentions(prompt: &str, reference_keys: &[Stri
     out
 }
 
-/// Prefix applied to pure `<name>` reference-only Qwen-Image 2.1 runs (when no `<edit:name>`
-/// target is present) so Qwen3-VL frames the referenced picture(s) as subject/style references
-/// for a brand-new scene rather than an in-place background edit.
-pub const QWEN2_REFERENCE_ONLY_PREFIX: &str = "Generate a new image with a fresh composition, pose, lighting, and background using the subject/style from the referenced image(s) only (do not preserve the original background or framing): ";
-
-fn prompt_explicitly_requests_in_place_edit(prompt: &str) -> bool {
-    let lower = prompt.to_ascii_lowercase();
-    [
-        "keep the background",
-        "preserve the background",
-        "keep everything else",
-        "in-place edit",
-        "in place edit",
-    ]
-    .iter()
-    .any(|phrase| lower.contains(phrase))
-}
-
 /// Official Qwen-Image 2.1 transparency prompt prefix (`Qwen/Qwen-Image-2.1/README.md`).
 pub const QWEN2_TRANSPARENT_PROMPT_PREFIX: &str = "This is an RGBA image with transparency. ";
 
@@ -370,10 +352,10 @@ pub fn wrap_qwen_image_2_transparent_prompt(prompt: &str, transparent: bool) -> 
 /// 1. Rewrites `<key>` mentions to 1-based `<imageN>` tags.
 /// 2. Appends any non-empty cached `reference_descriptions` (`<imageN>: <desc>`) so Qwen-Image 2.1
 ///    sees character/prop metadata.
-/// 3. On pure `<name>` reference runs (`!upscale && !has_edit_target && !reference_images.is_empty()`),
-///    prepends [`QWEN2_REFERENCE_ONLY_PREFIX`] unless the prompt explicitly asks to preserve the
-///    original background.
-/// 4. When `extras.transparent == true`, wraps with Qwen-Image 2.1's official transparency wrapper.
+/// 3. When `extras.transparent == true`, wraps with Qwen-Image 2.1's official transparency wrapper.
+///
+/// Per `cm-003`, the runtime never prepends synthetic framing text to reference runs; the user's
+/// prompt reaches Qwen3-VL as written (with only `<key>` -> `<imageN>` label translation).
 pub fn format_qwen_image_2_effective_prompt(
     prompt: &str,
     extras: &QwenImage2RequestExtras,
@@ -404,14 +386,6 @@ pub fn format_qwen_image_2_effective_prompt(
                 text.push_str(&desc_lines.join("\n"));
             }
         }
-    }
-    if !extras.upscale
-        && !extras.has_edit_target
-        && !extras.reference_images.is_empty()
-        && !text.trim().is_empty()
-        && !prompt_explicitly_requests_in_place_edit(&text)
-    {
-        text = format!("{QWEN2_REFERENCE_ONLY_PREFIX}{text}");
     }
     wrap_qwen_image_2_transparent_prompt(&text, extras.transparent)
 }
@@ -1747,31 +1721,17 @@ pub(crate) fn run_qwen_image_2_real_gpu_pipeline<W: Write + Send>(
         quant_policy.clone(),
     );
 
-    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
-    if let Some(ev_dev) = evicted_device {
-        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-    }
-    let mut warm = match cached {
-        Some(WarmRunner::QwenImage2(mut runner)) => {
-            if runner.active_adapters != requested_adapters {
-                let t_swap = Instant::now();
-                let cache_hit = runner.adapter_cache.swap_on_pipeline(
-                    &mut runner.pipeline,
-                    &mut runner.active_adapters,
-                    &requested_adapters,
-                    || load_qwen_image_2_adapter_stack(adapter_slots, params.turbo),
-                )?;
-                tracing::info!(
-                    adapters = requested_adapters.len(),
-                    turbo = params.turbo,
-                    cache_hit,
-                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                    "Qwen-Image 2.1 hot-swapped runtime adapter stack on warm base runner (0 base weight reload)"
-                );
-            }
-            *runner
-        }
-        _ => {
+    let mut lease = warm_cache.acquire_typed_lease(
+        warm_key,
+        |r| match r {
+            WarmRunner::QwenImage2(b) => Ok(*b),
+            other => Err(other),
+        },
+        |u| WarmRunner::QwenImage2(Box::new(u)),
+        |ev_dev| {
+            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+        },
+        || -> Result<WarmQwenImage2Runner> {
             let engine = Engine::cuda(
                 EngineConfig::new()
                     .with_device(device)
@@ -1814,25 +1774,42 @@ pub(crate) fn run_qwen_image_2_real_gpu_pipeline<W: Write + Send>(
             let pipeline = QwenImage2Pipeline::new(Arc::clone(&engine), weights, true)
                 .with_vae(vae)
                 .with_adapters(adapters);
-            WarmQwenImage2Runner {
+            Ok(WarmQwenImage2Runner {
                 engine,
                 pipeline,
                 active_adapters: requested_adapters.clone(),
                 adapter_cache: Qwen2AdapterStackCache::new(
                     Qwen2AdapterStackCache::DEFAULT_CAPACITY,
                 ),
-            }
-        }
-    };
+            })
+        },
+    )?;
+    if lease.active_adapters != requested_adapters {
+        let t_swap = Instant::now();
+        let warm = &mut *lease;
+        let cache_hit = warm.adapter_cache.swap_on_pipeline(
+            &mut warm.pipeline,
+            &mut warm.active_adapters,
+            &requested_adapters,
+            || load_qwen_image_2_adapter_stack(adapter_slots, params.turbo),
+        )?;
+        tracing::info!(
+            adapters = requested_adapters.len(),
+            turbo = params.turbo,
+            cache_hit,
+            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+            "Qwen-Image 2.1 hot-swapped runtime adapter stack on warm base runner (0 base weight reload)"
+        );
+    }
 
-    // Register the active engine while held out of `warm_cache` so `ensure_vram_for_llm_load` and
+    // Register the active engine while leased so `ensure_vram_for_llm_load` and
     // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
     let _incoming_engine_guard =
-        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
+        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&lease.engine)));
 
     let res = execute_qwen_image_2_with_pipeline(
         request_id,
-        &mut warm.pipeline,
+        &mut lease.pipeline,
         params,
         extras,
         llm_cfg,
@@ -1841,9 +1818,7 @@ pub(crate) fn run_qwen_image_2_real_gpu_pipeline<W: Write + Send>(
         cancel_flag,
         writer,
     );
-    if res.is_ok() {
-        warm_cache.insert(warm_key, WarmRunner::QwenImage2(Box::new(warm)));
-    }
+    lease.finish_result(&res);
     res
 }
 
@@ -2051,6 +2026,7 @@ mod tests {
             num_images: 1,
             turbo: false,
             aspect_ratio: None,
+            adjustments: Vec::new(),
         };
         let extras = QwenImage2RequestExtras::default();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2144,7 +2120,9 @@ mod tests {
         let t2i = QwenImage2RequestExtras::from_payload(&serde_json::json!({}), &inputs).unwrap();
         assert!(!t2i.has_edit_target);
 
-        // 2. Plain `<name>` reference-only run -> has_edit_target == false, reference framing enabled!
+        // 2. Plain `<name>` reference-only run (`cm-003`): prompt passes through untouched
+        //    (only `<key>` -> `<imageN>` label translation + optional reference descriptions,
+        //    zero runtime-prepended framing prose).
         let ref_only = QwenImage2RequestExtras::from_payload(
             &serde_json::json!({
                 "prompt": {
@@ -2169,12 +2147,13 @@ mod tests {
             "place <hero> in a sunlit alpine meadow",
             &ref_only,
         );
-        assert!(framed.starts_with(QWEN2_REFERENCE_ONLY_PREFIX), "{framed}");
-        assert!(framed.contains("<image1> in a sunlit alpine meadow"), "{framed}");
-        assert!(framed.contains("<image1>: woman in a cobalt coat"), "{framed}");
+        assert_eq!(
+            framed,
+            "place <image1> in a sunlit alpine meadow\n\n<image1>: woman in a cobalt coat"
+        );
 
         // 3. `<edit:name>` run (`role == "edit"`) at index 1 promotes to index 0, sets
-        //    `has_edit_target == true`, and does NOT prepend reference-only scene reframing!
+        //    `has_edit_target == true`, and keeps prompt untouched except label rewrite.
         let edit_req = QwenImage2RequestExtras::from_payload(
             &serde_json::json!({
                 "prompt": {
@@ -2192,9 +2171,7 @@ mod tests {
         assert_eq!(edit_req.reference_keys, vec!["scene", "hat"]);
         let edit_prompt =
             format_qwen_image_2_effective_prompt("add <hat> onto <scene>", &edit_req);
-        assert!(!edit_prompt.starts_with(QWEN2_REFERENCE_ONLY_PREFIX), "{edit_prompt}");
-        assert!(edit_prompt.contains("add <image2> onto <image1>"), "{edit_prompt}");
-        assert!(edit_prompt.contains("<image2>: felt hat"), "{edit_prompt}");
+        assert_eq!(edit_prompt, "add <image2> onto <image1>\n\n<image2>: felt hat");
 
         // 4. Rule-2 retired-key refusal: `keep_unchanged` fails loudly even when `false` or `null`!
         for retired_val in [
@@ -2216,7 +2193,7 @@ mod tests {
         // 5. Direct JSON top-level `image` with `role: "edit"` also sets `has_edit_target == true`
         let top_img_edit = QwenImage2RequestExtras::from_payload(
             &serde_json::json!({
-                "image": { "path": "plate.png", "role": "edit" }
+                "image": { "file": "plate.png", "role": "edit" }
             }),
             &inputs,
         )

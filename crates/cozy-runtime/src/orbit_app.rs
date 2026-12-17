@@ -172,29 +172,35 @@ impl OrbitRequest {
             None => (H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT),
         };
 
-        let width = match obj.get("width").filter(|v| !v.is_null()) {
-            None => default_w,
-            Some(v) => v
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| "`width` must be a positive integer".to_owned())?,
+        let explicit_w = match obj.get("width").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| "`width` must be a positive integer".to_owned())?,
+            ),
         };
-        let height = match obj.get("height").filter(|v| !v.is_null()) {
-            None => default_h,
-            Some(v) => v
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| "`height` must be a positive integer".to_owned())?,
+        let explicit_h = match obj.get("height").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| "`height` must be a positive integer".to_owned())?,
+            ),
         };
-        if !(64..=4096).contains(&width)
-            || !(64..=4096).contains(&height)
-            || !width.is_multiple_of(H3_CANVAS_MULTIPLE)
-            || !height.is_multiple_of(H3_CANVAS_MULTIPLE)
-        {
-            return Err(format!(
-                "orbit dimensions ({width}x{height}) must be multiples of {H3_CANVAS_MULTIPLE} in 64..=4096"
-            ));
-        }
+        let (width, height) = if explicit_w.is_some() || explicit_h.is_some() {
+            let rule = strassen_media::fit::SizeRule::new(H3_CANVAS_MULTIPLE, 64, 4096);
+            let (w, h, warn) = rule.snap_explicit_size(
+                explicit_w.unwrap_or(u64::from(default_w)),
+                explicit_h.unwrap_or(u64::from(default_h)),
+            );
+            if let Some(msg) = warn {
+                tracing::warn!(model = "orbit", "{msg}");
+            }
+            (w, h)
+        } else {
+            (default_w, default_h)
+        };
 
         let seed = match obj.get("seed").filter(|v| !v.is_null()) {
             None => 42u64,

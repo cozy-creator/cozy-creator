@@ -13,40 +13,31 @@ pub mod reference;
 pub mod runner;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use strassen_components::fixture::{
-    DeterministicNormalRng, convert_bytes_to_f32, f32_to_bf16_bytes,
-};
-pub(crate) use strassen_components::fixture::deterministic_bf16_vec;
+use strassen_components::fixture::convert_bytes_to_f32;
+#[cfg(test)]
+use strassen_components::fixture::{DeterministicNormalRng, f32_to_bf16_bytes};
 pub use strassen_components::fixture::{noise_start_latent_bf16, noise_start_latent_f32_to_bf16};
 pub use strassen_components::rope::{
     flux2_grid_positions as grid_position_ids, flux2_text_positions as text_position_ids,
 };
-use strassen_components::vae::autoencoder_kl::VaeTileConfig;
 pub use strassen_components::vae::autoencoder_kl::{
     DecodedFlux2Image, EncodedReferences, Flux2Vae,
 };
-use strassen_media::image::encode_png_rgba_auto;
 use tensorfs::format::Component;
 use tensorfs::store::Checkpoint;
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use strassen::adapter::AttentionBackend;
 use strassen::ctx::StepCtx;
-use strassen::engine::Engine;
 use strassen::internal::graph::BlockGraphSpec;
 use strassen::internal::kernels::{BlockKernelOp, QuantLane};
-use strassen::model::{
-    GenerateOutput, GenerateRequest, Pipeline, ReferenceMedia, ReferenceRole, RunCallbacks,
-    TaskKind,
-};
 use strassen::internal::models::{
     BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
 use strassen::nn::{
-    self, AttnSpec, Attention, LayerNorm, Linear, LinearPrologue, RMSNorm, RopeLayout, RopeTable,
+    self, AttnSpec, Attention, LayerNorm, Linear, LinearPrologue, RMSNorm, RopeTable,
 };
 use strassen::scheduler::{FlowScheduleKind, build_schedule};
 use strassen::adapter::{
@@ -75,8 +66,12 @@ pub const FLUX2_ROPE_AXES_DIMS: [usize; 4] = [32, 32, 32, 32];
 pub const FLUX2_MAX_TEXT_TOKENS: u32 = 512;
 /// Canonical repo identifier for fal's rank-256 FLUX.2 `[dev]` Turbo LoRA.
 pub const FLUX2_TURBO_LORA_REPO: &str = "fal/flux-2-dev-turbo@0.2.0";
-/// Default denoising steps per FLUX.2 regime (`packages/flux-2/flux_2/__init__.py::_generate`).
-pub const FLUX2_DEV_DEFAULT_STEPS: usize = 50;
+/// Default denoising steps per FLUX.2 regime (cm-003 / Owner decision 2026-12-16):
+/// - FLUX.2 `[dev]` (non-turbo): 28 steps (BFL card stated quality/speed trade-off; never 50).
+/// - FLUX.2 `[dev]` Turbo (`fal/flux-2-dev-turbo@0.2.0`): 8 steps.
+/// - FLUX.2 `[klein]` 9B / 4B (step- & guidance-distilled): 4 steps.
+/// - Unshipped Klein Base (research / fine-tuning): 50 steps.
+pub const FLUX2_DEV_DEFAULT_STEPS: usize = 28;
 pub const FLUX2_TURBO_DEFAULT_STEPS: usize = 8;
 pub const FLUX2_KLEIN_BASE_DEFAULT_STEPS: usize = 50;
 pub const FLUX2_KLEIN_DISTILLED_DEFAULT_STEPS: usize = 4;
@@ -84,6 +79,7 @@ pub const FLUX2_KLEIN_DISTILLED_DEFAULT_STEPS: usize = 4;
 pub const FLUX2_DEV_DEFAULT_GUIDANCE: f32 = 4.0;
 pub const FLUX2_TURBO_DEFAULT_GUIDANCE: f32 = 2.5;
 pub const FLUX2_KLEIN_BASE_DEFAULT_GUIDANCE: f32 = 4.0;
+pub const FLUX2_KLEIN_DISTILLED_DEFAULT_GUIDANCE: f32 = 1.0;
 /// Default `upscale` start denoise level (`packages/flux-2/flux_2/__init__.py::UpscaleInput`).
 pub const FLUX2_UPSCALE_DEFAULT_DENOISE: f64 = 0.6;
 
@@ -141,6 +137,105 @@ pub enum Flux2Variant {
     Klein9B,
     Klein4B,
     Custom,
+}
+
+impl Flux2Variant {
+    /// Map the canonical variant identifier emitted by [`Flux2Model::variant_name`] back to its
+    /// declared [`Flux2Variant`] enum (used as the lookup key into [`FLUX2_AUTHOR_RECIPES`]).
+    #[inline]
+    pub fn from_variant_name(name: &str) -> Self {
+        match name {
+            "flux-2-dev" => Self::Dev,
+            "flux-2-klein-9b" => Self::Klein9B,
+            "flux-2-klein-4b" => Self::Klein4B,
+            _ => Self::Custom,
+        }
+    }
+
+    /// Whether this declared checkpoint variant is a step- & guidance-distilled FLUX.2 Klein
+    /// release (9B or 4B), which always runs its authors' 4-step schedule without a Turbo LoRA.
+    #[inline]
+    pub const fn is_distilled_klein(self) -> bool {
+        matches!(self, Self::Klein9B | Self::Klein4B)
+    }
+}
+
+/// Declarative authors' sampling recipe for a shipped FLUX.2 checkpoint (`cm-003`).
+///
+/// Keyed by the checkpoint's declared [`Flux2Variant`] (derived from its tensor/config shape,
+/// never a loose name substring):
+/// - `black-forest-labs/FLUX.2-klein-9B` & `4B`: step- and guidance-distilled to **4 steps** at
+///   guidance `1.0` (no Turbo LoRA; `turbo: false` is ignored with one warning).
+/// - `black-forest-labs/FLUX.2-dev` + `fal/flux-2-dev-turbo@0.2.0`: **8 steps** at guidance `2.5`
+///   with fal's Turbo LoRA (default whenever `turbo_lora` is available).
+/// - `black-forest-labs/FLUX.2-dev` (without Turbo LoRA or `turbo: false`): **28 steps** at
+///   guidance `4.0` (authors' card stated trade-off; never 50).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Flux2AuthorRecipe {
+    pub variant: Flux2Variant,
+    pub turbo: bool,
+    pub steps: usize,
+    pub guidance: f32,
+    pub uses_turbo_lora: bool,
+    pub source_card: &'static str,
+}
+
+/// Canonical table of FLUX.2 authors' recipes (`cm-003`, Owner decision 2026-12-16).
+pub const FLUX2_AUTHOR_RECIPES: &[Flux2AuthorRecipe] = &[
+    Flux2AuthorRecipe {
+        variant: Flux2Variant::Klein9B,
+        turbo: false,
+        steps: FLUX2_KLEIN_DISTILLED_DEFAULT_STEPS,
+        guidance: FLUX2_KLEIN_DISTILLED_DEFAULT_GUIDANCE,
+        uses_turbo_lora: false,
+        source_card: "black-forest-labs/FLUX.2-klein-9B (4-step step+guidance distilled)",
+    },
+    Flux2AuthorRecipe {
+        variant: Flux2Variant::Klein4B,
+        turbo: false,
+        steps: FLUX2_KLEIN_DISTILLED_DEFAULT_STEPS,
+        guidance: FLUX2_KLEIN_DISTILLED_DEFAULT_GUIDANCE,
+        uses_turbo_lora: false,
+        source_card: "black-forest-labs/FLUX.2-klein-4B (4-step step+guidance distilled)",
+    },
+    Flux2AuthorRecipe {
+        variant: Flux2Variant::Dev,
+        turbo: true,
+        steps: FLUX2_TURBO_DEFAULT_STEPS,
+        guidance: FLUX2_TURBO_DEFAULT_GUIDANCE,
+        uses_turbo_lora: true,
+        source_card: "fal/flux-2-dev-turbo@0.2.0 (8-step Turbo LoRA over FLUX.2 [dev])",
+    },
+    Flux2AuthorRecipe {
+        variant: Flux2Variant::Dev,
+        turbo: false,
+        steps: FLUX2_DEV_DEFAULT_STEPS,
+        guidance: FLUX2_DEV_DEFAULT_GUIDANCE,
+        uses_turbo_lora: false,
+        source_card: "black-forest-labs/FLUX.2-dev (28-step card trade-off; never 50)",
+    },
+];
+
+/// Look up the authors' sampling recipe for `variant` and requested `turbo` mode (`cm-003`).
+///
+/// Klein 9B/4B always resolve to their distilled 4-step / guidance 1.0 recipe regardless of
+/// `turbo`. FLUX.2 `[dev]` defaults to Turbo (8 steps, guidance 2.5) when `turbo == true`, else
+/// 28 steps at guidance 4.0.
+pub fn flux2_author_recipe(variant: Flux2Variant, turbo: bool) -> Flux2AuthorRecipe {
+    let lookup_variant = match variant {
+        Flux2Variant::Custom => Flux2Variant::Dev,
+        other => other,
+    };
+    let lookup_turbo = if lookup_variant.is_distilled_klein() {
+        false
+    } else {
+        turbo
+    };
+    FLUX2_AUTHOR_RECIPES
+        .iter()
+        .copied()
+        .find(|r| r.variant == lookup_variant && r.turbo == lookup_turbo)
+        .expect("FLUX2_AUTHOR_RECIPES covers all Flux2Variant/turbo combinations")
 }
 
 /// Exact structural hyperparameters of a `Flux2Transformer2DModel`.
@@ -721,17 +816,17 @@ pub enum Flux2Block {
 // FLUX.2 Regimes, Schedule Truncation, Img2Img Start Noising, & Turbo LoRA
 // ============================================================================
 
-/// The four FLUX.2 execution regimes (`packages/flux-2/flux_2/__init__.py::_generate`).
+/// The four FLUX.2 execution regimes (`cm-003` / BFL authors' cards).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Flux2Regime {
-    /// FLUX.2 `[dev]` Base: 50 steps, embedded `guidance = 4.0`, no CFG.
+    /// FLUX.2 `[dev]` Base: 28 steps (BFL card trade-off; never 50), embedded `guidance = 4.0`, no CFG.
     DevBase,
     /// FLUX.2 `[dev]` Turbo (`fal/flux-2-dev-turbo@0.2.0`): 8 `FLUX2_TURBO_SIGMAS`, embedded
     /// `guidance = 2.5`, rank-256 PEFT LoRA, no CFG.
     DevTurbo,
-    /// FLUX.2 `[klein]` Base (9B / 4B): 50 steps, CFG `uncond + guidance * (cond - uncond)`
-    /// (`guidance = 4.0`), `guidance_embeds = false`.
+    /// FLUX.2 `[klein]` Base (unshipped research checkpoint): 50 steps, CFG
+    /// `uncond + guidance * (cond - uncond)` (`guidance = 4.0`), `guidance_embeds = false`.
     KleinBase,
     /// FLUX.2 `[klein]` Distilled (9B / 4B): 4 steps, no CFG, no guidance (warns if passed).
     KleinDistilled,
@@ -1437,547 +1532,7 @@ impl Flux2Transformer {
     }
 }
 
-/// Standard [`strassen::model::Pipeline`] implementation for FLUX.2
-/// (`TextToImage`, `ImageEdit`, and `Upscale`) with wired `AutoencoderKLFlux2` encoder/decoder,
-/// multi-reference token concatenation, Klein Base CFG, and `[dev]` Turbo LoRA support.
-pub struct Flux2Pipeline {
-    engine: Arc<Engine>,
-    transformer: Flux2Transformer,
-    vae: Option<Flux2Vae>,
-    tile_config: VaeTileConfig,
-    loras: Arc<LoraSet>,
-    turbo_lora: Option<LoraAdapter>,
-    start_denoise_override: Option<f64>,
-    variant_label: String,
-    use_graphs: bool,
-    rope_axes_dims: Vec<usize>,
-}
-
-impl Flux2Pipeline {
-    pub fn new(engine: Arc<Engine>, transformer: Flux2Transformer, use_graphs: bool) -> Self {
-        let variant_label = Flux2Model::new(transformer.config.clone()).variant_name();
-        let hd = transformer.config.attention_head_dim as usize;
-        let rope_axes_dims = if hd == FLUX2_ROPE_AXES_DIMS.iter().sum::<usize>() {
-            FLUX2_ROPE_AXES_DIMS.to_vec()
-        } else {
-            let per = (hd / 4).max(2) & !1;
-            let rem = hd.saturating_sub(per * 3);
-            vec![per, per, per, rem]
-        };
-        let tile_config = VaeTileConfig::for_vram(engine.vram_budget_bytes());
-        Self {
-            engine,
-            transformer,
-            vae: None,
-            tile_config,
-            loras: LoraSet::empty_arc(),
-            turbo_lora: None,
-            start_denoise_override: None,
-            variant_label,
-            use_graphs,
-            rope_axes_dims,
-        }
-    }
-
-    /// Attach a wired `AutoencoderKLFlux2` ([`Flux2Vae`]) for encoding reference/`start` images
-    /// and tiled decoding + [`check_finite_rgb`] -> RGB8/PNG output.
-    pub fn with_vae(mut self, vae: Flux2Vae) -> Self {
-        self.vae = Some(vae);
-        self
-    }
-
-    /// Configure spatial tiling for [`VaeDecoder::decode_tiled`].
-    pub fn with_tile_config(mut self, tile_config: VaeTileConfig) -> Self {
-        self.tile_config = tile_config;
-        self
-    }
-
-    /// Attach a runtime [`LoraSet`] applied on every generation request.
-    pub fn with_loras(mut self, loras: Arc<LoraSet>) -> Self {
-        self.loras = loras;
-        self
-    }
-
-    /// Attach fal's FLUX.2 `[dev]` Turbo LoRA (`fal/flux-2-dev-turbo@0.2.0`), armed automatically
-    /// whenever `req.turbo == true`. Fails loudly if attached to a `[klein]` model.
-    pub fn with_turbo_lora(mut self, adapter: LoraAdapter) -> strassen::Result<Self> {
-        validate_turbo_lora_target(&self.transformer.config)?;
-        self.turbo_lora = Some(adapter);
-        Ok(self)
-    }
-
-    /// Override the `denoise` level (`(0, 1]`) used when a `StartFrame` is supplied.
-    pub fn with_start_denoise(mut self, denoise: f64) -> Self {
-        self.start_denoise_override = Some(denoise);
-        self
-    }
-
-    pub fn transformer(&self) -> &Flux2Transformer {
-        &self.transformer
-    }
-
-    pub fn vae(&self) -> Option<&Flux2Vae> {
-        self.vae.as_ref()
-    }
-
-    /// Execute [`Pipeline::generate`] and encode the decoded RGB8 image into PNG bytes.
-    pub fn generate_png(
-        &mut self,
-        req: &GenerateRequest,
-        cb: &mut dyn RunCallbacks,
-    ) -> strassen::Result<(GenerateOutput, Vec<u8>)> {
-        let output = self.generate(req, cb)?;
-        let img = output.images.first().ok_or_else(|| {
-            strassen::Error::Unsupported(
-                "Flux2Pipeline::generate_png requires a Flux2Vae with a decoder attached".into(),
-            )
-        })?;
-        let shape = img.shape();
-        if shape.len() != 3 || shape[2] != 4 || img.dtype() != DType::U8 {
-            return Err(strassen::Error::Config(format!(
-                "expected [H, W, 4] U8 decoded RGBA image, got shape={shape:?} dtype={}",
-                img.dtype()
-            )));
-        }
-        let ctx = StepCtx::with_engine(Arc::clone(&self.engine), 64 * 1024)?;
-        let rgba = ctx.to_host_bytes(img)?;
-        let png = encode_png_rgba_auto(&rgba, shape[1] as u32, shape[0] as u32)
-            .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
-        Ok((output, png))
-    }
-
-    fn effective_patch_px(&self) -> u32 {
-        self.vae
-            .as_ref()
-            .map_or(FLUX2_PATCH_PX, Flux2Vae::patch_px)
-    }
-
-    fn build_effective_loras(
-        &self,
-        req: &GenerateRequest,
-        regime: Flux2Regime,
-    ) -> strassen::Result<Arc<LoraSet>> {
-        let needs_turbo = matches!(regime, Flux2Regime::DevTurbo) && self.turbo_lora.is_some();
-        if !needs_turbo && req.loras.is_empty() {
-            return Ok(Arc::clone(&self.loras));
-        }
-        let mut combined = (*self.loras).clone();
-        if needs_turbo && let Some(ref turbo) = self.turbo_lora {
-            combined.push(turbo.clone());
-        }
-        for spec in &req.loras {
-            if let Some(ref path) = spec.path {
-                let bytes = std::fs::read(path).map_err(|e| {
-                    strassen::Error::Weights(format!("read LoRA {} ({path}): {e}", spec.name))
-                })?;
-                let adapter = LoraAdapter::from_safetensors_bytes(&spec.name, &bytes, spec.strength)?;
-                combined.push(adapter);
-            }
-        }
-        Ok(Arc::new(combined))
-    }
-
-    fn encode_reference_media(
-        &self,
-        ctx: &StepCtx,
-        media: &ReferenceMedia,
-        num_refs: usize,
-        patch_px: u32,
-        in_channels: usize,
-    ) -> strassen::Result<(Vec<u8>, u32, u32)> {
-        let w = media.width.ok_or_else(|| {
-            strassen::Error::Config("FLUX.2 reference media missing width".into())
-        })?;
-        let h = media.height.ok_or_else(|| {
-            strassen::Error::Config("FLUX.2 reference media missing height".into())
-        })?;
-        let rgb_bytes = (w as usize) * (h as usize) * 3;
-        if media.bytes.len() == rgb_bytes {
-            let vae = self.vae.as_ref().ok_or_else(|| {
-                strassen::Error::Unsupported(
-                    "RGB8 reference media requires Flux2Vae encoder attached to Flux2Pipeline".into(),
-                )
-            })?;
-            let (prep_rgb, pw, ph) = if patch_px == FLUX2_PATCH_PX {
-                prepare_reference_rgb(&media.bytes, w, h, num_refs)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?
-            } else {
-                (media.bytes.clone(), w, h)
-            };
-            return vae.encode_rgb8_to_tokens(ctx, &prep_rgb, pw, ph);
-        }
-
-        if w == 0
-            || h == 0
-            || !w.is_multiple_of(patch_px)
-            || !h.is_multiple_of(patch_px)
-        {
-            return Err(strassen::Error::Config(format!(
-                "packed latent reference dimensions {w}x{h} must be non-zero multiples of {patch_px}"
-            )));
-        }
-        let rows = h / patch_px;
-        let cols = w / patch_px;
-        let expected_latent_bytes = (rows as usize) * (cols as usize) * in_channels * 2;
-        if media.bytes.len() == expected_latent_bytes {
-            return Ok((media.bytes.clone(), rows, cols));
-        }
-
-        Err(strassen::Error::Config(format!(
-            "reference media bytes ({} B) match neither RGB8 ({rgb_bytes} B) nor packed BF16 latents ({expected_latent_bytes} B) for {w}x{h}",
-            media.bytes.len()
-        )))
-    }
-
-    fn encode_start_frame(
-        &self,
-        ctx: &StepCtx,
-        media: &ReferenceMedia,
-        target_w: u32,
-        target_h: u32,
-        img_tokens: usize,
-        in_channels: usize,
-    ) -> strassen::Result<Vec<u8>> {
-        let expected_latent_bytes = img_tokens * in_channels * 2;
-        if media.bytes.len() == expected_latent_bytes
-            && media.width.unwrap_or(target_w) == target_w
-            && media.height.unwrap_or(target_h) == target_h
-        {
-            return Ok(media.bytes.clone());
-        }
-        let w = media.width.unwrap_or(target_w);
-        let h = media.height.unwrap_or(target_h);
-        let rgb_bytes = (w as usize) * (h as usize) * 3;
-        if media.bytes.len() == rgb_bytes {
-            let vae = self.vae.as_ref().ok_or_else(|| {
-                strassen::Error::Unsupported(
-                    "RGB8 StartFrame requires Flux2Vae encoder attached to Flux2Pipeline".into(),
-                )
-            })?;
-            let canvas = if w != target_w || h != target_h {
-                strassen_media::resize::resize_cover_crop_rgb8(
-                    &media.bytes,
-                    w as usize,
-                    h as usize,
-                    target_w as usize,
-                    target_h as usize,
-                    strassen_media::resize::RoundingMode::HalfAwayFromZero,
-                )
-                .map_err(|e| strassen::Error::Config(e.to_string()))?
-            } else {
-                media.bytes.clone()
-            };
-            let (toks, _, _) = vae.encode_rgb8_to_tokens(ctx, &canvas, target_w, target_h)?;
-            return Ok(toks);
-        }
-        Err(strassen::Error::Config(format!(
-            "StartFrame bytes ({} B) match neither RGB8 ({rgb_bytes} B for {w}x{h}) nor packed BF16 latents ({expected_latent_bytes} B)",
-            media.bytes.len()
-        )))
-    }
-}
-
-impl Pipeline for Flux2Pipeline {
-    fn family(&self) -> &'static str {
-        "flux2"
-    }
-
-    fn variant(&self) -> &str {
-        &self.variant_label
-    }
-
-    fn supported_tasks(&self) -> &[TaskKind] {
-        &[TaskKind::TextToImage, TaskKind::ImageEdit, TaskKind::Upscale]
-    }
-
-    fn generate(
-        &mut self,
-        req: &GenerateRequest,
-        cb: &mut dyn RunCallbacks,
-    ) -> strassen::Result<GenerateOutput> {
-        if !self.supports_task(req.task) {
-            return Err(strassen::Error::Unsupported(format!(
-                "Flux2Pipeline does not support task {:?}",
-                req.task
-            )));
-        }
-        let patch_px = self.effective_patch_px();
-        if req.width == 0
-            || req.height == 0
-            || !req.width.is_multiple_of(patch_px)
-            || !req.height.is_multiple_of(patch_px)
-        {
-            return Err(strassen::Error::Config(format!(
-                "FLUX.2 width ({}) and height ({}) must be non-zero multiples of {patch_px}",
-                req.width, req.height
-            )));
-        }
-
-        let rows = req.height / patch_px;
-        let cols = req.width / patch_px;
-        let img_tokens = (rows as usize) * (cols as usize);
-        let cfg = self.transformer.config.clone();
-        let txt_tokens = req
-            .prompt_embeds
-            .as_ref()
-            .and_then(|t| t.dim(0).ok())
-            .unwrap_or(FLUX2_MAX_TEXT_TOKENS as usize);
-
-        let regime = Flux2Regime::from_config_and_turbo(&cfg, req.turbo);
-        let use_cfg = matches!(regime, Flux2Regime::KleinBase)
-            && req.neg_prompt_embeds.is_some()
-            && req.guidance > 1.0;
-        let embedded_guidance = match regime {
-            Flux2Regime::DevBase | Flux2Regime::DevTurbo => Some(req.guidance),
-            Flux2Regime::KleinBase | Flux2Regime::KleinDistilled => None,
-        };
-        let use_turbo_sigmas = matches!(regime, Flux2Regime::DevTurbo);
-        let effective_loras = self.build_effective_loras(req, regime)?;
-
-        let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), 64 * 1024 * 1024)?
-            .with_quant_policy(req.quant_policy.clone())
-            .with_attn_policy(req.attn_policy.clone())
-            .with_loras(effective_loras)
-            .with_cancel(cb.cancel_token());
-
-        // Partition StartFrame (img2img / upscale) vs multi-reference conditioning images (max 10).
-        let mut start_media: Option<&ReferenceMedia> = None;
-        let mut cond_refs: Vec<&ReferenceMedia> = Vec::new();
-        for media in &req.references {
-            if media.role == ReferenceRole::StartFrame && start_media.is_none() {
-                start_media = Some(media);
-            } else if cond_refs.len() < MAX_REFERENCES {
-                cond_refs.push(media);
-            }
-        }
-        // Python `upscale`: Lanczos-resize picture to the target canvas once; use that canvas
-        // both as Reference 0 (through `prepare_reference_rgb` when patch_px == 16) and, when
-        // `denoise < 1.0`, directly as `start`.
-        let mut upscale_canvas: Option<ReferenceMedia> = None;
-        if req.task == TaskKind::Upscale
-            && cond_refs.is_empty()
-            && let Some(sm) = start_media
-        {
-            let sw = sm.width.unwrap_or(req.width);
-            let sh = sm.height.unwrap_or(req.height);
-            let is_rgb8 = sm.bytes.len() == (sw as usize) * (sh as usize) * 3;
-            if is_rgb8 {
-                let canvas_rgb = if sw != req.width || sh != req.height {
-                    strassen_media::resize::resize_cover_crop_rgb8(
-                        &sm.bytes,
-                        sw as usize,
-                        sh as usize,
-                        req.width as usize,
-                        req.height as usize,
-                        strassen_media::resize::RoundingMode::HalfAwayFromZero,
-                    )
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?
-                } else {
-                    sm.bytes.clone()
-                };
-                upscale_canvas = Some(ReferenceMedia::image(
-                    ReferenceRole::Subject,
-                    canvas_rgb,
-                    req.width,
-                    req.height,
-                ));
-            } else {
-                cond_refs.push(sm);
-            }
-        }
-        if let Some(ref canvas_media) = upscale_canvas {
-            cond_refs.push(canvas_media);
-        }
-
-        let mut ref_tokens_bf16 = Vec::new();
-        let mut ref_positions: Vec<[u32; 4]> = Vec::new();
-        let mut total_ref_tokens = 0usize;
-        if !cond_refs.is_empty() {
-            ctx.begin_step();
-            let count = cond_refs.len();
-            for (idx, media) in cond_refs.iter().enumerate() {
-                let (tok_bytes, r, c) = self.encode_reference_media(
-                    &ctx,
-                    media,
-                    count,
-                    patch_px,
-                    cfg.in_channels as usize,
-                )?;
-                ref_tokens_bf16.extend_from_slice(&tok_bytes);
-                ref_positions.extend(grid_position_ids(r, c, reference_time_index(idx as u32)));
-                total_ref_tokens += (r as usize) * (c as usize);
-            }
-        }
-
-        let mut timesteps = build_schedule(
-            FlowScheduleKind::Flux2Empirical {
-                image_tokens: img_tokens,
-                turbo: use_turbo_sigmas,
-            },
-            req.steps.max(1),
-        );
-
-        let noise_bytes = deterministic_gaussian_bf16_vec(
-            req.seed ^ 0x464c_5558_3200_0001,
-            img_tokens * (cfg.in_channels as usize),
-        );
-        let init_latent_bytes = if let Some(sm) = start_media {
-            let denoise = self
-                .start_denoise_override
-                .unwrap_or_else(|| f64::from(sm.weight));
-            if !denoise.is_finite() || denoise <= 0.0 || denoise > 1.0 {
-                return Err(strassen::Error::Config(format!(
-                    "FLUX.2 start denoise must be finite and in (0, 1], got {denoise}"
-                )));
-            }
-            if denoise < 1.0 {
-                ctx.begin_step();
-                let start_bf16 = if let Some(ref canvas_media) = upscale_canvas {
-                    let vae = self.vae.as_ref().ok_or_else(|| {
-                        strassen::Error::Unsupported(
-                            "RGB8 StartFrame requires Flux2Vae encoder attached to Flux2Pipeline"
-                                .into(),
-                        )
-                    })?;
-                    let (toks, _, _) = vae.encode_rgb8_to_tokens(
-                        &ctx,
-                        &canvas_media.bytes,
-                        req.width,
-                        req.height,
-                    )?;
-                    toks
-                } else {
-                    self.encode_start_frame(
-                        &ctx,
-                        sm,
-                        req.width,
-                        req.height,
-                        img_tokens,
-                        cfg.in_channels as usize,
-                    )?
-                };
-                timesteps = truncate_schedule_for_denoise(&timesteps, denoise)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                noise_start_latent_bf16(&start_bf16, &noise_bytes, timesteps[0])?
-            } else {
-                noise_bytes
-            }
-        } else {
-            noise_bytes
-        };
-
-        let mut positions: Vec<Vec<f32>> =
-            Vec::with_capacity(txt_tokens + img_tokens + total_ref_tokens);
-        for p in text_position_ids(txt_tokens as u32) {
-            positions.push(vec![p[0] as f32, p[1] as f32, p[2] as f32, p[3] as f32]);
-        }
-        for p in grid_position_ids(rows, cols, 0) {
-            positions.push(vec![p[0] as f32, p[1] as f32, p[2] as f32, p[3] as f32]);
-        }
-        for p in ref_positions {
-            positions.push(vec![p[0] as f32, p[1] as f32, p[2] as f32, p[3] as f32]);
-        }
-        let rope = RopeTable::from_nd_axes(
-            &ctx,
-            &positions,
-            &self.rope_axes_dims,
-            FLUX2_ROPE_THETA,
-            RopeLayout::Interleaved,
-        )?;
-        let mut state = Flux2StepState::allocate_full(
-            &ctx,
-            &cfg,
-            img_tokens,
-            total_ref_tokens,
-            txt_tokens,
-            use_cfg,
-            rope,
-        )?;
-
-        ctx.upload_bf16_into(&mut state.latent_x, &init_latent_bytes)?;
-        if total_ref_tokens > 0
-            && let Some(ref mut ref_dst) = state.ref_latents
-        {
-            ctx.upload_bf16_into(ref_dst, &ref_tokens_bf16)?;
-        }
-        if let Some(ref pe) = req.prompt_embeds {
-            nn::copy_into(&ctx, pe, &mut state.text_embeds)?;
-        } else {
-            let txt_bytes = deterministic_bf16_vec(
-                req.seed ^ 0x464c_5558_3200_0002,
-                txt_tokens * (cfg.joint_attention_dim as usize),
-                0.1,
-            );
-            ctx.upload_bf16_into(&mut state.text_embeds, &txt_bytes)?;
-        }
-        if use_cfg {
-            let npe = req.neg_prompt_embeds.as_ref().expect("checked use_cfg");
-            if npe.dim(0)? != txt_tokens || npe.dim(1)? != cfg.joint_attention_dim as usize {
-                return Err(strassen::Error::Config(format!(
-                    "neg_prompt_embeds shape {:?} does not match expected [{txt_tokens}, {}]",
-                    npe.shape(),
-                    cfg.joint_attention_dim
-                )));
-            }
-            let dst = state.text_embeds_uncond.as_mut().expect("checked use_cfg");
-            nn::copy_into(&ctx, npe, dst)?;
-        }
-
-        let total_steps = timesteps.len().saturating_sub(1);
-        let mut graph = StepGraph::new(self.use_graphs && self.engine.is_cuda());
-        let _plan_guard = self.engine.denoise_plan_guard();
-
-        for (step_idx, win) in timesteps.windows(2).enumerate() {
-            ctx.check_cancelled()?;
-            if use_cfg {
-                self.transformer.denoise_step_cfg(
-                    &mut ctx,
-                    &mut state,
-                    Some(&mut graph),
-                    win[0] as f32,
-                    req.guidance,
-                    (win[1] - win[0]) as f32,
-                    step_idx,
-                    total_steps,
-                )?;
-            } else {
-                self.transformer.denoise_step(
-                    &mut ctx,
-                    &mut state,
-                    Some(&mut graph),
-                    win[0] as f32,
-                    embedded_guidance,
-                    (win[1] - win[0]) as f32,
-                    step_idx,
-                    total_steps,
-                )?;
-            }
-            cb.on_progress(step_idx + 1, total_steps, win[0]);
-        }
-        drop(_plan_guard);
-        self.engine.sync_compute()?;
-        let lat_out = ctx.to_host_bytes(&state.latent_x)?;
-        let lat_tensor =
-            Tensor::from_host_bf16(&lat_out, [img_tokens, cfg.out_channels as usize])?;
-
-        let mut out = GenerateOutput::new(ctx.telemetry()).with_latents(lat_tensor);
-        if let Some(ref vae) = self.vae
-            && vae.has_decoder()
-        {
-            ctx.begin_step();
-            let decoded =
-                vae.decode_tokens_to_rgba8(&ctx, &lat_out, rows, cols, self.tile_config)?;
-            let img_tensor = Tensor::from_host_bytes(
-                decoded.rgba8,
-                [decoded.height as usize, decoded.width as usize, 4],
-                DType::U8,
-            )?;
-            out = out.with_image(img_tensor);
-        }
-        Ok(out)
-    }
-}
-
+#[cfg(test)]
 pub(crate) fn deterministic_gaussian_bf16_vec(seed: u64, elems: usize) -> Vec<u8> {
     let vals = DeterministicNormalRng::new(seed).next_gaussian_vec(elems);
     f32_to_bf16_bytes(&vals)
@@ -2602,15 +2157,34 @@ mod tests {
         let dev = Flux2Config::dev();
         let klein = Flux2Config::klein_9b();
 
-        // 1. [dev] Base: 50 steps, embedded guidance 4.0, no CFG.
+        // 1. [dev] Base: 28 steps (cm-003 authors' trade-off; never 50), embedded guidance 4.0, no CFG.
         let p_dev = resolve_sampling_plan(&dev, false, None, None);
         assert_eq!(p_dev.regime, Flux2Regime::DevBase);
-        assert_eq!(p_dev.steps, 50);
+        assert_eq!(p_dev.steps, 28);
         assert_eq!(p_dev.guidance, Some(4.0));
         assert!(p_dev.use_embedded_guidance);
         assert!(!p_dev.use_cfg);
         assert!(!p_dev.use_turbo_sigmas);
         assert!(p_dev.warnings.is_empty());
+
+        // Authors' recipe table (`cm-003` / Owner decision 2026-12-16):
+        // Klein 9B & 4B always run 4 steps at guidance 1.0 even when `turbo == false`.
+        for v in [Flux2Variant::Klein9B, Flux2Variant::Klein4B] {
+            for turbo in [false, true] {
+                let r = flux2_author_recipe(v, turbo);
+                assert_eq!(r.steps, 4);
+                assert_eq!(r.guidance, 1.0);
+                assert!(!r.uses_turbo_lora);
+            }
+        }
+        let r_dev_turbo = flux2_author_recipe(Flux2Variant::Dev, true);
+        assert_eq!(r_dev_turbo.steps, 8);
+        assert_eq!(r_dev_turbo.guidance, 2.5);
+        assert!(r_dev_turbo.uses_turbo_lora);
+        let r_dev_base = flux2_author_recipe(Flux2Variant::Dev, false);
+        assert_eq!(r_dev_base.steps, 28);
+        assert_eq!(r_dev_base.guidance, 4.0);
+        assert!(!r_dev_base.uses_turbo_lora);
 
         // 2. [dev] Turbo: 8 TURBO_SIGMAS, embedded guidance 2.5, no CFG.
         let p_turbo = resolve_sampling_plan(&dev, true, None, None);

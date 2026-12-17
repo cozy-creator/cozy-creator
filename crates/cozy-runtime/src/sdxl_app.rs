@@ -2488,13 +2488,17 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
             allow_synthetic_conditioning,
             quant_policy.clone(),
         );
-        let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
-        if let Some(ev_dev) = evicted_device {
-            crate::server::reclaim_gpu_idle(ev_dev);
-        }
-        let mut warm = match cached {
-            Some(WarmRunner::Sdxl(runner)) => *runner,
-            _ => {
+        let mut lease = warm_cache.acquire_typed_lease(
+            warm_key,
+            |r| match r {
+                WarmRunner::Sdxl(b) => Ok(*b),
+                other => Err(other),
+            },
+            |u| WarmRunner::Sdxl(Box::new(u)),
+            |ev_dev| {
+                crate::server::reclaim_gpu_idle(ev_dev);
+            },
+            || -> Result<WarmSdxlRunner> {
                 let engine = crate::server::build_gpu_engine(
                     device,
                     sidecar_path,
@@ -2555,7 +2559,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                 // (`1×256×512×512 -> 128, 3×3, pad=1, stride=1`) so first VAE decode never triggers a
                 // post-capture cuDNN scratch reallocation underneath resident UNet CUDA graphs.
                 let _ = engine.prepare_cudnn_conv2d(1, 256, 512, 512, 128, 3, 3, 1, 1, 1, 1);
-                WarmSdxlRunner {
+                Ok(WarmSdxlRunner {
                     engine,
                     model_cfg,
                     vae_cfg,
@@ -2571,9 +2575,10 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                     vae_encoder_primed_hw: None,
                     vae_ctx: None,
                     step_cache: None,
-                }
-            }
-        };
+                })
+            },
+        )?;
+        let warm = &mut *lease;
 
         let run_res = (|| -> Result<(Vec<GeneratedImage>, bool, u64)> {
             // Phase 1: Dual-CLIP prompt conditioning on resident `SdxlPromptEncoder`.
@@ -2933,9 +2938,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
             Ok((images, false, peak_vram_bytes))
         })();
 
-        if run_res.is_ok() {
-            warm_cache.insert(warm_key, WarmRunner::Sdxl(Box::new(warm)));
-        }
+        lease.finish_result(&run_res);
         return run_res;
     }
 
