@@ -67,6 +67,9 @@ pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
 /// (such as the default Qwen4-35B checkpoint on a fresh pod), or starting its executor before
 /// emitting its first output token.
 pub(crate) const COLD_START_TIMEOUT: Duration = Duration::from_secs(600);
+/// Fallback run-store poll interval while streaming a Calcifer VLM run so terminal status is
+/// observed promptly even if a broadcast lifecycle event was missed or delayed.
+const RUN_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Maximum number of preparation runs (`Submitted { preparing: true, .. }`, such as a fresh
 /// machine's runtime update or local package install) to wait out before re-submitting `qwen4/ask`.
 const MAX_PREPARE_ATTEMPTS: usize = 3;
@@ -982,17 +985,25 @@ pub(crate) fn parse_sse_line(line: &str) -> Result<Option<SseEvent>, Error> {
             .to_owned();
         return Err(Error::new(Kind::Unavailable, "vlm_stream_error", message));
     }
-    let content = value
+    let choice = value
         .get("choices")
         .and_then(Value::as_array)
-        .and_then(|choices| choices.first())
+        .and_then(|choices| choices.first());
+    let content = choice
         .and_then(|choice| choice.get("delta"))
         .and_then(|delta| delta.get("content"))
         .and_then(Value::as_str);
-    match content {
-        Some(text) if !text.is_empty() => Ok(Some(SseEvent::Delta(text.to_owned()))),
-        _ => Ok(None),
+    if let Some(text) = content.filter(|text| !text.is_empty()) {
+        return Ok(Some(SseEvent::Delta(text.to_owned())));
     }
+    let finished = choice
+        .and_then(|choice| choice.get("finish_reason"))
+        .and_then(Value::as_str)
+        .is_some_and(|reason| !reason.trim().is_empty());
+    if finished {
+        return Ok(Some(SseEvent::Done));
+    }
+    Ok(None)
 }
 
 /// Parses a non-streaming OpenAI `/v1/chat/completions` JSON response and strips `<think>` blocks.
@@ -1717,6 +1728,64 @@ where
     }
 }
 
+fn reconcile_run_snapshot(st: &mut CalciferRunStreamState) {
+    let Ok(Some(row)) = st
+        .guard
+        .api
+        .calcifer
+        .run_store(st.guard.id.as_str())
+        .and_then(|store| store.run(st.guard.id.as_str()))
+    else {
+        return;
+    };
+    let Ok(run) = st.guard.api.calcifer.record(&row) else {
+        return;
+    };
+    let now = Instant::now();
+    st.timeout.on_run_snapshot(&run, now);
+    if let Some(first_text) = run.text.first()
+        && let Some(rest) = first_text.text.strip_prefix(st.emitted_raw.as_str())
+        && !rest.is_empty()
+    {
+        st.timeout.on_output_delta(now);
+        st.emitted_raw.push_str(rest);
+        let visible = st.stripper.push(rest);
+        if !visible.is_empty() {
+            st.pending.push_back(Ok(visible));
+        }
+    }
+    if is_terminal_status(run.status) {
+        st.guard.ended = true;
+        st.done = true;
+        if run.status == Status::Completed {
+            if let Some(full) = extract_qwen_result_text(run.result.as_ref())
+                && let Some(rest) = full.strip_prefix(st.emitted_raw.as_str())
+                && !rest.is_empty()
+            {
+                let visible = st.stripper.push(rest);
+                if !visible.is_empty() {
+                    st.pending.push_back(Ok(visible));
+                }
+            }
+            let tail = st.stripper.finish();
+            if !tail.is_empty() {
+                st.pending.push_back(Ok(tail));
+            }
+        } else {
+            let msg = run
+                .reason
+                .as_ref()
+                .map(|r| r.message.clone())
+                .unwrap_or_else(|| "VLM machine run failed.".to_owned());
+            st.pending.push_back(Err(Error::new(
+                Kind::Unavailable,
+                "vlm_run_failed",
+                msg,
+            )));
+        }
+    }
+}
+
 async fn stream_calcifer_run(
     api: &Arc<Api>,
     project_id: &str,
@@ -1905,9 +1974,12 @@ async fn stream_calcifer_run(
             if st.done {
                 return None;
             }
+            let deadline = st.timeout.deadline();
+            let poll_at = (Instant::now() + RUN_POLL_INTERVAL).min(deadline);
             let received = tokio::select! {
-                ev = st.tail.recv() => ev,
-                () = tokio::time::sleep_until(st.timeout.deadline()) => {
+                ev = st.tail.recv() => Some(ev),
+                () = tokio::time::sleep_until(poll_at), if poll_at < deadline => None,
+                () = tokio::time::sleep_until(deadline) => {
                     st.done = true;
                     return Some((Err(st.timeout.timeout_error()), st));
                 }
@@ -1919,6 +1991,11 @@ async fn stream_calcifer_run(
                     st.done = true;
                     return Some((Err(Error::new(Kind::Conflict, "canceled", "VLM request was canceled.")), st));
                 }
+            };
+
+            let Some(received) = received else {
+                reconcile_run_snapshot(&mut st);
+                continue;
             };
 
             match received {
@@ -1971,64 +2048,10 @@ async fn stream_calcifer_run(
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     // Recover any missed deltas, progress, or terminal state from the run record.
-                    if let Ok(Some(row)) = st
-                        .guard
-                        .api
-                        .calcifer
-                        .run_store(st.guard.id.as_str())
-                        .and_then(|store| store.run(st.guard.id.as_str()))
-                        && let Ok(run) = st.guard.api.calcifer.record(&row)
-                    {
-                        let now = Instant::now();
-                        st.timeout.on_run_snapshot(&run, now);
-                        if let Some(first_text) = run.text.first()
-                            && let Some(rest) =
-                                first_text.text.strip_prefix(st.emitted_raw.as_str())
-                            && !rest.is_empty()
-                        {
-                            st.timeout.on_output_delta(now);
-                            st.emitted_raw.push_str(rest);
-                            let visible = st.stripper.push(rest);
-                            if !visible.is_empty() {
-                                st.pending.push_back(Ok(visible));
-                            }
-                        }
-                        if matches!(
-                            run.status,
-                            Status::Completed | Status::Failed | Status::Canceled
-                        ) {
-                            st.guard.ended = true;
-                            st.done = true;
-                            if run.status == Status::Completed {
-                                if let Some(full) = extract_qwen_result_text(run.result.as_ref())
-                                    && let Some(rest) = full.strip_prefix(st.emitted_raw.as_str())
-                                    && !rest.is_empty()
-                                {
-                                    let visible = st.stripper.push(rest);
-                                    if !visible.is_empty() {
-                                        st.pending.push_back(Ok(visible));
-                                    }
-                                }
-                                let tail = st.stripper.finish();
-                                if !tail.is_empty() {
-                                    st.pending.push_back(Ok(tail));
-                                }
-                            } else {
-                                let msg = run
-                                    .reason
-                                    .as_ref()
-                                    .map(|r| r.message.clone())
-                                    .unwrap_or_else(|| "VLM machine run failed.".to_owned());
-                                st.pending.push_back(Err(Error::new(
-                                    Kind::Unavailable,
-                                    "vlm_run_failed",
-                                    msg,
-                                )));
-                            }
-                        }
-                    }
+                    reconcile_run_snapshot(&mut st);
                 }
                 Err(broadcast::error::RecvError::Closed) => {
+                    reconcile_run_snapshot(&mut st);
                     st.done = true;
                 }
             }

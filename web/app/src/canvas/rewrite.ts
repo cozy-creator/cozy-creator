@@ -215,9 +215,9 @@ export async function consumeRewriteStream(
   let doneEvent: RewriteDoneEvent | null = null
   let errorSeen = false
 
-  const emit = (events: RewriteSseEvent[]) => {
+  const emit = (events: RewriteSseEvent[]): boolean => {
     for (const event of events) {
-      if (handlers.signal?.aborted) return
+      if (handlers.signal?.aborted || doneEvent !== null || errorSeen) return true
       if (event.type === "delta") {
         handlers.onDelta?.(event.text)
       } else if (event.type === "negative_delta") {
@@ -225,11 +225,14 @@ export async function consumeRewriteStream(
       } else if (event.type === "done") {
         doneEvent = event.done
         handlers.onDone?.(event.done)
+        return true
       } else {
         errorSeen = true
         handlers.onError?.(event.error)
+        return true
       }
     }
+    return false
   }
 
   const onAbort = () => {
@@ -255,7 +258,11 @@ export async function consumeRewriteStream(
         break
       }
       if (value) {
-        emit(parseRewriteSseChunk(state, decoder.decode(value, { stream: true }), false))
+        const terminal = emit(parseRewriteSseChunk(state, decoder.decode(value, { stream: true }), false))
+        if (terminal) {
+          void reader.cancel().catch(() => {})
+          break
+        }
       }
     }
     if (!doneEvent && !errorSeen && !handlers.signal?.aborted) {

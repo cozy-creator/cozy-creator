@@ -164,8 +164,14 @@ export function clientWords(other: ClientRun, now: number): string {
 /** How far its steps are, for a bar; none before it says. */
 export const clientFraction = (other: ClientRun) => (other.running && other.steps ? incompleteFraction(other.step, other.steps) : undefined)
 
-/** What a run's row is called: its box, where the open project has it, else what it runs. */
-export const runName = (run: Run, boxes: Map<number, string>) => (run.project_id ? boxes.get(run.number) : undefined) ?? target(run)
+/** What a run's row is called: its box, where the open project has it, else a friendly label for built-in VLM rewrites, else what it runs. */
+export const runName = (run: Run, boxes: Map<number, string>) => {
+  const box = run.project_id ? boxes.get(run.number) : undefined
+  if (box) return box
+  const label = target(run)
+  if (label === "qwen4/ask") return "Prompt rewrite"
+  return label
+}
 
 /** One unsettled run that this client can cancel via Calcifer's run cancel API. */
 export type CancelTarget =

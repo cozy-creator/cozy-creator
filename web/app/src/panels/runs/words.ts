@@ -226,7 +226,13 @@ export function workWords(run: Run, now?: number): string {
   const wait = downloadWait(run) ? "" : waitWords(run.waiting)
   if (wait) return wait
   const progress = run.progress
-  if (!progress?.stage && !progress?.total) return ""
+  if (!progress?.stage && !progress?.total) {
+    if (run.status === "in_progress" && run.started_at_ms != null && run.machine_state !== "queued") {
+      const elapsed = now !== undefined ? span(Math.max(0, now - run.started_at_ms) / 1000) : ""
+      return elapsed ? `Running · ${elapsed}` : "Running"
+    }
+    return ""
+  }
   const line = stageLine(progress)
   const left = secondsLeft(run)
   const rate = progress.bytes_per_s ? rateWords(progress.bytes_per_s) : ""

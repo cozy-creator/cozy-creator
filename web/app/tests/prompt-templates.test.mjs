@@ -185,33 +185,26 @@ test("starterPromptFields populates verified starter templates for structured-te
   }
 })
 
-test("promptPlaceholder returns multi-line template hints and preserves schema placeholders", () => {
-  const h3GenSummaryHint = promptPlaceholder("minimax-h3/generate", "summary")
-  assert.ok(h3GenSummaryHint?.includes("subject_definitions:"))
-  assert.ok(h3GenSummaryHint?.includes("<asset> is the character shown in <Picture 1>."))
-  assert.ok(h3GenSummaryHint?.includes("summary:\n[reference generation]"))
-  assert.ok(h3GenSummaryHint?.includes("retention_analysis:"))
-  assert.ok(h3GenSummaryHint?.includes("<asset>: fully_preserved"))
-  assert.ok(promptPlaceholder("minimax-h3/generate", "beats.0.description")?.includes("[Shot 1]"))
-  assert.ok(promptPlaceholder("minimax-h3/generate", "beats.3.description")?.includes("<d>[English]"))
-  assert.ok(promptPlaceholder("minimax-h3/generate", "soundscape", "N/A")?.includes("ambient sound"))
-  assert.ok(promptPlaceholder("minimax-h3/generate", "music", "N/A")?.includes("audience-only background music"))
-  const h3EditSummaryHint = promptPlaceholder("minimax-h3/edit", "summary")
-  assert.ok(h3EditSummaryHint?.includes("subject_definitions:"))
-  assert.ok(h3EditSummaryHint?.includes("<asset> is the character shown in <Picture 1>."))
-  assert.ok(h3EditSummaryHint?.includes("summary:\n[video editing + reference generation]"))
-  assert.ok(h3EditSummaryHint?.includes("[video editing] for plate-only edits"))
-  assert.ok(h3EditSummaryHint?.includes("retention_analysis:"))
-  assert.ok(h3EditSummaryHint?.includes("<asset>: fully_preserved"))
-  assert.equal(h3EditSummaryHint?.includes("<Video 1>"), false, "plate travels via DiT guide_rows, not Qwen <Video 1>")
-  const h3EditBeatHint = promptPlaceholder("minimax-h3/edit", "beats.0.description")
-  assert.ok(h3EditBeatHint?.includes("[Shot 1]") && h3EditBeatHint.includes("<d>[English]") && !h3EditBeatHint.includes("<Video 1>"))
-  const h3ImgHint = promptPlaceholder("minimax-h3-image/generate", "instructions")
-  assert.ok(h3ImgHint?.includes("<Subject 1>") && h3ImgHint.includes("The target image") && h3ImgHint.includes("quoted text"))
-  assert.equal(h3ImgHint?.includes("subject_definitions:"), false, "minimax-h3-image must not suggest H3 video headers")
+// Owner decision (2026-12-16): replaced multi-line essay placeholders with concise 1-line placeholders.
+test("promptPlaceholder returns concise 1-line placeholders and preserves schema fallbacks", () => {
+  const checked = [
+    promptPlaceholder("minimax-h3/generate", "summary"),
+    promptPlaceholder("minimax-h3/generate", "beats.0.description"),
+    promptPlaceholder("minimax-h3/generate", "beats.3.description"),
+    promptPlaceholder("minimax-h3/generate", "soundscape", "N/A"),
+    promptPlaceholder("minimax-h3/generate", "music", "N/A"),
+    promptPlaceholder("minimax-h3/edit", "summary"),
+    promptPlaceholder("minimax-h3/edit", "beats.0.description"),
+    promptPlaceholder("minimax-h3-image/generate", "instructions"),
+    promptPlaceholder("fibo-2/image", "instructions"),
+    promptPlaceholder("hy-nomas/generate", "prompt"),
+  ]
+  for (const hint of checked) {
+    assert.equal(typeof hint, "string")
+    assert.ok(hint.length > 0 && hint.length <= 80, `placeholder should be concise: ${hint}`)
+    assert.equal(hint.includes("\n"), false, `placeholder must be a single line: ${hint}`)
+  }
   assert.equal(promptPlaceholder("p-h3-image/generate", "instructions", null), undefined)
-  assert.ok(promptPlaceholder("fibo-2/image", "instructions")?.includes('"short_description"'))
-  assert.ok(promptPlaceholder("hy-nomas/generate", "prompt")?.includes('"visual_description_long"'))
   assert.equal(promptPlaceholder("sdxl/image", "instructions", null), undefined)
   assert.equal(promptPlaceholder("ltx-2.5/retake", "prompt", "What happens instead, and what is heard"), "What happens instead, and what is heard")
 })

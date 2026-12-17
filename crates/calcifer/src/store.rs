@@ -1423,9 +1423,12 @@ pub(crate) trait RunJournal {
             for product in &batch.products {
                 events.extend(put_output(tx, &row, product)?);
             }
-            if let Some(at) = batch.started_at_ms.filter(|_| row.started_at_ms.is_none()) {
+            let started = if let Some(at) = batch.started_at_ms.filter(|_| row.started_at_ms.is_none()) {
                 tx.execute("UPDATE runs SET started_at = ?2 WHERE id = ?1", params![id, at])?;
-            }
+                true
+            } else {
+                false
+            };
             let mut warnings = row.warnings.clone();
             for warning in batch.warnings {
                 if !warnings.iter().any(|had| had.code == warning.code) {
@@ -1442,7 +1445,7 @@ pub(crate) trait RunJournal {
                     tx.execute("UPDATE runs SET machine_state = ?2 WHERE id = ?1", params![id, state])?;
                     events.push(lifecycle(tx, id)?);
                 }
-                None if warned => events.push(lifecycle(tx, id)?),
+                None if warned || started => events.push(lifecycle(tx, id)?),
                 None => {}
             }
             tx.execute(

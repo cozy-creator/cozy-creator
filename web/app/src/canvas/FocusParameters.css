@@ -224,19 +224,6 @@
   color: var(--mute);
   font: var(--tiny) / 1.3 var(--sans);
 }
-.prompt-rewrite-pill {
-  display: inline-block;
-  vertical-align: middle;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--tint);
-  color: var(--mute);
-  font: var(--tiny) / 1.3 var(--sans);
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .prompt-rewrite-warn {
   display: inline-flex;
   align-items: center;
@@ -399,25 +386,6 @@
 .prompt-field:not(.framed) .prompt-fallback-cue {
   padding: 0 2px;
 }
-.prompt-original-hint {
-  display: inline-flex;
-  align-items: center;
-  flex: none;
-  padding: 2px 8px;
-  border: 1px solid color-mix(in srgb, var(--ood) 32%, var(--line));
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--ood) 10%, var(--card));
-  color: var(--ood);
-  font: 500 var(--tiny) / 1.3 var(--sans);
-  white-space: nowrap;
-}
-.prompt-original-hint-block {
-  align-self: flex-start;
-  margin: 4px 12px;
-}
-.prompt-field:not(.framed) .prompt-original-hint-block {
-  margin: 0 2px;
-}
 .prompt-negative-wrap {
   display: flex;
   flex-direction: column;
@@ -476,10 +444,6 @@
 }
 :root[data-theme="dark"] .prompt-field.framed .prompt-negative-wrap {
   background: color-mix(in srgb, var(--card) 78%, transparent);
-}
-:root[data-theme="dark"] .prompt-original-hint {
-  border-color: color-mix(in srgb, var(--ood) 42%, var(--line2));
-  background: color-mix(in srgb, var(--ood) 16%, var(--card2));
 }
 
 /* Editable & auto-generated Asset Description (#4408 Phase 3). */

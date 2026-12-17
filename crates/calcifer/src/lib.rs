@@ -927,8 +927,10 @@ impl Calcifer {
         self.with_run_store(id, |store| store.run(id)).ok().flatten()
     }
 
-    /// The runs `machine` holds (accepted there) of every open project, by each one's own journal: they run in the
-    /// project's engine, which the machine's own Status never lists. A locked project's are none.
+    /// The unsettled runs assigned to `machine` (queued, sent, or accepted) of every open project,
+    /// by each one's own journal: they appear immediately on the executing machine even before its
+    /// periodic Status frame reports them, and local project runs execute in a private scope that
+    /// the machine's unscoped Status never lists. A locked project's are none.
     pub(crate) fn project_runs_on(&self, machine: &str) -> Vec<RunRow> {
         let owners = self.owners();
         let mut rows = vec![];
@@ -937,7 +939,12 @@ impl Calcifer {
             let Ok(store) = owner.try_store() else { continue };
             for id in store.unsettled().unwrap_or_default() {
                 if let Ok(Some(row)) = store.run(id.as_str())
-                    && row.state == State::Accepted && row.machine.as_deref() == Some(machine) && row.owner == store.project_id()
+                    && matches!(row.state, State::Queued | State::Sent | State::Accepted)
+                    && row
+                        .machine
+                        .as_deref()
+                        .is_some_and(|m| self.machine_name_now(m) == machine)
+                    && row.owner == store.project_id()
                 {
                     rows.push(row);
                 }
@@ -1882,7 +1889,15 @@ impl Calcifer {
     fn words(&self, id: &RunId, key: (String, u32), heard: &str, output_index: u32) {
         let delta = {
             let mut live = lock(&self.live);
-            let held = live.entry(id.clone()).or_default().text.entry(key.clone()).or_default();
+            let entry = live.entry(id.clone()).or_default();
+            if entry.progress.is_none() {
+                entry.progress = Some(Progress {
+                    stage: "answering".into(),
+                    at_ms: store::now_ms(),
+                    ..Default::default()
+                });
+            }
+            let held = entry.text.entry(key.clone()).or_default();
             if heard.len() > held.len() && heard.starts_with(held.as_str()) {
                 let delta = heard[held.len()..].to_owned();
                 heard.clone_into(held);
@@ -3181,6 +3196,13 @@ impl Calcifer {
                     let key = (output.to_owned(), index);
                     if !heard.contains_key(&key) && heard.len() >= HEARD_MAX_OUTPUTS {
                         continue;
+                    }
+                    if state_now != "running" {
+                        state_now = "running".into();
+                        batch.machine_state = Some(state_now.clone());
+                        if batch.started_at_ms.is_none() {
+                            batch.started_at_ms = Some(if frame.at_ms > 0 { frame.at_ms } else { store::now_ms() });
+                        }
                     }
                     let words = heard.entry(key.clone()).or_default();
                     let remaining = HEARD_MAX_BYTES.saturating_sub(words.len());
