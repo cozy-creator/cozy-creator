@@ -4838,20 +4838,21 @@ mod tests {
     }
 
     #[test]
-    fn plan_activates_before_loop_on_eager_warmup_and_replay_but_never_during_capture() {
+    fn plan_activates_before_loop_on_eager_and_warm_captured_reinvoke_but_never_during_capture() {
         // Eager (graphs disabled): activate before loop when inactive.
         assert!(should_activate_plan_before_loop(false, false, false));
         assert!(!should_activate_plan_before_loop(false, false, true));
 
-        // cr-373: Step-0 warmup (fresh StepGraph, geometry change, or scratch reallocation) AND
-        // Step-2+ steady-state replay have `any_will_capture_now == false` (zero blocks enter
-        // `varena::enter_capture`), so the `varena` lookahead plan MUST activate BEFORE the loop!
-        assert!(should_activate_plan_before_loop(true, false, false));
+        // Graphs enabled, blocks still need warmup/capture (`all_captured_before == false`):
+        // MUST stay disabled before loop so lookahead never triggers OOM on eager warmup or races
+        // with `varena::enter_capture` (single-block prefetch handles Step 0/1 instead).
+        assert!(!should_activate_plan_before_loop(true, false, false));
         assert!(!should_activate_plan_before_loop(true, false, true));
 
-        // Step-1 capture (`any_will_capture_now == true`): background `varena-ahead` MUST stay
-        // disabled before the loop so `acquire_pin` never races with `varena::enter_capture`.
-        assert!(!should_activate_plan_before_loop(true, true, false));
+        // Graphs enabled, all blocks already captured at matching (geometry, scratch_gen)
+        // (`all_captured_before == true` — warm re-invoke or steady-state replay):
+        // MUST activate BEFORE the block loop!
+        assert!(should_activate_plan_before_loop(true, true, false));
         assert!(!should_activate_plan_before_loop(true, true, true));
     }
 
