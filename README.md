@@ -214,6 +214,8 @@ Cozy's native Rust inference library (`crates/strassen`) is named **Strassen** f
    routing weights streamed through `varena`, deterministic scratch arenas, CUDA graphs, and multi-GPU
    collectives so individual model crates stay small and free of low-level GPU plumbing.
 
+For Strassen's GPU kernel architecture, single-crate layout (`crates/strassen-kernels/`), C-ABI contract, and validation gates, see [docs/KERNEL-ARCHITECTURE.md](docs/KERNEL-ARCHITECTURE.md).
+
 ## Research & Acknowledgments
 
 Strassen, `varena`, and Cozy's native models draw on ideas from the following research and engineering work:
