@@ -863,6 +863,11 @@ mod tests {
             Some("_/face-identity")
         );
 
+        let extract = tool_of("face-identity/extract_faces").expect("extract_faces tool");
+        assert_eq!(extract.id, "face-identity/extract_faces");
+        assert_eq!(extract.label, "Extract faces");
+        assert!(extract.fields.iter().any(|f| f.field == "references"));
+
         let refine = tool_of("face-identity/refine_faces").expect("refine_faces tool");
         assert_eq!(refine.id, "face-identity/refine_faces");
         assert_eq!(refine.label, "Refine faces");
@@ -880,7 +885,16 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(builtin.interface_json).expect("valid face-identity.json");
         let entrypoints = parsed["entrypoints"].as_array().expect("entrypoints array");
-        assert_eq!(entrypoints.len(), 2);
+        assert_eq!(entrypoints.len(), 3);
+        let extract_ep = entrypoints
+            .iter()
+            .find(|e| e["name"] == "extract_faces")
+            .expect("extract_faces entrypoint");
+        assert_eq!(
+            extract_ep["models"].as_array().unwrap().len(),
+            1,
+            "extract_faces must declare only face_detector"
+        );
         let refine_ep = entrypoints
             .iter()
             .find(|e| e["name"] == "refine_faces")
@@ -1511,10 +1525,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("{ep_name} missing Ltx25 model slot"));
             assert_eq!(model["loras"], serde_json::json!(["transformer"]));
             for companion in ["face_detector", "face_embedder", "face_swapper"] {
-                let expected_path = format!("{ep_name}.models.{companion}");
+                let forbidden_path = format!("{ep_name}.models.{companion}");
                 assert!(
-                    models.iter().any(|m| m["path"] == expected_path),
-                    "{ep_name} missing preserved face_identity slot {expected_path}"
+                    !models.iter().any(|m| m["path"] == forbidden_path),
+                    "{ep_name} must not duplicate face_identity slot {forbidden_path}"
                 );
             }
         }

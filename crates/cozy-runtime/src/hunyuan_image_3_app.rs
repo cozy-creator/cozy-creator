@@ -31,9 +31,6 @@ use strassen::engine::Engine;
 use crate::dispatch::ModelFamily;
 use strassen::{Error, Result};
 
-use crate::face_identity_app::{
-    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass,
-};
 use crate::media_io::{
     ImageFormat, ImageInputSource, encode_rgb_with_format, parse_reference_role_field,
     record_edit_reference_index,
@@ -75,8 +72,6 @@ pub struct HunyuanImage3RequestExtras {
     pub max_new_tokens: usize,
     /// Output image encoding format (`png` default).
     pub output_format: ImageFormat,
-    /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
-    pub face_identity: FaceIdentityMode,
 }
 
 impl Default for HunyuanImage3RequestExtras {
@@ -88,7 +83,6 @@ impl Default for HunyuanImage3RequestExtras {
             prompt_upsampling: false,
             max_new_tokens: HUNYUAN_MAX_NEW_TOKENS,
             output_format: ImageFormat::Webp,
-            face_identity: FaceIdentityMode::Off,
         }
     }
 }
@@ -222,7 +216,6 @@ impl HunyuanImage3RequestExtras {
             Some(s) => ImageFormat::parse(s)?,
             None => ImageFormat::Webp,
         };
-        let face_identity = FaceIdentityMode::parse_field(obj)?;
 
         Ok(Self {
             pictures,
@@ -231,7 +224,6 @@ impl HunyuanImage3RequestExtras {
             prompt_upsampling,
             max_new_tokens,
             output_format,
-            face_identity,
         })
     }
 
@@ -312,7 +304,6 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send>(
     pipeline: &mut HunyuanImage3Pipeline,
     params: &GenerationParams,
     extras: &HunyuanImage3RequestExtras,
-    face_identity_bindings: &FaceIdentityBindings,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
@@ -326,15 +317,6 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send>(
             rgb,
         });
     }
-    let face_ref_images: Vec<(u32, u32, Vec<u8>)> =
-        if extras.face_identity.is_enabled() && !pictures.is_empty() {
-            pictures
-                .iter()
-                .map(|p| (p.width as u32, p.height as u32, p.rgb.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        };
 
     let num_images = params.num_images.max(1);
     let steps = params.steps.max(1);
@@ -440,18 +422,8 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send>(
         }
 
         let decode_t0 = Instant::now();
-        let rgb = apply_image_face_identity_post_pass(
-            extras.face_identity,
-            out.rgb,
-            out.width as u32,
-            out.height as u32,
-            &face_ref_images,
-            face_identity_bindings,
-            Some(Arc::clone(&engine)),
-            "hunyuan-image-3",
-        )?;
         let encoded = encode_rgb_with_format(
-            &rgb,
+            &out.rgb,
             out.width as u32,
             out.height as u32,
             extras.output_format,
@@ -767,7 +739,6 @@ pub(crate) fn run_hunyuan_image_3_real_gpu_pipeline<W: Write + Send>(
     sidecar_path: &Path,
     params: &GenerationParams,
     extras: &HunyuanImage3RequestExtras,
-    face_identity_bindings: &FaceIdentityBindings,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
@@ -845,7 +816,6 @@ pub(crate) fn run_hunyuan_image_3_real_gpu_pipeline<W: Write + Send>(
         &mut warm.pipeline,
         params,
         extras,
-        face_identity_bindings,
         cancel_flag,
         writer,
     );
@@ -1087,7 +1057,6 @@ mod tests {
             prompt_upsampling: false,
             max_new_tokens: 4,
             output_format: ImageFormat::Png,
-            face_identity: FaceIdentityMode::Off,
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let mut wire = Vec::<u8>::new();
@@ -1098,7 +1067,6 @@ mod tests {
             &mut pipeline,
             &params,
             &extras,
-            &FaceIdentityBindings::default(),
             cancel,
             &mut wire,
         )

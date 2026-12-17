@@ -1,13 +1,13 @@
-//! Face Identity runtime integration: Phase 1 (`face-detailer`) & Phase 2 (`face-swap`).
+//! Face Identity runtime package (`_/face-identity`, application `face_identity:app`).
 //!
-//! Provides two cohesive surfaces on `cozy-runtime`:
-//! 1. **Universal `face_identity` post-pass (`"off" | "refine" | "lock"`)** shared across Cozy's
-//!    multi-reference image generation apps (`qwen-image-2`, `flux-2`, `minimax-h3-image`,
-//!    `ideogram-4-6`, `fibo-2`, `sdxl`) and temporal video pipelines, guaranteed to be a zero-cost
-//!    no-op when `"off"` or when no reference images are present.
-//! 2. **Standalone post-processing builtins (`refine_faces` & `swap_face`)** serving
-//!    `ModelFamily::FaceIdentity` (`_/face-identity`, application `face_identity:app`) over the
-//!    `executor-api` IPC protocol with warm GPU caching and deterministic CPU smoke support.
+//! Owns all face detection, reference face cropping/upscaling, face refinement, and identity-locked
+//! face swapping on `ModelFamily::FaceIdentity` over the `executor-api` IPC protocol with warm GPU
+//! caching and deterministic CPU smoke support:
+//! - `extract_faces`: Step 1 pre-step — detects faces in reference images using YuNet and returns
+//!   tight, head-and-hair-inclusive cropped/upscaled face portraits (or an empty list when no small
+//!   faces are detected, so non-portrait prompts pass through cleanly).
+//! - `refine_faces`: Phase 1 standalone FaceDetailer (`face-detailer`).
+//! - `swap_face`: Phase 2 / Step 3 identity-locked face swap (`face-swap`).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -21,10 +21,10 @@ use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
 use face_detailer::{
     CompositeConfig, DetailerConfig, DetectedFace, FaceDetailerPipeline, FaceDetector,
     FaceEmbedder, FaceRefineRequest, FaceRefiner, FeatheredMask, HistogramGeometryEmbedder,
-    ReferenceAugmentConfig, ReferenceAugmentOutput, augment_references_with_face_crops,
-    color_match_tile,
+    ReferenceAugmentConfig, ReferenceAugmentOutput, ReferenceCropConfig,
+    augment_references_with_face_crops, color_match_tile,
 };
-#[cfg(any(feature = "cuda", feature = "metal", test))]
+#[cfg(any(feature = "cuda", test))]
 use face_detailer::YuNet;
 use face_detailer::{YuNetConfig, YuNetDetector};
 use face_swap::{
@@ -32,11 +32,12 @@ use face_swap::{
     ArcFaceEmbedder, DiffusionFaceSwapBackend, FaceOccluder, FaceSwapBackend, FaceSwapConfig,
     FaceSwapError, FaceSwapPipeline, SourceIdentity, VideoFrameSwapOutput,
 };
-#[cfg(any(feature = "cuda", feature = "metal", test))]
+#[cfg(any(feature = "cuda", test))]
 use face_swap::{AdaInSwapperNet, ArcFaceResNet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strassen::adapter::QuantPolicy;
+#[cfg(any(feature = "cuda", test))]
 use strassen::engine::Engine;
 use crate::dispatch::ModelFamily;
 use strassen::{Error, Result};
@@ -61,7 +62,7 @@ use crate::warm_cache::WarmRunnerKey;
 use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 #[cfg(feature = "cuda")]
 use strassen::engine::EngineConfig;
-#[cfg(any(feature = "cuda", feature = "metal"))]
+#[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
 
 /// Default blend strength for Phase 1 (`refine` / `refine_faces`).
@@ -785,10 +786,11 @@ impl LoadedFaceIdentityModels {
     }
 }
 
-#[cfg(any(feature = "cuda", feature = "metal"))]
+#[cfg(feature = "cuda")]
 fn load_face_identity_models_from_bindings(
     engine: Arc<Engine>,
     bindings: &FaceIdentityBindings,
+    load_embedder: bool,
     load_swapper: bool,
 ) -> Result<LoadedFaceIdentityModels> {
     let Some(det_slot) = bindings.face_detector.as_ref() else {
@@ -812,7 +814,9 @@ fn load_face_identity_models_from_bindings(
         .map_err(|e| Error::Weights(format!("Failed to load face detector weights: {e}")))?;
     let detector = YuNetDetector::new(yunet, Arc::clone(&engine));
 
-    let embedder = if let Some(emb_slot) = bindings.face_embedder.as_ref() {
+    let embedder = if load_embedder
+        && let Some(emb_slot) = bindings.face_embedder.as_ref()
+    {
         let emb_base = WeightLoader::from_checkpoint_live(
             Arc::clone(&engine),
             Arc::clone(&emb_slot.checkpoint),
@@ -859,259 +863,27 @@ fn load_face_identity_models_from_bindings(
     })
 }
 
-/// Apply the universal `face_identity` (`"off" | "refine" | "lock"`) post-pass to a generated RGB8
-/// image using decoded `(width, height, rgb8)` references and optional companion bindings.
-///
-/// Guaranteed zero-overhead no-op when `mode == FaceIdentityMode::Off` or `references.is_empty()`.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_image_face_identity_post_pass(
-    mode: FaceIdentityMode,
-    generated_rgb: Vec<u8>,
-    width: u32,
-    height: u32,
-    references: &[(u32, u32, Vec<u8>)],
-    bindings: &FaceIdentityBindings,
-    engine: Option<Arc<Engine>>,
-    model_label: &str,
-) -> Result<Vec<u8>> {
-    if !mode.is_enabled() || references.is_empty() {
-        return Ok(generated_rgb);
-    }
-    let mut ref_images = Vec::with_capacity(references.len());
-    for (rw, rh, rrgb) in references {
-        ref_images.push(
-            RgbImage::new(*rw as usize, *rh as usize, rrgb.clone())
-                .map_err(|e| Error::Media(format!("Reference image decode error: {e}")))?,
-        );
-    }
-    apply_image_face_identity_post_pass_rgb_images(
-        mode,
-        generated_rgb,
-        width,
-        height,
-        &ref_images,
-        bindings,
-        engine,
-        model_label,
-    )
-}
-
-/// Uniform RGBA8 wrapper around [`apply_image_face_identity_post_pass`] that preserves exact
-/// 8-bit alpha (`0..=255`) with zero overhead when face identity is off or no references exist.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_image_face_identity_post_pass_rgba8(
-    mode: FaceIdentityMode,
-    generated_rgba: Vec<u8>,
-    width: u32,
-    height: u32,
-    references: &[(u32, u32, Vec<u8>)],
-    bindings: &FaceIdentityBindings,
-    engine: Option<Arc<Engine>>,
-    model_label: &str,
-) -> Result<Vec<u8>> {
-    if !mode.is_enabled() || references.is_empty() {
-        return Ok(generated_rgba);
-    }
-    crate::media_io::apply_rgb_postprocess_to_rgba8(generated_rgba, |rgb| {
-        apply_image_face_identity_post_pass(
-            mode,
-            rgb,
-            width,
-            height,
-            references,
-            bindings,
-            engine,
-            model_label,
-        )
-    })
-}
-
-/// Uniform RGBA8 wrapper around [`apply_image_face_identity_post_pass_rgb_images`] that preserves
-/// exact 8-bit alpha (`0..=255`) with zero overhead when face identity is off or no references
-/// exist.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_image_face_identity_post_pass_rgba8_rgb_images(
-    mode: FaceIdentityMode,
-    generated_rgba: Vec<u8>,
-    width: u32,
-    height: u32,
-    references: &[RgbImage],
-    bindings: &FaceIdentityBindings,
-    engine: Option<Arc<Engine>>,
-    model_label: &str,
-) -> Result<Vec<u8>> {
-    if !mode.is_enabled() || references.is_empty() {
-        return Ok(generated_rgba);
-    }
-    crate::media_io::apply_rgb_postprocess_to_rgba8(generated_rgba, |rgb| {
-        apply_image_face_identity_post_pass_rgb_images(
-            mode,
-            rgb,
-            width,
-            height,
-            references,
-            bindings,
-            engine,
-            model_label,
-        )
-    })
-}
-
-/// Apply the universal `face_identity` (`"off" | "refine" | "lock"`) post-pass using already
-/// decoded [`RgbImage`] references.
-///
-/// Guaranteed zero-overhead no-op when `mode == FaceIdentityMode::Off` or `references.is_empty()`.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_image_face_identity_post_pass_rgb_images(
-    mode: FaceIdentityMode,
-    generated_rgb: Vec<u8>,
-    width: u32,
-    height: u32,
-    references: &[RgbImage],
-    bindings: &FaceIdentityBindings,
-    engine: Option<Arc<Engine>>,
-    model_label: &str,
-) -> Result<Vec<u8>> {
-    if !mode.is_enabled() || references.is_empty() {
-        return Ok(generated_rgb);
-    }
-    #[cfg(any(feature = "cuda", feature = "metal"))]
-    {
-        let generated = RgbImage::new(width as usize, height as usize, generated_rgb)
-            .map_err(|e| Error::Media(format!("Generated image buffer error: {e}")))?;
-        let active_engine = match engine {
-            Some(e) => e,
-            None => {
-                return Err(Error::Config(
-                    "Face identity post-processing requires an active GPU engine.".into(),
-                ));
-            }
-        };
-        let models = load_face_identity_models_from_bindings(
-            active_engine,
-            bindings,
-            mode == FaceIdentityMode::Lock,
-        )?;
-        let opts = FaceIdentityPostPassOptions::for_mode(mode);
-        let result = models
-            .apply_post_pass(&generated, references, &opts)
-            .map_err(Error::Config)?;
-        tracing::info!(
-            model = model_label,
-            mode = mode.as_str(),
-            faces_detected = result.faces_detected,
-            faces_processed = result.faces_processed,
-            "face_identity post-pass complete"
-        );
-        Ok(result.image.data)
-    }
-    #[cfg(not(any(feature = "cuda", feature = "metal")))]
-    {
-        let _ = (generated_rgb, width, height, bindings, engine, model_label);
-        Err(Error::Config(
-            "Face identity preservation requires GPU execution with face detector model weights loaded.".into(),
-        ))
-    }
-}
-
-/// Apply the universal `face_identity` (`"off" | "refine" | "lock"`) video post-pass to a tightly
-/// packed flat RGB8 video buffer (`num_frames * height * width * 3`).
-///
-/// Guaranteed zero-overhead no-op when `mode == FaceIdentityMode::Off`, `num_frames == 0`, or
-/// `references.is_empty()`.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_video_face_identity_post_pass_flat_rgb(
-    mode: FaceIdentityMode,
-    frames_rgb: Vec<u8>,
-    num_frames: u32,
-    width: u32,
-    height: u32,
-    references: &[RgbImage],
-    bindings: &FaceIdentityBindings,
-    engine: Option<Arc<Engine>>,
-    model_label: &str,
-) -> Result<Vec<u8>> {
-    if !mode.is_enabled() || num_frames == 0 || references.is_empty() {
-        return Ok(frames_rgb);
-    }
-    let w = width as usize;
-    let h = height as usize;
-    let nf = num_frames as usize;
-    let frame_bytes = w
-        .checked_mul(h)
-        .and_then(|px| px.checked_mul(3))
-        .ok_or_else(|| Error::Media("Video frame dimensions overflow RGB8 buffer size".into()))?;
-    let expected_bytes = frame_bytes
-        .checked_mul(nf)
-        .ok_or_else(|| Error::Media("Video sequence dimensions overflow RGB8 buffer size".into()))?;
-    if frames_rgb.len() != expected_bytes {
-        return Err(Error::Media(format!(
-            "{model_label} face_identity video buffer length mismatch: expected {expected_bytes} bytes for {num_frames}x{width}x{height}x3, got {}",
-            frames_rgb.len()
-        )));
-    }
-    #[cfg(any(feature = "cuda", feature = "metal"))]
-    {
-        let active_engine = match engine {
-            Some(e) => e,
-            None => {
-                return Err(Error::Config(
-                    "Face identity video post-processing requires an active GPU engine.".into(),
-                ));
-            }
-        };
-        let mut frames = Vec::with_capacity(nf);
-        for f_idx in 0..nf {
-            let start = f_idx * frame_bytes;
-            let end = start + frame_bytes;
-            frames.push(
-                RgbImage::new(w, h, frames_rgb[start..end].to_vec())
-                    .map_err(|e| Error::Media(format!("Video frame {f_idx} buffer error: {e}")))?,
-            );
-        }
-        drop(frames_rgb);
-        let models = load_face_identity_models_from_bindings(
-            active_engine,
-            bindings,
-            mode == FaceIdentityMode::Lock,
-        )?;
-        let opts = FaceIdentityPostPassOptions::for_mode(mode);
-        let (processed_frames, faces_detected, faces_processed) = models
-            .apply_video_post_pass(&frames, references, &opts)
-            .map_err(Error::Config)?;
-        let mut flat_out = Vec::with_capacity(expected_bytes);
-        for frame in processed_frames {
-            flat_out.extend_from_slice(&frame.data);
-        }
-        tracing::info!(
-            model = model_label,
-            mode = mode.as_str(),
-            num_frames,
-            faces_detected,
-            faces_processed,
-            "face_identity video post-pass complete"
-        );
-        Ok(flat_out)
-    }
-    #[cfg(not(any(feature = "cuda", feature = "metal")))]
-    {
-        let _ = (frames_rgb, bindings, engine, model_label);
-        Err(Error::Config(
-            "Face identity preservation requires GPU execution with face detector model weights loaded.".into(),
-        ))
-    }
-}
-
 // ============================================================================
-// Standalone Post-Processing Builtins (`refine_faces` & `swap_face`)
+// Standalone Face-Identity Builtins (`extract_faces`, `refine_faces`, `swap_face`)
 // ============================================================================
+
+/// Default maximum extracted face crops per reference image for `extract_faces`.
+pub const DEFAULT_MAX_CROPS_PER_REFERENCE: usize = 2;
+/// Default maximum total extracted face crops for `extract_faces`.
+pub const DEFAULT_MAX_TOTAL_CROPS: usize = 4;
+/// Default target square size (px) for cropped/upscaled face portraits in `extract_faces`.
+pub const DEFAULT_EXTRACT_TARGET_SIZE: usize = 512;
+/// Default maximum face area fraction below which a wide/full-body reference gets a tight crop.
+pub const DEFAULT_MAX_FACE_AREA_FRACTION: f32 = 0.20;
 
 /// Standalone entrypoint dispatched by `ModelFamily::FaceIdentity` (`face_identity:app`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FaceIdentityEntrypoint {
+    /// Step 1 pre-step: detect, crop, and upscale faces from reference images (`face-identity/extract_faces`).
+    ExtractFaces,
     /// Phase 1 standalone FaceDetailer (`face-identity/refine_faces`).
     RefineFaces,
-    /// Phase 2 standalone FaceSwap / identity lock (`face-identity/swap_face`).
+    /// Phase 2 / Step 3 standalone FaceSwap / identity lock (`face-identity/swap_face`).
     SwapFace,
 }
 
@@ -1119,16 +891,18 @@ impl FaceIdentityEntrypoint {
     pub fn from_entrypoint(entrypoint: &str) -> std::result::Result<Self, String> {
         let normalized = entrypoint.trim().to_ascii_lowercase().replace('-', "_");
         match normalized.as_str() {
+            "extract_faces" | "crop_faces" | "extract" | "crop" => Ok(Self::ExtractFaces),
             "" | "refine_faces" | "detail_faces" | "refine" => Ok(Self::RefineFaces),
             "swap_face" | "swap_faces" | "lock_faces" | "lock" => Ok(Self::SwapFace),
             other => Err(format!(
-                "Unsupported face-identity entrypoint `{other}` (expected `refine_faces` or `swap_face`)."
+                "Unsupported face-identity entrypoint `{other}` (expected `extract_faces`, `refine_faces`, or `swap_face`)."
             )),
         }
     }
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::ExtractFaces => "extract_faces",
             Self::RefineFaces => "refine_faces",
             Self::SwapFace => "swap_face",
         }
@@ -1136,20 +910,22 @@ impl FaceIdentityEntrypoint {
 
     pub const fn mode(self) -> FaceIdentityMode {
         match self {
-            Self::RefineFaces => FaceIdentityMode::Refine,
+            Self::ExtractFaces | Self::RefineFaces => FaceIdentityMode::Refine,
             Self::SwapFace => FaceIdentityMode::Lock,
         }
     }
 
     pub const fn stage_label(self) -> &'static str {
         match self {
+            Self::ExtractFaces => "cropping reference faces",
             Self::RefineFaces => "refining faces",
-            Self::SwapFace => "swapping faces",
+            Self::SwapFace => "locking face identity",
         }
     }
 
     pub const fn processed_field_name(self) -> &'static str {
         match self {
+            Self::ExtractFaces => "crops_extracted",
             Self::RefineFaces => "faces_refined",
             Self::SwapFace => "faces_swapped",
         }
@@ -1160,10 +936,14 @@ impl FaceIdentityEntrypoint {
 #[derive(Debug, Clone)]
 pub struct FaceIdentityRequest {
     pub entrypoint: FaceIdentityEntrypoint,
-    pub image: ImageInputSource,
+    pub image: Option<ImageInputSource>,
     pub references: Vec<ImageInputSource>,
     pub strength: f32,
     pub max_faces: usize,
+    pub max_crops_per_reference: usize,
+    pub max_total_crops: usize,
+    pub target_size: usize,
+    pub max_face_area_fraction: f32,
     pub output_format: ImageFormat,
 }
 
@@ -1178,14 +958,17 @@ impl FaceIdentityRequest {
             .as_object()
             .ok_or_else(|| "Face identity request must be a JSON object.".to_owned())?;
 
-        let img_val = obj
+        let img_opt = obj
             .get("image")
             .or_else(|| obj.get("target"))
             .or_else(|| obj.get("picture"))
             .or_else(|| obj.get("input"))
-            .filter(|v| !v.is_null())
-            .ok_or_else(|| "Please provide an input `image` to process.".to_owned())?;
-        let image = ImageInputSource::from_json(img_val, inputs_map, "image")?;
+            .filter(|v| !v.is_null());
+        let image = match img_opt {
+            Some(img_val) => Some(ImageInputSource::from_json(img_val, inputs_map, "image")?),
+            None if ep == FaceIdentityEntrypoint::ExtractFaces => None,
+            None => return Err("Please provide an input `image` to process.".to_owned()),
+        };
 
         let mut references = Vec::new();
         for key in ["references", "reference_images", "sources", "images"] {
@@ -1197,7 +980,7 @@ impl FaceIdentityRequest {
                     references.push(ImageInputSource::from_json(
                         item,
                         inputs_map,
-                        &format!("{key}[{i}]"),
+                        &format!("{key}.{i}"),
                     )?);
                 }
             }
@@ -1211,12 +994,23 @@ impl FaceIdentityRequest {
                 references.push(src);
             }
         }
+        if ep == FaceIdentityEntrypoint::ExtractFaces
+            && references.is_empty()
+            && let Some(ref single_img) = image
+        {
+            references.push(single_img.clone());
+        }
         if ep == FaceIdentityEntrypoint::SwapFace && references.is_empty() {
-            return Err("Face swap requires at least one reference portrait image in `references`.".to_owned());
+            return Err(
+                "Face swap requires at least one reference portrait image in `references`."
+                    .to_owned(),
+            );
         }
 
         let default_strength = match ep {
-            FaceIdentityEntrypoint::RefineFaces => DEFAULT_FACE_REFINE_STRENGTH,
+            FaceIdentityEntrypoint::ExtractFaces | FaceIdentityEntrypoint::RefineFaces => {
+                DEFAULT_FACE_REFINE_STRENGTH
+            }
             FaceIdentityEntrypoint::SwapFace => DEFAULT_FACE_LOCK_STRENGTH,
         };
         let strength = match obj.get("strength").filter(|v| !v.is_null()) {
@@ -1234,15 +1028,54 @@ impl FaceIdentityRequest {
 
         let max_faces = match obj.get("max_faces").filter(|v| !v.is_null()) {
             None => DEFAULT_MAX_FACES,
+            Some(v) => v
+                .as_u64()
+                .and_then(|u| usize::try_from(u).ok())
+                .filter(|&n| (1..=MAX_ALLOWED_FACES).contains(&n))
+                .ok_or_else(|| {
+                    format!("`max_faces` must be an integer between 1 and {MAX_ALLOWED_FACES}.")
+                })?,
+        };
+
+        let max_crops_per_reference = match obj.get("max_crops_per_reference").filter(|v| !v.is_null()) {
+            None => DEFAULT_MAX_CROPS_PER_REFERENCE,
+            Some(v) => v
+                .as_u64()
+                .and_then(|u| usize::try_from(u).ok())
+                .filter(|&n| (1..=8).contains(&n))
+                .ok_or_else(|| "`max_crops_per_reference` must be an integer between 1 and 8.".to_owned())?,
+        };
+
+        let max_total_crops = match obj.get("max_total_crops").filter(|v| !v.is_null()) {
+            None => DEFAULT_MAX_TOTAL_CROPS,
+            Some(v) => v
+                .as_u64()
+                .and_then(|u| usize::try_from(u).ok())
+                .filter(|&n| (1..=MAX_ALLOWED_FACES).contains(&n))
+                .ok_or_else(|| {
+                    format!("`max_total_crops` must be an integer between 1 and {MAX_ALLOWED_FACES}.")
+                })?,
+        };
+
+        let target_size = match obj.get("target_size").filter(|v| !v.is_null()) {
+            None => DEFAULT_EXTRACT_TARGET_SIZE,
+            Some(v) => v
+                .as_u64()
+                .and_then(|u| usize::try_from(u).ok())
+                .filter(|&n| (128..=2048).contains(&n))
+                .ok_or_else(|| "`target_size` must be an integer between 128 and 2048.".to_owned())?,
+        };
+
+        let max_face_area_fraction = match obj.get("max_face_area_fraction").filter(|v| !v.is_null()) {
+            None => DEFAULT_MAX_FACE_AREA_FRACTION,
             Some(v) => {
-                let n = v
-                    .as_u64()
-                    .and_then(|u| usize::try_from(u).ok())
-                    .filter(|&n| (1..=MAX_ALLOWED_FACES).contains(&n))
-                    .ok_or_else(|| {
-                        format!("`max_faces` must be an integer between 1 and {MAX_ALLOWED_FACES}.")
-                    })?;
-                n
+                let f = v
+                    .as_f64()
+                    .ok_or_else(|| "`max_face_area_fraction` must be a number in (0, 1].".to_owned())?;
+                if !f.is_finite() || f <= 0.0 || f > 1.0 {
+                    return Err("`max_face_area_fraction` must be greater than 0 and at most 1.".to_owned());
+                }
+                f as f32
             }
         };
 
@@ -1257,12 +1090,18 @@ impl FaceIdentityRequest {
             references,
             strength,
             max_faces,
+            max_crops_per_reference,
+            max_total_crops,
+            target_size,
+            max_face_area_fraction,
             output_format,
         })
     }
 
     pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
-        self.image.resolve_inputs(inputs_map);
+        if let Some(ref mut img) = self.image {
+            img.resolve_inputs(inputs_map);
+        }
         for r in &mut self.references {
             r.resolve_inputs(inputs_map);
         }
@@ -1286,12 +1125,35 @@ impl FaceIdentityRequest {
             max_faces: self.max_faces,
         }
     }
+
+    pub fn augment_config(&self) -> ReferenceAugmentConfig {
+        ReferenceAugmentConfig {
+            max_crops_per_reference: self.max_crops_per_reference,
+            max_total_augmented_crops: self.max_total_crops,
+            max_face_area_fraction: self.max_face_area_fraction,
+            crop: ReferenceCropConfig {
+                target_size: Some(self.target_size),
+                ..ReferenceCropConfig::default()
+            },
+            ..ReferenceAugmentConfig::default()
+        }
+    }
 }
 
-/// Output produced by standalone `face-identity` (`refine_faces` / `swap_face`).
+/// Encoded cropped/upscaled face portrait returned by `face-identity/extract_faces`.
+#[derive(Debug, Clone)]
+pub struct ExtractedFaceImage {
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub source_ref_index: usize,
+}
+
+/// Output produced by standalone `face-identity` (`extract_faces` / `refine_faces` / `swap_face`).
 #[derive(Debug, Clone)]
 pub struct FaceIdentityOutput {
     pub bytes: Vec<u8>,
+    pub extracted_images: Vec<ExtractedFaceImage>,
     pub media_type: &'static str,
     pub width: u32,
     pub height: u32,
@@ -1313,6 +1175,7 @@ pub fn execute_face_identity_with_models<W: Write>(
     if cancel_flag.load(Ordering::Acquire) {
         return Ok(FaceIdentityOutput {
             bytes: Vec::new(),
+            extracted_images: Vec::new(),
             media_type: req.output_format.media_type(),
             width: 0,
             height: 0,
@@ -1323,10 +1186,6 @@ pub fn execute_face_identity_with_models<W: Write>(
         });
     }
 
-    let (iw, ih, irgb) = req.image.decode_rgb()?;
-    let target = RgbImage::new(iw as usize, ih as usize, irgb)
-        .map_err(|e| Error::Media(format!("Input image decode error: {e}")))?;
-
     let mut references = Vec::with_capacity(req.references.len());
     for src in &req.references {
         let (rw, rh, rrgb) = src.decode_rgb()?;
@@ -1335,6 +1194,73 @@ pub fn execute_face_identity_with_models<W: Write>(
                 .map_err(|e| Error::Media(format!("Reference image decode error: {e}")))?,
         );
     }
+
+    if req.entrypoint == FaceIdentityEntrypoint::ExtractFaces {
+        let t0 = Instant::now();
+        let cfg = req.augment_config();
+        let aug = augment_reference_rgb_with_face_crops(&models.detector, &references, &cfg)
+            .map_err(Error::Config)?;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(FaceIdentityOutput {
+                bytes: Vec::new(),
+                extracted_images: Vec::new(),
+                media_type: req.output_format.media_type(),
+                width: 0,
+                height: 0,
+                faces_detected: 0,
+                faces_processed: 0,
+                cancelled: true,
+                peak_vram_bytes: 0,
+            });
+        }
+
+        let mut extracted_images = Vec::with_capacity(aug.extracted_crops.len());
+        for crop in &aug.extracted_crops {
+            let w = crop.crop.image.width as u32;
+            let h = crop.crop.image.height as u32;
+            let bytes = encode_rgb_with_format(&crop.crop.image.data, w, h, req.output_format)?;
+            extracted_images.push(ExtractedFaceImage {
+                bytes,
+                width: w,
+                height: h,
+                source_ref_index: crop.source_ref_index,
+            });
+        }
+
+        send_progress_frame(
+            writer,
+            request_id,
+            req.entrypoint.stage_label(),
+            1,
+            1,
+            ms,
+            1,
+        )?;
+
+        let count = extracted_images.len();
+        return Ok(FaceIdentityOutput {
+            bytes: Vec::new(),
+            extracted_images,
+            media_type: req.output_format.media_type(),
+            width: 0,
+            height: 0,
+            faces_detected: count,
+            faces_processed: count,
+            cancelled: false,
+            peak_vram_bytes,
+        });
+    }
+
+    let Some(image_src) = req.image.as_ref() else {
+        return Err(Error::Config(
+            "Please provide an input `image` to process.".into(),
+        ));
+    };
+    let (iw, ih, irgb) = image_src.decode_rgb()?;
+    let target = RgbImage::new(iw as usize, ih as usize, irgb)
+        .map_err(|e| Error::Media(format!("Input image decode error: {e}")))?;
 
     let t0 = Instant::now();
     let opts = req.post_pass_options();
@@ -1346,6 +1272,7 @@ pub fn execute_face_identity_with_models<W: Write>(
     if cancel_flag.load(Ordering::Acquire) {
         return Ok(FaceIdentityOutput {
             bytes: Vec::new(),
+            extracted_images: Vec::new(),
             media_type: req.output_format.media_type(),
             width: 0,
             height: 0,
@@ -1372,6 +1299,7 @@ pub fn execute_face_identity_with_models<W: Write>(
 
     Ok(FaceIdentityOutput {
         bytes,
+        extracted_images: Vec::new(),
         media_type: req.output_format.media_type(),
         width: out_w,
         height: out_h,
@@ -1450,7 +1378,8 @@ pub(crate) fn run_face_identity_real_gpu_pipeline<W: Write>(
     writer: &mut W,
 ) -> Result<FaceIdentityOutput> {
     let quant_policy = QuantPolicy::force_bf16();
-    let load_swapper = req.entrypoint.mode() == FaceIdentityMode::Lock;
+    let load_embedder = req.entrypoint != FaceIdentityEntrypoint::ExtractFaces;
+    let load_swapper = req.entrypoint == FaceIdentityEntrypoint::SwapFace;
     let warm_key = build_face_identity_warm_key(
         device,
         vram_budget_bytes,
@@ -1459,6 +1388,7 @@ pub(crate) fn run_face_identity_real_gpu_pipeline<W: Write>(
         sidecar_path,
         quant_policy,
     )
+    .with_flag("load_embedder", if load_embedder { "1" } else { "0" })
     .with_flag("load_swapper", if load_swapper { "1" } else { "0" });
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
@@ -1476,6 +1406,7 @@ pub(crate) fn run_face_identity_real_gpu_pipeline<W: Write>(
             let models = load_face_identity_models_from_bindings(
                 Arc::clone(&engine),
                 bindings,
+                load_embedder,
                 load_swapper,
             )?;
             WarmFaceIdentityRunner { engine, models }
@@ -1507,6 +1438,7 @@ pub fn run_face_identity_synthetic_pipeline<W: Write>(
     if cancel_flag.load(Ordering::Acquire) {
         return Ok(FaceIdentityOutput {
             bytes: Vec::new(),
+            extracted_images: Vec::new(),
             media_type: req.output_format.media_type(),
             width: 0,
             height: 0,
@@ -1516,10 +1448,37 @@ pub fn run_face_identity_synthetic_pipeline<W: Write>(
             peak_vram_bytes: 0,
         });
     }
-    let (iw, ih, irgb) = req.image.decode_rgb()?;
     for src in &req.references {
         let _ = src.decode_rgb()?;
     }
+    if req.entrypoint == FaceIdentityEntrypoint::ExtractFaces {
+        send_progress_frame(
+            writer,
+            request_id,
+            req.entrypoint.stage_label(),
+            1,
+            1,
+            0.5,
+            1,
+        )?;
+        return Ok(FaceIdentityOutput {
+            bytes: Vec::new(),
+            extracted_images: Vec::new(),
+            media_type: req.output_format.media_type(),
+            width: 0,
+            height: 0,
+            faces_detected: 0,
+            faces_processed: 0,
+            cancelled: false,
+            peak_vram_bytes: 0,
+        });
+    }
+    let Some(image_src) = req.image.as_ref() else {
+        return Err(Error::Config(
+            "Please provide an input `image` to process.".into(),
+        ));
+    };
+    let (iw, ih, irgb) = image_src.decode_rgb()?;
     send_progress_frame(
         writer,
         request_id,
@@ -1532,6 +1491,7 @@ pub fn run_face_identity_synthetic_pipeline<W: Write>(
     let bytes = encode_rgb_with_format(&irgb, iw, ih, req.output_format)?;
     Ok(FaceIdentityOutput {
         bytes,
+        extracted_images: Vec::new(),
         media_type: req.output_format.media_type(),
         width: iw,
         height: ih,
@@ -1542,7 +1502,7 @@ pub fn run_face_identity_synthetic_pipeline<W: Write>(
     })
 }
 
-/// Write standalone `face-identity` output artifact into `<spool>/image-0` and `result.canonical`.
+/// Write standalone `face-identity` output artifact(s) into `<spool>/image-{i}` and `result.canonical`.
 pub fn write_face_identity_spool_outputs(
     invoke: &executor_api::Invoke,
     variant_name: &str,
@@ -1550,6 +1510,72 @@ pub fn write_face_identity_spool_outputs(
     out: &FaceIdentityOutput,
 ) -> io::Result<(ResultRef, Vec<Output>)> {
     validate_spool_dir_pub(&invoke.spool)?;
+
+    if req.entrypoint == FaceIdentityEntrypoint::ExtractFaces {
+        let mut total_bytes = 0u64;
+        let mut outputs = Vec::with_capacity(out.extracted_images.len());
+        let mut asset_objects = Vec::with_capacity(out.extracted_images.len());
+        let mut source_ref_indices = Vec::with_capacity(out.extracted_images.len());
+
+        for (idx, crop) in out.extracted_images.iter().enumerate() {
+            let size_bytes = crop.bytes.len() as u64;
+            total_bytes = total_bytes.saturating_add(size_bytes);
+            if invoke.max_output_bytes > 0 && total_bytes > invoke.max_output_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Output image bytes ({total_bytes}) exceed the maximum allowed size ({} bytes).",
+                        invoke.max_output_bytes
+                    ),
+                ));
+            }
+            let asset_ref = format!("attempt:{}/image/{idx}", invoke.request_id);
+            let spool_file = invoke.spool.join(format!("image-{idx}"));
+            write_spool_file_checked_pub(&spool_file, &crop.bytes)?;
+
+            let digest = format!("sha256:{}", hex_digest(&crop.bytes));
+            outputs.push(Output {
+                output_id: format!("images[{idx}]"),
+                asset_ref: asset_ref.clone(),
+                kind: "image".into(),
+                media_type: out.media_type.into(),
+                size_bytes: Some(size_bytes),
+            });
+            asset_objects.push(json!({
+                "asset_ref": asset_ref,
+                "kind": "image",
+                "media_type": out.media_type,
+                "width": crop.width,
+                "height": crop.height,
+                "digest": digest,
+                "length": size_bytes,
+                "source_ref_index": crop.source_ref_index,
+            }));
+            source_ref_indices.push(crop.source_ref_index);
+        }
+
+        let mut doc = serde_json::Map::new();
+        doc.insert("images".into(), Value::Array(asset_objects));
+        doc.insert("model".into(), json!(variant_name));
+        doc.insert("entrypoint".into(), json!(req.entrypoint.as_str()));
+        doc.insert("faces_detected".into(), json!(out.faces_detected));
+        doc.insert(
+            req.entrypoint.processed_field_name().into(),
+            json!(out.faces_processed),
+        );
+        doc.insert("source_ref_indices".into(), json!(source_ref_indices));
+
+        let doc_bytes = serde_json::to_vec(&Value::Object(doc))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        write_spool_file_checked_pub(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
+
+        let result_ref = ResultRef {
+            digest: format!("sha256:{}", hex_digest(&doc_bytes)),
+            length: doc_bytes.len() as u64,
+        };
+        return Ok((result_ref, outputs));
+    }
+
     let size_bytes = out.bytes.len() as u64;
     if invoke.max_output_bytes > 0 && size_bytes > invoke.max_output_bytes {
         return Err(io::Error::new(
@@ -1703,38 +1729,102 @@ mod tests {
     }
 
     #[test]
-    fn off_mode_and_empty_references_are_exact_noops() {
-        let generated = vec![42u8; 32 * 32 * 3];
-        let refs = vec![(32u32, 32u32, vec![100u8; 32 * 32 * 3])];
-        let empty_bindings = FaceIdentityBindings::default();
+    fn extract_faces_request_passthrough_cpu_models_and_list_spool_outputs() {
+        let rgb = [100u8, 140, 180].repeat(64 * 64);
+        let img_json = json!({
+            "width": 64,
+            "height": 64,
+            "rgb_base64": encode_base64(&rgb),
+        });
 
-        // Off mode is an exact no-op even without GPU/weights.
-        let out_off = apply_image_face_identity_post_pass(
-            FaceIdentityMode::Off,
-            generated.clone(),
-            32,
-            32,
-            &refs,
-            &empty_bindings,
-            None,
-            "qwen-image-2",
+        // 1. `extract_faces` allows empty references and defaults cleanly (never fails non-portrait prompts).
+        let empty_req = FaceIdentityRequest::from_payload(
+            &json!({ "references": [] }),
+            "extract_faces",
+            &BTreeMap::new(),
         )
         .unwrap();
-        assert_eq!(out_off, generated);
+        assert_eq!(empty_req.entrypoint, FaceIdentityEntrypoint::ExtractFaces);
+        assert!(empty_req.image.is_none());
+        assert!(empty_req.references.is_empty());
+        assert_eq!(empty_req.target_size, DEFAULT_EXTRACT_TARGET_SIZE);
 
-        // Enabled mode with ZERO references is also an exact no-op.
-        let out_no_refs = apply_image_face_identity_post_pass(
-            FaceIdentityMode::Refine,
-            generated.clone(),
-            32,
-            32,
-            &[],
-            &empty_bindings,
-            None,
-            "flux-2",
+        // 2. `extract_faces` parses references + overrides cleanly.
+        let extract_req = FaceIdentityRequest::from_payload(
+            &json!({
+                "references": [img_json],
+                "max_crops_per_reference": 2,
+                "max_total_crops": 4,
+                "target_size": 256,
+                "output_format": "png",
+            }),
+            "extract_faces",
+            &BTreeMap::new(),
         )
         .unwrap();
-        assert_eq!(out_no_refs, generated);
+        assert_eq!(extract_req.entrypoint, FaceIdentityEntrypoint::ExtractFaces);
+        assert_eq!(extract_req.references.len(), 1);
+        assert_eq!(extract_req.target_size, 256);
+
+        // 3. Synthetic smoke execution returns empty list cleanly when no faces detected.
+        let mut sink = Vec::new();
+        let smoke = run_face_identity_synthetic_pipeline(
+            "req-extract-1",
+            &extract_req,
+            &AtomicBool::new(false),
+            &mut sink,
+        )
+        .unwrap();
+        assert!(!smoke.cancelled);
+        assert!(smoke.extracted_images.is_empty());
+
+        // 4. List spool output serialization writes `image-{idx}` and `images[{idx}]` outputs.
+        let crop_bytes = encode_rgb_with_format(&rgb, 64, 64, ImageFormat::Png).unwrap();
+        let out_with_crops = FaceIdentityOutput {
+            bytes: Vec::new(),
+            extracted_images: vec![ExtractedFaceImage {
+                bytes: crop_bytes,
+                width: 64,
+                height: 64,
+                source_ref_index: 0,
+            }],
+            media_type: ImageFormat::Png.media_type(),
+            width: 0,
+            height: 0,
+            faces_detected: 1,
+            faces_processed: 1,
+            cancelled: false,
+            peak_vram_bytes: 0,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let invoke: executor_api::Invoke = serde_json::from_value(json!({
+            "request_id": "req-extract-2",
+            "construction": "face-identity",
+            "entrypoint": "extract_faces",
+            "spool": dir.path(),
+            "max_output_bytes": 0
+        }))
+        .unwrap();
+        let (res_ref, outputs) = write_face_identity_spool_outputs(
+            &invoke,
+            "face-identity",
+            &extract_req,
+            &out_with_crops,
+        )
+        .unwrap();
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].output_id, "images[0]");
+        assert_eq!(outputs[0].asset_ref, "attempt:req-extract-2/image/0");
+        assert!(dir.path().join("image-0").is_file());
+        assert!(res_ref.length > 0);
+        let doc: Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join(RESULT_DOCUMENT)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(doc["entrypoint"], "extract_faces");
+        assert_eq!(doc["crops_extracted"], 1);
+        assert_eq!(doc["source_ref_indices"], json!([0]));
+        assert_eq!(doc["images"].as_array().unwrap().len(), 1);
     }
 
     #[test]
@@ -1969,533 +2059,4 @@ mod tests {
         assert_eq!(doc["faces_detected"], 0);
     }
 
-    #[test]
-    fn all_six_image_apps_parse_face_identity_and_default_off() {
-        let empty = BTreeMap::new();
-        let default_payload = json!({ "prompt": "a portrait" });
-        let refine_payload = json!({ "prompt": "a portrait", "face_identity": "refine" });
-        let lock_payload = json!({ "prompt": "a portrait", "face_identity": "LOCK" });
-        let bad_payload = json!({ "prompt": "a portrait", "face_identity": "invalid" });
-
-        // 1. Qwen-Image 2.1
-        assert_eq!(
-            crate::qwen_image_2_app::QwenImage2RequestExtras::from_payload(&default_payload, &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Off
-        );
-        assert_eq!(
-            crate::qwen_image_2_app::QwenImage2RequestExtras::from_payload(&refine_payload, &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Refine
-        );
-        assert_eq!(
-            crate::qwen_image_2_app::QwenImage2RequestExtras::from_payload(&lock_payload, &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Lock
-        );
-        assert!(
-            crate::qwen_image_2_app::QwenImage2RequestExtras::from_payload(&bad_payload, &empty)
-                .is_err()
-        );
-
-        // 2. FLUX.2
-        assert_eq!(
-            crate::flux2_app::Flux2RequestExtras::from_payload(&default_payload, &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Off
-        );
-        assert_eq!(
-            crate::flux2_app::Flux2RequestExtras::from_payload(&refine_payload, &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Refine
-        );
-        assert_eq!(
-            crate::flux2_app::Flux2RequestExtras::from_payload(&lock_payload, &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Lock
-        );
-        assert!(crate::flux2_app::Flux2RequestExtras::from_payload(&bad_payload, &empty).is_err());
-
-        // 3. MiniMax-H3-Image
-        assert_eq!(
-            crate::minimax_h3_image_app::MinimaxH3ImageRequest::from_payload(
-                &default_payload,
-                "generate",
-                &empty,
-            )
-            .unwrap()
-            .face_identity,
-            FaceIdentityMode::Off
-        );
-        assert_eq!(
-            crate::minimax_h3_image_app::MinimaxH3ImageRequest::from_payload(
-                &refine_payload,
-                "generate",
-                &empty,
-            )
-            .unwrap()
-            .face_identity,
-            FaceIdentityMode::Refine
-        );
-        assert_eq!(
-            crate::minimax_h3_image_app::MinimaxH3ImageRequest::from_payload(
-                &lock_payload,
-                "generate",
-                &empty,
-            )
-            .unwrap()
-            .face_identity,
-            FaceIdentityMode::Lock
-        );
-        assert!(
-            crate::minimax_h3_image_app::MinimaxH3ImageRequest::from_payload(
-                &bad_payload,
-                "generate",
-                &empty,
-            )
-            .is_err()
-        );
-
-        // 4. Ideogram 4.6
-        assert_eq!(
-            crate::ideogram_4_6_app::Ideogram46RequestExtras::from_payload(&default_payload, &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Off
-        );
-        assert_eq!(
-            crate::ideogram_4_6_app::Ideogram46RequestExtras::from_payload(&refine_payload, &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Refine
-        );
-        assert_eq!(
-            crate::ideogram_4_6_app::Ideogram46RequestExtras::from_payload(&lock_payload, &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Lock
-        );
-        assert!(
-            crate::ideogram_4_6_app::Ideogram46RequestExtras::from_payload(&bad_payload, &empty)
-                .is_err()
-        );
-
-        // 5. Fibo 2.0
-        assert_eq!(
-            crate::fibo2_app::Fibo2RequestExtras::from_payload(&default_payload, "image", &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Off
-        );
-        assert_eq!(
-            crate::fibo2_app::Fibo2RequestExtras::from_payload(&refine_payload, "image", &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Refine
-        );
-        assert_eq!(
-            crate::fibo2_app::Fibo2RequestExtras::from_payload(&lock_payload, "image", &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Lock
-        );
-        assert!(
-            crate::fibo2_app::Fibo2RequestExtras::from_payload(&bad_payload, "image", &empty)
-                .is_err()
-        );
-
-        // 6. SDXL
-        assert_eq!(
-            crate::sdxl_app::SdxlRequestExtras::from_payload(&default_payload, &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Off
-        );
-        assert_eq!(
-            crate::sdxl_app::SdxlRequestExtras::from_payload(&refine_payload, &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Refine
-        );
-        assert_eq!(
-            crate::sdxl_app::SdxlRequestExtras::from_payload(&lock_payload, &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Lock
-        );
-        assert!(crate::sdxl_app::SdxlRequestExtras::from_payload(&bad_payload, &empty).is_err());
-
-        // 7. FLUX.3 Klein
-        assert_eq!(
-            crate::flux3_klein_app::Flux3KleinRequestExtras::from_payload(
-                &default_payload,
-                "image",
-                &empty,
-            )
-            .unwrap()
-            .face_identity,
-            FaceIdentityMode::Off
-        );
-        assert_eq!(
-            crate::flux3_klein_app::Flux3KleinRequestExtras::from_payload(
-                &refine_payload,
-                "image",
-                &empty,
-            )
-            .unwrap()
-            .face_identity,
-            FaceIdentityMode::Refine
-        );
-        assert_eq!(
-            crate::flux3_klein_app::Flux3KleinRequestExtras::from_payload(
-                &lock_payload,
-                "image",
-                &empty,
-            )
-            .unwrap()
-            .face_identity,
-            FaceIdentityMode::Lock
-        );
-        assert!(
-            crate::flux3_klein_app::Flux3KleinRequestExtras::from_payload(
-                &bad_payload,
-                "image",
-                &empty,
-            )
-            .is_err()
-        );
-
-        // 8. Krea 2
-        assert_eq!(
-            crate::krea2_app::Krea2RequestExtras::from_payload(&default_payload, "image", &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Off
-        );
-        assert_eq!(
-            crate::krea2_app::Krea2RequestExtras::from_payload(&refine_payload, "image", &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Refine
-        );
-        assert_eq!(
-            crate::krea2_app::Krea2RequestExtras::from_payload(&lock_payload, "image", &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Lock
-        );
-        assert!(
-            crate::krea2_app::Krea2RequestExtras::from_payload(&bad_payload, "image", &empty)
-                .is_err()
-        );
-
-        // 9. MOSS-Image
-        assert_eq!(
-            crate::moss_image_app::MossImageRequestExtras::from_payload(
-                &default_payload,
-                "image",
-                &empty,
-            )
-            .unwrap()
-            .face_identity,
-            FaceIdentityMode::Off
-        );
-        assert_eq!(
-            crate::moss_image_app::MossImageRequestExtras::from_payload(
-                &refine_payload,
-                "image",
-                &empty,
-            )
-            .unwrap()
-            .face_identity,
-            FaceIdentityMode::Refine
-        );
-        assert_eq!(
-            crate::moss_image_app::MossImageRequestExtras::from_payload(
-                &lock_payload,
-                "image",
-                &empty,
-            )
-            .unwrap()
-            .face_identity,
-            FaceIdentityMode::Lock
-        );
-        assert!(
-            crate::moss_image_app::MossImageRequestExtras::from_payload(
-                &bad_payload,
-                "image",
-                &empty,
-            )
-            .is_err()
-        );
-
-        // 10. P-H3-Image
-        assert_eq!(
-            crate::p_h3_image_app::PH3ImageRequest::from_payload(
-                &default_payload,
-                "generate",
-                &empty,
-            )
-            .unwrap()
-            .face_identity,
-            FaceIdentityMode::Off
-        );
-        assert_eq!(
-            crate::p_h3_image_app::PH3ImageRequest::from_payload(
-                &refine_payload,
-                "generate",
-                &empty,
-            )
-            .unwrap()
-            .face_identity,
-            FaceIdentityMode::Refine
-        );
-        assert_eq!(
-            crate::p_h3_image_app::PH3ImageRequest::from_payload(&lock_payload, "generate", &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Lock
-        );
-        assert!(
-            crate::p_h3_image_app::PH3ImageRequest::from_payload(&bad_payload, "generate", &empty)
-                .is_err()
-        );
-
-        // 11. HunyuanImage 3.0
-        assert_eq!(
-            crate::hunyuan_image_3_app::HunyuanImage3RequestExtras::from_payload(
-                &default_payload,
-                &empty,
-            )
-            .unwrap()
-            .face_identity,
-            FaceIdentityMode::Off
-        );
-        assert_eq!(
-            crate::hunyuan_image_3_app::HunyuanImage3RequestExtras::from_payload(
-                &refine_payload,
-                &empty,
-            )
-            .unwrap()
-            .face_identity,
-            FaceIdentityMode::Refine
-        );
-        assert_eq!(
-            crate::hunyuan_image_3_app::HunyuanImage3RequestExtras::from_payload(
-                &lock_payload,
-                &empty,
-            )
-            .unwrap()
-            .face_identity,
-            FaceIdentityMode::Lock
-        );
-        assert!(
-            crate::hunyuan_image_3_app::HunyuanImage3RequestExtras::from_payload(
-                &bad_payload,
-                &empty,
-            )
-            .is_err()
-        );
-
-        // 12. HiDream-O1
-        assert_eq!(
-            crate::hidream_o1_app::HiDreamO1RequestExtras::from_payload(
-                &default_payload,
-                "generate",
-                &empty,
-            )
-            .unwrap()
-            .face_identity,
-            FaceIdentityMode::Off
-        );
-        assert_eq!(
-            crate::hidream_o1_app::HiDreamO1RequestExtras::from_payload(
-                &refine_payload,
-                "generate",
-                &empty,
-            )
-            .unwrap()
-            .face_identity,
-            FaceIdentityMode::Refine
-        );
-        assert_eq!(
-            crate::hidream_o1_app::HiDreamO1RequestExtras::from_payload(
-                &lock_payload,
-                "generate",
-                &empty,
-            )
-            .unwrap()
-            .face_identity,
-            FaceIdentityMode::Lock
-        );
-        assert!(
-            crate::hidream_o1_app::HiDreamO1RequestExtras::from_payload(
-                &bad_payload,
-                "generate",
-                &empty,
-            )
-            .is_err()
-        );
-
-        // 13. Anima
-        assert_eq!(
-            crate::anima_app::AnimaRequestExtras::from_payload(&default_payload, "image", &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Off
-        );
-        assert_eq!(
-            crate::anima_app::AnimaRequestExtras::from_payload(&refine_payload, "image", &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Refine
-        );
-        assert_eq!(
-            crate::anima_app::AnimaRequestExtras::from_payload(&lock_payload, "image", &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Lock
-        );
-        assert!(
-            crate::anima_app::AnimaRequestExtras::from_payload(&bad_payload, "image", &empty)
-                .is_err()
-        );
-
-        // 14. MiniMax-H3 (video)
-        assert_eq!(
-            crate::minimax_h3_app::MinimaxH3Request::from_payload(
-                &default_payload,
-                "generate",
-                &empty,
-            )
-            .unwrap()
-            .face_identity,
-            FaceIdentityMode::Off
-        );
-        assert_eq!(
-            crate::minimax_h3_app::MinimaxH3Request::from_payload(
-                &refine_payload,
-                "generate",
-                &empty,
-            )
-            .unwrap()
-            .face_identity,
-            FaceIdentityMode::Refine
-        );
-        assert_eq!(
-            crate::minimax_h3_app::MinimaxH3Request::from_payload(
-                &lock_payload,
-                "generate",
-                &empty,
-            )
-            .unwrap()
-            .face_identity,
-            FaceIdentityMode::Lock
-        );
-        assert!(
-            crate::minimax_h3_app::MinimaxH3Request::from_payload(
-                &bad_payload,
-                "generate",
-                &empty,
-            )
-            .is_err()
-        );
-
-        // 15. LTX-2.5 (video)
-        assert_eq!(
-            crate::ltx25_app::Ltx25Request::from_payload(&default_payload, "generate", &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Off
-        );
-        assert_eq!(
-            crate::ltx25_app::Ltx25Request::from_payload(&refine_payload, "generate", &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Refine
-        );
-        assert_eq!(
-            crate::ltx25_app::Ltx25Request::from_payload(&lock_payload, "generate", &empty)
-                .unwrap()
-                .face_identity,
-            FaceIdentityMode::Lock
-        );
-        assert!(
-            crate::ltx25_app::Ltx25Request::from_payload(&bad_payload, "generate", &empty).is_err()
-        );
-    }
-
-    #[test]
-    fn apply_video_face_identity_post_pass_flat_rgb_noop_and_validation() {
-        let bindings = FaceIdentityBindings::default();
-        let ref_img = RgbImage::new(8, 8, vec![128u8; 8 * 8 * 3]).unwrap();
-        let frames = vec![42u8; 2 * 8 * 8 * 3];
-
-        // 1. Off mode is a strict zero-overhead no-op.
-        let out_off = apply_video_face_identity_post_pass_flat_rgb(
-            FaceIdentityMode::Off,
-            frames.clone(),
-            2,
-            8,
-            8,
-            std::slice::from_ref(&ref_img),
-            &bindings,
-            None,
-            "minimax-h3",
-        )
-        .unwrap();
-        assert_eq!(out_off, frames);
-
-        // 2. Empty references is a strict no-op even when Lock/Refine is enabled.
-        let out_no_refs = apply_video_face_identity_post_pass_flat_rgb(
-            FaceIdentityMode::Lock,
-            frames.clone(),
-            2,
-            8,
-            8,
-            &[],
-            &bindings,
-            None,
-            "ltx-2.5",
-        )
-        .unwrap();
-        assert_eq!(out_no_refs, frames);
-
-        // 3. Zero frames is a strict no-op.
-        let out_zero = apply_video_face_identity_post_pass_flat_rgb(
-            FaceIdentityMode::Refine,
-            Vec::new(),
-            0,
-            8,
-            8,
-            std::slice::from_ref(&ref_img),
-            &bindings,
-            None,
-            "minimax-h3",
-        )
-        .unwrap();
-        assert!(out_zero.is_empty());
-
-        // 4. Mismatched buffer length fails loudly instead of silently truncating or panicking.
-        assert!(
-            apply_video_face_identity_post_pass_flat_rgb(
-                FaceIdentityMode::Lock,
-                vec![0u8; 10],
-                2,
-                8,
-                8,
-                std::slice::from_ref(&ref_img),
-                &bindings,
-                None,
-                "minimax-h3",
-            )
-            .is_err()
-        );
-    }
 }

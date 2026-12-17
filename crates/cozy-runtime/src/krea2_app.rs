@@ -40,9 +40,6 @@ use strassen_components::fixture::convert_bytes_to_f32;
 use strassen_components::rope::persist_rope;
 use tensorfs::store::Checkpoint;
 
-use crate::face_identity_app::{
-    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass_rgba8,
-};
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRgbImage, SharedLlmClientCache,
     resolve_hidden_states_cached,
@@ -178,8 +175,6 @@ pub struct Krea2RequestExtras {
     pub output_format: ImageFormat,
     pub hidden_states_path: Option<PathBuf>,
     pub negative_hidden_states_path: Option<PathBuf>,
-    /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
-    pub face_identity: FaceIdentityMode,
 }
 
 impl Default for Krea2RequestExtras {
@@ -199,7 +194,6 @@ impl Default for Krea2RequestExtras {
             output_format: ImageFormat::Webp,
             hidden_states_path: None,
             negative_hidden_states_path: None,
-            face_identity: FaceIdentityMode::Off,
         }
     }
 }
@@ -943,7 +937,6 @@ impl Krea2RequestExtras {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let face_identity = FaceIdentityMode::parse_field(obj)?;
 
         Ok(Self {
             control_mode,
@@ -960,7 +953,6 @@ impl Krea2RequestExtras {
             output_format,
             hidden_states_path,
             negative_hidden_states_path,
-            face_identity,
         })
     }
 
@@ -1549,7 +1541,6 @@ pub(crate) fn execute_krea2_with_pipeline<W: Write + Send>(
         None,
         params,
         extras,
-        &FaceIdentityBindings::default(),
         llm_cfg,
         llm_cache,
         cancel_flag,
@@ -1568,7 +1559,6 @@ fn execute_krea2_with_ctx<W: Write + Send>(
     warm_denoise_ctx: Option<&mut StepCtx>,
     params: &GenerationParams,
     extras: &Krea2RequestExtras,
-    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
@@ -1582,16 +1572,6 @@ fn execute_krea2_with_ctx<W: Write + Send>(
 
     // Retain raw full-resolution edit target BEFORE 1 MP VAE downscale / Identity Edit fit, and
     // inherit its aspect ratio when `width`/`height`/`aspect_ratio` were omitted.
-    let face_ref_images: Vec<(u32, u32, Vec<u8>)> =
-        if extras.face_identity.is_enabled() && !extras.reference_images.is_empty() {
-            let mut decoded = Vec::with_capacity(extras.reference_images.len());
-            for src in &extras.reference_images {
-                decoded.push(src.decode_rgb()?);
-            }
-            decoded
-        } else {
-            Vec::new()
-        };
     let raw_edit_source: Option<qwen_image_2::SourceImage> = if extras.has_edit_target {
         match extras.reference_images.first() {
             Some(src) => {
@@ -1979,16 +1959,6 @@ fn execute_krea2_with_ctx<W: Write + Send>(
             out_h,
             "krea-2",
         )?;
-        let rgba = apply_image_face_identity_post_pass_rgba8(
-            extras.face_identity,
-            rgba,
-            out_w,
-            out_h,
-            &face_ref_images,
-            face_identity_bindings,
-            Some(Arc::clone(&engine)),
-            "krea-2",
-        )?;
         let encoded = encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?;
         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
         send_progress_frame(
@@ -2071,7 +2041,6 @@ pub(crate) fn run_krea2_real_gpu_pipeline<W: Write + Send>(
     sidecar_path: &Path,
     params: &GenerationParams,
     extras: &Krea2RequestExtras,
-    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
@@ -2192,7 +2161,6 @@ pub(crate) fn run_krea2_real_gpu_pipeline<W: Write + Send>(
         Some(&mut warm.denoise_ctx),
         params,
         extras,
-        face_identity_bindings,
         llm_cfg,
         llm_cache,
         cancel_flag,
