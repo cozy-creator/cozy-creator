@@ -895,29 +895,51 @@ async fn explain_guide_live(ctx: &Context, guide: &str) -> Result<ExitCode, Erro
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let http = api::hub::http(None)
-        .map_err(|msg| Error::new(Kind::Internal, "hub_http", msg))?;
-    let client = api::hub::Client::connect(ctx.hub(), http, api::hub::Credential::Anonymous);
+    #[derive(serde::Serialize)]
+    struct Query<'a> {
+        hub: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lineage: Option<&'a str>,
+    }
+    #[derive(serde::Deserialize)]
+    struct GuidesAnswer {
+        schema: String,
+        version: String,
+        #[serde(default)]
+        source: String,
+        #[serde(default)]
+        guides: Vec<LineageGuide>,
+    }
+    let calcifer = ctx.calcifer().await?;
     let lineage_arg = (!asked.is_empty()).then_some(asked);
-    let (registry, live) = client.lineage_guides_or_embedded(lineage_arg, None).await;
+    let answer: GuidesAnswer = calcifer
+        .get_query(
+            "/v1/guides",
+            &Query {
+                hub: ctx.hub().as_str(),
+                lineage: lineage_arg,
+            },
+        )
+        .await?;
+    let live = answer.source == "tensorhub";
     if asked.is_empty() {
         if ctx.json {
             output::json(&json!({
-                "schema": registry.schema,
-                "version": registry.version,
+                "schema": answer.schema,
+                "version": answer.version,
                 "source": if live { "tensorhub" } else { "offline-embedded" },
-                "guides": registry.guides,
+                "guides": answer.guides,
                 "other_guides": ["video-editing"],
             }));
         } else {
             if !live {
                 output::warn("TensorHub is unreachable; showing embedded offline lineage guides.");
             }
-            anstream::print!("{}", render_lineage_guide_list_markdown(&registry.guides));
+            anstream::print!("{}", render_lineage_guide_list_markdown(&answer.guides));
         }
         return Ok(ExitCode::SUCCESS);
     }
-    if let Some(found) = registry.guides.first() {
+    if let Some(found) = answer.guides.first() {
         if ctx.json {
             output::json(found);
         } else {

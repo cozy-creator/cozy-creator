@@ -1196,7 +1196,6 @@ mod wasm_invocable_tests {
             package: "acme/demo-wasm".into(),
             version: "0.1.0".into(),
             application: "demo_wasm:app".into(),
-            python: PathBuf::new(),
             native_executor: Some(crate::native_executor::NativeExecutor::StrassenWasm {
                 binary: PathBuf::from("/usr/bin/cozy-runtime"),
                 multi_call: false,

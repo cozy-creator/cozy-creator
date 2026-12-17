@@ -919,30 +919,6 @@ pub fn resolve_model_family(header: &Header) -> Result<ModelFamily> {
     Ok(resolve_model(header)?.family())
 }
 
-/// All Tier-1 and Tier-2 model families wired into `cozy-runtime`
-/// (`orbit` orchestrates over `MinimaxH3`; `llm` runs via `cozy-llama`).
-pub const SUPPORTED_MODEL_FAMILIES: &[ModelFamily] = &[
-    ModelFamily::Flux2,
-    ModelFamily::Flux3Klein,
-    ModelFamily::MinimaxH3,
-    ModelFamily::MinimaxH3Image,
-    ModelFamily::PH3Image,
-    ModelFamily::Ltx25,
-    ModelFamily::QwenImage2,
-    ModelFamily::Krea2,
-    ModelFamily::MossImage,
-    ModelFamily::Fibo2,
-    ModelFamily::Ideogram46,
-    ModelFamily::RelayVsr,
-    ModelFamily::Sdxl,
-    ModelFamily::Anima,
-    ModelFamily::HiDreamO1,
-    ModelFamily::HunyuanImage3,
-    ModelFamily::UpscaleDat2,
-    ModelFamily::BiRefNet,
-    ModelFamily::FaceIdentity,
-];
-
 /// Load a `.cozytensors` header file or folder on disk and build a verified offline VMM
 /// streaming + per-block `CUgraphExec` plan across any supported DiT/UNet model family.
 pub fn inspect_checkpoint(
@@ -1259,8 +1235,6 @@ mod tests {
         let swap_header = header_from_manifest("face_swapper", "AdaInSwapperNet", &swap_manifest);
         let swap_resolved = resolve_model(&swap_header).unwrap();
         assert_eq!(swap_resolved.family(), ModelFamily::FaceIdentity);
-
-        assert_eq!(SUPPORTED_MODEL_FAMILIES.len(), 19);
     }
 
     #[test]

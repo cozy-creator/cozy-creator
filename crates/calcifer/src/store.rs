@@ -1826,6 +1826,19 @@ pub(crate) trait RunJournal {
         })
     }
 
+    /// True when the run has any `stays` entries keeping outputs pinned on its machine.
+    fn has_stays(&self, run: &str) -> Result<bool> {
+        self.journal_read(|conn| {
+            let raw: Option<String> = conn
+                .query_row("SELECT stays FROM runs WHERE id = ?1", [run], |r| r.get(0))
+                .optional()?;
+            let stays: Vec<String> = raw
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            Ok(!stays.is_empty())
+        })
+    }
+
     /// The newest run on `machine` that made these bytes, with its output: what can read them from there.
     fn making(&self, digest: &str, machine: &str) -> Result<Option<(RunRow, OutputRow)>> {
         let found: Option<(String, String, i64)> = self.journal_read(|conn| {
@@ -2005,44 +2018,26 @@ pub(crate) trait RunJournal {
             export_settled(tx, run, name, index, rev, false)
         })
     }
-}
 
-fn record_warning<J: RunJournal + ?Sized>(
-    journal: &J,
-    id: &str,
-    warning: &Warning,
-    settled_too: bool,
-) -> Result<Vec<Event>> {
-    journal.journal_write(|tx| {
-        let Some(mut row) =
-            run_in(tx, id)?.filter(|row| settled_too || row.state != State::Settled)
-        else {
-            return Ok(vec![]);
-        };
-        row.warnings.push(warning.clone());
-        let warnings = serde_json::to_string(&row.warnings).expect("serializes");
-        tx.execute(
-            "UPDATE runs SET warnings = ?2 WHERE id = ?1",
-            params![
-                id,
-                seal_run_text(tx, id, &run_context(id, "warnings"), &warnings)?
-            ],
-        )?;
-        Ok(vec![lifecycle(tx, id)?])
-    })
-}
-
-impl Store {
-
-    /// Calcifer's own journal only: its table is in state.db. Drops the measurements of the next runs that settled before `before_ms`,
-    /// past the last one done (kept, so a start never reads the old ones again: cl-1010), in one short write. False: none past it is
-    /// that old.
-    pub(crate) fn drop_measurements(&self, before_ms: i64) -> Result<bool> {
+    /// Drops the measurements of the next runs that settled before `before_ms`, past the last one
+    /// done (kept, so a start never reads the old ones again: cl-1010, cl-1255), in one short
+    /// write. Works on both Calcifer's `state.db` and each unlocked project's `project.db`.
+    /// Returns `false` when no run past it is that old.
+    fn drop_measurements(&self, before_ms: i64) -> Result<bool> {
         // What changes is worked out on a reader, the writer held only to put it: one batch read and rewrote under the writer for
         // 5.5 s on Paul's laptop (outcomes of megabytes), and every write waited (cl-1010). Only this walk moves its place.
         type Found = (i64, Vec<(String, Vec<u8>)>, Vec<(String, i64, String)>);
-        let found: Option<Found> = self.read(|conn| {
-            let after: i64 = conn.query_row("SELECT coalesce(max(through), 0) FROM measurements_dropped", [], |row| row.get(0))?;
+        let found: Option<Found> = self.journal_read(|conn| {
+            let has_table: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'measurements_dropped')",
+                [],
+                |row| row.get(0),
+            )?;
+            let after: i64 = if has_table {
+                conn.query_row("SELECT coalesce(max(through), 0) FROM measurements_dropped", [], |row| row.get(0))?
+            } else {
+                0
+            };
             let mut next = conn.prepare("SELECT number, created_at, state = 'settled' AND settled_at < ?2 FROM runs WHERE number > ?1 ORDER BY number LIMIT 16")?;
             let next = next
                 .query_map([after, before_ms], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?)))?
@@ -2090,7 +2085,7 @@ impl Store {
         // A run's rewrite a write of its own: a megabyte outcome holds the writer for itself alone. Dropping is the same done twice.
         let ids: std::collections::BTreeSet<&String> = outcomes.iter().map(|(id, _)| id).chain(calls.iter().map(|(id, ..)| id)).collect();
         for id in ids {
-            self.write(|tx| {
+            self.journal_write(|tx| {
                 for (_, bytes) in outcomes.iter().filter(|(of, _)| of == id) {
                     tx.execute("UPDATE runs SET outcome = ?2 WHERE id = ?1", params![id, bytes])?;
                 }
@@ -2100,11 +2095,45 @@ impl Store {
                 Ok(())
             })?;
         }
-        self.write(|tx| {
+        self.journal_write(|tx| {
+            tx.execute_batch(MEASUREMENTS_DROPPED)?;
             tx.execute("DELETE FROM measurements_dropped", [])?;
             tx.execute("INSERT INTO measurements_dropped (through) VALUES (?1)", [through])?;
             Ok(true)
         })
+    }
+}
+
+fn record_warning<J: RunJournal + ?Sized>(
+    journal: &J,
+    id: &str,
+    warning: &Warning,
+    settled_too: bool,
+) -> Result<Vec<Event>> {
+    journal.journal_write(|tx| {
+        let Some(mut row) =
+            run_in(tx, id)?.filter(|row| settled_too || row.state != State::Settled)
+        else {
+            return Ok(vec![]);
+        };
+        row.warnings.push(warning.clone());
+        let warnings = serde_json::to_string(&row.warnings).expect("serializes");
+        tx.execute(
+            "UPDATE runs SET warnings = ?2 WHERE id = ?1",
+            params![
+                id,
+                seal_run_text(tx, id, &run_context(id, "warnings"), &warnings)?
+            ],
+        )?;
+        Ok(vec![lifecycle(tx, id)?])
+    })
+}
+
+impl Store {
+
+    /// Drops the measurements of the next runs in Calcifer's `state.db` that settled before `before_ms`.
+    pub(crate) fn drop_measurements(&self, before_ms: i64) -> Result<bool> {
+        RunJournal::drop_measurements(self, before_ms)
     }
 
     pub(crate) fn machine_ended(&self, machine: &str, reason: &str) -> Result<Vec<(RunId, Event)>> {

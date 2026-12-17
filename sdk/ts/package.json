@@ -19,7 +19,6 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "test": "node --test tests/client.test.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   }
 }

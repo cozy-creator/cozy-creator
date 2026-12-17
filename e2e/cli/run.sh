@@ -42,7 +42,6 @@ parse "$@"
 . "$(dirname "$0")/plan.sh"
 . "$(dirname "$0")/prefetch.sh"
 . "$(dirname "$0")/render.sh"
-. "$(dirname "$0")/source.sh"
 . "$(dirname "$0")/envcost.sh"
 . "$(dirname "$0")/notraces.sh"
 . "$(dirname "$0")/egress.sh"
@@ -1148,8 +1147,6 @@ case $SHARD in
     local_edits
     hub_dependency
     hub_published
-    git_url
-    hub_down_install
     rc_floor
     held_prerelease
     final_model
@@ -1158,9 +1155,6 @@ case $SHARD in
     old_call_files
     child_latents
     path_manifest
-    from_source
-    tools_offline
-    catalog_unchanged
     rental_end
     rental_end_again
     rental_rename

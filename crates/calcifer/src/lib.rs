@@ -811,10 +811,17 @@ impl Calcifer {
         let Some(owner) = owner else { return self.job_released(id) };
         // Its read waits its turn behind a lock that has the project. Locked, the project's routes went with it.
         let Ok(store) = owner.store() else { return };
-        let ended = store.run(id.as_str()).ok().flatten().is_some_and(|row| row.state == State::Settled)
+        let row = store.run(id.as_str()).ok().flatten();
+        let ended = row.as_ref().is_some_and(|row| row.state == State::Settled)
             && store.outputs_to_export(id.as_str()).is_ok_and(|owed| owed.is_empty());
+        let has_stays = ended && store.has_stays(id.as_str()).unwrap_or(true);
         drop(store);
-        if ended { lock(&self.run_owners).remove(id.as_str()); }
+        if ended {
+            if let Some(row) = row && !has_stays {
+                self.purge_local_settled_run(&row, Some((owner.project_id().to_owned(), owner.root().to_path_buf())));
+            }
+            lock(&self.run_owners).remove(id.as_str());
+        }
     }
 
     /// One of Calcifer's jobs whose driver ended (cl-1028): settled and owing nothing, it is its machine's newest of its job type and
@@ -826,9 +833,13 @@ impl Calcifer {
             Err(_) => return,
         };
         if row.state != State::Settled || !self.store.outputs_to_export(id.as_str()).is_ok_and(|owed| owed.is_empty()) { return; }
+        let has_stays = self.store.has_stays(id.as_str()).unwrap_or(true);
         // Its driver's end and its export's both release it, at once: only the one that takes its route goes on, or a store from
         // before cl-1028 would lose eight more of its old jobs to each.
         if lock(&self.run_owners).remove(id.as_str()).is_none() { return; }
+        if !has_stays {
+            self.purge_local_settled_run(&row, None);
+        }
         if let Err(e) = self.store.job_ended(&row) { warn!(run = %id, "an ended job's older ones stay: {e}"); }
     }
 

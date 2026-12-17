@@ -233,14 +233,11 @@ pub(crate) async fn keepalive(ctx: &Context, name: &str) -> Result<ExitCode, Err
 }
 
 /// Updates a machine's Engine (`cozy` binary) and/or Strassen runtime in one run
-/// (`POST /v1/machines/{name}/update`). Legacy `--runtime` / `--tensorfs` flags are retired and
-/// fail loudly with `legacy_python_update_retired`.
+/// (`POST /v1/machines/{name}/update`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn update(
     ctx: &Context,
     name: &str,
-    runtime: Option<String>,
-    tensorfs: Option<String>,
     engine: Option<String>,
     strassen: Option<String>,
     source: Option<String>,
@@ -250,13 +247,6 @@ pub(crate) async fn update(
     mode: Option<api::config::MachineMode>,
 ) -> Result<ExitCode, Error> {
     api::calcifer::local_usable(name)?;
-    if runtime.is_some() || tensorfs.is_some() {
-        return Err(legacy_python_update_refusal(
-            name,
-            runtime.is_some(),
-            tensorfs.is_some(),
-        ));
-    }
     let mut packed = None;
     let source_request = resolve_source_request(
         source.as_deref(),
@@ -454,23 +444,6 @@ fn resolve_source_request(
         engine: build_engine,
         strassen: build_strassen,
     }))
-}
-
-fn legacy_python_update_refusal(handle: &str, runtime: bool, tensorfs: bool) -> Error {
-    let flags = match (runtime, tensorfs) {
-        (true, true) => "--runtime and --tensorfs",
-        (true, false) => "--runtime",
-        (false, true) => "--tensorfs",
-        (false, false) => "--runtime/--tensorfs",
-    };
-    Error::new(
-        Kind::Usage,
-        "legacy_python_update_retired",
-        format!("{handle}: {flags} is retired; legacy Python Runtime/TensorFS updates are no longer supported"),
-    )
-    .remedy("Update the machine's Cozy binary with --engine or its Strassen runtime with --strassen instead")
-    .next(format!("cozy machine update {handle} --strassen <TAG|PATH>"))
-    .next(format!("cozy machine update {handle} --engine <VERSION|PATH>"))
 }
 
 /// What `cozy machine update --engine` installs: a release version, a local `cozy` binary, or a
@@ -803,22 +776,6 @@ mod tests {
             ..Default::default()
         };
         assert!(activate_request("0.29.0", Some(&current)).is_none());
-    }
-
-    #[test]
-    fn retired_runtime_and_tensorfs_flags_fail_loudly() {
-        let err = legacy_python_update_refusal("pod-1", true, false);
-        assert_eq!(err.kind, Kind::Usage);
-        assert_eq!(err.code, "legacy_python_update_retired");
-        assert!(err.message.contains("pod-1"));
-        assert!(err.message.contains("--runtime"));
-        assert!(err.next.iter().any(|cmd| cmd.contains("--engine")));
-        assert!(err.next.iter().any(|cmd| cmd.contains("--strassen")));
-
-        let both = legacy_python_update_refusal("amagi", true, true);
-        assert_eq!(both.code, "legacy_python_update_retired");
-        assert!(both.message.contains("amagi"));
-        assert!(both.message.contains("--runtime and --tensorfs"));
     }
 
     #[test]

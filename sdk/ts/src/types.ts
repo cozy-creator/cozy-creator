@@ -486,26 +486,6 @@ export interface DiscoverResult {
   query?: string;
 }
 
-export interface RoutingScore {
-  capability: string;
-  style: string;
-  model_ref: string;
-  score: number;
-  checkpoint?: string;
-  tool?: string;
-  lineage?: string;
-  min_vram_gb?: number;
-  eval_run?: string;
-  notes?: string;
-  updated_at?: string;
-}
-
-export interface RoutingResult {
-  scores: RoutingScore[];
-  total: number;
-  limit: number;
-}
-
 export interface ReleasedLease {
   lease_id: string;
   machine: string;

@@ -36,8 +36,7 @@ RC is the minor after this cozy's release, or an RC build's own (`0.26.0-dev+g1a
   `machine: <m> runs RC builds: cozy <sha>`.
 - An update by hand that names software holds a rental where it is, the RC's own builds too. `cozy machine update <m>`
   with nothing named moves it to the RC again. `--engine <VERSION|PATH>` updates the `cozy` binary and
-  `--strassen <TAG|PATH>` hot-swaps the native Strassen runtime (legacy `--runtime` and `--tensorfs` flags are retired
-  and fail loudly with `legacy_python_update_retired`).
+  `--strassen <TAG|PATH>` hot-swaps the native Strassen runtime (legacy Python `--runtime` and `--tensorfs` flags are removed).
 
 ## Retired: `[calcifer] packages` Python checkouts
 

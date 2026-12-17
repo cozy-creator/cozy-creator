@@ -138,6 +138,8 @@ pub enum ReferenceStyle {
     FirstFrame,
     /// Video-to-video / VSR `video: "<path>"` input (`relayvsr/upscale`).
     VideoInput,
+    /// Img2img `image: "<path>"` + `strength` without prompt `references` (`anima/generate` after cr-356).
+    Img2Img,
 }
 
 impl fmt::Display for EvalTrack {
@@ -638,7 +640,10 @@ impl ModelSpec {
             return false;
         }
         match self.modality {
-            ModelModality::Image => true,
+            ModelModality::Image => {
+                !(item.track == EvalTrack::ReferenceIdentity
+                    && self.reference_style == ReferenceStyle::Img2Img)
+            }
             ModelModality::Video => match self.reference_style {
                 ReferenceStyle::VideoInput => item.video_path().is_some(),
                 _ if self.requires_reference => {
@@ -911,17 +916,149 @@ fn verify_suite_references_inner(
     Ok(verified)
 }
 
-/// Pulls and materializes a TensorHub dataset (`<org>/<name>[@<release|sha256:...>]`) into
-/// `<cache>/datasets/<org>/<name>/<snapshot>`, loads `manifest.json` (or `manifest_override` if
-/// supplied), and verifies all reference paths and `ReferenceAsset.sha256` digests against the
-/// materialized files.
-pub async fn resolve_hub_dataset_with(
-    client: &api::hub::Client,
+#[derive(Debug, Deserialize)]
+struct CalciferDatasetPullAnswer {
+    dataset: String,
+    release: Option<String>,
+    snapshot: String,
+    snapshot_sha256: String,
+    tree: api::hub::datasets::DatasetTree,
+    total_files: usize,
+    total_bytes: u64,
+    downloaded_objects: usize,
+    downloaded_bytes: u64,
+    cached_objects: usize,
+}
+
+pub(crate) fn discover_calcifer_base_and_token() -> Result<(String, Option<String>)> {
+    let holder = crate::prompt_expander::discover_calcifer_holder().ok_or_else(|| {
+        EvalError::Config(
+            "Calcifer is not running (no calcifer.lock.holder found); start Calcifer with `cozy up` before pulling datasets".to_owned(),
+        )
+    })?;
+    let base = format!("http://{}", holder.address);
+    let token = (!holder.token.is_empty()).then_some(holder.token);
+    Ok((base, token))
+}
+
+pub(crate) async fn pull_hub_dataset_via_calcifer(
+    base_url: &str,
+    token: Option<&str>,
+    cas: &api::hub::datasets::LocalDatasetCas,
+    spec: &str,
+) -> Result<api::hub::datasets::PullResult> {
+    let dataset_ref = api::hub::datasets::DatasetRef::parse(spec)
+        .map_err(|e| EvalError::Config(format!("invalid --dataset `{spec}`: {e}")))?;
+    let target = match &dataset_ref.target {
+        api::hub::datasets::DatasetTarget::Latest => None,
+        api::hub::datasets::DatasetTarget::Release(ver) => Some(ver.clone()),
+        api::hub::datasets::DatasetTarget::Snapshot(snap) => Some(snap.clone()),
+    };
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|e| EvalError::Config(format!("failed to build Calcifer HTTP client: {e}")))?;
+    let pull_url = format!(
+        "{}/v1/datasets/{}/{}/pull",
+        base_url.trim_end_matches('/'),
+        dataset_ref.org,
+        dataset_ref.name
+    );
+    let mut req = http
+        .post(&pull_url)
+        .json(&serde_json::json!({ "target": target }));
+    if let Some(tok) = token {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| EvalError::Manifest(format!("failed to call Calcifer {pull_url}: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(EvalError::Manifest(format!(
+            "Calcifer refused dataset pull `{spec}` ({status}): {body}"
+        )));
+    }
+    let answer: CalciferDatasetPullAnswer = resp
+        .json()
+        .await
+        .map_err(|e| EvalError::Manifest(format!("invalid Calcifer dataset pull response: {e}")))?;
+
+    let mat_dir = cas
+        .snapshot_dir(&dataset_ref.org, &dataset_ref.name, &answer.snapshot)
+        .map_err(|e| EvalError::Manifest(format!("invalid dataset snapshot dir: {e}")))?;
+    fs::create_dir_all(&mat_dir)
+        .map_err(|e| EvalError::Manifest(format!("create {}: {e}", mat_dir.display())))?;
+
+    let mut copied = 0usize;
+    for (rel_path, entry) in &answer.tree.files {
+        api::hub::datasets::validate_dataset_path(rel_path)
+            .map_err(|e| EvalError::Manifest(format!("invalid dataset file path `{rel_path}`: {e}")))?;
+        let dest = mat_dir.join(rel_path);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| EvalError::Manifest(format!("create {}: {e}", parent.display())))?;
+        }
+        let blob_url = format!(
+            "{}/v1/datasets/blobs/{}",
+            base_url.trim_end_matches('/'),
+            entry.sha256
+        );
+        let mut get_req = http.get(&blob_url);
+        if let Some(tok) = token {
+            get_req = get_req.bearer_auth(tok);
+        }
+        let blob_resp = get_req
+            .send()
+            .await
+            .map_err(|e| EvalError::Manifest(format!("fetching blob {blob_url}: {e}")))?;
+        if !blob_resp.status().is_success() {
+            return Err(EvalError::Manifest(format!(
+                "Calcifer returned {} for dataset blob {}",
+                blob_resp.status(),
+                entry.sha256
+            )));
+        }
+        let bytes = blob_resp
+            .bytes()
+            .await
+            .map_err(|e| EvalError::Manifest(format!("reading dataset blob {}: {e}", entry.sha256)))?;
+        let _ = cas
+            .put_verified_bytes(&entry.sha256, &bytes)
+            .map_err(|e| EvalError::Manifest(format!("verifying dataset blob {}: {e}", entry.sha256)))?;
+        fs::write(&dest, &bytes)
+            .map_err(|e| EvalError::Manifest(format!("writing {}: {e}", dest.display())))?;
+        copied += 1;
+    }
+
+    Ok(api::hub::datasets::PullResult {
+        dataset: answer.dataset,
+        release: answer.release,
+        snapshot: answer.snapshot,
+        snapshot_sha256: answer.snapshot_sha256,
+        materialized_dir: mat_dir,
+        total_files: answer.total_files,
+        total_bytes: answer.total_bytes,
+        downloaded_objects: answer.downloaded_objects,
+        downloaded_bytes: answer.downloaded_bytes,
+        cached_objects: answer.cached_objects,
+        copied,
+    })
+}
+
+/// Pulls and materializes a TensorHub dataset (`<org>/<name>[@<release|sha256:...>]`) through
+/// Calcifer (`cl-1369`), loads `manifest.json` (or `manifest_override` if supplied), and verifies
+/// all reference paths and `ReferenceAsset.sha256` digests against the materialized files.
+pub async fn resolve_hub_dataset_with_calcifer(
+    base_url: &str,
+    token: Option<&str>,
     cas: &api::hub::datasets::LocalDatasetCas,
     spec: &str,
     manifest_override: Option<&Path>,
 ) -> Result<(BenchmarkSuite, PathBuf, api::hub::datasets::PullResult)> {
-    let pulled = pull_hub_dataset_with(client, cas, spec).await?;
+    let pulled = pull_hub_dataset_via_calcifer(base_url, token, cas, spec).await?;
 
     let mat_dir = pulled.materialized_dir.clone();
     let (suite, allow_absolute_paths) = match manifest_override {
@@ -942,59 +1079,19 @@ pub async fn resolve_hub_dataset_with(
     Ok((suite, mat_dir, pulled))
 }
 
-pub(crate) async fn pull_hub_dataset_with(
-    client: &api::hub::Client,
-    cas: &api::hub::datasets::LocalDatasetCas,
-    spec: &str,
-) -> Result<api::hub::datasets::PullResult> {
-    let dataset_ref = api::hub::datasets::DatasetRef::parse(spec)
-        .map_err(|e| EvalError::Config(format!("invalid --dataset `{spec}`: {e}")))?;
-    api::hub::datasets::pull_dataset(
-        client,
-        cas,
-        &dataset_ref,
-        None,
-        &api::hub::datasets::PullOptions::default(),
-    )
-    .await
-    .map_err(|e| EvalError::Manifest(format!("failed to pull dataset `{spec}`: {e}")))
-}
-
-pub(crate) fn connect_hub_client_and_cas()
--> Result<(api::hub::Client, api::hub::datasets::LocalDatasetCas)> {
-    let loaded = api::config::load()
-        .map_err(|e| EvalError::Config(format!("failed to load cozy config: {e}")))?;
-    loaded
-        .config
-        .declare_local()
-        .map_err(|e| EvalError::Config(format!("failed to declare local origins: {e}")))?;
-    let hub = &loaded.config.hub_url;
-    let http = api::hub::http(None)
-        .map_err(|e| EvalError::Config(format!("failed to initialize Hub HTTP client: {e}")))?;
-    let bulk_http = api::hub::bulk_http(None)
-        .map_err(|e| EvalError::Config(format!("failed to initialize Hub bulk HTTP client: {e}")))?;
-    let client = match api::hub::Client::signed_in(hub, &loaded.home, http.clone(), || {
-        loaded.config.login(hub)
-    }) {
-        Ok(signed) => signed,
-        Err(_) => api::hub::Client::connect(hub, http, api::hub::Credential::Anonymous),
-    }
-    .with_bulk_http(bulk_http);
-    let cas = api::hub::datasets::LocalDatasetCas::default_cache();
-    Ok((client, cas))
-}
-
-/// Synchronous CLI entrypoint wrapping [`resolve_hub_dataset_with`] using Cozy's loaded Hub
-/// configuration, credentials (anonymous fallback for public datasets), and default local CAS.
+/// Synchronous CLI entrypoint wrapping [`resolve_hub_dataset_with_calcifer`] via local Calcifer
+/// (`calcifer.lock.holder`) and the default local CAS.
 pub fn resolve_hub_dataset(
     spec: &str,
     manifest_override: Option<&Path>,
 ) -> Result<(BenchmarkSuite, PathBuf, api::hub::datasets::PullResult)> {
-    let (client, cas) = connect_hub_client_and_cas()?;
+    let (base_url, token) = discover_calcifer_base_and_token()?;
+    let cas = api::hub::datasets::LocalDatasetCas::default_cache();
     let rt = tokio::runtime::Runtime::new()
         .map_err(|e| EvalError::Config(format!("failed to create async runtime: {e}")))?;
-    rt.block_on(resolve_hub_dataset_with(
-        &client,
+    rt.block_on(resolve_hub_dataset_with_calcifer(
+        &base_url,
+        token.as_deref(),
         &cas,
         spec,
         manifest_override,
@@ -1052,10 +1149,12 @@ pub fn default_model_catalog() -> Vec<ModelSpec> {
     ideogram.notes = "Ideogram 4.6 dev 12-step CFG-free with Snapback".to_owned();
 
     let mut anima = ModelSpec::standard("anima", "anima/generate");
+    anima.reference_style = ReferenceStyle::Img2Img;
     anima.edit_use_img2img = true;
     anima.edit_strength = 0.75;
-    anima.notes = "Anima 1.0; Track 2 uses SigLIP2+IP-Adapter, Track 3 adds img2img image+strength"
-        .to_owned();
+    anima.notes =
+        "Anima 1.0; T2I + Track 3 img2img image+strength (cr-356 dropped unwired prompt references)"
+            .to_owned();
 
     let mut hidream = ModelSpec::standard("hidream-o1", "hidream-o1/generate");
     hidream.reference_style = ReferenceStyle::Pictures;

@@ -1,13 +1,15 @@
-//! `cozy discover`: lightweight keyword search over TensorHub models and LoRAs (`GET /v1/discover`)
-//! plus benchmark-driven `(capability, style) -> score` rankings (`GET /v1/routing`), with graceful
-//! offline fallback to the baked-in official lineage guides (`crates/api/guides/lineages.json`).
+//! `cozy discover`: lightweight keyword search over models and LoRAs through Calcifer
+//! (`GET /v1/discover`, `th-447`, `cl-1369`). Calcifer ranks locally from its synced TensorHub
+//! catalog without sending prompt text to the Hub, falling back to embedded official lineage
+//! guides when offline.
 use std::process::ExitCode;
 
 use api::{
-    error::{Error, Kind},
+    error::Error,
     guides::{self, LineageGuide},
-    hub::{self, Client, Credential, DiscoverModel, DiscoverQuery, RoutingQuery, RoutingScore},
+    hub::DiscoverResponse,
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
@@ -19,9 +21,9 @@ const EXAMPLES: &str = "Examples
   cozy discover --capability t2i --style anime
   cozy discover --query \"wushu action\" --kind lora
   cozy discover --lineage sdxl:pony-v6 --kind lora --json
-  cozy discover --capability t2v --max-vram-gb 24";
+  cozy discover --capability t2v";
 
-/// Search TensorHub models, LoRAs, and benchmark routing rankings by keyword, capability, style, or lineage.
+/// Search models and LoRAs by keyword, capability, style, or lineage through Calcifer.
 #[derive(clap::Args, Debug)]
 #[command(after_help = EXAMPLES)]
 pub(crate) struct Args {
@@ -46,11 +48,26 @@ pub(crate) struct Args {
     /// NSFW filter (`true`, `false`, or `only`).
     #[arg(long, value_name = "MODE", value_parser = ["true", "false", "only"])]
     nsfw: Option<String>,
-    /// Optional VRAM ceiling in GiB when querying benchmark routing rankings.
-    #[arg(long, value_name = "GB")]
-    max_vram_gb: Option<u32>,
     /// Maximum number of results (1–100).
     #[arg(long, default_value_t = 20)]
+    limit: u32,
+}
+
+#[derive(Serialize)]
+struct DiscoverParams<'a> {
+    hub: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    q: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capability: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    style: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lineage: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nsfw: Option<&'a str>,
     limit: u32,
 }
 
@@ -66,14 +83,6 @@ fn effective_query(args: &Args) -> Option<String> {
     let joined = args.words.join(" ");
     let trimmed = joined.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
-
-fn hub_client(ctx: &Context) -> Result<Client, Error> {
-    let http = hub::http(None).map_err(|msg| Error::new(Kind::Internal, "hub_http", msg))?;
-    Ok(
-        Client::signed_in(ctx.hub(), &ctx.home, http.clone(), String::new)
-            .unwrap_or_else(|_| Client::connect(ctx.hub(), http, Credential::Anonymous)),
-    )
 }
 
 fn offline_matching_guides(
@@ -136,82 +145,49 @@ fn offline_matching_guides(
         .collect()
 }
 
-fn is_offline_fallback_error(err: &hub::Error) -> bool {
-    match err {
-        hub::Error::Call(_) => true,
-        hub::Error::Hub { status, .. } => *status == 404 || *status >= 500,
-        hub::Error::Credential(_) | hub::Error::Answer(_) => false,
-    }
-}
-
 pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     let limit = output::at_most("--limit", args.limit, 100);
     let query = effective_query(&args);
-    let client = hub_client(ctx)?;
-
-    let discover_query = DiscoverQuery {
+    let calcifer = ctx.calcifer().await?;
+    let params = DiscoverParams {
+        hub: ctx.hub().as_str(),
         q: query.as_deref(),
         capability: args.capability.as_deref(),
         style: args.style.as_deref(),
         kind: args.kind.as_deref(),
         lineage: args.lineage.as_deref(),
         nsfw: args.nsfw.as_deref(),
-        limit: Some(limit),
+        limit,
     };
+    let response: DiscoverResponse = calcifer.get_query("/v1/discover", &params).await?;
 
-    let want_routing = args.kind.as_deref() != Some("lora")
-        && (args.capability.is_some() || args.style.is_some() || args.max_vram_gb.is_some());
-
-    let discover_res = client.discover_models(&discover_query).await;
-    let routing_res = if want_routing {
-        let rq = RoutingQuery {
-            capability: args.capability.as_deref(),
-            style: args.style.as_deref(),
-            max_vram_gb: args.max_vram_gb,
-            limit: Some(limit),
+    if response.source == "offline-guides" {
+        let fallback_guides = if !response.guides.is_empty() {
+            response.guides
+        } else {
+            offline_matching_guides(
+                query.as_deref(),
+                args.capability.as_deref(),
+                args.style.as_deref(),
+                args.lineage.as_deref(),
+                limit as usize,
+            )
+            .into_iter()
+            .cloned()
+            .collect()
         };
-        Some(client.routing_scores(&rq).await)
-    } else {
-        None
-    };
-
-    let (models, total, scores, offline_fallback) = match (discover_res, routing_res) {
-        (Ok(disc), Some(Ok(rout))) => (disc.models, disc.total, rout.scores, false),
-        (Ok(disc), Some(Err(err))) if !is_offline_fallback_error(&err) => {
-            return Err(err.refusal(|| "cozy login".to_owned()));
-        }
-        (Ok(disc), _) => (disc.models, disc.total, Vec::new(), false),
-        (Err(err), _) if !is_offline_fallback_error(&err) => {
-            return Err(err.refusal(|| "cozy login".to_owned()));
-        }
-        (Err(_), Some(Ok(rout))) => (Vec::new(), 0, rout.scores, false),
-        (Err(_), Some(Err(err))) if !is_offline_fallback_error(&err) => {
-            return Err(err.refusal(|| "cozy login".to_owned()));
-        }
-        (Err(_), _) => (Vec::new(), 0, Vec::new(), true),
-    };
-
-    if offline_fallback {
-        let fallback_guides = offline_matching_guides(
-            query.as_deref(),
-            args.capability.as_deref(),
-            args.style.as_deref(),
-            args.lineage.as_deref(),
-            limit as usize,
-        );
         if ctx.json {
             output::json(&json!({
                 "source": "offline-guides",
                 "hub": ctx.hub().as_str(),
                 "query": query.unwrap_or_default(),
-                "models": Vec::<DiscoverModel>::new(),
-                "routing_scores": Vec::<RoutingScore>::new(),
+                "models": Vec::<Value>::new(),
                 "guides": fallback_guides,
             }));
             return Ok(ExitCode::SUCCESS);
         }
         output::warn(
-            "TensorHub discovery endpoint is unreachable; showing matching offline official lineage guides.",
+            "TensorHub catalog is unreachable; showing matching offline official lineage guides.",
         );
         if fallback_guides.is_empty() {
             output::nothing(ctx, "0 matching offline guides");
@@ -237,51 +213,18 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
 
     if ctx.json {
         let doc: Value = json!({
-            "source": "tensorhub",
-            "hub": ctx.hub().as_str(),
+            "source": if response.source.is_empty() { "tensorhub" } else { response.source.as_str() },
+            "hub": if response.hub.is_empty() { ctx.hub().as_str() } else { response.hub.as_str() },
             "query": query.unwrap_or_default(),
-            "total": total,
+            "total": response.total,
             "limit": limit,
-            "models": models,
-            "routing_scores": scores,
+            "models": response.models,
         });
         output::json(&doc);
         return Ok(ExitCode::SUCCESS);
     }
 
-    if !scores.is_empty() {
-        let mut table = Table::new(
-            ctx,
-            ["CAPABILITY", "STYLE", "MODEL", "TOOL", "SCORE", "VRAM"],
-        );
-        for s in &scores {
-            let vram = if s.min_vram_gb > 0 {
-                format!("{}G", s.min_vram_gb)
-            } else {
-                "-".to_owned()
-            };
-            let model_label = if s.checkpoint.is_empty() {
-                s.model_ref.clone()
-            } else {
-                format!("{}@{}", s.model_ref, s.checkpoint)
-            };
-            table = table.row([
-                s.capability.clone(),
-                s.style.clone(),
-                model_label,
-                if s.tool.is_empty() {
-                    "-".to_owned()
-                } else {
-                    s.tool.clone()
-                },
-                format!("{:.1}", s.score),
-                vram,
-            ]);
-        }
-        table.note("Benchmark routing rankings").print();
-    }
-
-    if models.is_empty() && scores.is_empty() {
+    if response.models.is_empty() {
         output::nothing(ctx, "0 matching models");
         output::next(
             ctx,
@@ -290,52 +233,49 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    if !models.is_empty() {
-        let mut table = Table::new(
-            ctx,
-            [
-                "MODEL",
-                "KIND",
-                "LINEAGE",
-                "TRIGGERS / TAGS",
-                "SCORE",
-                "SUMMARY",
-            ],
-        );
-        for m in &models {
-            let markers = if !m.triggers.is_empty() {
-                m.triggers.join(", ")
-            } else {
-                m.tags
-                    .iter()
-                    .take(5)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            let score = m
-                .score
-                .map(|v| format!("{v:.1}"))
-                .unwrap_or_else(|| "-".to_owned());
-            let lineage = if !m.lineage.is_empty() {
-                m.lineage.clone()
-            } else if !m.family.is_empty() {
-                m.family.clone()
-            } else {
-                "-".to_owned()
-            };
-            table = table.row([
-                m.model.clone(),
-                m.kind.clone(),
-                lineage,
-                markers,
-                score,
-                m.summary.clone(),
-            ]);
-        }
-        table.note(format!("{total} matching model(s)")).print();
+    let mut table = Table::new(
+        ctx,
+        [
+            "MODEL",
+            "KIND",
+            "LINEAGE",
+            "TRIGGERS / TAGS",
+            "SCORE",
+            "SUMMARY",
+        ],
+    );
+    for m in &response.models {
+        let markers = if !m.triggers.is_empty() {
+            m.triggers.join(", ")
+        } else {
+            m.tags
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let score = m
+            .score
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| "-".to_owned());
+        let lineage = if !m.lineage.is_empty() {
+            m.lineage.clone()
+        } else if !m.family.is_empty() {
+            m.family.clone()
+        } else {
+            "-".to_owned()
+        };
+        table = table.row([
+            m.model.clone(),
+            m.kind.clone(),
+            lineage,
+            markers,
+            score,
+            m.summary.clone(),
+        ]);
     }
-
+    table.note(format!("{} matching model(s)", response.total)).print();
     output::next(ctx, &["cozy explain --guide <lineage>"]);
     Ok(ExitCode::SUCCESS)
 }
@@ -356,44 +296,5 @@ mod tests {
 
         let typo = offline_matching_guides(Some("typography"), Some("t2i"), None, None, 20);
         assert!(!typo.is_empty());
-    }
-
-    #[test]
-    fn offline_fallback_excludes_auth_and_validation_errors() {
-        assert!(is_offline_fallback_error(&hub::Error::Call(
-            "connection refused".into()
-        )));
-        assert!(is_offline_fallback_error(&hub::Error::Hub {
-            status: 404,
-            code: "route.not_found".into(),
-            message: "not found".into(),
-            remedy: String::new(),
-            retry_after_s: None,
-            metadata: None,
-        }));
-        assert!(is_offline_fallback_error(&hub::Error::Hub {
-            status: 503,
-            code: "service.unavailable".into(),
-            message: "down".into(),
-            remedy: String::new(),
-            retry_after_s: None,
-            metadata: None,
-        }));
-        assert!(!is_offline_fallback_error(&hub::Error::Hub {
-            status: 401,
-            code: "auth.invalid_credentials".into(),
-            message: "bad token".into(),
-            remedy: String::new(),
-            retry_after_s: None,
-            metadata: None,
-        }));
-        assert!(!is_offline_fallback_error(&hub::Error::Hub {
-            status: 400,
-            code: "discover.query_too_long".into(),
-            message: "too long".into(),
-            remedy: String::new(),
-            retry_after_s: None,
-            metadata: None,
-        }));
     }
 }

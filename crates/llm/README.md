@@ -66,17 +66,8 @@ cargo clippy --locked -p cozy-llm --no-deps --all-targets --all-features -- -D w
      --max-tokens 64 --temperature 0.0 --json
 
    # Optional raw GGUF A/B parity test (against stock llama-cli):
-   ./target/release/cozy-llm --generate \
+   ./target/release/cozy-llama --generate \
      --gguf /path/to/model.gguf \
      --prompt "Explain why lighthouses use Fresnel lenses in two sentences." \
      --max-tokens 64 --temperature 0.0 --json
-   ```
-4. Run the full automated E2E parity, `varena` telemetry, and `executor-api` Unix-socket IPC suite
-   (including Zero-GGUF store audit and mid-stream `Cancel` verification):
-   ```bash
-   cargo build --release -p tensorfs --bin tfs
-   python3 crates/llm/scripts/verify_gpu_e2e.py \
-     --gguf /path/to/Qwen2.5-1.5B-Instruct-Q8_0.gguf \
-     --max-tokens 64 --temperature 0.0 --seed 42 \
-     --output-json /tmp/cozy-llm-e2e-report.json
    ```

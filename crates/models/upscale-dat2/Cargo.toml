@@ -20,7 +20,6 @@ cuda = ["strassen/cuda"]
 serde.workspace = true
 strassen = { path = "../../strassen" }
 strassen-media.workspace = true
-thiserror.workspace = true
 
 [lints]
 workspace = true

@@ -26,7 +26,7 @@
 #
 # No suite runs models on a Mac's GPU: MPS returns as a varena backend, and its suite with it (cl-870).
 
-everything = ["cli", "imports", "cpu", "model", "gpu", "gpu-datacenter", "varena", "pkg:*"]
+everything = ["cli", "model", "gpu", "gpu-datacenter", "varena", "pkg:*"]
 release = ["everything", "os:macos", "os:windows", "cli-release"]
 
 [cozy-creator]
@@ -38,8 +38,7 @@ rules = [
   # The cli suite's own parts and coverage map: a PR's cells. The imports suite cannot break by them.
   { paths = ["e2e/cli/run.sh"], select = ["cli", "model", "build:cozy"] },
   { paths = ["e2e/cli/**", "e2e/coverage.*"], select = ["cli", "build:cozy"] },
-  { paths = ["e2e/cpu/**"], select = ["cpu", "build:cozy"] },
-  { paths = ["ci/**", "e2e/**", ".github/workflows/e2e.yaml"], select = ["cli", "imports", "model", "build:cozy"] },
+  { paths = ["ci/**", "e2e/**", ".github/workflows/e2e.yaml"], select = ["cli", "model", "build:cozy"] },
   { paths = ["release-gate/**", ".github/workflows/release-gate.yml"], select = ["gpu", "gpu-datacenter", "varena", "pkg:*"] },
   # Installers and release archives: the cli suite installs them on every OS at release.
   { paths = [".github/workflows/cozy-publish.yaml", ".github/workflows/cozy-attestations.yaml", ".github/workflows/cozy-promote.yaml", "dist-workspace.toml", "scripts/patch-installers.sh"], select = ["cli", "os:macos", "os:windows"] },
@@ -62,18 +61,10 @@ paths = [
 ]
 select = ["os:macos", "os:windows"]
 
-# Whether every published package still installs and imports, and a real model's forward pass, are the Runtime's and
-# the packages' questions, and of the crates that install, load and run them; a crate Engine only depends on
-# (api, platform) is not.
+# Real model forward pass checks follow the crates that load and run models.
 [[cozy-creator.also]]
 paths = ["crates/engine/**", "crates/executor-api/**", "crates/tensorfs/**", "crates/varena/**"]
-select = ["imports", "model", "cpu"]
-
-# Model-execution checks follow the controller paths that describe, bind and dispatch models.
-# Canvas, thumbnails and other CLI/Calcifer changes keep their functional CLI coverage.
-[[cozy-creator.also]]
-paths = ["crates/cli/src/run/**", "crates/calcifer/src/local_code.rs", "crates/calcifer/src/runs/bind.rs", "crates/calcifer/src/runs/spec.rs", "crates/calcifer/src/runs/target.rs", "crates/calcifer/src/runs/mod.rs", "crates/calcifer/src/project/jobs.rs", "crates/calcifer/src/project/mod.rs", "crates/calcifer/src/toolbox.rs", "crates/calcifer/src/tools.rs"]
-select = ["cpu"]
+select = ["model"]
 
 # A crate's own change selects its tokens here, and also the tokens of every crate that depends on
 # it (Cargo.toml dependency tables, transitively): changing `platform` selects what `engine` does.
@@ -81,46 +72,12 @@ select = ["cpu"]
 cozy = ["cli", "build:cozy"]
 cli = ["cli", "gpu", "pkg:sdxl", "build:cozy"]
 calcifer = ["cli", "gpu", "pkg:sdxl", "build:cozy"]
-api = ["cli", "cpu", "gpu", "pkg:sdxl", "build:cozy"]
+api = ["cli", "gpu", "pkg:sdxl", "build:cozy"]
 platform = ["cli", "os:macos", "os:windows", "build:cozy"]
 executor-api = ["cli", "build:cozy"]
 engine = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:cozy"]
 tensorfs = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:cozy"]
 varena = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:cozy"]
-
-[cozy-runtime]
-unmapped = ["everything", "build:runtime"]
-rules = [
-  { paths = ["**/*.md", "docs/**", "changelog.d/**", "research/**", "examples/**", "LICENSE"], select = [] },
-  { paths = ["scripts/build-benchmark-site.py"], select = [] },
-  { paths = [".github/workflows/e2e.yaml"], select = ["cli", "imports", "model", "build:runtime"] },
-  { paths = [".github/**"], select = [] },
-  # build's memory-safety step alone reads these.
-  { paths = ["deny.toml", "unsafe-boundaries.txt", "scripts/memory-safety.sh"], select = [] },
-  # Device detection and OS-specific code: every suite, and the cli suite on macOS and Windows.
-  { paths = ["src/cozy_runtime/internal/accel.py", "**/*mps*", "**/*windows*", "**/*darwin*", "**/*macos*"], select = ["everything", "os:macos", "os:windows", "build:runtime"] },
-  # `cozy-runtime describe` and `cozy new`: the author CLI.
-  { paths = ["src/cozy_runtime/cli/**"], select = ["cli", "build:runtime"] },
-]
-
-[packages]
-unmapped = ["everything"]
-rules = [
-  { paths = ["**/*.md", "docs/**", "research/**", "examples/**", "LICENSE", "NOTICE"], select = [] },
-  # Linting config and publish tasks: no package's behaviour.
-  { paths = ["pyproject.toml", "Taskfile.yaml"], select = [] },
-  { paths = [".github/workflows/e2e.yaml"], select = ["cli", "imports", "model", "pkg:birefnet", "build:package"] },
-  { paths = [".github/**"], select = [] },
-  # build's memory-safety step alone reads these.
-  { paths = ["deny.toml", "unsafe-boundaries.txt", "scripts/memory-safety.sh"], select = [] },
-  { paths = ["scripts/h3*"], select = ["gpu", "pkg:minimax-h3"] },
-]
-
-# A directory whose pyproject.toml declares a cozy.application entry point is a package; `{dir}` is its name. SDXL rides along as the
-# shared-environment canary. `extra` adds the suites that run a package's own cells (cli: BiRefNet on the CPU).
-[packages.package]
-select = ["imports", "cpu", "gpu", "pkg:{dir}", "pkg:sdxl", "build:package"]
-extra = { birefnet = ["cli", "model"] }
 
 [tensorhub]
 unmapped = []
@@ -162,7 +119,7 @@ executors = ["crates/engine/src/machine/**", "crates/engine/src/gpu_service.rs",
 local-code = ["crates/calcifer/src/local_code*", "crates/calcifer/src/local_code/**", "crates/calcifer/src/checkout.rs",
   "crates/calcifer/src/rc.rs", "crates/calcifer/src/floor*", "crates/engine/src/local_source.rs", "crates/engine/src/trees.rs",
   "crates/engine/src/published*", "crates/engine/src/calls.rs", "crates/engine/src/child_launcher.rs",
-  "crates/calcifer/src/rentals.rs", "crates/calcifer/src/store.rs", "e2e/cli/source.sh", "e2e/cli/rental.sh", "e2e/cli/relay/**",
+  "crates/calcifer/src/rentals.rs", "crates/calcifer/src/store.rs", "e2e/cli/rental.sh", "e2e/cli/relay/**",
   "e2e/cli/returned-media/**"]
 ondemand = ["crates/engine/src/ahead.rs", "crates/engine/src/runs*", "crates/engine/src/runs/**", "crates/engine/src/line.rs",
   "crates/engine/src/queue.rs", "crates/engine/src/held_models.rs", "crates/tensorfs/src/fetch/**", "crates/needs/**",
@@ -212,7 +169,3 @@ web-3 = ["web/**", "crates/calcifer/src/page*", "crates/calcifer/src/page/**", "
 web-2d = ["web/**", "e2e/cli/web/**"]
 web-engines = ["web/**", "crates/project-mount/**", "crates/calcifer/src/project/vault*", "e2e/cli/web/**",
   "e2e/cli/install-browser-deps.sh"]
-# Suites judged the same way on an RC push (their jobs: `cpu`, `imports 1/2`).
-cpu = ["crates/engine/**", "crates/executor-api/**", "crates/tensorfs/**", "crates/varena*/**",
-  "crates/calcifer/src/local_code*", "crates/calcifer/src/runs/bind.rs", "crates/calcifer/src/toolbox.rs", "e2e/cpu/**"]
-imports = ["crates/engine/src/machine/**", "crates/engine/src/published*", "e2e/imports/**"]

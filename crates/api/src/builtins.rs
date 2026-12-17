@@ -1,10 +1,9 @@
 //! Embedded canonical `cozy.package.interface/1` manifests for Cozy's built-in Strassen and LLM
 //! packages.
 //!
-//! Because the `cozy` binary does not link `cozy-runtime` or `strassen`, these manifests live in
-//! `api` and are shared by `calcifer`, `engine`, and `cozy-runtime` (which enforces 1:1 parity
-//! with `cozy_runtime::ModelFamily` in its unit tests and falls back to these manifests when
-//! running built-in packages offline).
+//! These manifests live in `api` so `cli`, `calcifer`, `engine`, and `cozy-runtime` share one
+//! lightweight source of truth (and `cozy-runtime` enforces 1:1 parity with `ModelFamily` in its
+//! tests and falls back to these manifests when running built-in packages offline).
 
 use serde_json::Value;
 

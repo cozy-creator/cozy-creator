@@ -1573,6 +1573,19 @@ impl InProcessMachine {
         .await
     }
 
+    /// Purges a terminal run's artifacts, blobs, staging/scratch, and journal rows from the local
+    /// in-process engine (`cl-1331`). Idempotent if already purged.
+    pub async fn purge_artifacts(&self, id: &str) -> Result<(), InProcessError> {
+        let id = id.to_owned();
+        self.scoped(async move {
+            run_id(&id)?;
+            let actor = self.actor;
+            blocking(&self.runs, move |runs| runs.purge_artifacts(actor, &id)).await?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Launches a detached sandboxed `.wasm` workflow (`WORKFLOWS_V1`).
     pub async fn create_workflow(
         &self,

@@ -20,7 +20,6 @@ serde.workspace = true
 strassen = { path = "../../strassen" }
 strassen-components.workspace = true
 strassen-media.workspace = true
-thiserror.workspace = true
 
 [lints]
 workspace = true

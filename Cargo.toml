@@ -106,7 +106,6 @@ mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"]
 # The same allocator's C library, for what the mimalloc crate doesn't wrap: giving freed memory back (platform::heap).
 libmimalloc-sys = { version = "0.1.49", default-features = false }
 nvml-wrapper = "0.13"
-nvml-wrapper-sys = "0.10"
 pep440_rs = { version = "0.7.3", default-features = false }
 percent-encoding = "2.3"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }

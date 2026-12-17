@@ -46,6 +46,5 @@ await release(draft.artifact);
 ## Verification
 
 ```bash
-node --test sdk/ts/tests/client.test.mjs
 tsc -p sdk/ts/tsconfig.json --noEmit
 ```

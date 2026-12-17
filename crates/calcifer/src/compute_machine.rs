@@ -835,6 +835,10 @@ impl ComputeMachine for InProcessMachine {
         Box::pin(async move { self.inner.cancel(id).await.map_err(map_in_process_error) })
     }
 
+    fn purge_artifacts<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
+        Box::pin(async move { self.inner.purge_artifacts(id).await.map_err(map_in_process_error) })
+    }
+
     fn create_workflow<'a>(
         &'a self,
         req: &'a v1::WorkflowRequest,

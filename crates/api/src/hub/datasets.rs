@@ -1153,7 +1153,7 @@ pub struct PushOptions {
 }
 
 /// Structured outcome of pushing a local directory to TensorHub Datasets.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PushResult {
     pub dataset: String,
     pub snapshot: DatasetSnapshot,
@@ -1291,14 +1291,14 @@ pub async fn push_directory(
     })
 }
 
-struct ScannedFile {
-    rel_path: String,
-    abs_path: PathBuf,
-    sha256: String,
-    length: u64,
+pub struct ScannedFile {
+    pub rel_path: String,
+    pub abs_path: PathBuf,
+    pub sha256: String,
+    pub length: u64,
 }
 
-fn scan_local_directory(root: &Path) -> Result<Vec<ScannedFile>, String> {
+pub fn scan_local_directory(root: &Path) -> Result<Vec<ScannedFile>, String> {
     let canonical_root = fs::canonicalize(root)
         .map_err(|e| format!("open dataset directory {}: {e}", root.display()))?;
     if !canonical_root.is_dir() {

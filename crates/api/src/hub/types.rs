@@ -1205,58 +1205,7 @@ pub struct ReplannedBoot {
     pub failure_code: String,
 }
 
-/// One benchmark-driven `(capability, style) -> score` routing entry (`GET /v1/routing`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RoutingScore {
-    pub capability: String,
-    pub style: String,
-    pub model_ref: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub checkpoint: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub tool: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub lineage: String,
-    pub score: f64,
-    #[serde(skip_serializing_if = "is_zero_u32")]
-    pub min_vram_gb: u32,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub eval_run: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub notes: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<Value>,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub updated_at: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub updated_by: String,
-}
-
-fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
-}
-
-/// `GET /v1/routing` response.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RoutingScoresResponse {
-    #[serde(deserialize_with = "null_is_empty")]
-    pub scores: Vec<RoutingScore>,
-    pub total: u32,
-    pub limit: u32,
-}
-
-/// Filter parameters for `GET /v1/routing`.
-#[derive(Clone, Debug, Default)]
-pub struct RoutingQuery<'a> {
-    pub capability: Option<&'a str>,
-    pub style: Option<&'a str>,
-    pub max_vram_gb: Option<u32>,
-    pub limit: Option<u32>,
-}
-
-/// One model or LoRA returned by `GET /v1/discover`.
+/// One model or LoRA returned by Calcifer `GET /v1/discover`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DiscoverModel {
@@ -1290,28 +1239,22 @@ pub struct DiscoverModel {
     pub created_at: String,
 }
 
-/// `GET /v1/discover` response.
+/// `GET /v1/discover` response (served locally by Calcifer from its synced catalog).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DiscoverResponse {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub hub: String,
     #[serde(deserialize_with = "null_is_empty")]
     pub models: Vec<DiscoverModel>,
     pub total: u32,
     pub limit: u32,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub query: String,
-}
-
-/// Filter parameters for `GET /v1/discover`.
-#[derive(Clone, Debug, Default)]
-pub struct DiscoverQuery<'a> {
-    pub q: Option<&'a str>,
-    pub capability: Option<&'a str>,
-    pub style: Option<&'a str>,
-    pub kind: Option<&'a str>,
-    pub lineage: Option<&'a str>,
-    pub nsfw: Option<&'a str>,
-    pub limit: Option<u32>,
+    #[serde(deserialize_with = "null_is_empty", skip_serializing_if = "Vec::is_empty")]
+    pub guides: Vec<crate::guides::LineageGuide>,
 }
 
 #[cfg(test)]
@@ -1503,27 +1446,7 @@ mod model_representation_tests {
     }
 
     #[test]
-    fn routing_and_discover_responses_deserialize_leniently() {
-        let routing: RoutingScoresResponse = serde_json::from_value(serde_json::json!({
-            "scores": [{
-                "capability": "t2i",
-                "style": "anime",
-                "model_ref": "person-a/pony-mix",
-                "tool": "sdxl/image",
-                "lineage": "sdxl:pony-v6",
-                "score": 92.5,
-                "min_vram_gb": 12,
-                "future_metric": 42
-            }],
-            "total": 1,
-            "limit": 20
-        }))
-        .unwrap();
-        assert_eq!(routing.total, 1);
-        assert_eq!(routing.scores.len(), 1);
-        assert_eq!(routing.scores[0].model_ref, "person-a/pony-mix");
-        assert_eq!(routing.scores[0].min_vram_gb, 12);
-
+    fn discover_response_deserializes_leniently() {
         let discover: DiscoverResponse = serde_json::from_value(serde_json::json!({
             "models": [{
                 "org": "kungfu",

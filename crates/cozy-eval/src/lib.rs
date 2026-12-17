@@ -102,7 +102,7 @@ pub use manifest::{
     BenchmarkSuite, ChangeKind, DpgQuestion, EvalItem, EvalLane, EvalTrack, GenEvalConstraint,
     ModelModality, ModelSpec, PromptStyle, ReferenceAsset, ReferenceStyle, default_model_catalog,
     primary_image_model_names, primary_model_names, primary_video_model_names, resolve_hub_dataset,
-    resolve_hub_dataset_with, verify_file_sha256, verify_suite_references,
+    resolve_hub_dataset_with_calcifer, verify_file_sha256, verify_suite_references,
 };
 pub use metrics::clip::{
     CLIP_IMAGE_MEAN, CLIP_IMAGE_STD, CLIP_LAYER_NORM_EPS, ClipActivation, ClipVisionConfig,
@@ -178,7 +178,7 @@ pub use prompt_expander::{
     parse_minimax_h3_rewritten_prompt, parse_shard_spec, parse_split_rewrite_output,
     percent_encode_path_segment, profile_preserves_angle_mentions, prompt_expander_model_catalog,
     render_blind_abc_strip, render_prompt_expander_html, render_prompt_expander_markdown,
-    resolve_hub_prompt_expander_corpus, resolve_hub_prompt_expander_corpus_with,
+    resolve_hub_prompt_expander_corpus, resolve_hub_prompt_expander_corpus_with_calcifer,
     resolve_prompt_field_for_box, resolve_prompt_expander_models, resolve_token_for_calcifer_url,
     run_prompt_expander_benchmark, run_prompt_expander_benchmark_with_scorers,
     save_prompt_expander_json, scope_prompt_ref_mentions, scoped_arm3_box_name, scoped_item_hash,

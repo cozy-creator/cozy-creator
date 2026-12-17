@@ -437,6 +437,26 @@ pub fn build_request_payload(
                 )));
             }
         }
+        ReferenceStyle::Img2Img => {
+            if let Some(ref_rel) = item.reference_path() {
+                let abs_str = resolve_media_path(ref_rel, datasets_dir);
+                if spec.prompt_style == PromptStyle::Field && !spec.prompt_field.is_empty() {
+                    payload.insert(
+                        spec.prompt_field.clone(),
+                        Value::String(item.effective_prompt_plain().to_owned()),
+                    );
+                }
+                if item.track == EvalTrack::ImageEdit && spec.edit_use_img2img {
+                    payload.insert("image".to_owned(), Value::String(abs_str));
+                    payload.insert("strength".to_owned(), json!(spec.edit_strength));
+                }
+            } else if spec.requires_reference {
+                return Err(EvalError::Config(format!(
+                    "model `{}` requires a reference image, which item `{}` does not provide",
+                    spec.name, item.id
+                )));
+            }
+        }
     }
 
     Ok(Value::Object(payload))

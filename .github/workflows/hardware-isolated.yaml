@@ -12,14 +12,6 @@ on:
         description: Exact published Cozy release tag (public immutable build input)
         type: string
         required: true
-      runtime:
-        description: Exact Runtime version
-        type: string
-        required: true
-      tensorfs:
-        description: Exact TensorFS candidate wheel URL with sha256 fragment
-        type: string
-        required: true
       hub_ref:
         description: TensorHub source commit
         type: string
@@ -68,12 +60,6 @@ jobs:
           top=$PWD
           (cd e2e/hardware && MYPYPATH="$top/typings" "$top/.venv-typecheck/bin/mypy" --config-file "$top/mypy.ini" --cache-dir "$top/.mypy_cache" --python-executable "$top/.venv-typecheck/bin/python" --show-error-codes ./*.py)
           (cd e2e/hardware/probe && MYPYPATH="$top/typings" "$top/.venv-typecheck/bin/mypy" --config-file "$top/mypy.ini" --cache-dir "$top/.mypy_cache" --python-executable "$top/.venv-typecheck/bin/python" --show-error-codes ci_hardware_probe/__init__.py)
-      - name: Published probe Runtime.describe author contract
-        run: |
-          set -euo pipefail
-          uv venv --python 3.12 "$RUNNER_TEMP/author-contract"
-          uv pip install --python "$RUNNER_TEMP/author-contract/bin/python" 'cozy-runtime==0.45.0'
-          python3 e2e/hardware/contract_test.py --runtime-cli "$RUNNER_TEMP/author-contract/bin/cozy-runtime" --out "$RUNNER_TEMP/author-contract-results"
       - name: Source syntax and frozen helper provenance
         run: |
           python3 -m py_compile e2e/hardware/*.py e2e/hardware/probe/ci_hardware_probe/__init__.py
@@ -92,12 +78,6 @@ jobs:
           [[ "$LABEL" =~ ^cozy-isolated-gpu-[a-f0-9]{16}$ ]] || { echo '::error::use a unique task-owned ephemeral runner label'; exit 2; }
           [[ "$HUB_REF" =~ ^[a-f0-9]{40}$ ]] || { echo '::error::hub_ref must be an exact reviewed commit'; exit 2; }
           [ "$MODE" = local-gpu ] || { echo '::error::provider lifecycle unqualified: no provider sandbox account, budget or reachable test allocation is configured'; exit 2; }
-      - if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: author-contract-results
-          path: ${{ runner.temp }}/author-contract-results
-          retention-days: 3
   hardware:
     needs: harness
     if: github.event_name == 'workflow_dispatch'
@@ -139,14 +119,12 @@ jobs:
       - name: Isolated publication, CPU and physical CUDA execution
         env:
           DEVICE: ${{ inputs.device }}
-          RUNTIME: ${{ inputs.runtime }}
-          TENSORFS: ${{ inputs.tensorfs }}
         run: |
           set -euo pipefail
           binary=$(find "$RUNNER_TEMP/hardware-inputs" -type f -name cozy -print -quit)
           test -n "$binary"
           PATH="$RUNNER_TEMP/hardware-tools/bin:$PATH" python3 creator/e2e/hardware/run.py \
-            --hub-src tensorhub --cozy-bin "$binary" --runtime "$RUNTIME" --tensorfs "$TENSORFS" \
+            --hub-src tensorhub --cozy-bin "$binary" \
             --device "$DEVICE" --tools "${SKEW_TOOLS:-$RUNNER_TEMP/hardware-tools/skew}" \
             --out "$GITHUB_WORKSPACE/hardware-proof" 2>&1 | node creator/e2e/publish/scrub.js
       - if: always()

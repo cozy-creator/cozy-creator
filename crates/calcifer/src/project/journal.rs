@@ -200,6 +200,37 @@ impl Projects {
         ids
     }
 
+    /// Drops one batch of settled run measurements older than `before_ms` from unlocked known
+    /// projects' `project.db` journals (`cl-1255`). Skips locked encrypted vaults without opening
+    /// them and returns `true` if any project made progress.
+    pub(crate) async fn drop_old_measurements_batch(&self, api: &Arc<Api>, before_ms: i64) -> bool {
+        use crate::store::RunJournal as _;
+        let known = match api.calcifer.maintenance_store().known_projects() {
+            Ok(refs) => refs,
+            Err(_) => return false,
+        };
+        for entry in known {
+            if vault::encrypted(&entry.path) && !vault::unlocked(&entry.path) {
+                continue;
+            }
+            let Ok(store) = self.store(api, &entry.id).await else {
+                continue;
+            };
+            let dropped = tokio::task::spawn_blocking(move || store.drop_measurements(before_ms)).await;
+            match dropped {
+                Ok(Ok(true)) => return true,
+                Ok(Ok(false)) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(project = %entry.id, "dropping old project measurements: {e}");
+                }
+                Err(e) => {
+                    tracing::warn!(project = %entry.id, "dropping old project measurements: {e}");
+                }
+            }
+        }
+        false
+    }
+
     /// On boot, scans unlocked projects (plain projects and already-adopted unlocked vaults) to claim
     /// pending rental order digest keys BEFORE `resume_asks` forgets unclaimed project orders (cl-1367).
     /// Locked encrypted vaults are never opened or touched here.
@@ -474,4 +505,5 @@ pub(super) const SCHEMA: &str = "    CREATE TABLE runs (
     CREATE TABLE after_steps (key_sha256 TEXT PRIMARY KEY, step TEXT NOT NULL) STRICT;
     CREATE TABLE project_headers (hub TEXT NOT NULL, sha256 TEXT NOT NULL, families TEXT NOT NULL, lora INTEGER NOT NULL, family TEXT, PRIMARY KEY (hub, sha256)) STRICT, WITHOUT ROWID;
     CREATE TABLE project_vault_operations (id TEXT PRIMARY KEY, binding TEXT NOT NULL, state TEXT NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS measurements_dropped (through INTEGER NOT NULL) STRICT;
 ";

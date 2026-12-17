@@ -5,8 +5,8 @@ import { useTo } from "../../app/Shell"
 import { useSignedIn } from "../common"
 import { DrawerFrame } from "../Drawer"
 
-/** The wide drawer's frame, Installations (Paul, 11-16): Packages and Models, and what signing in would add here. */
-export function LibraryFrame({ on, title, back, children }: { on: "packages" | "models"; title?: string; back?: string; children: ReactNode }) {
+/** The wide drawer's frame, Installations (Paul, 11-16): Packages, Models, and Datasets, and what signing in would add here. */
+export function LibraryFrame({ on, title, back, children }: { on: "packages" | "models" | "datasets"; title?: string; back?: string; children: ReactNode }) {
   const { client } = useConnection()
   const to = useTo()
   const signedIn = useSignedIn()
@@ -18,6 +18,9 @@ export function LibraryFrame({ on, title, back, children }: { on: "packages" | "
         </Link>
         <Link className={`tab ${on === "models" ? "on" : ""}`} to={to("models")}>
           Models
+        </Link>
+        <Link className={`tab ${on === "datasets" ? "on" : ""}`} to={to("datasets")}>
+          Datasets
         </Link>
       </div>
       {!signedIn && !client.transport.channel && (

@@ -65,8 +65,9 @@ use crate::arena::{
 };
 use crate::manifest::{
     BenchmarkSuite, DpgQuestion, EvalItem, EvalTrack, GenEvalConstraint, ModelModality, ModelSpec,
-    PromptStyle, ReferenceAsset, ReferenceStyle, connect_hub_client_and_cas, default_model_catalog,
-    pull_hub_dataset_with, resolve_models, verify_file_sha256,
+    PromptStyle, ReferenceAsset, ReferenceStyle, default_model_catalog,
+    discover_calcifer_base_and_token, pull_hub_dataset_via_calcifer, resolve_models,
+    verify_file_sha256,
 };
 use crate::metrics::dinov2::NativeDinov2Scorer;
 use crate::metrics::ssim::{
@@ -1499,13 +1500,14 @@ fn verify_corpus_references_inner(
 /// Pulls and materializes a TensorHub dataset (`<org>/<name>[@<release|sha256:...>]`), loads
 /// `corpus.json` (or `manifest.json`, or `corpus_override` if supplied), and verifies all
 /// reference paths and digests against the materialized directory.
-pub async fn resolve_hub_prompt_expander_corpus_with(
-    client: &api::hub::Client,
+pub async fn resolve_hub_prompt_expander_corpus_with_calcifer(
+    base_url: &str,
+    token: Option<&str>,
     cas: &api::hub::datasets::LocalDatasetCas,
     spec: &str,
     corpus_override: Option<&Path>,
 ) -> Result<(PromptExpanderCorpus, PathBuf, api::hub::datasets::PullResult)> {
-    let pulled = pull_hub_dataset_with(client, cas, spec).await?;
+    let pulled = pull_hub_dataset_via_calcifer(base_url, token, cas, spec).await?;
     let mat_dir = pulled.materialized_dir.clone();
     let (corpus, allow_absolute_paths) = match corpus_override {
         Some(path) => (PromptExpanderCorpus::load_from_path(path)?, true),
@@ -1561,16 +1563,18 @@ pub async fn resolve_hub_prompt_expander_corpus_with(
     Ok((corpus, mat_dir, pulled))
 }
 
-/// Synchronous CLI entrypoint wrapping [`resolve_hub_prompt_expander_corpus_with`].
+/// Synchronous CLI entrypoint wrapping [`resolve_hub_prompt_expander_corpus_with_calcifer`].
 pub fn resolve_hub_prompt_expander_corpus(
     spec: &str,
     corpus_override: Option<&Path>,
 ) -> Result<(PromptExpanderCorpus, PathBuf, api::hub::datasets::PullResult)> {
-    let (client, cas) = connect_hub_client_and_cas()?;
+    let (base_url, token) = discover_calcifer_base_and_token()?;
+    let cas = api::hub::datasets::LocalDatasetCas::default_cache();
     let rt = tokio::runtime::Runtime::new()
         .map_err(|e| EvalError::Config(format!("failed to create async runtime: {e}")))?;
-    rt.block_on(resolve_hub_prompt_expander_corpus_with(
-        &client,
+    rt.block_on(resolve_hub_prompt_expander_corpus_with_calcifer(
+        &base_url,
+        token.as_deref(),
         &cas,
         spec,
         corpus_override,
@@ -1806,7 +1810,7 @@ pub fn normalize_raw_prompt_for_model(spec: &ModelSpec, item: &PromptExpanderIte
                 item.draft_prompt.clone()
             }
         }
-        ReferenceStyle::VideoInput => item.draft_prompt.clone(),
+        ReferenceStyle::VideoInput | ReferenceStyle::Img2Img => item.draft_prompt.clone(),
     }
 }
 
@@ -2044,7 +2048,7 @@ pub fn build_calcifer_arm3_box_fields_with_ref_names(
             ReferenceStyle::FirstFrame => {
                 fields.insert("first_frame".to_owned(), json!(format!("<{slot1}>")));
             }
-            ReferenceStyle::InlineReferences => {
+            ReferenceStyle::InlineReferences | ReferenceStyle::Img2Img => {
                 if item.track == EvalTrack::ImageEdit && spec.edit_use_img2img {
                     fields.insert("image".to_owned(), json!(format!("<{slot1}>")));
                     fields.insert("strength".to_owned(), json!(spec.edit_strength));
@@ -2430,6 +2434,19 @@ pub fn verify_calcifer_bound_call(
                         } else {
                             ""
                         },
+                        spec.target
+                    ));
+                }
+            }
+        }
+        ReferenceStyle::Img2Img => {
+            if item.track == EvalTrack::ImageEdit && spec.edit_use_img2img {
+                let img_ok = call_val.get("image").is_some_and(|v| {
+                    has_sha256_str(v) || v.get("file").is_some_and(has_sha256_str)
+                });
+                if !img_ok {
+                    return Err(format!(
+                        "expected img2img `image` slot bound to `sha256:...` for `{}`",
                         spec.target
                     ));
                 }

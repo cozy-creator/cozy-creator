@@ -365,7 +365,6 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     crate::git_code::start(home);
     let machines = Machines::start_with_resume(calcifer.clone(), home.clone(), &loaded.user_home, &loaded.config, false);
     steps.done("machines");
-    tokio::spawn(drop_old_measurements(calcifer.clone()));
     let api = Api::new(calcifer.clone(), machines.clone(), &token);
     api.browser_address.set(address).expect("listener address set once");
     if let Some(development) = development_web {
@@ -385,6 +384,7 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     // so the very first request sees unlocked vaults immediately (Owner decision 2026-12-13, #4398).
     tokio::task::block_in_place(|| crate::project::vault::adopt_live(&api));
     steps.done("vaults");
+    tokio::spawn(drop_old_measurements(api.clone()));
     // Unlocked projects claim their pending rental order digest keys BEFORE `resume_asks` forgets
     // unclaimed project orders (cl-1367). Locked vaults are never touched and only follow pods
     // already placed on the Hub.
@@ -579,14 +579,15 @@ async fn shutdown_after_signal(api: Arc<Api>) {
     }
 }
 
-/// Drops measurements past [`MEASURED_FOR`], now and daily. Each write is followed by a pause as long
-/// as it took, so the store's one writer is never held more than half the time.
-async fn drop_old_measurements(calcifer: Arc<Calcifer>) {
+/// Drops measurements past [`MEASURED_FOR`] from Calcifer's `state.db` and every unlocked
+/// project's `project.db` (`cl-1255`), now and daily. Each write is followed by a pause as long
+/// as it took, so a store's one writer is never held more than half the time.
+async fn drop_old_measurements(api: Arc<Api>) {
     loop {
         let began = Instant::now();
         let before_ms = crate::store::now_ms() - MEASURED_FOR.as_millis() as i64;
         let dropped = tokio::task::spawn_blocking({
-            let calcifer = calcifer.clone();
+            let calcifer = api.calcifer.clone();
             move || {
                 let _took = crate::took::Took::new("drop_measurements");
                 calcifer.store().drop_measurements(before_ms)
@@ -594,16 +595,18 @@ async fn drop_old_measurements(calcifer: Arc<Calcifer>) {
         })
         .await;
         match dropped {
-            Ok(Ok(true)) => tokio::time::sleep(began.elapsed()).await,
-            Ok(Ok(false)) => tokio::time::sleep(Duration::from_secs(24 * 3600)).await,
-            Ok(Err(e)) => {
-                warn!("dropping old measurements: {e}");
-                tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+            Ok(Ok(true)) => {
+                tokio::time::sleep(began.elapsed()).await;
+                continue;
             }
-            Err(e) => {
-                warn!("dropping old measurements: {e}");
-                tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
-            }
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => warn!("dropping old measurements: {e}"),
+            Err(e) => warn!("dropping old measurements: {e}"),
         }
+        if api.projects.drop_old_measurements_batch(&api, before_ms).await {
+            tokio::time::sleep(began.elapsed()).await;
+            continue;
+        }
+        tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
     }
 }
