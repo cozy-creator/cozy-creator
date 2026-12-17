@@ -23,6 +23,22 @@ pub enum GateMode {
     Tanh,
 }
 
+/// Returns `true` when `STRASSEN_FUSED_BLOCKS=1` (or `true`/`yes`) is set in the environment.
+///
+/// Explicit opt-in / A/B gate for the custom CUDA C++20 fused block kernels (`cr-369` packed
+/// QKV+QK-Norm+RoPE and `cr-370` Residual+RMSNorm+AdaLN) while Rule 17 parity & speedup
+/// qualification runs on target GPUs.
+#[inline]
+pub fn fused_blocks_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("STRASSEN_FUSED_BLOCKS").is_ok_and(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+        })
+    })
+}
+
 /// Elementwise SiLU activation: `out = x * sigmoid(x)`.
 pub fn silu(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
     x.validate_live()?;

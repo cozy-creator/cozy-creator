@@ -8,13 +8,15 @@
 
 use crate::v1::ctx::StepCtx;
 #[cfg(feature = "cuda")]
-use crate::v1::nn::ops::{add_in_place, affine_modulate, copy_into, to_layout};
-use crate::v1::nn::ops::{contiguous, resolve_rows_per_mod};
+use crate::v1::nn::ops::{
+    add_in_place, affine_modulate, copy_into, fused_blocks_enabled, to_layout,
+};
+use crate::v1::nn::ops::{
+    GateMode, contiguous, gate_residual_in_place_with_mode, resolve_rows_per_mod,
+};
 #[cfg(feature = "metal")]
 use crate::v1::nn::ops::to_dtype;
-#[cfg(feature = "cuda")]
-use crate::v1::tensor::DType;
-use crate::v1::tensor::{Layout, Tensor};
+use crate::v1::tensor::{DType, Layout, Tensor};
 use crate::v1::weights::WeightTensor;
 use crate::{Error, Result};
 #[cfg(feature = "metal")]
@@ -98,6 +100,406 @@ impl RMSNorm {
         out: &mut Tensor,
     ) -> Result<()> {
         self.forward_impl_into(ctx, x, Some(shift), Some(scale), out)
+    }
+
+    /// Fused in-place gated residual + RMSNorm + optional AdaLN modulation (`cr-370`):
+    /// 1. `residual = bf16(residual + gate_fn(gate) * x)` (or `residual + x` when `gate` is `None`),
+    /// 2. `out = (RMSNorm(residual, eps) * weight?) * (1 + scale?) + shift?`.
+    ///
+    /// On CUDA with `STRASSEN_FUSED_BLOCKS=1` and a sidecar exporting
+    /// `strassen_fused_residual_rmsnorm_adaln_bf16`, executes in a single HBM pass & single launch.
+    /// Otherwise transparently falls back to `gate_residual_in_place_with_mode` + `RMSNorm`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_residual_adaln(
+        &self,
+        ctx: &StepCtx,
+        residual: &mut Tensor,
+        x: &Tensor,
+        gate: Option<&Tensor>,
+        gate_mode: GateMode,
+        shift: Option<&Tensor>,
+        scale: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        residual.validate_live()?;
+        x.validate_live()?;
+        if residual.ndim() == 0 {
+            return Err(Error::Config(
+                "RMSNorm::forward_residual_adaln requires rank >= 1".into(),
+            ));
+        }
+        if residual.shape() != x.shape() {
+            return Err(Error::Config(format!(
+                "RMSNorm::forward_residual_adaln residual shape {:?} != x shape {:?}",
+                residual.shape(),
+                x.shape()
+            )));
+        }
+        if residual.dtype() != x.dtype() {
+            return Err(Error::Config(format!(
+                "RMSNorm::forward_residual_adaln residual dtype {} != x dtype {}",
+                residual.dtype(),
+                x.dtype()
+            )));
+        }
+        let cols = residual.dim(-1)?;
+        if cols != self.dim {
+            return Err(Error::Config(format!(
+                "RMSNorm::forward_residual_adaln last dim {cols} != configured dim {}",
+                self.dim
+            )));
+        }
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda()
+            && fused_blocks_enabled()
+            && residual.dtype() == DType::Bf16
+            && residual.is_contiguous()
+        {
+            let cuda = ctx.engine().cuda_inner()?;
+            let weight_ok = self.weight.as_ref().is_none_or(|w| w.dtype == DType::Bf16);
+            let gate_ok = gate.is_none_or(|g| g.dtype() == DType::Bf16);
+            let shift_ok = shift.is_none_or(|sh| sh.dtype() == DType::Bf16);
+            let scale_ok = scale.is_none_or(|sc| sc.dtype() == DType::Bf16);
+            if cuda.ops().has_fused_blocks() && weight_ok && gate_ok && shift_ok && scale_ok {
+                let rows = residual.numel() / cols;
+                let (_g_rows, rows_per_gate) = match gate {
+                    Some(g) => {
+                        g.validate_live()?;
+                        resolve_rows_per_mod(
+                            "RMSNorm::forward_residual_adaln(gate)",
+                            rows,
+                            cols,
+                            g,
+                        )?
+                    }
+                    None => (0, rows.max(1) as i64),
+                };
+                let (shift_rows, rows_per_shift) = match shift {
+                    Some(sh) => {
+                        sh.validate_live()?;
+                        resolve_rows_per_mod(
+                            "RMSNorm::forward_residual_adaln(shift)",
+                            rows,
+                            cols,
+                            sh,
+                        )?
+                    }
+                    None => (0, rows.max(1) as i64),
+                };
+                let (scale_rows, rows_per_scale) = match scale {
+                    Some(sc) => {
+                        sc.validate_live()?;
+                        resolve_rows_per_mod(
+                            "RMSNorm::forward_residual_adaln(scale)",
+                            rows,
+                            cols,
+                            sc,
+                        )?
+                    }
+                    None => (0, rows.max(1) as i64),
+                };
+                if shift.is_some() && scale.is_some() && rows_per_shift != rows_per_scale {
+                    return Err(Error::Config(format!(
+                        "RMSNorm::forward_residual_adaln shift rows ({shift_rows}) != scale rows ({scale_rows})"
+                    )));
+                }
+                let rows_per_mod = if shift.is_some() {
+                    rows_per_shift
+                } else {
+                    rows_per_scale
+                };
+                let out = ctx.alloc(residual.dim_vec(), DType::Bf16)?;
+                ctx.scope(|s| {
+                    let x_c = contiguous(s, x)?;
+                    let g_c = match gate {
+                        Some(g) => Some(contiguous(s, g)?),
+                        None => None,
+                    };
+                    let sh_c = match shift {
+                        Some(sh) => Some(contiguous(s, sh)?),
+                        None => None,
+                    };
+                    let sc_c = match scale {
+                        Some(sc) => Some(contiguous(s, sc)?),
+                        None => None,
+                    };
+                    // Resolve VAs strictly AFTER all scratch allocations.
+                    let res_va = cuda.resolve_va(residual)?;
+                    let out_va = cuda.resolve_va(&out)?;
+                    let x_va = cuda.resolve_va(&x_c)?;
+                    let g_va = match &g_c {
+                        Some(g) => Some(cuda.resolve_va(g)?),
+                        None => None,
+                    };
+                    let w_va = match &self.weight {
+                        Some(w) => Some(cuda.resolve_va(w.as_tensor())?),
+                        None => None,
+                    };
+                    let sh_va = match &sh_c {
+                        Some(sh) => Some(cuda.resolve_va(sh)?),
+                        None => None,
+                    };
+                    let sc_va = match &sc_c {
+                        Some(sc) => Some(cuda.resolve_va(sc)?),
+                        None => None,
+                    };
+                    let g_mode = match gate_mode {
+                        GateMode::Linear => 0i32,
+                        GateMode::Tanh => 1i32,
+                    };
+                    cuda.ops().fused_residual_rmsnorm_adaln_bf16(
+                        Some(res_va),
+                        out_va,
+                        res_va,
+                        x_va,
+                        g_va,
+                        w_va,
+                        sh_va,
+                        sc_va,
+                        rows as i64,
+                        cols as i32,
+                        rows_per_gate,
+                        rows_per_mod,
+                        g_mode,
+                        self.zero_center,
+                        self.eps,
+                        cuda.compute_stream(),
+                    )
+                })?;
+                return Ok(out);
+            }
+        }
+
+        // Unfused fallback: in-place gated residual followed by RMSNorm (+ optional AdaLN).
+        gate_residual_in_place_with_mode(ctx, residual, x, gate, gate_mode)?;
+        self.forward_impl(ctx, residual, shift, scale)
+    }
+
+    /// Fused in-place gated residual + RMSNorm + optional AdaLN modulation + rowwise FP8 E4M3fn
+    /// quantization (`cr-370` FP8): returns `(fp8_out [..., dim] Fp8E4m3, row_scales [rows] F32)`.
+    ///
+    /// On CUDA with `STRASSEN_FUSED_BLOCKS=1` and a sidecar exporting
+    /// `strassen_fused_residual_rmsnorm_adaln_fp8`, executes in a single pass with zero intermediate
+    /// BF16 HBM write. Otherwise falls back to [`Self::forward_residual_adaln`] + FP8 quantization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_residual_adaln_fp8(
+        &self,
+        ctx: &StepCtx,
+        residual: &mut Tensor,
+        x: &Tensor,
+        gate: Option<&Tensor>,
+        gate_mode: GateMode,
+        shift: Option<&Tensor>,
+        scale: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor)> {
+        residual.validate_live()?;
+        x.validate_live()?;
+        if residual.ndim() == 0 {
+            return Err(Error::Config(
+                "RMSNorm::forward_residual_adaln_fp8 requires rank >= 1".into(),
+            ));
+        }
+        if residual.shape() != x.shape() {
+            return Err(Error::Config(format!(
+                "RMSNorm::forward_residual_adaln_fp8 residual shape {:?} != x shape {:?}",
+                residual.shape(),
+                x.shape()
+            )));
+        }
+        let cols = residual.dim(-1)?;
+        if cols != self.dim {
+            return Err(Error::Config(format!(
+                "RMSNorm::forward_residual_adaln_fp8 last dim {cols} != configured dim {}",
+                self.dim
+            )));
+        }
+        let rows = residual.numel() / cols;
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            let cuda = ctx.engine().cuda_inner()?;
+            let weight_ok = self.weight.as_ref().is_none_or(|w| w.dtype == DType::Bf16);
+            let gate_ok = gate.is_none_or(|g| g.dtype() == DType::Bf16);
+            let shift_ok = shift.is_none_or(|sh| sh.dtype() == DType::Bf16);
+            let scale_ok = scale.is_none_or(|sc| sc.dtype() == DType::Bf16);
+            if fused_blocks_enabled()
+                && residual.dtype() == DType::Bf16
+                && x.dtype() == DType::Bf16
+                && residual.is_contiguous()
+                && cuda.ops().has_fused_blocks()
+                && weight_ok
+                && gate_ok
+                && shift_ok
+                && scale_ok
+            {
+                let (_g_rows, rows_per_gate) = match gate {
+                    Some(g) => {
+                        g.validate_live()?;
+                        resolve_rows_per_mod(
+                            "RMSNorm::forward_residual_adaln_fp8(gate)",
+                            rows,
+                            cols,
+                            g,
+                        )?
+                    }
+                    None => (0, rows.max(1) as i64),
+                };
+                let (shift_rows, rows_per_shift) = match shift {
+                    Some(sh) => {
+                        sh.validate_live()?;
+                        resolve_rows_per_mod(
+                            "RMSNorm::forward_residual_adaln_fp8(shift)",
+                            rows,
+                            cols,
+                            sh,
+                        )?
+                    }
+                    None => (0, rows.max(1) as i64),
+                };
+                let (scale_rows, rows_per_scale) = match scale {
+                    Some(sc) => {
+                        sc.validate_live()?;
+                        resolve_rows_per_mod(
+                            "RMSNorm::forward_residual_adaln_fp8(scale)",
+                            rows,
+                            cols,
+                            sc,
+                        )?
+                    }
+                    None => (0, rows.max(1) as i64),
+                };
+                if shift.is_some() && scale.is_some() && rows_per_shift != rows_per_scale {
+                    return Err(Error::Config(format!(
+                        "RMSNorm::forward_residual_adaln_fp8 shift rows ({shift_rows}) != scale rows ({scale_rows})"
+                    )));
+                }
+                let rows_per_mod = if shift.is_some() {
+                    rows_per_shift
+                } else {
+                    rows_per_scale
+                };
+                let fp8_out = ctx.alloc(residual.dim_vec(), DType::Fp8E4m3)?;
+                let row_scales = ctx.alloc([rows], DType::F32)?;
+                ctx.scope(|s| {
+                    let x_c = contiguous(s, x)?;
+                    let g_c = match gate {
+                        Some(g) => Some(contiguous(s, g)?),
+                        None => None,
+                    };
+                    let sh_c = match shift {
+                        Some(sh) => Some(contiguous(s, sh)?),
+                        None => None,
+                    };
+                    let sc_c = match scale {
+                        Some(sc) => Some(contiguous(s, sc)?),
+                        None => None,
+                    };
+                    let res_va = cuda.resolve_va(residual)?;
+                    let fp8_va = cuda.resolve_va(&fp8_out)?;
+                    let scales_va = cuda.resolve_va(&row_scales)?;
+                    let x_va = cuda.resolve_va(&x_c)?;
+                    let g_va = match &g_c {
+                        Some(g) => Some(cuda.resolve_va(g)?),
+                        None => None,
+                    };
+                    let w_va = match &self.weight {
+                        Some(w) => Some(cuda.resolve_va(w.as_tensor())?),
+                        None => None,
+                    };
+                    let sh_va = match &sh_c {
+                        Some(sh) => Some(cuda.resolve_va(sh)?),
+                        None => None,
+                    };
+                    let sc_va = match &sc_c {
+                        Some(sc) => Some(cuda.resolve_va(sc)?),
+                        None => None,
+                    };
+                    let g_mode = match gate_mode {
+                        GateMode::Linear => 0i32,
+                        GateMode::Tanh => 1i32,
+                    };
+                    cuda.ops().fused_residual_rmsnorm_adaln_fp8(
+                        Some(res_va),
+                        fp8_va,
+                        scales_va,
+                        None,
+                        res_va,
+                        x_va,
+                        g_va,
+                        w_va,
+                        sh_va,
+                        sc_va,
+                        rows as i64,
+                        cols as i32,
+                        rows_per_gate,
+                        rows_per_mod,
+                        g_mode,
+                        self.zero_center,
+                        self.eps,
+                        cuda.compute_stream(),
+                    )
+                })?;
+                return Ok((fp8_out, row_scales));
+            }
+            if !cuda.ops().has_fp8_quantize() || !cols.is_multiple_of(16) || cols > 32_768 {
+                return Err(Error::Unsupported(
+                    "CUDA forward_residual_adaln_fp8 fallback requires strassen_fp8_quantize (or STRASSEN_FUSED_BLOCKS=1)"
+                        .into(),
+                ));
+            }
+            let fp8_out = ctx.alloc(residual.dim_vec(), DType::Fp8E4m3)?;
+            let row_scales = ctx.alloc([rows], DType::F32)?;
+            ctx.scope(|s| {
+                let y = self.forward_residual_adaln(s, residual, x, gate, gate_mode, shift, scale)?;
+                let y_c = contiguous(s, &y)?;
+                let m_i32 = i32::try_from(rows).map_err(|_| {
+                    Error::Config(format!("forward_residual_adaln_fp8 rows={rows} exceeds i32::MAX"))
+                })?;
+                let k_i32 = i32::try_from(cols).map_err(|_| {
+                    Error::Config(format!("forward_residual_adaln_fp8 cols={cols} exceeds i32::MAX"))
+                })?;
+                cuda.ops().fp8_quantize(
+                    cuda.resolve_va(&y_c)?,
+                    y_c.dtype() == DType::Fp16,
+                    cuda.resolve_va(&fp8_out)?,
+                    cuda.resolve_va(&row_scales)?,
+                    m_i32,
+                    k_i32,
+                    None,
+                    cuda.compute_stream(),
+                )
+            })?;
+            return Ok((fp8_out, row_scales));
+        }
+
+        #[cfg(feature = "metal")]
+        if ctx.engine().is_metal() {
+            return Err(Error::Unsupported(
+                "Metal backend does not support fused FP8 E4M3 residual+RMSNorm+AdaLN; use forward_residual_adaln"
+                    .into(),
+            ));
+        }
+
+        // Exact CPU reference path.
+        let y = self.forward_residual_adaln(ctx, residual, x, gate, gate_mode, shift, scale)?;
+        let y_vals = ctx.engine().read_tensor_f32_cpu(&y)?;
+        let mut fp8_bytes = vec![0u8; rows * cols];
+        let mut scales = vec![1e-12f32; rows];
+        for r in 0..rows {
+            let row = &y_vals[r * cols..(r + 1) * cols];
+            let amax = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let row_scale = (amax / 448.0f32).max(1e-12f32);
+            let inv_scale = if amax > 0.0f32 { 448.0f32 / amax } else { 0.0f32 };
+            scales[r] = row_scale;
+            for c in 0..cols {
+                fp8_bytes[r * cols + c] = f32_to_fp8_e4m3fn_cpu(row[c] * inv_scale);
+            }
+        }
+        let fp8_out = ctx.alloc(residual.dim_vec(), DType::Fp8E4m3)?;
+        let row_scales = ctx.alloc([rows], DType::F32)?;
+        ctx.engine().upload_into_tensor_bytes(&fp8_out, &fp8_bytes)?;
+        ctx.engine().write_tensor_f32_cpu(&row_scales, &scales)?;
+        Ok((fp8_out, row_scales))
     }
 
     fn forward_impl(
@@ -1801,6 +2203,46 @@ impl AdalnTable {
         ctx.engine().write_tensor_f32_cpu(&out, &res)?;
         Ok(out)
     }
+}
+
+/// IEEE-754 float32 -> FP8 E4M3fn (saturating finite, range `[-448, 448]`, bias 7),
+/// matching `float_to_fp8_e4m3fn` in `crates/strassen/csrc/strassen_fused_blocks.cu`.
+fn f32_to_fp8_e4m3fn_cpu(x: f32) -> u8 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    let ax = x.abs();
+    if ax.is_nan() {
+        return sign | 0x7f;
+    }
+    if ax >= 448.0 {
+        return sign | 0x7e;
+    }
+    if ax < 0.015625 {
+        let mant = (ax * 512.0).round_ties_even() as i32;
+        if mant >= 8 {
+            return sign | 0x08;
+        }
+        return sign | (mant.max(0) as u8);
+    }
+    let abits = ax.to_bits();
+    let mut exp = ((abits >> 23) & 0xff) as i32 - 127 + 7;
+    let frac = abits & 0x7f_ffff;
+    let mut mant = frac >> 20;
+    let rem = frac & 0x0f_ffff;
+    if rem > 0x08_0000 || (rem == 0x08_0000 && (mant & 1) != 0) {
+        mant += 1;
+        if mant == 8 {
+            mant = 0;
+            exp += 1;
+        }
+    }
+    if exp >= 15 && mant >= 7 {
+        return sign | 0x7e;
+    }
+    if exp <= 0 {
+        return sign;
+    }
+    sign | ((exp as u8) << 3) | ((mant & 7) as u8)
 }
 
 #[cfg(test)]

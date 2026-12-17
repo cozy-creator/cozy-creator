@@ -1393,6 +1393,113 @@ pub type FnStrassenFusedRmsNormRopeSplitPerHeadBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
+/// cr-369 / cr-370: Deterministic workspace byte query for `strassen_fused_blocks.cu` (always 0).
+pub type FnStrassenFusedBlocksWorkspaceBytes = unsafe extern "C" fn(
+    op_kind: c_int,
+    batch: c_int,
+    seq: c_int,
+    heads_q: c_int,
+    heads_kv: c_int,
+    head_dim: c_int,
+    cols: c_int,
+    out_bytes: *mut usize,
+) -> CuResult;
+
+/// cr-369: Single-pass packed QKV split + per-head QK-RMSNorm + RoPE -> contiguous BF16 Q/K/V
+/// (`strassen_fused_blocks.cu`).
+pub type FnStrassenFusedQkvNormRopeBf16 = unsafe extern "C" fn(
+    qkv: *const c_void,
+    q_norm_w: *const c_void,
+    k_norm_w: *const c_void,
+    cos_table: *const f32,
+    sin_table: *const f32,
+    q_out: *mut c_void,
+    k_out: *mut c_void,
+    v_out: *mut c_void,
+    batch: c_int,
+    seq: c_int,
+    heads_q: c_int,
+    heads_kv: c_int,
+    head_dim: c_int,
+    rotary_dim: c_int,
+    qkv_seq_stride: i64,
+    norm_mode: c_int,
+    interleaved: c_int,
+    eps: f32,
+    stream: CuStream,
+) -> CuResult;
+
+/// cr-369 (INT8): Single-pass packed QKV split + per-head QK-RMSNorm + RoPE + blockwise INT8
+/// Q/K quantization + BF16 V copy (`strassen_fused_blocks.cu`).
+pub type FnStrassenFusedQkvNormRopeQuantInt8 = unsafe extern "C" fn(
+    qkv: *const c_void,
+    q_norm_w: *const c_void,
+    k_norm_w: *const c_void,
+    cos_table: *const f32,
+    sin_table: *const f32,
+    k_mean: *const f32,
+    q_i8_out: *mut i8,
+    q_scale_out: *mut f32,
+    k_i8_out: *mut i8,
+    k_scale_out: *mut f32,
+    v_out: *mut c_void,
+    batch: c_int,
+    seq: c_int,
+    heads_q: c_int,
+    heads_kv: c_int,
+    head_dim: c_int,
+    rotary_dim: c_int,
+    qkv_seq_stride: i64,
+    norm_mode: c_int,
+    interleaved: c_int,
+    eps: f32,
+    stream: CuStream,
+) -> CuResult;
+
+/// cr-370: Single-pass gated residual + exact FP32 RMSNorm + AdaLN modulation (BF16)
+/// (`strassen_fused_blocks.cu`).
+pub type FnStrassenFusedResidualRmsNormAdalnBf16 = unsafe extern "C" fn(
+    updated_res_out: *mut c_void,
+    out: *mut c_void,
+    residual: *const c_void,
+    x: *const c_void,
+    gate: *const c_void,
+    weight: *const c_void,
+    shift: *const c_void,
+    scale: *const c_void,
+    rows: i64,
+    cols: c_int,
+    rows_per_gate: i64,
+    rows_per_mod: i64,
+    gate_mode: c_int,
+    zero_center: c_int,
+    eps: f32,
+    stream: CuStream,
+) -> CuResult;
+
+/// cr-370 (FP8): Single-pass gated residual + exact FP32 RMSNorm + AdaLN + rowwise FP8 E4M3fn
+/// quantization + optional BF16 output (`strassen_fused_blocks.cu`).
+pub type FnStrassenFusedResidualRmsNormAdalnFp8 = unsafe extern "C" fn(
+    updated_res_out: *mut c_void,
+    fp8_out: *mut c_void,
+    row_scales_out: *mut f32,
+    bf16_out_opt: *mut c_void,
+    residual: *const c_void,
+    x: *const c_void,
+    gate: *const c_void,
+    weight: *const c_void,
+    shift: *const c_void,
+    scale: *const c_void,
+    rows: i64,
+    cols: c_int,
+    rows_per_gate: i64,
+    rows_per_mod: i64,
+    gate_mode: c_int,
+    zero_center: c_int,
+    eps: f32,
+    stream: CuStream,
+) -> CuResult;
+
 /// Additional BF16 modulation/RoPE/gating/GELU kernels used by dual-stream
 /// video+audio DiTs (`ltx-2-5`) exported by `strassen_elementwise.cu`.
 pub type FnStrassenAddTableModBf16 = unsafe extern "C" fn(
@@ -2185,6 +2292,12 @@ pub(crate) struct StrassenElementwiseBundle {
     pub(crate) moe_route_topk_f32: Option<FnStrassenMoeRouteTopkF32>,
     pub(crate) moe_permute_indices_i32: Option<FnStrassenMoePermuteIndicesI32>,
     pub(crate) moe_grouped_gemm_bf16: Option<FnStrassenMoeGroupedGemmBf16>,
+    // Optional cr-369 / cr-370 CUDA C++20 fused block kernels (`strassen_fused_blocks.cu`).
+    pub(crate) fused_blocks_workspace_bytes: Option<FnStrassenFusedBlocksWorkspaceBytes>,
+    pub(crate) fused_qkv_norm_rope_bf16: Option<FnStrassenFusedQkvNormRopeBf16>,
+    pub(crate) fused_qkv_norm_rope_quant_int8: Option<FnStrassenFusedQkvNormRopeQuantInt8>,
+    pub(crate) fused_residual_rmsnorm_adaln_bf16: Option<FnStrassenFusedResidualRmsNormAdalnBf16>,
+    pub(crate) fused_residual_rmsnorm_adaln_fp8: Option<FnStrassenFusedResidualRmsNormAdalnFp8>,
 }
 
 #[cfg(feature = "cuda")]
@@ -2290,6 +2403,34 @@ impl StrassenElementwiseBundle {
                     .map(|s| *s),
                 moe_grouped_gemm_bf16: lib
                     .get::<FnStrassenMoeGroupedGemmBf16>(b"strassen_moe_grouped_gemm_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                fused_blocks_workspace_bytes: lib
+                    .get::<FnStrassenFusedBlocksWorkspaceBytes>(
+                        b"strassen_fused_blocks_workspace_bytes\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                fused_qkv_norm_rope_bf16: lib
+                    .get::<FnStrassenFusedQkvNormRopeBf16>(b"strassen_fused_qkv_norm_rope_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                fused_qkv_norm_rope_quant_int8: lib
+                    .get::<FnStrassenFusedQkvNormRopeQuantInt8>(
+                        b"strassen_fused_qkv_norm_rope_quant_int8\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                fused_residual_rmsnorm_adaln_bf16: lib
+                    .get::<FnStrassenFusedResidualRmsNormAdalnBf16>(
+                        b"strassen_fused_residual_rmsnorm_adaln_bf16\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                fused_residual_rmsnorm_adaln_fp8: lib
+                    .get::<FnStrassenFusedResidualRmsNormAdalnFp8>(
+                        b"strassen_fused_residual_rmsnorm_adaln_fp8\0",
+                    )
                     .ok()
                     .map(|s| *s),
             })
@@ -3035,6 +3176,19 @@ impl KernelSidecarBundle {
             .is_some_and(|e| e.fused_tanh_gate_residual_bf16.is_some())
     }
 
+    /// Whether the loaded sidecar exports the cr-369 / cr-370 fused block kernels
+    /// (`strassen_fused_blocks.cu`).
+    #[inline]
+    pub fn has_fused_blocks(&self) -> bool {
+        self.elementwise.as_ref().is_some_and(|e| {
+            e.fused_blocks_workspace_bytes.is_some()
+                && e.fused_qkv_norm_rope_bf16.is_some()
+                && e.fused_qkv_norm_rope_quant_int8.is_some()
+                && e.fused_residual_rmsnorm_adaln_bf16.is_some()
+                && e.fused_residual_rmsnorm_adaln_fp8.is_some()
+        })
+    }
+
     /// Whether the loaded sidecar exports all 4-for-1 H3 3D Video/2D ViT VAE kernels (`strassen_vae_3d.cu`).
     #[inline]
     pub fn has_vae_3d(&self) -> bool {
@@ -3387,6 +3541,24 @@ mod tests {
         assert_eq!(size_of::<FnStrassenAttnInt8DenseBf16>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenAttnSolBf16>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenAttn4Fwd>(), size_of::<usize>());
+        // cr-369 / cr-370 fused block entrypoints
+        assert_eq!(
+            size_of::<FnStrassenFusedBlocksWorkspaceBytes>(),
+            size_of::<usize>()
+        );
+        assert_eq!(size_of::<FnStrassenFusedQkvNormRopeBf16>(), size_of::<usize>());
+        assert_eq!(
+            size_of::<FnStrassenFusedQkvNormRopeQuantInt8>(),
+            size_of::<usize>()
+        );
+        assert_eq!(
+            size_of::<FnStrassenFusedResidualRmsNormAdalnBf16>(),
+            size_of::<usize>()
+        );
+        assert_eq!(
+            size_of::<FnStrassenFusedResidualRmsNormAdalnFp8>(),
+            size_of::<usize>()
+        );
 
         let default_prologue = CozyInt8Prologue::default();
         assert_eq!(default_prologue.norm, CozyInt8Prologue::NORM_NONE);
@@ -3514,6 +3686,26 @@ mod tests {
             assert!(
                 moe_src.contains(sym),
                 "strassen_moe.cu is missing expected STRASSEN_EXPORT C-ABI entrypoint `{sym}`"
+            );
+        }
+
+        let fused_blocks_src = include_str!("../../csrc/strassen_fused_blocks.cu");
+        for sym in [
+            "STRASSEN_EXPORT int strassen_fused_blocks_workspace_bytes(",
+            "STRASSEN_EXPORT int strassen_fused_qkv_norm_rope_bf16(",
+            "STRASSEN_EXPORT int strassen_fused_qkv_norm_rope_quant_int8(",
+            "STRASSEN_EXPORT int strassen_fused_residual_rmsnorm_adaln_bf16(",
+            "STRASSEN_EXPORT int strassen_fused_residual_rmsnorm_adaln_fp8(",
+        ] {
+            assert!(
+                fused_blocks_src.contains(sym),
+                "strassen_fused_blocks.cu is missing expected STRASSEN_EXPORT C-ABI entrypoint `{sym}`"
+            );
+        }
+        for forbidden in ["cudaMalloc(", "cudaMallocAsync(", "cudaFree(", "cudaFreeAsync("] {
+            assert!(
+                !fused_blocks_src.contains(forbidden),
+                "strassen_fused_blocks.cu must be zero-allocation / CUDA Graph safe (found `{forbidden}`)"
             );
         }
 

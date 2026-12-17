@@ -19,10 +19,13 @@ pub use crate::kernels::abi::{
     FnCozyFp8Quantize, FnCozyInt8Gemv, FnCozyInt8MmaSyncGemm, FnCozyInt8RotateQuantize,
     FnCozyKernelsAbiVersion, FnCozySvdqGemm, FnCozySvdqQuantize, FnStrassenCausalPad3dBf16F32,
     FnStrassenConv1dF32, FnStrassenConv8, FnStrassenConv8Quant, FnStrassenConvTranspose1dF32,
-    FnStrassenFp8Gemm, FnStrassenFusedTanhGateResidualBf16, FnStrassenInt8TmaGemm,
-    FnStrassenLayerScaleResidualBf16F32, FnStrassenNvfp4Gemm, FnStrassenRmsNormFp32,
-    FnStrassenSnake1dF32, FnStrassenSnakeBetaF32, FnStrassenVitRopeNdF32Bf16,
-    FnStrassenW4A8Gemm, FnStrassenW4A8Unpack, KernelSidecarBundle, SIDECAR_ABI_VERSION,
+    FnStrassenFp8Gemm, FnStrassenFusedBlocksWorkspaceBytes, FnStrassenFusedQkvNormRopeBf16,
+    FnStrassenFusedQkvNormRopeQuantInt8, FnStrassenFusedResidualRmsNormAdalnBf16,
+    FnStrassenFusedResidualRmsNormAdalnFp8, FnStrassenFusedTanhGateResidualBf16,
+    FnStrassenInt8TmaGemm, FnStrassenLayerScaleResidualBf16F32, FnStrassenNvfp4Gemm,
+    FnStrassenRmsNormFp32, FnStrassenSnake1dF32, FnStrassenSnakeBetaF32,
+    FnStrassenVitRopeNdF32Bf16, FnStrassenW4A8Gemm, FnStrassenW4A8Unpack, KernelSidecarBundle,
+    SIDECAR_ABI_VERSION,
 };
 use crate::kernels::abi::{StrassenConvVaeBundle, StrassenElementwiseBundle, StrassenLtxOpsBundle};
 use libloading::Library;
@@ -7643,6 +7646,13 @@ impl StrassenKernelOps {
         self.ew().fused_tanh_gate_residual_bf16.is_some()
     }
 
+    /// Whether the loaded sidecar exports all cr-369 / cr-370 fused block kernels
+    /// (`strassen_fused_blocks.cu`).
+    #[inline]
+    pub fn has_fused_blocks(&self) -> bool {
+        self.sidecar.has_fused_blocks()
+    }
+
     /// Whether the loaded sidecar exports all 4-for-1 H3 3D Video/2D ViT VAE kernels (`strassen_vae_3d.cu`).
     #[inline]
     pub fn has_vae_3d(&self) -> bool {
@@ -8294,6 +8304,290 @@ impl StrassenKernelOps {
                 rows,
                 cols,
                 rows_per_gate,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Query deterministic scratch workspace bytes for cr-369 / cr-370 fused block kernels
+    /// (`strassen_fused_blocks.cu`; returns 0 because all kernels are register-only).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_blocks_workspace_bytes(
+        &self,
+        op_kind: i32,
+        batch: i32,
+        seq: i32,
+        heads_q: i32,
+        heads_kv: i32,
+        head_dim: i32,
+        cols: i32,
+    ) -> Result<usize> {
+        let Some(func) = self.ew().fused_blocks_workspace_bytes else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_fused_blocks_workspace_bytes; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        let mut bytes: usize = 0;
+        // SAFETY: `bytes` is a valid aligned stack `usize` out-parameter.
+        check_cu("strassen_fused_blocks_workspace_bytes", unsafe {
+            func(
+                op_kind,
+                batch,
+                seq,
+                heads_q,
+                heads_kv,
+                head_dim,
+                cols,
+                &mut bytes,
+            )
+        })?;
+        Ok(bytes)
+    }
+
+    /// cr-369: Single-pass packed QKV split + per-head QK-RMSNorm + 2D/3D/4D RoPE -> contiguous
+    /// `[B, S, H_q, D]` / `[B, S, H_kv, D]` BF16 outputs (`strassen_fused_blocks.cu`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_qkv_norm_rope_bf16(
+        &self,
+        qkv: CuDevicePtr,
+        q_norm_w: Option<CuDevicePtr>,
+        k_norm_w: Option<CuDevicePtr>,
+        cos_table: Option<CuDevicePtr>,
+        sin_table: Option<CuDevicePtr>,
+        q_out: CuDevicePtr,
+        k_out: CuDevicePtr,
+        v_out: Option<CuDevicePtr>,
+        batch: i32,
+        seq: i32,
+        heads_q: i32,
+        heads_kv: i32,
+        head_dim: i32,
+        rotary_dim: i32,
+        qkv_seq_stride: i64,
+        norm_mode: i32,
+        interleaved: bool,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.ew().fused_qkv_norm_rope_bf16 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_fused_qkv_norm_rope_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        let qw_ptr = q_norm_w.map_or(std::ptr::null(), |p| p as *const c_void);
+        let kw_ptr = k_norm_w.map_or(std::ptr::null(), |p| p as *const c_void);
+        let cos_ptr = cos_table.map_or(std::ptr::null(), |p| p as *const f32);
+        let sin_ptr = sin_table.map_or(std::ptr::null(), |p| p as *const f32);
+        let v_ptr = v_out.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
+        // SAFETY: Caller supplies valid BF16 QKV/output/weight buffers and F32 cos/sin tables.
+        check_cu("strassen_fused_qkv_norm_rope_bf16", unsafe {
+            func(
+                qkv as *const c_void,
+                qw_ptr,
+                kw_ptr,
+                cos_ptr,
+                sin_ptr,
+                q_out as *mut c_void,
+                k_out as *mut c_void,
+                v_ptr,
+                batch,
+                seq,
+                heads_q,
+                heads_kv,
+                head_dim,
+                rotary_dim,
+                qkv_seq_stride,
+                norm_mode,
+                i32::from(interleaved),
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// cr-369 (INT8): Single-pass packed QKV split + per-head QK-RMSNorm + RoPE + blockwise INT8
+    /// Q/K quantization (`BHSD` padded) + optional BF16 V copy (`strassen_fused_blocks.cu`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_qkv_norm_rope_quant_int8(
+        &self,
+        qkv: CuDevicePtr,
+        q_norm_w: Option<CuDevicePtr>,
+        k_norm_w: Option<CuDevicePtr>,
+        cos_table: Option<CuDevicePtr>,
+        sin_table: Option<CuDevicePtr>,
+        k_mean: Option<CuDevicePtr>,
+        q_i8_out: CuDevicePtr,
+        q_scale_out: CuDevicePtr,
+        k_i8_out: CuDevicePtr,
+        k_scale_out: CuDevicePtr,
+        v_out: Option<CuDevicePtr>,
+        batch: i32,
+        seq: i32,
+        heads_q: i32,
+        heads_kv: i32,
+        head_dim: i32,
+        rotary_dim: i32,
+        qkv_seq_stride: i64,
+        norm_mode: i32,
+        interleaved: bool,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.ew().fused_qkv_norm_rope_quant_int8 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_fused_qkv_norm_rope_quant_int8; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        let qw_ptr = q_norm_w.map_or(std::ptr::null(), |p| p as *const c_void);
+        let kw_ptr = k_norm_w.map_or(std::ptr::null(), |p| p as *const c_void);
+        let cos_ptr = cos_table.map_or(std::ptr::null(), |p| p as *const f32);
+        let sin_ptr = sin_table.map_or(std::ptr::null(), |p| p as *const f32);
+        let km_ptr = k_mean.map_or(std::ptr::null(), |p| p as *const f32);
+        let v_ptr = v_out.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
+        // SAFETY: Caller supplies valid QKV, INT8 Q/K outputs, FP32 scale buffers, and optional V/k_mean.
+        check_cu("strassen_fused_qkv_norm_rope_quant_int8", unsafe {
+            func(
+                qkv as *const c_void,
+                qw_ptr,
+                kw_ptr,
+                cos_ptr,
+                sin_ptr,
+                km_ptr,
+                q_i8_out as *mut i8,
+                q_scale_out as *mut f32,
+                k_i8_out as *mut i8,
+                k_scale_out as *mut f32,
+                v_ptr,
+                batch,
+                seq,
+                heads_q,
+                heads_kv,
+                head_dim,
+                rotary_dim,
+                qkv_seq_stride,
+                norm_mode,
+                i32::from(interleaved),
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// cr-370: Single-pass gated residual + exact FP32 RMSNorm + AdaLN modulation (BF16)
+    /// (`strassen_fused_blocks.cu`). `updated_res_out` may alias `residual` for in-place update.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_residual_rmsnorm_adaln_bf16(
+        &self,
+        updated_res_out: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        residual: CuDevicePtr,
+        x: CuDevicePtr,
+        gate: Option<CuDevicePtr>,
+        weight: Option<CuDevicePtr>,
+        shift: Option<CuDevicePtr>,
+        scale: Option<CuDevicePtr>,
+        rows: i64,
+        cols: i32,
+        rows_per_gate: i64,
+        rows_per_mod: i64,
+        gate_mode: i32,
+        zero_center: bool,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.ew().fused_residual_rmsnorm_adaln_bf16 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_fused_residual_rmsnorm_adaln_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        let upd_ptr = updated_res_out.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
+        let g_ptr = gate.map_or(std::ptr::null(), |p| p as *const c_void);
+        let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
+        let sh_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
+        let sc_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid BF16 device buffers matching `(rows, cols)`.
+        check_cu("strassen_fused_residual_rmsnorm_adaln_bf16", unsafe {
+            func(
+                upd_ptr,
+                out as *mut c_void,
+                residual as *const c_void,
+                x as *const c_void,
+                g_ptr,
+                w_ptr,
+                sh_ptr,
+                sc_ptr,
+                rows,
+                cols,
+                rows_per_gate,
+                rows_per_mod,
+                gate_mode,
+                i32::from(zero_center),
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// cr-370 (FP8): Single-pass gated residual + exact FP32 RMSNorm + AdaLN + rowwise FP8 E4M3fn
+    /// quantization + optional BF16 output (`strassen_fused_blocks.cu`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_residual_rmsnorm_adaln_fp8(
+        &self,
+        updated_res_out: Option<CuDevicePtr>,
+        fp8_out: CuDevicePtr,
+        row_scales_out: CuDevicePtr,
+        bf16_out_opt: Option<CuDevicePtr>,
+        residual: CuDevicePtr,
+        x: CuDevicePtr,
+        gate: Option<CuDevicePtr>,
+        weight: Option<CuDevicePtr>,
+        shift: Option<CuDevicePtr>,
+        scale: Option<CuDevicePtr>,
+        rows: i64,
+        cols: i32,
+        rows_per_gate: i64,
+        rows_per_mod: i64,
+        gate_mode: i32,
+        zero_center: bool,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.ew().fused_residual_rmsnorm_adaln_fp8 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_fused_residual_rmsnorm_adaln_fp8; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        let upd_ptr = updated_res_out.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
+        let bf16_ptr = bf16_out_opt.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
+        let g_ptr = gate.map_or(std::ptr::null(), |p| p as *const c_void);
+        let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
+        let sh_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
+        let sc_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid BF16 inputs, FP8 E4M3fn output `[rows, cols]`, and FP32 scales `[rows]`.
+        check_cu("strassen_fused_residual_rmsnorm_adaln_fp8", unsafe {
+            func(
+                upd_ptr,
+                fp8_out as *mut c_void,
+                row_scales_out as *mut f32,
+                bf16_ptr,
+                residual as *const c_void,
+                x as *const c_void,
+                g_ptr,
+                w_ptr,
+                sh_ptr,
+                sc_ptr,
+                rows,
+                cols,
+                rows_per_gate,
+                rows_per_mod,
+                gate_mode,
+                i32::from(zero_center),
+                eps,
                 stream.raw(),
             )
         })
