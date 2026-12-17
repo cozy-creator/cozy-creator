@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::{
     project::graph,
-    rewrite::{PromptProfile, ReferenceStyle, RewriteMention},
+    rewrite::{PromptProfile, RewriteMention},
 };
 
 /// Post-processing strategy to unwrap structured envelope responses emitted by native prompt
@@ -287,6 +287,20 @@ fn ordered_image_mention_keys(mentions: &[RewriteMention]) -> Vec<String> {
     keys.into_iter().map(|(k, _)| k).collect()
 }
 
+/// Reference phrasing styles expected by native prompt expanders (`#4733`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReferenceStyle {
+    PictureNumbered,
+    #[allow(dead_code)]
+    ImageNumbered,
+    ImageUnderscoreNumbered,
+    NaturalPositional,
+    #[allow(dead_code)]
+    CozyMentions,
+    #[allow(dead_code)]
+    VisualTraitsOnly,
+}
+
 /// Replaces raw Cozy `<name>` / `<edit:name>` angle-bracket tokens with a native expander's own
 /// reference phrasing so native expanders never see raw Cozy box names.
 pub(crate) fn replace_cozy_mentions_for_native(
@@ -358,7 +372,7 @@ pub(crate) fn resolve_rewriter_override(
     aspect_ratio: Option<&str>,
     default_system: &str,
     default_user: &str,
-    default_profile: &'static PromptProfile,
+    default_profile: &PromptProfile,
     default_max_tokens: u32,
     default_supports_negative: bool,
 ) -> Result<Option<NativeRewriterPlan>, Error> {
@@ -879,7 +893,7 @@ mod tests {
                 Some("16:9"),
                 "sys",
                 "usr",
-                profile,
+                &profile,
                 1024,
                 false,
             )
@@ -898,7 +912,7 @@ mod tests {
                 None,
                 "sys",
                 "usr",
-                profile,
+                &profile,
                 1024,
                 false,
             )
@@ -918,7 +932,7 @@ mod tests {
             None,
             "sys",
             "usr",
-            profile,
+            &profile,
             1024,
             false,
         )
@@ -950,7 +964,7 @@ mod tests {
             None,
             "sys",
             "usr",
-            profile,
+            &profile,
             1024,
             false,
         )
@@ -974,7 +988,7 @@ mod tests {
             Some("3:4"),
             "sys",
             "usr",
-            profile,
+            &profile,
             1024,
             false,
         )
@@ -998,7 +1012,7 @@ mod tests {
             None,
             "sys",
             "usr",
-            profile,
+            &profile,
             1024,
             false,
         )
@@ -1022,7 +1036,7 @@ mod tests {
             None,
             "sys",
             "usr",
-            profile,
+            &profile,
             1024,
             false,
         )

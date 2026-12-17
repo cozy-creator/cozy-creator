@@ -1559,9 +1559,9 @@ impl Journal {
         }
     }
     /// Looks up object metadata across all actors in the active scope's journal.
-    /// ONLY called inside `client_key_only` project vaults where every caller has already proven
-    /// possession of `ProjectSecret` (`K_proj_remote`) so a second authorized device can sync
-    /// project blobs uploaded by another device.
+    /// ONLY called inside `project:` vaults where every caller has already proven possession of
+    /// `K_proj_worker_W` so a second authorized device can sync project blobs uploaded by another
+    /// device.
     pub(crate) fn object_meta_any(&self, sha256: &str) -> io::Result<Option<(u64, bool)>> {
         self.connection
             .query_row(

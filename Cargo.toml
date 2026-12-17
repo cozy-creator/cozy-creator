@@ -9,6 +9,7 @@ members = [
     "crates/cli",
     "crates/cozy",
     "crates/cozy-eval",
+    "crates/cozy-package",
     "crates/cozy-runtime",
     "crates/engine",
     "crates/executor-api",
@@ -60,6 +61,7 @@ publish = false
 api = { path = "crates/api" }
 calcifer = { path = "crates/calcifer" }
 cli = { path = "crates/cli" }
+cozy-package = { path = "crates/cozy-package" }
 executor-api = { path = "crates/executor-api" }
 needs = { path = "crates/needs" }
 # Only `signal` unless a member asks for `seams` or `fetch`: varena links nothing else.

@@ -96,65 +96,6 @@ use crate::warm_cache::WarmRunnerKey;
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
-/// Substitute `<key>` Calcifer mention tags for SDXL reference images before CLIP text encoding:
-/// replaces each `<key>` with `reference_descriptions[key].trim()` when non-empty, or `""`
-/// otherwise, and collapses whitespace (matching `packages/sdxl/sdxl/__init__.py:630-641`).
-pub fn substitute_sdxl_prompt_mentions(
-    prompt: &str,
-    reference_keys: &[String],
-    reference_descriptions: &BTreeMap<String, String>,
-) -> String {
-    if reference_keys.is_empty() && reference_descriptions.is_empty() {
-        return prompt.to_owned();
-    }
-    if !prompt.contains('<') {
-        return prompt.split_whitespace().collect::<Vec<_>>().join(" ");
-    }
-    let mut key_map: BTreeMap<&str, &str> = BTreeMap::new();
-    for key in reference_keys {
-        let trimmed = key.trim();
-        if !trimmed.is_empty() {
-            let replacement = reference_descriptions
-                .get(key)
-                .or_else(|| reference_descriptions.get(trimmed))
-                .map(|s| s.trim())
-                .unwrap_or("");
-            key_map.insert(trimmed, replacement);
-        }
-    }
-    for (key, desc) in reference_descriptions {
-        let trimmed = key.trim();
-        if !trimmed.is_empty() {
-            key_map.entry(trimmed).or_insert(desc.trim());
-        }
-    }
-    // Single-pass replacement so a description containing `<other>` is never double-substituted.
-    let mut out = String::with_capacity(prompt.len());
-    let mut rest = prompt;
-    while let Some(open) = rest.find('<') {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..];
-        if let Some(close) = after_open.find('>') {
-            let candidate = &after_open[..close];
-            if let Some(&replacement) = key_map.get(candidate) {
-                out.push_str(replacement);
-                rest = &after_open[close + 1..];
-                continue;
-            }
-        }
-        out.push('<');
-        rest = after_open;
-    }
-    out.push_str(rest);
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Strip `<key>` Calcifer mention tags for SDXL reference images before CLIP text encoding
-/// (equivalent to [`substitute_sdxl_prompt_mentions`] with empty descriptions).
-pub fn strip_sdxl_prompt_mentions(prompt: &str, reference_keys: &[String]) -> String {
-    substitute_sdxl_prompt_mentions(prompt, reference_keys, &BTreeMap::new())
-}
-
 /// Default positive prompt for `sdxl/upscale` when caller omits `prompt`
 /// (matching `packages/origin/rc/0.28.0:sdxl/sdxl/__init__.py:920`).
 pub const SDXL_UPSCALE_PROMPT: &str = "a high quality, highly detailed, sharp picture";
@@ -163,19 +104,14 @@ pub const SDXL_UPSCALE_PROMPT: &str = "a high quality, highly detailed, sharp pi
 pub const SDXL_UPSCALE_NEGATIVE: &str = "blurry, lowres, jpeg artifacts, noise, out of focus";
 
 /// Resolve the final `(prompt, negative_prompt)` strings fed to Dual-CLIP:
-/// 1. Substitutes `<key>` reference mentions with `reference.description.trim()` (or `""`).
-/// 2. On `sdxl/upscale`, injects production [`SDXL_UPSCALE_PROMPT`] / [`SDXL_UPSCALE_NEGATIVE`]
-///    when the caller left them blank (matching `packages/sdxl/sdxl/__init__.py:920-921,947-948`).
+/// on `sdxl/upscale`, injects production [`SDXL_UPSCALE_PROMPT`] / [`SDXL_UPSCALE_NEGATIVE`]
+/// when the caller left them blank (mentions arrive already rendered by Calcifer's binder, `xs-253`).
 pub fn resolve_sdxl_effective_prompts(
     prompt: &str,
     negative_prompt: &str,
     extras: &SdxlRequestExtras,
 ) -> (String, String) {
-    let mut pos = substitute_sdxl_prompt_mentions(
-        prompt,
-        &extras.reference_keys,
-        &extras.reference_descriptions,
-    );
+    let mut pos = prompt.to_owned();
     let mut neg = negative_prompt.to_owned();
     if extras.upscale {
         if pos.trim().is_empty() {
@@ -3503,10 +3439,6 @@ mod tests {
         .unwrap();
         assert_eq!(rich.reference_images.len(), 1);
         assert_eq!(rich.reference_keys, vec!["hero"]);
-        assert_eq!(
-            strip_sdxl_prompt_mentions("painting of <hero> in armor", &rich.reference_keys),
-            "painting of in armor"
-        );
         assert!((rich.reference_strength - 0.65).abs() < 1e-6);
         assert_eq!(rich.controls.len(), 2);
         assert_eq!(rich.controls[0].mode, ControlNetUnionMode::Depth);
@@ -3835,53 +3767,10 @@ mod tests {
     }
 
     #[test]
-    fn sdxl_reference_description_substitution_and_upscale_default_prompts() {
+    fn sdxl_upscale_default_prompts_and_reference_preservation() {
         let mut inputs = StagedInputs::empty();
         inputs.insert("in0", PathBuf::from("/tmp/hero.png"));
         inputs.insert("in1", PathBuf::from("/tmp/castle.png"));
-
-        // Non-empty `description` replaces `<key>`, blank/missing collapses whitespace, unknown `<tag>` stays.
-        let rich = SdxlRequestExtras::from_payload_with_entrypoint(
-            &json!({
-                "prompt": {
-                    "text": "cinematic portrait of <hero> near <castle> with <unknown>",
-                    "references": [
-                        {"key": "hero", "type": "image", "file": "in0", "description": "  a silver-haired knight  "},
-                        {"key": "castle", "type": "image", "file": "in1", "description": "   "}
-                    ]
-                }
-            }),
-            "generate",
-            &inputs,
-        )
-        .unwrap();
-        let (pos, neg) = resolve_sdxl_effective_prompts(
-            "cinematic portrait of <hero> near <castle> with <unknown>",
-            "",
-            &rich,
-        );
-        assert_eq!(
-            pos,
-            "cinematic portrait of a silver-haired knight near with <unknown>"
-        );
-        assert_eq!(neg, "");
-
-        // Object-form references also preserve `description`.
-        let obj_refs = SdxlRequestExtras::from_payload_with_entrypoint(
-            &json!({
-                "instructions": {
-                    "text": "photo of <dog> on grass",
-                    "references": {
-                        "dog": {"type": "image", "file": "in0", "description": "a golden retriever"}
-                    }
-                }
-            }),
-            "image",
-            &inputs,
-        )
-        .unwrap();
-        let (obj_pos, _) = resolve_sdxl_effective_prompts("photo of <dog> on grass", "", &obj_refs);
-        assert_eq!(obj_pos, "photo of a golden retriever on grass");
 
         // `sdxl/upscale` injects production prompts when empty, preserves caller overrides when non-empty.
         let up_ex = SdxlRequestExtras::from_payload_with_entrypoint(
@@ -3987,8 +3876,8 @@ mod tests {
             extras.reference_images[0],
             ImageInputSource::Staged(PathBuf::from("/spool/hat.png"))
         );
-        // Mention key `"scene"` stays in `reference_keys` so CLIP prompt still strips `<scene>`!
-        let (pos, _) = resolve_sdxl_effective_prompts("add <hat> to <scene>", "", &extras);
+        // Prompts arrive already rendered by Calcifer's binder (xs-253).
+        let (pos, _) = resolve_sdxl_effective_prompts("add red hat to", "", &extras);
         assert_eq!(pos, "add red hat to");
 
         // When BOTH top-level `image` and an `<edit:ref>` reference are supplied (e.g. `cozy-eval`

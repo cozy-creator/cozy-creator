@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use api::{
     error::{Error, Kind},
-    interface::{Callable, Field, Snap, Struct, Type, Wire},
+    interface::{Callable, Field, PromptSpec, Snap, Struct, Type, Wire},
     calcifer::project::{Pickup, Unused},
     calcifer::tool::{MEDIA, PLATFORM, snap},
 };
@@ -135,6 +135,7 @@ struct SlotBinding {
 struct PromptBindState {
     references: Vec<Value>,
     keys: HashMap<String, usize>,
+    names: HashMap<String, String>,
     said: Vec<String>,
     nothing: Vec<String>,
 }
@@ -302,7 +303,13 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
             && written.as_str() != EDIT_FRAME_FIELD
             && written.as_str() != FACE_IDENTITY_FIELD
     }) {
-        if let Some(reason) = retired_option_reason(call.package, written) {
+        if let Some(reason) = call
+            .callable
+            .retired_fields
+            .get(written)
+            .cloned()
+            .or_else(|| retired_option_reason(call.package, written))
+        {
             if call.own.is_none() {
                 return Err(Error::new(Kind::Usage, "option_retired", format!("{}: {reason}", call.name))
                     .remedy("Remove this option and use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference."));
@@ -463,10 +470,10 @@ pub(crate) fn cleanable_refs(call: &Call) -> Vec<CleanCandidate> {
     let mut out = vec![];
     let mut seen = BTreeSet::new();
     for field in &call.callable.request.fields {
-        if let Type::Prompt(kinds) = field.ty.plain()
+        if let Type::Prompt(spec) = field.ty.plain()
             && let Some(orig) = binder.overridden_original_prompt(field)
         {
-            binder.collect_cleanable_text(kinds, &orig, &mut seen, &mut out);
+            binder.collect_cleanable_text(spec.kinds(), &orig, &mut seen, &mut out);
         }
         let Some(value) = binder.effective_value(field) else { continue };
         binder.collect_cleanable(&field.ty, &value, &mut seen, &mut out);
@@ -747,8 +754,8 @@ impl<'a> Binder<'a> {
             return;
         }
         match (ty.plain(), value) {
-            (Type::Prompt(kinds), Value::String(text)) => {
-                self.collect_cleanable_text(kinds, text, seen, out);
+            (Type::Prompt(spec), Value::String(text)) => {
+                self.collect_cleanable_text(spec.kinds(), text, seen, out);
             }
             (Type::List(item), Value::Array(rows)) => {
                 for row in rows {
@@ -771,7 +778,9 @@ impl<'a> Binder<'a> {
         let call = self.call;
         for field in &call.callable.request.fields {
             let at = field.name.as_str();
-            if retired_option_reason(call.package, at).is_some() {
+            if call.callable.retired_fields.contains_key(at)
+                || retired_option_reason(call.package, at).is_some()
+            {
                 continue;
             }
             let ptr = pointer("", at);
@@ -794,8 +803,8 @@ impl<'a> Binder<'a> {
             let Some(value) = self.effective_value(field) else { continue };
             let carried = self.overridden_original_prompt(field);
             let bound = match (field.ty.plain(), value.as_ref(), carried.as_deref()) {
-                (Type::Prompt(kinds), Value::String(text), Some(orig)) => {
-                    Some(self.prompt_with_carried(at, &ptr, kinds, text, Some(orig)))
+                (Type::Prompt(spec), Value::String(text), Some(orig)) => {
+                    Some(self.prompt_with_carried(at, &ptr, spec, text, Some(orig)))
                 }
                 _ => self.typed(at, &ptr, &field.ty, &value)?,
             };
@@ -862,7 +871,7 @@ impl<'a> Binder<'a> {
         }
         Ok(Some(match (ty.plain(), value) {
             (Type::Str, Value::String(text)) => json!(self.words(at, text)),
-            (Type::Prompt(kinds), Value::String(text)) => self.prompt(at, ptr, kinds, text),
+            (Type::Prompt(spec), Value::String(text)) => self.prompt(at, ptr, spec, text),
             (Type::Prompt(_), Value::Object(obj)) => {
                 if obj
                     .get("references")
@@ -1010,7 +1019,7 @@ impl<'a> Binder<'a> {
     fn bind_prompt_mention(
         &mut self,
         at: &str,
-        ptr: &str,
+        _ptr: &str,
         takes: &[&str],
         inner: &str,
         carried_only: bool,
@@ -1234,6 +1243,7 @@ impl<'a> Binder<'a> {
             None => {
                 let idx = state.references.len();
                 state.keys.insert(named.key.clone(), idx);
+                state.names.insert(named.key.clone(), mention.name.to_owned());
                 let file = if self.call.prefer_cleaned
                     && !is_edited
                     && named.kind == "image"
@@ -1246,7 +1256,6 @@ impl<'a> Binder<'a> {
                 } else {
                     named.file.as_str()
                 };
-                self.record_cut_slot(&format!("{ptr}/references/{idx}/file"), file);
                 let mut reference = json!({
                     "key": named.key,
                     "type": named.kind,
@@ -1263,25 +1272,29 @@ impl<'a> Binder<'a> {
                 state.references.push(reference);
             }
         }
-        PromptAction::Words(format!("<{}>", named.key))
+        PromptAction::BoundRef {
+            key: named.key,
+            fallback_name: mention.name.to_owned(),
+        }
     }
 
-    /// A prompt: its text, each mention spelled as its box spells itself, and each box it mentions, once, in the order first mentioned; a
-    /// version of words goes in place, as its words. Interface-declared `<slot:name>` mentions bind directly into the matching tool slot
-    /// (never substituted with `.cleaned`) and are stripped cleanly from prompt text. What it can't use goes as its name, left out.
-    fn prompt(&mut self, at: &str, ptr: &str, kinds: &[String], text: &str) -> Value {
-        self.prompt_with_carried(at, ptr, kinds, text, None)
+    /// A prompt: its text, rendered once via the manifest's `labels` rules (`xs-253`), and each box
+    /// it mentions, once, with `<edit:...>` promoted to slot 0 before numbering and `max` truncation.
+    /// Interface-declared `<slot:name>` mentions bind directly into the matching tool slot (never
+    /// substituted with `.cleaned`) and are stripped cleanly from prompt text.
+    fn prompt(&mut self, at: &str, ptr: &str, spec: &PromptSpec, text: &str) -> Value {
+        self.prompt_with_carried(at, ptr, spec, text, None)
     }
 
     fn prompt_with_carried(
         &mut self,
         at: &str,
         ptr: &str,
-        kinds: &[String],
+        spec: &PromptSpec,
         text: &str,
         carried: Option<&str>,
     ) -> Value {
-        let takes: Vec<&str> = kinds.iter().map(String::as_str).chain(["text"]).collect();
+        let takes: Vec<&str> = spec.kinds().iter().map(String::as_str).chain(["text"]).collect();
         if let Some(orig) = carried {
             self.check_malformed_prompt_roles(orig);
         }
@@ -1289,6 +1302,7 @@ impl<'a> Binder<'a> {
         let mut state = PromptBindState {
             references: vec![],
             keys: HashMap::new(),
+            names: HashMap::new(),
             said: vec![],
             nothing: vec![],
         };
@@ -1297,9 +1311,114 @@ impl<'a> Binder<'a> {
                 let _ = self.bind_prompt_mention(at, ptr, &takes, inner, true, &mut state);
             }
         }
-        let text = replace_prompt_mentions(text, &mut |inner| {
+        let segments = tokenize_prompt_mentions(text, &mut |inner| {
             self.bind_prompt_mention(at, ptr, &takes, inner, false, &mut state)
         });
+
+        // 1. Promote the first `<edit:...>` (`role == "edit"`) reference to index 0 BEFORE
+        //    numbering and `max` truncation so the edit target is always reference 1 (xs-253).
+        if spec.promote_edit_to_front {
+            if let Some(edit_idx) = state
+                .references
+                .iter()
+                .position(|r| r.get("role").and_then(Value::as_str) == Some("edit"))
+                && edit_idx > 0
+            {
+                let edit_ref = state.references.remove(edit_idx);
+                state.references.insert(0, edit_ref);
+            }
+        }
+
+        // 2. Enforce `spec.max` references, dropping overflow beyond `max` with one warning.
+        if let Some(max_refs) = spec.max
+            && state.references.len() > max_refs
+        {
+            let dropped = state.references.split_off(max_refs);
+            let dropped_labels: Vec<String> = dropped
+                .iter()
+                .filter_map(|r| r.get("key").and_then(Value::as_str))
+                .map(|k| format!("<{k}>"))
+                .collect();
+            if !dropped_labels.is_empty() {
+                state.said.push(format!(
+                    "{}: {} takes at most {max_refs} references, so it goes without {}.",
+                    self.call.name,
+                    self.call.title,
+                    dropped_labels.join(", ")
+                ));
+            }
+        }
+
+        // 3. Record cut slots against the final post-promotion, post-truncation reference indices.
+        for (idx, r) in state.references.iter().enumerate() {
+            if let Some(file) = r.get("file").and_then(Value::as_str) {
+                self.record_cut_slot(&format!("{ptr}/references/{idx}/file"), file);
+            }
+        }
+
+        // 4. Compute each kept reference's rendered label once from `spec.labels` (xs-253).
+        let mut request_map = self.call.fields.clone();
+        for (k, v) in &self.bound.payload {
+            request_map.insert(k.clone(), v.clone());
+        }
+        let request_ctx = Value::Object(request_map);
+        let mut label_by_key: HashMap<String, String> = HashMap::with_capacity(state.references.len());
+        for (idx, r) in state.references.iter().enumerate() {
+            let key = r.get("key").and_then(Value::as_str).unwrap_or_default();
+            let display_name = state.names.get(key).map(String::as_str).unwrap_or(key);
+            let role = r.get("role").and_then(Value::as_str).unwrap_or("reference");
+            let kind = r.get("type").and_then(Value::as_str).unwrap_or("image");
+            let desc = r.get("description").and_then(Value::as_str).unwrap_or_default();
+            let current_ref = json!({
+                "n": idx + 1,
+                "i": idx,
+                "role": role,
+                "kind": kind,
+                "type": kind,
+                "name": display_name,
+                "key": key,
+                "description": desc,
+            });
+            let rendered = if spec.labels.is_empty() {
+                format!("<{key}>")
+            } else {
+                let matched = spec.labels.iter().find(|rule| match rule.when.as_deref() {
+                    None => true,
+                    Some(when_expr) => needs::eval_label_when(
+                        when_expr,
+                        &self.call.callable.request,
+                        &request_ctx,
+                        &state.references,
+                        &current_ref,
+                    )
+                    .unwrap_or(false),
+                });
+                match matched {
+                    Some(rule) => {
+                        // Avoid SDXL `{description}` double-description when the prompt rewriter
+                        // (`carried.is_some()`) already expanded reference descriptions into `text`
+                        // (`xs-253`).
+                        let effective_desc = if carried.is_some() && spec.renders_description() {
+                            ""
+                        } else {
+                            desc
+                        };
+                        spec.render_rule(rule, idx, display_name, effective_desc)
+                    }
+                    None => format!("<{key}>"),
+                }
+            };
+            label_by_key.insert(key.to_owned(), rendered);
+        }
+
+        // 5. Render final prompt text from tokenized segments.
+        let mut rendered_text = render_tokenized_prompt(segments, &label_by_key);
+        if spec.renders_description() && !state.references.is_empty() {
+            // Collapse extra spaces left by empty `{description}` substitutions (matching SDXL),
+            // while preserving intentional line breaks.
+            rendered_text = collapse_inline_spaces(&rendered_text);
+        }
+
         if state
             .references
             .iter()
@@ -1309,7 +1428,7 @@ impl<'a> Binder<'a> {
         }
         state.said.into_iter().for_each(|line| self.warn(line));
         self.nothing.extend(state.nothing);
-        json!({"text": text, "references": state.references})
+        json!({"text": rendered_text, "references": state.references})
     }
 
     /// What's said of `<inner>`, written at `at`, whose file isn't here: its name goes instead.
@@ -1779,7 +1898,7 @@ fn declares(request: &Struct, kind: &str) -> bool {
 
 fn takes(ty: &Type, kind: &str) -> bool {
     match ty {
-        Type::Prompt(kinds) => kinds.iter().any(|held| held == kind),
+        Type::Prompt(spec) => spec.kinds().iter().any(|held| held == kind),
         Type::Asset(held) | Type::Media { kind: held, .. } => held == kind || (held == "file" && MEDIA.contains(&kind)),
         Type::Pickup(_) => kind == "video",
         Type::List(item) | Type::Map(item) => takes(item, kind),
@@ -1818,12 +1937,20 @@ fn a(kind: &str) -> String {
 enum PromptAction {
     Keep,
     Words(String),
+    BoundRef { key: String, fallback_name: String },
     Strip,
 }
 
-/// Walks `text` replacing valid mentions via `with`, and cleanly tidying whitespace left by `PromptAction::Strip`.
-fn replace_prompt_mentions(text: &str, with: &mut dyn FnMut(&str) -> PromptAction) -> String {
-    let mut chunks = vec![];
+enum PromptToken {
+    Literal(String),
+    BoundRef { key: String, fallback_name: String },
+    StripBoundary,
+}
+
+/// Walks `text` replacing valid mentions via `with`, returning a structured token list so
+/// `BoundRef` labels can be resolved AFTER edit-target promotion and `max` truncation.
+fn tokenize_prompt_mentions(text: &str, with: &mut dyn FnMut(&str) -> PromptAction) -> Vec<PromptToken> {
+    let mut tokens = Vec::new();
     let mut current = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(open) = rest.find('<') {
@@ -1845,8 +1972,16 @@ fn replace_prompt_mentions(text: &str, with: &mut dyn FnMut(&str) -> PromptActio
                     current.push_str(&words);
                     rest = &after[inner.len() + 1..];
                 }
+                PromptAction::BoundRef { key, fallback_name } => {
+                    if !current.is_empty() {
+                        tokens.push(PromptToken::Literal(std::mem::take(&mut current)));
+                    }
+                    tokens.push(PromptToken::BoundRef { key, fallback_name });
+                    rest = &after[inner.len() + 1..];
+                }
                 PromptAction::Strip => {
-                    chunks.push(std::mem::take(&mut current));
+                    tokens.push(PromptToken::Literal(std::mem::take(&mut current)));
+                    tokens.push(PromptToken::StripBoundary);
                     rest = &after[inner.len() + 1..];
                 }
             },
@@ -1857,11 +1992,46 @@ fn replace_prompt_mentions(text: &str, with: &mut dyn FnMut(&str) -> PromptActio
         }
     }
     current.push_str(rest);
-    if chunks.is_empty() {
+    if !current.is_empty() || tokens.is_empty() {
+        tokens.push(PromptToken::Literal(current));
+    }
+    tokens
+}
+
+/// Render tokenized prompt segments using `label_by_key`, tidying whitespace around stripped `<slot:name>` tags.
+fn render_tokenized_prompt(tokens: Vec<PromptToken>, label_by_key: &HashMap<String, String>) -> String {
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut has_strip = false;
+    for tok in tokens {
+        match tok {
+            PromptToken::Literal(s) => current.push_str(&s),
+            PromptToken::BoundRef { key, fallback_name } => {
+                if let Some(label) = label_by_key.get(&key) {
+                    current.push_str(label);
+                } else {
+                    current.push_str(&fallback_name);
+                }
+            }
+            PromptToken::StripBoundary => {
+                has_strip = true;
+                chunks.push(std::mem::take(&mut current));
+            }
+        }
+    }
+    if !has_strip {
         return current;
     }
     chunks.push(current);
     join_stripped_chunks(&chunks)
+}
+
+/// Collapse runs of spaces/tabs on each line while preserving intentional newlines (used for empty `{description}` substitutions).
+fn collapse_inline_spaces(text: &str) -> String {
+    text.split('\n')
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Joins text segments left around stripped `<slot:name>` mentions, collapsing only whitespace directly
@@ -3716,17 +3886,17 @@ mod tests {
         );
         // 2. Original's `<first-frame:opening>` slot is still bound!
         assert_eq!(bound.payload["first_frame"], json!(opening_orig));
-        // 3. Original's `<alice>` (cleaned cutout) and `<edit:scene>` (un-cleaned edit target)
-        //    are preserved in exact Original order, followed by Enhanced's `<prop>`, while `<notes>`
-        //    text box is NOT attached as a media reference.
+        // 3. Under xs-253 (`promote_edit_to_front`), `<edit:scene>` (un-cleaned edit target) is
+        //    promoted to slot 0 (`role == "edit"`), followed by Original's `<alice>` (cleaned cutout)
+        //    and Enhanced's `<prop>`, while `<notes>` text box is NOT attached as a media reference.
         let refs = bound.payload["instructions"]["references"].as_array().unwrap();
         assert_eq!(refs.len(), 3);
-        assert_eq!(refs[0]["key"], json!("alice"));
-        assert_eq!(refs[0]["role"], json!("reference"));
-        assert_eq!(refs[0]["file"], json!(alice_clean));
-        assert_eq!(refs[1]["key"], json!("scene"));
-        assert_eq!(refs[1]["role"], json!("edit"));
-        assert_eq!(refs[1]["file"], json!(scene_orig));
+        assert_eq!(refs[0]["key"], json!("scene"));
+        assert_eq!(refs[0]["role"], json!("edit"));
+        assert_eq!(refs[0]["file"], json!(scene_orig));
+        assert_eq!(refs[1]["key"], json!("alice"));
+        assert_eq!(refs[1]["role"], json!("reference"));
+        assert_eq!(refs[1]["file"], json!(alice_clean));
         assert_eq!(refs[2]["key"], json!("prop"));
         assert_eq!(refs[2]["role"], json!("reference"));
         assert_eq!(refs[2]["file"], json!(prop_orig));
@@ -3755,9 +3925,9 @@ mod tests {
         let bound_native = bind(&native_call).unwrap();
         let native_refs = bound_native.payload["instructions"]["references"].as_array().unwrap();
         assert_eq!(native_refs.len(), 2);
-        assert_eq!(native_refs[0]["key"], json!("alice"));
-        assert_eq!(native_refs[1]["key"], json!("scene"));
-        assert_eq!(native_refs[1]["role"], json!("edit"));
+        assert_eq!(native_refs[0]["key"], json!("scene"));
+        assert_eq!(native_refs[0]["role"], json!("edit"));
+        assert_eq!(native_refs[1]["key"], json!("alice"));
 
         // 8. Text box in Original wrapping media/edit/slot mentions (`<cast>` -> `"<first-frame:opening> <alice> in <edit:scene>"`)
         //    is expanded cycle-safely when Enhanced has zero `<...>` brackets so nested refs stay bound.
@@ -3841,12 +4011,12 @@ mod tests {
         assert_eq!(bound_cast.payload["face_identity"], json!("lock"));
         let cast_refs = bound_cast.payload["instructions"]["references"].as_array().unwrap();
         assert_eq!(cast_refs.len(), 2);
-        assert_eq!(cast_refs[0]["key"], json!("alice"));
-        assert_eq!(cast_refs[0]["role"], json!("reference"));
-        assert_eq!(cast_refs[0]["file"], json!(alice_clean));
-        assert_eq!(cast_refs[1]["key"], json!("scene"));
-        assert_eq!(cast_refs[1]["role"], json!("edit"));
-        assert_eq!(cast_refs[1]["file"], json!(scene_orig));
+        assert_eq!(cast_refs[0]["key"], json!("scene"));
+        assert_eq!(cast_refs[0]["role"], json!("edit"));
+        assert_eq!(cast_refs[0]["file"], json!(scene_orig));
+        assert_eq!(cast_refs[1]["key"], json!("alice"));
+        assert_eq!(cast_refs[1]["role"], json!("reference"));
+        assert_eq!(cast_refs[1]["file"], json!(alice_clean));
     }
 
     #[test]
@@ -4005,16 +4175,18 @@ mod tests {
         let bound = bind(&call)
             .expect("qwen-image-2 enhanced prompt with <image1>/<image2> must bind cleanly");
         assert_eq!(bound.payload["instructions"]["text"], json!(enhanced_text));
+        // Under xs-253 (`promote_edit_to_front`), `<edit:scene>` is promoted to slot 0 (`<image1>`)
+        // and `<alice>` is slot 1 (`<image2>`).
         let refs = bound.payload["instructions"]["references"]
             .as_array()
             .unwrap();
         assert_eq!(refs.len(), 2);
-        assert_eq!(refs[0]["key"], json!("alice"));
-        assert_eq!(refs[0]["role"], json!("reference"));
-        assert_eq!(refs[0]["file"], json!(alice_clean));
-        assert_eq!(refs[1]["key"], json!("scene"));
-        assert_eq!(refs[1]["role"], json!("edit"));
-        assert_eq!(refs[1]["file"], json!(scene_orig));
+        assert_eq!(refs[0]["key"], json!("scene"));
+        assert_eq!(refs[0]["role"], json!("edit"));
+        assert_eq!(refs[0]["file"], json!(scene_orig));
+        assert_eq!(refs[1]["key"], json!("alice"));
+        assert_eq!(refs[1]["role"], json!("reference"));
+        assert_eq!(refs[1]["file"], json!(alice_clean));
     }
 
     #[test]
@@ -4172,5 +4344,336 @@ mod tests {
         assert_eq!(bound.payload["control"][0]["kind"], json!("inpaint"));
         assert_eq!(bound.payload["control"][0]["image"], json!(mask_sha));
         assert_eq!(bound.payload["instructions"]["references"][0]["role"], json!("reference"));
+    }
+
+    #[test]
+    fn xs_253_single_path_mention_rendering_across_all_families() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lock = Lock::default();
+        let mut stand = Vec::new();
+        let mut boxes = Vec::new();
+        for (idx, (name, desc)) in [
+            ("hero.v1", Some("a red-haired knight in steel armor")),
+            ("canvas.bg", Some("sunlit courtyard")),
+            ("prop1", None),
+            ("prop2", None),
+            ("prop3", None),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let sha = format!("sha256:{}", format!("{:x}", idx + 1).repeat(64));
+            lock.files.insert(
+                sha.clone(),
+                folder::File {
+                    sha256: sha.clone(),
+                    path: format!("files/{name}.png"),
+                    here: true,
+                    ..Default::default()
+                },
+            );
+            let mut bfields = vec![("node_kind".into(), json!("image"))];
+            if let Some(d) = desc {
+                bfields.push(("description".into(), json!(d)));
+            }
+            boxes.push(Boxed {
+                id: format!("id-{idx}"),
+                name: (*name).into(),
+                fields: bfields,
+                at: None,
+            });
+            stand.push(Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), sha)])),
+                inputs: None,
+                reads: vec![],
+            });
+        }
+        let doc = Doc::of(&Folder::at(dir.path()), &Written { head: vec![], boxes }, &lock).unwrap();
+        let gone = BTreeSet::new();
+
+        let bind_for = |pkg: &str, fn_name: &str, prompt_field: &str, extra: Value, enhanced: Option<EnhancedPrompt>| {
+            let builtin = api::builtins::find(pkg).unwrap_or_else(|| panic!("builtin {pkg}"));
+            let iface = builtin.interface();
+            let callable = iface
+                .callables
+                .iter()
+                .find(|c| c.name == fn_name)
+                .unwrap_or_else(|| panic!("{pkg}/{fn_name} callable"));
+            let fields: Map<String, Value> = extra.as_object().unwrap().clone();
+            let bound = bind(&Call {
+                name: "shot",
+                tool: &format!("{pkg}/{fn_name}"),
+                package: pkg,
+                title: builtin.summary,
+                callable,
+                fields: &fields,
+                reserved: &[],
+                doc: &doc,
+                own: None,
+                lock: &lock,
+                stand: &stand,
+                gone: &gone,
+                pickup: None,
+                inline: &[],
+                prefer_cleaned: false,
+                enhanced: enhanced.as_ref(),
+            })
+            .unwrap_or_else(|e| panic!("{pkg}/{fn_name} bind failed: {e}"));
+            (
+                bound.payload[prompt_field]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                bound.payload[prompt_field]["references"]
+                    .as_array()
+                    .unwrap()
+                    .clone(),
+                bound.warnings,
+            )
+        };
+
+        // 1. Qwen-Image 2.1: `<image{n}>` + edit promoted to slot 0 (`<image1>`)!
+        let (text, refs, _) = bind_for(
+            "_/qwen-image-2",
+            "image",
+            "instructions",
+            json!({ "instructions": "Place <hero.v1> inside <edit:canvas.bg>" }),
+            None,
+        );
+        assert_eq!(text, "Place <image2> inside <image1>");
+        assert_eq!(refs[0]["key"], json!("canvas_bg"));
+        assert_eq!(refs[0]["role"], json!("edit"));
+        assert_eq!(refs[1]["key"], json!("hero_v1"));
+
+        // 2. FLUX.2: `image {n}` + edit promoted to slot 0 (`image 1`)!
+        let (text, refs, _) = bind_for(
+            "_/flux-2",
+            "generate",
+            "prompt",
+            json!({ "prompt": "Put <hero.v1> into <edit:canvas.bg>" }),
+            None,
+        );
+        assert_eq!(text, "Put image 2 into image 1");
+        assert_eq!(refs[0]["key"], json!("canvas_bg"));
+        assert_eq!(refs[0]["role"], json!("edit"));
+
+        // 3. Ideogram 4.6: `image {n}` + edit promoted to slot 0!
+        let (text, refs, _) = bind_for(
+            "_/ideogram-4-6",
+            "image",
+            "instructions",
+            json!({ "instructions": "Composite <hero.v1> onto <edit:canvas.bg>" }),
+            None,
+        );
+        assert_eq!(text, "Composite image 2 onto image 1");
+        assert_eq!(refs[0]["key"], json!("canvas_bg"));
+
+        // 4. FLUX.3 Klein: all 4 label modes via CEL `when` rules!
+        let (text, _, _) = bind_for(
+            "_/flux-3-klein",
+            "image",
+            "instructions",
+            json!({ "instructions": "Move <hero.v1> into <edit:canvas.bg>", "prompt_upsampling": false }),
+            None,
+        );
+        assert_eq!(text, "Move image 2 into image 1");
+        let (text, _, _) = bind_for(
+            "_/flux-3-klein",
+            "image",
+            "instructions",
+            json!({ "instructions": "Move <hero.v1> into <edit:canvas.bg>", "prompt_upsampling": true }),
+            None,
+        );
+        assert_eq!(text, "Move the second image into the first image");
+        let (text, _, _) = bind_for(
+            "_/flux-3-klein",
+            "image",
+            "instructions",
+            json!({
+                "instructions": "Move <hero.v1> into <edit:canvas.bg>",
+                "prompt_upsampling": false,
+                "regions": [{"prompt": "center", "box": [0.1, 0.1, 0.9, 0.9]}]
+            }),
+            None,
+        );
+        assert_eq!(text, "Move <ref_image_1> into <ref_image_0>");
+        let (text, _, _) = bind_for(
+            "_/flux-3-klein",
+            "image",
+            "instructions",
+            json!({
+                "instructions": "Move <hero.v1> into <edit:canvas.bg>",
+                "prompt_upsampling": true,
+                "regions": [{"prompt": "center", "box": [0.1, 0.1, 0.9, 0.9]}]
+            }),
+            None,
+        );
+        assert_eq!(text, "Move ref_image_1 into ref_image_0");
+
+        // 5. Krea 2 & MOSS: 1-ref `.` -> ` ` normalization vs multi-ref `image {n}`!
+        for pkg in ["_/krea-2", "_/moss-image"] {
+            let (text1, _, _) = bind_for(
+                pkg,
+                "generate",
+                "prompt",
+                json!({ "prompt": "Portrait of <hero.v1> smiling" }),
+                None,
+            );
+            assert_eq!(text1, "Portrait of hero v1 smiling", "1-ref {pkg}");
+            let (text2, refs2, _) = bind_for(
+                pkg,
+                "generate",
+                "prompt",
+                json!({ "prompt": "Add <hero.v1> to <edit:canvas.bg>" }),
+                None,
+            );
+            assert_eq!(text2, "Add image 2 to image 1", "multi-ref {pkg}");
+            assert_eq!(refs2[0]["key"], json!("canvas_bg"));
+        }
+
+        // 6. FIBO 2: 1-ref `.` -> ` ` vs multi-ref `<image_{n}>`, plus `max: 4` truncation + edit safety!
+        let (text1, _, _) = bind_for(
+            "_/fibo-2",
+            "image",
+            "instructions",
+            json!({ "instructions": "Studio shot of <hero.v1>" }),
+            None,
+        );
+        assert_eq!(text1, "Studio shot of hero v1");
+        let (text2, refs2, warns2) = bind_for(
+            "_/fibo-2",
+            "image",
+            "instructions",
+            json!({ "instructions": "Combine <hero.v1> <prop1> <prop2> <prop3> into <edit:canvas.bg>" }),
+            None,
+        );
+        assert_eq!(refs2.len(), 4, "FIBO 2 caps references at max: 4");
+        assert_eq!(refs2[0]["key"], json!("canvas_bg"), "edit target never dropped past max");
+        assert!(text2.contains("<image_1>"), "edit target rendered as <image_1>: {text2}");
+        assert!(text2.contains("<image_2>"), "hero rendered as <image_2>: {text2}");
+        assert!(
+            warns2.iter().any(|w| w.contains("at most 4")),
+            "expected max=4 warning, got: {warns2:?}"
+        );
+
+        // 7. HunyuanImage 3: `图{n}` + `max: 3` truncation!
+        let (text_hy, refs_hy, warns_hy) = bind_for(
+            "_/hunyuan-image-3",
+            "image",
+            "instructions",
+            json!({ "instructions": "Put <hero.v1> <prop1> <prop2> in <edit:canvas.bg>" }),
+            None,
+        );
+        assert_eq!(refs_hy.len(), 3, "HunyuanImage 3 caps references at max: 3");
+        assert_eq!(refs_hy[0]["key"], json!("canvas_bg"));
+        assert!(text_hy.contains("图1"), "edit target rendered as 图1: {text_hy}");
+        assert!(text_hy.contains("图2"), "hero rendered as 图2: {text_hy}");
+        assert!(
+            warns_hy.iter().any(|w| w.contains("at most 3")),
+            "expected max=3 warning, got: {warns_hy:?}"
+        );
+
+        // 8. MiniMax-H3-Image & P-H3-Image: `<Picture {n}>`!
+        for (pkg, func) in [("_/minimax-h3-image", "generate"), ("_/p-h3-image", "generate")] {
+            let (text_p, refs_p, _) = bind_for(
+                pkg,
+                func,
+                "instructions",
+                json!({ "instructions": "Merge <hero.v1> into <edit:canvas.bg>" }),
+                None,
+            );
+            assert_eq!(text_p, "Merge <Picture 2> into <Picture 1>", "{pkg}");
+            assert_eq!(refs_p[0]["key"], json!("canvas_bg"));
+        }
+
+        // 9. HiDream-O1: `{name}`!
+        let (text_hd, _, _) = bind_for(
+            "_/hidream-o1",
+            "generate",
+            "prompt",
+            json!({ "prompt": "Paint <hero.v1> on <edit:canvas.bg>" }),
+            None,
+        );
+        assert_eq!(text_hd, "Paint hero.v1 on canvas.bg");
+
+        // 10. SDXL: `{description}` + double-description avoidance when `enhanced` is present!
+        let (text_sdxl, _, _) = bind_for(
+            "_/sdxl",
+            "image",
+            "instructions",
+            json!({ "instructions": "Portrait of <hero.v1> in golden hour" }),
+            None,
+        );
+        assert_eq!(
+            text_sdxl,
+            "Portrait of a red-haired knight in steel armor in golden hour"
+        );
+        let (text_sdxl_enh, _, _) = bind_for(
+            "_/sdxl",
+            "image",
+            "instructions",
+            json!({ "instructions": "Portrait of <hero.v1>" }),
+            Some(EnhancedPrompt {
+                prompt: Some("Detailed portrait of <hero.v1> with cinematic lighting".into()),
+                negative_prompt: None,
+            }),
+        );
+        assert_eq!(
+            text_sdxl_enh,
+            "Detailed portrait of with cinematic lighting",
+            "SDXL enhanced mode must collapse <hero.v1> without duplicating description"
+        );
+    }
+
+    #[test]
+    fn xs_247_retired_fields_refuse_loudly_from_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = Lock::default();
+        let stand: Vec<Standing> = Vec::new();
+        let gone = BTreeSet::new();
+        let doc = Doc::of(&Folder::at(dir.path()), &Written { head: vec![], boxes: vec![] }, &lock).unwrap();
+
+        let iface_doc = json!({
+            "format": "cozy.package/1",
+            "package": "_/demo",
+            "release": "0.1.0",
+            "family": "flux2",
+            "functions": [{
+                "name": "generate",
+                "request": { "fields": [{ "name": "prompt", "type": "string", "required": true }] },
+                "result": { "fields": [{ "name": "image", "type": { "asset": "image" } }] },
+                "retired_fields": {
+                    "keep_unchanged": "Use `<edit:name>` in the prompt instead."
+                }
+            }]
+        });
+        let iface = api::interface::Interface::parse(&iface_doc).unwrap();
+        let fields: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": "a cat",
+            "keep_unchanged": true
+        }))
+        .unwrap();
+        let err = bind(&Call {
+            name: "shot",
+            tool: "demo/generate",
+            package: "_/demo",
+            title: "Demo",
+            callable: &iface.callables[0],
+            fields: &fields,
+            reserved: &[],
+            doc: &doc,
+            own: None,
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            prefer_cleaned: false,
+            enhanced: None,
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "option_retired");
+        assert!(err.message.contains("Use `<edit:name>`"));
     }
 }

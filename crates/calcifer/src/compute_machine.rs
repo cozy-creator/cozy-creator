@@ -139,15 +139,6 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
         Box::pin(async { Ok(v1::SavedOutputsResponse::default()) })
     }
 
-    /// Proactively unlocks the `__rental__` scope when a `StatusFrame` reports `vault_locked` and
-    /// carries a wrapped ML-KEM-1024 slot for this device.
-    fn unlock_rental_from_frame<'a>(
-        &'a self,
-        _frame: &'a v1::StatusFrame,
-    ) -> BoxFuture<'a, Result<bool, MachineError>> {
-        Box::pin(async { Ok(false) })
-    }
-
     /// Locks a remote worker vault scope (`POST /v1/vault-scopes/{scope}/lock`), flushing
     /// `journal.czvb1`, dropping its SQLite handle, and zeroizing its key from RAM.
     fn lock_vault_scope<'a>(&'a self, _scope: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
@@ -300,7 +291,7 @@ impl RemoteMachine {
         endpoint: &store::Endpoint,
         key: MlDsa65Keypair,
         is_rental: bool,
-        kem: Option<Arc<project_vault::wrap::MlKem1024Keypair>>,
+        scratch_secret: Option<Arc<project_vault::wrap::ScratchVaultSecret>>,
     ) -> Result<Self, LinkError> {
         let auth = Auth::Key {
             key: Arc::new(key),
@@ -309,8 +300,8 @@ impl RemoteMachine {
         };
         let mut machine =
             Machine::with_addresses(&endpoint.address, &endpoint.addresses, endpoint.pin, auth)?;
-        if let Some(kem) = kem {
-            machine = machine.with_kem(kem);
+        if let Some(secret) = scratch_secret {
+            machine = machine.with_scratch_secret(secret);
         }
         Ok(Self {
             machine,
@@ -458,13 +449,6 @@ impl ComputeMachine for RemoteMachine {
         req: &'a v1::SavedOutputsRequest,
     ) -> BoxFuture<'a, Result<v1::SavedOutputsResponse, MachineError>> {
         Box::pin(self.machine.mark_outputs_saved(req))
-    }
-
-    fn unlock_rental_from_frame<'a>(
-        &'a self,
-        frame: &'a v1::StatusFrame,
-    ) -> BoxFuture<'a, Result<bool, MachineError>> {
-        Box::pin(self.machine.unlock_rental_from_frame(frame))
     }
 
     fn lock_vault_scope<'a>(&'a self, scope: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
@@ -1100,10 +1084,15 @@ mod tests {
             &self,
             scope: Option<crate::project::vault::ProjectWorkerScope>,
         ) -> Arc<dyn ComputeMachine> {
+            use sha2::Digest as _;
             match scope {
-                Some(scope) => Arc::new(Self {
-                    id: format!("{}?scope={}", self.id, scope.scope_id),
-                }),
+                Some(scope) => {
+                    let fake_spki: [u8; 32] = sha2::Sha256::digest(self.id.as_bytes()).into();
+                    let scope_id = scope.scope_id_for_worker(&fake_spki).unwrap_or_default();
+                    Arc::new(Self {
+                        id: format!("{}?scope={scope_id}", self.id),
+                    })
+                }
                 None => Arc::new(Self { id: self.id.clone() }),
             }
         }

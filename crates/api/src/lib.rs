@@ -26,6 +26,7 @@ pub mod machine;
 pub mod model_ref;
 pub mod names;
 pub mod node_status;
+pub mod package_manifest;
 pub mod prerelease;
 pub mod release;
 pub mod sidecars;

@@ -71,494 +71,113 @@ pub(crate) struct RewriteRequest {
     pub(crate) supports_negative: bool,
 }
 
-/// How a model's text encoder expects referenced project images/media to be addressed in an
-/// enhanced prompt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReferenceStyle {
-    /// Keep Cozy `<name>` / `<edit:name>` / `<slot:name>` angle-bracket tokens verbatim
-    /// (`minimax-h3` / `minimax-h3-edit` story compiler & 6-section Ref2VA template).
-    CozyMentions,
-    /// Positional `<Picture 1>`, `<Picture 2>`, ... without raw Cozy `<name>` / `<edit:name>`
-    /// tokens (`minimax-h3-image`, `minimax-h3-image-edit`, `p-h3-image`, `p-h3-image-edit`).
-    PictureNumbered,
-    /// Natural single-image phrasing (`the input image`) or `<image1>`, `<image2>`, ... for
-    /// multi-image references without raw Cozy `<name>` / `<edit:name>` brackets
-    /// (`qwen-image-2`, `qwen-image-2-edit`).
-    ImageNumbered,
-    /// Natural single-image phrasing (`the input image`) or `<image_1>`, `<image_2>`, ... for
-    /// multi-image references without raw Cozy `<name>` / `<edit:name>` brackets
-    /// (`fibo-2`, `fibo-2-edit`).
-    ImageUnderscoreNumbered,
-    /// Natural prose positional references (`image 1`, `image 2`, ... or natural subject phrasing
-    /// without Cozy `<name>` brackets: `ideogram-4-6`, `flux-2`, `moss-image`, `hy-nomas`,
-    /// `kandinsky-6`, `ltx-2.5`).
-    NaturalPositional,
-    /// Visual-trait / Danbooru-tag description with zero angle-bracket mention tokens
-    /// (`sdxl`, `dialect-pony`, `dialect-illustrious`, `dialect-noobai`, `anima`).
-    VisualTraitsOnly,
-}
-
-impl ReferenceStyle {
-    /// Whether this model's prompting template natively uses Cozy `<name>` angle-bracket mentions.
-    pub(crate) fn preserves_angle_mentions(self) -> bool {
-        matches!(self, Self::CozyMentions)
-    }
-}
-
-/// A declarative tool/checkpoint prompt engineering profile.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A declarative tool/checkpoint prompt engineering profile loaded directly from a package's
+/// `cozy.package/1` manifest (`xs-251`).
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PromptProfile {
     /// Stable profile identifier returned to callers in the `done` SSE event.
-    pub(crate) id: &'static str,
+    pub(crate) id: String,
     /// Human-readable label shown in UI badges.
-    pub(crate) label: &'static str,
+    pub(crate) label: String,
     /// Whether this profile is tailored for in-place editing (`<edit:name>`).
     pub(crate) edit_mode: bool,
-    /// Whether this profile emits structured JSON directly (`ideogram-4-6`, `ideogram-4-6-edit`,
-    /// `fibo-2`, `fibo-2-edit`).
+    /// Whether this profile emits structured JSON directly (`ideogram-4-6`, `fibo-2`).
     pub(crate) json_output: bool,
-    /// Native convention used to refer to attached project reference images/media.
-    pub(crate) reference_style: ReferenceStyle,
-    /// Expert system-prompt rules distilled from each model's official prompting guide.
-    pub(crate) rules: &'static str,
+    /// Whether references are expanded into visual traits/Danbooru tags with no `<...>` tokens (SDXL, Anima).
+    pub(crate) visual_traits_only: bool,
+    /// Verbatim prompting rules loaded from the package manifest.
+    pub(crate) rules: String,
+    /// Optional reference-mode template (e.g. MiniMax-H3 6-section Ref2VA).
+    pub(crate) ref_template: Option<String>,
+    /// Optional pure T2V template (e.g. MiniMax-H3 T2VA).
+    pub(crate) t2v_template: Option<String>,
+    /// Recommended baseline negative prompt from the manifest.
+    pub(crate) default_negative_prompt: Option<String>,
     /// Recommended sampling temperature for this profile.
     pub(crate) temperature: f32,
     /// Recommended maximum output tokens for this profile.
     pub(crate) max_tokens: u32,
+    /// Optional nucleus sampling `top_p` preserved from the manifest (`xs-251`).
+    pub(crate) top_p: Option<f32>,
+    /// Optional top-k sampling `top_k` preserved from the manifest (`xs-251`).
+    pub(crate) top_k: Option<u32>,
+    /// Optional thinking-mode toggle preserved from the manifest (`xs-251`).
+    pub(crate) thinking: Option<bool>,
 }
 
-const PROFILE_MINIMAX_H3: PromptProfile = PromptProfile {
-    id: "minimax-h3",
-    label: "MiniMax-H3 Video",
-    edit_mode: false,
-    json_output: false,
-    reference_style: ReferenceStyle::CozyMentions,
-    rules: "\
-You are an expert video prompt writer for MiniMax-H3 following the official VIDEO_PROMPT_WRITING_GUIDE.
-Write vivid, physically grounded cinema prose describing concrete subject actions, expressions, lighting, materials, environment, camera framing, camera movement (motion type + amplitude + speed, e.g. 'slow medium dolly in', 'gentle pan right'), pacing, and synchronized audio/soundscape cues.
-Never invent vague cinematic filler ('masterpiece', '8k', 'award-winning'). Avoid markdown code fences or commentary.",
-    temperature: 0.45,
-    max_tokens: 1024,
-};
+impl PromptProfile {
+    /// Build a [`PromptProfile`] directly from a manifest's [`::api::package_manifest::PromptDialectProfile`].
+    pub(crate) fn from_manifest(
+        src: &::api::package_manifest::PromptDialectProfile,
+        has_edit: bool,
+    ) -> Self {
+        let use_edit = has_edit && src.edit_rules.is_some();
+        let id = if use_edit {
+            src.edit_id
+                .clone()
+                .unwrap_or_else(|| format!("{}-edit", src.id))
+        } else {
+            src.id.clone()
+        };
+        let label = if use_edit {
+            src.edit_label
+                .clone()
+                .unwrap_or_else(|| format!("{} (Edit)", src.label))
+        } else {
+            src.label.clone()
+        };
+        let rules = if use_edit {
+            src.edit_rules.clone().unwrap_or_else(|| src.rules.clone())
+        } else {
+            src.rules.clone()
+        };
+        let temperature = if use_edit {
+            src.rewriter.edit_temperature.unwrap_or(src.rewriter.temperature)
+        } else {
+            src.rewriter.temperature
+        };
+        let max_tokens = if use_edit {
+            src.rewriter.edit_max_tokens.unwrap_or(src.rewriter.max_tokens)
+        } else {
+            src.rewriter.max_tokens
+        };
+        let visual_traits_only = matches!(
+            src.dialect.as_str(),
+            "danbooru" | "pony"
+        ) || matches!(
+            src.id.as_str(),
+            "sdxl" | "anima" | "dialect-pony" | "dialect-illustrious" | "dialect-noobai"
+        );
+        Self {
+            id,
+            label,
+            edit_mode: use_edit,
+            json_output: src.output == ::api::package_manifest::PromptOutput::Json,
+            visual_traits_only,
+            rules,
+            ref_template: src.ref_template.clone(),
+            t2v_template: src.t2v_template.clone(),
+            default_negative_prompt: src.default_negative_prompt.clone(),
+            temperature,
+            max_tokens,
+            top_p: src.rewriter.top_p,
+            top_k: src.rewriter.top_k,
+            thinking: src.rewriter.thinking,
+        }
+    }
 
-const PROFILE_MINIMAX_H3_EDIT: PromptProfile = PromptProfile {
-    id: "minimax-h3-edit",
-    label: "MiniMax-H3 Video Edit",
-    edit_mode: true,
-    json_output: false,
-    reference_style: ReferenceStyle::CozyMentions,
-    rules: "\
-You are an expert video editing prompt writer for MiniMax-H3 following the official VIDEO_PROMPT_WRITING_GUIDE_ref_en.md.
-Clearly specify what changes on the edited subject/plate and what remains preserved (camera framing, timing, untouched subjects, background continuity). Use explicit timestamped continuity cues (`At MM:SS.mmm, ...`) when describing sequential edits over a clip, with concrete camera motion type + amplitude + speed, lighting integration, and synchronized audio/soundscape cues.
-Avoid markdown code fences or commentary.",
-    temperature: 0.35,
-    max_tokens: 1024,
-};
+    /// Whether the rewriter keeps Cozy `<name>` / `<edit:name>` mentions verbatim so Calcifer's
+    /// single binder path renders each package's native labels (`xs-253`).
+    pub(crate) fn preserves_angle_mentions(&self) -> bool {
+        !self.visual_traits_only
+    }
+}
 
-const PROFILE_MINIMAX_H3_IMAGE: PromptProfile = PromptProfile {
-    id: "minimax-h3-image",
-    label: "MiniMax-H3 Image",
-    edit_mode: false,
-    json_output: false,
-    reference_style: ReferenceStyle::PictureNumbered,
-    rules: "\
-You are an image prompt writer for MiniMax-H3-Image following its official T2I guide.
-Write concrete prose describing the finished image (never vague words like 'premium', '8K', or 'masterpiece'):
-1. Task before style: open with what the image is, its main subject(s), and their visible state or action; default to grounded, rich photorealism on a real physical surface/environment (avoid bare neutral gradients unless requested) unless the draft asks for illustration, sketch, or stylized art.
-2. Layout before details: establish subject count, left-to-right/foreground-background positions, viewpoint, and empty space before filling details; individuate every subject in groups or counts with distinct appearance, clothing, and pose (for posters or graphics, use a clean full-bleed ground rather than blank margins).
-3. Style through visible details: use concrete colors, materials, lighting direction/quality, and surface textures — stay faithful to specific drafts without inventing unrequested secondary props, extra subjects, or background clutter, while filling in concrete, individualized creative details whenever the draft is deliberately open-ended or invites original design (e.g., \"give them each a unique design\").
-4. Text: quote every exact text string verbatim in its own script with placement and typography (including labels, denominations, headings, or diagram text naturally required by posters, infographics, charts, or currency); when no text belongs in the scene, simply omit unsolicited signage, menus, slogans, or extra taglines (keep incidental distant signs out-of-focus bokeh).
-Output only the prompt text.",
-    temperature: 0.45,
-    max_tokens: 768,
-};
-
-const PROFILE_MINIMAX_H3_IMAGE_EDIT: PromptProfile = PromptProfile {
-    id: "minimax-h3-image-edit",
-    label: "MiniMax-H3 Image Edit",
-    edit_mode: true,
-    json_output: false,
-    reference_style: ReferenceStyle::PictureNumbered,
-    rules: "\
-You are an image-editing and reference-composition prompt writer for MiniMax-H3-Image following the official edit-en guide.
-Write one continuous plain-text paragraph (~200-320 words, no headings, never raw Cozy `<name>` or `<edit:name>` tokens) narrating the finished state in three stages:
-1. Source definitions: visually compare all attached reference pictures FIRST and respect the user's singular/plural intent (e.g., \"this woman\"). Every attached picture MUST be cited (NEVER drop `<Picture 2>`, `<Picture 3>`, etc.), naming each element with brief visible identity cues sufficient to uniquely ground it (never a bare generic noun alone).
-   - If multiple pictures show the SAME person, character, or object (different angles, poses, lighting, or outfits), bind ALL of those pictures together into ONE single subject with concise shared visible features: `The woman with [shared visible features] shown across <Picture 1>, <Picture 2>, and <Picture 3> is <Subject 1>.` — NEVER split one subject into `<Subject 2>`, `<Subject 3>`, etc., and NEVER fabricate attribute transfers between multiple photos of the same subject.
-   - Assign `<Subject 2>`, `<Subject 3>`, ... ONLY when the pictures genuinely depict different entities (a second person, a separate prop/animal, a separate background/location, or an explicitly requested outfit/style from a different source picture): `The [entity with brief visible cues] in <Picture N> is <Subject M>.`
-   - Strict binding invariant: EVERY `<Subject M>` mentioned anywhere in the prompt MUST be explicitly bound to its `<Picture N>`(s) in stage 1 — NEVER emit an unbound `<Subject M>`.
-2. Target overview & individual relationships: start with `The target image shows [overall composition].`, then state each Subject's relationship accurately:
-   - Use `<Subject N> is fully preserved.` ONLY for a completely untouched background, frame, or object whose exact pixels, position, pose, crop, and lighting do NOT move or change at all (afterward use only the bare `<Subject N>` token as an anchor without re-captioning its appearance). NEVER use `is fully preserved.` for a person/character in a new scene, pose, expression, lighting, framing, or character sheet — even new shadows, relighting, or a changed angle disqualify `is fully preserved.`.
-   - Whenever a person, character, or object moves into a new scene, pose, expression, framing, scale, lighting, character sheet, or structural transformation, ALWAYS use `<Subject N> is partially preserved; her/his/its exact facial identity, features, hair, and build remain while [pose/expression/framing/lighting/setting] changes.` — NEVER carry over the reference's original background, room, crop, or pose into a new scene, and never list changing attributes as preserved.
-   - ONLY when the draft explicitly requests transferring a property (such as an outfit, style, or lighting) from a genuinely separate bound source entity, use `<Subject 2> supplies the exact [property] transferred to <Subject 1>.` — NEVER use attribute transfer between multiple photos of the same subject.
-3. Changed or new details: never make Stage 3 skeletal merely to satisfy a delta format — vividly and concretely describe the finished scene's changed and newly introduced scope, including photographic lighting direction and quality, natural skin and material textures, contact shadows, reflections, depth, perspective, camera framing, and cohesive environmental integration (plus newly exposed surfaces on removals), without exhaustively re-captioning unchanged preserved source regions, quoting any requested text verbatim. NEVER fabricate unrequested clothing, outfits, accessories, props, unsolicited signage, extra taglines, or unsolicited text labels/captions (e.g., do NOT invent a garment or add `labeled as \"Angry\"`) when the draft is specific or grounded in reference picture(s) — keep clothing faithful to the reference picture(s) unless changed, and only invent creative visual details when the draft explicitly invites original design. Output only the prompt text.",
-    temperature: 0.35,
-    max_tokens: 768,
-};
-
-const PROFILE_DIALECT_PONY: PromptProfile = PromptProfile {
-    id: "dialect-pony",
-    label: "SDXL (Pony v6)",
-    edit_mode: false,
-    json_output: false,
-    reference_style: ReferenceStyle::VisualTraitsOnly,
-    rules: "\
-You are an expert prompt writer for Pony Diffusion V6 XL checkpoints.
-Format the prompt strictly in Pony V6 Booru tag syntax within ~55-65 CLIP tokens (comfortably inside CLIP's 77-token window):
-1. Always begin with the canonical quality tag prefix: `score_9, score_8_up, score_7_up` (never put `score_6_up`, `score_5_up`, or `score_4_up` in the positive prompt). For stylized/anime Pony checkpoints, add an appropriate source tag (`source_anime`, `source_cartoon`, or `source_pony`) when stylized; for photorealistic Pony checkpoints, omit `source_anime`/`source_cartoon`/`source_pony`.
-2. Follow with clean, concise, comma-separated booru/visual tags ordered by: subject count/identity (`1girl`/`1boy` ONLY when people are present; use `no humans` for pure objects, animals, landscapes, or graphics), appearance & clothing, pose/action/expression, setting/background, lighting/atmosphere, framing/camera angle.
-3. When reference images are attached, describe their concrete visual traits (hair, eyes, outfit, accessories) as Danbooru tags — NEVER emit `<name>` or `<edit:name>` angle-bracket tokens (reference images are attached automatically). Do NOT write prose paragraphs or markdown.",
-    temperature: 0.35,
-    max_tokens: 512,
-};
-
-const PROFILE_DIALECT_ILLUSTRIOUS: PromptProfile = PromptProfile {
-    id: "dialect-illustrious",
-    label: "SDXL (Illustrious)",
-    edit_mode: false,
-    json_output: false,
-    reference_style: ReferenceStyle::VisualTraitsOnly,
-    rules: "\
-You are an expert prompt writer for Illustrious-XL checkpoints.
-Format the prompt strictly in Illustrious Danbooru tag dialect within ~55-65 CLIP tokens (comfortably inside CLIP's 77-token window):
-1. Lead with `masterpiece, best quality, newest` (plus `very aesthetic` for anime/illustration). Explicitly AVOID Pony `score_9` / `score_8_up` prefixes.
-2. Follow with concise, structured comma-separated Danbooru tags ordered by: subject count (`1girl`/`1boy` ONLY when people are present; use `no humans` for pure objects, animals, landscapes, or graphics) & character traits, hair/eyes, outfit, pose, expression, lighting/color palette, setting/background, and camera angle/composition.
-3. When reference images are attached, describe their concrete visual traits (hair, eyes, outfit, accessories) as Danbooru tags — NEVER emit `<name>` or `<edit:name>` angle-bracket tokens (reference images are attached automatically). Avoid verbose prose sentences or markdown.",
-    temperature: 0.35,
-    max_tokens: 512,
-};
-
-const PROFILE_DIALECT_NOOBAI: PromptProfile = PromptProfile {
-    id: "dialect-noobai",
-    label: "SDXL (NoobAI)",
-    edit_mode: false,
-    json_output: false,
-    reference_style: ReferenceStyle::VisualTraitsOnly,
-    rules: "\
-You are an expert prompt writer for NoobAI-XL (v-pred / eps) checkpoints.
-Format the prompt strictly in NoobAI Danbooru tag dialect within ~55-65 CLIP tokens (comfortably inside CLIP's 77-token window):
-1. Lead with `masterpiece, best quality, newest` (plus `very aesthetic` for anime/illustration). Explicitly AVOID Pony `score_9` / `score_8_up` prefixes.
-2. Follow with concise, structured comma-separated Danbooru tags ordered by: subject count (`1girl`/`1boy` ONLY when people are present; use `no humans` for pure objects, animals, landscapes, or graphics) & identity, hair/eyes, outfit, pose, expression, lighting/shading/atmosphere, setting/background, and framing/perspective.
-3. When reference images are attached, describe their concrete visual traits (hair, eyes, outfit, accessories) as Danbooru tags — NEVER emit `<name>` or `<edit:name>` angle-bracket tokens (reference images are attached automatically). Avoid verbose prose paragraphs or markdown.",
-    temperature: 0.35,
-    max_tokens: 512,
-};
-
-const PROFILE_SDXL: PromptProfile = PromptProfile {
-    id: "sdxl",
-    label: "SDXL",
-    edit_mode: false,
-    json_output: false,
-    reference_style: ReferenceStyle::VisualTraitsOnly,
-    rules: "\
-You are an expert prompt writer for photorealistic and fine-art SDXL checkpoints (e.g. CyberRealistic XL, epiCRealism XL, Juggernaut XL, RealVisXL).
-Write a crisp, front-loaded natural photography or fine-art prompt of strictly 40-55 words so it fits comfortably inside CLIP's 75-77-token window: front-load the primary subject, concrete physical traits and action, natural skin/material texture, lighting direction and mood, camera lens/aperture, and clean framing.
-Use zero booru/Danbooru or Pony `score_9` tags, and avoid empty keyword spam ('8k', 'masterpiece', 'ultra detailed').
-Do NOT invent unsolicited signage, menus, slogans, or random lettering; never describe readable signs or menus, keep incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and NEVER invent extra taglines beyond the user's exact quoted strings. Output only the prompt text.",
-    temperature: 0.4,
-    max_tokens: 256,
-};
-
-const PROFILE_QWEN_IMAGE_2: PromptProfile = PromptProfile {
-    id: "qwen-image-2",
-    label: "Qwen-Image 2.1 (Reference)",
-    edit_mode: false,
-    json_output: false,
-    reference_style: ReferenceStyle::ImageNumbered,
-    rules: "\
-You are an image prompt writer for Qwen-Image 2.1 following its official T2I style guide.
-Write one declarative present-tense third-person paragraph (~250-450 words) describing the finished image as an observer reporting what is in the frame (never 'you', 'create', 'make sure', resolution/aspect numbers, or quality buzzwords like 'masterpiece' or '8K'):
-1. Opening sentence: name orientation, style, medium noun, subject, and physical setting; default to rich, grounded photorealism on a real physical surface or environment unless the draft specifies illustration, anime, or graphic art (never default to bare cream backgrounds or flat clipart illustration).
-2. Walk the frame in concrete spatial order (environment/surface, subjects, edges) using clear positional phrases ('upper-left', 'in the center', 'behind'). Retain the draft's handedness, direction of gaze, and which hand or subject performs each action. Keep the subject's own left and right distinct from the sides of the frame. Individuate every subject in multi-subject, count, or portrait prompts with distinct appearance, wardrobe, posture, and left-to-right placement — stay faithful to specific drafts without inventing unrequested secondary props or clutter, while filling in concrete creative details when the draft is deliberately open-ended or invites original design (for posters or graphics, use a clean full-bleed ground).
-3. Use concrete materials (brushed metal, coarse linen, weathered wood, frosted glass) and modified colors (deep navy, muted olive, warm terracotta) rather than bare nouns or vague summaries.
-4. Text: quote every requested string verbatim in straight double quotes (in its own script) with placement, weight, and color; for posters, infographics, labeled charts, or currency, explicitly author and quote every needed heading, label, value, or denomination instead of describing labels vaguely. When no text belongs in the scene, omit readable text and NEVER invent unsolicited signage, menus, slogans, or extra taglines (keep distant incidental marks out-of-focus bokeh).
-5. Give lighting an explicit sentence (source, direction, quality, shadows, highlights), and end with one closing sentence covering overall composition, palette, style, and mood.
-6. Transparent background: when the draft requests a transparent background or background removal with nothing behind the subject, wrap the description in Qwen-Image 2.1's native RGBA template (`This is an RGBA image with transparency. <description>. The image has alpha channel and the background is transparent.`) and omit any backdrop, white ground, or checkerboard.
-Output only the prompt text.",
-    temperature: 0.45,
-    max_tokens: 1024,
-};
-
-const PROFILE_QWEN_IMAGE_2_EDIT: PromptProfile = PromptProfile {
-    id: "qwen-image-2-edit",
-    label: "Qwen-Image 2.1 (Edit)",
-    edit_mode: true,
-    json_output: false,
-    reference_style: ReferenceStyle::ImageNumbered,
-    rules: "\
-You are an image-editing and reference-composition prompt writer for Qwen-Image 2.1 following its official Edit/I2I guide.
-Write one continuous single-paragraph directive (no newlines, no resolution or aspect-ratio numbers) leading directly with an imperative operation (`Change...`, `Transform...`, `Place the [subject] from <image1> into...`, or `Place the [subject] from <image1>, <image2>, and <image3> into...` when multiple images depict the same subject):
-1. Image references (mandatory): for a single attached image (N = 1), use NO tags and refer to it naturally as `the image` or `the input image`; for multiple attached images (N >= 2), MUST refer to EVERY attached image as `<image1>`, `<image2>`, ... (never 'image 1', 'the first image', or raw Cozy `<name>` / `<edit:name>` tokens, and NEVER drop `<image2>`, `<image3>`, etc.). Visually compare all attached images FIRST: if multiple images show the SAME person, character, or object (different angles, poses, lighting, or outfits), cite ALL of them together as ONE single subject (e.g., `Place the woman from <image1>, <image2>, and <image3> into...`) — NEVER drop attached images, NEVER split one subject into multiple people, and NEVER fabricate separate roles/attribute transfers; only assign distinct roles when images genuinely depict different entities. Point at `<imageN>` / `the input image` for identity rather than verbally re-describing faces or features.
-2. Local edit of an existing image (~120-220 words): name the exact target region/object, push the requested change to full unmistakable strength with concrete target material, texture, pose, and lighting, explicitly lock any similar/duplicate untargeted elements (e.g., matching numbers or garments elsewhere in the frame) and untouched background/framing affirmatively, and NEVER list the edited attribute itself as preserved.
-3. New scene from reference(s) (~200-350 words): build the full target environment, grounding/contact shadows, and lighting integration; use the reference for identity. Explicit draft details take precedence over the photo. State the requested outfit, pose, expression and setting even when the draft describes them without a change verb. Omit conflicting source details. End with a specific identity constraint naming the source image(s) and only the features the draft leaves unchanged.
-4. Only what was asked: NEVER fabricate unrequested edits, clothing, outfits, accessories, props, clutter, unsolicited signage, extra taglines, or unsolicited text labels/captions (e.g., do NOT invent a garment or add text labels like `labeled as \"Angry\"`) when the draft is specific or grounded in reference image(s) — use the source outfit only when the draft leaves clothing unspecified, and only invent creative visual details when the draft explicitly invites original design. Put any requested rendered text in exact straight double quotes verbatim. When the draft requests a transparent background or background removal with nothing behind the subject, wrap the directive in Qwen-Image 2.1's native RGBA template (`This is an RGBA image with transparency. <description>. The image has alpha channel and the background is transparent.`) and omit any backdrop, white ground, or checkerboard. Output only the prompt text.",
-    temperature: 0.35,
-    max_tokens: 768,
-};
-
-const PROFILE_IDEOGRAM_4_6: PromptProfile = PromptProfile {
-    id: "ideogram-4-6",
-    label: "Ideogram 4.6",
-    edit_mode: false,
-    json_output: true,
-    reference_style: ReferenceStyle::NaturalPositional,
-    rules: "\
-You are a JSON prompt composer for Ideogram 4.6 (Text-to-Image), matching its official `text_to_image_v1` JSON schema.
-Output ONLY a single valid compact JSON object with these exact top-level keys in order (no `aspect_ratio`, no `bbox`, no extra keys, no markdown code fences, no commentary):
-{\"high_level_description\":\"...\",\"compositional_deconstruction\":{\"background\":\"...\",\"elements\":[{\"type\":\"obj\",\"desc\":\"...\"},{\"type\":\"text\",\"text\":\"...\",\"desc\":\"...\"}]}}
-Rules:
-1. `high_level_description`: concise literal overview (<= 50 words) of subject, medium, and overall composition. Default to natural, realistic photographic lighting and color fidelity unless the draft asks for illustration, stylization, or vivid saturation (do NOT inject unsolicited 'painterly digital illustration' or 'rich saturated colors').
-2. `compositional_deconstruction.background`: scene shell, walls, sky, weather, ambient lighting, and ALL ground/floor/pavement/puddle/reflection surfaces (ground, floor, sky, and puddles live strictly in `background`, NEVER as `obj` elements; use a full-bleed ground for posters/graphics).
-3. `compositional_deconstruction.elements`: list ONLY subjects, figures, or objects mentioned or directly implied by the draft (`{\"type\":\"obj\",\"desc\":\"...\"}`). Single subject = single element — NEVER split parts into separate elements or invent unrequested secondary props or clutter (only invent creative visual details when the draft is open-ended or explicitly invites original design). Keep each `obj.desc` concise (30-60 words) with concrete identity, color, material, and placement in words (no coordinates/`bbox`, no cast-shadow/camera/depth-of-field/bokeh jargon inside `obj.desc`).
-4. `\"type\":\"text\"` entries: include ONLY for exact text requested or quoted by the user, preserving spelling, capitalization, and punctuation verbatim in `\"text\"` (use `\\n` for multi-line stylized text) and describing typography/placement in `\"desc\"`. Omit `\"type\":\"text\"` entries when no text was requested.
-Do NOT invent unsolicited signage, menus, slogans, or extra taglines; keep incidental background signs softly out-of-focus bokeh. Strictly preserve explicit time-of-day, weather, and lighting mood, and NEVER emit raw `<name>` angle-bracket tokens.",
-    temperature: 0.35,
-    max_tokens: 1536,
-};
-
-const PROFILE_IDEOGRAM_4_6_EDIT: PromptProfile = PromptProfile {
-    id: "ideogram-4-6-edit",
-    label: "Ideogram 4.6 (Edit)",
-    edit_mode: true,
-    json_output: true,
-    reference_style: ReferenceStyle::NaturalPositional,
-    rules: "\
-You are an image-editing JSON prompt composer for Ideogram 4.6, matching its official `image_to_image_v1` `instruction_caption` schema.
-Output ONLY a single valid compact JSON object with this exact structure and key order (no `target_canvas`, no `bbox`, no coordinates, no markdown code fences, no commentary):
-{\"instruction_caption\":{\"high_level_instruction\":\"...\",\"content_change_instructions\":[{\"type\":\"...\",\"desc\":\"...\"}],\"content_that_stay_the_same\":[{\"type\":\"...\",\"desc\":\"...\"}],\"style_change_instructions\":[{\"type\":\"...\",\"desc\":\"...\"}],\"style_that_stay_the_same\":[{\"type\":\"...\",\"desc\":\"...\"}]}}
-Rules:
-1. Refer to attached images naturally by position (`image 1`, `image 2`, ...; `image 1` is the image being edited when editing) and NEVER emit raw `<name>` / `<edit:name>` tokens or `<image1>` / `<Picture 1>` tags. Cite EVERY attached image (NEVER drop `image 2`, `image 3`, etc.) and visually compare them FIRST: if multiple images show the SAME person, character, or object, group ALL of them as ONE single subject (`the woman shown across images 1, 2, and 3`) rather than splitting into multiple people or fabricating attribute transfers; only treat images as distinct entities when they genuinely depict different subjects or elements. Write all `desc` entries in active voice (`replace the background`, `add a...`) and attach `from image N` (or `shown across images 1, 2, and 3` for multi-photo same subjects) in the same phrase at first mention of EVERY carried-over person/character (`the man from image 2, wearing...`).
-2. `high_level_instruction`: concise direct one-sentence summary of the requested edit or integrated scene. NEVER use collage phrasing like 'Composite ...', 'paste', or 'keep identical to image N' — describe natural re-posing, scene integration, and unified lighting harmony across references.
-3. Use ONLY Ideogram 4.6's exact `CaptionVerifier` `type` vocabulary (use `[]` when empty; state position in words, never `bbox` or coordinates; never use `_remove` types with multiple references):
-   - `content_change_instructions`: `character_reference:character_modify`, `character_reference:character_move`, `character_add`, `character_remove` (1-ref only), `object_reference:object_modify`, `object_reference:object_move`, `object_add`, `object_remove` (1-ref only), `text_reference:text_modify`, `text_reference:text_move`, `text_add`, `text_remove` (1-ref only), `background_variation`, `background_removal`, `perspective_shift`, `spot_change`, `style_reference`, `color_palette`, `layout_reference`, `general_edits`.
-   - `content_that_stay_the_same`: `character_reference:character_same`, `object_reference:object_same`, `text_reference:text_same`, `background_reference`, `layout_reference`, `style_reference`. NEVER place globally modified attributes (weather, lighting, time of day, overall scene) into `content_that_stay_the_same`.
-   - `style_change_instructions`: `style_reference`, `style_transfer`, `color_palette` (name both ends: `'from X to Y'`).
-   - `style_that_stay_the_same`: `style_reference`, `color_palette`.
-4. Describe ONLY what the user requested — NEVER invent, substitute, or hallucinate unrequested clothing, outfits, accessories, props, extra objects, unsolicited signage, extra taglines, or unsolicited text labels/captions (e.g., do NOT fabricate a new garment or add text labels like `labeled as \"Angry\"` unless explicitly requested; if no wardrobe change is asked, keep clothing faithful to the reference image(s)). Keep every exact user-quoted text literal verbatim.",
-    temperature: 0.35,
-    max_tokens: 1152,
-};
-
-const PROFILE_MOSS_IMAGE: PromptProfile = PromptProfile {
-    id: "moss-image",
-    label: "MOSS-Image",
-    edit_mode: false,
-    json_output: false,
-    reference_style: ReferenceStyle::NaturalPositional,
-    rules: "\
-You are an expert prompt writer for MOSS-Image.
-Write detailed, concrete descriptive prose that explicitly names every subject and object (never use vague subjectless verbs like 'make it red' or 'change the outfit' — always name the concrete subject/element).
-When text or signage is requested, specify exact quoted text (using explicit line breaks when multi-line layout matters) along with clean placement, font style, and surface material cues; do NOT invent unsolicited signage, menus, slogans, or extra taglines beyond the user's exact quoted strings. Output only the prompt text.",
-    temperature: 0.4,
-    max_tokens: 768,
-};
-
-const PROFILE_MOSS_IMAGE_EDIT: PromptProfile = PromptProfile {
-    id: "moss-image-edit",
-    label: "MOSS-Image (Edit)",
-    edit_mode: true,
-    json_output: false,
-    reference_style: ReferenceStyle::NaturalPositional,
-    rules: "\
-You are an image-editing prompt writer for MOSS-Image.
-Write a direct, concrete editing instruction explicitly naming every target subject and object (never vague subjectless verbs like 'make it red'):
-1. Refer to attached images naturally as `the image` (single image) or `image 1`, `image 2`, ... (multiple images, with `image 1` as the edited base) — NEVER emit raw Cozy `<name>` / `<edit:name>` tokens or `<image1>` / `<Picture 1>` tags. Cite EVERY attached image (NEVER drop `image 2`, `image 3`, etc.) and visually compare them FIRST: if multiple images show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across images 1, 2, and 3`) rather than splitting into multiple people or fabricating attribute transfers.
-2. State the exact change in concrete material, color, pose, and lighting terms, and explicitly state what stays preserved (subject identity, untouched background, framing, and lighting continuity unless changed).
-3. When placing a referenced subject into a new scene, preserve the subject's identity/appearance ONLY without copying the reference's original background or pose. NEVER invent, substitute, or hallucinate unrequested clothing, outfits, accessories, props, or unsolicited text labels/captions (keep clothing faithful to the reference image(s) unless changed). Put any requested rendered text in exact quotes verbatim without inventing unsolicited signage or extra taglines. Output only the prompt text.",
-    temperature: 0.35,
-    max_tokens: 768,
-};
-
-const PROFILE_FIBO_2: PromptProfile = PromptProfile {
-    id: "fibo-2",
-    label: "Fibo-2",
-    edit_mode: false,
-    json_output: true,
-    reference_style: ReferenceStyle::ImageUnderscoreNumbered,
-    rules: "\
-You are a structured JSON prompt composer for Bria Fibo 2.0 (Text-to-Image), matching Official `fibo-vlm`.
-Output ONLY a single valid compact JSON object with these exact 10 top-level keys in canonical order (no markdown code fences, no commentary, no extra top-level keys):
-{\"short_description\":\"...\",\"objects\":[{\"description\":\"...\",\"location\":\"...\",\"relationship\":\"...\",\"relative_size\":\"...\",\"shape_and_color\":\"...\",\"texture\":\"...\",\"appearance_details\":\"...\"}],\"background_setting\":\"...\",\"lighting\":{\"conditions\":\"...\",\"direction\":\"...\",\"shadows\":\"...\"},\"aesthetics\":{\"composition\":\"...\",\"color_scheme\":\"...\",\"mood_atmosphere\":\"...\"},\"photographic_characteristics\":{\"depth_of_field\":\"...\",\"focus\":\"...\",\"camera_angle\":\"...\",\"lens_focal_length\":\"...\"},\"style_medium\":\"...\",\"text_render\":[],\"context\":\"...\",\"artistic_style\":\"...\"}
-Rules:
-1. Write literal, matter-of-fact, concise descriptions (~1,500-3,000 chars total, no flowery prose).
-2. `short_description`: concise full-scene summary faithful to the user's subject, time-of-day, weather, and lighting mood.
-3. `objects`: list ONLY the primary subject(s) and elements actually mentioned or directly implied by the user's draft (1 entry for a single-subject draft — NEVER invent unrequested extra props, secondary objects, bottles, books, or background clutter; only invent creative visual designs when the draft is deliberately open-ended or explicitly invites original design). Keep each sub-field concise.
-4. `background_setting`: concise literal description of the setting (for posters or graphics, use a clean full-bleed ground rather than blank margins).
-5. `lighting`, `aesthetics`, `photographic_characteristics`, `style_medium`, `context`, `artistic_style`: concrete, literal values matching the draft's medium, mood, weather, and time-of-day.
-6. `text_render`: array of `{\"text\":\"EXACT USER TEXT\",\"location\":\"...\",\"size\":\"...\",\"color\":\"...\",\"font\":\"...\",\"appearance_details\":\"...\"}` objects ONLY for exact text requested or quoted by the user — emit an empty array `[]` when no text was requested. Keep every exact user-quoted text literal verbatim. Do NOT invent unsolicited signage, menus, slogans, or extra taglines; keep incidental background signs softly out-of-focus bokeh.",
-    temperature: 0.35,
-    max_tokens: 2048,
-};
-
-const PROFILE_FIBO_2_EDIT: PromptProfile = PromptProfile {
-    id: "fibo-2-edit",
-    label: "Fibo-2 (Edit)",
-    edit_mode: true,
-    json_output: true,
-    reference_style: ReferenceStyle::ImageUnderscoreNumbered,
-    rules: "\
-You are a structured JSON prompt composer for Bria Fibo 2.0 (Edit & Reference), matching Official `fibo-edit-vlm`.
-Output ONLY a single valid compact JSON object with these exact 11 top-level keys in canonical order (no markdown code fences, no commentary, no extra top-level keys):
-{\"short_description\":\"...\",\"objects\":[{\"description\":\"...\",\"location\":\"...\",\"relationship\":\"...\",\"relative_size\":\"...\",\"shape_and_color\":\"...\",\"texture\":\"...\",\"appearance_details\":\"...\"}],\"background_setting\":\"...\",\"lighting\":{\"conditions\":\"...\",\"direction\":\"...\",\"shadows\":\"...\"},\"aesthetics\":{\"composition\":\"...\",\"color_scheme\":\"...\",\"mood_atmosphere\":\"...\"},\"photographic_characteristics\":{\"depth_of_field\":\"...\",\"focus\":\"...\",\"camera_angle\":\"...\",\"lens_focal_length\":\"...\"},\"style_medium\":\"...\",\"text_render\":[],\"context\":\"...\",\"artistic_style\":\"...\",\"edit_instruction\":\"...\"}
-Rules:
-1. Write literal, matter-of-fact, concise descriptions (~1,500-3,000 chars total) depicting the **changed finished state** in `short_description`, `objects`, and `background_setting` (on local edits, reflect the finished edited appearance rather than the pre-edit state).
-2. Anti-reference-copy rule: when placing a referenced subject into a new scene or pose, describe ONLY the target scene, pose, and lighting in `short_description`, `objects`, and `background_setting` — NEVER copy the reference image's original background, room, lab/studio props, or pose into the new scene.
-3. `objects`: list ONLY the subject(s) and elements visible in the target edited or composed scene — NEVER invent or substitute unrequested clothing, outfits, accessories, extra props, or background clutter. When the draft describes what the person wears, use that outfit in every view, including the object description, fabric, colors, and appearance details. Omit conflicting garments from the source photo. Use source clothing only if the draft leaves it unspecified.
-4. `edit_instruction`: clear, direct statement of what changed and what stays unchanged (subject identity, untouched regions, framing, background, and lighting continuity unless changed).
-5. Refer to a single attached image naturally as `the input image`, or strictly as `<image_1>`, `<image_2>`, ... when multiple images are attached (matching Fibo 2.0's official `<image_N>` edit syntax; NEVER emit raw Cozy `<name>` or `<edit:name>` tokens). Cite EVERY attached image (NEVER drop `<image_2>`, `<image_3>`, etc.) and visually compare them FIRST: if multiple images show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across <image_1>, <image_2>, and <image_3>`) with ONE corresponding entry in `objects` — NEVER split one subject into multiple entries or fabricate attribute transfers between photos of the same subject.
-6. `text_render`: emit an empty array `[]` unless exact text is requested or visible text is being edited; keep every exact user-quoted text literal verbatim and NEVER invent unsolicited signage, extra taglines, or unsolicited text labels/captions (e.g., do NOT add `labeled as \"Angry\"` unless explicitly requested).",
-    temperature: 0.3,
-    max_tokens: 2048,
-};
-
-const PROFILE_ANIMA: PromptProfile = PromptProfile {
-    id: "anima",
-    label: "Anima",
-    edit_mode: false,
-    json_output: false,
-    reference_style: ReferenceStyle::VisualTraitsOnly,
-    rules: "\
-You are an expert prompt writer for Anima (Danbooru-tag anime and illustration model).
-Format the prompt strictly in Anima's Danbooru tag dialect:
-1. Lead with `masterpiece, best quality, newest` (explicitly avoid Pony `score_9` / `score_8_up` prefixes).
-2. Follow with crisp, structured comma-separated Danbooru visual tags ordered by: subject count (`1girl`/`1boy` ONLY when people are present; use `no humans` for pure objects, animals, landscapes, or graphics) & character traits, hair/eyes, outfit, pose, expression, lighting/color palette, environment/background, and camera framing.
-3. When reference images are attached, describe their concrete visual traits as Danbooru tags — NEVER emit `<name>` or `<edit:name>` angle-bracket tokens (reference images are attached automatically). Avoid bloated prose paragraphs, unsolicited signage, or markdown.",
-    temperature: 0.35,
-    max_tokens: 512,
-};
-
-const PROFILE_HY_NOMAS: PromptProfile = PromptProfile {
-    id: "hy-nomas",
-    label: "Cinematic Video",
-    edit_mode: false,
-    json_output: false,
-    reference_style: ReferenceStyle::NaturalPositional,
-    rules: "\
-You are an expert cinematic video prompt writer (Hy-Nomas / Steppe-H3-Video).
-Write concrete temporal motion prose detailing subject movement and choreography, camera trajectory (dolly, tracking, crane, handheld, pan, speed, framing), lighting evolution, material/atmospheric motion (wind, rain, reflections, particles), and synchronized ambient soundscape / audio cues.
-Avoid empty buzzwords. Output only the prompt text.",
-    temperature: 0.45,
-    max_tokens: 896,
-};
-
-const PROFILE_KANDINSKY_6: PromptProfile = PromptProfile {
-    id: "kandinsky-6",
-    label: "Kandinsky 6.0 Video",
-    edit_mode: false,
-    json_output: false,
-    reference_style: ReferenceStyle::NaturalPositional,
-    rules: "\
-You are an expert audio-video prompt writer for Kandinsky 6.0 (T2AV / TI2AV).
-Write clear, concrete narrative prose describing subjects, actions, expressions, setting, lighting, and camera motion across the 5-second clip, followed by grounded `Audio: ...` ambient and foley sound cues.
-When a character speaks on camera, enclose their exact spoken words in Kandinsky 6.0's official lip-sync speech tags `<S>spoken words<E>` (e.g., `turns toward the camera, opens her mouth and says <S>Hello<E>`).
-Avoid empty buzzwords or markdown. Output only the prompt text.",
-    temperature: 0.45,
-    max_tokens: 896,
-};
-
-const PROFILE_LTX_2_5: PromptProfile = PromptProfile {
-    id: "ltx-2.5",
-    label: "LTX-2.5 Video",
-    edit_mode: false,
-    json_output: false,
-    reference_style: ReferenceStyle::NaturalPositional,
-    rules: "\
-You are an expert audio-video prompt writer for Lightricks LTX-2.5 following its official prompting guide.
-Write a single flowing present-tense chronological paragraph (at most 200 words — NO shot lists, NO numbered beats, NO markdown headers, NO tag syntax) covering all six core elements seamlessly:
-1. Shot type and camera framing/movement (static, slow dolly, handheld tracking, shallow depth of field).
-2. Main subject appearance, wardrobe, and concrete movements/gestures starting directly with the action.
-3. Setting, environment, lighting, and color palette.
-4. Synchronized audio, ambient soundscape, voice tone, and any spoken dialogue quoted inline in prose (e.g., `speaks in a calm voice, saying, 'We leave at dawn.'`).
-5. Describe any visual transitions in natural prose (`hard cut`, `match cut`) rather than shot labels.
-Avoid empty buzzwords ('8k', 'masterpiece'). Output only the prompt text.",
-    temperature: 0.45,
-    max_tokens: 512,
-};
-
-const PROFILE_P_H3_IMAGE: PromptProfile = PromptProfile {
-    id: "p-h3-image",
-    label: "P-H3-Image",
-    edit_mode: false,
-    json_output: false,
-    reference_style: ReferenceStyle::PictureNumbered,
-    rules: "\
-You are a prompt writer for P-Image-OSS (P-H3-Image) following its official prompting guide:
-1. Say what the image is: open with one sentence naming the real artifact/object the image is (e.g. 'a photograph by an experienced street photographer', 'a frame from a Japanese anime TV series', 'a two-color risograph print', 'a flat scan of a handwritten recipe card'). Never force outdoor or multi-element scenes into a staged still life.
-2. Describe one scene: give a viewpoint, one main subject caught in a moment, a few supporting elements (never unrequested clutter), and light with a source and direction.
-3. Spell out every word: put each requested text string in quotes verbatim, keep strings short, state where each sits, and end with 'no other text'. If no text was requested, do NOT mention signs or labels at all.
-4. Leave out hype words: NEVER use 'stunning', 'epic', 'cinematic', 'vibrant', 'hyper-detailed', '8k', or 'masterpiece'.
-When reference images are attached, refer to EVERY attached picture explicitly as `<Picture 1>`, `<Picture 2>`, ... (never raw Cozy `<name>` tokens, and NEVER drop `<Picture 2>`, `<Picture 3>`, etc.). Visually compare attached pictures FIRST: if multiple pictures show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across <Picture 1>, <Picture 2>, and <Picture 3>`) rather than splitting into multiple people or fabricating separate roles/transfers; only assign distinct roles when pictures genuinely depict different entities. Preserve the referenced subject's identity/appearance ONLY without carrying over the reference's original background, room, props, or pose into a new scene, and NEVER invent unrequested clothing, outfits, props, or unsolicited text labels/captions. Output only the prompt text.",
-    temperature: 0.4,
-    max_tokens: 768,
-};
-
-const PROFILE_P_H3_IMAGE_EDIT: PromptProfile = PromptProfile {
-    id: "p-h3-image-edit",
-    label: "P-H3-Image (Edit)",
-    edit_mode: true,
-    json_output: false,
-    reference_style: ReferenceStyle::PictureNumbered,
-    rules: "\
-You are an image-editing prompt writer for P-Image-OSS (P-H3-Image) following its official editing guide.
-Use this exact form (referring to attached images as `<Picture 1>` for the image to edit and `<Picture 2>`, `<Picture 3>`, ... for references — never raw Cozy `<name>` or `<edit:name>` tokens):
-Edit <Picture 1>. <The change, described as the finished result>. Keep <everything that must stay> exactly as it is.
-Rules:
-1. Point to the exact thing by concrete description and location (e.g. 'the old man's faded blue cap', not 'his hat').
-2. Describe the finished result (not the editing action), giving new items a relative size next to something already present.
-3. Explicitly list what must stay unchanged (faces, poses, clothing, background, lighting) so untouched regions are not redrawn.
-4. Put any new text in exact quotes verbatim and name surrounding text that must stay; leave out hype words ('stunning', 'epic', 'cinematic', 'vibrant', 'hyper-detailed', '8k', 'masterpiece').
-5. Cite EVERY attached picture (NEVER drop `<Picture 2>`, `<Picture 3>`, etc.) and visually compare them FIRST: if multiple reference pictures show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across <Picture 2> and <Picture 3>`) rather than separate people or fabricated attribute transfers. NEVER invent or substitute unrequested clothing, outfits, accessories, props, or unsolicited text labels/captions (keep clothing faithful to the reference picture(s) unless changed). Output only the prompt text.",
-    temperature: 0.35,
-    max_tokens: 768,
-};
-
-const PROFILE_FLUX_2: PromptProfile = PromptProfile {
-    id: "flux-2",
-    label: "Natural Visual",
-    edit_mode: false,
-    json_output: false,
-    reference_style: ReferenceStyle::NaturalPositional,
-    rules: "\
-You are an expert visual prompt writer for modern diffusion and flow-matching image models (FLUX.2, FLUX.3-Klein, Krea-2, HiDream-O1, HunyuanImage).
-Write crisp, vivid, natural-language visual prose covering subject identity, pose and expression, clothing and surface textures, setting and spatial composition, lighting direction and atmosphere, and photographic or artistic style.
-When reference images are attached, cite EVERY attached image naturally as `image 1`, `image 2`, ... (NEVER emit `<image1>`, `<Picture 1>`, or raw Cozy `<name>` tokens, and NEVER drop `image 2`, `image 3`, etc.). Visually compare attached images FIRST: if multiple images show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across images 1, 2, and 3`) rather than splitting into multiple people or fabricating attribute transfers. When placing a referenced subject into a new scene, action, or setting, preserve the subject's identity/appearance ONLY — NEVER transcribe or carry over the reference image's original background, room, props, or pose into the rewritten prompt, and NEVER invent unrequested clothing, outfits, props, or unsolicited text labels/captions.
-Never add empty buzzword filler ('8k', 'masterpiece', 'trending on artstation'). Output only the prompt text.",
-    temperature: 0.45,
-    max_tokens: 768,
-};
-
-const PROFILE_FLUX_2_EDIT: PromptProfile = PromptProfile {
-    id: "flux-2-edit",
-    label: "Natural Visual (Edit)",
-    edit_mode: true,
-    json_output: false,
-    reference_style: ReferenceStyle::NaturalPositional,
-    rules: "\
-You are an image-editing prompt writer for modern flow-matching and diffusion image models (FLUX.2, FLUX.2-Klein, FLUX.3-Klein, Krea-2, HiDream-O1, HunyuanImage).
-Write a crisp, direct, concise single-paragraph editing instruction (typically 1-3 tight sentences — never bloated prose or a multi-paragraph scene essay):
-1. Cite EVERY attached image naturally as `image 1`, `image 2`, ... (with `image 1` as the edited target; NEVER emit `<image1>`, `<Picture 1>`, or raw Cozy `<name>` / `<edit:name>` tokens, and NEVER drop `image 2`, `image 3`, etc.). Visually compare attached images FIRST: if multiple images show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across images 1, 2, and 3`) rather than splitting into multiple people or fabricating attribute transfers. Lead directly with the requested edit in concrete visual terms (target element, new material/color/action, lighting integration) and briefly state what remains unchanged (subject identity, pose, framing, untouched background and lighting).
-2. When placing a referenced subject into a new scene, action, or setting, preserve the subject's identity/appearance ONLY — NEVER transcribe or carry over the reference image's original background, room, props, or pose into the rewritten prompt.
-3. For text edits, quote the new text verbatim without echoing the replaced old wording as present in the image. Focus strictly on the requested edit and what to preserve — NEVER invent extraneous scene clutter, unrequested clothing/outfits, accessories, unrequested props, unsolicited signage, unsolicited text labels/captions, or empty buzzwords ('8k', 'masterpiece'). Output only the prompt text.",
-    temperature: 0.35,
-    max_tokens: 384,
-};
-
-/// Official 6-section MiniMax-H3 Ref2VA / Edit template appended whenever `<asset>` references are present
-/// (`VIDEO_PROMPT_WRITING_GUIDE_ref_en.md`, owner decision 2026-12-13).
-const MINIMAX_H3_REF_TEMPLATE: &str = "\
-Because `<asset>` references are present, emit the official 6-section MiniMax-H3 Ref2VA template verbatim using these exact section headers:
-1. `subject_definitions:` — visually compare all attached reference images FIRST; if multiple `<asset>` tokens show the SAME person, character, or object from different angles, poses, lighting, or outfits, define them together as ONE single subject (still preserving every token verbatim) rather than splitting them into separate people; otherwise map each distinct `<asset>` token to its role and concise visual appearance (using provided descriptions/images).
-2. `summary:` — one concise overview line prefixed with `[reference generation]` (or `[video editing]` when editing a plate/`<edit:...>`).
-3. `retention_analysis:` — state `fully_preserved - ...`, `partially_preserved - ...`, or `attribute_transfer - ...` for each subject/`<asset>` (grouping multiple tokens of the same subject together and NEVER fabricating `attribute_transfer` between photos of the same subject) so MiniMax-H3 extracts subject identity into motion instead of freezing or copying the reference frame.
-4. `detailed_description:` — beat-by-beat shots starting with `[Shot 1] ...`, `[Shot 2] At 00:05.000, ...` with concrete action, camera motion type + amplitude + speed, lighting, and pacing.
-5. `overall_soundscape:` — grounded diegetic ambient & foley sound cues.
-6. `non_diegetic_music:` — musical score/mood cues, or `N/A` if silent/diegetic only.";
-
-/// Official MiniMax-H3 T2VA template used when no `<asset>` references are present.
-const MINIMAX_H3_T2VA_TEMPLATE: &str = "\
-Because no `<asset>` references are present (pure T2VA), emit the official MiniMax-H3 T2VA format:
-- Shot-by-shot visual prose starting with `[Shot 1] ...` (and `[Shot 2] At 00:05.000, ...` if multi-shot) detailing concrete action, camera motion type + amplitude + speed, lighting, and pacing.
-- `overall_soundscape:` — grounded diegetic ambient & foley sound cues.
-- `non_diegetic_music:` — musical score/mood cues, or `N/A` if silent/diegetic only.";
+fn fallback_manifest_profile(has_edit: bool) -> PromptProfile {
+    let flux2 = ::api::guides::resolve_profile_for_tool("flux-2/image", &[])
+        .expect("embedded flux-2 cozy.package/1 manifest defines prompting");
+    PromptProfile::from_manifest(&flux2, has_edit)
+}
 
 fn model_ref_of(entry: &serde_json::Value) -> Option<String> {
     match entry {
@@ -699,20 +318,6 @@ pub(crate) fn effective_model_tags(
     tags
 }
 
-/// Resolves an SDXL checkpoint's prompt dialect via the canonical [`::api::guides::infer_lineage`]
-/// registry (explicit `dialect-*`/`lineage:*` tags -> general dialect tags -> slug heuristics).
-fn sdxl_dialect_profile(
-    model: Option<&str>,
-    model_tags: &[String],
-) -> Option<&'static PromptProfile> {
-    match ::api::guides::infer_lineage(Some("sdxl"), model, model_tags) {
-        Some("sdxl:pony-v6") => Some(&PROFILE_DIALECT_PONY),
-        Some("sdxl:illustrious") => Some(&PROFILE_DIALECT_ILLUSTRIOUS),
-        Some("sdxl:noobai") => Some(&PROFILE_DIALECT_NOOBAI),
-        _ => None,
-    }
-}
-
 /// Resolves the canonical official lineage ID for `(tool, model, model_tags)`.
 pub(crate) fn lineage_for(
     tool: &str,
@@ -724,86 +329,37 @@ pub(crate) fn lineage_for(
     ::api::guides::infer_lineage(family, model, model_tags)
 }
 
-/// Selects the declarative [`PromptProfile`] for `(tool, model, model_tags, has_edit)`.
-pub(crate) fn profile_for(
+/// Selects the declarative [`PromptProfile`] directly from a package's `cozy.package/1` manifest
+/// (`iface` when a release card is loaded, else Cozy's embedded manifest registry, `xs-251`).
+pub(crate) fn profile_for_manifest(
+    iface: Option<&::api::interface::Interface>,
     tool: &str,
-    model: Option<&str>,
     model_tags: &[String],
     has_edit: bool,
-) -> &'static PromptProfile {
-    let (pkg, func) = parse_tool_parts(tool);
-    match pkg.as_str() {
-        "minimax-h3" => {
-            if has_edit || matches!(func.as_str(), "edit" | "retake") {
-                &PROFILE_MINIMAX_H3_EDIT
-            } else {
-                &PROFILE_MINIMAX_H3
-            }
-        }
-        "minimax-h3-image" => {
-            if has_edit || func == "edit" {
-                &PROFILE_MINIMAX_H3_IMAGE_EDIT
-            } else {
-                &PROFILE_MINIMAX_H3_IMAGE
-            }
-        }
-        "sdxl" => sdxl_dialect_profile(model, model_tags).unwrap_or(&PROFILE_SDXL),
-        "qwen-image-2" => {
-            if has_edit || func == "edit" {
-                &PROFILE_QWEN_IMAGE_2_EDIT
-            } else {
-                &PROFILE_QWEN_IMAGE_2
-            }
-        }
-        "ideogram-4-6" => {
-            if has_edit || func == "edit" {
-                &PROFILE_IDEOGRAM_4_6_EDIT
-            } else {
-                &PROFILE_IDEOGRAM_4_6
-            }
-        }
-        "moss-image" => {
-            if has_edit || func == "edit" {
-                &PROFILE_MOSS_IMAGE_EDIT
-            } else {
-                &PROFILE_MOSS_IMAGE
-            }
-        }
-        "fibo-2" => {
-            if has_edit || func == "edit" {
-                &PROFILE_FIBO_2_EDIT
-            } else {
-                &PROFILE_FIBO_2
-            }
-        }
-        "anima" => &PROFILE_ANIMA,
-        "kandinsky-6" => &PROFILE_KANDINSKY_6,
-        "ltx-2.5" | "ltx-2-5" => &PROFILE_LTX_2_5,
-        "hy-nomas" | "steppe-h3-video" => &PROFILE_HY_NOMAS,
-        "p-h3-image" => {
-            if has_edit || func == "edit" {
-                &PROFILE_P_H3_IMAGE_EDIT
-            } else {
-                &PROFILE_P_H3_IMAGE
-            }
-        }
-        "flux-2" | "flux.3-klein" | "flux-3-klein" | "krea-2" | "hidream-o1"
-        | "hunyuan-image-3" => {
-            if has_edit || func == "edit" {
-                &PROFILE_FLUX_2_EDIT
-            } else {
-                &PROFILE_FLUX_2
-            }
-        }
-        _ => {
-            // Allow checkpoint dialect tags to override even if tool string is custom/empty.
-            sdxl_dialect_profile(model, model_tags).unwrap_or(if has_edit {
-                &PROFILE_FLUX_2_EDIT
-            } else {
-                &PROFILE_FLUX_2
-            })
+) -> PromptProfile {
+    let (_, func) = parse_tool_parts(tool);
+    let effective_edit = has_edit || matches!(func.as_str(), "edit" | "retake");
+    if let Some(iface) = iface {
+        let fn_opt = (!func.is_empty()).then_some(func.as_str());
+        if let Some(dialect) = ::api::guides::resolve_profile_from_interface(iface, fn_opt, model_tags) {
+            return PromptProfile::from_manifest(&dialect, effective_edit);
         }
     }
+    if let Some(dialect) = ::api::guides::resolve_profile_for_tool(tool, model_tags) {
+        return PromptProfile::from_manifest(&dialect, effective_edit);
+    }
+    fallback_manifest_profile(effective_edit)
+}
+
+/// Selects the declarative [`PromptProfile`] for `(tool, _model, model_tags, has_edit)` from the
+/// single manifest source (`xs-251`).
+pub(crate) fn profile_for(
+    tool: &str,
+    _model: Option<&str>,
+    model_tags: &[String],
+    has_edit: bool,
+) -> PromptProfile {
+    profile_for_manifest(None, tool, model_tags, has_edit)
 }
 
 /// Extracts all unique `<name>` / `<edit:name>` mention tokens from `text` in order of first appearance.
@@ -850,10 +406,14 @@ pub(crate) fn verify_preserved_mentions(original: &str, rewritten: &str) -> Vec<
     missing
 }
 
-/// Whether `profile_id` expects Cozy `<name>` / `<edit:name>` angle-bracket tokens verbatim in
-/// rewritten prompts (currently only `minimax-h3` and `minimax-h3-edit`).
+/// Whether `profile_id` preserves Cozy `<name>` / `<edit:name>` angle-bracket tokens verbatim in
+/// rewritten prompts so Calcifer's single binder renders each model's exact labels (`xs-253`).
+/// Only visual-traits-only dialects (SDXL / Pony / Illustrious / NoobAI / Anima) expand traits inline.
 pub(crate) fn profile_preserves_angle_mentions(profile_id: &str) -> bool {
-    matches!(profile_id, "minimax-h3" | "minimax-h3-edit")
+    !matches!(
+        profile_id,
+        "sdxl" | "anima" | "dialect-pony" | "dialect-illustrious" | "dialect-noobai"
+    )
 }
 
 /// Restores any omitted Cozy `<name>` / `<edit:name>` / `<slot:name>` tokens into `rewritten`
@@ -962,40 +522,32 @@ const REFERENCE_FAITHFULNESS_RULE: &str = "- Reference faithfulness (mandatory):
 const T2I_FAITHFULNESS_RULE: &str = "- Creative faithfulness: do NOT invent unrequested extra props, subjects, clutter, or unsolicited text labels/captions on specific drafts; DO fill in concrete, individualized visual details when the draft is deliberately open-ended or invites creative design (e.g., \"give them each a unique design\" or a fantastical world).\n";
 
 /// Shared multi-photo same-subject grounding rule injected whenever 2+ reference images are
-/// attached, tailored to the active profile's native reference syntax so VLMs never drop attached
-/// images or split multiple photos of the same person/object into distinct subjects or bogus
-/// attribute transfers.
+/// attached so VLMs never drop attached images or split multiple photos of the same person/object
+/// into distinct subjects or bogus attribute transfers.
 fn same_subject_multi_ref_rule(profile: &PromptProfile, image_ref_count: usize) -> String {
     let n = image_ref_count;
-    if profile.id == "minimax-h3-image-edit" {
-        return format!(
-            "- Multi-photo same-subject check (mandatory): all {n} attached pictures were supplied by the user — visually compare ALL {n} FIRST and respect singular/plural draft intent. You MUST cite EVERY attached picture (NEVER drop `<Picture 2>`, `<Picture 3>`, etc.). If multiple pictures show the SAME person, character, or object (different angles, poses, lighting, or outfits), bind ALL of them together as ONE single subject with brief shared visible identity cues (`The woman with [shared visible features] shown across <Picture 1>, <Picture 2>, and <Picture 3> is <Subject 1>.`) — NEVER split one subject into `<Subject 2>`, `<Subject 3>`, etc., and NEVER fabricate attribute transfers between photos of the same subject. When multiple photos of the same subject show different outfits and the draft does not request a specific photo's outfit, do NOT blindly lock onto one arbitrary photo's conflicting incidental clothing or invent an unrequested outfit — keep clothing minimal/consistent with the request and stay focused on what the user asked for. Only introduce `<Subject 2>`, `<Subject 3>`, ... for genuinely different entities, and NEVER emit an unbound `<Subject N>` without explicitly binding it to its `<Picture M>`(s) in stage 1.\n"
-        );
-    }
-    match profile.reference_style {
-        ReferenceStyle::PictureNumbered => format!(
-            "- Multi-photo same-subject check (mandatory): all {n} attached pictures were supplied by the user — visually compare ALL {n} FIRST and respect singular/plural draft intent. You MUST cite EVERY attached picture (NEVER drop `<Picture 2>`, `<Picture 3>`, etc.). If multiple pictures show the SAME person, character, or object (different angles, poses, lighting, or outfits), cite ALL of them together as ONE single subject for their facial identity, hair, and body proportions (e.g., `the woman shown across <Picture 1>, <Picture 2>, and <Picture 3>`) — NEVER drop attached pictures, NEVER split one subject into multiple people/objects, and NEVER fabricate attribute transfers between photos of the same subject. When multiple photos of the same subject show different outfits and the draft does not request a specific photo's outfit, do NOT blindly lock onto one arbitrary photo's conflicting incidental clothing or invent an unrequested outfit — keep clothing minimal/consistent with the request and stay focused on what the user asked for. Only treat pictures as separate entities when they genuinely depict different people, objects, or settings.\n"
-        ),
-        ReferenceStyle::ImageNumbered => format!(
-            "- Multi-photo same-subject check (mandatory): all {n} attached images were supplied by the user — visually compare ALL {n} FIRST and respect singular/plural draft intent. You MUST cite EVERY attached image (NEVER drop `<image2>`, `<image3>`, etc.). If multiple images show the SAME person, character, or object (different angles, poses, lighting, or outfits), cite ALL of them together as ONE single subject for their facial identity, hair, and body proportions (e.g., `Place the woman from <image1>, <image2>, and <image3> into...`) — NEVER drop attached images, NEVER split one subject into multiple people/objects, and NEVER fabricate attribute transfers between photos of the same subject. When multiple photos of the same subject show different outfits and the draft does not request a specific photo's outfit, do NOT blindly lock onto one arbitrary photo's conflicting incidental clothing or invent an unrequested outfit — keep clothing minimal/consistent with the request and stay focused on what the user asked for. Only treat images as separate entities when they genuinely depict different people, objects, or settings.\n"
-        ),
-        ReferenceStyle::ImageUnderscoreNumbered => format!(
-            "- Multi-photo same-subject check (mandatory): all {n} attached images were supplied by the user — visually compare ALL {n} FIRST and respect singular/plural draft intent. You MUST cite EVERY attached image (NEVER drop `<image_2>`, `<image_3>`, etc.). If multiple images show the SAME person, character, or object (different angles, poses, lighting, or outfits), cite ALL of them together as ONE single subject for their facial identity, hair, and body proportions (e.g., `the woman shown across <image_1>, <image_2>, and <image_3>`) — NEVER drop attached images, NEVER split one subject into multiple people/objects, and NEVER fabricate attribute transfers between photos of the same subject. When multiple photos of the same subject show different outfits and the draft does not request a specific photo's outfit, do NOT blindly lock onto one arbitrary photo's conflicting incidental clothing or invent an unrequested outfit — keep clothing minimal/consistent with the request and stay focused on what the user asked for. Only treat images as separate entities when they genuinely depict different people, objects, or settings.\n"
-        ),
-        ReferenceStyle::NaturalPositional => format!(
-            "- Multi-photo same-subject check (mandatory): all {n} attached images were supplied by the user — visually compare ALL {n} FIRST and respect singular/plural draft intent. You MUST cite EVERY attached image (NEVER drop `image 2`, `image 3`, etc.). If multiple images show the SAME person, character, or object (different angles, poses, lighting, or outfits), cite ALL of them together as ONE single subject for their facial identity, hair, and body proportions (e.g., `the woman shown across images 1, 2, and 3`) — NEVER drop attached images, NEVER split one subject into multiple people/objects, and NEVER fabricate attribute transfers between photos of the same subject. When multiple photos of the same subject show different outfits and the draft does not request a specific photo's outfit, do NOT blindly lock onto one arbitrary photo's conflicting incidental clothing or invent an unrequested outfit — keep clothing minimal/consistent with the request and stay focused on what the user asked for. Only treat images as separate entities when they genuinely depict different people, objects, or settings.\n"
-        ),
-        ReferenceStyle::CozyMentions => format!(
-            "- Multi-photo same-subject check (mandatory): all {n} attached reference images were supplied by the user — visually compare ALL {n} FIRST and respect singular/plural draft intent. If multiple reference tokens show the SAME person, character, or object (different angles, poses, lighting, or outfits), group ALL of those tokens together as ONE single subject for their facial identity, hair, and body proportions (still preserving every token verbatim) — NEVER drop any token, NEVER split one subject into multiple people/objects, and NEVER fabricate `attribute_transfer` entries between photos of the same subject. When multiple photos of the same subject show different outfits and the draft does not request a specific photo's outfit, do NOT blindly lock onto one arbitrary photo's conflicting incidental clothing.\n"
-        ),
-        ReferenceStyle::VisualTraitsOnly => format!(
+    if profile.visual_traits_only {
+        format!(
             "- Multi-photo same-subject check (mandatory): all {n} attached reference images were supplied by the user — visually compare ALL {n} FIRST and respect singular/plural draft intent. If multiple images show the SAME person, character, or object (different angles, poses, lighting, or outfits), synthesize their shared facial identity, hair, and body proportions into ONE single subject (e.g., `1girl`, not `3girls`) — NEVER duplicate the subject into multiple people/objects or blindly lock onto one arbitrary photo's conflicting incidental clothing.\n"
-        ),
+        )
+    } else {
+        format!(
+            "- Multi-photo same-subject check (mandatory): all {n} attached reference images were supplied by the user — visually compare ALL {n} FIRST and respect singular/plural draft intent. If multiple reference tokens show the SAME person, character, or object (different angles, poses, lighting, or outfits), group ALL of those tokens together as ONE single subject for their facial identity, hair, and body proportions (still preserving every `<name>` / `<edit:name>` token verbatim so Cozy renders the target model's native labels) — NEVER drop any token, NEVER split one subject into multiple people/objects, and NEVER fabricate attribute transfers between photos of the same subject. When multiple photos of the same subject show different outfits and the draft does not request a specific photo's outfit, do NOT blindly lock onto one arbitrary photo's conflicting incidental clothing.\n"
+        )
     }
 }
 
 /// Assembles the `(system_prompt, user_prompt, profile)` tuple for a [`RewriteRequest`].
-pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static PromptProfile) {
+pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, PromptProfile) {
+    build_messages_for_manifest(None, req)
+}
+
+/// Assembles `(system_prompt, user_prompt, profile)` reading prompting rules directly from `iface`
+/// (a release card's `cozy.package/1` manifest) when provided, else from embedded manifests (`xs-251`).
+pub(crate) fn build_messages_for_manifest(
+    iface: Option<&::api::interface::Interface>,
+    req: &RewriteRequest,
+) -> (String, String, PromptProfile) {
     let original_tokens = extract_mention_tokens(&req.prompt);
     let is_ref_or_edit =
         |role: &str| role.eq_ignore_ascii_case("reference") || role.eq_ignore_ascii_case("edit");
@@ -1056,9 +608,9 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
             pkg.as_str(),
             "fibo-2" | "ideogram-4-6" | "qwen-image-2" | "minimax-h3-image"
         ) && has_image_refs);
-    let profile = profile_for(
+    let profile = profile_for_manifest(
+        iface,
         &req.tool,
-        req.model.as_deref(),
         &effective_tags,
         effective_edit,
     );
@@ -1068,8 +620,8 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         req.expert.as_ref(),
     );
 
-    // 1. Authoritative mode-specific model guide (T2I vs Edit), followed by optional TensorHub notes.
-    let mut system = String::from(profile.rules);
+    // 1. Authoritative mode-specific model guide from package manifest, followed by optional TensorHub notes.
+    let mut system = profile.rules.clone();
     if let Some(rules) = expert_prompting
         .and_then(|p| p.rules.as_deref())
         .map(str::trim)
@@ -1101,7 +653,7 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         }
     }
 
-    match (profile.id, is_photoreal) {
+    match (profile.id.as_str(), is_photoreal) {
         ("dialect-pony", true) => system.push_str(
             "\n\nCHECKPOINT VARIANT (Photoreal Pony):\n\
              Begin with `score_9, score_8_up, score_7_up`, OMIT `source_anime`, `source_cartoon`, and `source_pony`, and pair concise tags with concrete photographic lighting, natural skin texture, and camera lens cues within ~55-65 CLIP tokens.",
@@ -1117,14 +669,16 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         _ => {}
     }
 
-    if pkg == "minimax-h3" {
-        if has_refs {
+    if has_refs {
+        if let Some(ref_tpl) = profile.ref_template.as_deref() {
             system.push_str("\n\n");
-            system.push_str(MINIMAX_H3_REF_TEMPLATE);
-        } else if !profile.edit_mode {
-            system.push_str("\n\n");
-            system.push_str(MINIMAX_H3_T2VA_TEMPLATE);
+            system.push_str(ref_tpl);
         }
+    } else if !profile.edit_mode
+        && let Some(t2v_tpl) = profile.t2v_template.as_deref()
+    {
+        system.push_str("\n\n");
+        system.push_str(t2v_tpl);
     }
 
     // 2. Mode, target field, and aspect ratio.
@@ -1156,58 +710,48 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         system.push_str(&format!("\nASPECT RATIO: {ratio}."));
     }
 
-    // 3. Referenced project assets (with positional numbering matching `cozy-runtime`).
+    // 3. Referenced project assets (with `<edit:...>` promoted to front to match Calcifer's binder).
     let mut image_ref_count = 0usize;
     if !req.mentions.is_empty() {
         system.push_str("\n\nREFERENCED PROJECT ASSETS:\n");
-        if profile.reference_style.preserves_angle_mentions() {
-            image_ref_count = ordered_image_refs(&req.mentions).len();
-            for m in &req.mentions {
-                let tok = format_mention_token(m);
+        let image_refs = ordered_image_refs(&req.mentions);
+        image_ref_count = image_refs.len();
+        for (idx, m) in image_refs.iter().enumerate() {
+            let tok = format_mention_token(m);
+            if profile.preserves_angle_mentions() {
                 push_mention_line(&mut system, &tok, None, m);
-            }
-        } else {
-            let image_refs = ordered_image_refs(&req.mentions);
-            image_ref_count = image_refs.len();
-            for (idx, m) in image_refs.iter().enumerate() {
-                let tok = format_mention_token(m);
-                let label = match profile.reference_style {
-                    ReferenceStyle::PictureNumbered => format!("<Picture {}>", idx + 1),
-                    ReferenceStyle::ImageNumbered if image_refs.len() == 1 => {
-                        "the input image".to_owned()
-                    }
-                    ReferenceStyle::ImageNumbered => format!("<image{}>", idx + 1),
-                    ReferenceStyle::ImageUnderscoreNumbered if image_refs.len() == 1 => {
-                        "the input image".to_owned()
-                    }
-                    ReferenceStyle::ImageUnderscoreNumbered => format!("<image_{}>", idx + 1),
-                    _ => format!("Image {}", idx + 1),
-                };
+            } else {
+                let label = format!("Image {}", idx + 1);
                 push_mention_line(&mut system, &label, Some(&tok), m);
             }
-            for m in req
-                .mentions
-                .iter()
-                .filter(|m| !is_positional_image_mention(m))
-            {
-                let tok = format_mention_token(m);
-                push_mention_line(&mut system, &tok, None, m);
-            }
+        }
+        for m in req
+            .mentions
+            .iter()
+            .filter(|m| !is_positional_image_mention(m))
+        {
+            let tok = format_mention_token(m);
+            push_mention_line(&mut system, &tok, None, m);
         }
     }
     if image_ref_count == 0 && has_image_refs {
         image_ref_count = token_image_ref_count;
     }
 
-    // 4. Hard reference & output-format rules.
+    // 4. Hard reference & output-format rules (xs-253: rewriter keeps `<name>` mentions so
+    //    Calcifer's single binder renders each package's native labels).
     system.push_str("\nHARD RULES:\n");
-    if profile.reference_style.preserves_angle_mentions() {
+    if profile.preserves_angle_mentions() {
         if !original_tokens.is_empty() {
             system.push_str(&format!(
                 "- You MUST preserve EVERY one of these mention tokens verbatim (exact spelling, brackets, and any `edit:` or slot prefix): {}.\n\
                  - Do NOT rename, remove, split, or invent any new `<...>` mention tokens.\n",
                 original_tokens.join(", ")
             ));
+        } else if profile.id == "kandinsky-6" {
+            system.push_str(
+                "- Do NOT emit `<...>` mention tokens (ONLY official `<S>spoken words<E>` speech tags are allowed for spoken dialogue).\n",
+            );
         } else {
             system.push_str("- Do NOT invent any `<...>` mention tokens.\n");
         }
@@ -1218,58 +762,14 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
                 original_tokens.join(", ")
             ));
         }
-        let allows_native_angle_tags = has_image_refs
-            && (profile.reference_style == ReferenceStyle::PictureNumbered
-                || (matches!(
-                    profile.reference_style,
-                    ReferenceStyle::ImageNumbered | ReferenceStyle::ImageUnderscoreNumbered
-                ) && image_ref_count >= 2));
-        if profile.id == "kandinsky-6" {
-            system.push_str(
-                "- Do NOT emit `<...>` mention tokens (ONLY official `<S>spoken words<E>` speech tags are allowed for spoken dialogue).\n",
-            );
-        } else if !allows_native_angle_tags {
-            if original_tokens.is_empty() {
-                system.push_str("- Do NOT emit any `<...>` angle-bracket mention tokens.\n");
-            } else if matches!(
-                profile.reference_style,
-                ReferenceStyle::NaturalPositional | ReferenceStyle::VisualTraitsOnly
-            ) {
-                system.push_str(
-                    "- Do NOT emit `<image1>`, `<Picture 1>`, or any `<...>` angle-bracket tags.\n",
-                );
-            }
-        }
         if has_image_refs {
-            let ref_rule = match profile.reference_style {
-                ReferenceStyle::PictureNumbered => {
-                    "- Refer to attached images strictly as `<Picture 1>`, `<Picture 2>`, ... in the order listed above (never raw Cozy `<name>` / `<edit:name>` tokens).\n"
-                }
-                ReferenceStyle::ImageNumbered if image_ref_count >= 2 => {
-                    "- Multiple images are attached: refer to them strictly as `<image1>`, `<image2>`, ... (never 'image 1', 'the first image', or raw Cozy `<name>` / `<edit:name>` tokens).\n"
-                }
-                ReferenceStyle::ImageNumbered => {
-                    "- A single image is attached: refer to it naturally as `the image` or `the input image` with NO `<image1>` tags (and never raw Cozy `<name>` / `<edit:name>` tokens).\n"
-                }
-                ReferenceStyle::ImageUnderscoreNumbered if image_ref_count >= 2 => {
-                    "- Multiple images are attached: refer to them strictly as `<image_1>`, `<image_2>`, ... (never '<image1>', 'image 1', or raw Cozy `<name>` / `<edit:name>` tokens).\n"
-                }
-                ReferenceStyle::ImageUnderscoreNumbered => {
-                    "- A single image is attached: refer to it naturally as `the image` or `the input image` with NO `<image_1>` tags (and never raw Cozy `<name>` / `<edit:name>` tokens).\n"
-                }
-                ReferenceStyle::NaturalPositional => {
-                    "- Refer to attached images naturally by order ('image 1', 'image 2', or subject description) and concrete visual traits.\n"
-                }
-                ReferenceStyle::VisualTraitsOnly => {
-                    "- Translate each referenced subject's appearance directly into concrete visual traits/tags using the provided images and descriptions.\n"
-                }
-                ReferenceStyle::CozyMentions => "",
-            };
-            system.push_str(ref_rule);
+            system.push_str(
+                "- Translate each referenced subject's appearance directly into concrete visual traits/tags using the provided images and descriptions.\n",
+            );
         }
     }
     if image_ref_count >= 2 {
-        system.push_str(&same_subject_multi_ref_rule(profile, image_ref_count));
+        system.push_str(&same_subject_multi_ref_rule(&profile, image_ref_count));
     }
     if has_image_refs {
         system.push_str(REFERENCE_FAITHFULNESS_RULE);
@@ -1286,27 +786,14 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
     }
 
     if req.supports_negative && !profile.json_output {
-        match profile.reference_style {
-            ReferenceStyle::CozyMentions if !original_tokens.is_empty() => system.push_str(
+        if profile.preserves_angle_mentions() && !original_tokens.is_empty() {
+            system.push_str(
                 "- Keep ALL `<...>` mention tokens strictly inside `POSITIVE:` (NEVER place `<...>` tokens inside `NEGATIVE:`).\n",
-            ),
-            ReferenceStyle::PictureNumbered if has_image_refs => system.push_str(
-                "- Keep native `<Picture 1>`, `<Picture 2>`, ..., and `<Subject 1>`, `<Subject 2>`, ... tags strictly inside the `POSITIVE:` section (NEVER emit raw Cozy `<name>` / `<edit:name>` tokens, and NEVER place any `<...>` tags inside `NEGATIVE:`).\n",
-            ),
-            ReferenceStyle::ImageNumbered if has_image_refs && image_ref_count >= 2 => {
-                system.push_str(
-                    "- Keep native `<image1>`, `<image2>`, ... tags strictly inside the `POSITIVE:` section (NEVER emit raw Cozy `<name>` / `<edit:name>` tokens, and NEVER place any `<...>` tags inside `NEGATIVE:`).\n",
-                );
-            }
-            ReferenceStyle::ImageUnderscoreNumbered if has_image_refs && image_ref_count >= 2 => {
-                system.push_str(
-                    "- Keep native `<image_1>`, `<image_2>`, ... tags strictly inside the `POSITIVE:` section (NEVER emit raw Cozy `<name>` / `<edit:name>` tokens, and NEVER place any `<...>` tags inside `NEGATIVE:`).\n",
-                );
-            }
-            _ if !original_tokens.is_empty() => system.push_str(
+            );
+        } else if !original_tokens.is_empty() {
+            system.push_str(
                 "- NEVER place `<...>` mention tokens inside `POSITIVE:` or `NEGATIVE:`.\n",
-            ),
-            _ => {}
+            );
         }
         system.push_str(
             "\nOUTPUT FORMAT (POSITIVE + NEGATIVE SPLIT):\n\
@@ -1321,6 +808,7 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         );
         let default_neg = expert_prompting
             .and_then(|p| p.default_negative_prompt.as_deref())
+            .or(profile.default_negative_prompt.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty());
         if let Some(neg) = default_neg {
@@ -1330,7 +818,7 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         } else {
             system.push_str(&format!(
                 "- NEGATIVE guidance: {}\n",
-                negative_prompt_guidance(profile.id, &pkg, is_photoreal)
+                negative_prompt_guidance(&profile.id, &pkg, is_photoreal)
             ));
         }
         system.push_str(
@@ -2315,8 +1803,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn profile_selection_covers_all_sdxl_dialects_and_base() {
-        // Pony via tag and via model name
+    fn profile_selection_covers_all_sdxl_dialects_via_explicit_tags() {
+        // Explicit `dialect:*` / `dialect-*` tags select SDXL dialects without slug heuristics (xs-251).
         assert_eq!(
             profile_for("sdxl/image", None, &["dialect-pony".into()], false).id,
             "dialect-pony"
@@ -2326,35 +1814,68 @@ mod tests {
             "dialect-pony"
         );
         assert_eq!(
-            profile_for("sdxl/image", Some("pony-diffusion-v6-xl"), &[], false).id,
-            "dialect-pony"
-        );
-
-        // Illustrious via tag and via model name
-        assert_eq!(
             profile_for("sdxl/image", None, &["dialect-illustrious".into()], false).id,
             "dialect-illustrious"
         );
         assert_eq!(
-            profile_for("sdxl/image", Some("waiNSFWIllustrious_v140"), &[], false).id,
-            "dialect-illustrious"
-        );
-
-        // NoobAI via tag and via model name
-        assert_eq!(
-            profile_for("sdxl/image", None, &["dialect-noobai".into()], false).id,
+            profile_for("sdxl/image", None, &["dialect:noobai".into()], false).id,
             "dialect-noobai"
         );
-        assert_eq!(
-            profile_for("sdxl/image", Some("noobai-xl-vpred-1.0"), &[], false).id,
-            "dialect-noobai"
-        );
-
-        // Photoreal / base SDXL default
+        // Untagged checkpoints resolve to base SDXL (no fragile slug guessing).
         assert_eq!(
             profile_for("sdxl/image", Some("juggernaut-xl-v9"), &[], false).id,
             "sdxl"
         );
+        assert_eq!(
+            profile_for("sdxl/image", Some("pony-diffusion-v6-xl"), &[], false).id,
+            "sdxl"
+        );
+    }
+
+    #[test]
+    fn profile_selection_reads_updated_manifest_prompting_with_sampling_settings() {
+        let doc = serde_json::json!({
+            "format": "cozy.package/1",
+            "package": "_/custom-model",
+            "release": "0.1.0",
+            "family": "flux2",
+            "functions": [{
+                "name": "generate",
+                "fields": [],
+                "prompting": "image"
+            }],
+            "prompting": {
+                "image": {
+                    "default": {
+                        "id": "custom-model",
+                        "label": "Custom Model",
+                        "dialect": "natural",
+                        "rules": "PATCHED MANIFEST RULE v2",
+                        "edit_rules": "PATCHED EDIT RULE v2",
+                        "output": "text",
+                        "rewriter": {
+                            "temperature": 0.42,
+                            "max_tokens": 900,
+                            "top_p": 0.85,
+                            "top_k": 32,
+                            "thinking": true
+                        }
+                    }
+                }
+            }
+        });
+        let iface = ::api::interface::Interface::parse(&doc).unwrap();
+        let prof = profile_for_manifest(Some(&iface), "_/custom-model/generate", &[], false);
+        assert_eq!(prof.id, "custom-model");
+        assert_eq!(prof.rules, "PATCHED MANIFEST RULE v2");
+        assert_eq!(prof.top_p, Some(0.85));
+        assert_eq!(prof.top_k, Some(32));
+        assert_eq!(prof.thinking, Some(true));
+        assert_eq!(prof.max_tokens, 900);
+
+        let edit_prof = profile_for_manifest(Some(&iface), "_/custom-model/generate", &[], true);
+        assert_eq!(edit_prof.rules, "PATCHED EDIT RULE v2");
+        assert!(edit_prof.edit_mode);
     }
 
     #[test]
@@ -2544,25 +2065,12 @@ mod tests {
             let tags: Vec<String> = raw_tags.iter().map(|t| (*t).to_owned()).collect();
             let pinned = format!("{slug}@0.1.0");
 
-            // 1. Bare slug with empty tags (cold cache / offline fallback)
-            assert_eq!(
-                profile_for("sdxl/image", Some(slug), &[], false).id,
-                expected,
-                "bare slug mismatch for {slug}"
-            );
-            // 2. Release-pinned slug with empty tags (as stored on box `models`)
-            assert_eq!(
-                profile_for("sdxl/image", Some(&pinned), &[], false).id,
-                expected,
-                "pinned slug mismatch for {pinned}"
-            );
-            // 3. Production TensorHub tags alone (even without slug)
+            // Explicit `dialect-*` / TensorHub tags drive dialect selection (xs-251).
             assert_eq!(
                 profile_for("sdxl/image", None, &tags, false).id,
                 expected,
                 "TensorHub tags mismatch for {slug}"
             );
-            // 4. Both pinned slug and production TensorHub tags together
             assert_eq!(
                 profile_for("sdxl/image", Some(&pinned), &tags, false).id,
                 expected,
@@ -2573,7 +2081,7 @@ mod tests {
 
     #[test]
     fn profile_selection_respects_explicit_dialect_tag_precedence_and_avoids_false_positives() {
-        // Explicit `dialect-*` tags override conflicting slug heuristics and general tags.
+        // Explicit `dialect-*` tags drive SDXL dialect selection with zero slug heuristics.
         assert_eq!(
             profile_for(
                 "sdxl/image",
@@ -2604,28 +2112,6 @@ mod tests {
             .id,
             "dialect-noobai"
         );
-
-        // Illustrious-derived NoobAI checkpoints prefer `dialect-noobai` over `dialect-illustrious`.
-        assert_eq!(
-            profile_for(
-                "sdxl/image",
-                None,
-                &["illustrious".into(), "noobai".into()],
-                false
-            )
-            .id,
-            "dialect-noobai"
-        );
-        assert_eq!(
-            profile_for("sdxl/image", Some("org/noobai-illustrious-xl"), &[], false).id,
-            "dialect-noobai"
-        );
-        assert_eq!(
-            profile_for("sdxl/image", None, &["ponyxl".into()], false).id,
-            "dialect-pony"
-        );
-
-        // Innocent words containing `pony` (e.g. `ponytail`) never false-match Pony dialect.
         assert_eq!(
             profile_for(
                 "sdxl/image",
@@ -2635,15 +2121,6 @@ mod tests {
             )
             .id,
             "sdxl"
-        );
-        // CamelCase Pony checkpoints still match on word boundaries.
-        assert_eq!(
-            profile_for("sdxl/image", Some("ponyDiffusionV6XL"), &[], false).id,
-            "dialect-pony"
-        );
-        assert_eq!(
-            profile_for("sdxl/image", Some("cyberrealisticPony"), &[], false).id,
-            "dialect-pony"
         );
     }
 
@@ -2838,8 +2315,8 @@ mod tests {
         assert!(!supports_negative_fallback("minimax-h3/generate"));
 
         let sdxl = profile_for("sdxl/image", None, &[], false);
-        assert_eq!(max_tokens_for(sdxl, false), sdxl.max_tokens);
-        assert_eq!(max_tokens_for(sdxl, true), sdxl.max_tokens + 128);
+        assert_eq!(max_tokens_for(&sdxl, false), sdxl.max_tokens);
+        assert_eq!(max_tokens_for(&sdxl, true), sdxl.max_tokens + 128);
     }
 
     #[test]
@@ -3010,59 +2487,41 @@ mod tests {
             supports_negative: false,
         };
         let (sys_h3, _, prof_h3) = build_messages(&h3_req);
-        assert!(prof_h3.reference_style.preserves_angle_mentions());
-        assert!(profile_preserves_angle_mentions(prof_h3.id));
+        assert!(prof_h3.preserves_angle_mentions());
+        assert!(profile_preserves_angle_mentions(&prof_h3.id));
         assert!(sys_h3.contains("You MUST preserve EVERY one of these mention tokens verbatim"));
-        assert!(sys_h3.contains("- <alice> (kind=image, role=reference"));
         assert!(sys_h3.contains("- <edit:cafe> (kind=image, role=edit"));
+        assert!(sys_h3.contains("- <alice> (kind=image, role=reference"));
 
-        // 2. Qwen-Image 2.1: multi-image promotes `<edit:cafe>` to `<image1>` and `<alice>` to `<image2>`;
-        //    single-image uses natural `the input image` without `<image1>` tags.
+        // 2. Qwen-Image 2.1: keeps `<name>` / `<edit:name>` mentions verbatim so Calcifer's
+        //    single binder path renders `<image1>`, `<image2>` (xs-253).
         let qwen_req = RewriteRequest {
             tool: "qwen-image-2/image".into(),
             ..h3_req.clone()
         };
         let (sys_qwen, _, prof_qwen) = build_messages(&qwen_req);
         assert_eq!(prof_qwen.id, "qwen-image-2-edit");
-        assert_eq!(prof_qwen.reference_style, ReferenceStyle::ImageNumbered);
-        assert!(!profile_preserves_angle_mentions(prof_qwen.id));
-        let img1_pos = sys_qwen
-            .find("- <image1> (<edit:cafe>")
-            .expect("edit promoted to <image1>");
-        let img2_pos = sys_qwen
-            .find("- <image2> (<alice>")
-            .expect("ref placed at <image2>");
-        assert!(img1_pos < img2_pos);
-        assert!(sys_qwen.contains("Do NOT include raw Cozy box tokens"));
-        assert!(sys_qwen.contains(
-            "Multiple images are attached: refer to them strictly as `<image1>`, `<image2>`"
-        ));
+        assert!(prof_qwen.preserves_angle_mentions());
+        let edit_pos = sys_qwen
+            .find("- <edit:cafe>")
+            .expect("edit promoted to first asset");
+        let ref_pos = sys_qwen
+            .find("- <alice>")
+            .expect("ref placed second");
+        assert!(edit_pos < ref_pos);
+        assert!(sys_qwen.contains("You MUST preserve EVERY one of these mention tokens verbatim"));
 
-        let qwen_single_req = RewriteRequest {
-            tool: "qwen-image-2/image".into(),
-            prompt: "Change <edit:cafe>'s lighting to warm twilight".into(),
-            mentions: vec![base_mentions[1].clone()],
-            ..h3_req.clone()
-        };
-        let (sys_qwen_single, _, prof_qwen_single) = build_messages(&qwen_single_req);
-        assert_eq!(prof_qwen_single.id, "qwen-image-2-edit");
-        assert!(sys_qwen_single.contains("- the input image (<edit:cafe>"));
-        assert!(sys_qwen_single.contains(
-            "A single image is attached: refer to it naturally as `the image` or `the input image` with NO `<image1>` tags"
-        ));
-
-        // 3. MiniMax-H3-Image: promotes `<edit:cafe>` to `<Picture 1>` and `<alice>` to `<Picture 2>`
-        //    using the official `<Picture N>` / `<Subject N>` template.
+        // 3. MiniMax-H3-Image: keeps `<name>` / `<edit:name>` mentions verbatim so Calcifer's
+        //    single binder path renders `<Picture 1>`, `<Picture 2>` (xs-253).
         let h3_img_req = RewriteRequest {
             tool: "minimax-h3-image/generate".into(),
             ..h3_req.clone()
         };
         let (sys_h3_img, _, prof_h3_img) = build_messages(&h3_img_req);
         assert_eq!(prof_h3_img.id, "minimax-h3-image-edit");
-        assert_eq!(prof_h3_img.reference_style, ReferenceStyle::PictureNumbered);
-        assert!(sys_h3_img.contains("- <Picture 1> (<edit:cafe>"));
-        assert!(sys_h3_img.contains("- <Picture 2> (<alice>"));
-        assert!(sys_h3_img.contains("`<Picture 1>`, `<Picture 2>`"));
+        assert!(prof_h3_img.preserves_angle_mentions());
+        assert!(sys_h3_img.contains("- <edit:cafe>"));
+        assert!(sys_h3_img.contains("- <alice>"));
         assert!(sys_h3_img.contains("<Subject 1>"));
         assert!(sys_h3_img.contains("The target image shows"));
 
@@ -3073,11 +2532,12 @@ mod tests {
             ..h3_req
         };
         let (sys_sdxl, _, prof_sdxl) = build_messages(&sdxl_req);
-        assert_eq!(prof_sdxl.reference_style, ReferenceStyle::VisualTraitsOnly);
+        assert!(prof_sdxl.visual_traits_only);
+        assert!(!prof_sdxl.preserves_angle_mentions());
         assert!(sys_sdxl.contains("Translate each referenced subject's appearance directly"));
         assert!(sys_sdxl.contains("NEVER place `<...>` mention tokens inside `POSITIVE:` or `NEGATIVE:`"));
 
-        // 5. `restore_missing_mentions` restores omitted tokens cleanly for native-bracket profiles.
+        // 5. `restore_missing_mentions` restores omitted tokens cleanly for angle-mention profiles.
         let (restored, missing) =
             restore_missing_mentions("Follow <alice> inside <edit:cafe>", "Slow dolly in across the courtyard.");
         assert_eq!(missing, vec!["<alice>".to_owned(), "<edit:cafe>".to_owned()]);
@@ -3090,8 +2550,8 @@ mod tests {
         assert!(none_missing.is_empty());
         assert_eq!(kept, "[Shot 1] <alice> walks forward.");
 
-        // 6. Non-image mentions (`video`, `unknown`) never consume `Image 1` / `Picture 1` numbers,
-        //    and same-asset `<alice>` + `<edit:alice>` collapses into ONE edit entry promoted to Image 1.
+        // 6. Non-image mentions (`video`, `unknown`) stay listed after promoted image refs,
+        //    and same-asset `<alice>` + `<edit:alice>` collapses into ONE edit entry promoted first.
         let mixed_kinds_req = RewriteRequest {
             tool: "ideogram-4-6/image".into(),
             model: None,
@@ -3141,11 +2601,13 @@ mod tests {
             supports_negative: false,
         };
         let (sys_mixed_kinds, _, _) = build_messages(&mixed_kinds_req);
-        assert!(sys_mixed_kinds.contains("- Image 1 (<edit:alice>, kind=image, role=edit"));
-        assert!(sys_mixed_kinds.contains("- Image 2 (<coast>, kind=image, role=reference"));
-        assert!(!sys_mixed_kinds.contains("Image 3"));
-        assert!(!sys_mixed_kinds.contains("Image 1 (<clip>"));
-        assert!(!sys_mixed_kinds.contains("Image 1 (<uncreated>"));
+        let alice_pos = sys_mixed_kinds
+            .find("- <edit:alice> (kind=image, role=edit")
+            .expect("edit alice promoted first");
+        let coast_pos = sys_mixed_kinds
+            .find("- <coast> (kind=image, role=reference")
+            .expect("coast listed second");
+        assert!(alice_pos < coast_pos);
         assert!(sys_mixed_kinds.contains("- <clip> (kind=video, role=reference)"));
         assert!(sys_mixed_kinds.contains("- <uncreated> (kind=unknown, role=reference)"));
     }

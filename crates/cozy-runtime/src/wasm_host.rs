@@ -60,8 +60,10 @@ pub const MAX_LOG_BYTES: usize = 16 * 1024;
 pub const MAX_PROGRESS_STR_BYTES: usize = 4 * 1024;
 /// Polling cadence for the cooperative cancellation / deadline epoch watchdog.
 pub const EPOCH_POLL_INTERVAL_MS: u64 = 10;
-/// Canonical WIT package version implemented by this host.
-pub const WIT_CONTRACT_VERSION: &str = "cozy:package@0.1.0";
+/// Canonical WIT host world version implemented by this host (`cozy.package/1`, `xs-247`).
+pub const WIT_CONTRACT_VERSION: &str = "cozy:package/host@0.1.0";
+/// Maximum byte length of a single guest preview frame emitted via `report-preview` (8 MiB).
+pub const MAX_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
 /// Canonical WIT workflow world version implemented by this host (`WORKFLOWS_V1`).
 pub const WIT_WORKFLOW_CONTRACT_VERSION: &str = "cozy:workflow/runtime@0.1.0";
 /// Canonical WIT media interface version implemented by this host.
@@ -159,7 +161,7 @@ impl WasmError {
     }
 }
 
-/// Live events emitted by a guest plugin via `report-progress` and `log`.
+/// Live events emitted by a guest plugin via `report-progress`, `log`, and `report-preview`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WasmHostEvent {
     Progress {
@@ -171,6 +173,22 @@ pub enum WasmHostEvent {
         level: &'static str,
         msg: String,
     },
+    Preview {
+        mime: String,
+        bytes: Vec<u8>,
+    },
+}
+
+/// Inspected Component Model imports and exports of a `.wasm` binary (`cozy:package/host@0.1.0`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComponentWorldInfo {
+    pub imports: Vec<String>,
+    pub exports: Vec<String>,
+    pub imports_cozy_host: bool,
+    pub imports_cozy_media: bool,
+    pub exports_invoke: bool,
+    pub exports_describe: bool,
+    pub disallowed_imports: Vec<String>,
 }
 
 /// Host sink receiving progress and log events during a Wasm invocation.
@@ -184,17 +202,20 @@ impl EventSink for NullEventSink {
     fn on_event(&mut self, _event: WasmHostEvent) {}
 }
 
-/// Host callback implementing `cozy:package/host.call-builtin`.
+/// Host callback implementing `cozy:package/host@0.1.0.call`.
 pub trait BuiltinCaller: Send {
-    fn call_builtin(&mut self, target: &str, request_json: &str) -> Result<String, String>;
+    fn call_builtin(&mut self, function: &str, request_json: &str) -> Result<String, String>;
 }
 
-/// Default built-in caller refusing calls when no Engine/broker callback is attached.
+/// Canonical alias for [`BuiltinCaller`] matching the `cozy:package/host@0.1.0` `call` verb.
+pub use BuiltinCaller as PackageCaller;
+
+/// Default caller refusing `call` when no Engine/broker callback is attached.
 pub struct UnavailableBuiltinCaller;
 impl BuiltinCaller for UnavailableBuiltinCaller {
-    fn call_builtin(&mut self, target: &str, _request_json: &str) -> Result<String, String> {
+    fn call_builtin(&mut self, function: &str, _request_json: &str) -> Result<String, String> {
         Err(format!(
-            "builtin_unavailable: call-builtin({target:?}) requires an attached Engine/Strassen dispatcher"
+            "builtin_unavailable: call({function:?}) requires an attached Engine/Strassen dispatcher"
         ))
     }
 }
@@ -1074,18 +1095,37 @@ mod runtime {
             self.sink.on_event(WasmHostEvent::Log { level, msg });
         }
 
-        fn call_builtin(&mut self, target: String, request_json: String) -> Result<String, String> {
-            if target.trim().is_empty() {
-                return Err("call-builtin target must not be empty".into());
+        fn call(&mut self, function: String, request_json: String) -> Result<String, String> {
+            if function.trim().is_empty() {
+                return Err("call function must not be empty".into());
             }
             if self.builtin_calls >= self.max_builtin_calls {
                 return Err(format!(
-                    "builtin_call_limit_exceeded: invocation exceeded max {} call-builtin calls",
+                    "builtin_call_limit_exceeded: invocation exceeded max {} call sub-calls",
                     self.max_builtin_calls
                 ));
             }
             self.builtin_calls += 1;
-            self.builtins.call_builtin(target.trim(), &request_json)
+            self.builtins.call_builtin(function.trim(), &request_json)
+        }
+
+        fn report_preview(&mut self, mime: String, bytes: Vec<u8>) -> Result<(), String> {
+            let _ = validate_mime(&mime)?;
+            if bytes.is_empty() {
+                return Err("report-preview bytes must not be empty".into());
+            }
+            if bytes.len() > MAX_PREVIEW_BYTES {
+                return Err(format!(
+                    "report-preview payload {} bytes exceeds {} byte limit",
+                    bytes.len(),
+                    MAX_PREVIEW_BYTES
+                ));
+            }
+            self.sink.on_event(WasmHostEvent::Preview {
+                mime: mime.trim().to_owned(),
+                bytes,
+            });
+            Ok(())
         }
 
         fn read_input(&mut self, handle: String) -> Result<Vec<u8>, String> {
@@ -1423,6 +1463,37 @@ mod runtime {
         Engine::new(&engine_cfg).map_err(|e| WasmError::Compile(format!("engine init: {e}")))
     }
 
+    /// Inspect a `.wasm` component binary's WIT imports and exports without instantiating it.
+    pub fn inspect_component_world(bytes: &[u8]) -> Result<ComponentWorldInfo, WasmError> {
+        let _ = validate_wasm_bytes(bytes, None)?;
+        let engine = build_sandbox_engine()?;
+        let component =
+            Component::new(&engine, bytes).map_err(|e| WasmError::Compile(format!("{e}")))?;
+        let ty = component.component_type();
+        let imports: Vec<String> = ty.imports(&engine).map(|(name, _)| name.to_owned()).collect();
+        let exports: Vec<String> = ty.exports(&engine).map(|(name, _)| name.to_owned()).collect();
+        let imports_cozy_host = imports.iter().any(|i| i == WIT_CONTRACT_VERSION);
+        let imports_cozy_media = imports.iter().any(|i| i == WIT_MEDIA_CONTRACT_VERSION);
+        let exports_invoke = exports.iter().any(|e| e == "invoke");
+        let exports_describe = exports.iter().any(|e| e == "describe");
+        let disallowed_imports = imports
+            .iter()
+            .filter(|name| {
+                name.as_str() != WIT_CONTRACT_VERSION && name.as_str() != WIT_MEDIA_CONTRACT_VERSION
+            })
+            .cloned()
+            .collect();
+        Ok(ComponentWorldInfo {
+            imports,
+            exports,
+            imports_cozy_host,
+            imports_cozy_media,
+            exports_invoke,
+            exports_describe,
+            disallowed_imports,
+        })
+    }
+
     /// Precompiled, link-validated WebAssembly Component Model plugin ready for sandboxed invocation.
     pub struct CompiledWasmPlugin {
         engine: Engine,
@@ -1444,7 +1515,7 @@ mod runtime {
 
             // Safe Component Model compilation — zero `unsafe`, validates component binary.
             let component =
-                Component::new(&engine, bytes).map_err(|e| WasmError::Compile(format!("{e}")))?;
+                Component::new(&engine, bytes).map_err(|e| WasmError::Compile(format!("{e:#}")))?;
 
             // Strictly link ONLY `cozy:package/host@0.1.0` + `cozy:media/ops@0.1.0` — zero WASI imports.
             let mut linker: Linker<HostState> = Linker::new(&engine);
@@ -1666,7 +1737,7 @@ mod runtime {
             let sha256 = validate_wasm_bytes(bytes, expected_sha256)?;
             let engine = build_sandbox_engine()?;
             let component =
-                Component::new(&engine, bytes).map_err(|e| WasmError::Compile(format!("{e}")))?;
+                Component::new(&engine, bytes).map_err(|e| WasmError::Compile(format!("{e:#}")))?;
 
             let mut linker: Linker<WorkflowHostState> = Linker::new(&engine);
             workflow_bindings::Runtime::add_to_linker::<_, wasmtime::component::HasSelf<_>>(
@@ -1844,6 +1915,11 @@ mod runtime {
 mod runtime {
     use super::*;
 
+    pub fn inspect_component_world(bytes: &[u8]) -> Result<ComponentWorldInfo, WasmError> {
+        let _ = validate_wasm_bytes(bytes, None)?;
+        Err(WasmError::Disabled)
+    }
+
     pub struct CompiledWasmPlugin {
         sha256: String,
         size_bytes: u64,
@@ -1935,4 +2011,4 @@ mod runtime {
     }
 }
 
-pub use runtime::{CompiledWasmPlugin, CompiledWasmWorkflow};
+pub use runtime::{CompiledWasmPlugin, CompiledWasmWorkflow, inspect_component_world};

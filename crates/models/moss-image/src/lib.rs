@@ -156,34 +156,6 @@ pub fn compile_layout_prompt(
     Ok(serde_json::to_string(&layout)?)
 }
 
-/// Rewrite `<key>` mention tags in a MOSS-Image edit prompt, matching Python `said()`:
-/// - When `keys.is_empty()`: returns `prompt` unchanged.
-/// - When `keys.len() == 1`: replaces `<key>` with `key.replace('.', " ")`.
-/// - When `keys.len() >= 2`: replaces `<key>` with `format!("image {}", idx + 1)` (1-based).
-pub fn rewrite_moss_prompt_mentions(prompt: &str, keys: &[String]) -> String {
-    if keys.is_empty() {
-        return prompt.to_owned();
-    }
-    let mut out = prompt.to_owned();
-    if keys.len() == 1 {
-        let key = &keys[0];
-        if !key.is_empty() {
-            let tag = format!("<{key}>");
-            let replacement = key.replace('.', " ");
-            out = out.replace(&tag, &replacement);
-        }
-    } else {
-        for (idx, key) in keys.iter().enumerate() {
-            if !key.is_empty() {
-                let tag = format!("<{key}>");
-                let replacement = format!("image {}", idx + 1);
-                out = out.replace(&tag, &replacement);
-            }
-        }
-    }
-    out
-}
-
 /// Fit the first reference image's aspect ratio `(ref0_w, ref0_h)` to `megapixels` (default `2.0`,
 /// binary megapixel = `1024²`) snapped onto MOSS-Image's `16`-pixel patch grid (`64..=4096`).
 pub fn resolve_moss_edit_dimensions(
