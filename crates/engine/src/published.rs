@@ -596,7 +596,11 @@ impl Publisher {
             Some(remote) => remote,
             None => {
                 let structure = components == Some(&[]);
-                let want = named.tree.as_ref().map(|tree| Wanted::Commit { tree: tree.clone(), components: components.unwrap_or(&[]).to_vec(), structure });
+                let grant_components = match components {
+                    Some(names) if !names.is_empty() => storage::grant_components(&self.store, header, names),
+                    _ => Vec::new(),
+                };
+                let want = named.tree.as_ref().map(|tree| Wanted::Commit { tree: tree.clone(), components: grant_components, structure });
                 origin::remote(&self.machine, source, want).map_err(|e| unsigned(source, refused("model_download_failed", e.clone()), &e))?
             }
         };
@@ -638,22 +642,59 @@ impl Publisher {
                 return Ok((structure, held));
             }
             // The loader reads its tensors from the header: a chunk it reads that the grant doesn't list fails it now.
-            let listed: std::collections::HashSet<&str> = listing.objects.iter().map(|listed| listed.object.sha256.as_str()).collect();
-            if let Some(unlisted) = storage::chunks(&held, components.unwrap_or(&[])).iter().find(|o| !listed.contains(o.sha256.as_str())) {
-                return Err(refuse(format!("{} is not in the Hub's grant for {}", unlisted.id(), tree.id())));
+            // If `components` was partial and the header was not yet local before `listing`, expand companion weightless
+            // asset components (`tokenizer`, `processor`, `scheduler`, etc.) once and re-request the grant.
+            let mut active_remote = remote;
+            let mut active_listing = listing;
+            let mut rest_refs: Vec<ObjectRef> = rest.into_iter().map(|listed| listed.object.clone()).collect();
+            let check_unlisted = |objects: &[tensorfs::fetch::Listed]| {
+                let listed: std::collections::HashSet<&str> =
+                    objects.iter().map(|listed| listed.object.sha256.as_str()).collect();
+                storage::chunks(&held, components.unwrap_or(&[]))
+                    .into_iter()
+                    .find(|o| !listed.contains(o.sha256.as_str()))
+            };
+            if let Some(unlisted) = check_unlisted(&active_listing.objects) {
+                let expanded = components
+                    .filter(|names| !names.is_empty())
+                    .map(|names| tensorfs::store::wanted_components(held.header(), names))
+                    .filter(|expanded| Some(expanded.as_slice()) != components);
+                if let Some(grant_components) = expanded {
+                    let want = Wanted::Commit { tree: tree.clone(), components: grant_components, structure: false };
+                    active_remote = origin::remote(&self.machine, source, Some(want))
+                        .map_err(|e| unsigned(source, refused("model_download_failed", e.clone()), &e))?;
+                    if let Some(rel) = self.machine.listing(&active_remote, &stop).map_err(failed)? {
+                        active_listing = rel;
+                        rest_refs = active_listing
+                            .objects
+                            .iter()
+                            .filter(|listed| !matches!(listed.kind.as_str(), "tree" | "header"))
+                            .map(|listed| listed.object.clone())
+                            .collect();
+                    }
+                }
+                if let Some(still_unlisted) = check_unlisted(&active_listing.objects) {
+                    return Err(refuse(format!("{} is not in the Hub's grant for {}", still_unlisted.id(), tree.id())));
+                }
+                let _ = unlisted;
             }
-            let rest: Vec<ObjectRef> = rest.into_iter().map(|listed| listed.object.clone()).collect();
-            let absent: u64 = rest.iter().filter(|o| !self.store.holds(o)).map(|o| o.length).sum();
+            let absent: u64 = rest_refs.iter().filter(|o| !self.store.holds(o)).map(|o| o.length).sum();
             if let Some(room) = room {
                 room(absent).map_err(|why| ("machine_disk_full", why.trim_start_matches("machine_disk_full: ").to_owned()))?;
             }
             let order = origin::priority::with_absent(order, absent);
             let progress = Arc::new(Counted::default());
             let landed = origin::watched(&progress, bytes, || {
-                self.machine.all(vec![(remote.clone(), rest, order)], progress.clone(), &|| {}, &stop)
+                self.machine.all(vec![(active_remote.clone(), rest_refs, order)], progress.clone(), &|| {}, &stop)
             });
             let landed = landed.map_err(failed)?;
-            logged(&landed);
+            let logged_final = |landed: &Landed| {
+                let (fetched, reused, seconds) = (landed.origin + landed.volume, landed.local, started.elapsed().as_secs_f64());
+                let detail = format!("header={} tree={} objects={} fetched={fetched} reused={reused} seconds={seconds:.1} origin={} granted",
+                    header.id(), tree.id(), active_listing.objects.len(), source.origin);
+                storage::transport(&self.store, "pull", &subject, &detail);
+            };
+            logged_final(&landed);
             return Ok((Landed { origin: structure.origin + landed.origin, volume: structure.volume + landed.volume, local: landed.local }, held));
         }
         let mut structure = self.machine.pull(&remote, header, Some(&[]), order, None, &stop).map_err(failed)?;

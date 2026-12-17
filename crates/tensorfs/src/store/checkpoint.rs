@@ -1012,6 +1012,35 @@ fn is_companion_asset_component(name: &str) -> bool {
 /// The chunks the tensors of `components` (every component when `None`) live in, then their
 /// assets — plus sibling weightless companion tokenizer/processor/scheduler assets when specific
 /// components are selected; each once.
+/// Expand a non-empty partial component selection to include any companion weightless asset
+/// components (tokenizer, processor, scheduler, etc.) that [`wanted`] automatically fetches
+/// alongside those components, filtering out names absent from `header`.
+///
+/// Returns an empty vector when `components` is empty (meaning the whole checkpoint).
+pub fn wanted_components(header: &Header, components: &[String]) -> Vec<String> {
+    if components.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(components.len());
+    for name in components {
+        if header.component(name).is_some() && !out.iter().any(|existing| existing == name) {
+            out.push(name.clone());
+        }
+    }
+    if !out.is_empty() {
+        for c in header.components() {
+            if c.tensors.is_empty()
+                && !c.assets.is_empty()
+                && is_companion_asset_component(&c.name)
+                && !out.iter().any(|existing| existing == &c.name)
+            {
+                out.push(c.name.clone());
+            }
+        }
+    }
+    out
+}
+
 pub fn wanted(header: &Header, components: Option<&[String]>) -> Result<Vec<ObjectRef>> {
     select_objects(header, components, true)
 }

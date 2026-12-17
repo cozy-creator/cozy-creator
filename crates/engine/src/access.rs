@@ -35,7 +35,8 @@ pub(crate) fn remote(machine: &Machine, source: &hub::Source, header: &ObjectRef
     let Some(pulled) = hub_pull(machine.store(), header)? else {
         return Ok(None);
     };
-    let want = tensorfs::fetch::Wanted::Commit { tree: pulled.tree, components: components.to_vec(), structure: false };
+    let grant_components = storage::grant_components(machine.store(), header, components);
+    let want = tensorfs::fetch::Wanted::Commit { tree: pulled.tree, components: grant_components, structure: false };
     origin::remote(machine, source, Some(want)).map(Some).map_err(io::Error::other)
 }
 

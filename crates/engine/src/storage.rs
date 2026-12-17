@@ -355,6 +355,19 @@ pub(crate) fn present(store: &Store, id: &str) -> bool {
     tree.is_some_and(|tree| tree.header().is_ok_and(|(_, header)| store.holds(header)))
 }
 
+/// Component names to request from the Hub's `/v1/models/grants` for `header`: expands any
+/// non-empty partial selection with the companion weightless tokenizer/processor/scheduler
+/// components that [`chunks_of`] (`tensorfs::store::wanted`) reads alongside them.
+pub(crate) fn grant_components(store: &Store, header: &ObjectRef, components: &[String]) -> Vec<String> {
+    if components.is_empty() {
+        return Vec::new();
+    }
+    match structure(store, &header.sha256) {
+        Ok((_, parsed)) => tensorfs::store::wanted_components(&parsed, components),
+        Err(_) => components.to_vec(),
+    }
+}
+
 /// The chunks and assets `components` of the checkpoint whose header object is `id` read (all components when empty), from its
 /// `header`, as [`chunks`].
 ///
