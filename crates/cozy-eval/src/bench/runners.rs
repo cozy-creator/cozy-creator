@@ -595,6 +595,9 @@ impl CozyRunner {
                 if let Some(lane) = lane_opt {
                     cmd.arg("--lane").arg(lane);
                 }
+                if let Some(ref pin) = cli_attention_pin {
+                    cmd.arg("--attention-kernel").arg(pin);
+                }
                 let t0 = Instant::now();
                 let output = cmd.output().map_err(|e| {
                     EvalError::Runner(format!(
@@ -630,10 +633,6 @@ impl CozyRunner {
                 stdout = String::from_utf8_lossy(&output.stdout).into_owned();
                 stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             }
-            if let Some(ref pin) = cli_attention_pin {
-                cmd.arg("--attention-kernel").arg(pin);
-            }
-
             if !output.status.success() {
                 last_err = Some(format!(
                     "cozy run exited {:?}: {}",
