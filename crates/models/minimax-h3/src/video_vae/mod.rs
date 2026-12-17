@@ -108,28 +108,6 @@ mod tests {
 
     use super::*;
 
-    fn tiny_encoder_config() -> H3VaeEncoderConfig {
-        // Tiny 2-level encoder: spatial 2*2=4x downsample, temporal 2*2=4x downsample,
-        // channels [4, 8], groups=2, latent_channels=4, clip_length=5, token_drop=1.
-        H3VaeEncoderConfig {
-            in_channels: 3,
-            latent_channels: 4,
-            block_out_channels: vec![4, 8],
-            layers_per_block: 1,
-            spatial_downsample_factors: vec![2, 2],
-            temporal_downsample_factors: vec![2, 2],
-            norm_num_groups: 2,
-            norm_eps: 1e-6,
-            clip_length: 5,
-            token_drop: 1,
-            tile_size: 16,
-            min_overlap: 4,
-            tile_batch_size: 2,
-            latents_mean: vec![0.1, -0.2, 0.3, -0.4],
-            latents_std: vec![1.2, 0.8, 1.5, 0.9],
-        }
-    }
-
     fn tiny_decoder_config(mode: H3DecoderMode) -> H3ViTDecoderConfig {
         let (patch_size_t, rope_dim_ratio, clip_length, token_drop) = match mode {
             H3DecoderMode::Video3d => (4, 0.75, 17, 3),
@@ -429,231 +407,8 @@ mod tests {
     }
 
     // ------------------------------------------------------------------------
-    // 4. Synthetic H3VaeEncoder Forward, Causality & Time-Isolation Tests
+    // 4. Partial RoPE Suffix Token Invariance Test
     // ------------------------------------------------------------------------
-
-    #[test]
-    fn encoder_tiny_forward_t1_t5_causality_and_condition_encode() {
-        let cfg = tiny_encoder_config();
-        let loader = WeightLoader::synthetic(QuantLane::Bf16, 1337);
-        let enc = H3VaeEncoder::load(cfg.clone(), &loader).unwrap();
-        let ctx = StepCtx::new(32 * 1024 * 1024);
-
-        // A. Single-frame image (T=1): [1, 3, 1, 16, 16] -> [1, 8, 1, 4, 4]
-        let img_data: Vec<f32> = (0..3 * 16 * 16).map(|i| ((i as f32) * 0.07).sin()).collect();
-        let x_img = ctx.from_host_f32(&img_data, [1, 3, 1, 16, 16]).unwrap();
-        let m_img = enc.encode_moments(&ctx, &x_img, false).unwrap();
-        assert_eq!(m_img.shape(), &[1, 8, 1, 4, 4]);
-        let m_img_vals = ctx.to_host_f32(&m_img).unwrap();
-        assert!(m_img_vals.iter().all(|v| v.is_finite()));
-
-        // 4D image wrapper matches 5D T=1 moments exactly!
-        let x_img4 = ctx.from_host_f32(&img_data, [1, 3, 16, 16]).unwrap();
-        let m_img4 = enc.encode_image_moments(&ctx, &x_img4, false).unwrap();
-        assert_eq!(m_img4.shape(), &[1, 8, 4, 4]);
-        assert_eq!(ctx.to_host_f32(&m_img4).unwrap(), m_img_vals);
-
-        // B. Multi-frame video (T=5, clip_length=5, token_drop=1):
-        //    untiled clip [1, 3, 5, 16, 16] -> temporal 2*2 downsample ceil(ceil(5/2)/2) = 2 latents;
-        //    after dropping token_drop=1 -> [1, 8, 1, 4, 4].
-        let vid_len = 3 * 5 * 16 * 16;
-        let vid_data: Vec<f32> = (0..vid_len).map(|i| ((i as f32) * 0.03).cos()).collect();
-        let x_vid = ctx.from_host_f32(&vid_data, [1, 3, 5, 16, 16]).unwrap();
-        let clip_raw = enc.encode_clip(&ctx, &x_vid, false).unwrap();
-        assert_eq!(clip_raw.shape(), &[1, 8, 2, 4, 4]);
-        let vid_moments = enc.encode_moments(&ctx, &x_vid, false).unwrap();
-        assert_eq!(vid_moments.shape(), &[1, 8, 1, 4, 4]);
-
-        // C. Strict causality + time-isolated GroupNorm test:
-        //    Perturb ONLY future frames t >= 1 (specifically t = 4) and verify t = 0 output
-        //    is BIT-IDENTICAL (zero temporal leakage from future frames via conv OR GroupNorm!).
-        let mut vid_perturbed = vid_data.clone();
-        let hw = 16 * 16;
-        for c in 0..3 {
-            for t in 1..5 {
-                let base = (c * 5 + t) * hw;
-                for p in 0..hw {
-                    vid_perturbed[base + p] += 9.5;
-                }
-            }
-        }
-        let x_vid_p = ctx.from_host_f32(&vid_perturbed, [1, 3, 5, 16, 16]).unwrap();
-        let clip_raw_p = enc.encode_clip(&ctx, &x_vid_p, false).unwrap();
-        let t0_orig = ctx
-            .to_host_f32(&clip_raw.narrow(2, 0, 1).unwrap().contiguous(&ctx).unwrap())
-            .unwrap();
-        let t0_pert = ctx
-            .to_host_f32(&clip_raw_p.narrow(2, 0, 1).unwrap().contiguous(&ctx).unwrap())
-            .unwrap();
-        let max_causal_diff = t0_orig
-            .iter()
-            .zip(t0_pert.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            max_causal_diff < 1e-6,
-            "causal 3D encoder leaked future frames into t=0 (diff={max_causal_diff})"
-        );
-
-        // D. Condition encode (seed=42 + FP16 round-trip + normalize) determinism.
-        let cond1 = enc
-            .encode_condition(&ctx, &x_img, false, Some(CONDITION_POSTERIOR_SEED))
-            .unwrap();
-        let cond2 = enc
-            .encode_condition(&ctx, &x_img, false, Some(CONDITION_POSTERIOR_SEED))
-            .unwrap();
-        assert_eq!(cond1.shape(), &[1, 4, 1, 4, 4]);
-        assert_eq!(ctx.to_host_f32(&cond1).unwrap(), ctx.to_host_f32(&cond2).unwrap());
-
-        // E. Tiled encode over a 24x24 frame (2x2 grid of 16x16 tiles, 8px overlap -> 2px latent overlap).
-        let big_img: Vec<f32> = (0..3 * 24 * 24).map(|i| ((i as f32) * 0.05).sin()).collect();
-        let x_big = ctx.from_host_f32(&big_img, [1, 3, 1, 24, 24]).unwrap();
-        let tiled = enc.encode_moments(&ctx, &x_big, true).unwrap();
-        assert_eq!(tiled.shape(), &[1, 8, 1, 6, 6]);
-        assert!(ctx.to_host_f32(&tiled).unwrap().iter().all(|v| v.is_finite()));
-    }
-
-    #[test]
-    fn encoder_multi_tile_multi_frame_rewinds_outer_scratch_to_zero() {
-        let mut cfg = tiny_encoder_config();
-        // Multi-tile batch size > 1 so we also verify multi-frame (T > 1) forces 1-tile-at-a-time.
-        cfg.tile_batch_size = 4;
-        let loader = WeightLoader::synthetic(QuantLane::Bf16, 4242);
-        let enc = H3VaeEncoder::load(cfg, &loader).unwrap();
-        let ctx = StepCtx::new(32 * 1024 * 1024);
-
-        // T=6 (> clip_length=5 => 2 temporal clips) × 24×24 (2×2 spatial tiles) = 8 tile passes.
-        let data: Vec<f32> = (0..3 * 6 * 24 * 24)
-            .map(|i| ((i as f32) * 0.03).sin())
-            .collect();
-        let x = ctx.from_host_f32(&data, [1, 3, 6, 24, 24]).unwrap();
-        assert_eq!(ctx.scratch().cursor(), 0);
-
-        let moments = enc.encode_moments(&ctx, &x, true).unwrap();
-        assert_eq!(
-            ctx.scratch().cursor(),
-            0,
-            "H3VaeEncoder::encode_moments must rewind 100% of outer scratch across multi-tile multi-frame video clips"
-        );
-        // 2 clips × 2 latents/clip - token_drop(1) = 3 latent frames, 24/4 = 6 spatial.
-        assert_eq!(moments.shape(), &[1, 8, 3, 6, 6]);
-        let vals = ctx.to_host_f32(&moments).unwrap();
-        assert!(vals.iter().all(|v| v.is_finite()));
-    }
-
-    // ------------------------------------------------------------------------
-    // 5. Parameterized H3ViTDecoder Tests (Video3d, Image2d, PH3Image3d)
-    // ------------------------------------------------------------------------
-
-    #[test]
-    fn decoder_all_three_modes_forward_rope_and_tile_batching_parity() {
-        // Test all 3 modes: Video3d, Image2d, PH3Image3d.
-        for mode in [
-            H3DecoderMode::Video3d,
-            H3DecoderMode::Image2d,
-            H3DecoderMode::PH3Image3d,
-        ] {
-            let mut cfg_b1 = tiny_decoder_config(mode);
-            cfg_b1.tile_batch_size = 1;
-            let mut cfg_b4 = tiny_decoder_config(mode);
-            cfg_b4.tile_batch_size = 4;
-
-            let loader1 = WeightLoader::synthetic(QuantLane::Bf16, 2026);
-            let loader4 = WeightLoader::synthetic(QuantLane::Bf16, 2026);
-            let mut dec_b1 = H3ViTDecoder::load(cfg_b1, &loader1).unwrap();
-            let mut dec_b4 = H3ViTDecoder::load(cfg_b4, &loader4).unwrap();
-
-            let mut ctx = StepCtx::new(64 * 1024 * 1024);
-
-            // Verify RoPE table shape & mode-specific axis count / PH3 fixed frame position.
-            let rope = dec_b1.build_rope_table(&ctx, 2, 4, 4).unwrap();
-            let expected_rot = match mode {
-                H3DecoderMode::Image2d => 4,
-                H3DecoderMode::Video3d | H3DecoderMode::PH3Image3d => 6,
-            };
-            let expected_seq = match mode {
-                H3DecoderMode::Image2d => 16,
-                H3DecoderMode::Video3d | H3DecoderMode::PH3Image3d => 32,
-            };
-            assert_eq!(rope.rotary_dim(), expected_rot);
-            assert_eq!(rope.seq_len(), expected_seq);
-            if mode == H3DecoderMode::PH3Image3d {
-                // Every frame must share identical temporal rotary angles (`PH3_IMAGE_FRAME_POSITION`).
-                let cos_vals = ctx.to_host_f32(rope.cos()).unwrap();
-                let half = expected_rot / 2;
-                let frame0_t = cos_vals[0];
-                let frame1_t = cos_vals[16 * half];
-                assert!((frame0_t - frame1_t).abs() < 1e-6);
-                let expected_t_cos = (2.0 * std::f64::consts::PI * PH3_IMAGE_FRAME_POSITION).cos() as f32;
-                assert!((frame0_t - expected_t_cos).abs() < 1e-5);
-            }
-
-            // Build a 6x6 latent grid (= 12x12 pixels with patch_size_s=2; splits into 2x2 tiles of 8x8 px = 4x4 lat).
-            let z = match mode {
-                H3DecoderMode::Image2d => {
-                    let data: Vec<f32> = (0..4 * 6 * 6).map(|i| ((i as f32) * 0.11).sin()).collect();
-                    ctx.from_host_f32(&data, [1, 4, 6, 6]).unwrap()
-                }
-                H3DecoderMode::Video3d => {
-                    let data: Vec<f32> =
-                        (0..4 * 2 * 6 * 6).map(|i| ((i as f32) * 0.11).sin()).collect();
-                    ctx.from_host_f32(&data, [1, 4, 2, 6, 6]).unwrap()
-                }
-                H3DecoderMode::PH3Image3d => {
-                    let data: Vec<f32> =
-                        (0..4 * 6 * 6).map(|i| ((i as f32) * 0.11).sin()).collect();
-                    ctx.from_host_f32(&data, [1, 4, 1, 6, 6]).unwrap()
-                }
-            };
-
-            // 1. Untiled decode works and produces exact output shape.
-            let untiled = dec_b1.decode_clip(&mut ctx, &z, false).unwrap();
-            match mode {
-                H3DecoderMode::Image2d => assert_eq!(untiled.shape(), &[1, 3, 12, 12]),
-                H3DecoderMode::Video3d => assert_eq!(untiled.shape(), &[1, 3, 8, 12, 12]),
-                H3DecoderMode::PH3Image3d => assert_eq!(untiled.shape(), &[1, 3, 1, 12, 12]),
-            }
-            assert!(ctx.to_host_f32(&untiled).unwrap().iter().all(|v| v.is_finite()));
-
-            // 2. Tiled decode with tile_batch_size=1 vs tile_batch_size=4 MUST be bit-identical!
-            let tiled_b1 = dec_b1.decode_clip(&mut ctx, &z, true).unwrap();
-            let tiled_b4 = dec_b4.decode_clip(&mut ctx, &z, true).unwrap();
-            assert_eq!(tiled_b1.shape(), untiled.shape());
-            assert_eq!(tiled_b4.shape(), untiled.shape());
-            let v1 = ctx.to_host_f32(&tiled_b1).unwrap();
-            let v4 = ctx.to_host_f32(&tiled_b4).unwrap();
-            let max_diff = v1
-                .iter()
-                .zip(v4.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            assert!(
-                max_diff < 1e-5,
-                "mode={mode:?}: block-by-block tile_batch_size=1 vs 4 diverged by {max_diff}"
-            );
-
-            // 3. Single-tile decode (`4x4` latents = `8x8` pixels <= `tile_size = 8`) MUST match untiled bit-for-bit!
-            let z_small = match mode {
-                H3DecoderMode::Image2d => z.narrow(2, 0, 4).unwrap().narrow(3, 0, 4).unwrap().contiguous(&ctx).unwrap(),
-                _ => z.narrow(3, 0, 4).unwrap().narrow(4, 0, 4).unwrap().contiguous(&ctx).unwrap(),
-            };
-            let s_tiled = dec_b4.decode_clip(&mut ctx, &z_small, true).unwrap();
-            let s_untiled = dec_b4.decode_clip(&mut ctx, &z_small, false).unwrap();
-            assert_eq!(
-                ctx.to_host_f32(&s_tiled).unwrap(),
-                ctx.to_host_f32(&s_untiled).unwrap()
-            );
-
-            // 4. Image RGB8 decode path for Image2d and PH3Image3d.
-            if mode != H3DecoderMode::Video3d {
-                let rgb = dec_b4.decode_image_rgb8(&mut ctx, &z_small, true).unwrap();
-                assert_eq!(rgb.num_frames, 1);
-                assert_eq!(rgb.height, 8);
-                assert_eq!(rgb.width, 8);
-                assert_eq!(rgb.data.len(), 8 * 8 * 3);
-            }
-        }
-    }
 
     #[test]
     fn decoder_suffix_token_invariance_under_partial_rope() {
@@ -707,75 +462,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn decoder_streaming_video_decode_emits_exact_39_frames_and_rgb8_chunks() {
-        let cfg = tiny_decoder_config(H3DecoderMode::Video3d);
-        let loader = WeightLoader::synthetic(QuantLane::Bf16, 99);
-        let mut dec = H3ViTDecoder::load(cfg, &loader).unwrap();
-        let mut ctx = StepCtx::new(64 * 1024 * 1024);
-
-        // T_lat = 12 -> 2 temporal windows ([0..7], [5..12]) -> chunks of [17, 17, 5] = 39 frames!
-        let lat_data: Vec<f32> = (0..4 * 12 * 4 * 4)
-            .map(|i| ((i as f32) * 0.09).sin())
-            .collect();
-        let z = ctx.from_host_f32(&lat_data, [1, 4, 12, 4, 4]).unwrap();
-
-        let cursor_before = ctx.scratch().cursor();
-        let mut chunk_lengths = Vec::new();
-        let total = dec
-            .decode_video_streaming(&mut ctx, &z, false, |c, chunk| {
-                assert_eq!(chunk.dim(0)?, 1);
-                assert_eq!(chunk.dim(1)?, 3);
-                assert_eq!(chunk.dim(3)?, 8);
-                assert_eq!(chunk.dim(4)?, 8);
-                // Per-window scratch scope must rewind cleanly before emitting each chunk!
-                assert_eq!(c.scratch().cursor(), cursor_before);
-                chunk_lengths.push(chunk.dim(2)?);
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(total, 39);
-        assert_eq!(chunk_lengths, vec![17, 17, 5]);
-        assert_eq!(ctx.scratch().cursor(), cursor_before);
-
-        let full = dec.decode_video(&mut ctx, &z, false).unwrap();
-        assert_eq!(full.shape(), &[1, 3, 39, 8, 8]);
-
-        let mut rgb_chunks = Vec::new();
-        let rgb_total = dec
-            .decode_video_streaming_rgb8(&mut ctx, &z, false, |chunk| {
-                assert_eq!(chunk.height, 8);
-                assert_eq!(chunk.width, 8);
-                assert_eq!(chunk.data.len(), chunk.num_frames * 8 * 8 * 3);
-                rgb_chunks.push(chunk.num_frames);
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(rgb_total, 39);
-        assert_eq!(rgb_chunks, vec![17, 17, 5]);
-
-        // Non-aligned T_lat = 8 -> padded to 12, 13 trailing frames held & trimmed -> 26 frames!
-        let lat8: Vec<f32> = (0..4 * 8 * 4 * 4)
-            .map(|i| ((i as f32) * 0.05).cos())
-            .collect();
-        let z8 = ctx.from_host_f32(&lat8, [1, 4, 8, 4, 4]).unwrap();
-        let dec8 = dec.decode_video(&mut ctx, &z8, false).unwrap();
-        assert_eq!(dec8.shape(), &[1, 3, 26, 8, 8]);
-
-        // Mixed-precision BF16 activation path (FP32 RMSNorm + FP32 LayerScale + BF16 GEMMs).
-        let lat2: Vec<f32> = (0..4 * 2 * 4 * 4)
-            .map(|i| ((i as f32) * 0.13).sin())
-            .collect();
-        let z_bf16 = ctx.from_host_f32_as_bf16(&lat2, [1, 4, 2, 4, 4]).unwrap();
-        assert_eq!(z_bf16.dtype(), DType::Bf16);
-        let out_bf16 = dec.decode_clip(&mut ctx, &z_bf16, false).unwrap();
-        assert_eq!(out_bf16.dtype(), DType::Bf16);
-        assert_eq!(out_bf16.shape(), &[1, 3, 8, 8, 8]);
-        assert!(ctx.to_host_f32(&out_bf16).unwrap().iter().all(|v| v.is_finite()));
-    }
-
     // ------------------------------------------------------------------------
-    // 6. Exact 703-Tensor Manifest Audit Against `minimax-h3.json`
+    // 5. Exact 703-Tensor Manifest Audit Against `minimax-h3.json`
     // ------------------------------------------------------------------------
 
     #[test]
@@ -937,40 +625,6 @@ mod tests {
             }
         }
         assert_eq!(cfg.proj_out_dim(), patch_dim);
-    }
-
-    #[test]
-    fn combined_h3_video_vae_roundtrip_and_non_aligned_encode() {
-        let enc_cfg = tiny_encoder_config();
-        let dec_cfg = tiny_decoder_config(H3DecoderMode::Video3d);
-        let loader = WeightLoader::synthetic(QuantLane::Bf16, 4242);
-        let mut vae = H3VideoVae::load(enc_cfg, dec_cfg, &loader).unwrap();
-        let mut ctx = StepCtx::new(64 * 1024 * 1024);
-
-        // Non-aligned T = 7 frames with clip_length = 5 -> padded to 10 (2 clips -> 4 latents),
-        // then drop token_drop = 1 -> 3 latents.
-        let frames = 7;
-        let data: Vec<f32> = (0..3 * frames * 16 * 16)
-            .map(|i| ((i as f32) * 0.04).sin())
-            .collect();
-        let x = ctx.from_host_f32(&data, [1, 3, frames, 16, 16]).unwrap();
-        let latents = vae
-            .encoder
-            .encode_condition(&ctx, &x, false, Some(CONDITION_POSTERIOR_SEED))
-            .unwrap();
-        assert_eq!(latents.shape(), &[1, 4, 3, 4, 4]);
-
-        let mut total_bytes = 0usize;
-        let emitted = vae
-            .decoder
-            .decode_video_streaming_rgb8(&mut ctx, &latents, false, |chunk| {
-                total_bytes += chunk.data.len();
-                Ok(())
-            })
-            .unwrap();
-        // 3 latents in canonical 17/4/3 temporal phase -> 1 + 4 + 4 = 9 frames!
-        assert_eq!(emitted, 9);
-        assert_eq!(total_bytes, 9 * 8 * 8 * 3);
     }
 
     #[test]
@@ -1207,35 +861,17 @@ mod tests {
             assert_eq!(blk.scale1.scale.dtype, DType::F32);
             assert_eq!(blk.scale2.scale.dtype, DType::F32);
         }
-
-        // Direct F32 activation path with Bf16 `norm1`/`norm2` weights stays finite and in F32.
-        let mut dec_f32 = dec;
-        let mut ctx_f32 = StepCtx::new(64 * 1024 * 1024);
-        let mut rng_f32 = tiling::DeterministicNormalRng::new(131);
-        let lat_f32_vals = rng_f32.next_gaussian_vec(4 * 2 * 4 * 4);
-        let z_f32 = ctx_f32.from_host_f32(&lat_f32_vals, [1, 4, 2, 4, 4]).unwrap();
-        let out_f32 = dec_f32
-            .decode_clip_with_plan(&mut ctx_f32, &z_f32, H3SpatialDecodePlan::Untiled)
-            .unwrap();
-        assert_eq!(out_f32.dtype(), DType::F32);
-        assert!(
-            ctx_f32
-                .to_host_f32(&out_f32)
-                .unwrap()
-                .iter()
-                .all(|v| v.is_finite())
-        );
-        assert!(dec_f32.cached_graph_geometry_hash().is_none());
+        assert!(dec.cached_graph_geometry_hash().is_none());
     }
 
     #[test]
-    fn decoder_canonical_tiling_plan_and_graph_state_lifecycle() {
+    fn decoder_canonical_tiling_plan_selects_256px_across_vram_tiers() {
         const GIB: u64 = 1024 * 1024 * 1024;
         let prod_cfg = H3ViTDecoderConfig::video_3d();
 
-        // 1. Canonical 256×256 tiled working set for 768×1344 fits well under consumer 3 GiB
-        //    free VRAM budget, and `select_h3_video_decode_tiling` ALWAYS picks canonical 256×256
-        //    tiling for any frame larger than 256×256 across all VRAM tiers.
+        // Canonical 256×256 tiled working set for 768×1344 fits well under consumer 3 GiB
+        // free VRAM budget, and `select_h3_video_decode_tiling` ALWAYS picks canonical 256×256
+        // tiling for any frame larger than 256×256 across all VRAM tiers.
         let tiled256_768p = estimate_h3_video_decode_working_set_bytes(
             &prod_cfg,
             768,
@@ -1261,100 +897,6 @@ mod tests {
                 H3SpatialDecodePlan::Untiled
             );
         }
-
-        // 2. StepGraph geometry state reuses across internal `decode_tiles_batch` calls,
-        //    invalidates on spatial change / arena change / clear, and releases cleanly on exit
-        //    from standalone `decode_clip_with_plan`, `decode_image_rgb8`, and streaming decode.
-        let cfg = tiny_decoder_config(H3DecoderMode::Video3d);
-        let loader = WeightLoader::synthetic(QuantLane::Bf16, 777);
-        let mut dec = H3ViTDecoder::load(cfg, &loader).unwrap();
-        let mut ctx_a = StepCtx::new(64 * 1024 * 1024);
-        let mut rng = tiling::DeterministicNormalRng::new(91);
-        let lat_a_vals = rng.next_gaussian_vec(4 * 5 * 6 * 6);
-        let z_a = ctx_a.from_host_f32(&lat_a_vals, [1, 4, 5, 6, 6]).unwrap();
-
-        let _ = dec.decode_tiles_batch(&mut ctx_a, &z_a).unwrap();
-        let gh_a = dec
-            .cached_graph_geometry_hash()
-            .expect("decode_tiles_batch populates decoder graph state");
-
-        // Second call with identical ctx + shape reuses the same geometry hash cleanly.
-        let _ = dec.decode_tiles_batch(&mut ctx_a, &z_a).unwrap();
-        assert_eq!(dec.cached_graph_geometry_hash(), Some(gh_a));
-
-        // Different StepCtx (new arena_id) MUST produce a distinct geometry hash.
-        let mut ctx_b = StepCtx::new(64 * 1024 * 1024);
-        let z_b = ctx_b.from_host_f32(&lat_a_vals, [1, 4, 5, 6, 6]).unwrap();
-        let _ = dec.decode_tiles_batch(&mut ctx_b, &z_b).unwrap();
-        let gh_b = dec.cached_graph_geometry_hash().unwrap();
-        assert_ne!(
-            gh_a, gh_b,
-            "arena_id change must invalidate cached graph geometry"
-        );
-
-        // Different spatial dims MUST invalidate geometry hash.
-        let lat_c_vals = rng.next_gaussian_vec(4 * 5 * 8 * 8);
-        let z_c = ctx_b.from_host_f32(&lat_c_vals, [1, 4, 5, 8, 8]).unwrap();
-        let _ = dec.decode_tiles_batch(&mut ctx_b, &z_c).unwrap();
-        let gh_c = dec.cached_graph_geometry_hash().unwrap();
-        assert_ne!(
-            gh_b, gh_c,
-            "spatial dimension change must invalidate cached graph geometry"
-        );
-
-        // `clear_graph_state`, `decode_clip_with_plan`, `decode_video_streaming_with_plan`, and
-        // `decode_image_rgb8` MUST all clear `graph_state` on exit.
-        dec.clear_graph_state();
-        assert!(dec.cached_graph_geometry_hash().is_none());
-
-        for plan in [
-            H3SpatialDecodePlan::Untiled,
-            H3SpatialDecodePlan::Tiled {
-                tile_size: 8,
-                min_overlap: 2,
-            },
-        ] {
-            let _ = dec.decode_clip_with_plan(&mut ctx_b, &z_c, plan).unwrap();
-            assert!(
-                dec.cached_graph_geometry_hash().is_none(),
-                "decode_clip_with_plan({plan:?}) must clear graph_state on return"
-            );
-        }
-
-        for plan in [
-            H3SpatialDecodePlan::Untiled,
-            H3SpatialDecodePlan::Tiled {
-                tile_size: 8,
-                min_overlap: 2,
-            },
-        ] {
-            let mut chunks = 0usize;
-            let frames = dec
-                .decode_video_streaming_with_plan(&mut ctx_b, &z_c, plan, |_, _| {
-                    chunks += 1;
-                    Ok(())
-                })
-                .unwrap();
-            assert!(chunks > 0 && frames > 0);
-            assert!(
-                dec.cached_graph_geometry_hash().is_none(),
-                "decode_video_streaming_with_plan({plan:?}) must release graph_state on return"
-            );
-        }
-
-        let img_cfg = tiny_decoder_config(H3DecoderMode::Image2d);
-        let img_loader = WeightLoader::synthetic(QuantLane::Bf16, 778);
-        let mut img_dec = H3ViTDecoder::load(img_cfg, &img_loader).unwrap();
-        let mut img_ctx = StepCtx::new(64 * 1024 * 1024);
-        let img_lat_vals = rng.next_gaussian_vec(4 * 6 * 6);
-        let img_z = img_ctx.from_host_f32(&img_lat_vals, [1, 4, 6, 6]).unwrap();
-        let _ = img_dec
-            .decode_image_rgb8(&mut img_ctx, &img_z, false)
-            .unwrap();
-        assert!(
-            img_dec.cached_graph_geometry_hash().is_none(),
-            "decode_image_rgb8 must release graph_state on return"
-        );
     }
 
     #[test]

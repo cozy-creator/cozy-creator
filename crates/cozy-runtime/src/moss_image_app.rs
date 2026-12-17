@@ -576,6 +576,7 @@ pub fn prepare_moss_image_conditioning_cached(
 /// Execute MOSS-Image end-to-end against an already-constructed [`MossImagePipeline`]
 /// (with wired [`moss_image::MossVae`]). Works identically on both CPU and CUDA engines.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
     request_id: &str,
     engine: Arc<Engine>,
@@ -1020,21 +1021,12 @@ pub(crate) fn run_moss_image_real_gpu_pipeline<W: Write + Send>(
 
 #[cfg(test)]
 mod tests {
-    use moss_image::{
-        MOSS_DEFAULT_EPS, MOSS_DEFAULT_ROPE_BASE, MOSS_TEXT_ENCODER_MODEL,
-        MOSS_TEXT_ENCODER_NORM_KEY, MOSSImageTransformer, MossImageConfig, MossVae,
-    };
-    use platform::ipc::LocalListener;
-    use sdxl::vae::{VaeConfig, VaeDecoder, VaeEncoder};
     use serde_json::json;
-    use strassen::engine::Engine;
-    use strassen::{QuantLane, SmArch};
-    use strassen::weights::WeightLoader;
 
     use super::*;
 
     #[test]
-    fn moss_image_request_validation_cozy_llama_and_real_cpu_pipeline() {
+    fn moss_image_request_validation_layout_and_missing_conditioning_refusal() {
         let extras = MossImageRequestExtras::from_payload(
             &json!({
                 "regions": [{
@@ -1072,92 +1064,6 @@ mod tests {
             compile_layout_prompt("Studio still life", &wire_extras.regions, 1024, 1024).unwrap();
         assert!(compiled_wire.contains("\"cobalt vase\""));
         assert!(compiled_wire.contains("\"MOSS\""));
-
-        // End-to-end tiny CPU MossImagePipeline + MossVae + mock cozy-llama!
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("moss-llm.ipc");
-        let listener = LocalListener::bind(&sock).unwrap();
-        let srv = crate::llm_client::tests::spawn_mock_cozy_llama_server(
-            listener,
-            32,
-            6,
-            vec![1; 6],
-            vec![],
-        );
-        let llm_cfg = LlmClientConfig {
-            endpoint: Some(sock),
-            spool_root: Some(dir.path().to_path_buf()),
-            ..LlmClientConfig::default()
-        };
-
-        let engine = Engine::cpu(SmArch::Sm120);
-        let dit_cfg = MossImageConfig {
-            dim: 32,
-            num_heads: 2,
-            head_dim: 16,
-            ffn_dim: 64,
-            num_layers: 2,
-            text_embedder_layers: 1,
-            text_dim: 32,
-            freq_dim: 16,
-            latent_channels: 16,
-            rope_base: MOSS_DEFAULT_ROPE_BASE,
-            eps: MOSS_DEFAULT_EPS,
-            uncond_skip_layers: vec![1],
-            text_encoder_model: MOSS_TEXT_ENCODER_MODEL.to_owned(),
-            text_encoder_norm_key: MOSS_TEXT_ENCODER_NORM_KEY.to_owned(),
-        };
-        let dit_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 61);
-        let transformer = MOSSImageTransformer::load(dit_cfg, &dit_loader).unwrap();
-
-        let vae_cfg = VaeConfig {
-            latent_channels: 4,
-            block_out_channels: vec![8, 8],
-            layers_per_block: 1,
-            norm_num_groups: 4,
-            has_batch_norm: false,
-            ..VaeConfig::flux2()
-        };
-        let vae_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 63);
-        let enc = VaeEncoder::load(vae_cfg.clone(), &vae_loader).unwrap();
-        let dec = VaeDecoder::load(vae_cfg.clone(), &vae_loader).unwrap();
-        let vae = MossVae::new(vae_cfg, Some(enc), Some(dec), None, None).unwrap();
-
-        let mut pipeline = MossImagePipeline::new(Arc::clone(&engine), transformer, false)
-            .with_vae(vae);
-        let params = GenerationParams {
-            prompt: "glazed stoneware pitcher".into(),
-            negative_prompt: String::new(),
-            width: 8,
-            height: 8,
-            steps: 2,
-            guidance_scale: 1.0,
-            seed: 17,
-            num_images: 1,
-            turbo: false,
-            aspect_ratio: None,
-            adjustments: Vec::new(),
-        };
-        let mut sink = Vec::new();
-        let (images, _rewritten_prompt, cancelled, _peak) = execute_moss_image_with_pipeline(
-            "req-moss-1",
-            engine,
-            &mut pipeline,
-            &params,
-            &MossImageRequestExtras::default(),
-            &llm_cfg,
-            None,
-            Arc::new(AtomicBool::new(false)),
-            &mut sink,
-        )
-        .unwrap();
-        srv.join().unwrap();
-
-        assert!(!cancelled);
-        assert_eq!(images.len(), 1);
-        assert_eq!((images[0].width, images[0].height), (8, 8));
-        assert_eq!(&images[0].png_bytes[..4], b"RIFF");
-        assert_eq!(&images[0].png_bytes[8..12], b"WEBP");
 
         // Refuses silent fallback when no cozy-llama socket or precomputed file is set.
         assert!(

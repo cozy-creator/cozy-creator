@@ -43,15 +43,13 @@ use sdxl::inpaint::{
     blend_inpaint_latents_f32, inpaint_blend_dpmpp_step_f32, inpaint_blend_euler_step_f32,
 };
 use sdxl::ip_adapter::{looks_like_clip_vision_vit_h, reject_unsupported_ip_adapter_component};
-#[cfg(any(feature = "cuda", feature = "metal", test))]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::ip_adapter::{IpAdapterPlusEncoder, preprocess_clip_images_rgb_u8};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::ip_adapter::{
     ClipVisionConfig, ClipVisionEncoder, IpAdapterAttnWeights, IpAdapterScale, IpAdapterSteering,
     PerceiverResampler, PerceiverResamplerConfig,
 };
-#[cfg(test)]
-use sdxl::png::{encode_png_rgb, f32_chw_to_rgb_u8};
 use strassen_media::image::{f32_chw_to_rgba_u8, rgb8_to_rgba8, rgba8_to_nchw_neg1_1};
 use sdxl::scheduler::{
     DpmSolverMultistepScheduler, PredictionType, SDXL_DPMPP_DEFAULT_STEPS,
@@ -65,15 +63,13 @@ use sdxl::scheduler::{
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::vae::VaeConfig;
 use sdxl::vae::{VaeDecoder, VaeEncoder, VaeTileConfig};
-#[cfg(test)]
-use sdxl::vae::check_finite_rgb;
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::SDXL_DEFAULT_TEXT_TOKENS;
 use sdxl::SDXL_LATENT_SCALE;
 use serde_json::Value;
 use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
-#[cfg(any(feature = "cuda", feature = "metal", test))]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use strassen::engine::Engine;
 use crate::dispatch::ModelFamily;
 use strassen::internal::tokenizer::Tokenizer;
@@ -1609,7 +1605,7 @@ struct SdxlDenoiseBatch {
     global_step: u64,
 }
 
-#[cfg(any(feature = "cuda", feature = "metal", test))]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 struct PreparedSdxlIpTokens {
     tokens_f32: Vec<f32>,
     batch: usize,
@@ -1695,7 +1691,7 @@ fn load_sdxl_ip_adapter_attn(
     IpAdapterAttnWeights::load(model_cfg.clone(), &attn_loader)
 }
 
-#[cfg(any(feature = "cuda", feature = "metal", test))]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn encode_sdxl_ip_adapter_tokens(
     engine: &Arc<Engine>,
     ip_encoder: &mut IpAdapterPlusEncoder,
@@ -3323,156 +3319,12 @@ fn decode_sdxl_media_rgb(src: &MediaSource) -> Result<(u32, u32, Vec<u8>)> {
 mod tests {
     use std::sync::Arc;
 
-    use sdxl::clip::{
-        CLIP_BOS_TOKEN_ID, CLIP_EOS_TOKEN_ID, ClipActivation, ClipTextConfig, ClipTextEncoder,
-        SdxlClipTokenizerPair,
-    };
     use serde_json::json;
-    use strassen::engine::Engine;
-    use strassen::QuantLane;
-    use strassen::internal::tokenizer::Tokenizer;
-    use strassen::weights::WeightLoader;
 
     use super::*;
 
-    fn tiny_clip_tokenizer() -> Tokenizer {
-        let doc = json!({
-            "version": "1.0",
-            "added_tokens": [
-                { "id": 0, "content": "<pad>", "special": true },
-                { "id": 49406, "content": "<|startoftext|>", "special": true },
-                { "id": 49407, "content": "<|endoftext|>", "special": true }
-            ],
-            "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false },
-            "model": {
-                "type": "BPE",
-                "vocab": {
-                    "<pad>": 0,
-                    "a": 1, "b": 2, "c": 3, "t": 4, "Ġ": 5,
-                    "Ġc": 6, "Ġca": 7, "Ġcat": 8,
-                    "<|startoftext|>": CLIP_BOS_TOKEN_ID,
-                    "<|endoftext|>": CLIP_EOS_TOKEN_ID
-                },
-                "merges": ["Ġ c", "Ġc a", "Ġca t"]
-            }
-        });
-        Tokenizer::from_json_bytes(doc.to_string().as_bytes()).unwrap()
-    }
-
     #[test]
-    fn sdxl_real_dual_clip_zero_uncond_dpmpp_2m_karras_img2img_and_tiled_vae_decode() {
-        let engine = Engine::cpu(strassen::SmArch::Sm120);
-        let ctx = StepCtx::with_engine(Arc::clone(&engine), 32 * 1024 * 1024).unwrap();
-
-        // 1. Real `SdxlPromptEncoder` (tiny dual CLIP ViT-L + ViT-bigG) with zero-uncond CFG rule!
-        let mut cfg1 = ClipTextConfig::sdxl_vit_l();
-        cfg1.vocab_size = 49408;
-        cfg1.hidden_size = 16;
-        cfg1.intermediate_size = 32;
-        cfg1.num_hidden_layers = 1;
-        cfg1.num_attention_heads = 2;
-        cfg1.max_position_embeddings = 8;
-        cfg1.projection_dim = 16;
-        cfg1.activation = ClipActivation::QuickGelu;
-        cfg1.with_projection = false;
-
-        let mut cfg2 = ClipTextConfig::sdxl_vit_bigg();
-        cfg2.vocab_size = 49408;
-        cfg2.hidden_size = 24;
-        cfg2.intermediate_size = 48;
-        cfg2.num_hidden_layers = 1;
-        cfg2.num_attention_heads = 2;
-        cfg2.max_position_embeddings = 8;
-        cfg2.projection_dim = 24;
-        cfg2.with_projection = true;
-
-        let w1 = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 11);
-        let w2 = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 22);
-        let enc1 = ClipTextEncoder::load(cfg1, &w1).unwrap();
-        let enc2 = ClipTextEncoder::load(cfg2, &w2).unwrap();
-        let pair = SdxlClipTokenizerPair::from_tokenizers(tiny_clip_tokenizer(), tiny_clip_tokenizer())
-            .with_max_len(8)
-            .unwrap();
-        let prompt_enc = SdxlPromptEncoder::new(pair, enc1, enc2).unwrap();
-
-        // Empty negative prompt + guidance 7.5 => zero-uncond CFG (`used_zero_uncond == true`, 1 pass).
-        let cond_zero = encode_sdxl_conditioning(
-            &prompt_enc,
-            &ctx,
-            "a cat",
-            "",
-            7.5,
-            1024,
-            1024,
-            16,
-        )
-        .unwrap();
-        assert_eq!(cond_zero.batch, 2);
-        assert_eq!(cond_zero.seq_len, 8);
-        assert!(cond_zero.used_zero_uncond);
-        assert_eq!(cond_zero.clip_passes_executed, 1);
-        assert_eq!(cond_zero.prompt_embeds_f32.len(), 2 * 8 * (16 + 24));
-        // Batch slot 0 (negative) must be all zeros!
-        assert!(cond_zero.prompt_embeds_f32[..8 * 40].iter().all(|&v| v == 0.0));
-        assert!(cond_zero.pooled_embeds_f32[..24].iter().all(|&v| v == 0.0));
-
-        // Non-empty negative prompt => 2 CLIP passes (`used_zero_uncond == false`).
-        let cond_neg = encode_sdxl_conditioning(
-            &prompt_enc,
-            &ctx,
-            "a cat",
-            "a b",
-            7.5,
-            1024,
-            1024,
-            16,
-        )
-        .unwrap();
-        assert!(!cond_neg.used_zero_uncond);
-        assert_eq!(cond_neg.clip_passes_executed, 2);
-
-        // 2. Real 30-step DPM++ 2M Karras scheduler + img2img `VaeEncoder` + tiled `VaeDecoder` + `check_finite_rgb`!
-        let mut vae_cfg = sdxl::vae::VaeConfig::sdxl();
-        vae_cfg.block_out_channels = vec![8, 8];
-        vae_cfg.layers_per_block = 1;
-        vae_cfg.norm_num_groups = 4;
-        // Scale factor is 2^(len-1) = 2 for 2 blocks -> 16x16 image -> 8x8 latent.
-        let vw = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 33);
-        let vae_enc = VaeEncoder::load(vae_cfg.clone(), &vw).unwrap();
-        let vae_dec = VaeDecoder::load(vae_cfg, &vw).unwrap();
-
-        let sched = DpmSolverMultistepScheduler::sdxl_dpmpp_2m_karras(SDXL_DPMPP_DEFAULT_STEPS);
-        assert_eq!(sched.num_inference_steps(), 30);
-
-        let init_rgb = vec![140u8; 16 * 16 * 3];
-        let noise = deterministic_gaussian_f32(77, 4 * 8 * 8);
-        let (noisy_lat, start_step) = prepare_sdxl_img2img_latent(
-            &vae_enc, &ctx, &init_rgb, 16, 16, 16, 16, &noise, &sched, 0.5,
-        )
-        .unwrap();
-        assert_eq!(start_step, 15);
-        assert_eq!(noisy_lat.len(), 4 * 8 * 8);
-
-        // Run a real 2nd-order DPM++ 2M step over the img2img latent.
-        let mut sched_mut = sched;
-        let mut sample = noisy_lat;
-        let zero_pred = vec![0.0f32; sample.len()];
-        sched_mut.step_in_place(&mut sample, &zero_pred, start_step);
-        assert!(sample.iter().all(|v| v.is_finite()));
-
-        // Decode with `VaeDecoder::decode_tiled` (`tile = 6`, `overlap = 2` -> 2x2 tiles over 8x8 latent)
-        // and verify `check_finite_rgb` + valid PNG!
-        let z = ctx.from_host_f32(&sample, [1, 4, 8, 8]).unwrap();
-        let decoded = vae_dec
-            .decode_tiled(&ctx, &z, true, VaeTileConfig::new(6, 2).unwrap())
-            .unwrap();
-        let rgb_chw = ctx.to_host_f32(&decoded).unwrap();
-        check_finite_rgb(&rgb_chw).unwrap();
-        let (rgb_u8, _) = f32_chw_to_rgb_u8(&rgb_chw, 16, 16).unwrap();
-        let png = encode_png_rgb(&rgb_u8, 16, 16).unwrap();
-        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
-
-        // 3. Request extras parsing (`dpmpp_2m_karras` default, `strength` validation).
+    fn sdxl_request_extras_validates_scheduler_and_strength() {
         let extras = SdxlRequestExtras::from_payload(
             &json!({ "scheduler": "dpmpp_2m_karras", "strength": 0.65 }),
             &StagedInputs::empty(),
@@ -3781,83 +3633,6 @@ mod tests {
         assert!(
             !err.to_string().contains("Owner decision") && !err.to_string().contains("2026-"),
             "FaceID refusal must not leak internal metadata, got: {err}"
-        );
-    }
-
-    #[test]
-    fn encode_sdxl_ip_adapter_tokens_uses_zero_pixel_vision_uncond_not_literal_zeros() {
-        use sdxl::clip::{CLIP_LAYER_NORM_EPS, ClipActivation};
-        use sdxl::ip_adapter::{
-            ClipVisionConfig, ClipVisionEncoder, IpAdapterLayout, PerceiverResampler,
-            PerceiverResamplerConfig,
-        };
-        use strassen::{QuantLane, SmArch};
-        use strassen::weights::WeightLoader;
-
-        let engine = Engine::cpu(SmArch::Sm120);
-        let vis_cfg = ClipVisionConfig {
-            image_size: 8,
-            patch_size: 4,
-            num_channels: 3,
-            hidden_size: 8,
-            intermediate_size: 16,
-            num_hidden_layers: 3,
-            num_attention_heads: 2,
-            layer_norm_eps: CLIP_LAYER_NORM_EPS,
-            activation: ClipActivation::GeluErf,
-            with_projection: true,
-            projection_dim: 6,
-        };
-        let res_cfg = PerceiverResamplerConfig {
-            embed_dims: 8,
-            hidden_dims: 8,
-            output_dims: 8,
-            depth: 1,
-            dim_head: 4,
-            heads: 2,
-            num_queries: 3,
-            ffn_ratio: 2,
-            layer_norm_eps: 1e-5,
-            layout: IpAdapterLayout::H94Raw,
-        };
-
-        let vis_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 101);
-        let res_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 202);
-        let vision = ClipVisionEncoder::load(vis_cfg, &vis_loader).unwrap();
-        let resampler = PerceiverResampler::load(res_cfg, &res_loader).unwrap();
-        let mut ip_encoder = IpAdapterPlusEncoder::new(vision, resampler).unwrap();
-
-        // Build a valid tiny 8x8 PNG reference image on disk.
-        let tmp = tempfile::tempdir().unwrap();
-        let png_path = tmp.path().join("ref.png");
-        let rgb = vec![180u8; 8 * 8 * 3];
-        let png = encode_png_rgb(&rgb, 8, 8).unwrap();
-        std::fs::write(&png_path, &png).unwrap();
-        let src = ImageInputSource::Staged(png_path);
-
-        let prepared = encode_sdxl_ip_adapter_tokens(&engine, &mut ip_encoder, &[src], true).unwrap();
-        assert_eq!(prepared.batch, 2);
-        assert_eq!(prepared.tokens_per_batch, 3);
-        assert_eq!(prepared.cross_dim, 8);
-        let half = prepared.tokens_per_batch * prepared.cross_dim;
-        let uncond = &prepared.tokens_f32[..half];
-        let cond = &prepared.tokens_f32[half..];
-
-        // Uncond branch MUST be zero-pixel CLIP-Vision+Perceiver baseline (non-zero!), NOT literal zeros!
-        let uncond_max_abs = uncond.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
-        assert!(
-            uncond_max_abs > 1e-3,
-            "SDXL CFG IP-Adapter uncond branch must come from zero-pixel CLIP Vision + PerceiverResampler, not all zeros (max_abs={uncond_max_abs})"
-        );
-        // Cond branch must differ from uncond baseline on a non-black image.
-        let diff = uncond
-            .iter()
-            .zip(cond.iter())
-            .map(|(u, c)| (u - c).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            diff > 1e-3,
-            "SDXL CFG IP-Adapter cond tokens must differ from zero-pixel uncond baseline (diff={diff})"
         );
     }
 

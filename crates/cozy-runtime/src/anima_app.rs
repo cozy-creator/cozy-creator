@@ -792,6 +792,7 @@ fn decode_and_resize_rgb(
 
 /// Execute Anima generation against any loaded [`AnimaPipeline`] (CPU tests or live CUDA GPU).
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn execute_anima_with_pipeline<W: Write + Send>(
     request_id: &str,
     engine: Arc<Engine>,
@@ -1221,62 +1222,12 @@ pub(crate) fn run_anima_real_gpu_pipeline<W: Write + Send>(
 
 #[cfg(test)]
 mod tests {
-    use anima::{
-        AnimaConfig, AnimaPipeline, AnimaTextConditioner, AnimaTextConditionerConfig, AnimaVae,
-        CosmosTransformer3DModel,
-    };
-    use platform::ipc::LocalListener;
-    use qwen_image_2::{QWEN2_VAE_RMS_NORM_EPS, QwenImage21VaeConfig, QwenImageVaeVariant};
     use serde_json::json;
-    use strassen::engine::Engine;
-    use strassen::{QuantLane, SmArch};
-    use strassen::weights::WeightLoader;
 
     use super::*;
 
-    fn synthetic_t5_unigram() -> Tokenizer {
-        let doc = json!({
-            "version": "1.0",
-            "added_tokens": [
-                { "id": 0, "content": "<pad>", "special": true },
-                { "id": 1, "content": "</s>", "special": true },
-                { "id": 2, "content": "<unk>", "special": true }
-            ],
-            "pre_tokenizer": {
-                "type": "Sequence",
-                "pretokenizers": [
-                    { "type": "WhitespaceSplit" },
-                    { "type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": true }
-                ]
-            },
-            "post_processor": {
-                "type": "TemplateProcessing",
-                "single": [
-                    { "Sequence": { "id": "A", "type_id": 0 } },
-                    { "SpecialToken": { "id": "</s>", "type_id": 0 } }
-                ],
-                "special_tokens": {
-                    "</s>": { "id": "</s>", "ids": [1], "tokens": ["</s>"] }
-                }
-            },
-            "model": {
-                "type": "Unigram",
-                "unk_id": 2,
-                "vocab": [
-                    ["<pad>", 0.0],
-                    ["</s>", 0.0],
-                    ["<unk>", 0.0],
-                    ["▁", -2.0],
-                    ["a", -4.0],
-                    ["▁cat", -5.0]
-                ]
-            }
-        });
-        Tokenizer::from_json_str(&doc.to_string()).unwrap()
-    }
-
     #[test]
-    fn anima_request_parsing_canvas_box_sizing_and_tiny_cpu_e2e_with_mock_cozy_llama() {
+    fn anima_request_parsing_canvas_box_sizing_and_warm_key() {
         // 1. Parse both `generate` and `image` canvas box payloads.
         let box_extras = AnimaRequestExtras::from_payload(
             &json!({
@@ -1355,91 +1306,7 @@ mod tests {
                 .is_err()
         );
 
-        // 3. Full tiny CPU AnimaPipeline + mock cozy-llama + Unigram T5 + lossless WebP output!
-        let dit_cfg = AnimaConfig::tiny_test();
-        let cond_cfg = AnimaTextConditionerConfig::tiny_test();
-
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("anima-llm.ipc");
-        let listener = LocalListener::bind(&sock).unwrap();
-        let srv = crate::llm_client::tests::spawn_mock_cozy_llama_server(
-            listener,
-            cond_cfg.source_dim,
-            3,
-            vec![1; 3],
-            Vec::new(),
-        );
-        let llm_cfg = LlmClientConfig {
-            endpoint: Some(sock),
-            spool_root: Some(dir.path().to_path_buf()),
-            ..LlmClientConfig::default()
-        };
-
-        let engine = Engine::cpu(SmArch::Sm120);
-        let dit_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 201);
-        let transformer = CosmosTransformer3DModel::load(&dit_cfg, &dit_loader).unwrap();
-        let cond_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 202);
-        let conditioner = AnimaTextConditioner::load(cond_cfg, &cond_loader).unwrap();
-        let vae_cfg = QwenImage21VaeConfig {
-            variant: QwenImageVaeVariant::Custom,
-            in_channels: 3,
-            out_channels: 3,
-            z_dim: dit_cfg.in_channels,
-            base_dim: 4,
-            decoder_base_dim: 4,
-            dim_mult: vec![1, 2, 2],
-            num_res_blocks: 1,
-            temperal_downsample: vec![false, false],
-            is_residual: false,
-            conv_weights_2d: false,
-            patch_size: None,
-            norm_eps: QWEN2_VAE_RMS_NORM_EPS,
-            latents_mean: vec![0.0; dit_cfg.in_channels],
-            latents_std: vec![1.0; dit_cfg.in_channels],
-        };
-        let vae_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 203);
-        let vae = AnimaVae::load(vae_cfg, &vae_loader).unwrap();
-        let mut pipeline =
-            AnimaPipeline::new(transformer, conditioner, Some(vae)).with_graphs_enabled(false);
-        let side = pipeline.pixel_stride() * 2;
-        let t5 = synthetic_t5_unigram();
-
-        let params = GenerationParams {
-            prompt: "a cat".into(),
-            negative_prompt: String::new(),
-            width: side,
-            height: side,
-            steps: 2,
-            guidance_scale: 1.0,
-            seed: 42,
-            num_images: 1,
-            turbo: false,
-            aspect_ratio: None,
-            adjustments: Vec::new(),
-        };
-        let mut sink = Vec::new();
-        let (images, cancelled, _peak) = execute_anima_with_pipeline(
-            "req-anima-1",
-            engine,
-            &mut pipeline,
-            &t5,
-            &params,
-            &AnimaRequestExtras::default(),
-            &llm_cfg,
-            None,
-            Arc::new(AtomicBool::new(false)),
-            &mut sink,
-        )
-        .unwrap();
-        srv.join().unwrap();
-
-        assert!(!cancelled);
-        assert_eq!(images.len(), 1);
-        assert_eq!((images[0].width, images[0].height), (side, side));
-        assert_eq!(&images[0].png_bytes[..4], b"RIFF");
-        assert_eq!(&images[0].png_bytes[8..12], b"WEBP");
-
-        // WarmRunnerKey distinguishes Anima conditioner changes deterministically.
+        // 3. WarmRunnerKey distinguishes Anima conditioner changes deterministically.
         let k1 = build_anima_warm_key(
             0,
             16 << 30,

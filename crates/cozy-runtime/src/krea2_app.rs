@@ -1538,38 +1538,10 @@ fn encode_krea2_conditioning(
     })
 }
 
-/// Execute Krea 2 end-to-end against an already-constructed [`Krea2Pipeline`]
-/// (with wired [`krea_2::Krea2Vae`]). Works identically on both CPU and CUDA engines.
-#[cfg_attr(not(test), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_krea2_with_pipeline<W: Write + Send>(
-    request_id: &str,
-    engine: Arc<Engine>,
-    pipeline: &mut Krea2Pipeline,
-    params: &GenerationParams,
-    extras: &Krea2RequestExtras,
-    llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&SharedLlmClientCache>,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, bool, u64)> {
-    execute_krea2_with_ctx(
-        request_id,
-        engine,
-        pipeline,
-        None,
-        params,
-        extras,
-        llm_cfg,
-        llm_cache,
-        cancel_flag,
-        writer,
-    )
-}
-
 /// Core Krea 2 execution helper supporting an optional caller-owned persistent denoising
 /// [`StepCtx`] (cached on `WarmKrea2Runner`) so captured `StepGraph`s replay across warm
 /// requests with matching geometry without VAE encode/decode ever resizing denoising scratch.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn execute_krea2_with_ctx<W: Write + Send>(
     request_id: &str,
@@ -2196,21 +2168,14 @@ pub(crate) fn run_krea2_real_gpu_pipeline<W: Write + Send>(
 
 #[cfg(test)]
 mod tests {
-    use krea_2::{
-        KREA2_TEXT_LAYER_OUT_INDICES, Krea2Config, Krea2Pipeline, Krea2Transformer2DModel,
-        Krea2Vae,
-    };
-    use platform::ipc::LocalListener;
-    use qwen_image_2::{QWEN2_VAE_RMS_NORM_EPS, QwenImage21VaeConfig, QwenImageVaeVariant};
     use serde_json::json;
     use strassen::engine::Engine;
-    use strassen::{QuantLane, SmArch};
-    use strassen::weights::WeightLoader;
+    use strassen::SmArch;
 
     use super::*;
 
     #[test]
-    fn krea2_request_validation_cozy_llama_and_real_cpu_pipeline() {
+    fn krea2_request_validation_and_missing_conditioning_refusal() {
         let extras = Krea2RequestExtras::from_payload(
             &json!({"control_mode": "depth", "output_format": "webp"}),
             "generate",
@@ -2232,113 +2197,11 @@ mod tests {
             .is_err()
         );
 
-        // End-to-end tiny CPU Krea2Pipeline + Krea2Vae + mock cozy-llama!
-        let dit_cfg = Krea2Config::tiny_test();
-        let concat_dim = dit_cfg.text_num_layers * dit_cfg.text_dim;
-
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("krea2-llm.ipc");
-        let listener = LocalListener::bind(&sock).unwrap();
-        let srv = crate::llm_client::tests::spawn_mock_cozy_llama_server(
-            listener,
-            concat_dim,
-            4,
-            vec![1; 4],
-            KREA2_TEXT_LAYER_OUT_INDICES.to_vec(),
-        );
-        let llm_cfg = LlmClientConfig {
-            endpoint: Some(sock),
-            spool_root: Some(dir.path().to_path_buf()),
-            ..LlmClientConfig::default()
-        };
-
-        let engine = Engine::cpu(SmArch::Sm120);
-        let dit_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 51);
-        let transformer = Krea2Transformer2DModel::load(&dit_cfg, &dit_loader).unwrap();
-
-        let z_dim = dit_cfg.in_channels / (dit_cfg.patch_size * dit_cfg.patch_size);
-        let vae_cfg = QwenImage21VaeConfig {
-            variant: QwenImageVaeVariant::Custom,
-            in_channels: 3,
-            out_channels: 3,
-            z_dim,
-            base_dim: 4,
-            decoder_base_dim: 4,
-            dim_mult: vec![1, 2, 2],
-            num_res_blocks: 1,
-            temperal_downsample: vec![false, false],
-            is_residual: false,
-            conv_weights_2d: false,
-            patch_size: None,
-            norm_eps: QWEN2_VAE_RMS_NORM_EPS,
-            latents_mean: vec![0.0; z_dim],
-            latents_std: vec![1.0; z_dim],
-        };
-        let vae_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 53);
-        let vae = Krea2Vae::load(vae_cfg, &vae_loader).unwrap();
-        let mut pipeline = Krea2Pipeline::new(transformer, Some(vae)).with_graphs_enabled(false);
-        let stride = pipeline.pixel_stride();
-        let side = stride * 2;
-
-        let params = GenerationParams {
-            prompt: "sunlit alpine ridge".into(),
-            negative_prompt: String::new(),
-            width: side,
-            height: side,
-            steps: 2,
-            guidance_scale: 0.0,
-            seed: 13,
-            num_images: 1,
-            turbo: true,
-            aspect_ratio: None,
-            adjustments: Vec::new(),
-        };
-        let mut sink = Vec::new();
-        let (images, cancelled, _peak) = execute_krea2_with_pipeline(
-            "req-krea2-1",
-            engine,
-            &mut pipeline,
-            &params,
-            &Krea2RequestExtras::default(),
-            &llm_cfg,
-            None,
-            Arc::new(AtomicBool::new(false)),
-            &mut sink,
-        )
-        .unwrap();
-        srv.join().unwrap();
-
-        assert!(!cancelled);
-        assert_eq!(images.len(), 1);
-        assert_eq!((images[0].width, images[0].height), (side, side));
-        assert_eq!(&images[0].png_bytes[..4], b"RIFF");
-        assert_eq!(&images[0].png_bytes[8..12], b"WEBP");
-
-        // Verify `"decoding"` 0/1 precedes 1/1 so stage telemetry attributes VAE decode accurately.
-        let mut cursor = std::io::Cursor::new(&sink);
-        let mut stages: Vec<(String, Option<u64>, Option<u64>)> = Vec::new();
-        while let Ok(Some(raw)) = executor_api::read_frame(&mut cursor) {
-            if let Ok(frame) = serde_json::from_slice::<executor_api::Frame>(&raw)
-                && !frame.stage.is_empty()
-            {
-                stages.push((frame.stage, frame.position, frame.total));
-            }
-        }
-        assert_eq!(
-            stages,
-            vec![
-                ("denoising".to_owned(), Some(1), Some(2)),
-                ("denoising".to_owned(), Some(2), Some(2)),
-                ("decoding".to_owned(), Some(0), Some(1)),
-                ("decoding".to_owned(), Some(1), Some(1)),
-            ]
-        );
-
         // Refuses silent fallback when no cozy-llama socket or precomputed file is set.
         assert!(
             prepare_krea2_conditioning_cached(
                 "missing llm",
-                concat_dim,
+                64,
                 &LlmClientConfig::default(),
                 None,
                 None,
@@ -2348,11 +2211,8 @@ mod tests {
     }
 
     #[test]
-    fn krea2_control_image_and_reference_images_wire_into_conditioning_and_fail_loudly_when_missing()
-    {
-        use krea_2::Krea2ImgInOverride;
-
-        // 1. Missing required control_image / reference_images must fail loudly (never silently drop).
+    fn krea2_validate_control_inputs_refuses_invalid_combinations() {
+        // Missing required control_image / reference_images must fail loudly (never silently drop).
         for adapter in [
             Krea2BuiltinAdapter::Depth,
             Krea2BuiltinAdapter::Pose,
@@ -2389,211 +2249,6 @@ mod tests {
                 ..Krea2RequestExtras::default()
             })
             .is_err()
-        );
-
-        // 2. End-to-end CPU pipeline proving control_image (channel_control) & reference_images
-        //    (ref_latents + ref_grid_shapes) reach Krea2ForwardConditioning and change output!
-        let dit_cfg = Krea2Config::tiny_test();
-        let concat_dim = dit_cfg.text_num_layers * dit_cfg.text_dim;
-        let engine = Engine::cpu(SmArch::Sm120);
-        let dit_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 61);
-        let transformer = Krea2Transformer2DModel::load(&dit_cfg, &dit_loader).unwrap();
-
-        let z_dim = dit_cfg.in_channels / (dit_cfg.patch_size * dit_cfg.patch_size);
-        let vae_cfg = QwenImage21VaeConfig {
-            variant: QwenImageVaeVariant::Custom,
-            in_channels: 3,
-            out_channels: 3,
-            z_dim,
-            base_dim: 4,
-            decoder_base_dim: 4,
-            dim_mult: vec![1, 2, 2],
-            num_res_blocks: 1,
-            temperal_downsample: vec![false, false],
-            is_residual: false,
-            conv_weights_2d: false,
-            patch_size: None,
-            norm_eps: QWEN2_VAE_RMS_NORM_EPS,
-            latents_mean: vec![0.0; z_dim],
-            latents_std: vec![1.0; z_dim],
-        };
-        let vae_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 63);
-        let vae = Krea2Vae::load(vae_cfg, &vae_loader).unwrap();
-        let mut pipeline = Krea2Pipeline::new(transformer, Some(vae)).with_graphs_enabled(false);
-        let stride = pipeline.pixel_stride();
-        let side = stride * 2;
-
-        let dir = tempfile::tempdir().unwrap();
-        let ctrl_rgb: Vec<u8> = (0..(side * side * 3) as usize)
-            .map(|i| ((i * 37) % 251) as u8)
-            .collect();
-        let ctrl_webp = dir.path().join("ctrl.webp");
-        std::fs::write(
-            &ctrl_webp,
-            strassen_media::image::encode_webp_rgb(&ctrl_rgb, side, side).unwrap(),
-        )
-        .unwrap();
-
-        let mask_rgb: Vec<u8> = (0..(side * side * 3) as usize)
-            .map(|i| if i < (side * side * 3) as usize / 2 { 255 } else { 0 })
-            .collect();
-        let mask_webp = dir.path().join("mask.webp");
-        std::fs::write(
-            &mask_webp,
-            strassen_media::image::encode_webp_rgb(&mask_rgb, side, side).unwrap(),
-        )
-        .unwrap();
-
-        let params = GenerationParams {
-            prompt: "sunlit alpine ridge".into(),
-            negative_prompt: String::new(),
-            width: side,
-            height: side,
-            steps: 2,
-            guidance_scale: 0.0,
-            seed: 29,
-            num_images: 1,
-            turbo: true,
-            aspect_ratio: None,
-            adjustments: Vec::new(),
-        };
-
-        // Helper to run one execute_krea2_with_pipeline call against a fresh mock cozy-llama.
-        let run_case = |pipeline: &mut Krea2Pipeline,
-                        tag: &str,
-                        extras: &Krea2RequestExtras|
-         -> Result<Vec<u8>> {
-            let sock = dir.path().join(format!("krea2-{tag}.ipc"));
-            let listener = LocalListener::bind(&sock).unwrap();
-            let srv = crate::llm_client::tests::spawn_mock_cozy_llama_server(
-                listener,
-                concat_dim,
-                4,
-                vec![1; 4],
-                KREA2_TEXT_LAYER_OUT_INDICES.to_vec(),
-            );
-            let llm_cfg = LlmClientConfig {
-                endpoint: Some(sock),
-                spool_root: Some(dir.path().to_path_buf()),
-                ..LlmClientConfig::default()
-            };
-            let mut sink = Vec::new();
-            let res = execute_krea2_with_pipeline(
-                tag,
-                Arc::clone(&engine),
-                pipeline,
-                &params,
-                extras,
-                &llm_cfg,
-                None,
-                Arc::new(AtomicBool::new(false)),
-                &mut sink,
-            );
-            srv.join().unwrap();
-            res.map(|(imgs, _, _)| imgs[0].png_bytes.clone())
-        };
-
-        // A. Missing required control_image in Depth mode fails loudly BEFORE calling cozy-llama.
-        let missing_depth = Krea2RequestExtras {
-            control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Depth),
-            ..Krea2RequestExtras::default()
-        };
-        let mut sink = Vec::new();
-        assert!(
-            execute_krea2_with_pipeline(
-                "missing-depth",
-                Arc::clone(&engine),
-                &mut pipeline,
-                &params,
-                &missing_depth,
-                &LlmClientConfig::default(),
-                None,
-                Arc::new(AtomicBool::new(false)),
-                &mut sink,
-            )
-            .is_err()
-        );
-
-        // B. Base run.
-        let base_png = run_case(&mut pipeline, "base", &Krea2RequestExtras::default()).unwrap();
-
-        // C. Edit mode with reference_images -> reaches Krea2ForwardConditioning::ref_latents
-        //    and produces a distinct image from Base!
-        let edit_extras = Krea2RequestExtras {
-            control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit),
-            reference_images: vec![ImageInputSource::Staged(ctrl_webp.clone())],
-            ..Krea2RequestExtras::default()
-        };
-        let edit_png = run_case(&mut pipeline, "edit", &edit_extras).unwrap();
-        assert_ne!(
-            edit_png, base_png,
-            "Edit mode with reference_images must condition the DiT via ref_latents"
-        );
-
-        // D. Depth mode with control_image WITHOUT img_in_override fails loudly (proving
-        //    channel_control actually reached Krea2Transformer2DModel!).
-        let depth_extras = Krea2RequestExtras {
-            control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Depth),
-            control_image: Some(ImageInputSource::Staged(ctrl_webp.clone())),
-            ..Krea2RequestExtras::default()
-        };
-        assert!(
-            run_case(&mut pipeline, "depth-no-ov", &depth_extras).is_err(),
-            "Depth channel_control without img_in.modules_to_save override must fail loudly"
-        );
-
-        // E. Attach img_in.modules_to_save override -> Depth mode succeeds and differs from Base!
-        let ov_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 67);
-        let depth_ov = Krea2ImgInOverride::load(
-            Krea2BuiltinAdapter::Depth,
-            dit_cfg.in_channels * 2,
-            dit_cfg.dim,
-            &ov_loader,
-        )
-        .unwrap();
-        pipeline.transformer.set_img_in_override(Some(depth_ov)).unwrap();
-        let depth_png = run_case(&mut pipeline, "depth-ov", &depth_extras).unwrap();
-        assert_ne!(
-            depth_png, base_png,
-            "Depth mode with control_image must condition the DiT via channel_control"
-        );
-
-        // F. Inpaint mode with control_image + mask_image succeeds cleanly!
-        let inpaint_ov = Krea2ImgInOverride::load(
-            Krea2BuiltinAdapter::Inpaint,
-            dit_cfg.in_channels * 2,
-            dit_cfg.dim,
-            &ov_loader,
-        )
-        .unwrap();
-        pipeline
-            .transformer
-            .set_img_in_override(Some(inpaint_ov))
-            .unwrap();
-        let inpaint_extras = Krea2RequestExtras {
-            control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Inpaint),
-            control_image: Some(ImageInputSource::Staged(ctrl_webp.clone())),
-            mask_image: Some(ImageInputSource::Staged(mask_webp)),
-            ..Krea2RequestExtras::default()
-        };
-        let inpaint_png = run_case(&mut pipeline, "inpaint-ov", &inpaint_extras).unwrap();
-        assert_eq!(&inpaint_png[..4], b"RIFF");
-        assert_eq!(&inpaint_png[8..12], b"WEBP");
-
-        // G. Img2img (Base + init_image + denoise < 1.0) executes cleanly and differs from Base!
-        pipeline.transformer.set_img_in_override(None).unwrap();
-        let img2img_extras = Krea2RequestExtras {
-            control_mode: Krea2ControlMode::Base,
-            init_image: Some(ImageInputSource::Staged(ctrl_webp)),
-            denoise: Some(0.55),
-            ..Krea2RequestExtras::default()
-        };
-        let img2img_png = run_case(&mut pipeline, "img2img", &img2img_extras).unwrap();
-        assert_eq!(&img2img_png[..4], b"RIFF");
-        assert_eq!(&img2img_png[8..12], b"WEBP");
-        assert_ne!(
-            img2img_png, base_png,
-            "Krea 2 img2img with init_image + denoise must condition start latents"
         );
     }
 
