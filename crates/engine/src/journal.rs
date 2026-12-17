@@ -838,7 +838,7 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
             CREATE TABLE IF NOT EXISTS triage(execution INTEGER PRIMARY KEY REFERENCES executions(id),record TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS resolutions(actor TEXT NOT NULL,key TEXT NOT NULL,package TEXT NOT NULL,preparation TEXT NOT NULL,PRIMARY KEY(actor,key));
             CREATE TABLE IF NOT EXISTS held_names(name TEXT PRIMARY KEY,named TEXT NOT NULL,read_ms INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS objects(actor TEXT NOT NULL,sha256 TEXT NOT NULL,length INTEGER NOT NULL,PRIMARY KEY(actor,sha256));
+            CREATE TABLE IF NOT EXISTS objects(actor TEXT NOT NULL,sha256 TEXT NOT NULL,length INTEGER NOT NULL,client_sealed INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(actor,sha256));
             CREATE TABLE IF NOT EXISTS object_uses(sha256 TEXT PRIMARY KEY,length INTEGER NOT NULL,used_ms INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS run_objects(execution INTEGER NOT NULL REFERENCES executions(id),sha256 TEXT NOT NULL,length INTEGER NOT NULL,PRIMARY KEY(execution,sha256));
             CREATE INDEX IF NOT EXISTS run_objects_digest ON run_objects(sha256);
@@ -856,6 +856,7 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
             CREATE UNIQUE INDEX IF NOT EXISTS executions_actor_request ON executions(actor,request_id) WHERE actor IS NOT NULL;
             CREATE UNIQUE INDEX IF NOT EXISTS executions_actor_submission ON executions(actor,submission_id) WHERE actor IS NOT NULL;
             CREATE INDEX IF NOT EXISTS executions_actor_order ON executions(actor,id) WHERE actor IS NOT NULL; COMMIT;").map_err(db_error)?;
+    crate::project_objects::ensure_objects_client_sealed_column(connection)?;
     let existing: Option<String> = connection
         .query_row(
             "SELECT value FROM machine_metadata WHERE key='workspace_id'",
@@ -1307,22 +1308,96 @@ impl Journal {
         tx.commit().map_err(db_error)?;
         Ok(dropped)
     }
-    pub(crate) fn object(&self, actor: &str, sha256: &str) -> io::Result<Option<u64>> {
+    pub(crate) fn object_meta(&self, actor: &str, sha256: &str) -> io::Result<Option<(u64, bool)>> {
         match crate::private_io::current() {
-            Some(scope) => crate::project_objects::object(&crate::project_objects::open(&scope)?, actor, sha256),
-            None => crate::project_objects::object(&self.connection, actor, sha256),
+            Some(scope) => crate::project_objects::object_meta(&crate::project_objects::open(&scope)?, actor, sha256),
+            None => crate::project_objects::object_meta(&self.connection, actor, sha256),
         }
     }
-    pub(crate) fn bind_object(&mut self, actor: &str, object: &tensorfs::format::ObjectRef) -> io::Result<()> {
+    pub(crate) fn object(&self, actor: &str, sha256: &str) -> io::Result<Option<u64>> {
+        Ok(self.object_meta(actor, sha256)?.map(|(length, _)| length))
+    }
+    pub(crate) fn bind_object_sealed(
+        &mut self,
+        actor: &str,
+        object: &tensorfs::format::ObjectRef,
+        client_sealed: bool,
+    ) -> io::Result<()> {
         if let Some(scope) = crate::private_io::current() {
             let project = crate::project_objects::open(&scope)?;
-            crate::project_objects::bind(&project, actor, object)?;
+            crate::project_objects::bind_with_sealed(&project, actor, object, client_sealed)?;
             return crate::project_objects::touch(&project, object);
         }
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
-        crate::project_objects::bind(&tx, actor, object)?;
+        crate::project_objects::bind_with_sealed(&tx, actor, object, client_sealed)?;
         crate::project_objects::touch(&tx, object)?;
         tx.commit().map_err(db_error)
+    }
+    pub(crate) fn bind_object(&mut self, actor: &str, object: &tensorfs::format::ObjectRef) -> io::Result<()> {
+        self.bind_object_sealed(actor, object, false)
+    }
+    pub(crate) fn delete_object(
+        &mut self,
+        actor: &str,
+        sha256: &str,
+    ) -> io::Result<crate::project_objects::DeleteObjectOutcome> {
+        let mut live_runs = std::collections::HashSet::new();
+        let mut actor_terminal_runs = std::collections::HashSet::new();
+        {
+            let mut stmt = self
+                .connection
+                .prepare("SELECT id, state, actor FROM executions")
+                .map_err(db_error)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(db_error)?;
+            for row in rows {
+                let (id, state, row_actor) = row.map_err(db_error)?;
+                let terminal = matches!(state.as_str(), "completed" | "failed" | "canceled");
+                if !terminal {
+                    if row_actor.as_deref().is_none_or(|a| a == actor) {
+                        live_runs.insert(id);
+                    }
+                } else if row_actor.as_deref() == Some(actor) {
+                    actor_terminal_runs.insert(id);
+                }
+            }
+        }
+        if let Some(scope) = crate::private_io::current() {
+            let mut project = crate::project_objects::open(&scope)?;
+            return crate::project_objects::delete_object(
+                &mut project,
+                actor,
+                sha256,
+                &live_runs,
+                &actor_terminal_runs,
+            );
+        }
+        crate::project_objects::delete_object(
+            &mut self.connection,
+            actor,
+            sha256,
+            &live_runs,
+            &actor_terminal_runs,
+        )
+    }
+    pub(crate) fn has_active_runs_or_leases(&self) -> io::Result<bool> {
+        let now_ms = timestamp();
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM executions WHERE state NOT IN ('completed','failed','canceled')) \
+                   OR EXISTS(SELECT 1 FROM artifact_leases WHERE expires_at_ms>?1) \
+                   OR EXISTS(SELECT 1 FROM objects)",
+                params![now_ms],
+                |row| row.get(0),
+            )
+            .map_err(db_error)
     }
 
     /// A child's result becomes its parent's dependency before the parent is handed it.

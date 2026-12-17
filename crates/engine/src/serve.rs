@@ -151,6 +151,7 @@ fn run_machine(
         dev,
         vault_enabled,
         vault_quota_bytes,
+        encrypt_objects,
         ..
     } = config;
     // A shared computer's own programs come first: from this thread, before the runtime's, the
@@ -223,12 +224,13 @@ fn run_machine(
     // A tool that composes holds a CPU slot while it computes, and every run's output work takes one: one slot for every four cores.
     let cpu_slots = std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 4).max(1));
     let zero_trace = !lifecycle.is_local();
-    let service = crate::service::Service::open_with_zero_trace(
+    let service = crate::service::Service::open_with_options(
         &engine,
         &generations,
         cpu_slots,
         store.clone(),
         zero_trace,
+        encrypt_objects,
         true,
     )?;
     crate::objects::restore(&service.engine)?;

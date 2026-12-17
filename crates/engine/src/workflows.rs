@@ -523,7 +523,7 @@ impl EngineRunsDispatcher {
         let held = self
             .runs
             .objects
-            .path(&owner, &digest)
+            .stat(&owner, &digest)
             .map_err(|e| format!("call-tool object lookup failed: {e}"))?;
         if held.is_none() {
             return Err(format!(
@@ -4381,7 +4381,7 @@ mod tests {
             }],
         );
         assert!(
-            runs.objects.path(&owner, &shared_digest).unwrap().is_some(),
+            runs.objects.stat(&owner, &shared_digest).unwrap().is_some(),
             "shared input artifact must stay pinned across step 1 completion"
         );
 
@@ -4397,7 +4397,7 @@ mod tests {
             .unwrap();
         assert!(runs
             .objects
-            .path(&owner, &unpinned_digest)
+            .stat(&owner, &unpinned_digest)
             .unwrap()
             .is_none());
         assert!(
@@ -4424,8 +4424,8 @@ mod tests {
         dispatcher.release_pin_leases();
 
         // Shared un-emitted input & intermediate step 1 are immediately scrubbed, while final stays.
-        assert!(runs.objects.path(&owner, &shared_digest).unwrap().is_none());
-        assert!(runs.objects.path(&owner, &step1_digest).unwrap().is_none());
+        assert!(runs.objects.stat(&owner, &shared_digest).unwrap().is_none());
+        assert!(runs.objects.stat(&owner, &step1_digest).unwrap().is_none());
         assert!(runs.open_output(actor_a, step2_req, "image", None).is_ok());
 
         // Overwriting the same output name replaces the prior entry so superseded child runs
@@ -4478,7 +4478,7 @@ mod tests {
         // Workflow eviction releases final output leases & child runs cleanly.
         dispatcher.purge_child_run(step2_req);
         dispatcher.release_all_leases();
-        assert!(runs.objects.path(&owner, &final_digest).unwrap().is_none());
+        assert!(runs.objects.stat(&owner, &final_digest).unwrap().is_none());
     }
 
     #[test]
@@ -4561,9 +4561,9 @@ mod tests {
         dispatcher.purge_child_run(step2_req);
         dispatcher.release_all_leases();
 
-        assert!(runs.objects.path(&owner, &shared_digest).unwrap().is_some());
-        assert!(runs.objects.path(&owner, &step1_digest).unwrap().is_some());
-        assert!(runs.objects.path(&owner, &final_digest).unwrap().is_some());
+        assert!(runs.objects.stat(&owner, &shared_digest).unwrap().is_some());
+        assert!(runs.objects.stat(&owner, &step1_digest).unwrap().is_some());
+        assert!(runs.objects.stat(&owner, &final_digest).unwrap().is_some());
         assert!(runs.open_output(actor_a, step1_req, "image", None).is_ok());
         assert!(runs.open_output(actor_a, step2_req, "image", None).is_ok());
     }

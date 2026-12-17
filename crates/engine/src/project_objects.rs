@@ -31,7 +31,7 @@ pub(crate) fn open(scope: &LocalPrivateStorage) -> io::Result<Connection> {
     connection
         .execute_batch(
             "PRAGMA journal_mode=DELETE;
-        CREATE TABLE IF NOT EXISTS objects(actor TEXT NOT NULL,sha256 TEXT NOT NULL,length INTEGER NOT NULL,PRIMARY KEY(actor,sha256));
+        CREATE TABLE IF NOT EXISTS objects(actor TEXT NOT NULL,sha256 TEXT NOT NULL,length INTEGER NOT NULL,client_sealed INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(actor,sha256));
         CREATE TABLE IF NOT EXISTS object_uses(sha256 TEXT PRIMARY KEY,length INTEGER NOT NULL,used_ms INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS run_objects(execution INTEGER NOT NULL,sha256 TEXT NOT NULL,length INTEGER NOT NULL,PRIMARY KEY(execution,sha256));
         CREATE INDEX IF NOT EXISTS run_objects_digest ON run_objects(sha256);
@@ -43,28 +43,149 @@ pub(crate) fn open(scope: &LocalPrivateStorage) -> io::Result<Connection> {
         CREATE INDEX IF NOT EXISTS artifact_leases_expires ON artifact_leases(expires_at_ms);",
         )
         .map_err(failed)?;
+    ensure_objects_client_sealed_column(&connection)?;
     Ok(connection)
 }
 
-/// The length of `sha256` as `actor` wrote it, if it did.
-pub(crate) fn object(conn: &Connection, actor: &str, sha256: &str) -> io::Result<Option<u64>> {
+/// Ensures pre-existing `objects` tables carry the additive `client_sealed` column.
+pub(crate) fn ensure_objects_client_sealed_column(conn: &Connection) -> io::Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(objects)").map_err(failed)?;
+    let mut rows = stmt.query([]).map_err(failed)?;
+    while let Some(row) = rows.next().map_err(failed)? {
+        if row.get::<_, String>(1).ok().as_deref() == Some("client_sealed") {
+            return Ok(());
+        }
+    }
+    drop(rows);
+    drop(stmt);
+    conn.execute(
+        "ALTER TABLE objects ADD COLUMN client_sealed INTEGER NOT NULL DEFAULT 0",
+        [],
+    )
+    .map_err(failed)?;
+    Ok(())
+}
+
+/// The length and `client_sealed` flag of `sha256` as `actor` wrote it, if it did.
+pub(crate) fn object_meta(
+    conn: &Connection,
+    actor: &str,
+    sha256: &str,
+) -> io::Result<Option<(u64, bool)>> {
     conn.query_row(
-        "SELECT length FROM objects WHERE actor=?1 AND sha256=?2",
+        "SELECT length, client_sealed FROM objects WHERE actor=?1 AND sha256=?2",
         params![actor, sha256],
-        |row| row.get(0),
+        |row| Ok((row.get::<_, u64>(0)?, row.get::<_, i64>(1)? != 0)),
     )
     .optional()
     .map_err(failed)
 }
 
-/// `actor` wrote `object`.
-pub(crate) fn bind(conn: &Connection, actor: &str, object: &ObjectRef) -> io::Result<()> {
+/// The length of `sha256` as `actor` wrote it, if it did.
+pub(crate) fn object(conn: &Connection, actor: &str, sha256: &str) -> io::Result<Option<u64>> {
+    Ok(object_meta(conn, actor, sha256)?.map(|(length, _)| length))
+}
+
+/// `actor` wrote `object` with optional `client_sealed` (`Cozy-Sealed: czvb1`) tag.
+pub(crate) fn bind_with_sealed(
+    conn: &Connection,
+    actor: &str,
+    object: &ObjectRef,
+    client_sealed: bool,
+) -> io::Result<()> {
     conn.execute(
-        "INSERT OR REPLACE INTO objects(actor,sha256,length) VALUES(?1,?2,?3)",
-        params![actor, object.sha256, object.length],
+        "INSERT INTO objects(actor,sha256,length,client_sealed) VALUES(?1,?2,?3,?4) \
+         ON CONFLICT(actor,sha256) DO UPDATE SET length=excluded.length, client_sealed=MAX(objects.client_sealed, excluded.client_sealed)",
+        params![actor, object.sha256, object.length, i64::from(client_sealed)],
     )
     .map_err(failed)?;
     Ok(())
+}
+
+/// `actor` wrote `object`.
+pub(crate) fn bind(conn: &Connection, actor: &str, object: &ObjectRef) -> io::Result<()> {
+    bind_with_sealed(conn, actor, object, false)
+}
+
+/// Outcome of deleting an actor-owned object (`DELETE /v1/objects/{digest}`).
+pub(crate) enum DeleteObjectOutcome {
+    NotFound,
+    InUse,
+    Deleted { unreferenced: Option<ObjectRef> },
+}
+
+/// Deletes `actor`'s ownership of `sha256` in `conn`, refusing `InUse` when pinned by any
+/// execution in `live_runs`, and returning `unreferenced: Some(ObjectRef)` when no other actor,
+/// run, active lease, or held memo references the blob.
+pub(crate) fn delete_object(
+    conn: &mut Connection,
+    actor: &str,
+    sha256: &str,
+    live_runs: &HashSet<i64>,
+    actor_terminal_runs: &HashSet<i64>,
+) -> io::Result<DeleteObjectOutcome> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(failed)?;
+    let Some(length) = object(&tx, actor, sha256)? else {
+        return Ok(DeleteObjectOutcome::NotFound);
+    };
+    let exec_ids: Vec<i64> = {
+        let mut stmt = tx
+            .prepare("SELECT execution FROM run_objects WHERE sha256=?1")
+            .map_err(failed)?;
+        let rows = stmt.query_map([sha256], |row| row.get(0)).map_err(failed)?;
+        rows.collect::<Result<_, _>>().map_err(failed)?
+    };
+    if exec_ids.iter().any(|id| live_runs.contains(id)) {
+        return Ok(DeleteObjectOutcome::InUse);
+    }
+    for exec_id in &exec_ids {
+        if actor_terminal_runs.contains(exec_id) {
+            tx.execute(
+                "DELETE FROM run_objects WHERE execution=?1 AND sha256=?2",
+                params![exec_id, sha256],
+            )
+            .map_err(failed)?;
+        }
+    }
+    tx.execute(
+        "DELETE FROM objects WHERE actor=?1 AND sha256=?2",
+        params![actor, sha256],
+    )
+    .map_err(failed)?;
+    tx.execute(
+        "DELETE FROM held_memos WHERE actor=?1 AND computation IN (SELECT computation FROM held_memo_objects WHERE actor=?1 AND sha256=?2)",
+        params![actor, sha256],
+    )
+    .map_err(failed)?;
+    tx.execute(
+        "DELETE FROM held_memo_objects WHERE actor=?1 AND computation NOT IN (SELECT computation FROM held_memos WHERE actor=?1)",
+        [actor],
+    )
+    .map_err(failed)?;
+    let still_referenced: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM objects WHERE sha256=?1) \
+               OR EXISTS(SELECT 1 FROM run_objects WHERE sha256=?1) \
+               OR EXISTS(SELECT 1 FROM artifact_leases WHERE sha256=?1 AND expires_at_ms>?2) \
+               OR EXISTS(SELECT 1 FROM held_memo_objects WHERE sha256=?1)",
+            params![sha256, now_ms()],
+            |row| row.get(0),
+        )
+        .map_err(failed)?;
+    let unreferenced = if !still_referenced {
+        tx.execute("DELETE FROM object_uses WHERE sha256=?1", [sha256])
+            .map_err(failed)?;
+        Some(ObjectRef {
+            sha256: sha256.to_owned(),
+            length,
+        })
+    } else {
+        None
+    };
+    tx.commit().map_err(failed)?;
+    Ok(DeleteObjectOutcome::Deleted { unreferenced })
 }
 
 pub(crate) fn touch(conn: &Connection, object: &ObjectRef) -> io::Result<()> {

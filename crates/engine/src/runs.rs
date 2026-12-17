@@ -654,8 +654,8 @@ impl Runs {
         let mut references = Vec::new();
         let unwritten = |input: &str| refused("input_unwritten", format!("input {input} was not written to this machine"));
         for input in &spec.inputs {
-            match self.objects.path(actor, &input.digest)? {
-                Some((_, length)) if length == input.length => {}
+            match self.objects.stat(actor, &input.digest)? {
+                Some(stat) if stat.length == input.length => {}
                 _ => return Err(unwritten(&input.input_id)),
             }
             references.push(ObjectRef {
@@ -673,7 +673,11 @@ impl Runs {
             let files = crate::trees::parse(&manifest)
                 .map_err(|e| refused("invalid_request", format!("input tree {}: {e}", input.input_id)))?;
             for (member, object) in files {
-                if self.objects.path(actor, &format!("sha256:{}", object.sha256))?.is_none_or(|(_, held)| held != object.length) {
+                if self
+                    .objects
+                    .stat(actor, &format!("sha256:{}", object.sha256))?
+                    .is_none_or(|stat| stat.length != object.length)
+                {
                     return Err(unwritten(&format!("{}/{member}", input.input_id)));
                 }
                 references.push(object);
@@ -698,8 +702,8 @@ impl Runs {
                 continue;
             };
             let sha256 = hex.trim_start_matches("sha256:").to_string();
-            match self.objects.path(actor, &format!("sha256:{sha256}"))? {
-                Some((_, length)) => references.push(ObjectRef { sha256, length }),
+            match self.objects.stat(actor, &format!("sha256:{sha256}"))? {
+                Some(stat) => references.push(ObjectRef { sha256, length: stat.length }),
                 None => return Err(unwritten(&choice.source)),
             }
         }
@@ -805,13 +809,19 @@ impl Runs {
         if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
             return Err(refused("invalid_request", format!("{source} names no file")));
         }
-        let (object, _) = self.objects.path(actor, digest)?.ok_or_else(unwritten)?;
-        let dir = self.publisher.store().root().join("tmp").join(format!("written-{}", digest.trim_start_matches("sha256:")));
+        let tmp_base = if self.service.engine.is_zero_trace()
+            || self.service.engine.is_encrypted_fallback()
+        {
+            self.service.engine.run_data_root().join("tmp")
+        } else {
+            self.publisher.store().root().join("tmp")
+        };
+        let dir = tmp_base.join(format!("written-{}", digest.trim_start_matches("sha256:")));
         std::fs::create_dir_all(&dir)?;
         let file = dir.join(&name);
-        if !file.is_file() {
-            std::fs::hard_link(&object, &file).or_else(|_| std::fs::copy(&object, &file).map(drop))?;
-        }
+        self.objects
+            .materialize_to(actor, digest, &file)?
+            .ok_or_else(unwritten)?;
         Ok(Some(file))
     }
 
@@ -2172,7 +2182,8 @@ impl Runs {
         self.publisher.prepare_now(&self.service, actor, &request, observe, stop).map_err(|(code, message)| refused(code, message))
     }
 
-    /// Resolve a `.wasm` object path referenced by a controller-pushed install card, if held.
+    /// Resolve a `.wasm` object referenced by a controller-pushed install card, materializing
+    /// plaintext safely (hard-link in plaintext mode, stream-decrypt in encrypted mode).
     fn sent_wasm(&self, actor: &str, card: Option<&[u8]>) -> Result<Option<PathBuf>, Refused> {
         let Some(bytes) = card else {
             return Ok(None);
@@ -2180,10 +2191,17 @@ impl Runs {
         let Some(sha) = crate::published::card_wasm_sha256(bytes) else {
             return Ok(None);
         };
+        let digest = format!("sha256:{sha}");
+        if self.objects.stat(actor, &digest)?.is_none() {
+            return Ok(None);
+        }
+        let dir = self.service.engine.run_data_root().join("tmp").join("wasm-objects");
+        std::fs::create_dir_all(&dir)?;
+        let dest = dir.join(format!("{sha}.wasm"));
         Ok(self
             .objects
-            .path(actor, &format!("sha256:{sha}"))?
-            .map(|(path, _)| path))
+            .materialize_to(actor, &digest, &dest)?
+            .map(|_| dest))
     }
 
     /// The install card `digest` names, as `actor` wrote it here (cl-1127); empty: none.
@@ -2191,9 +2209,16 @@ impl Runs {
         if digest.is_empty() {
             return Ok(None);
         }
-        let (path, _) = self.objects.path(actor, digest)?
-            .ok_or_else(|| refused("release_card_incomplete", format!("the release's install card {digest} was not written to this machine")))?;
-        Ok(Some(std::fs::read(path)?))
+        let bytes = self
+            .objects
+            .read(actor, digest)?
+            .ok_or_else(|| {
+                refused(
+                    "release_card_incomplete",
+                    format!("the release's install card {digest} was not written to this machine"),
+                )
+            })?;
+        Ok(Some(bytes))
     }
 
     /// What the resolver is asked for run `id`: `held` code, else the release named, its function and model choices.

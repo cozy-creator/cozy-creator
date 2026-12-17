@@ -323,6 +323,11 @@ pub struct ArtifactLease {
 /// The header naming the byte ranges of an object the machine holds: `0-1048575,2097152-4194303`
 /// (inclusive, as `Content-Range` counts); empty when it holds none.
 pub const HELD: &str = "cozy-held";
+/// Optional header on `PUT` / `GET` / `HEAD /v1/objects/{digest}` marking an opaque
+/// client-sealed `CZVB1` blob (`czvb1`) for zero-knowledge multi-client relay.
+pub const SEALED: &str = "cozy-sealed";
+/// Canonical value of [`SEALED`] for streaming `CZVB1` client-sealed blobs.
+pub const SEALED_CZVB1: &str = "czvb1";
 
 /// Marks speculative background transfers (such as prefetch object uploads) so the machine does
 /// not reset its rental idle clock on them.

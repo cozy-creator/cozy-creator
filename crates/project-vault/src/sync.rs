@@ -6,7 +6,7 @@
 //! media blobs.
 use std::{
     fmt,
-    io::{self, Cursor, Read, Write},
+    io::{Cursor, Read, Write},
 };
 
 use aws_lc_rs::{
@@ -18,7 +18,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::{Error, ProjectSecret, Result, validate_project_id};
+use crate::{
+    Error, ProjectSecret, Result,
+    blob::{BlobAadContext, BlobKey, NONCE_BYTES, TAG_BYTES, open_stream, seal_stream},
+    validate_project_id,
+};
+
+pub use crate::blob::{BLOB_CHUNK_BYTES, BLOB_MAGIC};
 
 const VAULT_ID_DOMAIN: &[u8] = b"cozy-vault-id/1\0";
 const SYNC_DOC_INFO: &[u8] = b"cozy-vault-sync-doc-v1";
@@ -26,13 +32,6 @@ const SYNC_BLOB_INFO: &[u8] = b"cozy-vault-sync-blob-v1";
 const SYNC_BLOB_ID_INFO: &[u8] = b"cozy-vault-sync-blob-id-v1";
 const DOC_AAD_DOMAIN: &str = "cozy-vault-doc/1";
 const BLOB_AAD_DOMAIN: &[u8] = b"cozy-vault-blob/1\0";
-
-/// Header magic for streaming framed AEAD media blobs.
-pub const BLOB_MAGIC: &[u8; 5] = b"CZVB1";
-/// Plaintext chunk size (64 KiB) for streaming framed AEAD media blobs.
-pub const BLOB_CHUNK_BYTES: usize = 64 * 1024;
-const NONCE_BYTES: usize = 12;
-const TAG_BYTES: usize = 16;
 
 /// Computes the deterministic, domain-separated opaque vault identifier for `project_id`:
 /// `hex(sha256("cozy-vault-id/1\0" || project_id))` (64 lowercase hex characters).
@@ -232,74 +231,17 @@ impl SyncKeys {
     pub fn seal_blob_stream<R: Read, W: Write>(
         &self,
         blob_id: &str,
-        mut reader: R,
-        mut writer: W,
+        reader: R,
+        writer: W,
     ) -> Result<u64> {
-        if blob_id.is_empty() {
-            return Err(Error::Format("blob id must not be empty"));
-        }
-        let cipher = aes_gcm_key(&self.k_blob, Error::Encrypt)?;
-        writer.write_all(BLOB_MAGIC)?;
-
-        // Read up to CHUNK + 1 bytes so exact multiples of BLOB_CHUNK_BYTES know whether EOF
-        // follows immediately without emitting an extra empty trailing chunk.
-        let mut buf = Zeroizing::new(vec![0u8; BLOB_CHUNK_BYTES + 1]);
-        let mut filled = read_up_to(&mut reader, &mut buf)?;
-        if filled == 0 {
-            seal_blob_chunk(
-                &cipher,
-                &self.project_id,
-                self.generation,
-                blob_id,
-                0,
-                true,
-                &[],
-                &mut writer,
-            )?;
-            return Ok(0);
-        }
-
-        let mut chunk_index = 0u64;
-        let mut total_plaintext = 0u64;
-        loop {
-            if filled <= BLOB_CHUNK_BYTES {
-                seal_blob_chunk(
-                    &cipher,
-                    &self.project_id,
-                    self.generation,
-                    blob_id,
-                    chunk_index,
-                    true,
-                    &buf[..filled],
-                    &mut writer,
-                )?;
-                total_plaintext = total_plaintext
-                    .checked_add(filled as u64)
-                    .ok_or(Error::Encrypt)?;
-                break;
-            }
-
-            seal_blob_chunk(
-                &cipher,
-                &self.project_id,
-                self.generation,
-                blob_id,
-                chunk_index,
-                false,
-                &buf[..BLOB_CHUNK_BYTES],
-                &mut writer,
-            )?;
-            total_plaintext = total_plaintext
-                .checked_add(BLOB_CHUNK_BYTES as u64)
-                .ok_or(Error::Encrypt)?;
-            chunk_index = chunk_index.checked_add(1).ok_or(Error::Encrypt)?;
-
-            buf[0] = buf[BLOB_CHUNK_BYTES];
-            let more = read_up_to(&mut reader, &mut buf[1..])?;
-            filled = 1 + more;
-        }
-
-        Ok(total_plaintext)
+        let key = BlobKey::from_bytes(self.k_blob);
+        let aad = BlobAadContext {
+            domain: BLOB_AAD_DOMAIN,
+            scope: &self.project_id,
+            generation: self.generation,
+            blob_id,
+        };
+        seal_stream(&key, aad, reader, writer)
     }
 
     /// Streams `CZVB1` framed AEAD ciphertext from `reader`, authenticating every 64 KiB chunk
@@ -310,81 +252,17 @@ impl SyncKeys {
     pub fn open_blob_stream<R: Read, W: Write>(
         &self,
         blob_id: &str,
-        mut reader: R,
-        mut writer: W,
+        reader: R,
+        writer: W,
     ) -> Result<u64> {
-        if blob_id.is_empty() {
-            return Err(Error::Format("blob id must not be empty"));
-        }
-        let mut magic = [0u8; BLOB_MAGIC.len()];
-        read_exact_header(&mut reader, &mut magic)?;
-        if &magic != BLOB_MAGIC {
-            return Err(Error::Format("invalid encrypted blob header"));
-        }
-
-        let cipher = aes_gcm_key(&self.k_blob, Error::Unlock)?;
-        let mut chunk_index = 0u64;
-        let mut total_plaintext = 0u64;
-        let mut saw_final = false;
-        let mut frame_buf = Zeroizing::new(Vec::with_capacity(BLOB_CHUNK_BYTES + TAG_BYTES));
-
-        loop {
-            let Some(flags) = read_optional_byte(&mut reader)? else {
-                if !saw_final {
-                    return Err(Error::Unlock);
-                }
-                break;
-            };
-            if saw_final {
-                return Err(Error::Unlock);
-            }
-            let is_final = match flags {
-                0 => false,
-                1 => true,
-                _ => return Err(Error::Format("invalid encrypted blob chunk flags")),
-            };
-
-            let mut len_bytes = [0u8; 4];
-            read_exact_body(&mut reader, &mut len_bytes)?;
-            let ciphertext_len = u32::from_be_bytes(len_bytes) as usize;
-            if !(TAG_BYTES..=BLOB_CHUNK_BYTES + TAG_BYTES).contains(&ciphertext_len) {
-                return Err(Error::Format("invalid encrypted blob chunk length"));
-            }
-
-            let mut nonce = [0u8; NONCE_BYTES];
-            read_exact_body(&mut reader, &mut nonce)?;
-
-            frame_buf.resize(ciphertext_len, 0);
-            read_exact_body(&mut reader, &mut frame_buf[..ciphertext_len])?;
-
-            let aad = blob_chunk_aad(
-                &self.project_id,
-                self.generation,
-                blob_id,
-                chunk_index,
-                is_final,
-            );
-            let opened = cipher
-                .open_in_place(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(aad.as_slice()),
-                    &mut frame_buf[..ciphertext_len],
-                )
-                .map_err(|_| Error::Unlock)?;
-
-            writer.write_all(opened)?;
-            total_plaintext = total_plaintext
-                .checked_add(opened.len() as u64)
-                .ok_or(Error::Unlock)?;
-
-            if is_final {
-                saw_final = true;
-            } else {
-                chunk_index = chunk_index.checked_add(1).ok_or(Error::Unlock)?;
-            }
-        }
-
-        Ok(total_plaintext)
+        let key = BlobKey::from_bytes(self.k_blob);
+        let aad = BlobAadContext {
+            domain: BLOB_AAD_DOMAIN,
+            scope: &self.project_id,
+            generation: self.generation,
+            blob_id,
+        };
+        open_stream(&key, aad, reader, writer)
     }
 
     /// Convenience wrapper over [`Self::seal_blob_stream`] for in-memory buffers.
@@ -429,108 +307,10 @@ fn compute_envelope_id(nonce: &[u8; NONCE_BYTES], ciphertext: &[u8]) -> String {
     hex::encode(hash.finalize())
 }
 
-fn blob_chunk_aad(
-    project_id: &str,
-    generation: u64,
-    blob_id: &str,
-    chunk_index: u64,
-    is_final: bool,
-) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(
-        BLOB_AAD_DOMAIN.len() + 4 + project_id.len() + 8 + 4 + blob_id.len() + 9,
-    );
-    aad.extend_from_slice(BLOB_AAD_DOMAIN);
-    aad.extend_from_slice(&(project_id.len() as u32).to_be_bytes());
-    aad.extend_from_slice(project_id.as_bytes());
-    aad.extend_from_slice(&generation.to_be_bytes());
-    aad.extend_from_slice(&(blob_id.len() as u32).to_be_bytes());
-    aad.extend_from_slice(blob_id.as_bytes());
-    aad.extend_from_slice(&chunk_index.to_be_bytes());
-    aad.push(u8::from(is_final));
-    aad
-}
-
-#[allow(clippy::too_many_arguments)]
-fn seal_blob_chunk<W: Write>(
-    cipher: &LessSafeKey,
-    project_id: &str,
-    generation: u64,
-    blob_id: &str,
-    chunk_index: u64,
-    is_final: bool,
-    plaintext: &[u8],
-    writer: &mut W,
-) -> Result<()> {
-    let mut nonce = [0u8; NONCE_BYTES];
-    getrandom::fill(&mut nonce).map_err(|_| Error::Random)?;
-
-    let mut body = Zeroizing::new(Vec::with_capacity(plaintext.len() + TAG_BYTES));
-    body.extend_from_slice(plaintext);
-    let aad = blob_chunk_aad(project_id, generation, blob_id, chunk_index, is_final);
-    cipher
-        .seal_in_place_append_tag(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(aad.as_slice()),
-            &mut *body,
-        )
-        .map_err(|_| Error::Encrypt)?;
-
-    let len = u32::try_from(body.len()).map_err(|_| Error::Encrypt)?;
-    writer.write_all(&[u8::from(is_final)])?;
-    writer.write_all(&len.to_be_bytes())?;
-    writer.write_all(&nonce)?;
-    writer.write_all(&body)?;
-    Ok(())
-}
-
-fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
-    let mut total = 0;
-    while total < buf.len() {
-        match reader.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(total)
-}
-
-fn read_optional_byte<R: Read>(reader: &mut R) -> io::Result<Option<u8>> {
-    let mut byte = [0u8; 1];
-    loop {
-        match reader.read(&mut byte) {
-            Ok(0) => return Ok(None),
-            Ok(_) => return Ok(Some(byte[0])),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        }
-    }
-}
-
-fn read_exact_header<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<()> {
-    reader.read_exact(buf).map_err(|err| {
-        if err.kind() == io::ErrorKind::UnexpectedEof {
-            Error::Format("invalid encrypted blob header")
-        } else {
-            Error::Io(err)
-        }
-    })
-}
-
-fn read_exact_body<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<()> {
-    reader.read_exact(buf).map_err(|err| {
-        if err.kind() == io::ErrorKind::UnexpectedEof {
-            Error::Unlock
-        } else {
-            Error::Io(err)
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
     use crate::{Credential, Keybag, SecretString};
 
     struct ChunkedReader<'a> {
@@ -854,6 +634,49 @@ mod tests {
         assert_eq!(
             keys.open_blob_bytes(&blob_id, &ct).expect("open blob"),
             b"media-bytes"
+        );
+    }
+
+    #[test]
+    fn sync_blob_stream_interoperates_byte_for_byte_with_shared_blob_codec() {
+        use crate::blob::{BlobAadContext, BlobKey, ChunkedEncryptingWriter, DecryptingFileReader};
+        use std::io::Seek as _;
+
+        let ikm = b"parity-secret-0123456789abcdef0123456789abc";
+        let keys = test_keys("proj-parity", 3, ikm);
+        let blob_id = keys.opaque_blob_id("parity-digest");
+        let plaintext: Vec<u8> = (0..150_000usize).map(|i| ((i * 41 + 3) % 251) as u8).collect();
+
+        // Seal via SyncKeys::seal_blob_bytes -> open via DecryptingFileReader with BlobKey + BlobAadContext.
+        let sealed_via_sync = keys.seal_blob_bytes(&blob_id, &plaintext).expect("seal via sync");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.czvb1");
+        std::fs::write(&path, &sealed_via_sync).unwrap();
+
+        let blob_key = BlobKey::from_bytes(keys.k_blob);
+        let aad = BlobAadContext {
+            domain: BLOB_AAD_DOMAIN,
+            scope: keys.project_id(),
+            generation: keys.generation(),
+            blob_id: &blob_id,
+        };
+        let mut reader = DecryptingFileReader::open_path(&path, &blob_key, aad).expect("open via reader");
+        assert_eq!(reader.plaintext_len(), plaintext.len() as u64);
+        reader.seek(io::SeekFrom::Start(70_000)).unwrap();
+        let mut slice = vec![0u8; 4096];
+        reader.read_exact(&mut slice).unwrap();
+        assert_eq!(slice, plaintext[70_000..74_096]);
+
+        // Seal via ChunkedEncryptingWriter -> open via SyncKeys::open_blob_bytes.
+        let mut sealed_via_writer = Vec::new();
+        let mut writer = ChunkedEncryptingWriter::new(&blob_key, aad, &mut sealed_via_writer).unwrap();
+        writer.write_all(&plaintext).unwrap();
+        let summary = writer.finish().unwrap();
+        assert_eq!(summary.plaintext_len, plaintext.len() as u64);
+        assert_eq!(sealed_via_writer.len(), sealed_via_sync.len());
+        assert_eq!(
+            keys.open_blob_bytes(&blob_id, &sealed_via_writer).expect("open via sync"),
+            plaintext
         );
     }
 }

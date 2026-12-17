@@ -117,7 +117,15 @@ fn left(birth: &Birth, before: u64) -> Vec<Birth> {
 }
 impl Service {
     pub(crate) fn open(root: &Path, generations: &Path, parallelism: usize, store: Arc<crate::storage::Store>) -> io::Result<Arc<Self>> {
-        Self::open_with_zero_trace(root, generations, parallelism, store, false, false)
+        Self::open_with_options(
+            root,
+            generations,
+            parallelism,
+            store,
+            false,
+            api::config::EncryptObjects::Off,
+            false,
+        )
     }
 
     pub(crate) fn open_with_zero_trace(
@@ -128,16 +136,42 @@ impl Service {
         zero_trace: bool,
         register_global_ephemeral: bool,
     ) -> io::Result<Arc<Self>> {
+        let encrypt_objects = if zero_trace {
+            api::config::EncryptObjects::Ephemeral
+        } else {
+            api::config::EncryptObjects::Off
+        };
+        Self::open_with_options(
+            root,
+            generations,
+            parallelism,
+            store,
+            zero_trace,
+            encrypt_objects,
+            register_global_ephemeral,
+        )
+    }
+
+    pub(crate) fn open_with_options(
+        root: &Path,
+        generations: &Path,
+        parallelism: usize,
+        store: Arc<crate::storage::Store>,
+        zero_trace: bool,
+        encrypt_objects: api::config::EncryptObjects,
+        register_global_ephemeral: bool,
+    ) -> io::Result<Arc<Self>> {
         if parallelism == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "CPU parallelism must be positive",
             ));
         }
-        let engine = Engine::open_with_zero_trace(
+        let engine = Engine::open_with_options(
             &root.join("execution"),
             store,
             zero_trace,
+            encrypt_objects,
             register_global_ephemeral,
         )?;
         // A project whose folder went while this machine wasn't running leaves nothing here (cl-1031).
