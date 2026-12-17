@@ -143,3 +143,32 @@ pub fn resolve_image_attention_policy(
         None => Ok(policy),
     }
 }
+
+/// The CUDA quantized and sparse attention kernels accept 128-wide heads. A fast
+/// profile can keep exact dense attention for other shapes, but a specific
+/// backend pin must never appear to succeed by silently running a different one.
+#[cfg(feature = "cuda")]
+pub(crate) fn resolve_image_attention_for_head_dim(
+    profile: strassen::adapter::InferenceProfile,
+    explicit_backend: Option<strassen::adapter::AttentionBackend>,
+    arch: strassen::SmArch,
+    head_dim: usize,
+) -> strassen::Result<strassen::adapter::AttentionPolicy> {
+    let mut policy = resolve_image_attention_policy(profile, explicit_backend, arch)?;
+    if head_dim != 128 && policy.backend.is_lossy() {
+        if policy.explicit_backend {
+            return Err(strassen::Error::Config(format!(
+                "attention backend {} requires head_dim=128, got {head_dim}. Use auto for exact attention",
+                policy.backend.as_str()
+            )));
+        }
+        policy = strassen::adapter::AttentionPolicy::auto().with_profile(profile);
+    }
+    tracing::info!(
+        profile = profile.as_str(),
+        policy_backend = policy.backend.as_str(),
+        head_dim,
+        "resolved image attention policy"
+    );
+    Ok(policy)
+}

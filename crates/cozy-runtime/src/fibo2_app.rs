@@ -34,7 +34,7 @@ use fibo_2::{
     prepare_edit_prompt, prepare_t2i_prompt,
 };
 use serde_json::Value;
-use strassen::adapter::QuantPolicy;
+use strassen::adapter::{AttentionBackend, InferenceProfile, QuantPolicy};
 use crate::dispatch::ModelFamily;
 #[cfg(feature = "cuda")]
 use strassen::adapter::{LoraSet, parse_lora_key};
@@ -217,6 +217,8 @@ pub struct Fibo2RequestExtras {
     /// Whether this invocation targets the `image` canvas box (`model` = Turbo, `full` = Dev).
     pub is_canvas_box: bool,
     pub output_format: ImageFormat,
+    pub profile: InferenceProfile,
+    pub attention_backend: Option<AttentionBackend>,
     /// Optional target output area in binary megapixels (`1024²`, default `1.0`) used to preserve
     /// `images[0]`'s aspect ratio when editing without explicit `aspect_ratio`/`width`/`height`.
     pub megapixels: Option<f64>,
@@ -240,6 +242,8 @@ impl Default for Fibo2RequestExtras {
             render_text_images: true,
             is_canvas_box: false,
             output_format: ImageFormat::Webp,
+            profile: InferenceProfile::Quality,
+            attention_backend: None,
             megapixels: None,
             explicit_dimensions: true,
             edit_frame: None,
@@ -318,7 +322,10 @@ impl Fibo2RequestExtras {
                     );
                 }
             };
+            let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
             return Ok(Self {
+                profile,
+                attention_backend,
                 images: vec![image],
                 reference_keys: Vec::new(),
                 has_edit_target: false,
@@ -463,8 +470,11 @@ impl Fibo2RequestExtras {
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
         let edit_frame = EditFrame::parse_field(obj)?;
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
         Ok(Self {
+            profile,
+            attention_backend,
             images,
             reference_keys,
             has_edit_target,
@@ -1287,6 +1297,13 @@ pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
             })
         },
     )?;
+    let policy = crate::resolve_image_attention_for_head_dim(
+        extras.profile,
+        extras.attention_backend,
+        lease.engine.arch(),
+        lease.pipeline.transformer().config.head_dim(),
+    )?;
+    lease.pipeline.set_attn_policy(policy);
     if !lease.pipeline.has_vae() {
         let shared_vae = get_or_load_shared_vae()?;
         lease

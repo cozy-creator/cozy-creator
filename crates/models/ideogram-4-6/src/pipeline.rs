@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
-use strassen::adapter::LoraSet;
+use strassen::adapter::{AttentionPolicy, LoraSet};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::graph::{GraphStats, StepGraph};
@@ -353,6 +353,7 @@ pub struct Ideogram46Pipeline {
     vae_bn_stats: Ideogram46Flux2VaeBnStats,
     tile_config: VaeTileConfig,
     loras: Option<Arc<LoraSet>>,
+    attn_policy: AttentionPolicy,
     graphs_enabled: bool,
     last_graph_stats: GraphStats,
     graph_cache_hits: u64,
@@ -372,6 +373,7 @@ impl Ideogram46Pipeline {
             vae_bn_stats: Ideogram46Flux2VaeBnStats::none(),
             tile_config,
             loras: None,
+            attn_policy: AttentionPolicy::auto(),
             graphs_enabled: true,
             last_graph_stats: GraphStats::default(),
             graph_cache_hits: 0,
@@ -443,6 +445,15 @@ impl Ideogram46Pipeline {
     pub fn set_loras(&mut self, loras: Option<Arc<LoraSet>>) {
         self.clear_graph_cache();
         self.loras = loras;
+    }
+
+    /// Captured blocks include the attention kernels. A new policy needs a fresh
+    /// graph and context, even if the image and prompt lengths are unchanged.
+    pub fn set_attn_policy(&mut self, policy: AttentionPolicy) {
+        if self.attn_policy != policy {
+            self.clear_graph_cache();
+            self.attn_policy = policy;
+        }
     }
 
     pub fn with_graphs_enabled(mut self, enabled: bool) -> Self {
@@ -672,7 +683,8 @@ impl Ideogram46Pipeline {
             let ff = self.transformer.config.intermediate_size;
             let scratch_bytes = ((total_seq * (d * 8 + ff * 3) * 2) + 64 * 1024 * 1024)
                 .max(64 * 1024 * 1024);
-            let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), scratch_bytes)?;
+            let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), scratch_bytes)?
+                .with_attn_policy(self.attn_policy.clone());
             if let Some(ref loras) = self.loras {
                 ctx.set_loras(Arc::clone(loras));
             }

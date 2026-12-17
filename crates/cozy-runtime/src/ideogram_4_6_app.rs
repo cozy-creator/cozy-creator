@@ -29,7 +29,7 @@ use ideogram_4_6::{
     Ideogram46Pipeline, SnapbackParams,
 };
 use serde_json::Value;
-use strassen::adapter::QuantPolicy;
+use strassen::adapter::{AttentionBackend, InferenceProfile, QuantPolicy};
 #[cfg(feature = "cuda")]
 use strassen::adapter::{LoraSet, parse_lora_key};
 use strassen::{Error, Result};
@@ -152,6 +152,8 @@ pub struct Ideogram46RequestExtras {
     /// Optional resolution-shift slope `alpha` override (default `0.25`).
     pub alpha: f64,
     pub output_format: ImageFormat,
+    pub profile: InferenceProfile,
+    pub attention_backend: Option<AttentionBackend>,
 }
 
 impl Default for Ideogram46RequestExtras {
@@ -169,6 +171,8 @@ impl Default for Ideogram46RequestExtras {
             std: IDEOGRAM46_DEFAULT_STD,
             alpha: IDEOGRAM46_DEFAULT_ALPHA,
             output_format: ImageFormat::Webp,
+            profile: InferenceProfile::Quality,
+            attention_backend: None,
         }
     }
 }
@@ -319,8 +323,11 @@ impl Ideogram46RequestExtras {
             None => ImageFormat::Webp,
         };
         let edit_frame = EditFrame::parse_field(obj)?;
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
         Ok(Self {
+            profile,
+            attention_backend,
             references,
             reference_keys,
             mask,
@@ -1068,6 +1075,17 @@ pub(crate) struct WarmIdeogram46Runner {
 
 #[cfg(feature = "cuda")]
 impl WarmIdeogram46Runner {
+    fn set_attention(&mut self, extras: &Ideogram46RequestExtras) -> Result<()> {
+        let policy = crate::resolve_image_attention_for_head_dim(
+            extras.profile,
+            extras.attention_backend,
+            self.engine.arch(),
+            self.pipeline.transformer().config.head_dim(),
+        )?;
+        self.pipeline.set_attn_policy(policy);
+        Ok(())
+    }
+
     pub(crate) fn release_gpu_ephemera(&mut self) {
         self.pipeline.clear_graph_cache();
         self.pipeline.detach_shared_vae();
@@ -1176,6 +1194,7 @@ pub(crate) fn run_ideogram46_real_gpu_pipeline<W: Write + Send>(
             let WarmRunner::Ideogram46(runner) = &mut *lease else {
                 unreachable!();
             };
+            runner.set_attention(extras)?;
             if !runner.pipeline.has_vae() {
                 let shared_vae = get_or_load_shared_vae()?;
                 runner
@@ -1283,6 +1302,7 @@ pub(crate) fn run_ideogram46_real_gpu_pipeline<W: Write + Send>(
             let WarmRunner::Ideogram46(warm) = &mut *lease else {
                 unreachable!();
             };
+            warm.set_attention(extras)?;
             let _incoming_engine_guard = llm_cache
                 .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
 
