@@ -414,13 +414,13 @@ impl Machines {
         let mut want = wanted(&row.spec);
         let result = outcome.result.as_ref().and_then(|result| serde_json::from_str::<Value>(result.get()).ok());
         let to = result.as_ref().map(|result| result["to"].clone());
-        let source = row.spec.payload.as_ref().and_then(|p| serde_json::from_str::<Value>(p.get()).ok())
-            .and_then(|v| serde_json::from_value::<v1::DevTarget>(v["source"].clone()).ok());
+        let payload = row.spec.payload.as_ref().and_then(|p| serde_json::from_str::<Value>(p.get()).ok()).unwrap_or_default();
+        let source = serde_json::from_value::<v1::DevTarget>(payload["source"].clone()).ok();
+        let digest = |sha: &str| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit());
         if let Some(target) = source {
             let receipt = result.as_ref().map(|r| &r["build"]);
             let expected = |key: &str| receipt.and_then(|p| p[key].as_str()).unwrap_or_default();
             let source_sha256 = expected("source_sha256");
-            let digest = |sha: &str| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit());
             if !digest(source_sha256)
                 || !matches!(&row.spec.inputs[..], [input] if input.field == "source" && input.digest.strip_prefix("sha256:") == Some(source_sha256))
                 || (target != v1::DevTarget::Strassen && !digest(expected("engine_sha256")))
@@ -442,22 +442,32 @@ impl Machines {
             if target != v1::DevTarget::Engine {
                 want.push(("executor_sha256", expected("executor_sha256").into()));
             }
-        }
-        if !want.iter().any(|(field, _)| *field == "executor_sha256") {
-            let asked_strassen = row
-                .spec
-                .payload
-                .as_ref()
-                .and_then(|p| serde_json::from_str::<Value>(p.0.get()).ok())
-                .is_some_and(|v| v.get("strassen").is_some_and(|s| !s.is_null()));
-            if asked_strassen {
-                if let Some(sha) = to
-                    .as_ref()
-                    .and_then(|to| to["executor_sha256"].as_str().or_else(|| to["strassen_sha256"].as_str()))
-                    .filter(|s| !s.is_empty())
-                {
-                    want.push(("executor_sha256", Value::from(sha)));
+        } else if !payload["strassen"].is_null() {
+            // A sidecar swap commits its bundle digest in the terminal update receipt. Since
+            // cl-1359 the executor is embedded in cozy: its live SHA stays the engine SHA,
+            // and waiting for it to equal the bundle SHA would hold every later run forever.
+            let bundle = to.as_ref().and_then(|to| to["strassen_sha256"].as_str());
+            let applied = bundle.or_else(|| to.as_ref().and_then(|to| to["executor_sha256"].as_str()));
+            let staged = want.iter().find(|(field, _)| *field == "executor_sha256").and_then(|(_, value)| value.as_str());
+            let Some(sha) = applied.filter(|sha| digest(sha) && staged.is_none_or(|expected| expected == *sha)) else {
+                outcome.status = "failed".into();
+                outcome.reason = Some(v1::Reason {
+                    code: "update_unapplied".into(),
+                    message: format!("{name} did not return a valid Strassen digest matching the requested update"),
+                    origin: "machine".into(), ..Default::default()
+                });
+                return outcome;
+            };
+            if bundle.is_some() {
+                // The staged digest has been checked above. Keep engine, mode and source
+                // verification independent, including on combined engine + sidecar updates.
+                want.retain(|(field, _)| *field != "executor_sha256");
+                if want.is_empty() && payload["gpu_memory_limit"].is_null() {
+                    return outcome;
                 }
+            } else if staged.is_none() {
+                // Older receipts identify a standalone executor. Verify it against live status.
+                want.push(("executor_sha256", Value::from(sha)));
             }
         }
         let m = match Box::pin(self.came_back(name, &want)).await {
@@ -480,11 +490,9 @@ impl Machines {
         let left = to.map(|to| {
             let mut left = status.clone();
             left.node.version = to["cozy"].as_str().unwrap_or_default().into();
-            left.node.executor_sha256 = to["executor_sha256"]
-                .as_str()
-                .or_else(|| to["strassen_sha256"].as_str())
-                .unwrap_or_default()
-                .into();
+            if let Some(sha) = to["executor_sha256"].as_str() {
+                left.node.executor_sha256 = sha.into();
+            }
             left
         });
         let named: Vec<_> = want.iter().filter(|(field, _)| *field != "dev").cloned().collect();
