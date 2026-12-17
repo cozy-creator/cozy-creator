@@ -114,7 +114,7 @@ export function pictureBox(node: SceneNode): Box {
   return { x: box.x, y: box.y + HEAD, w: box.w, h: Math.max(1, box.w / aspectOf(view)) }
 }
 
-function pictureOf(view: NodeRecord, arriving = false): ScenePicture | undefined {
+function pictureOf(view: NodeRecord): ScenePicture | undefined {
   const shown = shownOf(view)
   const own = view.ui.preview && (!view.ui.preview.sha256 || !shown || hexOf(shown.sha256) === view.ui.preview.sha256)
   if (own && view.ui.preview) return { url: view.ui.preview.url, kind: placingOf(view)?.media ?? shown?.field ?? view.asset?.kind ?? "image" }
@@ -123,7 +123,9 @@ function pictureOf(view: NodeRecord, arriving = false): ScenePicture | undefined
     return { sha256: shown.sha256, path: shown.path, kind: shown.field, alpha: shown.alpha ?? undefined, shape: shown.display_aspect ?? undefined }
   }
   const glimpse = glimpseOf(view)
-  if (glimpse?.media === "image" && view.ui.viewed === undefined && (!shown || (shown.absent && arriving && shown.run !== undefined && glimpse.number === shown.run))) {
+  // Once a single-image output lands locally (`item.url` truthy), `arriving` flips false before
+  // `project.changed` clears `shown.absent`; show `glimpse` directly to bridge that gap.
+  if (glimpse?.media === "image" && view.ui.viewed === undefined && (!shown || (shown.absent && shown.run !== undefined && glimpse.number === shown.run))) {
     return { kind: "image", glimpse }
   }
   const first = view.asset?.timeline?.tracks[0]?.clips.find((clip) => clip.sha256 && !clip.missing)
@@ -180,7 +182,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   const tool = asset?.tool ? tools.get(asset.tool) : undefined
   const run = node.runContext?.run ?? view.run
   const arriving = Boolean(shown?.absent && run?.status === "completed" && run.output.some((item) => !item.stays && !item.checkpoint && !item.url))
-  const output = pictureOf(view, arriving)
+  const output = pictureOf(view)
   const onItsWay = asset?.standing === "making" || Boolean(view.ui.queued) || isRenderAsked(view)
   const references: ScenePicture[] = []
   if (onItsWay && asset && makes(view) && !asset.timeline && ["image", "video"].includes(asset.kind) && asset.rendering == null) {
@@ -228,7 +230,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   const continued = pickup && store.mentionOf(pickup.take.replace(/^<|>$/g, ""), name)
   const from = continued && continued.name !== name ? `from ${continued.name}` : ""
   let note = ""
-  if (shown?.absent && !arriving) note = shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"
+  if (shown?.absent && !arriving && !output) note = shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"
   else if (placing && !output) note = ({ waiting: "Waiting", reading: "Reading the file", sending: "Uploading the file", adding: "Adding the file" })[placing.stage]
   else if (!output && !words) note = asset?.timeline ? "Drag videos and images here" : kind === "audio" ? "Audio" : kind === "file" ? "A file" : makes(view) ? kind === "video" ? "Video" : kind === "image" ? "Image" : "" : ""
   const unused = (asset?.unused ?? []).filter((one) => one.at === at).map((one) => one.mention)

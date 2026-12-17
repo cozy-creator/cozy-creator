@@ -953,8 +953,8 @@ pub(crate) use folder::File as Facts;
 /// alpha) from `tools`, else PATH's. None of anything else, or with no ffprobe here.
 pub(crate) fn measured(tools: &FsPath, path: &FsPath, media_type: &str) -> Option<Facts> {
     let field = ["image", "video", "audio"].into_iter().find(|field| media_type.strip_prefix(field).is_some_and(|rest| rest.starts_with('/')))?;
-    if field == "image" && let Some((width, height, false)) = tools::image_header_info(path) {
-        return Some(Facts { width: u64::from(width), height: u64::from(height), ..Default::default() });
+    if field == "image" && let Some(facts) = tools::image_facts_fast(path) {
+        return Some(facts);
     }
     let (found, ffprobe) = platform::tools::ffmpeg(tools, &crate::tools::path())?;
     tools::measured(&found.path, &ffprobe, path, field)

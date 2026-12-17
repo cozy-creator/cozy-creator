@@ -1,7 +1,7 @@
 import { Container, Graphics, Rectangle, Sprite, Texture, TilingSprite } from "pixi.js"
 import { glimpseOf, isRenderAsked, isRenderCanceling, landedOf, placingOf } from "../CanvasStore"
 import type { Box } from "../graph"
-import { BODY, FAR, HEAD, nameTopOf, SMALL, SUB_ROW, TITLE, TRASH_TOP, UNDER, UNTOOL, hexOf } from "../shown"
+import { BODY, FAR, HEAD, nameTopOf, SMALL, SUB_ROW, TITLE, TRASH_TOP, UNDER, UNTOOL, hexOf, shownOf } from "../shown"
 import { mentionRoleOf } from "../ranges"
 import { chipWords, withMentions } from "../text"
 import { pictureBox, type Presentation, type SceneNode, type ScenePicture } from "./presentation"
@@ -25,7 +25,7 @@ export interface CardEnv {
   media: Media; reduced: boolean
   /** A software renderer, or frames measured slow: decorative animation stands still. */
   software: boolean; invalidate(): void
-  request(picture: ScenePicture, width: number): { source: MediaSource; width: number; local: boolean } | null
+  request(picture: ScenePicture, width: number): { source: MediaSource; width: number; local: boolean; standIn?: { source: MediaSource; width: number } } | null
   onRevealed(name: string, aspect: number | undefined, local: boolean): void
 }
 
@@ -38,7 +38,7 @@ export function hitOf(target: Container | null): Hit | null {
   return null
 }
 
-interface Picture { sprite: Sprite; key: string; handle?: MediaHandle; next?: MediaHandle; nextKey?: string; shownKey?: string; crop?: Texture; cover: boolean; box: Box; main: boolean; local: boolean; aspect?: number }
+interface Picture { sprite: Sprite; key: string; handle?: MediaHandle; next?: MediaHandle; standIn?: MediaHandle; nextKey?: string; shownKey?: string; shownSha?: string; nextSha?: string; crop?: Texture; cover: boolean; box: Box; main: boolean; local: boolean; aspect?: number }
 
 /** One card's display objects, made once and changed in place: a hover, a store echo or a move never rebuilds them. */
 export class CardView {
@@ -496,10 +496,18 @@ export class CardView {
       picture.key = wanted
       picture.local = request.local
       picture.next?.release()
+      picture.standIn?.release()
+      picture.standIn = undefined
       const held = picture
       // The old picture stays until its replacement has decoded: no flash between versions or sizes.
       held.nextKey = wanted
+      held.nextSha = source.sha256 ? hexOf(source.sha256) : undefined
       held.next = env.media.acquire({ source: request.source, width: request.width }, () => { this.reveal(held, env); env.invalidate() })
+      // When zoomed in on a brand-new image, race the fast 512px thumbnail as a progressive stand-in
+      // while the full-resolution lossless file decodes in the background.
+      if (request.standIn && !held.next.texture && (!held.handle?.texture || held.shownSha !== held.nextSha)) {
+        held.standIn = env.media.acquire(request.standIn, () => { this.reveal(held, env); env.invalidate() })
+      }
     }
     this.reveal(picture, env)
   }
@@ -508,10 +516,19 @@ export class CardView {
     let revealed = false
     if (picture.next?.texture || (picture.next?.failed && !picture.handle?.texture)) {
       picture.handle?.release()
+      picture.standIn?.release()
+      picture.standIn = undefined
       picture.handle = picture.next
       picture.shownKey = picture.nextKey
-      picture.next = picture.nextKey = undefined
+      picture.shownSha = picture.nextSha
+      picture.next = picture.nextKey = picture.nextSha = undefined
       revealed = Boolean(picture.handle.texture)
+    } else if (picture.standIn?.texture) {
+      picture.handle?.release()
+      picture.handle = picture.standIn
+      picture.standIn = undefined
+      picture.shownSha = picture.nextSha
+      revealed = true
     }
     const texture = picture.handle?.texture
     picture.sprite.visible = Boolean(texture)
@@ -535,11 +552,15 @@ export class CardView {
     picture.sprite.width = width * fit
     picture.sprite.height = shown.height * fit
     picture.sprite.position.set(picture.box.x + (picture.box.w - picture.sprite.width) / 2, picture.box.y + (picture.box.h - picture.sprite.height) / 2)
-    if (revealed && picture.main && this.input) env.onRevealed(this.input.node.name, picture.handle?.aspect, picture.local)
+    if (revealed && picture.main && this.input) {
+      this.syncLatent(env)
+      env.onRevealed(this.input.node.name, picture.handle?.aspect, picture.local)
+    }
   }
 
   private dropPicture(key: string, picture: Picture) {
     picture.crop?.destroy()
+    picture.standIn?.release()
     picture.next?.release()
     picture.handle?.release()
     picture.sprite.destroy()
@@ -557,18 +578,39 @@ export class CardView {
   private syncLatent(env: CardEnv) {
     const { node } = this.input!
     const view = node.view, run = node.runContext?.run ?? view.run, kind = view.asset?.kind
-    const wanted = run?.status === "in_progress" && run.machine_state !== "queued" && view.ui.viewed === undefined && !glimpseOf(view) && !view.asset?.pinned && (kind === "image" || kind === "video") ? run.number : undefined
+    const shown = shownOf(view)
+    const main = this.pictures.get("main")
+    const active = run?.status === "in_progress" && run.machine_state !== "queued" && view.ui.viewed === undefined && !glimpseOf(view) && !view.asset?.pinned && (kind === "image" || kind === "video") ? run.number : undefined
+    // Keep the last decoded denoising preview visible after completion until the final image
+    // (or its glimpse / stand-in) finishes decoding so there is zero blank flash on completion.
+    const finalPainted = Boolean(
+      this.latent
+      && main?.handle?.texture
+      && (
+        (shown?.run === this.latent.run && !shown.absent && (!main.next || main.shownSha === (shown.sha256 ? hexOf(shown.sha256) : undefined)))
+        || (glimpseOf(view)?.number === this.latent.run && !main.next)
+      ),
+    )
+    const awaitingFinal = Boolean(
+      this.latent?.handle.texture
+      && active === undefined
+      && view.ui.viewed === undefined
+      && !view.asset?.pinned
+      && ((run?.status === "completed" && run.number === this.latent.run) || shown?.run === this.latent.run)
+      && !finalPainted,
+    )
+    const wanted = active ?? (awaitingFinal ? this.latent!.run : undefined)
     if (this.latent && this.latent.run !== wanted) { this.latent.handle.release(); this.latent.sprite.destroy(); this.latent = undefined }
-    if (wanted !== undefined && !this.latent) {
+    if (active !== undefined && !this.latent) {
       const sprite = new Sprite({ texture: Texture.EMPTY, eventMode: "none" })
       sprite.alpha = 0.6
       this.pixels.addChild(sprite)
-      const latent = { run: wanted, sprite, handle: undefined as unknown as LatentHandle }
-      latent.handle = env.media.latent(wanted, () => { this.fitOver(latent.sprite, latent.handle.texture); env.invalidate() })
+      const latent = { run: active, sprite, handle: undefined as unknown as LatentHandle }
+      latent.handle = env.media.latent(active, () => { this.fitOver(latent.sprite, latent.handle.texture); env.invalidate() })
       this.latent = latent
     }
     if (this.latent) {
-      this.latent.handle.newest(run?.progress?.preview ?? 0)
+      if (active !== undefined) this.latent.handle.newest(run?.progress?.preview ?? 0)
       this.fitOver(this.latent.sprite, this.latent.handle.texture)
     }
   }

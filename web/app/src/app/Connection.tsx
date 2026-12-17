@@ -46,6 +46,8 @@ class Bridge {
   private runs = new Map<string, Run>()
   private runListeners = new Set<(run: Run) => void>()
   private flushing = false
+  private flushTimer?: ReturnType<typeof setTimeout>
+  private completedRuns = new Set<string>()
   private privateBlocked = new Set<string>()
   private privacyEpoch = new Map<string, number>()
   /** The boxes the stream has said are gone from each project, until it says they're back: no read asks for one, which could only find it gone. */
@@ -72,6 +74,7 @@ class Bridge {
     this.gone.delete(id)
     this.taken.delete(id)
     this.fastRead.delete(id)
+    for (const token of this.completedRuns) if (token.startsWith(`${id}\0`)) this.completedRuns.delete(token)
     for (const [number, run] of this.runs) if (run.project_id === id) this.runs.delete(number)
   }
 
@@ -172,9 +175,16 @@ class Bridge {
       if (!held.names.has(asset.name)) continue
       const latest = [...(asset.prefixes ?? [])].reverse().find((version) => !version.failure)
       const newestAbsent = latest ? Boolean(latest.main?.absent) : Boolean(asset.absent)
-      if (!newestAbsent) continue
-      const token = latest ? `${asset.name}\0v${latest.number}:${latest.main?.sha256 ?? ""}` : `${asset.name}\0${asset.sha256 ?? ""}`
-      if (!seen?.has(token)) tokens.push(token)
+      if (newestAbsent) {
+        const token = latest ? `${asset.name}\0v${latest.number}:${latest.main?.sha256 ?? ""}` : `${asset.name}\0${asset.sha256 ?? ""}`
+        if (!seen?.has(token)) tokens.push(token)
+        continue
+      }
+      const finishedRun = asset.standing === "making" ? (asset.making ?? []).find((n) => this.completedRuns.has(`${id}\0${n}`)) : undefined
+      if (finishedRun !== undefined) {
+        const token = `${asset.name}\0done:${finishedRun}`
+        if (!seen?.has(token)) tokens.push(token)
+      }
     }
     return tokens
   }
@@ -291,6 +301,10 @@ class Bridge {
 
   private flushRuns = () => {
     this.flushing = false
+    if (this.flushTimer !== undefined) {
+      clearTimeout(this.flushTimer)
+      this.flushTimer = undefined
+    }
     const batch = [...this.runs.values()].filter((run) => !run.project_id || !this.privateBlocked.has(run.project_id))
     this.runs.clear()
     for (const run of batch) {
@@ -337,10 +351,28 @@ class Bridge {
         break
       case "run.updated":
         if (event.run.project_id && this.privateBlocked.has(event.run.project_id)) break
+        if (event.run.project_id && event.run.status === "completed") {
+          this.completedRuns.add(`${event.run.project_id}\0${event.run.number}`)
+          while (this.completedRuns.size > 512) {
+            const oldest = this.completedRuns.values().next().value
+            if (oldest === undefined) break
+            this.completedRuns.delete(oldest)
+          }
+        }
         this.runs.set(`${event.run.project_id ?? "job"}\0${event.run.id}`, event.run)
-        if (!this.flushing) {
+        if (event.run.status !== "queued" && event.run.status !== "in_progress") {
+          // Terminal run updates (completed / failed / canceled) and local export landings flush immediately.
+          if (this.flushTimer !== undefined) {
+            clearTimeout(this.flushTimer)
+            this.flushTimer = undefined
+          }
+          if (!this.flushing) {
+            this.flushing = true
+            queueMicrotask(this.flushRuns)
+          }
+        } else if (!this.flushing) {
           this.flushing = true
-          setTimeout(this.flushRuns, 16)
+          this.flushTimer = setTimeout(this.flushRuns, 16)
         }
         break
       case "machine.updated":

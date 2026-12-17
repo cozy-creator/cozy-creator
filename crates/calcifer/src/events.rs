@@ -169,10 +169,13 @@ pub(crate) fn tell(api: Arc<Api>) {
                 let _ = PROJECTS.said.send(event);
             }
             drop(took);
-            let has_more = !PROJECTS.owed.lock().expect("owed lock").is_empty();
-            if has_more {
-                // Pace back-to-back bursts so telling doesn't keep a core busy, without sleeping after quiet or isolated events.
-                tokio::time::sleep(began.elapsed().min(Duration::from_millis(25))).await;
+            let next_pace = {
+                let owed = PROJECTS.owed.lock().expect("owed lock");
+                !owed.is_empty() && !owed.values().any(|(_, settled)| *settled)
+            };
+            if next_pace {
+                // Pace back-to-back bursts so telling doesn't keep a core busy, without sleeping after quiet, isolated, or settled events.
+                tokio::time::sleep(began.elapsed().min(Duration::from_millis(5))).await;
             }
         }
     });

@@ -87,7 +87,7 @@ pub(super) async fn of(api: &Arc<Api>, project: &Arc<Project>) -> Result<Arc<Mod
         project.require_view()?;
         return Ok(model.clone());
     }
-    let (reading_api, read, reading, began) = (api.clone(), project.clone(), access.clone(), Instant::now());
+    let (reading_api, read, reading, prev, began) = (api.clone(), project.clone(), access.clone(), held.clone(), Instant::now());
     let answer = tokio::task::spawn_blocking(move || {
         // Dropping a canceled request's JoinHandle cannot stop a blocking worker.
         // Its own clone keeps the mounted view leased until this read ends.
@@ -95,7 +95,7 @@ pub(super) async fn of(api: &Arc<Api>, project: &Arc<Project>) -> Result<Arc<Mod
         // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
         let _here = _reading.share();
         read.require_view()?;
-        read_model(&reading_api, &read, rev, heard)
+        read_model(&reading_api, &read, rev, heard, prev.as_deref())
     }).await;
     let model = Arc::new(answer.map_err(|why| Error::new(Kind::Internal, "project_read", why.to_string()))??);
     let read_ms = began.elapsed().as_secs_f64() * 1000.0;
@@ -116,7 +116,7 @@ pub(super) async fn of(api: &Arc<Api>, project: &Arc<Project>) -> Result<Arc<Mod
     Ok(model)
 }
 
-fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64) -> Result<Model, Error> {
+fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: Option<&Model>) -> Result<Model, Error> {
     let folder = &project.folder;
     let lock = folder.lock()?;
     let (doc, etags, ids, heads) = folder.reading_document(|written, heads| {
@@ -138,10 +138,68 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64) -> Res
     warnings.dedup();
     let mut missing = vec![];
     let reading = Reading { doc: &doc, folder, lock: &lock, stand: &stand, known: &known };
+    // Reuse unchanged asset rows from the previous cached Model so single-asset updates
+    // (take landings, prompt edits) don't re-run binder/needs/row assembly for every untouched box.
+    let reuse = prev.filter(|prev| {
+        prev.heard == heard
+            && prev.doc.assets.len() == doc.assets.len()
+            && prev.lock.reserved == lock.reserved
+            && prev.lock.makes == lock.makes
+            && prev.doc.assets.iter().zip(doc.assets.iter()).all(|(a, b)| a.name == b.name)
+    });
+    let changed_assets: Vec<bool> = match reuse {
+        Some(prev) => {
+            let changed_files: std::collections::HashSet<&str> = lock
+                .files
+                .iter()
+                .filter(|(k, v)| prev.lock.files.get(k.as_str()) != Some(*v))
+                .map(|(k, _)| k.as_str())
+                .chain(prev.lock.files.keys().filter(|k| !lock.files.contains_key(k.as_str())).map(String::as_str))
+                .collect();
+            (0..doc.assets.len())
+                .map(|i| {
+                    if doc.tool(i) == Some(Tool::Cut)
+                        || prev.doc.assets[i] != doc.assets[i]
+                        || prev.stand[i] != stand[i]
+                        || prev.lock.asset(&doc.assets[i].name) != lock.asset(&doc.assets[i].name)
+                        || prev.rows[i].etag.as_deref() != etags.get(&name_key(&doc.assets[i].name)).map(String::as_str)
+                    {
+                        return true;
+                    }
+                    if changed_files.is_empty() {
+                        return false;
+                    }
+                    let stand_hit = stand[i]
+                        .files
+                        .as_ref()
+                        .is_some_and(|files| files.values().any(|sha| changed_files.contains(sha.as_str())))
+                        || stand[i]
+                            .reads
+                            .iter()
+                            .any(|read| read.files.values().any(|sha| changed_files.contains(sha.as_str())));
+                    let versions_hit = lock.asset(&doc.assets[i].name).is_some_and(|held| {
+                        held.versions
+                            .iter()
+                            .any(|v| v.files.values().any(|sha| changed_files.contains(sha.as_str())))
+                    });
+                    stand_hit || versions_hit
+                })
+                .collect()
+        }
+        None => vec![],
+    };
     let rows: Vec<Row> = (0..doc.assets.len())
         .map(|i| {
-            let mut row = row(&reading, i);
-            row.etag = etags.get(&name_key(&row.name)).cloned();
+            let row = if let Some(prev) = reuse
+                && !changed_assets[i]
+                && !doc.upstream[i].iter().any(|&u| changed_assets[u])
+            {
+                prev.rows[i].clone()
+            } else {
+                let mut row = row(&reading, i);
+                row.etag = etags.get(&name_key(&row.name)).cloned();
+                row
+            };
             if stand[i].state == Stand::Missing && doc.makes(i) {
                 missing.push(row.name.clone());
             }

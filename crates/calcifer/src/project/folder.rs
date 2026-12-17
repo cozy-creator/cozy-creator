@@ -1083,6 +1083,9 @@ struct Shared {
     book: Mutex<Option<Arc<super::history::Book>>>,
     /// What ffprobe last said of each film at its root.
     films: Mutex<HashMap<PathBuf, Frames>>,
+    /// Immutable CAS file sizes under `files/`, cached by relative path (`files/<hex>.<ext>`) so
+    /// `orphans()` doesn't stat every orphaned file over FUSE on every revision.
+    file_sizes: Mutex<HashMap<String, u64>>,
 }
 
 /// Idle journal readers, and how many are reading now.
@@ -1344,6 +1347,7 @@ fn shared(dir: &Path) -> Arc<Shared> {
         ended,
         book: Mutex::default(),
         films: Mutex::default(),
+        file_sizes: Mutex::default(),
     });
     shared.insert(key, Arc::downgrade(&held));
     held
@@ -2502,12 +2506,12 @@ impl Folder {
             let at = self.path(&path).ok_or_else(|| Error::new(Kind::Validation, "project_file_path", format!("invalid project file digest {digest}")))?;
             // Held by another program, it's said at once and not waited out: the bytes are kept, and a walk's landing lists them (cl-837).
             let held = (self.held_elsewhere() == Some(true)).then(|| db::held(&self.db()));
-            let unmeasured = held.or_else(|| measured.and_then(|measured| self.record_measured(&BTreeMap::from([(digest.to_owned(), measured.clone())])).err()));
             if !valid_cas_file(&at) {
-                self.store(&path, |part| match std::fs::hard_link(dest, part) {
-                    Ok(()) => Ok(()),
-                    Err(_) => std::fs::copy(dest, part).map(drop),
-                })?;
+                // `dest` is already SHA-256 verified and `durable::ordered` synced by `outputs.rs`,
+                // and `project::landed` removes `dest` right after `adopt`: atomic same-mount rename
+                // eliminates the 5.7+ MiB FUSE decrypt+re-encrypt copy fallback when `hard_link`
+                // isn't supported (e.g. `securefs-lite-v4`).
+                self.store_moved(&path, dest)?;
                 // What the canvas draws of it, made now (cl-982): an open never waits on it.
                 if let Some(measured) = measured.filter(|measured| measured.width > 0) {
                     super::thumbs::landed(at.clone(), digest, measured.field(), measured.lasts_ms() as f64 / 1000.0, false);
@@ -2537,25 +2541,38 @@ impl Folder {
                     row.measured_as(measured);
                 }
             };
-            // A walk's run lands on its version: nothing of the project moves until then. No row goes in without what's measured of it.
-            let listed = match unmeasured {
+            // A walk's run lands on its version: nothing of the project moves until then. Record
+            // measured facts, file presence, and walk/run listing in one SQLite commit.
+            let listed = match held {
                 Some(why) => Err(why),
-                None => self.act(|| match self.walk_now()? {
-                    walk if walk.walk.runs.contains_key(&made.run) => {
-                        self.update_lock(here)?;
-                        self.update_walk(|walk| listed(&mut walk.walk.landing))
-                    }
-                    _ => self.update_lock(|lock| {
-                        here(lock);
-                        // Its run arrived already and its version lists this file: that version's, as `arrived` makes what landed before
-                        // it, never a loose row (cl-1093: a local run's latents land after the rest, and such a row kept them past their
-                        // take's purge).
-                        let versioned = lock.assets.values().flat_map(Asset::on_record)
-                            .any(|version| made.of(version) && version.files.values().any(|file| file.as_str() == digest));
-                        if !versioned {
-                            listed(&mut lock.runs);
+                None => self.act(|| {
+                    if let Some(measured) = measured {
+                        let fact = Measured::of(measured);
+                        let already = self.reading_measured(|held| held.get(digest) == Some(&fact))?;
+                        if !already {
+                            self.writing_measured(|held| {
+                                held.insert(digest.to_owned(), fact);
+                                Ok(())
+                            })?;
                         }
-                    }),
+                    }
+                    match self.walk_now()? {
+                        walk if walk.walk.runs.contains_key(&made.run) => {
+                            self.update_lock(here)?;
+                            self.update_walk(|walk| listed(&mut walk.walk.landing))
+                        }
+                        _ => self.update_lock(|lock| {
+                            here(lock);
+                            // Its run arrived already and its version lists this file: that version's, as `arrived` makes what landed before
+                            // it, never a loose row (cl-1093: a local run's latents land after the rest, and such a row kept them past their
+                            // take's purge).
+                            let versioned = lock.assets.values().flat_map(Asset::on_record)
+                                .any(|version| made.of(version) && version.files.values().any(|file| file.as_str() == digest));
+                            if !versioned {
+                                listed(&mut lock.runs);
+                            }
+                        }),
+                    }
                 }),
             };
             (at, old.into_inner(), listed.err())
@@ -2658,6 +2675,40 @@ impl Folder {
         Ok(Kept { file: File { path, sha256, ..Default::default() }, field, already })
     }
 
+    /// Moves an already-synced `source` directly into `files/` at `path` via same-mount atomic
+    /// rename, avoiding `hard_link` fallback copies on filesystems without hard links (e.g.
+    /// `securefs-lite-v4`). Falls back to `self.store` if cross-device rename fails; `source`
+    /// stays intact on error.
+    fn store_moved(&self, path: &str, source: &Path) -> Result<bool, Error> {
+        let at = self.path(path).ok_or_else(|| Error::new(Kind::Validation, "project_file_path", format!("invalid project file path {path}")))?;
+        if valid_cas_file(&at) {
+            return Ok(false);
+        }
+        let dir = self.dir.join(FILES);
+        let before_files = super::stamp(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| io_at(&dir, e))?;
+        if let Ok(meta) = std::fs::symlink_metadata(&at) {
+            if meta.file_type().is_symlink() {
+                let _ = std::fs::remove_file(&at);
+            } else if meta.permissions().readonly() {
+                let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&at, perms);
+            }
+        }
+        if durable::rename_over(source, &at).is_ok() {
+            sealed(&at);
+            durable::soon(&at);
+            self.note_file_stored(path, &before_files);
+            return Ok(true);
+        }
+        self.store(path, |part| match std::fs::hard_link(source, part) {
+            Ok(()) => Ok(()),
+            Err(_) => std::fs::copy(source, part).map(drop),
+        })
+    }
+
     /// `path` (a file's) made by `write` at a part beside it, synced before rename, and then named, unless a valid file is there.
     /// Overwrites corrupt 0-byte files for non-empty digests and removes `.part` on error. Whether it wrote it.
     fn store(&self, path: &str, write: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<bool, Error> {
@@ -2666,6 +2717,7 @@ impl Folder {
             return Ok(false);
         }
         let dir = self.dir.join(FILES);
+        let before_files = super::stamp(&dir);
         std::fs::create_dir_all(&dir).map_err(|e| io_at(&dir, e))?;
         let part = dir.join(format!(".{}.part", at.file_name().expect("a name").to_string_lossy()));
         let _ = std::fs::remove_file(&part);
@@ -2690,7 +2742,43 @@ impl Folder {
         }
         sealed(&at);
         durable::soon(&at);
+        self.note_file_stored(path, &before_files);
         Ok(true)
+    }
+
+    /// Updates our in-memory `files/` snapshot for the single CAS file we just stored when no
+    /// external writer concurrently modified `files/`, avoiding a full `read_dir(files/)` FUSE
+    /// scan on the very next `held()` call.
+    fn note_file_stored(&self, path: &str, before_files: &str) {
+        self.shared.file_sizes.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+        let mut held = self.shared.held.lock();
+        let Some(held) = held.as_mut().filter(|held| held.files == before_files) else {
+            return;
+        };
+        let Some(name) = path.strip_prefix(&format!("{FILES}/")) else {
+            return;
+        };
+        let Some((hex, rest)) = name.split_once('.') else {
+            return;
+        };
+        let ext = format!(".{rest}");
+        if hex.len() == 64 && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) && valid_ext(&ext) {
+            let sha256 = format!("sha256:{hex}");
+            let measured = held.stored.measured.get(&sha256).cloned();
+            let lock = Arc::make_mut(&mut held.stored.lock);
+            let file = lock.files.entry(sha256.clone()).or_default();
+            file.path = path.to_owned();
+            file.sha256 = sha256;
+            file.here = true;
+            (file.ext, file.machine, file.length) = Default::default();
+            if let Some(m) = measured {
+                (file.width, file.height, file.fps, file.frames, file.alpha, file.duration_ms) = (m.width, m.height, m.fps, m.frames, m.alpha, m.duration_ms);
+                file.display_aspect = m.display_aspect;
+                file.audio_measured = m.audio_measured;
+                file.sample_rate = m.sample_rate;
+            }
+            held.files = super::stamp(&self.dir.join(FILES));
+        }
     }
 
     /// A validated file path strictly under `files/` (`Component::Normal` only). None if invalid or escaping `files/`.
@@ -2941,31 +3029,40 @@ impl Folder {
         self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Bytes on disk of `sha256`, if here.
+    /// Bytes on disk of `sha256`, if here. Cached in memory because CAS files in `files/` are immutable.
     pub(crate) fn size(&self, lock: &Lock, sha256: &str) -> u64 {
-        lock.files
-            .get(sha256)
-            .and_then(|file| self.path(&file.path))
+        let Some(file) = lock.files.get(sha256).filter(|file| file.here) else {
+            return 0;
+        };
+        if let Some(&cached) = self.shared.file_sizes.lock().unwrap_or_else(|e| e.into_inner()).get(&file.path) {
+            return cached;
+        }
+        let len = self
+            .path(&file.path)
             .and_then(|at| std::fs::symlink_metadata(at).ok())
             .filter(|meta| meta.file_type().is_file())
-            .map_or(0, |meta| meta.len())
+            .map_or(0, |meta| meta.len());
+        if len > 0 {
+            self.shared.file_sizes.lock().unwrap_or_else(|e| e.into_inner()).insert(file.path.clone(), len);
+        }
+        len
     }
 
     /// Deletes those of `sha256s` nothing in the lock names any more: a tool's old version, free to make again.
     /// Live-set check and DB update happen atomically inside `self.act()`, and disk unlinks run strictly after commit.
     pub(crate) fn drop_unused(&self, sha256s: &[String]) -> Result<(), Error> {
         let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
-        let paths: Vec<PathBuf> = self.act(|| {
+        let paths: Vec<(String, PathBuf)> = self.act(|| {
             let lock = self.lock()?;
             let named = lock.recorded();
             let unused: Vec<String> = sha256s.iter().filter(|sha256| !named.contains(sha256.as_str())).cloned().collect();
             if unused.is_empty() {
                 return Ok(vec![]);
             }
-            let paths: Vec<PathBuf> = unused
+            let paths: Vec<(String, PathBuf)> = unused
                 .iter()
                 .filter_map(|sha256| lock.files.get(sha256))
-                .filter_map(|file| self.path(&file.path))
+                .filter_map(|file| Some((file.path.clone(), self.path(&file.path)?)))
                 .collect();
             // What was measured of an earlier revision goes with it.
             if self.reading_measured(|held| unused.iter().any(|sha256| held.contains_key(sha256)))? {
@@ -2977,9 +3074,20 @@ impl Folder {
             self.update_lock(|lock| lock.files.retain(|sha256, _| !unused.contains(sha256)))?;
             Ok(paths)
         })?;
-        for at in &paths {
-            if std::fs::symlink_metadata(at).is_ok_and(|meta| meta.file_type().is_file()) {
-                let _ = std::fs::remove_file(at);
+        if !paths.is_empty() {
+            let dir = self.dir.join(FILES);
+            let before_files = super::stamp(&dir);
+            let mut sizes = self.shared.file_sizes.lock().unwrap_or_else(|e| e.into_inner());
+            for (rel, at) in &paths {
+                sizes.remove(rel);
+                if std::fs::symlink_metadata(at).is_ok_and(|meta| meta.file_type().is_file()) {
+                    let _ = std::fs::remove_file(at);
+                }
+            }
+            drop(sizes);
+            let mut held = self.shared.held.lock();
+            if let Some(held) = held.as_mut().filter(|held| held.files == before_files) {
+                held.files = super::stamp(&dir);
             }
         }
         Ok(())

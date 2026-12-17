@@ -1101,6 +1101,12 @@ async fn fetch_file(
     let (part, journal) = (suffixed(dest, ".part"), suffixed(dest, HELD));
     let follows = item.exported_rev.is_some_and(|held| held + 1 == item.rev);
     let mut from = appended.filter(|_| follows).unwrap_or(0);
+    // Fast single-shot path for fresh outputs <= SMALL_OUTPUT_BYTES: stream directly into `.part`
+    // while hashing SHA-256 in memory, avoiding `set_len` zero-block pre-allocation, `.part.held`
+    // journaling, and a full FUSE re-read in `check()`.
+    if from == 0 && item.length <= SMALL_OUTPUT_BYTES {
+        return fetch_file_single_shot(link, target, item, &part, moved, gate).await;
+    }
     loop {
         let prepare_began = Instant::now();
         let prepared = blocking({
@@ -1141,6 +1147,125 @@ async fn fetch_file(
             }
         }
     }
+}
+
+/// Downloads an output of `<= SMALL_OUTPUT_BYTES` in a single HTTP/2 GET over the warm control
+/// connection, hashing SHA-256 incrementally in RAM and syncing durability once on the open file
+/// handle — eliminating `.part.held` writes, `set_len` zero-encryption on `securefs`, and a full
+/// post-download FUSE re-read.
+async fn fetch_file_single_shot(
+    link: &Link,
+    target: &machine_client::OutputAt,
+    item: &OutputRow,
+    part: &Path,
+    moved: &Arc<AtomicU64>,
+    gate: &Option<crate::project::RunOwner>,
+) -> Result<PathBuf, Failure> {
+    let began = Instant::now();
+    let private = private_path(part);
+    moved.store(0, Ordering::Relaxed);
+    let response = link.read_output(0, false, target, (0, 0), item.rev).await;
+    let headers_ms = began.elapsed().as_secs_f64() * 1000.0;
+    let mut output = response.map_err(|e| match refused(e) {
+        Ranged::Stop(failure) => failure,
+        Ranged::Again(message) => Failure::Again(message),
+    })?;
+    if output.length != item.length {
+        let held = format!(
+            "the machine has {} bytes of version {}, not {}",
+            output.length, item.rev, item.length
+        );
+        return Err(Failure::Lost { code: "output_mismatch", why: held });
+    }
+    if output.range.0 != 0 {
+        return Err(Failure::Again(format!(
+            "the machine sent bytes from {}, not 0",
+            output.range.0
+        )));
+    }
+    let unwritable = |e: std::io::Error| {
+        Failure::Again(format!("couldn't write {}: {e}", part.display()))
+    };
+    let open_batch = batch(gate).await.map_err(Failure::Again)?;
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(part)
+        .await
+        .map_err(unwritable)?;
+    drop(open_batch);
+
+    let mut hasher = Sha256::new();
+    let mut done = 0u64;
+    let write_chunk = (WRITE_BUFFER_BYTES * 2).min(1 << 20);
+    let mut buffered = Vec::with_capacity(usize::try_from(item.length).unwrap_or(write_chunk).min(write_chunk));
+    let mut last_flush = Instant::now();
+    let mut file_write_ms = 0.0;
+
+    while done < item.length {
+        let next = output.body.next().await;
+        let data = match next {
+            Some(Ok(data)) => data,
+            Some(Err(e)) => return Err(Failure::Again(e.to_string())),
+            None => return Err(Failure::Again("the machine stopped sending early".into())),
+        };
+        let remaining = usize::try_from(item.length - done - buffered.len() as u64).unwrap_or(usize::MAX);
+        let data = &data[..data.len().min(remaining)];
+        hasher.update(data);
+        buffered.extend_from_slice(data);
+        let reached_end = done + buffered.len() as u64 >= item.length;
+        if buffered.is_empty()
+            || (buffered.len() < write_chunk
+                && !reached_end
+                && last_flush.elapsed() < WRITE_FLUSH_INTERVAL)
+        {
+            continue;
+        }
+        let write_began = Instant::now();
+        let write_batch = batch(gate).await.map_err(Failure::Again)?;
+        file.write_all(&buffered).await.map_err(unwritable)?;
+        file.flush().await.map_err(unwritable)?;
+        drop(write_batch);
+        file_write_ms += write_began.elapsed().as_secs_f64() * 1000.0;
+        let wrote = buffered.len() as u64;
+        buffered.clear();
+        last_flush = Instant::now();
+        done += wrote;
+        moved.fetch_add(wrote, Ordering::Relaxed);
+    }
+
+    let got = Digest::from_bytes(hasher.finalize().into()).to_string();
+    if done != item.length || got != item.digest {
+        remove(part);
+        return Err(Failure::Wrong(format!(
+            "got {done} bytes with digest {got}, not {} with {}",
+            item.length, item.digest
+        )));
+    }
+
+    let sync_began = Instant::now();
+    let std_file = file.into_std().await;
+    let sync_batch = batch(gate).await.map_err(Failure::Again)?;
+    blocking(move || platform::durable::ordered(&std_file))
+        .await
+        .map_err(unwritable)?;
+    drop(sync_batch);
+    if !private {
+        info!(
+            run = %target.run,
+            output = %target.output,
+            index = target.index,
+            rev = item.rev,
+            phase = "output_single_shot",
+            bytes = done,
+            headers_ms,
+            file_write_ms,
+            sync_ms = sync_began.elapsed().as_secs_f64() * 1000.0,
+            elapsed_ms = began.elapsed().as_secs_f64() * 1000.0,
+        );
+    }
+    Ok(part.to_owned())
 }
 
 /// This revision's tree in `<dir>.part/`: its manifest, then each file it names, each checked
