@@ -106,7 +106,7 @@ impl RMSNorm {
     /// 1. `residual = bf16(residual + gate_fn(gate) * x)` (or `residual + x` when `gate` is `None`),
     /// 2. `out = (RMSNorm(residual, eps) * weight?) * (1 + scale?) + shift?`.
     ///
-    /// On CUDA with `STRASSEN_FUSED_BLOCKS=1` and a sidecar exporting
+    /// On CUDA uses `strassen_fused_residual_rmsnorm_adaln` when exported by the sidecar.
     /// `strassen_fused_residual_rmsnorm_adaln_bf16`, executes in a single HBM pass & single launch.
     /// Otherwise transparently falls back to `gate_residual_in_place_with_mode` + `RMSNorm`.
     #[allow(clippy::too_many_arguments)]
@@ -278,7 +278,7 @@ impl RMSNorm {
     /// Fused in-place gated residual + RMSNorm + optional AdaLN modulation + rowwise FP8 E4M3fn
     /// quantization (`cr-370` FP8): returns `(fp8_out [..., dim] Fp8E4m3, row_scales [rows] F32)`.
     ///
-    /// On CUDA with `STRASSEN_FUSED_BLOCKS=1` and a sidecar exporting
+    /// On CUDA uses `strassen_fused_residual_rmsnorm_adaln` when exported by the sidecar.
     /// `strassen_fused_residual_rmsnorm_adaln_fp8`, executes in a single pass with zero intermediate
     /// BF16 HBM write. Otherwise falls back to [`Self::forward_residual_adaln`] + FP8 quantization.
     #[allow(clippy::too_many_arguments)]
@@ -443,7 +443,7 @@ impl RMSNorm {
             }
             if !cuda.ops().has_fp8_quantize() || !cols.is_multiple_of(16) || cols > 32_768 {
                 return Err(Error::Unsupported(
-                    "CUDA forward_residual_adaln_fp8 fallback requires strassen_fp8_quantize (or STRASSEN_FUSED_BLOCKS=1)"
+                    "CUDA forward_residual_adaln_fp8 fallback requires strassen_fp8_quantize or strassen_fused_residual_rmsnorm_adaln_fp8"
                         .into(),
                 ));
             }

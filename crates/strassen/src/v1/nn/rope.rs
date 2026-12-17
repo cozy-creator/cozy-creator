@@ -313,7 +313,7 @@ impl RopeTable {
     /// `total >= (heads_q + 2 * heads_kv) * head_dim`) into contiguous `[B, S, H_q, D]` /
     /// `[B, S, H_kv, D]` Q, K, V tensors while applying optional per-head QK-RMSNorm and RoPE.
     ///
-    /// On CUDA with `STRASSEN_FUSED_BLOCKS=1` and a sidecar exporting
+    /// On CUDA uses `strassen_fused_qkv_norm_rope` when exported by the sidecar.
     /// `strassen_fused_qkv_norm_rope_bf16` (`cr-369`), reads `qkv` ONCE and executes split +
     /// QK-RMSNorm + RoPE in a single kernel launch. Otherwise falls back transparently to
     /// unfused contiguous split + [`Self::apply_qk_in_place`].
@@ -477,8 +477,8 @@ impl RopeTable {
     /// into Class-A INT8 attention blocks (`Q`: 16-row blocks padded to 128, `K`: 64-row blocks
     /// padded to 64) alongside contiguous BF16 `V` in a single CUDA launch (`cr-369` INT8).
     ///
-    /// On CUDA requires `STRASSEN_FUSED_BLOCKS=1` and a sidecar exporting
-    /// `strassen_fused_qkv_norm_rope_quant_int8`. On CPU executes the exact matching reference.
+    /// On CUDA requires a sidecar exporting `strassen_fused_qkv_norm_rope_quant_int8`.
+    /// On CPU executes the exact matching reference.
     #[allow(clippy::too_many_arguments)]
     pub fn split_qkv_norm_rope_quant_int8(
         &self,
@@ -560,7 +560,7 @@ impl RopeTable {
         if ctx.engine().is_cuda() {
             if !fused_blocks_enabled() {
                 return Err(Error::Unsupported(
-                    "CUDA split_qkv_norm_rope_quant_int8 requires STRASSEN_FUSED_BLOCKS=1".into(),
+                    "CUDA split_qkv_norm_rope_quant_int8 is unavailable".into(),
                 ));
             }
             if qkv.dtype() != DType::Bf16 {
