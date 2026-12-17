@@ -1132,7 +1132,10 @@ pub fn generate_report(
         let case = case_map.get(case_id);
         let sample_rec = ref_rec.or_else(|| by_kernel.values().next().copied());
         let refs = sample_rec
-            .map(|r| copy_refs_to_assets(&assets_dir, &r.ref_paths, &mut copied_assets))
+            .map(|r| {
+                let resolved_refs = resolve_record_ref_paths(cache, r, case);
+                copy_refs_to_assets(&assets_dir, &resolved_refs, &mut copied_assets)
+            })
             .unwrap_or_default();
 
         kernel_rows.push(json!({
