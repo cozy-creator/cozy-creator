@@ -763,7 +763,7 @@ async fn adopt_live_never_reaps_live_supervisor_or_out_of_bounds_socket_and_deta
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lock_fans_out_remote_project_scope_lock_and_clears_ram_scope() {
-    use ed25519_dalek::SigningKey;
+    use api::machine::capability::MlDsa65Keypair;
     use sha2::{Digest as _, Sha256};
 
     let _serial = VAULT_TEST_SERIAL.lock().await;
@@ -771,21 +771,20 @@ async fn lock_fans_out_remote_project_scope_lock_and_clears_ram_scope() {
     let api = make_api(temp.path());
     let vault = open_test_vault(&api, temp.path(), "remote-lock-fanout", "secret-pass-remote-1");
 
-    // Unlocked encrypted project derives a deterministic RAM-only ProjectWorkerScope.
+    // Unlocked encrypted project derives a RAM-only ProjectWorkerScope binder (one-way root).
     let scope = worker_scope_for_project(&vault.root)
         .expect("unlocked encrypted project must derive ProjectWorkerScope");
-    assert!(scope.scope_id.starts_with("project:"));
     assert!(worker_scope_for_project(temp.path()).is_none());
 
     // Boot a real sealed-vault Engine HTTP server and register both it AND an unreachable peer.
     let key_path = temp.path().join("remote-key.pem");
-    let signing_key = SigningKey::from_bytes(&[0x55u8; 32]);
+    let signing_key = MlDsa65Keypair::from_seed(&[0x55u8; 32]).unwrap();
     crate::machines::write_key(&key_path, &signing_key).unwrap();
 
     let server_dir = tempfile::tempdir().unwrap();
     let server = engine::in_process::SealedVaultWorkerServer::start(
         server_dir.path(),
-        vec![signing_key.verifying_key().to_bytes()],
+        vec![signing_key.verifying_key()],
     )
     .await
     .expect("start real sealed-vault Engine HTTP server");
@@ -885,16 +884,25 @@ async fn lock_fans_out_remote_project_scope_lock_and_clears_ram_scope() {
         "locked project must return None from worker_scope_for_project"
     );
 
-    // Verify `rental-live` actually locked `scope.scope_id`: a header-only handle gets 423 project_locked!
+    // Verify `rental-live` actually locked its SPKI-bound `scope_id_W`: a header-only handle
+    // gets 423 vault_locked!
+    let expected_scope_id = scope
+        .scope_id_for_worker(&server.spki_id())
+        .expect("derive SPKI-bound scope_id_W for rental-live");
+    assert!(expected_scope_id.starts_with("project:"));
     let err = machine
-        .with_project_scope_id(&scope.scope_id)
+        .with_project_scope_id(&expected_scope_id)
         .get_object(&digest.to_string())
         .await
         .expect_err("remote worker scope must be locked after local cozy project lock");
     match err {
         crate::machine_client::Error::Refused { status: 423, error } => {
-            assert_eq!(error.code, "project_locked");
+            assert_eq!(error.code, "vault_locked");
+            assert_eq!(
+                error.metadata.as_ref().unwrap()["scope"],
+                serde_json::json!(expected_scope_id)
+            );
         }
-        other => panic!("expected 423 project_locked after local lock fan-out, got {other:?}"),
+        other => panic!("expected 423 vault_locked after local lock fan-out, got {other:?}"),
     }
 }

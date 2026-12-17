@@ -27,10 +27,10 @@ onto them is `~/cozy_v2/tracker/design/machine-http-api.md` §2. In short:
 - `PUT /v1/objects/sha256:<hex>`: content-addressed parts in any order, side by side, resumable
   from what `POST /v1/objects/held` says is held; verified once whole.
 
-**One browser channel**: WebRTC `cozy/1` (ICE-lite, passive ICE-TCP, DTLS pinned to the leaf,
+**One browser channel**: WebRTC `cozy/1` (ICE-lite, passive ICE-TCP, DTLS on its own ephemeral cert,
 the cap in its hello) serves a run's output log and bytes, live or finished. **One credential**:
-`Cozy-Cap` in `authorization`, an authorized key's Ed25519 grant naming the machine, a scope
-(`machine` = every call; or `run:<id>`, optionally limited to some outputs) and an expiry.
+`Cozy-Cap` in `authorization`, an authorized key's FIPS 204 ML-DSA-65 grant naming the machine, a scope
+(`machine` = every call; `object:<digest>` = selective object download; or `run:<id>`, optionally limited to some outputs) and an expiry.
 Refusals are `{"error":{kind, code, message}}`; a run's outcome carries the same typed reasons.
 Unknown fields are ignored.
 
@@ -136,7 +136,9 @@ A pod's environment is public: its provider shows it to any holder of the accoun
 RunPod puts one in every pod (xs-157). So it carries only public facts (worker id, ports, Hub origin
 and CA, object hosts), never a token, a key or the renter's keys. The machine's credential is its TLS
 leaf's key, minted at its first boot under its root (`run/cozy/bootstrap/tls.key`, 0400) and kept
-across restarts; it stays P-256 because browsers' WebRTC DTLS takes no Ed25519.
+across restarts: a self-signed NIST FIPS 204 ML-DSA-65 X.509 v3 leaf served over pure post-quantum
+TLS 1.3 (`MLKEM1024` / `MLKEM768`, zero ECC). Browser WebRTC DTLS (`cozy/1`) uses its own separate
+ephemeral DTLS certificate.
 
 - **The Hub pins it** at the address the provider's API reports, never one the pod names: the leaf
   that answers `GET /v1/status` there is the attempt's. Status's `receipt` is the boot's readiness
@@ -152,7 +154,7 @@ across restarts; it stays P-256 because browsers' WebRTC DTLS takes no Ed25519.
 A machine (a rented pod or this computer's own) never holds the account's sign-in. At the run's
 Hub it holds, per signer, one **run capability** (cl-675, AuthKit's workload grant): a JWT the
 computer that sent the runs signs offline with its device key at each send (`HubAccess.capability`)
-for the machine's **workload key**, a P-256 key Engine makes at its start and holds in memory only
+for the machine's **workload key**, a FIPS 204 ML-DSA-65 key Engine makes at its start and holds in memory only
 (its thumbprint is `StatusFrame.workload_key`; a capability bound to another key is refused 409
 `workload_key_changed`, and Calcifer signs again).
 

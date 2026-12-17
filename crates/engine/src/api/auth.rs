@@ -1,7 +1,12 @@
-//! Authorized signing keys and the lifetimes of capability-authenticated streams.
-use api::{error::Error, machine::PeerTier};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use ed25519_dalek::VerifyingKey;
+//! Authorized FIPS 204 `ML-DSA-65` signing keys and the lifetimes of capability-authenticated streams.
+use api::{
+    error::Error,
+    machine::{
+        capability::{verify, verify_for, MlDsa65VerifyingKey},
+        pair::{decode_public_key, encode_public_key},
+        PeerTier,
+    },
+};
 use futures_util::Stream;
 use std::{
     collections::HashMap,
@@ -18,7 +23,7 @@ pub(crate) struct Authority {
     pub worker_id: String,
     /// This machine's TLS leaf SHA-256 fingerprint (`sha256:<64 hex>`).
     pub fingerprint: String,
-    /// Whether this machine is a rental (accepts `worker_id` alongside `fingerprint` during the 0.29 skew window).
+    /// Whether this machine is a rental (accepts `worker_id` alongside `fingerprint`).
     pub rental: bool,
     pub boot_id: String,
     pub keys: Keys,
@@ -27,7 +32,7 @@ pub(crate) struct Authority {
 impl Authority {
     /// Single capability verifier shared by HTTP API, vault sync, and WebRTC `hello`.
     /// Home machines accept ONLY their own TLS leaf fingerprint as audience `m`;
-    /// rentals also accept their Hub-assigned `worker_id` during the 0.29 skew window.
+    /// rentals also accept their Hub-assigned `worker_id`.
     pub(crate) fn verify(
         &self,
         token: &str,
@@ -41,38 +46,32 @@ impl Authority {
         };
         let (grant, signer) = self.keys.check(|keys| {
             if self.rental && !self.worker_id.is_empty() && self.worker_id != fp {
-                api::machine::capability::verify_for(token, &[fp, self.worker_id.as_str()], keys, now, binding)
+                verify_for(token, &[fp, self.worker_id.as_str()], keys, now, binding)
             } else {
-                api::machine::capability::verify(token, fp, keys, now, binding)
+                verify(token, fp, keys, now, binding)
             }
         })?;
         let actor = VerifiedActor {
-            public_key: signer.to_bytes(),
+            public_key: signer.actor_bytes(),
             owner: self.keys.granted(&signer),
         };
         Ok((grant, actor))
     }
 }
 
-/// Home-sourced keys and their peer trust tiers, loaded from `owner.pem` and `peers.json`.
+/// Home-sourced FIPS 204 `ML-DSA-65` keys and their peer trust tiers, loaded from `owner.pem` and `peers.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct HomeKeys {
-    pub(crate) keys: Vec<VerifyingKey>,
-    /// Unpadded base64url Ed25519 public key -> trust tier.
+    pub(crate) keys: Vec<MlDsa65VerifyingKey>,
+    /// Unpadded base64url 1952-byte `ML-DSA-65` public key -> trust tier.
     pub(crate) tiers: HashMap<String, PeerTier>,
 }
 
-/// The signing keys this machine admits, shared by every clone of its Authority: the granted
-/// ones and its home's. A rental's granted set is the Hub's: the boot keys hold until the Hub
-/// answers, and each answer holds until the next. Only the Hub's answer changes it: a Hub this
-/// machine cannot reach is weather and changes nothing, a denial revokes at once. The home's are
-/// this computer's own controllers (its Calcifer's owner key, `peers.json` and `authorized` keys),
-/// on a laptop and on a pod alike, read again when a signer is unknown. Losing authority never
-/// cancels accepted work.
+/// The `ML-DSA-65` signing keys this machine admits, shared by every clone of its Authority.
 #[derive(Clone)]
 pub(crate) struct Keys {
-    granted: Arc<RwLock<Vec<VerifyingKey>>>,
-    home: Arc<RwLock<Vec<VerifyingKey>>>,
+    granted: Arc<RwLock<Vec<MlDsa65VerifyingKey>>>,
+    home: Arc<RwLock<Vec<MlDsa65VerifyingKey>>>,
     tiers: Arc<RwLock<HashMap<String, PeerTier>>>,
     changes: Arc<tokio::sync::watch::Sender<u64>>,
     source: Option<Arc<dyn Fn() -> std::io::Result<HomeKeys> + Send + Sync>>,
@@ -80,11 +79,11 @@ pub(crate) struct Keys {
     stamp: Option<Arc<dyn Fn() -> Stamp + Send + Sync>>,
     stamped: Arc<RwLock<Stamp>>,
     /// The home's owner key (`keys/owner.pem`: this computer's Calcifer, a pod's own shell), as it reads now.
-    home_owner: Option<Arc<dyn Fn() -> Option<VerifyingKey> + Send + Sync>>,
+    home_owner: Option<Arc<dyn Fn() -> Option<MlDsa65VerifyingKey> + Send + Sync>>,
 }
 pub(crate) type Stamp = [(u64, Option<std::time::SystemTime>); 2];
 impl Keys {
-    pub(crate) fn fixed(keys: Vec<VerifyingKey>) -> Self {
+    pub(crate) fn fixed(keys: Vec<MlDsa65VerifyingKey>) -> Self {
         Self {
             granted: Arc::new(RwLock::new(keys)),
             home: Arc::default(),
@@ -97,41 +96,70 @@ impl Keys {
         }
     }
     /// These keys, the home's owner key read by `owner`.
-    pub(crate) fn with_home_owner(self, owner: impl Fn() -> Option<VerifyingKey> + Send + Sync + 'static) -> Self {
-        Self { home_owner: Some(Arc::new(owner)), ..self }
+    pub(crate) fn with_home_owner(
+        self,
+        owner: impl Fn() -> Option<MlDsa65VerifyingKey> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            home_owner: Some(Arc::new(owner)),
+            ..self
+        }
     }
-    /// Whether `key` is the machine owner's: one the grant names (a rental's owner's devices) or the home's owner key, never a
-    /// controller `cozy machine authorize` let in.
+    /// Whether `key` (`VerifiedActor::public_key`) is the machine owner's: one the grant names
+    /// or the home's owner key, never a paired peer.
     pub(crate) fn owns(&self, key: &[u8; 32]) -> bool {
-        self.granted.read().unwrap().iter().any(|k| k.as_bytes() == key)
-            || self.home_owner.as_ref().and_then(|owner| owner()).is_some_and(|k| k.as_bytes() == key)
+        self.granted.read().unwrap().iter().any(|k| &k.actor_bytes() == key)
+            || self
+                .home_owner
+                .as_ref()
+                .and_then(|owner| owner())
+                .is_some_and(|k| &k.actor_bytes() == key)
     }
-    /// Trust tier for `public_key` (unpadded base64url Ed25519 key), reloading home key files
-    /// when `peers.json`, `authorized`, or `owner.pem` changed.
+    /// Trust tier for `public_key` (unpadded base64url `ML-DSA-65` key), reloading home key files
+    /// when `peers.json` or `owner.pem` changed.
     pub(crate) fn tier_for(&self, public_key: &str) -> Option<PeerTier> {
         self.fresh();
         let trimmed = public_key.trim();
         if let Some(&tier) = self.tiers.read().unwrap().get(trimmed) {
             return Some(tier);
         }
-        if let Ok(raw) = URL_SAFE_NO_PAD.decode(trimmed) {
-            if let Ok(bytes) = <[u8; 32]>::try_from(raw) {
-                if self.granted.read().unwrap().iter().any(|k| k.as_bytes() == &bytes) {
-                    return Some(PeerTier::Compute);
-                }
+        if let Ok(vk) = decode_public_key(trimmed) {
+            if self.granted.read().unwrap().contains(&vk) {
+                return Some(PeerTier::Compute);
             }
         }
         None
     }
+    /// Trust tier for an authenticated actor (`VerifiedActor::public_key`, 32-byte actor key).
+    pub(crate) fn tier_for_actor(&self, actor_key: &[u8; 32]) -> Option<PeerTier> {
+        self.fresh();
+        if self
+            .granted
+            .read()
+            .unwrap()
+            .iter()
+            .any(|k| &k.actor_bytes() == actor_key)
+        {
+            return Some(PeerTier::Compute);
+        }
+        let home = self.home.read().unwrap();
+        let vk = home.iter().find(|k| &k.actor_bytes() == actor_key)?;
+        let encoded = encode_public_key(vk);
+        self.tiers.read().unwrap().get(&encoded).copied()
+    }
     /// `granted`, and the home's keys `source` reads: read again when `stamp` says the home's
-    /// files changed (`peers.json`, `authorized`, `owner.pem`), and when a signer is unknown.
+    /// files changed (`peers.json`, `owner.pem`), and when a signer is unknown.
     pub(crate) fn read(
-        granted: Vec<VerifyingKey>,
+        granted: Vec<MlDsa65VerifyingKey>,
         source: impl Fn() -> std::io::Result<HomeKeys> + Send + Sync + 'static,
         stamp: impl Fn() -> Stamp + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
         let (at, home) = (stamp(), source()?);
-        let keys = Self { source: Some(Arc::new(source)), stamp: Some(Arc::new(stamp)), ..Self::fixed(granted) };
+        let keys = Self {
+            source: Some(Arc::new(source)),
+            stamp: Some(Arc::new(stamp)),
+            ..Self::fixed(granted)
+        };
         *keys.home.write().unwrap() = home.keys;
         *keys.tiers.write().unwrap() = home.tiers;
         *keys.stamped.write().unwrap() = at;
@@ -139,7 +167,9 @@ impl Keys {
     }
     /// The home's keys again when its files changed since they were read.
     fn fresh(&self) {
-        let (Some(stamp), Some(source)) = (&self.stamp, &self.source) else { return };
+        let (Some(stamp), Some(source)) = (&self.stamp, &self.source) else {
+            return;
+        };
         let at = stamp();
         if at == *self.stamped.read().unwrap() {
             return;
@@ -158,7 +188,7 @@ impl Keys {
             Err(error) => tracing::warn!("authorized keys unreadable: {error}"),
         }
     }
-    /// Unconditionally reloads the home's key files (`peers.json`, `authorized`, `owner.pem`)
+    /// Unconditionally reloads the home's key files (`peers.json`, `owner.pem`)
     /// so a newly paired peer takes effect immediately regardless of filesystem mtime granularity.
     pub(crate) fn reload(&self) {
         let Some(source) = &self.source else { return };
@@ -183,15 +213,16 @@ impl Keys {
     pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
         self.changes.subscribe()
     }
-    /// `check` over the admitted keys; when it refuses and the home has a source, once more with
-    /// the home's current keys. A concurrent check may have read them meanwhile (a controller's
-    /// first calls, as its key is written): the set read decides, not the one refused.
-    pub(crate) fn check<T, E>(&self, check: impl Fn(&[VerifyingKey]) -> Result<T, E>) -> Result<T, E> {
+    /// `check` over the admitted `ML-DSA-65` keys; when it refuses and the home has a source,
+    /// once more with the home's current keys.
+    pub(crate) fn check<T, E>(&self, check: impl Fn(&[MlDsa65VerifyingKey]) -> Result<T, E>) -> Result<T, E> {
         self.fresh();
         let before_keys = self.home.read().unwrap().clone();
         let before_tiers = self.tiers.read().unwrap().clone();
         let first = check(&self.admitted());
-        let (Err(_), Some(source)) = (&first, &self.source) else { return first };
+        let (Err(_), Some(source)) = (&first, &self.source) else {
+            return first;
+        };
         let at = self.stamp.as_ref().map(|stamp| stamp());
         match source() {
             Ok(home) if home.keys != before_keys || home.tiers != before_tiers => {
@@ -218,7 +249,7 @@ impl Keys {
         self.changes.send_modify(|generation| *generation += 1);
     }
     /// The Hub's current answer: these keys.
-    pub(crate) fn renew(&self, keys: Vec<VerifyingKey>) {
+    pub(crate) fn renew(&self, keys: Vec<MlDsa65VerifyingKey>) {
         *self.granted.write().unwrap() = keys;
         self.changed();
     }
@@ -227,26 +258,30 @@ impl Keys {
         self.renew(vec![]);
     }
     /// Whether `key` is one the grant names: on a rental, the Hub's, all of them its one owner's.
-    pub(crate) fn granted(&self, key: &VerifyingKey) -> bool {
+    pub(crate) fn granted(&self, key: &MlDsa65VerifyingKey) -> bool {
         self.granted.read().unwrap().contains(key)
     }
-    /// The keys that may authorize a new control now.
-    pub(crate) fn admitted(&self) -> Vec<VerifyingKey> {
-        [self.granted.read().unwrap().as_slice(), self.home.read().unwrap().as_slice()].concat()
+    /// All `ML-DSA-65` keys that may authorize a new control now.
+    pub(crate) fn admitted(&self) -> Vec<MlDsa65VerifyingKey> {
+        [
+            self.granted.read().unwrap().as_slice(),
+            self.home.read().unwrap().as_slice(),
+        ]
+        .concat()
     }
     /// Resolves once `key` left the set. Ends only that key's open transports; accepted work
     /// is never cancelled.
     pub(crate) async fn revoked(&self, key: [u8; 32]) {
         let mut changes = self.changes.subscribe();
-        while self.admitted().iter().any(|k| k.to_bytes() == key) {
+        while self.admitted().iter().any(|k| k.actor_bytes() == key) {
             if changes.changed().await.is_err() {
                 return std::future::pending().await;
             }
         }
     }
 }
-impl From<Vec<VerifyingKey>> for Keys {
-    fn from(keys: Vec<VerifyingKey>) -> Self {
+impl From<Vec<MlDsa65VerifyingKey>> for Keys {
+    fn from(keys: Vec<MlDsa65VerifyingKey>) -> Self {
         Self::fixed(keys)
     }
 }
@@ -281,10 +316,7 @@ impl From<Lapse> for Error {
 
 type Transport<T> = Pin<Box<dyn Stream<Item = Result<T, Error>> + Send + 'static>>;
 
-/// One open transport's authority. A machine-scope stream ends only when its key stops
-/// authorizing: its capability's expiry was checked when it opened, and a long run, upload or
-/// read outlives it. A play link's stream, and a media session, also end at the signed expiry
-/// their signer chose. Losing authority detaches the transport; it never controls accepted work.
+/// One open transport's authority.
 #[derive(Clone)]
 pub(crate) struct StreamAuthority {
     keys: Keys,
@@ -293,13 +325,17 @@ pub(crate) struct StreamAuthority {
 }
 impl StreamAuthority {
     pub(crate) fn new(keys: Keys, actor: VerifiedActor, expires: Option<i64>) -> Self {
-        Self { keys, key: actor.public_key, expires }
+        Self {
+            keys,
+            key: actor.public_key,
+            expires,
+        }
     }
     pub(crate) fn check(&self) -> Result<(), Lapse> {
         if self.expires.is_some_and(|expires| unix_now() >= expires) {
             return Err(Lapse::Expired);
         }
-        match self.keys.admitted().iter().any(|key| key.to_bytes() == self.key) {
+        match self.keys.admitted().iter().any(|key| key.actor_bytes() == self.key) {
             true => Ok(()),
             false => Err(Lapse::Revoked),
         }
@@ -309,7 +345,6 @@ impl StreamAuthority {
             let Some(expires) = self.expires else {
                 return std::future::pending().await;
             };
-            // A wall-clock expiry, re-read at most daily so a distant one stays in range.
             while unix_now() < expires {
                 let left = (expires - unix_now()).clamp(1, 86_400) as u64;
                 tokio::time::sleep(Duration::from_secs(left)).await;
@@ -320,10 +355,11 @@ impl StreamAuthority {
             _ = expiry => Lapse::Expired,
         }
     }
-    /// Ends `stream` with a credential error once authority lapses, dropping it (and the
-    /// observer and files behind it) even while its peer applies backpressure.
     pub(crate) fn wrap<T: Send + 'static>(&self, stream: Transport<T>) -> Transport<T> {
-        Box::pin(Authorized { stream: Some(stream), ended: Box::pin(self.clone().ended()) })
+        Box::pin(Authorized {
+            stream: Some(stream),
+            ended: Box::pin(self.clone().ended()),
+        })
     }
 }
 fn unix_now() -> i64 {
@@ -351,6 +387,7 @@ impl<T> Stream for Authorized<T> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VerifiedActor {
+    /// 32-byte domain-separated actor fingerprint (`SHA-256("cozy-actor-mldsa65/1\0" || pk)`).
     pub public_key: [u8; 32],
     /// A key the grant names: on a rental its owner's (each device the account signed in on, and
     /// the order's own key), so it reads every run on the machine, whichever of them sent it.

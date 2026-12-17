@@ -38,7 +38,7 @@ fn build_full_plugin_component() -> Vec<u8> {
   (import "cozy:package/host@0.1.0" (instance $host
     (export "report-progress" (func (param "stage" string) (param "fraction" (option f32)) (param "detail" (option string))))
     (export "log" (func (param "level" string) (param "msg" string)))
-    (export "call-builtin" (func (param "target" string) (param "request-json" string) (result (result string (error string)))))
+    (export "call" (func (param "function" string) (param "request-json" string) (result (result string (error string)))))
     (export "read-input" (func (param "handle" string) (result (result (list u8) (error string)))))
     (export "write-output" (func (param "name" string) (param "mime" string) (param "bytes" (list u8)) (result (result string (error string)))))
   ))
@@ -59,7 +59,7 @@ fn build_full_plugin_component() -> Vec<u8> {
 
   (alias export $host "report-progress" (func $f_progress))
   (alias export $host "log" (func $f_log))
-  (alias export $host "call-builtin" (func $f_builtin))
+  (alias export $host "call" (func $f_builtin))
   (alias export $host "read-input" (func $f_read))
   (alias export $host "write-output" (func $f_write))
 
@@ -72,7 +72,7 @@ fn build_full_plugin_component() -> Vec<u8> {
   (core instance $host_core
     (export "report-progress" (func $c_progress))
     (export "log" (func $c_log))
-    (export "call-builtin" (func $c_builtin))
+    (export "call" (func $c_builtin))
     (export "read-input" (func $c_read))
     (export "write-output" (func $c_write))
   )
@@ -81,7 +81,7 @@ fn build_full_plugin_component() -> Vec<u8> {
     (import "mem" "memory" (memory 2))
     (import "host" "report-progress" (func $report_progress (param i32 i32 i32 f32 i32 i32 i32)))
     (import "host" "log" (func $log (param i32 i32 i32 i32)))
-    (import "host" "call-builtin" (func $call_builtin (param i32 i32 i32 i32 i32)))
+    (import "host" "call" (func $call_builtin (param i32 i32 i32 i32 i32)))
     (import "host" "read-input" (func $read_input (param i32 i32 i32)))
     (import "host" "write-output" (func $write_output (param i32 i32 i32 i32 i32 i32 i32)))
 
@@ -933,7 +933,7 @@ fn wasm_sandbox_prevents_guest_from_swallowing_cancellation() {
     let wat = r#"
 (component
   (import "cozy:package/host@0.1.0" (instance $host
-    (export "call-builtin" (func (param "target" string) (param "request-json" string) (result (result string (error string)))))
+    (export "call" (func (param "function" string) (param "request-json" string) (result (result string (error string)))))
   ))
   (core module $mem_mod
     (memory (export "memory") 1)
@@ -948,12 +948,12 @@ fn wasm_sandbox_prevents_guest_from_swallowing_cancellation() {
   (core instance $mem_inst (instantiate $mem_mod))
   (alias core export $mem_inst "memory" (core memory $mem))
   (alias core export $mem_inst "cabi_realloc" (core func $realloc))
-  (alias export $host "call-builtin" (func $f_builtin))
+  (alias export $host "call" (func $f_builtin))
   (core func $c_builtin (canon lower (func $f_builtin) (memory $mem) (realloc $realloc)))
-  (core instance $host_core (export "call-builtin" (func $c_builtin)))
+  (core instance $host_core (export "call" (func $c_builtin)))
   (core module $m
     (import "mem" "memory" (memory 1))
-    (import "host" "call-builtin" (func $call_builtin (param i32 i32 i32 i32 i32)))
+    (import "host" "call" (func $call_builtin (param i32 i32 i32 i32 i32)))
     (data (i32.const 100) "sdxl/generate")
     (data (i32.const 120) "{}")
     (func (export "invoke") (param i32 i32 i32 i32) (result i32)
@@ -1092,7 +1092,8 @@ fn build_full_workflow_component() -> Vec<u8> {
     (export "get-input" (func (param "name" string) (result (option string))))
   ))
   (import "cozy:media/ops@0.1.0" (instance $media
-    (type $image-info (record (field "width" u32) (field "height" u32) (field "channels" u8)))
+    (type $image-info-def (record (field "width" u32) (field "height" u32) (field "channels" u8)))
+    (export "image-info" (type $image-info (eq $image-info-def)))
     (export "decode-image" (func (param "bytes" (list u8)) (result (result u32 (error string)))))
     (export "image-meta" (func (param "handle" u32) (result (result $image-info (error string)))))
     (export "resize-image" (func (param "handle" u32) (param "width" u32) (param "height" u32) (param "filter" string) (result (result u32 (error string)))))
@@ -1520,4 +1521,29 @@ fn shared_engine_epoch_timeout_does_not_interrupt_sibling_invocation() {
         "expected TimedOut, got: {err:?}"
     );
     assert_eq!(err.code(), "workflow_timeout");
+}
+
+#[test]
+fn inspect_component_world_checks_cozy_host_and_rejects_wasi() {
+    let wasm = build_full_plugin_component();
+    let info = cozy_runtime::wasm_host::inspect_component_world(&wasm).expect("inspect world");
+    assert!(info.imports_cozy_host, "expected cozy:package/host@0.1.0 import: {info:?}");
+    assert!(info.exports_invoke, "expected invoke export: {info:?}");
+    assert!(info.exports_describe, "expected describe export: {info:?}");
+    assert!(
+        info.disallowed_imports.is_empty(),
+        "unexpected disallowed imports: {:?}",
+        info.disallowed_imports
+    );
+    assert_eq!(
+        cozy_runtime::wasm_host::WIT_CONTRACT_VERSION,
+        "cozy:package/host@0.1.0"
+    );
+
+    let wasi_wasm = build_wasi_fs_escape_component();
+    let wasi_info = cozy_runtime::wasm_host::inspect_component_world(&wasi_wasm).expect("inspect wasi");
+    assert!(
+        !wasi_info.disallowed_imports.is_empty(),
+        "expected disallowed WASI import to be flagged: {wasi_info:?}"
+    );
 }

@@ -249,7 +249,8 @@ pub(crate) fn keep(_home: &Home, _filed: &Filed, _runtime: &str, _interface: &Va
 }
 
 fn interface(document: &Value) -> bool {
-    api::interface::format(document).starts_with("cozy.package.interface/")
+    let fmt = api::interface::format(document);
+    fmt == api::package_manifest::FORMAT || fmt.starts_with("cozy.package.interface/")
 }
 
 pub(crate) fn install_run(_home: &Home, hub: &str, on: On, source: &Source) -> SubmitRun {

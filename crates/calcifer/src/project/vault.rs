@@ -326,37 +326,43 @@ struct Session {
     _folder: Option<platform::watch::Watcher>,
 }
 
-/// RAM-only remote worker vault scope derived deterministically from an unlocked encrypted
+/// RAM-only remote worker vault binder derived deterministically from an unlocked encrypted
 /// project's in-memory [`ProjectSecret`] (`HKDF-SHA256`, zero ECC, never persisted to disk).
-#[derive(Clone)]
+///
+/// Holds only a one-way intermediate root (`WorkerProjectRoot`); per-worker `scope_id_W` and
+/// `K_proj_worker_W` are derived lazily in RAM once the target worker's verified TLS SPKI digest
+/// is captured. `ProjectSecret` never leaves `project::vault`.
+#[derive(Clone, Debug)]
 pub(crate) struct ProjectWorkerScope {
-    pub(crate) scope_id: String,
-    pub(crate) key: project_vault::blob::BlobKey,
-}
-
-impl std::fmt::Debug for ProjectWorkerScope {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProjectWorkerScope")
-            .field("scope_id", &self.scope_id)
-            .field("key", &"[REDACTED]")
-            .finish()
-    }
+    root: project_vault::wrap::WorkerProjectRoot,
 }
 
 impl ProjectWorkerScope {
-    /// Derives `(worker_scope_id, worker_vault_key)` from an unlocked [`ProjectSecret`] in RAM.
+    /// Derives the one-way intermediate [`WorkerProjectRoot`] from an unlocked [`ProjectSecret`] in RAM.
     pub(crate) fn derive(secret: &ProjectSecret) -> Option<Self> {
-        let scope_id = project_vault::wrap::worker_scope_id(secret, secret.project_id()).ok()?;
-        let key = project_vault::wrap::worker_vault_key(secret, &scope_id).ok()?;
-        Some(Self { scope_id, key })
+        let root = project_vault::wrap::worker_project_root(secret).ok()?;
+        Some(Self { root })
+    }
+
+    /// Derives `(scope_id_W, K_proj_worker_W)` bound to `worker_spki_id`.
+    pub(crate) fn for_worker(
+        &self,
+        worker_spki_id: &[u8; 32],
+    ) -> Option<(String, project_vault::blob::BlobKey)> {
+        self.root.derive_scope(worker_spki_id).ok()
+    }
+
+    /// Derives the opaque SPKI-bound `scope_id_W` for `worker_spki_id`.
+    pub(crate) fn scope_id_for_worker(&self, worker_spki_id: &[u8; 32]) -> Option<String> {
+        self.root.scope_id(worker_spki_id).ok()
     }
 }
 
-/// Derives the RAM-only remote worker vault scope for `project_root` from Calcifer's unlocked
+/// Derives the RAM-only remote worker vault binder for `project_root` from Calcifer's unlocked
 /// session map (`SESSIONS`).
 ///
 /// Returns `None` when the project is unencrypted, locked, or adopted without an unlocked
-/// `ProjectSecret` in RAM. Never persists `K_proj_remote` to disk.
+/// `ProjectSecret` in RAM. Never persists worker vault keys to disk.
 pub(crate) fn worker_scope_for_project(project_root: &FsPath) -> Option<ProjectWorkerScope> {
     let root = logical(project_root);
     if !encrypted(&root) {
@@ -368,24 +374,35 @@ pub(crate) fn worker_scope_for_project(project_root: &FsPath) -> Option<ProjectW
     ProjectWorkerScope::derive(secret)
 }
 
-fn worker_scope_id_for_session(session: &Session) -> Option<String> {
-    let secret = session.secret.as_ref()?;
-    project_vault::wrap::worker_scope_id(secret, secret.project_id()).ok()
+/// Computes `(machine_name, scope_id_W)` pairs for every live remote machine whose verified TLS
+/// SPKI identity is cached in RAM, right before `ProjectSecret` is dropped on lock.
+fn worker_scope_targets_for_session(api: &Arc<Api>, session: &Session) -> Vec<(String, String)> {
+    let Some(secret) = session.secret.as_ref() else {
+        return Vec::new();
+    };
+    let Ok(root) = project_vault::wrap::worker_project_root(secret) else {
+        return Vec::new();
+    };
+    api.machines
+        .live_remote_spki_ids()
+        .into_iter()
+        .filter_map(|(name, spki_id)| {
+            let scope_id = root.scope_id(&spki_id).ok()?;
+            Some((name, scope_id))
+        })
+        .collect()
 }
 
 /// Bounded best-effort timeout when locking a project's remote worker vault scopes on local lock.
 const REMOTE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn lock_remote_project_scope(api: &Arc<Api>, scope_id: Option<String>) {
-    let Some(scope_id) = scope_id else {
-        return;
-    };
-    if !api.machines.has_live_remote_machines() {
+fn lock_remote_project_scopes(api: &Arc<Api>, targets: Vec<(String, String)>) {
+    if targets.is_empty() {
         return;
     }
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         off_the_workers(|| {
-            handle.block_on(api.machines.lock_project_scope(&scope_id, REMOTE_LOCK_TIMEOUT));
+            handle.block_on(api.machines.lock_project_scopes(targets, REMOTE_LOCK_TIMEOUT));
         });
     }
 }
@@ -2261,7 +2278,7 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
         if let Some(socket_path) = &session.socket_path {
             let _ = fs::remove_file(socket_path);
         }
-        let remote_scope_id = worker_scope_id_for_session(&session);
+        let remote_lock_targets = worker_scope_targets_for_session(api, &session);
         drop(session);
         ENDERS.lock().unwrap_or_else(PoisonError::into_inner).remove(root);
         SESSIONS.lock().expect("vault sessions").remove(root);
@@ -2272,7 +2289,7 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
         CLOSED.notify_waiters();
         nudge();
         ROOTS.lock().expect("vault roots").retain(|_, logical| logical != root);
-        lock_remote_project_scope(api, remote_scope_id);
+        lock_remote_project_scopes(api, remote_lock_targets);
         if let Ok(keybag) = Keybag::load(&root.join(KEYBAG_FILE)) {
             let state = status(root);
             crate::events::project_vault(&keybag.info().project_id, &state.state);
@@ -2345,13 +2362,13 @@ fn end_if_gone(api: &Arc<Api>, root: &FsPath) -> bool {
     let Some(session) = SESSIONS.lock().expect("vault sessions").remove(root) else { return false };
     ENDERS.lock().unwrap_or_else(PoisonError::into_inner).remove(root);
     tracing::warn!("{}: its folder is gone, so its encrypted view ended", root.display());
-    let (id, remote_scope_id) = {
+    let (id, remote_lock_targets) = {
         let mut session = session.lock().expect("vault session");
         if let Some(record_path) = &session.record_path { let _ = fs::remove_file(record_path); }
         if let Some(socket_path) = &session.socket_path { let _ = fs::remove_file(socket_path); }
-        let scope_id = worker_scope_id_for_session(&session);
+        let targets = worker_scope_targets_for_session(api, &session);
         session.secret.take();
-        (session.keybag.project_id().to_owned(), scope_id)
+        (session.keybag.project_id().to_owned(), targets)
     };
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
         api.projects.open.lock().expect("projects lock").remove(&project.id);
@@ -2367,7 +2384,7 @@ fn end_if_gone(api: &Arc<Api>, root: &FsPath) -> bool {
     crate::events::project_vault(&id, "locked");
     CLOSED.notify_waiters();
     nudge();
-    lock_remote_project_scope(api, remote_scope_id);
+    lock_remote_project_scopes(api, remote_lock_targets);
     // Its view let go, what Calcifer kept in the folder goes too (`.vault-runtime`), so the delete under way finishes on its next pass.
     // Where its runtime folder is now: a folder moved away (to the Trash) took it along.
     let runtime = { let session = session.lock().expect("vault session"); session.mount.view_now().and_then(|view| view.parent().map(FsPath::to_path_buf)).unwrap_or_else(|| session.runtime.clone()) };
@@ -2423,14 +2440,14 @@ fn force_close(api: &Arc<Api>, root: &FsPath, held_by: &str) {
         api.calcifer.retire_project(&id);
     }
     // Its provider gone, the session lets go of its mount at once; its runtime folder goes once nothing of it is owed.
-    let (runtime, remote_scope_id) = match session.as_ref() {
+    let (runtime, remote_lock_targets) = match session.as_ref() {
         Some(session) => {
             let session = session.lock().expect("vault session");
             if let Some(record_path) = &session.record_path { let _ = fs::remove_file(record_path); }
             if let Some(socket_path) = &session.socket_path { let _ = fs::remove_file(socket_path); }
-            (Some(session.runtime.clone()), worker_scope_id_for_session(&session))
+            (Some(session.runtime.clone()), worker_scope_targets_for_session(api, &session))
         }
-        None => (None, None),
+        None => (None, Vec::new()),
     };
     drop(session);
     if let Some(runtime) = runtime.filter(|_| matches!(sealed, crate::private_io::Sealed::Closed)) { let _ = retire_runtime(&runtime); }
@@ -2440,7 +2457,7 @@ fn force_close(api: &Arc<Api>, root: &FsPath, held_by: &str) {
     ROOTS.lock().expect("vault roots").retain(|_, logical| logical != root);
     CLOSED.notify_waiters();
     nudge();
-    lock_remote_project_scope(api, remote_scope_id);
+    lock_remote_project_scopes(api, remote_lock_targets);
     if let Ok(keybag) = Keybag::load(&root.join(KEYBAG_FILE)) {
         crate::events::project_vault(&keybag.info().project_id, &status(root).state);
         if let Err(e) = api.calcifer.store().project_locked(&keybag.info().project_id, root) { tracing::warn!("{}: {e}", root.display()); }

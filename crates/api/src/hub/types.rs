@@ -576,26 +576,102 @@ impl WasmArtifact {
     }
 }
 
-/// The exact files of one release: its interface, pyproject and lock as bytes, and its downloads.
-#[derive(Debug, Deserialize)]
+/// The exact files of one release (`cozy.package/1`): its manifest, release files, and downloads.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct PackageInstallPlan {
-    #[serde(default)]
     pub release: String,
-    #[serde(default)]
-    pub python_version: Option<String>,
-    #[serde(default, deserialize_with = "null_is_empty")]
+    #[serde(deserialize_with = "null_is_empty")]
     pub downloads: Vec<PackageInstallFile>,
+    /// Canonical `cozy.package/1` manifest when served directly by a `xs-247` Hub.
+    #[serde(default)]
+    pub manifest: Option<Value>,
+    /// Legacy `package_interface` envelope (base64 JSON) for backward compatibility with older Hubs.
     pub package_interface: ExactDocument,
-    #[serde(default)]
-    pub pyproject: ExactDocument,
-    #[serde(default)]
-    pub uv_lock: ExactDocument,
-    /// Every file of the release, sorted by path: what `release_digest` is of (xs-196). Empty from a Hub before it.
-    #[serde(default, deserialize_with = "null_is_empty")]
+    /// Every file of the release, sorted by path: what `release_digest` is of (xs-196).
+    #[serde(deserialize_with = "null_is_empty")]
     pub release_files: Vec<PackageReleaseFile>,
-    /// Optional `.wasm` package artifact descriptor for sandboxed `wasmtime` execution.
+    /// Content-addressed media-typed blobs (`manifest.json`, optional `module.wasm`, optional kernels).
+    #[serde(deserialize_with = "null_is_empty")]
+    pub files: Vec<crate::package_manifest::ReleaseBlob>,
+    /// Optional release digest served directly by `cozy.package/1` Hubs.
     #[serde(default)]
+    pub release_digest: Option<String>,
+    /// Optional `.wasm` package artifact descriptor for sandboxed `wasmtime` execution.
     pub wasm: Option<WasmArtifact>,
+}
+
+impl PackageInstallPlan {
+    /// Resolve the `.wasm` artifact descriptor from this install plan.
+    ///
+    /// Reads `cozy.package/1` `files[]` first (`tensorhub#1726` `DownloadPlan`), matching
+    /// `application/wasm` or `*.wasm`, then falls back to legacy `wasm` and `downloads[]`.
+    pub fn resolved_wasm(&self, interface: &Value) -> Option<WasmArtifact> {
+        let make_artifact = |digest: &str, length: u64, url: String| WasmArtifact {
+            sha256: digest
+                .trim()
+                .strip_prefix("sha256:")
+                .unwrap_or(digest.trim())
+                .to_ascii_lowercase(),
+            length,
+            wit_version: interface
+                .get("module")
+                .and_then(|m| m.get("world"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            url,
+            signature: None,
+            uses_custom_gpu_kernels: crate::interface::uses_custom_gpu_kernels(interface),
+            custom_kernel_bundles: crate::interface::Interface::parse(interface)
+                .map(|i| i.custom_kernel_bundles)
+                .unwrap_or_default(),
+        };
+
+        if let Some(blob) = self.files.iter().find(|f| {
+            f.media_type == crate::package_manifest::MEDIA_TYPE_WASM
+                || f.path == "module.wasm"
+                || f.path.ends_with(".wasm")
+        }) {
+            return Some(make_artifact(
+                &blob.digest,
+                blob.length,
+                blob.url.clone().unwrap_or_default(),
+            ));
+        }
+
+        if let Some(wasm) = &self.wasm {
+            return Some(wasm.clone());
+        }
+
+        self.downloads
+            .iter()
+            .find(|f| f.path == "module.wasm" || f.path.ends_with(".wasm"))
+            .map(|f| {
+                make_artifact(
+                    &f.digest,
+                    f.length.try_into().unwrap_or(0),
+                    f.url.clone(),
+                )
+            })
+    }
+
+    /// Resolve the release's file list covered by `release_digest`: prefers `cozy.package/1`
+    /// `files[]` when present, falling back to legacy `release_files[]`.
+    pub fn resolved_release_files(&self) -> Vec<PackageReleaseFile> {
+        if !self.files.is_empty() {
+            return self
+                .files
+                .iter()
+                .map(|f| PackageReleaseFile {
+                    path: f.path.clone(),
+                    digest: f.digest.clone(),
+                    length: i64::try_from(f.length).unwrap_or(i64::MAX),
+                })
+                .collect();
+        }
+        self.release_files.clone()
+    }
 }
 
 /// One file a committed package release holds: its release path, digest and length.
@@ -639,17 +715,20 @@ pub struct ExactDocument {
     pub canonical_bytes: String,
 }
 
-/// One committed release: its interface, and what the package does in a line.
+/// One committed release: its manifest/interface, and what the package does in a line.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct PackageRelease {
     pub release: PackageReleaseSummary,
+    /// Canonical `cozy.package/1` manifest document when served by a `xs-247` Hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<Value>,
     #[serde(default)]
     pub package_interface: Value,
     #[serde(default)]
     pub summary: String,
-    /// What its wheel requires (`Requires-Dist`): the Runtime it runs on among them.
-    #[serde(default)]
-    pub requirements: Vec<String>,
+    /// Content-addressed media-typed blobs carried by this release (`cozy.package/1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<crate::package_manifest::ReleaseBlob>,
     /// Its publisher's benchmarks (cl-1024) that a cozy before cl-1279 reads right: unbudgeted GPU rows, one lane a card and request;
     /// absent from a Hub before them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -700,14 +779,16 @@ pub struct PackageReleaseSummary {
     pub wasm: Option<Value>,
 }
 
-/// One file a release declares before upload: its digest, length and release path.
+/// One file a release declares before upload: its digest, length, release path, and optional media type.
 #[derive(Debug, Serialize)]
 pub struct PackageDeclaredFile {
     pub digest: String,
     pub length: i64,
-    /// A PackageReleasePath (`uv.lock`, `artifacts/project/`, …), a directory one followed by the
-    /// file's name.
+    /// Release-relative path (`manifest.json`, `module.wasm`, `module.sigstore.json`, `kernels/...`).
     pub path: String,
+    /// Media type for `cozy.package/1` content-addressed blobs (e.g. `application/vnd.cozy.package.manifest.v1+json`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
 }
 
 /// A declared release's upload grants, one per file, and the publication to finalize.

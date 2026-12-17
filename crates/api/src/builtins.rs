@@ -547,8 +547,8 @@ mod tests {
             let value = builtin.interface_value();
             assert_eq!(
                 crate::interface::format(&value),
-                "cozy.package.interface/1",
-                "{} must declare cozy.package.interface/1",
+                "cozy.package/1",
+                "{} must declare cozy.package/1",
                 builtin.package
             );
             assert_eq!(
@@ -640,7 +640,7 @@ mod tests {
         let builtin = find("ideogram-4-6").expect("ideogram-4-6 builtin");
         let parsed: serde_json::Value =
             serde_json::from_str(builtin.interface_json).expect("valid ideogram-4-6.json");
-        let entrypoints = parsed["entrypoints"]
+        let entrypoints = parsed["functions"]
             .as_array()
             .expect("entrypoints array");
         for ep_name in ["generate", "image"] {
@@ -692,7 +692,7 @@ mod tests {
             let builtin = find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}"));
             let parsed: serde_json::Value =
                 serde_json::from_str(builtin.interface_json).expect("valid builtin json");
-            let ep = parsed["entrypoints"]
+            let ep = parsed["functions"]
                 .as_array()
                 .expect("entrypoints array")
                 .iter()
@@ -761,7 +761,7 @@ mod tests {
             let builtin = find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}"));
             let parsed: serde_json::Value =
                 serde_json::from_str(builtin.interface_json).expect("valid builtin json");
-            let ep = parsed["entrypoints"]
+            let ep = parsed["functions"]
                 .as_array()
                 .expect("entrypoints array")
                 .iter()
@@ -826,7 +826,7 @@ mod tests {
         let builtin = find("flux-2").expect("flux-2 builtin");
         let parsed: serde_json::Value =
             serde_json::from_str(builtin.interface_json).expect("valid flux-2.json");
-        let entrypoints = parsed["entrypoints"].as_array().expect("entrypoints");
+        let entrypoints = parsed["functions"].as_array().expect("entrypoints");
         let image = entrypoints
             .iter()
             .find(|e| e["name"] == "image")
@@ -862,7 +862,7 @@ mod tests {
         let builtin = find("sdxl").expect("sdxl builtin");
         let parsed: serde_json::Value =
             serde_json::from_str(builtin.interface_json).expect("valid sdxl.json");
-        let entrypoints = parsed["entrypoints"]
+        let entrypoints = parsed["functions"]
             .as_array()
             .expect("entrypoints array");
 
@@ -928,7 +928,7 @@ mod tests {
             let builtin = find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}"));
             let parsed: serde_json::Value =
                 serde_json::from_str(builtin.interface_json).expect("valid builtin json");
-            let entrypoints = parsed["entrypoints"].as_array().expect("entrypoints array");
+            let entrypoints = parsed["functions"].as_array().expect("entrypoints array");
             for ep_name in eps {
                 let ep = entrypoints
                     .iter()
@@ -999,7 +999,7 @@ mod tests {
 
         let parsed: serde_json::Value =
             serde_json::from_str(builtin.interface_json).expect("valid face-identity.json");
-        let entrypoints = parsed["entrypoints"].as_array().expect("entrypoints array");
+        let entrypoints = parsed["functions"].as_array().expect("entrypoints array");
         assert_eq!(entrypoints.len(), 3);
         let extract_ep = entrypoints
             .iter()
@@ -1036,7 +1036,7 @@ mod tests {
             let builtin = find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}"));
             let parsed: serde_json::Value =
                 serde_json::from_str(builtin.interface_json).expect("valid builtin json");
-            let entrypoints = parsed["entrypoints"].as_array().expect("entrypoints array");
+            let entrypoints = parsed["functions"].as_array().expect("entrypoints array");
             for ep_name in eps {
                 let ep = entrypoints
                     .iter()
@@ -1136,7 +1136,7 @@ mod tests {
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let quantize_ep = doc["entrypoints"]
+            let quantize_ep = doc["functions"]
                 .as_array()
                 .and_then(|eps| eps.iter().find(|e| e["name"] == "quantize"));
             let weights_outputs: HashSet<&str> = quantize_ep
@@ -1297,7 +1297,7 @@ mod tests {
         let ph3 = find("p-h3-image").expect("p-h3-image builtin");
         let ph3_doc: serde_json::Value =
             serde_json::from_str(ph3.interface_json).expect("valid p-h3-image.json");
-        let ph3_gen = ph3_doc["entrypoints"]
+        let ph3_gen = ph3_doc["functions"]
             .as_array()
             .unwrap()
             .iter()
@@ -1317,7 +1317,7 @@ mod tests {
         let f3_doc: serde_json::Value =
             serde_json::from_str(f3.interface_json).expect("valid flux.3-klein.json");
         for ep_name in ["generate", "generate_turbo", "image"] {
-            let ep = f3_doc["entrypoints"]
+            let ep = f3_doc["functions"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -1341,7 +1341,7 @@ mod tests {
         let k6 = find("kandinsky-6").expect("kandinsky-6 builtin");
         let k6_doc: serde_json::Value =
             serde_json::from_str(k6.interface_json).expect("valid kandinsky-6.json");
-        let k6_gen = k6_doc["entrypoints"]
+        let k6_gen = k6_doc["functions"]
             .as_array()
             .unwrap()
             .iter()
@@ -1349,7 +1349,7 @@ mod tests {
             .expect("kandinsky-6/generate");
         assert_eq!(k6_gen["models"][0]["loras"], serde_json::json!(["transformer"]));
         assert_eq!(k6_gen["invocable"]["defaults"]["request/expand_prompts"], false);
-        let k6_up = k6_doc["entrypoints"]
+        let k6_up = k6_doc["functions"]
             .as_array()
             .unwrap()
             .iter()
@@ -1532,7 +1532,7 @@ mod tests {
         // 5. Ideogram 4.6 `image` supports up to 16 MP; MOSS-Image `image` exposes `regions` + 4 MP;
         //    Krea 2 `image` exposes `control` with active CEL `needs`.
         let ideo_doc = find("ideogram-4-6").unwrap().interface_value();
-        let ideo_img = ideo_doc["entrypoints"]
+        let ideo_img = ideo_doc["functions"]
             .as_array()
             .unwrap()
             .iter()
@@ -1550,7 +1550,7 @@ mod tests {
         );
 
         let moss_doc = find("moss-image").unwrap().interface_value();
-        let moss_img = moss_doc["entrypoints"]
+        let moss_img = moss_doc["functions"]
             .as_array()
             .unwrap()
             .iter()
@@ -1572,7 +1572,7 @@ mod tests {
         );
 
         let krea_doc = find("krea-2").unwrap().interface_value();
-        let krea_img = krea_doc["entrypoints"]
+        let krea_img = krea_doc["functions"]
             .as_array()
             .unwrap()
             .iter()
@@ -1604,7 +1604,7 @@ mod tests {
 
         // 6. RelayVSR relaxes `aspect_ratio` from `allowed: ["16:9"]` to range 0.25..=4.
         let rvsr_doc = find("relayvsr").unwrap().interface_value();
-        let rvsr_up = rvsr_doc["entrypoints"]
+        let rvsr_up = rvsr_doc["functions"]
             .as_array()
             .unwrap()
             .iter()
@@ -1626,7 +1626,7 @@ mod tests {
         let builtin = find("ltx-2.5").expect("ltx-2.5 builtin");
         let parsed: serde_json::Value =
             serde_json::from_str(builtin.interface_json).expect("valid ltx-2.5.json");
-        let entrypoints = parsed["entrypoints"].as_array().expect("entrypoints array");
+        let entrypoints = parsed["functions"].as_array().expect("entrypoints array");
 
         for ep_name in ["generate", "retake"] {
             let ep = entrypoints

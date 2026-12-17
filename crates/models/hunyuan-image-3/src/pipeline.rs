@@ -355,20 +355,6 @@ impl HunyuanSpecialTokens {
     }
 }
 
-/// Replace `<Name>` picture mentions in `prompt` with Hunyuan-Image-3's `图1`..`图3` labels
-/// (1-indexed in picture order, matching `hunyuan_image_3/__init__.py`).
-pub fn render_picture_mentions(prompt: &str, picture_names: &[String]) -> String {
-    let mut out = prompt.to_owned();
-    for (i, name) in picture_names.iter().enumerate() {
-        if !name.is_empty() {
-            let needle = format!("<{name}>");
-            let label = format!("图{}", i + 1);
-            out = out.replace(&needle, &label);
-        }
-    }
-    out
-}
-
 /// Extract the rewritten prompt inside `<recaption>...</recaption>` (or `<recaption>...$`),
 /// falling back to `fallback_prompt` if absent (matching `hunyuan_image_3/model.py::caption`).
 pub fn extract_recaption(cot: Option<&str>, fallback_prompt: &str) -> String {
@@ -2547,8 +2533,7 @@ impl HunyuanImage3Pipeline {
         mut on_token: impl FnMut(usize),
         mut on_step: impl FnMut(usize, usize, f64),
     ) -> Result<HunyuanGenerateOutput> {
-        let names: Vec<String> = opts.pictures.iter().map(|p| p.name.clone()).collect();
-        let rendered_prompt = render_picture_mentions(&opts.prompt, &names);
+        let rendered_prompt = opts.prompt.clone();
         let refs = self.encode_references(ctx, &opts.pictures, opts.seed)?;
         ctx.begin_step();
 

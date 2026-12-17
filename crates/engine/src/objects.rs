@@ -82,13 +82,8 @@ fn refused(code: &'static str, message: impl Into<String>) -> Refused {
 impl From<io::Error> for Refused {
     fn from(error: io::Error) -> Self {
         if let Some(locked) = crate::sealed_vault::downcast_locked(&error) {
-            let code = if locked.scope == crate::sealed_vault::RENTAL_SCOPE {
-                "machine_locked"
-            } else {
-                "project_locked"
-            };
             return Refused {
-                code,
+                code: "vault_locked",
                 message: error.to_string(),
                 locked: Some(locked.clone()),
             };
@@ -578,7 +573,7 @@ impl Objects {
         if self.engine.is_encrypted_fallback() {
             if let Some(vault) = self.engine.sealed_vault() {
                 for scope_id in vault.unlocked_scopes() {
-                    crate::sealed_vault::within_scope(Some(scope_id), || {
+                    crate::sealed_vault::within_scope(scope_id, || {
                         let _custody = self.guard();
                         let _ = root(&self.engine, crate::reclaim::TTL, 0);
                     });
@@ -609,7 +604,7 @@ impl Objects {
                     break;
                 }
                 let remaining = short - total_bytes;
-                let (n, b) = crate::sealed_vault::within_scope(Some(scope_id), || -> io::Result<(usize, u64)> {
+                let (n, b) = crate::sealed_vault::within_scope(scope_id, || -> io::Result<(usize, u64)> {
                     let _custody = self.guard();
                     let scope = self.engine.active_scope()?;
                     let mut protected = self.engine.read_journal(|j| j.unsaved_output_digests())?;
@@ -694,10 +689,9 @@ impl Objects {
             return Ok(None);
         };
         let shared_project_scope = crate::private_io::current().is_none()
-            && self
-                .engine
-                .sealed_vault()
-                .is_some_and(|v| v.is_active_scope_client_key_only());
+            && self.engine.sealed_vault().is_some()
+            && crate::sealed_vault::current_scope()
+                .is_some_and(|s| s.starts_with("project:"));
         let Some((length, client_sealed)) = self.engine.read_journal(|j| {
             match j.object_meta(actor, &hex)? {
                 Some(meta) => Ok(Some(meta)),
@@ -1082,7 +1076,7 @@ impl Objects {
             return Ok(None);
         }
         let private = crate::private_io::current();
-        let vault_scope = crate::sealed_vault::active_scope();
+        let vault_scope = crate::sealed_vault::current_scope().unwrap_or_default();
         let object = ObjectRef {
             sha256: hex.clone(),
             length,
@@ -1143,7 +1137,7 @@ impl Objects {
         let actor = key.as_str();
         let hex = valid(digest)?;
         // Under custody a settle of this upload has not begun or has stored the object (`upload`).
-        let vault_scope = crate::sealed_vault::active_scope();
+        let vault_scope = crate::sealed_vault::current_scope().unwrap_or_default();
         let upload = {
             let _custody = self.guard();
             if let Some(length) = self.renew(actor, digest)? {
@@ -1198,7 +1192,7 @@ impl Objects {
         if self.renew(actor, digest)? == Some(length) {
             return Ok(None);
         }
-        let vault_scope = crate::sealed_vault::active_scope();
+        let vault_scope = crate::sealed_vault::current_scope().unwrap_or_default();
         let key = (vault_scope.clone(), actor.to_string(), hex.clone());
         let mut uploads = self.uploads.lock().unwrap();
         uploads.retain(|_, upload| upload.strong_count() > 0);
@@ -1446,7 +1440,6 @@ impl From<Refused> for api::error::Error {
                 .with_status(Some(423));
             err.metadata = Some(serde_json::json!({
                 "scope": locked.scope,
-                "client_key_only": locked.client_key_only,
             }));
             return err;
         }

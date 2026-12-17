@@ -23,7 +23,7 @@ pub use caption::{
     FIBO2_T2I_NEGATIVE_PROMPT, FIBO2_UPSAMPLER_FIELDS, FIBO2_UPSAMPLER_MAX_TOKENS,
     FIBO2_UPSAMPLER_STOP_TOKENS, FIBO2_UPSAMPLER_TEMPERATURE, FIBO2_UPSAMPLER_TOP_K,
     FIBO2_UPSAMPLER_TOP_P, FIBO2_VISION_MARKER, ParsedPrompt, clean_upsampler_caption,
-    clean_upsampler_caption_with_fallback, draw_text_image, extract_text_render_strings, format_prompt_references,
+    clean_upsampler_caption_with_fallback, draw_text_image, extract_text_render_strings,
     format_upsampler_prompt, mark_text_images_in_caption, parse_prompt, prepare_edit_prompt,
     prepare_t2i_prompt, wrap_qwen3_vl_chat_turn,
 };

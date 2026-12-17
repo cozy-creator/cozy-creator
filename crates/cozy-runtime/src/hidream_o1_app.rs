@@ -522,20 +522,6 @@ impl HiDreamO1RequestExtras {
     }
 }
 
-/// Replace `<Name>` and `<edit:Name>` mentions with `Name` matching `packages/hidream-o1`'s `payload.rendered(adj)`.
-fn render_hidream_prompt(raw: &str, pictures: &[HiDreamO1PictureInput]) -> String {
-    let mut out = raw.to_owned();
-    for pic in pictures {
-        if !pic.name.is_empty() {
-            let edit_needle = format!("<edit:{}>", pic.name);
-            out = out.replace(&edit_needle, &pic.name);
-            let needle = format!("<{}>", pic.name);
-            out = out.replace(&needle, &pic.name);
-        }
-    }
-    out
-}
-
 /// Load HiDream-O1's Qwen3-VL `tokenizer.json` from cached tokenizer or embedded TensorFS
 /// checkpoint assets.
 pub fn load_hidream_o1_tokenizer(
@@ -616,7 +602,7 @@ pub(crate) fn execute_hidream_o1_with_pipeline<W: Write + Send>(
         });
     }
 
-    let prompt = render_hidream_prompt(&params.prompt, &extras.pictures);
+    let prompt = params.prompt.clone();
     let num_images = params.num_images.max(1);
     let mut images = Vec::with_capacity(num_images as usize);
 
@@ -823,7 +809,6 @@ mod tests {
         assert_eq!(extras.steps_explicit, Some(2));
         assert_eq!(extras.guidance_explicit, Some(4.5));
         assert!(extras.explicit_dimensions);
-        assert_eq!(render_hidream_prompt("a <Cat> on a mat", &extras.pictures), "a Cat on a mat");
     }
 
     #[test]
@@ -946,9 +931,5 @@ mod tests {
             ImageInputSource::Staged(PathBuf::from("/spool/scene.png"))
         );
         assert_eq!(instr_extras.pictures[1].name, "Hat");
-        assert_eq!(
-            render_hidream_prompt("put <Hat> into <edit:Scene>", &instr_extras.pictures),
-            "put Hat into Scene"
-        );
     }
 }
