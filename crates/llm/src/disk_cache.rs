@@ -119,6 +119,15 @@ fn is_temp_cache_filename(name: &str) -> bool {
     name.starts_with(".tmp") || name.contains(".tmp.") || name.ends_with(".tmp")
 }
 
+fn temp_file_owner_pid(name: &str) -> Option<u32> {
+    let rest = name
+        .split_once(".tmp.")
+        .map(|(_, after)| after)
+        .or_else(|| name.strip_prefix(".tmp."))?;
+    let digits = rest.split('.').next()?;
+    digits.parse::<u32>().ok().filter(|&pid| pid > 0)
+}
+
 pub(crate) fn cleanup_stale_temp_files_at(
     cache_dir: &Path,
     now: SystemTime,
@@ -141,6 +150,16 @@ pub(crate) fn cleanup_stale_temp_files_at(
             continue;
         };
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        // Cr-364: never unlink a sibling process's `.tmp.<pid>.*` temp while that PID is live.
+        if let Some(pid) = temp_file_owner_pid(name_str) {
+            if platform::liveness::pid_is_live(pid) {
+                continue;
+            }
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
             continue;
         }
         let Ok(mtime) = meta.modified() else {

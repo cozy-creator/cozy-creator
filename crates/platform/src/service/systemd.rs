@@ -93,8 +93,13 @@ fn render(spec: &ServiceSpec) -> String {
         format!("StandardOutput=append:{log}\nStandardError=append:{log}\n")
     });
     // Calcifer must checkpoint and close its encrypted views before its owned
-    // filesystem guardians receive a signal. The final timeout still kills the group.
-    let kill_mode = if spec.name == "calcifer" { "KillMode=mixed\n" } else { "" };
+    // filesystem guardians receive a signal; let Calcifer's own stop decide instead of
+    // systemd's default 90 s SIGKILL (cl-1377).
+    let kill_mode = if spec.name == "calcifer" {
+        "KillMode=mixed\nTimeoutStopSec=infinity\n"
+    } else {
+        ""
+    };
     format!(
         "[Unit]\nDescription=cozy {}\n\n[Service]\nExecStart={exec}\nRestart=on-failure\n{kill_mode}{log}\n\
          [Install]\nWantedBy=default.target\n",

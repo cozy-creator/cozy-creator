@@ -14,7 +14,6 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
 };
 use crate::{origin::Machine, stop::Stop};
 
@@ -26,9 +25,6 @@ const VERSION: &str = ::api::VERSION;
 const MAX_BINARY_BYTES: u64 = 2 << 30;
 /// A dev binary's file name where it is staged.
 pub(crate) const BINARY: &str = if cfg!(windows) { "cozy.exe" } else { "cozy" };
-/// Maximum time an update waits for in-flight work to drain before failing cleanly so a stalled
-/// drain cannot pin `Lifecycle::working()` indefinitely.
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Pair {
@@ -1395,20 +1391,13 @@ impl Updates {
         self.paths.engine.join(DEV).exists()
     }
 
-    /// Holds new runs behind it (accepted, queued) and waits for the runs in flight to end, naming
-    /// them: one halted for good is its user's to cancel (`cozy run cancel` ends it at once), never
-    /// ended for the update (design stalls.md). Then it closes admission and waits for the submits
-    /// in flight to land. A cancel of the update ends it (Interrupted); waiting past
-    /// [`DRAIN_TIMEOUT`] fails it cleanly (`TimedOut`) so it never pins the idle clock forever.
+/// Holds new runs behind it (accepted, queued) and waits for the runs in flight to end, naming
+    /// them: runs ending, their own liveness/hang detection, and user cancel decide — never a magic
+    /// 10-minute drain timeout (cl-1376, design/liveness.md). A cancel of the update ends it (Interrupted).
     fn drain(&self) -> io::Result<Option<super::lifecycle::Activation>> {
-        self.drain_with_timeout(DRAIN_TIMEOUT)
-    }
-
-    fn drain_with_timeout(&self, timeout: Duration) -> io::Result<Option<super::lifecycle::Activation>> {
         let activation = self.lifecycle.as_ref().map(|l| l.hold()).transpose()
             .map_err(|refused| io::Error::other(refused.to_string()))?;
         let admitted = || self.lifecycle.as_ref().map_or(0, |l| l.admitted());
-        let deadline = Instant::now() + timeout;
         let (mut seen, mut total, mut closed) = (None, 0, false);
         loop {
             // A run ending, an admission letting go (`Lifecycle::on_change`) or a cancel moves it.
@@ -1440,17 +1429,7 @@ impl Updates {
             if self.status.lock().unwrap().as_ref().is_some_and(Status::terminal) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "the update was canceled"));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    Coded {
-                        code: "update_drain_timeout",
-                        message: "The update timed out waiting for active work to finish. Try starting the update again once the machine is idle.".into(),
-                    },
-                ));
-            }
-            self.engine.wait_activity(activity, Some(remaining));
+            self.engine.wait_activity(activity, None);
         }
         // It waits for nothing more: its caller says so.
         self.set(|s| {
@@ -2308,21 +2287,21 @@ mod tests {
         let paths = Paths::new(&engine_dir, dir.path());
         let updates = Updates::open(paths, engine, Some(lifecycle.clone()), None).unwrap();
 
-        // Hold an in-flight admission so `admitted() > 0` blocks `drain` until its timeout fires.
-        let _stuck_admission = lifecycle.admit().unwrap();
-        let err = updates
-            .drain_with_timeout(Duration::from_millis(50))
-            .err()
-            .expect("stalled drain must time out");
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        let coded = err
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<Coded>())
-            .expect("typed Coded error");
-        assert_eq!(coded.code, "update_drain_timeout");
-        assert!(
-            !lifecycle.holding(),
-            "dropping Activation on drain timeout must release lifecycle.holding()"
-        );
+        // Hold an in-flight admission, then drop it on a background thread: drain waits cleanly
+        // until active work completes (cl-1376: no 10-min update_drain_timeout kill).
+        let admission = lifecycle.admit().unwrap();
+        let engine_notify = updates.engine.clone();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            drop(admission);
+            engine_notify.notify_activity();
+        });
+        let activation = updates
+            .drain()
+            .expect("drain must wait for active admission and succeed once released");
+        releaser.join().unwrap();
+        assert!(lifecycle.holding());
+        drop(activation);
+        assert!(!lifecycle.holding());
     }
 }

@@ -628,8 +628,6 @@ pub(crate) fn of_landing(out_dir: &FsPath) -> Option<&FsPath> {
 const OPAQUE_BELOW: f64 = 0.05;
 /// Tool target used for automatic background removal on opaque character/prop reference images.
 const BIREFNET_TOOL: &str = "birefnet/remove_background";
-/// Upper bound on waiting for a single automatic BiRefNet cutout run before falling back to the original image.
-const BIREFNET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Whether `package`/`function` benefits from automatic BiRefNet `.cleaned` cutouts for opaque prompt image references.
 pub(super) fn prefers_cleaned_refs(package: &str, function: &str) -> bool {
@@ -6869,6 +6867,8 @@ impl Walk {
                 }
             }
         };
+        // Cl-1375: rely on the machine's liveness/hang evidence and parent cancellation, never a
+        // magic 180 s timeout that aborts a cold BiRefNet package install or weight download.
         let ended = tokio::select! {
             res = self.host.wait(&run.id) => match res {
                 Ok(ended) => ended,
@@ -6881,11 +6881,6 @@ impl Walk {
                 let _ = self.host.api().calcifer.cancel(&run.id);
                 prune_run(run.number);
                 return Err(Error::new(Kind::Conflict, host::CANCELED, "parent render was canceled while cleaning reference image"));
-            }
-            () = tokio::time::sleep(BIREFNET_TIMEOUT) => {
-                let _ = self.host.api().calcifer.cancel(&run.id);
-                prune_run(run.number);
-                return Err(Error::new(Kind::Unavailable, "birefnet_timeout", format!("run {} timed out after {}s", run.number, BIREFNET_TIMEOUT.as_secs())));
             }
         };
         if ended.status != RunStatus::Completed {

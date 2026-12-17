@@ -507,21 +507,21 @@ impl Machines {
     }
 }
 
-/// How long an update's outcome waits for its machine to come back from the restart the update ends with.
-const BACK: std::time::Duration = std::time::Duration::from_secs(180);
-
 impl Machines {
+    /// Wait for `name` to come back after the restart an update ends with (cl-1375: re-based on
+    /// machine watch frames, never a magic 180 s `BACK` timeout while a rental restarts over 3–6 min).
     async fn came_back(self: &Arc<Self>, name: &str, want: &[(&str, Value)]) -> Result<Machine, Error> {
         let mut changes = self.calcifer.machine_watch(name);
-        let deadline = tokio::time::Instant::now() + BACK;
         loop {
             let read = self.show(name).await;
             let back = read.as_ref().is_ok_and(|m| m.unreachable.is_none() && runs(&m.status.clone().unwrap_or_default(), want));
-            let now = tokio::time::Instant::now();
-            if back || now >= deadline {
+            if back || read.is_err() {
                 return read;
             }
-            let _ = tokio::time::timeout((deadline - now).min(std::time::Duration::from_secs(5)), changes.changed()).await;
+            match tokio::time::timeout(std::time::Duration::from_secs(5), changes.changed()).await {
+                Ok(Err(_)) => return self.show(name).await,
+                Ok(Ok(())) | Err(_) => {}
+            }
         }
     }
 }

@@ -934,6 +934,9 @@ pub struct Device {
     replays: AtomicUsize,
     producers: AtomicUsize,
     retirements: AtomicUsize,
+    /// Thread IDs currently holding producer, replay, or retirement guards on this device so
+    /// [`enter_capture`] detects a same-thread self-deadlock immediately (`cr-364`, Rule 2).
+    holder_threads: Mutex<Vec<std::thread::ThreadId>>,
     /// Captures waiting to enter, and what wakes them: the last producer, replay or retirement ending.
     entering: AtomicUsize,
     drains: Mutex<u64>,
@@ -1014,6 +1017,7 @@ impl Device {
             replays: AtomicUsize::new(0),
             producers: AtomicUsize::new(0),
             retirements: AtomicUsize::new(0),
+            holder_threads: Mutex::new(Vec::new()),
             entering: AtomicUsize::new(0),
             drains: Mutex::new(0),
             drained: Condvar::new(),
@@ -1107,7 +1111,21 @@ impl Device {
     fn guard(&'static self, count: &'static AtomicUsize) -> Result<GlobalCaptureGuard> {
         count.try_update(Ordering::AcqRel, Ordering::Acquire, |value| value.checked_add(1))
             .map_err(|_| Error::Invalid("device activity count overflow"))?;
-        Ok(GlobalCaptureGuard { count, device: self, pid: std::process::id() })
+        let tracked_holder = !std::ptr::eq(count, &self.captures)
+            && !std::ptr::eq(count, &self.external_callbacks);
+        let thread = std::thread::current().id();
+        if tracked_holder {
+            self.holder_threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(thread);
+        }
+        Ok(GlobalCaptureGuard {
+            count,
+            device: self,
+            pid: std::process::id(),
+            tracked_thread: tracked_holder.then_some(thread),
+        })
     }
 
     /// The last holder of `count` let go: a capture's end is what deferred cache work waits for,
@@ -1771,11 +1789,14 @@ pub(crate) fn gate(ordinal: i32) -> Result<Gate> {
 }
 
 /// Exclude driver work on this device while a capture runs, even before it is open.
-/// Short-lived holders finish first. The bound is a last resort: a holder may be this very
-/// thread, with no signal to tell. A refused capture falls back to eager.
+///
+/// Rule 2 (`design/liveness.md` §2, `cr-364`): if this very thread already holds a producer,
+/// replay, or retirement guard, fail immediately with a deadlock error instead of waiting.
+/// Otherwise wait for other threads' active guards to finish (no magic 2 s timeout that fails
+/// the run mid-fill or mid-synchronize; callers propagate capture refusal as an error).
 pub fn enter_capture(device: i32) -> Result<GlobalCaptureGuard> {
-    let deadline = std::time::Instant::now() + reclaim::RECOVERY_BUDGET;
     let gpu = gpu(device)?;
+    let me = std::thread::current().id();
     gpu.entering.fetch_add(1, Ordering::Relaxed);
     std::sync::atomic::fence(Ordering::SeqCst);
     let entered = (|| loop {
@@ -1786,24 +1807,28 @@ pub fn enter_capture(device: i32) -> Result<GlobalCaptureGuard> {
             let gate = gate(device)?;
             let state = gate.device;
             let producers = state.producers.load(Ordering::Acquire);
-            if producers == 0
-                && state.replays.load(Ordering::Acquire) == 0
-                && state.retirements.load(Ordering::Acquire) == 0
-            {
+            let replays = state.replays.load(Ordering::Acquire);
+            let retirements = state.retirements.load(Ordering::Acquire);
+            if producers == 0 && replays == 0 && retirements == 0 {
                 state.activity_epoch.fetch_add(1, Ordering::AcqRel);
                 return state.guard(&state.captures);
             }
-            if std::time::Instant::now() >= deadline {
+            // Rule 2: self-held guard is an immediate deadlock.
+            if state
+                .holder_threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&me)
+            {
                 return Err(if producers != 0 {
-                    Error::Invalid("native producers must finish before CUDA graph capture")
+                    Error::Invalid("deadlock: current thread holds a native producer guard during CUDA graph capture")
                 } else {
                     Error::CaptureActive
                 });
             }
         }
         let drains = gpu.drains.lock().unwrap_or_else(|error| error.into_inner());
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        drop(gpu.drained.wait_timeout_while(drains, left, |drains| *drains == seen));
+        drop(gpu.drained.wait_while(drains, |drains| *drains == seen));
     })();
     gpu.entering.fetch_sub(1, Ordering::Relaxed);
     entered
@@ -1841,12 +1866,25 @@ pub struct GlobalCaptureGuard {
     count: &'static AtomicUsize,
     device: &'static Device,
     pid: u32,
+    tracked_thread: Option<std::thread::ThreadId>,
 }
 
 impl Drop for GlobalCaptureGuard {
     fn drop(&mut self) {
-        if self.pid == std::process::id() && decrement(self.count) == 0 {
-            self.device.let_go(self.count);
+        if self.pid == std::process::id() {
+            if let Some(tid) = self.tracked_thread {
+                let mut threads = self
+                    .device
+                    .holder_threads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = threads.iter().position(|id| *id == tid) {
+                    threads.swap_remove(pos);
+                }
+            }
+            if decrement(self.count) == 0 {
+                self.device.let_go(self.count);
+            }
         }
     }
 }

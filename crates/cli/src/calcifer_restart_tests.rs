@@ -485,14 +485,24 @@ fn vault_sse_decoder_retains_fragmented_lines_and_ignores_keepalives() {
 }
 
 #[tokio::test]
-async fn wait_times_out_cleanly_after_deadline() {
+async fn wait_while_live_completes_cleanly_without_magic_deadline() {
     let fixture = Fixture::new(|_, _, _| Some(Reply::json(serde_json::json!({}))));
-    let error = fixture
+    let checks = Arc::new(AtomicUsize::new(0));
+    let checks_c = checks.clone();
+    fixture
         .client
-        .wait("Calcifer to stop", Duration::from_millis(30), || async { false })
+        .wait_while_live(
+            "Calcifer to stop",
+            Some(std::process::id()),
+            Duration::from_secs(60),
+            || {
+                let checks_c = checks_c.clone();
+                async move { checks_c.fetch_add(1, Ordering::Relaxed) >= 2 }
+            },
+        )
         .await
-        .unwrap_err();
-    assert_eq!(error.code, "calcifer_stop_timeout");
+        .expect("live process stopping must complete cleanly without a 30 s timeout");
+    assert!(checks.load(Ordering::Relaxed) >= 3);
 }
 
 #[tokio::test]

@@ -30,6 +30,8 @@ pub mod heap;
 #[cfg(feature = "seams-core")]
 pub mod ipc;
 #[cfg(feature = "seams-core")]
+pub mod liveness;
+#[cfg(feature = "seams-core")]
 pub mod lock;
 #[cfg(feature = "seams-core")]
 pub mod net;

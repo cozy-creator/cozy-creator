@@ -38,10 +38,6 @@ use crate::runs::{actor_id, Log as RunLog, OutputSnapshot, Runs};
 const MAX_RETAINED_WORKFLOWS: usize = 256;
 /// Maximum RAM-only SSE events buffered per workflow.
 const MAX_EVENTS_PER_WORKFLOW: usize = 4096;
-/// Default workflow wall-clock timeout (1 hour).
-const DEFAULT_WORKFLOW_TIMEOUT_S: u64 = 3600;
-/// Maximum permitted workflow wall-clock timeout (24 hours).
-const MAX_WORKFLOW_TIMEOUT_S: u64 = 86_400;
 /// Default Wasmtime linear memory cap per detached workflow (256 MiB).
 const DEFAULT_MAX_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 /// Default instruction fuel budget per detached workflow.
@@ -1121,13 +1117,15 @@ impl WorkflowManager {
     ) -> Result<WorkflowState, Error> {
         let id = resolve_workflow_id(&request.id)?;
         request.id = id.clone();
-        let timeout_s = request
+        // Only apply a deadline when explicitly requested by the caller (design/liveness.md §4 b, cl-1376).
+        let active_lease_ttl_ms = request
             .timeout_s
-            .unwrap_or(DEFAULT_WORKFLOW_TIMEOUT_S)
-            .clamp(1, MAX_WORKFLOW_TIMEOUT_S);
-        let active_lease_ttl_ms = (timeout_s as i64)
-            .saturating_mul(1_000)
-            .saturating_add(WORKFLOW_PIN_GRACE_MS);
+            .map(|s| {
+                (s.max(1) as i64)
+                    .saturating_mul(1_000)
+                    .saturating_add(WORKFLOW_PIN_GRACE_MS)
+            })
+            .unwrap_or(i64::MAX / 4);
         let dispatcher: Arc<dyn WorkflowDispatcher> = Arc::new(EngineRunsDispatcher::new(
             runs,
             actor,
@@ -1155,11 +1153,10 @@ impl WorkflowManager {
         // `.wasm` components fail immediately with 400.
         let compiled = runtime::CompiledWorkflow::from_bytes(&wasm_bytes, self.limits.clone())?;
 
-        let timeout_s = request
+        // Only enforce a wall-clock deadline when the caller explicitly passes `--timeout` (category b, cl-1376).
+        let deadline = request
             .timeout_s
-            .unwrap_or(DEFAULT_WORKFLOW_TIMEOUT_S)
-            .clamp(1, MAX_WORKFLOW_TIMEOUT_S);
-        let deadline = Some(Instant::now() + Duration::from_secs(timeout_s));
+            .map(|s| Instant::now() + Duration::from_secs(s.max(1)));
         let params = stringify_params(&request.params);
         let inputs = request.inputs;
         let cancel_flag = Arc::new(AtomicBool::new(false));

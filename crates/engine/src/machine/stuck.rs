@@ -13,8 +13,6 @@ use super::update::Paths;
 pub(crate) const GRACE_S: u32 = 10;
 /// How long a killed service may show no progress (CPU, threads) before it is called stuck: cl-935's bound.
 pub(crate) const STALL_S: u32 = platform::contain::STALL.as_secs() as u32;
-/// A killed service still moving is waited on this many stalls at most.
-pub(crate) const STALLS: u32 = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Stuck {

@@ -105,10 +105,8 @@ pub(crate) struct Gpu {
     pub memory_class: String,
 }
 
-/// How long the process that opens the GPUs (`probe_gpus`) may take to answer, and with contexts to exit too.
-const OPENING_S: u64 = 60;
-
-/// Why a fresh process didn't open the GPUs: it answered why (no CUDA, say), or it is stuck (in the driver), silent past `OPENING_S`.
+/// Why a fresh process didn't open the GPUs: it answered why (no CUDA, say), or it stalled in
+/// the driver on liveness evidence (`stuck_in_kernel` / `hung` / `flat`).
 pub(crate) enum Unopened {
     Refused(String),
     Silent(String),
@@ -166,6 +164,7 @@ fn opened(gpus: &[platform::gpu::Gpu], contexts: bool) -> Result<Vec<Option<plat
     let mut child = command.spawn().map_err(|e| Unopened::Refused(format!("a process to open the GPUs: {e}")))?;
     let stdout = child.stdout.take().ok_or_else(|| Unopened::Refused("no answer from the process opening the GPUs".into()))?;
     let pid = child.id();
+    let birth = platform::process::Birth::of(pid).ok();
     let (said, heard) = std::sync::mpsc::channel();
     // A process stuck in the driver answers nothing: this thread waits on it for as long as it lives, unwaited on.
     std::thread::Builder::new()
@@ -177,17 +176,49 @@ fn opened(gpus: &[platform::gpu::Gpu], contexts: bool) -> Result<Vec<Option<plat
             let _ = said.send(child.wait().ok().map(|status| status.to_string()));
         })
         .map_err(|e| Unopened::Refused(format!("a thread to wait on the GPUs' process: {e}")))?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(OPENING_S);
-    let wait = || heard.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
-    let unanswered = |what: &str| Unopened::Silent(format!("a new process opening them (pid {pid}) didn't {what} in {OPENING_S} s"));
-    let line = wait().ok().flatten().ok_or_else(|| unanswered("answer"))?;
+    // Evidence-based wait (cl-1376, design/liveness.md §2): a many-GPU host opening CUDA contexts
+    // slowly stays live while CPU/I/O progress; fail only on `all_stuck` or liveness stall evidence.
+    let mut watcher = platform::liveness::PidWatcher::new(pid, std::time::Instant::now());
+    let mut wait = |what: &str| -> Result<Option<String>, Unopened> {
+        loop {
+            match heard.recv_timeout(platform::liveness::SAMPLE_INTERVAL) {
+                Ok(msg) => return Ok(msg),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(birth) = &birth {
+                        if platform::contain::all_stuck(std::slice::from_ref(birth)) {
+                            return Err(Unopened::Silent(format!(
+                                "a new process opening them (pid {pid}) is stuck_in_kernel before it could {what}"
+                            )));
+                        }
+                    }
+                    let report = watcher.check(std::time::Instant::now(), 0);
+                    if report.is_stalled() {
+                        if report.evidence == Some(platform::liveness::Evidence::Exited) {
+                            // Give the reader thread one beat to deliver what it read before EOF.
+                            return Ok(heard
+                                .recv_timeout(std::time::Duration::from_millis(250))
+                                .ok()
+                                .flatten());
+                        }
+                        return Err(Unopened::Silent(format!(
+                            "a new process opening them (pid {pid}) stalled before it could {what} ({})",
+                            report.summary()
+                        )));
+                    }
+                }
+            }
+        }
+    };
+    let line = wait("answer")?
+        .ok_or_else(|| Unopened::Refused(format!("the process opening them (pid {pid}) exited without answering")))?;
     let answer: serde_json::Value =
         serde_json::from_str(&line).map_err(|_| Unopened::Refused(format!("the process opening them answered {:?}", line.trim())))?;
     if let Some(why) = answer["error"].as_str() {
         return Err(Unopened::Refused(why.to_owned()));
     }
     if contexts {
-        wait().map_err(|_| unanswered("exit"))?;
+        wait("exit")?;
     }
     let class = |class: &serde_json::Value| match class.as_str() {
         Some("discrete") => Some(platform::gpu::MemoryClass::Discrete),

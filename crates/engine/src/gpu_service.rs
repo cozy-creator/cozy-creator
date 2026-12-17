@@ -130,10 +130,6 @@ pub(crate) struct GpuConfig {
     /// is out of service from the start, and runs waiting on one fail for their clients to place them again.
     #[serde(default)]
     pub broken: Option<String>,
-    /// Maximum seconds to wait for an ended executor to exit (`EXIT_WAIT` by default; shorter in-process
-    /// so teardown finishes strictly inside Calcifer's `STOP_WITHIN` 15 s deadline).
-    #[serde(default)]
-    pub exit_wait_s: Option<u64>,
     /// True in remote/rental zero-trace mode: disables disk `stage-memo`, routes executor logs &
     /// `TMPDIR`/`TEMP`/`TMP` into `ephemeral_root`, and deletes executor logs immediately on exit.
     #[serde(default)]
@@ -1408,8 +1404,6 @@ fn should_terminate_idle_node_daemon_for_vram(
         .saturating_add(COZY_RUNTIME_DAEMON_KEEP_VRAM_HEADROOM_BYTES);
     total < needed
 }
-/// The most an executor ended for disk is waited on to exit (a rank's CUDA teardown took 14.5 s on an A40).
-const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Whether `pid`, as this machine sees it, is a Cozy executor of an earlier run of it: a Runtime
 /// executor or trampoline that doesn't descend from this run.
@@ -1581,15 +1575,6 @@ fn gpu_request_queued(engine: &Engine, root: Option<u64>) -> bool {
 }
 
 impl Pool {
-    /// In-process executor exit wait: strictly shorter than Calcifer's 15 s `STOP_WITHIN` deadline
-    /// so `stop_deadline` does not `exit(0)` before `owner.lock`, `agent.lock`, and executors finish
-    /// clean teardown.
-    pub(crate) const IN_PROCESS_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-
-    pub(crate) fn exit_wait(&self) -> std::time::Duration {
-        self.config.exit_wait_s.map(std::time::Duration::from_secs).unwrap_or(EXIT_WAIT)
-    }
-
     pub(crate) fn new(root: &Path, config: GpuConfig, store: Arc<Store>) -> io::Result<Arc<Self>> {
         fs::create_dir_all(root)?;
         let notes = MemoryLog::at(store.root().join("logs"));
@@ -2373,30 +2358,42 @@ impl Pool {
         let check: Vec<_> = lane.filter(|index| !other.iter().any(|lane| lane.contains(index)))
             .filter_map(|index| platform::gpu::Device::open(&self.devices[index].entry).ok().map(|device| (index, device)))
             .collect();
-        let deadline = Instant::now() + self.exit_wait();
+        // Wait while GPU memory held by retired executors is still falling (cl-1376, design/liveness.md §2);
+        // fail only once GPU used bytes remain completely static past patience (never a magic 30 s clock).
+        let mut tracker = platform::liveness::Tracker::new(Instant::now());
         let mut waiting = false;
         loop {
             let epoch = engine.activity_epoch();
-            let busy = check.iter().find_map(|(index, device)| {
-                let reading = device.read().ok()?;
-                let used = reading.total.saturating_sub(reading.free);
-                (!reading.display && used > IDLE_USE).then_some((*index, used))
-            });
+            let mut total_used = 0u64;
+            let mut busy = None;
+            for (index, device) in &check {
+                if let Ok(reading) = device.read() {
+                    let used = reading.total.saturating_sub(reading.free);
+                    total_used = total_used.saturating_add(used);
+                    if !reading.display && used > IDLE_USE && busy.is_none() {
+                        busy = Some((*index, used));
+                    }
+                }
+            }
             let Some((index, used)) = busy else { return Ok(()) };
             if !id.is_empty() && engine.get(id)?.cancel_actor.is_some() {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "canceled while waiting for GPU memory"));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            let obs = platform::liveness::Observation {
+                held_bytes: Some(total_used),
+                ..Default::default()
+            };
+            let report = tracker.observe(&obs, Instant::now());
+            if report.is_stalled() {
                 return Err(group_memory_held(format!(
-                    "GPU {} still holds {:.1} GiB before the group could start",
-                    self.index(index), used as f64 / (1u64 << 30) as f64,
+                    "GPU {} still holds {:.1} GiB before the group could start ({})",
+                    self.index(index), used as f64 / (1u64 << 30) as f64, report.summary(),
                 )));
             }
             if !id.is_empty() && !std::mem::replace(&mut waiting, true) {
                 say(engine, id, "waiting for GPU memory to be released");
             }
-            engine.wait_activity(epoch, Some(remaining.min(std::time::Duration::from_millis(100))));
+            engine.wait_activity(epoch, Some(std::time::Duration::from_millis(100)));
         }
     }
     pub(crate) fn memo(&self) -> Option<&crate::memo::Memo> {
@@ -2816,14 +2813,43 @@ impl Pool {
             let Some(pool) = pool.upgrade() else { return };
             let held: Vec<usize> = pool.foreign.lock().unwrap().keys().copied().collect();
             // Read off the lock: a wedged driver blocks a read.
-            let back: Vec<usize> = held.iter().copied().filter(|d| {
-                platform::gpu::Device::open(&pool.devices[*d].entry).and_then(|gpu| gpu.read())
-                    .is_ok_and(|r| r.total.saturating_sub(r.free) <= IDLE_USE)
+            let readings: Vec<(usize, Option<u64>)> = held.iter().copied().map(|d| {
+                let used = platform::gpu::Device::open(&pool.devices[d].entry)
+                    .and_then(|gpu| gpu.read())
+                    .ok()
+                    .map(|r| r.total.saturating_sub(r.free));
+                (d, used)
             }).collect();
+            let mut back = Vec::new();
             let mut foreign = pool.foreign.lock().unwrap();
-            back.iter().for_each(|d| drop(foreign.remove(d)));
+            for (d, used) in readings {
+                match used {
+                    Some(u) if u <= IDLE_USE => {
+                        foreign.remove(&d);
+                        back.push(d);
+                    }
+                    Some(u) => {
+                        // Cl-1376: when we ended an earlier executor of ours and GPU used bytes
+                        // are still falling, the driver is actively releasing memory — reset the
+                        // stillness clock rather than failing waiting runs at 60 s from boot.
+                        if let Some(entry) = foreign.get_mut(&d) {
+                            if !entry.ended.is_empty() && u < entry.bytes {
+                                entry.bytes = u;
+                                entry.at = std::time::Instant::now();
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
             // From now runs waiting on it fail (`unservable`), for their clients to place them again: dispatch looks once.
-            let settled = foreign.iter().any(|(d, f)| f.at.elapsed() >= platform::contain::STALL && told.insert(*d));
+            let settled = foreign.iter().any(|(d, f)| {
+                let ended_stuck = !f.ended.is_empty() && {
+                    let ended_births: Vec<Birth> = f.ended.iter().filter_map(|pid| Birth::of(*pid).ok()).collect();
+                    !ended_births.is_empty() && platform::contain::all_stuck(&ended_births)
+                };
+                (ended_stuck || f.at.elapsed() >= platform::contain::STALL) && told.insert(*d)
+            });
             let left = foreign.len();
             drop(foreign);
             for d in &back {
@@ -3157,13 +3183,24 @@ impl Pool {
             None => self.end_idle_deviceless(|s| s.executor.birth.pid == pid),
         };
         if ended {
-            let wait = self.exit_wait();
-            let deadline = Instant::now() + wait;
+            // Wait for each ended executor process to exit while it progresses, stopping only
+            // once exited or confirmed stuck in the kernel (cl-1376: no magic 30 s EXIT_WAIT).
             for birth in &births {
                 let Ok(Some(process)) = platform::process::Exact::open(birth) else { continue };
-                if !process.wait_for(deadline.saturating_duration_since(Instant::now())).unwrap_or(true) {
-                    tracing::warn!("pid {} hadn't exited {} s after its executor ended: what it holds stays", birth.pid, wait.as_secs());
-                    break;
+                let mut watcher = platform::liveness::PidWatcher::new(birth.pid, Instant::now());
+                while !process.wait_for(std::time::Duration::from_millis(100)).unwrap_or(true) {
+                    if platform::contain::all_stuck(std::slice::from_ref(birth)) {
+                        tracing::warn!("pid {} is stuck in the kernel after its executor ended: what it holds stays", birth.pid);
+                        break;
+                    }
+                    let report = watcher.check(Instant::now(), 0);
+                    if report.is_stalled() {
+                        if report.evidence == Some(platform::liveness::Evidence::Exited) {
+                            break;
+                        }
+                        tracing::warn!("pid {} stalled while exiting ({}): what it holds stays", birth.pid, report.summary());
+                        break;
+                    }
                 }
             }
         }
@@ -3315,6 +3352,7 @@ impl Pool {
             engine, pool: self, id: preparation.map_or("", Stoppable::id), seen: Default::default(),
             generation: &member.held.record, spool: None, caller: None, calls: None,
             host: self.host.as_deref(),
+            reported_busy_without_progress: false,
         };
         let reply = session.executor.command(
             &Command::Map(Map {
@@ -6769,6 +6807,7 @@ impl Pool {
             caller: None,
             calls,
             host: self.host.as_deref(),
+            reported_busy_without_progress: false,
         };
         if !session.started {
             if !load_only {
@@ -7083,20 +7122,26 @@ impl Pool {
             store,
             target_devices,
         }));
-        let use_custom_kernel_watchdog = held
+        // Owner decision (2026-12-16, Q19): "We don't want a buggy kernel to bill forever, ideally
+        // we have some safeguard. But I also don't like magic-number timeouts."
+        // No magic 5-minute wall-clock kill on custom `.wasm` GPU kernels: supervise via
+        // `platform::liveness` (NVML per-PID with device-busy fallback + OS meters), surface
+        // `busy_without_progress` loudly in StatusFrame/logs, and guarantee immediate SIGKILL
+        // of the isolated worker on user cancel (never waiting for the GPU).
+        let uses_custom_gpu_kernels = held
             .record
             .native_executor
             .as_ref()
             .is_some_and(crate::native_executor::NativeExecutor::uses_custom_gpu_kernels);
-        let reply = if use_custom_kernel_watchdog {
-            session.executor.command_with_hard_deadline(
-                &invoke_cmd,
-                &mut callbacks,
-                device_executor::custom_kernel_watchdog_timeout(),
-            )
-        } else {
-            session.executor.command(&invoke_cmd, &mut callbacks)
-        };
+        session
+            .executor
+            .set_immediate_kill_on_cancel(uses_custom_gpu_kernels);
+        let gpu_entries: Vec<String> = gpus.iter().map(|d| d.entry.clone()).collect();
+        let reply = session
+            .executor
+            .command_observed(&invoke_cmd, &mut callbacks, &gpu_entries);
+        session.executor.set_immediate_kill_on_cancel(false);
+        engine.set_liveness(id, None);
         drop((invoking, stoppable));
         engine.watch_previews(id, None);
         let reply = reply?;
@@ -7380,12 +7425,7 @@ fn ended_with(engine: &Engine, id: &str, error: io::Error, executor: DeviceExecu
     let fault = error.to_string();
     let code = if error
         .get_ref()
-        .is_some_and(|inner| inner.is::<device_executor::CustomKernelWatchdogTimeout>())
-    {
-        "custom_kernel_watchdog_killed"
-    } else if error
-        .get_ref()
-        .is_some_and(|inner| inner.is::<device_executor::ExecutorSilenceTimeout>())
+        .is_some_and(|inner| inner.is::<device_executor::ExecutorStalled>())
     {
         "run_stalled"
     } else {
@@ -7547,17 +7587,9 @@ fn settle(pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io:
         } else { format!("canceled; its executor ended: {error}") };
         if let Err(log) = engine.append_log(id, "warn", &detail) { tracing::warn!("run {id}: {log}"); }
         Outcome::Canceled
-    } else if let Some(watchdog) = error
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<device_executor::CustomKernelWatchdogTimeout>())
-    {
-        Outcome::Failed(Failure::machine(
-            "custom_kernel_watchdog_killed",
-            watchdog.to_string(),
-        ))
     } else if let Some(stalled) = error
         .get_ref()
-        .and_then(|inner| inner.downcast_ref::<device_executor::ExecutorSilenceTimeout>())
+        .and_then(|inner| inner.downcast_ref::<device_executor::ExecutorStalled>())
     {
         Outcome::Failed(Failure::machine("run_stalled", stalled.to_string()))
     } else if let Some(refusal) = refused(error) {
@@ -7591,28 +7623,49 @@ fn settle(pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io:
     }
 }
 
-/// Executor roots keep each ended executor's logs for a day; every executor of an earlier
-/// machine run has ended before this pool exists.
+/// Executor log roots are kept until disk pressure requires reclaiming them (design/liveness.md §5, cl-1376):
+/// never deleted solely because 24 h passed while plenty of disk is free.
 pub(crate) fn remove_old_executor_roots(root: &Path) {
-    const KEEP: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    let pressure = crate::reclaim::Disk::measure(root)
+        .ok()
+        .and_then(|disk| disk.short())
+        .is_some();
+    if !pressure {
+        return;
+    }
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let executor = name.len() == 32
-            && name
-                .to_string_lossy()
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit());
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > KEEP));
-        if executor && old {
-            if let Err(error) = fs::remove_dir_all(entry.path()) {
-                tracing::warn!("old executor root {}: {error}", entry.path().display());
-            }
+    let mut roots: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            name.len() == 32
+                && name
+                    .to_string_lossy()
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit())
+        })
+        .map(|entry| {
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            (modified, entry.path())
+        })
+        .collect();
+    // Least recently used first under disk pressure.
+    roots.sort_by_key(|(modified, _)| *modified);
+    for (_, path) in roots {
+        if crate::reclaim::Disk::measure(root)
+            .ok()
+            .and_then(|disk| disk.short())
+            .is_none()
+        {
+            break;
+        }
+        if let Err(error) = fs::remove_dir_all(&path) {
+            tracing::warn!("old executor root {}: {error}", path.display());
         }
     }
 }
@@ -7957,8 +8010,25 @@ struct Callbacks<'a> {
     /// The host watcher: each frame nudges it to look (the only wakeup where the kernel gives
     /// none, cgroup v1 with PSI denied).
     host: Option<&'a memory::Host>,
+    /// Tracks whether `busy_without_progress` was already logged for this invoke (Q19).
+    reported_busy_without_progress: bool,
 }
 impl Services for Callbacks<'_> {
+    fn liveness(&mut self, report: &platform::liveness::Report) {
+        self.engine.set_liveness(self.id, Some(report.clone()));
+        if report.busy_without_progress && !self.reported_busy_without_progress {
+            self.reported_busy_without_progress = true;
+            let detail = format!(
+                "busy_without_progress: {} (cancel the run if a kernel is spinning)",
+                report.summary()
+            );
+            if let Err(error) = self.engine.append_log(self.id, "warn", &detail) {
+                tracing::warn!("run {}: liveness log: {error}", self.id);
+            }
+        } else if !report.busy_without_progress {
+            self.reported_busy_without_progress = false;
+        }
+    }
     fn progress(&mut self, frame: &Frame) {
         if let Some(host) = self.host {
             host.nudge();

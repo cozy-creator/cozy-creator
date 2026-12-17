@@ -36,13 +36,61 @@ const MAX_RPC_CONCURRENCY: usize = 16;
 /// Deadman grace after a deadline expires while a controller is still attached, giving Calcifer
 /// (> `LOCK_FORCE = 60s`) room to drain and lock cleanly before the supervisor forces unmount.
 const CONTROLLER_GRACE: Duration = Duration::from_secs(65);
-/// Restart grace when a controller exits while active/queued work (`held != HELD_NOTHING`) was
-/// holding the session past (or within 30s of) its deadline, giving a restarting Calcifer room
-/// to `ATTACH` and resume the run without tearing the mount down underneath it.
-const CONTROLLER_RESTART_GRACE: Duration = Duration::from_secs(30);
-/// Retry window for clean unmount when a deadline expires while Calcifer is down.
+/// Re-check interval while an orphaned active run still holds open files inside the mount
+/// waiting for Calcifer to restart and re-attach (cl-1377: resolution, never a kill deadline).
+const WORK_IN_USE_RECHECK: Duration = Duration::from_secs(5);
+/// Minimum grace before inspecting open files after a controller exits while active work was held.
+const CONTROLLER_RESTART_MIN_GRACE: Duration = Duration::from_secs(30);
+/// Retry window for clean unmount when a deadline expires while Calcifer is down and idle.
 const BUSY_RETRY_WINDOW: Duration = Duration::from_secs(5);
 const BUSY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// True when any live process other than this supervisor currently holds an open file descriptor
+/// or working directory inside `view` (Linux `/proc`). Used to honour work in progress across a
+/// slow Calcifer restart instead of unmounting under a running job (cl-1377).
+#[cfg(target_os = "linux")]
+fn mount_in_use(view: &Path) -> bool {
+    let Ok(canonical_view) = fs::canonicalize(view) else {
+        return false;
+    };
+    let own_pid = std::process::id();
+    let Ok(proc_entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in proc_entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == own_pid {
+            continue;
+        }
+        let proc_dir = entry.path();
+        if fs::read_link(proc_dir.join("cwd"))
+            .is_ok_and(|target| target.starts_with(&canonical_view))
+        {
+            return true;
+        }
+        if let Ok(fds) = fs::read_dir(proc_dir.join("fd")) {
+            for fd in fds.flatten() {
+                if fs::read_link(fd.path())
+                    .is_ok_and(|target| target.starts_with(&canonical_view))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mount_in_use(_view: &Path) -> bool {
+    false
+}
 
 pub(crate) const HELD_NOTHING: u8 = 0;
 pub(crate) const HELD_WAITING: u8 = 1;
@@ -473,6 +521,9 @@ impl DetachedControl {
 
 /// Backend operations implemented by both `securefs` (Linux/Windows) and native `apfs` (macOS).
 pub(crate) trait DetachedBackend {
+    fn view(&self) -> Option<&Path> {
+        None
+    }
     fn is_mounted(&mut self) -> Result<bool>;
     fn try_unmount(&mut self) -> Result<()>;
     fn force_teardown(&mut self);
@@ -807,6 +858,7 @@ pub(crate) fn run_detached_loop(
     }
 
     let mut held: u8 = HELD_NOTHING;
+    let mut work_held_on_controller_exit = false;
     let mut grace_until: Option<SystemTime> = None;
 
     let arm = |alarm: &platform::alarm::Alarm,
@@ -904,11 +956,11 @@ pub(crate) fn run_detached_loop(
                     });
                 }
                 held = HELD_NOTHING;
-                // If active/queued work was holding the session when Calcifer exited (e.g. during
-                // watchexec / cozy update / cozy restart) and the effective deadline is elapsed or
-                // within CONTROLLER_RESTART_GRACE (30s), grant a restart grace window so the new
-                // Calcifer can ATTACH and resume without the mount being torn down underneath it.
+                // Cl-1377: if active/queued work was holding the session when Calcifer exited,
+                // honour work in progress until a controller re-attaches OR the work finishes
+                // releasing open files in the mount (never unmount under an active run at 30 s).
                 if prev_held != HELD_NOTHING {
+                    work_held_on_controller_exit = true;
                     let eff = effective_deadline_ms(
                         controller_alive,
                         held,
@@ -916,11 +968,13 @@ pub(crate) fn run_detached_loop(
                         hard_deadline_ms,
                     );
                     let min_grace_ms = now_ms().saturating_add(
-                        i64::try_from(CONTROLLER_RESTART_GRACE.as_millis()).unwrap_or(i64::MAX),
+                        i64::try_from(CONTROLLER_RESTART_MIN_GRACE.as_millis()).unwrap_or(i64::MAX),
                     );
                     if eff.is_some_and(|dl| dl < min_grace_ms) {
-                        grace_until = Some(SystemTime::now() + CONTROLLER_RESTART_GRACE);
+                        grace_until = Some(SystemTime::now() + CONTROLLER_RESTART_MIN_GRACE);
                     }
+                } else {
+                    work_held_on_controller_exit = false;
                 }
                 arm(
                     &alarm,
@@ -972,14 +1026,29 @@ pub(crate) fn run_detached_loop(
                     alarm.wake();
                     return Ok(());
                 }
-                // No controller attached and deadline (plus any restart grace) elapsed: try clean
-                // unmount with short busy retries (1s up to 5s), then force teardown.
+                // No controller attached and deadline elapsed: if active work was holding this
+                // mount when Calcifer exited, keep it mounted while processes still hold open
+                // files in the mount (or clean unmount reports Busy) so a slow Calcifer restart
+                // never unmounts under a running job (cl-1377).
+                if work_held_on_controller_exit
+                    && backend.view().is_some_and(mount_in_use)
+                {
+                    let next = SystemTime::now() + WORK_IN_USE_RECHECK;
+                    grace_until = Some(next);
+                    arm(&alarm, &alarm_state, Some(next));
+                    continue;
+                }
                 let began = Instant::now();
                 let mut unmounted = false;
+                let mut busy_under_work = false;
                 loop {
                     match backend.try_unmount() {
                         Ok(()) => {
                             unmounted = true;
+                            break;
+                        }
+                        Err(Error::Busy(_)) if work_held_on_controller_exit => {
+                            busy_under_work = true;
                             break;
                         }
                         Err(Error::Busy(_)) if began.elapsed() < BUSY_RETRY_WINDOW => {
@@ -987,6 +1056,12 @@ pub(crate) fn run_detached_loop(
                         }
                         Err(_) => break,
                     }
+                }
+                if busy_under_work {
+                    let next = SystemTime::now() + WORK_IN_USE_RECHECK;
+                    grace_until = Some(next);
+                    arm(&alarm, &alarm_state, Some(next));
+                    continue;
                 }
                 if !unmounted {
                     backend.force_teardown();
@@ -1004,6 +1079,7 @@ pub(crate) fn run_detached_loop(
                             controller_gen = controller_gen.wrapping_add(1);
                             let generation = controller_gen;
                             controller_alive = true;
+                            work_held_on_controller_exit = false;
                             grace_until = None;
                             let tx = tx.clone();
                             thread::spawn(move || {
@@ -1140,6 +1216,10 @@ struct SecurefsBackend {
 }
 
 impl DetachedBackend for SecurefsBackend {
+    fn view(&self) -> Option<&Path> {
+        Some(&self.view)
+    }
+
     fn is_mounted(&mut self) -> Result<bool> {
         self.child.identity.is_current(&self.provider, &self.view)
     }

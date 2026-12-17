@@ -381,7 +381,7 @@ fn same_warm(left:&v1::WarmItem,right:&v1::WarmItem)->bool {
 }
 
 /// How long a run goes without moving before its record says so, with what that costs.
-const STALLED_MS: i64 = 10 * 60 * 1000;
+/// How often a slow run's progress is polled, never a stall deadline.
 /// How a run of a locked or locking project is said outside it (cl-1130): never by its key or number, which are its project's.
 pub(crate) const LOCKED_RUN: &str = "a locked project's run";
 /// How a run of one project says a run of another (cl-1130): projects keep apart, so never by its key or number.
@@ -1506,10 +1506,8 @@ impl Calcifer {
         Ok(run)
     }
 
-    /// Whether `run`, as it stands with what it is doing now, has stopped moving. Its machine's
-    /// word for its last move, else when it began; a Calcifer that just started has not heard
-    /// from it yet. One that waits in a line (its machine's, for GPUs another run holds, or behind
-    /// other runs' downloads) has only that line's progress.
+    /// Whether `run`, as its machine's `StatusFrame` reports from OS/GPU meters, has confirmed
+    /// stall evidence (`design/liveness.md` §2, cl-1375). Calcifer never re-judges by frame age.
     fn stalled(&self, run: &Run) -> Option<Stalled> {
         if run.status != RunStatus::InProgress || queued(run) || self.waits_for(&run.id) == WaitKind::Gpus {
             return None;
@@ -1518,10 +1516,14 @@ impl Calcifer {
         if lock(&self.behind).get(&machine).is_some_and(|runs| runs.contains_key(run.id.as_str())) {
             return None;
         }
-        let moved = run.progress.as_ref().map(|p| p.at_ms).filter(|at| *at > 0);
-        let since = moved.or(run.started_at_ms).or(run.accepted_at_ms)?.max(self.opened_ms.load(std::sync::atomic::Ordering::Relaxed));
-        (store::now_ms() - since >= STALLED_MS).then(|| Stalled {
-            since_ms: since,
+        let frame = self.machines()?.frame(&machine)?;
+        let report = frame
+            .runs
+            .iter()
+            .find(|r| store::calcifer_id(&r.id) == run.id.as_str())
+            .and_then(|r| r.liveness.as_ref())?;
+        report.is_stalled().then(|| Stalled {
+            since_ms: report.since_ms,
             usd_micros_per_hour: self.machines().and_then(|machines| machines.hourly(&machine)),
             machine,
         })

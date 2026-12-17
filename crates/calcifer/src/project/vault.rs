@@ -1655,18 +1655,43 @@ pub(crate) fn adopt_live(api: &Arc<Api>) {
                 live_nonces.insert(record.mount_nonce.clone());
                 continue;
             };
-            let adopted = AdoptedMount {
-                backing: record.root.join(BACKING),
-                view: record.view.clone(),
-                runtime: record.runtime.clone(),
-                socket_path: record.socket_path.clone(),
-                record_path: record_path.clone(),
-                ctl_token: record.ctl_token.clone(),
-                supervisor_birth: record.supervisor_birth.clone(),
-            };
-            let (mounted, sup_status) = match engine.adopt(adopted) {
-                Ok(pair) => pair,
-                Err(error) => {
+            let mut adopt_result = None;
+            let mut last_error = None;
+            // Retry re-attach while the detached supervisor is live so a single transient 2 s RPC
+            // miss during Calcifer startup never orphans an active vault (cl-1377).
+            for attempt in 0..5 {
+                let adopted = AdoptedMount {
+                    backing: record.root.join(BACKING),
+                    view: record.view.clone(),
+                    runtime: record.runtime.clone(),
+                    socket_path: record.socket_path.clone(),
+                    record_path: record_path.clone(),
+                    ctl_token: record.ctl_token.clone(),
+                    supervisor_birth: record.supervisor_birth.clone(),
+                };
+                match engine.adopt(adopted) {
+                    Ok(pair) => {
+                        adopt_result = Some(pair);
+                        break;
+                    }
+                    Err(error) => {
+                        last_error = Some(error);
+                        if !matches!(
+                            platform::process::Exact::open(&record.supervisor_birth),
+                            Ok(Some(_))
+                        ) {
+                            break;
+                        }
+                        if attempt < 4 {
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
+                    }
+                }
+            }
+            let (mounted, sup_status) = match adopt_result {
+                Some(pair) => pair,
+                None => {
+                    let error = last_error.expect("adoption error");
                     if matches!(platform::process::Exact::open(&record.supervisor_birth), Ok(Some(_))) {
                         tracing::warn!("{}: detached vault supervisor is alive but adoption failed ({error}); preserving mount record", record.root.display());
                         live_nonces.insert(record.mount_nonce.clone());

@@ -29,6 +29,8 @@ use std::{
 };
 use platform::durable::{self, FileId};
 
+/// Legacy retention parameter passed to `objects::root` (local caches themselves are never evicted
+/// solely for age while disk is not short: cl-1376, design/liveness.md §5).
 pub(crate) const TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Installed or used within one sweep period counts as in use, even on a low disk: an
 /// install is never evicted between its creation and its first run or binding.
@@ -539,13 +541,9 @@ pub(crate) fn sweep(caches: &Caches) -> io::Result<Swept> {
         }
         Ok(())
     };
-    let mut kept = vec![];
-    for mut entry in entries {
-        match unused_for(entry.used, TTL) {
-            true => discard(&mut entry, &mut swept)?,
-            false => kept.push(entry),
-        }
-    }
+    // Nothing is deleted solely for its age while the disk is not short (design/liveness.md §5, cl-1376):
+    // compiled kernels, unbound generations, memo, and logs stay until disk pressure (`short()`) evicts LRU.
+    let kept = entries;
     if (caches.disk)()?.short().is_some() {
         // Droppable now, each kind least recently used first; a generation once idle and unheld.
         let mut plan = vec![];

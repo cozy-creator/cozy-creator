@@ -110,6 +110,7 @@ impl Runs {
                 .join("/"),
             accepted_at_ms: record.accepted_at_ms,
             finished_at_ms: record.finished_at_ms,
+            liveness: self.service.engine.liveness_of(&record.id),
             ..Default::default()
         })
     }

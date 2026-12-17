@@ -282,6 +282,21 @@ pub struct Reading {
     pub processes: Option<BTreeMap<u32, u64>>,
 }
 
+/// Per-process GPU utilization reading with explicit device-level fallback (`design/liveness.md` §1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuUtilization {
+    /// Per-PID GPU utilization (%) from `nvmlDeviceGetProcessUtilization`, or `None` when
+    /// NVML returned `NotSupported` / `NoPermission` / `FunctionNotFound`.
+    pub per_pid: Option<BTreeMap<u32, u32>>,
+    /// Highest sample timestamp (microseconds) seen, to pass as `last_seen_timestamp_us` next call.
+    pub last_timestamp_us: u64,
+    /// Device-level GPU busy% (`utilization_rates().gpu`), used as fallback when `per_pid` is
+    /// unavailable or container PIDs do not match host PIDs.
+    pub device_busy_percent: Option<u32>,
+    /// True when NVML reports the GPU is lost / fallen off the bus.
+    pub driver_fault: bool,
+}
+
 impl Device {
     /// `entry` as `CUDA_VISIBLE_DEVICES` spells it: an index, or a `GPU-…` UUID.
     pub fn open(entry: &str) -> Result<Self> {
@@ -372,6 +387,72 @@ impl Device {
         match device.memory_info() {
             Ok(info) => Ok(info.used),
             answer => memory(answer).map(|(total, free)| total.saturating_sub(free)),
+        }
+    }
+
+    /// Per-process GPU utilization since `last_seen_timestamp_us` via `nvmlDeviceGetProcessUtilization`,
+    /// alongside device-level `utilization_rates().gpu` as an explicit fallback when NVML returns
+    /// `NotSupported` / `NoPermission` or when container PIDs do not match NVML's host PIDs.
+    pub fn process_utilization(&self, last_seen_timestamp_us: u64) -> GpuUtilization {
+        let device = match self.nvml.device_by_index(self.index) {
+            Ok(device) => device,
+            Err(NvmlError::GpuLost | NvmlError::Unknown) => {
+                return GpuUtilization {
+                    driver_fault: true,
+                    ..Default::default()
+                };
+            }
+            Err(_) => return GpuUtilization::default(),
+        };
+
+        let mut driver_fault = false;
+        let device_busy_percent = match device.utilization_rates() {
+            Ok(rates) => Some(rates.gpu.min(100)),
+            Err(NvmlError::GpuLost) => {
+                driver_fault = true;
+                None
+            }
+            Err(_) => None,
+        };
+
+        let mut last_timestamp_us = last_seen_timestamp_us;
+        let per_pid = match device.process_utilization_stats(last_seen_timestamp_us) {
+            Ok(samples) => {
+                let mut by_pid = BTreeMap::new();
+                for sample in samples {
+                    if sample.timestamp > last_timestamp_us {
+                        last_timestamp_us = sample.timestamp;
+                    }
+                    let util = sample
+                        .sm_util
+                        .max(sample.mem_util)
+                        .max(sample.enc_util)
+                        .max(sample.dec_util)
+                        .min(100);
+                    let entry = by_pid.entry(sample.pid).or_insert(0);
+                    *entry = (*entry).max(util);
+                }
+                Some(by_pid)
+            }
+            // No new samples since last_seen_timestamp_us: API IS supported, map is simply empty.
+            Err(NvmlError::NotFound) => Some(BTreeMap::new()),
+            // Driver/hardware/vGPU does not support per-process utilization: callers must fall back
+            // explicitly to `device_busy_percent` or Rule 4.
+            Err(NvmlError::NotSupported | NvmlError::NoPermission | NvmlError::FunctionNotFound) => {
+                None
+            }
+            Err(NvmlError::GpuLost) => {
+                driver_fault = true;
+                None
+            }
+            Err(_) => None,
+        };
+
+        GpuUtilization {
+            per_pid,
+            last_timestamp_us,
+            device_busy_percent,
+            driver_fault,
         }
     }
 

@@ -18,7 +18,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 pub use zeroize::Zeroizing;
 
@@ -82,7 +82,6 @@ const NOTICES: &[(&str, &str)] = &[
         include_str!("../helper/licenses/sources.json"),
     ),
 ];
-pub(crate) const STARTUP: Duration = Duration::from_secs(60);
 /// How often a supervisor with no mount event looks whether its view is mounted, until it is.
 pub(crate) const STARTUP_SAMPLE: Duration = Duration::from_millis(100);
 pub(crate) const CONTROL_ACK: Duration = Duration::from_secs(10);
@@ -520,32 +519,44 @@ impl Provider {
             let _ = ready.send(result);
         });
         // The supervisor acknowledges once the view is mounted; an exit closes the pipe first.
-        match readiness.recv_timeout(STARTUP) {
-            Ok(Ok(true)) => {}
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                sys::debug_readiness(view, mounted.provider_pid());
-                return Err(Error::NotReady);
-            }
-            Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if mounted.owner.wait_for(CONTROL_ACK)?
-                    && let Some(status) = mounted
-                        .child
-                        .as_mut()
-                        .and_then(|c| c.try_wait().transpose())
-                        .transpose()
-                        .map_err(io_error("read filesystem supervisor status"))?
-                {
-                    let said = mounted
-                        .child
-                        .as_mut()
-                        .and_then(|c| c.stderr.take())
-                        .map(|stderr| said_within(stderr, CONTROL_ACK))
-                        .unwrap_or_default();
-                    return Err(self.failure_said("mount", status, &said));
+        // Never kill a still-progressing attach/mount on a magic 60 s clock (cl-1377, security:
+        // killing an active `hdiutil attach` client can leave an orphaned decrypted volume behind).
+        let mut watcher = platform::liveness::PidWatcher::new(supervisor_pid, Instant::now());
+        loop {
+            match readiness.recv_timeout(platform::liveness::SAMPLE_INTERVAL) {
+                Ok(Ok(true)) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let report = watcher.check(Instant::now(), 0);
+                    if report.is_stalled() {
+                        if report.evidence == Some(platform::liveness::Evidence::Exited) {
+                            // Give the pipe reader thread a beat to deliver EOF/marker.
+                            continue;
+                        }
+                        sys::debug_readiness(view, mounted.provider_pid());
+                        return Err(Error::NotReady);
+                    }
                 }
-                return Err(Error::Invalid(
-                    "provider failed to acknowledge its owned mount",
-                ));
+                Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if mounted.owner.wait_for(CONTROL_ACK)?
+                        && let Some(status) = mounted
+                            .child
+                            .as_mut()
+                            .and_then(|c| c.try_wait().transpose())
+                            .transpose()
+                            .map_err(io_error("read filesystem supervisor status"))?
+                    {
+                        let said = mounted
+                            .child
+                            .as_mut()
+                            .and_then(|c| c.stderr.take())
+                            .map(|stderr| said_within(stderr, CONTROL_ACK))
+                            .unwrap_or_default();
+                        return Err(self.failure_said("mount", status, &said));
+                    }
+                    return Err(Error::Invalid(
+                        "provider failed to acknowledge its owned mount",
+                    ));
+                }
             }
         }
         if self.is_mounted(view)? {

@@ -5,12 +5,13 @@
 use super::MachineFacts;
 use crate::{Error, Result};
 use std::{
+    collections::BTreeMap,
     io, mem,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::ERROR_MORE_DATA,
+    Foundation::{ERROR_MORE_DATA, WAIT_OBJECT_0},
     System::{
         JobObjects::{
             AssignProcessToJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
@@ -24,8 +25,8 @@ use windows_sys::Win32::{
     },
 };
 
-/// Bounded wait for terminated job members to exit in [`Scope::end`].
-const END_WAIT: Duration = Duration::from_secs(30);
+/// Sampling cadence while waiting for terminated job members to exit (resolution, never a deadline).
+const SAMPLE: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 pub struct Scope(OwnedHandle);
@@ -103,21 +104,53 @@ impl Scope {
         }
         // Opened before the kill, so a member's exit is waited on, never a later process's id.
         // Never skip `TerminateJobObject` if listing members fails.
-        let members: Vec<OwnedHandle> = self
+        let mut members: Vec<(u32, OwnedHandle)> = self
             .members()
             .unwrap_or_default()
             .into_iter()
-            .filter_map(open_waitable)
+            .filter_map(|pid| open_waitable(pid).map(|h| (pid, h)))
             .collect();
         self.kill()?;
-        let deadline = Instant::now() + END_WAIT;
-        for member in members {
-            let remaining_ms = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .min(u32::MAX as u128) as u32;
+        // Wait while terminated members still release memory/CPU/I/O (design/liveness.md §2 Rule 4,
+        // cl-1377): never cut short at an arbitrary 30 s while a CUDA driver unpins host/GPU memory.
+        let mut tracker = crate::liveness::Tracker::with_floor(Instant::now(), STALL);
+        while !members.is_empty() {
+            let mut still_alive = Vec::with_capacity(members.len());
+            let mut meters = BTreeMap::new();
+            for (pid, handle) in members {
+                // SAFETY: a live process handle with SYNCHRONIZE.
+                let status = unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) };
+                if status == WAIT_OBJECT_0 {
+                    continue;
+                }
+                meters.insert(pid, crate::process::meter(pid));
+                still_alive.push((pid, handle));
+            }
+            members = still_alive;
+            if members.is_empty() {
+                break;
+            }
+            let obs = crate::liveness::Observation {
+                meters,
+                ..Default::default()
+            };
+            let report = tracker.observe(&obs, Instant::now());
+            if report.is_stalled() {
+                tracing::warn!(
+                    "windows scope still has {} terminated member(s) flat after kill ({}); continuing",
+                    members.len(),
+                    report.summary()
+                );
+                break;
+            }
+            // Wait up to SAMPLE on the first remaining handle before re-checking meters.
             // SAFETY: a live process handle with SYNCHRONIZE.
-            unsafe { WaitForSingleObject(member.as_raw_handle(), remaining_ms) };
+            unsafe {
+                WaitForSingleObject(
+                    members[0].1.as_raw_handle(),
+                    SAMPLE.as_millis().min(u32::MAX as u128) as u32,
+                )
+            };
         }
         Ok(stragglers)
     }

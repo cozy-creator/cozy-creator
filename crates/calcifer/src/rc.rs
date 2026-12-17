@@ -154,10 +154,14 @@ impl Rc {
     }
 }
 
-fn client(timeout: Duration) -> Result<reqwest::Client, Error> {
+fn client(read_silence: Duration) -> Result<reqwest::Client, Error> {
     let failed = |e: String| Error::new(Kind::Unavailable, "rc_unreadable", e);
     let builder = tensorfs::fetch::http(&[]).map_err(|e| failed(e.to_string()))?;
-    builder.timeout(timeout).build().map_err(|e| failed(e.to_string()))
+    // Category (a): per-read silence bound; resets on every received byte (cl-1375).
+    builder
+        .read_timeout(read_silence)
+        .build()
+        .map_err(|e| failed(e.to_string()))
 }
 
 /// Fetches a rolling RC prerelease's `SHA256SUMS` (falling back to `SHA256SUMS.old` while
@@ -239,7 +243,7 @@ pub(crate) async fn held_cozy(rc: &str, build: &Build, url: &str) -> Result<DevB
         .map_err(|e| refused(format!("reading {bundles_url}: {e}")))?;
     prerelease::verify_rc_build(rc, build, &bundles_url, &bundles_text)?;
     let began = Instant::now();
-    let answer = client(Duration::from_secs(600))?.get(url).send().await.and_then(reqwest::Response::error_for_status);
+    let answer = client(tensorfs::fetch::STALL)?.get(url).send().await.and_then(reqwest::Response::error_for_status);
     let bytes = answer.map_err(|e| refused(e.to_string()))?.bytes().await.map_err(|e| refused(e.to_string()))?;
     let found = hex::encode(Sha256::digest(&bytes));
     if found != build.sha256 {

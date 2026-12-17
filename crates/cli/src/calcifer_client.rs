@@ -53,10 +53,6 @@ const IN_USE: Duration = Duration::from_secs(600);
 /// Calcifer's streams carry a keepalive this often (axum's default): one silent for two is a Calcifer
 /// that does not answer.
 const KEEPALIVE: Duration = Duration::from_secs(15);
-/// Finite deadline for Calcifer startup before failing cleanly.
-const START_DEADLINE: Duration = Duration::from_secs(60);
-/// Finite deadline for Calcifer shutdown to release its lock.
-const STOP_DEADLINE: Duration = Duration::from_secs(30);
 /// Idle timeout for pooled loopback HTTP/1.1 connections to minimize stale-socket writes.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -996,8 +992,13 @@ impl Client {
             .await
             .map_err(unreachable)?;
         let down: Down = decode(answer).await?;
-        self.wait("Calcifer to stop", STOP_DEADLINE, || async { !self.holds(holder) })
-            .await?;
+        self.wait_while_live(
+            "Calcifer to stop",
+            Some(holder.pid),
+            platform::liveness::DEFAULT_FLOOR,
+            || async { !self.holds(holder) },
+        )
+        .await?;
         Ok(down)
     }
 
@@ -1110,15 +1111,8 @@ impl Client {
             if let Some(guard) = start_lock.try_lock(LockKind::Exclusive).map_err(failed)? {
                 break guard;
             }
-            if began.elapsed() >= START_DEADLINE {
-                return Err(Error::new(
-                    Kind::Unavailable,
-                    "calcifer_start_timeout",
-                    format!("Calcifer did not start within {}s", START_DEADLINE.as_secs()),
-                )
-                .next("cozy machine logs local calcifer")
-                .next("cozy doctor"));
-            }
+            // Cl-1375: wait on the start lock holder (released by kernel if it dies) rather than
+            // failing at a magic 60 s `START_DEADLINE` while Calcifer opens projects / migrates.
             if reported.elapsed() >= REPORT {
                 reported = Instant::now();
                 self.say(&format!(
@@ -1205,15 +1199,8 @@ impl Client {
                 child = None;
                 started_service = false;
             }
-            if began.elapsed() >= START_DEADLINE {
-                return Err(Error::new(
-                    Kind::Unavailable,
-                    "calcifer_start_timeout",
-                    format!("Calcifer did not start within {}s", START_DEADLINE.as_secs()),
-                )
-                .next("cozy machine logs local calcifer")
-                .next("cozy doctor"));
-            }
+            // Cl-1375: rely on refusal file, child exit, and Calcifer liveness — never fail a slow
+            // startup opening many projects or migrating DB at 60 s (`START_DEADLINE` deleted).
             if reported.elapsed() >= REPORT {
                 reported = Instant::now();
                 self.say(&format!(
@@ -1316,22 +1303,46 @@ impl Client {
         }
     }
 
-    /// Samples `done` until it holds or `deadline` elapses, saying what it waits for every few seconds.
-    async fn wait<F, Fut>(&self, what: &str, deadline: Duration, done: F) -> Result<(), Error>
+    /// Samples `done` until it holds or the watched process stalls on liveness evidence
+    /// (cl-1375: replaces magic 30 s `STOP_DEADLINE` so vault close / page save on a slow disk
+    /// never fails while Calcifer is actively shutting down).
+    async fn wait_while_live<F, Fut>(
+        &self,
+        what: &str,
+        pid: Option<u32>,
+        floor: Duration,
+        done: F,
+    ) -> Result<(), Error>
     where
         F: Fn() -> Fut,
         Fut: Future<Output = bool>,
     {
         let began = Instant::now();
         let mut reported = began;
+        let mut watcher = pid
+            .filter(|&p| p > 0)
+            .map(|p| platform::liveness::PidWatcher::with_floor(p, began, floor));
+        let mut last_sample = began;
         while !done().await {
-            if began.elapsed() >= deadline {
-                return Err(Error::new(
-                    Kind::Unavailable,
-                    "calcifer_stop_timeout",
-                    format!("timed out waiting for {what} after {}s", deadline.as_secs()),
-                )
-                .next("cozy doctor"));
+            if let Some(w) = watcher.as_mut()
+                && last_sample.elapsed() >= platform::liveness::SAMPLE_INTERVAL.min(floor)
+            {
+                last_sample = Instant::now();
+                let report = w.check(last_sample, 0);
+                if report.is_stalled() {
+                    if report.evidence == Some(platform::liveness::Evidence::Exited) {
+                        if done().await {
+                            return Ok(());
+                        }
+                    } else {
+                        return Err(Error::new(
+                            Kind::Unavailable,
+                            "calcifer_stop_stalled",
+                            format!("stalled waiting for {what}: {}", report.summary()),
+                        )
+                        .next("cozy doctor"));
+                    }
+                }
             }
             if reported.elapsed() >= REPORT {
                 reported = Instant::now();

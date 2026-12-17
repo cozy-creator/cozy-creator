@@ -150,25 +150,29 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     landed(follow, &project, watch, ask.as_deref(), None).await
 }
 
-/// Reconnect to Calcifer's event stream and read the project board with bounded
-/// backoff (~10s total, capped by any caller wait deadline).
+/// Reconnect to Calcifer's event stream and read the project board with capped backoff, honoring
+/// only an explicit caller `--wait` deadline (category b, cl-1375: `RECONNECT_BUDGET` 10 s cap
+/// deleted so `cozy render` keeps following across a Calcifer restart > 10 s).
 async fn reconnect(
     project: &Project,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<(Watch<StreamEvent>, Option<Board>), Error> {
-    const RECONNECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
-    const DELAYS_MS: [u64; 6] = [250, 500, 1000, 2000, 3000, 3250];
-    let stop = match deadline {
-        Some(limit) => limit.min(tokio::time::Instant::now() + RECONNECT_BUDGET),
-        None => tokio::time::Instant::now() + RECONNECT_BUDGET,
-    };
+    const DELAYS_MS: [u64; 6] = [250, 500, 1000, 2000, 3000, 3000];
+    let mut attempt = 0usize;
     let mut last_err = None;
-    for &delay_ms in &DELAYS_MS {
+    loop {
         let now = tokio::time::Instant::now();
-        if now >= stop {
+        if let Some(stop) = deadline
+            && now >= stop
+        {
             break;
         }
-        let wait = std::time::Duration::from_millis(delay_ms).min(stop.saturating_duration_since(now));
+        let delay_ms = DELAYS_MS[attempt.min(DELAYS_MS.len() - 1)];
+        attempt = attempt.saturating_add(1);
+        let wait = match deadline {
+            Some(stop) => std::time::Duration::from_millis(delay_ms).min(stop.saturating_duration_since(now)),
+            None => std::time::Duration::from_millis(delay_ms),
+        };
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }

@@ -10,7 +10,7 @@ publish.workspace = true
 [dependencies]
 libloading = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
-platform.workspace = true
+platform = { workspace = true, features = ["seams-core"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true

@@ -20,9 +20,6 @@ pub(crate) struct Lifetime {
     pub cert_der: Vec<u8>,
 }
 
-/// How long an earlier machine still leaving may hold the root before this one judges it (cl-977).
-const LEAVING: std::time::Duration = std::time::Duration::from_secs((super::stuck::GRACE_S + super::stuck::STALL_S) as u64);
-
 /// The root's lock as this machine's stable parent holds it. The service it forks lets its copy go (`let_go`): a service that
 /// can't exit holds no root (cl-977).
 static ROOT: std::sync::Mutex<Option<fs::File>> = std::sync::Mutex::new(None);
@@ -70,8 +67,33 @@ fn waited(lock: &LockFile, layout: &Layout, stuck: &[super::stuck::Stuck]) -> io
     if let (Some(live), Some(State::Live | State::Stopped)) = (&holder, state) {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("another machine owns the root {root} (pid {})", live.pid)));
     }
-    if let Some(exact) = holder.as_ref().and_then(|birth| platform::process::Exact::open(birth).ok().flatten()) {
-        let _ = exact.wait_for(LEAVING);
+    // Wait while the leaving holder progresses on CPU/I/O (cl-1376, design/liveness.md §2);
+    // refuse only once it is confirmed stuck/stalled on liveness evidence (never a magic 70 s clock).
+    let mut stall_detail: Option<String> = None;
+    if let (Some(birth), Some(exact)) = (
+        holder.as_ref(),
+        holder
+            .as_ref()
+            .and_then(|birth| platform::process::Exact::open(birth).ok().flatten()),
+    ) {
+        let mut watcher = platform::liveness::PidWatcher::new(birth.pid, std::time::Instant::now());
+        while !exact
+            .wait_for(platform::liveness::SAMPLE_INTERVAL)
+            .unwrap_or(true)
+        {
+            if platform::contain::all_stuck(std::slice::from_ref(birth)) {
+                stall_detail = Some("stuck_in_kernel".into());
+                break;
+            }
+            let report = watcher.check(std::time::Instant::now(), 0);
+            if report.is_stalled() {
+                if report.evidence == Some(platform::liveness::Evidence::Exited) {
+                    break;
+                }
+                stall_detail = Some(report.summary());
+                break;
+            }
+        }
     }
     if let Some(held) = lock.try_lock(Kind::Exclusive)? {
         return Ok(Some(held));
@@ -83,9 +105,12 @@ fn waited(lock: &LockFile, layout: &Layout, stuck: &[super::stuck::Stuck]) -> io
         },
         None => String::new(),
     };
+    let why = stall_detail
+        .map(|detail| format!(" ({detail})"))
+        .unwrap_or_default();
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        format!("the root {root} is still held{by} {} s after its machine ended: it can't exit, and a reboot frees it", LEAVING.as_secs()),
+        format!("the root {root} is still held{by}{why} after its machine ended: it can't exit, and a reboot frees it"),
     ))
 }
 

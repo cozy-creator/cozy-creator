@@ -58,10 +58,9 @@ pub(crate) const MANIFEST_BUNDLES_ASSET: &str = "strassen-rc-dev-manifest.json.s
 pub(crate) const MANIFEST_BUNDLES_ASSET_OLD: &str =
     "strassen-rc-dev-manifest.json.sigstore.jsonl.old";
 
-/// Short timeout for manifest / checksum index lookups so offline or rate-limited pods never stall.
-const INDEX_TIMEOUT: Duration = Duration::from_secs(15);
-/// Bounded timeout for downloading a changed binary asset.
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+/// Per-read silence bound for manifest lookups and binary downloads (category a, design/liveness.md §4 a):
+/// resets on every received byte so slow links never fail whole binary transfers.
+const READ_SILENCE: Duration = tensorfs::fetch::STALL;
 /// Maximum size of a single Strassen binary download (2 GiB safety cap).
 const MAX_BINARY_BYTES: u64 = 2 << 30;
 /// Maximum size of a manifest or checksum index text file (4 MiB).
@@ -166,11 +165,11 @@ struct HttpTransport {
 }
 
 impl HttpTransport {
-    fn client(&self, timeout: Duration) -> Result<reqwest::Client, AutoUpdateError> {
+    fn client(&self, read_silence: Duration) -> Result<reqwest::Client, AutoUpdateError> {
         let builder = tensorfs::fetch::http(&[])
             .map_err(|e| AutoUpdateError::new("http_client_error", e.to_string()))?;
         builder
-            .timeout(timeout)
+            .read_timeout(read_silence)
             .build()
             .map_err(|e| AutoUpdateError::new("http_client_error", e.to_string()))
     }
@@ -178,7 +177,7 @@ impl HttpTransport {
 
 impl Transport for HttpTransport {
     fn get_text(&self, url: &str) -> Result<Option<String>, AutoUpdateError> {
-        let client = self.client(INDEX_TIMEOUT)?;
+        let client = self.client(READ_SILENCE)?;
         let url_owned = url.to_owned();
         self.runtime.block_on(async move {
             let response = client
@@ -222,7 +221,7 @@ impl Transport for HttpTransport {
     }
 
     fn download_to_file(&self, url: &str, dest: &Path) -> Result<String, AutoUpdateError> {
-        let client = self.client(DOWNLOAD_TIMEOUT)?;
+        let client = self.client(READ_SILENCE)?;
         let url_owned = url.to_owned();
         let dest_owned = dest.to_path_buf();
         self.runtime.block_on(async move {

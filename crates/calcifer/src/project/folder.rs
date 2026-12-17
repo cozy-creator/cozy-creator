@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError, atomic::{AtomicUsize, Ordering}},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use infer::MatcherType;
@@ -49,7 +49,8 @@ pub(super) const FORMAT: u32 = 1;
 const URL_MOST: usize = 64 << 20;
 /// How long a URL may take. Measured progress can't judge this one: a stranger's server can drip a
 /// byte at a time for ever, so this is the last resort, and it leaves room for `URL_MOST` over a slow line.
-const URL_LONGEST: Duration = Duration::from_secs(300);
+/// Maximum size of a single URL import (category (a) read silence inside `tensorfs::fetch::get_link`
+/// bounds silent stalls without a 300 s whole-transfer cutoff; cl-1375).
 /// What an import kept: its file, and the field that names one of its type (`image`, `video`, `audio`).
 pub(crate) struct Kept {
     pub file: File,
@@ -3162,14 +3163,15 @@ async fn fetch_url_to_file(url: &str, mut temp: tempfile::NamedTempFile) -> Resu
         written = at + frame.len() as u64;
         Ok(())
     };
-    match tokio::time::timeout(URL_LONGEST, tensorfs::fetch::get_link(url, &mut sink)).await {
-        Err(_) => Err(format!("it didn't finish downloading within {}", api::calcifer::clock(URL_LONGEST.as_millis() as i64))),
+    // Cl-1375: no whole-transfer 300 s `URL_LONGEST` cutoff; `tensorfs::fetch::get_link` already
+    // bounds per-read silence (category a) and `URL_MOST` bounds size.
+    match tensorfs::fetch::get_link(url, &mut sink).await {
         // A refusal's first sentence says it; the rest is for whoever reads the policy.
-        Ok(Err(refused)) => {
+        Err(refused) => {
             let why = refused.detail.split(". ").next().unwrap_or_default();
             Err(why.strip_prefix(&format!("{}: ", tensorfs::fetch::shown(url))).unwrap_or(why).to_owned())
         }
-        Ok(Ok(())) => {
+        Ok(()) => {
             let sha256 = if rehash { String::new() } else { format!("sha256:{}", hex::encode(hasher.finalize())) };
             Ok(Fetched { temp, sha256, head, rehash })
         }

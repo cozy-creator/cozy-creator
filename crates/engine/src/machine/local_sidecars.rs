@@ -57,12 +57,11 @@ pub(crate) const KNOWN_ENV_NAMES: &[&str] = &[ENV_STRASSEN_RELEASE_TAG];
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/cozy-creator/cozy-creator/releases?per_page=100";
 
-/// Short TCP/TLS connect timeout so offline or firewalled machines fail open quickly.
+/// Short TCP/TLS connect timeout so offline or firewalled machines fail open quickly (category a).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
-/// Short timeout for release index / checksum / Sigstore manifest lookups so offline starts stay fast.
-const INDEX_TIMEOUT: Duration = Duration::from_secs(8);
-/// Bounded timeout for downloading a verified runtime archive or per-SM sidecar binary.
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+/// Per-read silence bound for index and binary downloads (category a, design/liveness.md §4 a):
+/// resets on every received byte so slow links never fail whole transfers.
+const READ_SILENCE: Duration = tensorfs::fetch::STALL;
 /// Maximum size of a JSON / checksum / Sigstore text response (4 MiB).
 const MAX_TEXT_BYTES: usize = 4 << 20;
 /// Maximum size of a single archive or sidecar download (2 GiB safety cap).
@@ -182,12 +181,12 @@ struct HttpTransport {
 }
 
 impl HttpTransport {
-    fn client(&self, timeout: Duration) -> Result<reqwest::Client, ProvisionError> {
+    fn client(&self, read_silence: Duration) -> Result<reqwest::Client, ProvisionError> {
         let builder = tensorfs::fetch::http(&[])
             .map_err(|e| ProvisionError::new("http_client_error", e.to_string()))?;
         builder
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(timeout)
+            .read_timeout(read_silence)
             .build()
             .map_err(|e| ProvisionError::new("http_client_error", e.to_string()))
     }
@@ -238,7 +237,7 @@ impl HttpTransport {
 
 impl Transport for HttpTransport {
     fn get_text(&self, url: &str) -> Result<Option<String>, ProvisionError> {
-        let client = self.client(INDEX_TIMEOUT)?;
+        let client = self.client(READ_SILENCE)?;
         let url_owned = url.to_owned();
         self.run_async(async move {
             let response = client
@@ -281,7 +280,7 @@ impl Transport for HttpTransport {
     }
 
     fn download_to_file(&self, url: &str, dest: &Path) -> Result<String, ProvisionError> {
-        let client = self.client(DOWNLOAD_TIMEOUT)?;
+        let client = self.client(READ_SILENCE)?;
         let url_owned = url.to_owned();
         let dest_owned = dest.to_path_buf();
         self.run_async(async move {

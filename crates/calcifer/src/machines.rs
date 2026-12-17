@@ -187,10 +187,11 @@ fn should_vouch_frame(frame: &v1::StatusFrame, mut is_stalled: impl FnMut(&str) 
     if frame.update.as_ref().is_some_and(|u| live_state(&u.state)) {
         return true;
     }
-    frame
-        .runs
-        .iter()
-        .any(|run| live_state(&run.state) && !is_stalled(&run.id))
+    frame.runs.iter().any(|run| {
+        live_state(&run.state)
+            && !run.liveness.as_ref().is_some_and(|l| l.is_stalled())
+            && !is_stalled(&run.id)
+    })
 }
 
 impl Machines {
