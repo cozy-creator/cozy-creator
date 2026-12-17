@@ -113,9 +113,6 @@ pub struct AnimaRequestExtras {
     pub output_format: ImageFormat,
     /// Optional caller LoRA overrides targeting `transformer` and/or `text_conditioner`.
     pub loras: Vec<AnimaLoraSpec>,
-    /// Optional reference images extracted from structured prompt mentions (`<name>`) or
-    /// `references`/`pictures` arrays.
-    pub reference_images: Vec<ImageInputSource>,
 }
 
 impl Default for AnimaRequestExtras {
@@ -134,7 +131,6 @@ impl Default for AnimaRequestExtras {
             explicit_size: false,
             output_format: ImageFormat::Webp,
             loras: Vec::new(),
-            reference_images: Vec::new(),
         }
     }
 }
@@ -370,27 +366,40 @@ impl AnimaRequestExtras {
             }
         }
 
+        // cr-356 / Owner Rule #2: Anima has no IP-Adapter or image encoder wired in `anima`;
+        // refuse retired `reference_strength` (> 0) and mentioned reference pictures loudly
+        // instead of silently ignoring them.
+        if let Some(rs_val) = obj.get("reference_strength").filter(|v| !v.is_null()) {
+            let rs = rs_val
+                .as_f64()
+                .ok_or_else(|| "Anima `reference_strength` is not supported".to_owned())?;
+            if rs != 0.0 {
+                return Err(
+                    "Anima does not support `reference_strength` or image-reference steering (no IP-Adapter is wired for Anima)"
+                        .to_owned(),
+                );
+            }
+        }
         let extracted = crate::media_io::extract_prompt_and_references(obj, staged)?;
-        let mut reference_images: Vec<ImageInputSource> = extracted
-            .image_references
-            .into_iter()
-            .map(|(_, src)| src)
-            .collect();
-        if reference_images.is_empty()
-            && let Some(arr_val) = obj
-                .get("references")
-                .or_else(|| obj.get("pictures"))
-                .filter(|v| !v.is_null())
+        if !extracted.image_references.is_empty() {
+            return Err(
+                "Anima does not support mentioned reference pictures (use `image` for img2img or `control` with `kind: \"inpaint\"`)"
+                    .to_owned(),
+            );
+        }
+        if let Some(arr_val) = obj
+            .get("references")
+            .or_else(|| obj.get("pictures"))
+            .filter(|v| !v.is_null())
         {
             let arr = arr_val
                 .as_array()
                 .ok_or_else(|| "`references` must be a JSON array".to_owned())?;
-            for (idx, item) in arr.iter().enumerate() {
-                reference_images.push(ImageInputSource::from_json(
-                    item,
-                    staged,
-                    &format!("references[{idx}]"),
-                )?);
+            if !arr.is_empty() {
+                return Err(
+                    "Anima does not support `references` / `pictures` conditioning (use `image` for img2img or `control` with `kind: \"inpaint\"`)"
+                        .to_owned(),
+                );
             }
         }
         Ok(Self {
@@ -407,7 +416,6 @@ impl AnimaRequestExtras {
             explicit_size,
             output_format,
             loras,
-            reference_images,
         })
     }
 
@@ -422,9 +430,6 @@ impl AnimaRequestExtras {
             src.resolve_inputs(staged)?;
         }
         if let Some(ref mut src) = self.inpaint_control {
-            src.resolve_inputs(staged)?;
-        }
-        for src in &mut self.reference_images {
             src.resolve_inputs(staged)?;
         }
         Ok(())
@@ -1441,5 +1446,47 @@ mod tests {
         )
         .expect("non-companion LoRA slot attaches");
         assert_eq!(caller_lora_sources.len(), 1);
+    }
+
+    #[test]
+    fn anima_refuses_unwired_reference_strength_and_mentioned_pictures_loudly() {
+        let mut staged = StagedInputs::empty();
+        staged.insert("prompt.references.0.file", PathBuf::from("/spool/ref.png"));
+        staged.insert("control.0.image", PathBuf::from("/spool/inpaint.png"));
+
+        // Non-zero reference_strength fails loudly (Owner Rule #2 / cr-356).
+        let err = AnimaRequestExtras::from_payload(
+            &json!({"prompt": "sakura", "reference_strength": 0.5}),
+            "generate",
+            &staged,
+        )
+        .unwrap_err();
+        assert!(err.contains("reference_strength"), "unexpected err: {err}");
+
+        // Mentioned picture in structured prompt fails loudly.
+        let ref_err = AnimaRequestExtras::from_payload(
+            &json!({
+                "prompt": {
+                    "text": "portrait of <hero>",
+                    "references": [{"key": "hero", "type": "image", "file": "prompt.references.0.file"}]
+                }
+            }),
+            "generate",
+            &staged,
+        )
+        .unwrap_err();
+        assert!(ref_err.contains("reference"), "unexpected err: {ref_err}");
+
+        // Valid plain text prompt + inpaint control continue to work cleanly.
+        let ok = AnimaRequestExtras::from_payload(
+            &json!({
+                "prompt": "sakura petals",
+                "control": [{"kind": "inpaint", "image": "control.0.image", "strength": 1.0}]
+            }),
+            "generate",
+            &staged,
+        )
+        .unwrap();
+        assert!(ok.inpaint_control.is_some());
     }
 }

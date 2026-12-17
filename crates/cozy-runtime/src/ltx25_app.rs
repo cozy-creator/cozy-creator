@@ -23,22 +23,27 @@ use std::time::Instant;
 use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
 use ltx_2_5::runner::Ltx25Pipeline;
 use ltx_2_5::{
-    AutoencoderKLLTX2Audio, AutoencoderKLLTX2Video, DFR_DETAILING_LORA_STRENGTH,
+    AudioSpliceSide, AutoencoderKLLTX2Audio, AutoencoderKLLTX2Video, DFR_DETAILING_LORA_STRENGTH,
+    FrameEditCompositor, LTX25_AUDIO_CROSSFADE_SECS, LTX25_AUDIO_VAE_LATENT_DOWNSAMPLE_FACTOR,
     LTX25_CONNECTORS_DEFAULT_LEARNABLE_REGISTERS, LTX25_CONNECTORS_TEXT_PROJ_IN_FACTOR,
     LTX25_DISTILLED_SIGMAS, LTX25_FPS, LTX25_GEMMA4_ENHANCE_IMAGE_LONG_SIDE,
     LTX25_MAX_DURATION_SECS, LTX25_MIN_DURATION_SECS, LTX25_REFINE_SIGMAS,
-    LTX25_TWO_STAGE_SPATIAL_ALIGN, LTX25_VAE_SPATIAL_STRIDE, LTX25_VOCODER_OUTPUT_SAMPLE_RATE,
-    LTX2LatentUpsamplerModel, LTX2VocoderWithBWE, Ltx25AudioInput, Ltx25DfrRequest,
-    Ltx25ExtendedInputs, Ltx25IcLoraMetadata, Ltx25KeyframePixelInput, Ltx25LatentGrid,
+    LTX25_SHOT_CUT_SNAP_RADIUS, LTX25_TWO_STAGE_SPATIAL_ALIGN, LTX25_VAE_SPATIAL_STRIDE,
+    LTX25_VOCODER_OUTPUT_SAMPLE_RATE, LTX2LatentUpsamplerModel, LTX2VocoderWithBWE,
+    Ltx25AudioInput, Ltx25CanvasScheduler, Ltx25DfrRequest, Ltx25ExtendedInputs,
+    Ltx25IcLoraMetadata, Ltx25KeyframePixelInput, Ltx25LatentGrid, Ltx25MelConfig,
     Ltx25ReferenceVideoInput, Ltx25Resolution, Ltx25TextConnectors, Ltx25TwoStagePlan,
-    Ltx25TwoStageRequest, dfr_resolve_canvas, num_frames_from_audio_duration,
-    resolve_canvas_dimensions, run_dfr_av, run_two_stage_av_extended, snap_duration_frames,
-    temporal_subsample_video_frames,
+    Ltx25TwoStageRequest, TemporalRegionMask, detect_shot_changes, dfr_resolve_canvas,
+    nearest_shot_cut, num_frames_from_audio_duration, plan_pickup, plan_retake, probe_mp4,
+    resolve_canvas_dimensions, run_canvas_av, run_dfr_av, run_two_stage_av_extended,
+    snap_duration_frames, splice_audio_waveform, temporal_subsample_video_frames,
+    waveform_to_log_mel_tensor,
 };
 use serde_json::{Value, json};
-use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
+use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
-use strassen::tensor::Tensor;
+use strassen::engine::Engine;
+use strassen::tensor::{DType, Tensor};
 use strassen::{Error, Result};
 use strassen_media::mux::{
     Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, try_decode_wav_stereo_f32,
@@ -71,10 +76,10 @@ use ltx_2_5::runner::{
 #[cfg(feature = "cuda")]
 use ltx_2_5::{
     Ltx25AudioVaeConfig, Ltx25Config, Ltx25ConnectorsConfig, Ltx25Error, Ltx25ExtendedVideoState,
-    Ltx25LatentUpsamplerConfig, Ltx25VideoVaeConfig, Ltx25VocoderWithBweConfig, TemporalRegionMask,
+    Ltx25LatentUpsamplerConfig, Ltx25VideoVaeConfig, Ltx25VocoderWithBweConfig,
 };
 #[cfg(feature = "cuda")]
-use strassen::engine::{Engine, EngineConfig};
+use strassen::engine::EngineConfig;
 #[cfg(feature = "cuda")]
 use strassen::model::RunCallbacks;
 #[cfg(feature = "cuda")]
@@ -97,6 +102,53 @@ pub struct Ltx25KeyframeSpec {
     /// When `true` and `frame_idx == 0` or `1 + 8k`, replaces the latent frame in-place
     /// (`ImageReplace`); otherwise appends guiding tokens (`VideoConditionByKeyframeIndex`).
     pub replace_in_place: bool,
+}
+
+/// Which modality or modalities `ltx-2.5/retake` regenerates inside `[start_s, end_s)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ltx25RedoMode {
+    Both,
+    Sound,
+    Video,
+}
+
+impl Ltx25RedoMode {
+    pub fn parse(raw: &str) -> std::result::Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "both" => Ok(Self::Both),
+            "sound" | "audio" => Ok(Self::Sound),
+            "video" | "picture" => Ok(Self::Video),
+            other => Err(format!(
+                "unsupported LTX-2.5 retake `redo` {other:?} (expected `both`, `sound`, or `video`)"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::Sound => "sound",
+            Self::Video => "video",
+        }
+    }
+}
+
+/// Validated `ltx-2.5/retake` parameters routed to [`ltx_2_5::edits::plan_retake`] and
+/// [`ltx_2_5::run_canvas_av`].
+#[derive(Debug, Clone)]
+pub struct Ltx25RetakeRequest {
+    pub video: StagedFileRef,
+    pub start_s: f64,
+    pub end_s: f64,
+    pub redo: Ltx25RedoMode,
+}
+
+/// Validated `ltx-2.5/generate` `pickup` continuation parameters routed to
+/// [`ltx_2_5::edits::plan_pickup`] and [`ltx_2_5::run_canvas_av`].
+#[derive(Debug, Clone)]
+pub struct Ltx25PickupRequest {
+    pub take: StagedFileRef,
+    pub out_frame: u32,
 }
 
 /// Validated LTX-2.5 request parsed during `PrepareRequest` / `Invoke`.
@@ -141,16 +193,20 @@ pub struct Ltx25Request {
     pub aspect_ratio: Option<String>,
     pub resolution: Ltx25Resolution,
     pub explicit_dimensions: bool,
+    /// Populated when invoked via the `retake` entrypoint (`ltx-2.5/retake`).
+    pub retake: Option<Ltx25RetakeRequest>,
+    /// Populated when `generate` receives a `pickup` continuation (`{ take, out_frame }`).
+    pub pickup: Option<Ltx25PickupRequest>,
+    pub profile: InferenceProfile,
+    pub attention_backend: Option<AttentionBackend>,
     pub warnings: Vec<String>,
 }
 
 impl Ltx25Request {
-    /// Parse and validate an LTX-2.5 request payload (`prompt`, `aspect_ratio`/`resolution` or
-    /// `width`/`height`, `duration`/`num_frames`, `fps`, `seed`, `first_frame`/`image`,
-    /// `decode_audio`).
+    /// Parse and validate an LTX-2.5 request payload (`generate` including `pickup`, or `retake`).
     pub fn from_payload(
         payload: &Value,
-        _entrypoint: &str,
+        entrypoint: &str,
         staged_inputs: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let empty = serde_json::Map::new();
@@ -357,11 +413,13 @@ impl Ltx25Request {
                 .ok_or_else(|| "`seed` must be a non-negative integer".to_owned())?,
         };
 
-        let decode_audio = obj
-            .get("decode_audio")
-            .or_else(|| obj.get("audio"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        // Canonical field name is `audio` (cr-356: single name matching `ltx-2.5.json`).
+        let decode_audio = match obj.get("audio").filter(|v| !v.is_null()) {
+            None => true,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| "`audio` must be a boolean".to_owned())?,
+        };
 
         let last_frame = obj
             .get("last_frame")
@@ -559,6 +617,71 @@ impl Ltx25Request {
                 .ok_or_else(|| "`prompt_upsampling` must be a boolean".to_owned())?,
         };
 
+        let is_retake_ep = entrypoint.trim().eq_ignore_ascii_case("retake");
+        let retake = if is_retake_ep {
+            let video_val = obj
+                .get("video")
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| "LTX-2.5 `retake` requires a staged `video` input".to_owned())?;
+            let video = StagedFileRef::from_json(video_val, staged_inputs, "video")?;
+            let start_s = obj
+                .get("start_s")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "LTX-2.5 `retake` requires numeric `start_s`".to_owned())?;
+            let end_s = obj
+                .get("end_s")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "LTX-2.5 `retake` requires numeric `end_s`".to_owned())?;
+            if !start_s.is_finite() || !end_s.is_finite() || start_s < 0.0 || end_s <= start_s {
+                return Err(format!(
+                    "LTX-2.5 `retake` range [{start_s}, {end_s}] must be finite with 0 <= start_s < end_s"
+                ));
+            }
+            let redo = match obj.get("redo").filter(|v| !v.is_null()) {
+                None => Ltx25RedoMode::Both,
+                Some(Value::String(s)) => Ltx25RedoMode::parse(s)?,
+                Some(_) => {
+                    return Err("LTX-2.5 `retake` `redo` must be `both`, `sound`, or `video`".into());
+                }
+            };
+            Some(Ltx25RetakeRequest {
+                video,
+                start_s,
+                end_s,
+                redo,
+            })
+        } else {
+            None
+        };
+
+        let pickup = if let Some(pickup_val) = obj.get("pickup").filter(|v| !v.is_null()) {
+            if retake.is_some() {
+                return Err("LTX-2.5 cannot combine `retake` and `pickup` in the same request".into());
+            }
+            let pobj = pickup_val
+                .as_object()
+                .ok_or_else(|| "LTX-2.5 `pickup` must be an object `{ take, out_frame }`".to_owned())?;
+            let take_val = pobj
+                .get("take")
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| "LTX-2.5 `pickup.take` is required".to_owned())?;
+            let take = StagedFileRef::from_json(take_val, staged_inputs, "pickup.take.file")?;
+            let out_frame = pobj
+                .get("out_frame")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| {
+                    "LTX-2.5 `pickup.out_frame` must be an integer >= 1 (at least one carried take frame)"
+                        .to_owned()
+                })?;
+            Some(Ltx25PickupRequest { take, out_frame })
+        } else {
+            None
+        };
+
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
+
         Ok(Self {
             prompt,
             width,
@@ -589,6 +712,10 @@ impl Ltx25Request {
             aspect_ratio,
             resolution,
             explicit_dimensions,
+            retake,
+            pickup,
+            profile,
+            attention_backend,
             warnings,
         })
     }
@@ -619,11 +746,30 @@ impl Ltx25Request {
         if let Some(ref mut video) = self.video_input {
             video.resolve(staged_inputs)?;
         }
+        if let Some(ref mut ret) = self.retake {
+            ret.video.resolve(staged_inputs)?;
+        }
+        if let Some(ref mut pick) = self.pickup {
+            pick.take.resolve(staged_inputs)?;
+        }
         Ok(())
+    }
+
+    /// Resolve this request's [`AttentionPolicy`] from `(profile, attention_backend, arch)`.
+    pub fn resolve_attention_policy(&self, arch: strassen::SmArch) -> Result<AttentionPolicy> {
+        crate::resolve_image_attention_policy(self.profile, self.attention_backend, arch)
     }
 
     pub fn summary_features(&self) -> BTreeMap<String, Value> {
         let mut f = BTreeMap::new();
+        let mode = if self.retake.is_some() {
+            "retake"
+        } else if self.pickup.is_some() {
+            "pickup"
+        } else {
+            "generate"
+        };
+        f.insert("mode".into(), Value::from(mode));
         f.insert("width".into(), Value::from(self.width));
         f.insert("height".into(), Value::from(self.height));
         f.insert("num_frames".into(), Value::from(self.num_frames));
@@ -639,7 +785,19 @@ impl Ltx25Request {
         f.insert("dfr".into(), Value::from(self.dfr));
         f.insert("spatial_upscalings".into(), Value::from(self.spatial_upscalings));
         f.insert("prompt_upsampling".into(), Value::from(self.prompt_upsampling));
-        f.insert("decode_audio".into(), Value::from(self.decode_audio));
+        f.insert("audio".into(), Value::from(self.decode_audio));
+        f.insert("profile".into(), Value::from(self.profile.as_str()));
+        if let Some(backend) = self.attention_backend {
+            f.insert("attention_backend".into(), Value::from(backend.as_str()));
+        }
+        if let Some(ref ret) = self.retake {
+            f.insert("retake_start_s".into(), Value::from(ret.start_s));
+            f.insert("retake_end_s".into(), Value::from(ret.end_s));
+            f.insert("retake_redo".into(), Value::from(ret.redo.as_str()));
+        }
+        if let Some(ref pick) = self.pickup {
+            f.insert("pickup_out_frame".into(), Value::from(pick.out_frame));
+        }
         if let Some(ref ar) = self.aspect_ratio {
             f.insert("aspect_ratio".into(), Value::from(ar.as_str()));
         }
@@ -1366,6 +1524,48 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
     drop(padded_text_bf16);
     drop(text_hs);
 
+    let attn_policy = req.resolve_attention_policy(engine.arch())?;
+
+    if let Some(ref retake) = req.retake {
+        return execute_ltx25_retake(
+            request_id,
+            req,
+            retake,
+            connectors,
+            pipeline,
+            video_vae,
+            audio_vae,
+            vocoder,
+            &text_tensor,
+            &text_mask,
+            enhanced_prompt,
+            attn_policy,
+            work_dir,
+            cancel_flag,
+            writer,
+        );
+    }
+    if let Some(ref pickup) = req.pickup {
+        return execute_ltx25_pickup(
+            request_id,
+            req,
+            pickup,
+            effective_num_frames,
+            connectors,
+            pipeline,
+            video_vae,
+            audio_vae,
+            vocoder,
+            &text_tensor,
+            &text_mask,
+            enhanced_prompt,
+            attn_policy,
+            work_dir,
+            cancel_flag,
+            writer,
+        );
+    }
+
     let (first_low, first_s2, first_epi) = if let Some((iw, ih, ref irgb)) = decoded_first_frame {
         let low_rgb = strassen_media::fit::cover(irgb, iw, ih, s1_w, s1_h)
             .map_err(|e| Error::Media(format!("LTX-2.5 first_frame cover-crop failed: {e}")))?;
@@ -1566,7 +1766,7 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
         dfr_req.detailing_downscale_factor = detailing_ic_meta.reference_downscale_factor.max(2);
         dfr_req.detailing_loras = detailing_loras;
         dfr_req.quant_policy = QuantPolicy::auto();
-        dfr_req.attn_policy = AttentionPolicy::auto();
+        dfr_req.attn_policy = attn_policy.clone();
         run_dfr_av(
             connectors,
             pipeline,
@@ -1586,7 +1786,7 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
         ts_req.i2v = req.first_frame.is_some();
         ts_req.decode_audio = req.decode_audio;
         ts_req.quant_policy = QuantPolicy::auto();
-        ts_req.attn_policy = AttentionPolicy::auto();
+        ts_req.attn_policy = attn_policy.clone();
         run_two_stage_av_extended(
             connectors,
             pipeline,
@@ -1663,6 +1863,683 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
         fps: req.fps,
         has_audio,
         audio_sample_rate: ts_out.audio_output_sample_rate,
+        seed: req.seed,
+        cancelled: false,
+        peak_vram_bytes,
+        effective_prompt: enhanced_prompt,
+    })
+}
+
+fn align_ltx25_canvas_side(side: u32) -> u32 {
+    ((side / LTX25_VAE_SPATIAL_STRIDE) * LTX25_VAE_SPATIAL_STRIDE).max(LTX25_VAE_SPATIAL_STRIDE)
+}
+
+fn encode_ltx25_canvas_video_latents(
+    engine: &Arc<Engine>,
+    video_vae: &AutoencoderKLLTX2Video,
+    frames_rgb: &[u8],
+    num_frames: usize,
+    width: u32,
+    height: u32,
+) -> Result<Vec<f32>> {
+    let scratch = (num_frames * (width as usize) * (height as usize) * 3 * 4)
+        .saturating_add(64 * 1024 * 1024);
+    let ctx = StepCtx::with_engine(Arc::clone(engine), scratch)?;
+    ctx.scope(|s| {
+        let pixels = rgb8_frames_to_5d_tensor(s, frames_rgb, num_frames, width, height)?;
+        let lat = video_vae
+            .encode_unnormalized(s, &pixels, None)
+            .map_err(|e| Error::Config(format!("LTX-2.5 video VAE encode failed: {e}")))?;
+        s.to_host_f32(&lat)
+    })
+}
+
+fn encode_ltx25_canvas_audio_latents(
+    engine: &Arc<Engine>,
+    audio_vae: &AutoencoderKLLTX2Audio,
+    planar_stereo: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    target_audio_tokens: usize,
+) -> Result<Vec<f32>> {
+    let a_c = audio_vae.config().latent_channels;
+    let a_m = audio_vae.config().mel_bins / LTX25_AUDIO_VAE_LATENT_DOWNSAMPLE_FACTOR;
+    let ctx = StepCtx::with_engine(Arc::clone(engine), 64 * 1024 * 1024)?;
+    let (enc_t, enc_host) = ctx.scope(|s| {
+        let mel_t = waveform_to_log_mel_tensor(
+            s,
+            planar_stereo,
+            channels,
+            sample_rate,
+            &Ltx25MelConfig::ltx25(),
+        )
+        .map_err(|e| Error::Config(format!("LTX-2.5 audio mel spectrogram failed: {e}")))?;
+        let post = audio_vae
+            .encode(s, &mel_t)
+            .map_err(|e| Error::Config(format!("LTX-2.5 audio VAE encode failed: {e}")))?;
+        let t_lat = post.mode().dim(2)?;
+        Ok((t_lat, s.to_host_f32(post.mode())?))
+    })?;
+
+    // Conform [1, C, enc_t, M] -> [1, C, target_audio_tokens, M] (truncate or zero-pad).
+    let mut out = vec![0.0_f32; a_c * target_audio_tokens * a_m];
+    let copy_t = enc_t.min(target_audio_tokens);
+    for c in 0..a_c {
+        for t in 0..copy_t {
+            let src_off = (c * enc_t + t) * a_m;
+            let dst_off = (c * target_audio_tokens + t) * a_m;
+            out[dst_off..dst_off + a_m].copy_from_slice(&enc_host[src_off..src_off + a_m]);
+        }
+    }
+    Ok(out)
+}
+
+fn decode_ltx25_canvas_audio_stereo(
+    engine: &Arc<Engine>,
+    audio_vae: &AutoencoderKLLTX2Audio,
+    vocoder: &LTX2VocoderWithBWE,
+    audio_latents_4d: &[f32],
+    audio_tokens: usize,
+) -> Result<([Vec<f32>; 2], u32)> {
+    let a_c = audio_vae.config().latent_channels;
+    let a_m = audio_vae.config().mel_bins / LTX25_AUDIO_VAE_LATENT_DOWNSAMPLE_FACTOR;
+    let ctx = StepCtx::with_engine(Arc::clone(engine), 64 * 1024 * 1024)?;
+    let (w_shape, w_host) = ctx.scope(|s| {
+        let a_4d = s.from_host_f32(audio_latents_4d, [1, a_c, audio_tokens, a_m])?;
+        let mel_t = audio_vae
+            .decode(s, &a_4d)
+            .map_err(|e| Error::Config(format!("LTX-2.5 audio VAE decode failed: {e}")))?;
+        let wav_t = vocoder
+            .forward(s, &mel_t)
+            .map_err(|e| Error::Config(format!("LTX-2.5 vocoder failed: {e}")))?;
+        let shp = [wav_t.dim(0)?, wav_t.dim(1)?, wav_t.dim(2)?];
+        Ok((shp, s.to_host_f32(&wav_t)?))
+    })?;
+    let channels = w_shape[1].max(1);
+    let samples = w_shape[2];
+    let left = w_host[..samples].to_vec();
+    let right = if channels >= 2 && w_host.len() >= 2 * samples {
+        w_host[samples..2 * samples].to_vec()
+    } else {
+        left.clone()
+    };
+    Ok(([left, right], vocoder.config().output_sampling_rate))
+}
+
+fn slice_planar_audio_window(
+    planar: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    start_s: f64,
+    duration_s: f64,
+) -> Vec<f32> {
+    let ch = channels.max(1);
+    let total_samples = planar.len() / ch;
+    let start_idx = ((start_s.max(0.0) * f64::from(sample_rate)).round() as usize).min(total_samples);
+    let target_len = ((duration_s.max(0.0) * f64::from(sample_rate)).round() as usize).max(1);
+    let mut out = vec![0.0_f32; ch * target_len];
+    let avail = total_samples.saturating_sub(start_idx).min(target_len);
+    for c in 0..ch {
+        let src_base = c * total_samples + start_idx;
+        let dst_base = c * target_len;
+        if avail > 0 {
+            out[dst_base..dst_base + avail].copy_from_slice(&planar[src_base..src_base + avail]);
+        }
+    }
+    out
+}
+
+/// Execute `ltx-2.5/retake` over a staged take MP4 using [`ltx_2_5::edits::plan_retake`],
+/// [`ltx_2_5::TemporalRegionMask::retake`], [`ltx_2_5::run_canvas_av`],
+/// [`ltx_2_5::FrameEditCompositor`], and [`ltx_2_5::splice_audio_waveform`].
+#[allow(clippy::too_many_arguments)]
+fn execute_ltx25_retake<W: Write + Send>(
+    request_id: &str,
+    req: &Ltx25Request,
+    retake: &Ltx25RetakeRequest,
+    connectors: &mut Ltx25TextConnectors,
+    pipeline: &mut Ltx25Pipeline,
+    video_vae: &AutoencoderKLLTX2Video,
+    audio_vae: &AutoencoderKLLTX2Audio,
+    vocoder: &LTX2VocoderWithBWE,
+    text_tensor: &Tensor,
+    text_mask: &[bool],
+    enhanced_prompt: Option<String>,
+    attn_policy: AttentionPolicy,
+    work_dir: &Path,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<Ltx25Output> {
+    let video_path = retake.video.staged_path()?;
+    let probe = probe_mp4(video_path)
+        .map_err(|e| Error::Media(format!("failed to probe LTX-2.5 retake video: {e}")))?;
+    let probe_fps = probe.fps();
+    let fps = if probe_fps.is_finite() && probe_fps > 0.0 {
+        probe_fps
+    } else {
+        req.fps
+    };
+    let decoded = Mp4Reader::read_video_frames_rgb8(video_path, 0, None).map_err(|e| {
+        Error::Media(format!(
+            "failed to decode LTX-2.5 retake video {}: {e}",
+            video_path.display()
+        ))
+    })?;
+    if decoded.frame_count < 9 {
+        return Err(Error::Config(format!(
+            "LTX-2.5 retake requires a take with at least 9 frames (got {})",
+            decoded.frame_count
+        )));
+    }
+    let canvas_w = align_ltx25_canvas_side(decoded.width);
+    let canvas_h = align_ltx25_canvas_side(decoded.height);
+    let src_frame_bytes = (decoded.width as usize) * (decoded.height as usize) * 3;
+    let dst_frame_bytes = (canvas_w as usize) * (canvas_h as usize) * 3;
+    let total_frames = decoded.frame_count;
+
+    // Normalize source frames to the VAE 32px grid only when needed; otherwise borrow zero-copy.
+    let aligned_frames: Vec<Vec<u8>> = (0..total_frames)
+        .map(|i| {
+            let src = &decoded.data[i * src_frame_bytes..(i + 1) * src_frame_bytes];
+            if decoded.width == canvas_w && decoded.height == canvas_h {
+                Ok(src.to_vec())
+            } else {
+                strassen_media::fit::cover(src, decoded.width, decoded.height, canvas_w, canvas_h)
+                    .map_err(|e| Error::Media(format!("LTX-2.5 retake frame cover-crop failed: {e}")))
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let start_frame = ((retake.start_s * fps).round() as usize).min(total_frames.saturating_sub(1));
+    let end_frame = ((retake.end_s * fps).round() as usize).min(total_frames);
+    if end_frame <= start_frame {
+        return Err(Error::Config(format!(
+            "LTX-2.5 retake range [{:.3}s, {:.3}s] resolves to empty frame span [{start_frame}, {end_frame}) on a {total_frames}-frame take at {fps:.2} fps",
+            retake.start_s, retake.end_s
+        )));
+    }
+
+    let frame_refs: Vec<&[u8]> = aligned_frames.iter().map(Vec::as_slice).collect();
+    let shot_cuts = detect_shot_changes(&frame_refs, canvas_w, canvas_h)
+        .map_err(|e| Error::Media(format!("LTX-2.5 retake shot-change detection failed: {e}")))?;
+    let cut_before = nearest_shot_cut(&shot_cuts, start_frame, LTX25_SHOT_CUT_SNAP_RADIUS)
+        .filter(|&c| c <= start_frame)
+        .or_else(|| shot_cuts.iter().copied().rfind(|&c| c <= start_frame));
+    let cut_after = nearest_shot_cut(&shot_cuts, end_frame, LTX25_SHOT_CUT_SNAP_RADIUS)
+        .filter(|&c| c >= end_frame)
+        .or_else(|| shot_cuts.iter().copied().find(|&c| c >= end_frame));
+    let before_avail = cut_before.map_or(start_frame, |c| start_frame.saturating_sub(c));
+    let after_avail = cut_after.map_or(total_frames.saturating_sub(end_frame), |c| {
+        c.saturating_sub(end_frame)
+    });
+
+    let pieces = plan_retake(start_frame, end_frame, before_avail, after_avail)
+        .map_err(|e| Error::Config(format!("LTX-2.5 retake planning failed: {e}")))?;
+
+    let src_audio = decode_ltx25_audio_input(video_path, 0.0, None).ok();
+    let out_sr = vocoder.config().output_sampling_rate;
+    let total_audio_samples = ((total_frames as f64 / fps) * f64::from(out_sr)).round() as usize;
+    let mut spliced_audio: Option<[Vec<f32>; 2]> = match (&src_audio, retake.redo) {
+        (Some((planar, ch, sr)), _) if *sr == out_sr => {
+            let n = (planar.len() / (*ch).max(1)).max(total_audio_samples);
+            let mut l = vec![0.0_f32; n];
+            let mut r = vec![0.0_f32; n];
+            let src_n = planar.len() / (*ch).max(1);
+            l[..src_n].copy_from_slice(&planar[..src_n]);
+            if *ch >= 2 && planar.len() >= 2 * src_n {
+                r[..src_n].copy_from_slice(&planar[src_n..2 * src_n]);
+            } else {
+                r[..src_n].copy_from_slice(&planar[..src_n]);
+            }
+            Some([l, r])
+        }
+        (None, Ltx25RedoMode::Video) => None,
+        _ => Some([
+            vec![0.0_f32; total_audio_samples],
+            vec![0.0_f32; total_audio_samples],
+        ]),
+    };
+
+    let engine = Arc::clone(pipeline.engine());
+    let mut compositor = FrameEditCompositor::new();
+    let steps_per_piece = Ltx25CanvasScheduler::distilled_canvas(req.seed).total_steps() as u64;
+    let total_steps = (pieces.len() as u64).saturating_mul(steps_per_piece).max(1);
+    let mut peak_vram_bytes = 0u64;
+
+    for (piece_idx, piece) in pieces.iter().enumerate() {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(Ltx25Output {
+                mp4_bytes: Vec::new(),
+                width: canvas_w,
+                height: canvas_h,
+                num_frames: total_frames as u32,
+                fps,
+                has_audio: false,
+                audio_sample_rate: out_sr,
+                seed: req.seed,
+                cancelled: true,
+                peak_vram_bytes,
+                effective_prompt: enhanced_prompt,
+            });
+        }
+        let mut piece_rgb = Vec::with_capacity(piece.frames * dst_frame_bytes);
+        for offset in 0..piece.frames {
+            let idx = (piece.first + offset).min(total_frames - 1);
+            piece_rgb.extend_from_slice(&aligned_frames[idx]);
+        }
+        let grid = Ltx25LatentGrid::from_pixels(piece.frames as u32, canvas_h, canvas_w, fps)
+            .map_err(|e| Error::Config(format!("LTX-2.5 retake grid invalid: {e}")))?;
+        let clean_v_5d = encode_ltx25_canvas_video_latents(
+            &engine,
+            video_vae,
+            &piece_rgb,
+            piece.frames,
+            canvas_w,
+            canvas_h,
+        )?;
+        let clean_a_4d = if let Some((ref planar, ch, sr)) = src_audio {
+            let win_start_s = piece.first as f64 / fps;
+            let win_dur_s = piece.frames as f64 / fps;
+            let slice = slice_planar_audio_window(planar, ch, sr, win_start_s, win_dur_s);
+            Some(encode_ltx25_canvas_audio_latents(
+                &engine,
+                audio_vae,
+                &slice,
+                ch,
+                sr,
+                grid.audio_tokens(),
+            )?)
+        } else {
+            None
+        };
+
+        let span = piece.span_seconds(fps);
+        let (video_span, audio_span) = match retake.redo {
+            Ltx25RedoMode::Both => (Some(span), Some(span)),
+            Ltx25RedoMode::Video => (Some(span), None),
+            Ltx25RedoMode::Sound => (None, Some(span)),
+        };
+        let mask = TemporalRegionMask::retake(pipeline.config(), grid, video_span, audio_span);
+        let sched = Ltx25CanvasScheduler::distilled_canvas(req.seed.wrapping_add(piece_idx as u64));
+
+        let mut cbs = IpcStepCallbacks::new(
+            request_id,
+            "denoising",
+            (piece_idx as u64) * steps_per_piece,
+            Some(total_steps),
+            Arc::clone(&cancel_flag),
+            writer,
+        );
+        let canvas_out = run_canvas_av(
+            connectors,
+            pipeline,
+            video_vae,
+            audio_vae,
+            text_tensor,
+            text_mask,
+            &clean_v_5d,
+            clean_a_4d.as_deref(),
+            &mask,
+            &sched,
+            QuantPolicy::auto(),
+            attn_policy.clone(),
+            64 * 1024 * 1024,
+            &mut cbs,
+        )
+        .map_err(|e| Error::Config(e.to_string()))?;
+        if let Some(io_err) = cbs.take_io_error() {
+            return Err(Error::Io(io_err));
+        }
+        if let Some((used, _)) = engine.mem_info() {
+            peak_vram_bytes = peak_vram_bytes.max(used);
+        }
+
+        if retake.redo != Ltx25RedoMode::Sound {
+            let dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
+            let v_shape = [
+                1,
+                pipeline.config().in_channels as usize,
+                grid.latent_frames,
+                grid.latent_height,
+                grid.latent_width,
+            ];
+            let (dec_shape, dec_f32) = video_vae
+                .decode_denormalized_host_f32_adaptive(
+                    &dec_ctx,
+                    &canvas_out.video_latents_5d,
+                    v_shape,
+                    DType::Bf16,
+                    None,
+                )
+                .map_err(|e| Error::Config(format!("LTX-2.5 retake video decode failed: {e}")))?;
+            let (dec_frames, dec_w, dec_h, dec_rgb) =
+                decoded_video_f32_to_rgb8_frames(&dec_f32, dec_shape)?;
+            let made_fb = (dec_w as usize) * (dec_h as usize) * 3;
+            let made_slices: Vec<&[u8]> = (0..dec_frames as usize)
+                .map(|i| &dec_rgb[i * made_fb..(i + 1) * made_fb])
+                .collect();
+            compositor
+                .put(piece, &made_slices)
+                .map_err(|e| Error::Media(format!("LTX-2.5 retake frame composite failed: {e}")))?;
+        }
+
+        if retake.redo != Ltx25RedoMode::Video
+            && let Some(ref mut stereo_out) = spliced_audio
+        {
+            let ([made_l, made_r], made_sr) = decode_ltx25_canvas_audio_stereo(
+                &engine,
+                audio_vae,
+                vocoder,
+                &canvas_out.audio_latents_4d,
+                grid.audio_tokens(),
+            )?;
+            let at = ((piece.first as f64 / fps) * f64::from(made_sr)).round() as usize;
+            let s_start = ((piece.start as f64 / fps) * f64::from(made_sr)).round() as usize;
+            let s_end = ((piece.end as f64 / fps) * f64::from(made_sr))
+                .round()
+                .min(stereo_out[0].len() as f64) as usize;
+            let fade = (LTX25_AUDIO_CROSSFADE_SECS * f64::from(made_sr)).round() as usize;
+            let lead = if piece.before() > 0 {
+                AudioSpliceSide::Context
+            } else {
+                AudioSpliceSide::None
+            };
+            let tail = if piece.after() > 0 {
+                AudioSpliceSide::Context
+            } else {
+                AudioSpliceSide::None
+            };
+            if s_end > s_start {
+                splice_audio_waveform(
+                    stereo_out.as_mut_slice(),
+                    &[made_l.as_slice(), made_r.as_slice()],
+                    at,
+                    s_start,
+                    s_end,
+                    lead,
+                    tail,
+                    fade,
+                )
+                .map_err(|e| Error::Media(format!("LTX-2.5 retake audio splice failed: {e}")))?;
+            }
+        }
+    }
+
+    let mut final_rgb = Vec::with_capacity(total_frames * dst_frame_bytes);
+    for (idx, own) in aligned_frames.iter().enumerate() {
+        let blended = compositor
+            .at(idx, own)
+            .map_err(|e| Error::Media(format!("LTX-2.5 retake frame blend failed: {e}")))?;
+        final_rgb.extend_from_slice(&blended);
+    }
+
+    let planar_audio_buf: Option<(Vec<f32>, [usize; 3], u32)> = spliced_audio.map(|[l, r]| {
+        let n = l.len().min(r.len());
+        let mut flat = Vec::with_capacity(2 * n);
+        flat.extend_from_slice(&l[..n]);
+        flat.extend_from_slice(&r[..n]);
+        (flat, [1, 2, n], out_sr)
+    });
+    let audio_tuple = planar_audio_buf
+        .as_ref()
+        .map(|(w, s, sr)| (w.as_slice(), *s, *sr));
+    let has_audio = audio_tuple.is_some();
+
+    let mux_t0 = Instant::now();
+    let mp4_bytes = mux_ltx25_mp4(
+        work_dir,
+        canvas_w,
+        canvas_h,
+        fps.round() as u32,
+        total_frames as u32,
+        &final_rgb,
+        audio_tuple,
+    )?;
+    let mux_ms = mux_t0.elapsed().as_secs_f64() * 1000.0;
+    send_progress_frame(writer, request_id, "muxing", 1, 1, mux_ms, total_steps + 1)?;
+
+    Ok(Ltx25Output {
+        mp4_bytes,
+        width: canvas_w,
+        height: canvas_h,
+        num_frames: total_frames as u32,
+        fps,
+        has_audio,
+        audio_sample_rate: out_sr,
+        seed: req.seed,
+        cancelled: false,
+        peak_vram_bytes,
+        effective_prompt: enhanced_prompt,
+    })
+}
+
+/// Execute `ltx-2.5/generate` with a `pickup` continuation (`{ take, out_frame }`) using
+/// [`ltx_2_5::edits::plan_pickup`], [`ltx_2_5::TemporalRegionMask::retake`], and
+/// [`ltx_2_5::run_canvas_av`], returning the newly generated continuation frames from `out_frame`.
+#[allow(clippy::too_many_arguments)]
+fn execute_ltx25_pickup<W: Write + Send>(
+    request_id: &str,
+    req: &Ltx25Request,
+    pickup: &Ltx25PickupRequest,
+    new_frames: u32,
+    connectors: &mut Ltx25TextConnectors,
+    pipeline: &mut Ltx25Pipeline,
+    video_vae: &AutoencoderKLLTX2Video,
+    audio_vae: &AutoencoderKLLTX2Audio,
+    vocoder: &LTX2VocoderWithBWE,
+    text_tensor: &Tensor,
+    text_mask: &[bool],
+    enhanced_prompt: Option<String>,
+    attn_policy: AttentionPolicy,
+    work_dir: &Path,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<Ltx25Output> {
+    let take_path = pickup.take.staged_path()?;
+    let probe = probe_mp4(take_path)
+        .map_err(|e| Error::Media(format!("failed to probe LTX-2.5 pickup take: {e}")))?;
+    let probe_fps = probe.fps();
+    let fps = if probe_fps.is_finite() && probe_fps > 0.0 {
+        probe_fps
+    } else {
+        req.fps
+    };
+    let decoded = Mp4Reader::read_video_frames_rgb8(take_path, 0, Some(pickup.out_frame as usize))
+        .map_err(|e| {
+            Error::Media(format!(
+                "failed to decode LTX-2.5 pickup take {}: {e}",
+                take_path.display()
+            ))
+        })?;
+    let done = (pickup.out_frame as usize).min(decoded.frame_count);
+    if done == 0 {
+        return Err(Error::Config(
+            "LTX-2.5 pickup take decoded 0 frames before `out_frame`".into(),
+        ));
+    }
+    let piece = plan_pickup(done, new_frames as usize)
+        .map_err(|e| Error::Config(format!("LTX-2.5 pickup planning failed: {e}")))?;
+    let carry = piece.before();
+
+    let canvas_w = align_ltx25_canvas_side(decoded.width);
+    let canvas_h = align_ltx25_canvas_side(decoded.height);
+    let src_frame_bytes = (decoded.width as usize) * (decoded.height as usize) * 3;
+    let dst_frame_bytes = (canvas_w as usize) * (canvas_h as usize) * 3;
+
+    let mut piece_rgb = Vec::with_capacity(piece.frames * dst_frame_bytes);
+    let mut last_carried_aligned: Option<Vec<u8>> = None;
+    for offset in 0..piece.frames {
+        let abs_idx = piece.first + offset;
+        if abs_idx < done {
+            let src = &decoded.data[abs_idx * src_frame_bytes..(abs_idx + 1) * src_frame_bytes];
+            let frame = if decoded.width == canvas_w && decoded.height == canvas_h {
+                src.to_vec()
+            } else {
+                strassen_media::fit::cover(src, decoded.width, decoded.height, canvas_w, canvas_h)
+                    .map_err(|e| Error::Media(format!("LTX-2.5 pickup frame cover-crop failed: {e}")))?
+            };
+            piece_rgb.extend_from_slice(&frame);
+            if abs_idx + 1 == done {
+                last_carried_aligned = Some(frame);
+            }
+        } else if let Some(ref pad) = last_carried_aligned {
+            piece_rgb.extend_from_slice(pad);
+        }
+    }
+
+    let grid = Ltx25LatentGrid::from_pixels(piece.frames as u32, canvas_h, canvas_w, fps)
+        .map_err(|e| Error::Config(format!("LTX-2.5 pickup grid invalid: {e}")))?;
+    let engine = Arc::clone(pipeline.engine());
+    let clean_v_5d = encode_ltx25_canvas_video_latents(
+        &engine,
+        video_vae,
+        &piece_rgb,
+        piece.frames,
+        canvas_w,
+        canvas_h,
+    )?;
+
+    let src_audio = decode_ltx25_audio_input(take_path, 0.0, Some(done as f64 / fps)).ok();
+    let clean_a_4d = if let Some((ref planar, ch, sr)) = src_audio {
+        let win_start_s = piece.first as f64 / fps;
+        let win_dur_s = piece.frames as f64 / fps;
+        let slice = slice_planar_audio_window(planar, ch, sr, win_start_s, win_dur_s);
+        Some(encode_ltx25_canvas_audio_latents(
+            &engine,
+            audio_vae,
+            &slice,
+            ch,
+            sr,
+            grid.audio_tokens(),
+        )?)
+    } else {
+        None
+    };
+
+    let span = piece.span_seconds(fps);
+    let mask = TemporalRegionMask::retake(
+        pipeline.config(),
+        grid,
+        Some(span),
+        req.decode_audio.then_some(span),
+    );
+    let sched = Ltx25CanvasScheduler::distilled_canvas(req.seed);
+    let total_steps = sched.total_steps().max(1) as u64;
+    let mut cbs = IpcStepCallbacks::new(
+        request_id,
+        "denoising",
+        0,
+        Some(total_steps),
+        Arc::clone(&cancel_flag),
+        writer,
+    );
+    let canvas_out = run_canvas_av(
+        connectors,
+        pipeline,
+        video_vae,
+        audio_vae,
+        text_tensor,
+        text_mask,
+        &clean_v_5d,
+        clean_a_4d.as_deref(),
+        &mask,
+        &sched,
+        QuantPolicy::auto(),
+        attn_policy,
+        64 * 1024 * 1024,
+        &mut cbs,
+    )
+    .map_err(|e| Error::Config(e.to_string()))?;
+    if let Some(io_err) = cbs.take_io_error() {
+        return Err(Error::Io(io_err));
+    }
+    let out_sr = vocoder.config().output_sampling_rate;
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok(Ltx25Output {
+            mp4_bytes: Vec::new(),
+            width: canvas_w,
+            height: canvas_h,
+            num_frames: piece.frames.saturating_sub(carry) as u32,
+            fps,
+            has_audio: false,
+            audio_sample_rate: out_sr,
+            seed: req.seed,
+            cancelled: true,
+            peak_vram_bytes: 0,
+            effective_prompt: enhanced_prompt,
+        });
+    }
+    let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
+
+    let dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
+    let v_shape = [
+        1,
+        pipeline.config().in_channels as usize,
+        grid.latent_frames,
+        grid.latent_height,
+        grid.latent_width,
+    ];
+    let (dec_shape, dec_f32) = video_vae
+        .decode_denormalized_host_f32_adaptive(
+            &dec_ctx,
+            &canvas_out.video_latents_5d,
+            v_shape,
+            DType::Bf16,
+            None,
+        )
+        .map_err(|e| Error::Config(format!("LTX-2.5 pickup video decode failed: {e}")))?;
+    let (dec_frames, dec_w, dec_h, dec_rgb) =
+        decoded_video_f32_to_rgb8_frames(&dec_f32, dec_shape)?;
+    let drop_frames = carry.min((dec_frames as usize).saturating_sub(1));
+    let out_frames = (dec_frames as usize) - drop_frames;
+    let out_fb = (dec_w as usize) * (dec_h as usize) * 3;
+    let cont_rgb = &dec_rgb[drop_frames * out_fb..];
+
+    let planar_audio_buf: Option<(Vec<f32>, [usize; 3], u32)> = if req.decode_audio {
+        let ([made_l, made_r], made_sr) = decode_ltx25_canvas_audio_stereo(
+            &engine,
+            audio_vae,
+            vocoder,
+            &canvas_out.audio_latents_4d,
+            grid.audio_tokens(),
+        )?;
+        let skip = ((drop_frames as f64 / fps) * f64::from(made_sr)).round() as usize;
+        let len = made_l.len().min(made_r.len());
+        let start = skip.min(len);
+        let n = len - start;
+        let mut flat = Vec::with_capacity(2 * n);
+        flat.extend_from_slice(&made_l[start..len]);
+        flat.extend_from_slice(&made_r[start..len]);
+        Some((flat, [1, 2, n], made_sr))
+    } else {
+        None
+    };
+    let audio_tuple = planar_audio_buf
+        .as_ref()
+        .map(|(w, s, sr)| (w.as_slice(), *s, *sr));
+    let has_audio = audio_tuple.is_some();
+
+    let mux_t0 = Instant::now();
+    let mp4_bytes = mux_ltx25_mp4(
+        work_dir,
+        dec_w,
+        dec_h,
+        fps.round() as u32,
+        out_frames as u32,
+        cont_rgb,
+        audio_tuple,
+    )?;
+    let mux_ms = mux_t0.elapsed().as_secs_f64() * 1000.0;
+    send_progress_frame(writer, request_id, "muxing", 1, 1, mux_ms, total_steps + 1)?;
+
+    Ok(Ltx25Output {
+        mp4_bytes,
+        width: dec_w,
+        height: dec_h,
+        num_frames: out_frames as u32,
+        fps,
+        has_audio,
+        audio_sample_rate: out_sr,
         seed: req.seed,
         cancelled: false,
         peak_vram_bytes,
@@ -2928,5 +3805,91 @@ mod tests {
         assert_eq!((deferred.width, deferred.height), (1280, 704));
         deferred.resolve_inputs(&inputs).unwrap();
         assert_eq!((deferred.width, deferred.height), (704, 1280));
+    }
+
+    #[test]
+    fn ltx25_retake_pickup_canonical_audio_and_attention_pins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let take_mp4 = tmp.path().join("take.mp4");
+        fs::write(&take_mp4, b"dummy").unwrap();
+        let mut staged = StagedInputs::empty();
+        staged.insert("video", take_mp4.clone());
+        staged.insert("pickup.take.file", take_mp4.clone());
+
+        // 1. `retake` entrypoint parses staged video, [start_s, end_s], and `redo` mode.
+        let retake_req = Ltx25Request::from_payload(
+            &json!({
+                "video": "video",
+                "start_s": 1.0,
+                "end_s": 2.5,
+                "prompt": "thunderclap in the rain",
+                "redo": "sound",
+                "seed": 99
+            }),
+            "retake",
+            &staged,
+        )
+        .unwrap();
+        let ret = retake_req.retake.as_ref().expect("retake parsed");
+        assert_eq!(ret.start_s, 1.0);
+        assert_eq!(ret.end_s, 2.5);
+        assert_eq!(ret.redo, Ltx25RedoMode::Sound);
+        assert_eq!(ret.video.staged_path().unwrap(), take_mp4.as_path());
+        assert_eq!(retake_req.summary_features().get("mode"), Some(&json!("retake")));
+
+        // Retake fails loudly on missing video, inverted bounds, or bad redo.
+        assert!(Ltx25Request::from_payload(&json!({"start_s": 1.0, "end_s": 2.0}), "retake", &staged).is_err());
+        assert!(Ltx25Request::from_payload(&json!({"video": "video", "start_s": 3.0, "end_s": 2.0}), "retake", &staged).is_err());
+        assert!(Ltx25Request::from_payload(&json!({"video": "video", "start_s": 1.0, "end_s": 2.0, "redo": "captions"}), "retake", &staged).is_err());
+
+        // 2. `generate` with `pickup` parses staged `take` and `out_frame`, refusing raw paths & out_frame=0.
+        let pickup_req = Ltx25Request::from_payload(
+            &json!({
+                "prompt": "camera pushes forward into the forest",
+                "pickup": { "take": { "file": "pickup.take.file" }, "out_frame": 120 },
+                "audio": false,
+                "profile": "fast",
+                "attention_backend": "int8-dense"
+            }),
+            "generate",
+            &staged,
+        )
+        .unwrap();
+        let pick = pickup_req.pickup.as_ref().expect("pickup parsed");
+        assert_eq!(pick.out_frame, 120);
+        assert_eq!(pick.take.staged_path().unwrap(), take_mp4.as_path());
+        assert!(!pickup_req.decode_audio, "canonical `audio: false` must disable audio");
+        assert_eq!(pickup_req.profile, InferenceProfile::Fast);
+        assert_eq!(
+            pickup_req.attention_backend,
+            Some(AttentionBackend::Int8Dense)
+        );
+        let pol = pickup_req.resolve_attention_policy(strassen::SmArch::Sm120).unwrap();
+        assert_eq!(pol.backend, AttentionBackend::Int8Dense);
+        assert_eq!(pickup_req.summary_features().get("mode"), Some(&json!("pickup")));
+        assert_eq!(pickup_req.summary_features().get("audio"), Some(&json!(false)));
+        assert_eq!(
+            pickup_req.summary_features().get("attention_backend"),
+            Some(&json!("int8-dense"))
+        );
+
+        // Raw filesystem path inside `pickup.take` must fail closed when staged inputs are active.
+        assert!(
+            Ltx25Request::from_payload(
+                &json!({"prompt": "x", "pickup": {"take": "/etc/passwd", "out_frame": 25}}),
+                "generate",
+                &staged,
+            )
+            .is_err()
+        );
+        // `out_frame = 0` fails loudly.
+        assert!(
+            Ltx25Request::from_payload(
+                &json!({"prompt": "x", "pickup": {"take": {"file": "pickup.take.file"}, "out_frame": 0}}),
+                "generate",
+                &staged,
+            )
+            .is_err()
+        );
     }
 }

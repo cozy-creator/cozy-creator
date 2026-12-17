@@ -28,7 +28,7 @@ use minimax_h3::image_h3::{
 };
 use minimax_h3::ref2va::DeterministicNormalRng;
 use serde_json::Value;
-use strassen::adapter::{AttentionPolicy, QuantPolicy};
+use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, QuantPolicy};
 use strassen::ctx::StepCtx;
 use crate::dispatch::ModelFamily;
 use strassen::{Error, Result};
@@ -130,6 +130,8 @@ pub struct MinimaxH3ImageRequest {
     pub seed: u64,
     pub num_images: u32,
     pub output_format: ImageFormat,
+    pub profile: InferenceProfile,
+    pub attention_backend: Option<AttentionBackend>,
 }
 
 /// Optional lazy `MiniMax-H3-Image-PE` (`generate.models.expander`) binding plus its
@@ -448,6 +450,7 @@ impl MinimaxH3ImageRequest {
         };
 
         let edit_frame = EditFrame::parse_field(obj)?;
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
         Ok(Self {
             prompt,
@@ -463,7 +466,13 @@ impl MinimaxH3ImageRequest {
             seed,
             num_images,
             output_format,
+            profile,
+            attention_backend,
         })
+    }
+
+    pub fn resolve_attention_policy(&self, arch: strassen::SmArch) -> Result<AttentionPolicy> {
+        crate::resolve_image_attention_policy(self.profile, self.attention_backend, arch)
     }
 
     pub fn resolve_inputs(
@@ -926,6 +935,7 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send>(
         if img_idx == 0 && !cancel_flag.load(Ordering::Acquire) {
             let _ = send_progress_frame(writer, request_id, "denoising", 0, total_steps_all, 0.0, 0);
         }
+        let attn_policy = req.resolve_attention_policy(engine.arch())?;
         let denoised_rows = {
             #[cfg(feature = "cuda")]
             let mg_active = multi_gpu.filter(|mg| mg.target_devices.len() > 1);
@@ -946,6 +956,7 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send>(
                 let follower_vram_cap = mg.vram_cap_bytes;
                 let follower_sidecar = mg.sidecar_path.to_path_buf();
                 let follower_quant = mg.quant_policy.clone();
+                let follower_attn = attn_policy.clone();
                 let follower_cancel = Arc::clone(&cancel_flag);
 
                 let rows_res = mg.ulysses_runtime.run_rank0_and_followers(
@@ -968,7 +979,7 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send>(
                             ref_rows_f32,
                             target_rows_f32,
                             QuantPolicy::auto(),
-                            AttentionPolicy::auto(),
+                            attn_policy.clone(),
                             &mut cbs,
                         );
                         if let Some(io_err) = cbs.take_io_error() {
@@ -1047,7 +1058,7 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send>(
                                 &shared_ref_f32,
                                 &shared_tgt_f32,
                                 QuantPolicy::auto(),
-                                AttentionPolicy::auto(),
+                                follower_attn.clone(),
                                 &mut cb,
                             )
                             .map(|_| ());
@@ -1087,7 +1098,7 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send>(
                     ref_rows_f32,
                     target_rows_f32,
                     QuantPolicy::auto(),
-                    AttentionPolicy::auto(),
+                    attn_policy.clone(),
                     &mut cbs,
                 );
                 if let Some(io_err) = cbs.take_io_error() {
@@ -1116,7 +1127,7 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send>(
                     ref_rows_f32,
                     target_rows_f32,
                     QuantPolicy::auto(),
-                    AttentionPolicy::auto(),
+                    attn_policy.clone(),
                     &mut cbs,
                 );
                 if let Some(io_err) = cbs.take_io_error() {
@@ -1896,6 +1907,8 @@ mod tests {
             seed: 42,
             num_images: 1,
             output_format: ImageFormat::Png,
+            profile: InferenceProfile::Quality,
+            attention_backend: None,
         };
         let (canvas, mask) =
             apply_explicit_h3_image_edit_frame(&plain_edit_req, &mut plain_edit_refs, H3_IMAGE_GRID)
@@ -1955,5 +1968,31 @@ mod tests {
         assert_eq!((crop_refs[0].0, crop_refs[0].1), (16, 16));
         assert!(crop_mask.is_none());
         assert!(crop_req.summary_features().get("edit_preserve").is_none());
+    }
+
+    #[test]
+    fn minimax_h3_image_honors_profile_and_attention_backend_pin() {
+        let req = MinimaxH3ImageRequest::from_payload(
+            &serde_json::json!({
+                "prompt": "studio still life",
+                "profile": "fast",
+                "attention_backend": "int8-dense"
+            }),
+            "generate",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        assert_eq!(req.profile, InferenceProfile::Fast);
+        assert_eq!(req.attention_backend, Some(AttentionBackend::Int8Dense));
+        let pol = req.resolve_attention_policy(strassen::SmArch::Sm120).unwrap();
+        assert_eq!(pol.backend, AttentionBackend::Int8Dense);
+        assert!(
+            MinimaxH3ImageRequest::from_payload(
+                &serde_json::json!({"prompt": "x", "attention_backend": "flash-attn3-fp8"}),
+                "generate",
+                &StagedInputs::empty(),
+            )
+            .is_err()
+        );
     }
 }
