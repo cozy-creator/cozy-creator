@@ -2474,6 +2474,8 @@ pub(crate) struct StrassenElementwiseBundle {
     pub(crate) rope_4d_bf16: FnStrassenRope4dBf16,
     pub(crate) flash_sdpa_bf16: FnStrassenFlashSdpaBf16,
     pub(crate) flash_sdpa_bf16_scalar: Option<FnStrassenFlashSdpaBf16>,
+    /// Optional consumer GeForce FP16-accum FlashAttention-2 (`attn/flash_sdpa_fp16acc.cu`).
+    pub(crate) flash_sdpa_bf16_fp16acc: Option<FnStrassenFlashSdpaBf16>,
     pub(crate) euler_step_bf16: FnStrassenEulerStepBf16,
     pub(crate) add_bias_bf16: Option<FnStrassenAddBiasBf16>,
     // Optional xs-234 Slice 1 single-pass fused pre/post epilogue kernels (graceful fallback if absent).
@@ -2535,6 +2537,10 @@ impl StrassenElementwiseBundle {
                     .ok()?,
                 flash_sdpa_bf16_scalar: lib
                     .get::<FnStrassenFlashSdpaBf16>(b"strassen_flash_sdpa_bf16_scalar\0")
+                    .ok()
+                    .map(|s| *s),
+                flash_sdpa_bf16_fp16acc: lib
+                    .get::<FnStrassenFlashSdpaBf16>(b"strassen_flash_sdpa_bf16_fp16acc\0")
                     .ok()
                     .map(|s| *s),
                 euler_step_bf16: *lib
@@ -3443,6 +3449,15 @@ impl KernelSidecarBundle {
         })
     }
 
+    /// Whether the loaded sidecar exports consumer GeForce FP16-accum FlashAttention-2
+    /// (`strassen_flash_sdpa_bf16_fp16acc` in `attn/flash_sdpa_fp16acc.cu`).
+    #[inline]
+    pub fn has_flash_sdpa_bf16_fp16acc(&self) -> bool {
+        self.elementwise
+            .as_ref()
+            .is_some_and(|e| e.flash_sdpa_bf16_fp16acc.is_some())
+    }
+
     /// Whether the loaded sidecar exports all 4-for-1 H3 3D Video/2D ViT VAE kernels (`strassen_vae_3d.cu`).
     #[inline]
     pub fn has_vae_3d(&self) -> bool {
@@ -3962,6 +3977,18 @@ mod tests {
             assert!(
                 !fused_blocks_src.contains(forbidden),
                 "strassen_fused_blocks.cu must be zero-allocation / CUDA Graph safe (found `{forbidden}`)"
+            );
+        }
+
+        let fp16_sdpa_src = include_str!("../../csrc/attn/flash_sdpa_fp16acc.cu");
+        assert!(
+            fp16_sdpa_src.contains("STRASSEN_EXPORT int strassen_flash_sdpa_bf16_fp16acc("),
+            "attn/flash_sdpa_fp16acc.cu is missing expected STRASSEN_EXPORT entrypoint"
+        );
+        for forbidden in ["cudaMalloc(", "cudaMallocAsync(", "cudaFree(", "cudaFreeAsync("] {
+            assert!(
+                !fp16_sdpa_src.contains(forbidden),
+                "attn/flash_sdpa_fp16acc.cu must be zero-allocation / CUDA Graph safe (found `{forbidden}`)"
             );
         }
 

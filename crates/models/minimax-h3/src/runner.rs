@@ -20,7 +20,8 @@ use strassen::engine::{Engine, ProcessGroup};
 use strassen::QuantLane;
 use strassen::model::RunCallbacks;
 use strassen::nn::{
-    AttnSpec, Attention, Linear, PreparedW4a8Weight, RMSNorm, RopeLayout, RopeTable, UlyssesMode,
+    AttnSpec, Attention, GateMode, Linear, PreparedW4a8Weight, RMSNorm, RopeLayout, RopeTable,
+    UlyssesMode,
     add_in_place, cat, copy_into, euler_step_in_place, gate_residual_in_place, silu, to_dtype,
 };
 use strassen::scheduler::f32_to_bf16_bits;
@@ -278,9 +279,16 @@ impl MinimaxH3RefinerBlock {
                 )?
                 .view([s_len, self.inner_dim])?;
             let o = self.to_out.forward(s, &ao)?;
-            add_in_place(s, x, &o)?;
-
-            let n2 = self.norm2.forward(s, x)?;
+            // Fused attention residual + norm2 (`cr-370`) in a single HBM pass.
+            let n2 = self.norm2.forward_residual_adaln(
+                s,
+                x,
+                &o,
+                None,
+                GateMode::Linear,
+                None,
+                None,
+            )?;
             let ff0 = self.ff_in.forward(s, &n2)?;
             let ff_out = self.ff_out.forward_with_swiglu_prologue(s, &ff0, false)?;
             add_in_place(s, x, &ff_out)
@@ -701,6 +709,66 @@ fn norm_adaln_chunk(
     }
 }
 
+/// Apply per-segment gated residual `packed_hidden[lo..hi] += gate * delta[lo-start..hi-start]`
+/// fused with `norm` + per-segment AdaLN `(shift, scale)` (`cr-370`) directly into a contiguous
+/// `[range.len(), H]` output buffer — eliminating the intermediate HBM read/write of
+/// `packed_hidden` and all multi-segment `cat` copies between attention and FFN.
+#[allow(clippy::too_many_arguments)]
+fn gate_residual_norm_adaln_chunk(
+    ctx: &StepCtx,
+    packed_hidden: &mut Tensor,
+    delta_chunk: &Tensor,
+    norm: &RMSNorm,
+    adaln_mod: Option<&Tensor>,
+    segments: &[PackedSegment],
+    range: std::ops::Range<usize>,
+    gate_slot: usize,
+    shift_slot: usize,
+    scale_slot: usize,
+) -> strassen::Result<Tensor> {
+    let chunk_len = range.end - range.start;
+    let Some(am) = adaln_mod else {
+        let mut h_sub = packed_hidden.narrow(0, range.start, chunk_len)?;
+        return norm.forward_residual_adaln(
+            ctx,
+            &mut h_sub,
+            delta_chunk,
+            None,
+            GateMode::Linear,
+            None,
+            None,
+        );
+    };
+    let cols = packed_hidden.dim(1)?;
+    let out = ctx.alloc([chunk_len, cols], packed_hidden.dtype())?;
+    for seg in segments {
+        let lo = seg.start.max(range.start);
+        let hi = (seg.start + seg.len).min(range.end);
+        if lo >= hi {
+            continue;
+        }
+        let seg_len = hi - lo;
+        let rel = lo - range.start;
+        let mut h_sub = packed_hidden.narrow(0, lo, seg_len)?;
+        let d_sub = delta_chunk.narrow(0, rel, seg_len)?;
+        let mut out_sub = out.narrow(0, rel, seg_len)?;
+        let gt = adaln_param(am, seg.t_slot, seg.tag, gate_slot)?;
+        let sh = adaln_param(am, seg.t_slot, seg.tag, shift_slot)?;
+        let sc = adaln_param(am, seg.t_slot, seg.tag, scale_slot)?;
+        norm.forward_residual_adaln_into(
+            ctx,
+            &mut h_sub,
+            &d_sub,
+            Some(&gt),
+            GateMode::Linear,
+            Some(&sh),
+            Some(&sc),
+            &mut out_sub,
+        )?;
+    }
+    Ok(out)
+}
+
 /// Apply per-segment gated residual `packed_hidden[lo..hi] += gate * delta[lo-start..hi-start]`.
 fn gate_residual_chunk(
     ctx: &StepCtx,
@@ -764,58 +832,48 @@ impl MinimaxH3Block {
         let (heads, hd) = (self.attn.attn.heads, self.attn.attn.head_dim);
 
         ctx.scope_mut(|s| {
-            // Phase 1 (`attn`): chunked norm1 + QKV + partial RoPE -> full/Ulysses SDPA -> chunked to_out + residual.
-            // Scoped so Q/K/V/attn_out rewind BEFORE Phase 2 (FFN) begins!
-            s.scope_mut(|s_attn| {
-                let (q_full, k_full, v_full) = match ulysses_bufs {
-                    Some(ub) => (ub.q.clone(), ub.k.clone(), ub.v.clone()),
-                    None => (
-                        s_attn.alloc([1, s_r, heads, hd], DType::Bf16)?,
-                        s_attn.alloc([1, s_r, heads, hd], DType::Bf16)?,
-                        s_attn.alloc([1, s_r, heads, hd], DType::Bf16)?,
-                    ),
-                };
+            // Phase 1 (`attn`): chunked norm1 + QKV + partial RoPE -> full/Ulysses SDPA.
+            // Scoped so `q_full`, `k_full`, `v_full` are reclaimed IMMEDIATELY after SDPA before
+            // `to_out` and FFN begin!
+            // Always-dense/exact paths: blocks 0, 1 + auto-detected outlier-key blocks (45/48/49).
+            let is_exact_layer = idx <= 1 || self.attn.has_outlier_keys;
+            let attn_out = if let Some(ub) = ulysses_bufs {
+                s.scope_mut(|s_attn| {
+                    s_attn.chunked(s_r, eff_chunk, |cs, range| {
+                        let len = range.end - range.start;
+                        let n1 = norm_adaln_chunk(
+                            cs,
+                            packed_hidden,
+                            &self.attn.norm1,
+                            adaln_mod,
+                            segments,
+                            range.clone(),
+                            0,
+                            1,
+                        )?;
+                        let mut q_c = ub.q.narrow(1, range.start, len)?.view([len, self.inner_dim])?;
+                        let mut k_c = ub.k.narrow(1, range.start, len)?.view([len, self.inner_dim])?;
+                        let mut v_c = ub.v.narrow(1, range.start, len)?.view([len, self.inner_dim])?;
+                        let prep_qkv = Linear::prepare_int8_input(
+                            cs,
+                            &n1,
+                            &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
+                        )?;
+                        self.attn.to_q.forward_prepared_into(cs, &prep_qkv, &mut q_c)?;
+                        self.attn.to_k.forward_prepared_into(cs, &prep_qkv, &mut k_c)?;
+                        self.attn.to_v.forward_prepared_into(cs, &prep_qkv, &mut v_c)?;
 
-                s_attn.chunked(s_r, eff_chunk, |cs, range| {
-                    let len = range.end - range.start;
-                    let n1 = norm_adaln_chunk(
-                        cs,
-                        packed_hidden,
-                        &self.attn.norm1,
-                        adaln_mod,
-                        segments,
-                        range.clone(),
-                        0,
-                        1,
-                    )?;
-                    let mut q_c = q_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?;
-                    let mut k_c = k_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?;
-                    let mut v_c = v_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?;
-                    let prep_qkv = Linear::prepare_int8_input(
-                        cs,
-                        &n1,
-                        &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
-                    )?;
-                    self.attn.to_q.forward_prepared_into(cs, &prep_qkv, &mut q_c)?;
-                    self.attn.to_k.forward_prepared_into(cs, &prep_qkv, &mut k_c)?;
-                    self.attn.to_v.forward_prepared_into(cs, &prep_qkv, &mut v_c)?;
+                        let mut q4 = q_c.view([1, len, heads, hd])?;
+                        let mut k4 = k_c.view([1, len, heads, hd])?;
+                        rope.slice(range)?.apply_qk_in_place(
+                            cs,
+                            &mut q4,
+                            &mut k4,
+                            Some(&self.attn.norm_q),
+                            Some(&self.attn.norm_k),
+                        )
+                    })?;
 
-                    let mut q4 = q_c.view([1, len, heads, hd])?;
-                    let mut k4 = k_c.view([1, len, heads, hd])?;
-                    rope.slice(range)?.apply_qk_in_place(
-                        cs,
-                        &mut q4,
-                        &mut k4,
-                        Some(&self.attn.norm_q),
-                        Some(&self.attn.norm_k),
-                    )
-                })?;
-
-                // Always-dense/exact paths: blocks 0, 1 + auto-detected outlier-key blocks (45/48/49).
-                let is_exact_layer = idx <= 1 || self.attn.has_outlier_keys;
-                // Transparent 1x-8x Ulysses SP on CUDA (via breakable CUDA graph `no_graph` when
-                // world_size > 1); on single-GPU or CPU simulated ranks run inline inside graph!
-                let attn_out = if let Some(ub) = ulysses_bufs {
                     let attn_mod = self.attn.attn;
                     let q_u = ub.q.clone();
                     let k_u = ub.k.clone();
@@ -841,46 +899,73 @@ impl MinimaxH3Block {
                                 &mut dst,
                             )
                         })
+                    })
+                })?;
+                ub.out.view([s_r, self.inner_dim])?
+            } else {
+                s.scoped_out([s_r, self.inner_dim], DType::Bf16, |s_attn, out| {
+                    let q_full = s_attn.alloc([1, s_r, heads, hd], DType::Bf16)?;
+                    let k_full = s_attn.alloc([1, s_r, heads, hd], DType::Bf16)?;
+                    let v_full = s_attn.alloc([1, s_r, heads, hd], DType::Bf16)?;
+                    s_attn.chunked(s_r, eff_chunk, |cs, range| {
+                        let len = range.end - range.start;
+                        let n1 = norm_adaln_chunk(
+                            cs,
+                            packed_hidden,
+                            &self.attn.norm1,
+                            adaln_mod,
+                            segments,
+                            range.clone(),
+                            0,
+                            1,
+                        )?;
+                        let mut q_c = q_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?;
+                        let mut k_c = k_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?;
+                        let mut v_c = v_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?;
+                        let prep_qkv = Linear::prepare_int8_input(
+                            cs,
+                            &n1,
+                            &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
+                        )?;
+                        self.attn.to_q.forward_prepared_into(cs, &prep_qkv, &mut q_c)?;
+                        self.attn.to_k.forward_prepared_into(cs, &prep_qkv, &mut k_c)?;
+                        self.attn.to_v.forward_prepared_into(cs, &prep_qkv, &mut v_c)?;
+
+                        let mut q4 = q_c.view([1, len, heads, hd])?;
+                        let mut k4 = k_c.view([1, len, heads, hd])?;
+                        rope.slice(range)?.apply_qk_in_place(
+                            cs,
+                            &mut q4,
+                            &mut k4,
+                            Some(&self.attn.norm_q),
+                            Some(&self.attn.norm_k),
+                        )
                     })?;
-                    ub.out.view([s_r, self.inner_dim])?
-                } else {
-                    self.attn
-                        .attn
-                        .forward(
-                            s_attn,
-                            &q_full,
-                            &k_full,
-                            &v_full,
-                            AttnSpec::new()
-                                .with_layer(idx)
-                                .with_step(step_idx)
-                                .with_total_steps(total_steps)
-                                .with_global_seq(global_seq_len)
-                                .with_protected_prefix(protected_prefix)
-                                .with_exact_layer(is_exact_layer)
-                                .with_ulysses(UlyssesMode::Disabled),
-                        )?
-                        .view([s_r, self.inner_dim])?
-                };
-
-                s_attn.chunked(s_r, eff_chunk, |cs, range| {
-                    let a_sub = attn_out.narrow(0, range.start, range.end - range.start)?;
-                    let o_sub = self.attn.to_out.forward(cs, &a_sub)?;
-                    gate_residual_chunk(
-                        cs,
-                        packed_hidden,
-                        &o_sub,
-                        adaln_mod,
-                        segments,
-                        range,
-                        2,
+                    let mut out_4d = out.view([1, s_r, heads, hd])?;
+                    self.attn.attn.forward_into(
+                        s_attn,
+                        &q_full,
+                        &k_full,
+                        &v_full,
+                        AttnSpec::new()
+                            .with_layer(idx)
+                            .with_step(step_idx)
+                            .with_total_steps(total_steps)
+                            .with_global_seq(global_seq_len)
+                            .with_protected_prefix(protected_prefix)
+                            .with_exact_layer(is_exact_layer)
+                            .with_ulysses(UlyssesMode::Disabled),
+                        &mut out_4d,
                     )
-                })
-            })?;
+                })?
+            };
 
-            // Phase 2 (`ffn`): chunked norm2 + SwiGLU (value-first `[up | gate]`, gate_first=false) + residual.
-            // Cap FFN chunking at `8192` tokens (matching `MinimaxH3Model::estimate_activation_bytes_chunked`)
+            // Phase 2 (`to_out` + fused attn residual + norm2 AdaLN + SwiGLU FFN + residual):
+            // Cap chunking at `8192` tokens (matching `MinimaxH3Model::estimate_activation_bytes_chunked`)
             // so `ff_in` (`[chunk, 2*ffn_dim]`) never spikes 4-8 GiB of transient VRAM on long sequences!
+            // Fuses `gate_residual(slot 2)` + `norm2_adaln(slots 3, 4)` (`cr-370`) per chunk, plus
+            // direct rowwise FP8 quantization into `ff_in` on single-segment chunks when `ff_in`
+            // runs on `Fp8Rowwise` with zero active runtime LoRAs.
             // When running 2+ FFN chunks on W4A8ConvRot, unpack `ff_in` & `ff_out` once into `s_ffn`
             // scratch and reuse across all chunks (automatically discarded on scope exit, CUDA-Graph safe).
             let ffn_chunk = eff_chunk.min(8192);
@@ -897,17 +982,61 @@ impl MinimaxH3Block {
                     PreparedW4a8Weight::none()
                 };
                 s_ffn.chunked(s_r, ffn_chunk, |cs, range| {
-                    let n2 = norm_adaln_chunk(
-                        cs,
-                        packed_hidden,
-                        &self.ffn.norm2,
-                        adaln_mod,
-                        segments,
-                        range.clone(),
-                        3,
-                        4,
-                    )?;
-                    let ff0 = self.ffn.ff_in.forward_with_w4a8(cs, &n2, &ff_in_w4a8)?;
+                    let len = range.end - range.start;
+                    let a_sub = attn_out.narrow(0, range.start, len)?;
+                    let o_sub = self.attn.to_out.forward(cs, &a_sub)?;
+                    let single_seg = segments
+                        .iter()
+                        .find(|seg| seg.start <= range.start && seg.start + seg.len >= range.end);
+                    let ff0 = if self.ffn.ff_in.accepts_prequantized_fp8_only(cs, len)
+                        && (adaln_mod.is_none() || single_seg.is_some())
+                    {
+                        let mut h_sub = packed_hidden.narrow(0, range.start, len)?;
+                        let (fp8_act, row_scales) = match (adaln_mod, single_seg) {
+                            (Some(am), Some(seg)) => {
+                                let gt = adaln_param(am, seg.t_slot, seg.tag, 2)?;
+                                let sh = adaln_param(am, seg.t_slot, seg.tag, 3)?;
+                                let sc = adaln_param(am, seg.t_slot, seg.tag, 4)?;
+                                self.ffn.norm2.forward_residual_adaln_fp8(
+                                    cs,
+                                    &mut h_sub,
+                                    &o_sub,
+                                    Some(&gt),
+                                    GateMode::Linear,
+                                    Some(&sh),
+                                    Some(&sc),
+                                )?
+                            }
+                            _ => self.ffn.norm2.forward_residual_adaln_fp8(
+                                cs,
+                                &mut h_sub,
+                                &o_sub,
+                                None,
+                                GateMode::Linear,
+                                None,
+                                None,
+                            )?,
+                        };
+                        let mut out = cs.alloc([len, self.ffn.ff_in.out_features], DType::Bf16)?;
+                        self.ffn
+                            .ff_in
+                            .forward_prequantized_fp8_into(cs, &fp8_act, &row_scales, &mut out)?;
+                        out
+                    } else {
+                        let n2 = gate_residual_norm_adaln_chunk(
+                            cs,
+                            packed_hidden,
+                            &o_sub,
+                            &self.ffn.norm2,
+                            adaln_mod,
+                            segments,
+                            range.clone(),
+                            2,
+                            3,
+                            4,
+                        )?;
+                        self.ffn.ff_in.forward_with_w4a8(cs, &n2, &ff_in_w4a8)?
+                    };
                     let ff_out = self.ffn.ff_out.forward_with_swiglu_prologue_w4a8(
                         cs,
                         &ff0,

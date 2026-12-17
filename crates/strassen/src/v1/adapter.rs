@@ -635,6 +635,12 @@ pub enum AttentionBackend {
     Cudnn9,
     /// Lossless Strassen BF16 FlashAttention-2 MMA SDPA.
     Fa2,
+    /// Consumer GeForce (`sm_86`/`sm_89`/`sm_120`/`sm_121`) exact FP16-accum FlashAttention-2
+    /// (`strassen_flash_sdpa_bf16_fp16acc`): runs `mma.m16n8k16.f16.f16.f16.f16` at full 2x rate
+    /// (419 TFLOP/s on RTX 5090 vs 209.5 TFLOP/s for BF16 FP32-accum) with dynamic per-warp/tile
+    /// scaling and exact FP32 online softmax + FP32 cross-tile output accumulation. Refused on
+    /// datacenter `sm_80`/`sm_90`/`sm_100`/`sm_103` where BF16 FP32-accum already runs full-rate.
+    Fp16Accum,
     /// Class A (`MmaSync`) dense INT8 QK^T + INT8 PV (`u8 x s8`, current-call V*1.1) attention.
     /// Forbidden on `Sm103` (B300 lacks hardware INT8 Tensor Cores).
     Int8Dense,
@@ -671,6 +677,7 @@ impl AttentionBackend {
             "auto" => Ok(Self::Auto),
             "cudnn9" | "cudnn" => Ok(Self::Cudnn9),
             "fa2" | "flash-attn2" => Ok(Self::Fa2),
+            "fp16-accum" | "fa2-fp16" => Ok(Self::Fp16Accum),
             "int8-dense" | "int8" => Ok(Self::Int8Dense),
             "sage2-fp8" | "sage2" | "sageattention" => Ok(Self::Sage2Fp8),
             "fp8-dense" | "fp8" => Ok(Self::Fp8Dense),
@@ -681,7 +688,7 @@ impl AttentionBackend {
             "attn4" | "int4" => Ok(Self::Attn4),
             other => Err(Error::Config(format!(
                 "unknown attention backend {other:?}; expected one of: \
-                 auto, cudnn9, fa2, int8-dense, sage2-fp8, fp8-dense, sol, sol-int8, sol-wgmma, sol-fp8, attn4"
+                 auto, cudnn9, fa2, fp16-accum, int8-dense, sage2-fp8, fp8-dense, sol, sol-int8, sol-wgmma, sol-fp8, attn4"
             ))),
         }
     }
@@ -692,6 +699,7 @@ impl AttentionBackend {
             Self::Auto => "auto",
             Self::Cudnn9 => "cudnn9",
             Self::Fa2 => "fa2",
+            Self::Fp16Accum => "fp16-accum",
             Self::Int8Dense => "int8-dense",
             Self::Sage2Fp8 => "sage2-fp8",
             Self::Fp8Dense => "fp8-dense",
@@ -741,6 +749,18 @@ impl AttentionBackend {
         let spec = arch.spec();
         match self {
             Self::Auto | Self::Cudnn9 | Self::Fa2 | Self::Sol => Ok(()),
+            Self::Fp16Accum => {
+                if matches!(
+                    arch,
+                    SmArch::Sm86 | SmArch::Sm89 | SmArch::Sm120 | SmArch::Sm121
+                ) {
+                    Ok(())
+                } else {
+                    Err(Error::Config(format!(
+                        "attention backend fp16-accum is restricted to consumer GeForce architectures (sm_86/sm_89/sm_120/sm_121 where FP16-accum runs at 2x BF16 FP32-accum rate), refused on {arch:?}; use lossless auto/cudnn9"
+                    )))
+                }
+            }
             Self::Int8Dense | Self::SolInt8 => {
                 if !spec.has_int8_tc {
                     return Err(Error::Config(format!(

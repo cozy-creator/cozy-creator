@@ -1107,7 +1107,8 @@ impl Attention {
                     }
                     AttentionBackend::Auto
                     | AttentionBackend::Cudnn9
-                    | AttentionBackend::Fa2 => {}
+                    | AttentionBackend::Fa2
+                    | AttentionBackend::Fp16Accum => {}
                 }
             }
 
@@ -1163,6 +1164,21 @@ impl Attention {
                     None => None,
                 };
 
+                let has_fp16acc = cuda.ops().has_flash_sdpa_bf16_fp16acc();
+                let use_fp16acc_dense =
+                    should_use_fp16_accum_sdpa(arch, d, resolved_backend, has_fp16acc);
+                if resolved_backend == AttentionBackend::Fp16Accum && d == 128 && !has_fp16acc {
+                    static WARN_MISSING_FP16ACC_ULYSSES: Once = Once::new();
+                    handle_missing_attn_sidecar_symbol(
+                        resolved_backend,
+                        "strassen_flash_sdpa_bf16_fp16acc",
+                        arch,
+                        policy.explicit_backend,
+                        &WARN_MISSING_FP16ACC_ULYSSES,
+                    )?;
+                }
+                let use_fp16acc_pref =
+                    should_use_fp16_accum_sdpa(arch, d, policy.exact_backend, has_fp16acc);
                 let cudnn_avail = cuda.ops().cudnn_sdpa_available();
                 let use_cudnn_dense =
                     use_cudnn_for_dense_sdpa(resolved_backend, arch, d, cudnn_avail);
@@ -1274,7 +1290,25 @@ impl Attention {
                                     stream,
                                 )?;
                                 if prefix_clamped > 0 {
-                                    if use_cudnn_pref {
+                                    if use_fp16acc_pref {
+                                        cuda.ops().flash_sdpa_bf16_fp16acc(
+                                            q_va,
+                                            k_va,
+                                            v_va,
+                                            out_va,
+                                            1,
+                                            h_local as i32,
+                                            prefix_clamped as i32,
+                                            global_seq_kv as i32,
+                                            d as i32,
+                                            stride,
+                                            stride,
+                                            stride,
+                                            stride,
+                                            scale,
+                                            stream,
+                                        )?;
+                                    } else if use_cudnn_pref {
                                         cuda.ops().cudnn_sdpa_bf16(
                                             q_va,
                                             k_va,
@@ -1342,7 +1376,25 @@ impl Attention {
                                     stream,
                                 )?;
                                 if prefix_clamped > 0 {
-                                    if use_cudnn_pref {
+                                    if use_fp16acc_pref {
+                                        cuda.ops().flash_sdpa_bf16_fp16acc(
+                                            q_va,
+                                            k_va,
+                                            v_va,
+                                            out_va,
+                                            1,
+                                            h_local as i32,
+                                            prefix_clamped as i32,
+                                            global_seq_kv as i32,
+                                            d as i32,
+                                            stride,
+                                            stride,
+                                            stride,
+                                            stride,
+                                            scale,
+                                            stream,
+                                        )?;
+                                    } else if use_cudnn_pref {
                                         cuda.ops().cudnn_sdpa_bf16(
                                             q_va,
                                             k_va,
@@ -1425,7 +1477,25 @@ impl Attention {
                                 )
                             }
                             UlyssesLocalPlan::Dense => {
-                                if use_cudnn_dense {
+                                if use_fp16acc_dense {
+                                    cuda.ops().flash_sdpa_bf16_fp16acc(
+                                        q_va,
+                                        k_va,
+                                        v_va,
+                                        out_va,
+                                        1,
+                                        h_local as i32,
+                                        global_seq_q as i32,
+                                        global_seq_kv as i32,
+                                        d as i32,
+                                        stride,
+                                        stride,
+                                        stride,
+                                        stride,
+                                        scale,
+                                        stream,
+                                    )
+                                } else if use_cudnn_dense {
                                     cuda.ops().cudnn_sdpa_bf16(
                                         q_va,
                                         k_va,
@@ -2062,6 +2132,12 @@ impl Attention {
                                     // with exact 16-bit lossless dense attention.
                                     if prefix_clamped > 0 {
                                         crate::v1::telemetry::inc_attn_prefix_exact();
+                                        let use_fp16acc_pref = should_use_fp16_accum_sdpa(
+                                            arch,
+                                            d,
+                                            policy.exact_backend,
+                                            cuda.ops().has_flash_sdpa_bf16_fp16acc(),
+                                        );
                                         let use_cudnn_pref = use_cudnn_for_dense_sdpa(
                                             policy.exact_backend,
                                             arch,
@@ -2072,7 +2148,25 @@ impl Attention {
                                         let k_va = cuda.resolve_va(&k_mha)?;
                                         let v_va = cuda.resolve_va(&v_mha)?;
                                         let out_va = cuda.resolve_va(&out_target)?;
-                                        if use_cudnn_pref {
+                                        if use_fp16acc_pref {
+                                            cuda.ops().flash_sdpa_bf16_fp16acc(
+                                                q_va,
+                                                k_va,
+                                                v_va,
+                                                out_va,
+                                                b as i32,
+                                                h_q as i32,
+                                                prefix_clamped as i32,
+                                                s_k as i32,
+                                                d as i32,
+                                                q_stride,
+                                                k_stride,
+                                                v_stride,
+                                                o_stride,
+                                                scale,
+                                                cuda.compute_stream(),
+                                            )?;
+                                        } else if use_cudnn_pref {
                                             cuda.ops().cudnn_sdpa_bf16(
                                                 q_va,
                                                 k_va,
@@ -2174,14 +2268,29 @@ impl Attention {
                         }
                         AttentionBackend::Auto
                         | AttentionBackend::Cudnn9
-                        | AttentionBackend::Fa2 => {}
+                        | AttentionBackend::Fa2
+                        | AttentionBackend::Fp16Accum => {}
                     }
                 }
 
                 if !dispatched_cat_b {
+                    let arch = ctx.engine().arch();
+                    let has_fp16acc = cuda.ops().has_flash_sdpa_bf16_fp16acc();
+                    if resolved_backend == AttentionBackend::Fp16Accum && d == 128 && !has_fp16acc {
+                        static WARN_MISSING_FP16ACC: Once = Once::new();
+                        handle_missing_attn_sidecar_symbol(
+                            resolved_backend,
+                            "strassen_flash_sdpa_bf16_fp16acc",
+                            arch,
+                            policy.explicit_backend,
+                            &WARN_MISSING_FP16ACC,
+                        )?;
+                    }
+                    let use_fp16acc =
+                        should_use_fp16_accum_sdpa(arch, d, resolved_backend, has_fp16acc);
                     let use_cudnn = use_cudnn_for_dense_sdpa(
                         resolved_backend,
-                        ctx.engine().arch(),
+                        arch,
                         d,
                         cuda.ops().cudnn_sdpa_available(),
                     );
@@ -2189,7 +2298,25 @@ impl Attention {
                     let k_va = cuda.resolve_va(&k_mha)?;
                     let v_va = cuda.resolve_va(&v_mha)?;
                     let out_va = cuda.resolve_va(&out_target)?;
-                    if use_cudnn {
+                    if use_fp16acc {
+                        cuda.ops().flash_sdpa_bf16_fp16acc(
+                            q_va,
+                            k_va,
+                            v_va,
+                            out_va,
+                            b as i32,
+                            h_q as i32,
+                            s_q as i32,
+                            s_k as i32,
+                            d as i32,
+                            q_stride,
+                            k_stride,
+                            v_stride,
+                            o_stride,
+                            scale,
+                            cuda.compute_stream(),
+                        )?;
+                    } else if use_cudnn {
                         cuda.ops().cudnn_sdpa_bf16(
                             q_va,
                             k_va,
@@ -2378,7 +2505,7 @@ fn resolve_row_bias_dims(
 }
 
 /// Centralized dense BF16 SDPA backend selection (`Cudnn9` vs `Fa2`), honoring explicit
-/// `--attention-kernel` pins (`Cudnn9` / `Fa2`) and falling back to the per-`SmArch`
+/// `--attention-kernel` pins (`Cudnn9` / `Fa2` / `Fp16Accum`) and falling back to the per-`SmArch`
 /// capability table ([`select_sdpa_backend`]) for `AttentionBackend::Auto`.
 #[cfg(feature = "cuda")]
 fn use_cudnn_for_dense_sdpa(
@@ -2389,9 +2516,34 @@ fn use_cudnn_for_dense_sdpa(
 ) -> bool {
     match backend {
         AttentionBackend::Cudnn9 => has_cudnn_sdpa,
-        AttentionBackend::Fa2 => false,
+        AttentionBackend::Fa2 | AttentionBackend::Fp16Accum => false,
         _ => select_sdpa_backend(arch, head_dim, has_cudnn_sdpa) == SdpaBackend::Cudnn9Flash,
     }
+}
+
+/// Centralized consumer GeForce FP16-accum SDPA selection (`sm_86`/`sm_89`/`sm_120`/`sm_121`,
+/// `head_dim == 128`, `AttentionBackend::Fp16Accum`, sidecar symbol present).
+///
+/// Strictly NEVER selected on datacenter architectures (`sm_80`, `sm_90`, `sm_100`, `sm_103`)
+/// where BF16 FP32-accum already runs at 100% full Tensor Core rate.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[inline]
+pub(crate) fn should_use_fp16_accum_sdpa(
+    arch: crate::kernels::SmArch,
+    head_dim: usize,
+    backend: AttentionBackend,
+    has_fp16acc_kernel: bool,
+) -> bool {
+    has_fp16acc_kernel
+        && head_dim == 128
+        && backend == AttentionBackend::Fp16Accum
+        && matches!(
+            arch,
+            crate::kernels::SmArch::Sm86
+                | crate::kernels::SmArch::Sm89
+                | crate::kernels::SmArch::Sm120
+                | crate::kernels::SmArch::Sm121
+        )
 }
 
 /// Whether CUDA GQA (`h_kv != h_q`) should attempt native cuDNN 9 Composite Flash SDPA directly

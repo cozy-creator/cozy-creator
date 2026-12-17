@@ -154,11 +154,13 @@ if [[ -n "${NVCC_EXTRA_FLAGS:-}" ]]; then
     # shellcheck disable=SC2206
     EXTRA_NVCC_ARR=(${NVCC_EXTRA_FLAGS})
     COMMON_FLAGS+=("${EXTRA_NVCC_ARR[@]}")
+    COMMON_CXX20_FLAGS+=("${EXTRA_NVCC_ARR[@]}")
     COMMON_A_FLAGS+=("${EXTRA_NVCC_ARR[@]}")
 fi
 if [[ "${CHECK_SPILLS}" == "1" ]]; then
     if [[ " ${NVCC_EXTRA_FLAGS:-} " != *" --ptxas-options=-v "* ]]; then
         COMMON_FLAGS+=("--ptxas-options=-v")
+        COMMON_CXX20_FLAGS+=("--ptxas-options=-v")
         COMMON_A_FLAGS+=("--ptxas-options=-v")
     fi
 fi
@@ -394,6 +396,15 @@ if [[ -d "${CSRC_DIR}/attn" ]]; then
             -o "${BUILD_TMP}/attn_tcgen05_sm100.o"
     fi
     OBJS+=("${BUILD_TMP}/attn_tcgen05_sm100.o")
+
+    if [[ -f "${CSRC_DIR}/attn/flash_sdpa_fp16acc.cu" ]]; then
+        echo "[strassen-kernels] compiling attn/flash_sdpa_fp16acc.cu for sm_${ARCH} (CUDA C++20 consumer GeForce FP16-accum Flash SDPA, exact IEEE fp32 — NO --use_fast_math)..."
+        run_nvcc "${COMMON_CXX20_FLAGS[@]}" \
+            -I"${CSRC_DIR}/attn" \
+            -c "${CSRC_DIR}/attn/flash_sdpa_fp16acc.cu" \
+            -o "${BUILD_TMP}/attn_flash_sdpa_fp16acc.o"
+        OBJS+=("${BUILD_TMP}/attn_flash_sdpa_fp16acc.o")
+    fi
 fi
 
 # Compile pure-CUDA upstream `Comfy-Org/comfy-kitchen` kernels (zero Python, zero PyTorch):
@@ -690,6 +701,7 @@ if [[ -d "${CSRC_DIR}/attn" ]] && command -v nm >/dev/null 2>&1; then
         strassen_attn_sol_workspace_bytes
         strassen_attn_int8_dense_bf16
         strassen_attn_sol_bf16
+        strassen_flash_sdpa_bf16_fp16acc
     )
     if [[ "${HAVE_COMFY_KITCHEN_NA3D}" == "1" ]]; then
         EXPECTED_SYMS+=(strassen_window_attention_na3d strassen_na3d)

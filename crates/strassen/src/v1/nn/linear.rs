@@ -14,9 +14,7 @@ use crate::v1::nn::norm::{LayerNorm, RMSNorm};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::v1::nn::ops::{cat, copy_into};
 use crate::v1::nn::ops::{contiguous, gelu_tanh, silu, situ, swiglu, swiglu_split};
-#[cfg(any(feature = "cuda", feature = "metal"))]
-use crate::v1::tensor::DType;
-use crate::v1::tensor::Tensor;
+use crate::v1::tensor::{DType, Tensor};
 #[cfg(feature = "cuda")]
 use crate::v1::weights::is_row_concatenable_lane;
 use crate::v1::weights::WeightTensor;
@@ -789,6 +787,162 @@ impl Linear {
         }
 
         self.forward_into(ctx, &prepared.x, out)
+    }
+
+    /// Returns `true` when this [`Linear`] executes on CUDA `QuantLane::Fp8Rowwise` with a shape
+    /// supported by `linear_fp8_prepared`, has a sidecar exporting `strassen_fused_blocks` (`cr-370`
+    /// FP8), and has NO active runtime LoRAs that require an unquantized BF16 input activation.
+    #[inline]
+    pub fn accepts_prequantized_fp8_only(&self, ctx: &StepCtx, rows: usize) -> bool {
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda()
+            && self.quantizable
+            && rows > 0
+            && self.in_features > 0
+            && self.in_features.is_multiple_of(16)
+            && self.in_features <= 32_768
+            && !self.has_active_loras(ctx.loras())
+        {
+            let arch = ctx.engine().arch();
+            if self.resolved_effective_lane(ctx.quant_policy(), arch) == Some(QuantLane::Fp8Rowwise)
+                && let Ok(cuda) = ctx.engine().cuda_inner()
+            {
+                return cuda.ops().has_fused_blocks()
+                    && select_fp8_gemm_family_for_shape(
+                        arch,
+                        cuda.ops().has_fp8_gemm(),
+                        rows,
+                        self.out_features,
+                    )
+                    .is_some()
+                    && self
+                        .resolve_weight_and_scale_vas_cuda(cuda, QuantLane::Fp8Rowwise)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|(_, ws)| ws.is_some());
+            }
+        }
+        let _ = (ctx, rows);
+        false
+    }
+
+    /// Execute `[..., in_features] -> [..., out_features]` directly from pre-quantized rowwise FP8
+    /// E4M3 activations `(q_act, act_scales)` (e.g. produced by
+    /// [`RMSNorm::forward_residual_adaln_fp8`]) without requiring an unquantized BF16 input buffer.
+    ///
+    /// Callers MUST gate with [`Self::accepts_prequantized_fp8_only`]: returns an error if active
+    /// runtime LoRAs are attached or if the linear is not executing on CUDA `Fp8Rowwise`.
+    pub fn forward_prequantized_fp8_into(
+        &self,
+        ctx: &StepCtx,
+        q_act: &Tensor,
+        act_scales: &Tensor,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        q_act.validate_live()?;
+        act_scales.validate_live()?;
+        out.validate_live()?;
+        if q_act.dtype() != DType::Fp8E4m3 {
+            return Err(Error::Config(format!(
+                "Linear {:?} forward_prequantized_fp8_into requires Fp8E4m3 q_act (got {})",
+                self.name(),
+                q_act.dtype()
+            )));
+        }
+        if act_scales.dtype() != DType::F32 {
+            return Err(Error::Config(format!(
+                "Linear {:?} forward_prequantized_fp8_into requires F32 act_scales (got {})",
+                self.name(),
+                act_scales.dtype()
+            )));
+        }
+        if !q_act.is_contiguous() || !act_scales.is_contiguous() || !out.is_contiguous() {
+            return Err(Error::Config(format!(
+                "Linear {:?} forward_prequantized_fp8_into requires contiguous q_act, act_scales, and out",
+                self.name()
+            )));
+        }
+        let expected_out = self.validated_out_shape(q_act, &LinearPrologue::None)?;
+        if out.shape() != expected_out.as_slice() {
+            return Err(Error::Config(format!(
+                "Linear {:?} forward_prequantized_fp8_into output shape mismatch: expected {:?}, got {:?}",
+                self.name(),
+                expected_out.as_slice(),
+                out.shape()
+            )));
+        }
+        let k = self.in_features;
+        let n = self.out_features;
+        let m = out.numel() / n;
+        if act_scales.numel() != m {
+            return Err(Error::Config(format!(
+                "Linear {:?} forward_prequantized_fp8_into act_scales numel {} != rows {m}",
+                self.name(),
+                act_scales.numel()
+            )));
+        }
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            if self.has_active_loras(ctx.loras()) {
+                return Err(Error::Unsupported(format!(
+                    "Linear {:?} forward_prequantized_fp8_into cannot apply runtime LoRAs without BF16 input; gate with accepts_prequantized_fp8_only",
+                    self.name()
+                )));
+            }
+            let cuda = ctx.engine().cuda_inner()?;
+            let arch = ctx.engine().arch();
+            if self.resolved_effective_lane(ctx.quant_policy(), arch) != Some(QuantLane::Fp8Rowwise)
+            {
+                return Err(Error::Unsupported(format!(
+                    "Linear {:?} forward_prequantized_fp8_into requires Fp8Rowwise lane",
+                    self.name()
+                )));
+            }
+            let Some((w_va, Some(ws_va))) =
+                self.resolve_weight_and_scale_vas_cuda(cuda, QuantLane::Fp8Rowwise)?
+            else {
+                return Err(Error::Unsupported(format!(
+                    "Linear {:?} forward_prequantized_fp8_into missing Fp8Rowwise weight/scale",
+                    self.name()
+                )));
+            };
+            let bias_view = match &self.bias {
+                Some(b) => Some(TensorView::new(
+                    cuda.resolve_va(b.as_tensor())?,
+                    b.dtype,
+                    vec![n],
+                )?),
+                None => None,
+            };
+            let out_view = TensorView::new(cuda.resolve_va(out)?, out.dtype(), vec![m, n])?;
+            let q_view = TensorView::new(cuda.resolve_va(q_act)?, DType::Fp8E4m3, vec![m, k])?;
+            let as_view = TensorView::new(cuda.resolve_va(act_scales)?, DType::F32, vec![m])?;
+            let w_view = TensorView::new(w_va, DType::Fp8E4m3, vec![n, k])?;
+            let ws_view = TensorView::new(ws_va, DType::F32, vec![n])?;
+            gpu_ops::linear_fp8_prepared(
+                cuda.cublas(),
+                cuda.ops(),
+                arch,
+                &q_view,
+                &as_view,
+                &w_view,
+                &ws_view,
+                bias_view.as_ref(),
+                &out_view,
+                ctx.engine().sm_count(),
+                DEFAULT_AUTO_GEMM_CONFIG,
+                cuda.cublas_workspace(),
+                cuda.compute_stream(),
+            )?;
+            return Ok(());
+        }
+
+        let _ = (k, m);
+        Err(Error::Unsupported(format!(
+            "Linear {:?} forward_prequantized_fp8_into requires CUDA",
+            self.name()
+        )))
     }
 
     /// Execute `[..., in_features] -> [..., out_features]` reusing a [`PreparedInt8Input`]
