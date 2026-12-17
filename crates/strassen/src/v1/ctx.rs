@@ -17,6 +17,8 @@ use crate::v1::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use crate::v1::engine::{
     Engine, ProcessGroup, VmmTelemetry, decode_bytes_to_f32, encode_f32_to_bytes,
 };
+#[cfg(feature = "cuda")]
+use crate::v1::graph::CaptureSegmentError;
 use crate::v1::graph::{ActiveCaptureState, EagerThunk, GraphSegment};
 use crate::v1::tensor::{DType, IntoShape, PersistentHandle, Tensor};
 use crate::{Error, Result};
@@ -740,6 +742,19 @@ impl StepCtx {
                 let cursor_now = self.scratch.cursor();
                 if st.segment_open {
                     st.segment_open = false;
+                    #[cfg(test)]
+                    if let Some((msg, recoverable)) = st.fail_no_graph_seg_for_test.take() {
+                        #[cfg(feature = "cuda")]
+                        if let Ok(cuda) = self.engine.cuda_inner() {
+                            cuda.abort_capture_segment(st.varena_guard.take());
+                        }
+                        self.capturing.store(false, Ordering::Release);
+                        st.failed = true;
+                        if recoverable && st.segments.is_empty() {
+                            st.recoverable_capture_err = Some(Error::Kernel(msg.clone()));
+                        }
+                        return Err(Error::Kernel(msg));
+                    }
                     #[cfg(feature = "cuda")]
                     if self.engine.is_cuda() {
                         let cuda = self.engine.cuda_inner()?;
@@ -752,10 +767,22 @@ impl StepCtx {
                         })?;
                         let guard = st.varena_guard.take();
                         let end_res = cuda.end_and_launch_capture_segment(slot, guard);
-                        if let Err(err) = end_res {
+                        if let Err(seg_err) = end_res {
                             self.capturing.store(false, Ordering::Release);
                             st.failed = true;
-                            return Err(err);
+                            match seg_err {
+                                CaptureSegmentError::RecoverableCapture(err)
+                                    if st.segments.is_empty() =>
+                                {
+                                    let msg = err.to_string();
+                                    st.recoverable_capture_err = Some(err);
+                                    return Err(Error::Kernel(msg));
+                                }
+                                CaptureSegmentError::RecoverableCapture(err)
+                                | CaptureSegmentError::Fatal(err) => {
+                                    return Err(err);
+                                }
+                            }
                         }
                         st.segments.push(GraphSegment::Graph(Some(slot)));
                         st.segment_cursors.push(cursor_now);
@@ -833,10 +860,10 @@ impl StepCtx {
                             st.current_slot = Some(next_slot);
                             st.segment_open = true;
                         }
-                        Err(err) => {
+                        Err(seg_err) => {
                             self.capturing.store(false, Ordering::Release);
                             st.failed = true;
-                            return Err(err);
+                            return Err(seg_err.into_error());
                         }
                     }
                 } else {

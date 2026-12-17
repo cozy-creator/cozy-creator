@@ -44,6 +44,8 @@ use crate::dist::gpu::UlyssesRankWorkspace;
 use crate::nccl_ffi::{NcclDataType, NcclWorld};
 #[cfg(feature = "cuda")]
 use crate::raw_weights::varena_bind::BoundBlockRegion;
+#[cfg(feature = "cuda")]
+use crate::v1::graph::CaptureSegmentError;
 #[cfg(feature = "metal")]
 use crate::metal_ffi::{MetalContext, map_metal_err};
 #[cfg(feature = "metal")]
@@ -3801,25 +3803,34 @@ impl CudaEngineInner {
     pub(crate) fn begin_capture_segment(
         &self,
         slot: usize,
-    ) -> Result<Option<varena::GlobalCaptureGuard>> {
+    ) -> std::result::Result<Option<varena::GlobalCaptureGuard>, CaptureSegmentError> {
         // Ensure any VMM conv scratch unmapped by `release_ephemeral_buffers()` between Warmup
         // and Capture is remapped at its preserved VA BEFORE entering stream capture.
-        self.ensure_conv_scratch_rematerialized()?;
+        self.ensure_conv_scratch_rematerialized()
+            .map_err(CaptureSegmentError::Fatal)?;
         let has_prior = {
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.block_graph(slot).is_some()
         };
         if has_prior {
-            self.sync_compute_stream()?;
+            self.sync_compute_stream()
+                .map_err(CaptureSegmentError::Fatal)?;
         }
-        let cap_guard = Some(varena::enter_capture(self.device).map_err(map_varena_err)?);
+        let cap_guard = Some(
+            varena::enter_capture(self.device)
+                .map_err(|e| CaptureSegmentError::Fatal(map_varena_err(e)))?,
+        );
         let res = {
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            rt.begin_stream_capture()
+            rt.begin_stream_capture_classified()
         };
-        if let Err(err) = res {
+        if let Err((err, recoverable)) = res {
             drop(cap_guard);
-            return Err(err);
+            return Err(if recoverable {
+                CaptureSegmentError::RecoverableCapture(err)
+            } else {
+                CaptureSegmentError::Fatal(err)
+            });
         }
         Ok(cap_guard)
     }
@@ -3831,16 +3842,24 @@ impl CudaEngineInner {
         &self,
         slot: usize,
         cap_guard: Option<varena::GlobalCaptureGuard>,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), CaptureSegmentError> {
         let end_res = {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            rt.end_and_store_block_graph(slot)
+            rt.end_and_store_block_graph_classified(slot)
         };
         drop(cap_guard);
-        end_res?;
-        let _replay_guard = varena::enter_replay(self.device).map_err(map_varena_err)?;
+        if let Err((err, recoverable)) = end_res {
+            return Err(if recoverable {
+                CaptureSegmentError::RecoverableCapture(err)
+            } else {
+                CaptureSegmentError::Fatal(err)
+            });
+        }
+        let _replay_guard = varena::enter_replay(self.device)
+            .map_err(|e| CaptureSegmentError::Fatal(map_varena_err(e)))?;
         let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         rt.launch_block_graph(slot)
+            .map_err(CaptureSegmentError::Fatal)
     }
 
     /// Abort an actively open capture segment (called strictly when `segment_open == true`)

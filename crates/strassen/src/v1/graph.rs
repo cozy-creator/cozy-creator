@@ -85,6 +85,30 @@ pub struct GraphStats {
     pub replays: u64,
     pub eager_runs: u64,
     pub invalidations: u64,
+    #[serde(default)]
+    pub capture_fallbacks: u64,
+}
+
+/// Classified failure from starting, ending, instantiating, or launching a CUDA graph capture
+/// segment.
+#[derive(Debug)]
+pub(crate) enum CaptureSegmentError {
+    /// `cuStreamBeginCapture_v2`, `cuStreamEndCapture`, or `cuGraphInstantiate*` failed with a
+    /// non-sticky driver error BEFORE any kernels in this segment executed on GPU.
+    #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+    RecoverableCapture(Error),
+    /// Fatal or post-execution error (sticky GPU fault, `cuGraphLaunch` failure, slot collision,
+    /// nested capture, scratch leak, or failure after an earlier `no_graph` segment already ran).
+    Fatal(Error),
+}
+
+impl CaptureSegmentError {
+    #[cfg(feature = "cuda")]
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            Self::RecoverableCapture(err) | Self::Fatal(err) => err,
+        }
+    }
 }
 
 /// Replayable eager closure recorded inside a [`StepCtx::no_graph`] breakable graph segment.
@@ -123,8 +147,13 @@ pub(crate) struct ActiveCaptureState {
     pub(crate) failed: bool,
     pub(crate) segments: Vec<GraphSegment>,
     pub(crate) segment_cursors: Vec<usize>,
+    pub(crate) recoverable_capture_err: Option<Error>,
     #[cfg(feature = "cuda")]
     pub(crate) varena_guard: Option<varena::GlobalCaptureGuard>,
+    #[cfg(test)]
+    pub(crate) fail_finish_for_test: Option<(String, bool)>,
+    #[cfg(test)]
+    pub(crate) fail_no_graph_seg_for_test: Option<(String, bool)>,
 }
 
 impl fmt::Debug for ActiveCaptureState {
@@ -194,13 +223,17 @@ struct CaptureGuard {
 }
 
 impl CaptureGuard {
+    #[cfg_attr(test, allow(clippy::too_many_arguments))]
     fn enter(
         ctx: &StepCtx,
         slot_namespace: u16,
         owner: Weak<()>,
         block_id: usize,
         phase_id: u16,
-    ) -> Result<Self> {
+        #[cfg(test)] fail_begin_for_test: Option<(String, bool)>,
+        #[cfg(test)] fail_finish_for_test: Option<(String, bool)>,
+        #[cfg(test)] fail_no_graph_seg_for_test: Option<(String, bool)>,
+    ) -> std::result::Result<Self, CaptureSegmentError> {
         let scratch = ctx.scratch().clone();
         let capturing = ctx.capturing_flag();
         let active_capture = ctx.active_capture_slot();
@@ -209,19 +242,33 @@ impl CaptureGuard {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return Err(Error::Schedule(
+            return Err(CaptureSegmentError::Fatal(Error::Schedule(
                 "nested StepGraph capture is forbidden; already capturing on this StepCtx".into(),
-            ));
+            )));
         }
         scratch.freeze();
 
+        #[cfg(test)]
+        if let Some((msg, recoverable)) = fail_begin_for_test {
+            capturing.store(false, Ordering::Release);
+            scratch.unfreeze();
+            return Err(if recoverable {
+                CaptureSegmentError::RecoverableCapture(Error::Kernel(msg))
+            } else {
+                CaptureSegmentError::Fatal(Error::Kernel(msg))
+            });
+        }
+
         #[cfg(feature = "cuda")]
         let (current_slot, varena_guard) = if engine.is_cuda() {
-            let begin_res = engine.cuda_inner().and_then(|cuda| {
-                let slot = cuda.graph_slot_for((slot_namespace, block_id, phase_id, 0), &owner)?;
+            let begin_res = (|| -> std::result::Result<_, CaptureSegmentError> {
+                let cuda = engine.cuda_inner().map_err(CaptureSegmentError::Fatal)?;
+                let slot = cuda
+                    .graph_slot_for((slot_namespace, block_id, phase_id, 0), &owner)
+                    .map_err(CaptureSegmentError::Fatal)?;
                 let guard = cuda.begin_capture_segment(slot)?;
                 Ok((slot, guard))
-            });
+            })();
             match begin_res {
                 Ok((slot, guard)) => (Some(slot), guard),
                 Err(err) => {
@@ -249,8 +296,13 @@ impl CaptureGuard {
                 failed: false,
                 segments: Vec::new(),
                 segment_cursors: Vec::new(),
+                recoverable_capture_err: None,
                 #[cfg(feature = "cuda")]
                 varena_guard,
+                #[cfg(test)]
+                fail_finish_for_test,
+                #[cfg(test)]
+                fail_no_graph_seg_for_test,
             });
         }
 
@@ -263,11 +315,44 @@ impl CaptureGuard {
         })
     }
 
+    /// Unwind capture state after `record(ctx)` returned an error, returning
+    /// `Some(capture_err)` ONLY when capture/instantiation failed on Segment 0 before ANY GPU
+    /// work in the block executed and the scratch cursor fully rewound to `cursor_start`.
+    fn abort_and_take_recoverable_fallback(
+        mut self,
+        cursor_start: usize,
+        cursor_after_err: usize,
+    ) -> Option<Error> {
+        let state = {
+            let mut slot = self.active_capture.lock().unwrap_or_else(|e| e.into_inner());
+            slot.take()
+        };
+        let mut fallback = None;
+        if let Some(mut st) = state {
+            if st.segment_open {
+                st.segment_open = false;
+                #[cfg(feature = "cuda")]
+                if let Ok(cuda) = self.engine.cuda_inner() {
+                    cuda.abort_capture_segment(st.varena_guard.take());
+                }
+            }
+            #[cfg(feature = "cuda")]
+            drop(st.varena_guard.take());
+            if st.segments.is_empty() && cursor_after_err == cursor_start {
+                fallback = st.recoverable_capture_err.take();
+            }
+        }
+        self.finished = true;
+        self.capturing.store(false, Ordering::Release);
+        self.scratch.unfreeze();
+        fallback
+    }
+
     fn finish(
         mut self,
         cursor_start: usize,
         cursor_end: usize,
-    ) -> Result<(Vec<GraphSegment>, Vec<usize>)> {
+    ) -> std::result::Result<(Vec<GraphSegment>, Vec<usize>), CaptureSegmentError> {
         let state = {
             let mut slot = self.active_capture.lock().unwrap_or_else(|e| e.into_inner());
             slot.take()
@@ -276,9 +361,9 @@ impl CaptureGuard {
             self.finished = true;
             self.capturing.store(false, Ordering::Release);
             self.scratch.unfreeze();
-            return Err(Error::Schedule(
+            return Err(CaptureSegmentError::Fatal(Error::Schedule(
                 "StepGraph internal error: missing active capture state on finish".into(),
-            ));
+            )));
         };
 
         if st.failed {
@@ -292,10 +377,10 @@ impl CaptureGuard {
             self.finished = true;
             self.capturing.store(false, Ordering::Release);
             self.scratch.unfreeze();
-            return Err(Error::Schedule(format!(
+            return Err(CaptureSegmentError::Fatal(Error::Schedule(format!(
                 "StepGraph capture for block {} phase {} aborted after a failing no_graph segment",
                 st.block_id, st.phase_id
-            )));
+            ))));
         }
 
         if cursor_end != cursor_start {
@@ -309,35 +394,70 @@ impl CaptureGuard {
             self.finished = true;
             self.capturing.store(false, Ordering::Release);
             self.scratch.unfreeze();
-            return Err(Error::Schedule(format!(
+            return Err(CaptureSegmentError::Fatal(Error::Schedule(format!(
                 "StepGraph capture for block {} phase {} left scratch cursor at {cursor_end} B != start {cursor_start} B (wrap block intermediates in ctx.scope)",
                 st.block_id, st.phase_id
-            )));
+            ))));
         }
 
         if st.segment_open {
             st.segment_open = false;
+            #[cfg_attr(not(any(feature = "cuda", test)), allow(unused_variables))]
+            let had_prior_segments = !st.segments.is_empty();
+            #[cfg(test)]
+            if let Some((msg, recoverable)) = st.fail_finish_for_test.take() {
+                #[cfg(feature = "cuda")]
+                if let Ok(cuda) = self.engine.cuda_inner() {
+                    cuda.abort_capture_segment(st.varena_guard.take());
+                }
+                self.finished = true;
+                self.capturing.store(false, Ordering::Release);
+                self.scratch.unfreeze();
+                return Err(if recoverable && !had_prior_segments {
+                    CaptureSegmentError::RecoverableCapture(Error::Kernel(msg))
+                } else {
+                    CaptureSegmentError::Fatal(Error::Kernel(msg))
+                });
+            }
             #[cfg(feature = "cuda")]
             if self.engine.is_cuda() {
-                let cuda = self.engine.cuda_inner()?;
+                let cuda = match self.engine.cuda_inner() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        drop(st.varena_guard.take());
+                        self.finished = true;
+                        self.capturing.store(false, Ordering::Release);
+                        self.scratch.unfreeze();
+                        return Err(CaptureSegmentError::Fatal(e));
+                    }
+                };
                 let guard = st.varena_guard.take();
                 let Some(slot_idx) = st.current_slot.take() else {
                     cuda.abort_capture_segment(guard);
                     self.finished = true;
                     self.capturing.store(false, Ordering::Release);
                     self.scratch.unfreeze();
-                    return Err(Error::Schedule(
+                    return Err(CaptureSegmentError::Fatal(Error::Schedule(
                         "StepGraph internal error: missing active CUDA slot on finish".into(),
-                    ));
+                    )));
                 };
                 let res = cuda.end_and_launch_capture_segment(slot_idx, guard);
                 self.finished = true;
                 self.capturing.store(false, Ordering::Release);
                 self.scratch.unfreeze();
-                res?;
-                st.segments.push(GraphSegment::Graph(Some(slot_idx)));
-                st.segment_cursors.push(cursor_end);
-                return Ok((st.segments, st.segment_cursors));
+                match res {
+                    Ok(()) => {
+                        st.segments.push(GraphSegment::Graph(Some(slot_idx)));
+                        st.segment_cursors.push(cursor_end);
+                        return Ok((st.segments, st.segment_cursors));
+                    }
+                    Err(CaptureSegmentError::RecoverableCapture(err)) if !had_prior_segments => {
+                        return Err(CaptureSegmentError::RecoverableCapture(err));
+                    }
+                    Err(seg_err) => {
+                        return Err(CaptureSegmentError::Fatal(seg_err.into_error()));
+                    }
+                }
             }
             st.current_slot = None;
             st.segments.push(GraphSegment::Graph(None));
@@ -386,6 +506,12 @@ pub struct StepGraph {
     owner: Arc<()>,
     entries: HashMap<(usize, u16), GraphEntry>,
     stats: GraphStats,
+    #[cfg(test)]
+    fail_next_begin_capture_for_test: Option<(String, bool)>,
+    #[cfg(test)]
+    fail_next_capture_finish_for_test: Option<(String, bool)>,
+    #[cfg(test)]
+    fail_next_no_graph_seg_for_test: Option<(String, bool)>,
 }
 
 impl Default for StepGraph {
@@ -410,6 +536,12 @@ impl StepGraph {
             owner: Arc::new(()),
             entries: HashMap::new(),
             stats: GraphStats::default(),
+            #[cfg(test)]
+            fail_next_begin_capture_for_test: None,
+            #[cfg(test)]
+            fail_next_capture_finish_for_test: None,
+            #[cfg(test)]
+            fail_next_no_graph_seg_for_test: None,
         }
     }
 
@@ -490,13 +622,42 @@ impl StepGraph {
         self.stats.invalidations += removed as u64;
     }
 
+    fn fallback_to_eager_after_capture_failure(
+        &mut self,
+        ctx: &mut StepCtx,
+        key: GraphKey,
+        stage: &'static str,
+        err: &Error,
+        record: &mut impl FnMut(&mut StepCtx) -> Result<()>,
+    ) -> Result<GraphRunOutcome> {
+        tracing::warn!(
+            block_id = key.block_id,
+            phase_id = key.phase_id,
+            slot_namespace = self.slot_namespace,
+            geometry_hash = key.geometry_hash,
+            stage,
+            error = %err,
+            "StepGraph CUDA capture/instantiation failed before block execution; \
+             disabling CUDA graphs for this StepGraph and falling back to eager execution"
+        );
+        self.enabled = false;
+        self.invalidate_all();
+        self.stats.capture_fallbacks += 1;
+        record(ctx)?;
+        self.stats.eager_runs += 1;
+        Ok(GraphRunOutcome::Eager)
+    }
+
     /// Execute one block/phase under the `Warmup -> Captured -> Replayed` state machine.
     ///
     /// - When disabled, runs `record(ctx)` eagerly.
     /// - On first call for `(block_id, phase_id, geometry_hash)`, warms up eagerly (allowing
     ///   one-time scratch slab sizing).
     /// - On second call for the same geometry, enables capture mode (`ctx.is_capturing() == true`,
-    ///   frozen scratch slab), rejecting any host transfers or dynamic slab growth.
+    ///   frozen scratch slab), rejecting any host transfers or dynamic slab growth. If CUDA stream
+    ///   capture or graph instantiation fails with a non-sticky driver error before any GPU work
+    ///   in the block has executed, logs a detailed warning, disables graphs on this `StepGraph`,
+    ///   and executes `record(ctx)` eagerly so generation never crashes.
     /// - On third and subsequent calls for the same geometry, validates deterministic scratch
     ///   cursor alignment and replays directly without re-recording `record`.
     /// - If `geometry_hash` changes, automatically invalidates the stale entry and re-warms.
@@ -504,7 +665,7 @@ impl StepGraph {
         &mut self,
         ctx: &mut StepCtx,
         key: GraphKey,
-        record: impl FnOnce(&mut StepCtx) -> Result<()>,
+        mut record: impl FnMut(&mut StepCtx) -> Result<()>,
     ) -> Result<GraphRunOutcome> {
         ctx.check_cancelled()?;
         ctx.ensure_scratch_slab_materialized()?;
@@ -524,7 +685,8 @@ impl StepGraph {
             self.stats.invalidations += 1;
         }
 
-        match self.entries.get_mut(&slot) {
+        let state = self.entries.get(&slot).map(|e| e.state);
+        match state {
             None => {
                 // Step 0: Warmup eagerly (unfrozen scratch may grow once to high-water mark).
                 let cursor_start = ctx.scratch().cursor();
@@ -547,22 +709,78 @@ impl StepGraph {
                 self.stats.warmups += 1;
                 Ok(GraphRunOutcome::Warmup)
             }
-            Some(entry) if entry.state == GraphState::WarmedUp => {
+            Some(GraphState::WarmedUp) => {
                 // Step 1: Capture under strict capture-mode guards (+ live segmented `CUgraphExec`
                 // + `varena::enter_capture` when backed by a live CUDA `Engine`).
                 // Supports breakable CUDA graphs via `ctx.no_graph(...)`!
                 let cursor_start = ctx.scratch().cursor();
-                let guard = CaptureGuard::enter(
+                #[cfg(test)]
+                let fail_begin_for_test = self.fail_next_begin_capture_for_test.take();
+                #[cfg(test)]
+                let fail_finish_for_test = self.fail_next_capture_finish_for_test.take();
+                #[cfg(test)]
+                let fail_no_graph_seg_for_test = self.fail_next_no_graph_seg_for_test.take();
+                let guard = match CaptureGuard::enter(
                     ctx,
                     self.slot_namespace,
                     Arc::downgrade(&self.owner),
                     key.block_id,
                     key.phase_id,
-                )?;
-                record(ctx)?;
+                    #[cfg(test)]
+                    fail_begin_for_test,
+                    #[cfg(test)]
+                    fail_finish_for_test,
+                    #[cfg(test)]
+                    fail_no_graph_seg_for_test,
+                ) {
+                    Ok(g) => g,
+                    Err(CaptureSegmentError::RecoverableCapture(err)) => {
+                        return self.fallback_to_eager_after_capture_failure(
+                            ctx,
+                            key,
+                            "begin_capture",
+                            &err,
+                            &mut record,
+                        );
+                    }
+                    Err(CaptureSegmentError::Fatal(err)) => return Err(err),
+                };
+
+                if let Err(rec_err) = record(ctx) {
+                    let cursor_after_err = ctx.scratch().cursor();
+                    if let Some(cap_err) =
+                        guard.abort_and_take_recoverable_fallback(cursor_start, cursor_after_err)
+                    {
+                        return self.fallback_to_eager_after_capture_failure(
+                            ctx,
+                            key,
+                            "no_graph_segment_0",
+                            &cap_err,
+                            &mut record,
+                        );
+                    }
+                    return Err(rec_err);
+                }
+
                 let cursor_end = ctx.scratch().cursor();
-                let (segments, segment_cursors) = guard.finish(cursor_start, cursor_end)?;
+                let (segments, segment_cursors) = match guard.finish(cursor_start, cursor_end) {
+                    Ok(res) => res,
+                    Err(CaptureSegmentError::RecoverableCapture(err)) => {
+                        return self.fallback_to_eager_after_capture_failure(
+                            ctx,
+                            key,
+                            "end_or_instantiate",
+                            &err,
+                            &mut record,
+                        );
+                    }
+                    Err(CaptureSegmentError::Fatal(err)) => return Err(err),
+                };
                 let post_scratch_gen = ctx.engine().graph_scratch_generation();
+                let entry = self
+                    .entries
+                    .get_mut(&slot)
+                    .expect("warmed-up StepGraph entry present after capture");
                 if post_scratch_gen != current_scratch_gen {
                     // An eager break (e.g. `ctx.no_graph(...)`) reallocated scratch mid-capture,
                     // so earlier captured segments may have baked now-freed VAs. Stay WarmedUp and
@@ -587,9 +805,13 @@ impl StepGraph {
                 ctx.record_graph_capture();
                 Ok(GraphRunOutcome::Captured)
             }
-            Some(entry) => {
+            Some(GraphState::Captured) => {
                 // Step 2+: Replay directly (graph segments + interleaved eager thunks in exact order);
                 // verify deterministic scratch cursor alignment!
+                let entry = self
+                    .entries
+                    .get_mut(&slot)
+                    .expect("captured StepGraph entry present on replay");
                 let cursor_now = ctx.scratch().cursor();
                 if cursor_now != entry.cursor_start {
                     return Err(Error::Schedule(format!(
@@ -1601,5 +1823,264 @@ mod tests {
         assert_eq!(out_replay, GraphRunOutcome::Replayed);
         assert_eq!(graph.stats().invalidations, 0);
         assert_eq!(graph.stats().replays, 1);
+    }
+
+    #[test]
+    fn step_graph_capture_instantiate_failure_falls_back_to_eager_without_double_execution() {
+        let mut ctx = StepCtx::new(64 * 1024);
+        let mut graph = StepGraph::new(true);
+        let key0 = GraphKey::new(0, 0, geometry_hash(&[1, 16448, 3072]));
+        let key1 = GraphKey::new(1, 0, geometry_hash(&[1, 16448, 3072]));
+
+        // Track host-side capture recording calls vs real non-capturing GPU executions.
+        // On CUDA, stream capture records kernels without executing them on GPU; only
+        // non-capturing calls (or `cuGraphLaunch`) mutate GPU state.
+        let mut capture_records = 0usize;
+        let mut executed_on_gpu = 0usize;
+
+        // Step 0: Warmup both blocks eagerly.
+        ctx.begin_step();
+        for key in [key0, key1] {
+            let o = graph
+                .run(&mut ctx, key, |c| {
+                    assert!(!c.is_capturing());
+                    executed_on_gpu += 1;
+                    c.scope(|s| {
+                        let _t = s.alloc([64, 64], DType::Bf16)?;
+                        Ok(())
+                    })
+                })
+                .unwrap();
+            assert_eq!(o, GraphRunOutcome::Warmup);
+        }
+        assert_eq!(executed_on_gpu, 2);
+
+        // Step 1: Inject a recoverable `cuGraphInstantiateWithParams` failure on block 0.
+        graph.fail_next_capture_finish_for_test = Some((
+            "cuGraphInstantiateWithParams failed: CUDA_ERROR_INVALID_VALUE (CUresult 1)".into(),
+            true,
+        ));
+        ctx.begin_step();
+        let o_b0 = graph
+            .run(&mut ctx, key0, |c| {
+                if c.is_capturing() {
+                    capture_records += 1;
+                } else {
+                    executed_on_gpu += 1;
+                }
+                c.scope(|s| {
+                    let _t = s.alloc([64, 64], DType::Bf16)?;
+                    Ok(())
+                })
+            })
+            .expect("recoverable instantiation failure must fall back to eager cleanly");
+        assert_eq!(o_b0, GraphRunOutcome::Eager);
+        assert_eq!(capture_records, 1);
+        assert_eq!(
+            executed_on_gpu, 3,
+            "block 0 must execute eagerly exactly once after unlaunched capture failure"
+        );
+        assert!(!graph.is_enabled(), "StepGraph must disable itself after fallback");
+        assert_eq!(graph.entry_count(), 0);
+        assert!(!ctx.is_capturing());
+        assert!(!ctx.scratch().is_frozen());
+        assert_eq!(ctx.scratch().cursor(), 0);
+        assert_eq!(graph.stats().capture_fallbacks, 1);
+        assert_eq!(graph.stats().eager_runs, 1);
+        assert_eq!(graph.stats().captures, 0);
+
+        // Block 1 and subsequent steps run eagerly without re-attempting capture.
+        let o_b1 = graph
+            .run(&mut ctx, key1, |c| {
+                assert!(!c.is_capturing());
+                executed_on_gpu += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(o_b1, GraphRunOutcome::Eager);
+        assert_eq!(executed_on_gpu, 4);
+        assert_eq!(graph.stats().capture_fallbacks, 1);
+        assert_eq!(graph.stats().eager_runs, 2);
+    }
+
+    #[test]
+    fn step_graph_no_graph_segment_0_fallback_safe_and_segment_1_refuses_double_exec() {
+        let mut ctx = StepCtx::new(64 * 1024);
+
+        // Case A: Segment 0 fails instantiation when entering `no_graph` (BEFORE Segment 0
+        // launched and BEFORE the eager thunk ran). Fallback must run the whole block eagerly
+        // so the eager thunk executes EXACTLY ONCE.
+        let mut graph_a = StepGraph::new(true);
+        let key_a = GraphKey::new(0, 0, geometry_hash(&[2, 4096, 3072]));
+        let eager_runs_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        ctx.begin_step();
+        let ea = Arc::clone(&eager_runs_a);
+        assert_eq!(
+            graph_a
+                .run(&mut ctx, key_a, |c| {
+                    let ea_in = Arc::clone(&ea);
+                    c.scope_mut(|s| {
+                        let _pre = s.alloc([16, 16], DType::Bf16)?;
+                        s.no_graph(move |_ec| {
+                            ea_in.fetch_add(1, Ordering::AcqRel);
+                            Ok(())
+                        })?;
+                        let _post = s.alloc([16, 16], DType::Bf16)?;
+                        Ok(())
+                    })
+                })
+                .unwrap(),
+            GraphRunOutcome::Warmup
+        );
+        assert_eq!(eager_runs_a.load(Ordering::Acquire), 1);
+
+        graph_a.fail_next_no_graph_seg_for_test = Some((
+            "cuGraphInstantiateWithParams failed: CUDA_ERROR_INVALID_VALUE (CUresult 1)".into(),
+            true,
+        ));
+        ctx.begin_step();
+        let ea = Arc::clone(&eager_runs_a);
+        let out_a = graph_a
+            .run(&mut ctx, key_a, |c| {
+                let ea_in = Arc::clone(&ea);
+                c.scope_mut(|s| {
+                    let _pre = s.alloc([16, 16], DType::Bf16)?;
+                    s.no_graph(move |_ec| {
+                        ea_in.fetch_add(1, Ordering::AcqRel);
+                        Ok(())
+                    })?;
+                    let _post = s.alloc([16, 16], DType::Bf16)?;
+                    Ok(())
+                })
+            })
+            .expect("Segment 0 failure before no_graph thunk must fall back cleanly");
+        assert_eq!(out_a, GraphRunOutcome::Eager);
+        assert_eq!(
+            eager_runs_a.load(Ordering::Acquire),
+            2,
+            "eager thunk must run exactly once on Step 1 fallback (never zero, never twice)"
+        );
+        assert!(!graph_a.is_enabled());
+        assert_eq!(graph_a.stats().capture_fallbacks, 1);
+        assert!(!ctx.is_capturing());
+        assert!(!ctx.scratch().is_frozen());
+        assert_eq!(ctx.no_graph_depth(), 0);
+        assert_eq!(ctx.scratch().cursor(), 0);
+
+        // Case B: Segment 0 + `no_graph` eager thunk ALREADY executed on GPU, then Segment 1
+        // fails instantiation at `finish`. MUST NOT re-run `record` (would double-execute
+        // Segment 0 and any NCCL collective)!
+        let mut graph_b = StepGraph::new(true);
+        let key_b = GraphKey::new(1, 0, geometry_hash(&[2, 4096, 3072]));
+        let eager_runs_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        ctx.begin_step();
+        let eb = Arc::clone(&eager_runs_b);
+        assert_eq!(
+            graph_b
+                .run(&mut ctx, key_b, |c| {
+                    let eb_in = Arc::clone(&eb);
+                    c.scope_mut(|s| {
+                        let _pre = s.alloc([16, 16], DType::Bf16)?;
+                        s.no_graph(move |_ec| {
+                            eb_in.fetch_add(1, Ordering::AcqRel);
+                            Ok(())
+                        })?;
+                        let _post = s.alloc([16, 16], DType::Bf16)?;
+                        Ok(())
+                    })
+                })
+                .unwrap(),
+            GraphRunOutcome::Warmup
+        );
+        assert_eq!(eager_runs_b.load(Ordering::Acquire), 1);
+
+        graph_b.fail_next_capture_finish_for_test = Some((
+            "cuGraphInstantiateWithParams failed on Segment 1".into(),
+            true,
+        ));
+        ctx.begin_step();
+        let eb = Arc::clone(&eager_runs_b);
+        let err_b = graph_b
+            .run(&mut ctx, key_b, |c| {
+                let eb_in = Arc::clone(&eb);
+                c.scope_mut(|s| {
+                    let _pre = s.alloc([16, 16], DType::Bf16)?;
+                    s.no_graph(move |_ec| {
+                        eb_in.fetch_add(1, Ordering::AcqRel);
+                        Ok(())
+                    })?;
+                    let _post = s.alloc([16, 16], DType::Bf16)?;
+                    Ok(())
+                })
+            })
+            .expect_err("Segment 1 failure after executed no_graph thunk must NOT double-execute");
+        assert!(err_b.to_string().contains("Segment 1"), "{err_b}");
+        assert_eq!(
+            eager_runs_b.load(Ordering::Acquire),
+            2,
+            "eager thunk must not be re-executed after already running on Step 1"
+        );
+        assert_eq!(graph_b.stats().capture_fallbacks, 0);
+        assert!(!ctx.is_capturing());
+        assert!(!ctx.scratch().is_frozen());
+        assert_eq!(ctx.no_graph_depth(), 0);
+        assert_eq!(ctx.scratch().cursor(), 0);
+    }
+
+    #[test]
+    fn step_graph_sticky_capture_error_never_swallowed_and_begin_capture_falls_back() {
+        let mut ctx = StepCtx::new(64 * 1024);
+
+        // 1. Sticky (non-recoverable) CUDA fault during capture finish MUST propagate loudly!
+        let mut graph_sticky = StepGraph::new(true);
+        let key_s = GraphKey::new(0, 0, geometry_hash(&[1, 128]));
+        ctx.begin_step();
+        graph_sticky.run(&mut ctx, key_s, |_| Ok(())).unwrap();
+
+        graph_sticky.fail_next_capture_finish_for_test = Some((
+            "cuGraphInstantiateWithParams failed: CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)".into(),
+            false,
+        ));
+        let mut calls = 0usize;
+        ctx.begin_step();
+        let err = graph_sticky
+            .run(&mut ctx, key_s, |_| {
+                calls += 1;
+                Ok(())
+            })
+            .expect_err("sticky CUDA fault must not be swallowed by eager fallback");
+        assert!(err.to_string().contains("CUDA_ERROR_ILLEGAL_ADDRESS"), "{err}");
+        assert_eq!(calls, 1, "record must not be replayed after sticky GPU fault");
+        assert_eq!(graph_sticky.stats().capture_fallbacks, 0);
+        assert!(!ctx.is_capturing());
+        assert!(!ctx.scratch().is_frozen());
+
+        // 2. Recoverable `cuStreamBeginCapture_v2` failure disables graphs and runs eagerly once.
+        let mut graph_begin = StepGraph::new(true);
+        let key_b = GraphKey::new(1, 0, geometry_hash(&[1, 128]));
+        ctx.begin_step();
+        graph_begin.run(&mut ctx, key_b, |_| Ok(())).unwrap();
+
+        graph_begin.fail_next_begin_capture_for_test = Some((
+            "cuStreamBeginCapture_v2 failed: CUDA_ERROR_NOT_SUPPORTED (CUresult 801)".into(),
+            true,
+        ));
+        let mut eager_calls = 0usize;
+        ctx.begin_step();
+        let out = graph_begin
+            .run(&mut ctx, key_b, |c| {
+                assert!(!c.is_capturing());
+                assert!(!c.scratch().is_frozen());
+                eager_calls += 1;
+                Ok(())
+            })
+            .expect("recoverable begin_capture failure must fall back cleanly to eager");
+        assert_eq!(out, GraphRunOutcome::Eager);
+        assert_eq!(eager_calls, 1);
+        assert!(!graph_begin.is_enabled());
+        assert_eq!(graph_begin.stats().capture_fallbacks, 1);
+        assert_eq!(graph_begin.stats().eager_runs, 1);
     }
 }

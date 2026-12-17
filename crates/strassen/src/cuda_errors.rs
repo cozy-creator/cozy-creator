@@ -95,6 +95,26 @@ pub const fn describe_cu_result(code: i32) -> Option<(&'static str, &'static str
             "CUDA_ERROR_STREAM_CAPTURE_INVALIDATED",
             "CUDA graph capture was invalidated by an earlier error",
         )),
+        902 => Some((
+            "CUDA_ERROR_STREAM_CAPTURE_MERGE",
+            "operation would merge two independent CUDA stream capture sequences",
+        )),
+        903 => Some((
+            "CUDA_ERROR_STREAM_CAPTURE_UNMATCHED",
+            "CUDA stream capture was not initiated on this stream",
+        )),
+        904 => Some((
+            "CUDA_ERROR_STREAM_CAPTURE_UNJOINED",
+            "CUDA stream capture contains an unjoined fork on another stream",
+        )),
+        905 => Some((
+            "CUDA_ERROR_STREAM_CAPTURE_ISOLATION",
+            "operation would create an illegal dependency across CUDA stream capture boundaries",
+        )),
+        906 => Some((
+            "CUDA_ERROR_STREAM_CAPTURE_IMPLICIT",
+            "disallowed implicit dependency on legacy/default stream during CUDA graph capture",
+        )),
         999 => Some(("CUDA_ERROR_UNKNOWN", "unknown CUDA driver error")),
         _ => None,
     }
@@ -176,6 +196,45 @@ pub const fn is_sticky_cu_result(code: i32) -> bool {
         code,
         214 | 700 | 702 | 709 | 710 | 714 | 715 | 716 | 717 | 718 | 719 | 999
     )
+}
+
+/// Translate a CUDA 12+ `CUgraphInstantiateResult` enum value from
+/// `CUDA_GRAPH_INSTANTIATE_PARAMS::result_out` into its symbolic NVIDIA `cuda.h` name.
+pub const fn describe_cu_graph_instantiate_result(code: i32) -> Option<&'static str> {
+    match code {
+        0 => Some("CUDA_GRAPH_INSTANTIATE_SUCCESS"),
+        1 => Some("CUDA_GRAPH_INSTANTIATE_ERROR"),
+        2 => Some("CUDA_GRAPH_INSTANTIATE_INVALID_STRUCTURE"),
+        3 => Some("CUDA_GRAPH_INSTANTIATE_NODE_OPERATION_NOT_SUPPORTED"),
+        4 => Some("CUDA_GRAPH_INSTANTIATE_MULTIPLE_CTXS_NOT_SUPPORTED"),
+        5 => Some("CUDA_GRAPH_INSTANTIATE_CONDITIONAL_HANDLE_UNUSED"),
+        _ => None,
+    }
+}
+
+/// Translate a CUDA Driver API `CUgraphNodeType` enum value (returned by `cuGraphNodeGetType`)
+/// into its symbolic NVIDIA `cuda.h` name.
+pub const fn describe_cu_graph_node_type(code: i32) -> Option<&'static str> {
+    match code {
+        0 => Some("CU_GRAPH_NODE_TYPE_KERNEL"),
+        1 => Some("CU_GRAPH_NODE_TYPE_MEMCPY"),
+        2 => Some("CU_GRAPH_NODE_TYPE_MEMSET"),
+        3 => Some("CU_GRAPH_NODE_TYPE_HOST"),
+        4 => Some("CU_GRAPH_NODE_TYPE_GRAPH"),
+        5 => Some("CU_GRAPH_NODE_TYPE_EMPTY"),
+        6 => Some("CU_GRAPH_NODE_TYPE_WAIT_EVENT"),
+        7 => Some("CU_GRAPH_NODE_TYPE_EVENT_RECORD"),
+        8 => Some("CU_GRAPH_NODE_TYPE_EXT_SEMAS_SIGNAL"),
+        9 => Some("CU_GRAPH_NODE_TYPE_EXT_SEMAS_WAIT"),
+        10 => Some("CU_GRAPH_NODE_TYPE_MEM_ALLOC"),
+        11 => Some("CU_GRAPH_NODE_TYPE_MEM_FREE"),
+        12 => Some("CU_GRAPH_NODE_TYPE_BATCH_MEM_OP"),
+        13 => Some("CU_GRAPH_NODE_TYPE_CONDITIONAL"),
+        14 => Some("CU_GRAPH_NODE_TYPE_MEMCPY_BATCH"),
+        17 => Some("CU_GRAPH_NODE_TYPE_EXTERNAL_ENGINE"),
+        18 => Some("CU_GRAPH_NODE_TYPE_FABRIC_CPY_BATCH"),
+        _ => None,
+    }
 }
 
 /// Format a byte count into a human-readable string (e.g., `1.50 GiB`, `256.0 MiB`).
@@ -279,11 +338,55 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing description for sticky CUresult {code}"));
             assert!(name.starts_with("CUDA_ERROR_"), "{name}");
         }
-        for code in [0, 1, 2, 3, 100, 101, 200, 201, 209, 301, 500, 600, 701, 800, 801, 901] {
+        for code in [
+            0, 1, 2, 3, 100, 101, 200, 201, 209, 301, 500, 600, 701, 800, 801, 900, 901, 902, 903,
+            904, 905, 906,
+        ] {
             assert!(
                 !is_sticky_cu_result(code),
                 "CUresult {code} must NOT be sticky"
             );
+        }
+    }
+
+    #[test]
+    fn graph_instantiate_result_and_node_type_descriptions_match_cuda_h() {
+        assert_eq!(
+            describe_cu_graph_instantiate_result(0),
+            Some("CUDA_GRAPH_INSTANTIATE_SUCCESS")
+        );
+        assert_eq!(
+            describe_cu_graph_instantiate_result(2),
+            Some("CUDA_GRAPH_INSTANTIATE_INVALID_STRUCTURE")
+        );
+        assert_eq!(
+            describe_cu_graph_instantiate_result(3),
+            Some("CUDA_GRAPH_INSTANTIATE_NODE_OPERATION_NOT_SUPPORTED")
+        );
+        assert_eq!(
+            describe_cu_graph_instantiate_result(4),
+            Some("CUDA_GRAPH_INSTANTIATE_MULTIPLE_CTXS_NOT_SUPPORTED")
+        );
+        assert_eq!(
+            describe_cu_graph_instantiate_result(5),
+            Some("CUDA_GRAPH_INSTANTIATE_CONDITIONAL_HANDLE_UNUSED")
+        );
+        assert_eq!(describe_cu_graph_instantiate_result(99), None);
+
+        assert_eq!(describe_cu_graph_node_type(0), Some("CU_GRAPH_NODE_TYPE_KERNEL"));
+        assert_eq!(describe_cu_graph_node_type(1), Some("CU_GRAPH_NODE_TYPE_MEMCPY"));
+        assert_eq!(describe_cu_graph_node_type(6), Some("CU_GRAPH_NODE_TYPE_WAIT_EVENT"));
+        assert_eq!(describe_cu_graph_node_type(10), Some("CU_GRAPH_NODE_TYPE_MEM_ALLOC"));
+        assert_eq!(describe_cu_graph_node_type(13), Some("CU_GRAPH_NODE_TYPE_CONDITIONAL"));
+        assert_eq!(describe_cu_graph_node_type(14), Some("CU_GRAPH_NODE_TYPE_MEMCPY_BATCH"));
+        assert_eq!(describe_cu_graph_node_type(17), Some("CU_GRAPH_NODE_TYPE_EXTERNAL_ENGINE"));
+        assert_eq!(describe_cu_graph_node_type(18), Some("CU_GRAPH_NODE_TYPE_FABRIC_CPY_BATCH"));
+        assert_eq!(describe_cu_graph_node_type(99), None);
+
+        for code in 900..=906 {
+            let (name, _hint) = describe_cu_result(code)
+                .unwrap_or_else(|| panic!("missing stream capture description for CUresult {code}"));
+            assert!(name.starts_with("CUDA_ERROR_STREAM_CAPTURE_"), "{name}");
         }
     }
 }
