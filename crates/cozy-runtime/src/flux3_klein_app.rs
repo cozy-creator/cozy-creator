@@ -39,8 +39,9 @@ use crate::llm_client::{
     resolve_flux3_klein_upsampler_caption, resolve_hidden_states_cached,
 };
 use crate::media_io::{
-    ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgba_with_format,
-    maybe_preserve_edit_rgba8, parse_reference_role_field, record_edit_reference_index,
+    ImageFormat, ImageInputSource, IpcStepCallbacks, StagedInputError, StagedInputs,
+    encode_rgba_with_format, maybe_preserve_edit_rgba8, parse_reference_role_field,
+    record_edit_reference_index,
 };
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
 use crate::warm_cache::WarmRunnerKey;
@@ -90,8 +91,6 @@ pub struct Flux3KleinRequestExtras {
     pub denoise: f64,
     pub upscale: bool,
     pub output_format: ImageFormat,
-    pub hidden_states_path: Option<PathBuf>,
-    pub negative_hidden_states_path: Option<PathBuf>,
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
     /// Optional target output area in binary megapixels (`1024²`), defaulting to `4.0` on `upscale`.
@@ -116,8 +115,6 @@ impl Default for Flux3KleinRequestExtras {
             denoise: 1.0,
             upscale: false,
             output_format: ImageFormat::Webp,
-            hidden_states_path: None,
-            negative_hidden_states_path: None,
             profile: InferenceProfile::Quality,
             attention_backend: None,
             megapixels: None,
@@ -456,7 +453,7 @@ impl Flux3KleinRequestExtras {
     pub fn from_payload(
         payload: &Value,
         entrypoint: &str,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let upscale = entrypoint.to_ascii_lowercase().contains("upscale")
             || payload
@@ -518,7 +515,7 @@ impl Flux3KleinRequestExtras {
                 record_edit_reference_index(&mut edit_ref_index, idx, role)?;
                 references.push(ImageInputSource::from_json(
                     item,
-                    inputs_map,
+                    staged,
                     &format!("references[{i}]"),
                 )?);
                 reference_keys.push(ref_key);
@@ -537,7 +534,7 @@ impl Flux3KleinRequestExtras {
             }
         }
         if references.is_empty() {
-            let mut extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+            let mut extracted = crate::media_io::extract_prompt_and_references(obj, staged)?;
             if extracted.image_references.len() > FLUX3_MAX_REFERENCES {
                 return Err(format!(
                     "FLUX.3 Klein supports at most {FLUX3_MAX_REFERENCES} reference images (got {})",
@@ -642,7 +639,7 @@ impl Flux3KleinRequestExtras {
             .get("init_image")
             .or_else(|| obj.get("image"))
             .filter(|v| !v.is_null())
-            .map(|v| ImageInputSource::from_json(v, inputs_map, "init_image"))
+            .map(|v| ImageInputSource::from_json(v, staged, "init_image"))
             .transpose()?;
 
         let denoise = match obj
@@ -672,17 +669,6 @@ impl Flux3KleinRequestExtras {
             Some(s) => ImageFormat::parse(s)?,
             None => ImageFormat::Webp,
         };
-
-        let hidden_states_path = obj
-            .get("hidden_states_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let negative_hidden_states_path = obj
-            .get("negative_hidden_states_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
 
         let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
             None => upscale.then_some(4.0),
@@ -731,8 +717,6 @@ impl Flux3KleinRequestExtras {
             denoise,
             upscale,
             output_format,
-            hidden_states_path,
-            negative_hidden_states_path,
             profile,
             attention_backend,
             megapixels,
@@ -799,13 +783,17 @@ impl Flux3KleinRequestExtras {
         rows
     }
 
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+    pub fn resolve_inputs(
+        &mut self,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
         for r in &mut self.references {
-            r.resolve_inputs(inputs_map);
+            r.resolve_inputs(staged)?;
         }
         if let Some(ref mut src) = self.init_image {
-            src.resolve_inputs(inputs_map);
+            src.resolve_inputs(staged)?;
         }
+        Ok(())
     }
 
     pub fn default_steps(variant: &str, turbo: bool) -> usize {
@@ -870,7 +858,6 @@ fn maybe_expand_flux3_klein_prompt(
     if !extras.prompt_upsampling
         || extras.upscale
         || raw_prompt.trim().is_empty()
-        || extras.hidden_states_path.is_some()
     {
         return Ok(None);
     }
@@ -1037,7 +1024,6 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
         && !extras.upscale
         && !params.prompt.trim().is_empty()
         && !skip_finished_layout
-        && extras.hidden_states_path.is_none()
         && expander_slot.is_some()
     {
         let _ = send_stage_frame(writer, request_id, "expanding prompt");
@@ -1065,7 +1051,7 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
         expected_dim,
         llm_cfg,
         llm_cache,
-        extras.hidden_states_path.as_deref(),
+        None,
     )?;
     let use_cfg = !cfg.flow_map && params.guidance_scale > 1.0;
     let neg_hs = if use_cfg {
@@ -1074,7 +1060,7 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
             expected_dim,
             llm_cfg,
             llm_cache,
-            extras.negative_hidden_states_path.as_deref(),
+            None,
         )?)
     } else {
         None
@@ -1432,7 +1418,7 @@ mod tests {
         let extras = Flux3KleinRequestExtras::from_payload(
             &json!({"denoise": 0.75, "output_format": "webp"}),
             "upscale",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(extras.upscale);
@@ -1445,7 +1431,7 @@ mod tests {
             Flux3KleinRequestExtras::from_payload(
                 &json!({"references": eleven}),
                 "generate",
-                &BTreeMap::new()
+                &StagedInputs::empty()
             )
             .is_err()
         );
@@ -1560,7 +1546,7 @@ mod tests {
         let extras = Flux3KleinRequestExtras::from_payload(
             &json!({"references": ["img0.png"]}),
             "generate_turbo",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(!extras.explicit_dimensions);
@@ -1593,7 +1579,7 @@ mod tests {
         let up = Flux3KleinRequestExtras::from_payload(
             &json!({"image": "lowres.png"}),
             "upscale",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(up.upscale);
@@ -1609,7 +1595,7 @@ mod tests {
         let multi = Flux3KleinRequestExtras::from_payload(
             &json!({"references": ["img0.png", "img1.png"]}),
             "generate_turbo",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(!multi.explicit_dimensions);
@@ -1624,7 +1610,7 @@ mod tests {
         let explicit = Flux3KleinRequestExtras::from_payload(
             &json!({"references": ["img0.png"], "aspect_ratio": "1:1"}),
             "generate_turbo",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(explicit.explicit_dimensions);
@@ -1637,27 +1623,27 @@ mod tests {
 
     #[test]
     fn flux3_klein_prompt_upsampling_parsing_and_four_mode_planner() {
-        let def = Flux3KleinRequestExtras::from_payload(&json!({}), "generate", &BTreeMap::new())
+        let def = Flux3KleinRequestExtras::from_payload(&json!({}), "generate", &StagedInputs::empty())
             .unwrap();
         assert!(!def.prompt_upsampling);
         let null_val = Flux3KleinRequestExtras::from_payload(
             &json!({"prompt_upsampling": null}),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(!null_val.prompt_upsampling);
         let off = Flux3KleinRequestExtras::from_payload(
             &json!({"prompt_upsampling": false}),
             "image",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(!off.prompt_upsampling);
         let on = Flux3KleinRequestExtras::from_payload(
             &json!({"prompt_upsampling": true}),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(on.prompt_upsampling);
@@ -1666,7 +1652,7 @@ mod tests {
             Flux3KleinRequestExtras::from_payload(
                 &json!({"prompt_upsampling": 1}),
                 "generate",
-                &BTreeMap::new(),
+                &StagedInputs::empty(),
             )
             .is_err()
         );
@@ -1674,7 +1660,7 @@ mod tests {
             Flux3KleinRequestExtras::from_payload(
                 &json!({"prompt_upsampling": true}),
                 "upscale",
-                &BTreeMap::new(),
+                &StagedInputs::empty(),
             )
             .is_err()
         );
@@ -1742,7 +1728,7 @@ mod tests {
             }
         });
         let extras =
-            Flux3KleinRequestExtras::from_payload(&payload, "generate", &BTreeMap::new()).unwrap();
+            Flux3KleinRequestExtras::from_payload(&payload, "generate", &StagedInputs::empty()).unwrap();
         assert!(extras.has_edit_target);
         assert_eq!(
             extras.reference_keys,
@@ -1765,7 +1751,7 @@ mod tests {
             ],
             "prompt_drafting": false
         });
-        let t2i = Flux3KleinRequestExtras::from_payload(&t2i_payload, "generate", &BTreeMap::new())
+        let t2i = Flux3KleinRequestExtras::from_payload(&t2i_payload, "generate", &StagedInputs::empty())
             .unwrap();
         assert!(!t2i.prompt_drafting);
         assert_eq!(t2i.regions.len(), 2);
@@ -1797,7 +1783,7 @@ mod tests {
             ]
         });
         let edit =
-            Flux3KleinRequestExtras::from_payload(&edit_payload, "generate_turbo", &BTreeMap::new())
+            Flux3KleinRequestExtras::from_payload(&edit_payload, "generate_turbo", &StagedInputs::empty())
                 .unwrap();
         assert!(edit.prompt_drafting);
         assert!(edit.has_placed_references());
@@ -1829,7 +1815,7 @@ mod tests {
         let single_region = Flux3KleinRequestExtras::from_payload(
             &json!({"regions": [{"box": [0.1, 0.2, 0.9, 0.4], "prompt": "headline"}]}),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         let reconciled = resolve_flux3_klein_effective_prompt(pre_table_prompt, &single_region);
@@ -1844,7 +1830,7 @@ mod tests {
             Flux3KleinRequestExtras::from_payload(
                 &json!({"boxes": {"ghost": [0.1, 0.1, 0.5, 0.5]}}),
                 "generate",
-                &BTreeMap::new(),
+                &StagedInputs::empty(),
             )
             .is_err()
         );
@@ -1852,7 +1838,7 @@ mod tests {
             Flux3KleinRequestExtras::from_payload(
                 &json!({"regions": [{"box": [0.5, 0.2, 0.5, 0.8], "prompt": "flat"}]}),
                 "generate",
-                &BTreeMap::new(),
+                &StagedInputs::empty(),
             )
             .is_err()
         );
@@ -1861,7 +1847,7 @@ mod tests {
             Flux3KleinRequestExtras::from_payload(
                 &json!({"regions": [{"box": [0.0, 0.0, 0.0004, 0.0004], "prompt": "subgrid"}]}),
                 "generate",
-                &BTreeMap::new(),
+                &StagedInputs::empty(),
             )
             .is_err()
         );
@@ -1869,7 +1855,7 @@ mod tests {
             Flux3KleinRequestExtras::from_payload(
                 &json!({"prompt_drafting": "yes"}),
                 "generate",
-                &BTreeMap::new(),
+                &StagedInputs::empty(),
             )
             .is_err()
         );

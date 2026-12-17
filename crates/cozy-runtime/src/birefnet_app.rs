@@ -25,7 +25,9 @@ use crate::dispatch::ModelFamily;
 use strassen::Result;
 use tensorfs::sha256::hex_digest;
 
-use crate::media_io::{ImageFormat, ImageInputSource, encode_rgba_with_format};
+use crate::media_io::{
+    ImageFormat, ImageInputSource, StagedInputError, StagedInputs, encode_rgba_with_format,
+};
 use crate::server::{
     send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
 };
@@ -80,7 +82,7 @@ impl BiRefNetRequest {
     pub fn from_payload(
         payload: &Value,
         _entrypoint: &str,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let obj = payload
             .as_object()
@@ -94,7 +96,7 @@ impl BiRefNetRequest {
             .ok_or_else(|| {
                 "birefnet requires an input image (`image`, `picture`, or `input`)".to_owned()
             })?;
-        let image = ImageInputSource::from_json(img_val, inputs_map, "image")?;
+        let image = ImageInputSource::from_json(img_val, staged, "image")?;
 
         let output_mode = if let Some(bg_val) = obj.get("background_rgb").filter(|v| !v.is_null()) {
             let arr = bg_val
@@ -150,8 +152,11 @@ impl BiRefNetRequest {
         })
     }
 
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
-        self.image.resolve_inputs(inputs_map);
+    pub fn resolve_inputs(
+        &mut self,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        self.image.resolve_inputs(staged)
     }
 
     pub fn summary_features(&self) -> BTreeMap<String, Value> {
@@ -498,27 +503,27 @@ mod tests {
     use strassen::weights::WeightLoader;
 
     use super::*;
-    use crate::llm_client::encode_base64;
 
     #[test]
     fn birefnet_request_validation_and_real_cpu_model_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("in.png");
         let rgb = [64u8, 128, 192].repeat(32 * 32);
+        std::fs::write(&img_path, strassen_media::image::encode_png_rgb(&rgb, 32, 32).unwrap()).unwrap();
+        let staged = StagedInputs::from_pairs([("image", img_path)]);
+
         let payload = json!({
-            "image": {
-                "width": 32,
-                "height": 32,
-                "rgb_base64": encode_base64(&rgb),
-            },
+            "image": "image",
             "output_mode": "rgba",
             "output_format": "png",
         });
-        let req = BiRefNetRequest::from_payload(&payload, "remove_background", &BTreeMap::new())
+        let req = BiRefNetRequest::from_payload(&payload, "remove_background", &staged)
             .unwrap();
         assert_eq!(req.output_mode, BiRefNetOutputMode::RgbaCutout);
 
         // Missing image refused loudly.
         assert!(
-            BiRefNetRequest::from_payload(&json!({}), "remove_background", &BTreeMap::new())
+            BiRefNetRequest::from_payload(&json!({}), "remove_background", &StagedInputs::empty())
                 .is_err()
         );
 
@@ -547,17 +552,16 @@ mod tests {
 
     #[test]
     fn birefnet_omitted_defaults_match_python_white_background_webp() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("in.png");
         let rgb = [64u8, 128, 192].repeat(16 * 16);
+        std::fs::write(&img_path, strassen_media::image::encode_png_rgb(&rgb, 16, 16).unwrap()).unwrap();
+        let staged = StagedInputs::from_pairs([("image", img_path)]);
+
         let req = BiRefNetRequest::from_payload(
-            &json!({
-                "image": {
-                    "width": 16,
-                    "height": 16,
-                    "rgb_base64": encode_base64(&rgb),
-                }
-            }),
+            &json!({ "image": "image" }),
             "remove_background",
-            &BTreeMap::new(),
+            &staged,
         )
         .unwrap();
         assert_eq!(req.output_mode, BiRefNetOutputMode::WhiteBackground);

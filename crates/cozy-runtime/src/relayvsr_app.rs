@@ -31,7 +31,7 @@ use crate::dispatch::ModelFamily;
 use strassen::{Error, Result};
 use tensorfs::sha256::hex_digest;
 
-use crate::llm_client::decode_base64;
+use crate::media_io::{StagedInputError, StagedInputs};
 use crate::minimax_h3_app::resize_rgb8;
 use crate::server::{
     send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
@@ -54,10 +54,15 @@ use strassen::weights::WeightLoader;
 #[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
 
-/// Video input source supporting Engine `Invoke.inputs` paths or inline RGB8 frames (for tests).
+/// Video input source supporting staged Engine `Invoke.inputs` files or in-process RGB8 frames
+/// (for tests; never parsed from untrusted request JSON).
 #[derive(Debug, Clone, PartialEq)]
 pub enum VideoInputSource {
-    Path(PathBuf),
+    /// Unresolved reference parsed during `PrepareRequest` before `Invoke.inputs` arrives.
+    Ref { field: String, value: String },
+    /// Staged path verified against `Invoke.inputs`.
+    Staged(PathBuf),
+    /// Internal in-memory frames (tests only; never parsed from request JSON).
     InlineFrames {
         width: u32,
         height: u32,
@@ -69,95 +74,28 @@ pub enum VideoInputSource {
 impl VideoInputSource {
     pub fn from_json(
         val: &Value,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged_inputs: &StagedInputs,
         field_name: &str,
     ) -> std::result::Result<Self, String> {
-        if let Some(s) = val.as_str() {
-            if s.trim().is_empty() {
-                return Err(format!("`{field_name}` path must not be empty"));
-            }
-            let resolved = crate::media_io::resolve_media_input_path(
-                Path::new(s),
-                Some(inputs_map),
-                None,
-            );
-            return Ok(Self::Path(resolved));
+        let raw = crate::media_io::parse_staged_ref_str(val, field_name)?;
+        if let Ok(resolved) = staged_inputs.resolve(field_name, raw) {
+            return Ok(Self::Staged(resolved));
         }
-        let obj = val
-            .as_object()
-            .ok_or_else(|| format!("`{field_name}` must be a path string or JSON object"))?;
-
-        if let Some(arr) = obj.get("frames_rgb_base64").and_then(Value::as_array) {
-            if arr.is_empty() {
-                return Err(format!("`{field_name}.frames_rgb_base64` must not be empty"));
-            }
-            let width = obj
-                .get("width")
-                .and_then(Value::as_u64)
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|&n| n > 0)
-                .ok_or_else(|| format!("inline `{field_name}` requires positive `width`"))?;
-            let height = obj
-                .get("height")
-                .and_then(Value::as_u64)
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|&n| n > 0)
-                .ok_or_else(|| format!("inline `{field_name}` requires positive `height`"))?;
-            let fps = obj
-                .get("fps")
-                .and_then(Value::as_f64)
-                .filter(|f| f.is_finite() && *f > 0.0)
-                .unwrap_or(24.0);
-            let expected = (width as usize) * (height as usize) * 3;
-            let mut frames_rgb = Vec::with_capacity(arr.len());
-            for (idx, item) in arr.iter().enumerate() {
-                let b64 = item.as_str().ok_or_else(|| {
-                    format!("`{field_name}.frames_rgb_base64[{idx}]` must be a base64 string")
-                })?;
-                let bytes = decode_base64(b64).map_err(|e| {
-                    format!("invalid `{field_name}.frames_rgb_base64[{idx}]`: {e}")
-                })?;
-                if bytes.len() != expected {
-                    return Err(format!(
-                        "`{field_name}.frames_rgb_base64[{idx}]` bytes ({}) != {width}x{height}x3 ({expected})",
-                        bytes.len()
-                    ));
-                }
-                frames_rgb.push(bytes);
-            }
-            return Ok(Self::InlineFrames {
-                width,
-                height,
-                fps,
-                frames_rgb,
-            });
-        }
-
-        let path_str = obj
-            .get("path")
-            .or_else(|| obj.get("asset_ref"))
-            .or_else(|| obj.get("sha256"))
-            .or_else(|| obj.get("digest"))
-            .or_else(|| obj.get("file"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "`{field_name}` object requires `path`, `asset_ref`, `sha256`, `digest`, `file`, or `frames_rgb_base64`"
-                )
-            })?;
-        let resolved = crate::media_io::resolve_media_input_path(
-            Path::new(path_str),
-            Some(inputs_map),
-            None,
-        );
-        Ok(Self::Path(resolved))
+        Ok(Self::Ref {
+            field: field_name.to_owned(),
+            value: raw.to_owned(),
+        })
     }
 
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
-        if let Self::Path(p) = self {
-            *p = crate::media_io::resolve_media_input_path(p, Some(inputs_map), None);
+    pub fn resolve_inputs(
+        &mut self,
+        staged_inputs: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        if let Self::Ref { field, value } = self {
+            let resolved = staged_inputs.resolve(field, value)?;
+            *self = Self::Staged(resolved);
         }
+        Ok(())
     }
 
     pub fn decode_frames(&self) -> Result<(Vec<RgbFrame>, f64)> {
@@ -183,12 +121,14 @@ impl VideoInputSource {
                 }
                 Ok((frames, *fps, None))
             }
-            Self::Path(path) => {
-                let resolved = crate::media_io::resolve_media_input_path(path, None, None);
-                let probe = Mp4Reader::probe(&resolved).map_err(|e| {
+            Self::Ref { field, value } => Err(Error::Config(
+                StagedInputError::new(field.clone(), value.clone()).to_string(),
+            )),
+            Self::Staged(resolved) => {
+                let probe = Mp4Reader::probe(resolved).map_err(|e| {
                     Error::Config(format!("failed to probe relayvsr input {:?}: {e}", resolved))
                 })?;
-                let decoded = Mp4Reader::read_video_frames_rgb8(&resolved, 0, None).map_err(|e| {
+                let decoded = Mp4Reader::read_video_frames_rgb8(resolved, 0, None).map_err(|e| {
                     Error::Config(format!("failed to decode relayvsr input {:?}: {e}", resolved))
                 })?;
                 let w = decoded.width as usize;
@@ -208,7 +148,7 @@ impl VideoInputSource {
                 let audio = if probe.has_audio {
                     let sr = select_aac_sample_rate(probe.audio_sample_rate);
                     let decoded_audio =
-                        Mp4Reader::read_audio_stereo_f32(&resolved, sr, None, None).map_err(
+                        Mp4Reader::read_audio_stereo_f32(resolved, sr, None, None).map_err(
                             |e| {
                                 Error::Config(format!(
                                     "failed to decode relayvsr input audio {:?}: {e}",
@@ -292,7 +232,7 @@ impl RelayVsrRequest {
     pub fn from_payload(
         payload: &Value,
         _entrypoint: &str,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged_inputs: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let obj = payload
             .as_object()
@@ -303,7 +243,7 @@ impl RelayVsrRequest {
             .or_else(|| obj.get("input"))
             .filter(|v| !v.is_null())
             .ok_or_else(|| "relayvsr requires an input video (`video` or `input`)".to_owned())?;
-        let video = VideoInputSource::from_json(vid_val, inputs_map, "video")?;
+        let video = VideoInputSource::from_json(vid_val, staged_inputs, "video")?;
 
         let resolution = match obj.get("resolution").and_then(Value::as_str) {
             None | Some("") | Some("1080p") | Some("hd") | Some("fhd") => Resolution::Hd1080p,
@@ -372,8 +312,11 @@ impl RelayVsrRequest {
         })
     }
 
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
-        self.video.resolve_inputs(inputs_map);
+    pub fn resolve_inputs(
+        &mut self,
+        staged_inputs: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        self.video.resolve_inputs(staged_inputs)
     }
 
     pub fn options(&self) -> UpscaleOptions {
@@ -864,34 +807,68 @@ mod tests {
     use strassen::weights::WeightLoader;
 
     use super::*;
-    use crate::llm_client::encode_base64;
 
     #[test]
     fn relayvsr_request_validation_and_real_tiny_cpu_upscale() {
         let frame_rgb = vec![96u8; 8 * 8 * 3];
-        let payload = json!({
-            "video": {
-                "width": 8,
-                "height": 8,
-                "fps": 24.0,
-                "frames_rgb_base64": [encode_base64(&frame_rgb), encode_base64(&frame_rgb)],
+        // Inline base64 frames in JSON are refused; staged refs parse cleanly.
+        assert!(
+            RelayVsrRequest::from_payload(
+                &json!({
+                    "video": {
+                        "width": 8,
+                        "height": 8,
+                        "fps": 24.0,
+                        "frames_rgb_base64": ["AAAA"],
+                    },
+                    "resolution": "1080p",
+                }),
+                "upscale",
+                &StagedInputs::empty(),
+            )
+            .is_err()
+        );
+
+        let mut parsed = RelayVsrRequest::from_payload(
+            &json!({
+                "video": "video",
+                "resolution": "1080p",
+                "window_size": 4,
+                "seed": 19,
+            }),
+            "upscale",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        assert_eq!(parsed.resolution, Resolution::Hd1080p);
+        assert_eq!(parsed.window_size, 4);
+        assert_eq!(parsed.seed, 19);
+        let err = parsed.resolve_inputs(&StagedInputs::empty()).unwrap_err();
+        assert_eq!(err.code(), executor_api::INPUT_NOT_STAGED_CODE);
+
+        let req = RelayVsrRequest {
+            video: VideoInputSource::InlineFrames {
+                width: 8,
+                height: 8,
+                fps: 24.0,
+                frames_rgb: vec![frame_rgb.clone(), frame_rgb],
             },
-            "resolution": "1080p",
-            "window_size": 4,
-            "seed": 19,
-        });
-        let req = RelayVsrRequest::from_payload(&payload, "upscale", &BTreeMap::new()).unwrap();
-        assert_eq!(req.resolution, Resolution::Hd1080p);
-        assert_eq!(req.window_size, 4);
-        assert_eq!(req.seed, 19);
+            resolution: Resolution::Hd1080p,
+            aspect_ratio: None,
+            window_size: 4,
+            seed: 19,
+            fps_override: None,
+        };
 
         // Refuses missing video / out-of-range window_size / unknown resolution loudly.
-        assert!(RelayVsrRequest::from_payload(&json!({}), "upscale", &BTreeMap::new()).is_err());
+        assert!(
+            RelayVsrRequest::from_payload(&json!({}), "upscale", &StagedInputs::empty()).is_err()
+        );
         assert!(
             RelayVsrRequest::from_payload(
                 &json!({"video": "in.mp4", "resolution": "720p"}),
                 "upscale",
-                &BTreeMap::new()
+                &StagedInputs::empty()
             )
             .is_err()
         );
@@ -899,7 +876,7 @@ mod tests {
             RelayVsrRequest::from_payload(
                 &json!({"video": "in.mp4", "window_size": 1}),
                 "upscale",
-                &BTreeMap::new()
+                &StagedInputs::empty()
             )
             .is_err()
         );
@@ -996,7 +973,7 @@ mod tests {
         let r916 = RelayVsrRequest::from_payload(
             &json!({"video": "in.mp4", "aspect_ratio": "9:16"}),
             "upscale",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(r916.aspect_ratio, Some(AspectRatio::Custom(9, 16)));
@@ -1008,7 +985,7 @@ mod tests {
         let r11 = RelayVsrRequest::from_payload(
             &json!({"video": "in.mp4", "aspect_ratio": "1:1"}),
             "upscale",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(r11.aspect_ratio, Some(AspectRatio::Custom(1, 1)));
@@ -1016,7 +993,7 @@ mod tests {
         let r_pres = RelayVsrRequest::from_payload(
             &json!({"video": "in.mp4", "aspect_ratio": "preserve"}),
             "upscale",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(r_pres.aspect_ratio, None);
@@ -1025,7 +1002,7 @@ mod tests {
         let r_huge = RelayVsrRequest::from_payload(
             &json!({"video": "in.mp4", "aspect_ratio": "1e20:2e20"}),
             "upscale",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(r_huge.aspect_ratio, Some(AspectRatio::Custom(1, 2)));
@@ -1034,7 +1011,7 @@ mod tests {
             RelayVsrRequest::from_payload(
                 &json!({"video": "in.mp4", "aspect_ratio": "10:1"}),
                 "upscale",
-                &BTreeMap::new(),
+                &StagedInputs::empty(),
             )
             .is_err()
         );
@@ -1064,10 +1041,12 @@ mod tests {
         sw.push_audio_stereo_f32(&tone, &tone).unwrap();
         sw.finish().unwrap();
 
+        let mut staged_av = StagedInputs::empty();
+        staged_av.insert("video", src_av.clone());
         let av_req = RelayVsrRequest::from_payload(
-            &json!({"video": src_av.to_string_lossy(), "resolution": "1080p"}),
+            &json!({"video": "video", "resolution": "1080p"}),
             "upscale",
-            &BTreeMap::new(),
+            &staged_av,
         )
         .unwrap();
         let mut sink = Vec::new();
@@ -1105,10 +1084,12 @@ mod tests {
         ssw.push_rgb8_chunk(&vec![120u8; 4 * frame_bytes], 4).unwrap();
         ssw.finish().unwrap();
 
+        let mut staged_silent = StagedInputs::empty();
+        staged_silent.insert("video", src_silent.clone());
         let silent_req = RelayVsrRequest::from_payload(
-            &json!({"video": src_silent.to_string_lossy(), "resolution": "1080p"}),
+            &json!({"video": "video", "resolution": "1080p"}),
             "upscale",
-            &BTreeMap::new(),
+            &staged_silent,
         )
         .unwrap();
         let silent_out = run_relayvsr_synthetic_pipeline(

@@ -43,9 +43,11 @@ use tensorfs::store::Checkpoint;
 use crate::llm_client::{
     SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig, resolve_anima_hidden_states_cached,
 };
-use crate::media_io::{ImageFormat, ImageInputSource, encode_rgba_with_format};
+use crate::media_io::{
+    ImageFormat, ImageInputSource, StagedInputError, StagedInputs, encode_rgba_with_format,
+};
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
-use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey, local_file_fingerprint};
+use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
 #[cfg(feature = "cuda")]
 use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
@@ -61,15 +63,14 @@ use strassen::engine::EngineConfig;
 #[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
 
-/// Request-level caller LoRA descriptor parsed from `payload.loras`.
+/// Request-level caller LoRA descriptor parsed from `payload.loras` (slot-bound only).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnimaLoraSpec {
-    pub path: Option<PathBuf>,
-    pub slot: Option<String>,
+    pub slot: String,
     pub strength: f32,
 }
 
-/// Resolved TensorFS or local `.safetensors` LoRA slot for `ModelFamily::Anima`.
+/// Resolved TensorFS LoRA slot for `ModelFamily::Anima`.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[derive(Clone)]
 pub(crate) enum AnimaLoraSource {
@@ -77,12 +78,6 @@ pub(crate) enum AnimaLoraSource {
         slot_name: String,
         sha256: String,
         checkpoint: Arc<Checkpoint>,
-        strength: f32,
-    },
-    LocalFile {
-        name: String,
-        path: PathBuf,
-        fingerprint: String,
         strength: f32,
     },
 }
@@ -118,12 +113,6 @@ pub struct AnimaRequestExtras {
     pub output_format: ImageFormat,
     /// Optional caller LoRA overrides targeting `transformer` and/or `text_conditioner`.
     pub loras: Vec<AnimaLoraSpec>,
-    /// Optional precomputed Qwen3 hidden states `.safetensors` path (positive).
-    pub hidden_states_path: Option<PathBuf>,
-    /// Optional precomputed Qwen3 hidden states `.safetensors` path (negative).
-    pub negative_hidden_states_path: Option<PathBuf>,
-    /// Optional explicit `t5_tokenizer/tokenizer.json` file override.
-    pub t5_tokenizer_path: Option<PathBuf>,
     /// Optional reference images extracted from structured prompt mentions (`<name>`) or
     /// `references`/`pictures` arrays.
     pub reference_images: Vec<ImageInputSource>,
@@ -145,9 +134,6 @@ impl Default for AnimaRequestExtras {
             explicit_size: false,
             output_format: ImageFormat::Webp,
             loras: Vec::new(),
-            hidden_states_path: None,
-            negative_hidden_states_path: None,
-            t5_tokenizer_path: None,
             reference_images: Vec::new(),
         }
     }
@@ -170,7 +156,7 @@ impl AnimaRequestExtras {
     pub fn from_payload(
         payload: &Value,
         entrypoint: &str,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let _ = entrypoint;
         let Some(obj) = payload.as_object() else {
@@ -192,7 +178,7 @@ impl AnimaRequestExtras {
         let image = obj
             .get("image")
             .filter(|v| !v.is_null())
-            .map(|v| ImageInputSource::from_json(v, inputs_map, "image"))
+            .map(|v| ImageInputSource::from_json(v, staged, "image"))
             .transpose()?;
 
         let strength = match obj.get("strength") {
@@ -213,7 +199,7 @@ impl AnimaRequestExtras {
             .or_else(|| obj.get("inpaint_mask"))
             .or_else(|| obj.get("mask"))
             .filter(|v| !v.is_null())
-            .map(|v| ImageInputSource::from_json(v, inputs_map, "mask_image"))
+            .map(|v| ImageInputSource::from_json(v, staged, "mask_image"))
             .transpose()?;
 
         let mut inpaint_control = None;
@@ -252,7 +238,7 @@ impl AnimaRequestExtras {
                     {
                         inpaint_control = Some(ImageInputSource::from_json(
                             img_val,
-                            inputs_map,
+                            staged,
                             &format!("control[{idx}].image"),
                         )?);
                     }
@@ -356,17 +342,18 @@ impl AnimaRequestExtras {
                 let Some(lobj) = item.as_object() else {
                     return Err(format!("`loras[{idx}]` must be an object"));
                 };
-                let path = lobj
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from);
+                if lobj.get("path").is_some_and(|v| !v.is_null()) {
+                    return Err(format!(
+                        "`loras[{idx}].path` is not allowed; bind LoRAs through model slots instead"
+                    ));
+                }
                 let slot = lobj
                     .get("slot")
                     .or_else(|| lobj.get("name"))
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("`loras[{idx}]` must specify a bound `slot`"))?;
                 let strength = match lobj.get("strength").or_else(|| lobj.get("scale")) {
                     None | Some(Value::Null) => 1.0f32,
                     Some(v) => {
@@ -379,35 +366,11 @@ impl AnimaRequestExtras {
                         s as f32
                     }
                 };
-                if path.is_none() && slot.is_none() {
-                    return Err(format!(
-                        "`loras[{idx}]` must specify either `path` or `slot`"
-                    ));
-                }
-                loras.push(AnimaLoraSpec {
-                    path,
-                    slot,
-                    strength,
-                });
+                loras.push(AnimaLoraSpec { slot, strength });
             }
         }
 
-        let hidden_states_path = obj
-            .get("hidden_states_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let negative_hidden_states_path = obj
-            .get("negative_hidden_states_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let t5_tokenizer_path = obj
-            .get("t5_tokenizer_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        let extracted = crate::media_io::extract_prompt_and_references(obj, staged)?;
         let mut reference_images: Vec<ImageInputSource> = extracted
             .image_references
             .into_iter()
@@ -425,7 +388,7 @@ impl AnimaRequestExtras {
             for (idx, item) in arr.iter().enumerate() {
                 reference_images.push(ImageInputSource::from_json(
                     item,
-                    inputs_map,
+                    staged,
                     &format!("references[{idx}]"),
                 )?);
             }
@@ -444,26 +407,27 @@ impl AnimaRequestExtras {
             explicit_size,
             output_format,
             loras,
-            hidden_states_path,
-            negative_hidden_states_path,
-            t5_tokenizer_path,
             reference_images,
         })
     }
 
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+    pub fn resolve_inputs(
+        &mut self,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
         if let Some(ref mut src) = self.image {
-            src.resolve_inputs(inputs_map);
+            src.resolve_inputs(staged)?;
         }
         if let Some(ref mut src) = self.mask_image {
-            src.resolve_inputs(inputs_map);
+            src.resolve_inputs(staged)?;
         }
         if let Some(ref mut src) = self.inpaint_control {
-            src.resolve_inputs(inputs_map);
+            src.resolve_inputs(staged)?;
         }
         for src in &mut self.reference_images {
-            src.resolve_inputs(inputs_map);
+            src.resolve_inputs(staged)?;
         }
+        Ok(())
     }
 
     pub const fn default_steps() -> usize {
@@ -546,24 +510,12 @@ pub fn prepare_anima_conditioning_cached(
     Ok(hs)
 }
 
-/// Load Anima's T5 Unigram tokenizer (`t5_tokenizer/tokenizer.json`) from explicit override,
-/// cached `tokenizer_2`, or embedded TensorFS checkpoint assets.
+/// Load Anima's T5 Unigram tokenizer (`t5_tokenizer/tokenizer.json`) from cached `tokenizer_2`
+/// or embedded TensorFS checkpoint assets.
 pub fn load_anima_t5_tokenizer(
     primary_checkpoint: &Checkpoint,
     cached_tokenizer_2: Option<&Arc<Tokenizer>>,
-    override_path: Option<&Path>,
 ) -> Result<Arc<Tokenizer>> {
-    if let Some(path) = override_path {
-        let tok = Tokenizer::from_file(path)?;
-        if tok.kind() != TokenizerKind::Unigram {
-            return Err(Error::Config(format!(
-                "Anima `t5_tokenizer_path` {} is {:?}, expected Unigram",
-                path.display(),
-                tok.kind()
-            )));
-        }
-        return Ok(Arc::new(tok));
-    }
     if let Some(tok) = cached_tokenizer_2
         && tok.kind() == TokenizerKind::Unigram
     {
@@ -593,8 +545,7 @@ pub fn load_anima_t5_tokenizer(
         }
     }
     Err(Error::Config(
-        "Anima checkpoint is missing required `t5_tokenizer/tokenizer.json` (Unigram) asset and no `t5_tokenizer_path` override was provided"
-            .into(),
+        "Anima checkpoint is missing required `t5_tokenizer/tokenizer.json` (Unigram) asset".into(),
     ))
 }
 
@@ -624,38 +575,16 @@ pub(crate) fn extract_anima_lora_sources<'a>(
     let mut explicitly_handled_slots = BTreeMap::new();
 
     for spec in requested {
-        if let Some(ref slot_name) = spec.slot {
-            let ck = slot_map.get(slot_name).ok_or_else(|| {
-                Error::Config(format!("requested Anima LoRA slot {slot_name:?} is not bound"))
-            })?;
-            explicitly_handled_slots.insert(slot_name.clone(), ());
-            if spec.strength != 0.0 {
-                out.push(AnimaLoraSource::Checkpoint {
-                    slot_name: slot_name.clone(),
-                    sha256: ck.id().sha256.clone(),
-                    checkpoint: Arc::clone(ck),
-                    strength: spec.strength,
-                });
-            }
-        } else if let Some(ref path) = spec.path
-            && spec.strength != 0.0
-        {
-            if !path.is_file() {
-                return Err(Error::Config(format!(
-                    "requested Anima LoRA file {} does not exist",
-                    path.display()
-                )));
-            }
-            let fp = local_file_fingerprint(path);
-            let name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("lora")
-                .to_owned();
-            out.push(AnimaLoraSource::LocalFile {
-                name,
-                path: path.clone(),
-                fingerprint: fp,
+        let slot_name = &spec.slot;
+        let ck = slot_map.get(slot_name).ok_or_else(|| {
+            Error::Config(format!("requested Anima LoRA slot {slot_name:?} is not bound"))
+        })?;
+        explicitly_handled_slots.insert(slot_name.clone(), ());
+        if spec.strength != 0.0 {
+            out.push(AnimaLoraSource::Checkpoint {
+                slot_name: slot_name.clone(),
+                sha256: ck.id().sha256.clone(),
+                checkpoint: Arc::clone(ck),
                 strength: spec.strength,
             });
         }
@@ -802,17 +731,6 @@ pub(crate) fn load_anima_lora_set(sources: &[AnimaLoraSource]) -> Result<Arc<Lor
                     load_anima_lora_adapter_from_checkpoint(&name, checkpoint, *strength)?;
                 set.push(adapter);
             }
-            AnimaLoraSource::LocalFile {
-                name,
-                path,
-                fingerprint,
-                strength,
-            } => {
-                let bytes = std::fs::read(path).map_err(Error::Io)?;
-                let mut adapter = LoraAdapter::from_safetensors_bytes(name, &bytes, *strength)?;
-                adapter.name = format!("{name}:{fingerprint}");
-                set.push(adapter);
-            }
         }
     }
     Ok(Arc::new(set))
@@ -903,7 +821,7 @@ pub(crate) fn execute_anima_with_pipeline<W: Write + Send>(
         src_dim,
         llm_cfg,
         llm_cache,
-        extras.hidden_states_path.as_deref(),
+        None,
     )?;
     let pos_t5 = t5_tokenizer.encode_with_options(prompt, EncodeOptions::t5_512());
 
@@ -919,7 +837,7 @@ pub(crate) fn execute_anima_with_pipeline<W: Write + Send>(
             src_dim,
             llm_cfg,
             llm_cache,
-            extras.negative_hidden_states_path.as_deref(),
+            None,
         )?;
         let neg_t5 = t5_tokenizer.encode_with_options(negative, EncodeOptions::t5_512());
         Some((neg_hs, neg_t5))
@@ -1073,12 +991,6 @@ pub(crate) fn anima_adapter_keys(lora_sources: &[AnimaLoraSource]) -> Vec<WarmAd
                 strength,
                 ..
             } => WarmAdapterKey::new(slot_name.clone(), sha256.clone(), "anima_lora", *strength),
-            AnimaLoraSource::LocalFile {
-                name,
-                fingerprint,
-                strength,
-                ..
-            } => WarmAdapterKey::new(name.clone(), fingerprint.clone(), "anima_lora", *strength),
         })
         .collect()
 }
@@ -1096,10 +1008,9 @@ pub(crate) fn build_anima_warm_key(
     vae_sha256: &str,
     conditioner_sha256: &str,
     _lora_sources: &[AnimaLoraSource],
-    t5_tokenizer_path: Option<&Path>,
     quant_policy: QuantPolicy,
 ) -> WarmRunnerKey {
-    let mut key = WarmRunnerKey::new(
+    WarmRunnerKey::new(
         ModelFamily::Anima,
         device,
         vram_budget_bytes,
@@ -1107,11 +1018,7 @@ pub(crate) fn build_anima_warm_key(
         vae_sha256,
         quant_policy,
     )
-    .with_companion(ANIMA_CONDITIONER_COMPONENT, conditioner_sha256);
-    if let Some(tok_path) = t5_tokenizer_path {
-        key = key.with_flag("t5_tokenizer_path", local_file_fingerprint(tok_path));
-    }
-    key
+    .with_companion(ANIMA_CONDITIONER_COMPONENT, conditioner_sha256)
 }
 
 /// Resident GPU runner for `ModelFamily::Anima` cached across warm invokes.
@@ -1195,7 +1102,6 @@ pub(crate) fn run_anima_real_gpu_pipeline<W: Write + Send>(
         &vae_source.id().sha256,
         &cond_source.id().sha256,
         lora_sources,
-        extras.t5_tokenizer_path.as_deref(),
         quant_policy.clone(),
     );
 
@@ -1276,7 +1182,6 @@ pub(crate) fn run_anima_real_gpu_pipeline<W: Write + Send>(
             let t5_tokenizer = load_anima_t5_tokenizer(
                 &primary_checkpoint,
                 cached_tokenizer_2,
-                extras.t5_tokenizer_path.as_deref(),
             )?;
             let pipeline = AnimaPipeline::new(transformer, conditioner, Some(vae)).with_loras(loras);
             WarmAnimaRunner {
@@ -1380,7 +1285,7 @@ mod tests {
                 "strength": 0.85
             }),
             "image",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(box_extras.prompt_override.as_deref(), Some("a cat"));
@@ -1399,14 +1304,14 @@ mod tests {
 
         // Invalid strength / cfg interval rejected loudly.
         assert!(
-            AnimaRequestExtras::from_payload(&json!({"strength": 0.0}), "generate", &BTreeMap::new())
+            AnimaRequestExtras::from_payload(&json!({"strength": 0.0}), "generate", &StagedInputs::empty())
                 .is_err()
         );
         assert!(
             AnimaRequestExtras::from_payload(
                 &json!({"cfg_interval_start": 1.5}),
                 "generate",
-                &BTreeMap::new()
+                &StagedInputs::empty()
             )
             .is_err()
         );
@@ -1415,7 +1320,7 @@ mod tests {
             let err = AnimaRequestExtras::from_payload(
                 &json!({"control": [{"kind": kind, "strength": 0.8}]}),
                 "generate",
-                &BTreeMap::new(),
+                &StagedInputs::empty(),
             )
             .unwrap_err();
             assert!(
@@ -1427,7 +1332,7 @@ mod tests {
                 AnimaRequestExtras::from_payload(
                     &json!({"control": [{"kind": kind, "strength": 0.0}]}),
                     "generate",
-                    &BTreeMap::new()
+                    &StagedInputs::empty()
                 )
                 .is_ok()
             );
@@ -1530,7 +1435,7 @@ mod tests {
         assert_eq!(&images[0].png_bytes[..4], b"RIFF");
         assert_eq!(&images[0].png_bytes[8..12], b"WEBP");
 
-        // WarmRunnerKey distinguishes Anima LoRA / conditioner / t5_tokenizer_path changes deterministically.
+        // WarmRunnerKey distinguishes Anima conditioner changes deterministically.
         let k1 = build_anima_warm_key(
             0,
             16 << 30,
@@ -1538,7 +1443,6 @@ mod tests {
             "sha-vae",
             "sha-cond",
             &[],
-            None,
             QuantPolicy::auto(),
         );
         let k2 = build_anima_warm_key(
@@ -1548,21 +1452,9 @@ mod tests {
             "sha-vae",
             "sha-cond-2",
             &[],
-            None,
-            QuantPolicy::auto(),
-        );
-        let k3 = build_anima_warm_key(
-            0,
-            16 << 30,
-            "sha-dit",
-            "sha-vae",
-            "sha-cond",
-            &[],
-            Some(Path::new("/tmp/custom-t5/tokenizer.json")),
             QuantPolicy::auto(),
         );
         assert_ne!(k1, k2);
-        assert_ne!(k1, k3);
         assert!(load_anima_lora_set(&[]).unwrap().is_empty());
     }
 
@@ -1659,8 +1551,7 @@ mod tests {
 
         // Explicit `payload.loras` referencing `ip_adapter` still attaches it cleanly.
         let explicit = vec![AnimaLoraSpec {
-            slot: Some("ip_adapter".into()),
-            path: None,
+            slot: "ip_adapter".into(),
             strength: 0.75,
         }];
         let explicit_sources = extract_anima_lora_sources(

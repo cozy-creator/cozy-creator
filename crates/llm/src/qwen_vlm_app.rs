@@ -8,19 +8,17 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::fs::{self, File};
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use executor_api::InputFile;
+use executor_api::{InputFile, StagedInputs};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -54,15 +52,11 @@ const MIN_MAX_EDGE: u32 = 32;
 const MAX_MAX_EDGE: u32 = 4096;
 const MAX_DECODED_IMAGE_DIM: u32 = 16_384;
 const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_ENCODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_VIDEO_STREAM_BYTES: usize = 256 * 1024 * 1024;
 const MAX_FFPROBE_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SUBPROCESS_STDERR_BYTES: usize = 1024 * 1024;
 const MEDIA_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CALC_SEED: u64 = 9_007_199_254_740_991; // JS Number.MAX_SAFE_INTEGER
-
-/// Internal sentinel key carrying the active TensorFS store root inside `inputs_map`.
-const TENSORFS_ROOT_INPUT_KEY: &str = "\0cozy_tensorfs_root";
 
 /// Returns `true` when `entrypoint` targets one of the Qwen VLM application entrypoints
 /// (`ask`, `caption`, or `write`).
@@ -85,20 +79,18 @@ pub enum QwenVlmResponseKind {
 /// Unresolved image asset captured during `PrepareRequest` and materialized at `Invoke`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImageAssetSource {
-    /// Pre-decoded RGB24 payload supplied inline (`{"width", "height", "rgb_base64"}`).
+    /// Internal in-memory RGB24 payload (tests only; never parsed from untrusted request JSON).
     Inline(ImageInputPayload),
-    /// Encoded image file bytes (PNG/JPEG/WebP/PPM) decoded from `base64`/`data_uri`.
-    EncodedBytes(Vec<u8>),
-    /// Staged `Invoke.inputs` field key or `"sha256:<64-hex>"` TensorFS blob ref.
+    /// Staged `Invoke.inputs` field key or `"sha256:<64-hex>"` digest.
     AssetRef { raw: String, field_key: String },
 }
 
 /// Unresolved video asset captured during `PrepareRequest` and materialized at `Invoke`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum VideoAssetSource {
-    /// Pre-decoded frame payload supplied inline (`{"frames": [...]}`).
+    /// Internal in-memory video frames (tests only; never parsed from untrusted request JSON).
     Inline(VideoInputPayload),
-    /// Staged `Invoke.inputs` field key or `"sha256:<64-hex>"` TensorFS blob ref.
+    /// Staged `Invoke.inputs` field key or `"sha256:<64-hex>"` digest.
     AssetRef { raw: String, field_key: String },
 }
 
@@ -320,16 +312,17 @@ impl QwenVlmRequest {
         self.turns.iter().map(QwenVlmTurn::visual_input_count).sum()
     }
 
-    /// Resolve all staged/TensorFS image and video assets and build one [`GenerationRequest`] per
-    /// turn in the batch, ready for `LlamaEngine::generate`.
+    /// Resolve all staged image and video assets strictly against Engine's `Invoke.inputs`
+    /// allowlist and build one [`GenerationRequest`] per turn in the batch, ready for
+    /// `LlamaEngine::generate`.
     pub fn materialize_turns(
         &self,
         invoke_inputs: &BTreeMap<String, InputFile>,
-        store_root: Option<&Path>,
-        scratch_dir: Option<&Path>,
+        _store_root: Option<&Path>,
+        _scratch_dir: Option<&Path>,
         cancel_flag: Option<&AtomicBool>,
     ) -> Result<Vec<GenerationRequest>, String> {
-        let inputs_map = build_invoke_input_paths(invoke_inputs, store_root);
+        let staged_inputs = StagedInputs::from_invoke(invoke_inputs);
         let mut out = Vec::with_capacity(self.turns.len());
         for (turn_idx, turn) in self.turns.iter().enumerate() {
             if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
@@ -338,9 +331,7 @@ impl QwenVlmRequest {
             let gen_req = self.materialize_single_turn(
                 turn,
                 turn_idx,
-                &inputs_map,
-                store_root,
-                scratch_dir,
+                &staged_inputs,
                 cancel_flag,
             )?;
             out.push(gen_req);
@@ -352,9 +343,7 @@ impl QwenVlmRequest {
         &self,
         turn: &QwenVlmTurn,
         turn_idx: usize,
-        inputs_map: &BTreeMap<String, PathBuf>,
-        store_root: Option<&Path>,
-        scratch_dir: Option<&Path>,
+        staged_inputs: &StagedInputs,
         cancel_flag: Option<&AtomicBool>,
     ) -> Result<GenerationRequest, String> {
         if self.system.contains(DEFAULT_MEDIA_MARKER) {
@@ -387,9 +376,7 @@ impl QwenVlmRequest {
                     validate_reference_name(name)?;
                     let mut payload = decode_image_source(
                         source,
-                        inputs_map,
-                        store_root,
-                        scratch_dir,
+                        staged_inputs,
                         self.video_sampling.max_edge,
                         cancel_flag,
                     )?;
@@ -407,8 +394,7 @@ impl QwenVlmRequest {
                     validate_reference_name(name)?;
                     let payload = decode_video_source(
                         source,
-                        inputs_map,
-                        store_root,
+                        staged_inputs,
                         &self.video_sampling,
                         cancel_flag,
                     )?;
@@ -432,9 +418,7 @@ impl QwenVlmRequest {
             }
             let mut payload = decode_image_source(
                 src,
-                inputs_map,
-                store_root,
-                scratch_dir,
+                staged_inputs,
                 self.video_sampling.max_edge,
                 cancel_flag,
             )?;
@@ -450,8 +434,7 @@ impl QwenVlmRequest {
             }
             let payload = decode_video_source(
                 src,
-                inputs_map,
-                store_root,
+                staged_inputs,
                 &self.video_sampling,
                 cancel_flag,
             )?;
@@ -1323,8 +1306,10 @@ fn parse_image_value(val: &Value, field_key: &str) -> Result<ImageAssetSource, S
             if trimmed.is_empty() {
                 return Err(format!("`{field_key}` must not be empty"));
             }
-            if let Some(bytes) = decode_data_uri_bytes(trimmed)? {
-                return Ok(ImageAssetSource::EncodedBytes(bytes));
+            if trimmed.starts_with("data:") {
+                return Err(format!(
+                    "`{field_key}` does not accept inline data URIs; stage media via Invoke.inputs"
+                ));
             }
             Ok(ImageAssetSource::AssetRef {
                 raw: trimmed.to_owned(),
@@ -1332,31 +1317,15 @@ fn parse_image_value(val: &Value, field_key: &str) -> Result<ImageAssetSource, S
             })
         }
         Value::Object(obj) => {
-            // 1. Direct `ImageInputPayload` (`{"width", "height", "rgb_base64", "id?"}`)
-            if obj.contains_key("rgb_base64") {
-                let inline: ImageInputPayload = serde_json::from_value(val.clone())
-                    .map_err(|e| format!("invalid inline image at `{field_key}`: {e}"))?;
-                inline
-                    .decode()
-                    .map_err(|e| format!("invalid inline image at `{field_key}`: {e}"))?;
-                return Ok(ImageAssetSource::Inline(inline));
-            }
-            // 2. Base64 / data-URI encoded image file bytes (size-capped before allocation)
-            for key in ["data_uri", "image_base64", "base64"] {
-                if let Some(s) = obj.get(key).and_then(Value::as_str) {
-                    let bytes = if let Some(b) = decode_data_uri_bytes(s.trim())? {
-                        b
-                    } else {
-                        decode_capped_base64(s.trim(), &format!("{field_key}.{key}"))?
-                    };
-                    return Ok(ImageAssetSource::EncodedBytes(bytes));
-                }
-            }
-            // 3. Asset digest / field locator
-            for key in ["file", "path", "asset_ref", "sha256", "digest"] {
+            for key in ["file", "asset"] {
                 if let Some(s) = obj.get(key).and_then(Value::as_str) {
                     let trimmed = s.trim();
                     if !trimmed.is_empty() {
+                        if trimmed.starts_with("data:") {
+                            return Err(format!(
+                                "`{field_key}.{key}` does not accept inline data URIs; stage media via Invoke.inputs"
+                            ));
+                        }
                         return Ok(ImageAssetSource::AssetRef {
                             raw: trimmed.to_owned(),
                             field_key: field_key.to_owned(),
@@ -1364,14 +1333,12 @@ fn parse_image_value(val: &Value, field_key: &str) -> Result<ImageAssetSource, S
                     }
                 }
             }
-            // 4. Placeholder resolved via `Invoke.inputs[field_key]`
-            Ok(ImageAssetSource::AssetRef {
-                raw: field_key.to_owned(),
-                field_key: field_key.to_owned(),
-            })
+            Err(format!(
+                "invalid image entry at `{field_key}`: expected staged asset digest string or `{{\"file\": ...}}` / `{{\"asset\": ...}}` object"
+            ))
         }
         _ => Err(format!(
-            "invalid image entry at `{field_key}`: expected asset digest string or image object"
+            "invalid image entry at `{field_key}`: expected staged asset digest string or object"
         )),
     }
 }
@@ -1389,17 +1356,7 @@ fn parse_video_value(val: &Value, field_key: &str) -> Result<VideoAssetSource, S
             })
         }
         Value::Object(obj) => {
-            if obj.contains_key("frames") {
-                let inline: VideoInputPayload = serde_json::from_value(val.clone())
-                    .map_err(|e| format!("invalid inline video at `{field_key}`: {e}"))?;
-                for frame in &inline.frames {
-                    frame
-                        .decode()
-                        .map_err(|e| format!("invalid inline video frame at `{field_key}`: {e}"))?;
-                }
-                return Ok(VideoAssetSource::Inline(inline));
-            }
-            for key in ["file", "path", "asset_ref", "sha256", "digest"] {
+            for key in ["file", "asset"] {
                 if let Some(s) = obj.get(key).and_then(Value::as_str) {
                     let trimmed = s.trim();
                     if !trimmed.is_empty() {
@@ -1410,156 +1367,35 @@ fn parse_video_value(val: &Value, field_key: &str) -> Result<VideoAssetSource, S
                     }
                 }
             }
-            Ok(VideoAssetSource::AssetRef {
-                raw: field_key.to_owned(),
-                field_key: field_key.to_owned(),
-            })
+            Err(format!(
+                "invalid video entry at `{field_key}`: expected staged asset digest string or `{{\"file\": ...}}` / `{{\"asset\": ...}}` object"
+            ))
         }
         _ => Err(format!(
-            "invalid video entry at `{field_key}`: expected asset digest string or video object"
+            "invalid video entry at `{field_key}`: expected staged asset digest string or object"
         )),
     }
 }
 
-fn decode_capped_base64(encoded: &str, label: &str) -> Result<Vec<u8>, String> {
-    let max_b64_len = (MAX_ENCODED_IMAGE_BYTES / 3 + 2) * 4;
-    if encoded.len() > max_b64_len {
-        return Err(format!(
-            "`{label}` base64 payload exceeds {MAX_ENCODED_IMAGE_BYTES}-byte limit"
-        ));
-    }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(|e| format!("invalid base64 at `{label}`: {e}"))?;
-    if bytes.len() > MAX_ENCODED_IMAGE_BYTES {
-        return Err(format!(
-            "`{label}` decoded payload ({} bytes) exceeds {MAX_ENCODED_IMAGE_BYTES}-byte limit",
-            bytes.len()
-        ));
-    }
-    Ok(bytes)
-}
-
-fn decode_data_uri_bytes(raw: &str) -> Result<Option<Vec<u8>>, String> {
-    if !raw.starts_with("data:") {
-        return Ok(None);
-    }
-    let Some((meta, body)) = raw.split_once(',') else {
-        return Err("malformed data URI (missing `,`)".into());
-    };
-    if !meta.ends_with(";base64") {
-        return Err("only base64-encoded data URIs are supported".into());
-    }
-    decode_capped_base64(body.trim(), "data_uri").map(Some)
-}
-
 // --------------------------------------------------------------------------- Asset resolution
 
-/// Strictly parse `"sha256:<64-lowercase-hex>"` into the bare 64-char hex digest.
-pub fn parse_sha256_digest(raw: &str) -> Option<&str> {
-    let hex = raw.trim().strip_prefix("sha256:")?;
-    if hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        Some(hex)
-    } else {
-        None
-    }
-}
-
-fn tensorfs_blob_path(store_root: &Path, hex_digest: &str) -> PathBuf {
-    store_root
-        .join("blobs")
-        .join(&hex_digest[0..2])
-        .join(&hex_digest[2..4])
-        .join(hex_digest)
-}
-
-/// Build lookup map from `Invoke.inputs` (indexed by field key, `"sha256:..."`, and bare 64-hex)
-/// plus the active TensorFS store root.
-pub fn build_invoke_input_paths(
-    inputs: &BTreeMap<String, InputFile>,
-    tensorfs_root: Option<&Path>,
-) -> BTreeMap<String, PathBuf> {
-    let mut map = BTreeMap::new();
-    for (field, file) in inputs {
-        if field != TENSORFS_ROOT_INPUT_KEY {
-            map.insert(field.clone(), file.local.clone());
-        }
-        let digest = file.digest.trim();
-        if !digest.is_empty() && digest != TENSORFS_ROOT_INPUT_KEY {
-            map.insert(digest.to_owned(), file.local.clone());
-            if let Some(hex) = parse_sha256_digest(digest) {
-                map.insert(hex.to_owned(), file.local.clone());
-            }
-        }
-    }
-    if let Some(root) = tensorfs_root {
-        map.insert(TENSORFS_ROOT_INPUT_KEY.to_owned(), root.to_path_buf());
-    }
-    map
-}
-
-/// Resolve an image or video asset reference strictly against Engine's staged `Invoke.inputs` map
-/// and verified `<store_root>/blobs/<d0..2>/<d2..4>/<d>` TensorFS blobs.
-///
-/// Raw arbitrary host filesystem paths in request payloads are unconditionally refused to prevent
-/// arbitrary local file reads.
+/// Resolve an image or video asset reference strictly against Engine's staged `Invoke.inputs`
+/// allowlist (`executor_api::StagedInputs`). No store fallback, no env lookup, and no raw host
+/// filesystem paths are ever opened.
 pub fn resolve_media_path(
     raw: &str,
     field_key: &str,
-    inputs_map: &BTreeMap<String, PathBuf>,
-    store_root: Option<&Path>,
+    staged_inputs: &StagedInputs,
 ) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.contains('\0') || field_key.contains('\0') {
         return Err("media path must not contain NUL bytes".into());
     }
-    let check_resolved = |path: PathBuf| -> Result<PathBuf, String> {
-        validate_local_media_file(&path)?;
-        Ok(path)
-    };
-
-    // 1. Exact staged `Invoke.inputs` field key (e.g. `images.0`, `prompts.0.images.0`,
-    //    `instructions.references.0.file`).
-    if field_key != TENSORFS_ROOT_INPUT_KEY
-        && let Some(p) = inputs_map.get(field_key)
-    {
-        return check_resolved(p.clone());
-    }
-    // 2. Exact match on raw digest / key in `inputs_map`.
-    if trimmed != TENSORFS_ROOT_INPUT_KEY
-        && let Some(p) = inputs_map.get(trimmed)
-    {
-        return check_resolved(p.clone());
-    }
-    // 3. Bare 64-hex digest match in `inputs_map` or verified TensorFS blob store.
-    if let Some(hex) = parse_sha256_digest(trimmed) {
-        if let Some(p) = inputs_map.get(hex) {
-            return check_resolved(p.clone());
-        }
-        let root =
-            store_root.or_else(|| inputs_map.get(TENSORFS_ROOT_INPUT_KEY).map(PathBuf::as_path));
-        if let Some(root) = root {
-            let blob = tensorfs_blob_path(root, hex);
-            if blob.exists() {
-                return check_resolved(blob);
-            }
-        }
-        for env_key in ["TENSORFS_HOME", "COZY_TENSORFS_ROOT"] {
-            if let Some(root) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
-                let blob = tensorfs_blob_path(Path::new(&root), hex);
-                if blob.exists() {
-                    return check_resolved(blob);
-                }
-            }
-        }
-        return Err(format!(
-            "media asset `{trimmed}` (field `{field_key}`) not found in Invoke.inputs or TensorFS store"
-        ));
-    }
-
-    Err(format!(
-        "refusing unverified media path `{trimmed}` (field `{field_key}`): media inputs must be staged via Invoke.inputs or referenced by `sha256:<64-hex>` TensorFS digest"
-    ))
+    let path = staged_inputs
+        .resolve(field_key, trimmed)
+        .map_err(|err| err.to_string())?;
+    validate_local_media_file(&path)?;
+    Ok(path)
 }
 
 // --------------------------------------------------------------------------- Media decoding
@@ -1596,57 +1432,6 @@ fn ffmpeg_file_arg(path: &Path) -> OsString {
     let mut arg = OsString::from("file:");
     arg.push(path.as_os_str());
     arg
-}
-
-struct TempMediaFile {
-    path: PathBuf,
-}
-
-impl TempMediaFile {
-    fn create_with_bytes(bytes: &[u8], scratch_dir: Option<&Path>) -> Result<Self, String> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        if bytes.len() > MAX_ENCODED_IMAGE_BYTES {
-            return Err(format!(
-                "encoded media payload ({} bytes) exceeds {MAX_ENCODED_IMAGE_BYTES}-byte limit",
-                bytes.len()
-            ));
-        }
-        let dir = scratch_dir
-            .filter(|p| p.is_dir())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(std::env::temp_dir);
-        let pid = std::process::id();
-        for _ in 0..64 {
-            let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = dir.join(format!("cozy-llama-media-{pid}-{n}.bin"));
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            opts.mode(0o600);
-            match opts.open(&path) {
-                Ok(mut f) => {
-                    f.write_all(bytes)
-                        .map_err(|e| format!("failed to write temp media bytes: {e}"))?;
-                    f.flush()
-                        .map_err(|e| format!("failed to flush temp media bytes: {e}"))?;
-                    return Ok(Self { path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("failed to create temp media file: {e}")),
-            }
-        }
-        Err("failed to allocate unique temp media file".into())
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempMediaFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
 }
 
 struct BoundedToolOutput {
@@ -1760,9 +1545,7 @@ fn run_media_tool_bounded(
 
 fn decode_image_source(
     source: &ImageAssetSource,
-    inputs_map: &BTreeMap<String, PathBuf>,
-    store_root: Option<&Path>,
-    scratch_dir: Option<&Path>,
+    staged_inputs: &StagedInputs,
     max_edge: Option<u32>,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<ImageInputPayload, String> {
@@ -1783,27 +1566,8 @@ fn decode_image_source(
             }
             Ok(inline.clone())
         }
-        ImageAssetSource::EncodedBytes(bytes) => {
-            let (w, h, rgb) = if let Some(ppm) = try_decode_ppm_p6(bytes) {
-                match max_edge {
-                    Some(limit) if ppm.0.max(ppm.1) > limit => {
-                        downscale_rgb8_max_edge(&ppm.2, ppm.0, ppm.1, limit)?
-                    }
-                    _ => ppm,
-                }
-            } else {
-                let tmp = TempMediaFile::create_with_bytes(bytes, scratch_dir)?;
-                decode_image_rgb_via_ffmpeg(tmp.path(), max_edge, cancel_flag)?
-            };
-            Ok(ImageInputPayload {
-                width: w,
-                height: h,
-                rgb_base64: base64::engine::general_purpose::STANDARD.encode(&rgb),
-                id: None,
-            })
-        }
         ImageAssetSource::AssetRef { raw, field_key } => {
-            let path = resolve_media_path(raw, field_key, inputs_map, store_root)?;
+            let path = resolve_media_path(raw, field_key, staged_inputs)?;
             let (w, h, rgb) = decode_image_file_rgb_with_options(&path, max_edge, cancel_flag)?;
             Ok(ImageInputPayload {
                 width: w,
@@ -1817,8 +1581,7 @@ fn decode_image_source(
 
 fn decode_video_source(
     source: &VideoAssetSource,
-    inputs_map: &BTreeMap<String, PathBuf>,
-    store_root: Option<&Path>,
+    staged_inputs: &StagedInputs,
     sampling: &VideoSamplingParams,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<VideoInputPayload, String> {
@@ -1848,7 +1611,7 @@ fn decode_video_source(
             Ok(inline.clone())
         }
         VideoAssetSource::AssetRef { raw, field_key } => {
-            let path = resolve_media_path(raw, field_key, inputs_map, store_root)?;
+            let path = resolve_media_path(raw, field_key, staged_inputs)?;
             decode_video_file_keyframes(&path, sampling, cancel_flag)
         }
     }
@@ -2504,31 +2267,61 @@ mod tests {
             },
         );
 
-        let frame_a = json!({
-            "width": 2,
-            "height": 2,
-            "rgb_base64": base64::engine::general_purpose::STANDARD.encode(vec![10u8; 12]),
-            "id": "v_frame_0"
-        });
-        let frame_b = json!({
-            "width": 2,
-            "height": 2,
-            "rgb_base64": base64::engine::general_purpose::STANDARD.encode(vec![20u8; 12]),
-            "id": "v_frame_1"
-        });
+        // Inline base64 frames in JSON are refused; construct internal VideoAssetSource::Inline
+        // directly to verify mixed [Video (2 frames), Image (1 frame)] bitmap ordering.
+        assert!(
+            QwenVlmRequest::from_payload(
+                "qwen3_5:app",
+                "write",
+                &json!({
+                    "instructions": {
+                        "text": "Compare <clip1> with <still1>",
+                        "references": [
+                            {"key": "clip1", "type": "video", "frames": [{"width": 2, "height": 2, "rgb_base64": base64::engine::general_purpose::STANDARD.encode(vec![10u8; 12])}]},
+                            {"key": "still1", "type": "image", "file": digest}
+                        ]
+                    },
+                    "thinking": false
+                }),
+            )
+            .is_err()
+        );
 
-        // Mixed [Video (2 frames), Image (1 frame)] order!
         let mixed_payload = json!({
             "instructions": {
                 "text": "Compare <clip1> with <still1> and mention <still1> twice.",
                 "references": [
-                    {"key": "clip1", "type": "video", "frames": [frame_a, frame_b]},
+                    {"key": "clip1", "type": "video", "file": "clip1"},
                     {"key": "still1", "type": "image", "file": digest}
                 ]
             },
             "thinking": false
         });
-        let req = QwenVlmRequest::from_payload("qwen3_5:app", "write", &mixed_payload).unwrap();
+        let mut req = QwenVlmRequest::from_payload("qwen3_5:app", "write", &mixed_payload).unwrap();
+        req.turns[0].named_references[0] = NamedReference::Video {
+            name: "clip1".to_owned(),
+            source: VideoAssetSource::Inline(VideoInputPayload {
+                frames: vec![
+                    ImageInputPayload {
+                        width: 2,
+                        height: 2,
+                        rgb_base64: base64::engine::general_purpose::STANDARD.encode(vec![10u8; 12]),
+                        id: Some("v_frame_0".to_owned()),
+                    },
+                    ImageInputPayload {
+                        width: 2,
+                        height: 2,
+                        rgb_base64: base64::engine::general_purpose::STANDARD.encode(vec![20u8; 12]),
+                        id: Some("v_frame_1".to_owned()),
+                    },
+                ],
+                sample_fps: 2.0,
+                source_fps: None,
+                temporal_patch: DEFAULT_TEMPORAL_PATCH_SIZE,
+                timestamps_sec: None,
+                has_audio: false,
+            }),
+        };
         let turns = req
             .materialize_turns(&invoke_inputs, None, None, None)
             .unwrap();
@@ -2558,7 +2351,7 @@ mod tests {
         let host_secret = dir.path().join("host_secret.ppm");
         fs::write(&host_secret, make_ppm_p6(2, 2, &[7u8; 12])).unwrap();
 
-        // 1. Raw host filesystem path MUST be refused (P0-1).
+        // 1. Raw host filesystem path MUST be refused with `input_not_staged` (P0-1 / cr-359).
         let req_raw = QwenVlmRequest::from_payload(
             "qwen3_5:app",
             "ask",
@@ -2569,11 +2362,17 @@ mod tests {
             .materialize_turns(&BTreeMap::new(), Some(dir.path()), None, None)
             .unwrap_err();
         assert!(
-            err.contains("refusing unverified media path"),
-            "expected raw path refusal, got: {err}"
+            err.contains(executor_api::INPUT_NOT_STAGED_CODE),
+            "expected input_not_staged refusal, got: {err}"
         );
 
         // 2. Parent traversal `..` inside staged path MUST be refused (P0-1).
+        let req_staged = QwenVlmRequest::from_payload(
+            "qwen3_5:app",
+            "ask",
+            &json!({"prompt": "read staged", "images": ["images.0"]}),
+        )
+        .unwrap();
         let traversal = dir.path().join("sub").join("..").join("host_secret.ppm");
         let mut trav_inputs = BTreeMap::new();
         trav_inputs.insert(
@@ -2586,7 +2385,7 @@ mod tests {
                 order: 0,
             },
         );
-        let err_trav = req_raw
+        let err_trav = req_staged
             .materialize_turns(&trav_inputs, Some(dir.path()), None, None)
             .unwrap_err();
         assert!(
@@ -2610,7 +2409,7 @@ mod tests {
                     order: 0,
                 },
             );
-            let err_sym = req_raw
+            let err_sym = req_staged
                 .materialize_turns(&sym_inputs, Some(dir.path()), None, None)
                 .unwrap_err();
             assert!(
@@ -2689,7 +2488,8 @@ mod tests {
         // `downscale_rgb8_max_edge` must return `Err` instead of panicking on short buffer.
         assert!(downscale_rgb8_max_edge(&[0u8; 5], 4, 4, 2).is_err());
 
-        // TensorFS blob fallback + downscale works cleanly.
+        // Unstaged TensorFS blob MUST be refused with `input_not_staged` even when present in
+        // `store_root`; staging via `Invoke.inputs` decodes and downscales cleanly.
         let dir = tempfile::tempdir().unwrap();
         let hex = "e".repeat(64);
         let blob_path = dir.path().join("blobs").join("ee").join("ee").join(&hex);
@@ -2705,8 +2505,26 @@ mod tests {
             }),
         )
         .unwrap();
-        let turns = req
+        let unstaged_err = req
             .materialize_turns(&BTreeMap::new(), Some(dir.path()), None, None)
+            .unwrap_err();
+        assert!(
+            unstaged_err.contains(executor_api::INPUT_NOT_STAGED_CODE),
+            "unstaged blob must fail with input_not_staged, got: {unstaged_err}"
+        );
+        let mut staged = BTreeMap::new();
+        staged.insert(
+            "images.0".to_owned(),
+            InputFile {
+                local: blob_path,
+                media_type: "image/x-portable-pixmap".into(),
+                digest: format!("sha256:{hex}"),
+                length: 0,
+                order: 0,
+            },
+        );
+        let turns = req
+            .materialize_turns(&staged, None, None, None)
             .unwrap();
         match &turns[0].multimodal.as_ref().unwrap().references[0] {
             ReferenceInputPayload::Image(img) => assert_eq!((img.width, img.height), (32, 16)),

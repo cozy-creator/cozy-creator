@@ -1237,7 +1237,7 @@ mod tests {
         let mut h3_req = MinimaxH3Request::from_payload(
             &serde_json::json!({ "prompt": "a glass sphere", "turbo": true }),
             "generate",
-            &BTreeMap::new(),
+            &crate::media_io::StagedInputs::empty(),
         )
         .unwrap();
         h3_req.loras.push(H3LoraRequest {
@@ -1465,8 +1465,8 @@ mod tests {
             strength: 0.5,
         }];
         assert_eq!(
-            build_anima_warm_key(0, 24 << 30, "p", "v", "c", &anima_l1, None, QuantPolicy::auto()),
-            build_anima_warm_key(0, 24 << 30, "p", "v", "c", &anima_l2, None, QuantPolicy::auto()),
+            build_anima_warm_key(0, 24 << 30, "p", "v", "c", &anima_l1, QuantPolicy::auto()),
+            build_anima_warm_key(0, 24 << 30, "p", "v", "c", &anima_l2, QuantPolicy::auto()),
         );
         assert_ne!(anima_adapter_keys(&anima_l1), anima_adapter_keys(&anima_l2));
         assert_ne!(

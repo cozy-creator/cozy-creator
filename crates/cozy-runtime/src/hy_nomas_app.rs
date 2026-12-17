@@ -45,7 +45,7 @@ use tensorfs::sha256::hex_digest;
 use crate::llm_client::{
     LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache, resolve_hidden_states_cached,
 };
-use crate::media_io::ImageInputSource;
+use crate::media_io::{ImageInputSource, StagedInputError, StagedInputs};
 #[cfg(feature = "cuda")]
 use crate::minimax_h3_app::resize_rgb8;
 use crate::server::{
@@ -81,7 +81,6 @@ pub struct HyNomasRequest {
     pub decoder: DecoderKind,
     pub kv_storage: KvStorageDtype,
     pub first_frame: Option<ImageInputSource>,
-    pub hidden_states_path: Option<PathBuf>,
 }
 
 impl HyNomasRequest {
@@ -89,7 +88,7 @@ impl HyNomasRequest {
     pub fn from_payload(
         payload: &Value,
         _entrypoint: &str,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let empty = serde_json::Map::new();
         let obj = match payload {
@@ -98,7 +97,7 @@ impl HyNomasRequest {
             _ => return Err("Hy-Nomas request payload must be a JSON object".into()),
         };
 
-        let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, staged)?;
         let prompt = extracted_prompt.text;
 
         let width_raw = obj
@@ -183,19 +182,12 @@ impl HyNomasRequest {
             .or_else(|| obj.get("image"))
             .filter(|v| !v.is_null())
         {
-            Some(v) => Some(ImageInputSource::from_json(v, inputs_map, "first_frame")?),
-            None => inputs_map
+            Some(v) => Some(ImageInputSource::from_json(v, staged, "first_frame")?),
+            None => staged
                 .get("first_frame")
-                .or_else(|| inputs_map.get("image"))
-                .cloned()
-                .map(ImageInputSource::Path),
+                .or_else(|| staged.get("image"))
+                .map(|p| ImageInputSource::Staged(p.to_path_buf())),
         };
-
-        let hidden_states_path = obj
-            .get("hidden_states_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
 
         Ok(Self {
             prompt,
@@ -213,17 +205,17 @@ impl HyNomasRequest {
             decoder,
             kv_storage,
             first_frame,
-            hidden_states_path,
         })
     }
 
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
-        if let Some(ref mut ff) = self.first_frame
-            && let ImageInputSource::Path(p) = ff
-            && let Some(resolved) = inputs_map.get(&p.to_string_lossy().into_owned())
-        {
-            *p = resolved.clone();
+    pub fn resolve_inputs(
+        &mut self,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        if let Some(ref mut ff) = self.first_frame {
+            ff.resolve_inputs(staged)?;
         }
+        Ok(())
     }
 
     pub fn summary_features(&self) -> BTreeMap<String, Value> {
@@ -485,7 +477,7 @@ pub fn run_hy_nomas_synthetic_pipeline<W: Write + Send>(
     let _hs = resolve_hidden_states_cached(
         llm_cfg,
         llm_cache,
-        req.hidden_states_path.as_deref(),
+        None,
         &LlmHiddenStateQuery::hy_nomas(&req.prompt, 0, Some(HY_NOMAS_TEXT_EMBED_DIM)),
         "Hy-Nomas Qwen2.5-VL-7B hidden states",
     )?;
@@ -812,7 +804,7 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
     let text_hs = resolve_hidden_states_cached(
         llm_cfg,
         llm_cache,
-        req.hidden_states_path.as_deref(),
+        None,
         &LlmHiddenStateQuery::hy_nomas(
             &req.prompt,
             turn_idx,
@@ -1005,7 +997,7 @@ mod tests {
                 "session_id": "world-1",
             }),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(req.decoder, DecoderKind::DcAeV);
@@ -1030,7 +1022,7 @@ mod tests {
                 "rollback_turn": true,
             }),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(opt_in.decoder, DecoderKind::PixelUmm);
@@ -1087,7 +1079,7 @@ mod tests {
                 ]
             }),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         match &ext_req.camera {
@@ -1107,7 +1099,7 @@ mod tests {
                 }
             }),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         match &wasd_req.camera {

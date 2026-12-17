@@ -41,7 +41,7 @@ use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRgbImage,
     SharedLlmClientCache, resolve_hidden_states_cached, resolve_kandinsky6_expanded_prompt,
 };
-use crate::media_io::ImageInputSource;
+use crate::media_io::{ImageInputSource, StagedFileRef, StagedInputError, StagedInputs};
 use crate::server::{
     send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
 };
@@ -100,42 +100,9 @@ pub struct Kandinsky6Request {
     pub min_overlap: f64,
     pub first_frame: Option<ImageInputSource>,
     pub last_frame: Option<ImageInputSource>,
-    pub audio_input: Option<PathBuf>,
-    pub video_input: Option<PathBuf>,
-    pub hidden_states_path: Option<PathBuf>,
+    pub audio_input: Option<StagedFileRef>,
+    pub video_input: Option<StagedFileRef>,
     pub aspect_ratio: Option<String>,
-}
-
-fn resolve_media_path_field(
-    val: &Value,
-    inputs_map: &BTreeMap<String, PathBuf>,
-    field_name: &str,
-) -> std::result::Result<PathBuf, String> {
-    if let Some(s) = val.as_str() {
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            return Err(format!("`{field_name}` path cannot be empty"));
-        }
-        if let Some(mapped) = inputs_map.get(trimmed) {
-            return Ok(mapped.clone());
-        }
-        return Ok(PathBuf::from(trimmed));
-    }
-    if let Some(obj) = val.as_object() {
-        for key in ["path", "ref", "id", "input", "asset"] {
-            if let Some(s) = obj.get(key).and_then(Value::as_str) {
-                if let Some(mapped) = inputs_map.get(s) {
-                    return Ok(mapped.clone());
-                }
-                if !s.trim().is_empty() {
-                    return Ok(PathBuf::from(s.trim()));
-                }
-            }
-        }
-    }
-    Err(format!(
-        "`{field_name}` must be a file path string or input asset reference"
-    ))
 }
 
 /// Resolve Kandinsky 6.0 canvas dimensions from an optional aspect ratio pair (`16`-pixel aligned).
@@ -178,7 +145,7 @@ impl Kandinsky6Request {
     pub fn from_payload(
         payload: &Value,
         entrypoint: &str,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let empty = serde_json::Map::new();
         let obj = match payload {
@@ -187,7 +154,7 @@ impl Kandinsky6Request {
             _ => return Err("Kandinsky 6.0 request payload must be a JSON object".into()),
         };
 
-        let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, staged)?;
         let prompt = extracted_prompt.text;
         let negative_prompt = match obj.get("negative_prompt") {
             None | Some(Value::Null) => String::new(),
@@ -401,42 +368,34 @@ impl Kandinsky6Request {
             .or_else(|| obj.get("image"))
             .or_else(|| obj.get("init_image"))
             .filter(|v| !v.is_null())
-            .map(|v| ImageInputSource::from_json(v, inputs_map, "first_frame"))
+            .map(|v| ImageInputSource::from_json(v, staged, "first_frame"))
             .transpose()?;
 
         let last_frame = obj
             .get("last_frame")
             .filter(|v| !v.is_null())
-            .map(|v| ImageInputSource::from_json(v, inputs_map, "last_frame"))
+            .map(|v| ImageInputSource::from_json(v, staged, "last_frame"))
             .transpose()?;
 
         let audio_input = obj
             .get("audio_input")
-            .or_else(|| obj.get("audio_path"))
             .filter(|v| !v.is_null())
-            .map(|v| resolve_media_path_field(v, inputs_map, "audio_input"))
+            .map(|v| StagedFileRef::from_json(v, staged, "audio_input"))
             .transpose()?;
 
         let video_input = obj
             .get("video_input")
-            .or_else(|| obj.get("video_path"))
             .or_else(|| obj.get("video"))
             .filter(|v| !v.is_null())
-            .map(|v| resolve_media_path_field(v, inputs_map, "video_input"))
+            .map(|v| StagedFileRef::from_json(v, staged, "video_input"))
             .transpose()?;
 
         if upscale && video_input.is_none() {
             return Err(
-                "Kandinsky 6.0 VSR `upscale` requires a `video` (or `video_input`) file path"
+                "Kandinsky 6.0 VSR `upscale` requires a `video` (or `video_input`) staged input"
                     .into(),
             );
         }
-
-        let hidden_states_path = obj
-            .get("hidden_states_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
 
         Ok(Self {
             prompt,
@@ -458,30 +417,27 @@ impl Kandinsky6Request {
             last_frame,
             audio_input,
             video_input,
-            hidden_states_path,
             aspect_ratio,
         })
     }
 
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+    pub fn resolve_inputs(
+        &mut self,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
         if let Some(ref mut src) = self.first_frame {
-            src.resolve_inputs(inputs_map);
+            src.resolve_inputs(staged)?;
         }
         if let Some(ref mut src) = self.last_frame {
-            src.resolve_inputs(inputs_map);
+            src.resolve_inputs(staged)?;
         }
-        if let Some(ref mut path) = self.audio_input
-            && let Some(key) = path.to_str()
-            && let Some(mapped) = inputs_map.get(key)
-        {
-            *path = mapped.clone();
+        if let Some(ref mut audio) = self.audio_input {
+            audio.resolve(staged)?;
         }
-        if let Some(ref mut path) = self.video_input
-            && let Some(key) = path.to_str()
-            && let Some(mapped) = inputs_map.get(key)
-        {
-            *path = mapped.clone();
+        if let Some(ref mut video) = self.video_input {
+            video.resolve(staged)?;
         }
+        Ok(())
     }
 
     pub fn summary_features(&self) -> BTreeMap<String, Value> {
@@ -763,7 +719,7 @@ fn maybe_expand_kandinsky6_prompt<W: Write + Send>(
     llm_cache: Option<&SharedLlmClientCache>,
     writer: &mut W,
 ) -> Result<String> {
-    if !req.expand_prompts || req.hidden_states_path.is_some() || req.prompt.trim().is_empty() {
+    if !req.expand_prompts || req.prompt.trim().is_empty() {
         return Ok(req.prompt.clone());
     }
     let t0 = std::time::Instant::now();
@@ -1255,11 +1211,16 @@ fn run_kandinsky6_sr_real_gpu_pipeline<W: Write + Send>(
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<Kandinsky6Output> {
-    let vid_path = req.video_input.as_deref().ok_or_else(|| {
-        Error::Config(
-            "Kandinsky 6.0 VSR `upscale` requires a `video` (or `video_input`) file path".into(),
-        )
-    })?;
+    let vid_path = req
+        .video_input
+        .as_ref()
+        .ok_or_else(|| {
+            Error::Config(
+                "Kandinsky 6.0 VSR `upscale` requires a `video` (or `video_input`) staged input"
+                    .into(),
+            )
+        })?
+        .staged_path()?;
 
     let probe = strassen_media::mux::Mp4Reader::probe(vid_path).map_err(|e| {
         Error::Kernel(format!(
@@ -1671,7 +1632,7 @@ fn execute_kandinsky6_with_runner<W: Write + Send>(
         cfg.in_text_dim,
         llm_cfg,
         llm_cache,
-        req.hidden_states_path.as_deref(),
+        None,
     )?;
     let neg_qwen_hs = if !cfg.is_piflow() && guidance_scale > 1.0 {
         Some(prepare_kandinsky6_qwen_conditioning_cached(
@@ -1759,10 +1720,12 @@ fn execute_kandinsky6_with_runner<W: Write + Send>(
         }
         media.ref_images_rgb = Some(rgb8_frames_to_5d_tensor(&ctx, &frames, req.width, req.height)?);
     }
-    if let Some(ref wav_path) = req.audio_input {
+    if let Some(ref audio_ref) = req.audio_input {
+        let wav_path = audio_ref.staged_path()?;
         media.ref_audio_waveform = Some(load_wav_mono_44k(wav_path)?);
     }
-    if let Some(ref vid_path) = req.video_input {
+    if let Some(ref video_ref) = req.video_input {
+        let vid_path = video_ref.staged_path()?;
         let decoded = strassen_media::mux::Mp4Reader::read_video_frames_rgb8(
             vid_path,
             0,
@@ -2194,7 +2157,7 @@ pub fn run_kandinsky6_synthetic_pipeline<W: Write + Send>(
             3584,
             llm_cfg,
             llm_cache,
-            req.hidden_states_path.as_deref(),
+            None,
         )?;
         p
     };
@@ -2370,7 +2333,7 @@ mod tests {
 
     #[test]
     fn kandinsky6_request_parsing_modes_and_qwen25vl_query() {
-        let empty = BTreeMap::new();
+        let empty = StagedInputs::empty();
         let t2av = Kandinsky6Request::from_payload(
             &json!({
                 "prompt": "rain falling on neon Tokyo street",
@@ -2396,7 +2359,7 @@ mod tests {
         assert_eq!(t2v.inferred_mode(), Kandinsky6Mode::T2v);
 
         let a2v = Kandinsky6Request::from_payload(
-            &json!({ "prompt": "person speaking", "audio_input": "/tmp/speech.wav" }),
+            &json!({ "prompt": "person speaking", "audio_input": "audio_input" }),
             "generate",
             &empty,
         )
@@ -2404,7 +2367,7 @@ mod tests {
         assert_eq!(a2v.inferred_mode(), Kandinsky6Mode::A2v);
 
         let v2a = Kandinsky6Request::from_payload(
-            &json!({ "prompt": "footsteps on gravel", "video_input": "/tmp/clip.mp4" }),
+            &json!({ "prompt": "footsteps on gravel", "video_input": "video_input" }),
             "generate",
             &empty,
         )
@@ -2436,7 +2399,7 @@ mod tests {
 
     #[test]
     fn kandinsky6_expand_prompts_and_vsr_upscale_parsing() {
-        let empty = BTreeMap::new();
+        let empty = StagedInputs::empty();
         let exp = Kandinsky6Request::from_payload(
             &json!({ "prompt": "a dog barking", "expand_prompts": true }),
             "generate",
@@ -2460,22 +2423,38 @@ mod tests {
         assert!(
             Kandinsky6Request::from_payload(&json!({}), "upscale", &empty).is_err()
         );
+        let staged = StagedInputs::from_pairs([("video_input", PathBuf::from("/staged/in.mp4"))]);
         let vsr = Kandinsky6Request::from_payload(
-            &json!({ "video": "/tmp/in.mp4", "resolution_scale": 2.25, "steps": 2 }),
+            &json!({ "video": "video_input", "resolution_scale": 2.25, "steps": 2 }),
             "upscale",
-            &empty,
+            &staged,
         )
         .expect("valid VSR upscale request");
         assert!(vsr.upscale);
         assert!((vsr.resolution_scale - 2.25).abs() < 1e-6);
         assert_eq!(vsr.steps, Some(2));
-        assert_eq!(vsr.video_input.as_deref(), Some(Path::new("/tmp/in.mp4")));
+        assert_eq!(
+            vsr.video_input.as_ref().and_then(|r| r.staged_path().ok()),
+            Some(Path::new("/staged/in.mp4"))
+        );
+
+        // Raw filesystem paths outside StagedInputs are refused with `input_not_staged`.
+        let mut raw_vsr = Kandinsky6Request::from_payload(
+            &json!({ "video": "/etc/passwd", "resolution_scale": 2.0 }),
+            "upscale",
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(
+            raw_vsr.resolve_inputs(&staged).unwrap_err().code(),
+            crate::media_io::INPUT_NOT_STAGED_CODE
+        );
 
         assert!(
             Kandinsky6Request::from_payload(
-                &json!({ "video": "/tmp/in.mp4", "resolution_scale": 3.0 }),
+                &json!({ "video": "video_input", "resolution_scale": 3.0 }),
                 "upscale",
-                &empty,
+                &staged,
             )
             .is_err()
         );

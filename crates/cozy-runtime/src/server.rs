@@ -4070,13 +4070,15 @@ impl ExecutorSession {
             ..Frame::default()
         };
 
+        let empty_staged = crate::media_io::StagedInputs::empty();
+
         if family == ModelFamily::MinimaxH3
             && is_orbit_request(construction_app, &prep.entrypoint, &prep.payload.0)
         {
             let orbit_req = match OrbitRequest::from_payload(
                 &prep.payload.0,
                 &prep.entrypoint,
-                &BTreeMap::new(),
+                &empty_staged,
             ) {
                 Ok(r) => r,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
@@ -4153,7 +4155,7 @@ impl ExecutorSession {
             && is_minimax_h3_upscale_entrypoint(&prep.entrypoint)
         {
             let up_req =
-                match MinimaxH3UpscaleRequest::from_payload(&prep.payload.0, &BTreeMap::new()) {
+                match MinimaxH3UpscaleRequest::from_payload(&prep.payload.0, &empty_staged) {
                     Ok(r) => r,
                     Err(detail) => return make_prepare_err(prep.request_id, detail),
                 };
@@ -4222,7 +4224,7 @@ impl ExecutorSession {
             let h3_req = match MinimaxH3Request::from_payload(
                 &prep.payload.0,
                 &prep.entrypoint,
-                &BTreeMap::new(),
+                &empty_staged,
             ) {
                 Ok(r) => r,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
@@ -4296,7 +4298,7 @@ impl ExecutorSession {
             let img_req = match MinimaxH3ImageRequest::from_payload(
                 &prep.payload.0,
                 &prep.entrypoint,
-                &BTreeMap::new(),
+                &empty_staged,
             ) {
                 Ok(r) => r,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
@@ -4372,7 +4374,7 @@ impl ExecutorSession {
             let ph3_req = match PH3ImageRequest::from_payload(
                 &prep.payload.0,
                 &prep.entrypoint,
-                &BTreeMap::new(),
+                &empty_staged,
             ) {
                 Ok(r) => r,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
@@ -4448,7 +4450,7 @@ impl ExecutorSession {
             let ltx_req = match Ltx25Request::from_payload(
                 &prep.payload.0,
                 &prep.entrypoint,
-                &BTreeMap::new(),
+                &empty_staged,
             ) {
                 Ok(r) => r,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
@@ -4526,7 +4528,7 @@ impl ExecutorSession {
             let k6_req = match Kandinsky6Request::from_payload(
                 &prep.payload.0,
                 &prep.entrypoint,
-                &BTreeMap::new(),
+                &empty_staged,
             ) {
                 Ok(r) => r,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
@@ -4606,7 +4608,7 @@ impl ExecutorSession {
             let hn_req = match HyNomasRequest::from_payload(
                 &prep.payload.0,
                 &prep.entrypoint,
-                &BTreeMap::new(),
+                &empty_staged,
             ) {
                 Ok(r) => r,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
@@ -4679,7 +4681,7 @@ impl ExecutorSession {
             let rvsr_req = match RelayVsrRequest::from_payload(
                 &prep.payload.0,
                 &prep.entrypoint,
-                &BTreeMap::new(),
+                &empty_staged,
             ) {
                 Ok(r) => r,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
@@ -4744,7 +4746,7 @@ impl ExecutorSession {
             let dat2_req = match UpscaleDat2Request::from_payload(
                 &prep.payload.0,
                 &prep.entrypoint,
-                &BTreeMap::new(),
+                &empty_staged,
             ) {
                 Ok(r) => r,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
@@ -4805,7 +4807,7 @@ impl ExecutorSession {
             let biref_req = match BiRefNetRequest::from_payload(
                 &prep.payload.0,
                 &prep.entrypoint,
-                &BTreeMap::new(),
+                &empty_staged,
             ) {
                 Ok(r) => r,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
@@ -4866,7 +4868,7 @@ impl ExecutorSession {
             let face_req = match FaceIdentityRequest::from_payload(
                 &prep.payload.0,
                 &prep.entrypoint,
-                &BTreeMap::new(),
+                &empty_staged,
             ) {
                 Ok(r) => r,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
@@ -4927,7 +4929,7 @@ impl ExecutorSession {
             match Flux2RequestExtras::from_payload_with_entrypoint(
                 &prep.payload.0,
                 &prep.entrypoint,
-                &BTreeMap::new(),
+                &empty_staged,
             ) {
                 Ok(ex) => ex,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
@@ -4939,7 +4941,7 @@ impl ExecutorSession {
             match SdxlRequestExtras::from_payload_with_entrypoint(
                 &prep.payload.0,
                 &prep.entrypoint,
-                &BTreeMap::new(),
+                &empty_staged,
             ) {
                 Ok(ex) => ex,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
@@ -4951,7 +4953,7 @@ impl ExecutorSession {
             match QwenImage2RequestExtras::from_payload_with_entrypoint(
                 &prep.payload.0,
                 &prep.entrypoint,
-                &BTreeMap::new(),
+                &empty_staged,
             ) {
                 Ok(ex) => ex,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
@@ -4963,7 +4965,7 @@ impl ExecutorSession {
             match Flux3KleinRequestExtras::from_payload(
                 &prep.payload.0,
                 &prep.entrypoint,
-                &BTreeMap::new(),
+                &empty_staged,
             ) {
                 Ok(ex) => ex,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
@@ -4975,7 +4977,7 @@ impl ExecutorSession {
             match Krea2RequestExtras::from_payload(
                 &prep.payload.0,
                 &prep.entrypoint,
-                &BTreeMap::new(),
+                &empty_staged,
             ) {
                 Ok(ex) => ex,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
@@ -4987,7 +4989,7 @@ impl ExecutorSession {
             match MossImageRequestExtras::from_payload(
                 &prep.payload.0,
                 &prep.entrypoint,
-                &BTreeMap::new(),
+                &empty_staged,
             ) {
                 Ok(ex) => ex,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
@@ -5000,7 +5002,7 @@ impl ExecutorSession {
                 &prep.payload.0,
                 construction_app,
                 &prep.entrypoint,
-                &BTreeMap::new(),
+                &empty_staged,
             ) {
                 Ok(ex) => ex,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
@@ -5009,7 +5011,7 @@ impl ExecutorSession {
             Fibo2RequestExtras::default()
         };
         let ideogram46_extras = if family == ModelFamily::Ideogram46 {
-            match Ideogram46RequestExtras::from_payload(&prep.payload.0, &BTreeMap::new()) {
+            match Ideogram46RequestExtras::from_payload(&prep.payload.0, &empty_staged) {
                 Ok(ex) => ex,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
             }
@@ -5020,7 +5022,7 @@ impl ExecutorSession {
             match AnimaRequestExtras::from_payload(
                 &prep.payload.0,
                 &prep.entrypoint,
-                &BTreeMap::new(),
+                &empty_staged,
             ) {
                 Ok(ex) => ex,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
@@ -5032,7 +5034,7 @@ impl ExecutorSession {
             match HiDreamO1RequestExtras::from_payload(
                 &prep.payload.0,
                 &prep.entrypoint,
-                &BTreeMap::new(),
+                &empty_staged,
             ) {
                 Ok(ex) => ex,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
@@ -5041,24 +5043,14 @@ impl ExecutorSession {
             HiDreamO1RequestExtras::default()
         };
         let hunyuan_image_3_extras = if family == ModelFamily::HunyuanImage3 {
-            match HunyuanImage3RequestExtras::from_payload(&prep.payload.0, &BTreeMap::new()) {
+            match HunyuanImage3RequestExtras::from_payload(&prep.payload.0, &empty_staged) {
                 Ok(ex) => ex,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
             }
         } else {
             HunyuanImage3RequestExtras::default()
         };
-        let precomputed_hidden_states = match family {
-            ModelFamily::Flux2 => flux2_extras.hidden_states_path.clone(),
-            ModelFamily::QwenImage2 => qwen_image_2_extras.hidden_states_path.clone(),
-            ModelFamily::Flux3Klein => flux3_klein_extras.hidden_states_path.clone(),
-            ModelFamily::Krea2 => krea2_extras.hidden_states_path.clone(),
-            ModelFamily::MossImage => moss_image_extras.hidden_states_path.clone(),
-            ModelFamily::Fibo2 => fibo2_extras.hidden_states_path.clone(),
-            ModelFamily::Ideogram46 => ideogram46_extras.hidden_states_path.clone(),
-            ModelFamily::Anima => anima_extras.hidden_states_path.clone(),
-            _ => None,
-        };
+        let precomputed_hidden_states: Option<PathBuf> = None;
 
         let mut params =
             match parse_generation_params(&prep.payload.0, &prep.entrypoint, family, &variant) {
@@ -5475,15 +5467,7 @@ impl ExecutorSession {
         let request_json = serde_json::to_string(&payload_val)
             .unwrap_or_else(|_| "{}".to_owned());
 
-        let mut allowed_inputs = BTreeMap::new();
-        for (field, input) in &invoke.inputs {
-            allowed_inputs.insert(field.clone(), input.local.clone());
-            if !input.digest.is_empty() {
-                allowed_inputs
-                    .entry(input.digest.clone())
-                    .or_insert_with(|| input.local.clone());
-            }
-        }
+        let allowed_inputs = crate::media_io::StagedInputs::from_invoke(&invoke.inputs);
         let deadline = invoke
             .deadline_s
             .filter(|d| d.is_finite() && *d > 0.0)
@@ -7579,10 +7563,7 @@ impl ExecutorSession {
         }
         llm_client_cfg.cancel_flag = CancelFlag(Some(Arc::clone(&cancel_flag)));
 
-        let input_paths = crate::media_io::build_invoke_input_paths(
-            &invoke.inputs,
-            invoke.store.as_deref().or(self.config.root.as_deref()),
-        );
+        let staged_inputs = crate::media_io::StagedInputs::from_invoke(&invoke.inputs);
 
         if family == ModelFamily::MinimaxH3
             && (prepared.as_ref().is_some_and(|p| p.orbit.is_some())
@@ -7593,7 +7574,7 @@ impl ExecutorSession {
                 None => match OrbitRequest::from_payload(
                     &json!({}),
                     &invoke.entrypoint,
-                    &input_paths,
+                    &staged_inputs,
                 ) {
                     Ok(r) => r,
                     Err(detail) => {
@@ -7602,7 +7583,10 @@ impl ExecutorSession {
                     }
                 },
             };
-            orbit_req.resolve_inputs(&input_paths);
+            if let Err(err) = orbit_req.resolve_inputs(&staged_inputs) {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
+            }
             let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
             let work_dir = match create_unique_work_dir(work_base) {
                 Ok(dir) => dir,
@@ -7681,7 +7665,7 @@ impl ExecutorSession {
         {
             let mut up_req = match prepared.and_then(|p| p.minimax_h3_upscale) {
                 Some(r) => r,
-                None => match MinimaxH3UpscaleRequest::from_payload(&json!({}), &input_paths) {
+                None => match MinimaxH3UpscaleRequest::from_payload(&json!({}), &staged_inputs) {
                     Ok(r) => r,
                     Err(detail) => {
                         clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
@@ -7689,7 +7673,10 @@ impl ExecutorSession {
                     }
                 },
             };
-            up_req.resolve_inputs(&input_paths);
+            if let Err(err) = up_req.resolve_inputs(&staged_inputs) {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
+            }
             let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
             let work_dir = match create_unique_work_dir(work_base) {
                 Ok(dir) => dir,
@@ -7772,7 +7759,7 @@ impl ExecutorSession {
                 None => match MinimaxH3Request::from_payload(
                     &json!({}),
                     &invoke.entrypoint,
-                    &input_paths,
+                    &staged_inputs,
                 ) {
                     Ok(r) => r,
                     Err(detail) => {
@@ -7781,7 +7768,10 @@ impl ExecutorSession {
                     }
                 },
             };
-            h3_req.resolve_inputs(&input_paths);
+            if let Err(err) = h3_req.resolve_inputs(&staged_inputs) {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
+            }
             let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
             let work_dir = match create_unique_work_dir(work_base) {
                 Ok(dir) => dir,
@@ -7869,7 +7859,7 @@ impl ExecutorSession {
                 None => match Ltx25Request::from_payload(
                     &json!({}),
                     &invoke.entrypoint,
-                    &input_paths,
+                    &staged_inputs,
                 ) {
                     Ok(r) => r,
                     Err(detail) => {
@@ -7878,7 +7868,10 @@ impl ExecutorSession {
                     }
                 },
             };
-            ltx_req.resolve_inputs(&input_paths);
+            if let Err(err) = ltx_req.resolve_inputs(&staged_inputs) {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
+            }
             let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
             let work_dir = match create_unique_work_dir(work_base) {
                 Ok(dir) => dir,
@@ -7960,7 +7953,7 @@ impl ExecutorSession {
                 None => match Kandinsky6Request::from_payload(
                     &json!({}),
                     &invoke.entrypoint,
-                    &input_paths,
+                    &staged_inputs,
                 ) {
                     Ok(r) => r,
                     Err(detail) => {
@@ -7969,7 +7962,10 @@ impl ExecutorSession {
                     }
                 },
             };
-            k6_req.resolve_inputs(&input_paths);
+            if let Err(err) = k6_req.resolve_inputs(&staged_inputs) {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
+            }
             let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
             let work_dir = match create_unique_work_dir(work_base) {
                 Ok(dir) => dir,
@@ -8051,7 +8047,7 @@ impl ExecutorSession {
                 None => match HyNomasRequest::from_payload(
                     &json!({}),
                     &invoke.entrypoint,
-                    &input_paths,
+                    &staged_inputs,
                 ) {
                     Ok(r) => r,
                     Err(detail) => {
@@ -8060,7 +8056,10 @@ impl ExecutorSession {
                     }
                 },
             };
-            hn_req.resolve_inputs(&input_paths);
+            if let Err(err) = hn_req.resolve_inputs(&staged_inputs) {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
+            }
             let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
             let work_dir = match create_unique_work_dir(work_base) {
                 Ok(dir) => dir,
@@ -8140,7 +8139,7 @@ impl ExecutorSession {
                 None => match UpscaleDat2Request::from_payload(
                     &json!({}),
                     &invoke.entrypoint,
-                    &input_paths,
+                    &staged_inputs,
                 ) {
                     Ok(r) => r,
                     Err(detail) => {
@@ -8149,7 +8148,10 @@ impl ExecutorSession {
                     }
                 },
             };
-            dat2_req.resolve_inputs(&input_paths);
+            if let Err(err) = dat2_req.resolve_inputs(&staged_inputs) {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
+            }
             let dat2_res = if cpu_smoke_mode {
                 run_upscale_dat2_synthetic_pipeline(
                     &invoke.request_id,
@@ -8205,7 +8207,7 @@ impl ExecutorSession {
                 None => match BiRefNetRequest::from_payload(
                     &json!({}),
                     &invoke.entrypoint,
-                    &input_paths,
+                    &staged_inputs,
                 ) {
                     Ok(r) => r,
                     Err(detail) => {
@@ -8214,7 +8216,10 @@ impl ExecutorSession {
                     }
                 },
             };
-            biref_req.resolve_inputs(&input_paths);
+            if let Err(err) = biref_req.resolve_inputs(&staged_inputs) {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
+            }
             let biref_res = if cpu_smoke_mode {
                 run_birefnet_synthetic_pipeline(
                     &invoke.request_id,
@@ -8270,7 +8275,7 @@ impl ExecutorSession {
                 None => match FaceIdentityRequest::from_payload(
                     &json!({}),
                     &invoke.entrypoint,
-                    &input_paths,
+                    &staged_inputs,
                 ) {
                     Ok(r) => r,
                     Err(detail) => {
@@ -8279,7 +8284,10 @@ impl ExecutorSession {
                     }
                 },
             };
-            face_req.resolve_inputs(&input_paths);
+            if let Err(err) = face_req.resolve_inputs(&staged_inputs) {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
+            }
             let face_res = if cpu_smoke_mode {
                 run_face_identity_synthetic_pipeline(
                     &invoke.request_id,
@@ -8335,7 +8343,7 @@ impl ExecutorSession {
                 None => match RelayVsrRequest::from_payload(
                     &json!({}),
                     &invoke.entrypoint,
-                    &input_paths,
+                    &staged_inputs,
                 ) {
                     Ok(r) => r,
                     Err(detail) => {
@@ -8344,7 +8352,10 @@ impl ExecutorSession {
                     }
                 },
             };
-            rvsr_req.resolve_inputs(&input_paths);
+            if let Err(err) = rvsr_req.resolve_inputs(&staged_inputs) {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
+            }
             let work_dir = invoke.spool.join(format!("relayvsr-work-{}", invoke.request_id));
             if let Err(e) = fs::create_dir_all(&work_dir) {
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
@@ -8453,7 +8464,7 @@ impl ExecutorSession {
                     let img_req = MinimaxH3ImageRequest::from_payload(
                         &json!({}),
                         &invoke.entrypoint,
-                        &input_paths,
+                        &staged_inputs,
                     )
                     .expect("empty payload uses valid minimax-h3-image defaults");
                     let p = img_req.to_generation_params();
@@ -8488,7 +8499,7 @@ impl ExecutorSession {
                     let ph3_req = match PH3ImageRequest::from_payload(
                         &json!({}),
                         &invoke.entrypoint,
-                        &input_paths,
+                        &staged_inputs,
                     ) {
                         Ok(r) => r,
                         Err(detail) => {
@@ -8564,22 +8575,29 @@ impl ExecutorSession {
             }
         };
 
-        flux2_extras.resolve_inputs(&input_paths);
-        sdxl_extras.resolve_inputs(&input_paths);
-        qwen2_extras.resolve_inputs(&input_paths);
-        flux3_klein_extras.resolve_inputs(&input_paths);
-        krea2_extras.resolve_inputs(&input_paths);
-        moss_image_extras.resolve_inputs(&input_paths);
-        fibo2_extras.resolve_inputs(&input_paths);
-        ideogram46_extras.resolve_inputs(&input_paths);
-        anima_extras.resolve_inputs(&input_paths);
-        hidream_o1_extras.resolve_inputs(&input_paths);
-        hunyuan_image_3_extras.resolve_inputs(&input_paths);
-        if let Some(ref mut r) = h3_image_req {
-            r.resolve_inputs(&input_paths);
-        }
-        if let Some(ref mut r) = ph3_image_req {
-            r.resolve_inputs(&input_paths);
+        let resolve_res = (|| -> std::result::Result<(), crate::media_io::StagedInputError> {
+            flux2_extras.resolve_inputs(&staged_inputs)?;
+            sdxl_extras.resolve_inputs(&staged_inputs)?;
+            qwen2_extras.resolve_inputs(&staged_inputs)?;
+            flux3_klein_extras.resolve_inputs(&staged_inputs)?;
+            krea2_extras.resolve_inputs(&staged_inputs)?;
+            moss_image_extras.resolve_inputs(&staged_inputs)?;
+            fibo2_extras.resolve_inputs(&staged_inputs)?;
+            ideogram46_extras.resolve_inputs(&staged_inputs)?;
+            anima_extras.resolve_inputs(&staged_inputs)?;
+            hidream_o1_extras.resolve_inputs(&staged_inputs)?;
+            hunyuan_image_3_extras.resolve_inputs(&staged_inputs)?;
+            if let Some(ref mut r) = h3_image_req {
+                r.resolve_inputs(&staged_inputs)?;
+            }
+            if let Some(ref mut r) = ph3_image_req {
+                r.resolve_inputs(&staged_inputs)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = resolve_res {
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
         }
 
         if matches!(output_schema, OutputSchema::Single(_)) && params.num_images > 1 {
@@ -8918,10 +8936,7 @@ fn build_opportunistic_pre_encode_query(
         }
         ModelFamily::MinimaxH3Image => {
             let req = prep.minimax_h3_image.as_ref()?;
-            if req.hidden_states_path.is_some()
-                || req.prompt_upsampling
-                || !req.references.is_empty()
-            {
+            if req.prompt_upsampling || !req.references.is_empty() {
                 return None;
             }
             Some(LlmHiddenStateQuery::minimax_h3_image_qwen3_vl(
@@ -8939,10 +8954,7 @@ fn build_opportunistic_pre_encode_query(
                 return None;
             }
             let req = prep.minimax_h3.as_ref()?;
-            if req.precomputed_hidden_states.is_some()
-                || req.qwen3vl_mode() != Qwen3VlMode::T2va
-                || !req.references.is_empty()
-            {
+            if req.qwen3vl_mode() != Qwen3VlMode::T2va || !req.references.is_empty() {
                 return None;
             }
             Some(LlmHiddenStateQuery::minimax_h3_qwen3_vl(
@@ -8953,9 +8965,7 @@ fn build_opportunistic_pre_encode_query(
             ))
         }
         ModelFamily::Ideogram46 => {
-            if prep.ideogram46_extras.hidden_states_path.is_some()
-                || prep.ideogram46_extras.magic_prompt
-            {
+            if prep.ideogram46_extras.magic_prompt {
                 return None;
             }
             let has_references = !prep.ideogram46_extras.references.is_empty();
@@ -8966,9 +8976,7 @@ fn build_opportunistic_pre_encode_query(
             ))
         }
         ModelFamily::Flux3Klein => {
-            if prep.flux3_klein_extras.hidden_states_path.is_some()
-                || prep.flux3_klein_extras.prompt_upsampling
-            {
+            if prep.flux3_klein_extras.prompt_upsampling {
                 return None;
             }
             Some(LlmHiddenStateQuery::flux3_klein_qwen3_vl(
@@ -8978,10 +8986,7 @@ fn build_opportunistic_pre_encode_query(
         }
         ModelFamily::PH3Image => {
             let req = prep.p_h3_image.as_ref()?;
-            if req.hidden_states_path.is_some()
-                || !req.references.is_empty()
-                || req.prompt_upsampling
-            {
+            if !req.references.is_empty() || req.prompt_upsampling {
                 return None;
             }
             Some(LlmHiddenStateQuery::p_h3_image_qwen3_vl(
@@ -8991,8 +8996,7 @@ fn build_opportunistic_pre_encode_query(
             ))
         }
         ModelFamily::Krea2 => {
-            if prep.krea2_extras.hidden_states_path.is_some()
-                || !prep.krea2_extras.reference_images.is_empty()
+            if !prep.krea2_extras.reference_images.is_empty()
                 || prep.krea2_extras.control_image.is_some()
                 || prep.krea2_extras.init_image.is_some()
             {
@@ -9129,6 +9133,14 @@ fn map_strassen_invoke_err(err: Error) -> InvokeError {
                 message: err.to_string(),
             }
         }
+        Error::Config(ref msg)
+            if msg.contains(&format!("{}:", executor_api::INPUT_NOT_STAGED_CODE)) =>
+        {
+            InvokeError::Categorized {
+                code: executor_api::INPUT_NOT_STAGED_CODE,
+                message: msg.clone(),
+            }
+        }
         other => {
             let message = other.to_string();
             if is_sticky_cuda_fault(&message) {
@@ -9174,6 +9186,26 @@ fn invoke_error_to_frame(
             ..Frame::default()
         }),
         InvokeError::Categorized { code, message } => {
+            if code == executor_api::INPUT_NOT_STAGED_CODE {
+                return Ok(Frame {
+                    reply: "invoke".into(),
+                    ok: true,
+                    request_id,
+                    quiescent: true,
+                    outcome: Some(Outcome {
+                        terminal: "refused".into(),
+                        origin: "request".into(),
+                        code: code.into(),
+                        message,
+                        traceback: String::new(),
+                    }),
+                    metrics: Some(Metrics {
+                        handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                        ..Default::default()
+                    }),
+                    ..Frame::default()
+                });
+            }
             let formatted = format!("{variant_name} ({block_count} blocks) execution failed: {message}");
             let is_poisoned = code == CUDA_CONTEXT_POISONED_CODE;
             Ok(Frame {
@@ -10377,7 +10409,7 @@ fn run_orbit_gpu_dispatch<W: Write + Send>(
 
 /// Materialize the `orbit.models.lora` (`matlowai/orb360@0.1.1`) `weights: true` checkpoint
 /// delivered in `Invoke.sources` (or in `loaded.slots`) into a temporary `.safetensors` file
-/// inside `work_dir` when `req.orb360_lora_path` is not explicitly set.
+/// inside `work_dir`.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 fn resolve_orbit_orb360_lora_path(
     loaded: &LoadedConstruction,
@@ -10416,23 +10448,20 @@ fn resolve_orbit_orb360_lora_path(
     Ok(Some(out_path))
 }
 
-/// Resolve and require the `matlowai/orb360` LoRA path for live GPU orbit execution: uses an
-/// explicit `req.orb360_lora_path` if set, otherwise extracts `Invoke.sources["lora"]` (or
-/// `loaded.slots["lora"]`) into `work_dir/orb360_lora.safetensors`, and explicitly refuses when
-/// no `orb360` LoRA is bound so Orbit never silently renders a non-orbit video.
+/// Resolve and require the `matlowai/orb360` LoRA path for live GPU orbit execution: extracts
+/// `Invoke.sources["lora"]` (or `loaded.slots["lora"]`) into `work_dir/orb360_lora.safetensors`,
+/// and explicitly refuses when no `orb360` LoRA is bound so Orbit never silently renders a
+/// non-orbit video or opens an untrusted request path.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 fn require_orbit_orb360_lora_path(
     loaded: &LoadedConstruction,
     invoke: &executor_api::Invoke,
-    req: &OrbitRequest,
+    _req: &OrbitRequest,
     work_dir: &Path,
 ) -> std::result::Result<PathBuf, InvokeError> {
-    if let Some(ref explicit) = req.orb360_lora_path {
-        return Ok(explicit.clone());
-    }
     resolve_orbit_orb360_lora_path(loaded, invoke, work_dir)?.ok_or_else(|| {
         map_strassen_invoke_err(Error::Config(
-            "orbit GPU execution requires a bound `matlowai/orb360` LoRA (`Invoke.sources[\"lora\"]`, `loaded.slots[\"lora\"]`, or `orb360_lora`); refusing to silently render a non-orbit video"
+            "orbit GPU execution requires a bound `matlowai/orb360` LoRA (`Invoke.sources[\"lora\"]` or `loaded.slots[\"lora\"]`); refusing to silently render a non-orbit video"
                 .into(),
         ))
     })
@@ -10559,6 +10588,16 @@ fn run_ltx25_gpu_dispatch<W: Write + Send>(
     } else {
         target_devices.to_vec()
     };
+    let is_detailing_slot = |k: &str| {
+        matches!(
+            slot_leaf_name(k)
+                .trim()
+                .to_ascii_lowercase()
+                .replace('-', "_")
+                .as_str(),
+            "detailing_lora" | "dfr_lora" | "pixel_spatial_upscaler"
+        )
+    };
     let lora_slots = crate::lora_slots::extract_transformer_lora_slots(
         &loaded.primary_checkpoint,
         loaded
@@ -10567,23 +10606,14 @@ fn run_ltx25_gpu_dispatch<W: Write + Send>(
             .filter(|(k, _)| {
                 !is_slot_unbound(invoke, k)
                     && !matches!(slot_leaf_name(k), "full" | "model")
+                    && !is_detailing_slot(k)
             })
             .map(|(k, s)| (k.as_str(), &s.checkpoint)),
     );
     let detailing_lora = loaded
         .slots
         .iter()
-        .find(|(k, _)| {
-            !is_slot_unbound(invoke, k)
-                && matches!(
-                    slot_leaf_name(k)
-                        .trim()
-                        .to_ascii_lowercase()
-                        .replace('-', "_")
-                        .as_str(),
-                    "detailing_lora" | "dfr_lora" | "pixel_spatial_upscaler"
-                )
-        })
+        .find(|(k, _)| !is_slot_unbound(invoke, k) && is_detailing_slot(k))
         .map(|(_, s)| Arc::clone(&s.checkpoint));
     let checkpoints = crate::ltx25_app::Ltx25Checkpoints {
         primary: Arc::clone(&loaded.primary_checkpoint),
@@ -14434,6 +14464,31 @@ fn decode_base64(input: &str) -> std::result::Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn input_not_staged_invoke_frame(
+    request_id: String,
+    err: &crate::media_io::StagedInputError,
+    t0: Instant,
+) -> Frame {
+    Frame {
+        reply: "invoke".into(),
+        ok: true,
+        request_id,
+        quiescent: true,
+        outcome: Some(Outcome {
+            terminal: "refused".into(),
+            origin: "request".into(),
+            code: executor_api::INPUT_NOT_STAGED_CODE.into(),
+            message: err.to_string(),
+            traceback: String::new(),
+        }),
+        metrics: Some(Metrics {
+            handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+            ..Default::default()
+        }),
+        ..Frame::default()
+    }
+}
+
 fn refusal(reply: &str, code: &str, detail: &str) -> Frame {
     Frame {
         reply: reply.into(),
@@ -16403,7 +16458,7 @@ mod tests {
         assert_eq!(qp.prompt, "Japanese pottery studio");
 
         // Video & H3-Image families also accept Calcifer structured prompts.
-        let empty = BTreeMap::new();
+        let empty = crate::media_io::StagedInputs::empty();
         let ltx = Ltx25Request::from_payload(&calcifer_payload, "generate", &empty)
             .expect("LTX-2.5 must accept Calcifer structured prompt");
         assert_eq!(ltx.prompt, "A red fox standing in fresh powder snow");
@@ -16447,12 +16502,12 @@ mod tests {
                 order: 0,
             },
         );
-        let input_paths = crate::media_io::build_invoke_input_paths(&invoke_inputs, None);
-        up_req.resolve_inputs(&input_paths);
+        let staged_inputs = crate::media_io::StagedInputs::from_invoke(&invoke_inputs);
+        up_req.resolve_inputs(&staged_inputs).unwrap();
         assert_eq!(up_req.prompt, "A barista pouring latte art");
         assert_eq!(
             up_req.video,
-            crate::minimax_h3_app::MediaSource::Path(PathBuf::from("/spool/inputs/000-video.file"))
+            crate::minimax_h3_app::MediaSource::Staged(PathBuf::from("/spool/inputs/000-video.file"))
         );
 
         // Truly invalid non-string / non-object prompts are still refused.
@@ -18887,17 +18942,12 @@ mod tests {
             face_identity_bindings: Default::default(),
         };
 
-        let white_rgb = vec![240u8; 8 * 8 * 3];
+        let mut staged_orbit = crate::media_io::StagedInputs::empty();
+        staged_orbit.insert("subject", dir.path().join("subject.png"));
         let req = OrbitRequest::from_payload(
-            &json!({
-                "subject": {
-                    "width": 8,
-                    "height": 8,
-                    "rgb_base64": crate::llm_client::encode_base64(&white_rgb),
-                }
-            }),
+            &json!({ "subject": "subject" }),
             "orbit",
-            &BTreeMap::new(),
+            &staged_orbit,
         )
         .unwrap();
 
@@ -20782,5 +20832,116 @@ mod tests {
             assert_eq!(outcome.terminal, "refused");
             assert_eq!(outcome.code, expected_code);
         }
+    }
+
+    #[test]
+    fn cr_359_invoke_refuses_raw_worker_paths_with_input_not_staged_and_allows_staged_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("flux2.cozytensors");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+
+        // Write a real valid PNG on disk OUTSIDE `Invoke.inputs`.
+        let real_png = dir.path().join("secret_worker_image.png");
+        let rgb = vec![128u8; 16 * 16 * 3];
+        fs::write(&real_png, sdxl::png::encode_png_rgb(&rgb, 16, 16).unwrap()).unwrap();
+
+        // 1. Passing a real worker path OR `/etc/passwd` in `image` without staging MUST fail
+        //    with `outcome.terminal == "refused"` and `outcome.code == "input_not_staged"`.
+        for (req_id, raw_ref) in [
+            ("req-raw-png", real_png.to_string_lossy().into_owned()),
+            ("req-etc-passwd", "/etc/passwd".to_owned()),
+        ] {
+            let spool = dir.path().join(format!("spool-{req_id}"));
+            let frames = round_trip_commands(
+                vec![
+                    sample_start_command(),
+                    sample_load_command(&header_path),
+                    Command::PrepareRequest(PrepareRequest {
+                        request_id: req_id.into(),
+                        construction: "c1".into(),
+                        entrypoint: "generate".into(),
+                        payload: Json(json!({
+                            "prompt": "restyle",
+                            "image": raw_ref,
+                            "width": 64,
+                            "height": 64,
+                            "num_inference_steps": 1,
+                        })),
+                        attention_kernel: String::new(),
+                        bits: 8,
+                        input_metadata: BTreeMap::new(),
+                    }),
+                    Command::Invoke(Box::new(Invoke {
+                        entrypoint: "generate".into(),
+                        ..match sample_invoke_command(req_id, &spool) {
+                            Command::Invoke(inv) => *inv,
+                            _ => unreachable!(),
+                        }
+                    })),
+                ],
+                ServerConfig {
+                    cpu_smoke_mode: true,
+                    ..ServerConfig::default()
+                },
+            );
+            let reply = frames.last().expect("invoke reply");
+            assert!(reply.ok && reply.quiescent, "reply: {reply:?}");
+            let outcome = reply.outcome.as_ref().expect("typed outcome");
+            assert_eq!(outcome.terminal, "refused");
+            assert_eq!(outcome.origin, "request");
+            assert_eq!(outcome.code, executor_api::INPUT_NOT_STAGED_CODE);
+        }
+
+        // 2. Staging the exact same PNG in `Invoke.inputs` under its digest succeeds cleanly!
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let spool_ok = dir.path().join("spool-staged-ok");
+        let mut staged_inputs = BTreeMap::new();
+        staged_inputs.insert(
+            "image".to_owned(),
+            executor_api::InputFile {
+                local: real_png,
+                media_type: "image/png".into(),
+                digest: digest.clone(),
+                length: 0,
+                order: 0,
+            },
+        );
+        let frames_ok = round_trip_commands(
+            vec![
+                sample_start_command(),
+                sample_load_command(&header_path),
+                Command::PrepareRequest(PrepareRequest {
+                    request_id: "req-staged-ok".into(),
+                    construction: "c1".into(),
+                    entrypoint: "generate".into(),
+                    payload: Json(json!({
+                        "prompt": "restyle",
+                        "image": digest,
+                        "width": 64,
+                        "height": 64,
+                        "num_inference_steps": 1,
+                    })),
+                    attention_kernel: String::new(),
+                    bits: 8,
+                    input_metadata: BTreeMap::new(),
+                }),
+                Command::Invoke(Box::new(Invoke {
+                    entrypoint: "generate".into(),
+                    inputs: staged_inputs,
+                    ..match sample_invoke_command("req-staged-ok", &spool_ok) {
+                        Command::Invoke(inv) => *inv,
+                        _ => unreachable!(),
+                    }
+                })),
+            ],
+            ServerConfig {
+                cpu_smoke_mode: true,
+                ..ServerConfig::default()
+            },
+        );
+        let reply_ok = frames_ok.last().expect("invoke ok reply");
+        assert!(reply_ok.ok && reply_ok.quiescent, "reply_ok: {reply_ok:?}");
+        let outcome_ok = reply_ok.outcome.as_ref().expect("typed outcome");
+        assert_eq!(outcome_ok.terminal, "succeeded", "outcome: {outcome_ok:?}");
     }
 }

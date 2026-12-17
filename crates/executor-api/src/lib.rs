@@ -15,6 +15,10 @@ pub use cuda_fault::{
     CUDA_CONTEXT_POISONED_CODE, frame_cuda_poisoned_reason, is_frame_cuda_poisoned,
     is_sticky_cu_result, is_sticky_cuda_fault,
 };
+mod staged_inputs;
+pub use staged_inputs::{
+    INPUT_NOT_STAGED_CODE, StagedInputError, StagedInputs, parse_sha256_digest,
+};
 
 /// The result document's spool name.
 pub const RESULT_DOCUMENT: &str = "result.canonical";

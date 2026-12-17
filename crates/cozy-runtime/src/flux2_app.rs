@@ -35,7 +35,8 @@ use crate::llm_client::{
     resolve_flux2_text_embeds_cached,
 };
 use crate::media_io::{
-    ImageFormat, ImageInputSource, parse_reference_role_field, record_edit_reference_index,
+    ImageFormat, ImageInputSource, StagedInputError, StagedInputs, parse_reference_role_field,
+    record_edit_reference_index,
 };
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::media_io::{encode_rgba_with_format, maybe_preserve_edit_rgba8_masked};
@@ -121,7 +122,6 @@ pub struct Flux2RequestExtras {
     pub has_edit_target: bool,
     pub denoise: Option<f64>,
     pub upscale: bool,
-    pub hidden_states_path: Option<PathBuf>,
     /// Optional target output area in binary megapixels (`1024²`), defaulting to `4.0` on `upscale`.
     pub megapixels: Option<f64>,
     /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
@@ -139,7 +139,6 @@ impl Default for Flux2RequestExtras {
             has_edit_target: false,
             denoise: None,
             upscale: false,
-            hidden_states_path: None,
             megapixels: None,
             explicit_dimensions: true,
             output_format: ImageFormat::Webp,
@@ -202,12 +201,12 @@ pub fn resolve_flux2_effective_prompt(prompt: &str, extras: &Flux2RequestExtras)
 
 impl Flux2RequestExtras {
     /// Parse FLUX.2 edit references (`image`, `images`, `references`, `reference_images`,
-    /// `pictures`), `denoise`, and optional `hidden_states_path` from a request payload.
+    /// `pictures`) and `denoise` from a request payload.
     pub fn from_payload(
         payload: &Value,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
-        Self::from_payload_with_entrypoint(payload, "", inputs_map)
+        Self::from_payload_with_entrypoint(payload, "", staged)
     }
 
     /// Parse FLUX.2 extensions honoring the invoked entrypoint (`upscale` defaults `denoise` to
@@ -215,7 +214,7 @@ impl Flux2RequestExtras {
     pub fn from_payload_with_entrypoint(
         payload: &Value,
         entrypoint: &str,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let ep_upscale = entrypoint.to_ascii_lowercase().contains("upscale");
         let Some(obj) = payload.as_object() else {
@@ -275,7 +274,7 @@ impl Flux2RequestExtras {
                     record_edit_reference_index(&mut edit_ref_index, idx, role)?;
                     references.push(ImageInputSource::from_json(
                         item,
-                        inputs_map,
+                        staged,
                         &format!("{key}[{i}]"),
                     )?);
                     reference_keys.push(ref_key);
@@ -299,7 +298,7 @@ impl Flux2RequestExtras {
                     record_edit_reference_index(&mut edit_ref_index, idx, role)?;
                     references.push(ImageInputSource::from_json(
                         item,
-                        inputs_map,
+                        staged,
                         &format!("image[{i}]"),
                     )?);
                     reference_keys.push(ref_key);
@@ -308,7 +307,7 @@ impl Flux2RequestExtras {
                 let role = parse_reference_role_field(img_val)?;
                 let idx = references.len();
                 record_edit_reference_index(&mut edit_ref_index, idx, role)?;
-                references.push(ImageInputSource::from_json(img_val, inputs_map, "image")?);
+                references.push(ImageInputSource::from_json(img_val, staged, "image")?);
                 reference_keys.push(String::new());
             }
         }
@@ -322,7 +321,7 @@ impl Flux2RequestExtras {
             edit_ref_index = Some(0);
         }
         if references.is_empty() {
-            let mut extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+            let mut extracted = crate::media_io::extract_prompt_and_references(obj, staged)?;
             if extracted.promote_edit_to_front() {
                 edit_ref_index = Some(0);
             }
@@ -363,7 +362,6 @@ impl Flux2RequestExtras {
             Some(s) => ImageFormat::parse(s)?,
             None => ImageFormat::Webp,
         };
-        let hidden_states_path = parse_flux2_precomputed_path(payload);
         let edit_frame = EditFrame::parse_field(obj)?;
         if let Some(pu_val) = obj.get("prompt_upsampling").filter(|v| !v.is_null()) {
             let enabled = pu_val
@@ -383,7 +381,6 @@ impl Flux2RequestExtras {
             has_edit_target,
             denoise,
             upscale,
-            hidden_states_path,
             megapixels,
             explicit_dimensions,
             output_format,
@@ -391,11 +388,15 @@ impl Flux2RequestExtras {
         })
     }
 
-    /// Resolve any reference asset paths against Engine's `Invoke.inputs` map.
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+    /// Resolve any reference asset paths against Engine's staged `Invoke.inputs`.
+    pub fn resolve_inputs(
+        &mut self,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
         for r in &mut self.references {
-            r.resolve_inputs(inputs_map);
+            r.resolve_inputs(staged)?;
         }
+        Ok(())
     }
 }
 
@@ -615,16 +616,6 @@ pub(crate) fn load_flux2_lora_set(loras: &[Flux2LoraSlot]) -> Result<Option<Arc<
     } else {
         Ok(Some(Arc::new(set)))
     }
-}
-
-/// Extract optional `hidden_states_path` override from a FLUX.2 request payload.
-pub fn parse_flux2_precomputed_path(payload: &serde_json::Value) -> Option<PathBuf> {
-    payload
-        .as_object()?
-        .get("hidden_states_path")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
 }
 
 /// Decode unpacked or packed FLUX.2 latents through `AutoencoderKLFlux2` (`sdxl::vae::VaeDecoder`)
@@ -1582,19 +1573,18 @@ mod tests {
         assert!((default_flux2_guidance("flux-2-klein-9b", true) - 1.0).abs() < 1e-6);
         assert!((default_flux2_guidance("flux-2-klein-4b", false) - 1.0).abs() < 1e-6);
 
-        // 2. Flux2RequestExtras parses `image`, `images`, `references`, and data URIs.
+        // 2. Flux2RequestExtras parses staged `images` / `image` and rejects data URIs.
+        let dir = tempfile::tempdir().unwrap();
+        let ref_b_path = dir.path().join("ref_b.ppm");
         let ppm = strassen_media::image::encode_ppm_rgb(&[255, 0, 0, 0, 255, 0], 2, 1).unwrap();
-        let data_uri = format!(
-            "data:image/x-portable-pixmap;base64,{}",
-            encode_base64_for_test(&ppm)
-        );
-        let mut inputs = BTreeMap::new();
-        inputs.insert("ref_key".into(), PathBuf::from("/tmp/ref_a.png"));
+        std::fs::write(&ref_b_path, &ppm).unwrap();
+        let mut inputs = StagedInputs::empty();
+        inputs.insert("ref_key", PathBuf::from("/tmp/ref_a.png"));
+        inputs.insert("ref_b", ref_b_path);
         let extras = Flux2RequestExtras::from_payload(
             &json!({
                 "images": ["ref_key"],
-                "image": data_uri,
-                "hidden_states_path": "/tmp/hs.safetensors"
+                "image": "ref_b"
             }),
             &inputs,
         )
@@ -1602,20 +1592,23 @@ mod tests {
         assert_eq!(extras.references.len(), 2);
         assert_eq!(
             extras.references[0],
-            ImageInputSource::Path(PathBuf::from("/tmp/ref_a.png"))
+            ImageInputSource::Staged(PathBuf::from("/tmp/ref_a.png"))
         );
         let (dw, dh, drgb) = extras.references[1].decode_rgb().unwrap();
         assert_eq!((dw, dh), (2, 1));
         assert_eq!(drgb, vec![255, 0, 0, 0, 255, 0]);
-        assert_eq!(
-            extras.hidden_states_path.as_deref(),
-            Some(Path::new("/tmp/hs.safetensors"))
+        assert!(
+            Flux2RequestExtras::from_payload(
+                &json!({ "image": format!("data:image/x-portable-pixmap;base64,{}", encode_base64_for_test(&ppm)) }),
+                &StagedInputs::empty(),
+            )
+            .is_err()
         );
 
         assert_eq!(extras.output_format, ImageFormat::Webp);
         let png_extras = Flux2RequestExtras::from_payload(
             &json!({ "output_format": "png" }),
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(png_extras.output_format, ImageFormat::Png);
@@ -1623,7 +1616,7 @@ mod tests {
         // Reject > 10 references loudly.
         let too_many = vec!["a.png"; flux_2::MAX_REFERENCES + 1];
         assert!(
-            Flux2RequestExtras::from_payload(&json!({ "references": too_many }), &BTreeMap::new())
+            Flux2RequestExtras::from_payload(&json!({ "references": too_many }), &StagedInputs::empty())
                 .is_err()
         );
 
@@ -1757,9 +1750,9 @@ mod tests {
     fn flux2_rewrites_prompt_mentions_and_handles_upscale_denoise() {
         use serde_json::json;
 
-        let mut inputs = BTreeMap::new();
-        inputs.insert("in0".into(), PathBuf::from("/tmp/cat.png"));
-        inputs.insert("in1".into(), PathBuf::from("/tmp/sofa.png"));
+        let mut inputs = StagedInputs::empty();
+        inputs.insert("in0", PathBuf::from("/tmp/cat.png"));
+        inputs.insert("in1", PathBuf::from("/tmp/sofa.png"));
 
         // 1. Prompt references preserve keys and rewrite `<key>` -> `image N` via `flux_2::rewrite_prompt_mentions`.
         let extras = Flux2RequestExtras::from_payload_with_entrypoint(
@@ -1767,8 +1760,8 @@ mod tests {
                 "instructions": {
                     "text": "place <cat.1> sleeping on <sofa>",
                     "references": [
-                        {"key": "cat.1", "type": "image", "input": "in0"},
-                        {"key": "sofa", "type": "image", "input": "in1"}
+                        {"key": "cat.1", "type": "image", "file": "in0"},
+                        {"key": "sofa", "type": "image", "file": "in1"}
                     ]
                 }
             }),
@@ -2069,24 +2062,24 @@ mod tests {
         use serde_json::json;
 
         // 1. `prompt_upsampling`: omitted, null, and false are accepted; true and non-boolean fail loudly.
-        assert!(Flux2RequestExtras::from_payload(&json!({}), &BTreeMap::new()).is_ok());
+        assert!(Flux2RequestExtras::from_payload(&json!({}), &StagedInputs::empty()).is_ok());
         assert!(
             Flux2RequestExtras::from_payload(
                 &json!({"prompt_upsampling": null}),
-                &BTreeMap::new()
+                &StagedInputs::empty()
             )
             .is_ok()
         );
         assert!(
             Flux2RequestExtras::from_payload(
                 &json!({"prompt_upsampling": false}),
-                &BTreeMap::new()
+                &StagedInputs::empty()
             )
             .is_ok()
         );
         let err_true = Flux2RequestExtras::from_payload(
             &json!({"prompt_upsampling": true}),
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap_err();
         assert!(
@@ -2096,7 +2089,7 @@ mod tests {
         assert!(
             Flux2RequestExtras::from_payload(
                 &json!({"prompt_upsampling": "yes"}),
-                &BTreeMap::new()
+                &StagedInputs::empty()
             )
             .is_err()
         );

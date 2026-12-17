@@ -51,7 +51,8 @@ use crate::dispatch::{
     looks_like_arcface_component, looks_like_yunet_component,
 };
 use crate::media_io::{
-    ImageFormat, ImageInputSource, encode_rgb_with_format, extract_prompt_and_references,
+    ImageFormat, ImageInputSource, StagedInputError, StagedInputs, encode_rgb_with_format,
+    extract_prompt_and_references,
 };
 use crate::server::{
     send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
@@ -951,7 +952,7 @@ impl FaceIdentityRequest {
     pub fn from_payload(
         payload: &Value,
         entrypoint: &str,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let ep = FaceIdentityEntrypoint::from_entrypoint(entrypoint)?;
         let obj = payload
@@ -965,7 +966,7 @@ impl FaceIdentityRequest {
             .or_else(|| obj.get("input"))
             .filter(|v| !v.is_null());
         let image = match img_opt {
-            Some(img_val) => Some(ImageInputSource::from_json(img_val, inputs_map, "image")?),
+            Some(img_val) => Some(ImageInputSource::from_json(img_val, staged, "image")?),
             None if ep == FaceIdentityEntrypoint::ExtractFaces => None,
             None => return Err("Please provide an input `image` to process.".to_owned()),
         };
@@ -979,17 +980,17 @@ impl FaceIdentityRequest {
                 for (i, item) in arr.iter().enumerate() {
                     references.push(ImageInputSource::from_json(
                         item,
-                        inputs_map,
+                        staged,
                         &format!("{key}.{i}"),
                     )?);
                 }
             }
         }
         if let Some(single) = obj.get("source").filter(|v| !v.is_null()) {
-            references.push(ImageInputSource::from_json(single, inputs_map, "source")?);
+            references.push(ImageInputSource::from_json(single, staged, "source")?);
         }
         if references.is_empty() {
-            let extracted = extract_prompt_and_references(obj, inputs_map)?;
+            let extracted = extract_prompt_and_references(obj, staged)?;
             for (_key, src) in extracted.image_references {
                 references.push(src);
             }
@@ -1098,13 +1099,17 @@ impl FaceIdentityRequest {
         })
     }
 
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+    pub fn resolve_inputs(
+        &mut self,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
         if let Some(ref mut img) = self.image {
-            img.resolve_inputs(inputs_map);
+            img.resolve_inputs(staged)?;
         }
         for r in &mut self.references {
-            r.resolve_inputs(inputs_map);
+            r.resolve_inputs(staged)?;
         }
+        Ok(())
     }
 
     pub fn summary_features(&self) -> BTreeMap<String, Value> {
@@ -1730,18 +1735,17 @@ mod tests {
 
     #[test]
     fn extract_faces_request_passthrough_cpu_models_and_list_spool_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("face.png");
         let rgb = [100u8, 140, 180].repeat(64 * 64);
-        let img_json = json!({
-            "width": 64,
-            "height": 64,
-            "rgb_base64": encode_base64(&rgb),
-        });
+        std::fs::write(&img_path, strassen_media::image::encode_png_rgb(&rgb, 64, 64).unwrap()).unwrap();
+        let staged = StagedInputs::from_pairs([("face_ref", img_path)]);
 
         // 1. `extract_faces` allows empty references and defaults cleanly (never fails non-portrait prompts).
         let empty_req = FaceIdentityRequest::from_payload(
             &json!({ "references": [] }),
             "extract_faces",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(empty_req.entrypoint, FaceIdentityEntrypoint::ExtractFaces);
@@ -1752,14 +1756,14 @@ mod tests {
         // 2. `extract_faces` parses references + overrides cleanly.
         let extract_req = FaceIdentityRequest::from_payload(
             &json!({
-                "references": [img_json],
+                "references": ["face_ref"],
                 "max_crops_per_reference": 2,
                 "max_total_crops": 4,
                 "target_size": 256,
                 "output_format": "png",
             }),
             "extract_faces",
-            &BTreeMap::new(),
+            &staged,
         )
         .unwrap();
         assert_eq!(extract_req.entrypoint, FaceIdentityEntrypoint::ExtractFaces);
@@ -1949,22 +1953,21 @@ mod tests {
 
     #[test]
     fn standalone_requests_cpu_models_synthetic_and_spool_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("face.png");
         let rgb = [100u8, 140, 180].repeat(64 * 64);
-        let img_json = json!({
-            "width": 64,
-            "height": 64,
-            "rgb_base64": encode_base64(&rgb),
-        });
+        std::fs::write(&img_path, strassen_media::image::encode_png_rgb(&rgb, 64, 64).unwrap()).unwrap();
+        let staged = StagedInputs::from_pairs([("face_img", img_path)]);
 
         // 1. `refine_faces` parses defaults & validates ranges.
         let refine_req = FaceIdentityRequest::from_payload(
             &json!({
-                "image": img_json,
-                "references": [img_json],
+                "image": "face_img",
+                "references": ["face_img"],
                 "output_format": "png",
             }),
             "refine_faces",
-            &BTreeMap::new(),
+            &staged,
         )
         .unwrap();
         assert_eq!(refine_req.entrypoint, FaceIdentityEntrypoint::RefineFaces);
@@ -1973,22 +1976,22 @@ mod tests {
 
         // 2. `swap_face` requires at least one reference portrait and refuses calmly when missing.
         let missing_ref_err = FaceIdentityRequest::from_payload(
-            &json!({ "image": img_json }),
+            &json!({ "image": "face_img" }),
             "swap-face",
-            &BTreeMap::new(),
+            &staged,
         )
         .unwrap_err();
         assert!(missing_ref_err.contains("reference"));
 
         let swap_req = FaceIdentityRequest::from_payload(
             &json!({
-                "image": img_json,
-                "references": [img_json],
+                "image": "face_img",
+                "references": ["face_img"],
                 "strength": 0.85,
                 "max_faces": 4,
             }),
             "swap_face",
-            &BTreeMap::new(),
+            &staged,
         )
         .unwrap();
         assert_eq!(swap_req.entrypoint, FaceIdentityEntrypoint::SwapFace);

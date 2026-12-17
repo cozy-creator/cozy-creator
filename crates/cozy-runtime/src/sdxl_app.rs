@@ -89,8 +89,9 @@ use crate::edit_frame::EditFrame;
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::edit_frame::{PreparedEditFrame, prepare_edit_frame, resolve_effective_edit_frame};
 use crate::media_io::{
-    ImageFormat, ImageInputSource, apply_rgb_postprocess_to_rgba8, encode_rgba_with_format,
-    maybe_preserve_edit_rgba8, parse_reference_role_field, record_edit_reference_index,
+    ImageFormat, ImageInputSource, StagedInputError, StagedInputs, apply_rgb_postprocess_to_rgba8,
+    encode_rgba_with_format, maybe_preserve_edit_rgba8, parse_reference_role_field,
+    record_edit_reference_index,
 };
 use crate::minimax_h3_app::MediaSource;
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -562,9 +563,9 @@ impl SdxlRequestExtras {
     /// Parse SDXL-specific fields from a request payload (defaulting entrypoint to `generate`).
     pub fn from_payload(
         payload: &Value,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged_inputs: &StagedInputs,
     ) -> std::result::Result<Self, String> {
-        Self::from_payload_with_entrypoint(payload, "", inputs_map)
+        Self::from_payload_with_entrypoint(payload, "", staged_inputs)
     }
 
     /// Parse SDXL-specific fields (`scheduler`, `image`/`init_image`, `strength`/`denoise`,
@@ -573,7 +574,7 @@ impl SdxlRequestExtras {
     pub fn from_payload_with_entrypoint(
         payload: &Value,
         entrypoint: &str,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged_inputs: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         // Owner decision (2026-12-07 & 2026-12-13) & Rule 2: fail loudly on retired FaceID /
         // FaceLoRA keys while accepting `hidiffusion`.
@@ -662,13 +663,13 @@ impl SdxlRequestExtras {
             .get("init_image")
             .or_else(|| obj.get("image"))
             .filter(|v| !v.is_null())
-            .map(|v| parse_sdxl_init_image(v, inputs_map))
+            .map(|v| parse_sdxl_init_image(v, staged_inputs))
             .transpose()?;
 
         let mut reference_images = Vec::new();
         let mut reference_keys = Vec::new();
         let mut found_edit_target = false;
-        let extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        let extracted = crate::media_io::extract_prompt_and_references(obj, staged_inputs)?;
         let mut reference_descriptions = extracted.reference_descriptions;
         let edit_idx = extracted.edit_reference_index;
         for (idx, (key, src)) in extracted.image_references.into_iter().enumerate() {
@@ -720,7 +721,7 @@ impl SdxlRequestExtras {
                 }
                 let src = ImageInputSource::from_json(
                     item,
-                    inputs_map,
+                    staged_inputs,
                     &format!("reference_images[{i}]"),
                 )?;
                 top_items.push((key, src));
@@ -780,7 +781,7 @@ impl SdxlRequestExtras {
                     .ok_or_else(|| format!("SDXL `control[{idx}]` is missing `image`"))?;
                 let image = ImageInputSource::from_json(
                     img_val,
-                    inputs_map,
+                    staged_inputs,
                     &format!("control[{idx}].image"),
                 )?;
                 controls.push(SdxlControlInput {
@@ -840,17 +841,21 @@ impl SdxlRequestExtras {
     }
 
     /// Resolve `init_image`, `reference_images`, and `controls[].image` asset references against
-    /// Engine's `Invoke.inputs` path map.
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+    /// Engine's staged `Invoke.inputs` allowlist.
+    pub fn resolve_inputs(
+        &mut self,
+        staged_inputs: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
         if let Some(ref mut src) = self.init_image {
-            src.resolve_inputs(inputs_map);
+            src.resolve_inputs(staged_inputs)?;
         }
         for r in &mut self.reference_images {
-            r.resolve_inputs(inputs_map);
+            r.resolve_inputs(staged_inputs)?;
         }
         for c in &mut self.controls {
-            c.image.resolve_inputs(inputs_map);
+            c.image.resolve_inputs(staged_inputs)?;
         }
+        Ok(())
     }
 }
 
@@ -1002,59 +1007,19 @@ pub(crate) fn discover_sdxl_controlnet_checkpoint(
 
 fn parse_sdxl_init_image(
     val: &Value,
-    inputs_map: &BTreeMap<String, PathBuf>,
+    staged_inputs: &StagedInputs,
 ) -> std::result::Result<MediaSource, String> {
-    if let Some(s) = val.as_str() {
-        let resolved = crate::media_io::resolve_media_input_path(
-            std::path::Path::new(s),
-            Some(inputs_map),
-            None,
-        );
-        return Ok(MediaSource::Path(resolved));
+    let raw = crate::media_io::parse_staged_ref_str(val, "init_image")?;
+    if let Ok(resolved) = staged_inputs.resolve("init_image", raw) {
+        return Ok(MediaSource::Staged(resolved));
     }
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "`init_image`/`image` must be a path string or JSON object".to_owned())?;
-    if let Some(b64) = obj.get("rgb_base64").and_then(Value::as_str) {
-        let width = obj
-            .get("width")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| "inline `init_image` requires integer `width`".to_owned())?;
-        let height = obj
-            .get("height")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| "inline `init_image` requires integer `height`".to_owned())?;
-        let rgb = crate::llm_client::decode_base64(b64)
-            .map_err(|e| format!("invalid `init_image.rgb_base64`: {e}"))?;
-        let expected = (width as usize) * (height as usize) * 3;
-        if rgb.len() != expected {
-            return Err(format!(
-                "`init_image` rgb_base64 bytes ({}) != {width}x{height}x3 ({expected})",
-                rgb.len()
-            ));
-        }
-        return Ok(MediaSource::InlineRgb { width, height, rgb });
+    if let Ok(resolved) = staged_inputs.resolve("image", raw) {
+        return Ok(MediaSource::Staged(resolved));
     }
-    let path_str = obj
-        .get("input")
-        .or_else(|| obj.get("path"))
-        .or_else(|| obj.get("asset_ref"))
-        .or_else(|| obj.get("sha256"))
-        .or_else(|| obj.get("digest"))
-        .or_else(|| obj.get("file"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            "`init_image` object requires `input`, `path`, `asset_ref`, `sha256`, `digest`, `file`, or `rgb_base64`".to_owned()
-        })?;
-    let resolved = crate::media_io::resolve_media_input_path(
-        std::path::Path::new(path_str),
-        Some(inputs_map),
-        None,
-    );
-    Ok(MediaSource::Path(resolved))
+    Ok(MediaSource::Ref {
+        field: "image".to_owned(),
+        value: raw.to_owned(),
+    })
 }
 
 /// Host-ready dual-CLIP conditioning buffers produced by [`encode_sdxl_conditioning`].
@@ -1429,7 +1394,8 @@ pub(crate) fn build_sdxl_outpaint_inpaint_masks(
 /// Convert a prompt-extracted [`ImageInputSource`] (`<edit:name>`) into SDXL's [`MediaSource`].
 fn image_input_source_to_media_source(src: ImageInputSource) -> MediaSource {
     match src {
-        ImageInputSource::Path(p) => MediaSource::Path(p),
+        ImageInputSource::Ref { field, value } => MediaSource::Ref { field, value },
+        ImageInputSource::Staged(p) => MediaSource::Staged(p),
         ImageInputSource::InlineRgb { width, height, rgb } => {
             MediaSource::InlineRgb { width, height, rgb }
         }
@@ -1444,7 +1410,6 @@ fn image_input_source_to_media_source(src: ImageInputSource) -> MediaSource {
             }
             MediaSource::InlineRgb { width, height, rgb }
         }
-        ImageInputSource::InlineEncoded(bytes) => MediaSource::InlineBytes(bytes),
     }
 }
 
@@ -3340,13 +3305,13 @@ fn decode_sdxl_media_rgb(src: &MediaSource) -> Result<(u32, u32, Vec<u8>)> {
             }
             Ok((*width, *height, rgb.clone()))
         }
-        MediaSource::Path(path) => strassen_media::image::decode_image_file_rgb(path)
+        MediaSource::Ref { field, value } => Err(Error::Config(
+            StagedInputError::new(field.clone(), value.clone()).to_string(),
+        )),
+        MediaSource::Staged(path) => strassen_media::image::decode_image_file_rgb(path)
             .map_err(|e| Error::Config(format!("SDXL init_image decode failed: {e}"))),
-        MediaSource::InlineBytes(bytes) => ImageInputSource::InlineEncoded(bytes.clone())
-            .decode_rgb()
-            .map_err(|e| Error::Config(format!("SDXL inline init_image decode failed: {e}"))),
         _ => Err(Error::Config(
-            "SDXL `init_image` must be a file path or inline RGB buffer".into(),
+            "SDXL `init_image` must be a staged image file or inline RGB buffer".into(),
         )),
     }
 }
@@ -3507,13 +3472,14 @@ mod tests {
         // 3. Request extras parsing (`dpmpp_2m_karras` default, `strength` validation).
         let extras = SdxlRequestExtras::from_payload(
             &json!({ "scheduler": "dpmpp_2m_karras", "strength": 0.65 }),
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(extras.scheduler, SdxlSchedulerKind::Dpmpp2mKarras);
         assert!((extras.strength - 0.65).abs() < 1e-6);
         assert!(
-            SdxlRequestExtras::from_payload(&json!({ "strength": 1.5 }), &BTreeMap::new()).is_err()
+            SdxlRequestExtras::from_payload(&json!({ "strength": 1.5 }), &StagedInputs::empty())
+                .is_err()
         );
     }
 
@@ -3628,10 +3594,10 @@ mod tests {
 
     #[test]
     fn sdxl_parses_references_controls_denoise_upscale_and_default_strength_09() {
-        let mut inputs = BTreeMap::new();
-        inputs.insert("in0".into(), PathBuf::from("/tmp/ref.png"));
-        inputs.insert("in1".into(), PathBuf::from("/tmp/depth.png"));
-        inputs.insert("in2".into(), PathBuf::from("/tmp/init.png"));
+        let mut inputs = StagedInputs::empty();
+        inputs.insert("in0", PathBuf::from("/tmp/ref.png"));
+        inputs.insert("in1", PathBuf::from("/tmp/depth.png"));
+        inputs.insert("in2", PathBuf::from("/tmp/init.png"));
 
         // Default strength matches `sdxl.json` (`0.9`).
         let def = SdxlRequestExtras::from_payload(&json!({}), &inputs).unwrap();
@@ -3646,7 +3612,7 @@ mod tests {
 
         // `upscale` entrypoint defaults `denoise` to `0.2`, overridden by explicit `denoise`.
         let up_def = SdxlRequestExtras::from_payload_with_entrypoint(
-            &json!({"image": {"input": "in2"}}),
+            &json!({"image": {"file": "in2"}}),
             "upscale",
             &inputs,
         )
@@ -3656,7 +3622,7 @@ mod tests {
         assert!(up_def.init_image.is_some());
 
         let up_custom = SdxlRequestExtras::from_payload_with_entrypoint(
-            &json!({"image": {"input": "in2"}, "denoise": 0.35}),
+            &json!({"image": {"file": "in2"}, "denoise": 0.35}),
             "upscale",
             &inputs,
         )
@@ -3669,7 +3635,7 @@ mod tests {
                 "instructions": {
                     "text": "painting of <hero>",
                     "references": [
-                        {"key": "hero", "type": "image", "input": "in0"}
+                        {"key": "hero", "type": "image", "file": "in0"}
                     ]
                 },
                 "reference_strength": 0.65,
@@ -3864,7 +3830,7 @@ mod tests {
         let rgb = vec![180u8; 8 * 8 * 3];
         let png = encode_png_rgb(&rgb, 8, 8).unwrap();
         std::fs::write(&png_path, &png).unwrap();
-        let src = ImageInputSource::Path(png_path);
+        let src = ImageInputSource::Staged(png_path);
 
         let prepared = encode_sdxl_ip_adapter_tokens(&engine, &mut ip_encoder, &[src], true).unwrap();
         assert_eq!(prepared.batch, 2);
@@ -3894,7 +3860,7 @@ mod tests {
 
     #[test]
     fn sdxl_default_dpmpp_scheduler_megapixels_aspect_preservation_and_retired_option_refusal() {
-        let empty = BTreeMap::new();
+        let empty = StagedInputs::empty();
 
         // 1. Omitted scheduler defaults to production `Dpmpp2mKarras` (30 steps, matching
         //    `packages/origin/rc/0.28.0:sdxl/sdxl/__init__.py:312,612`), while explicit `"euler"`
@@ -4094,9 +4060,9 @@ mod tests {
 
     #[test]
     fn sdxl_reference_description_substitution_and_upscale_default_prompts() {
-        let mut inputs = BTreeMap::new();
-        inputs.insert("in0".into(), PathBuf::from("/tmp/hero.png"));
-        inputs.insert("in1".into(), PathBuf::from("/tmp/castle.png"));
+        let mut inputs = StagedInputs::empty();
+        inputs.insert("in0", PathBuf::from("/tmp/hero.png"));
+        inputs.insert("in1", PathBuf::from("/tmp/castle.png"));
 
         // Non-empty `description` replaces `<key>`, blank/missing collapses whitespace, unknown `<tag>` stays.
         let rich = SdxlRequestExtras::from_payload_with_entrypoint(
@@ -4104,8 +4070,8 @@ mod tests {
                 "prompt": {
                     "text": "cinematic portrait of <hero> near <castle> with <unknown>",
                     "references": [
-                        {"key": "hero", "type": "image", "input": "in0", "description": "  a silver-haired knight  "},
-                        {"key": "castle", "type": "image", "input": "in1", "description": "   "}
+                        {"key": "hero", "type": "image", "file": "in0", "description": "  a silver-haired knight  "},
+                        {"key": "castle", "type": "image", "file": "in1", "description": "   "}
                     ]
                 }
             }),
@@ -4130,7 +4096,7 @@ mod tests {
                 "instructions": {
                     "text": "photo of <dog> on grass",
                     "references": {
-                        "dog": {"type": "image", "input": "in0", "description": "a golden retriever"}
+                        "dog": {"type": "image", "file": "in0", "description": "a golden retriever"}
                     }
                 }
             }),
@@ -4143,7 +4109,7 @@ mod tests {
 
         // `sdxl/upscale` injects production prompts when empty, preserves caller overrides when non-empty.
         let up_ex = SdxlRequestExtras::from_payload_with_entrypoint(
-            &json!({"image": {"input": "in0"}}),
+            &json!({"image": {"file": "in0"}}),
             "upscale",
             &inputs,
         )
@@ -4221,26 +4187,29 @@ mod tests {
 
     #[test]
     fn sdxl_edit_role_routes_to_init_image_and_excludes_from_ip_adapter_refs() {
+        let mut staged = StagedInputs::empty();
+        staged.insert("prompt.references.0.file", PathBuf::from("/spool/hat.png"));
+        staged.insert("prompt.references.1.file", PathBuf::from("/spool/scene.png"));
         let payload = serde_json::json!({
             "prompt": {
                 "text": "add <hat> to <scene>",
                 "references": [
-                    { "key": "hat", "type": "image", "file": "/tmp/hat.png", "role": "reference", "description": "red hat" },
-                    { "key": "scene", "type": "image", "file": "/tmp/scene.png", "role": "edit" }
+                    { "key": "hat", "type": "image", "file": "prompt.references.0.file", "role": "reference", "description": "red hat" },
+                    { "key": "scene", "type": "image", "file": "prompt.references.1.file", "role": "edit" }
                 ]
             }
         });
-        let extras = SdxlRequestExtras::from_payload(&payload, &BTreeMap::new()).unwrap();
+        let extras = SdxlRequestExtras::from_payload(&payload, &staged).unwrap();
         assert!(extras.has_edit_target);
         assert!(
-            matches!(extras.init_image, Some(MediaSource::Path(ref p)) if p == std::path::Path::new("/tmp/scene.png")),
+            matches!(extras.init_image, Some(MediaSource::Staged(ref p)) if p == std::path::Path::new("/spool/scene.png")),
             "expected `<edit:scene>` routed into init_image, got {:?}",
             extras.init_image
         );
         assert_eq!(extras.reference_images.len(), 1);
         assert_eq!(
             extras.reference_images[0],
-            ImageInputSource::Path(PathBuf::from("/tmp/hat.png"))
+            ImageInputSource::Staged(PathBuf::from("/spool/hat.png"))
         );
         // Mention key `"scene"` stays in `reference_keys` so CLIP prompt still strips `<scene>`!
         let (pos, _) = resolve_sdxl_effective_prompts("add <hat> to <scene>", "", &extras);
@@ -4248,16 +4217,19 @@ mod tests {
 
         // When BOTH top-level `image` and an `<edit:ref>` reference are supplied (e.g. `cozy-eval`
         // Track 3 `ImageEdit`), `reference_images` must still stay empty and `has_edit_target == true`!
+        let mut staged_both = StagedInputs::empty();
+        staged_both.insert("image", PathBuf::from("/spool/explicit.png"));
+        staged_both.insert("prompt.references.0.file", PathBuf::from("/spool/explicit.png"));
         let payload_both = serde_json::json!({
-            "image": "/tmp/explicit.png",
+            "image": "image",
             "prompt": {
                 "text": "add a hat to <ref1>",
                 "references": [
-                    { "key": "ref1", "type": "image", "file": "/tmp/explicit.png", "role": "edit" }
+                    { "key": "ref1", "type": "image", "file": "prompt.references.0.file", "role": "edit" }
                 ]
             }
         });
-        let extras_both = SdxlRequestExtras::from_payload(&payload_both, &BTreeMap::new()).unwrap();
+        let extras_both = SdxlRequestExtras::from_payload(&payload_both, &staged_both).unwrap();
         assert!(extras_both.has_edit_target);
         assert!(
             extras_both.reference_images.is_empty(),
@@ -4265,7 +4237,7 @@ mod tests {
             extras_both.reference_images
         );
         assert!(
-            matches!(extras_both.init_image, Some(MediaSource::Path(ref p)) if p == std::path::Path::new("/tmp/explicit.png")),
+            matches!(extras_both.init_image, Some(MediaSource::Staged(ref p)) if p == std::path::Path::new("/spool/explicit.png")),
             "expected explicit `image` preserved in init_image, got {:?}",
             extras_both.init_image
         );
@@ -4277,12 +4249,12 @@ mod tests {
             "prompt": {
                 "text": "extend <scene> into widescreen",
                 "references": [
-                    { "key": "scene", "type": "image", "file": "/tmp/scene.png", "role": "edit" }
+                    { "key": "scene", "type": "image", "file": "scene_ref", "role": "edit" }
                 ]
             },
             "edit_frame": { "x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0 }
         });
-        let extras = SdxlRequestExtras::from_payload(&payload, &BTreeMap::new()).unwrap();
+        let extras = SdxlRequestExtras::from_payload(&payload, &StagedInputs::empty()).unwrap();
         assert_eq!(
             extras.edit_frame,
             Some(EditFrame {
@@ -4315,7 +4287,7 @@ mod tests {
         assert!(
             SdxlRequestExtras::from_payload(
                 &serde_json::json!({"edit_frame": {"x": 2.0, "y": 0.0, "w": 1.0, "h": 1.0}}),
-                &BTreeMap::new(),
+                &StagedInputs::empty(),
             )
             .is_err()
         );

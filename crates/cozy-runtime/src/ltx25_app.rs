@@ -32,11 +32,11 @@ use ltx_2_5::{
     Ltx25ExtendedInputs, Ltx25IcLoraMetadata, Ltx25KeyframePixelInput, Ltx25LatentGrid,
     Ltx25ReferenceVideoInput, Ltx25Resolution, Ltx25TextConnectors, Ltx25TwoStagePlan,
     Ltx25TwoStageRequest, dfr_resolve_canvas, num_frames_from_audio_duration,
-    read_ic_lora_metadata_from_safetensors, resolve_canvas_dimensions, run_dfr_av,
-    run_two_stage_av_extended, snap_duration_frames, temporal_subsample_video_frames,
+    resolve_canvas_dimensions, run_dfr_av, run_two_stage_av_extended, snap_duration_frames,
+    temporal_subsample_video_frames,
 };
 use serde_json::{Value, json};
-use strassen::adapter::{AttentionPolicy, LoraAdapter, LoraSet, QuantPolicy};
+use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::tensor::Tensor;
 use strassen::{Error, Result};
@@ -50,16 +50,18 @@ use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRgbImage, SharedLlmClientCache,
     resolve_hidden_states_cached, resolve_ltx25_enhanced_prompt,
 };
-use crate::media_io::{ImageInputSource, IpcStepCallbacks, resolve_media_input_path};
+use crate::media_io::{
+    ImageInputSource, IpcStepCallbacks, StagedFileRef, StagedInputError, StagedInputs,
+};
 use crate::minimax_h3_app::resize_rgb8;
 use crate::server::{
     send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
 };
-use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
+#[cfg(feature = "cuda")]
+use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey, WarmRunner};
+use crate::warm_cache::WarmRunnerKey;
 #[cfg(feature = "cuda")]
 use crate::ulysses_runtime::{FollowerDitRunner, UlyssesRuntime};
-#[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
 #[cfg(feature = "cuda")]
 use ltx_2_5::read_ic_lora_metadata_from_component;
@@ -98,89 +100,6 @@ pub struct Ltx25KeyframeSpec {
     pub replace_in_place: bool,
 }
 
-/// Optional local `.safetensors` LoRA / IC-LoRA specification passed in the request payload.
-#[derive(Debug, Clone)]
-pub struct Ltx25LocalLoraSpec {
-    pub path: PathBuf,
-    pub strength: f32,
-}
-
-fn parse_media_path_json(
-    val: &Value,
-    inputs_map: &BTreeMap<String, PathBuf>,
-    field_name: &str,
-) -> std::result::Result<PathBuf, String> {
-    if let Some(mapped) = inputs_map.get(field_name) {
-        return Ok(mapped.clone());
-    }
-    let raw = match val {
-        Value::String(s) => s.trim(),
-        Value::Object(map) => ["path", "file", "asset", "asset_ref", "digest", "local"]
-            .iter()
-            .find_map(|k| map.get(*k).and_then(Value::as_str))
-            .map(str::trim)
-            .ok_or_else(|| {
-                format!("`{field_name}` object must contain a string `path`, `file`, or `asset`")
-            })?,
-        _ => {
-            return Err(format!(
-                "`{field_name}` must be a file path, digest string, or asset object"
-            ));
-        }
-    };
-    if raw.is_empty() {
-        return Err(format!("`{field_name}` must not be empty"));
-    }
-    Ok(resolve_media_input_path(Path::new(raw), Some(inputs_map), None))
-}
-
-fn parse_local_lora_spec(
-    val: &Value,
-    inputs_map: &BTreeMap<String, PathBuf>,
-    field_name: &str,
-    default_strength: f32,
-) -> std::result::Result<Ltx25LocalLoraSpec, String> {
-    match val {
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return Err(format!("`{field_name}` must not be empty"));
-            }
-            Ok(Ltx25LocalLoraSpec {
-                path: resolve_media_input_path(Path::new(trimmed), Some(inputs_map), None),
-                strength: default_strength,
-            })
-        }
-        Value::Object(map) => {
-            let path = parse_media_path_json(val, inputs_map, field_name)?;
-            let strength = match map
-                .get("strength")
-                .or_else(|| map.get("scale"))
-                .or_else(|| map.get("weight"))
-                .filter(|v| !v.is_null())
-            {
-                None => default_strength,
-                Some(v) => {
-                    let s = v
-                        .as_f64()
-                        .ok_or_else(|| format!("`{field_name}.strength` must be a finite number"))?
-                        as f32;
-                    if !s.is_finite() || !(-4.0..=4.0).contains(&s) {
-                        return Err(format!(
-                            "`{field_name}.strength` ({s}) must be finite and within [-4.0, 4.0]"
-                        ));
-                    }
-                    s
-                }
-            };
-            Ok(Ltx25LocalLoraSpec { path, strength })
-        }
-        _ => Err(format!(
-            "`{field_name}` must be a path string or `{{\"path\": ..., \"strength\": ...}}` object"
-        )),
-    }
-}
-
 /// Validated LTX-2.5 request parsed during `PrepareRequest` / `Invoke`.
 #[derive(Debug, Clone)]
 pub struct Ltx25Request {
@@ -199,15 +118,15 @@ pub struct Ltx25Request {
     pub last_frame: Option<ImageInputSource>,
     /// Optional arbitrary keyframe guides `(image, frame_idx, strength, replace_in_place)`.
     pub keyframes: Vec<Ltx25KeyframeSpec>,
-    /// Optional source audio file for `A2Vid` (`A2VidPipelineTwoStage`).
-    pub audio_input: Option<PathBuf>,
+    /// Optional staged source audio file for `A2Vid` (`A2VidPipelineTwoStage`).
+    pub audio_input: Option<StagedFileRef>,
     pub audio_start_time: f64,
     pub audio_max_duration: Option<f64>,
     /// When `false` (default for `A2Vid`), audio stays frozen across Stage 2 and ships the
     /// trimmed source waveform without lossy VAE decode.
     pub refine_audio: bool,
-    /// Optional reference / control video file for IC-LoRA (`ICLoraPipeline`).
-    pub video_input: Option<PathBuf>,
+    /// Optional staged reference / control video file for IC-LoRA (`ICLoraPipeline`).
+    pub video_input: Option<StagedFileRef>,
     pub video_conditioning_strength: f32,
     pub conditioning_attention_strength: f32,
     pub reference_downscale_factor: Option<u32>,
@@ -218,24 +137,19 @@ pub struct Ltx25Request {
     pub dfr: bool,
     /// `1` = 2-stage DFR (e.g. 1080p); `2` = 3-stage 4K UHD DFR with spatial epilogue.
     pub spatial_upscalings: u32,
-    /// Optional local `.safetensors` LoRAs / IC-LoRAs.
-    pub loras: Vec<Ltx25LocalLoraSpec>,
-    /// Optional explicit DFR detailing IC-LoRA (default strength `0.5`).
-    pub detailing_lora: Option<Ltx25LocalLoraSpec>,
     /// Opt-in Gemma-4 prompt enhancement (`base_encoder.py` + `gemma4_{t2v,i2v}_system_prompt.txt`).
     pub prompt_upsampling: bool,
-    pub hidden_states_path: Option<PathBuf>,
     pub aspect_ratio: Option<String>,
 }
 
 impl Ltx25Request {
     /// Parse and validate an LTX-2.5 request payload (`prompt`, `aspect_ratio`/`resolution` or
     /// `width`/`height`, `duration`/`num_frames`, `fps`, `seed`, `first_frame`/`image`,
-    /// `decode_audio`, `hidden_states_path`).
+    /// `decode_audio`).
     pub fn from_payload(
         payload: &Value,
         _entrypoint: &str,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged_inputs: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let empty = serde_json::Map::new();
         let obj = match payload {
@@ -244,7 +158,7 @@ impl Ltx25Request {
             _ => return Err("LTX-2.5 request payload must be a JSON object".into()),
         };
 
-        let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, staged_inputs)?;
         let prompt = extracted_prompt.text;
         // LTX-2.5 (`lightricks/ltx-2.5`) is strictly CFG-free distilled (single forward pass per
         // step, zero negative conditioning); refuse non-empty `negative_prompt` explicitly instead
@@ -430,14 +344,14 @@ impl Ltx25Request {
             .or_else(|| obj.get("image"))
             .or_else(|| obj.get("init_image"))
             .filter(|v| !v.is_null())
-            .map(|v| ImageInputSource::from_json(v, inputs_map, "first_frame"))
+            .map(|v| ImageInputSource::from_json(v, staged_inputs, "first_frame"))
             .transpose()?;
 
         let last_frame = obj
             .get("last_frame")
             .or_else(|| obj.get("end_frame"))
             .filter(|v| !v.is_null())
-            .map(|v| ImageInputSource::from_json(v, inputs_map, "last_frame"))
+            .map(|v| ImageInputSource::from_json(v, staged_inputs, "last_frame"))
             .transpose()?;
 
         let mut keyframes = Vec::new();
@@ -452,10 +366,12 @@ impl Ltx25Request {
                 let img_val = kf_obj
                     .get("image")
                     .or_else(|| kf_obj.get("frame"))
-                    .or_else(|| kf_obj.get("path"))
                     .ok_or_else(|| format!("`keyframes[{idx}]` is missing required `image`"))?;
-                let image =
-                    ImageInputSource::from_json(img_val, inputs_map, &format!("keyframes.{idx}.image"))?;
+                let image = ImageInputSource::from_json(
+                    img_val,
+                    staged_inputs,
+                    &format!("keyframes.{idx}.image"),
+                )?;
                 let frame_idx = kf_obj
                     .get("frame_idx")
                     .or_else(|| kf_obj.get("frame_index"))
@@ -494,9 +410,8 @@ impl Ltx25Request {
 
         let audio_input = obj
             .get("audio_input")
-            .or_else(|| obj.get("audio_path"))
             .filter(|v| !v.is_null())
-            .map(|v| parse_media_path_json(v, inputs_map, "audio_input"))
+            .map(|v| StagedFileRef::from_json(v, staged_inputs, "audio_input"))
             .transpose()?;
 
         let audio_start_time = match obj.get("audio_start_time").filter(|v| !v.is_null()) {
@@ -537,12 +452,11 @@ impl Ltx25Request {
 
         let video_input = obj
             .get("video_input")
-            .or_else(|| obj.get("video_path"))
             .or_else(|| obj.get("reference_video"))
             .or_else(|| obj.get("control_video"))
             .or_else(|| obj.get("video_conditioning"))
             .filter(|v| !v.is_null())
-            .map(|v| parse_media_path_json(v, inputs_map, "video_input"))
+            .map(|v| StagedFileRef::from_json(v, staged_inputs, "video_input"))
             .transpose()?;
 
         let video_conditioning_strength = match obj
@@ -618,34 +532,6 @@ impl Ltx25Request {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let mut loras = Vec::new();
-        if let Some(loras_val) = obj.get("loras").filter(|v| !v.is_null()) {
-            let arr = loras_val
-                .as_array()
-                .ok_or_else(|| "`loras` must be a JSON array".to_owned())?;
-            for (idx, item) in arr.iter().enumerate() {
-                loras.push(parse_local_lora_spec(
-                    item,
-                    inputs_map,
-                    &format!("loras[{idx}]"),
-                    1.0,
-                )?);
-            }
-        }
-
-        let detailing_lora = obj
-            .get("detailing_lora")
-            .filter(|v| !v.is_null())
-            .map(|v| {
-                parse_local_lora_spec(
-                    v,
-                    inputs_map,
-                    "detailing_lora",
-                    DFR_DETAILING_LORA_STRENGTH,
-                )
-            })
-            .transpose()?;
-
         let prompt_upsampling = match obj
             .get("prompt_upsampling")
             .or_else(|| obj.get("enhance_prompt"))
@@ -656,12 +542,6 @@ impl Ltx25Request {
                 .as_bool()
                 .ok_or_else(|| "`prompt_upsampling` must be a boolean".to_owned())?,
         };
-
-        let hidden_states_path = obj
-            .get("hidden_states_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
 
         Ok(Self {
             prompt,
@@ -689,44 +569,31 @@ impl Ltx25Request {
             stage_2_ic_lora,
             dfr,
             spatial_upscalings,
-            loras,
-            detailing_lora,
             prompt_upsampling,
-            hidden_states_path,
             aspect_ratio,
         })
     }
 
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+    pub fn resolve_inputs(
+        &mut self,
+        staged_inputs: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
         if let Some(ref mut src) = self.first_frame {
-            src.resolve_inputs(inputs_map);
+            src.resolve_inputs(staged_inputs)?;
         }
         if let Some(ref mut src) = self.last_frame {
-            src.resolve_inputs(inputs_map);
+            src.resolve_inputs(staged_inputs)?;
         }
         for kf in &mut self.keyframes {
-            kf.image.resolve_inputs(inputs_map);
+            kf.image.resolve_inputs(staged_inputs)?;
         }
-        if let Some(ref mut path) = self.audio_input {
-            if let Some(mapped) = inputs_map.get("audio_input") {
-                *path = mapped.clone();
-            } else {
-                *path = resolve_media_input_path(path, Some(inputs_map), None);
-            }
+        if let Some(ref mut audio) = self.audio_input {
+            audio.resolve(staged_inputs)?;
         }
-        if let Some(ref mut path) = self.video_input {
-            if let Some(mapped) = inputs_map.get("video_input") {
-                *path = mapped.clone();
-            } else {
-                *path = resolve_media_input_path(path, Some(inputs_map), None);
-            }
+        if let Some(ref mut video) = self.video_input {
+            video.resolve(staged_inputs)?;
         }
-        for lora in &mut self.loras {
-            lora.path = resolve_media_input_path(&lora.path, Some(inputs_map), None);
-        }
-        if let Some(ref mut det) = self.detailing_lora {
-            det.path = resolve_media_input_path(&det.path, Some(inputs_map), None);
-        }
+        Ok(())
     }
 
     pub fn summary_features(&self) -> BTreeMap<String, Value> {
@@ -746,7 +613,6 @@ impl Ltx25Request {
         f.insert("dfr".into(), Value::from(self.dfr));
         f.insert("spatial_upscalings".into(), Value::from(self.spatial_upscalings));
         f.insert("prompt_upsampling".into(), Value::from(self.prompt_upsampling));
-        f.insert("local_lora_count".into(), Value::from(self.loras.len() as u64));
         f.insert("decode_audio".into(), Value::from(self.decode_audio));
         if let Some(ref ar) = self.aspect_ratio {
             f.insert("aspect_ratio".into(), Value::from(ar.as_str()));
@@ -1162,25 +1028,6 @@ fn is_ic_lora_adapter(label: &str, meta: Ltx25IcLoraMetadata) -> bool {
 }
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-fn load_local_lora_file(
-    spec: &Ltx25LocalLoraSpec,
-    slot_prefix: &str,
-) -> Result<(LoraAdapter, WarmAdapterKey, Ltx25IcLoraMetadata)> {
-    let bytes = fs::read(&spec.path).map_err(|e| {
-        Error::Weights(format!(
-            "failed to read LTX-2.5 local LoRA {}: {e}",
-            spec.path.display()
-        ))
-    })?;
-    let sha = hex_digest(&bytes);
-    let meta = read_ic_lora_metadata_from_safetensors(&bytes);
-    let adapter_name = format!("{slot_prefix}:{sha}");
-    let adapter = LoraAdapter::from_safetensors_bytes(adapter_name, &bytes, spec.strength)?;
-    let key = WarmAdapterKey::new(slot_prefix.to_owned(), sha, "safetensors_lora", spec.strength);
-    Ok((adapter, key, meta))
-}
-
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 fn compose_lora_sets(base: &LoraSet, extra: &LoraSet) -> Arc<LoraSet> {
     if extra.is_empty() {
         return Arc::new(base.clone());
@@ -1360,7 +1207,8 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
     // `num_frames` directly from effective decoded audio length (verbatim `a2vid_two_stage.py`).
     // Always cap decode duration at `LTX25_MAX_DURATION_SECS` so long audio files don't waste
     // STFT/VAE time before truncation.
-    let decoded_audio = if let Some(ref audio_path) = req.audio_input {
+    let decoded_audio = if let Some(ref audio_ref) = req.audio_input {
+        let audio_path = audio_ref.staged_path()?;
         let max_dur = Some(
             req.audio_max_duration
                 .or_else(|| {
@@ -1395,7 +1243,7 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
     } else {
         None
     };
-    let enhanced_prompt = if req.prompt_upsampling && req.hidden_states_path.is_none() {
+    let enhanced_prompt = if req.prompt_upsampling {
         let ref_img = decoded_first_frame.as_ref().map(|(iw, ih, irgb)| {
             let (rw, rh, rrgb) = resize_aspect_ratio_preserving_rgb8(
                 irgb,
@@ -1431,7 +1279,7 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
         text_encoder_dim,
         llm_cfg,
         llm_cache,
-        req.hidden_states_path.as_deref(),
+        None,
     )?;
 
     let (s1_w, s1_h, s2_w, s2_h, epi_dims, total_steps, two_stage_plan) = if req.dfr {
@@ -1573,7 +1421,8 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
     let align_down_32 = |v: u32| -> u32 {
         ((v / LTX25_VAE_SPATIAL_STRIDE) * LTX25_VAE_SPATIAL_STRIDE).max(LTX25_VAE_SPATIAL_STRIDE)
     };
-    let owned_ref_video = if let Some(ref video_path) = req.video_input {
+    let owned_ref_video = if let Some(ref video_ref) = req.video_input {
+        let video_path = video_ref.staged_path()?;
         let ref_s1_w = align_down_32(s1_w / eff_downscale);
         let ref_s1_h = align_down_32(s1_h / eff_downscale);
         let t1 = decode_reference_video_5d_tensor(
@@ -2252,27 +2101,13 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
     )?;
     let (voc_ck, voc_name) = find_comp(checkpoints.vocoder.as_ref(), &["vocoder"], "vocoder")?;
 
-    // Compute deterministic adapter fingerprint covering both bound TensorFS transformer LoRA
-    // slots and any local `.safetensors` LoRAs in the request payload.
-    let mut requested_adapters = crate::lora_slots::transformer_adapter_keys(lora_slots);
-    let mut local_adapters: Vec<(LoraAdapter, bool)> = Vec::with_capacity(req.loras.len());
-    let mut local_ic_meta = Ltx25IcLoraMetadata::default();
-    for (idx, spec) in req.loras.iter().enumerate() {
-        let (ad, key, meta) = load_local_lora_file(spec, &format!("local_lora_{idx}"))?;
-        let is_ic = is_ic_lora_adapter(&spec.path.to_string_lossy(), meta);
-        requested_adapters.push(key);
-        local_adapters.push((ad, is_ic));
-        local_ic_meta = local_ic_meta
-            .merge(meta)
-            .map_err(|e| Error::Config(e.to_string()))?;
-    }
+    // Compute deterministic adapter fingerprint covering bound TensorFS transformer LoRA slots.
+    let requested_adapters = crate::lora_slots::transformer_adapter_keys(lora_slots);
 
-    let load_user_loras = |local_ads: &[(LoraAdapter, bool)],
-                           local_meta: Ltx25IcLoraMetadata|
-     -> Result<(Arc<LoraSet>, Arc<LoraSet>, Ltx25IcLoraMetadata)> {
+    let load_user_loras = || -> Result<(Arc<LoraSet>, Arc<LoraSet>, Ltx25IcLoraMetadata)> {
         let mut combined = LoraSet::empty();
         let mut non_ic = LoraSet::empty();
-        let mut ic_meta = local_meta;
+        let mut ic_meta = Ltx25IcLoraMetadata::default();
         for slot in lora_slots {
             let slot_meta = slot
                 .1
@@ -2292,12 +2127,6 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
                 if !slot_is_ic && !is_ic_lora_adapter(&ad.name, Ltx25IcLoraMetadata::default()) {
                     non_ic.push(ad.clone());
                 }
-            }
-        }
-        for (ad, is_ic) in local_ads {
-            combined.push(ad.clone());
-            if !*is_ic {
-                non_ic.push(ad.clone());
             }
         }
         Ok((Arc::new(combined), Arc::new(non_ic), ic_meta))
@@ -2329,15 +2158,13 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
         Some(WarmRunner::Ltx25(mut runner)) => {
             if runner.active_adapters != requested_adapters {
                 let t_swap = Instant::now();
-                let (lora_set, non_ic_loras, ic_meta) =
-                    load_user_loras(&local_adapters, local_ic_meta)?;
+                let (lora_set, non_ic_loras, ic_meta) = load_user_loras()?;
                 runner.pipeline.set_loras(lora_set);
                 runner.active_adapters = requested_adapters.clone();
                 runner.active_ic_meta = ic_meta;
                 runner.active_non_ic_loras = non_ic_loras;
                 tracing::info!(
                     tensorfs_lora_slots = lora_slots.len(),
-                    local_loras = local_adapters.len(),
                     swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
                     "ltx-2.5 hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
                 );
@@ -2366,8 +2193,7 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let dit_weights = Ltx25Weights::load(&dit_cfg, &dit_loader)?;
-            let (lora_set, non_ic_loras, ic_meta) =
-                load_user_loras(&local_adapters, local_ic_meta)?;
+            let (lora_set, non_ic_loras, ic_meta) = load_user_loras()?;
             let pipeline =
                 Ltx25Pipeline::new(Arc::clone(&engine), dit_weights, true).with_loras(lora_set);
 
@@ -2464,12 +2290,7 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
     // at verbatim strength `0.5`) and compose with active user LoRAs for DFR Stage 2 + Epilogue.
     // Fail loudly rather than silently running IC-LoRA guide conditioning against an unadapted base DiT.
     let (detailing_loras, detailing_ic_meta) = if req.dfr {
-        if let Some(ref det_spec) = req.detailing_lora {
-            let (ad, _key, meta) = load_local_lora_file(det_spec, "dfr_detailing_lora")?;
-            let mut extra = LoraSet::empty();
-            extra.push(ad);
-            (Some(compose_lora_sets(warm.pipeline.loras(), &extra)), meta)
-        } else if let Some(ref det_ck) = checkpoints.detailing_lora {
+        if let Some(ref det_ck) = checkpoints.detailing_lora {
             let extra = crate::lora_slots::load_transformer_lora_set(
                 "ltx-2.5-dfr",
                 &[(
@@ -2494,7 +2315,7 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
             return Err(Error::Config(
                 "LTX-2.5 DFR (`dfr: true` / `resolution: \"4k\"`) requires the detailing IC-LoRA \
                  (`Lightricks/LTX-2.5-22b-IC-LoRA-Pixel-Spatial-Upscaler`); bind a \
-                 `detailing_lora`/`dfr_lora`/`pixel_spatial_upscaler` slot or pass `detailing_lora`"
+                 `detailing_lora`/`dfr_lora`/`pixel_spatial_upscaler` model slot"
                     .into(),
             ));
         }
@@ -2577,7 +2398,7 @@ pub fn run_ltx25_synthetic_pipeline<W: Write + Send>(
         LTX25_CONNECTORS_TEXT_PROJ_IN_FACTOR * ltx_2_5::LTX25_CONNECTORS_CAPTION_CHANNELS,
         llm_cfg,
         llm_cache,
-        req.hidden_states_path.as_deref(),
+        None,
     )?;
 
     let total_steps = (req.stage1_steps + req.stage2_steps).max(1) as u64;
@@ -2746,7 +2567,7 @@ mod tests {
                 "seed": 77
             }),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(req.width % LTX25_TWO_STAGE_SPATIAL_ALIGN, 0);
@@ -2760,7 +2581,7 @@ mod tests {
             Ltx25Request::from_payload(
                 &json!({"width": 100, "height": 100}),
                 "generate",
-                &BTreeMap::new()
+                &StagedInputs::empty()
             )
             .is_err()
         );
@@ -2771,7 +2592,7 @@ mod tests {
             Ltx25Request::from_payload(
                 &json!({"prompt": "ocean waves", "negative_prompt": "blurry, watermark"}),
                 "generate",
-                &BTreeMap::new()
+                &StagedInputs::empty()
             )
             .is_err()
         );
@@ -2779,7 +2600,7 @@ mod tests {
             Ltx25Request::from_payload(
                 &json!({"prompt": "ocean waves", "negative_prompt": ""}),
                 "generate",
-                &BTreeMap::new()
+                &StagedInputs::empty()
             )
             .is_ok()
         );
@@ -2787,7 +2608,7 @@ mod tests {
             Ltx25Request::from_payload(
                 &json!({"prompt": "ocean waves", "negative_prompt": null}),
                 "generate",
-                &BTreeMap::new()
+                &StagedInputs::empty()
             )
             .is_ok()
         );
@@ -2937,18 +2758,20 @@ mod tests {
 
     #[test]
     fn ltx25_extended_request_parsing_4k_dfr_a2vid_keyframes_ic_lora_and_wav_decode() {
-        let mut inputs_map = BTreeMap::new();
-        inputs_map.insert("audio_input".to_owned(), PathBuf::from("/staged/song.wav"));
-        inputs_map.insert("video_input".to_owned(), PathBuf::from("/staged/guide.mp4"));
+        let mut staged = StagedInputs::empty();
+        staged.insert("last_frame", PathBuf::from("/staged/end.png"));
+        staged.insert("keyframes.0.image", PathBuf::from("/staged/mid.png"));
+        staged.insert("audio_input", PathBuf::from("/staged/song.wav"));
+        staged.insert("video_input", PathBuf::from("/staged/guide.mp4"));
 
         // 1. 4K UHD automatically enables DFR + spatial_upscalings=2 + 128px alignment.
         let req_4k = Ltx25Request::from_payload(
             &json!({
                 "prompt": "cinematic coastal cliff at golden hour",
                 "resolution": "4k",
-                "last_frame": "/tmp/end.png",
+                "last_frame": "last_frame",
                 "keyframes": [
-                    {"image": "/tmp/mid.png", "frame_idx": 60, "strength": 0.85}
+                    {"image": "keyframes.0.image", "frame_idx": 60, "strength": 0.85}
                 ],
                 "audio_input": "audio_input",
                 "audio_start_time": 1.5,
@@ -2960,13 +2783,15 @@ mod tests {
                 "reference_temporal_scale_factor": 2,
                 "stage_2_ic_lora": true,
                 "prompt_upsampling": true,
-                "loras": [
-                    {"path": "/tmp/style.safetensors", "strength": 0.7}
-                ],
-                "detailing_lora": "/tmp/detailer.safetensors"
+                // Legacy raw-path fields are ignored (LoRAs come from bound model slots only).
+                "loras": [{"path": "/etc/passwd", "strength": 0.7}],
+                "detailing_lora": "/etc/passwd",
+                "audio_path": "/etc/passwd",
+                "video_path": "/etc/passwd",
+                "hidden_states_path": "/etc/passwd"
             }),
             "generate",
-            &inputs_map,
+            &staged,
         )
         .unwrap();
         assert_eq!(req_4k.width, 3840);
@@ -2977,29 +2802,61 @@ mod tests {
         assert_eq!(req_4k.keyframes.len(), 1);
         assert_eq!(req_4k.keyframes[0].frame_idx, 60);
         assert!((req_4k.keyframes[0].strength - 0.85).abs() < 1e-6);
-        assert_eq!(req_4k.audio_input.as_deref(), Some(Path::new("/staged/song.wav")));
+        assert_eq!(
+            req_4k.audio_input.as_ref().unwrap().staged_path().unwrap(),
+            Path::new("/staged/song.wav")
+        );
         assert!((req_4k.audio_start_time - 1.5).abs() < 1e-9);
         assert_eq!(req_4k.audio_max_duration, Some(8.0));
         assert!(!req_4k.refine_audio); // A2Vid defaults refine_audio to false.
         assert!(!req_4k.explicit_frame_count);
-        assert_eq!(req_4k.video_input.as_deref(), Some(Path::new("/staged/guide.mp4")));
+        assert_eq!(
+            req_4k.video_input.as_ref().unwrap().staged_path().unwrap(),
+            Path::new("/staged/guide.mp4")
+        );
         assert!((req_4k.video_conditioning_strength - 0.9).abs() < 1e-6);
         assert!((req_4k.conditioning_attention_strength - 0.75).abs() < 1e-6);
         assert_eq!(req_4k.reference_downscale_factor, Some(2));
         assert_eq!(req_4k.reference_temporal_scale_factor, Some(2));
         assert!(req_4k.stage_2_ic_lora);
         assert!(req_4k.prompt_upsampling);
-        assert_eq!(req_4k.loras.len(), 1);
-        assert!((req_4k.loras[0].strength - 0.7).abs() < 1e-6);
-        let det = req_4k.detailing_lora.as_ref().unwrap();
-        assert!((det.strength - DFR_DETAILING_LORA_STRENGTH).abs() < 1e-6);
+
+        // Raw filesystem paths in `audio_input`, `video_input`, or `last_frame` fail with
+        // `input_not_staged` during `resolve_inputs` (never opened!).
+        let mut raw_audio = Ltx25Request::from_payload(
+            &json!({"prompt": "test", "audio_input": "/etc/passwd"}),
+            "generate",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        let err = raw_audio.resolve_inputs(&StagedInputs::empty()).unwrap_err();
+        assert_eq!(err.code(), executor_api::INPUT_NOT_STAGED_CODE);
+
+        let mut raw_video = Ltx25Request::from_payload(
+            &json!({"prompt": "test", "video_input": "/etc/passwd"}),
+            "generate",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        let err = raw_video.resolve_inputs(&StagedInputs::empty()).unwrap_err();
+        assert_eq!(err.code(), executor_api::INPUT_NOT_STAGED_CODE);
+
+        // Legacy `audio_path` / `video_path` are no longer accepted.
+        let ignored_legacy = Ltx25Request::from_payload(
+            &json!({"prompt": "test", "audio_path": "/etc/passwd", "video_path": "/etc/passwd"}),
+            "generate",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        assert!(ignored_legacy.audio_input.is_none());
+        assert!(ignored_legacy.video_input.is_none());
 
         // 2. 4K with dfr=false or non-128px width is refused loudly.
         assert!(
             Ltx25Request::from_payload(
                 &json!({"prompt": "test", "resolution": "4k", "dfr": false}),
                 "generate",
-                &BTreeMap::new(),
+                &StagedInputs::empty(),
             )
             .is_err()
         );
@@ -3007,7 +2864,7 @@ mod tests {
             Ltx25Request::from_payload(
                 &json!({"prompt": "test", "resolution": "4k", "width": 1984, "height": 1088}),
                 "generate",
-                &BTreeMap::new(),
+                &StagedInputs::empty(),
             )
             .is_err()
         );

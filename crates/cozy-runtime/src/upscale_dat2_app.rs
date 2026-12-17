@@ -25,7 +25,8 @@ use tensorfs::sha256::hex_digest;
 use upscale_dat2::{Dat2Model, Resolution, RgbaImage};
 
 use crate::media_io::{
-    ImageFormat, ImageInputSource, encode_rgb_with_format, encode_rgba_with_format,
+    ImageFormat, ImageInputSource, StagedInputError, StagedInputs, encode_rgb_with_format,
+    encode_rgba_with_format,
 };
 use crate::server::{
     send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
@@ -55,7 +56,7 @@ impl UpscaleDat2Request {
     pub fn from_payload(
         payload: &Value,
         _entrypoint: &str,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let obj = payload
             .as_object()
@@ -69,7 +70,7 @@ impl UpscaleDat2Request {
             .ok_or_else(|| {
                 "upscale-dat2 requires an input image (`image`, `picture`, or `input`)".to_owned()
             })?;
-        let image = ImageInputSource::from_json(img_val, inputs_map, "image")?;
+        let image = ImageInputSource::from_json(img_val, staged, "image")?;
 
         let resolution = match obj.get("resolution").and_then(Value::as_str) {
             None | Some("") | Some("2160p") | Some("4k") | Some("uhd") => Resolution::R2160p,
@@ -94,8 +95,11 @@ impl UpscaleDat2Request {
         })
     }
 
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
-        self.image.resolve_inputs(inputs_map);
+    pub fn resolve_inputs(
+        &mut self,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        self.image.resolve_inputs(staged)
     }
 
     pub fn resolution_str(&self) -> &'static str {
@@ -445,36 +449,31 @@ mod tests {
 
     #[test]
     fn upscale_dat2_request_validation_and_real_cpu_model_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("in.png");
         let rgba = [120u8, 180, 220, 200].repeat(4 * 4);
+        std::fs::write(&img_path, strassen_media::image::encode_png_rgba(&rgba, 4, 4).unwrap()).unwrap();
+        let staged = StagedInputs::from_pairs([("image", img_path)]);
+
         let payload = json!({
-            "image": {
-                "width": 4,
-                "height": 4,
-                "rgba_base64": encode_base64(&rgba),
-            },
+            "image": "image",
             "resolution": "1080p",
             "output_format": "png",
         });
-        let req = UpscaleDat2Request::from_payload(&payload, "upscale", &BTreeMap::new()).unwrap();
+        let req = UpscaleDat2Request::from_payload(&payload, "upscale", &staged).unwrap();
         assert_eq!(req.resolution, Resolution::R1080p);
         assert_eq!(req.output_format, ImageFormat::Png);
 
         let default_req = UpscaleDat2Request::from_payload(
-            &json!({
-                "image": {
-                    "width": 4,
-                    "height": 4,
-                    "rgba_base64": encode_base64(&rgba),
-                },
-            }),
+            &json!({ "image": "image" }),
             "upscale",
-            &BTreeMap::new(),
+            &staged,
         )
         .unwrap();
         assert_eq!(default_req.output_format, ImageFormat::Webp);
 
         // Missing image refused loudly.
-        assert!(UpscaleDat2Request::from_payload(&json!({}), "upscale", &BTreeMap::new()).is_err());
+        assert!(UpscaleDat2Request::from_payload(&json!({}), "upscale", &StagedInputs::empty()).is_err());
 
         // Real tiny `Dat2Model` forward pass + RGBA PNG output.
         let engine = Engine::cpu(SmArch::Sm120);
