@@ -116,6 +116,10 @@ struct ItemState {
     /// Built at level `ram`, its GPU load failed with this much free on its GPU (another process held the rest): it waits, built,
     /// until more is free, and never reads as failed for it.
     gpu_short: Option<u64>,
+    /// Higher-priority or warm constructions that were evicted from a GPU lane when this item last
+    /// loaded: this item must not retry `Level::Gpu` on any lane where one of them is resident at
+    /// `Level::Gpu`, breaking mutual-eviction ping-pong when actual runtime VRAM exceeds `need`.
+    displaced_peers: BTreeSet<String>,
 }
 
 struct Loading {
@@ -289,7 +293,13 @@ impl Pool {
         };
         // An idle executor holds it: its request's on-demand models are built there too, or it is to load (they are built then).
         let built = |session: &Session| item.predicted.build.iter().all(|parameter| session.built.contains(&format!("{construction}#{parameter}")));
-        let idle = self.sessions.lock().unwrap().values().find(|session| session.executor.birth.pid == pid).map(built);
+        let idle = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .find(|session| session.executor.birth.pid == pid && session.start == start)
+            .map(built);
         if idle == Some(false) {
             return None;
         }
@@ -349,17 +359,19 @@ impl Pool {
     /// One look: the first listed item not on a GPU loads, if a GPU is idle and it fits. Whether anything changed.
     fn load_next(self: &Arc<Self>, engine: &Arc<Engine>) -> bool {
         let items = self.ranked();
-        let listed: BTreeSet<String> = items.iter().map(|item| item.predicted.plan.construction.clone()).collect();
+        let mut protected: BTreeSet<String> = BTreeSet::new();
         let mut changed = false;
-        for item in &items {
+        for (idx, item) in items.iter().enumerate() {
             if item.state.lock().unwrap().failed {
                 continue;
             }
             if self.on_gpu(item) == Some(true) {
                 changed |= item.hold_back("");
+                protected.insert(item.predicted.plan.construction.clone());
                 continue;
             }
-            match self.try_load(engine, item, &listed) {
+            let higher = &items[..idx];
+            match self.try_load(engine, item, &protected, higher) {
                 Ok(()) => return true,
                 // A GPU wanted elsewhere holds back every item; room, only this one.
                 Err((why, busy)) => {
@@ -369,6 +381,7 @@ impl Pool {
                     }
                 }
             }
+            protected.insert(item.predicted.plan.construction.clone());
         }
         self.stage_next(engine, &items) || changed
     }
@@ -731,7 +744,13 @@ impl Pool {
     }
 
     /// `item` loaded now, or why not and whether that's the GPU being in use.
-    fn try_load(self: &Arc<Self>, engine: &Arc<Engine>, item: &Arc<Item>, listed: &BTreeSet<String>) -> Result<(), (String, bool)> {
+    fn try_load(
+        self: &Arc<Self>,
+        engine: &Arc<Engine>,
+        item: &Arc<Item>,
+        protected: &BTreeSet<String>,
+        higher: &[Arc<Item>],
+    ) -> Result<(), (String, bool)> {
         let plan = &item.predicted.plan;
         let absent = merged(plan.slots.iter().filter(|slot| !slot.on_demand)).into_iter()
             .any(|selected| !crate::access::whole(&self.store, &selected.manifest, &selected.components));
@@ -754,7 +773,7 @@ impl Pool {
             .collect();
         let starts = rank_load_ahead_starts(all_starts, &hosting, &free_by_start);
         let fit = |level: Level, short: &mut Option<String>| -> Vec<usize> {
-            starts.iter().copied().filter(|&start| match self.room(item, start..start + degree, listed, level) {
+            starts.iter().copied().filter(|&start| match self.room(item, start..start + degree, protected, level) {
                 Ok(()) => true,
                 Err(why) => {
                     short.get_or_insert(why);
@@ -831,6 +850,7 @@ impl Pool {
         engine.notify_activity();
         let began = Instant::now();
         let free = self.free(&lane);
+        let protected_before = self.protected_on_gpu(&lane, &plan.construction, protected, higher);
         let result = self.load_item(engine, item, start, &stop, level);
         // Its slot, unless a call took it.
         let loading = self.ahead.loading.lock().unwrap().take();
@@ -857,6 +877,22 @@ impl Pool {
                 if !self.in_ram(item) {
                     item.state.lock().unwrap().ram_settled = true;
                 }
+                if halted.is_none() {
+                    let displaced = displaced_protected(
+                        &protected_before,
+                        &self.protected_on_gpu(&lane, construction, protected, higher),
+                    );
+                    if !displaced.is_empty() {
+                        let mut state = item.state.lock().unwrap();
+                        state.displaced_peers.extend(displaced.iter().cloned());
+                        state.ram_settled = true;
+                        tracing::info!(
+                            run = %caller,
+                            displaced = ?displaced,
+                            "load ahead: RAM build on GPU {gpus} displaced higher-priority or warm model(s); parking until they leave GPU"
+                        );
+                    }
+                }
                 tracing::info!(run = %caller, "load ahead: its executor and models are built at level ram on GPU {gpus} in {ms} ms, its on-demand {:?} built ahead ({short})",
                     item.predicted.build);
                 self.notes.note(serde_json::json!({"event": "load_ahead_ram", "run": caller, "plan": construction, "gpus": gpus,
@@ -867,10 +903,28 @@ impl Pool {
                 if let Some(session) = self.sessions.lock().unwrap().get_mut(&session_key(&plan.executor, start)) {
                     session.user = Some(item.scope());
                 }
+                let displaced = if halted.is_none() {
+                    displaced_protected(
+                        &protected_before,
+                        &self.protected_on_gpu(&lane, construction, protected, higher),
+                    )
+                } else {
+                    Vec::new()
+                };
                 {
                     let mut state = item.state.lock().unwrap();
                     state.loaded = Some((pid, held));
                     state.ram_settled = false;
+                    if !displaced.is_empty() {
+                        state.displaced_peers.extend(displaced.iter().cloned());
+                    }
+                }
+                if !displaced.is_empty() {
+                    tracing::info!(
+                        run = %caller,
+                        displaced = ?displaced,
+                        "load ahead: GPU {gpus} load displaced higher-priority or warm model(s); will not retry GPU while they are resident there"
+                    );
                 }
                 tracing::info!(run = %caller, "load ahead: its models are on GPU {gpus} in {ms} ms, its on-demand {:?} built ahead ({} free before)",
                     item.predicted.build, free.map_or("?".into(), gib));
@@ -916,45 +970,174 @@ impl Pool {
         sessions.get(&session_key(&plan.executor, start)).map(|session| session.executor.birth.pid).ok_or_else(|| "its executor ended".into())
     }
 
+    /// Constructions in `protected` or `self.members` (excluding `own`) that are currently
+    /// resident at `Level::Gpu` on any device overlapping `lane`.
+    fn protected_on_gpu(
+        &self,
+        lane: &std::ops::Range<usize>,
+        own: &str,
+        protected: &BTreeSet<String>,
+        higher: &[Arc<Item>],
+    ) -> BTreeSet<String> {
+        let warm: BTreeSet<String> = self
+            .members
+            .lock()
+            .unwrap()
+            .values()
+            .flatten()
+            .filter_map(|member| member.plan.as_ref().map(|plan| plan.construction.clone()))
+            .collect();
+        let mut on_lane: BTreeSet<String> = {
+            let levels = self.levels.lock().unwrap();
+            levels
+                .iter()
+                .filter_map(|(key, entry)| {
+                    if entry.level != Level::Gpu {
+                        return None;
+                    }
+                    let (construction, start) = parse_session_key(key);
+                    if construction.starts_with(SIDECAR_LLM_PREFIX) {
+                        return None;
+                    }
+                    let width = entry.width.max(1);
+                    let overlaps = (start..start + width).any(|d| lane.contains(&d));
+                    if overlaps
+                        && construction != own
+                        && (protected.contains(construction) || warm.contains(construction))
+                    {
+                        Some(construction.to_owned())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        for higher_item in higher {
+            let construction = &higher_item.predicted.plan.construction;
+            if on_lane.contains(construction) && self.on_gpu(higher_item) != Some(true) {
+                on_lane.remove(construction);
+            }
+        }
+        on_lane
+    }
+
     /// Whether `item` fits on `lane` at `level` now, else why not. It needs a context on each GPU, and at `Gpu` its weights too:
     /// free there, or, on a card that holds them, what idle executors there hold when every one served its own actor and project
-    /// last and holds no listed or warm item, so that what varena takes for it (idle first, oldest use first) is theirs. Another's
-    /// model, or another listed item's, is never taken.
-    fn room(&self, item: &Item, lane: std::ops::Range<usize>, listed: &BTreeSet<String>, level: Level) -> Result<(), String> {
+    /// last and holds no higher-priority listed or warm item, so that what varena takes for it (idle first, oldest use first) is
+    /// theirs. Another project's model, a warm-set member, or a higher-priority listed item is never evicted — including by
+    /// cross-executor session retirement when `free >= need` or at `Level::Host`.
+    fn room(
+        &self,
+        item: &Item,
+        lane: std::ops::Range<usize>,
+        protected: &BTreeSet<String>,
+        level: Level,
+    ) -> Result<(), String> {
         let need = match level {
             Level::Gpu => item.need + IDLE_USE,
             _ => IDLE_USE,
         };
         let scope = item.scope();
-        let own = &item.predicted.plan.construction;
-        let warm: BTreeSet<String> = self.members.lock().unwrap().values().flatten()
-            .filter_map(|member| member.plan.as_ref().map(|plan| plan.construction.clone())).collect();
-        for device in lane {
-            let Some(free) = self.devices.get(device).and_then(|d| d.memory.as_ref()).and_then(|gpu| gpu.free()) else {
-                return Err("its GPU's free memory is unknown".into());
-            };
-            if free >= need {
-                continue;
+        let plan = &item.predicted.plan;
+        let own = &plan.construction;
+        let warm: BTreeSet<String> = self
+            .members
+            .lock()
+            .unwrap()
+            .values()
+            .flatten()
+            .filter_map(|member| member.plan.as_ref().map(|plan| plan.construction.clone()))
+            .collect();
+        let plan_node_daemon_pid = plan.executor_binary.as_deref().and_then(|key| {
+            let entry = self.node_daemons.lock().unwrap().get(key).cloned()?;
+            let state = entry.state.lock().unwrap();
+            match state.as_ref() {
+                Some(NodeDaemonState::Active { control, .. }) if control.is_alive() => {
+                    Some(control.birth.pid)
+                }
+                _ => None,
             }
-            let sessions = self.sessions.lock().unwrap();
-            // Its own executor (built at level `ram`) holds no memory its load could take: only another's models are room.
-            let holders: Vec<&Session> = (sessions.values())
-                .filter(|session| session.degree != 0 && session.lane().contains(&device) && session.loaded.keys().any(|loaded| loaded != own))
-                .collect();
-            let theirs = holders.iter().any(|session| session.user.as_ref().is_some_and(|user| *user != scope));
-            let kept = holders.iter().any(|session| session.loaded.keys().any(|loaded| loaded != own && (listed.contains(loaded) || warm.contains(loaded))));
-            // Every idle one there is the item's to take (an idle executor says what it holds only once asked): what the card
-            // holds bounds it.
-            let card = self.devices.get(device).and_then(|d| self.inventory(&d.entry)).map_or(0, |gpu| gpu.memory_bytes);
-            let short = format!("no spare GPU memory: {} free of the {} it needs", gib(free), gib(need));
-            match () {
-                () if theirs => return Err(format!("{short}; another project's model holds the rest")),
-                () if kept => return Err(format!("{short}; another predicted request or a warm set holds the rest")),
-                () if holders.is_empty() || card < need => return Err(short),
-                () => {}
-            }
-        }
-        Ok(())
+        });
+        let displaced_peers = item.state.lock().unwrap().displaced_peers.clone();
+        let devices: Vec<(usize, Option<u64>, u64)> = lane
+            .clone()
+            .map(|device| {
+                let free = self
+                    .devices
+                    .get(device)
+                    .and_then(|d| d.memory.as_ref())
+                    .and_then(|gpu| gpu.free());
+                let card = self
+                    .devices
+                    .get(device)
+                    .and_then(|d| self.inventory(&d.entry))
+                    .map_or(0, |gpu| gpu.memory_bytes);
+                (device, free, card)
+            })
+            .collect();
+        // Lock order: `self.sessions` -> `self.levels` (matching `keep_idle` and
+        // `reconcile_resident_models`).
+        let sessions = self.sessions.lock().unwrap();
+        let levels = self.levels.lock().unwrap();
+        let lane_gpu_constructions: BTreeSet<String> = levels
+            .iter()
+            .filter_map(|(key, entry)| {
+                if entry.level != Level::Gpu {
+                    return None;
+                }
+                let (construction, start) = parse_session_key(key);
+                if construction.starts_with(SIDECAR_LLM_PREFIX) {
+                    return None;
+                }
+                let width = entry.width.max(1);
+                if (start..start + width).any(|d| lane.contains(&d)) {
+                    Some(construction.to_owned())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let snapshots: Vec<IdleSessionSnapshot<'_>> = sessions
+            .values()
+            .filter(|session| session.degree != 0 && session.lane().any(|d| lane.contains(&d)))
+            .map(|session| {
+                let mut constructions: BTreeSet<String> = session.loaded.keys().cloned().collect();
+                for (key, entry) in levels.iter() {
+                    if entry.owner == session.executor.birth {
+                        let (construction, start) = parse_session_key(key);
+                        if start == session.start && !construction.starts_with(SIDECAR_LLM_PREFIX) {
+                            constructions.insert(construction.to_owned());
+                        }
+                    }
+                }
+                IdleSessionSnapshot {
+                    env: session.env.as_str(),
+                    start: session.start,
+                    degree: session.degree,
+                    lane_attached: session.executor.is_lane_attached(),
+                    birth_pid: session.executor.birth.pid,
+                    user: session.user.as_ref(),
+                    constructions,
+                }
+            })
+            .collect();
+        drop(levels);
+        check_lane_room(&LaneRoomQuery {
+            own,
+            scope: &scope,
+            plan_executor: &plan.executor,
+            plan_start: lane.start,
+            plan_degree: plan.degree,
+            plan_node_daemon_pid,
+            level,
+            need,
+            protected,
+            warm: &warm,
+            displaced_peers: &displaced_peers,
+            devices: &devices,
+            sessions: &snapshots,
+            lane_gpu_constructions: &lane_gpu_constructions,
+        })
     }
 }
 
@@ -972,6 +1155,170 @@ fn serve(pool: &Weak<Pool>, woken: &Weak<Engine>) {
         drop(this);
         engine.wait_activity(epoch, None);
     }
+}
+
+/// Snapshot of one idle GPU executor session overlapping a candidate `load_ahead` lane.
+struct IdleSessionSnapshot<'a> {
+    env: &'a str,
+    start: usize,
+    degree: u32,
+    lane_attached: bool,
+    birth_pid: u32,
+    user: Option<&'a Scope>,
+    /// Constructions held by this idle session (union of `session.loaded` keys and any
+    /// `Pool::levels` entries owned by this session on `session.start`, e.g. `cozy-llama`
+    /// `needs_load: true` Host-RAM cache entries).
+    constructions: BTreeSet<String>,
+}
+
+/// Inputs to [`check_lane_room`] for deciding whether `load_ahead` may load `own` onto
+/// `plan_start..plan_start + plan_degree` at `level` without evicting a protected peer.
+struct LaneRoomQuery<'a> {
+    own: &'a str,
+    scope: &'a Scope,
+    plan_executor: &'a str,
+    plan_start: usize,
+    plan_degree: u32,
+    plan_node_daemon_pid: Option<u32>,
+    level: Level,
+    need: u64,
+    protected: &'a BTreeSet<String>,
+    warm: &'a BTreeSet<String>,
+    displaced_peers: &'a BTreeSet<String>,
+    devices: &'a [(usize, Option<u64>, u64)],
+    sessions: &'a [IdleSessionSnapshot<'a>],
+    lane_gpu_constructions: &'a BTreeSet<String>,
+}
+
+/// Whether loading a plan with `(plan_executor, plan_start, plan_degree, plan_node_daemon_pid)`
+/// will trigger `Pool::retire_conflicting_idle_executors` against `session` on overlapping GPUs.
+fn session_conflicts_with_plan(
+    session: &IdleSessionSnapshot<'_>,
+    query: &LaneRoomQuery<'_>,
+) -> bool {
+    if session.degree == 0 {
+        return false;
+    }
+    let plan_lane = query.plan_start..query.plan_start + query.plan_degree as usize;
+    if !(session.start..session.start + session.degree as usize)
+        .any(|device| plan_lane.contains(&device))
+    {
+        return false;
+    }
+    if session.env == query.plan_executor && session.start == query.plan_start {
+        return false;
+    }
+    if session.lane_attached
+        && query
+            .plan_node_daemon_pid
+            .is_some_and(|daemon_pid| daemon_pid == session.birth_pid)
+    {
+        return false;
+    }
+    true
+}
+
+/// Higher-priority or warm constructions that were resident on GPU before a `load_ahead` load and
+/// disappeared from GPU immediately afterward.
+fn displaced_protected(before: &BTreeSet<String>, after: &BTreeSet<String>) -> Vec<String> {
+    before.difference(after).cloned().collect()
+}
+
+/// Pure lane-room decision for `Pool::room`: rejects any lane where loading `query.own` at
+/// `query.level` would evict another project's model, an explicit warm-set member, or a
+/// higher-priority listed item — either via cross-executor session retirement (which happens even
+/// when `free >= need` and even at `Level::Host`), via previously observed runtime VRAM
+/// displacement (`displaced_peers`), or via insufficient spare VRAM (`free < need`).
+fn check_lane_room(query: &LaneRoomQuery<'_>) -> Result<(), String> {
+    if query.level == Level::Gpu
+        && query.displaced_peers.iter().any(|peer| {
+            peer.as_str() != query.own
+                && query.lane_gpu_constructions.contains(peer)
+                && (query.protected.contains(peer) || query.warm.contains(peer))
+        })
+    {
+        return Err(
+            "cannot coexist on GPU with a higher-priority predicted request or warm set".into(),
+        );
+    }
+
+    // `prewarm` -> `call` -> `prepare_gpu_call_for_bytes` -> `retire_conflicting_idle_executors`
+    // unconditionally retires or demotes every conflicting idle executor on overlapping GPUs even
+    // when `free >= need` and even for `Level::Host`. Check cross-executor conflicts first so two
+    // warm items in different executors (e.g. standalone `cozy-llama` + unified `cozy-runtime`)
+    // never evict each other in an infinite ping-pong loop.
+    for session in query.sessions {
+        if !session_conflicts_with_plan(session, query) {
+            continue;
+        }
+        if !session
+            .constructions
+            .iter()
+            .any(|loaded| loaded.as_str() != query.own)
+        {
+            continue;
+        }
+        if session.user.is_some_and(|user| user != query.scope) {
+            return Err("another project's model holds this GPU in another executor".into());
+        }
+        if session.constructions.iter().any(|loaded| {
+            loaded.as_str() != query.own
+                && (query.protected.contains(loaded) || query.warm.contains(loaded))
+        }) {
+            return Err(
+                "another predicted request or a warm set holds this GPU in another executor".into(),
+            );
+        }
+    }
+
+    for &(device, free_opt, card) in query.devices {
+        let Some(free) = free_opt else {
+            return Err("its GPU's free memory is unknown".into());
+        };
+        if free >= query.need {
+            continue;
+        }
+        // Its own executor (built at level `ram`) holds no memory its load could take: only another's models are room.
+        let holders: Vec<&IdleSessionSnapshot<'_>> = query
+            .sessions
+            .iter()
+            .filter(|session| {
+                session.degree != 0
+                    && (session.start..session.start + session.degree as usize).contains(&device)
+                    && session
+                        .constructions
+                        .iter()
+                        .any(|loaded| loaded.as_str() != query.own)
+            })
+            .collect();
+        let theirs = holders
+            .iter()
+            .any(|session| session.user.is_some_and(|user| user != query.scope));
+        let kept = holders.iter().any(|session| {
+            session.constructions.iter().any(|loaded| {
+                loaded.as_str() != query.own
+                    && (query.protected.contains(loaded) || query.warm.contains(loaded))
+            })
+        });
+        // Every idle one there is the item's to take (an idle executor says what it holds only once asked): what the card
+        // holds bounds it.
+        let short = format!(
+            "no spare GPU memory: {} free of the {} it needs",
+            gib(free),
+            gib(query.need)
+        );
+        match () {
+            () if theirs => return Err(format!("{short}; another project's model holds the rest")),
+            () if kept => {
+                return Err(format!(
+                    "{short}; another predicted request or a warm set holds the rest"
+                ))
+            }
+            () if holders.is_empty() || card < query.need => return Err(short),
+            () => {}
+        }
+    }
+    Ok(())
 }
 
 /// Whether an idle executor session retains `construction` built below `Level::Gpu` (e.g.
@@ -1422,5 +1769,432 @@ mod tests {
             construction,
             &required
         ));
+    }
+
+    #[test]
+    fn cross_executor_warm_items_converge_in_one_pass_without_pingpong() {
+        let gib = 1u64 << 30;
+        let card = 95 * gib;
+        let scope_a: Scope = ("actor-1".into(), Some("proj-1".into()));
+        let scope_other: Scope = ("actor-2".into(), Some("proj-2".into()));
+        let empty = BTreeSet::new();
+
+        // Reproduces live H100 NVL `bunta` ping-pong:
+        // - Item A (`cozy-llama`, 19.5 GiB, rank 0)
+        // - Item B (`cozy-runtime`, 25.4 GiB, rank 1)
+        // Both fit easily in 95 GiB (`free >= need`), yet `retire_conflicting_idle_executors`
+        // evicts/demotes the other executor whenever either loads on GPU 0.
+        #[derive(Clone)]
+        struct SimItem {
+            construction: &'static str,
+            executor: &'static str,
+            need: u64,
+            pid: u32,
+            lane_attached: bool,
+        }
+        let item_a = SimItem {
+            construction: "plan-llama",
+            executor: "env-llama-1",
+            need: 20 * gib,
+            pid: 1001,
+            lane_attached: false,
+        };
+        let item_b = SimItem {
+            construction: "plan-strassen",
+            executor: "env-strassen-1",
+            need: 25 * gib,
+            pid: 2001,
+            lane_attached: true,
+        };
+        let ranked = [item_a.clone(), item_b.clone()];
+
+        let run_sim = |initial: Vec<(SimItem, Level)>| -> (Vec<(SimItem, Level)>, usize, usize) {
+            let mut sessions = initial;
+            let mut gpu_loads = 0usize;
+            let mut host_loads = 0usize;
+            for _pass in 0..8 {
+                let mut protected = BTreeSet::new();
+                let mut progressed = false;
+                for item in &ranked {
+                    let on_gpu = sessions
+                        .iter()
+                        .any(|(s, lvl)| s.construction == item.construction && *lvl == Level::Gpu);
+                    if on_gpu {
+                        protected.insert(item.construction.to_owned());
+                        continue;
+                    }
+                    let used: u64 = sessions
+                        .iter()
+                        .filter(|(_, lvl)| *lvl == Level::Gpu)
+                        .map(|(s, _)| s.need)
+                        .sum();
+                    let free = card.saturating_sub(used);
+                    let lane_gpu: BTreeSet<String> = sessions
+                        .iter()
+                        .filter(|(_, lvl)| *lvl == Level::Gpu)
+                        .map(|(s, _)| s.construction.to_owned())
+                        .collect();
+                    let (gpu_ok, host_ok) = {
+                        let snapshots: Vec<IdleSessionSnapshot<'_>> = sessions
+                            .iter()
+                            .map(|(s, _)| IdleSessionSnapshot {
+                                env: s.executor,
+                                start: 0,
+                                degree: 1,
+                                lane_attached: s.lane_attached,
+                                birth_pid: s.pid,
+                                user: Some(&scope_a),
+                                constructions: BTreeSet::from([s.construction.to_owned()]),
+                            })
+                            .collect();
+                        let devices = [(0usize, Some(free), card)];
+                        let query = |level: Level, need: u64| LaneRoomQuery {
+                            own: item.construction,
+                            scope: &scope_a,
+                            plan_executor: item.executor,
+                            plan_start: 0,
+                            plan_degree: 1,
+                            plan_node_daemon_pid: None,
+                            level,
+                            need,
+                            protected: &protected,
+                            warm: &empty,
+                            displaced_peers: &empty,
+                            devices: &devices,
+                            sessions: &snapshots,
+                            lane_gpu_constructions: &lane_gpu,
+                        };
+                        (
+                            check_lane_room(&query(Level::Gpu, item.need + IDLE_USE)).is_ok(),
+                            check_lane_room(&query(Level::Host, IDLE_USE)).is_ok(),
+                        )
+                    };
+                    if gpu_ok {
+                        // Simulate `retire_conflicting_idle_executors`: evict any other executor on GPU 0.
+                        sessions.retain(|(s, _)| s.executor == item.executor);
+                        sessions.push((item.clone(), Level::Gpu));
+                        gpu_loads += 1;
+                        progressed = true;
+                        break;
+                    }
+                    if host_ok {
+                        sessions.retain(|(s, _)| s.executor == item.executor);
+                        sessions.push((item.clone(), Level::Host));
+                        host_loads += 1;
+                        progressed = true;
+                        break;
+                    }
+                    protected.insert(item.construction.to_owned());
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            (sessions, gpu_loads, host_loads)
+        };
+
+        // Empty GPU 0: rank-0 loads once, rank-1 is blocked for both Gpu and Host -> converges!
+        let (sessions, gpu_loads, host_loads) = run_sim(Vec::new());
+        assert_eq!(gpu_loads, 1, "must converge after loading rank-0 item once (no ping-pong)");
+        assert_eq!(
+            host_loads, 0,
+            "lower-priority conflicting executor must not fall back to Level::Host and evict rank-0"
+        );
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].0.construction, "plan-llama");
+
+        // Reverse arrival: lower-priority Item B is ALREADY on GPU 0 when higher-priority Item A
+        // becomes ready. Rank-0 Item A supersedes Item B ONCE, then Item B is blocked -> converges!
+        let (sessions, loads, host_loads) = run_sim(vec![(item_b.clone(), Level::Gpu)]);
+        assert_eq!(loads, 1, "rank-0 supersedes rank-1 once and then converges");
+        assert_eq!(host_loads, 0);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].0.construction, "plan-llama");
+
+        // Multi-GPU spread: Item A on GPU 0 must NOT block conflicting Item B on GPU 1.
+        let snap_a_gpu0 = [IdleSessionSnapshot {
+            env: item_a.executor,
+            start: 0,
+            degree: 1,
+            lane_attached: false,
+            birth_pid: item_a.pid,
+            user: Some(&scope_a),
+            constructions: BTreeSet::from([item_a.construction.to_owned()]),
+        }];
+        let protected_a = BTreeSet::from([item_a.construction.to_owned()]);
+        assert!(check_lane_room(&LaneRoomQuery {
+            own: item_b.construction,
+            scope: &scope_a,
+            plan_executor: item_b.executor,
+            plan_start: 1,
+            plan_degree: 1,
+            plan_node_daemon_pid: None,
+            level: Level::Gpu,
+            need: item_b.need + IDLE_USE,
+            protected: &protected_a,
+            warm: &empty,
+            displaced_peers: &empty,
+            devices: &[(1, Some(card), card)],
+            sessions: &snap_a_gpu0,
+            lane_gpu_constructions: &empty,
+        })
+        .is_ok());
+
+        // Cross-project and explicit warm-set protection even when `free >= need` and `protected`
+        // is empty: Item B must never evict another project's model or a warm-set model.
+        let snap_other_project = [IdleSessionSnapshot {
+            env: item_a.executor,
+            start: 0,
+            degree: 1,
+            lane_attached: false,
+            birth_pid: item_a.pid,
+            user: Some(&scope_other),
+            constructions: BTreeSet::from([item_a.construction.to_owned()]),
+        }];
+        assert!(check_lane_room(&LaneRoomQuery {
+            own: item_b.construction,
+            scope: &scope_a,
+            plan_executor: item_b.executor,
+            plan_start: 0,
+            plan_degree: 1,
+            plan_node_daemon_pid: None,
+            level: Level::Gpu,
+            need: item_b.need + IDLE_USE,
+            protected: &empty,
+            warm: &empty,
+            displaced_peers: &empty,
+            devices: &[(0, Some(75 * gib), card)],
+            sessions: &snap_other_project,
+            lane_gpu_constructions: &protected_a,
+        })
+        .is_err());
+        assert!(check_lane_room(&LaneRoomQuery {
+            own: item_b.construction,
+            scope: &scope_a,
+            plan_executor: item_b.executor,
+            plan_start: 0,
+            plan_degree: 1,
+            plan_node_daemon_pid: None,
+            level: Level::Gpu,
+            need: item_b.need + IDLE_USE,
+            protected: &empty,
+            warm: &protected_a,
+            displaced_peers: &empty,
+            devices: &[(0, Some(75 * gib), card)],
+            sessions: &snap_a_gpu0,
+            lane_gpu_constructions: &protected_a,
+        })
+        .is_err());
+
+        // Unified same-executor co-residency (and same node-wide daemon sibling lane) MUST stay
+        // allowed when VRAM fits.
+        let snap_strassen_gpu0 = [IdleSessionSnapshot {
+            env: item_b.executor,
+            start: 0,
+            degree: 1,
+            lane_attached: true,
+            birth_pid: item_b.pid,
+            user: Some(&scope_a),
+            constructions: BTreeSet::from([item_b.construction.to_owned()]),
+        }];
+        let protected_b = BTreeSet::from([item_b.construction.to_owned()]);
+        assert!(check_lane_room(&LaneRoomQuery {
+            own: "plan-strassen-2",
+            scope: &scope_a,
+            plan_executor: item_b.executor,
+            plan_start: 0,
+            plan_degree: 1,
+            plan_node_daemon_pid: Some(item_b.pid),
+            level: Level::Gpu,
+            need: 20 * gib + IDLE_USE,
+            protected: &protected_b,
+            warm: &empty,
+            displaced_peers: &empty,
+            devices: &[(0, Some(70 * gib), card)],
+            sessions: &snap_strassen_gpu0,
+            lane_gpu_constructions: &protected_b,
+        })
+        .is_ok());
+        assert!(check_lane_room(&LaneRoomQuery {
+            own: "plan-strassen-gang",
+            scope: &scope_a,
+            plan_executor: "env-strassen-2",
+            plan_start: 0,
+            plan_degree: 2,
+            plan_node_daemon_pid: Some(item_b.pid),
+            level: Level::Gpu,
+            need: 20 * gib + IDLE_USE,
+            protected: &protected_b,
+            warm: &empty,
+            displaced_peers: &empty,
+            devices: &[(0, Some(70 * gib), card), (1, Some(card), card)],
+            sessions: &snap_strassen_gpu0,
+            lane_gpu_constructions: &protected_b,
+        })
+        .is_ok());
+    }
+
+    #[test]
+    fn same_executor_mutual_eviction_converges_via_displaced_peers() {
+        let gib = 1u64 << 30;
+        let card = 32 * gib;
+        let scope: Scope = ("actor-1".into(), None);
+        let empty = BTreeSet::new();
+
+        // Two unified `cozy-runtime` items whose encoded `need` is 10 GiB each (so `free >= need`
+        // passes on a 32 GiB GPU when one is loaded), yet actual runtime VRAM is 17 GiB each so
+        // mapping one onto GPU 0 evicts the other inside the runtime.
+        struct SimItem {
+            construction: &'static str,
+            need: u64,
+            actual: u64,
+            displaced_peers: BTreeSet<String>,
+            in_ram: bool,
+        }
+        let mut items = [
+            SimItem {
+                construction: "plan-a",
+                need: 10 * gib,
+                actual: 17 * gib,
+                displaced_peers: BTreeSet::new(),
+                in_ram: false,
+            },
+            SimItem {
+                construction: "plan-b",
+                need: 10 * gib,
+                actual: 17 * gib,
+                displaced_peers: BTreeSet::new(),
+                in_ram: false,
+            },
+        ];
+
+        let mut resident_gpu: BTreeSet<String> = BTreeSet::new();
+        let mut gpu_loads = 0usize;
+        let mut ram_loads = 0usize;
+
+        for _pass in 0..10 {
+            let mut protected = BTreeSet::new();
+            let mut progressed = false;
+            for idx in 0..items.len() {
+                let construction = items[idx].construction;
+                if resident_gpu.contains(construction) {
+                    protected.insert(construction.to_owned());
+                    continue;
+                }
+                let used: u64 = items
+                    .iter()
+                    .filter(|it| resident_gpu.contains(it.construction))
+                    .map(|it| it.actual)
+                    .sum();
+                let free = card.saturating_sub(used);
+                let snapshots = [IdleSessionSnapshot {
+                    env: "env-strassen-1",
+                    start: 0,
+                    degree: 1,
+                    lane_attached: true,
+                    birth_pid: 4242,
+                    user: Some(&scope),
+                    constructions: resident_gpu.clone(),
+                }];
+                let devices = [(0usize, Some(free), card)];
+                let gpu_ok = check_lane_room(&LaneRoomQuery {
+                    own: construction,
+                    scope: &scope,
+                    plan_executor: "env-strassen-1",
+                    plan_start: 0,
+                    plan_degree: 1,
+                    plan_node_daemon_pid: Some(4242),
+                    level: Level::Gpu,
+                    need: items[idx].need + IDLE_USE,
+                    protected: &protected,
+                    warm: &empty,
+                    displaced_peers: &items[idx].displaced_peers,
+                    devices: &devices,
+                    sessions: &snapshots,
+                    lane_gpu_constructions: &resident_gpu,
+                })
+                .is_ok();
+                if gpu_ok {
+                    let before: BTreeSet<String> = resident_gpu
+                        .iter()
+                        .filter(|c| c.as_str() != construction && protected.contains(c.as_str()))
+                        .cloned()
+                        .collect();
+                    // Runtime evicts existing GPU model when `used + actual > card`.
+                    if used + items[idx].actual > card {
+                        resident_gpu.clear();
+                    }
+                    resident_gpu.insert(construction.to_owned());
+                    let after: BTreeSet<String> = resident_gpu
+                        .iter()
+                        .filter(|c| c.as_str() != construction && protected.contains(c.as_str()))
+                        .cloned()
+                        .collect();
+                    let displaced = displaced_protected(&before, &after);
+                    items[idx].displaced_peers.extend(displaced);
+                    gpu_loads += 1;
+                    progressed = true;
+                    break;
+                }
+                if !items[idx].in_ram {
+                    let host_ok = check_lane_room(&LaneRoomQuery {
+                        own: construction,
+                        scope: &scope,
+                        plan_executor: "env-strassen-1",
+                        plan_start: 0,
+                        plan_degree: 1,
+                        plan_node_daemon_pid: Some(4242),
+                        level: Level::Host,
+                        need: IDLE_USE,
+                        protected: &protected,
+                        warm: &empty,
+                        displaced_peers: &items[idx].displaced_peers,
+                        devices: &devices,
+                        sessions: &snapshots,
+                        lane_gpu_constructions: &resident_gpu,
+                    })
+                    .is_ok();
+                    if host_ok {
+                        items[idx].in_ram = true;
+                        ram_loads += 1;
+                        progressed = true;
+                        break;
+                    }
+                }
+                protected.insert(construction.to_owned());
+            }
+            if !progressed {
+                break;
+            }
+        }
+
+        // Pass 1: A loads; Pass 2: B loads and evicts A (records A in B.displaced_peers);
+        // Pass 3: A reloads; Pass 4: B sees A in displaced_peers, builds in RAM once;
+        // Pass 5: converges cleanly with ZERO further loads!
+        assert_eq!(gpu_loads, 3, "must stop after one detected displacement round");
+        assert_eq!(ram_loads, 1, "displaced same-executor peer builds in RAM once");
+        assert!(resident_gpu.contains("plan-a"));
+        assert!(!resident_gpu.contains("plan-b"));
+        assert!(items[1].displaced_peers.contains("plan-a"));
+
+        // Once rank-0 `plan-a` leaves GPU 0, `plan-b` is immediately eligible for GPU 0 again.
+        resident_gpu.clear();
+        assert!(check_lane_room(&LaneRoomQuery {
+            own: "plan-b",
+            scope: &scope,
+            plan_executor: "env-strassen-1",
+            plan_start: 0,
+            plan_degree: 1,
+            plan_node_daemon_pid: Some(4242),
+            level: Level::Gpu,
+            need: 10 * gib + IDLE_USE,
+            protected: &BTreeSet::from(["plan-a".to_owned()]),
+            warm: &empty,
+            displaced_peers: &items[1].displaced_peers,
+            devices: &[(0, Some(card), card)],
+            sessions: &[],
+            lane_gpu_constructions: &resident_gpu,
+        })
+        .is_ok());
     }
 }
