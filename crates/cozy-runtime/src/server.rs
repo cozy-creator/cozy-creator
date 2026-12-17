@@ -5770,7 +5770,7 @@ impl ExecutorSession {
             return self.on_invoke_wasm(plugin, invoke, writer);
         }
         let was_cancelled = is_cancelled(&self.cancelled_ids, &invoke.request_id);
-        let prepared_app = self.prepared_apps.remove(&invoke.request_id);
+        let mut prepared_app = self.prepared_apps.remove(&invoke.request_id);
         let prepared_quantize = self.prepared_quantize.remove(&invoke.request_id);
         if was_cancelled {
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
@@ -5927,6 +5927,25 @@ impl ExecutorSession {
             invoke.request_id.clone(),
         );
         let _model_need_cancel_guard = self.active_fetcher.scoped_cancel(Arc::clone(&cancel_flag));
+
+        // Resolve staged inputs for `ModelApp` requests BEFORE VRAM pressure planning so
+        // family-specific geometry estimators (e.g. Ideogram 4.6's snapped 32px-per-token
+        // reference geometry) can probe actual reference dimensions instead of falling back to
+        // output-dimension upper bounds.
+        let staged_inputs = crate::media_io::StagedInputs::from_invoke(&invoke.inputs);
+        if let Some(ref mut prep_app) = prepared_app
+            && prep_app.construction == invoke.construction
+            && let Some(loaded) = self.constructions.get(&invoke.construction)
+            && let Some(app) = self.app_registry.get(loaded.family().as_str())
+        {
+            if let Err(err) = app.resolve_prepared_inputs(&mut *prep_app.request, &staged_inputs) {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
+            }
+            if let Some(geom) = app.denoise_geometry_erased(&*prep_app.request) {
+                prep_app.geometry = Some(geom);
+            }
+        }
 
         // Preempt any speculative `PreEncodeText` currently running on our target GPU(s) so an
         // arriving DiT or Ulysses gang acquires immediately without waiting behind speculative TE.
@@ -6299,8 +6318,6 @@ impl ExecutorSession {
             llm_client_cfg.estimated_weight_bytes = loaded.text_encoder_estimated_weight_bytes();
         }
         llm_client_cfg.cancel_flag = CancelFlag(Some(Arc::clone(&cancel_flag)));
-
-        let staged_inputs = crate::media_io::StagedInputs::from_invoke(&invoke.inputs);
 
         // Unified `ModelApp` host invoke dispatch (`cr-362`): replaces all per-family invoke
         // branches with one host-owned lease, cancel/error policy, and spool custody path.
@@ -7355,6 +7372,34 @@ pub(crate) fn estimate_reference_tokens(width: u32, height: u32, ref_image_count
     }
     let per_ref_tokens = (width / 16).max(1).saturating_mul((height / 16).max(1));
     ref_image_count.saturating_mul(per_ref_tokens)
+}
+
+/// Estimate Ideogram 4.6 reference token count across `references` using Ideogram's actual
+/// `snap_reference_size` + 32 px reference token stride (`IDEOGRAM46_REF_PIXEL_STRIDE`, 4×4
+/// latent patches).
+///
+/// Probes each staged/inline reference's header dimensions (`probe_dimensions()`) when available
+/// so a 1024×1024 reference on a 2048×2048 edit reports `1,024` tokens instead of the generic
+/// 16px-stride `16,384`-token overestimate (a 16× overestimate that wildly over-evicts warm
+/// models). Unresolved references prior to `Invoke` staging fall back to snapping
+/// `(output_width, output_height)` at 32 px stride. Total is clamped to
+/// `IDEOGRAM46_MAX_REFERENCE_TOKENS`.
+pub(crate) fn estimate_ideogram46_reference_tokens(
+    output_width: u32,
+    output_height: u32,
+    references: &[crate::media_io::ImageInputSource],
+) -> u32 {
+    if references.is_empty() {
+        return 0;
+    }
+    let mut total = 0u32;
+    for src in references {
+        let (w, h) = src
+            .probe_dimensions()
+            .unwrap_or((output_width, output_height));
+        total = total.saturating_add(ideogram_4_6::snapped_reference_tokens(w, h));
+    }
+    total.min(ideogram_4_6::IDEOGRAM46_MAX_REFERENCE_TOKENS as u32)
 }
 
 /// Whether a model family's GPU runner uses VMM weight paging and can cleanly demote GPU weights
@@ -16218,6 +16263,54 @@ mod tests {
         assert_eq!(estimate_reference_tokens(1024, 1024, 1), 4096);
         assert_eq!(estimate_reference_tokens(1024, 1024, 2), 8192);
         assert_eq!(estimate_reference_tokens(2048, 2048, 1), 16384);
+    }
+
+    #[test]
+    fn estimate_ideogram46_reference_tokens_uses_snapped_32px_stride_not_16x_overestimate() {
+        use crate::media_io::ImageInputSource;
+
+        assert_eq!(estimate_ideogram46_reference_tokens(2048, 2048, &[]), 0);
+
+        // 2048² output with one 1024² source reference: exact 1,024 tokens (vs 16,384 under the
+        // generic 16px-stride output-dims estimate — a 16× overestimate!).
+        let ref_1024 = ImageInputSource::InlineRgb {
+            width: 1024,
+            height: 1024,
+            rgb: Vec::new(),
+        };
+        assert_eq!(
+            estimate_ideogram46_reference_tokens(2048, 2048, std::slice::from_ref(&ref_1024)),
+            1024
+        );
+        // Non-multiple-of-32 source (1000x1000) snaps to 992x992 -> 31*31 = 961 tokens.
+        let ref_1000 = ImageInputSource::InlineRgb {
+            width: 1000,
+            height: 1000,
+            rgb: Vec::new(),
+        };
+        assert_eq!(
+            estimate_ideogram46_reference_tokens(2048, 2048, &[ref_1024, ref_1000]),
+            1024 + 961
+        );
+        // Unresolved Ref prior to staging still uses 32px stride on output dims (4,096 vs 16,384).
+        let unresolved = ImageInputSource::Ref {
+            field: "references[0]".into(),
+            value: "sha256:deadbeef".into(),
+        };
+        assert_eq!(
+            estimate_ideogram46_reference_tokens(2048, 2048, &[unresolved]),
+            4096
+        );
+        // Multiple huge references clamp cleanly to IDEOGRAM46_MAX_REFERENCE_TOKENS (20,480).
+        let huge = ImageInputSource::InlineRgb {
+            width: 8192,
+            height: 8192,
+            rgb: Vec::new(),
+        };
+        assert_eq!(
+            estimate_ideogram46_reference_tokens(2048, 2048, &[huge.clone(), huge]),
+            ideogram_4_6::IDEOGRAM46_MAX_REFERENCE_TOKENS as u32
+        );
     }
 
     #[test]

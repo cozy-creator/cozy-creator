@@ -35,8 +35,8 @@ pub use config::{
     IDEOGRAM46_VAE_SCALE_FACTOR, INPUT_IMAGE_LATENT_INDICATOR, Ideogram46Config, Ideogram46Model,
     Ideogram46Variant, LLM_TOKEN_INDICATOR, LogitNormalSchedule, OUTPUT_IMAGE_INDICATOR,
     SEQUENCE_PADDING_INDICATOR, check_image_size, ideogram46_format_prompt, ideogram46_tensor_lane,
-    looks_like_ideogram46_component, ndtri_f64, snap_reference_size, v4_6_turbo_12_timesteps,
-    verify_manifest_bijection, verify_manifest_bijection_fused,
+    looks_like_ideogram46_component, ndtri_f64, snap_reference_size, snapped_reference_tokens,
+    v4_6_turbo_12_timesteps, verify_manifest_bijection, verify_manifest_bijection_fused,
 };
 pub use dit::{
     Ideogram46Attention, Ideogram46EmbedScalar, Ideogram46FinalLayer, Ideogram46Mlp,

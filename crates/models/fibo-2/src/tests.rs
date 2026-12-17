@@ -628,3 +628,138 @@ fn fibo2_hires_pass2_plan_dev_and_turbo_schedules() {
     assert_eq!(turbo_4mp.hiflow.lambda0, 0.25);
     assert_eq!(turbo_4mp.hiflow.beta_hf, 0.0);
 }
+
+#[test]
+fn fibo2_token_bucketing_preserves_exact_masked_parity_and_eliminates_cache_misses() {
+    use std::sync::Arc;
+    use strassen_components::fixture::f32_to_bf16_bytes;
+    use crate::config::Fibo2Variant;
+    use crate::pipeline::{
+        Fibo2DenoiseConditioning, Fibo2GenerateParams, Fibo2Pipeline, Fibo2TextBundles,
+        bucket_fibo2_text_len,
+    };
+
+    assert_eq!(bucket_fibo2_text_len(0), 0);
+    assert_eq!(bucket_fibo2_text_len(1), 128);
+    assert_eq!(bucket_fibo2_text_len(128), 128);
+    assert_eq!(bucket_fibo2_text_len(129), 256);
+    assert_eq!(bucket_fibo2_text_len(612), 640);
+    assert_eq!(bucket_fibo2_text_len(619), 640);
+    assert_eq!(bucket_fibo2_text_len(4096), 4096);
+
+    let cfg = Fibo2Config {
+        variant: Fibo2Variant::Custom,
+        in_channels: 4,
+        patch_size: 2,
+        dim: 32,
+        n_layers: 6,
+        n_refiner_layers: 2,
+        n_heads: 2,
+        norm_eps: 1e-5,
+        cap_feat_dim: 24,
+        ffn_hidden_dim: 64,
+        adaln_embed_dim: 16,
+        timestep_mid_dim: 32,
+        injection_layer_ids: vec![1, 2, 3, 4, 5],
+        perceiver_num_layers: 2,
+        min_num_gist_tokens: 4,
+        max_num_gist_tokens: 8,
+        gist_step: 2,
+        gist_min_text_len: 4,
+        gist_max_text_len: 32,
+        rope_theta: 256.0,
+        t_scale: 1000.0,
+        axes_dims: [4, 6, 6],
+        axes_lens: [64, 32, 32],
+    };
+
+    let make_bundles = |seq_len: usize, seed_offset: f32| -> Fibo2TextBundles {
+        let cap = cfg.cap_feat_dim;
+        let bundles_bf16 = std::array::from_fn(|b_idx| {
+            let vals: Vec<f32> = (0..(seq_len * cap))
+                .map(|i| (((i + b_idx * 17) % 29) as f32 - 14.0) * 0.05 + seed_offset)
+                .collect();
+            f32_to_bf16_bytes(&vals)
+        });
+        Fibo2TextBundles {
+            bundles_bf16,
+            seq_len,
+            cap_feat_dim: cap,
+        }
+    };
+
+    let init_latents: Vec<f32> = (0..(2 * 2 * cfg.patch_channels()))
+        .map(|i| ((i % 19) as f32 - 9.0) * 0.1)
+        .collect();
+    let params = Fibo2GenerateParams {
+        width: 32,
+        height: 32,
+        steps: 2,
+        guidance_scale: 1.0,
+        seed: 42,
+        text_images_max_noise_level: 0.9,
+    };
+
+    // 1. Exact numerical parity between unbucketed and 128-token bucketed + `-1e9`-masked paths.
+    let cond_len5 = Fibo2DenoiseConditioning {
+        prompt: make_bundles(5, 0.0),
+        base: None,
+        negative: None,
+        context_latents: Vec::new(),
+    };
+    let engine_unb = Engine::cpu(SmArch::Sm90);
+    let loader_unb = WeightLoader::synthetic_on(Arc::clone(&engine_unb), QuantLane::Bf16, 13);
+    let mut pipe_unb =
+        Fibo2Pipeline::new(engine_unb, BriaFibo2Transformer2DModel::load(&cfg, &loader_unb).unwrap())
+            .with_token_bucketing(false);
+    let out_unb = pipe_unb
+        .denoise(&params, &cond_len5, init_latents.clone(), |_, _| {}, || false)
+        .unwrap();
+
+    let engine_bkt = Engine::cpu(SmArch::Sm90);
+    let loader_bkt = WeightLoader::synthetic_on(Arc::clone(&engine_bkt), QuantLane::Bf16, 13);
+    let mut pipe_bkt =
+        Fibo2Pipeline::new(engine_bkt, BriaFibo2Transformer2DModel::load(&cfg, &loader_bkt).unwrap())
+            .with_token_bucketing(true);
+    let out_bkt = pipe_bkt
+        .denoise(&params, &cond_len5, init_latents.clone(), |_, _| {}, || false)
+        .unwrap();
+
+    assert_eq!(out_unb.latents_f32.len(), out_bkt.latents_f32.len());
+    let max_diff = out_unb
+        .latents_f32
+        .iter()
+        .zip(out_bkt.latents_f32.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff < 1e-4,
+        "bucket-padded + exact-masked Fibo-2 cross-injection must match unpadded output (max_diff={max_diff})"
+    );
+
+    // 2. Varying prompt length within the same 128-token bucket & gist bucket (5 -> 7 tokens, both
+    //    compute_gist_count == 6 and bucket == 128) hits the warm graph cache with ZERO rebuilds,
+    //    whereas unbucketed suffers a miss on every prompt length change.
+    assert_eq!(
+        compute_gist_count(5, cfg.min_num_gist_tokens, cfg.max_num_gist_tokens, cfg.gist_step, cfg.gist_min_text_len, cfg.gist_max_text_len),
+        compute_gist_count(7, cfg.min_num_gist_tokens, cfg.max_num_gist_tokens, cfg.gist_step, cfg.gist_min_text_len, cfg.gist_max_text_len)
+    );
+    let cond_len7 = Fibo2DenoiseConditioning {
+        prompt: make_bundles(7, 0.02),
+        base: None,
+        negative: None,
+        context_latents: Vec::new(),
+    };
+    let _ = pipe_bkt
+        .denoise(&params, &cond_len7, init_latents.clone(), |_, _| {}, || false)
+        .unwrap();
+    assert_eq!(pipe_bkt.graph_cache_misses(), 1);
+    assert_eq!(pipe_bkt.graph_cache_hits(), 1);
+    assert_eq!(pipe_bkt.cached_graph_count(), 1);
+
+    let _ = pipe_unb
+        .denoise(&params, &cond_len7, init_latents, |_, _| {}, || false)
+        .unwrap();
+    assert_eq!(pipe_unb.graph_cache_misses(), 2);
+    assert_eq!(pipe_unb.graph_cache_hits(), 0);
+}

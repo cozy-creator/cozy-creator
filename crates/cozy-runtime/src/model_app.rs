@@ -942,6 +942,11 @@ pub trait ErasedModelApp: Send + Sync {
         staged: &StagedInputs,
     ) -> std::result::Result<(), StagedInputError>;
 
+    /// Recompute [`DenoiseGeometry`] from a typed request after staged inputs have been resolved
+    /// (so reference-image dimensions can be probed via lightweight header inspection before VRAM
+    /// pressure planning).
+    fn denoise_geometry_erased(&self, req: &(dyn Any + Send)) -> Option<DenoiseGeometry>;
+
     fn invoke_erased(
         &self,
         bind: &AppBinding<'_>,
@@ -1014,6 +1019,13 @@ impl<A: ModelApp> ErasedModelApp for A {
             .downcast_mut::<A::Request>()
             .expect("PreparedAppRequest type must match registered ModelApp");
         A::resolve_inputs(typed, staged)
+    }
+
+    fn denoise_geometry_erased(&self, req: &(dyn Any + Send)) -> Option<DenoiseGeometry> {
+        let typed = req
+            .downcast_ref::<A::Request>()
+            .expect("PreparedAppRequest type must match registered ModelApp");
+        A::denoise_geometry(typed)
     }
 
     fn invoke_erased(

@@ -234,6 +234,13 @@ pub fn snap_reference_size(width: u32, height: u32) -> (u32, u32) {
     (nw, nh)
 }
 
+/// Compute the exact 4×4 reference token count contributed by one source image `(width, height)`
+/// after applying [`snap_reference_size`] and dividing by [`IDEOGRAM46_REF_PIXEL_STRIDE`] (`32px`).
+pub fn snapped_reference_tokens(width: u32, height: u32) -> u32 {
+    let (sw, sh) = snap_reference_size(width, height);
+    (sw / IDEOGRAM46_REF_PIXEL_STRIDE).saturating_mul(sh / IDEOGRAM46_REF_PIXEL_STRIDE)
+}
+
 /// Standard normal inverse CDF $\Phi^{-1}(u)$ (`torch.special.ndtri`) in FP64 using
 /// Peter Acklam's rational approximation (max relative error `< 1.15e-9` on `(0, 1)`).
 pub fn ndtri_f64(u: f64) -> f64 {

@@ -1380,10 +1380,10 @@ impl ModelApp for Ideogram46App {
         Some(
             DenoiseGeometry::image(req.params.width, req.params.height)
                 .with_text_tokens(flux_2::FLUX2_MAX_TEXT_TOKENS)
-                .with_reference_tokens(crate::server::estimate_reference_tokens(
+                .with_reference_tokens(crate::server::estimate_ideogram46_reference_tokens(
                     req.params.width,
                     req.params.height,
-                    req.extras.references.len() as u32,
+                    &req.extras.references,
                 )),
         )
     }
