@@ -83,7 +83,7 @@ impl Package {
         let document = card.interface_document().clone();
         let admitted = admit_document(&package, &card.release, &document);
         let (digest, summary) = (card.digest().unwrap_or_default().to_owned(), card.summary().to_owned());
-        let builtin_override = crate::runs::builtin_override_for(&package, &card.release, explicit_release, is_wasm);
+        let builtin_override = crate::runs::builtin_override_for_card(&package, card, explicit_release, is_wasm);
         Self { name: package, release: card.release.clone(), local: None, manifest: String::new(), moved: None, named: function, digest, summary, builtin_override, builtin_card, document, admitted }
     }
 

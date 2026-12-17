@@ -245,12 +245,20 @@ impl Catalog<'_> {
         if release.is_none()
             && let Some(builtin) = api::builtins::find(&package)
         {
-            let card = Card::from_builtin(builtin);
+            let cached = (!self.offline)
+                .then(|| cards::newest_kept_card(self.home, &self.hub, builtin.package))
+                .flatten();
+            let (card, source) =
+                cards::pick_newest_builtin_card(Card::from_builtin(builtin), cached);
             if owned.is_none()
                 || function
                     .as_deref()
                     .is_none_or(|f| card.interface.callables.iter().any(|c| c.name == f))
             {
+                let builtin_card = match source {
+                    cards::BuiltinCardSource::Embedded => Some(builtin),
+                    cards::BuiltinCardSource::CachedHub => None,
+                };
                 return Some((
                     Package::of_card(
                         builtin.package.into(),
@@ -258,7 +266,7 @@ impl Catalog<'_> {
                         &card,
                         None,
                         false,
-                        Some(builtin),
+                        builtin_card,
                     ),
                     card,
                 ));

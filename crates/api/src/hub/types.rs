@@ -664,6 +664,12 @@ pub struct PackageRelease {
     /// Additional release artifacts (including `artifacts.wasm`), preserved across Hub card caching.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifacts: Option<Value>,
+    /// Optional monotonic card revision when declared at top level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    /// Optional RFC 3339 timestamp when declared at top level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 /// One of a release's benchmarks (cl-1024), as the Hub serves it and a publication declares it.
@@ -677,6 +683,18 @@ pub struct PackageReleaseSummary {
     /// Its files' digest (`release_digest`); empty from a Hub before xs-196.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub digest: String,
+    /// Optional monotonic card revision for tie-breaking against an equal-version embedded card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    /// RFC 3339 timestamp when the release was created on the Hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    /// RFC 3339 timestamp when the release was committed on the Hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_at: Option<String>,
+    /// Optional RFC 3339 timestamp when the release card was last updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
     /// Wasm artifact descriptor when nested under `release.wasm`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wasm: Option<Value>,
