@@ -30,13 +30,10 @@ pub(crate) async fn presents_leaf(port: u16, leaf: &[u8]) -> bool {
 }
 
 /// True when the listener refuses a call whose Cozy-Cap is well formed, names this machine and
-/// is unexpired, but is signed by a key made for this one probe.
+/// is unexpired, but is signed by a fresh ML-DSA-65 key made for this one probe.
 pub(crate) async fn refuses_foreign_capability(port: u16, leaf: &[u8], audience: &str, rental: bool) -> bool {
-    match super::identity::random::<32>() {
-        Ok(seed) => {
-            let foreign = ed25519_dalek::SigningKey::from_bytes(&seed);
-            refuses_capability_of(port, leaf, audience, rental, &foreign).await
-        }
+    match capability::MlDsa65Keypair::generate() {
+        Ok(foreign) => refuses_capability_of(port, leaf, audience, rental, &foreign).await,
         Err(_) => false,
     }
 }
@@ -49,7 +46,7 @@ pub(crate) async fn refuses_capability_of(
     leaf: &[u8],
     audience: &str,
     rental: bool,
-    key: &ed25519_dalek::SigningKey,
+    key: &capability::MlDsa65Keypair,
 ) -> bool {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let grant = capability::Grant {
@@ -87,7 +84,7 @@ async fn status(port: u16, leaf: &[u8], authorization: Option<&str>) -> Option<(
 
 /// A TLS session with the listener, which it gets only by presenting exactly `leaf`.
 async fn connect(port: u16, leaf: &[u8]) -> Option<TlsStream<TcpStream>> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = api::tls::pq_crypto_provider();
     let config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .ok()?

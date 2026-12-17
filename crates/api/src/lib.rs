@@ -31,6 +31,7 @@ pub mod release;
 pub mod sidecars;
 pub mod stage;
 pub mod target;
+pub mod tls;
 #[cfg(feature = "tools")]
 pub mod tools;
 pub mod tree;

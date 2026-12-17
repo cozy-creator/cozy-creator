@@ -69,7 +69,7 @@ impl Fixture {
             &home.path().join("peer"),
             "test-vault",
             64 << 20,
-            vec![(key.verifying_key().to_bytes(), PeerTier::VaultPeer)],
+            vec![(key.verifying_key(), PeerTier::VaultPeer)],
         )
         .await
         .unwrap();

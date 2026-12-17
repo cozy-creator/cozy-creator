@@ -10,7 +10,7 @@ use std::{
 };
 
 use api::{ids::Digest, machine as v1};
-use ed25519_dalek::SigningKey;
+use api::machine::capability::MlDsa65Keypair;
 use futures_util::{Stream, StreamExt as _, TryStreamExt as _};
 
 use crate::{
@@ -101,7 +101,7 @@ impl Link {
     /// rental lacks `FINGERPRINT_AUTH_V1`); peers and home machines always use `sha256:<pin>`.
     pub(crate) fn new(
         endpoint: &store::Endpoint,
-        key: SigningKey,
+        key: MlDsa65Keypair,
         is_rental: bool,
         kem: Option<Arc<project_vault::wrap::MlKem1024Keypair>>,
     ) -> Result<Self, LinkError> {

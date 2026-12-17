@@ -15,7 +15,6 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use ed25519_dalek::SigningKey;
 use futures_util::{Stream, StreamExt as _, TryStreamExt as _};
 use reqwest::{Method, RequestBuilder, Response, StatusCode, header};
 use rustls::{
@@ -128,12 +127,12 @@ pub(crate) fn record_fingerprint_auth(pin: [u8; 32], supported: bool) {
 pub(crate) enum Auth {
     /// Nothing: `status` (on rentals) answers identity and the readiness receipt only; `pair_claim`.
     None,
-    /// A fresh machine-scope cap for every request, signed by `key` for the pinned machine.
-    /// `m` is ALWAYS `sha256:<pin>` for home/peer machines and new rentals; `legacy_rental_worker`
-    /// is `Some(hub_worker_id)` ONLY for rentals, used solely when the rental's `identity_frame`
-    /// lacks `FINGERPRINT_AUTH_V1`.
+    /// A fresh machine-scope cap for every request, signed by `key` (`ML-DSA-65`) for the pinned
+    /// machine. `m` is ALWAYS `sha256:<pin>` for home/peer machines and new rentals;
+    /// `legacy_rental_worker` is `Some(hub_worker_id)` ONLY for rentals when `FINGERPRINT_AUTH_V1`
+    /// is absent.
     Key {
-        key: Arc<SigningKey>,
+        key: Arc<capability::MlDsa65Keypair>,
         pin: [u8; 32],
         legacy_rental_worker: Option<String>,
     },
@@ -447,14 +446,9 @@ impl Machine {
             client_key_only: true,
             client_kem_pk_b64: None,
         };
-        let req = authorized(
-            self.control.request(
-                Method::POST,
-                self.url(path::VAULT_SCOPE_UNLOCK, &[&scope.scope_id]),
-            ),
-            &self.auth,
-        )
-        .json(&body);
+        let req = self
+            .request(Method::POST, path::VAULT_SCOPE_UNLOCK, &[&scope.scope_id])
+            .json(&body);
         send_with_pin(self.pin, req).await?;
         Ok(true)
     }
@@ -1897,7 +1891,7 @@ impl Pinned {
     fn new(pin: [u8; 32]) -> Self {
         Self {
             pin,
-            provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            provider: api::tls::pq_crypto_provider(),
             seen: Mutex::default(),
         }
     }
@@ -2163,41 +2157,14 @@ mod tests {
         use sha2::{Digest as _, Sha256};
         use std::sync::Arc;
 
-        let dir = tempfile::tempdir().unwrap();
-        let cert_path = dir.path().join("cert.pem");
-        let key_path = dir.path().join("key.pem");
-        let status = std::process::Command::new("openssl")
-            .args([
-                "req",
-                "-x509",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:prime256v1",
-                "-nodes",
-                "-subj",
-                "/CN=calcifer-test",
-                "-days",
-                "2",
-                "-keyout",
-                key_path.to_str().unwrap(),
-                "-out",
-                cert_path.to_str().unwrap(),
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .expect("openssl req");
-        assert!(status.success(), "openssl cert generation failed");
-
-        let cert_pem = std::fs::read(&cert_path).unwrap();
-        let key_pem = std::fs::read(&key_path).unwrap();
-        let cert_der = CertificateDer::from_pem_slice(&cert_pem).unwrap();
+        let (cert_pem, key_pem) = api::tls::mint_mldsa65_leaf(api::machine::SERVER_NAME)
+            .expect("mint ML-DSA-65 leaf");
+        let cert_der = CertificateDer::from_pem_slice(cert_pem.as_bytes()).unwrap();
         let pin: [u8; 32] = Sha256::digest(cert_der.as_ref()).into();
-        let key_der = PrivateKeyDer::from_pem_slice(&key_pem).unwrap();
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let key_der = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+        let provider = api::tls::pq_crypto_provider();
         let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![cert_der], key_der)
@@ -2238,14 +2205,14 @@ mod tests {
             response::{IntoResponse, Response},
             routing::get,
         };
-        use ed25519_dalek::SigningKey;
+        use api::machine::capability::MlDsa65Keypair;
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
 
         for skew_secs in [2700_i64, -2700_i64] {
-            let key = SigningKey::from_bytes(&[if skew_secs > 0 { 41_u8 } else { 42_u8 }; 32]);
+            let key = MlDsa65Keypair::from_seed(&[if skew_secs > 0 { 41_u8 } else { 42_u8 }; 32]).unwrap();
             let verifying = key.verifying_key();
             let attempts = Arc::new(AtomicUsize::new(0));
             let expected_pin = Arc::new(std::sync::OnceLock::<[u8; 32]>::new());
@@ -2368,11 +2335,11 @@ mod tests {
             response::{IntoResponse, Response},
             routing::get,
         };
-        use ed25519_dalek::SigningKey;
+        use api::machine::capability::MlDsa65Keypair;
         use std::sync::Arc;
 
         for modern in [true, false] {
-            let key = SigningKey::from_bytes(&[if modern { 43_u8 } else { 44_u8 }; 32]);
+            let key = MlDsa65Keypair::from_seed(&[if modern { 43_u8 } else { 44_u8 }; 32]).unwrap();
             let verifying = key.verifying_key();
             let expected_pin = Arc::new(std::sync::OnceLock::<[u8; 32]>::new());
             let hub_worker_id = "hub-worker-029";
@@ -2497,13 +2464,13 @@ mod tests {
             routing::{get, post},
         };
         use base64::{Engine as _, engine::general_purpose::STANDARD};
-        use ed25519_dalek::SigningKey;
+        use api::machine::capability::MlDsa65Keypair;
         use std::sync::{
             Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         };
 
-        let signing_key = SigningKey::from_bytes(&[77_u8; 32]);
+        let signing_key = MlDsa65Keypair::from_seed(&[77_u8; 32]).unwrap();
         let kem = Arc::new(project_vault::wrap::MlKem1024Keypair::generate().unwrap());
         let rental_key: [u8; 32] = [0xAB; 32];
         let aad = project_vault::wrap::WorkerKeybag::wrap_aad(api::machine::RENTAL_VAULT_SCOPE);
@@ -2653,8 +2620,8 @@ mod tests {
 
     #[tokio::test]
     async fn end_to_end_real_engine_project_scope_auto_unlock_lock_and_cross_client_recovery() {
+        use api::machine::capability::MlDsa65Keypair;
         use bytes::Bytes;
-        use ed25519_dalek::SigningKey;
         use sha2::{Digest as _, Sha256};
         use std::sync::Arc;
 
@@ -2699,17 +2666,14 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let key_a = SigningKey::from_bytes(&[0x31u8; 32]);
-        let key_b = SigningKey::from_bytes(&[0x32u8; 32]);
+        let key_a = MlDsa65Keypair::from_seed(&[0x31u8; 32]).unwrap();
+        let key_b = MlDsa65Keypair::from_seed(&[0x32u8; 32]).unwrap();
         let kem_a = Arc::new(project_vault::wrap::MlKem1024Keypair::generate().unwrap());
         let kem_b = Arc::new(project_vault::wrap::MlKem1024Keypair::generate().unwrap());
 
         let server = engine::in_process::SealedVaultWorkerServer::start(
             dir.path(),
-            vec![
-                key_a.verifying_key().to_bytes(),
-                key_b.verifying_key().to_bytes(),
-            ],
+            vec![key_a.verifying_key(), key_b.verifying_key()],
         )
         .await
         .expect("start real sealed-vault Engine HTTP server");
@@ -2871,5 +2835,100 @@ mod tests {
             .expect("expected keybag.json for remote project scope");
         assert_eq!(keybag["client_key_only"], serde_json::json!(true));
         assert_eq!(keybag["slots"], serde_json::json!({}));
+    }
+
+    #[tokio::test]
+    async fn mldsa65_auth_and_pq_tls_negotiates_mlkem1024_and_mldsa65() {
+        use api::machine::{
+            StatusFrame,
+            capability::{MlDsa65Keypair, SCHEME, verify},
+            path,
+        };
+        use axum::{Json, Router, http::HeaderMap, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let kp = Arc::new(MlDsa65Keypair::from_seed(&[0x88u8; 32]).expect("ml-dsa-65 keypair"));
+        let expected_vk = kp.verifying_key();
+        let verified_mldsa = Arc::new(AtomicBool::new(false));
+        let verified_flag = verified_mldsa.clone();
+        let vk_for_route = expected_vk.clone();
+
+        let router = Router::new().route(
+            path::STATUS,
+            get(move |headers: HeaderMap| {
+                let verified_flag = verified_flag.clone();
+                let vk_for_route = vk_for_route.clone();
+                async move {
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix(SCHEME))
+                        .expect("Cozy-Cap header");
+                    let payload_b64 = auth.split_once('.').unwrap().0;
+                    let payload = base64::Engine::decode(
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                        payload_b64,
+                    )
+                    .unwrap();
+                    let grant: api::machine::capability::Grant =
+                        serde_json::from_slice(&payload).unwrap();
+                    assert!(grant.key.starts_with(api::machine::capability::ML_DSA_65_KEY_ID_PREFIX));
+                    let now = super::local_unix_secs();
+                    let (_g, signer) = verify(
+                        auth,
+                        &grant.machine,
+                        std::slice::from_ref(&vk_for_route),
+                        now,
+                        "",
+                    )
+                    .expect("ML-DSA-65 Cozy-Cap must verify");
+                    assert_eq!(signer, vk_for_route);
+                    verified_flag.store(true, Ordering::SeqCst);
+                    Json(StatusFrame::default())
+                }
+            }),
+        );
+
+        let (addr, pin, task) = spawn_pinned_tls_router(router).await;
+
+        // 1) Prove Calcifer's real `tls(Pinned::new(pin))` negotiates pure `NamedGroup::MLKEM1024`
+        //    against an ML-DSA-65 X.509 leaf (ZERO ECC!).
+        let tcp = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from(api::machine::SERVER_NAME).unwrap();
+        let tls_stream = tokio_rustls::TlsConnector::from(Arc::new(super::tls(Arc::new(
+            super::Pinned::new(pin),
+        ))))
+        .connect(name, tcp)
+        .await
+        .expect("Calcifer pure PQ TLS handshake");
+        assert_eq!(
+            tls_stream
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name()),
+            Some(rustls::NamedGroup::MLKEM1024),
+            "Calcifer pinned TLS client must negotiate pure MLKEM1024"
+        );
+        drop(tls_stream);
+
+        // 2) Prove `Machine` with `Auth::Key` (`ML-DSA-65`) authenticates over HTTP/2 + pinned PQ TLS.
+        let machine = super::Machine::new(
+            &addr,
+            pin,
+            super::Auth::Key {
+                key: kp,
+                pin,
+                legacy_rental_worker: None,
+            },
+        )
+        .unwrap();
+        let _status = machine.status().await.expect("ML-DSA-65 status call");
+        assert!(verified_mldsa.load(Ordering::SeqCst));
+
+        task.abort();
     }
 }

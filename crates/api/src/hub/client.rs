@@ -33,7 +33,8 @@ pub enum Credential {
     Worker { id: String, sign: WorkerSigner },
 }
 
-/// Signs a worker request's [`worker_message`] with the machine's leaf key: ECDSA P-256 SHA-256, ASN.1.
+/// Signs a worker request's [`worker_message`] with the machine's leaf key:
+/// NIST FIPS 204 `ML-DSA-65` (3309 bytes raw, encoded as unpadded base64url).
 pub type WorkerSigner = Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync>;
 
 /// The text a worker request signs (Tensorhub `internal/workerauth`): the domain, method, request

@@ -763,7 +763,7 @@ async fn adopt_live_never_reaps_live_supervisor_or_out_of_bounds_socket_and_deta
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lock_fans_out_remote_project_scope_lock_and_clears_ram_scope() {
-    use ed25519_dalek::SigningKey;
+    use api::machine::capability::MlDsa65Keypair;
     use sha2::{Digest as _, Sha256};
 
     let _serial = VAULT_TEST_SERIAL.lock().await;
@@ -779,13 +779,13 @@ async fn lock_fans_out_remote_project_scope_lock_and_clears_ram_scope() {
 
     // Boot a real sealed-vault Engine HTTP server and register both it AND an unreachable peer.
     let key_path = temp.path().join("remote-key.pem");
-    let signing_key = SigningKey::from_bytes(&[0x55u8; 32]);
+    let signing_key = MlDsa65Keypair::from_seed(&[0x55u8; 32]).unwrap();
     crate::machines::write_key(&key_path, &signing_key).unwrap();
 
     let server_dir = tempfile::tempdir().unwrap();
     let server = engine::in_process::SealedVaultWorkerServer::start(
         server_dir.path(),
-        vec![signing_key.verifying_key().to_bytes()],
+        vec![signing_key.verifying_key()],
     )
     .await
     .expect("start real sealed-vault Engine HTTP server");

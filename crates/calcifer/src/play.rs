@@ -12,7 +12,7 @@ use api::{
     machine::capability::{self, Grant},
     error::{Error, Kind},
 };
-use ed25519_dalek::{SigningKey, pkcs8::DecodePrivateKey as _};
+use api::machine::capability::MlDsa65Keypair;
 use serde::Deserialize;
 
 use crate::{
@@ -123,7 +123,7 @@ pub(crate) async fn play(
     };
     let signer = std::fs::read_to_string(&machine.key)
         .ok()
-        .and_then(|pem| SigningKey::from_pkcs8_pem(&pem).ok())
+        .and_then(|pem| MlDsa65Keypair::from_pkcs8_pem(&pem).ok())
         .ok_or_else(|| {
             let message = format!("Cozy can't read the signing key {}.", machine.key.display());
             refuse(Kind::Internal, "machine_key_unreadable", message)

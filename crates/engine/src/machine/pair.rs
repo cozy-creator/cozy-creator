@@ -15,10 +15,11 @@ use api::{
     error::Error,
     ids::Digest,
     machine::{
+        capability::ML_DSA_65_ALG,
         order_peer_addresses,
         pair::{
-            decode_public_key, decode_secret, encode_public_key, encode_secret, verify_claim,
-            DEFAULT_TTL_SECS, MAX_TTL_SECS,
+            decode_secret, encode_public_key, encode_secret, verify_claim, DEFAULT_TTL_SECS,
+            MAX_TTL_SECS,
         },
         PairClaimRequest, PairOfferRequest, PairOfferResponse, PairingToken, PeerTier,
     },
@@ -28,7 +29,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{
     api::auth::Keys,
-    machine::grant::{peer_entries, write_peer_entries, PeerEntry},
+    machine::grant::{parse_peer_entry, peer_entries, write_peer_entries, PeerEntry},
 };
 
 /// Maximum number of concurrent active pairing offers held in memory.
@@ -127,7 +128,8 @@ impl PairingStore {
         state.active.iter().map(|offer| offer.expires_at_ms).max()
     }
 
-    /// Removes the peer matching `public_key` from `keys/peers.json` and reloads `keys`.
+    /// Removes the peer matching `public_key` (`VerifiedActor::public_key`, 32-byte actor key
+    /// for either `ML-DSA-65` or legacy `Ed25519`) from `keys/peers.json` and reloads `keys`.
     pub(crate) fn remove_peer_by_key(
         &self,
         public_key: &[u8; 32],
@@ -140,9 +142,9 @@ impl PairingStore {
         let before = entries.len();
         entries.retain(|entry| {
             entry.public_key.trim() != target
-                && decode_public_key(entry.public_key.trim())
+                && parse_peer_entry(entry)
                     .ok()
-                    .map(|vk| vk.to_bytes())
+                    .map(|v| v.actor_bytes())
                     != Some(*public_key)
         });
         let changed = entries.len() != before;
@@ -320,14 +322,14 @@ impl PairingStore {
                 }
             };
 
-            let verifying_key = match verify_claim(
+            let verifier = match verify_claim(
                 &req.public_key,
                 &req.signature,
                 worker_id,
                 fingerprint,
                 &secret_bytes,
             ) {
-                Ok(vk) => vk,
+                Ok(v) => v,
                 Err(_) => {
                     state.active[idx].failed_attempts =
                         state.active[idx].failed_attempts.saturating_add(1);
@@ -339,21 +341,21 @@ impl PairingStore {
             };
 
             let offer_tier = state.active[idx].tier;
-            let canonical_key = encode_public_key(&verifying_key);
+            let canonical_key = encode_public_key(&verifier);
             let device_name = sanitize_device_name(&req.device_name);
             let added_at_ms = unix_now_ms();
 
             let mut entries = peer_entries(home).map_err(ClaimError::Io)?;
             let new_entry = PeerEntry {
                 public_key: canonical_key.clone(),
+                alg: Some(ML_DSA_65_ALG.to_owned()),
                 name: device_name,
                 tier: offer_tier,
                 added_at_ms,
             };
             let existing = entries.iter_mut().find(|entry| {
                 entry.public_key.trim() == canonical_key
-                    || decode_public_key(entry.public_key.trim()).ok().as_ref()
-                        == Some(&verifying_key)
+                    || parse_peer_entry(entry).ok().as_ref() == Some(&verifier)
             });
             match existing {
                 Some(entry) => *entry = new_entry,
@@ -416,8 +418,10 @@ fn unix_now_ms() -> i64 {
 mod tests {
     use super::*;
     use crate::machine::grant::{home_keys_with_tiers, peers_file};
-    use api::machine::pair::sign_claim;
-    use ed25519_dalek::SigningKey;
+    use api::machine::{
+        capability::MlDsa65Keypair,
+        pair::{encode_public_key, sign_claim},
+    };
     use std::fs;
 
     fn test_home_and_keys() -> (tempfile::TempDir, Home, Keys) {
@@ -473,7 +477,7 @@ mod tests {
         assert_eq!(parsed.tier, PeerTier::VaultPeer);
         assert_eq!(parsed.name.as_deref(), Some("workstation"));
 
-        let peer_key = SigningKey::from_bytes(&[11u8; 32]);
+        let peer_key = MlDsa65Keypair::from_seed(&[11u8; 32]).unwrap();
         let peer_pub = encode_public_key(&peer_key.verifying_key());
         let sig = sign_claim(&peer_key, "local", &fp, &secret_bytes);
 
@@ -543,7 +547,7 @@ mod tests {
         let parsed = PairingToken::decode(&offer.token).unwrap();
         let secret_bytes = parsed.secret_bytes().unwrap();
 
-        let peer_key = SigningKey::from_bytes(&[12u8; 32]);
+        let peer_key = MlDsa65Keypair::from_seed(&[12u8; 32]).unwrap();
         let peer_pub = encode_public_key(&peer_key.verifying_key());
         let claim = PairClaimRequest {
             secret: parsed.secret,
@@ -606,7 +610,7 @@ mod tests {
         let parsed_b = PairingToken::decode(&offer_b.token).unwrap();
         let secret_b = parsed_b.secret_bytes().unwrap();
 
-        let peer_key = SigningKey::from_bytes(&[13u8; 32]);
+        let peer_key = MlDsa65Keypair::from_seed(&[13u8; 32]).unwrap();
         let peer_pub = encode_public_key(&peer_key.verifying_key());
 
         // Sending >= 5 malformed or unknown secrets must NOT invalidate active offers.
@@ -729,5 +733,72 @@ mod tests {
             .create_offer_at(&req, "local", &fp, vec!["192.168.1.40:8443".into()], now)
             .unwrap_err();
         assert_eq!(err.code, "pair_offers_full");
+    }
+
+    #[test]
+    fn mldsa65_pair_claim_persists_alg_mldsa65_and_admits_verifier() {
+        let (_dir, home, keys) = test_home_and_keys();
+        let store = PairingStore::new();
+        let fp = Digest::of(b"test-machine-cert-pq");
+        let now = Instant::now();
+
+        let offer = store
+            .create_offer_at(
+                &PairOfferRequest {
+                    tier: PeerTier::VaultPeer,
+                    ttl_secs: Some(300),
+                    machine_name: Some("pq-box".into()),
+                },
+                "local",
+                &fp,
+                vec!["192.168.1.60:8443".into()],
+                now,
+            )
+            .unwrap();
+        let parsed = PairingToken::decode(&offer.token).unwrap();
+        let secret_bytes = parsed.secret_bytes().unwrap();
+
+        let kp = MlDsa65Keypair::from_seed(&[0x61u8; 32]).unwrap();
+        let peer_pub = encode_public_key(&kp.verifying_key());
+        let sig = sign_claim(&kp, "local", &fp, &secret_bytes);
+
+        let claim = PairClaimRequest {
+            secret: parsed.secret.clone(),
+            public_key: peer_pub.clone(),
+            device_name: "pq-laptop".into(),
+            signature: sig,
+        };
+
+        let tier = store
+            .claim_at(
+                &claim,
+                "local",
+                &fp,
+                &home,
+                &keys,
+                now + Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(tier, PeerTier::VaultPeer);
+        assert_eq!(keys.tier_for(&peer_pub), Some(PeerTier::VaultPeer));
+        assert_eq!(
+            keys.tier_for_actor(&kp.verifying_key().actor_bytes()),
+            Some(PeerTier::VaultPeer)
+        );
+        assert!(keys.admitted().contains(&kp.verifying_key()));
+
+        let persisted = peer_entries(&home).unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].alg.as_deref(), Some(ML_DSA_65_ALG));
+        assert_eq!(persisted[0].public_key, peer_pub);
+        assert_eq!(persisted[0].name, "pq-laptop");
+        assert_eq!(persisted[0].tier, PeerTier::VaultPeer);
+
+        // Self-leave by actor_bytes removes the ML-DSA-65 peer cleanly.
+        assert!(store
+            .remove_peer_by_key(&kp.verifying_key().actor_bytes(), &home, &keys)
+            .unwrap());
+        assert!(peer_entries(&home).unwrap().is_empty());
+        assert_eq!(keys.tier_for(&peer_pub), None);
     }
 }

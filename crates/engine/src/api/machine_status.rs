@@ -510,7 +510,11 @@ fn picture(identity: &MachineIdentity, held: Held, resident: Vec<v1::Resident>) 
         disk: disk(&identity.store),
         models: models.models,
         webrtc: identity.webrtc_bound.map(|bound| {
-            crate::machine::player::endpoint(bound, &identity.player, &identity.cert_der)
+            let cert_der = identity
+                .webrtc_dtls_cert()
+                .map(|cert| cert.certificate.as_slice())
+                .unwrap_or(&identity.cert_der);
+            crate::machine::player::endpoint(bound, &identity.player, cert_der)
         }),
         engine_pid: std::process::id(),
         broken: identity.broken.clone(),
