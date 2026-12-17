@@ -131,6 +131,7 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
       {({ editorKey, value: activeValue, label: activeLabel, placeholder: activePlaceholder, onUserDraft, onUserSave, onUserSubmit }) => (
         <MentionText
           key={editorKey}
+          literal={editorKey.startsWith("enhanced:")}
           asset={name}
           place={place}
           field={field}

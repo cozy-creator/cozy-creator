@@ -384,7 +384,7 @@ export class CardView {
       cursor += w
     }
     for (const part of withMentions(show.words)) {
-      if (part.mention) {
+      if (part.mention && !show.literalWords) {
         const mention = part.text.slice(1, -1)
         place(chipWords(mention, show.toolFields), true, show.struck?.includes(mention) ?? false, mentionRoleOf(mention).kind)
         continue

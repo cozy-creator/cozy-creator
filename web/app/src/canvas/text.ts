@@ -124,6 +124,9 @@ export function mentionsMoved(value: unknown, to: Map<string, string>): unknown 
     })
   }
   if (Array.isArray(value)) return value.map((item) => mentionsMoved(item, to))
-  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([field, item]) => [field, mentionsMoved(item, to)]))
+  if (value && typeof value === "object") {
+    // A generated label in Enhanced must keep its spelling when a same-named box is copied.
+    return Object.fromEntries(Object.entries(value).map(([field, item]) => [field, field === "enhanced" ? item : mentionsMoved(item, to)]))
+  }
   return value
 }

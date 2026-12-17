@@ -56,7 +56,8 @@ function chipFor(store: CanvasStore, name: string, asset: string, missing: strin
 }
 
 /** Text as the box shows it: each `<name>` its chip, the rest words. */
-function nodesOf(store: CanvasStore, text: string, asset: string, missing: string[], unused: Unused[]): (HTMLElement | Text)[] {
+function nodesOf(store: CanvasStore, text: string, asset: string, missing: string[], unused: Unused[], literal: boolean): (HTMLElement | Text)[] {
+  if (literal) return text ? [document.createTextNode(text)] : []
   return withMentions(text).map((part) => {
     if (!part.mention) return document.createTextNode(part.text)
     const normalized = normalizeAngleMention(part.text.slice(1, -1))
@@ -195,6 +196,7 @@ export function MentionText({
   missing,
   focus,
   thumbs = true,
+  literal = false,
   onDraft,
   onSave,
   onSubmit,
@@ -211,6 +213,8 @@ export function MentionText({
   focus?: boolean
   /** The pictures it mentions, small, under it: none where they're behind it. A video's range is under it either way. */
   thumbs?: boolean
+  /** Enhanced words can include native model labels such as `<image1>`. Edit these as text. */
+  literal?: boolean
   onDraft: (text: string) => void
   onSave: () => void
   onSubmit?: () => void
@@ -239,7 +243,7 @@ export function MentionText({
     // What ends a text is its file's to say: what's typed, and the caret in it, stand. Only its marks follow what's now known (a box made, a
     // name Calcifer says is nothing), as they would loaded.
     const typing = document.activeElement === el && read(el).trimEnd() === value.trimEnd()
-    const nodes = nodesOf(store, typing ? read(el) : value, asset, missing, unused)
+    const nodes = nodesOf(store, typing ? read(el) : value, asset, missing, unused, literal)
     const mark = (node: Node) => (node instanceof HTMLElement ? `\u0000${node.className}:${node.dataset.mention}:${node.textContent}:${node.title}\u0000` : node.textContent)
     const trimmed = (said: string) => said.replace(/\s+$/, "")
     // Typed, only its chips count: the line breaks a browser keeps as it types are its own.
@@ -253,7 +257,7 @@ export function MentionText({
     if (at !== null && said !== null) return caretAt(el, typing ? at : carried(said, value, at))
     // What it pointed into is gone: a name dropped now goes at the end.
     caret.current = null
-  }, [value, missing, store, names, asset, unused])
+  }, [value, missing, store, names, asset, unused, literal])
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: what it says, painted again whenever it's shown anew
   useLayoutEffect(() => paint(), [paint, value, names, missing])
@@ -328,11 +332,13 @@ export function MentionText({
   )
 
   // A drop, or anything else asking this text to take a name, goes where its caret last was.
-  useEffect(() => store.openCaret(asset, place, (name) => put(name, caret.current)), [store, asset, place, put])
+  useEffect(() => {
+    if (!literal) return store.openCaret(asset, place, (name) => put(name, caret.current))
+  }, [store, asset, place, put, literal])
 
   useEffect(() => {
     const el = box.current
-    if (!el) return
+    if (!el || literal) return
     store.dropTargets.set(el, {
       over: () => {},
       drop: (names) => {
@@ -341,12 +347,12 @@ export function MentionText({
       },
     })
     return () => void store.dropTargets.delete(el)
-  }, [store, asset, put, onSave])
+  }, [store, asset, put, onSave, literal])
 
   // A take carried out of a box and let go in this text: that version, where it was let go.
   useEffect(() => {
     const el = box.current
-    if (!el) return
+    if (!el || literal) return
     const heard = (event: Event) => {
       const { load, x, y } = (event as LetGo).detail
       if (!load.take?.from || !load.take.number) return
@@ -356,7 +362,7 @@ export function MentionText({
     }
     el.addEventListener(LET_GO, heard)
     return () => el.removeEventListener(LET_GO, heard)
-  }, [asset, put, onSave])
+  }, [asset, put, onSave, literal])
 
   useEffect(() => {
     if (!focus || !box.current) return
@@ -583,7 +589,7 @@ export function MentionText({
     range.deleteContents()
     const end = document.createTextNode("")
     const pasted = document.createDocumentFragment()
-    pasted.append(...nodesOf(store, event.clipboardData.getData("text/plain"), asset, missing, unused), end)
+    pasted.append(...nodesOf(store, event.clipboardData.getData("text/plain"), asset, missing, unused, literal), end)
     range.insertNode(pasted)
     selection.collapse(end, 0)
     emit()
@@ -597,7 +603,7 @@ export function MentionText({
         role="textbox"
         aria-multiline="true"
         aria-label={label}
-        data-drop-target=""
+        data-drop-target={literal ? undefined : ""}
         data-field={place}
         data-placeholder={placeholder ?? label}
         contentEditable="plaintext-only"
@@ -605,7 +611,7 @@ export function MentionText({
         spellCheck={false}
         onInput={() => {
           emit()
-          look()
+          if (!literal) look()
           paint()
         }}
         onFocus={() => typedIn(asset, place)}
@@ -657,7 +663,7 @@ export function MentionText({
           </ul>,
           document.body,
         )}
-      <MentionThumbs
+      {!literal && <MentionThumbs
         text={value}
         besides={asset}
         unused={unused}
@@ -666,8 +672,8 @@ export function MentionText({
           onDraft(retext(box.current ? read(box.current) : value, old, now))
           onSave()
         }}
-      />
-      <UnsupportedNote unused={unused} />
+      />}
+      {!literal && <UnsupportedNote unused={unused} />}
     </>
   )
 }

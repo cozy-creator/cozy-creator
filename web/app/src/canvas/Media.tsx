@@ -11,6 +11,7 @@ import type { HeldMedia, Playback } from "../api/transport"
 import { useConnection } from "../app/Connection"
 import { mediaEpoch, retireMedia, useAskedImage } from "../app/media"
 import type { MainFile } from "../api/calcifer"
+import type { Ghost } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { clearWatchOverlay, type GlimpseFrame, glimpseOf, isRenderAsked, type NodeRecord, type NodeUiState, placingOf } from "./state"
 import { fieldsOf } from "./controls"
@@ -18,7 +19,7 @@ import { Icon, type IconName } from "../ui/Icon"
 import { tabShown, useSignal } from "../ui/signal"
 import { aspectOf, faceOf, hexOf, makes, makingRun, sentPictures, type Shown, shownOf, valueIn, valuesOf, watched } from "./shown"
 import { FPS, mentionRoleOf } from "./ranges"
-import { chipWords, lineOf, mentionsIn, withMentions } from "./text"
+import { chipWords, lineOf, withMentions } from "./text"
 import { isSelf } from "./versions"
 import { streamedWords } from "./streamed"
 import { OrbitView, orbitOf } from "./Orbit"
@@ -661,12 +662,12 @@ function Said({ words, view, name }: { words: string; view: NodeRecord; name: st
   )
 }
 
-/** Behind its words, faded, the pictures they mention, or `mentions`: one fills the frame, up to four tile it 2×2, up to nine 3×3. */
-export function Ghosts({ name, view, mentions, cardWidth = 960 }: { name: string; view: NodeRecord; mentions?: string[]; cardWidth?: number }) {
+/** Use the actual files for a submitted run and Original references for a draft. */
+export function Ghosts({ name, view, sent, cardWidth = 960 }: { name: string; view: NodeRecord; sent?: string[]; cardWidth?: number }) {
   const store = useCanvasStore()
   useSignal(store.names)
   useSignal(store.tools)
-  const pictures = view.asset ? store.mentionedPictures(name, mentions) : []
+  const pictures: Ghost[] = sent?.map((sha256) => ({ mention: sha256, sha256 })) ?? (view.asset ? store.mentionedPictures(name) : [])
   const element = useRef<HTMLDivElement>(null)
   const [frame, setFrame] = useState<{ width: number; height: number }>()
   useLayoutEffect(() => {
@@ -711,19 +712,13 @@ function askedIn(input: Record<string, unknown> | undefined, field: string): str
   return typeof text === "string" ? text : null
 }
 
-/** A take being made, with nothing of it yet: behind its face (RunFace), what the words its run was asked mention, until it lands. Asked and
- *  not sent yet, it has no run: the box's own words are what's sent. */
+/** A run's words can contain model-native labels. Only its structured references identify the files. */
 function MadeFrom({ view, name, run, cardWidth }: { view: NodeRecord; name: string; run?: number; cardWidth: number }) {
   const { client } = useConnection()
   const store = useCanvasStore()
-  const tools = useSignal(store.tools)
   const { data, isError } = useQuery({ ...runFullQuery(client, store.projectId ?? "", run ?? 0, 0), enabled: Boolean(store.projectId && run !== undefined) })
-  const control = view.asset && fieldsOf(view.asset, tools).find((held) => held.type === "prompt")
-  if (!control) return null
-  const own = valueIn(view, control.field)
-  const words = run === undefined || isError ? (typeof own === "string" ? own : null) : askedIn(data?.request?.input, control.field)
-  if (!words?.trim()) return null
-  return <Ghosts name={name} view={view} mentions={mentionsIn(words)} cardWidth={cardWidth} />
+  const sent = run !== undefined && !isError ? (sentPictures(data?.request?.input) ?? []) : undefined
+  return <Ghosts name={name} view={view} sent={sent} cardWidth={cardWidth} />
 }
 
 /** A picture laid out by `Spread`: its file, else a frame at its shape for one with nothing made yet. */
@@ -810,8 +805,9 @@ function Making({ view, name, run, cardWidth }: { view: NodeRecord; name: string
   const own = valueIn(view, control.field)
   const asked = run !== undefined && !isError
   const words = asked ? askedIn(data?.request?.input, control.field) : typeof own === "string" ? own : null
-  const sent = asked ? sentPictures(data?.request?.input) : undefined
-  const pictures = sent ?? (words ? store.mentionedPictures(name, mentionsIn(words)).flatMap((ghost) => (ghost.sha256 ? [ghost.sha256] : [])) : [])
+  const pictures = asked
+    ? (sentPictures(data?.request?.input) ?? [])
+    : store.mentionedPictures(name).flatMap((ghost) => (ghost.sha256 ? [ghost.sha256] : []))
   if (!words?.trim() && !pictures.length) return null
   return (
     <div className="making" data-making={run ?? ""}>
@@ -822,7 +818,7 @@ function Making({ view, name, run, cardWidth }: { view: NodeRecord; name: string
       )}
       {words?.trim() && (
         <p className="making-words">
-          {withMentions(words).map((part, i) => {
+          {asked ? words : withMentions(words).map((part, i) => {
             if (!part.mention) return part.text
             const mention = part.text.slice(1, -1)
             const role = mentionRoleOf(mention)
