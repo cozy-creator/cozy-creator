@@ -127,7 +127,7 @@ function Details({ machine, now }: { machine: Machine; now: number }) {
             {peers.map((peer) => (
               <li className="heldrow" key={peer.public_key}>
                 <span className="nm">{peer.name}</span>
-                <small>{[peer.tier, new Date(peer.admitted_at_ms).toLocaleDateString()].join(" · ")}</small>
+                <small>{[peer.tier, new Date(peer.added_at_ms).toLocaleDateString()].join(" · ")}</small>
               </li>
             ))}
           </ul>
