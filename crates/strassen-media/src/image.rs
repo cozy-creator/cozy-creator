@@ -2223,11 +2223,42 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
+#[inline]
+fn composite_channel_over_white(c: u8, a: u8) -> u8 {
+    match a {
+        255 => c,
+        0 => 255,
+        _ => {
+            let af = u16::from(a);
+            let inv = 255 - af;
+            ((u16::from(c) * af + 255 * inv + 127) / 255) as u8
+        }
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+fn composite_rgba8_over_white(rgba: &[u8]) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
+    for px in rgba.as_chunks::<4>().0 {
+        match px[3] {
+            255 => rgb.extend_from_slice(&px[..3]),
+            0 => rgb.extend_from_slice(&[255, 255, 255]),
+            a => {
+                rgb.push(composite_channel_over_white(px[0], a));
+                rgb.push(composite_channel_over_white(px[1], a));
+                rgb.push(composite_channel_over_white(px[2], a));
+            }
+        }
+    }
+    rgb
+}
+
 /// Pure-Rust fast-path decoder for standard 8-bit non-interlaced PNG images (color types
 /// 0=Gray, 2=RGB, 4=GrayAlpha, 6=RGBA; all 5 PNG scanline filters) returning `(width, height,
-/// pixels)` in either 3-channel RGB8 (`want_alpha == false`) or 4-channel RGBA8
-/// (`want_alpha == true`). Returns `None` for exotic/unsupported PNGs (e.g., palette/16-bit/
-/// interlaced/tRNS) so callers fall back cleanly to `ffmpeg`.
+/// pixels)` in either 3-channel RGB8 (`want_alpha == false`, compositing straight-alpha
+/// GrayAlpha/RGBA pixels over white `(255, 255, 255)`) or 4-channel RGBA8 (`want_alpha == true`).
+/// Returns `None` for exotic/unsupported PNGs (e.g., palette/16-bit/interlaced/tRNS) so callers
+/// fall back cleanly to `ffmpeg`.
 pub fn try_decode_png(bytes: &[u8], want_alpha: bool) -> Option<(u32, u32, Vec<u8>)> {
     use std::io::Read;
 
@@ -2370,9 +2401,23 @@ pub fn try_decode_png(bytes: &[u8], want_alpha: bool) -> Option<(u32, u32, Vec<u
             }
             (6, false) => {
                 for x in 0..w {
-                    dst_row[x * 3] = cur[x * 4];
-                    dst_row[x * 3 + 1] = cur[x * 4 + 1];
-                    dst_row[x * 3 + 2] = cur[x * 4 + 2];
+                    match cur[x * 4 + 3] {
+                        255 => {
+                            dst_row[x * 3] = cur[x * 4];
+                            dst_row[x * 3 + 1] = cur[x * 4 + 1];
+                            dst_row[x * 3 + 2] = cur[x * 4 + 2];
+                        }
+                        0 => {
+                            dst_row[x * 3] = 255;
+                            dst_row[x * 3 + 1] = 255;
+                            dst_row[x * 3 + 2] = 255;
+                        }
+                        a => {
+                            dst_row[x * 3] = composite_channel_over_white(cur[x * 4], a);
+                            dst_row[x * 3 + 1] = composite_channel_over_white(cur[x * 4 + 1], a);
+                            dst_row[x * 3 + 2] = composite_channel_over_white(cur[x * 4 + 2], a);
+                        }
+                    }
                 }
             }
             (0, false) => {
@@ -2394,7 +2439,7 @@ pub fn try_decode_png(bytes: &[u8], want_alpha: bool) -> Option<(u32, u32, Vec<u
             }
             (4, false) => {
                 for x in 0..w {
-                    let g = cur[x * 2];
+                    let g = composite_channel_over_white(cur[x * 2], cur[x * 2 + 1]);
                     dst_row[x * 3] = g;
                     dst_row[x * 3 + 1] = g;
                     dst_row[x * 3 + 2] = g;
@@ -2550,8 +2595,9 @@ pub fn decode_image_rgba_via_ffmpeg(path: &Path) -> Result<(u32, u32, Vec<u8>)> 
     decode_image_via_ffmpeg_pix_fmt(path, "rgba", 4)
 }
 
-/// Decode a local image file to `(width, height, rgb8)`: uses pure-Rust fast paths for
-/// binary PPM `P6` and lossless `VP8L` WebP, falling back to hardened `ffmpeg` decoding.
+/// Decode a local image file to `(width, height, rgb8)`, compositing straight-alpha transparency
+/// over white `(255, 255, 255)`: uses pure-Rust fast paths for PNG, binary PPM `P6`, and lossless
+/// `VP8L` WebP, falling back to hardened `ffmpeg` RGBA decoding.
 #[cfg(feature = "ffmpeg")]
 pub fn decode_image_file_rgb(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
     crate::mux::validate_local_path_no_nul(path)?;
@@ -2568,14 +2614,11 @@ pub fn decode_image_file_rgb(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
             && &raw[8..12] == b"WEBP"
             && let Ok((rgba, w, h)) = decode_webp_lossless_rgba(&raw)
         {
-            let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-            for px in rgba.as_chunks::<4>().0 {
-                rgb.extend_from_slice(&px[..3]);
-            }
-            return Ok((w, h, rgb));
+            return Ok((w, h, composite_rgba8_over_white(&rgba)));
         }
     }
-    decode_image_rgb_via_ffmpeg(path)
+    let (w, h, rgba) = decode_image_rgba_via_ffmpeg(path)?;
+    Ok((w, h, composite_rgba8_over_white(&rgba)))
 }
 
 /// Decode a local image file to `(width, height, rgba8)`: uses pure-Rust fast paths for
@@ -2909,5 +2952,50 @@ mod tests {
         bad_rgba.push(0);
         assert!(encode_image_rgba(&bad_rgba, 2, 1, ImageOutputFormat::Ppm).is_err());
         assert!(encode_image_rgba(&rgba_from_3, 2, 1, ImageOutputFormat::Ppm).is_ok());
+    }
+
+    #[test]
+    fn decode_rgb_composites_transparent_rgba_over_white_and_keeps_opaque_exact() {
+        let rgba: Vec<u8> = vec![
+            0, 0, 0, 0, // transparent black cutout -> white
+            20, 40, 60, 0, // transparent hidden background -> white
+            17, 134, 241, 255, // opaque pixel -> bit-exact
+            100, 0, 200, 128, // semi-transparent -> (177, 127, 227)
+        ];
+        let expected_rgb: Vec<u8> = vec![
+            255, 255, 255, //
+            255, 255, 255, //
+            17, 134, 241, //
+            177, 127, 227, //
+        ];
+
+        let png_bytes = encode_png_rgba(&rgba, 2, 2).unwrap();
+        let (pw, ph, png_rgb) = try_decode_png(&png_bytes, false).unwrap();
+        assert_eq!((pw, ph), (2, 2));
+        assert_eq!(png_rgb, expected_rgb);
+        let (pwa, pha, png_rgba_dec) = try_decode_png(&png_bytes, true).unwrap();
+        assert_eq!((pwa, pha), (2, 2));
+        assert_eq!(png_rgba_dec, rgba);
+
+        #[cfg(feature = "ffmpeg")]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let png_path = dir.path().join("cutout.png");
+            std::fs::write(&png_path, &png_bytes).unwrap();
+            let (w, h, dec_png_rgb) = decode_image_file_rgb(&png_path).unwrap();
+            assert_eq!((w, h), (2, 2));
+            assert_eq!(dec_png_rgb, expected_rgb);
+            let (_, _, dec_png_rgba) = decode_image_file_rgba(&png_path).unwrap();
+            assert_eq!(dec_png_rgba, rgba);
+
+            let webp_bytes = encode_webp_rgba(&rgba, 2, 2).unwrap();
+            let webp_path = dir.path().join("cutout.webp");
+            std::fs::write(&webp_path, &webp_bytes).unwrap();
+            let (ww, wh, dec_webp_rgb) = decode_image_file_rgb(&webp_path).unwrap();
+            assert_eq!((ww, wh), (2, 2));
+            assert_eq!(dec_webp_rgb, expected_rgb);
+            let (_, _, dec_webp_rgba) = decode_image_file_rgba(&webp_path).unwrap();
+            assert_eq!(dec_webp_rgba, rgba);
+        }
     }
 }

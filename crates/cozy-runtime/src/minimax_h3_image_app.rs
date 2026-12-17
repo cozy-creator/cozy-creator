@@ -33,9 +33,7 @@ use strassen::ctx::StepCtx;
 use crate::dispatch::ModelFamily;
 use strassen::{Error, Result};
 
-use crate::edit_frame::{
-    EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
-};
+use crate::edit_frame::{EditFrame, aspect_ratio_mismatches, prepare_edit_frame};
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia, LlmRgbImage,
     SharedLlmClientCache, resolve_minimax_h3_image_expander_caption,
@@ -507,7 +505,7 @@ impl MinimaxH3ImageRequest {
         f.insert("seed".into(), Value::from(self.seed));
         f.insert("num_images".into(), Value::from(self.num_images));
         f.insert("reference_count".into(), Value::from(self.references.len()));
-        if self.has_edit_target {
+        if self.edit_frame.as_ref().is_some_and(EditFrame::has_outpaint) {
             f.insert("edit_preserve".into(), Value::from(true));
         }
         f.insert(
@@ -724,6 +722,41 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
     )
 }
 
+/// Apply explicit Dual-Box Crop/Outpaint framing (`req.edit_frame`) to Picture 1.
+///
+/// Upstream Diffusers (`modular_pipelines/minimax_h3_image/before_encoder.py`) never resizes
+/// reference pictures to the target generation canvas; `bound_short_edge` preserves each
+/// reference's native aspect ratio for Qwen3-VL vision and VAE encoding. Plain `<edit:name>`
+/// (`has_edit_target == true`, `edit_frame == None`) therefore leaves Picture 1 at its native
+/// aspect ratio and produces no `outpaint_mask` or pixel paste-over.
+fn apply_explicit_h3_image_edit_frame(
+    req: &MinimaxH3ImageRequest,
+    ref_decoded: &mut [(u32, u32, Vec<u8>)],
+    vae_grid: u32,
+) -> Result<(Option<(u32, u32)>, Option<Vec<u8>>)> {
+    let Some(frame) = req.edit_frame else {
+        return Ok((None, None));
+    };
+    let (tw, th) = resolve_minimax_h3_image_target_canvas_with_override(
+        req,
+        None,
+        ref_decoded.first().map(|(w, h, _)| (*w, *h)),
+        vae_grid,
+    )?;
+    let mut outpaint_mask = None;
+    if let Some((w0, h0, rgb0)) = ref_decoded.first_mut()
+        && (!frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, tw, th))
+    {
+        let prepared =
+            prepare_edit_frame(rgb0, *w0, *h0, &frame, tw, th).map_err(Error::Config)?;
+        outpaint_mask = prepared.mask_gray;
+        *w0 = prepared.width;
+        *h0 = prepared.height;
+        *rgb0 = prepared.rgb;
+    }
+    Ok((Some((tw, th)), outpaint_mask))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_minimax_h3_image_with_components_inner<W: Write + Send>(
     request_id: &str,
@@ -741,39 +774,16 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send>(
     let ratio = vae_bridge.spatial_compression_ratio() as u32;
     let vae_grid = ratio * 2;
 
-    // 1. Decode reference pictures upfront so edit framing (`edit_frame` / zero-stretch aspect
-    //    defense-in-depth) is applied before prompt expansion, Qwen3-VL vision encoding, and VAE
-    //    reference encoding.
+    // 1. Decode reference pictures upfront and apply explicit Dual-Box Crop/Outpaint framing
+    //    (`req.edit_frame`) only when requested. Plain `<edit:name>` keeps Picture 1 at its
+    //    native aspect ratio (sized via `bound_short_edge` for vision and VAE encoding).
     let mut ref_decoded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(req.references.len());
     for src in &req.references {
         ref_decoded.push(src.decode_rgb()?);
     }
 
-    let mut outpaint_mask: Option<Vec<u8>> = None;
-    let pre_resolved_edit_canvas: Option<(u32, u32)> =
-        if req.has_edit_target || req.edit_frame.is_some() {
-            let (tw, th) = resolve_minimax_h3_image_target_canvas_with_override(
-                req,
-                None,
-                ref_decoded.first().map(|&(w, h, _)| (w, h)),
-                vae_grid,
-            )?;
-            if let Some((w0, h0, rgb0)) = ref_decoded.first_mut() {
-                let effective_frame =
-                    resolve_effective_edit_frame(req.edit_frame, *w0, *h0, tw, th);
-                if !effective_frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, tw, th) {
-                    let prepared = prepare_edit_frame(rgb0, *w0, *h0, &effective_frame, tw, th)
-                        .map_err(Error::Config)?;
-                    outpaint_mask = prepared.mask_gray;
-                    *w0 = prepared.width;
-                    *h0 = prepared.height;
-                    *rgb0 = prepared.rgb;
-                }
-            }
-            Some((tw, th))
-        } else {
-            None
-        };
+    let (pre_resolved_edit_canvas, outpaint_mask) =
+        apply_explicit_h3_image_edit_frame(req, &mut ref_decoded, vae_grid)?;
 
     let mut ref_vae_resized: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(ref_decoded.len());
     let mut ref_raw_grids: Vec<(u32, u32)> = Vec::with_capacity(ref_decoded.len());
@@ -820,7 +830,7 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send>(
         return Ok((Vec::new(), rewritten_prompt, true, 0));
     }
 
-    let raw_edit_source = if req.has_edit_target {
+    let raw_edit_source = if req.edit_frame.is_some() && outpaint_mask.is_some() {
         ref_decoded
             .first()
             .map(|(w, h, rgb)| {
@@ -1191,14 +1201,18 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send>(
         if let Some((used, _)) = engine.mem_info() {
             peak_vram_bytes = peak_vram_bytes.max(used);
         }
-        let rgb = maybe_preserve_edit_rgb8_masked(
-            raw_edit_source.as_ref(),
-            outpaint_mask.as_deref(),
-            chunk.data,
-            chunk.width as u32,
-            chunk.height as u32,
-            "minimax-h3-image",
-        )?;
+        let rgb = if raw_edit_source.is_some() && outpaint_mask.is_some() {
+            maybe_preserve_edit_rgb8_masked(
+                raw_edit_source.as_ref(),
+                outpaint_mask.as_deref(),
+                chunk.data,
+                chunk.width as u32,
+                chunk.height as u32,
+                "minimax-h3-image",
+            )?
+        } else {
+            chunk.data
+        };
         let encoded = encode_rgb_with_format(
             &rgb,
             chunk.width as u32,
@@ -2446,5 +2460,85 @@ mod tests {
         assert!(matches!(err, Error::OutOfMemory(_)));
         assert_eq!(reclaims, vec![false, true]);
         assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn plain_edit_target_preserves_native_reference_aspect_and_skips_pixel_paste_over() {
+        let portrait_rgb = vec![42u8; 8 * 16 * 3];
+        let mut plain_edit_refs = vec![(8u32, 16u32, portrait_rgb.clone())];
+        let plain_edit_req = MinimaxH3ImageRequest {
+            prompt: "place <Picture 1> on a wide sunlit terrace".into(),
+            width: 2720,
+            height: 1536,
+            explicit_dimensions: false,
+            megapixels: 4.0,
+            aspect_ratio: Some("16:9".into()),
+            references: Vec::new(),
+            has_edit_target: true,
+            edit_frame: None,
+            prompt_upsampling: false,
+            seed: 42,
+            num_images: 1,
+            output_format: ImageFormat::Png,
+            hidden_states_path: None,
+        };
+        let (canvas, mask) =
+            apply_explicit_h3_image_edit_frame(&plain_edit_req, &mut plain_edit_refs, H3_IMAGE_GRID)
+                .unwrap();
+        assert!(canvas.is_none());
+        assert!(mask.is_none());
+        assert_eq!((plain_edit_refs[0].0, plain_edit_refs[0].1), (8, 16));
+        assert_eq!(plain_edit_refs[0].2, portrait_rgb);
+        assert!(plain_edit_req.summary_features().get("edit_preserve").is_none());
+
+        // Explicit Dual-Box Outpaint `edit_frame` still prepares Picture 1 and produces an outpaint mask.
+        let mut outpaint_refs = vec![(32u32, 32u32, vec![120u8; 32 * 32 * 3])];
+        let outpaint_req = MinimaxH3ImageRequest {
+            width: 64,
+            height: 32,
+            explicit_dimensions: true,
+            aspect_ratio: None,
+            edit_frame: Some(EditFrame {
+                x: -0.5,
+                y: 0.0,
+                w: 2.0,
+                h: 1.0,
+            }),
+            ..plain_edit_req.clone()
+        };
+        let (outpaint_canvas, outpaint_mask) =
+            apply_explicit_h3_image_edit_frame(&outpaint_req, &mut outpaint_refs, 8).unwrap();
+        assert_eq!(outpaint_canvas, Some((64, 32)));
+        assert_eq!((outpaint_refs[0].0, outpaint_refs[0].1), (64, 32));
+        let mask = outpaint_mask.expect("explicit outpaint edit_frame must emit outpaint_mask");
+        assert_eq!(mask.len(), 64 * 32);
+        assert!(mask.contains(&0));
+        assert!(mask.contains(&255));
+        assert_eq!(
+            outpaint_req.summary_features().get("edit_preserve"),
+            Some(&Value::Bool(true))
+        );
+
+        // Explicit pure-crop `edit_frame` crops Picture 1 without generating an outpaint paste-over mask.
+        let mut crop_refs = vec![(32u32, 32u32, vec![90u8; 32 * 32 * 3])];
+        let crop_req = MinimaxH3ImageRequest {
+            width: 16,
+            height: 16,
+            explicit_dimensions: true,
+            aspect_ratio: None,
+            edit_frame: Some(EditFrame {
+                x: 0.25,
+                y: 0.25,
+                w: 0.5,
+                h: 0.5,
+            }),
+            ..plain_edit_req
+        };
+        let (crop_canvas, crop_mask) =
+            apply_explicit_h3_image_edit_frame(&crop_req, &mut crop_refs, 8).unwrap();
+        assert_eq!(crop_canvas, Some((16, 16)));
+        assert_eq!((crop_refs[0].0, crop_refs[0].1), (16, 16));
+        assert!(crop_mask.is_none());
+        assert!(crop_req.summary_features().get("edit_preserve").is_none());
     }
 }
