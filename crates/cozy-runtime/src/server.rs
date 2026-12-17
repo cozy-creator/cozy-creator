@@ -12126,10 +12126,11 @@ fn run_gpu_pipeline<W: Write + Send>(
             let req_ref = match h3_image_req {
                 Some(r) => r,
                 None => {
+                    let empty_staged = crate::media_io::StagedInputs::empty();
                     owned_req = MinimaxH3ImageRequest::from_payload(
                         &json!({}),
                         &invoke.entrypoint,
-                        &BTreeMap::new(),
+                        &empty_staged,
                     )
                     .map_err(InvokeError::ExecutionFailed)?;
                     &owned_req
@@ -12186,10 +12187,11 @@ fn run_gpu_pipeline<W: Write + Send>(
             let req_ref = match ph3_image_req {
                 Some(r) => r,
                 None => {
+                    let empty_staged = crate::media_io::StagedInputs::empty();
                     owned_req = PH3ImageRequest::from_payload(
                         &json!({}),
                         &invoke.entrypoint,
-                        &BTreeMap::new(),
+                        &empty_staged,
                     )
                     .map_err(InvokeError::ExecutionFailed)?;
                     &owned_req
