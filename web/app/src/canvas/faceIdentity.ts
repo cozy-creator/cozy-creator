@@ -11,6 +11,10 @@ import { placingOf, type NodeOverlay, type NodeUiState } from "./state"
 import { mentionsIn, rowsIn, withMentions } from "./text"
 import { numbersOf, SELF, versionIn, versionOf } from "./versions"
 
+/** Feature flag gating Face Identity UI (`Face: Off / Refine / Lock`, `face-identity/*` palette tools,
+ *  and `face_*` override slots) until face weights are published & GPU-verified on TensorHub. */
+export const FACE_IDENTITY_UI_ENABLED = false
+
 /** Universal wire field name for post-generation face-identity preservation on image/video generation tools. */
 export const FACE_IDENTITY_FIELD = "face_identity"
 

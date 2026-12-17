@@ -124,15 +124,18 @@ export const SUB_ROW = 136
 export const makes = (node: NodeRecord | undefined) =>
   Boolean(node?.asset?.tool) && (!madeHere(node?.asset?.tool) || Boolean(node?.asset?.timeline))
 
+const GENERIC_TOOL_LABELS = new Set(["image", "video", "audio", "shot", "generate"])
+
 export const namesItsPackage = (tool: Tool) =>
   Boolean(tool.package_title) && tool.label.toLowerCase().includes(tool.package_title.toLowerCase())
 
-export const toolName = (tool: Tool) =>
-  isAutoTool(tool.id)
-    ? AUTO_TOOL_LABEL
-    : namesItsPackage(tool) || !tool.package_title
-      ? tool.label
-      : `${tool.package_title} · ${tool.label}`
+export const toolName = (tool: Tool) => {
+  if (isAutoTool(tool.id)) return AUTO_TOOL_LABEL
+  if (namesItsPackage(tool) || !tool.package_title) return tool.label
+  const lower = tool.label.trim().toLowerCase()
+  if (!lower || lower === tool.makes.toLowerCase() || GENERIC_TOOL_LABELS.has(lower)) return tool.package_title
+  return `${tool.package_title} · ${tool.label}`
+}
 
 export const madeHere = (tool?: string | null) =>
   !isAutoTool(tool) && (tool === "cozy" || Boolean(tool?.startsWith("cozy/")))

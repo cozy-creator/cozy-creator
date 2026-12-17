@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 import { AnimatePresence, motion, useIsPresent } from "framer-motion"
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { flushSync } from "react-dom"
-import { Link } from "react-router-dom"
+import { Link, useLocation } from "react-router-dom"
 import { machinesQuery, projectQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import type { Machine, Operation } from "../../api/calcifer"
@@ -343,11 +343,15 @@ function Activity({
  *  project that isn't `readable` (`locked`, or being checked) is asked nothing, and what of it is on a machine is its state alone (cl-1099). */
 export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: string) => string; projectId: string | null; readable: boolean; locked: boolean }) {
   const { client, stream } = useConnection()
+  const location = useLocation()
   const { data, isPending } = useQuery(machinesQuery(client))
   const { data: read } = useQuery({ ...projectQuery(client, stream, projectId ?? ""), enabled: Boolean(projectId) && readable })
   const project = readable ? read : undefined
   const doing = (machine: Machine) => doingOf(machine, projectId, !readable)
   const [open, setOpen] = useState<{ name: string; chip: HTMLElement } | null>(null)
+  useEffect(() => {
+    if (/(?:^|\/)machines(?:\/|$)/.test(location.pathname)) setOpen(null)
+  }, [location.pathname])
   const [cancelingKeys, setCancelingKeys] = useState<ReadonlySet<string>>(() => new Set())
   const inFlightCancels = useRef<Set<string>>(new Set())
   const [count, setCount] = useState(Number.POSITIVE_INFINITY)
@@ -501,8 +505,8 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
             </Link>
           )}
           {renting && (
-            <Link className="ptab add" to={to("machines/new")} aria-label="New machine" title="New machine">
-              +
+            <Link className="ptab add" to={to("machines/new")} aria-label="Rent machine" title="Rent machine">
+              + Rent
             </Link>
           )}
         </nav>
@@ -515,7 +519,7 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
             </span>
           ))}
           <span className="mtab">{machines.length} more</span>
-          {renting && <span className="ptab add">+</span>}
+          {renting && <span className="ptab add">+ Rent</span>}
         </div>
       </div>
       <AnimatePresence>

@@ -4,6 +4,7 @@ import type { Asset } from "../api/calcifer"
 import { useConnection } from "../app/Connection"
 import { useTo } from "../app/project"
 import { Icon } from "../ui/Icon"
+import { say } from "../ui/notes"
 import type { CanvasStore } from "./CanvasStore"
 import { type Candidate, type Comparison, candidates, comparisonQuery, endOf, nominalFrame, readComparison, resolvePins, stepTime } from "./compare"
 import { useComparisonPlayback } from "./comparePlayback"
@@ -20,8 +21,9 @@ export function CompareButton({ asset, number }: { asset: Asset; number: number 
   const version = asset.prefixes?.find((take) => take.number === number)
   const file = version?.main
   if (!version?.id || !file?.path || file.absent || !["image", "video"].includes(file.field)) return null
+  const others = candidates([asset])
+  if (others.length < 2) return null
   const open = () => {
-    const others = candidates([asset])
     const guide = others.find((take) => take.id === version.id)
     if (!guide) return
     const playback = file.field === "video" ? store.playbackOf(asset.name, file.fps ?? 24) : null
@@ -63,7 +65,7 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
   const [center, setCenter] = useState("50% 50%")
   const [measured, setMeasured] = useState<Record<string, number>>({})
   const [audio, setAudio] = useState<string | null>(() => playerMuted.get() ? "" : null)
-  const [link, setLink] = useState(false)
+  const [copiedLink, setCopiedLink] = useState(false)
   const playback = useComparisonPlayback(initial?.at ?? 0)
   const { time, seek, playing, videos } = playback
   useLayoutEffect(() => {
@@ -108,7 +110,7 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
     if (!next.some((take) => take.id === single)) setSingle("")
     if (audio && !next.some((take) => take.id === audio)) setAudio(null)
     setMeasured((was) => Object.fromEntries(next.filter((t) => was[t.id]).map((t) => [t.id, was[t.id]])))
-    setLink(false)
+    setCopiedLink(false)
   }
   const target = (event: PointerEvent<HTMLDivElement>) => {
     if (zoom === 1) return
@@ -147,15 +149,19 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
         </select>
         <button type="button" className="tb" onClick={() => {
           seek(time)
-          setLink(!link)
-        }}>{link ? "Hide link" : "Get link"}</button>
+          const url = `${location.origin}${to()}?${comparisonQuery({ pins, times: initial.times, at: time })}`
+          void navigator.clipboard?.writeText(url).then(
+            () => {
+              setCopiedLink(true)
+              setTimeout(() => setCopiedLink(false), 1600)
+            },
+            () => say(url),
+          )
+        }}>{copiedLink ? "Copied" : "Copy link"}</button>
       </>}
       <button type="button" className="tb compare-close" aria-label="Close comparison" onClick={finish}>Done<Icon name="close" /></button>
     </div>
     {!takes || !initial ? <p role="alert">This comparison needs the original local takes. One is missing or the link is invalid.</p> : <>
-      {link && <input readOnly aria-label="Comparison link"
-        value={`${location.origin}${to()}?${comparisonQuery({ pins, times: initial.times, at: time })}`}
-        onFocus={(e) => e.target.select()} onClick={(e) => e.currentTarget.select()} />}
       <div className="compare-stage">
         {takes.map((take, index) => {
           const file = take.file
@@ -180,8 +186,8 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
             <div className="compare-facts">
               {file.width && file.height && <span>{file.width} × {file.height}</span>}
               {file.fps && <span>{Number(file.fps.toFixed(3))} fps</span>}
-              {end && <span>{end.toFixed(3)} s</span>}
-              {frame !== undefined && <span>Nominal frame {frame}</span>}
+              {end && <span>{end.toFixed(2)} s</span>}
+              {frame !== undefined && <span>Frame {frame}</span>}
               {take.elapsed && <span>Made in {(take.elapsed / 1000).toFixed(1)} s</span>}
             </div>
           </figure>
@@ -190,22 +196,22 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
       {zoom > 1 && <span>Click or drag on a picture to move the zoom on every take.</span>}
       {playback.error && <span role="alert">{playback.error}</span>}
       {videoTakes.length > 0 && <div className="compare-bar">
-        <button type="button" className="tb primary" disabled={!ready} onClick={() => { setLink(false); playback.toggle(common) }}>{playing ? "Pause" : "Play"}</button>
+        <button type="button" className="tb primary" disabled={!ready} onClick={() => { setCopiedLink(false); playback.toggle(common) }}>{playing ? "Pause" : "Play"}</button>
         {fps && <>
           <button type="button" className="tb" aria-label="Previous frame" disabled={!ready || time <= 0} onClick={() => seek(stepTime(time, fps, -1))}>−1</button>
           <button type="button" className="tb" aria-label="Next frame" disabled={!ready || stepTime(time, fps, 1) >= longest} onClick={() => seek(stepTime(time, fps, 1))}>+1</button>
         </>}
-        <output aria-label="Source time">{time.toFixed(3)} s</output>
+        <output aria-label="Time">{time.toFixed(2)} s</output>
         <input aria-label="Shared playhead" type="range" min={0} max={Math.max(longest, time)} step="any" value={time} disabled={!ready}
           onChange={(event) => seek(Number(event.target.value))} />
-        <span>Loop 0–{common.toFixed(3)} s</span>
+        <span>Loop {common.toFixed(2)} s</span>
         <label>Audio <select aria-label="Audio" value={audible} onChange={(event) => setAudio(event.target.value)}>
           <option value="">Muted</option>
           {videoTakes.map((take) => <option value={take.id} key={take.id}>{take.label}</option>)}
         </select></label>
       </div>}
       {initial.times.length > 0 && <div className="compare-bar compare-marks">
-        Source times
+        Marks
         {initial.times.map((at, i) => <button type="button" className="tb" key={i} aria-pressed={time === at} onClick={() => seek(at)}>{at} s</button>)}
       </div>}
     </>}

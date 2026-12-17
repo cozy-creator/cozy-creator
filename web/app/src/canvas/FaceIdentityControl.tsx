@@ -13,6 +13,7 @@ import {
   FACE_IDENTITY_LABELS,
   FACE_IDENTITY_MODES,
   FACE_IDENTITY_TOOLTIPS,
+  FACE_IDENTITY_UI_ENABLED,
   faceIdentityWriteValue,
   faceRefKey,
   isMatchFacesOn,
@@ -47,7 +48,7 @@ export function FaceIdentityControl({ name, view }: { name: string; view: NodeRe
     () => setPickerOpen(false),
   )
 
-  if (!view.asset?.tool) return null
+  if (!FACE_IDENTITY_UI_ENABLED || !view.asset?.tool) return null
   const tool = isAutoTool(view.asset.tool) ? autoToolForKind(view.asset.kind) : tools.get(view.asset.tool)
   const fields = fieldsOf(view.asset, tools)
   const values = valuesOf(view)

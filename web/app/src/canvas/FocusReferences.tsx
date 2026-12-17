@@ -28,6 +28,10 @@ const FocusReferenceRow = memo(function FocusReferenceRow({ item }: { item: Focu
   else if (item.making) titleParts.push("Generating")
   if (item.clickable) titleParts.push("Click to inspect in Focus")
 
+  const hasThumb = Boolean(item.sha256 && (item.kind === "image" || item.kind === "video" || item.kind === "audio"))
+  const showKindBadge = !hasThumb
+  const hasAnyBadge = Boolean(item.roleLabel || showKindBadge || item.making || item.missing || (!item.missing && item.unused))
+
   const content = (
     <>
       <span className={`focus-ref-thumb ${item.making ? "is-making" : ""} ${item.missing ? "is-missing" : ""}`} aria-hidden="true">
@@ -49,17 +53,19 @@ const FocusReferenceRow = memo(function FocusReferenceRow({ item }: { item: Focu
       <span className="focus-ref-meta">
         <span className="focus-ref-name">{item.displayName}</span>
         {item.snippet && <span className="focus-ref-snippet">{item.snippet}</span>}
-        <span className="focus-ref-badges">
-          {item.roleLabel && (
-            <span className={`focus-ref-badge role ${item.role === "slot" ? "is-slot" : ""}`}>
-              {item.roleLabel}
-            </span>
-          )}
-          <span className="focus-ref-badge kind">{item.kindLabel}</span>
-          {item.making && <span className="focus-ref-badge state making">Making</span>}
-          {item.missing && <span className="focus-ref-badge state missing">Missing</span>}
-          {!item.missing && item.unused && <span className="focus-ref-badge state unused">Unused</span>}
-        </span>
+        {hasAnyBadge && (
+          <span className="focus-ref-badges">
+            {item.roleLabel && (
+              <span className={`focus-ref-badge role ${item.role === "slot" ? "is-slot" : ""}`}>
+                {item.roleLabel}
+              </span>
+            )}
+            {showKindBadge && <span className="focus-ref-badge kind">{item.kindLabel}</span>}
+            {item.making && <span className="focus-ref-badge state making">Making</span>}
+            {item.missing && <span className="focus-ref-badge state missing">Missing</span>}
+            {!item.missing && item.unused && <span className="focus-ref-badge state unused">Unused</span>}
+          </span>
+        )}
       </span>
     </>
   )
@@ -107,7 +113,7 @@ export function FocusReferences({ refs }: { refs: FocusReferenceItem[] }) {
     >
       <div className="focus-references-head">
         <span className="focus-references-title">References</span>
-        <span className="focus-references-count">{refs.length}</span>
+        {refs.length > 1 && <span className="focus-references-count">{refs.length}</span>}
       </div>
       <ul className="focus-references-list">
         {refs.map((item) => (

@@ -1036,7 +1036,7 @@
 .focus-card > .image-controls:has(.tool-switcher-menu),
 .focus-card > .image-controls:has(.auto-route-drawer),
 .focus-card > .image-controls:has(.face-id-picker) {
-  z-index: 12;
+  z-index: 30;
 }
 .focus-card .image-tool {
   position: relative;
@@ -1104,24 +1104,28 @@
   left: 0;
   width: max(100%, 300px);
   max-width: min(440px, 92vw);
-  max-height: min(55vh, 380px);
+  max-height: min(50vh, 356px);
   padding: 6px;
+  scroll-padding-block: 6px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   border: 1px solid var(--line2);
   border-radius: var(--round2);
   background: var(--float);
-  box-shadow: 0 10px 32px var(--shadow);
-  z-index: 12;
+  box-shadow: 0 12px 36px var(--shadow);
+  z-index: 30;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 .tool-switcher-group-top {
+  flex: none;
   padding-bottom: 6px;
   margin-bottom: 4px;
   border-bottom: 1px solid var(--line);
 }
 .image-tool .tool-switcher-option {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1190,6 +1194,29 @@
   align-items: center;
   width: 100%;
   margin-top: 6px;
+}
+.auto-route-pill-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+}
+.auto-route-pin-inline {
+  flex: none;
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--float);
+  color: var(--ink);
+  font: 600 12.5px / 1.2 var(--sans);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+.auto-route-pin-inline:hover {
+  border-color: var(--ember);
+  background: var(--tint);
 }
 .auto-route-pill {
   display: inline-flex;

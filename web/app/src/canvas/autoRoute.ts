@@ -7,7 +7,7 @@ export const AUTO_TOOL_LABEL = "Auto"
 /** Subtitle shown under the Auto option in the model selector dropdown. */
 export const AUTO_TOOL_HINT = "Picks best model, checkpoint, LoRAs & prompt"
 /** Tooltip shown on the active Auto chip in the Focus tool bar. */
-export const AUTO_TOOL_TOOLTIP = "Auto (Qwen4-35B) — picks best model, checkpoint, LoRAs & prompt"
+export const AUTO_TOOL_TOOLTIP = "Auto — picks best model, checkpoint, LoRAs & prompt"
 
 export const PRIMARY_MODEL_SLOTS = [
   "checkpoint",
@@ -183,10 +183,15 @@ function findTool(toolId: string, tools?: Map<string, Tool> | ReadonlyArray<Tool
   return tools.find((candidate) => canonicalToolId(candidate.id) === target)
 }
 
+const GENERIC_DISPLAY_LABELS = new Set(["image", "video", "audio", "shot", "generate"])
+
 function formatToolDisplayName(tool: Tool): string {
   if (isAutoTool(tool.id)) return AUTO_TOOL_LABEL
   const namesPackage = Boolean(tool.package_title) && tool.label.toLowerCase().includes(tool.package_title.toLowerCase())
-  return namesPackage || !tool.package_title ? tool.label : `${tool.package_title} · ${tool.label}`
+  if (namesPackage || !tool.package_title) return tool.label
+  const lower = tool.label.trim().toLowerCase()
+  if (!lower || lower === tool.makes.toLowerCase() || GENERIC_DISPLAY_LABELS.has(lower)) return tool.package_title
+  return `${tool.package_title} · ${tool.label}`
 }
 
 /** Formats a routed concrete tool ID using installed `tools` metadata when available. */

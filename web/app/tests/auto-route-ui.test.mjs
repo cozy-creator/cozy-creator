@@ -362,10 +362,10 @@ test("formatAutoRouteSummary formats default checkpoint, custom checkpoint, and 
     },
     allTools,
   )
-  assert.equal(customOneLora.toolLabel, "SDXL · Image")
+  assert.equal(customOneLora.toolLabel, "SDXL")
   assert.equal(customOneLora.checkpointShort, "nova-anime-xl")
   assert.equal(customOneLora.loraCount, 1)
-  assert.equal(customOneLora.text, "Auto chose: SDXL · Image · nova-anime-xl · +1 LoRA")
+  assert.equal(customOneLora.text, "Auto chose: SDXL · nova-anime-xl · +1 LoRA")
 
   const defaultTwoLoras = formatAutoRouteSummary(
     {
@@ -775,7 +775,7 @@ test("CanvasStore.pinAutoSetup migrates Original prompt on versioned nodes, prun
     store.tools.get(),
   )
 
-  // First test refusal: must NOT toast "Pinned SDXL · Image setup"
+  // First test refusal: must NOT toast "Pinned SDXL setup"
   shouldReject = true
   store.pinAutoSetup("scene_1", patch)
   await outbox.wait()
@@ -817,7 +817,7 @@ test("CanvasStore.pinAutoSetup migrates Original prompt on versioned nodes, prun
   })
   assert.equal(sentFieldsOf(view), undefined)
   assert.ok(
-    saidNotes.some((n) => n.text === "Pinned SDXL · Image setup"),
+    saidNotes.some((n) => n.text === "Pinned SDXL setup"),
     "confirmed pinAutoSetup emits success toast after server ack",
   )
 })
@@ -927,7 +927,8 @@ test("CanvasStore.setTool migrates Original prompt, initializes startingFields, 
 })
 
 test("AUTO_TOOL_TOOLTIP and src/canvas/ case-safety invariants hold", () => {
-  assert.ok(AUTO_TOOL_TOOLTIP.includes("Auto (Qwen4-35B)"), "AUTO_TOOL_TOOLTIP includes Auto (Qwen4-35B)")
+  assert.ok(AUTO_TOOL_TOOLTIP.startsWith("Auto"), "AUTO_TOOL_TOOLTIP starts with Auto")
+  assert.equal(AUTO_TOOL_TOOLTIP.includes("Qwen4-35B"), false, "AUTO_TOOL_TOOLTIP omits internal Qwen4-35B codename")
 
   // Case-safety check across web/app/src/canvas/ (macOS/Windows build.sh collision guard)
   const canvasFiles = fs.readdirSync(path.join(srcDir, "canvas"))

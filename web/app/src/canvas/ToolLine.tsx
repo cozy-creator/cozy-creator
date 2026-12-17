@@ -151,7 +151,7 @@ function ModelsButton({ name, open, onToggle }: { name: string; open: boolean; o
   if (isAutoTool(view?.asset?.tool)) return null
   const tool = tools.get(view?.asset?.tool ?? "")
   if (!slotsOf(tool).length) return null
-  const count = activeModelRows(store, name, view, tool).filter((row) => !row.ruled).length
+  const count = activeModelRows(store, name, view, tool).length
   return (
     <button
       type="button"

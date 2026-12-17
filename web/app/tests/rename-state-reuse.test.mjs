@@ -138,11 +138,10 @@ test("rename image_3 -> person_1 then drop new image_3 while rename is in flight
     wholeBegan: b0,
   })
 
-  // Give image_3 extra live UI state: an unsaved draft, an in-flight estimate, open menu/viewing, and a live run.
+  // Give image_3 extra live UI state: an unsaved draft, an in-flight estimate, open menu, and a live run.
   store.setDraft("image_3", "instructions", "a tall samurai portrait in rain, cinematic")
   const estPromise = store.estimate("image_3")
   store.menu.set({ name: "image_3", x: 10, y: 20 })
-  store.viewing.set("image_3")
 
   // 1. Rename image_3 -> person_1 (leave POST rename in flight!).
   store.openName("image_3")
@@ -153,7 +152,6 @@ test("rename image_3 -> person_1 then drop new image_3 while rename is in flight
   assert.equal(store.get("person_1")?.asset?.name, "person_1")
   assert.equal(store.valueOf("person_1", "instructions"), "a tall samurai portrait in rain, cinematic")
   assert.equal(store.menu.get()?.name, "person_1")
-  assert.equal(store.viewing.get(), "person_1")
 
   // 2. Immediately drop a new Image tool while rename is STILL in flight: default name is `image_3`!
   const blankAsset = makeAsset("", { fields: { node_kind: "image" } })

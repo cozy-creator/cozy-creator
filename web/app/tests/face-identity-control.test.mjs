@@ -11,6 +11,7 @@ const {
   FACE_IDENTITY_MODES,
   FACE_IDENTITY_OFF_TOOLTIP,
   FACE_IDENTITY_REFINE_TOOLTIP,
+  FACE_IDENTITY_UI_ENABLED,
   activeFaceReferences,
   buildFaceRefTogglePatch,
   computeAnchoredMenuPlacement,
@@ -843,31 +844,26 @@ test("controls.OWN preserves face_identity across image model switches and preve
   assert.equal(swapped.row.fields.face_identity, "lock", "swap must preserve saved face_identity")
 })
 
-test("palette groups face-identity/refine_faces and face-identity/swap_face cleanly under Image", () => {
-  assert.equal(operationOf(refineFacesTool), "image")
-  assert.equal(operationOf(swapFaceTool), "image")
+test("palette hides face-identity/refine_faces and face-identity/swap_face behind FACE_IDENTITY_UI_ENABLED while keeping labels intact", () => {
+  assert.equal(FACE_IDENTITY_UI_ENABLED, false)
   assert.equal(modelLabel(refineFacesTool), "Refine faces")
   assert.equal(modelLabel(swapFaceTool), "Swap face")
+
+  assert.equal(operationOf(refineFacesTool), null)
+  assert.equal(operationOf(swapFaceTool), null)
 
   const entries = paletteEntries([fluxTool, qwenImageTool, birefnetTool, refineFacesTool, swapFaceTool, upscaleTool])
   const imageEntry = entries.find((entry) => entry.key === "image")
   assert.ok(imageEntry, "Image palette group exists")
 
   const ids = imageEntry.variants.map((t) => t.id)
-  assert.ok(ids.includes("face-identity/refine_faces"), "Refine faces appears under Image")
-  assert.ok(ids.includes("face-identity/swap_face"), "Swap face appears under Image")
-  assert.equal(imageEntry.labels.get("face-identity/refine_faces"), "Refine faces")
-  assert.equal(imageEntry.labels.get("face-identity/swap_face"), "Swap face")
+  assert.equal(ids.includes("face-identity/refine_faces"), false, "Refine faces hidden until face weights publish")
+  assert.equal(ids.includes("face-identity/swap_face"), false, "Swap face hidden until face weights publish")
 
-  // Post-processing tools sort cleanly after image generators.
-  assert.ok(ids.indexOf("flux-2/image") < ids.indexOf("face-identity/refine_faces"))
-  assert.ok(ids.indexOf("qwen-image-2/image") < ids.indexOf("face-identity/swap_face"))
-
-  // Both standalone tools attach cleanly to image nodes.
   const imageAsset = { name: "photo_1", kind: "image" }
   const videoAsset = { name: "clip_1", kind: "video" }
-  assert.equal(toolFitsNode(refineFacesTool, imageAsset), true)
-  assert.equal(toolFitsNode(swapFaceTool, imageAsset), true)
+  assert.equal(toolFitsNode(refineFacesTool, imageAsset), false)
+  assert.equal(toolFitsNode(swapFaceTool, imageAsset), false)
   assert.equal(toolFitsNode(refineFacesTool, videoAsset), false)
   assert.equal(toolFitsNode(swapFaceTool, videoAsset), false)
 })

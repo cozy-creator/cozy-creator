@@ -11,8 +11,8 @@ import { insertAtCaret } from "./triggers"
 import "./ModelConfig.css"
 
 type Entry = Record<string, unknown>
-/** A LoRA's place: `models[slot].lora[index]`, or the box's own `lora[index]` when `slot` is null. `ruled`: its tool's rule chose it. */
-type Row = { ref: string; slot: string; lora: boolean; strength: unknown; at?: { slot: string | null; index: number }; ruled?: boolean }
+/** A LoRA's place: `models[slot].lora[index]`, or the box's own `lora[index]` when `slot` is null. */
+type Row = { ref: string; slot: string; lora: boolean; strength: unknown; at?: { slot: string | null; index: number } }
 const entryOf = (value: unknown): Entry => value && typeof value === "object" && !Array.isArray(value) ? value as Entry : {}
 const entries = (value: unknown): Entry[] => Array.isArray(value) ? value.map(entryOf) : []
 const isDefault = (ref: string, declared?: string | null) => ref === declared || (!ref.includes("@") && ref === declared?.split("@")[0])
@@ -24,8 +24,8 @@ function rowsOf(value: unknown, slot: string, declared: PickerSlot | undefined):
   return [...primary, ...entries(held.lora).flatMap((adapter, index) => typeof adapter.ref === "string" ? [{ ref: adapter.ref, slot, lora: true, strength: adapter.strength, at: { slot, index } }] : [])]
 }
 
-/** All effective model and LoRA override rows for a box. */
-export function activeModelRows(store: CanvasStore, name: string, view: NodeRecord | undefined, tool: Tool | undefined): Row[] {
+/** All explicit user-configured model and LoRA override rows for a box. */
+export function activeModelRows(store: CanvasStore, name: string, _view: NodeRecord | undefined, tool: Tool | undefined): Row[] {
   const slots = slotsOf(tool)
   const models = entryOf(store.valueOf(name, "models"))
   const chosen = new Set(slots.map((slot) => slot.slot))
@@ -36,13 +36,6 @@ export function activeModelRows(store: CanvasStore, name: string, view: NodeReco
   entries(store.valueOf(name, "lora")).forEach((held, index) => {
     if (typeof held.ref === "string") rows.push({ ref: held.ref, slot: slots[0]?.slot ?? "model", lora: true, strength: held.strength, at: { slot: null, index } })
   })
-  // A LoRA its tool's rule chose (cl-1281), at its release's strength.
-  for (const held of view?.asset?.chosen ?? []) {
-    if (slots.find((slot) => slot.slot === held.slot)?.kind !== "lora") continue
-    const shown = rows.find((row) => !row.at && row.slot === held.slot && row.ref === held.model)
-    if (shown) Object.assign(shown, { lora: true, ruled: true })
-    else rows.push({ ref: held.model, slot: held.slot, lora: true, strength: undefined, ruled: true })
-  }
   return rows
 }
 
@@ -63,21 +56,12 @@ export function ModelConfig({ name }: { name: string }) {
   }
   return <div className="active-models" aria-label="Active models and LoRAs">{[false, true].map((lora) => {
     const group = rows.filter((row) => row.lora === lora)
-    return group.length ? <section key={String(lora)}><h4>{lora ? "LoRAs:" : "Models:"}</h4><ul>{group.map((row, index) => <li key={`${row.slot}:${row.ref}:${index}`} className={row.at || row.ruled ? "active-lora" : undefined}>
+    return group.length ? <section key={String(lora)}><h4>{lora ? "LoRAs:" : "Models:"}</h4><ul>{group.map((row, index) => <li key={`${row.slot}:${row.ref}:${index}`} className={row.at ? "active-lora" : undefined}>
       <span className="active-model-name" title={row.ref}>{modelChoiceLabel(row.ref)}</span>
       {row.at && <Strength name={modelChoiceLabel(row.ref)} reference={row.ref} value={row.strength} onChange={(strength) => setStrength(row.at!, strength)} />}
-      {row.ruled && <ReleaseStrength reference={row.ref} />}
       {lora && <Triggers box={name} reference={row.ref} />}
     </li>)}</ul></section> : null
   })}</div>
-}
-
-/** A LoRA a tool's rule chose runs at its release's strength, which nothing in a request sets (cl-1281): said, not a control. */
-function ReleaseStrength({ reference }: { reference: string }) {
-  const { client } = useConnection()
-  const id = reference.split("@")[0]
-  const { data } = useQuery({ queryKey: ["model", id], queryFn: ({ signal }) => client.model(id, signal), staleTime: 60_000, retry: false })
-  return <span className="active-lora-strength muted">Strength {data?.strength ?? 1} (default)</span>
 }
 
 /** A LoRA's strength: a slider from 0 to 2, its number (exact, or beyond 2), and the LoRA's recommended strength back. */

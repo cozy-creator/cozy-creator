@@ -4782,45 +4782,6 @@ p.warn.slow {
   visibility: visible;
 }
 
-/* A file looked at large: the one thing over the canvas. */
-.viewer {
-  position: fixed;
-  inset: 0;
-  z-index: 100;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: #000000eb;
-  animation: fade-in 100ms ease-out;
-}
-.viewer-file {
-  width: min(100vw - 48px, (100vh - 48px) * var(--aspect));
-  aspect-ratio: var(--aspect);
-  background: #000;
-  border-radius: 0;
-}
-.viewer .stop {
-  display: none;
-}
-.viewer .play {
-  left: calc(50% - 32px);
-  bottom: calc(50% - 32px);
-  width: 64px;
-  height: 64px;
-}
-.viewer-close {
-  position: fixed;
-  top: 12px;
-  right: 12px;
-  width: 36px;
-  height: 36px;
-  color: #fff;
-}
-.viewer-close .icon {
-  width: 22px;
-  height: 22px;
-}
-
 /* What can't be read says so where its boxes would be. */
 .unread {
   position: absolute;

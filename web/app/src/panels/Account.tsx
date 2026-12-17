@@ -7,11 +7,10 @@ import { Navigate } from "react-router-dom"
 import { useConnection } from "../app/Connection"
 import { useReloadHold } from "../app/reload"
 import { useTo } from "../app/Shell"
-import type { Account as Who, Code, OrgClaim, Settings as SettingsDocument } from "../api/calcifer"
+import type { Account as Who, Code, OrgClaim } from "../api/calcifer"
 import { Copyable } from "../ui/Copyable"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
-import { ShowNsfw, useShowNsfw } from "../ui/Tags"
 import { theme } from "../ui/theme"
 import { Confirm, Failure, KV, Section, useAsk, useNow } from "./common"
 import { DrawerFrame } from "./Drawer"
@@ -195,44 +194,7 @@ function SignOut({ who, onDone }: { who: Who; onDone: () => void }) {
   )
 }
 
-function Settings() {
-  const { client, queries } = useConnection()
-  const [showNsfw, setShowNsfw] = useShowNsfw()
-  const ask = useAsk()
-  const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: ({ signal }) => client.settings(signal) })
-  // Shown at once, then confirmed: a refusal puts it back.
-  const change = (next: SettingsDocument) => {
-    const before = settings
-    queries.setQueryData(["settings"], next)
-    void ask.run(async () => {
-      try {
-        queries.setQueryData(["settings"], await client.changeSettings(next))
-      } catch (failure) {
-        queries.setQueryData(["settings"], before)
-        throw failure
-      }
-    })
-  }
-  return (
-    <Section title="Settings">
-      <ShowNsfw shown={showNsfw} onChange={setShowNsfw} />
-      <p className="muted">This applies to every model and LoRA list in Cozy.</p>
-      <label className="row center">
-        <input
-          type="checkbox"
-          checked={settings?.send_performance_data ?? true}
-          disabled={!settings}
-          onChange={(event) => settings && change({ ...settings, send_performance_data: event.target.checked })}
-        />
-        Send anonymous performance data
-      </label>
-      <p className="muted">Cozy sends each run's package, models, versions, GPU, size, timings and errors, under a random install ID. It never sends your prompts, images, names or account.</p>
-      <Failure error={ask.error} lead="Couldn't save the setting" />
-    </Section>
-  )
-}
-
-/** Who, credit, sign in, sign out, orgs and local settings. Absent entirely on a channel connection: a link can point the page at a fake pod, so no secret is entered there. */
+/** Who, credit, sign in, sign out, and orgs. Absent entirely on a channel connection: a link can point the page at a fake pod, so no secret is entered there. */
 export function Account() {
   const { client } = useConnection()
   const to = useTo()
@@ -257,7 +219,6 @@ export function Account() {
   const signedIn = who?.logged_in && who.account
   return (
     <DrawerFrame title="Account">
-      <Settings />
       <Failure error={error} lead="Couldn't get your account from the Hub" />
       {who && !who.logged_in && <SignIn keyRefused={Boolean(who.key_refused)} onSignedIn={changed} />}
       {who?.logged_in && !who.account && <NameAccount onNamed={changed} />}
