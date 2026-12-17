@@ -124,6 +124,13 @@ impl Link {
         Self { machine: self.machine.with_private(scope) }
     }
 
+    pub(crate) fn with_project_scope(
+        &self,
+        scope: Option<crate::project::vault::ProjectWorkerScope>,
+    ) -> Self {
+        Self { machine: self.machine.with_project_scope(scope) }
+    }
+
     pub(crate) fn worker(&self) -> String {
         self.machine.identity()
     }
@@ -301,6 +308,11 @@ impl Link {
         frame: &v1::StatusFrame,
     ) -> Result<bool, LinkError> {
         Ok(self.machine.unlock_rental_from_frame(frame).await?)
+    }
+
+    /// Locks a remote worker vault scope (`POST /v1/vault-scopes/{scope}/lock`).
+    pub(crate) async fn lock_vault_scope(&self, scope: &str) -> Result<(), LinkError> {
+        Ok(self.machine.lock_vault_scope(scope).await?)
     }
 
     /// Launches a detached sandboxed `.wasm` workflow (`WORKFLOWS_V1`).

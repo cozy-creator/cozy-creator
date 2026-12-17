@@ -760,3 +760,141 @@ async fn adopt_live_never_reaps_live_supervisor_or_out_of_bounds_socket_and_deta
     assert!(detached_mount.try_unmount().is_err(), "DetachedMount::try_unmount must refuse");
     assert!(detached_mount.end().is_err(), "DetachedMount::end must refuse");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lock_fans_out_remote_project_scope_lock_and_clears_ram_scope() {
+    use ed25519_dalek::SigningKey;
+    use sha2::{Digest as _, Sha256};
+
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "remote-lock-fanout", "secret-pass-remote-1");
+
+    // Unlocked encrypted project derives a deterministic RAM-only ProjectWorkerScope.
+    let scope = worker_scope_for_project(&vault.root)
+        .expect("unlocked encrypted project must derive ProjectWorkerScope");
+    assert!(scope.scope_id.starts_with("project:"));
+    assert!(worker_scope_for_project(temp.path()).is_none());
+
+    // Boot a real sealed-vault Engine HTTP server and register both it AND an unreachable peer.
+    let key_path = temp.path().join("remote-key.pem");
+    let signing_key = SigningKey::from_bytes(&[0x55u8; 32]);
+    crate::machines::write_key(&key_path, &signing_key).unwrap();
+
+    let server_dir = tempfile::tempdir().unwrap();
+    let server = engine::in_process::SealedVaultWorkerServer::start(
+        server_dir.path(),
+        vec![signing_key.verifying_key().to_bytes()],
+    )
+    .await
+    .expect("start real sealed-vault Engine HTTP server");
+
+    let live_endpoint = crate::store::Endpoint {
+        address: server.address().to_owned(),
+        addresses: vec![],
+        pin: server.cert_pin(),
+        worker_id: api::ids::Digest::from_bytes(server.cert_pin()).to_string(),
+    };
+    api.calcifer
+        .store()
+        .put_machine(&crate::store::MachineRow {
+            name: "rental-live".into(),
+            kind: api::calcifer::MachineKind::Rental,
+            hub: String::new(),
+            rental_id: Some("r-live-1".into()),
+            endpoint: Some(live_endpoint),
+            key: key_path.clone(),
+            state: api::calcifer::MachineState::Ready,
+            served: true,
+            reason: None,
+            tier: None,
+        })
+        .unwrap();
+
+    // Also register a closed-port unreachable remote machine so fan-out proves it never blocks local lock.
+    let closed_addr = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().to_string()
+    };
+    api.calcifer
+        .store()
+        .put_machine(&crate::store::MachineRow {
+            name: "rental-offline".into(),
+            kind: api::calcifer::MachineKind::Rental,
+            hub: String::new(),
+            rental_id: Some("r-offline-1".into()),
+            endpoint: Some(crate::store::Endpoint {
+                address: closed_addr,
+                addresses: vec![],
+                pin: [0x99u8; 32],
+                worker_id: "offline-worker".into(),
+            }),
+            key: key_path,
+            state: api::calcifer::MachineState::Ready,
+            served: true,
+            reason: None,
+            tier: None,
+        })
+        .unwrap();
+
+    // Exercise private_io::existing_run_link -> Link::with_project_scope(Some(scope)) -> auto-unlock!
+    let base_link = api.calcifer.link("rental-live").unwrap().expect("live remote link");
+    let scoped_link = crate::private_io::existing_run_link(&vault.id, &vault.root, "rental-live", &base_link)
+        .await
+        .expect("encrypted project remote link should attach Cozy-Project-Scope");
+
+    let payload = b"CANARY_REMOTE_LOCK_FANOUT_BYTES_4242";
+    let digest = api::ids::Digest::from_bytes(Sha256::digest(payload).into());
+    // Calling held() through the scoped link triggers auto-unlock of `project:<opaque_id>` on 423!
+    assert_eq!(
+        scoped_link.held(&digest, payload.len() as u64).await.expect("scoped held should auto-unlock"),
+        0
+    );
+
+    // Upload an object inside the unlocked scope via Machine client.
+    let machine = crate::machine_client::Machine::new(
+        server.address(),
+        server.cert_pin(),
+        crate::machine_client::Auth::Key {
+            key: Arc::new(signing_key),
+            pin: server.cert_pin(),
+            legacy_rental_worker: None,
+        },
+    )
+    .unwrap();
+    machine
+        .with_project_scope(Some(scope.clone()))
+        .put_object(&digest.to_string(), bytes::Bytes::from_static(payload))
+        .await
+        .expect("put_object in unlocked project scope");
+
+    // Lock the project locally -> must drop ProjectSecret from RAM AND fan-out lock to `rental-live`!
+    let mut lock_ask = VaultAsk {
+        action: "lock".into(),
+        passphrase: None,
+        recovery_secret: None,
+        idle_timeout_s: None,
+        max_duration_s: None,
+    };
+    let changed = tokio::task::block_in_place(|| operate(&api, &vault.root, &mut lock_ask, &mut Progress::quiet()))
+        .expect("local lock must succeed even when one remote machine is offline");
+    assert_eq!(changed.vault.state, "locked");
+    assert!(
+        worker_scope_for_project(&vault.root).is_none(),
+        "locked project must return None from worker_scope_for_project"
+    );
+
+    // Verify `rental-live` actually locked `scope.scope_id`: a header-only handle gets 423 project_locked!
+    let err = machine
+        .with_project_scope_id(&scope.scope_id)
+        .get_object(&digest.to_string())
+        .await
+        .expect_err("remote worker scope must be locked after local cozy project lock");
+    match err {
+        crate::machine_client::Error::Refused { status: 423, error } => {
+            assert_eq!(error.code, "project_locked");
+        }
+        other => panic!("expected 423 project_locked after local lock fan-out, got {other:?}"),
+    }
+}

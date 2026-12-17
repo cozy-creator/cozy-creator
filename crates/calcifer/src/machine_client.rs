@@ -209,6 +209,26 @@ pub(crate) fn load_device_kem(
     }
 }
 
+/// Remote `Cozy-Project-Scope` binding on a [`Machine`] handle.
+#[derive(Clone)]
+enum RemoteProjectScope {
+    /// Header-only scope ID without key material in RAM (e.g., when a project is locked locally).
+    /// Attaches `Cozy-Project-Scope` but NEVER auto-unlocks `423 project_locked`.
+    HeaderOnly(String),
+    /// Unlocked RAM-only scope derived from `ProjectSecret`. Attaches `Cozy-Project-Scope` and
+    /// auto-unlocks `423 project_locked` with `client_key_only: true` once per request.
+    Unlocked(crate::project::vault::ProjectWorkerScope),
+}
+
+impl RemoteProjectScope {
+    fn scope_id(&self) -> &str {
+        match self {
+            Self::HeaderOnly(id) => id.as_str(),
+            Self::Unlocked(scope) => scope.scope_id.as_str(),
+        }
+    }
+}
+
 /// One machine, reached at `address` (`host:port`) — or across multiple candidate peer addresses
 /// (LAN, Tailscale/CGNAT, public) — through its pinned leaf.
 #[derive(Clone)]
@@ -220,7 +240,7 @@ pub(crate) struct Machine {
     control: reqwest::Client,
     private: Option<crate::private_io::Scope>,
     kem: Option<Arc<project_vault::wrap::MlKem1024Keypair>>,
-    project_scope: Option<String>,
+    project_scope: Option<RemoteProjectScope>,
 }
 
 /// What a ranged `GET` of an output answered: the revision, the output's whole length, the
@@ -303,8 +323,22 @@ impl Machine {
         Self { kem: Some(kem), ..self.clone() }
     }
 
-    pub(crate) fn with_project_scope(&self, scope: impl Into<String>) -> Self {
-        Self { project_scope: Some(scope.into()), ..self.clone() }
+    pub(crate) fn with_project_scope(
+        &self,
+        scope: Option<crate::project::vault::ProjectWorkerScope>,
+    ) -> Self {
+        Self {
+            project_scope: scope.map(RemoteProjectScope::Unlocked),
+            ..self.clone()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_project_scope_id(&self, scope: impl Into<String>) -> Self {
+        Self {
+            project_scope: Some(RemoteProjectScope::HeaderOnly(scope.into())),
+            ..self.clone()
+        }
     }
 
     /// Which worker this is: its address and certificate pin.
@@ -355,13 +389,20 @@ impl Machine {
     /// with a freshly minted capability on the target machine's observed clock. If refused with
     /// `423 machine_locked` (default rental scope locked after worker restart), unwraps the
     /// ML-KEM-1024 wrapped slot using this device's KEM keypair, calls `POST /v1/unlock`, and
-    /// retries once seamlessly. (`423 project_locked` is NEVER auto-unlocked by a device key.)
+    /// retries once seamlessly. If refused with `423 project_locked` (or bodyless `HEAD` `423`)
+    /// AND this handle carries an unlocked RAM-only `ProjectWorkerScope`, automatically calls
+    /// `POST /v1/vault-scopes/{scope_id}/unlock` with `client_key_only: true` and retries once.
+    /// When no `ProjectWorkerScope` is active (local project locked), `423 project_locked` is
+    /// NEVER auto-unlocked and is surfaced cleanly.
     async fn send(&self, build: impl Fn() -> RequestBuilder) -> Result<Response, Error> {
         self.ensure_rental_audience().await;
-        match send_with_pin(self.pin, build()).await {
+        let first = match send_with_pin(self.pin, build()).await {
             Err(Error::Refused { status: 401, error }) if error.code == "capability_expired" => {
                 send_with_pin(self.pin, build()).await
             }
+            other => other,
+        };
+        match first {
             Err(Error::Refused { status: 423, error }) if error.code == "machine_locked" => {
                 if self.try_auto_unlock_rental(&error).await? {
                     send_with_pin(self.pin, build()).await
@@ -369,8 +410,53 @@ impl Machine {
                     Err(Error::Refused { status: 423, error })
                 }
             }
+            Err(Error::Refused { status: 423, error })
+                if error.code == "project_locked" || error.code == "http_423" =>
+            {
+                if self.try_auto_unlock_project(&error).await? {
+                    send_with_pin(self.pin, build()).await
+                } else {
+                    Err(Error::Refused { status: 423, error })
+                }
+            }
             other => other,
         }
+    }
+
+    /// Attempts to auto-unlock the active `client_key_only` remote project scope when a worker
+    /// responds with `423 project_locked`.
+    ///
+    /// Only unlocks when `self.project_scope` holds an unlocked RAM-only `ProjectWorkerScope`
+    /// derived from `ProjectSecret` (never via device KEM and never when the local project is
+    /// locked).
+    async fn try_auto_unlock_project(&self, error: &api::error::Error) -> Result<bool, Error> {
+        let Some(RemoteProjectScope::Unlocked(scope)) = self.project_scope.as_ref() else {
+            return Ok(false);
+        };
+        if let Some(refused_scope) = error
+            .metadata
+            .as_ref()
+            .and_then(|meta| meta.get("scope"))
+            .and_then(|v| v.as_str())
+            && refused_scope != scope.scope_id
+        {
+            return Ok(false);
+        }
+        let body = VaultUnlockRequest {
+            key_b64: STANDARD.encode(scope.key.as_bytes()),
+            client_key_only: true,
+            client_kem_pk_b64: None,
+        };
+        let req = authorized(
+            self.control.request(
+                Method::POST,
+                self.url(path::VAULT_SCOPE_UNLOCK, &[&scope.scope_id]),
+            ),
+            &self.auth,
+        )
+        .json(&body);
+        send_with_pin(self.pin, req).await?;
+        Ok(true)
     }
 
     /// Attempts to unwrap the `__rental__` scope key from a `423 machine_locked` refusal (or
@@ -501,7 +587,7 @@ impl Machine {
             request = request.header(CLIENT_KEM, STANDARD.encode(kem.public_key()));
         }
         if let Some(scope) = &self.project_scope {
-            request = request.header(PROJECT_SCOPE, scope.as_str());
+            request = request.header(PROJECT_SCOPE, scope.scope_id());
         }
         request
     }
@@ -922,6 +1008,12 @@ impl Machine {
         json(resp).await
     }
 
+    /// Locks a specific remote worker vault scope (`POST /v1/vault-scopes/{scope}/lock`),
+    /// flushing its `journal.czvb1`, dropping its SQLite handle, and zeroizing its key in RAM.
+    pub(crate) async fn lock_vault_scope(&self, scope: &str) -> Result<VaultScopeResponse, Error> {
+        self.lock_vault(Some(scope)).await
+    }
+
     /// Registers an ML-KEM-1024 public key as a recipient for a device-key-wrapped scope.
     pub(crate) async fn register_vault_recipient(
         &self,
@@ -1134,6 +1226,55 @@ impl Machine {
         }))
     }
 
+    /// Uploads a whole object (`PUT /v1/objects/{digest}`) over the control connection with full
+    /// `423` auto-unlock retry support.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn put_object(&self, digest: &str, body: Bytes) -> Result<Ranges, Error> {
+        let len = body.len() as u64;
+        let resp = self
+            .send(|| {
+                let mut req = self.request(Method::PUT, path::OBJECT, &[digest]);
+                if len > 0 {
+                    req = req.header(header::CONTENT_RANGE, format!("bytes 0-{}/{len}", len - 1));
+                }
+                req.header(header::CONTENT_LENGTH, len)
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(body.clone())
+            })
+            .await?;
+        held(&resp)
+    }
+
+    /// Downloads a whole object (`GET /v1/objects/{digest}`) over the control connection.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn get_object(&self, digest: &str) -> Result<Bytes, Error> {
+        let resp = self
+            .send(|| self.request(Method::GET, path::OBJECT, &[digest]))
+            .await?;
+        bytes(resp).await
+    }
+
+    /// Probes existence and byte length of an object (`HEAD /v1/objects/{digest}`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn head_object(&self, digest: &str) -> Result<u64, Error> {
+        let resp = self
+            .send(|| self.request(Method::HEAD, path::OBJECT, &[digest]))
+            .await?;
+        resp.headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(|| Error::Answer("HEAD /v1/objects answered without Content-Length".into()))
+    }
+
+    /// Deletes an unreferenced object (`DELETE /v1/objects/{digest}`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn delete_object(&self, digest: &str) -> Result<(), Error> {
+        self.send(|| self.request(Method::DELETE, path::OBJECT, &[digest]))
+            .await
+            .map(|_| ())
+    }
+
     /// What the machine holds of each of `digests`, in one request, in the order asked.
     pub(crate) async fn held_many(&self, digests: &[String]) -> Result<Vec<HeldObject>, Error> {
         let ask = HeldRequest {
@@ -1211,6 +1352,16 @@ pub(crate) struct Bulk {
 }
 
 impl Bulk {
+    async fn handle_bulk_locked(&self, error: &api::error::Error) -> Result<bool, Error> {
+        if error.code == "machine_locked" {
+            self.machine.try_auto_unlock_rental(error).await
+        } else if error.code == "project_locked" {
+            self.machine.try_auto_unlock_project(error).await
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Lands many whole objects in one request (`PUT /v1/objects`, cl-1123): `body`, `length` bytes of `OBJECTS_TYPE`. Answers
     /// what the machine holds of each, in their order. When `background` is true, marks the upload
     /// so the machine does not reset its rental idle clock.
@@ -1221,15 +1372,31 @@ impl Bulk {
         background: bool,
     ) -> Result<Vec<HeldObject>, Error> {
         self.machine.ensure_rental_audience().await;
-        let mut request = self
-            .request(Method::PUT, path::OBJECTS, &[])
-            .header(header::CONTENT_LENGTH, length)
-            .header(header::CONTENT_TYPE, api::machine::OBJECTS_TYPE);
-        if background {
-            request = request.header(api::machine::BACKGROUND, "1");
-        }
-        let request = request.body(body);
-        let answer: HeldAnswer = json(send_with_pin(self.machine.pin, request).await?).await?;
+        let body: reqwest::Body = body.into();
+        let retry_body = body.as_bytes().map(|b| reqwest::Body::from(b.to_vec()));
+        let build = |b: reqwest::Body| {
+            let mut request = self
+                .request(Method::PUT, path::OBJECTS, &[])
+                .header(header::CONTENT_LENGTH, length)
+                .header(header::CONTENT_TYPE, api::machine::OBJECTS_TYPE);
+            if background {
+                request = request.header(api::machine::BACKGROUND, "1");
+            }
+            request.body(b)
+        };
+        let resp = match send_with_pin(self.machine.pin, build(body)).await {
+            Err(Error::Refused { status: 423, error }) if self.handle_bulk_locked(&error).await? => {
+                if let Some(b) = retry_body {
+                    send_with_pin(self.machine.pin, build(b)).await?
+                } else {
+                    return Err(Error::Transport(
+                        "remote vault scope unlocked; retrying upload".into(),
+                    ));
+                }
+            }
+            other => other?,
+        };
+        let answer: HeldAnswer = json(resp).await?;
         Ok(answer.held)
     }
 
@@ -1244,22 +1411,38 @@ impl Bulk {
         background: bool,
     ) -> Result<Ranges, Error> {
         self.machine.ensure_rental_audience().await;
-        let mut request = self.request(Method::PUT, path::OBJECT, &[digest]);
-        if total > 0 {
-            let last = first + length.max(1) - 1;
-            request = request.header(
-                header::CONTENT_RANGE,
-                format!("bytes {first}-{last}/{total}"),
-            );
-        }
-        if background {
-            request = request.header(api::machine::BACKGROUND, "1");
-        }
-        let request = request
-            .header(header::CONTENT_LENGTH, length)
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .body(body);
-        held(&send_with_pin(self.machine.pin, request).await?)
+        let body: reqwest::Body = body.into();
+        let retry_body = body.as_bytes().map(|b| reqwest::Body::from(b.to_vec()));
+        let build = |b: reqwest::Body| {
+            let mut request = self.request(Method::PUT, path::OBJECT, &[digest]);
+            if total > 0 {
+                let last = first + length.max(1) - 1;
+                request = request.header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {first}-{last}/{total}"),
+                );
+            }
+            if background {
+                request = request.header(api::machine::BACKGROUND, "1");
+            }
+            request
+                .header(header::CONTENT_LENGTH, length)
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .body(b)
+        };
+        let resp = match send_with_pin(self.machine.pin, build(body)).await {
+            Err(Error::Refused { status: 423, error }) if self.handle_bulk_locked(&error).await? => {
+                if let Some(b) = retry_body {
+                    send_with_pin(self.machine.pin, build(b)).await?
+                } else {
+                    return Err(Error::Transport(
+                        "remote vault scope unlocked; retrying upload".into(),
+                    ));
+                }
+            }
+            other => other?,
+        };
+        held(&resp)
     }
 
     /// `range` (`[first, end)`; an empty one: all of it) of an output at revision `rev` (0: its
@@ -2452,7 +2635,7 @@ mod tests {
         assert!(saw_kem_header.load(Ordering::SeqCst));
 
         // 2. Project-scoped 423 project_locked is NEVER auto-unlocked by device KEM key!
-        let project_machine = machine.with_project_scope("project:secret");
+        let project_machine = machine.with_project_scope_id("project:secret");
         let err = project_machine
             .runs(0, 10)
             .await
@@ -2466,5 +2649,227 @@ mod tests {
         assert_eq!(unlock_calls.load(Ordering::SeqCst), 1);
 
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn end_to_end_real_engine_project_scope_auto_unlock_lock_and_cross_client_recovery() {
+        use bytes::Bytes;
+        use ed25519_dalek::SigningKey;
+        use sha2::{Digest as _, Sha256};
+        use std::sync::Arc;
+
+        fn scan_dir_contains(dir: &std::path::Path, needle: &[u8]) -> Vec<std::path::PathBuf> {
+            let mut hits = Vec::new();
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return hits;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    hits.extend(scan_dir_contains(&path, needle));
+                } else if let Ok(data) = std::fs::read(&path)
+                    && data.windows(needle.len()).any(|w| w == needle)
+                {
+                    hits.push(path);
+                }
+            }
+            hits
+        }
+
+        fn find_keybag_json(dir: &std::path::Path, scope_id: &str) -> Option<serde_json::Value> {
+            let mut stack = vec![dir.to_path_buf()];
+            while let Some(cur) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&cur) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.file_name().and_then(|n| n.to_str()) == Some("keybag.json")
+                        && let Ok(bytes) = std::fs::read(&path)
+                        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                        && val.get("scope_id").and_then(|v| v.as_str()) == Some(scope_id)
+                    {
+                        return Some(val);
+                    }
+                }
+            }
+            None
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_a = SigningKey::from_bytes(&[0x31u8; 32]);
+        let key_b = SigningKey::from_bytes(&[0x32u8; 32]);
+        let kem_a = Arc::new(project_vault::wrap::MlKem1024Keypair::generate().unwrap());
+        let kem_b = Arc::new(project_vault::wrap::MlKem1024Keypair::generate().unwrap());
+
+        let server = engine::in_process::SealedVaultWorkerServer::start(
+            dir.path(),
+            vec![
+                key_a.verifying_key().to_bytes(),
+                key_b.verifying_key().to_bytes(),
+            ],
+        )
+        .await
+        .expect("start real sealed-vault Engine HTTP server");
+
+        let client_a = super::Machine::new(
+            server.address(),
+            server.cert_pin(),
+            super::Auth::Key {
+                key: Arc::new(key_a),
+                pin: server.cert_pin(),
+                legacy_rental_worker: None,
+            },
+        )
+        .unwrap()
+        .with_kem(kem_a);
+
+        let client_b = super::Machine::new(
+            server.address(),
+            server.cert_pin(),
+            super::Auth::Key {
+                key: Arc::new(key_b),
+                pin: server.cert_pin(),
+                legacy_rental_worker: None,
+            },
+        )
+        .unwrap()
+        .with_kem(kem_b);
+
+        // Create a real ProjectSecret (via Keybag) and derive ProjectWorkerScope in RAM.
+        let created = project_vault::Keybag::create(
+            "proj-e2e-alpha",
+            project_vault::SecretString::from("correct horse battery staple".to_owned()),
+        )
+        .unwrap();
+        let scope_a = crate::project::vault::ProjectWorkerScope::derive(&created.secret)
+            .expect("derive worker scope from ProjectSecret");
+        assert!(scope_a.scope_id.starts_with("project:"));
+        assert!(!scope_a.scope_id.contains("proj-e2e-alpha"));
+
+        // Debug representation must redact the symmetric key.
+        let debug_repr = format!("{scope_a:?}");
+        assert!(debug_repr.contains("[REDACTED]"));
+        assert!(!debug_repr.contains(&hex::encode(scope_a.key.as_bytes())));
+
+        // Unencrypted / locked local folder returns None from worker_scope_for_project.
+        assert!(crate::project::vault::worker_scope_for_project(dir.path()).is_none());
+
+        let canary = b"CANARY_TRACK_A_SECRET_OBJECT_BYTES_991122334455";
+        let digest_hex = hex::encode(Sha256::digest(canary));
+        let digest = format!("sha256:{digest_hex}");
+
+        // 1. Client A with unlocked ProjectSecret sends PUT + GET + HEAD + held via
+        //    Machine::with_project_scope(Some(scope)) -> auto-unlocks `project:<opaque_id>`
+        //    with `client_key_only: true, slots: {}` on 423 project_locked and succeeds!
+        let scoped_a = client_a.with_project_scope(Some(scope_a.clone()));
+        let held_ranges = scoped_a
+            .put_object(&digest, Bytes::from_static(canary))
+            .await
+            .expect("PUT /v1/objects/{digest} should auto-unlock project scope and succeed");
+        assert_eq!(api::machine::held_bytes(&held_ranges), canary.len() as u64);
+
+        let downloaded = scoped_a
+            .get_object(&digest)
+            .await
+            .expect("GET /v1/objects/{digest} should succeed inside unlocked scope");
+        assert_eq!(downloaded.as_ref(), canary);
+        assert_eq!(
+            scoped_a.head_object(&digest).await.expect("HEAD should succeed"),
+            canary.len() as u64
+        );
+        let held_list = scoped_a
+            .held_many(std::slice::from_ref(&digest))
+            .await
+            .expect("POST /v1/objects/held should succeed");
+        assert_eq!(api::machine::held_bytes(&held_list[0].ranges), canary.len() as u64);
+
+        // Verify Bulk::put also respects Cozy-Project-Scope and auto-unlocks!
+        let canary_bulk = b"CANARY_TRACK_A_BULK_OBJECT_BYTES_77889900";
+        let bulk_digest = format!("sha256:{}", hex::encode(Sha256::digest(canary_bulk)));
+        let bulk_lane = scoped_a.bulk().unwrap();
+        let bulk_held = bulk_lane
+            .put(
+                &bulk_digest,
+                (0, canary_bulk.len() as u64, canary_bulk.len() as u64),
+                canary_bulk.to_vec(),
+                false,
+            )
+            .await
+            .expect("Bulk::put should succeed inside unlocked project scope");
+        assert_eq!(api::machine::held_bytes(&bulk_held), canary_bulk.len() as u64);
+
+        // 2. Lock the remote project scope -> a Calcifer handle WITHOUT ProjectSecret
+        //    (local project locked) gets 423 project_locked and CANNOT auto-unlock!
+        let lock_resp = client_a
+            .lock_vault_scope(&scope_a.scope_id)
+            .await
+            .expect("POST /v1/vault-scopes/{scope}/lock should succeed");
+        assert!(lock_resp.locked);
+        assert!(lock_resp.client_key_only);
+
+        let locked_client_a = client_a.with_project_scope_id(&scope_a.scope_id);
+        let err = locked_client_a
+            .get_object(&digest)
+            .await
+            .expect_err("locked Calcifer handle without ProjectSecret must get 423 project_locked");
+        match err {
+            super::Error::Refused { status: 423, error } => {
+                assert_eq!(error.code, "project_locked");
+            }
+            other => panic!("expected 423 project_locked, got {other:?}"),
+        }
+
+        // 3. A second Calcifer client (different Ed25519 key!) holding the same ProjectSecret
+        //    derives the exact same ProjectWorkerScope, auto-unlocks on 423 project_locked,
+        //    and downloads the exact bytes back!
+        let unlocked_secret_b = created
+            .keybag
+            .unlock(project_vault::Credential::Passphrase(
+                project_vault::SecretString::from("correct horse battery staple".to_owned()),
+            ))
+            .unwrap();
+        let scope_b = crate::project::vault::ProjectWorkerScope::derive(&unlocked_secret_b)
+            .expect("derive worker scope on client B");
+        assert_eq!(scope_a.scope_id, scope_b.scope_id);
+        assert_eq!(scope_a.key.as_bytes(), scope_b.key.as_bytes());
+
+        let scoped_b = client_b.with_project_scope(Some(scope_b.clone()));
+        let got_from_b = scoped_b
+            .get_object(&digest)
+            .await
+            .expect("client B with ProjectSecret should auto-unlock on 423 and read object");
+        assert_eq!(got_from_b.as_ref(), canary);
+        let got_bulk_from_b = scoped_b
+            .get_object(&bulk_digest)
+            .await
+            .expect("client B should also read bulk-uploaded object");
+        assert_eq!(got_bulk_from_b.as_ref(), canary_bulk);
+
+        // Lock again and verify DELETE auto-unlocks cleanly too when uploader's unlocked handle is used.
+        client_b.lock_vault_scope(&scope_b.scope_id).await.unwrap();
+        scoped_a
+            .delete_object(&bulk_digest)
+            .await
+            .expect("DELETE /v1/objects/{digest} should auto-unlock and succeed for uploader");
+        client_a.lock_vault_scope(&scope_a.scope_id).await.unwrap();
+
+        // 4. On-disk engine scan confirms ZERO plaintext canary bytes and
+        //    `"client_key_only": true`, `"slots": {}` in `keybag.json`!
+        let engine_dir = server.engine_dir();
+        assert!(
+            scan_dir_contains(engine_dir, canary).is_empty(),
+            "plaintext canary leaked on worker disk!"
+        );
+        assert!(
+            scan_dir_contains(engine_dir, canary_bulk).is_empty(),
+            "plaintext bulk canary leaked on worker disk!"
+        );
+        let keybag = find_keybag_json(engine_dir, &scope_a.scope_id)
+            .expect("expected keybag.json for remote project scope");
+        assert_eq!(keybag["client_key_only"], serde_json::json!(true));
+        assert_eq!(keybag["slots"], serde_json::json!({}));
     }
 }

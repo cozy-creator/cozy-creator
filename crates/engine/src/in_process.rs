@@ -2115,6 +2115,179 @@ impl Drop for VaultPeerServer {
     }
 }
 
+/// Real pinned-TLS Engine HTTP server with encrypted-at-rest sealed worker vaults enabled
+/// (`EncryptObjects::Ephemeral`), used by Calcifer integration tests to exercise the full
+/// `Cozy-Project-Scope` + `423 project_locked` auto-unlock + `POST /v1/vault-scopes/{scope}/lock`
+/// round-trip over real pinned TLS.
+pub struct SealedVaultWorkerServer {
+    address: String,
+    cert_pin: [u8; 32],
+    engine_dir: PathBuf,
+    task: tokio::task::AbortHandle,
+}
+
+impl SealedVaultWorkerServer {
+    /// Starts an isolated pinned-TLS HTTP/2 + HTTP/1.1 Engine server rooted at `dir` accepting
+    /// machine capabilities signed by any Ed25519 verifying key in `client_keys`.
+    pub async fn start(dir: &Path, client_keys: Vec<[u8; 32]>) -> io::Result<Self> {
+        use ed25519_dalek::VerifyingKey;
+        use hyper_util::{
+            rt::{TokioExecutor, TokioIo},
+            server::conn::auto,
+            service::TowerToHyperService,
+        };
+        use tokio_rustls::TlsAcceptor;
+
+        let root = dir.join("root");
+        let layout = crate::machine::grant::Layout::new(&root, None);
+        let lifetime = crate::machine::identity::open(&layout)?;
+        let cert_pin: [u8; 32] = Sha256::digest(&lifetime.cert_der).into();
+        let tls_config = crate::api::tls(&lifetime.key_pem, &lifetime.cert_der)?;
+        let acceptor = TlsAcceptor::from(Arc::new(tls_config));
+
+        let engine_dir = layout.engine();
+        let generations = engine_dir.join("generations");
+        let store_dir = dir.join("store");
+        let logs = dir.join("logs");
+        let store_logs = store_dir.join("logs");
+        std::fs::create_dir_all(&engine_dir)?;
+        std::fs::create_dir_all(&generations)?;
+        std::fs::create_dir_all(&logs)?;
+        std::fs::create_dir_all(&store_logs)?;
+
+        let store = crate::storage::open(&store_dir)?;
+        let origin = crate::origin::Machine::new(store.clone(), None)?;
+        let service = crate::service::Service::open_with_options(
+            &engine_dir,
+            &generations,
+            1,
+            store,
+            false,
+            ::api::config::EncryptObjects::Ephemeral,
+            false,
+        )
+        .map_err(|e| io::Error::other(e.to_string()))?;
+        let objects = Arc::new(crate::objects::Objects::new(service.engine.clone()));
+        let paths = crate::machine::update::Paths::new(&engine_dir, &root);
+        let publisher = crate::published::Publisher::new(origin.clone());
+        let lifecycle =
+            crate::machine::lifecycle::Lifecycle::open(dir.join("idle.json"), false, true, 900_000)?;
+        let updates = crate::machine::update::Updates::open(
+            paths.clone(),
+            service.engine.clone(),
+            Some(lifecycle.clone()),
+            Some(origin),
+        )?;
+
+        let mut verifying = Vec::with_capacity(client_keys.len());
+        for raw_key in client_keys {
+            let vk = VerifyingKey::from_bytes(&raw_key)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+            verifying.push(vk);
+        }
+        let fingerprint = ::api::ids::Digest::from_bytes(cert_pin).to_string();
+        let authority = crate::api::auth::Authority {
+            worker_id: fingerprint.clone(),
+            fingerprint,
+            rental: false,
+            boot_id: lifetime.boot_id,
+            keys: crate::api::auth::Keys::fixed(verifying),
+        };
+        let identity = Arc::new(MachineIdentity {
+            authority,
+            cert_pem: lifetime.cert_pem,
+            key_pem: lifetime.key_pem,
+            cert_der: lifetime.cert_der,
+            readiness: crate::machine::receipt::Readiness::open(None, false)?,
+            started_at_ms: 1,
+            lifecycle,
+            hubs: Vec::new(),
+            updates,
+            webrtc: None,
+            player: crate::machine::player::Reach::default(),
+            webrtc_bound: None,
+            store: store_dir,
+            store_logs,
+            logs,
+            gpus: Vec::new(),
+            gpu_problems: Vec::new(),
+            gpu_memory_limit: None,
+            gpu_samples: None,
+            mode: "shared",
+            stuck: crate::machine::stuck::Before::watch(Vec::new(), paths, false),
+            broken: None,
+            reach_addresses: Arc::default(),
+            home: Home::under(dir),
+            pairing: Arc::new(crate::machine::pair::PairingStore::new()),
+            vault_store: None,
+        });
+        let runs = Arc::new(Runs {
+            service,
+            objects: objects.clone(),
+            local: Arc::new(crate::local_source::LocalSources::new(
+                objects,
+                publisher.clone(),
+                &generations,
+            )),
+            publisher,
+            own_hub: None,
+            contexts: Default::default(),
+            projection: Default::default(),
+            workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+            need_fetches: Default::default(),
+        });
+        let router = crate::api::http::router(identity, runs);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let service = TowerToHyperService::new(router);
+        let http = Arc::new(auto::Builder::new(TokioExecutor::new()));
+        let task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(_) => break,
+                };
+                let _ = stream.set_nodelay(true);
+                let acceptor = acceptor.clone();
+                let http = http.clone();
+                let service = service.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls_stream) = acceptor.accept(stream).await {
+                        let _ = http.serve_connection(TokioIo::new(tls_stream), service).await;
+                    }
+                });
+            }
+        })
+        .abort_handle();
+
+        Ok(Self {
+            address: addr.to_string(),
+            cert_pin,
+            engine_dir,
+            task,
+        })
+    }
+
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    pub fn cert_pin(&self) -> [u8; 32] {
+        self.cert_pin
+    }
+
+    pub fn engine_dir(&self) -> &Path {
+        &self.engine_dir
+    }
+}
+
+impl Drop for SealedVaultWorkerServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
