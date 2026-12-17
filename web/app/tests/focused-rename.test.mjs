@@ -28,15 +28,6 @@ test("resolveFocusedRename sanitizes, deduplicates, and reverts empty or unchang
   assert.deepEqual(resolveFocusedRename("hero", "hero", ["other"]), { nextName: "hero", changed: false })
 })
 
-test("shouldCloseFocusOnBackdropClick prevents closing Focus when clicking away to commit a rename", async () => {
-  const { shouldCloseFocusOnBackdropClick } = await loadTs("canvas/focusedRename.ts")
-
-  assert.equal(shouldCloseFocusOnBackdropClick(true, false, true), false)
-  assert.equal(shouldCloseFocusOnBackdropClick(false, false, true), true)
-  assert.equal(shouldCloseFocusOnBackdropClick(false, true, true), false)
-  assert.equal(shouldCloseFocusOnBackdropClick(false, false, false), false)
-})
-
 test("isFocusedRenameShortcut matches plain F2 only", async () => {
   const { isFocusedRenameShortcut } = await loadTs("canvas/focusedRename.ts")
 

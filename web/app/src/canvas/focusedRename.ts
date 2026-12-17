@@ -12,11 +12,6 @@ export function resolveFocusedRename(currentName: string, draft: string, taken: 
   return { nextName, changed: nextName !== currentName }
 }
 
-/** Whether a click on Focus's backdrop should close Focus. Clicking away from an active name edit commits the rename instead of closing Focus. */
-export function shouldCloseFocusOnBackdropClick(wasEditingName: boolean, clickedOwn: boolean, beganOutsideOwn: boolean): boolean {
-  return !wasEditingName && !clickedOwn && beganOutsideOwn
-}
-
 /** Plain F2 starts inline rename for the focused node. */
 export function isFocusedRenameShortcut(event: { key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; repeat?: boolean }): boolean {
   return event.key === "F2" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.repeat

@@ -10,13 +10,11 @@ import type { CarriedFile } from "./CanvasStore"
 import { isRenderAsked } from "./state"
 import { caretToEnd } from "./MentionText"
 import { NameField } from "./NameField"
-import { shouldCloseFocusOnBackdropClick } from "./focusedRename"
 import { makingRun, shownOf, viewedFailedVersion, watched } from "./shown"
 import { RunDone, RunFace, useArriving } from "./RunFace"
 import { StateDot, viewState } from "./StateDot"
 import { noHash } from "./text"
 import { useSignal } from "../ui/signal"
-import { pressBeganOutside } from "../ui/press"
 import "./FocusedViewport.css"
 
 /** What's on a focused item rather than its background: full screen, all of it (cl-1080). */
@@ -29,7 +27,6 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
   const view = useElement(name)
   const element = useRef<HTMLElement>(null)
   const nameButton = useRef<HTMLButtonElement>(null)
-  const editingOnPress = useRef(false)
   const [actionsSlot, setActionsSlot] = useState<HTMLDivElement | null>(null)
   const entering = useSignal(store.focusEntering)
   // Drawn once it has something to show: a box on its way in has nothing yet.
@@ -122,15 +119,6 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
   }
   return (
     <section ref={element} className="focus-viewport" aria-label="Focused asset" data-focused-asset={name} data-entering={entering || undefined}
-      onPointerDownCapture={() => {
-        editingOnPress.current = view.ui.draftName !== undefined
-      }}
-      onClick={(event) => {
-        const wasEditing = editingOnPress.current
-        editingOnPress.current = false
-        // Its background closes it: pressed and let go there, never a selection, a drag from what's on it, or a click-away confirming a rename.
-        if (shouldCloseFocusOnBackdropClick(wasEditing, own(event.target as Element), pressBeganOutside(own))) onClose()
-      }}
       onContextMenu={(event) => {
         if ((event.target as Element).closest("input, textarea, [contenteditable]")) return
         event.preventDefault()
