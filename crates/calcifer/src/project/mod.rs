@@ -1950,9 +1950,9 @@ async fn integrity(State(api): State<Arc<Api>>, Path(id): Path<String>) -> Resul
 
 /// Its assets as they stand.
 async fn state(State(api): State<Arc<Api>>, Path(id): Path<String>, Query(asked): Query<Read>) -> Result<Json<ProjectState>, Refusal> {
-    let covered = asked.assets.then(crate::events::snapshot_cursor).flatten();
     let project = api.projects.get(&api, &id)?;
     let id = project.id.clone();
+    let covered = asked.assets.then(|| crate::events::snapshot_cursor_for(&id)).flatten();
     let folder = &project.folder;
     let model = match model::of(&api, &project).await {
         Ok(model) => model,
@@ -3066,7 +3066,7 @@ async fn render_scoped(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> 
 
 /// The key render `ask` of project `project` orders its rental under (cl-1066): the same order across retries and restarts, digested so
 /// Calcifer's own row of it names neither.
-fn order_key(project: &str, ask: &str) -> String {
+pub(super) fn order_key(project: &str, ask: &str) -> String {
     format!("render-{}", &hex::encode(Sha256::digest(format!("cozy rent\0{project}\0{ask}")))[..40])
 }
 
@@ -6173,7 +6173,7 @@ impl Walk {
                     )
                 })?;
                 let api = self.host.api();
-                let backend = crate::vlm::VlmBackend::resolve(Some((&api, &self.project.id)))?;
+                let backend = crate::vlm::VlmBackend::resolve(&api, Some(&self.project.id))?;
                 let (mentions, image_targets) = vlm_routes::collect_rewrite_context(
                     self.folder(),
                     doc,

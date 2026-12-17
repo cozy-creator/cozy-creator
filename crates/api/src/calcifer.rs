@@ -1270,6 +1270,11 @@ pub struct RunList {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Shown {
     pub projects: Vec<String>,
+    /// Per-project cursor the client's cached copy already stands at (cl-1360).
+    /// When present and behind the project's current cursor, Calcifer replays what changed since
+    /// on this stream ahead of live events (or sends `whole: true` when incremental replay isn't possible).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub have: BTreeMap<String, ProjectEventCursor>,
     /// Hold the event reader without updating recency or starting speculative downloads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub observe_only: bool,
@@ -1287,6 +1292,9 @@ pub struct Shown {
 pub struct ProjectShowReply {
     pub held: Vec<String>,
     pub refused: BTreeMap<String, ProjectShowRefusal>,
+    /// Current cursor for each held project at the time `show` installed its reader (cl-1360).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cursors: BTreeMap<String, ProjectEventCursor>,
 }
 
 /// One requested project's refusal, independent of the other projects on the same stream.
@@ -1331,15 +1339,41 @@ pub enum StreamEvent {
     ProjectChanged {
         id: String,
         rev: String,
-        /// The assets whose row is another now, each to read by `GET /v1/projects/{id}/assets/{name}`. Absent: read the whole project.
+        /// The assets whose row is another now. Absent when `whole` is true.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         assets: Option<Vec<String>>,
+        /// Inline changed asset rows (cl-1142, cl-1360) so clients apply deltas without `/read`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rows: Option<Vec<crate::calcifer::project::Asset>>,
+        /// Document heads at which `rows` were read.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        heads: Vec<String>,
         /// Those gone from it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         gone: Vec<String>,
-        /// What's said of the project besides its assets changed: `GET /v1/projects/{id}?assets=false`.
+        /// What's said of the project besides its assets changed.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         head: bool,
+        /// Inline project head state (`?assets=false`) when `head` changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<Box<crate::calcifer::project::State>>,
+        /// Canvas rows folded into replay (key -> Some(card) or None if deleted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        canvas: Option<BTreeMap<String, Option<crate::calcifer::project::Card>>>,
+        /// Canvas revision sequence corresponding to folded `canvas` rows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        canvas_seq: Option<u64>,
+        /// Project runs updated since the client's cursor (on replay).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        runs: Vec<Run>,
+        /// Thumbnails completed since the client's cursor (on replay).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        thumbs: Vec<String>,
+        /// True when Calcifer cannot replay incrementally from `have` (different generation,
+        /// evicted history, or >256 rows): the client reads `GET /v1/projects/{id}` once unless
+        /// already at `>= cursor`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<ProjectEventCursor>,
     },

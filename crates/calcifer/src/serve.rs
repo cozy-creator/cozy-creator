@@ -355,7 +355,7 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     getrandom::fill(&mut token).expect("the OS provides randomness");
     let token = hex::encode(token);
     crate::git_code::start(home);
-    let machines = Machines::start(calcifer.clone(), home.clone(), &loaded.user_home, &loaded.config);
+    let machines = Machines::start_with_resume(calcifer.clone(), home.clone(), &loaded.user_home, &loaded.config, false);
     steps.done("machines");
     tokio::spawn(drop_old_measurements(calcifer.clone()));
     let api = Api::new(calcifer.clone(), machines.clone(), &token);
@@ -377,6 +377,12 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     // so the very first request sees unlocked vaults immediately (Owner decision 2026-12-13, #4398).
     tokio::task::block_in_place(|| crate::project::vault::adopt_live(&api));
     steps.done("vaults");
+    // Unlocked projects claim their pending rental order digest keys BEFORE `resume_asks` forgets
+    // unclaimed project orders (cl-1367). Locked vaults are never touched and only follow pods
+    // already placed on the Hub.
+    api.projects.claim_boot_orders(&api).await;
+    machines.resume_asks();
+    steps.done("asks");
     // The record before the first answer (cl-885): a client that reconnects across a restart with the last Calcifer's bearer is
     // refused, and finds this one's record, never none. Served first, a record that was slow to land (a busy disk) ended a watch.
     let holder = Holder {

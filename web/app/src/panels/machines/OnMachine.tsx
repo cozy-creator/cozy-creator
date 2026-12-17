@@ -37,7 +37,7 @@ export function OnMachine<Body extends object, Answer>({
   body: Body
   label: string
   disabled?: boolean
-  quote: (ask: Body & Placed) => Promise<RunQuote | null>
+  quote: (ask: Body & Placed, key?: string) => Promise<RunQuote | null>
   ask: (ask: Body & Placed, key: string) => Promise<Answer>
   onDone: (answer: Answer) => void
   children?: ReactNode
@@ -63,7 +63,8 @@ export function OnMachine<Body extends object, Answer>({
 
   const price = () =>
     void pricing.run(async () => {
-      const answer = await quote(placed())
+      if (sent.current?.asked !== asked) sent.current = { asked, key: `ask-${crypto.randomUUID()}` }
+      const answer = await quote(placed(), sent.current.key)
       setQuoted({ asked, answer })
     })
 

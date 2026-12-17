@@ -1,5 +1,7 @@
 import { createSHA256 } from "hash-wasm"
+import { uploadRanges, type ByteSource } from "../../../../sdk/ts/src/upload"
 import type { Client } from "./client"
+import type { Outbox } from "./outbox"
 
 // Small enough that hashing a chunk fits between frames, on a page that may be panning.
 const READ_BYTES = 2 * 1024 * 1024
@@ -28,18 +30,6 @@ export async function hashFile(file: File, signal: AbortSignal, onDone: (done: n
   return `sha256:${digest.digest("hex")}`
 }
 
-/** What `held` (half-open ranges) lacks of `size` bytes, as half-open ranges. */
-function gaps(held: [number, number][], size: number): [number, number][] {
-  const missing: [number, number][] = []
-  let at = 0
-  for (const [start, end] of [...held].sort((a, b) => a[0] - b[0])) {
-    if (start > at) missing.push([at, start])
-    at = Math.max(at, end)
-  }
-  if (at < size) missing.push([at, size])
-  return missing
-}
-
 let line: Promise<unknown> = Promise.resolve()
 
 /** Bytes move one file at a time, on one connection: the page has few to spare. */
@@ -49,37 +39,58 @@ export function inLine<T>(work: () => Promise<T>): Promise<T> {
   return turn
 }
 
-/** Sends what Calcifer lacks of a file, resumably, until it holds it whole. */
-export async function sendFile(client: Client, file: File, digest: string, signal: AbortSignal, onDone: (done: number) => void, onAttempt: (attempt: number) => void, projectId?: string) {
-  signal.throwIfAborted()
-  if (file.size === 0) {
-    await client.put(digest, file, 0, 0, signal, onAttempt, projectId)
-    return
+function browserFileSource(file: File): ByteSource {
+  return {
+    size: file.size,
+    async slice(start: number, end: number): Promise<Uint8Array> {
+      return new Uint8Array(await file.slice(start, end).arrayBuffer())
+    },
   }
-  // Sent whole and still not whole means what it held expired under it, so ask again; a third time isn't chance.
-  for (let pass = 0; pass < 3; pass++) {
-    const missing = gaps(await client.held(digest, signal, onAttempt, projectId), file.size)
-    // Held whole: nothing to send.
-    if (!missing.length) return
-    let sent = file.size - missing.reduce((sum, [from, to]) => sum + to - from, 0)
-    onDone(sent / file.size)
-    for (const [from, to] of missing) {
-      for (let at = from; at < to; at += PART_BYTES) {
-        const end = Math.min(to, at + PART_BYTES)
-        const whole = await client.put(digest, file.slice(at, end), at, file.size, signal, onAttempt, projectId)
-        sent += end - at
-        onDone(sent / file.size)
-        if (whole) return
-      }
-    }
-  }
-  throw new Error("The upload finished, but Cozy doesn't have the whole file. Try again.")
+}
+
+/**
+ * Thin web wrapper around `sdk/ts`'s streaming `uploadRanges`: sends what Calcifer lacks of a
+ * file, resumably, until it holds it whole (cl-1361, cl-1362).
+ */
+export async function sendFile(
+  client: Client,
+  file: File,
+  digest: string,
+  signal: AbortSignal,
+  onDone: (done: number) => void,
+  onAttempt: (attempt: number) => void,
+  projectId?: string,
+) {
+  await uploadRanges({
+    source: browserFileSource(file),
+    partBytes: PART_BYTES,
+    signal,
+    held: () => client.held(digest, signal, onAttempt, projectId),
+    put: async (chunk, offset, total) => {
+      const part = new Blob([chunk as Uint8Array<ArrayBuffer>])
+      const whole = await client.put(digest, part, offset, total, signal, onAttempt, projectId)
+      return Boolean(whole)
+    },
+    onProgress: onDone,
+  })
 }
 
 export type Moving = { stage: "reading" | "sending"; done: number }
 
-/** Hashes a file as it reads it, and sends it: its `sha256:`, held by Calcifer for a day. */
-export function moveBytes(client: Client, file: File, signal: AbortSignal, onMoving: (moving: Moving) => void, onAttempt: (attempt: number) => void, projectId?: string): Promise<string> {
+/**
+ * Hashes a file as it reads it, and sends it: its `sha256:`, held by Calcifer for a day.
+ * Acquires `outbox.owing()` when provided so auto-reload never drops an upload in flight (cl-1361).
+ */
+export function moveBytes(
+  client: Client,
+  file: File,
+  signal: AbortSignal,
+  onMoving: (moving: Moving) => void,
+  onAttempt: (attempt: number) => void,
+  projectId?: string,
+  outbox?: Outbox,
+): Promise<string> {
+  const owed = outbox?.owing()
   return inLine(async () => {
     onMoving({ stage: "reading", done: 0 })
     let shown = 0
@@ -91,5 +102,5 @@ export function moveBytes(client: Client, file: File, signal: AbortSignal, onMov
     onMoving({ stage: "sending", done: 0 })
     await sendFile(client, file, digest, signal, (done) => onMoving({ stage: "sending", done }), onAttempt, projectId)
     return digest
-  })
+  }).finally(() => owed?.())
 }

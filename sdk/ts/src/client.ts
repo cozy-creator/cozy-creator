@@ -15,13 +15,23 @@ import {
   getEnv,
   getProcessTag,
   guessMediaType,
+  isProcessAlive,
+  openByteSource,
+  openFileWriter,
   randomUuid,
   readBinaryFile,
   readTextFile,
+  resolveLocalPath,
   sha256Hex,
-  writeBinaryFile,
+  sha256StreamFile,
+  startCalciferViaCozy,
 } from "./runtime.ts";
 import { parseSseStream } from "./sse.ts";
+import {
+  parseHeldMap,
+  uploadRanges,
+  type ByteSource,
+} from "./upload.ts";
 import {
   ArtifactRef,
   LocalFile,
@@ -205,8 +215,21 @@ function mergeOutputs(existing: OutputItem[], updated: OutputItem): OutputItem[]
   return next;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export async function readHolder(holderPath?: string): Promise<HolderInfo> {
@@ -275,7 +298,9 @@ export class CozyClient {
   private resolvedProjectCache?: string;
   private readonly processHeader: string;
   private readonly fetchImpl: typeof globalThis.fetch;
-  private cachedConnection?: ResolvedConnection;
+  private cachedConnection?: ResolvedConnection & { pid?: number; fromHolder: boolean };
+  private triedStart = false;
+  private everConnected = false;
 
   constructor(options: CozyClientOptions = {}) {
     if (options.baseUrl !== undefined && options.baseUrl.trim().length > 0) {
@@ -291,8 +316,16 @@ export class CozyClient {
     this.fetchImpl = options.fetch ?? globalThis.fetch;
   }
 
-  async resolveConnection(): Promise<ResolvedConnection> {
-    if (this.cachedConnection) {
+  private usesHolder(): boolean {
+    return !this.explicitBaseUrl && !getEnv("COZY_API_URL");
+  }
+
+  invalidateConnection(): void {
+    this.cachedConnection = undefined;
+  }
+
+  async resolveConnection(fresh = false): Promise<ResolvedConnection> {
+    if (!fresh && this.cachedConnection) {
       return this.cachedConnection;
     }
     const envUrl = getEnv("COZY_API_URL");
@@ -300,13 +333,15 @@ export class CozyClient {
     const url = this.explicitBaseUrl ?? (envUrl ? normalizeBaseUrl(envUrl, false) : undefined);
     const token = this.explicitToken ?? envToken;
     if (url) {
-      this.cachedConnection = { baseUrl: url, token };
+      this.cachedConnection = { baseUrl: url, token, fromHolder: false };
       return this.cachedConnection;
     }
     const holder = await readHolder(this.holderPath);
     this.cachedConnection = {
       baseUrl: normalizeBaseUrl(holder.address, true),
       token: token ?? (holder.token || undefined),
+      pid: holder.pid,
+      fromHolder: true,
     };
     return this.cachedConnection;
   }
@@ -390,6 +425,60 @@ export class CozyClient {
     return response;
   }
 
+  /**
+   * Waits according to the client-sync evidence rule (§3, cl-1362):
+   * - If Calcifer is discovered via lock holder and its pid is alive, backs off 250ms -> 5s.
+   * - If the lock holder is missing or its pid exited, asks installed `cozy start` once, then backs off.
+   * - Never retries `403 not_own_page` / `other_user` or caller abort.
+   */
+  private async waitForCalcifer(
+    attempt: number,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (signal?.aborted) {
+      return false;
+    }
+    this.invalidateConnection();
+    if (!this.usesHolder()) {
+      return false;
+    }
+    let holderAlive = false;
+    let holderExists = false;
+    try {
+      const holder = await readHolder(this.holderPath);
+      holderExists = true;
+      holderAlive = holder.pid > 0 && isProcessAlive(holder.pid);
+    } catch {
+      holderExists = false;
+      holderAlive = false;
+    }
+    if (!holderExists && !this.everConnected) {
+      // Explicit missing holderPath (never connected): fail cleanly unless using default holder and `cozy start` succeeds.
+      if (this.holderPath !== undefined) {
+        return false;
+      }
+      if (this.triedStart) {
+        return false;
+      }
+      this.triedStart = true;
+      const started = await startCalciferViaCozy();
+      if (!started) {
+        return false;
+      }
+    } else if (!holderAlive && !this.triedStart && this.holderPath === undefined) {
+      this.triedStart = true;
+      const started = await startCalciferViaCozy();
+      if (!started && !holderExists) {
+        return false;
+      }
+    } else if (!holderAlive && !holderExists && attempt >= 6) {
+      return false;
+    }
+    const delayMs = Math.min(5_000, 250 * 2 ** Math.min(attempt, 5));
+    await sleepWithSignal(delayMs, signal);
+    return !signal?.aborted;
+  }
+
   private async request(
     method: string,
     path: string,
@@ -402,8 +491,54 @@ export class CozyClient {
       signal?: AbortSignal;
     } = {},
   ): Promise<Response> {
-    const conn = await this.resolveConnection();
-    return this.requestTo(conn.baseUrl, conn.token, method, path, options);
+    let refetchedAuth = false;
+    for (let attempt = 0; ; attempt += 1) {
+      let conn: ResolvedConnection;
+      try {
+        conn = await this.resolveConnection(attempt > 0);
+      } catch (err) {
+        if (await this.waitForCalcifer(attempt, options.signal)) {
+          continue;
+        }
+        throw err;
+      }
+      try {
+        const res = await this.requestTo(conn.baseUrl, conn.token, method, path, options);
+        this.triedStart = false;
+        this.everConnected = true;
+        return res;
+      } catch (err) {
+        if (options.signal?.aborted) {
+          throw err;
+        }
+        if (
+          err instanceof CozyAuthError &&
+          err.status === 401 &&
+          !refetchedAuth &&
+          this.usesHolder() &&
+          !this.explicitToken
+        ) {
+          // Calcifer restarted with a new bearer token: re-read holder and retry at once (cl-1362).
+          refetchedAuth = true;
+          this.invalidateConnection();
+          continue;
+        }
+        if (
+          err instanceof CozyError &&
+          err.status === 403 &&
+          (err.code === "not_own_page" || err.code === "other_user")
+        ) {
+          throw err;
+        }
+        if (err instanceof CozyUnavailableError && err.code === "calcifer_unreachable") {
+          const canRetry = await this.waitForCalcifer(attempt, options.signal);
+          if (canRetry) {
+            continue;
+          }
+        }
+        throw err;
+      }
+    }
   }
 
   private async requestJson<T>(
@@ -520,7 +655,8 @@ export class CozyClient {
       return this.resolvedProjectCache;
     }
     if (this.projectDir) {
-      const resolved = await this.ensureProject(this.projectDir, { signal });
+      const absoluteDir = await resolveLocalPath(this.projectDir);
+      const resolved = await this.ensureProject(absoluteDir, { signal });
       this.resolvedProjectCache = resolved;
       return resolved;
     }
@@ -534,17 +670,65 @@ export class CozyClient {
     return undefined;
   }
 
+  /** Queries Calcifer for held byte ranges across a batch of digests (`POST /v1/{project-}files/held`). */
+  async heldRanges(
+    digests: string[],
+    options: { project?: string; signal?: AbortSignal } = {},
+  ): Promise<Map<string, [number, number][]>> {
+    if (digests.length === 0) {
+      return new Map();
+    }
+    const effectiveProject = await this.resolveProject(options.project, false, options.signal);
+    const path = effectiveProject ? "/v1/project-files/held" : "/v1/files/held";
+    const query = effectiveProject ? { project: effectiveProject } : undefined;
+    try {
+      const raw = await this.requestJson<JsonValue>("POST", path, {
+        query,
+        payload: { digests },
+        signal: options.signal,
+      });
+      return parseHeldMap(raw);
+    } catch (err) {
+      // Back-compat with lightweight test servers that don't serve `/held`.
+      if (err instanceof CozyError && (err.status === 404 || err.status === 405)) {
+        return new Map();
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Streams a local file or byte buffer to Calcifer by SHA-256 content address (cl-1362):
+   * hashes incrementally from disk (no 2 GiB buffer limit), checks `held` first so already-held
+   * files transfer zero bytes, and PUTs only missing 64 MiB `Content-Range` parts.
+   */
   async uploadFile(
     source: string | LocalFile | Uint8Array,
-    options: { project?: string; mediaType?: string; signal?: AbortSignal } = {},
+    options: {
+      project?: string;
+      mediaType?: string;
+      signal?: AbortSignal;
+      initialHeld?: [number, number][];
+    } = {},
   ): Promise<UploadedFile> {
     const effectiveProject = await this.resolveProject(options.project, false, options.signal);
-    let bytes: Uint8Array;
     let mediaType: string;
+    let digest: string;
+    let size: number;
+    let byteSource: ByteSource;
+    let closeSource: (() => Promise<void>) | undefined;
 
     if (source instanceof Uint8Array) {
-      bytes = source;
+      const bytes = source;
       mediaType = options.mediaType ?? "application/octet-stream";
+      digest = `sha256:${await sha256Hex(bytes)}`;
+      size = bytes.byteLength;
+      byteSource = {
+        size,
+        async slice(start: number, end: number): Promise<Uint8Array> {
+          return bytes.subarray(start, end);
+        },
+      };
     } else {
       const filePath = source instanceof LocalFile ? source.path : source;
       mediaType =
@@ -552,7 +736,12 @@ export class CozyClient {
         (source instanceof LocalFile ? source.mediaType : undefined) ??
         guessMediaType(filePath);
       try {
-        bytes = await readBinaryFile(filePath);
+        const hashed = await sha256StreamFile(filePath);
+        digest = hashed.digest;
+        size = hashed.size;
+        const opened = await openByteSource(filePath);
+        byteSource = opened.source;
+        closeSource = opened.close;
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         throw new CozyError(`Cannot read input file ${filePath}: ${detail}`, {
@@ -562,44 +751,96 @@ export class CozyClient {
       }
     }
 
-    const digest = `sha256:${await sha256Hex(bytes)}`;
     const path = effectiveProject
       ? `/v1/project-files/${encodeSegment(digest)}`
       : `/v1/files/${encodeSegment(digest)}`;
     const query = effectiveProject ? { project: effectiveProject } : undefined;
+    let uploaded: UploadedFile = { digest, length: size, media_type: mediaType };
 
-    const response = await this.request("PUT", path, {
-      query,
-      body: bytes,
-      contentType: mediaType,
-      signal: options.signal,
-    });
-    const text = await response.text();
-    if (text.trim().length > 0) {
-      try {
-        const parsed = JSON.parse(text) as Partial<UploadedFile>;
-        return {
-          digest: typeof parsed.digest === "string" ? parsed.digest : digest,
-          length: typeof parsed.length === "number" ? parsed.length : bytes.byteLength,
-          media_type: typeof parsed.media_type === "string" ? parsed.media_type : mediaType,
-        };
-      } catch {
-        // Fall through to local metadata.
+    try {
+      await uploadRanges({
+        source: byteSource,
+        partBytes: 64 * 1024 * 1024,
+        signal: options.signal,
+        initialHeld: options.initialHeld,
+        held: async () => (await this.heldRanges([digest], { project: effectiveProject, signal: options.signal })).get(digest) ?? [],
+        put: async (chunk, offset, total) => {
+          const headers: Record<string, string> = {};
+          if (total > 0) {
+            headers["Content-Range"] = `bytes ${offset}-${offset + chunk.byteLength - 1}/${total}`;
+          }
+          const response = await this.request("PUT", path, {
+            query,
+            body: chunk,
+            contentType: mediaType,
+            headers,
+            signal: options.signal,
+          });
+          if (response.status === 204) {
+            return false;
+          }
+          const text = await response.text();
+          if (text.trim().length > 0) {
+            try {
+              const parsed = JSON.parse(text) as Partial<UploadedFile>;
+              uploaded = {
+                digest: typeof parsed.digest === "string" ? parsed.digest : digest,
+                length: typeof parsed.length === "number" ? parsed.length : size,
+                media_type: typeof parsed.media_type === "string" ? parsed.media_type : mediaType,
+              };
+            } catch {
+              // Keep local metadata.
+            }
+          }
+          return true;
+        },
+      });
+    } finally {
+      if (closeSource) {
+        await closeSource().catch(() => {});
       }
     }
-    return { digest, length: bytes.byteLength, media_type: mediaType };
+    return uploaded;
+  }
+
+  private collectUploadSources(
+    value: InputValue,
+    out: (LocalFile | Uint8Array)[],
+  ): void {
+    if (value instanceof LocalFile || value instanceof Uint8Array) {
+      out.push(value);
+      return;
+    }
+    if (value === null || typeof value !== "object" || value instanceof ArtifactRef) {
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        this.collectUploadSources(item, out);
+      }
+      return;
+    }
+    for (const v of Object.values(value)) {
+      this.collectUploadSources(v, out);
+    }
   }
 
   private async prepareValue(
     value: InputValue,
     project: string | undefined,
     signal: AbortSignal | undefined,
+    preheld?: Map<LocalFile | Uint8Array, { digest: string; held: [number, number][] }>,
   ): Promise<JsonValue> {
     if (value instanceof ArtifactRef) {
       return value.toWire();
     }
     if (value instanceof LocalFile || value instanceof Uint8Array) {
-      const uploaded = await this.uploadFile(value, { project, signal });
+      const info = preheld?.get(value);
+      const uploaded = await this.uploadFile(value, {
+        project,
+        signal,
+        initialHeld: info?.held,
+      });
       return uploaded.digest;
     }
     if (value === null || typeof value !== "object") {
@@ -608,13 +849,13 @@ export class CozyClient {
     if (Array.isArray(value)) {
       const out: JsonValue[] = [];
       for (const item of value) {
-        out.push(await this.prepareValue(item, project, signal));
+        out.push(await this.prepareValue(item, project, signal, preheld));
       }
       return out;
     }
     const out: JsonObject = {};
     for (const [k, v] of Object.entries(value)) {
-      out[k] = await this.prepareValue(v, project, signal);
+      out[k] = await this.prepareValue(v, project, signal, preheld);
     }
     return out;
   }
@@ -642,8 +883,45 @@ export class CozyClient {
     const rawInputs = options.input ?? options.inputs;
     const preparedInput: JsonObject = {};
     if (rawInputs) {
+      // Batch-query `held` once for all input files in this run (cl-1362).
+      const sources: (LocalFile | Uint8Array)[] = [];
+      for (const v of Object.values(rawInputs)) {
+        this.collectUploadSources(v, sources);
+      }
+      const preheld = new Map<LocalFile | Uint8Array, { digest: string; held: [number, number][] }>();
+      if (sources.length > 0) {
+        const digests: string[] = [];
+        const bySource = new Map<LocalFile | Uint8Array, string>();
+        for (const src of sources) {
+          let d: string;
+          if (src instanceof Uint8Array) {
+            d = `sha256:${await sha256Hex(src)}`;
+          } else {
+            try {
+              d = (await sha256StreamFile(src.path)).digest;
+            } catch (err) {
+              const detail = err instanceof Error ? err.message : String(err);
+              throw new CozyError(`Cannot read input file ${src.path}: ${detail}`, {
+                kind: "validation",
+                code: "input_unreadable",
+              });
+            }
+          }
+          bySource.set(src, d);
+          if (!digests.includes(d)) {
+            digests.push(d);
+          }
+        }
+        const heldMap = await this.heldRanges(digests, {
+          project: effectiveProject,
+          signal: options.signal,
+        });
+        for (const [src, d] of bySource.entries()) {
+          preheld.set(src, { digest: d, held: heldMap.get(d) ?? [] });
+        }
+      }
       for (const [k, v] of Object.entries(rawInputs)) {
-        preparedInput[k] = await this.prepareValue(v, effectiveProject, options.signal);
+        preparedInput[k] = await this.prepareValue(v, effectiveProject, options.signal, preheld);
       }
     }
     if (options.schema !== undefined) {
@@ -691,15 +969,20 @@ export class CozyClient {
       index: number,
       destPath?: string,
     ): Promise<Uint8Array> => {
-      const bytes = await this.downloadOutput(runId, name, {
+      if (destPath) {
+        const { bytesWritten } = await this.downloadOutputToFile(runId, name, destPath, {
+          project: effectiveProject,
+          index,
+          signal: options.signal,
+        });
+        // Avoid buffering huge multi-GB outputs in RAM while preserving return bytes for small files.
+        return bytesWritten <= 64 * 1024 * 1024 ? readBinaryFile(destPath) : new Uint8Array(0);
+      }
+      return this.downloadOutput(runId, name, {
         project: effectiveProject,
         index,
         signal: options.signal,
       });
-      if (destPath) {
-        await writeBinaryFile(destPath, bytes);
-      }
-      return bytes;
     };
 
     const wait = options.wait ?? true;
@@ -820,32 +1103,68 @@ export class CozyClient {
       ? `/v1/projects/${encodeSegment(effectiveProject)}/runs/${encodeSegment(runId)}/events`
       : `/v1/runs/${encodeSegment(runId)}/events`;
     const startingAfter = options.startingAfter ?? 0;
-    const response = await this.request("GET", path, {
-      query: startingAfter > 0 ? { starting_after: String(startingAfter) } : undefined,
-      accept: "text/event-stream",
-      headers: startingAfter > 0 ? { "Last-Event-ID": String(startingAfter) } : undefined,
-      signal: options.signal,
-    });
-    if (!response.body) {
-      return;
-    }
-    for await (const frame of parseSseStream(response.body)) {
-      if (frame.data.length === 0) {
-        continue;
+    const silenceMs = 30_000;
+    const attemptController = new AbortController();
+    const onCallerAbort = () => attemptController.abort(options.signal?.reason);
+    options.signal?.addEventListener("abort", onCallerAbort, { once: true });
+    let silenceTimer: ReturnType<typeof setTimeout> | undefined;
+    const bumpSilence = () => {
+      if (silenceTimer !== undefined) {
+        clearTimeout(silenceTimer);
       }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(frame.data);
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : String(err);
-        throw new CozyError(`Malformed SSE event JSON on ${path}: ${detail}`, {
-          kind: "internal",
-          code: "invalid_sse_event",
-        });
+      silenceTimer = setTimeout(() => {
+        attemptController.abort(
+          new CozyUnavailableError("Run event stream went silent for 30s; reconnecting.", {
+            kind: "unavailable",
+            code: "stream_silent",
+          }),
+        );
+      }, silenceMs);
+      (silenceTimer as unknown as { unref?: () => void }).unref?.();
+    };
+    bumpSilence();
+    try {
+      const response = await this.request("GET", path, {
+        query: startingAfter > 0 ? { starting_after: String(startingAfter) } : undefined,
+        accept: "text/event-stream",
+        headers: startingAfter > 0 ? { "Last-Event-ID": String(startingAfter) } : undefined,
+        signal: attemptController.signal,
+      });
+      if (!response.body) {
+        return;
       }
-      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-        yield parsed as RunEvent;
+      for await (const frame of parseSseStream(response.body, { onBytes: bumpSilence })) {
+        if (frame.data.length === 0) {
+          continue;
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(frame.data);
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          throw new CozyError(`Malformed SSE event JSON on ${path}: ${detail}`, {
+            kind: "internal",
+            code: "invalid_sse_event",
+          });
+        }
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          yield parsed as RunEvent;
+        }
       }
+    } catch (err) {
+      if (
+        !options.signal?.aborted &&
+        attemptController.signal.aborted &&
+        attemptController.signal.reason instanceof CozyUnavailableError
+      ) {
+        throw attemptController.signal.reason;
+      }
+      throw err;
+    } finally {
+      if (silenceTimer !== undefined) {
+        clearTimeout(silenceTimer);
+      }
+      options.signal?.removeEventListener("abort", onCallerAbort);
     }
   }
 
@@ -862,8 +1181,7 @@ export class CozyClient {
     const textChunks: string[] = [];
     let lastSeq = 0;
     let terminalSeen = false;
-    const maxReconnects = 3;
-    let reconnects = 0;
+    let consecutiveDrops = 0;
 
     while (true) {
       const iter = this.streamRunEvents(current.id, {
@@ -873,56 +1191,86 @@ export class CozyClient {
       })[Symbol.asyncIterator]();
 
       let interrupted = false;
-      while (true) {
-        let step: IteratorResult<RunEvent, void>;
-        try {
-          step = await iter.next();
-        } catch (err) {
-          if (err instanceof CozyAuthError || options.signal?.aborted) {
-            throw err;
+      try {
+        while (true) {
+          let step: IteratorResult<RunEvent, void>;
+          try {
+            step = await iter.next();
+          } catch (err) {
+            if (options.signal?.aborted) {
+              throw err;
+            }
+            if (
+              err instanceof CozyAuthError &&
+              err.status === 401 &&
+              this.usesHolder() &&
+              !this.explicitToken
+            ) {
+              // Calcifer restarted with a new bearer: re-read holder and resume immediately (cl-1362).
+              this.invalidateConnection();
+              interrupted = true;
+              break;
+            }
+            if (err instanceof CozyAuthError) {
+              throw err;
+            }
+            // Only retry transient network / CozyUnavailableError / silence failures; never retry 4xx, malformed SSE, or callback errors.
+            const isTransient = err instanceof CozyUnavailableError;
+            if (!isTransient || terminalSeen) {
+              throw err;
+            }
+            if (this.usesHolder()) {
+              const canRetry = await this.waitForCalcifer(consecutiveDrops, options.signal);
+              if (!canRetry) {
+                throw err;
+              }
+            } else {
+              if (consecutiveDrops >= 3) {
+                throw err;
+              }
+              await sleepWithSignal(Math.min(5_000, 250 * 2 ** consecutiveDrops), options.signal);
+            }
+            consecutiveDrops += 1;
+            interrupted = true;
+            break;
           }
-          // Only retry transient network / CozyUnavailableError failures; never retry 4xx, malformed SSE, or callback errors.
-          const isTransient = err instanceof CozyUnavailableError;
-          if (!isTransient || terminalSeen || reconnects >= maxReconnects) {
-            throw err;
+          if (step.done) {
+            break;
           }
-          reconnects += 1;
-          await sleep(50 * reconnects);
-          interrupted = true;
-          break;
-        }
-        if (step.done) {
-          break;
-        }
-        const event = step.value;
-        if (typeof event.sequence_number === "number" && event.sequence_number > lastSeq) {
-          lastSeq = event.sequence_number;
-        }
-        if (event.run) {
-          const nextRun = { ...event.run };
-          if ((!nextRun.output || nextRun.output.length === 0) && outputs.length > 0) {
-            nextRun.output = outputs;
-          } else if (nextRun.output) {
-            outputs = [...nextRun.output];
+          // Reset retry backoff whenever real progress arrives (cl-1362).
+          consecutiveDrops = 0;
+          const event = step.value;
+          if (typeof event.sequence_number === "number" && event.sequence_number > lastSeq) {
+            lastSeq = event.sequence_number;
           }
-          current = nextRun;
+          if (event.run) {
+            const nextRun = { ...event.run };
+            if ((!nextRun.output || nextRun.output.length === 0) && outputs.length > 0) {
+              nextRun.output = outputs;
+            } else if (nextRun.output) {
+              outputs = [...nextRun.output];
+            }
+            current = nextRun;
+          }
+          if (event.item) {
+            outputs = mergeOutputs(outputs, event.item);
+            current = { ...current, output: outputs };
+          }
+          if (event.type === "output_text.delta" && typeof event.delta === "string") {
+            textChunks.push(event.delta);
+          }
+          // Invoke user callback outside transient retry catch so callback exceptions propagate immediately.
+          options.onEvent?.(event);
+          if (
+            event.type === "run.completed" ||
+            event.type === "run.failed" ||
+            event.type === "run.canceled"
+          ) {
+            terminalSeen = true;
+          }
         }
-        if (event.item) {
-          outputs = mergeOutputs(outputs, event.item);
-          current = { ...current, output: outputs };
-        }
-        if (event.type === "output_text.delta" && typeof event.delta === "string") {
-          textChunks.push(event.delta);
-        }
-        // Invoke user callback outside transient retry catch so callback exceptions propagate immediately.
-        options.onEvent?.(event);
-        if (
-          event.type === "run.completed" ||
-          event.type === "run.failed" ||
-          event.type === "run.canceled"
-        ) {
-          terminalSeen = true;
-        }
+      } finally {
+        await iter.return?.().catch(() => {});
       }
 
       if (interrupted) {
@@ -938,8 +1286,8 @@ export class CozyClient {
         return { run: current, streamedText: textChunks.join("") };
       }
 
-      reconnects += 1;
-      if (reconnects > maxReconnects) {
+      consecutiveDrops += 1;
+      if (!this.usesHolder() && consecutiveDrops > 3) {
         const polled = await this.getRun(current.id, {
           project: options.project,
           signal: options.signal,
@@ -956,7 +1304,11 @@ export class CozyClient {
           { kind: "unavailable", code: "stream_ended_early" },
         );
       }
-      await sleep(50 * reconnects);
+      if (this.usesHolder()) {
+        await this.waitForCalcifer(consecutiveDrops - 1, options.signal);
+      } else {
+        await sleepWithSignal(Math.min(5_000, 250 * 2 ** (consecutiveDrops - 1)), options.signal);
+      }
     }
   }
 
@@ -985,11 +1337,79 @@ export class CozyClient {
     return this.requestJson<RunRecord>("POST", path, { signal: options.signal });
   }
 
+  /**
+   * Streams a landed output directly into `destPath` using resumable ranged `GET` requests
+   * (`Range: bytes=start-end`) without buffering the whole file in memory (cl-1362).
+   */
+  async downloadOutputToFile(
+    runId: string,
+    name: string,
+    destPath: string,
+    options: { project?: string; index?: number; chunkBytes?: number; signal?: AbortSignal } = {},
+  ): Promise<{ bytesWritten: number }> {
+    const effectiveProject = await this.resolveProject(options.project, false, options.signal);
+    const path = effectiveProject
+      ? `/v1/projects/${encodeSegment(effectiveProject)}/runs/${encodeSegment(runId)}/outputs/${encodeSegment(name)}`
+      : `/v1/runs/${encodeSegment(runId)}/outputs/${encodeSegment(name)}`;
+    const index = options.index ?? 0;
+    const chunkBytes = options.chunkBytes ?? 16 * 1024 * 1024;
+    const writer = await openFileWriter(destPath);
+    let offset = 0;
+    let total: number | undefined;
+    try {
+      while (true) {
+        const rangeEnd = total !== undefined ? Math.min(total - 1, offset + chunkBytes - 1) : offset + chunkBytes - 1;
+        const response = await this.request("GET", path, {
+          query: index > 0 ? { index: String(index) } : undefined,
+          accept: "*/*",
+          headers: { Range: `bytes=${offset}-${rangeEnd}` },
+          signal: options.signal,
+        });
+        const contentRange = response.headers.get("content-range");
+        if (response.status === 206 && contentRange) {
+          const match = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(contentRange.trim());
+          if (match) {
+            total = Number.parseInt(match[3], 10);
+          }
+        }
+        if (response.body) {
+          const reader = response.body.getReader();
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) {
+              break;
+            }
+            if (value && value.byteLength > 0) {
+              await writer.write(value);
+              offset += value.byteLength;
+            }
+          }
+        } else {
+          const buf = new Uint8Array(await response.arrayBuffer());
+          if (buf.byteLength > 0) {
+            await writer.write(buf);
+            offset += buf.byteLength;
+          }
+        }
+        if (response.status !== 206 || total === undefined || offset >= total) {
+          break;
+        }
+      }
+      return { bytesWritten: offset };
+    } finally {
+      await writer.close();
+    }
+  }
+
   async downloadOutput(
     runId: string,
     name: string,
-    options: { project?: string; index?: number; signal?: AbortSignal } = {},
+    options: { project?: string; index?: number; dest?: string; signal?: AbortSignal } = {},
   ): Promise<Uint8Array> {
+    if (options.dest) {
+      const { bytesWritten } = await this.downloadOutputToFile(runId, name, options.dest, options);
+      return bytesWritten <= 64 * 1024 * 1024 ? readBinaryFile(options.dest) : new Uint8Array(0);
+    }
     const effectiveProject = await this.resolveProject(options.project, false, options.signal);
     const path = effectiveProject
       ? `/v1/projects/${encodeSegment(effectiveProject)}/runs/${encodeSegment(runId)}/outputs/${encodeSegment(name)}`
@@ -1000,8 +1420,29 @@ export class CozyClient {
       accept: "*/*",
       signal: options.signal,
     });
-    const buffer = await response.arrayBuffer();
-    return new Uint8Array(buffer);
+    if (!response.body) {
+      return new Uint8Array(await response.arrayBuffer());
+    }
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    const reader = response.body.getReader();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    }
+    const out = new Uint8Array(total);
+    let pos = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, pos);
+      pos += chunk.byteLength;
+    }
+    return out;
   }
 
   async rewrite(prompt: string, options: RewriteOptions = {}): Promise<RewriteResult> {

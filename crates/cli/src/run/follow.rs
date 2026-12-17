@@ -33,12 +33,14 @@ use crate::{
 /// its renter agreed to (`machine::agree`). What binding it said is shown, in order. One whose
 /// weights no machine here has room for is said once and, at a terminal, offered a new rental in
 /// its place (cl-1175): nothing of it downloaded, and nothing rented unless agreed.
-pub(crate) async fn submit_request(ctx: &Context, ask: &RunRequest, key: &str) -> Result<Submitted, Error> {
+pub(crate) async fn submit_request(ctx: &Context, ask: &mut RunRequest, key: &str) -> Result<Submitted, Error> {
     match submit_once(ctx, ask, key).await {
         Err(e) if e.code == "machine_disk_full" && !matches!(ask.on.as_slice(), [On::New(_)]) && asks_person(ctx) => {
             output::warn(&e.message);
-            let rent = RunRequest { on: vec![On::New(None)], agreed: None, ..ask.clone() };
-            submit_once(ctx, &rent, &mint_key()).await
+            let mut rent = RunRequest { on: vec![On::New(None)], agreed: None, ..ask.clone() };
+            let submitted = submit_once(ctx, &mut rent, &mint_key()).await?;
+            *ask = rent;
+            Ok(submitted)
         }
         submitted => submitted,
     }
@@ -50,19 +52,19 @@ fn asks_person(ctx: &Context) -> bool {
     !ctx.json && !ctx.yes && std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
-async fn submit_once(ctx: &Context, ask: &RunRequest, key: &str) -> Result<Submitted, Error> {
+async fn submit_once(ctx: &Context, ask: &mut RunRequest, key: &str) -> Result<Submitted, Error> {
     let calcifer = ctx.calcifer().await?;
-    let mut ask = ask.clone();
     if matches!(ask.on.as_slice(), [On::New(_)]) && ask.agreed.is_none() {
-        // None: it rents nothing, as what Calcifer does itself.
-        let quoted: Option<RunQuote> = calcifer.post("/v1/run-quotes", &ask, None).await?;
+        // Owner decision (2026-12-16, cl-1368): pass `key` to `/v1/run-quotes` and keep `ask.agreed`
+        // across `preparing` retries so `model=auto` asks for confirmation once against the ceiling.
+        let quoted: Option<RunQuote> = calcifer.post("/v1/run-quotes", &*ask, Some(key)).await?;
         ask.agreed = crate::machine::agreed(ctx, quoted.as_ref(), "the run was not sent")?;
     }
     let route = match &ask.project {
         Some(project) => crate::calcifer_client::path(&["v1", "projects", project, "runs", "submit"]),
         None => "/v1/runs".into(),
     };
-    let submitted: Submitted = calcifer.post(&route, &ask, Some(key)).await?;
+    let submitted: Submitted = calcifer.post(&route, &*ask, Some(key)).await?;
     for note in &submitted.notes {
         match note.level {
             NoteLevel::Info => output::say(ctx, &note.message),
@@ -75,10 +77,10 @@ async fn submit_once(ctx: &Context, ask: &RunRequest, key: &str) -> Result<Submi
 /// Asks Calcifer's job `target` (`api::calcifer::hub::job`) with `input` as its fields, under a fresh key, quoted and agreed first
 /// when it rents: the run it became. Local code not yet ready on its machine is installed first, then asked again under that key.
 pub(crate) async fn job(ctx: &Context, target: &str, input: &impl serde::Serialize, on: Option<On>, code: Option<api::code::LocalCode>, project: Option<String>) -> Result<Run, Error> {
-    let ask = RunRequest { project, ..RunRequest::job(target, input, on, ctx.hub().to_string(), code) };
+    let mut ask = RunRequest { project, ..RunRequest::job(target, input, on, ctx.hub().to_string(), code) };
     let key = mint_key();
     loop {
-        let submitted = submit_request(ctx, &ask, &key).await?;
+        let submitted = submit_request(ctx, &mut ask, &key).await?;
         if !submitted.preparing {
             return Ok(submitted.run);
         }

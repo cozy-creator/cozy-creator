@@ -4,7 +4,7 @@ import { Client, type RunFilter } from "../api/client"
 import { EventStream } from "../api/events"
 import { Outbox } from "../api/outbox"
 import { nextProjectOrder } from "../api/projectOrder"
-import { machinesQuery, projectsQuery, runsAfter, withAssets } from "../api/queries"
+import { isCursorAtOrPast, machinesQuery, projectsQuery, runsAfter, withAssets } from "../api/queries"
 import { heardThumb } from "../api/thumbs"
 import { sameOrigin } from "../api/transport"
 import type { Machine, MachineList, Run, RunList, StreamEvent, CalciferStatus, ProjectEventCursor } from "../api/calcifer"
@@ -40,6 +40,8 @@ class Bridge {
   readonly newVersion = signal<string | null>(null)
   private queries: QueryClient
   private client: Client
+  private stream: EventStream
+  private canvases: Map<string, CanvasStore>
   private version: string | null = null
   private revs = new Map<string, string>()
   private owed = new Map<string, Owed>()
@@ -65,6 +67,7 @@ class Bridge {
 
   forgetProject(id: string) {
     this.client.retireProject(id)
+    this.stream.setCursor(id, null)
     this.privateBlocked.add(id)
     this.privacyEpoch.set(id, (this.privacyEpoch.get(id) ?? 0) + 1)
     const held = this.owed.get(id)
@@ -81,11 +84,15 @@ class Bridge {
   constructor(
     queries: QueryClient,
     client: Client,
+    stream: EventStream,
+    canvases: Map<string, CanvasStore>,
     private vaultChanged: (id: string, state: string) => void,
     awaitingInitialHello = false,
   ) {
     this.queries = queries
     this.client = client
+    this.stream = stream
+    this.canvases = canvases
     this.awaitingInitialHello = awaitingInitialHello
   }
 
@@ -236,12 +243,12 @@ class Bridge {
     held.gone.clear()
     Object.assign(held, { head: false, whole: false, wholeCursor: null })
     const query = this.queries.getQueryCache().find({ queryKey: key })
-    // No one's looking: what's held is read when someone is.
-    if (!query?.getObserversCount()) return void query?.invalidate()
+    // Hidden projects keep their cached copy + cursor and catch up via SSE replay on show (cl-1360).
+    if (!query?.getObserversCount()) return
     // A first read still going may be older than this: this waits for it, and then what changed is read over it.
     await query.promise?.catch(() => {})
     const state = this.queries.getQueryData<Project>(key)
-    const covered = cursor && state?.covered && cursor.generation === state.covered.generation && cursor.sequence <= state.covered.sequence
+    const covered = isCursorAtOrPast(state?.covered, cursor)
     if (tooMany || (whole && !covered) || state === undefined) {
       await this.queries.refetchQueries({ queryKey: key })
       return
@@ -260,7 +267,8 @@ class Bridge {
       // One not found went after the stream said it changed: renamed or deleted, as the stream says next. Taken off now, a rename would
       // come as another box, and its Focus and what's typed in it would go.
       const left = gone
-      if (asked.length || left.length || said) this.queries.setQueryData<Project>(key, (state) => state && { ...withAssets(state, asked, left, said, heads), began })
+      if (asked.length || left.length || said) this.queries.setQueryData<Project>(key, (state) => state && { ...withAssets(state, asked, left, said, heads, cursor), began })
+      if (cursor) this.stream.setCursor(id, cursor)
     } catch {
       // Whatever kept it from reading those, the next says why, of all of it.
       held.whole = true
@@ -268,14 +276,8 @@ class Bridge {
     }
   }
 
-  /** Everything held is read again, a project's whole, or when it's next looked at. With `behind`, what the stream lost may be newer than any read going, so that goes too. */
-  private readAll(behind: boolean) {
-    for (const query of this.queries.getQueryCache().findAll({ queryKey: ["project"] })) {
-      const id = query.queryKey[1]
-      if (typeof id !== "string" || !id) continue
-      if (!query.getObserversCount()) query.invalidate()
-      else if (behind || query.state.fetchStatus !== "fetching") this.changed(id, {})
-    }
+  /** Refreshes small global queries on reconnect/resync; projects catch up via `PUT /v1/events/{stream}` `have` replay (cl-1360). */
+  private refreshGlobals(behind: boolean) {
     void this.queries.invalidateQueries({ predicate: ({ queryKey }) => queryKey[0] !== "project" }, { cancelRefetch: behind })
   }
 
@@ -341,13 +343,14 @@ class Bridge {
         this.runs.clear()
         for (const [id, epoch] of this.privacyEpoch) this.privacyEpoch.set(id, epoch + 1)
         this.vaultChanged("", "recheck")
-        this.readAll(false)
+        this.refreshGlobals(false)
         break
       case "resync":
         this.runs.clear()
         for (const [id, epoch] of this.privacyEpoch) this.privacyEpoch.set(id, epoch + 1)
         this.vaultChanged("", "recheck")
-        this.readAll(true)
+        this.refreshGlobals(true)
+        this.stream.resync()
         break
       case "run.updated":
         if (event.run.project_id && this.privateBlocked.has(event.run.project_id)) break
@@ -424,13 +427,66 @@ class Bridge {
         void this.queries.cancelQueries({ queryKey: ["canvas", event.id] })
         void this.queries.invalidateQueries({ queryKey: ["projects"] })
         break
-      case "project.changed":
-        const revision = event.cursor ? JSON.stringify([event.cursor.generation, event.cursor.sequence]) : event.rev
-        if (this.revs.get(event.id) !== revision) {
-          this.revs.set(event.id, revision)
-          this.changed(event.id, event)
+      case "project.changed": {
+        if (this.privateBlocked.has(event.id)) break
+        const state = this.queries.getQueryData<Project>(["project", event.id])
+        // Guard multi-tab `{whole: true}` and stale/duplicate events: a tab already at `>= cursor`
+        // ignores the signal instead of re-fetching the whole project (cl-1360).
+        if (event.cursor && state?.covered && isCursorAtOrPast(state.covered, event.cursor)) {
+          break
         }
+        const revision = event.cursor ? JSON.stringify([event.cursor.generation, event.cursor.sequence]) : event.rev
+        if (this.revs.get(event.id) === revision) break
+        this.revs.set(event.id, revision)
+        if (event.whole || (event.rows == null && event.assets == null && event.state == null)) {
+          this.changed(event.id, { cursor: event.cursor })
+          break
+        }
+        // Apply inline rows, head, canvas, runs, and thumbs directly without `/read` or `?assets=false` (cl-1142, cl-1360).
+        if (event.rows != null || event.state != null || event.canvas != null || event.runs?.length || event.thumbs?.length) {
+          const began = nextProjectOrder()
+          const rows = event.rows ?? []
+          const gone = event.gone ?? []
+          const taken = this.taken.get(event.id)
+          let goneSet = this.gone.get(event.id)
+          if (!goneSet) this.gone.set(event.id, (goneSet = new Set()))
+          const filteredRows = rows.filter((row) => {
+            goneSet!.delete(row.name)
+            if (taken?.get(row.name)) taken.delete(row.name)
+            return !taken?.has(row.name)
+          })
+          for (const name of gone) {
+            goneSet.add(name)
+            taken?.delete(name)
+          }
+          const at = event.heads ?? []
+          const heads: Record<string, string[]> = Object.fromEntries(at.length ? filteredRows.map((asset) => [asset.name, at]) : [])
+          const headState = event.state ? ({ ...event.state } as Project) : undefined
+          if (state) {
+            this.queries.setQueryData<Project>(["project", event.id], (prev) =>
+              prev && { ...withAssets(prev, filteredRows, gone, headState, heads, event.cursor), began },
+            )
+            if (event.cursor) this.stream.setCursor(event.id, event.cursor)
+          }
+          if (event.canvas) {
+            this.canvases.get(event.id)?.applyRows(event.canvas, event.canvas_seq ?? 0)
+          }
+          if (event.runs?.length) {
+            for (const run of event.runs) {
+              this.runs.set(`${run.project_id ?? "job"}\0${run.id}`, run)
+            }
+            this.flushRuns()
+          }
+          if (event.thumbs?.length) {
+            for (const sha256 of event.thumbs) {
+              heardThumb({ type: "thumb", project: event.id, sha256 })
+            }
+          }
+          break
+        }
+        this.changed(event.id, event)
         break
+      }
     }
   }
 }
@@ -506,7 +562,7 @@ export async function connect(): Promise<Boot> {
     notes.set([])
     privateViewEpoch.set(privateViewEpoch.get() + 1)
   }
-  const bridge = new Bridge(queries, client, (id, state) => {
+  const bridge = new Bridge(queries, client, stream, canvases, (id, state) => {
     if (id) protectProjectView(id, true)
     if (state === "unlocked") { outbox.allowProject(id); return }
     if (id) retireProject(id)
@@ -530,6 +586,10 @@ export async function connect(): Promise<Boot> {
   // Calcifer's jobs (installs, updates: cl-1028) come only while something here shows a machine.
   const machineView = ({ queryKey }: { queryKey: readonly unknown[] }) => queryKey[0] === "machines" || queryKey[0] === "machine"
   queries.getQueryCache().subscribe(({ type, query }) => {
+    if (type === "updated" && query.queryKey[0] === "project" && typeof query.queryKey[1] === "string") {
+      const data = query.state.data as Project | undefined
+      if (data?.covered) stream.setCursor(query.queryKey[1], data.covered)
+    }
     if (!["observerAdded", "observerRemoved", "removed"].includes(type) || !machineView(query)) return
     stream.showMachines(queries.getQueryCache().findAll({ predicate: machineView }).some((held) => held.getObserversCount() > 0))
   })

@@ -53,8 +53,7 @@
 .card.here > .media:not(.blank):not(.alpha) {
   background-color: var(--stage);
 }
-.output video,
-.stillframe {
+.output video {
   background: var(--stage);
 }
 

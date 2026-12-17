@@ -33,6 +33,7 @@ function flushFrame(
 
 export async function* parseSseStream(
   stream: ReadableStream<Uint8Array>,
+  options?: { onBytes?: () => void },
 ): AsyncGenerator<SseFrame, void, void> {
   const reader = stream.getReader();
   const decoder = new TextDecoder("utf-8");
@@ -92,6 +93,7 @@ export async function* parseSseStream(
       if (done) {
         break;
       }
+      options?.onBytes?.();
       buffer += decoder.decode(value, { stream: true });
       let newlineIdx = buffer.indexOf("\n");
       while (newlineIdx >= 0) {

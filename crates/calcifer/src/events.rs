@@ -1,7 +1,7 @@
 //! `GET /v1/events`: what a client keeps on screen, on one stream. A browser holds six connections to
 //! Calcifer across all its tabs, so runs, machines and projects share this one.
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     convert::Infallible,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, atomic::{AtomicU64, Ordering}},
@@ -25,6 +25,7 @@ use tokio::{
             self,
             error::{RecvError, TryRecvError},
         },
+        mpsc,
         watch,
     },
     time::{Duration, Instant},
@@ -48,6 +49,7 @@ static PROJECTS: LazyLock<Projects> = LazyLock::new(|| {
         wake: Notify::new(),
         stirred: Mutex::default(),
         stirring: Notify::new(),
+        history: Mutex::default(),
     }
 });
 
@@ -72,6 +74,41 @@ struct Projects {
     /// The open projects whose folders changed since they were last looked at (`project_stirred`).
     stirred: Mutex<std::collections::BTreeSet<String>>,
     stirring: Notify,
+    /// Per-project change sequence log and tombstones for `PUT /v1/events/{stream}` replay (cl-1360).
+    /// Immediately purged on `project.vault { state: "locked" }` (cl-1066) or when no stream listens.
+    history: Mutex<HashMap<String, ProjectHistory>>,
+}
+
+/// Per-project change sequences and tombstones kept in RAM for incremental SSE replay (cl-1360).
+#[derive(Default)]
+struct ProjectHistory {
+    /// Latest sequence number emitted for this project.
+    seq: u64,
+    /// Earliest sequence from which incremental replay is valid (`have.sequence >= base_seq`).
+    base_seq: u64,
+    /// Asset name -> sequence at which its row last changed.
+    assets: HashMap<String, u64>,
+    /// Asset name -> sequence at which it was deleted (tombstone).
+    gone: HashMap<String, u64>,
+    /// Sequence at which project head (board, warnings, busy, queue, cuts, etc.) last changed.
+    head_seq: u64,
+    /// Canvas box key -> (event seq, canvas seq, Card or None if removed).
+    canvas: HashMap<String, (u64, u64, Option<Card>)>,
+    /// Latest canvas revision seq recorded.
+    canvas_seq: u64,
+    /// Project run id -> sequence at which its record last changed.
+    runs: HashMap<RunId, u64>,
+    /// Thumbnail sha256 -> sequence at which it completed.
+    thumbs: HashMap<String, u64>,
+}
+
+fn next_seq() -> Option<u64> {
+    PROJECTS
+        .sequence
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |sequence| sequence.checked_add(1))
+        .ok()
+        .map(|prev| prev + 1)
+        .filter(|&seq| seq < (1u64 << 53))
 }
 
 fn cursor(sequence: u64) -> Option<ProjectEventCursor> {
@@ -84,6 +121,53 @@ fn cursor(sequence: u64) -> Option<ProjectEventCursor> {
 /// event published while it was read may describe a commit that snapshot did not include.
 pub(crate) fn snapshot_cursor() -> Option<ProjectEventCursor> {
     cursor(PROJECTS.sequence.load(Ordering::Acquire))
+}
+
+/// Captures a snapshot cursor for project `id` and seeds its replay history baseline if absent.
+pub(crate) fn snapshot_cursor_for(id: &str) -> Option<ProjectEventCursor> {
+    let cur = snapshot_cursor()?;
+    let mut history = PROJECTS.history.lock().expect("history lock");
+    history.entry(id.to_owned()).or_insert_with(|| ProjectHistory {
+        seq: cur.sequence,
+        base_seq: cur.sequence,
+        ..ProjectHistory::default()
+    });
+    Some(cur)
+}
+
+/// Immediately purges all per-project replay state, change sequences, and tombstones (cl-1066, cl-1360).
+pub(crate) fn purge_project_replay(id: &str) {
+    PROJECTS.history.lock().expect("history lock").remove(id);
+    PROJECTS.revs.lock().expect("revs lock").remove(id);
+    PROJECTS.owed.lock().expect("owed lock").remove(id);
+}
+
+/// Records that project `id`'s run `run_id` updated, advancing its replay history sequence.
+pub(crate) fn project_run_changed(id: &str, run_id: &RunId) {
+    if PROJECTS.said.receiver_count() == 0 {
+        return;
+    }
+    let Some(seq) = next_seq() else { return };
+    let mut history = PROJECTS.history.lock().expect("history lock");
+    let entry = history.entry(id.to_owned()).or_insert_with(|| ProjectHistory {
+        seq,
+        base_seq: seq,
+        ..ProjectHistory::default()
+    });
+    entry.seq = entry.seq.max(seq);
+    entry.runs.insert(run_id.clone(), seq);
+}
+
+/// Current cursor of project `id` in this Calcifer process.
+fn current_cursor(id: &str) -> Option<ProjectEventCursor> {
+    let seq = PROJECTS
+        .history
+        .lock()
+        .expect("history lock")
+        .get(id)
+        .map(|h| h.seq)
+        .unwrap_or_else(|| PROJECTS.sequence.load(Ordering::Acquire));
+    cursor(seq)
 }
 
 fn owe(dir: &Path, settled: bool) {
@@ -151,6 +235,7 @@ pub(crate) fn tell(api: Arc<Api>) {
             for (id, (dir, settled)) in owed {
                 if PROJECTS.said.receiver_count() == 0 {
                     project::model::forget(&api, &id);
+                    PROJECTS.history.lock().expect("history lock").remove(&id);
                     continue;
                 }
                 // Redundant work must leave Told untouched: a later commit can arrive
@@ -160,11 +245,47 @@ pub(crate) fn tell(api: Arc<Api>) {
                 }
                 let mut event = project::model::told(&api, id.clone(), &dir, settled).await;
                 if let StreamEvent::ProjectChanged { rev, .. } = &event {
-                    last.insert(id, rev.clone());
+                    last.insert(id.clone(), rev.clone());
                 }
-                if let StreamEvent::ProjectChanged { cursor: position, .. } = &mut event {
-                    *position = PROJECTS.sequence.try_update(Ordering::AcqRel, Ordering::Acquire, |sequence| sequence.checked_add(1))
-                        .ok().and_then(|sequence| cursor(sequence + 1));
+                if let StreamEvent::ProjectChanged {
+                    id: proj_id,
+                    assets,
+                    gone,
+                    head,
+                    whole,
+                    cursor: position,
+                    ..
+                } = &mut event
+                    && let Some(seq) = next_seq()
+                {
+                    *position = cursor(seq);
+                    let mut history = PROJECTS.history.lock().expect("history lock");
+                    let entry = history.entry(proj_id.clone()).or_insert_with(|| ProjectHistory {
+                        seq,
+                        base_seq: seq,
+                        ..ProjectHistory::default()
+                    });
+                    entry.seq = entry.seq.max(seq);
+                    if *whole || assets.is_none() {
+                        entry.base_seq = seq;
+                        entry.assets.clear();
+                        entry.gone.clear();
+                        entry.head_seq = seq;
+                    } else {
+                        if let Some(names) = assets.as_ref() {
+                            for name in names {
+                                entry.assets.insert(name.clone(), seq);
+                                entry.gone.remove(name);
+                            }
+                        }
+                        for name in gone.iter() {
+                            entry.gone.insert(name.clone(), seq);
+                            entry.assets.remove(name);
+                        }
+                        if *head {
+                            entry.head_seq = seq;
+                        }
+                    }
                 }
                 let _ = PROJECTS.said.send(event);
             }
@@ -194,6 +315,21 @@ pub(crate) fn project_opened(dir: &Path) {
 
 /// Tells every stream these rows of project `id`'s canvas changed; none is a row gone.
 pub(crate) fn canvas(id: &str, seq: u64, cards: BTreeMap<String, Option<Card>>) {
+    if PROJECTS.said.receiver_count() > 0
+        && let Some(ev_seq) = next_seq()
+    {
+        let mut history = PROJECTS.history.lock().expect("history lock");
+        let entry = history.entry(id.to_owned()).or_insert_with(|| ProjectHistory {
+            seq: ev_seq,
+            base_seq: ev_seq,
+            ..ProjectHistory::default()
+        });
+        entry.seq = entry.seq.max(ev_seq);
+        entry.canvas_seq = entry.canvas_seq.max(seq);
+        for (k, v) in &cards {
+            entry.canvas.insert(k.clone(), (ev_seq, seq, v.clone()));
+        }
+    }
     let event = StreamEvent::Canvas { id: id.to_owned(), seq, cards };
     let _ = PROJECTS.said.send(event);
 }
@@ -210,7 +346,11 @@ pub(crate) fn ahead_updated(id: &str, ahead: &api::calcifer::project::Ahead) {
 
 /// Protection changes must reach inactive/global views too; they contain no private
 /// project content and remain visible after the project's read authority is closed.
+/// On `locked` / `locking`, immediately purge `told` replay history and tombstones (cl-1066, cl-1360).
 pub(crate) fn project_vault(id: &str, state: &str) {
+    if matches!(state, "locked" | "locking") {
+        purge_project_replay(id);
+    }
     let _ = PROJECTS.said.send(StreamEvent::ProjectVault { id: id.to_owned(), state: state.to_owned() });
 }
 
@@ -242,6 +382,7 @@ pub(crate) fn tools_changed() {
 
 /// Tells every stream project `id` is gone, deleted here (cl-1097): what showed it no longer holds it.
 pub(crate) fn project_deleted(id: &str, path: &std::path::Path) {
+    purge_project_replay(id);
     let _ = PROJECTS.said.send(StreamEvent::ProjectGone { id: id.to_owned(), path: path.to_string_lossy().into_owned() });
 }
 
@@ -257,6 +398,18 @@ pub(crate) fn board_updated(id: &str, board: &api::calcifer::project::Board) {
 
 /// Tells every stream showing project `id` that a thumbnail of its file `sha256` was made, or can't be.
 pub(crate) fn thumb(id: &str, sha256: &str) {
+    if PROJECTS.said.receiver_count() > 0
+        && let Some(ev_seq) = next_seq()
+    {
+        let mut history = PROJECTS.history.lock().expect("history lock");
+        let entry = history.entry(id.to_owned()).or_insert_with(|| ProjectHistory {
+            seq: ev_seq,
+            base_seq: ev_seq,
+            ..ProjectHistory::default()
+        });
+        entry.seq = entry.seq.max(ev_seq);
+        entry.thumbs.insert(sha256.to_owned(), ev_seq);
+    }
     let _ = PROJECTS.said.send(StreamEvent::Thumb { project: id.to_owned(), sha256: sha256.to_owned() });
 }
 
@@ -307,13 +460,17 @@ async fn subscribe(api: Arc<Api>, scope: Scope, page: bool) -> Watch {
             HashMap::new()
         })
     } else { HashMap::new() };
-    let showing = all.then(|| Showing::new(page));
+    let (replay_tx, replay_rx) = mpsc::unbounded_channel();
+    let showing = all.then(|| Showing::new(page, replay_tx));
     let gpus = all.then(crate::gpu_use::readings);
     let id = showing.as_ref().map(|showing| showing.0.clone()).unwrap_or_else(stream_id);
     let hello = StreamEvent::Hello { version: ::api::VERSION.into(), stream: id };
     Watch {
         showing,
         pending: VecDeque::from([hello]),
+        replay_rx: all.then_some(replay_rx),
+        held_live: HashMap::new(),
+        replay_floor: HashMap::new(),
         runs,
         owed: VecDeque::new(),
         machines_changed,
@@ -330,7 +487,11 @@ async fn subscribe(api: Arc<Api>, scope: Scope, page: bool) -> Watch {
 /// and whether it shows a machine's view.
 static SHOWN: LazyLock<Mutex<HashMap<String, Shows>>> = LazyLock::new(Mutex::default);
 
-#[derive(Default)]
+struct ReplayRequest {
+    id: String,
+    have: ProjectEventCursor,
+}
+
 struct Shows {
     readers: Vec<project::Reader>,
     machines: bool,
@@ -338,15 +499,22 @@ struct Shows {
     gpus: bool,
     /// Calcifer's page, not this computer's cozy: what it typed is asked for before a project closes (`save_first`).
     page: bool,
+    /// Routes `show(project_id, have)` replay cleanly through `Watch`'s loop (cl-1360).
+    replay_tx: mpsc::UnboundedSender<ReplayRequest>,
+    /// Projects whose replay is queued in `Watch`; live events for them are buffered until replay
+    /// emits so a live event `N+1` can never overtake replay `N` on the wire (cl-1360).
+    replaying: HashSet<String>,
 }
 
 /// Closing storage releases the readers a still-connected page keeps alive. Drop outside SHOWN:
 /// the last reader closes SQLite and may itself publish a project-closed event.
 pub(crate) fn release_project_readers(id: &str) {
+    purge_project_replay(id);
     let mut gone = Vec::new();
     {
         let mut shown = SHOWN.lock().expect("shown lock");
         for shows in shown.values_mut() {
+            shows.replaying.remove(id);
             let mut kept = Vec::with_capacity(shows.readers.len());
             for reader in std::mem::take(&mut shows.readers) {
                 if reader.id() == id { gone.push(reader); } else { kept.push(reader); }
@@ -428,10 +596,31 @@ fn stream_id() -> String {
 }
 
 impl Showing {
-    fn new(page: bool) -> Self {
+    fn new(page: bool, replay_tx: mpsc::UnboundedSender<ReplayRequest>) -> Self {
         let id = stream_id();
-        SHOWN.lock().expect("shown lock").insert(id.clone(), Shows { page, ..Shows::default() });
+        SHOWN.lock().expect("shown lock").insert(
+            id.clone(),
+            Shows {
+                readers: Vec::new(),
+                machines: false,
+                gpus: false,
+                page,
+                replay_tx,
+                replaying: HashSet::new(),
+            },
+        );
         Self(id)
+    }
+
+    fn is_replaying(&self, project: &str) -> bool {
+        SHOWN.lock().expect("shown lock").get(&self.0)
+            .is_some_and(|shows| shows.replaying.contains(project))
+    }
+
+    fn finish_replay(&self, project: &str) {
+        if let Some(shows) = SHOWN.lock().expect("shown lock").get_mut(&self.0) {
+            shows.replaying.remove(project);
+        }
     }
 
     fn includes(&self, project: &str) -> bool {
@@ -505,6 +694,9 @@ pub(crate) async fn show(
     for id in ids.iter().take(SHOWN_MOST) {
         match api.projects.event_reader(&api, id, shown.observe_only) {
             Ok(reader) => {
+                if let Some(cur) = current_cursor(id) {
+                    reply.cursors.insert(id.clone(), cur);
+                }
                 readers.push(reader);
                 reply.held.push(id.clone());
             }
@@ -517,7 +709,30 @@ pub(crate) async fn show(
         let mut all = SHOWN.lock().expect("shown lock");
         let was = all.get_mut(&stream).map(|held| {
             let page = held.page;
-            std::mem::replace(held, Shows { readers, machines: shown.machines, gpus: shown.gpus, page })
+            let replay_tx = held.replay_tx.clone();
+            let mut replaying = HashSet::new();
+            let mut to_replay = Vec::new();
+            for id in &reply.held {
+                if let Some(have) = shown.have.get(id) {
+                    replaying.insert(id.clone());
+                    to_replay.push(ReplayRequest { id: id.clone(), have: have.clone() });
+                }
+            }
+            let prev = std::mem::replace(
+                held,
+                Shows {
+                    readers,
+                    machines: shown.machines,
+                    gpus: shown.gpus,
+                    page,
+                    replay_tx: replay_tx.clone(),
+                    replaying,
+                },
+            );
+            for req in to_replay {
+                let _ = replay_tx.send(req);
+            }
+            prev
         });
         gpus_watched(&all);
         was
@@ -552,6 +767,12 @@ struct Watch {
     /// Its id, and the projects it holds open.
     showing: Option<Showing>,
     pending: VecDeque<StreamEvent>,
+    /// Replay requests queued by `PUT /v1/events/{stream}` (cl-1360), always processed ahead of live events.
+    replay_rx: Option<mpsc::UnboundedReceiver<ReplayRequest>>,
+    /// Live events buffered while a project's replay is pending so `N+1` can never overtake replay `N`.
+    held_live: HashMap<String, Vec<StreamEvent>>,
+    /// Highest replay sequence emitted per project; live `project.changed` at `<= floor` are skipped.
+    replay_floor: HashMap<String, u64>,
     runs: broadcast::Receiver<(RunId, Event)>,
     /// The runs it owes an update, in the order they changed.
     owed: VecDeque<RunId>,
@@ -572,6 +793,11 @@ impl Watch {
                 return None;
             }
             self.arrived()?;
+            // Always run queued show-replays ahead of emitting live events so live `N+1` can never
+            // overtake replay `N` on the wire (cl-1360).
+            while let Some(req) = self.replay_rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
+                self.process_replay(req).await;
+            }
             if let Some(event) = self.pending.pop_front() {
                 if !self.visible(&event) { continue; }
                 return Some((Ok(frame(&event)), self));
@@ -587,6 +813,14 @@ impl Watch {
                 continue;
             }
             tokio::select! {
+                biased;
+                req = async { match self.replay_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }} => match req {
+                    Some(req) => self.process_replay(req).await,
+                    None => self.replay_rx = None,
+                },
                 received = self.runs.recv() => match received {
                     Ok((id, event)) => self.owe(id, &event),
                     Err(RecvError::Lagged(_)) => self.fell_behind(),
@@ -596,7 +830,7 @@ impl Watch {
                     Some(said) => said.recv().await,
                     None => std::future::pending().await,
                 }} => match received {
-                    Ok(event) => self.push_pending(event),
+                    Ok(event) => self.receive_live(event),
                     Err(RecvError::Lagged(_)) => self.fell_behind(),
                     Err(RecvError::Closed) => return None,
                 },
@@ -617,6 +851,227 @@ impl Watch {
                     Err(RecvError::Closed) => self.gpus = None,
                 },
                 () = stopping(&mut self.stop) => return None,
+            }
+        }
+    }
+
+    fn event_project_id(event: &StreamEvent) -> Option<&str> {
+        match event {
+            StreamEvent::ProjectChanged { id, .. }
+            | StreamEvent::Canvas { id, .. }
+            | StreamEvent::History { id, .. } => Some(id.as_str()),
+            StreamEvent::BoardUpdated { project, .. }
+            | StreamEvent::JobUpdated { project, .. }
+            | StreamEvent::AheadUpdated { project, .. }
+            | StreamEvent::Thumb { project, .. } => Some(project.as_str()),
+            _ => None,
+        }
+    }
+
+    fn receive_live(&mut self, event: StreamEvent) {
+        if let StreamEvent::ProjectVault { id, state } = &event
+            && matches!(state.as_str(), "locked" | "locking")
+        {
+            self.held_live.remove(id);
+            self.replay_floor.remove(id);
+            self.push_pending(event);
+            return;
+        }
+        if let Some(pid) = Self::event_project_id(&event) {
+            if self.showing.as_ref().is_some_and(|s| s.is_replaying(pid)) {
+                self.held_live.entry(pid.to_owned()).or_default().push(event);
+                return;
+            }
+            if let StreamEvent::ProjectChanged { cursor: Some(c), .. } = &event
+                && c.generation == PROJECTS.generation
+                && self.replay_floor.get(pid).is_some_and(|&floor| c.sequence <= floor)
+            {
+                return;
+            }
+        }
+        self.push_pending(event);
+    }
+
+    async fn process_replay(&mut self, req: ReplayRequest) {
+        let id = req.id;
+        // Move any live events for `id` already sitting in `self.pending` into `held_live` so
+        // replay `N` is ALWAYS emitted strictly ahead of any live event `> N` (even in multi-tab).
+        let mut kept_pending = VecDeque::with_capacity(self.pending.len());
+        while let Some(ev) = self.pending.pop_front() {
+            if Self::event_project_id(&ev) == Some(id.as_str()) {
+                self.held_live.entry(id.clone()).or_default().push(ev);
+            } else {
+                kept_pending.push_back(ev);
+            }
+        }
+        self.pending = kept_pending;
+        let still_shown = self.showing.as_ref().is_some_and(|s| s.includes(&id))
+            && project::readable(&self.api, &id);
+        if !still_shown {
+            if let Some(s) = &self.showing {
+                s.finish_replay(&id);
+            }
+            self.held_live.remove(&id);
+            return;
+        }
+
+        enum Plan {
+            UpToDate(u64),
+            Whole(u64),
+            Delta {
+                replay_seq: u64,
+                assets: Vec<String>,
+                gone: Vec<String>,
+                head: bool,
+                canvas: Option<(u64, BTreeMap<String, Option<Card>>)>,
+                run_ids: Vec<RunId>,
+                thumbs: Vec<String>,
+            },
+        }
+
+        let plan = {
+            let history = PROJECTS.history.lock().expect("history lock");
+            let current_seq = history
+                .get(&id)
+                .map(|h| h.seq)
+                .unwrap_or_else(|| PROJECTS.sequence.load(Ordering::Acquire));
+            if req.have.generation != PROJECTS.generation {
+                Plan::Whole(current_seq)
+            } else if let Some(h) = history.get(&id) {
+                if req.have.sequence >= h.seq {
+                    Plan::UpToDate(h.seq)
+                } else if req.have.sequence < h.base_seq {
+                    Plan::Whole(h.seq)
+                } else {
+                    let assets: Vec<String> = h
+                        .assets
+                        .iter()
+                        .filter(|(_, s)| **s > req.have.sequence)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    let gone: Vec<String> = h
+                        .gone
+                        .iter()
+                        .filter(|(_, s)| **s > req.have.sequence)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    let head = h.head_seq > req.have.sequence;
+                    let mut canvas_cards = BTreeMap::new();
+                    let mut max_canvas_seq = 0u64;
+                    for (k, (ev_seq, c_seq, card)) in &h.canvas {
+                        if *ev_seq > req.have.sequence {
+                            canvas_cards.insert(k.clone(), card.clone());
+                            max_canvas_seq = max_canvas_seq.max(*c_seq);
+                        }
+                    }
+                    let canvas = (!canvas_cards.is_empty()).then_some((max_canvas_seq.max(h.canvas_seq), canvas_cards));
+                    let run_ids: Vec<RunId> = h
+                        .runs
+                        .iter()
+                        .filter(|(_, s)| **s > req.have.sequence)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    let thumbs: Vec<String> = h
+                        .thumbs
+                        .iter()
+                        .filter(|(_, s)| **s > req.have.sequence)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    if assets.is_empty() && gone.is_empty() && !head && canvas.is_none() && run_ids.is_empty() && thumbs.is_empty() {
+                        Plan::UpToDate(h.seq)
+                    } else {
+                        Plan::Delta {
+                            replay_seq: h.seq,
+                            assets,
+                            gone,
+                            head,
+                            canvas,
+                            run_ids,
+                            thumbs,
+                        }
+                    }
+                }
+            } else {
+                // History was purged (e.g. after 0 streams or lock): cannot replay incrementally.
+                Plan::Whole(current_seq)
+            }
+        };
+
+        let replay_seq = match plan {
+            Plan::UpToDate(seq) => seq,
+            Plan::Whole(seq) => {
+                let event = StreamEvent::ProjectChanged {
+                    id: id.clone(),
+                    rev: String::new(),
+                    assets: None,
+                    rows: None,
+                    heads: vec![],
+                    gone: vec![],
+                    head: false,
+                    state: None,
+                    canvas: None,
+                    canvas_seq: None,
+                    runs: vec![],
+                    thumbs: vec![],
+                    whole: true,
+                    cursor: cursor(seq),
+                };
+                self.push_pending(event);
+                seq
+            }
+            Plan::Delta {
+                replay_seq,
+                assets,
+                gone,
+                head,
+                canvas,
+                run_ids,
+                thumbs,
+            } => {
+                let mut runs = Vec::new();
+                if let Ok(store) = self.api.calcifer.project_store(&id) {
+                    for run_id in run_ids {
+                        if let Ok(Some(row)) = store.run(run_id.as_str())
+                            && project::vault::require_path(&row.out_dir).is_ok()
+                            && let Ok(run) = self.api.calcifer.record(&row)
+                        {
+                            runs.push(run);
+                        }
+                    }
+                }
+                if let Some(cur) = cursor(replay_seq) {
+                    let event = project::model::replay_event(
+                        &self.api,
+                        &id,
+                        assets,
+                        gone,
+                        head,
+                        canvas,
+                        runs,
+                        thumbs,
+                        cur,
+                    )
+                    .await;
+                    self.push_pending(event);
+                }
+                replay_seq
+            }
+        };
+
+        self.replay_floor.insert(id.clone(), replay_seq);
+        if let Some(s) = &self.showing {
+            s.finish_replay(&id);
+        }
+        // Flush any live events held back during replay, dropping those already covered by `replay_seq`.
+        if let Some(buffered) = self.held_live.remove(&id) {
+            for event in buffered {
+                if let StreamEvent::ProjectChanged { cursor: Some(c), .. } = &event
+                    && c.generation == PROJECTS.generation
+                    && c.sequence <= replay_seq
+                {
+                    continue;
+                }
+                self.push_pending(event);
             }
         }
     }
@@ -654,7 +1109,7 @@ impl Watch {
         loop {
             let Some(said) = self.said.as_mut() else { return Some(()) };
             match said.try_recv() {
-                Ok(event) => self.push_pending(event),
+                Ok(event) => self.receive_live(event),
                 Err(TryRecvError::Empty) => return Some(()),
                 Err(TryRecvError::Lagged(_)) => self.fell_behind(),
                 Err(TryRecvError::Closed) => return None,

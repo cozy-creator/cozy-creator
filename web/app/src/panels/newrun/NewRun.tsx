@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react"
 import { useNavigate, useSearchParams } from "react-router-dom"
 import { useConnection } from "../../app/Connection"
+import { useFormHold } from "../../app/reload"
 import { useProjectId, useTo } from "../../app/Shell"
 import type { RunRequest, Submitted, Target } from "../../api/calcifer"
 import type { TargetInterface, TargetRequest } from "../../types"
@@ -75,6 +76,17 @@ function Asking({ target, resolved, id, startInput }: { target: string; resolved
   const [lane, setLane] = useState("")
   const [gpus, setGpus] = useState("")
   const [switchNote, setSwitchNote] = useState("")
+  const initialValues = useMemo(() => JSON.stringify(startInput ?? {}), [startInput])
+  const hasUnsentInput =
+    files.moving ||
+    files.files.length > 0 ||
+    text.trim() !== "" ||
+    JSON.stringify(values) !== initialValues ||
+    Object.values(modelTerms).some((v) => v.trim() !== "") ||
+    loras.trim() !== "" ||
+    lane.trim() !== "" ||
+    gpus.trim() !== ""
+  useFormHold(hasUnsentInput)
 
   // What Run again brought that this release doesn't declare goes on being sent, and says so. `models` is what it chose, which `input` takes.
   const extra = Object.keys(values).filter((name) => !declared.has(name) && name !== "models")
@@ -238,7 +250,7 @@ function Asking({ target, resolved, id, startInput }: { target: string; resolved
         body={body}
         label="Run"
         disabled={files.moving || unreadable}
-        quote={(ask) => client.runQuote(ask)}
+        quote={(ask, key) => client.runQuote(ask, key)}
         ask={(ask, key) => client.submit(id, ask, key)}
         onDone={done}
       />

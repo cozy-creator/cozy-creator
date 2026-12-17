@@ -101,8 +101,6 @@ export function paletteEntries(tools: Tool[]): PaletteEntry[] {
   })
 }
 
-export const isVideoEdit = (asset: Asset) => asset.tool === EDIT
-
 /** A tool attaches to the kind it produces. Timeline is a removable video tool; `cozy/auto` fits image, video, and audio nodes. */
 export function toolFitsNode(tool: Tool, asset: Pick<Asset, "kind">): boolean {
   if (tool.id === "text") return false

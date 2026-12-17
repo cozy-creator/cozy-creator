@@ -1154,6 +1154,47 @@ class CozySdkTests(unittest.TestCase):
         self.assertEqual(len(cozy.release(res.artifact).released), 1)
         self.assertEqual(cozy.prefetch(["qwen4/ask"]).queued, ("qwen4/ask",))
 
+    def test_holder_401_reconnect_and_streaming_download_cl1362(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            holder_path = Path(tmp) / "calcifer.lock.holder"
+            def write_holder(token: str) -> None:
+                holder_path.write_text(
+                    json.dumps({
+                        "address": self.base_url.removeprefix("http://"),
+                        "token": token,
+                        "pid": os.getpid(),
+                        "version": "0.29.0",
+                        "started_at_ms": 1700000000000,
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+
+            old_url = os.environ.pop("COZY_API_URL", None)
+            old_tok = os.environ.pop("COZY_API_TOKEN", None)
+            try:
+                write_holder("py-tok-1")
+                self.state.expected_token = "py-tok-1"
+                client = cozy.CozyClient(holder_path=holder_path, hub_url=self.hub_url, project="proj-default")
+                self.assertEqual(client.status()["version"], "0.29.0")
+
+                # Simulate Calcifer restart with rotated bearer token:
+                self.state.expected_token = "py-tok-2"
+                write_holder("py-tok-2")
+                self.assertEqual(client.status()["version"], "0.29.0")
+
+                # Streaming output download to file:
+                payload = b"\xcd" * 8192
+                self.state.outputs[("run_py_dl", "image", 0)] = payload
+                dest = Path(tmp) / "out.bin"
+                written = client.download_output_to_file("run_py_dl", "image", dest, chunk_bytes=2048)
+                self.assertEqual(written, len(payload))
+                self.assertEqual(dest.read_bytes(), payload)
+            finally:
+                if old_url is not None:
+                    os.environ["COZY_API_URL"] = old_url
+                if old_tok is not None:
+                    os.environ["COZY_API_TOKEN"] = old_tok
+
 
 if __name__ == "__main__":
     unittest.main()

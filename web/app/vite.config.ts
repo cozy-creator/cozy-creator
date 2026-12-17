@@ -32,7 +32,7 @@ export default defineConfig(({ command, isPreview }) => ({
   plugins: [react(), calcifer()],
   // Calcifer replaces this marker per HTML response. React refresh and injected CSS inherit it.
   html: command === "serve" && !isPreview ? { cspNonce: "__COZY_DEVELOPMENT_NONCE__" } : undefined,
-  server: { host: "127.0.0.1", port: 5173, strictPort: true, forwardConsole: false, ws: { path: "/__cozy_hmr" }, fs: { allow: [".", "../player"] } },
+  server: { host: "127.0.0.1", port: 5173, strictPort: true, forwardConsole: false, ws: { path: "/__cozy_hmr" }, fs: { allow: [".", "../player", "../../sdk/ts/src"] } },
   build: {
     outDir: "dist",
     emptyOutDir: true,

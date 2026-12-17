@@ -199,6 +199,68 @@ impl Projects {
         ids.sort();
         ids
     }
+
+    /// On boot, scans unlocked projects (plain projects and already-adopted unlocked vaults) to claim
+    /// pending rental order digest keys BEFORE `resume_asks` forgets unclaimed project orders (cl-1367).
+    /// Locked encrypted vaults are never opened or touched here.
+    pub(crate) async fn claim_boot_orders(&self, api: &Arc<Api>) {
+        use crate::store::{AskKind, RunJournal as _};
+        let pending_keys: std::collections::HashSet<String> = match api.calcifer.maintenance_store().pending_asks() {
+            Ok(asks) => asks
+                .into_iter()
+                .filter(|ask| ask.kind == AskKind::Rent && ask.run.is_none())
+                .map(|ask| ask.key)
+                .collect(),
+            Err(_) => return,
+        };
+        if pending_keys.is_empty() {
+            return;
+        }
+        let known = match api.calcifer.maintenance_store().known_projects() {
+            Ok(refs) => refs,
+            Err(_) => return,
+        };
+        for entry in known {
+            if vault::encrypted(&entry.path) && !vault::unlocked(&entry.path) {
+                continue;
+            }
+            let Ok(store) = self.store(api, &entry.id).await else {
+                continue;
+            };
+            if let Ok(unplaced) = store.unplaced() {
+                for run in unplaced {
+                    if run.wants == "any" {
+                        continue;
+                    }
+                    let key = crate::machines::Machines::project_run_order_key(&run.id);
+                    if pending_keys.contains(&key) {
+                        api.machines.claim_run_order(&key, &run.id);
+                    }
+                }
+            }
+            if let Ok(walk) = store.project.folder.walk_now() {
+                for ask in &walk.walk.asks {
+                    let key = super::order_key(&store.project.id, &ask.id);
+                    if pending_keys.contains(&key) {
+                        let project = Arc::downgrade(&store.project);
+                        let id = ask.id.clone();
+                        let over: crate::rentals::Over = Arc::new(move || {
+                            project.upgrade().is_some_and(|p| {
+                                p.folder
+                                    .walk_now()
+                                    .is_ok_and(|w| !w.walk.asks.iter().any(|mine| mine.id == id))
+                            })
+                        });
+                        api.machines
+                            .renders
+                            .lock()
+                            .expect("renders lock")
+                            .insert(key, over);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl ProjectStore {

@@ -169,13 +169,6 @@ export function PromptRewriteField({
   const receivedNegativeDelta = Boolean(matchingAccordion?.receivedNegativeDelta)
   const preRewrite = matchingInline?.preRewrite ?? null
   const done = accordionEnabled ? (matchingAccordion?.done ?? null) : (matchingInline?.done ?? null)
-  const error = accordionEnabled
-    ? matchingAccordion?.status === "error"
-      ? matchingAccordion.error
-      : null
-    : matchingInline?.status === "error"
-      ? matchingInline.error
-      : null
 
   const [enhancedFocused, setEnhancedFocused] = useState(false)
   const mountedRef = useRef(true)
@@ -283,8 +276,6 @@ export function PromptRewriteField({
     let streamedNeg: string | undefined
     if (streaming && projectId) {
       streamedNeg = rewriteStore.cancelForManualEdit(projectId, nodeId, place)?.streamNegative || undefined
-    } else if ((done !== null || error !== null) && projectId) {
-      rewriteStore.clearFeedback(projectId, nodeId, place)
     }
     const nextMap = withEnhancedEntry(store.valueOf(name, "enhanced"), modelKey, {
       prompt: next,
@@ -297,8 +288,6 @@ export function PromptRewriteField({
     let streamedPos: string | undefined
     if (streaming && projectId) {
       streamedPos = rewriteStore.cancelForManualEdit(projectId, nodeId, place)?.streamPrompt
-    } else if ((done !== null || error !== null) && projectId) {
-      rewriteStore.clearFeedback(projectId, nodeId, place)
     }
     const nextMap = withEnhancedEntry(store.valueOf(name, "enhanced"), modelKey, {
       ...(streamedPos !== undefined ? { prompt: streamedPos } : {}),
@@ -342,11 +331,6 @@ export function PromptRewriteField({
     } else if (!autoTool) {
       void startInlineRewrite()
     }
-  }
-
-  const onOriginalAccordionDraft = (next: string) => {
-    if (error !== null && projectId) rewriteStore.clearError(projectId, nodeId, place)
-    onDraft(next)
   }
 
   // Legacy inline rewrite for non-primary sub-fields (e.g. MiniMax-H3 `beats.N.description`).
@@ -401,7 +385,7 @@ export function PromptRewriteField({
           editorKey: "original",
           value,
           label,
-          onUserDraft: onOriginalAccordionDraft,
+          onUserDraft: onDraft,
           onUserSave: onSave,
           onUserSubmit,
         })}
@@ -547,22 +531,6 @@ export function PromptRewriteField({
                 {done.warnings.join(" ")}
               </span>
             )}
-            {!streaming && error && (
-              <span className="prompt-rewrite-error" role="alert">
-                <span>{error}</span>
-                <button
-                  type="button"
-                  className="prompt-rewrite-dismiss canvas-control"
-                  aria-label="Dismiss rewrite error"
-                  title="Dismiss"
-                  onClick={() => {
-                    if (projectId) rewriteStore.clearError(projectId, nodeId, place)
-                  }}
-                >
-                  <Icon name="close" />
-                </button>
-              </span>
-            )}
           </div>
         </div>
       )
@@ -581,28 +549,10 @@ export function PromptRewriteField({
             editorKey: "original",
             value,
             label,
-            onUserDraft: onOriginalAccordionDraft,
+            onUserDraft: onDraft,
             onUserSave: onSave,
             onUserSubmit,
           })}
-          {error && (
-            <div className="prompt-rewrite-bar canvas-control" role="group" aria-label={`${label} rewrite controls`}>
-              <span className="prompt-rewrite-error" role="alert">
-                <span>{error}</span>
-                <button
-                  type="button"
-                  className="prompt-rewrite-dismiss canvas-control"
-                  aria-label="Dismiss rewrite error"
-                  title="Dismiss"
-                  onClick={() => {
-                    if (projectId) rewriteStore.clearError(projectId, nodeId, place)
-                  }}
-                >
-                  <Icon name="close" />
-                </button>
-              </span>
-            </div>
-          )}
           <div className="prompt-accordion-bar prompt-accordion-bottom canvas-control">
             <button
               type="button"
@@ -696,7 +646,7 @@ export function PromptRewriteField({
           editorKey: "original",
           value,
           label,
-          onUserDraft: onOriginalAccordionDraft,
+          onUserDraft: onDraft,
           onUserSave: onSave,
           onUserSubmit,
         })}
@@ -735,22 +685,6 @@ export function PromptRewriteField({
               <Icon name="touch" />
               Rewrite
             </button>
-          )}
-          {error && (
-            <span className="prompt-rewrite-error" role="alert">
-              <span>{error}</span>
-              <button
-                type="button"
-                className="prompt-rewrite-dismiss canvas-control"
-                aria-label="Dismiss rewrite error"
-                title="Dismiss"
-                onClick={() => {
-                if (projectId) rewriteStore.clearError(projectId, nodeId, place)
-              }}
-              >
-                <Icon name="close" />
-              </button>
-            </span>
           )}
         </div>
       </div>
@@ -820,22 +754,6 @@ export function PromptRewriteField({
           <span className="prompt-rewrite-warn" role="status" title={done.warnings.join("\n")}>
             <Icon name="warning" />
             {done.warnings.join(" ")}
-          </span>
-        )}
-        {!streaming && error && (
-          <span className="prompt-rewrite-error" role="alert">
-            <span>{error}</span>
-            <button
-              type="button"
-              className="prompt-rewrite-dismiss canvas-control"
-              aria-label="Dismiss rewrite error"
-              title="Dismiss"
-              onClick={() => {
-                if (projectId) rewriteStore.clearError(projectId, nodeId, place)
-              }}
-            >
-              <Icon name="close" />
-            </button>
           </span>
         )}
       </div>

@@ -1,5 +1,5 @@
-import { keepPreviousData, queryOptions, type QueryClient } from "@tanstack/react-query"
-import type { Asset, Run, RunList, CalciferStatus, ProjectState, ProjectWarning } from "./calcifer"
+import { keepPreviousData, queryOptions } from "@tanstack/react-query"
+import type { Asset, Run, RunList, CalciferStatus } from "./calcifer"
 import type { Project } from "../types"
 import type { Client, RunFilter } from "./client"
 import type { EventStream } from "./events"
@@ -22,9 +22,24 @@ function kept<T extends { name: string }>(before: T[], after: T[]): T[] {
   })
 }
 
+/** Whether cached cursor `have` is already at or past `target` in the same Calcifer generation (cl-1360). */
+export function isCursorAtOrPast(
+  have: import("./calcifer").ProjectEventCursor | null | undefined,
+  target: import("./calcifer").ProjectEventCursor | null | undefined,
+): boolean {
+  return Boolean(have && target && have.generation === target.generation && have.sequence >= target.sequence)
+}
+
 /** A state with these assets as they now are, each read at `heads`, these gone, and with `head`, all that's now said of the project besides them: what it no
- *  longer says isn't in it. */
-export function withAssets(state: Project, rows: Asset[], gone: Iterable<string>, head?: Project, heads?: Record<string, string[]>): Project {
+ *  longer says isn't in it. Advances `covered` when a newer `cursor` is provided (cl-1360). */
+export function withAssets(
+  state: Project,
+  rows: Asset[],
+  gone: Iterable<string>,
+  head?: Project,
+  heads?: Record<string, string[]>,
+  cursor?: import("./calcifer").ProjectEventCursor | null,
+): Project {
   const fresh = new Map(rows.map((row) => [row.name, row]))
   const left = new Set(gone)
   const assets = state.assets.flatMap((row) => {
@@ -34,38 +49,20 @@ export function withAssets(state: Project, rows: Asset[], gone: Iterable<string>
     return [now ?? row]
   })
   assets.push(...fresh.values())
-  // A head/asset delta cannot claim that every cached asset covers its newer position.
-  return { ...(head ?? state), assets, covered: state.covered, heads: state.heads, headsOf: { ...state.headsOf, ...heads }, wholeBegan: state.wholeBegan }
-}
-
-const openingWarningsKey = (id: string) => ["project-opening-warnings", id]
-
-function mergeWarnings(...lists: ProjectWarning[][]): ProjectWarning[] {
-  return [...new Map(lists.flat().map((warning) => [JSON.stringify([warning.name ?? null, warning.message]), warning])).values()]
-}
-
-/** Address lookup can consume one-time upgrade notices before the canvas reads the project. */
-export function rememberProjectWarnings(queries: QueryClient, head: ProjectState) {
-  const warnings = head.warnings?.filter(({ name }) => !name)
-  if (warnings?.length) {
-    queries.setQueryData<ProjectWarning[]>(openingWarningsKey(head.id), (held = []) => mergeWarnings(held, warnings))
-  }
+  const covered = cursor && !isCursorAtOrPast(state.covered, cursor) ? cursor : (state.covered ?? cursor ?? undefined)
+  return { ...(head ?? state), assets, covered, heads: head?.heads ?? state.heads, headsOf: { ...state.headsOf, ...heads }, wholeBegan: state.wholeBegan }
 }
 
 export const projectQuery = (client: Client, stream: EventStream, id: string) =>
   queryOptions({
     queryKey: ["project", id],
-    queryFn: async ({ client: queries, signal }) => {
+    queryFn: async ({ signal }) => {
       await stream.whenShown(id, signal)
       signal.throwIfAborted()
       const began = nextProjectOrder()
       const state = await client.project(id, signal)
       signal.throwIfAborted()
-      const key = openingWarningsKey(id)
-      const opening = queries.getQueryData<ProjectWarning[]>(key)
-      if (!opening) return { ...state, began, wholeBegan: began }
-      queries.removeQueries({ queryKey: key, exact: true })
-      return { ...state, began, wholeBegan: began, warnings: mergeWarnings(state.warnings ?? [], opening) }
+      return { ...state, began, wholeBegan: began }
     },
     structuralSharing: keepAssets,
   })

@@ -182,10 +182,6 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
     rewriteStore.subscribe,
     () => (projectId ? rewriteStore.isNodeRewriting(projectId, nodeId, activeModelKey) : false),
   )
-  const rewriteError = useSyncExternalStore(
-    rewriteStore.subscribe,
-    () => (projectId ? rewriteStore.nodeRewriteError(projectId, nodeId, activeModelKey) : null),
-  )
   const list = useDragScroll({
     axis: "y",
     lift(pressed) {
@@ -253,7 +249,7 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
             data-rewriting={rewriting ? "true" : undefined}
             aria-label={rewriting ? `${next.label} (rewriting prompt)` : next.label}
             aria-pressed={isDraftSelected}
-            title={rewriting ? `${next.title} — Rewriting prompt…` : rewriteError ? `${next.title} — ${rewriteError}` : next.title}
+            title={rewriting ? `${next.title} — Rewriting prompt…` : next.title}
             style={draftTileStyle}
             onClick={next.write}
           >
@@ -265,10 +261,6 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
               <span className="take-draft-status rewriting" role="status">
                 <span className="take-draft-spinner" aria-hidden="true" />
                 <span>Rewriting…</span>
-              </span>
-            ) : rewriteError ? (
-              <span className="take-draft-status error" role="status">
-                Rewrite failed
               </span>
             ) : draftSummary ? (
               <span className="take-draft-summary">{draftSummary}</span>

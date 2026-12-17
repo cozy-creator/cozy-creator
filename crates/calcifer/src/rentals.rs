@@ -393,7 +393,7 @@ impl Machines {
                 let (me, asking) = (self.clone(), ask.clone());
                 // Its loop if none asks yet, else the loop's next answer.
                 self.spawn(async move {
-                    let _ = me.ask_hub(&asking, Some(answer)).await;
+                    let _ = me.ask_hub(&asking, Some(answer), false).await;
                 });
                 match answered.await {
                     Ok(Ok(row)) => return Ok(row.name),
@@ -441,7 +441,7 @@ impl Machines {
                 let (answer, answered) = tokio::sync::oneshot::channel();
                 let me = self.clone();
                 self.spawn(async move {
-                    let _ = me.ask_hub(&ask, Some(answer)).await;
+                    let _ = me.ask_hub(&ask, Some(answer), false).await;
                 });
                 answered.await.map_err(|_| {
                     Error::new(Kind::Unavailable, STOPPING, "Cozy is stopping. Try again once it's back.")
@@ -529,12 +529,13 @@ impl Machines {
         lock(&self.minting_rental_keys).insert(alias.clone());
         let _minting = MintingKey(self, alias.clone());
         write_key(&self.home.rental_key(&alias), &signer)?;
+        let project_owned = run.as_ref().is_some_and(|r| self.project_run(r)) || key.starts_with("render-");
         let ask = Ask {
             key: key.to_owned(),
             kind: AskKind::Rent,
             hub: origin.into(),
             digest,
-            body: serde_json::to_vec(&RentBody { request, quote, stopped: false }).expect("serializes"),
+            body: serde_json::to_vec(&RentBody { request, quote, stopped: false, project_owned }).expect("serializes"),
             machine: Some(alias.clone()),
             run,
             state: AskState::Pending,
@@ -587,6 +588,7 @@ impl Machines {
         self: &Arc<Self>,
         ask: &Ask,
         mut told: Option<tokio::sync::oneshot::Sender<Result<MachineRow, Error>>>,
+        resumed: bool,
     ) -> Result<MachineRow, Error> {
         let mut pause = Duration::ZERO;
         {
@@ -606,6 +608,70 @@ impl Machines {
             }
         };
         let _asking = Asking(self, &ask.key);
+        if resumed {
+            // On restart (cl-1367), check the account's live rentals for this order's alias BEFORE
+            // buying: follow a pod the Hub already placed, and if none exists and no unlocked
+            // project claimed the order, forget it without buying anything.
+            let alias = ask.machine.clone().unwrap_or_default();
+            let mut check_pause = Duration::ZERO;
+            loop {
+                if self.past_open(ask)? {
+                    self.stop_order(ask.clone())?;
+                }
+                if self.withdrawn(ask)? {
+                    let stopped = self.withdraw(ask).await;
+                    tell(&stopped);
+                    return stopped;
+                }
+                if alias.is_empty() {
+                    break;
+                }
+                let listed = match self.hubs.client(&ask.hub) {
+                    Ok(client) => client.list_rentals("live").await.map_err(|e| hub_refusal(&ask.hub, e)),
+                    Err(e) => Err(e),
+                };
+                match listed {
+                    Ok(listing) => {
+                        if let Some(rental) = listing.rentals.into_iter().find(|r| r.name == alias) {
+                            return self.settle_placed_rental(ask, rental, &mut tell).await;
+                        }
+                        if is_project_order(ask) && self.ask_run(ask).is_none() && !lock(&self.renders).contains_key(&ask.key) {
+                            // Unclaimed project order (e.g. locked vault or vanished run) with no live pod:
+                            // forget it without buying so unlocking later can re-order under the same key.
+                            let _ = self.store().delete_ask(&ask.key);
+                            self.cleanup_rental_alias_key(&alias);
+                            self.calcifer.machine_changed();
+                            let forgotten = Err(Error::new(Kind::Conflict, "rental_stopped", STOPPED));
+                            tell(&forgotten);
+                            return forgotten;
+                        }
+                        break;
+                    }
+                    Err(e) if e.kind != Kind::Unavailable => {
+                        if is_project_order(ask) && self.ask_run(ask).is_none() && !lock(&self.renders).contains_key(&ask.key) {
+                            let _ = self.store().delete_ask(&ask.key);
+                            self.cleanup_rental_alias_key(&alias);
+                            self.calcifer.machine_changed();
+                            let refused = Err(e);
+                            tell(&refused);
+                            return refused;
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(ask = ask.key, "checking resumed order on {}: {e}", ask.hub);
+                        lock(&self.unanswered).insert(ask.key.clone(), e.message.clone());
+                        self.calcifer.machine_changed();
+                        check_pause = e.wait_or((check_pause * 2).clamp(Duration::from_secs(2), Duration::from_secs(60)));
+                        tell(&Err(e));
+                        tokio::select! {
+                            () = tokio::time::sleep(check_pause) => {}
+                            () = self.end_waits.notified() => {}
+                        }
+                    }
+                }
+            }
+        }
         loop {
             if self.past_open(ask)? {
                 self.stop_order(ask.clone())?;
@@ -624,7 +690,9 @@ impl Machines {
                     if let Some(alias) = ask.machine.as_deref() {
                         self.cleanup_rental_alias_key(alias);
                     }
-                    if let Some(run) = &ask.run {
+                    let run = self.ask_run(ask);
+                    self.unclaim_run_order(&ask.key);
+                    if let Some(run) = &run {
                         let reason = Reason {
                             code: "rental_refused".into(),
                             message: reason,
@@ -652,58 +720,96 @@ impl Machines {
                     }
                 }
                 Ok(rental) => {
-                    let alias = ask.machine.clone().unwrap_or_default();
-                    // Asked under its alias; the boot follower takes the Hub's name for it.
-                    let row = MachineRow {
-                        name: alias.clone(),
-                        kind: MachineKind::Rental,
-                        hub: ask.hub.clone(),
-                        rental_id: Some(rental.rental_id.clone()),
-                        endpoint: None,
-                        key: self.home.rental_key(&alias),
-                        state: MachineState::Booting,
-                        served: false,
-                        reason: None,
-                        tier: None,
-                    };
-                    // An order stopped while this answer was on its way is released.
-                    if self.withdrawn(ask)? {
-                        let id = rental.rental_id.clone();
-                        self.hubs.seen(&ask.hub, rental);
-                        self.calcifer.put_machine(&row).map_err(internal)?;
-                        self.store()
-                            .settle_ask(&ask.key, Err(STOPPED))
-                            .map_err(internal)?;
-                        self.ask_end(&end_key(&id), &row.hub, &id, Some(row.name.clone()), EndBody::default())?;
-                        if let Some(run) = &ask.run {
-                            let reason = Reason {
-                                code: "rental_refused".into(),
-                                message: STOPPED.into(),
-                                ..Default::default()
-                            };
-                            self.calcifer.fail(run, reason).map_err(internal)?;
-                        }
-                        let refused = Err(Error::new(Kind::Conflict, "rental_stopped", STOPPED).next("cozy machine rent"));
-                        tell(&refused);
-                        return refused;
-                    }
-                    self.hubs.seen(&ask.hub, rental);
-                    self.store()
-                        .settle_ask(&ask.key, Ok(Some(&row)))
-                        .map_err(internal)?;
-                    self.calcifer.machine_changed();
-                    if let Some(run) = &ask.run {
-                        self.calcifer.place(run, &row.name).map_err(internal)?;
-                    }
-                    self.follow_boot(row.clone());
-                    self.placing.notify_one();
-                    // A dev home's RC `cozy` is fetched while it boots (cl-1201).
-                    self.rc_ready.notify_one();
-                    tell(&Ok(row.clone()));
-                    return Ok(row);
+                    return self.settle_placed_rental(ask, rental, &mut tell).await;
                 }
             }
         }
+    }
+
+    async fn settle_placed_rental(
+        self: &Arc<Self>,
+        ask: &Ask,
+        rental: types::Rental,
+        tell: &mut impl FnMut(&Result<MachineRow, Error>),
+    ) -> Result<MachineRow, Error> {
+        let alias = ask.machine.clone().unwrap_or_default();
+        // Asked under its alias; the boot follower takes the Hub's name for it.
+        let row = MachineRow {
+            name: alias.clone(),
+            kind: MachineKind::Rental,
+            hub: ask.hub.clone(),
+            rental_id: Some(rental.rental_id.clone()),
+            endpoint: None,
+            key: self.home.rental_key(&alias),
+            state: MachineState::Booting,
+            served: false,
+            reason: None,
+            tier: None,
+        };
+        // An order stopped while this answer was on its way is released.
+        if self.withdrawn(ask)? {
+            let id = rental.rental_id.clone();
+            self.hubs.seen(&ask.hub, rental);
+            self.calcifer.put_machine(&row).map_err(internal)?;
+            self.store()
+                .settle_ask(&ask.key, Err(STOPPED))
+                .map_err(internal)?;
+            self.ask_end(&end_key(&id), &row.hub, &id, Some(row.name.clone()), EndBody::default())?;
+            let run = self.ask_run(ask);
+            self.unclaim_run_order(&ask.key);
+            if let Some(run) = &run {
+                let reason = Reason {
+                    code: "rental_refused".into(),
+                    message: STOPPED.into(),
+                    ..Default::default()
+                };
+                self.calcifer.fail(run, reason).map_err(internal)?;
+            }
+            let refused = Err(Error::new(Kind::Conflict, "rental_stopped", STOPPED).next("cozy machine rent"));
+            tell(&refused);
+            return refused;
+        }
+        self.hubs.seen(&ask.hub, rental);
+        self.store()
+            .settle_ask(&ask.key, Ok(Some(&row)))
+            .map_err(internal)?;
+        self.calcifer.machine_changed();
+        let run = self.ask_run(ask);
+        self.unclaim_run_order(&ask.key);
+        if let Some(run) = &run {
+            self.calcifer.place(run, &row.name).map_err(internal)?;
+        }
+        self.follow_boot(row.clone());
+        self.placing.notify_one();
+        // A dev home's RC `cozy` is fetched while it boots (cl-1201).
+        self.rc_ready.notify_one();
+        tell(&Ok(row.clone()));
+        Ok(row)
+    }
+
+    /// The in-memory order key for a project run (cl-1066, cl-1367): deterministic digest of its id.
+    pub(crate) fn project_run_order_key(run: &RunId) -> String {
+        format!("run-{}", &hex::encode(Sha256::digest(format!("cozy rent\0{}", run)))[..40])
+    }
+
+    /// Associates a pending rental order key with its project run in memory only (no trace in state.db).
+    pub(crate) fn claim_run_order(&self, key: &str, run: &RunId) {
+        lock(&self.claims).insert(key.to_owned(), run.clone());
+    }
+
+    /// The project run that claimed `key` in this Calcifer process, if any.
+    pub(crate) fn claimed_run(&self, key: &str) -> Option<RunId> {
+        lock(&self.claims).get(key).cloned()
+    }
+
+    /// Releases an in-memory order claim once its ask settles.
+    pub(crate) fn unclaim_run_order(&self, key: &str) {
+        lock(&self.claims).remove(key);
+    }
+
+    /// The run owning `ask`, either stored on the ask (standalone) or claimed in memory (project run).
+    fn ask_run(&self, ask: &Ask) -> Option<RunId> {
+        ask.run.clone().or_else(|| self.claimed_run(&ask.key))
     }
 
     /// Whether `run` is a project's: its journal is its project's, not Calcifer's own.
@@ -721,9 +827,9 @@ impl Machines {
     fn withdrawn(&self, ask: &Ask) -> Result<bool, Error> {
         let stopped = (self.store().ask(&ask.key).map_err(internal)?)
             .is_none_or(|now| RentBody::of(&now).is_ok_and(|body| body.stopped));
-        // A project's run is read from its project's journal (cl-1066): from Calcifer's own it was never there, so its rent was withdrawn.
+        // A project's run is read from its project's journal (cl-1066, cl-1367): claimed in memory so cancel withdraws after restart.
         // One whose project isn't open now is not over: the rental it agreed to comes, and idles out unused.
-        let run_over = match &ask.run {
+        let run_over = match self.ask_run(ask) {
             Some(run) => match self.calcifer.run_store(run.as_str()) {
                 Ok(store) => store.run(run.as_str()).map_err(internal)?.is_none_or(|row| row.state == State::Settled),
                 Err(_) => false,
@@ -767,7 +873,9 @@ impl Machines {
         if let Some(alias) = ask.machine.as_deref() {
             self.cleanup_rental_alias_key(alias);
         }
-        if let Some(run) = &ask.run {
+        let run = self.ask_run(ask);
+        self.unclaim_run_order(&ask.key);
+        if let Some(run) = &run {
             let reason = Reason { code: "rental_stopped".into(), message: STOPPED.into(), ..Default::default() };
             self.calcifer.fail(run, reason).map_err(internal)?;
         }
@@ -837,6 +945,8 @@ impl Machines {
         Ok(asks.into_iter().find(|ask| {
             ask.kind == AskKind::Rent
                 && ask.run.is_none()
+                && !is_project_order(ask)
+                && !lock(&self.claims).contains_key(&ask.key)
                 && !lock(&self.renders).contains_key(&ask.key)
                 && ask.digest == digest
                 && unanswered.contains_key(&ask.key)
@@ -864,9 +974,12 @@ impl Machines {
             // store that names the run or its project (no traces once it locks). Calcifer's own run, by its id.
             let project = me.project_run(&run.id);
             let key = match project {
-                true => format!("run-{}", &hex::encode(Sha256::digest(format!("cozy rent\0{}", run.id)))[..40]),
+                true => Self::project_run_order_key(&run.id),
                 false => format!("run-{}", run.id),
             };
+            if project {
+                me.claim_run_order(&key, &run.id);
+            }
             let asked = async {
                 if let Some(ask) = me.store().ask(&key).map_err(internal)? {
                     return Ok(ask);
@@ -897,26 +1010,68 @@ impl Machines {
                 let asked = me.ask_rent(&key, hub, &placed.sku, shape, Some(run.id.clone()), false);
                 Ok(asked.await?.0)
             };
-            // The order's run, here and in this Calcifer alone for a project's.
+            // The order's run, here and in this Calcifer alone for a project's. Join an already-running
+            // resumed `ask_hub` loop via oneshot instead of failing `rental_order_pending` (cl-1367).
             let rented = match asked.await.map(|ask| Ask { run: Some(run.id.clone()), ..ask }) {
-                Ok(ask) => match ask.state {
-                    AskState::Pending => me.ask_hub(&ask, None).await.map(drop),
-                    AskState::Done => {
-                        let name = ask.machine.unwrap_or_default();
-                        me.calcifer
-                            .place(&run.id, &name)
-                            .map(drop)
-                            .map_err(internal)
+                Ok(mut ask) => {
+                    loop {
+                        match ask.state {
+                            AskState::Pending => {
+                                let (answer, answered) = tokio::sync::oneshot::channel();
+                                let (me_ask, asking) = (me.clone(), ask.clone());
+                                me.spawn(async move {
+                                    let _ = me_ask.ask_hub(&asking, Some(answer), false).await;
+                                });
+                                match answered.await {
+                                    Ok(Ok(row)) => {
+                                        break me.calcifer.place(&run.id, &row.name).map(drop).map_err(internal);
+                                    }
+                                    Ok(Err(error)) if error.kind != Kind::Unavailable => {
+                                        break Err(error);
+                                    }
+                                    Ok(Err(_)) => {}
+                                    Err(_) => {
+                                        break Err(Error::new(
+                                            Kind::Unavailable,
+                                            STOPPING,
+                                            "Cozy is stopping. Try again once it's back.",
+                                        ));
+                                    }
+                                }
+                                match me.store().ask(&key).map_err(internal) {
+                                    Ok(Some(latest)) => ask = Ask { run: Some(run.id.clone()), ..latest },
+                                    Ok(None) => {
+                                        break Err(Error::new(Kind::Conflict, "rental_stopped", STOPPED));
+                                    }
+                                    Err(e) => {
+                                        break Err(e);
+                                    }
+                                }
+                            }
+                            AskState::Done => {
+                                let name = ask.machine.unwrap_or_default();
+                                break me
+                                    .calcifer
+                                    .place(&run.id, &name)
+                                    .map(drop)
+                                    .map_err(internal);
+                            }
+                            AskState::Failed => {
+                                break Err(Error::new(
+                                    Kind::Conflict,
+                                    "rental_refused",
+                                    ask.reason.unwrap_or_default(),
+                                )
+                                .next("cozy machine rent"));
+                            }
+                        }
                     }
-                    AskState::Failed => Err(Error::new(
-                        Kind::Conflict,
-                        "rental_refused",
-                        ask.reason.unwrap_or_default(),
-                    )
-                    .next("cozy machine rent")),
-                },
+                }
                 Err(error) => Err(error),
             };
+            if project {
+                me.unclaim_run_order(&key);
+            }
             if let Err(error) = rented
                 && let Err(e) = me.calcifer.fail(&run.id, reason(error))
             {
@@ -1101,7 +1256,8 @@ impl Machines {
             Err(e) => return warn!("reading pending asks: {e}"),
         };
         for ask in pending {
-            if let Some(run) = &ask.run {
+            let run = self.ask_run(&ask);
+            if let Some(run) = &run {
                 lock(&self.renting).insert(run.clone());
             }
             // Asked before this Calcifer: whether the Hub took it is not known here.
@@ -1113,11 +1269,11 @@ impl Machines {
                 if ask.kind == AskKind::End {
                     return me.finish_end(ask).await;
                 }
-                if let Err(e) = me.ask_hub(&ask, None).await {
+                if let Err(e) = me.ask_hub(&ask, None, true).await {
                     warn!(ask = ask.key, "asked again: {e}");
                 }
-                if let Some(run) = &ask.run {
-                    lock(&me.renting).remove(run);
+                if let Some(run) = me.ask_run(&ask).or(run) {
+                    lock(&me.renting).remove(&run);
                 }
             });
         }
@@ -2083,6 +2239,16 @@ struct RentBody {
     /// `cozy machine end` stopped it.
     #[serde(default)]
     stopped: bool,
+    /// Owned by a project run or render walk (cl-1367): its run/render is never stored in state.db (cl-1066).
+    #[serde(default)]
+    project_owned: bool,
+}
+
+fn is_project_order(ask: &Ask) -> bool {
+    ask.run.is_none()
+        && (ask.key.starts_with("run-")
+            || ask.key.starts_with("render-")
+            || RentBody::of(ask).is_ok_and(|body| body.project_owned))
 }
 
 /// How long an order stays open while its Hub doesn't answer. Past it nobody is waiting on the
@@ -2873,5 +3039,76 @@ mod tests {
         assert!(!is_rental_pem_in_keys_dir(&home, &owner));
         assert!(!is_rental_pem_in_keys_dir(&home, &device));
         assert!(!is_rental_pem_in_keys_dir(&home, &outside));
+    }
+
+    #[tokio::test]
+    async fn project_run_order_key_and_in_memory_claims_survive_without_state_db_traces_cl1367() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let cfg = api::config::Config::default();
+        let machines = Machines::start_with_resume(calcifer.clone(), home, dir.path(), &cfg, false);
+
+        let run_id = RunId::mint([0xab; 12]);
+        let key = Machines::project_run_order_key(&run_id);
+        assert!(key.starts_with("run-"));
+        assert!(!key.contains(run_id.as_str()), "digest key must never leak run id");
+        assert_eq!(key, Machines::project_run_order_key(&run_id), "digest key must be deterministic across restarts");
+
+        // Record a pending project-owned ask with run = None (cl-1066: no run trace in state.db):
+        let ask = Ask {
+            key: key.clone(),
+            kind: AskKind::Rent,
+            hub: "https://tensorhub.com".into(),
+            digest: "d1".into(),
+            body: serde_json::to_vec(&RentBody {
+                request: types::RentalRequest {
+                    sku: "rtx4090".into(),
+                    name: "rent-abc".into(),
+                    creator_public_key: "AAAA".into(),
+                    media_token_sha256: "00".repeat(32),
+                    accelerator_count: Some(1),
+                    container_disk_gb: None,
+                    max_usd_micros_per_hour: Some(100),
+                    provider: None,
+                    development: None,
+                    image: None,
+                    fallbacks: vec![],
+                },
+                quote: types::RentalQuote {
+                    price_usd_micros_per_hour: 100,
+                    container_disk_gb: 80,
+                    expected_price: Default::default(),
+                    provider: None,
+                    datacenter: None,
+                    warnings: vec![],
+                },
+                stopped: false,
+                project_owned: true,
+            })
+            .unwrap(),
+            machine: Some("rent-abc".into()),
+            run: None,
+            state: AskState::Pending,
+            reason: None,
+        };
+        assert!(is_project_order(&ask));
+        calcifer.store().begin_ask(&ask).unwrap();
+        assert!(machines.claimed_run(&key).is_none());
+
+        // Claiming associates key -> run_id purely in memory:
+        machines.claim_run_order(&key, &run_id);
+        assert_eq!(machines.claimed_run(&key), Some(run_id.clone()));
+        assert_eq!(machines.ask_run(&ask), Some(run_id.clone()));
+
+        // Unclaiming removes the in-memory link; delete_ask forgets an unclaimed pending order:
+        machines.unclaim_run_order(&key);
+        assert!(machines.claimed_run(&key).is_none());
+        calcifer.store().delete_ask(&key).unwrap();
+        assert!(calcifer.store().ask(&key).unwrap().is_none());
+
+        machines.close();
+        calcifer.close();
     }
 }

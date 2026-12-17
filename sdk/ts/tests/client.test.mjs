@@ -269,6 +269,20 @@ async function startMockCalcifer(expectedToken = "ts-test-bearer-token") {
       return;
     }
 
+    if (
+      req.method === "POST" &&
+      (pathname === "/v1/files/held" || pathname === "/v1/project-files/held")
+    ) {
+      const data = body.length > 0 ? JSON.parse(body.toString("utf8")) : {};
+      const digests = Array.isArray(data.digests) ? data.digests : [];
+      const held = digests.map((digest) => {
+        const stored = state.uploadedFiles.get(digest);
+        return { digest, ranges: stored ? [[0, stored.length]] : [] };
+      });
+      sendJson(res, 200, { held });
+      return;
+    }
+
     if (req.method === "GET" && pathname.includes("/outputs/")) {
       const parts = pathname.replace(/^\/|\/$/g, "").split("/");
       const outName = decodeURIComponent(parts[parts.length - 1]);
@@ -278,6 +292,22 @@ async function startMockCalcifer(expectedToken = "ts-test-bearer-token") {
       if (!blob) {
         sendError(res, 404, "not_found", "output_not_found", "Missing output.");
         return;
+      }
+      const rangeHeader = req.headers.range;
+      if (typeof rangeHeader === "string") {
+        const match = /^bytes=(\d+)-(\d+)$/i.exec(rangeHeader.trim());
+        if (match) {
+          const start = Number.parseInt(match[1], 10);
+          const end = Math.min(blob.length - 1, Number.parseInt(match[2], 10));
+          const slice = blob.subarray(start, end + 1);
+          res.writeHead(206, {
+            "Content-Type": "image/png",
+            "Content-Length": String(slice.length),
+            "Content-Range": `bytes ${start}-${end}/${blob.length}`,
+          });
+          res.end(slice);
+          return;
+        }
       }
       res.writeHead(200, {
         "Content-Type": "image/png",
@@ -1152,5 +1182,76 @@ describe("@cozy-creator/sdk", () => {
     assert.ok((await rewrite("cat")).prompt.startsWith("Expanded:"));
     assert.equal((await release(res.artifact)).released.length, 1);
     assert.deepEqual((await prefetch(["qwen4/ask"])).queued, ["qwen4/ask"]);
+  });
+
+  it("re-reads holder token on 401 restart, resolves relative projectDir, skips held uploads, and streams ranged downloads (cl-1362)", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cozy-ts-cl1362-"));
+    const holderPath = path.join(tmpDir, "calcifer.lock.holder");
+    const writeHolder = async (token) => {
+      await fs.writeFile(
+        holderPath,
+        `${JSON.stringify({
+          address: `127.0.0.1:${mock.port}`,
+          token,
+          pid: process.pid,
+          version: "0.29.0",
+          started_at_ms: Date.now(),
+        })}\n`,
+        "utf8",
+      );
+    };
+    const prevUrl = process.env.COZY_API_URL;
+    const prevTok = process.env.COZY_API_TOKEN;
+    delete process.env.COZY_API_URL;
+    delete process.env.COZY_API_TOKEN;
+    try {
+      await writeHolder("old-token");
+      mock.state.expectedToken = "old-token";
+      const client = new CozyClient({ holderPath, hubUrl: hubMock.baseUrl, project: "proj-default" });
+      assert.equal((await client.status()).version, "0.29.0");
+
+      // Simulate Calcifer restart with a new bearer token written to holder file:
+      mock.state.expectedToken = "restarted-token";
+      await writeHolder("restarted-token");
+      assert.equal((await client.status()).version, "0.29.0");
+
+      // Relative projectDir resolves to absolute path before calling ensureProject:
+      const relClient = new CozyClient({
+        baseUrl: mock.baseUrl,
+        token: mock.state.expectedToken,
+        projectDir: "./shots",
+      });
+      await relClient.run("qwen-image-2/image", { input: { prompt: "rel" } });
+      const ensureReq = mock.state.requests.find((r) => r.method === "POST" && r.path === "/v1/projects");
+      assert.ok(ensureReq, "expected POST /v1/projects");
+      const ensureBody = JSON.parse(ensureReq.body);
+      assert.equal(ensureBody.path, path.resolve("./shots"));
+
+      // Streaming upload skips PUT when Calcifer already holds the digest:
+      const sampleFile = path.join(tmpDir, "input.bin");
+      await fs.writeFile(sampleFile, Buffer.from("hello-streaming-world"));
+      const first = await client.uploadFile(sampleFile);
+      const putsAfterFirst = mock.state.requests.filter((r) => r.method === "PUT").length;
+      const second = await client.uploadFile(sampleFile);
+      const putsAfterSecond = mock.state.requests.filter((r) => r.method === "PUT").length;
+      assert.equal(first.digest, second.digest);
+      assert.equal(putsAfterSecond, putsAfterFirst, "second upload of held file must send zero PUTs");
+
+      // Streaming ranged download (multi-chunk 206):
+      const bigPayload = Buffer.alloc(1024 * 10, 0xab);
+      mock.state.outputs.set("run_ranged:image:0", bigPayload);
+      const outDest = path.join(tmpDir, "out.bin");
+      const { bytesWritten } = await client.downloadOutputToFile("run_ranged", "image", outDest, {
+        chunkBytes: 4096,
+      });
+      assert.equal(bytesWritten, bigPayload.length);
+      assert.deepEqual(await fs.readFile(outDest), bigPayload);
+    } finally {
+      if (prevUrl !== undefined) process.env.COZY_API_URL = prevUrl;
+      else delete process.env.COZY_API_URL;
+      if (prevTok !== undefined) process.env.COZY_API_TOKEN = prevTok;
+      else delete process.env.COZY_API_TOKEN;
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

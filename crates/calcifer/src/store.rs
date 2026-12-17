@@ -1046,6 +1046,15 @@ pub(crate) trait RunJournal {
         })
     }
 
+    /// Forgets a pending ask that was never placed and has no live owner on boot (cl-1367),
+    /// so a locked project unlocked later can place the order again under the same key.
+    fn delete_ask(&self, key: &str) -> Result<()> {
+        self.journal_write(|tx| {
+            tx.execute("DELETE FROM asks WHERE key = ?1 AND state = 'pending'", [key])?;
+            Ok(())
+        })
+    }
+
     /// Ends an ask: `done` with the machine it made, or `failed` with why. A rent ask that is
     /// done records its machine in the same transaction.
     fn settle_ask(&self, key: &str, outcome: std::result::Result<Option<&MachineRow>, &str>) -> Result<()> {

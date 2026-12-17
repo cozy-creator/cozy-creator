@@ -107,8 +107,7 @@
   font-family: var(--sans);
   font-weight: 600;
 }
-.focus-version-label,
-.node-version-label {
+.focus-version-label {
   flex: none;
   font: 16px / 1.3 var(--mono);
   color: var(--mute);

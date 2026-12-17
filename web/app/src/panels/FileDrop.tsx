@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useRef, useState } from "react"
 import { moveBytes } from "../api/upload"
 import { useConnection } from "../app/Connection"
+import { useReloadHold } from "../app/reload"
 import { bytes, percentOf } from "./format"
 
 /** A file on its way to Calcifer, or there: `digest` is what a request names it by, and is never shown. */
@@ -18,9 +19,11 @@ let nextId = 0
 
 /** Files by what's dropped or chosen, sent by the one upload path as they arrive, whole or resuming. */
 export function useFiles(start: Dropped[] = [], projectId?: string) {
-  const { client } = useConnection()
+  const { client, outbox } = useConnection()
   const [files, setFiles] = useState<Dropped[]>(start)
   const stops = useRef(new Map<number, AbortController>())
+  const moving = files.some((file) => !file.digest && !file.failed)
+  useReloadHold(moving)
 
   useEffect(() => {
     const held = stops.current
@@ -44,6 +47,7 @@ export function useFiles(start: Dropped[] = [], projectId?: string) {
         (moving) => patch(row.id, { moving }),
         (attempt) => patch(row.id, { attempt: attempt || undefined }),
         projectId,
+        outbox,
       )
         .then((digest) => {
           patch(row.id, { digest, moving: undefined, attempt: undefined })
@@ -62,7 +66,7 @@ export function useFiles(start: Dropped[] = [], projectId?: string) {
     setFiles((now) => now.filter((file) => file.id !== id))
   }
 
-  return { files, add, remove, moving: files.some((file) => !file.digest && !file.failed) }
+  return { files, add, remove, moving }
 }
 
 /** Somewhere to drop files, or click for a selector. */

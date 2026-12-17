@@ -577,7 +577,7 @@ pub(super) async fn rewrite_prompt(
     }
 
     let project = api.projects.get(&api, &id)?;
-    let backend = VlmBackend::resolve(Some((&api, &project.id))).map_err(Refusal)?;
+    let backend = VlmBackend::resolve(&api, Some(&project.id)).map_err(Refusal)?;
     let doc = Doc::load(&project.folder).map_err(Refusal)?;
     let lock = project.folder.lock().map_err(Refusal)?;
     let tool = RewriteProject::new(&api, &project.folder, &doc, &lock).tool(&asked);
@@ -784,7 +784,7 @@ pub(super) async fn caption_asset(
     };
 
     let project = api.projects.get(&api, &id)?;
-    let backend = VlmBackend::resolve(Some((&api, &project.id))).map_err(Refusal)?;
+    let backend = VlmBackend::resolve(&api, Some(&project.id)).map_err(Refusal)?;
     let doc = Doc::load(&project.folder).map_err(Refusal)?;
     let lock = project.folder.lock().map_err(Refusal)?;
     let stand = doc.stand(&lock);

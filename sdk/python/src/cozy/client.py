@@ -10,6 +10,7 @@ import os
 import re
 import socket
 import ssl
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -294,6 +295,90 @@ class _Endpoint:
         return full
 
 
+def _is_process_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _start_calcifer_via_cozy() -> bool:
+    try:
+        completed = subprocess.run(
+            ["cozy", "start"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+            check=False,
+        )
+        return completed.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _missing_ranges(held: Sequence[tuple[int, int]], size: int) -> list[tuple[int, int]]:
+    missing: list[tuple[int, int]] = []
+    at = 0
+    for start, end in sorted(held, key=lambda pair: pair[0]):
+        if start > at:
+            missing.append((at, min(start, size)))
+        at = max(at, end)
+    if at < size:
+        missing.append((at, size))
+    return missing
+
+
+def _parse_held_map(raw: object) -> dict[str, list[tuple[int, int]]]:
+    out: dict[str, list[tuple[int, int]]] = {}
+    if not isinstance(raw, Mapping):
+        return out
+    rows = raw.get("held")
+    if not isinstance(rows, list):
+        return out
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        digest = row.get("digest")
+        ranges = row.get("ranges")
+        if not isinstance(digest, str) or not isinstance(ranges, list):
+            continue
+        clean: list[tuple[int, int]] = []
+        for pair in ranges:
+            if (
+                isinstance(pair, (list, tuple))
+                and len(pair) >= 2
+                and isinstance(pair[0], int)
+                and not isinstance(pair[0], bool)
+                and isinstance(pair[1], int)
+                and not isinstance(pair[1], bool)
+                and pair[0] >= 0
+                and pair[1] > pair[0]
+            ):
+                clean.append((pair[0], pair[1]))
+        out[digest] = clean
+    return out
+
+
+def _sha256_file(file_path: Path, chunk_bytes: int = 4 * 1024 * 1024) -> tuple[str, int]:
+    hasher = hashlib.sha256()
+    total = 0
+    with file_path.open("rb") as fh:
+        while True:
+            chunk = fh.read(chunk_bytes)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            total += len(chunk)
+    return f"sha256:{hasher.hexdigest()}", total
+
+
 class CozyClient:
     """Zero-dependency HTTP/SSE client for Cozy Creator's local Calcifer API and TensorHub."""
 
@@ -307,14 +392,17 @@ class CozyClient:
         project: str | None = None,
         project_dir: str | Path | None = None,
         timeout: float = 30.0,
-        stream_timeout: float = 3600.0,
+        stream_timeout: float = 30.0,
         process_name: str | None = None,
     ) -> None:
-        resolved_holder = Path(holder_path) if holder_path is not None else None
+        self._explicit_base_url = base_url.strip() if base_url is not None and base_url.strip() else None
+        self._explicit_token = token.strip() if token is not None and token.strip() else None
+        self._holder_path = Path(holder_path) if holder_path is not None else None
+        self._tried_start = False
         resolved_url, resolved_token = discover_connection(
-            base_url=base_url,
-            token=token,
-            holder_path=resolved_holder,
+            base_url=self._explicit_base_url,
+            token=self._explicit_token,
+            holder_path=self._holder_path,
         )
         self._calcifer = _Endpoint(resolved_url)
         self.base_url = self._calcifer.url
@@ -338,6 +426,48 @@ class CozyClient:
         self.timeout = timeout
         self.stream_timeout = stream_timeout
         self._process_header = process_name or f"cozy-sdk-python/{os.getpid()}"
+
+    def _uses_holder(self) -> bool:
+        return self._explicit_base_url is None and not os.environ.get("COZY_API_URL", "").strip()
+
+    def _refresh_connection(self) -> None:
+        if not self._uses_holder():
+            return
+        resolved_url, resolved_token = discover_connection(
+            base_url=None,
+            token=self._explicit_token,
+            holder_path=self._holder_path,
+        )
+        self._calcifer = _Endpoint(resolved_url)
+        self.base_url = self._calcifer.url
+        self._token = resolved_token
+
+    def _wait_for_calcifer(self, attempt: int) -> bool:
+        if not self._uses_holder():
+            return False
+        holder_alive = False
+        holder_exists = False
+        try:
+            holder = read_holder(self._holder_path)
+            holder_exists = True
+            holder_alive = holder.pid > 0 and _is_process_alive(holder.pid)
+        except CozyError:
+            holder_exists = False
+            holder_alive = False
+        if not holder_alive and not self._tried_start and self._holder_path is None:
+            self._tried_start = True
+            started = _start_calcifer_via_cozy()
+            if not started and not holder_exists:
+                return False
+        elif not holder_alive and not holder_exists and attempt >= 6:
+            return False
+        delay = min(5.0, 0.25 * (2 ** min(attempt, 5)))
+        time.sleep(delay)
+        try:
+            self._refresh_connection()
+        except CozyError:
+            pass
+        return True
 
     def __enter__(self) -> CozyClient:
         return self
@@ -430,18 +560,43 @@ class CozyClient:
         extra_headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
-        return self._request_raw_on(
-            self._calcifer,
-            method,
-            path,
-            send_auth=True,
-            query=query,
-            body=body,
-            content_type=content_type,
-            accept=accept,
-            extra_headers=extra_headers,
-            timeout=timeout,
-        )
+        refetched_auth = False
+        attempt = 0
+        while True:
+            try:
+                result = self._request_raw_on(
+                    self._calcifer,
+                    method,
+                    path,
+                    send_auth=True,
+                    query=query,
+                    body=body,
+                    content_type=content_type,
+                    accept=accept,
+                    extra_headers=extra_headers,
+                    timeout=timeout,
+                )
+                self._tried_start = False
+                return result
+            except CozyAuthError as exc:
+                if (
+                    exc.status == 401
+                    and not refetched_auth
+                    and self._uses_holder()
+                    and self._explicit_token is None
+                ):
+                    refetched_auth = True
+                    self._refresh_connection()
+                    continue
+                raise
+            except CozyError as exc:
+                if exc.status == 403 and exc.code in ("not_own_page", "other_user"):
+                    raise
+                if isinstance(exc, CozyUnavailableError) and exc.code == "calcifer_unreachable":
+                    if self._wait_for_calcifer(attempt):
+                        attempt += 1
+                        continue
+                raise
 
     def _request_json_on(
         self,
@@ -490,16 +645,28 @@ class CozyClient:
         extra_headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
     ) -> JsonObject:
-        return self._request_json_on(
-            self._calcifer,
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        content_type = "application/json" if body is not None else None
+        _status, _headers, raw = self._request_raw(
             method,
             path,
-            send_auth=True,
             query=query,
-            payload=payload,
+            body=body,
+            content_type=content_type,
             extra_headers=extra_headers,
             timeout=timeout,
         )
+        if not raw.strip():
+            return {}
+        try:
+            decoded = json.loads(raw.decode("utf-8"))
+        except ValueError as exc:
+            raise CozyError(
+                f"{method} {path} returned non-JSON body: {exc}",
+                kind="internal",
+                code="invalid_response",
+            ) from exc
+        return _as_json_object(decoded, f"{method} {path}")
 
     def _request_hub_json(
         self,
@@ -532,32 +699,51 @@ class CozyClient:
         timeout: float | None = None,
     ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
         effective_timeout = self.stream_timeout if timeout is None else timeout
-        headers = self._headers(
-            send_auth=True,
-            accept=accept,
-            content_type=content_type,
-            extra=extra_headers,
-        )
-        if body is not None:
-            headers["Content-Length"] = str(len(body))
-        conn = self._calcifer.open_connection(effective_timeout)
-        try:
-            conn.request(method, self._calcifer.full_path(path, query), body=body, headers=headers)
-            resp = conn.getresponse()
-        except (OSError, http.client.HTTPException, socket.timeout) as exc:
-            conn.close()
-            raise CozyUnavailableError(
-                f"Could not open stream {method} {path} at {self.base_url}: {exc}",
-                kind="unavailable",
-                code="calcifer_unreachable",
-            ) from exc
+        refetched_auth = False
+        attempt = 0
+        while True:
+            headers = self._headers(
+                send_auth=True,
+                accept=accept,
+                content_type=content_type,
+                extra=extra_headers,
+            )
+            if body is not None:
+                headers["Content-Length"] = str(len(body))
+            conn = self._calcifer.open_connection(effective_timeout)
+            try:
+                conn.request(method, self._calcifer.full_path(path, query), body=body, headers=headers)
+                resp = conn.getresponse()
+            except (OSError, http.client.HTTPException, socket.timeout) as exc:
+                conn.close()
+                if self._wait_for_calcifer(attempt):
+                    attempt += 1
+                    continue
+                raise CozyUnavailableError(
+                    f"Could not open stream {method} {path} at {self.base_url}: {exc}",
+                    kind="unavailable",
+                    code="calcifer_unreachable",
+                ) from exc
 
-        if resp.status >= 400:
-            raw_body = resp.read()
-            status = resp.status
-            reason = resp.reason
-            conn.close()
-            raise error_from_response(status, raw_body, f"{method} {path} failed: HTTP {status} {reason}")
+            if resp.status >= 400:
+                raw_body = resp.read()
+                status = resp.status
+                reason = resp.reason
+                conn.close()
+                err = error_from_response(status, raw_body, f"{method} {path} failed: HTTP {status} {reason}")
+                if (
+                    isinstance(err, CozyAuthError)
+                    and err.status == 401
+                    and not refetched_auth
+                    and self._uses_holder()
+                    and self._explicit_token is None
+                ):
+                    refetched_auth = True
+                    self._refresh_connection()
+                    continue
+                raise err
+            self._tried_start = False
+            return conn, resp
         return conn, resp
 
     def status(self) -> JsonObject:
@@ -615,22 +801,49 @@ class CozyClient:
                 return projects[0].id
         return None
 
+    def held_ranges(
+        self,
+        digests: Sequence[str],
+        *,
+        project: str | None = None,
+    ) -> dict[str, list[tuple[int, int]]]:
+        """Batch-query Calcifer for held byte ranges (`POST /v1/{project-}files/held`)."""
+        if not digests:
+            return {}
+        effective_project = self._resolve_project(project, auto_discover=False)
+        path = "/v1/project-files/held" if effective_project else "/v1/files/held"
+        query: dict[str, str] | None = {"project": effective_project} if effective_project else None
+        try:
+            raw = self._request_json("POST", path, query=query, payload={"digests": list(digests)})
+            return _parse_held_map(raw)
+        except CozyError as exc:
+            if exc.status in (404, 405):
+                return {}
+            raise
+
     def upload_file(
         self,
         source: str | Path | os.PathLike[str] | bytes,
         *,
         project: str | None = None,
         media_type: str | None = None,
+        _initial_held: list[tuple[int, int]] | None = None,
     ) -> UploadedFile:
-        """Upload a local file or byte buffer by SHA-256 content address (`PUT /v1/files/sha256:<hex>`)."""
+        """Stream a local file or byte buffer to Calcifer by SHA-256 content address (cl-1362)."""
         effective_project = self._resolve_project(project, auto_discover=False)
+        part_bytes = 64 * 1024 * 1024
+        file_path: Path | None = None
+        mem_bytes: bytes | None = None
+
         if isinstance(source, bytes):
-            data = source
+            mem_bytes = source
             guessed_type = media_type or "application/octet-stream"
+            digest = f"sha256:{hashlib.sha256(mem_bytes).hexdigest()}"
+            size = len(mem_bytes)
         else:
             file_path = Path(source)
             try:
-                data = file_path.read_bytes()
+                digest, size = _sha256_file(file_path)
             except OSError as exc:
                 raise CozyError(
                     f"Cannot read input file {file_path}: {exc}",
@@ -640,7 +853,6 @@ class CozyClient:
             guessed, _enc = mimetypes.guess_type(str(file_path))
             guessed_type = media_type or guessed or "application/octet-stream"
 
-        digest = f"sha256:{hashlib.sha256(data).hexdigest()}"
         if effective_project:
             path = f"/v1/project-files/{_encode_segment(digest)}"
             query: dict[str, str] | None = {"project": effective_project}
@@ -648,13 +860,65 @@ class CozyClient:
             path = f"/v1/files/{_encode_segment(digest)}"
             query = None
 
-        _status, _headers, raw = self._request_raw(
-            "PUT",
-            path,
-            query=query,
-            body=data,
-            content_type=guessed_type,
+        uploaded = UploadedFile(digest=digest, length=size, media_type=guessed_type)
+
+        if size == 0:
+            _status, _headers, raw = self._request_raw(
+                "PUT", path, query=query, body=b"", content_type=guessed_type
+            )
+            return self._parse_uploaded(raw, uploaded)
+
+        initial = _initial_held
+        for _pass in range(3):
+            ranges = initial if initial is not None else self.held_ranges([digest], project=effective_project).get(digest, [])
+            initial = None
+            missing = _missing_ranges(ranges, size)
+            if not missing:
+                return uploaded
+            if file_path is not None:
+                with file_path.open("rb") as fh:
+                    for start, end in missing:
+                        at = start
+                        while at < end:
+                            chunk_end = min(end, at + part_bytes)
+                            fh.seek(at)
+                            chunk = fh.read(chunk_end - at)
+                            status, _headers, raw = self._request_raw(
+                                "PUT",
+                                path,
+                                query=query,
+                                body=chunk,
+                                content_type=guessed_type,
+                                extra_headers={"Content-Range": f"bytes {at}-{at + len(chunk) - 1}/{size}"},
+                            )
+                            at += len(chunk)
+                            if status != 204:
+                                return self._parse_uploaded(raw, uploaded)
+            else:
+                assert mem_bytes is not None
+                for start, end in missing:
+                    at = start
+                    while at < end:
+                        chunk_end = min(end, at + part_bytes)
+                        chunk = mem_bytes[at:chunk_end]
+                        status, _headers, raw = self._request_raw(
+                            "PUT",
+                            path,
+                            query=query,
+                            body=chunk,
+                            content_type=guessed_type,
+                            extra_headers={"Content-Range": f"bytes {at}-{at + len(chunk) - 1}/{size}"},
+                        )
+                        at += len(chunk)
+                        if status != 204:
+                            return self._parse_uploaded(raw, uploaded)
+        raise CozyUnavailableError(
+            "The upload finished, but Cozy doesn't have the whole file. Try again.",
+            kind="unavailable",
+            code="upload_incomplete",
         )
+
+    def _parse_uploaded(self, raw: bytes, fallback: UploadedFile) -> UploadedFile:
         if raw:
             decoded: object = None
             try:
@@ -666,21 +930,46 @@ class CozyClient:
                 resp_len = decoded.get("length")
                 resp_media = decoded.get("media_type")
                 return UploadedFile(
-                    digest=resp_digest if isinstance(resp_digest, str) else digest,
+                    digest=resp_digest if isinstance(resp_digest, str) else fallback.digest,
                     length=(
                         resp_len
                         if isinstance(resp_len, int) and not isinstance(resp_len, bool)
-                        else len(data)
+                        else fallback.length
                     ),
-                    media_type=resp_media if isinstance(resp_media, str) else guessed_type,
+                    media_type=resp_media if isinstance(resp_media, str) else fallback.media_type,
                 )
-        return UploadedFile(digest=digest, length=len(data), media_type=guessed_type)
+        return fallback
 
-    def _prepare_value(self, value: InputValue, *, project: str | None) -> JsonValue:
+    def _collect_paths(self, value: InputValue, out: list[Path]) -> None:
+        if isinstance(value, (Path, os.PathLike)):
+            out.append(Path(value))
+            return
+        if value is None or isinstance(value, (bool, int, float, str, ArtifactRef)):
+            return
+        if isinstance(value, Mapping):
+            for v in value.values():
+                self._collect_paths(v, out)
+            return
+        if isinstance(value, Sequence):
+            for item in value:
+                self._collect_paths(item, out)
+
+    def _prepare_value(
+        self,
+        value: InputValue,
+        *,
+        project: str | None,
+        preheld: Mapping[Path, list[tuple[int, int]]] | None = None,
+    ) -> JsonValue:
         if isinstance(value, ArtifactRef):
             return value.to_wire()
         if isinstance(value, (Path, os.PathLike)):
-            uploaded = self.upload_file(value, project=project)
+            p = Path(value)
+            uploaded = self.upload_file(
+                p,
+                project=project,
+                _initial_held=preheld.get(p) if preheld is not None else None,
+            )
             return uploaded.digest
         if value is None or isinstance(value, (bool, int, float, str)):
             return value
@@ -693,10 +982,10 @@ class CozyClient:
                         kind="usage",
                         code="input_invalid",
                     )
-                prepared_dict[k] = self._prepare_value(v, project=project)
+                prepared_dict[k] = self._prepare_value(v, project=project, preheld=preheld)
             return prepared_dict
         if isinstance(value, Sequence):
-            return [self._prepare_value(item, project=project) for item in value]
+            return [self._prepare_value(item, project=project, preheld=preheld) for item in value]
         raise CozyError(
             f"Unsupported input value type: {type(value).__name__}.",
             kind="usage",
@@ -712,11 +1001,10 @@ class CozyClient:
         *,
         project: str | None,
     ) -> bytes:
-        data = self.download_output(run_id, name, project=project, index=index)
         if dest is not None:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
-        return data
+            written = self.download_output_to_file(run_id, name, dest, project=project, index=index)
+            return dest.read_bytes() if written <= 64 * 1024 * 1024 else b""
+        return self.download_output(run_id, name, project=project, index=index)
 
     def _parse_notes(self, raw_notes: object) -> list[RunNote]:
         notes: list[RunNote] = []
@@ -779,9 +1067,33 @@ class CozyClient:
         for k, v in kwargs.items():
             merged_inputs[k] = v
 
+        paths_to_upload: list[Path] = []
+        for v in merged_inputs.values():
+            self._collect_paths(v, paths_to_upload)
+        preheld: dict[Path, list[tuple[int, int]]] = {}
+        if paths_to_upload:
+            digests: list[str] = []
+            by_path: dict[Path, str] = {}
+            for p in paths_to_upload:
+                if p not in by_path:
+                    try:
+                        d, _sz = _sha256_file(p)
+                    except OSError as exc:
+                        raise CozyError(
+                            f"Cannot read input file {p}: {exc}",
+                            kind="validation",
+                            code="input_unreadable",
+                        ) from exc
+                    by_path[p] = d
+                    if d not in digests:
+                        digests.append(d)
+            held_map = self.held_ranges(digests, project=effective_project)
+            for p, d in by_path.items():
+                preheld[p] = held_map.get(d, [])
+
         prepared_input: JsonObject = {}
         for k, v in merged_inputs.items():
-            prepared_input[k] = self._prepare_value(v, project=effective_project)
+            prepared_input[k] = self._prepare_value(v, project=effective_project, preheld=preheld)
 
         if schema is not None:
             prepared_input["schema"] = dict(schema)
@@ -998,8 +1310,7 @@ class CozyClient:
         text_chunks: list[str] = []
         last_seq = 0
         terminal_seen = False
-        max_reconnects = 3
-        reconnects = 0
+        consecutive_drops = 0
 
         while True:
             stream = self.stream_run_events(
@@ -1014,16 +1325,31 @@ class CozyClient:
                     event = next(stream)
                 except StopIteration:
                     break
-                except CozyAuthError:
+                except CozyAuthError as exc:
+                    if (
+                        exc.status == 401
+                        and self._uses_holder()
+                        and self._explicit_token is None
+                    ):
+                        self._refresh_connection()
+                        stream_interrupted = True
+                        break
                     raise
-                except (CozyUnavailableError, OSError, http.client.HTTPException):
-                    if terminal_seen or reconnects >= max_reconnects:
+                except (CozyUnavailableError, OSError, http.client.HTTPException, socket.timeout):
+                    if terminal_seen:
                         raise
-                    reconnects += 1
-                    time.sleep(0.05 * reconnects)
+                    if self._uses_holder():
+                        self._wait_for_calcifer(consecutive_drops)
+                    else:
+                        if consecutive_drops >= 3:
+                            raise
+                        time.sleep(min(5.0, 0.25 * (2 ** consecutive_drops)))
+                    consecutive_drops += 1
                     stream_interrupted = True
                     break
 
+                # Reset backoff on every received event (cl-1362).
+                consecutive_drops = 0
                 if event.sequence_number is not None and event.sequence_number > last_seq:
                     last_seq = event.sequence_number
                 if event.run is not None:
@@ -1049,8 +1375,8 @@ class CozyClient:
             if terminal_seen or current.status in ("completed", "failed", "canceled"):
                 return current, "".join(text_chunks)
 
-            reconnects += 1
-            if reconnects > max_reconnects:
+            consecutive_drops += 1
+            if not self._uses_holder() and consecutive_drops > 3:
                 polled = self.get_run(current.id, project=project)
                 if polled.status in ("completed", "failed", "canceled"):
                     return polled, "".join(text_chunks)
@@ -1059,7 +1385,10 @@ class CozyClient:
                     kind="unavailable",
                     code="stream_ended_early",
                 )
-            time.sleep(0.05 * reconnects)
+            if self._uses_holder():
+                self._wait_for_calcifer(consecutive_drops - 1)
+            else:
+                time.sleep(min(5.0, 0.25 * (2 ** (consecutive_drops - 1))))
 
     def get_run(
         self,
@@ -1090,6 +1419,62 @@ class CozyClient:
         data = self._request_json("POST", path)
         return RunRecord.from_wire(data)
 
+    def download_output_to_file(
+        self,
+        run_id: str,
+        name: str,
+        dest: str | Path,
+        *,
+        project: str | None = None,
+        index: int = 0,
+        chunk_bytes: int = 16 * 1024 * 1024,
+    ) -> int:
+        """Stream a landed output directly to disk via ranged `GET` without buffering in RAM (cl-1362)."""
+        effective_project = self._resolve_project(project, auto_discover=False)
+        path = (
+            f"/v1/projects/{_encode_segment(effective_project)}/runs/{_encode_segment(run_id)}"
+            f"/outputs/{_encode_segment(name)}"
+            if effective_project
+            else f"/v1/runs/{_encode_segment(run_id)}/outputs/{_encode_segment(name)}"
+        )
+        query = {"index": str(index)} if index > 0 else None
+        dest_path = Path(dest)
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        offset = 0
+        total: int | None = None
+        with dest_path.open("wb") as fh:
+            while True:
+                range_end = (
+                    min(total - 1, offset + chunk_bytes - 1)
+                    if total is not None
+                    else offset + chunk_bytes - 1
+                )
+                conn, resp = self._open_stream(
+                    "GET",
+                    path,
+                    query=query,
+                    accept="*/*",
+                    extra_headers={"Range": f"bytes={offset}-{range_end}"},
+                    timeout=self.timeout,
+                )
+                try:
+                    content_range = resp.getheader("Content-Range")
+                    if resp.status == 206 and content_range:
+                        match = re.match(r"^bytes\s+(\d+)-(\d+)/(\d+)$", content_range.strip(), re.IGNORECASE)
+                        if match:
+                            total = int(match.group(3))
+                    while True:
+                        buf = resp.read(1024 * 1024)
+                        if not buf:
+                            break
+                        fh.write(buf)
+                        offset += len(buf)
+                    if resp.status != 206 or total is None or offset >= total:
+                        break
+                finally:
+                    conn.close()
+        return offset
+
     def download_output(
         self,
         run_id: str,
@@ -1097,8 +1482,12 @@ class CozyClient:
         *,
         project: str | None = None,
         index: int = 0,
+        dest: str | Path | None = None,
     ) -> bytes:
-        """Download a landed output's raw bytes (`GET /v1/projects/{id}/runs/{run}/outputs/{name}`)."""
+        """Download a landed output's raw bytes (or stream directly to `dest` via ranged `GET`)."""
+        if dest is not None:
+            written = self.download_output_to_file(run_id, name, dest, project=project, index=index)
+            return Path(dest).read_bytes() if written <= 64 * 1024 * 1024 else b""
         effective_project = self._resolve_project(project, auto_discover=False)
         path = (
             f"/v1/projects/{_encode_segment(effective_project)}/runs/{_encode_segment(run_id)}"

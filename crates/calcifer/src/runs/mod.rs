@@ -90,20 +90,37 @@ pub(crate) async fn submit_project(
 
 /// `POST /v1/run-quotes`: what a `new` run would rent and its price; `null` for one that rents nothing, as Calcifer's own work
 /// does. Nothing is rented or recorded.
+///
+/// Owner decision (2026-12-16, cl-1368): `model=auto` quotes NEVER run paid VLM inference; they
+/// take an optional `Idempotency-Key` and answer either for a plan already bound under that key, or
+/// for the `qwen4/ask` routing run plus a scoped ceiling across eligible candidate tools for the
+/// request's modality, inputs, and constraints.
 pub(crate) async fn quote(
     State(api): State<Arc<Api>>,
+    headers: axum::http::HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Refusal> {
     let body = body?;
     let ask: RunRequest = parse(&body)?;
+    let key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let project = ask.project.clone();
     vault::project_reply(&api, project.as_deref(), async {
-        Ok(Json(Box::pin(priced(&api, ask)).await.map_err(Refusal)?))
+        Ok(Json(Box::pin(priced_with_key(&api, key.as_deref(), ask)).await.map_err(Refusal)?))
     }).await
 }
 
 /// What `ask` would rent.
 pub(crate) async fn priced(api: &Arc<Api>, ask: RunRequest) -> Result<Option<RunQuote>, Error> {
+    priced_with_key(api, None, ask).await
+}
+
+/// What `ask` would rent, optionally reusing an auto-routing plan already bound to `key`.
+pub(crate) async fn priced_with_key(api: &Arc<Api>, key: Option<&str>, ask: RunRequest) -> Result<Option<RunQuote>, Error> {
     let ask = match crate::hub::jobs::is(&ask.target) {
         true => match Box::pin(crate::hub::jobs::quote(api, ask)).await? {
             Job::Done(quote) => return Ok(quote),
@@ -119,14 +136,23 @@ pub(crate) async fn priced(api: &Arc<Api>, ask: RunRequest) -> Result<Option<Run
         },
         None => None,
     };
-    crate::private_io::context(scope, priced_scoped(api, ask)).await
+    crate::private_io::context(scope, priced_scoped(api, key, ask)).await
 }
 
-async fn priced_scoped(api: &Arc<Api>, mut ask: RunRequest) -> Result<Option<RunQuote>, Error> {
+async fn priced_scoped(api: &Arc<Api>, key: Option<&str>, mut ask: RunRequest) -> Result<Option<RunQuote>, Error> {
     let home = api.machines.hubs.home();
     let code = ask.code.clone();
-    if code.is_none() {
-        let _ = Box::pin(resolve_auto_run(api, &mut ask)).await?;
+    if code.is_none() && is_auto_run_request(&ask) {
+        let req_digest = digest(&ask);
+        if let Some(k) = key
+            && let Some(plan) = load_bound_auto_plan(api, ask.project.as_deref(), k, &req_digest).await?
+        {
+            let _ = apply_auto_plan_to_request(&mut ask, &plan);
+        } else {
+            // Owner decision (2026-12-16, cl-1368): NEVER run paid VLM inference during quote.
+            // Quote `qwen4/ask` + scoped ceiling across eligible candidate tools for this request.
+            return Box::pin(quote_auto_ceiling(api, &ask)).await;
+        }
     }
     let bound = match &code {
         // Local `.wasm` files resolve directly without Python `local_code::source`.
@@ -168,10 +194,33 @@ pub(crate) async fn estimate(
 async fn estimate_asked(api: &Arc<Api>, key: &str, ask: &RunRequest, copies: Copies) -> Result<Json<RunEstimate>, Refusal> {
     let count = copies.count.unwrap_or(1).clamp(1, COPIES);
     let mut ask = ask.clone();
-    let _ = Box::pin(resolve_auto_run(api, &mut ask)).await.map_err(Refusal)?;
+    let mut auto_estimate_note: Option<Note> = None;
+    if is_auto_run_request(&ask) {
+        let req_digest = digest(&ask);
+        if let Some(plan) = load_bound_auto_plan(api, ask.project.as_deref(), key, &req_digest)
+            .await
+            .map_err(Refusal)?
+        {
+            let _ = apply_auto_plan_to_request(&mut ask, &plan);
+        } else {
+            // Owner decision (2026-12-16, cl-1368): NEVER run paid VLM inference during estimate.
+            let parsed = parse_auto_request(&ask).map_err(Refusal)?;
+            ask = build_routing_ask(&ask, "", &parsed.original_prompt);
+            auto_estimate_note = Some(Note {
+                level: NoteLevel::Info,
+                message: format!(
+                    "Tool will be chosen when routing runs (qwen4/ask + scoped {} ceiling).",
+                    parsed.node_kind
+                ),
+            });
+        }
+    }
     let Prepared::Run { submit, mut notes, offers } = prepare(api, key, &ask, For::Estimate(count)).await.map_err(Refusal)? else {
         unreachable!("an estimate installs and updates nothing first");
     };
+    if let Some(note) = auto_estimate_note {
+        notes.insert(0, note);
+    }
     if copies.count.is_some_and(|asked| asked != count) {
         notes.push(Note { level: NoteLevel::Warning, message: format!("You can render 1 to {COPIES} copies, so this estimate is for {count}.") });
     }
@@ -310,7 +359,14 @@ pub(crate) async fn request(api: &Arc<Api>, key: &str, ask: RunRequest) -> Resul
     // leased until submission takes them and their history is kept.
     drop(project_access(api, ask.project.as_deref()).await?);
     let mut ask = ask;
-    let auto_routed = Box::pin(resolve_auto_run(api, &mut ask)).await?;
+    // Owner decision (2026-12-16, cl-1368): route once per key via `preparing` routing run, bind
+    // the resulting plan in `project.db` (project runs) or `state.db` (standalone runs), and run
+    // the routed tool under the same single agreement with no second confirmation.
+    let auto_routed = match Box::pin(resolve_or_prepare_auto_run(api, key, &digest, &mut ask)).await? {
+        AutoStep::NotAuto => None,
+        AutoStep::Preparing(submitted) => return Ok(submitted),
+        AutoStep::Routed(plan, note) => Some((plan, note)),
+    };
     let auto_note = auto_routed.as_ref().map(|(_, note)| note.clone());
     let auto_provenance = auto_routed.map(|(plan, _)| plan.provenance);
     let prepared = prepare(api, key, &ask, For::Run).await?;
@@ -551,14 +607,17 @@ fn apply_auto_plan_to_request(ask: &mut RunRequest, plan: &crate::router::AutoRo
     }
 }
 
-/// Resolves an opt-in `model == "auto"` / `target == "auto"` / `cozy/auto` run via Qwen4-35B.
-async fn resolve_auto_run(
-    api: &Arc<Api>,
-    ask: &mut RunRequest,
-) -> Result<Option<(crate::router::AutoRoutePlan, Note)>, Error> {
-    if !is_auto_run_request(ask) {
-        return Ok(None);
-    }
+/// Parsed fields from an opt-in `model == "auto"` / `target == "auto"` / `cozy/auto` request.
+struct ParsedAutoAsk {
+    original_prompt: String,
+    capability: Option<String>,
+    style: Option<String>,
+    max_vram_gb: Option<u32>,
+    node_kind: String,
+    user_params: serde_json::Map<String, serde_json::Value>,
+}
+
+fn parse_auto_request(ask: &RunRequest) -> Result<ParsedAutoAsk, Error> {
     let original_prompt = extract_auto_prompt(ask).ok_or_else(|| {
         Error::new(
             Kind::Validation,
@@ -605,36 +664,302 @@ async fn resolve_auto_run(
             }
         }
     }
+    Ok(ParsedAutoAsk {
+        original_prompt,
+        capability,
+        style,
+        max_vram_gb,
+        node_kind,
+        user_params,
+    })
+}
 
+fn auto_plan_key(key: &str) -> String {
+    let candidate = format!("auto-plan:{key}");
+    if candidate.len() <= 200 {
+        candidate
+    } else {
+        format!("auto-plan:{}", &hex::encode(Sha256::digest(key.as_bytes()))[..40])
+    }
+}
+
+fn auto_route_run_key(key: &str) -> String {
+    let candidate = format!("auto-route:{key}");
+    if candidate.len() <= 200 {
+        candidate
+    } else {
+        format!("auto-route:{}", &hex::encode(Sha256::digest(key.as_bytes()))[..40])
+    }
+}
+
+/// Loads an `AutoRoutePlan` bound to `key` (`project.db` `request_keys` for project runs,
+/// `state.db` `answers` for standalone runs), verifying its request digest matches.
+async fn load_bound_auto_plan(
+    api: &Arc<Api>,
+    project: Option<&str>,
+    key: &str,
+    expected_digest: &str,
+) -> Result<Option<crate::router::AutoRoutePlan>, Error> {
+    let plan_key = auto_plan_key(key);
+    let found = match project {
+        Some(project) => api.projects.store(api, project).await?.answer(&plan_key).map_err(store)?,
+        None => api.calcifer.maintenance_store().answer(&plan_key).map_err(store)?,
+    };
+    let Some(answer) = found else {
+        return Ok(None);
+    };
+    if answer.digest != expected_digest {
+        return Err(crate::api::conflict(key));
+    }
+    let plan: crate::router::AutoRoutePlan = serde_json::from_slice(&answer.body)
+        .map_err(|e| Error::internal("auto_plan_decode", e.to_string()))?;
+    Ok(Some(plan))
+}
+
+/// Persists an `AutoRoutePlan` bound to `key`: into `project.db` (`request_keys`) for project runs
+/// (keeping project data out of `state.db`, cl-1066) and `state.db` (`answers`) for standalone runs.
+async fn save_bound_auto_plan(
+    api: &Arc<Api>,
+    project: Option<&str>,
+    key: &str,
+    req_digest: &str,
+    plan: &crate::router::AutoRoutePlan,
+) -> Result<(), Error> {
+    let plan_key = auto_plan_key(key);
+    let body = serde_json::to_vec(plan).map_err(|e| Error::internal("auto_plan_encode", e.to_string()))?;
+    let answer = crate::store::Answer {
+        digest: req_digest.to_owned(),
+        status: 200,
+        content_type: "application/json".into(),
+        body,
+    };
+    match project {
+        Some(project) => api.projects.store(api, project).await?.keep_answer(&plan_key, &answer).map_err(store)?,
+        None => api.calcifer.maintenance_store().keep_answer(&plan_key, &answer).map_err(store)?,
+    }
+    Ok(())
+}
+
+/// Builds the `qwen4/ask` routing `RunRequest` for a `model=auto` submission (inheriting `on`,
+/// `hub`, `project`, and the single `agreed` ceiling so `--on new` rents cleanly under one ask).
+fn build_routing_ask(ask: &RunRequest, system: &str, user: &str) -> RunRequest {
+    let mut input = serde_json::Map::new();
+    input.insert("prompt".into(), serde_json::Value::String(user.to_owned()));
+    if !system.trim().is_empty() {
+        input.insert("system".into(), serde_json::Value::String(system.to_owned()));
+    }
+    input.insert("thinking".into(), serde_json::Value::Bool(false));
+    input.insert("max_tokens".into(), serde_json::Value::from(crate::router::ROUTER_MAX_TOKENS));
+    input.insert(
+        "temperature".into(),
+        serde_json::Value::from(f64::from(crate::router::ROUTER_TEMPERATURE)),
+    );
+    RunRequest {
+        target: "qwen4/ask".to_owned(),
+        on: ask.on.clone(),
+        hub: ask.hub.clone(),
+        input: Some(input),
+        terms: vec![format!("model.model={}", crate::vlm::default_qwen4_checkpoint())],
+        project: ask.project.clone(),
+        agreed: ask.agreed.clone(),
+        ..Default::default()
+    }
+}
+
+/// Quotes a `model=auto` run without running any paid VLM inference (Owner decision 2026-12-16,
+/// cl-1368): computes a single scoped ceiling covering the `qwen4/ask` routing run plus all
+/// eligible candidate tools for the request's modality, inputs, and constraints.
+async fn quote_auto_ceiling(api: &Arc<Api>, ask: &RunRequest) -> Result<Option<RunQuote>, Error> {
+    api::calcifer::machine_set(&ask.on)?;
+    let candidates_machines = crate::placement::candidates(
+        api,
+        &crate::placement::Work::named(ask.project.as_deref(), &ask.on),
+    )?;
+    let on = candidates_machines.machines.first().cloned().unwrap_or_else(|| default_on(api));
+    let On::New(sku) = &on else {
+        return Ok(None);
+    };
+    let parsed = parse_auto_request(ask)?;
     let project_id = match ask.project.as_deref() {
         Some(project) => Some(api.projects.store(api, project).await?.project_id().to_owned()),
         None => None,
     };
-    let backend =
-        crate::vlm::VlmBackend::resolve(project_id.as_deref().map(|pid| (api, pid)))?;
-    let route_input = crate::router::RouteInput {
-        node_kind,
-        original_prompt,
-        mentions: Vec::new(),
-        user_params,
-        images: Vec::new(),
-    };
-    let plan = crate::router::route_with_api_options(
+    let resolved_hub = hub(api, &ask.hub);
+    api.machines.hubs.client(&resolved_hub)?;
+
+    let scoped = crate::router::scoped_candidates_with_api(
         api,
-        &backend,
         project_id.as_deref(),
-        &ask.hub,
-        capability.as_deref(),
-        style.as_deref(),
-        max_vram_gb,
-        route_input,
-        false,
-        Some(api.stop_signal()),
+        &resolved_hub,
+        &parsed.node_kind,
+        &parsed.original_prompt,
+        &[],
     )
     .await?;
 
+    let mut targets: Vec<String> = vec!["qwen4/ask".to_owned()];
+    for tool in &scoped {
+        if !targets.iter().any(|t| t.eq_ignore_ascii_case(&tool.id)) {
+            targets.push(tool.id.clone());
+        }
+    }
+
+    let mut jobs: Vec<crate::rentals::Placing> = Vec::new();
+    for target_id in &targets {
+        if let Ok(Resolved::Release { package, function, card, .. }) =
+            Box::pin(target::foreseen(api, &resolved_hub, target_id, None, &on)).await
+        {
+            let func = function
+                .or_else(|| target::only_function(&card.interface).map(str::to_owned))
+                .unwrap_or_default();
+            if func.is_empty() {
+                continue;
+            }
+            let placing = crate::rentals::Placing {
+                release: Some((package, card.release)),
+                function: func,
+                lane: ask.lane.clone().unwrap_or_default(),
+                gpus: ask.gpus.unwrap_or(0),
+            };
+            if !jobs.contains(&placing) {
+                jobs.push(placing);
+            }
+        }
+    }
+    if jobs.is_empty() {
+        jobs.push(crate::rentals::Placing {
+            release: Some(("qwen4".to_owned(), String::new())),
+            function: "ask".to_owned(),
+            lane: ask.lane.clone().unwrap_or_default(),
+            gpus: ask.gpus.unwrap_or(0),
+        });
+    }
+
+    let mut quoted = api.machines.rental_quote(&resolved_hub, sku.as_deref(), &jobs).await?;
+    let scope_note = format!(
+        "Tool will be chosen when routing runs (qwen4/ask + scoped {} ceiling across {} eligible tools).",
+        parsed.node_kind,
+        scoped.len()
+    );
+    quoted.why = Some(match quoted.why.take() {
+        Some(existing) if !existing.trim().is_empty() => format!("{scope_note} {existing}"),
+        _ => scope_note,
+    });
+    Ok(Some(quoted))
+}
+
+enum AutoStep {
+    NotAuto,
+    Preparing(Submitted),
+    Routed(crate::router::AutoRoutePlan, Note),
+}
+
+/// Resolves an opt-in `model == "auto"` / `target == "auto"` / `cozy/auto` submission (cl-1368,
+/// Owner decision 2026-12-16):
+/// - If a plan is already bound to `key` (`project.db` for project runs, `state.db` for standalone
+///   runs), applies it without running routing again.
+/// - Otherwise submits the `qwen4/ask` routing run under a key derived from `key` (returning
+///   `preparing: true` while it runs, and renting cleanly under the single `agreed` ceiling if
+///   `--on new` is requested), then validates and binds its plan on completion.
+async fn resolve_or_prepare_auto_run(
+    api: &Arc<Api>,
+    key: &str,
+    req_digest: &str,
+    ask: &mut RunRequest,
+) -> Result<AutoStep, Error> {
+    if !is_auto_run_request(ask) {
+        return Ok(AutoStep::NotAuto);
+    }
+    ::api::config::check_retired_vlm_env()?;
+    if let Some(plan) = load_bound_auto_plan(api, ask.project.as_deref(), key, req_digest).await? {
+        let note = apply_auto_plan_to_request(ask, &plan);
+        return Ok(AutoStep::Routed(plan, note));
+    }
+
+    let parsed = parse_auto_request(ask)?;
+    let project_id = match ask.project.as_deref() {
+        Some(project) => Some(api.projects.store(api, project).await?.project_id().to_owned()),
+        None => None,
+    };
+    let route_input = crate::router::RouteInput {
+        node_kind: parsed.node_kind.clone(),
+        original_prompt: parsed.original_prompt.clone(),
+        mentions: Vec::new(),
+        user_params: parsed.user_params.clone(),
+        images: Vec::new(),
+    };
+    let prepared = crate::router::prepare_route_with_api(
+        api,
+        project_id.as_deref(),
+        &ask.hub,
+        parsed.capability.as_deref(),
+        parsed.style.as_deref(),
+        parsed.max_vram_gb,
+        route_input,
+        false,
+    )
+    .await?;
+
+    let route_key = auto_route_run_key(key);
+    let existing = match ask.project.as_deref() {
+        Some(project) => api.projects.store(api, project).await?.recorded(&route_key).map_err(store)?,
+        None => api.calcifer.maintenance_store().recorded(&route_key).map_err(store)?,
+    };
+
+    let route_run = match existing {
+        Some((ref row, _)) => api.calcifer.record(row).map_err(refused)?,
+        None => {
+            let route_ask = build_routing_ask(ask, &prepared.system, &prepared.user);
+            let submitted = Box::pin(request(api, &route_key, route_ask)).await?;
+            if submitted.preparing {
+                return Ok(AutoStep::Preparing(submitted));
+            }
+            submitted.run
+        }
+    };
+
+    match route_run.status {
+        api::calcifer::Status::Queued
+        | api::calcifer::Status::InProgress
+        | api::calcifer::Status::Unknown => {
+            return Ok(AutoStep::Preparing(Submitted {
+                run: route_run,
+                replay: existing.is_some(),
+                notes: vec![Note {
+                    level: NoteLevel::Info,
+                    message: "Routing with Qwen4 to choose the best tool…".into(),
+                }],
+                preparing: true,
+                lock: None,
+            }));
+        }
+        api::calcifer::Status::Failed | api::calcifer::Status::Canceled => {
+            let detail = route_run
+                .reason
+                .as_ref()
+                .map(|r| r.message.clone())
+                .unwrap_or_else(|| "Auto routing run did not complete.".to_owned());
+            return Err(Error::new(Kind::Unavailable, "auto_route_failed", detail));
+        }
+        api::calcifer::Status::Completed => {}
+    }
+
+    let raw_text = crate::vlm::extract_qwen_result_text(route_run.result.as_ref())
+        .or_else(|| route_run.text.first().map(|t| t.text.clone()))
+        .unwrap_or_default();
+    let cleaned = crate::vlm::strip_think_blocks(&raw_text);
+    let plan = crate::router::validate_and_finalize_plan(
+        &cleaned,
+        Some(crate::vlm::default_qwen4_checkpoint().to_owned()),
+        &prepared.input,
+        &prepared.candidates,
+        &prepared.catalog,
+        &prepared.full_tools,
+    )?;
+
+    save_bound_auto_plan(api, ask.project.as_deref(), key, req_digest, &plan).await?;
     let note = apply_auto_plan_to_request(ask, &plan);
-    Ok(Some((plan, note)))
+    Ok(AutoStep::Routed(plan, note))
 }
 
 /// The lock Calcifer made for the request's local code as `prepare` locked it, in its project's view: for the client to write
@@ -2019,6 +2344,88 @@ mod tests {
         assert!(!should_consider_instead_of_renting(&On::New(None), Some(4)));
         assert!(!should_consider_instead_of_renting(&On::New(Some("h100".into())), None));
         assert!(!should_consider_instead_of_renting(&On::Machine("pod-a".into()), None));
+    }
+
+    #[test]
+    fn auto_quote_keys_and_digest_ignore_agreed_and_scope_image_ceiling_cl1368() {
+        use super::{auto_plan_key, auto_route_run_key, build_routing_ask, digest, parse_auto_request};
+        use api::calcifer::{Agreed, On, RunRequest};
+
+        let mut req_unagreed = RunRequest {
+            target: "auto".into(),
+            on: vec![On::New(None)],
+            input: Some(serde_json::json!({ "prompt": "a cat sitting on a windowsill" }).as_object().unwrap().clone()),
+            ..Default::default()
+        };
+        let d1 = digest(&req_unagreed);
+        req_unagreed.agreed = Some(Agreed { usd_micros_per_hour: 500_000 });
+        let d2 = digest(&req_unagreed);
+        assert_eq!(d1, d2, "agreement must not change request digest");
+
+        let parsed = parse_auto_request(&req_unagreed).unwrap();
+        assert_eq!(parsed.node_kind, "image", "plain prompt defaults to image modality, never video");
+
+        let routing_ask = build_routing_ask(&req_unagreed, "sys", "usr");
+        assert_eq!(routing_ask.target, "qwen4/ask");
+        assert_eq!(routing_ask.on, vec![On::New(None)]);
+        assert_eq!(routing_ask.agreed, req_unagreed.agreed);
+
+        let long_key = "k".repeat(250);
+        assert!(auto_plan_key(&long_key).len() <= 200);
+        assert!(auto_route_run_key(&long_key).len() <= 200);
+    }
+
+    #[tokio::test]
+    async fn auto_plan_binding_roundtrips_in_state_db_without_inference_cl1368() {
+        use super::{load_bound_auto_plan, save_bound_auto_plan};
+        use crate::router::AutoRoutePlan;
+        use api::calcifer::project::AutoRouteProvenance;
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let cfg = api::config::Config::default();
+        let machines = crate::machines::Machines::start_with_resume(calcifer.clone(), home, dir.path(), &cfg, false);
+        let api = crate::api::Api::new(calcifer.clone(), machines.clone(), "auto-plan-test");
+
+        let plan = AutoRoutePlan {
+            model_key: "flux-2/image".into(),
+            tool: "flux-2/image".into(),
+            prompt_field: "prompt".into(),
+            models_override: None,
+            lora_override: None,
+            params: BTreeMap::new(),
+            prompt: "A tabby cat on a sunlit windowsill".into(),
+            negative_prompt: None,
+            provenance: AutoRouteProvenance {
+                router_model: Some("qwen4".into()),
+                tool: "flux-2/image".into(),
+                checkpoint: None,
+                loras: vec![],
+                params: BTreeMap::new(),
+                prompt: "A tabby cat on a sunlit windowsill".into(),
+                negative_prompt: None,
+                rationale: Some("Best photorealistic image model".into()),
+                warnings: vec![],
+            },
+        };
+        save_bound_auto_plan(&api, None, "key-standalone-1", "sha256:abc", &plan).await.unwrap();
+        let loaded = load_bound_auto_plan(&api, None, "key-standalone-1", "sha256:abc")
+            .await
+            .unwrap()
+            .expect("plan must load from state.db");
+        assert_eq!(loaded, plan);
+
+        // Digest mismatch on the same key must refuse with idempotency_conflict:
+        let conflict = load_bound_auto_plan(&api, None, "key-standalone-1", "sha256:other")
+            .await
+            .unwrap_err();
+        assert_eq!(conflict.code, "idempotency_conflict");
+
+        machines.close();
+        calcifer.close();
     }
 }
 

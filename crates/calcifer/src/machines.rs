@@ -80,6 +80,8 @@ pub(crate) struct Machines {
     pub(crate) booting: Mutex<HashSet<String>>,
     /// Runs a rental is being asked for.
     pub(crate) renting: Mutex<HashSet<RunId>>,
+    /// In-memory project-run rental order claims (ask.key -> RunId, cl-1367): never persisted in state.db (cl-1066).
+    pub(crate) claims: Mutex<HashMap<String, RunId>>,
     /// The rent asks being asked of a Hub now: one loop per key, and the asks again that wait on its next answer.
     pub(crate) asking: Mutex<HashMap<String, Vec<tokio::sync::oneshot::Sender<Result<MachineRow, Error>>>>>,
     /// The rent asks a Hub has not answered, by key, and why.
@@ -202,6 +204,16 @@ impl Machines {
         user_home: &Path,
         config: &config::Config,
     ) -> Arc<Self> {
+        Self::start_with_resume(calcifer, home, user_home, config, true)
+    }
+
+    pub(crate) fn start_with_resume(
+        calcifer: Arc<Calcifer>,
+        home: Home,
+        user_home: &Path,
+        config: &config::Config,
+        resume: bool,
+    ) -> Arc<Self> {
         let token = |secret: &Option<config::Secret>| {
             secret
                 .as_ref()
@@ -224,6 +236,7 @@ impl Machines {
             project_activity: Mutex::default(),
             booting: Mutex::default(),
             renting: Mutex::default(),
+            claims: Mutex::default(),
             asking: Mutex::default(),
             unanswered: Mutex::default(),
             renders: Mutex::default(),
@@ -266,7 +279,9 @@ impl Machines {
             Err(e) => warn!("reading the machines: {e}"),
         }
         me.prune_ended_rental_artifacts(false);
-        me.resume_asks();
+        if resume {
+            me.resume_asks();
+        }
         me.spawn(me.clone().local_tasks());
         me.spawn(me.clone().place_runs());
         me.spawn(me.clone().notice_stalled());

@@ -158,10 +158,46 @@ pub(crate) async fn create(State(api): State<Arc<Api>>, body: Result<Bytes, Byte
             .await
             .map_err(|e| Refusal(Error::new(Kind::Internal, "responses_task", e.to_string())))??;
         let ask = request(&api, &project_id, &asked, system, pieces).await?;
-        // Subscribed first: whatever its run says after it's recorded is in the tail.
-        let tail = api.calcifer.subscribe();
         let key = format!("responses-{}", hex::encode(random()));
-        let submitted = crate::runs::request(&api, &key, ask).await.map_err(Refusal)?;
+        // Follow any `preparing` run (e.g. `model=auto` routing run, cl-1368) inside Calcifer,
+        // then submit the routed run under the same key.
+        let (submitted, tail) = loop {
+            let mut tail = api.calcifer.subscribe();
+            let submitted = crate::runs::request(&api, &key, ask.clone()).await.map_err(Refusal)?;
+            if !submitted.preparing {
+                break (submitted, tail);
+            }
+            let prep_id = submitted.run.id.clone();
+            if matches!(
+                submitted.run.status,
+                Status::Completed | Status::Failed | Status::Canceled
+            ) {
+                continue;
+            }
+            loop {
+                match tail.recv().await {
+                    Ok((id, Event::Completed { .. } | Event::Failed { .. } | Event::Canceled { .. }))
+                        if id == prep_id =>
+                    {
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let done = api
+                            .calcifer
+                            .run_store(prep_id.as_str())
+                            .and_then(|s| s.run(prep_id.as_str()))
+                            .ok()
+                            .flatten()
+                            .is_some_and(|row| row.state == crate::store::State::Settled);
+                        if done {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        };
         let answering = Answering::new(&api, &asked, submitted.run, tail);
         if asked.stream {
             let stream = futures_util::stream::unfold(answering, Answering::next);

@@ -489,6 +489,7 @@ pub(crate) fn ordinary_storage(view: &FsPath) -> bool {
 }
 
 pub(crate) fn encrypted(root: &FsPath) -> bool { root.join(KEYBAG_FILE).is_file() || SESSIONS.lock().expect("vault sessions").contains_key(root) }
+pub(crate) fn unlocked(root: &FsPath) -> bool { held(root).is_some() }
 
 /// An encrypted project with no open view: Calcifer keeps only its folder.
 pub(crate) fn locked_now(root: &FsPath) -> bool { encrypted(root) && held(root).is_none() }
