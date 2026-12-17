@@ -894,6 +894,299 @@ pub fn center_crop_rgb_u8(
     crop_rgb_u8(rgb, src_w as usize, src_h as usize, region)
 }
 
+// ============================================================================
+// Zero-Stretch Cover-Crop Resampling (Uniform Scale + Centered Crop)
+// ============================================================================
+
+/// Compute the centered cover-crop source [`CropRegion`] inside `(src_w, src_h)` that matches the
+/// aspect ratio of `(dst_w, dst_h)` at a single uniform scale `max(dst_w / src_w, dst_h / src_h)`,
+/// guaranteeing zero non-uniform aspect stretch.
+///
+/// Paired RGB/RGBA images and masks that call this function with identical `(src_w, src_h, dst_w, dst_h)`
+/// receive the exact same source crop rectangle so spatial masks stay pixel-aligned.
+pub fn cover_crop_region(
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Result<CropRegion> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return Err(MediaError::Geometry(format!(
+            "cover_crop_region requires positive dims: src={src_w}x{src_h}, dst={dst_w}x{dst_h}"
+        )));
+    }
+    if (src_w as u128) * (dst_h as u128) == (src_h as u128) * (dst_w as u128) {
+        return Ok(CropRegion {
+            x: 0,
+            y: 0,
+            width: src_w,
+            height: src_h,
+        });
+    }
+    let sw = src_w as f64;
+    let sh = src_h as f64;
+    let dw = dst_w as f64;
+    let dh = dst_h as f64;
+    let scale = (dw / sw).max(dh / sh);
+    let vis_w = (dw / scale).min(sw);
+    let vis_h = (dh / scale).min(sh);
+    let crop_w = (vis_w.round() as usize).clamp(1, src_w);
+    let crop_h = (vis_h.round() as usize).clamp(1, src_h);
+    let x = (src_w - crop_w) / 2;
+    let y = (src_h - crop_h) / 2;
+    Ok(CropRegion {
+        x,
+        y,
+        width: crop_w,
+        height: crop_h,
+    })
+}
+
+fn crop_interleaved_slice<T: Copy>(
+    src: &[T],
+    src_w: usize,
+    src_h: usize,
+    channels: usize,
+    region: CropRegion,
+) -> Result<Vec<T>> {
+    let expected = src_w
+        .checked_mul(src_h)
+        .and_then(|v| v.checked_mul(channels))
+        .ok_or_else(|| MediaError::Geometry("crop_interleaved_slice src overflow".into()))?;
+    if channels == 0 || src_w == 0 || src_h == 0 || src.len() != expected {
+        return Err(MediaError::Geometry(format!(
+            "crop_interleaved_slice invalid src: len={} for {src_w}x{src_h}x{channels}",
+            src.len()
+        )));
+    }
+    if region.width == 0
+        || region.height == 0
+        || region.x.saturating_add(region.width) > src_w
+        || region.y.saturating_add(region.height) > src_h
+    {
+        return Err(MediaError::Geometry(format!(
+            "crop_interleaved_slice region {region:?} out of bounds for {src_w}x{src_h}"
+        )));
+    }
+    let out_len = region
+        .width
+        .checked_mul(region.height)
+        .and_then(|v| v.checked_mul(channels))
+        .ok_or_else(|| MediaError::Geometry("crop_interleaved_slice out overflow".into()))?;
+    let mut out = Vec::with_capacity(out_len);
+    let row_elems = region.width * channels;
+    for r in 0..region.height {
+        let start = ((region.y + r) * src_w + region.x) * channels;
+        out.extend_from_slice(&src[start..start + row_elems]);
+    }
+    Ok(out)
+}
+
+/// Zero-stretch cover-crop Lanczos-3 resize for packed RGB8 (`[src_h, src_w, 3]` -> `[dst_h, dst_w, 3]`).
+pub fn resize_cover_crop_rgb8(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    rounding: RoundingMode,
+) -> Result<Vec<u8>> {
+    let expected = src_w
+        .checked_mul(src_h)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("resize_cover_crop_rgb8 src overflow".into()))?;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() != expected {
+        return Err(MediaError::Geometry(format!(
+            "resize_cover_crop_rgb8 invalid dims: src={src_w}x{src_h} (len={}), dst={dst_w}x{dst_h}",
+            src.len()
+        )));
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(src.to_vec());
+    }
+    let region = cover_crop_region(src_w, src_h, dst_w, dst_h)?;
+    if region.width == src_w && region.height == src_h {
+        return resize_lanczos3_rgb8(src, src_w, src_h, dst_w, dst_h, rounding);
+    }
+    let cropped = crop_interleaved_slice(src, src_w, src_h, 3, region)?;
+    if region.width == dst_w && region.height == dst_h {
+        return Ok(cropped);
+    }
+    resize_lanczos3_rgb8(&cropped, region.width, region.height, dst_w, dst_h, rounding)
+}
+
+/// Zero-stretch cover-crop Lanczos-3 resize for a single `u8` plane (`[src_h, src_w]` -> `[dst_h, dst_w]`).
+pub fn resize_cover_crop_plane_u8(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    rounding: RoundingMode,
+) -> Result<Vec<u8>> {
+    let expected = src_w
+        .checked_mul(src_h)
+        .ok_or_else(|| MediaError::Geometry("resize_cover_crop_plane_u8 src overflow".into()))?;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() != expected {
+        return Err(MediaError::Geometry(format!(
+            "resize_cover_crop_plane_u8 invalid dims: src={src_w}x{src_h} (len={}), dst={dst_w}x{dst_h}",
+            src.len()
+        )));
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(src.to_vec());
+    }
+    let region = cover_crop_region(src_w, src_h, dst_w, dst_h)?;
+    if region.width == src_w && region.height == src_h {
+        return resize_lanczos3_plane_u8(src, src_w, src_h, dst_w, dst_h, rounding);
+    }
+    let cropped = crop_interleaved_slice(src, src_w, src_h, 1, region)?;
+    if region.width == dst_w && region.height == dst_h {
+        return Ok(cropped);
+    }
+    resize_lanczos3_plane_u8(&cropped, region.width, region.height, dst_w, dst_h, rounding)
+}
+
+/// Zero-stretch cover-crop Lanczos-3 resize for packed RGBA8 (`[src_h, src_w, 4]` -> `[dst_h, dst_w, 4]`).
+pub fn resize_cover_crop_rgba8(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    rounding: RoundingMode,
+) -> Result<Vec<u8>> {
+    let expected = src_w
+        .checked_mul(src_h)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| MediaError::Geometry("resize_cover_crop_rgba8 src overflow".into()))?;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() != expected {
+        return Err(MediaError::Geometry(format!(
+            "resize_cover_crop_rgba8 invalid dims: src={src_w}x{src_h} (len={}), dst={dst_w}x{dst_h}",
+            src.len()
+        )));
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(src.to_vec());
+    }
+    let region = cover_crop_region(src_w, src_h, dst_w, dst_h)?;
+    let cropped_storage;
+    let (work, work_w, work_h) = if region.width == src_w && region.height == src_h {
+        (src, src_w, src_h)
+    } else {
+        cropped_storage = crop_interleaved_slice(src, src_w, src_h, 4, region)?;
+        if region.width == dst_w && region.height == dst_h {
+            return Ok(cropped_storage);
+        }
+        (cropped_storage.as_slice(), region.width, region.height)
+    };
+    let work_pixels = work_w
+        .checked_mul(work_h)
+        .ok_or_else(|| MediaError::Geometry("resize_cover_crop_rgba8 work overflow".into()))?;
+    let mut rgb = Vec::with_capacity(work_pixels * 3);
+    let mut alpha = Vec::with_capacity(work_pixels);
+    for px in work.chunks_exact(4) {
+        rgb.extend_from_slice(&px[..3]);
+        alpha.push(px[3]);
+    }
+    let resized_rgb = resize_lanczos3_rgb8(&rgb, work_w, work_h, dst_w, dst_h, rounding)?;
+    let resized_alpha = resize_lanczos3_plane_u8(&alpha, work_w, work_h, dst_w, dst_h, rounding)?;
+    let dst_pixels = dst_w
+        .checked_mul(dst_h)
+        .ok_or_else(|| MediaError::Geometry("resize_cover_crop_rgba8 dst overflow".into()))?;
+    let mut out = Vec::with_capacity(dst_pixels * 4);
+    for (i, px) in resized_rgb.chunks_exact(3).enumerate() {
+        out.extend_from_slice(px);
+        out.push(resized_alpha[i]);
+    }
+    Ok(out)
+}
+
+/// Zero-stretch cover-crop Catmull-Rom bicubic resize for interleaved `[H, W, C]` `f32` in `[0, 1]`.
+pub fn resize_cover_crop_bicubic_interleaved_f32(
+    src: &[f32],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    channels: usize,
+) -> Result<Vec<f32>> {
+    let expected = src_w
+        .checked_mul(src_h)
+        .and_then(|v| v.checked_mul(channels))
+        .ok_or_else(|| {
+            MediaError::Geometry("resize_cover_crop_bicubic_interleaved_f32 src overflow".into())
+        })?;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || channels == 0 || src.len() != expected
+    {
+        return Err(MediaError::Geometry(format!(
+            "resize_cover_crop_bicubic_interleaved_f32 invalid dims: src={src_w}x{src_h}x{channels} (len={}), dst={dst_w}x{dst_h}",
+            src.len()
+        )));
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(src.iter().map(|&v| v.clamp(0.0, 1.0)).collect());
+    }
+    let region = cover_crop_region(src_w, src_h, dst_w, dst_h)?;
+    if region.width == src_w && region.height == src_h {
+        return resize_bicubic_interleaved_f32(src, src_w, src_h, dst_w, dst_h, channels);
+    }
+    let cropped = crop_interleaved_slice(src, src_w, src_h, channels, region)?;
+    if region.width == dst_w && region.height == dst_h {
+        return Ok(cropped.into_iter().map(|v| v.clamp(0.0, 1.0)).collect());
+    }
+    resize_bicubic_interleaved_f32(&cropped, region.width, region.height, dst_w, dst_h, channels)
+}
+
+/// Zero-stretch cover-crop Lanczos-3 resize for planar CHW `[channels, src_h, src_w]` `f32` in `[0, 1]`.
+pub fn resize_cover_crop_lanczos3_chw_f32(
+    src: &[f32],
+    channels: usize,
+    src_h: usize,
+    src_w: usize,
+    dst_h: usize,
+    dst_w: usize,
+) -> Result<Vec<f32>> {
+    let expected = channels
+        .checked_mul(src_h)
+        .and_then(|v| v.checked_mul(src_w))
+        .ok_or_else(|| {
+            MediaError::Geometry("resize_cover_crop_lanczos3_chw_f32 src overflow".into())
+        })?;
+    if channels == 0 || src_h == 0 || src_w == 0 || dst_h == 0 || dst_w == 0 || src.len() != expected
+    {
+        return Err(MediaError::Geometry(format!(
+            "resize_cover_crop_lanczos3_chw_f32 invalid shape: len={} for [{channels}, {src_h}, {src_w}] -> [{channels}, {dst_h}, {dst_w}]",
+            src.len()
+        )));
+    }
+    if src_h == dst_h && src_w == dst_w {
+        return Ok(src.to_vec());
+    }
+    let region = cover_crop_region(src_w, src_h, dst_w, dst_h)?;
+    if region.width == src_w && region.height == src_h {
+        return resize_lanczos3_chw_f32(src, channels, src_h, src_w, dst_h, dst_w);
+    }
+    let cropped_len = channels
+        .checked_mul(region.height)
+        .and_then(|v| v.checked_mul(region.width))
+        .ok_or_else(|| {
+            MediaError::Geometry("resize_cover_crop_lanczos3_chw_f32 crop overflow".into())
+        })?;
+    let mut cropped = Vec::with_capacity(cropped_len);
+    for c in 0..channels {
+        let plane_base = c * src_h * src_w;
+        for r in 0..region.height {
+            let row_start = plane_base + (region.y + r) * src_w + region.x;
+            cropped.extend_from_slice(&src[row_start..row_start + region.width]);
+        }
+    }
+    if region.width == dst_w && region.height == dst_h {
+        return Ok(cropped.into_iter().map(|v| v.clamp(0.0, 1.0)).collect());
+    }
+    resize_lanczos3_chw_f32(&cropped, channels, region.height, region.width, dst_h, dst_w)
+}
+
 /// Replicate-pad an NCHW `[1, C, H, W]` buffer on the bottom/right whenever `H < min_side || W < min_side`.
 ///
 /// Returns `(padded_nchw, padded_h, padded_w)`. Matches `F.pad(x, (0, pad_w, 0, pad_h), mode="replicate")`.
@@ -1081,5 +1374,105 @@ mod tests {
         );
         assert!(pad_rgb8(&[], (0, 1), (4, 4), (0, 0), PadMode::Reflect).is_err());
         assert!(pad_rgb8(&px1, (1, 1), (0, 4), (0, 0), PadMode::Symmetric).is_err());
+    }
+
+    #[test]
+    fn cover_crop_resizers_eliminate_aspect_stretch_and_align_planes() {
+        // Exact aspect match -> full frame (no crop).
+        assert_eq!(
+            cover_crop_region(1600, 900, 800, 450).unwrap(),
+            CropRegion {
+                x: 0,
+                y: 0,
+                width: 1600,
+                height: 900,
+            }
+        );
+        // Wide 2:1 source into 1:1 target -> centered square crop (x=4, y=0, 8x8).
+        assert_eq!(
+            cover_crop_region(16, 8, 8, 8).unwrap(),
+            CropRegion {
+                x: 4,
+                y: 0,
+                width: 8,
+                height: 8,
+            }
+        );
+        // Tall 1:2 source into 1:1 target -> centered square crop (x=0, y=4, 8x8).
+        assert_eq!(
+            cover_crop_region(8, 16, 8, 8).unwrap(),
+            CropRegion {
+                x: 0,
+                y: 4,
+                width: 8,
+                height: 8,
+            }
+        );
+        assert!(cover_crop_region(0, 8, 8, 8).is_err());
+        assert!(cover_crop_region(8, 8, 0, 8).is_err());
+
+        // Construct a 16x8 image with red sidebars (x < 4 or x >= 12) and pure green center (4..12).
+        // Cover-cropping to 8x8 must drop the red sidebars completely (0% stretch) so output is 100% green.
+        let mut rgb = vec![0u8; 16 * 8 * 3];
+        let mut rgba = vec![0u8; 16 * 8 * 4];
+        let mut plane = vec![0u8; 16 * 8];
+        let mut f32_inter = vec![0.0_f32; 16 * 8 * 3];
+        let mut f32_chw = vec![0.0_f32; 3 * 8 * 16];
+        for y in 0..8 {
+            for x in 0..16 {
+                let in_center = (4..12).contains(&x);
+                let (r, g, b, a) = if in_center {
+                    (0u8, 255u8, 0u8, 200u8)
+                } else {
+                    (255u8, 0u8, 0u8, 50u8)
+                };
+                let p3 = (y * 16 + x) * 3;
+                rgb[p3] = r;
+                rgb[p3 + 1] = g;
+                rgb[p3 + 2] = b;
+                f32_inter[p3] = f32::from(r) / 255.0;
+                f32_inter[p3 + 1] = f32::from(g) / 255.0;
+                f32_inter[p3 + 2] = f32::from(b) / 255.0;
+                let p4 = (y * 16 + x) * 4;
+                rgba[p4] = r;
+                rgba[p4 + 1] = g;
+                rgba[p4 + 2] = b;
+                rgba[p4 + 3] = a;
+                plane[y * 16 + x] = a;
+                f32_chw[y * 16 + x] = f32::from(r) / 255.0;
+                f32_chw[8 * 16 + y * 16 + x] = f32::from(g) / 255.0;
+                f32_chw[2 * 8 * 16 + y * 16 + x] = f32::from(b) / 255.0;
+            }
+        }
+
+        let out_rgb =
+            resize_cover_crop_rgb8(&rgb, 16, 8, 8, 8, RoundingMode::HalfAwayFromZero).unwrap();
+        assert!(out_rgb.chunks_exact(3).all(|px| px == [0, 255, 0]));
+
+        let out_plane =
+            resize_cover_crop_plane_u8(&plane, 16, 8, 8, 8, RoundingMode::HalfAwayFromZero)
+                .unwrap();
+        assert!(out_plane.iter().all(|&v| v == 200));
+
+        let out_rgba =
+            resize_cover_crop_rgba8(&rgba, 16, 8, 4, 4, RoundingMode::TiesToEven).unwrap();
+        assert!(
+            out_rgba
+                .chunks_exact(4)
+                .all(|px| px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 200)
+        );
+
+        let out_bic =
+            resize_cover_crop_bicubic_interleaved_f32(&f32_inter, 16, 8, 4, 4, 3).unwrap();
+        assert!(
+            out_bic
+                .chunks_exact(3)
+                .all(|px| px[0] < 1e-4 && (px[1] - 1.0).abs() < 1e-4 && px[2] < 1e-4)
+        );
+
+        let out_chw = resize_cover_crop_lanczos3_chw_f32(&f32_chw, 3, 8, 16, 4, 4).unwrap();
+        assert!(out_chw[..16].iter().all(|&v| v < 1e-4));
+        assert!(out_chw[16..32].iter().all(|&v| (v - 1.0).abs() < 1e-4));
+        assert!(out_chw[32..].iter().all(|&v| v < 1e-4));
     }
 }

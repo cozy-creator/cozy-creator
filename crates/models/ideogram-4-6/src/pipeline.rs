@@ -209,94 +209,20 @@ pub fn flux2_tokens_to_ideogram46_ref_f32(
     ideogram46_patchify_ref_norm_f32(&raw_nchw, rows_2x2 * 2, cols_2x2 * 2)
 }
 
-/// Separable Catmull-Rom bicubic resize matching PIL `Image.Resampling.BICUBIC`.
+/// Zero-stretch cover-crop Catmull-Rom bicubic resize matching PIL `Image.Resampling.BICUBIC`.
 pub fn resize_rgb8_bicubic(src: &RgbImage, dst_w: usize, dst_h: usize) -> RgbImage {
     if src.width == dst_w && src.height == dst_h {
         return src.clone();
     }
-    #[inline]
-    fn cubic(x: f64) -> f64 {
-        let ax = x.abs();
-        if ax < 1.0 {
-            1.5 * ax * ax * ax - 2.5 * ax * ax + 1.0
-        } else if ax < 2.0 {
-            -0.5 * ax * ax * ax + 2.5 * ax * ax - 4.0 * ax + 2.0
-        } else {
-            0.0
-        }
-    }
-
-    let sw = src.width;
-    let sh = src.height;
-    let scale_x = (sw as f64) / (dst_w as f64);
-    let scale_y = (sh as f64) / (dst_h as f64);
-    let filter_x = scale_x.max(1.0);
-    let filter_y = scale_y.max(1.0);
-    let support_x = 2.0 * filter_x;
-    let support_y = 2.0 * filter_y;
-
-    let mut tmp = vec![0.0_f32; sh * dst_w * 3];
-    for dx in 0..dst_w {
-        let center = (dx as f64 + 0.5) * scale_x - 0.5;
-        let left = (center - support_x).floor() as isize;
-        let right = (center + support_x).ceil() as isize;
-        let mut weights = Vec::with_capacity((right - left + 1).max(1) as usize);
-        let mut w_sum = 0.0_f64;
-        for sx in left..=right {
-            let wv = cubic((sx as f64 - center) / filter_x);
-            if wv != 0.0 {
-                let csx = sx.clamp(0, (sw as isize) - 1) as usize;
-                weights.push((csx, wv));
-                w_sum += wv;
-            }
-        }
-        let inv = if w_sum != 0.0 { 1.0 / w_sum } else { 1.0 };
-        for sy in 0..sh {
-            let mut acc = [0.0_f64; 3];
-            for &(csx, wv) in &weights {
-                let p = (sy * sw + csx) * 3;
-                acc[0] += f64::from(src.data[p]) * wv;
-                acc[1] += f64::from(src.data[p + 1]) * wv;
-                acc[2] += f64::from(src.data[p + 2]) * wv;
-            }
-            let dp = (sy * dst_w + dx) * 3;
-            tmp[dp] = (acc[0] * inv) as f32;
-            tmp[dp + 1] = (acc[1] * inv) as f32;
-            tmp[dp + 2] = (acc[2] * inv) as f32;
-        }
-    }
-
-    let mut out = vec![0u8; dst_h * dst_w * 3];
-    for dy in 0..dst_h {
-        let center = (dy as f64 + 0.5) * scale_y - 0.5;
-        let top = (center - support_y).floor() as isize;
-        let bottom = (center + support_y).ceil() as isize;
-        let mut weights = Vec::with_capacity((bottom - top + 1).max(1) as usize);
-        let mut w_sum = 0.0_f64;
-        for sy in top..=bottom {
-            let wv = cubic((sy as f64 - center) / filter_y);
-            if wv != 0.0 {
-                let csy = sy.clamp(0, (sh as isize) - 1) as usize;
-                weights.push((csy, wv));
-                w_sum += wv;
-            }
-        }
-        let inv = if w_sum != 0.0 { 1.0 / w_sum } else { 1.0 };
-        for dx in 0..dst_w {
-            let mut acc = [0.0_f64; 3];
-            for &(csy, wv) in &weights {
-                let p = (csy * dst_w + dx) * 3;
-                acc[0] += f64::from(tmp[p]) * wv;
-                acc[1] += f64::from(tmp[p + 1]) * wv;
-                acc[2] += f64::from(tmp[p + 2]) * wv;
-            }
-            let dp = (dy * dst_w + dx) * 3;
-            out[dp] = (acc[0] * inv).clamp(0.0, 255.0).round() as u8;
-            out[dp + 1] = (acc[1] * inv).clamp(0.0, 255.0).round() as u8;
-            out[dp + 2] = (acc[2] * inv).clamp(0.0, 255.0).round() as u8;
-        }
-    }
-
+    let src_f32: Vec<f32> = src.data.iter().map(|&b| f32::from(b) / 255.0).collect();
+    let resized = strassen_media::resize::resize_cover_crop_bicubic_interleaved_f32(
+        &src_f32, src.width, src.height, dst_w, dst_h, 3,
+    )
+    .expect("valid RGB8 dimensions for resize_rgb8_bicubic");
+    let out: Vec<u8> = resized
+        .into_iter()
+        .map(|v| (v * 255.0).clamp(0.0, 255.0).round() as u8)
+        .collect();
     RgbImage {
         width: dst_w,
         height: dst_h,

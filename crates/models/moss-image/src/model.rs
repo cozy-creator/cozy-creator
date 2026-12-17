@@ -18,7 +18,7 @@ use strassen_components::schedule::{
 };
 use strassen_components::vae::autoencoder_kl::{Flux2Vae, VaeConfig, VaeTileConfig};
 use strassen_media::image::encode_png_rgba_auto;
-use strassen_media::resize::{RoundingMode, resize_lanczos3_rgb8};
+use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::model::{
@@ -53,7 +53,8 @@ pub fn moss_vae_config() -> VaeConfig {
 /// - Snap each dimension onto the `16`-pixel DiT patch grid (floored at `16`):
 ///   `out_w = ((w as f64 * scale / 16.0).round() as usize * 16).max(16)`
 ///   `out_h = ((h as f64 * scale / 16.0).round() as usize * 16).max(16)`
-/// - Resize with Lanczos-3 (`resize_lanczos3_rgb8`) with NO center-cropping.
+/// - Resize with zero-stretch cover-crop Lanczos-3 (`resize_cover_crop_rgb8`) so grid rounding
+///   never introduces non-uniform aspect stretch.
 pub fn prepare_moss_reference_rgb(
     rgb: &[u8],
     width: u32,
@@ -93,7 +94,7 @@ pub fn prepare_moss_reference_rgb(
         return Ok((rgb.to_vec(), out_w_u32, out_h_u32));
     }
 
-    let resized = resize_lanczos3_rgb8(
+    let resized = resize_cover_crop_rgb8(
         rgb,
         width as usize,
         height as usize,
@@ -1781,7 +1782,7 @@ impl MossImagePipeline {
                 )
             })?;
             let canvas = if w != target_w || h != target_h {
-                resize_lanczos3_rgb8(
+                resize_cover_crop_rgb8(
                     &media.bytes,
                     w as usize,
                     h as usize,
@@ -1939,7 +1940,7 @@ impl Pipeline for MossImagePipeline {
             let is_rgb8 = sm.bytes.len() == (sw as usize) * (sh as usize) * 3;
             if is_rgb8 {
                 let canvas_rgb = if sw != req.width || sh != req.height {
-                    resize_lanczos3_rgb8(
+                    resize_cover_crop_rgb8(
                         &sm.bytes,
                         sw as usize,
                         sh as usize,

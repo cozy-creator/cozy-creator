@@ -284,12 +284,12 @@ fn compute_keep_plan(
         });
     }
 
-    // 3. Composite source over white -> Lanczos-3 resize to (width, height) -> [3, H, W] in [0, 1].
+    // 3. Composite source over white -> zero-stretch cover-crop Lanczos-3 resize to (width, height) -> [3, H, W] in [0, 1].
     let src_rgb_orig = composite_over_white_chw(picture);
     let source = if picture.width == width && picture.height == height {
         src_rgb_orig
     } else {
-        strassen_media::resize::resize_lanczos3_chw_f32(
+        strassen_media::resize::resize_cover_crop_lanczos3_chw_f32(
             &src_rgb_orig,
             3,
             picture.height,

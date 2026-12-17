@@ -1638,6 +1638,11 @@ impl HiddenStateSpoolFormat {
 pub enum HiddenStateTarget {
     /// Post-final-RMSNorm embeddings (`result_norm`, or `llama_get_embeddings_ith`).
     FinalNorm,
+    /// Pre-final-norm output of the last transformer block (`l_out-{n_layer - 1}`).
+    ///
+    /// Resolved dynamically against `LlamaEngine::n_layer` at extraction time so callers do not
+    /// hardcode backbone depth (e.g. `l_out-35` on 36-layer Qwen3-VL-8B for Qwen-Image 2.1).
+    LastPreNorm,
     /// Pre-final-norm output of transformer block `layer` (`l_out-{layer}`).
     LayerOut(usize),
     /// Token embedding output prior to layer 0 (`embd`, HF `hidden_states[0]`).
@@ -1661,6 +1666,7 @@ impl HiddenStateTarget {
     pub fn tensor_name(self) -> String {
         match self {
             Self::FinalNorm => String::from("result_norm"),
+            Self::LastPreNorm => String::from("last_pre_norm"),
             Self::LayerOut(layer) => format!("l_out-{layer}"),
             Self::InputEmbeddings => String::from("embd"),
         }
@@ -1787,12 +1793,12 @@ impl HiddenStateSpec {
     }
 
     /// Minimum number of transformer layers required to produce all requested targets, or `None`
-    /// if `FinalNorm` is requested (which requires the full depth of the loaded model).
+    /// if `FinalNorm` or `LastPreNorm` is requested (which requires the full depth of the loaded model).
     pub fn required_layer_count(&self) -> Option<usize> {
         let mut max_needed = 0usize;
         for t in &self.targets {
             match *t {
-                HiddenStateTarget::FinalNorm => return None,
+                HiddenStateTarget::FinalNorm | HiddenStateTarget::LastPreNorm => return None,
                 HiddenStateTarget::InputEmbeddings => max_needed = max_needed.max(1),
                 HiddenStateTarget::LayerOut(idx) => {
                     max_needed = max_needed.max(idx.saturating_add(1));
@@ -1800,6 +1806,37 @@ impl HiddenStateSpec {
             }
         }
         (max_needed > 0).then_some(max_needed)
+    }
+
+    /// Resolve model-depth-dependent targets (such as [`HiddenStateTarget::LastPreNorm`]) against
+    /// the loaded model's `n_layer` count into concrete `llama.cpp` graph tensor targets, and
+    /// validate explicit [`HiddenStateTarget::LayerOut`] indices when `n_layer > 0`.
+    pub fn resolve_targets(&self, n_layer: usize) -> Result<Vec<HiddenStateTarget>, EngineError> {
+        let mut resolved = Vec::with_capacity(self.targets.len());
+        for &target in &self.targets {
+            match target {
+                HiddenStateTarget::LastPreNorm => {
+                    if n_layer == 0 {
+                        return Err(EngineError::HiddenState(
+                            "cannot resolve LastPreNorm target: loaded model reports 0 transformer layers"
+                                .into(),
+                        ));
+                    }
+                    resolved.push(HiddenStateTarget::LayerOut(n_layer - 1));
+                }
+                HiddenStateTarget::LayerOut(idx) => {
+                    if n_layer > 0 && idx >= n_layer {
+                        return Err(EngineError::HiddenState(format!(
+                            "requested layer l_out-{idx} out of range for model with {n_layer} layers (0..{})",
+                            n_layer - 1
+                        )));
+                    }
+                    resolved.push(HiddenStateTarget::LayerOut(idx));
+                }
+                other => resolved.push(other),
+            }
+        }
+        Ok(resolved)
     }
 
     /// Effective maximum text sequence length cap from `right_pad` and/or standalone `max_length`.
@@ -5212,20 +5249,9 @@ pub mod live {
             let _abort_guard = AbortSlotGuard::arm(self.abort_slot.as_ref(), cancel);
             spec.validate()?;
 
-            // Validate requested layer targets against the loaded model depth when known.
-            if self.n_layer > 0 {
-                for target in &spec.targets {
-                    if let HiddenStateTarget::LayerOut(idx) = target
-                        && *idx >= self.n_layer
-                    {
-                        return Err(EngineError::HiddenState(format!(
-                            "requested layer l_out-{idx} out of range for model with {} layers (0..{})",
-                            self.n_layer,
-                            self.n_layer - 1
-                        )));
-                    }
-                }
-            }
+            // Resolve model-depth-dependent targets (e.g. `LastPreNorm` -> `l_out-{n_layer-1}`)
+            // and validate explicit layer targets against the loaded model depth when known.
+            let resolved_targets = spec.resolve_targets(self.n_layer)?;
 
             // Prepare/tokenize inputs BEFORE arming `EmbeddingsModeGuard { ctx: self.ctx }` so
             // `ensure_n_ctx` can safely expand `self.ctx` on demand when a long multimodal or
@@ -5339,7 +5365,7 @@ pub mod live {
             }
             let _embd_guard = EmbeddingsModeGuard { ctx: self.ctx };
 
-            let capture_state = HiddenStateCaptureState::new(&spec.targets)?;
+            let capture_state = HiddenStateCaptureState::new(&resolved_targets)?;
             let capture_slot = self.capture_slot.as_ref().cloned().ok_or_else(|| {
                 EngineError::HiddenState("capture slot unavailable on LlamaEngine".into())
             })?;
@@ -5418,8 +5444,11 @@ pub mod live {
                         if let Some(ref mut mask) = imask {
                             mask.resize(padded_len, false);
                         }
-                        let need_all_logits =
-                            spec.targets.contains(&HiddenStateTarget::FinalNorm);
+                        let need_all_logits = resolved_targets.iter().any(|t| {
+                            matches!(t, HiddenStateTarget::FinalNorm | HiddenStateTarget::LastPreNorm)
+                                || (self.n_layer > 0
+                                    && matches!(t, HiddenStateTarget::LayerOut(idx) if *idx + 1 >= self.n_layer))
+                        });
                         if self.prefill_text_tokens_with_positions(
                             &mut tokens,
                             plan.position_ids.as_deref(),
@@ -5448,7 +5477,7 @@ pub mod live {
             // `llama_get_embeddings_ith(ctx, i)` never indexes past `last_batch_tokens` (`GGML_ABORT`).
             if !captured.all_captured()
                 && let Some(total_elems) = check_final_norm_ith_fallback(
-                    &spec.targets,
+                    &resolved_targets,
                     used_multimodal,
                     n_tokens,
                     self.n_batch as usize,
@@ -5920,6 +5949,29 @@ mod tests {
             "embd"
         );
         assert_eq!(HiddenStateTarget::FinalNorm.tensor_name(), "result_norm");
+        assert_eq!(HiddenStateTarget::LastPreNorm.tensor_name(), "last_pre_norm");
+
+        // Verify `LastPreNorm` dynamically resolves to `l_out-{n_layer - 1}` for any model depth.
+        let last_pre_spec = HiddenStateSpec {
+            targets: vec![HiddenStateTarget::LastPreNorm],
+            ..HiddenStateSpec::default()
+        };
+        assert_eq!(last_pre_spec.required_layer_count(), None);
+        assert_eq!(
+            last_pre_spec.resolve_targets(36).expect("36-layer Qwen3-VL-8B"),
+            vec![HiddenStateTarget::LayerOut(35)]
+        );
+        assert_eq!(
+            last_pre_spec.resolve_targets(28).expect("28-layer"),
+            vec![HiddenStateTarget::LayerOut(27)]
+        );
+        assert!(last_pre_spec.resolve_targets(0).is_err());
+        let dup_spec = HiddenStateSpec {
+            targets: vec![HiddenStateTarget::LayerOut(35), HiddenStateTarget::LastPreNorm],
+            ..HiddenStateSpec::default()
+        };
+        let dup_resolved = dup_spec.resolve_targets(36).expect("resolve dup");
+        assert!(HiddenStateCaptureState::new(&dup_resolved).is_err());
 
         // Simulate 2-chunk prefill (2 tokens then 1 token, hidden_dim = 4).
         cap.record_f32_rows("l_out-49", 4, 2, &[99.0; 8])

@@ -14,7 +14,7 @@ use strassen_components::rope::{
 };
 use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
 use strassen_media::image::encode_png_rgba_auto;
-use strassen_media::resize::{RoundingMode, resize_lanczos3_rgb8};
+use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::model::{
@@ -1705,7 +1705,7 @@ impl Flux3KleinPipeline {
                 )
             })?;
             let canvas = if w != target_w || h != target_h {
-                resize_lanczos3_rgb8(
+                resize_cover_crop_rgb8(
                     &media.bytes,
                     w as usize,
                     h as usize,
@@ -1840,7 +1840,7 @@ impl Pipeline for Flux3KleinPipeline {
             let is_rgb8 = sm.bytes.len() == checked_rgb8_len(sw, sh)?;
             if is_rgb8 {
                 let canvas_rgb = if sw != req.width || sh != req.height {
-                    resize_lanczos3_rgb8(
+                    resize_cover_crop_rgb8(
                         &sm.bytes,
                         sw as usize,
                         sh as usize,

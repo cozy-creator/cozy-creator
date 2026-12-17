@@ -1655,8 +1655,15 @@ impl Flux2Pipeline {
                 )
             })?;
             let canvas = if w != target_w || h != target_h {
-                resize_rgb_lanczos(&media.bytes, w, h, target_w, target_h)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?
+                strassen_media::resize::resize_cover_crop_rgb8(
+                    &media.bytes,
+                    w as usize,
+                    h as usize,
+                    target_w as usize,
+                    target_h as usize,
+                    strassen_media::resize::RoundingMode::HalfAwayFromZero,
+                )
+                .map_err(|e| strassen::Error::Config(e.to_string()))?
             } else {
                 media.bytes.clone()
             };
@@ -1756,8 +1763,15 @@ impl Pipeline for Flux2Pipeline {
             let is_rgb8 = sm.bytes.len() == (sw as usize) * (sh as usize) * 3;
             if is_rgb8 {
                 let canvas_rgb = if sw != req.width || sh != req.height {
-                    resize_rgb_lanczos(&sm.bytes, sw, sh, req.width, req.height)
-                        .map_err(|e| strassen::Error::Config(e.to_string()))?
+                    strassen_media::resize::resize_cover_crop_rgb8(
+                        &sm.bytes,
+                        sw as usize,
+                        sh as usize,
+                        req.width as usize,
+                        req.height as usize,
+                        strassen_media::resize::RoundingMode::HalfAwayFromZero,
+                    )
+                    .map_err(|e| strassen::Error::Config(e.to_string()))?
                 } else {
                     sm.bytes.clone()
                 };

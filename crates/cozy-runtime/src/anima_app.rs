@@ -37,7 +37,7 @@ use strassen::internal::tokenizer::{EncodeOptions, Tokenizer, TokenizerKind};
 use strassen::{Error, Result};
 use strassen_components::fixture::convert_bytes_to_f32;
 use strassen_media::aspect::{AspectGridSpec, BINARY_MEGAPIXEL, parse_aspect_pair};
-use strassen_media::resize::{RoundingMode, resize_lanczos3_rgb8};
+use strassen_media::resize::{RoundingMode, cover_crop_region, resize_cover_crop_rgb8};
 use tensorfs::store::Checkpoint;
 
 use crate::face_identity_app::{
@@ -834,11 +834,17 @@ fn decode_mask_plane(
     from_transparent_alpha: bool,
 ) -> Result<Vec<f32>> {
     let (mw, mh, rgba) = src.decode_rgba()?;
+    let crop = cover_crop_region(mw as usize, mh as usize, target_w as usize, target_h as usize)
+        .map_err(|e| Error::Config(format!("failed to cover-crop Anima mask: {e}")))?;
     let mut out = vec![0.0f32; (target_w as usize) * (target_h as usize)];
     for y in 0..target_h as usize {
-        let sy = ((y as u64) * (mh as u64) / (target_h as u64)).min((mh - 1) as u64) as usize;
+        let sy = crop.y
+            + (((y as u64) * (crop.height as u64) / (target_h as u64))
+                .min((crop.height - 1) as u64) as usize);
         for x in 0..target_w as usize {
-            let sx = ((x as u64) * (mw as u64) / (target_w as u64)).min((mw - 1) as u64) as usize;
+            let sx = crop.x
+                + (((x as u64) * (crop.width as u64) / (target_w as u64))
+                    .min((crop.width - 1) as u64) as usize);
             let idx = (sy * (mw as usize) + sx) * 4;
             let val = if from_transparent_alpha {
                 if rgba[idx + 3] < 128 { 1.0 } else { 0.0 }
@@ -864,7 +870,7 @@ fn decode_and_resize_rgb(
     if sw == target_w && sh == target_h {
         return Ok(rgb);
     }
-    resize_lanczos3_rgb8(
+    resize_cover_crop_rgb8(
         &rgb,
         sw as usize,
         sh as usize,

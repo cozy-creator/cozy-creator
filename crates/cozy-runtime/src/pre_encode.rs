@@ -198,6 +198,7 @@ impl PreEncodeKey {
         hash_opt_str(&mut h, query.packing.as_deref());
         hash_bool(&mut h, query.hf_hidden_state_index);
         hash_bool(&mut h, query.include_final_norm);
+        hash_bool(&mut h, query.pre_final_norm);
         hash_bool(&mut h, query.concat_layers);
         hash_bool(&mut h, query.add_special_tokens);
         hash_bool(&mut h, query.parse_special);
