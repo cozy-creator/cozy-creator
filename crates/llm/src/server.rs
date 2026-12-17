@@ -54,8 +54,8 @@ use crate::engine::live::LlamaEngine;
 use crate::engine::EngineError;
 use crate::ffi::MemoryBreakdown;
 use crate::gguf_cache::{
-    gguf_cache_key, lookup_cached_gguf, prune_gguf_cache, GgufCacheConfig, GgufWriteThroughSession,
-    GGUF_CACHE_DIR,
+    gguf_cache_key, is_ephemeral_cache_root, lookup_cached_gguf, prune_gguf_cache,
+    GgufCacheConfig, GgufWriteThroughSession, GGUF_CACHE_DIR,
 };
 use crate::loader::{
     open_checkpoint_by_id, GgufMetadataPlan, LoadPlanOptions, PinnedModelWeights,
@@ -2636,6 +2636,7 @@ impl ExecutorServer {
         let cache_ctx = if self.gguf_cache_config.enabled
             && (plan.has_transcoded_tensors() || lora_overlay.is_some())
             && !self.root.as_os_str().is_empty()
+            && !is_ephemeral_cache_root(&self.root)
         {
             match plan.encode_gguf_header_and_layout() {
                 Ok(layout) => {
@@ -2813,12 +2814,13 @@ impl ExecutorServer {
                 eng
             } else {
                 let mut cache_session = cache_ctx.as_ref().and_then(|(key, layout)| {
-                    GgufWriteThroughSession::begin(
+                    GgufWriteThroughSession::begin_with_lora(
                         &self.root,
                         key,
                         &plan,
                         layout,
                         &self.gguf_cache_config,
+                        lora_overlay.is_some(),
                     )
                 });
                 let mut pinned_builder = self
@@ -2885,12 +2887,13 @@ impl ExecutorServer {
             } else if cached_gguf_path.is_some() {
                 gguf_cache_hit = true;
             } else if let Some((key, layout)) = cache_ctx.as_ref()
-                && let Some(session) = GgufWriteThroughSession::begin(
+                && let Some(session) = GgufWriteThroughSession::begin_with_lora(
                     &self.root,
                     key,
                     &plan,
                     layout,
                     &self.gguf_cache_config,
+                    lora_overlay.is_some(),
                 )
                 && let Some(res) =
                     session.finish_with_lora(&checkpoint, &plan, lora_overlay.as_ref())

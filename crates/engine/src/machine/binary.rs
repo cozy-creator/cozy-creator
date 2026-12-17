@@ -101,13 +101,20 @@ pub(crate) fn check_metallib_header(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Timeout for cold `--version` / `--check-sidecar-abi` probes on staged Strassen binaries.
+///
+/// `cozy-llama` dynamically links `libggml-cuda.so` (~211 MB) and per-SM CUDA sidecars are
+/// similarly large; on a fresh pod under cold disk/CPU contention, 5s can spuriously time out
+/// and leave stale baked-in binaries behind.
+const STRASSEN_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Verifies a staged Strassen executable (`cozy-runtime`, `cozy-llama`, `cozy-llm`) before drain:
 /// host OS/arch + glibc compatibility, then `<staged> --version` with `Stdio::null()` stdin and a
-/// 5-second timeout. `lib_dirs` are prepended to the dynamic loader path so single-binary updates
+/// 20-second timeout. `lib_dirs` are prepended to the dynamic loader path so single-binary updates
 /// can resolve already-installed sibling libraries (e.g. `libvarena.so`, `libllama.so`).
 pub(crate) fn check_strassen_executable(path: &Path, lib_dirs: &[&Path]) -> Result<String, String> {
     check_native_header(path)?;
-    probe_version_bounded(path, lib_dirs, std::time::Duration::from_secs(5)).map_err(|e| {
+    probe_version_bounded(path, lib_dirs, STRASSEN_PROBE_TIMEOUT).map_err(|e| {
         match glibc_needed(path) {
             Some((need, have)) => format!("needs glibc {need}, this machine has {have}"),
             None => format!("{} does not answer --version: {e}", path.display()),
@@ -133,7 +140,7 @@ pub(crate) fn check_strassen_sidecar_abi(path: &Path, lib_dirs: &[&Path]) -> Res
             path.as_os_str(),
         ],
         lib_dirs,
-        std::time::Duration::from_secs(5),
+        STRASSEN_PROBE_TIMEOUT,
     )
     .map(drop)
     .map_err(|e| format!("sidecar ABI check failed for {}: {e}", path.display()))
