@@ -101,7 +101,7 @@ use strassen::internal::graph::{
     build_block_stream_schedule, verify_multi_step_schedule,
 };
 use strassen::internal::kernels::{BlockKernelOp, QuantLane};
-use strassen::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, TaskKind};
+use strassen::model::{GenerateOutput, RunCallbacks};
 use strassen::internal::models::{
     BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
@@ -1962,7 +1962,45 @@ impl SdxlUnet {
     }
 }
 
-/// Standard [`strassen::model::Pipeline`] implementation for SDXL (`TextToImage`).
+/// Typed SDXL text-to-image generation request consumed by [`SdxlPipeline::generate`].
+#[derive(Debug, Clone)]
+pub struct SdxlGenerateRequest {
+    pub width: u32,
+    pub height: u32,
+    pub steps: usize,
+    pub guidance: f32,
+    pub seed: u64,
+    pub prompt_embeds: Option<Tensor>,
+    pub quant_policy: strassen::adapter::QuantPolicy,
+    pub attn_policy: strassen::adapter::AttentionPolicy,
+}
+
+impl SdxlGenerateRequest {
+    pub fn new(width: u32, height: u32, steps: usize) -> Self {
+        Self {
+            width,
+            height,
+            steps,
+            guidance: 7.0,
+            seed: 0,
+            prompt_embeds: None,
+            quant_policy: strassen::adapter::QuantPolicy::auto(),
+            attn_policy: strassen::adapter::AttentionPolicy::auto(),
+        }
+    }
+
+    pub fn with_guidance(mut self, guidance: f32) -> Self {
+        self.guidance = guidance;
+        self
+    }
+
+    pub fn with_prompt_embeds(mut self, embeds: Tensor) -> Self {
+        self.prompt_embeds = Some(embeds);
+        self
+    }
+}
+
+/// Typed inference pipeline for SDXL (`TextToImage`).
 pub struct SdxlPipeline {
     engine: Arc<Engine>,
     unet: SdxlUnet,
@@ -1981,32 +2019,20 @@ impl SdxlPipeline {
     pub fn unet(&self) -> &SdxlUnet {
         &self.unet
     }
-}
 
-impl Pipeline for SdxlPipeline {
-    fn family(&self) -> &'static str {
+    pub fn family(&self) -> &'static str {
         "sdxl"
     }
 
-    fn variant(&self) -> &str {
+    pub fn variant(&self) -> &str {
         "sdxl-base-1.0"
     }
 
-    fn supported_tasks(&self) -> &[TaskKind] {
-        &[TaskKind::TextToImage]
-    }
-
-    fn generate(
+    pub fn generate(
         &mut self,
-        req: &GenerateRequest,
+        req: &SdxlGenerateRequest,
         cb: &mut dyn RunCallbacks,
     ) -> strassen::Result<GenerateOutput> {
-        if !self.supports_task(req.task) {
-            return Err(strassen::Error::Unsupported(format!(
-                "SdxlPipeline does not support task {:?}",
-                req.task
-            )));
-        }
         let mult = SDXL_LATENT_SCALE * 4;
         if req.width == 0 || req.height == 0 || !req.width.is_multiple_of(mult) || !req.height.is_multiple_of(mult) {
             return Err(strassen::Error::Config(format!(
@@ -2613,9 +2639,8 @@ mod tests {
         let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 42);
         let mut pipe = SdxlPipeline::new(engine, SdxlUnet::load(cfg.clone(), &loader).unwrap(), false);
         assert_eq!(pipe.family(), "sdxl");
-        assert!(pipe.supports_task(TaskKind::TextToImage));
         let pe = Tensor::from_host_bf16(&[0u8; 2 * 3 * 8 * 2], [6, 8]).unwrap();
-        let req = GenerateRequest::text_to_image(32, 32, 2).with_guidance(7.0).with_prompt_embeds(pe);
+        let req = SdxlGenerateRequest::new(32, 32, 2).with_guidance(7.0).with_prompt_embeds(pe);
         let mut cb = Cb { seen: Vec::new(), cancel: Arc::new(AtomicBool::new(false)), cancel_at: None };
         let res = pipe.generate(&req, &mut cb).unwrap();
         assert_eq!(cb.seen, vec![1, 2]);

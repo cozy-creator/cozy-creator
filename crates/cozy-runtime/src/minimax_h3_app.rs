@@ -107,7 +107,7 @@ use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia, LlmRgbImage,
     LlmVideoClip, Qwen3VlMode, SharedLlmClientCache, resolve_hidden_states_cached,
 };
-use crate::media_io::{StagedInputError, StagedInputs};
+use crate::media_io::{IpcStepCallbacks, StagedInputError, StagedInputs};
 use crate::server::{send_progress_frame, send_stage_frame};
 #[cfg(feature = "cuda")]
 use crate::ulysses_runtime::{FollowerDitRunner, UlyssesRuntime};
@@ -1438,61 +1438,6 @@ pub struct MinimaxH3Checkpoints {
     pub regenerate_lora: Option<Arc<Checkpoint>>,
     /// 345M `LatentResizer3D` spatial latent upscaler (`upscaler` / `latent_upsampler` component).
     pub latent_upscaler: Option<Arc<Checkpoint>>,
-}
-
-/// Live progress + cooperative cancellation adapter implementing `strassen::model::RunCallbacks`.
-struct IpcStepCallbacks<'a, W: Write> {
-    request_id: String,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &'a mut W,
-    last_step_instant: Instant,
-    io_error: Option<std::io::Error>,
-}
-
-impl<'a, W: Write> IpcStepCallbacks<'a, W> {
-    fn new(request_id: &str, cancel_flag: Arc<AtomicBool>, writer: &'a mut W) -> Self {
-        Self {
-            request_id: request_id.to_owned(),
-            cancel_flag,
-            writer,
-            last_step_instant: Instant::now(),
-            io_error: None,
-        }
-    }
-
-    fn take_io_error(&mut self) -> Option<std::io::Error> {
-        self.io_error.take()
-    }
-}
-
-// `IpcStepCallbacks` is only ever called synchronously on the current thread inside
-// `denoise_ref2va`, while `RunCallbacks` requires `Send`. We wrap the writer callback cleanly
-// via an `FnMut` closure or only implement `RunCallbacks` when `W: Send`.
-impl<W: Write + Send> RunCallbacks for IpcStepCallbacks<'_, W> {
-    fn on_progress(&mut self, step: usize, total_steps: usize, _sigma: f64) {
-        let now = Instant::now();
-        let step_ms = now.duration_since(self.last_step_instant).as_secs_f64() * 1000.0;
-        self.last_step_instant = now;
-        if self.io_error.is_none()
-            && !self.cancel_flag.load(Ordering::Acquire)
-            && let Err(e) = send_progress_frame(
-                self.writer,
-                &self.request_id,
-                "denoising",
-                (step + 1) as u64,
-                total_steps.max(1) as u64,
-                step_ms,
-                (step + 1) as u64,
-            )
-        {
-            self.io_error = Some(e);
-            self.cancel_flag.store(true, Ordering::Release);
-        }
-    }
-
-    fn cancel_token(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancel_flag)
-    }
 }
 
 /// Validated, ready-to-apply MiniMax-H3 adapter bundle (`LoraSet` + optional PDD-8 Turbo
@@ -2860,8 +2805,14 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
                 |_dev0, pg0| {
                     pipeline.engine().make_current()?;
                     pipeline.set_dist(Some(pg0));
-                    let mut cb =
-                        IpcStepCallbacks::new(request_id, Arc::clone(&cancel_flag), writer);
+                    let mut cb = IpcStepCallbacks::new(
+                        request_id,
+                        "denoising",
+                        0,
+                        None,
+                        Arc::clone(&cancel_flag),
+                        writer,
+                    );
                     let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
                     let denoise_res = pipeline.denoise_ref2va(
                         &mut plan,
@@ -2872,7 +2823,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
                         attn_policy.clone(),
                         &mut cb,
                     );
-                    if let Some(io_err) = cb.io_error {
+                    if let Some(io_err) = cb.take_io_error() {
                         return Err(Error::Io(io_err));
                     }
                     if cancel_flag.load(Ordering::Acquire) {
@@ -3001,7 +2952,14 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
         } else {
             let _ = multi_gpu_active;
             pipeline.set_dist(None);
-            let mut cb = IpcStepCallbacks::new(request_id, Arc::clone(&cancel_flag), writer);
+            let mut cb = IpcStepCallbacks::new(
+                request_id,
+                "denoising",
+                0,
+                None,
+                Arc::clone(&cancel_flag),
+                writer,
+            );
             let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
             let denoise_res = pipeline.denoise_ref2va(
                 &mut plan,
@@ -3017,7 +2975,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
             pipeline.set_pdd8_heads(None);
             pipeline.set_adaln_tables(None);
 
-            if let Some(io_err) = cb.io_error {
+            if let Some(io_err) = cb.take_io_error() {
                 return Err(Error::Io(io_err));
             }
             if cancel_flag.load(Ordering::Acquire) {
@@ -3034,7 +2992,14 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
         #[cfg(not(feature = "cuda"))]
         {
             let _ = multi_gpu_active;
-            let mut cb = IpcStepCallbacks::new(request_id, Arc::clone(&cancel_flag), writer);
+            let mut cb = IpcStepCallbacks::new(
+                request_id,
+                "denoising",
+                0,
+                None,
+                Arc::clone(&cancel_flag),
+                writer,
+            );
             let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
             let denoise_res = pipeline.denoise_ref2va(
                 &mut plan,
@@ -3049,7 +3014,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
             pipeline.set_pdd8_heads(None);
             pipeline.set_adaln_tables(None);
 
-            if let Some(io_err) = cb.io_error {
+            if let Some(io_err) = cb.take_io_error() {
                 return Err(Error::Io(io_err));
             }
             if cancel_flag.load(Ordering::Acquire) {
@@ -6336,7 +6301,14 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
     let (comp_h, comp_w) = plan.computed_hw;
     let (kept_h, kept_w) = plan.kept_hw;
     let frame_stride = rows_per_frame * patch_dim;
-    let mut cbs = IpcStepCallbacks::new(request_id, Arc::clone(&cancel_flag), writer);
+    let mut cbs = IpcStepCallbacks::new(
+        request_id,
+        "denoising",
+        0,
+        None,
+        Arc::clone(&cancel_flag),
+        writer,
+    );
 
     if plan.windows.len() == 1 {
         let mut packed_plan = Ref2VaPackedPlan::build(
@@ -6424,7 +6396,7 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
             let win_slices: Vec<&[f32]> = win_outputs.iter().map(Vec::as_slice).collect();
             video_rows = blend_temporal_windows(&plan.windows, &win_slices, latent_frames, frame_stride)
                 .map_err(|e| Error::Kernel(format!("blend_temporal_windows failed: {e}")))?;
-            cbs.on_progress(step_idx, total_steps, f64::from(plan.sigmas[step_idx]));
+            cbs.on_progress(step_idx + 1, total_steps, f64::from(plan.sigmas[step_idx]));
             if let Some(io_err) = cbs.take_io_error() {
                 return Err(Error::Io(io_err));
             }

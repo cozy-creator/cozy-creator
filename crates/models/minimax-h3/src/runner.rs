@@ -17,7 +17,7 @@ use strassen::ctx::StepCtx;
 use strassen::internal::dist::UlyssesPlan;
 use strassen::engine::{Engine, ProcessGroup};
 use strassen::QuantLane;
-use strassen::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, TaskKind};
+use strassen::model::RunCallbacks;
 use strassen::nn::{
     AttnSpec, Attention, Linear, RMSNorm, RopeLayout, RopeTable, UlyssesMode, add_in_place, cat,
     copy_into, euler_step_in_place, gate_residual_in_place, silu, to_dtype,
@@ -35,7 +35,7 @@ use crate::{
     H3_AUDIO_TAG, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, H3_KEYFRAME_NOISE_AUG, H3_TEXT_TAG,
     H3_TURBO_EVALUATIONS, H3_VIDEO_TAG, H3DualSchedule, H3SequenceGeometry, KeyframeAnchor,
     MinimaxH3Config, MinimaxH3Error, MinimaxH3Model, MinimaxH3Modulation, MinimaxH3Variant,
-    Result, TensorStats, align_num_frames, build_h3_position_ids, build_h3_rope_tables,
+    Result, TensorStats, build_h3_position_ids, build_h3_rope_tables,
     summarize_f32, timestep_sinusoidal_f32,
 };
 
@@ -964,6 +964,10 @@ pub struct MinimaxH3Pipeline {
 }
 
 impl MinimaxH3Pipeline {
+    pub fn variant(&self) -> &str {
+        &self.variant_label
+    }
+
     pub fn new(engine: Arc<Engine>, weights: MinimaxH3Weights, use_graphs: bool) -> Self {
         let variant_label = MinimaxH3Model::new(weights.config.clone()).variant_name();
         Self {
@@ -1543,7 +1547,7 @@ impl MinimaxH3Pipeline {
                 )));
             }
             per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
-            cb.on_progress(step_idx, num_steps, f64::from(schedule.video.sigmas[step_idx]));
+            cb.on_progress(step_idx + 1, num_steps, f64::from(schedule.video.sigmas[step_idx]));
         }
 
         let v_out = match video_lat {
@@ -2289,7 +2293,7 @@ impl MinimaxH3Pipeline {
                     )));
                 }
                 per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
-                cb.on_progress(step_idx, num_steps, f64::from(schedule.video.sigmas[step_idx]));
+                cb.on_progress(step_idx + 1, num_steps, f64::from(schedule.video.sigmas[step_idx]));
             }
             Ok(())
         })();
@@ -2795,96 +2799,6 @@ impl Ref2VaWarmGraphState {
         }
         self.last_position_ids = plan.position_ids.clone();
         Ok(())
-    }
-}
-
-impl Pipeline for MinimaxH3Pipeline {
-    fn family(&self) -> &'static str {
-        "minimax-h3"
-    }
-
-    fn variant(&self) -> &str {
-        &self.variant_label
-    }
-
-    fn supported_tasks(&self) -> &[TaskKind] {
-        &[
-            TaskKind::TextToVideo,
-            TaskKind::ImageToVideo,
-            TaskKind::AudioVideo,
-            TaskKind::VideoContinue,
-            TaskKind::VideoRetake,
-        ]
-    }
-
-    fn generate(
-        &mut self,
-        req: &GenerateRequest,
-        cb: &mut dyn RunCallbacks,
-    ) -> strassen::Result<GenerateOutput> {
-        if !self.supports_task(req.task) {
-            return Err(strassen::Error::Unsupported(format!(
-                "MinimaxH3Pipeline does not support task {:?}",
-                req.task
-            )));
-        }
-        let aligned_frames = align_num_frames(req.frames)
-            .map_err(|e| strassen::Error::Config(e.to_string()))?;
-        let text_tokens = 4usize;
-        let anchors = if matches!(req.task, TaskKind::ImageToVideo) {
-            vec![KeyframeAnchor::First]
-        } else {
-            Vec::new()
-        };
-        let geom = H3SequenceGeometry::build(
-            req.width,
-            req.height,
-            aligned_frames,
-            text_tokens,
-            anchors,
-        )
-        .map_err(|e| strassen::Error::Config(e.to_string()))?;
-        let schedule = H3DualSchedule::build(req.steps.max(1), req.turbo)
-            .map_err(|e| strassen::Error::Config(e.to_string()))?;
-        let cfg = &self.weights.config;
-        let v_in = deterministic_bf16_vec(
-            req.seed,
-            geom.target_video_tokens * cfg.video_patch_dim() as usize,
-            1.0,
-        );
-        let a_in = deterministic_bf16_vec(
-            req.seed ^ 0x1111,
-            geom.audio_tokens * cfg.audio_in_channels as usize,
-            1.0,
-        );
-        let p_in = deterministic_bf16_vec(
-            req.seed ^ 0x2222,
-            geom.text_tokens * cfg.text_dim as usize,
-            0.25,
-        );
-        let c_in = if geom.condition_video_tokens > 0 {
-            Some(deterministic_bf16_vec(
-                req.seed ^ 0x3333,
-                geom.condition_video_tokens * cfg.video_patch_dim() as usize,
-                0.5,
-            ))
-        } else {
-            None
-        };
-        let (v_out, a_out, _, telemetry, _) = self.denoise(
-            &geom,
-            &schedule,
-            &v_in,
-            &a_in,
-            &p_in,
-            c_in.as_deref(),
-            req.quant_policy.clone(),
-            req.attn_policy.clone(),
-            cb,
-        )?;
-        Ok(GenerateOutput::new(telemetry)
-            .with_latents(v_out)
-            .with_audio(a_out))
     }
 }
 

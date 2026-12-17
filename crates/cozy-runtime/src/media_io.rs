@@ -991,8 +991,11 @@ pub(crate) fn decode_with_vram_guard_and_retry<T>(
     }
 }
 
-/// Bridge `strassen::model::RunCallbacks` to TensorD `Event::Progress` IPC frames + cooperative
-/// cancellation.
+/// Unified 1-based `strassen::model::RunCallbacks` bridge to TensorD `Event::Progress` IPC frames
+/// + cooperative cancellation (`cr-362`).
+///
+/// Every caller passes 1-based `step` (`1..=total_steps`); defensive `step.max(1)` guarantees
+/// emitted progress frames are always strictly 1-based (`step_offset + 1 ..= step_offset + total`).
 pub(crate) struct IpcStepCallbacks<'a, W: Write + Send> {
     request_id: String,
     stage: &'static str,
@@ -1037,7 +1040,7 @@ impl<W: Write + Send> RunCallbacks for IpcStepCallbacks<'_, W> {
         }
         let step_ms = self.last_step_at.elapsed().as_secs_f64() * 1000.0;
         self.last_step_at = Instant::now();
-        let pos = self.step_offset + (step as u64);
+        let pos = self.step_offset + (step.max(1) as u64);
         let total = self.total_override.unwrap_or(total_steps.max(1) as u64);
         if let Err(err) = send_progress_frame(
             self.writer,
@@ -1448,5 +1451,61 @@ mod tests {
         assert_eq!(res, "recovered");
         assert_eq!(reclaims, vec![true]);
         assert_eq!(retry_flags, vec![false, true]);
+    }
+
+    #[test]
+    fn ipc_step_callbacks_emits_unified_one_based_steps_and_batch_offsets() {
+        let mut buf: Vec<u8> = Vec::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut cbs = IpcStepCallbacks::new(
+                "req-1",
+                "denoising",
+                0,
+                Some(4),
+                Arc::clone(&cancel),
+                &mut buf,
+            );
+            cbs.on_progress(1, 4, 0.9);
+            cbs.on_progress(2, 4, 0.5);
+            cbs.on_progress(0, 4, 1.0); // defensive clamp to 1-based
+            assert!(cbs.take_io_error().is_none());
+        }
+        let mut frames: Vec<executor_api::Frame> = Vec::new();
+        let mut cursor = std::io::Cursor::new(&buf);
+        while let Some(raw) = executor_api::read_frame(&mut cursor).unwrap() {
+            frames.push(serde_json::from_slice(&raw).unwrap());
+        }
+        assert_eq!(frames.len(), 3);
+        let steps: Vec<(u64, u64)> = frames
+            .iter()
+            .map(|f| (f.position.unwrap(), f.total.unwrap()))
+            .collect();
+        assert_eq!(steps, vec![(1, 4), (2, 4), (1, 4)]);
+
+        // Multi-image batch offset: second image of 4 steps reports 5..=8 of 8.
+        let mut buf2: Vec<u8> = Vec::new();
+        {
+            let mut cbs = IpcStepCallbacks::new(
+                "req-2",
+                "denoising",
+                4,
+                Some(8),
+                cancel,
+                &mut buf2,
+            );
+            cbs.on_progress(1, 4, 0.9);
+            cbs.on_progress(4, 4, 0.0);
+        }
+        let mut frames2: Vec<executor_api::Frame> = Vec::new();
+        let mut cursor2 = std::io::Cursor::new(&buf2);
+        while let Some(raw) = executor_api::read_frame(&mut cursor2).unwrap() {
+            frames2.push(serde_json::from_slice(&raw).unwrap());
+        }
+        let steps2: Vec<(u64, u64)> = frames2
+            .iter()
+            .map(|f| (f.position.unwrap(), f.total.unwrap()))
+            .collect();
+        assert_eq!(steps2, vec![(5, 8), (8, 8)]);
     }
 }

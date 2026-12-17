@@ -11,7 +11,7 @@ use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::QuantLane;
-use strassen::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, TaskKind};
+use strassen::model::RunCallbacks;
 use strassen::nn::{
     AttnSpec, Attention, GateMode, KvCacheOp, LayerNorm, Linear, RMSNorm, RopeLayout, RopeTable,
     cat, copy_into, euler_step_in_place, gate_residual_in_place_with_mode, gelu_tanh, silu,
@@ -33,12 +33,13 @@ use crate::vae::{
     preprocess_rgba8_to_nchw_f32,
 };
 use crate::{
-    PrefixKvCacheSpec, PrefixKvPlacement, PrefixScatterRun, PrefixSegment, QWEN2_FUN_ACC_SIGMAS,
-    QWEN2_SIZE_MULTIPLE, QWEN2_VAE_SCALE_FACTOR, QwenImage2Config, QwenImage2Error,
-    QwenImage2Model, QwenImage2SchedulerConfig, Result, blend_img2img_start_bf16,
-    block_causal_sdpa_segment_bf16, build_joint_layout, build_qwen2_schedule,
+    PrefixKvCacheSpec, PrefixKvPlacement, PrefixScatterRun, PrefixSegment, QWEN2_SIZE_MULTIPLE,
+    QWEN2_VAE_SCALE_FACTOR, QwenImage2Config, QwenImage2Error, QwenImage2Model, Result,
+    blend_img2img_start_bf16, block_causal_sdpa_segment_bf16, build_joint_layout,
     qwen2_model_timestep, timestep_sinusoidal_bf16, truncate_img2img_schedule,
 };
+#[cfg(any(feature = "cuda", test))]
+use crate::{QWEN2_FUN_ACC_SIGMAS, QwenImage2SchedulerConfig, build_qwen2_schedule};
 
 // ============================================================================
 // Declarative v1 Model Weights & 32-Block MMDiT Forward Pass
@@ -669,6 +670,10 @@ pub struct QwenImage2Pipeline {
 }
 
 impl QwenImage2Pipeline {
+    pub fn variant(&self) -> &str {
+        &self.variant_label
+    }
+
     pub fn new(engine: Arc<Engine>, weights: QwenImage2Weights, use_graphs: bool) -> Self {
         let model = QwenImage2Model::new(weights.config.clone());
         let variant_label = strassen::internal::models::DitArchitecture::variant_name(&model);
@@ -1351,7 +1356,7 @@ impl QwenImage2Pipeline {
                 )));
             }
             per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
-            cb.on_progress(step_idx, num_steps, sigma);
+            cb.on_progress(step_idx + 1, num_steps, sigma);
         }
         if !opts.sync_per_step && num_steps > 0 {
             self.engine.sync_compute()?;
@@ -1370,74 +1375,6 @@ fn source_to_rgba8_bytes(img: &SourceImage) -> Vec<u8> {
         out.extend_from_slice(&[px[0], px[1], px[2], 255]);
     }
     out
-}
-
-impl Pipeline for QwenImage2Pipeline {
-    fn family(&self) -> &'static str {
-        "qwen-image-2"
-    }
-
-    fn variant(&self) -> &str {
-        &self.variant_label
-    }
-
-    fn supported_tasks(&self) -> &[TaskKind] {
-        &[TaskKind::TextToImage, TaskKind::ImageEdit]
-    }
-
-    fn generate(
-        &mut self,
-        req: &GenerateRequest,
-        cb: &mut dyn RunCallbacks,
-    ) -> strassen::Result<GenerateOutput> {
-        if !self.supports_task(req.task) {
-            return Err(strassen::Error::Unsupported(format!(
-                "QwenImage2Pipeline does not support task {:?}",
-                req.task
-            )));
-        }
-        let (rows, cols) = validate_canvas_dimensions(req.width, req.height)
-            .map_err(|e| strassen::Error::Config(e.to_string()))?;
-        let img_tokens = (rows as usize) * (cols as usize);
-        let in_c = self.weights.config.packed_in_channels() as usize;
-        let ctx_c = self.weights.config.context_in_dim as usize;
-
-        let latents_bf16 = deterministic_bf16_vec(req.seed, img_tokens * in_c, 1.0);
-        let (prompt_bf16, txt_tokens) = match &req.prompt_embeds {
-            Some(pe) => {
-                let toks = pe.dim(0)?;
-                let raw = pe.host_bytes()?.to_vec();
-                (raw, toks)
-            }
-            None => {
-                let toks = 16usize;
-                (deterministic_bf16_vec(req.seed ^ 0xA5A5, toks * ctx_c, 0.25), toks)
-            }
-        };
-        let sigmas = if req.turbo {
-            self.adapters
-                .pdd_plan()
-                .map_or_else(|| QWEN2_FUN_ACC_SIGMAS.to_vec(), |p| p.sigmas.clone())
-        } else {
-            build_qwen2_schedule(
-                &QwenImage2SchedulerConfig::base_21(),
-                req.steps.max(1),
-                img_tokens,
-            )
-        };
-        let (latents, _, telemetry, _) = self.denoise(
-            &latents_bf16,
-            &prompt_bf16,
-            req.width,
-            req.height,
-            txt_tokens,
-            &sigmas,
-            req.quant_policy.clone(),
-            req.attn_policy.clone(),
-            cb,
-        )?;
-        Ok(GenerateOutput::new(telemetry).with_latents(latents))
-    }
 }
 
 // ============================================================================
@@ -1943,40 +1880,82 @@ mod tests {
         assert_eq!(manifest.groups.len(), 1 + 2);
 
         let engine = Engine::cpu(SmArch::Sm89);
-        let req = GenerateRequest::text_to_image(32, 32, 4).with_seed(123);
+        let (width, height) = (32u32, 32u32);
+        let (rows, cols) = validate_canvas_dimensions(width, height).unwrap();
+        let img_tokens = (rows as usize) * (cols as usize);
+        let in_c = cfg.packed_in_channels() as usize;
+        let ctx_c = cfg.context_in_dim as usize;
+        let seed = 123u64;
+        let latents_bf16 = deterministic_bf16_vec(seed, img_tokens * in_c, 1.0);
+        let txt_tokens = 16usize;
+        let prompt_bf16 = deterministic_bf16_vec(seed ^ 0xA5A5, txt_tokens * ctx_c, 0.25);
+        let sigmas = build_qwen2_schedule(&QwenImage2SchedulerConfig::base_21(), 4, img_tokens);
 
         let mut p1 = QwenImage2Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 77, true)
             .unwrap()
             .with_scratch_bytes(4 * 1024 * 1024);
-        assert_eq!(p1.family(), "qwen-image-2");
-        assert!(p1.supports_task(TaskKind::TextToImage));
-        assert!(p1.supports_task(TaskKind::ImageEdit));
 
         let mut cb1 = NoopCallbacks::new();
-        let out1 = p1.generate(&req, &mut cb1).unwrap();
-        let lat1 = out1.latents.as_ref().unwrap();
+        let (lat1, _, telemetry1, _) = p1
+            .denoise(
+                &latents_bf16,
+                &prompt_bf16,
+                width,
+                height,
+                txt_tokens,
+                &sigmas,
+                QuantPolicy::auto(),
+                AttentionPolicy::auto(),
+                &mut cb1,
+            )
+            .unwrap();
         assert_eq!(lat1.shape(), &[4, 8]); // 32x32 / 16 = 2x2 = 4 tokens, 8 channels
         let ctx_read = StepCtx::with_engine(Arc::clone(&engine), 4096).unwrap();
         let vals1 = lat1.to_host_f32(&ctx_read).unwrap();
         assert!(vals1.iter().all(|v| v.is_finite()));
         // 4 steps: step 0 extract (eager), step 1 warmup, step 2 capture, step 3 replay!
-        assert_eq!(out1.telemetry.graph_captures, 2);
-        assert_eq!(out1.telemetry.graph_replays, 2);
-        assert_eq!(out1.telemetry.blocks_executed, 8);
+        assert_eq!(telemetry1.graph_captures, 2);
+        assert_eq!(telemetry1.graph_replays, 2);
+        assert_eq!(telemetry1.blocks_executed, 8);
 
         // Determinism check against a fresh pipeline instance.
         let mut p2 = QwenImage2Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 77, true)
             .unwrap()
             .with_scratch_bytes(4 * 1024 * 1024);
         let mut cb2 = NoopCallbacks::new();
-        let out2 = p2.generate(&req, &mut cb2).unwrap();
-        let vals2 = out2.latents.as_ref().unwrap().to_host_f32(&ctx_read).unwrap();
+        let (lat2, _, _, _) = p2
+            .denoise(
+                &latents_bf16,
+                &prompt_bf16,
+                width,
+                height,
+                txt_tokens,
+                &sigmas,
+                QuantPolicy::auto(),
+                AttentionPolicy::auto(),
+                &mut cb2,
+            )
+            .unwrap();
+        let vals2 = lat2.to_host_f32(&ctx_read).unwrap();
         assert_eq!(vals1, vals2);
 
         // Cooperative cancellation stops execution immediately.
         let cancel = Arc::new(AtomicBool::new(true));
         let mut cb_cancel = NoopCallbacks::with_cancel(cancel);
-        assert!(p2.generate(&req, &mut cb_cancel).is_err());
+        assert!(
+            p2.denoise(
+                &latents_bf16,
+                &prompt_bf16,
+                width,
+                height,
+                txt_tokens,
+                &sigmas,
+                QuantPolicy::auto(),
+                AttentionPolicy::auto(),
+                &mut cb_cancel,
+            )
+            .is_err()
+        );
     }
 
     #[test]

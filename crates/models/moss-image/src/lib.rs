@@ -34,10 +34,10 @@ pub use lora::{
     resolve_moss_lora_component,
 };
 pub use model::{
-    MOSSImageTransformer, MossDiTBlock, MossEndpoint, MossForwardMode, MossImagePipeline,
-    MossPinnedModules, MossRefKvCache, MossStepState, MossVae, TextBlock, TextProjection,
-    build_moss_rope_table, moss_cfg_geometry_hash, moss_image_positions, moss_joint_positions,
-    moss_reference_positions, moss_step_geometry_hash, moss_text_positions,
+    MOSSImageTransformer, MossDiTBlock, MossEndpoint, MossForwardMode, MossImageGenerateRequest,
+    MossImagePipeline, MossPinnedModules, MossRefKvCache, MossStepState, MossVae, TextBlock,
+    TextProjection, build_moss_rope_table, moss_cfg_geometry_hash, moss_image_positions,
+    moss_joint_positions, moss_reference_positions, moss_step_geometry_hash, moss_text_positions,
     moss_timestep_sinusoidal_bf16, moss_vae_config, prepare_moss_reference_rgb,
 };
 pub use strassen::scheduler::{

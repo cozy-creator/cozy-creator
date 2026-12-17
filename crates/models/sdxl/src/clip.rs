@@ -10,7 +10,9 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use tensorfs::format::Component;
 
 use strassen::adapter::{LoraAdapter, LoraLayerDelta, LoraSet};
@@ -24,16 +26,11 @@ use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor
 
 use crate::{Result, SdxlError};
 
-/// Standard CLIP `<|startoftext|>` token ID (`49406`).
-pub const CLIP_BOS_TOKEN_ID: u32 = 49406;
-/// Standard CLIP `<|endoftext|>` token ID (`49407`).
-pub const CLIP_EOS_TOKEN_ID: u32 = 49407;
-/// SDXL `tokenizer` (CLIP ViT-L) pad token ID (`<|endoftext|>` = `49407`).
-pub const CLIP_1_PAD_TOKEN_ID: u32 = 49407;
-/// SDXL `tokenizer_2` (OpenCLIP ViT-bigG) pad token ID (`"!"` = `0`).
-pub const CLIP_2_PAD_TOKEN_ID: u32 = 0;
-/// Standard SDXL CLIP sequence length (`77` tokens including BOS & EOS).
-pub const CLIP_MAX_SEQUENCE_LENGTH: usize = 77;
+pub use strassen_components::clip::{
+    CLIP_1_PAD_TOKEN_ID, CLIP_2_PAD_TOKEN_ID, CLIP_BOS_TOKEN_ID, CLIP_EOS_TOKEN_ID,
+    CLIP_MAX_SEQUENCE_LENGTH, load_clip_bpe_tokenizer,
+};
+use strassen_components::clip::{build_clip_bpe_tokenizer, pack_clip_sequence};
 /// Standard CLIP LayerNorm epsilon (`1e-5`).
 pub const CLIP_LAYER_NORM_EPS: f32 = 1e-5;
 /// Exact safetensors key count of SDXL `text_encoder` (`CLIPTextModel`, ViT-L/14).
@@ -194,9 +191,11 @@ impl SdxlClipTokenizerPair {
         merges_2: &[u8],
     ) -> Result<Self> {
         let (tok1, bos_1, eos_1, pad_1) =
-            build_clip_bpe_tokenizer(vocab_1, merges_1, "<|endoftext|>", CLIP_1_PAD_TOKEN_ID)?;
+            build_clip_bpe_tokenizer(vocab_1, merges_1, "<|endoftext|>", CLIP_1_PAD_TOKEN_ID)
+                .map_err(|e| SdxlError::Config(e.to_string()))?;
         let (tok2, bos_2, eos_2, pad_2) =
-            build_clip_bpe_tokenizer(vocab_2, merges_2, "!", CLIP_2_PAD_TOKEN_ID)?;
+            build_clip_bpe_tokenizer(vocab_2, merges_2, "!", CLIP_2_PAD_TOKEN_ID)
+                .map_err(|e| SdxlError::Config(e.to_string()))?;
         Ok(Self {
             tokenizer_1: tok1,
             tokenizer_2: tok2,
@@ -347,125 +346,6 @@ impl SdxlClipTokenizerPair {
         let enc = self.encode(prompt);
         (enc.input_ids_1, enc.input_ids_2, enc.eos_pos_2)
     }
-}
-
-fn pack_clip_sequence(
-    body: &[u32],
-    bos: u32,
-    eos: u32,
-    pad: u32,
-    max_len: usize,
-) -> (Vec<u32>, usize, bool) {
-    let body_cap = max_len.saturating_sub(2);
-    let truncated = body.len() > body_cap;
-    let kept = &body[..body.len().min(body_cap)];
-    let mut ids = Vec::with_capacity(max_len);
-    ids.push(bos);
-    ids.extend_from_slice(kept);
-    let eos_pos = ids.len();
-    ids.push(eos);
-    ids.resize(max_len, pad);
-    (ids, eos_pos, truncated)
-}
-
-/// Build a single HuggingFace CLIP ByteLevel `</w>` BPE [`Tokenizer`] directly from
-/// `vocab.json` + `merges.txt` bytes (the standard asset layout stored in TensorFS SDXL
-/// `tokenizer` and `tokenizer_2` components when `tokenizer.json` is absent).
-pub fn load_clip_bpe_tokenizer(
-    vocab_bytes: &[u8],
-    merges_bytes: &[u8],
-    pad_token: &str,
-    default_pad_id: u32,
-) -> Result<Tokenizer> {
-    let (tok, _, _, _) =
-        build_clip_bpe_tokenizer(vocab_bytes, merges_bytes, pad_token, default_pad_id)?;
-    Ok(tok)
-}
-
-fn build_clip_bpe_tokenizer(
-    vocab_bytes: &[u8],
-    merges_bytes: &[u8],
-    pad_token: &str,
-    default_pad_id: u32,
-) -> Result<(Tokenizer, u32, u32, u32)> {
-    let vocab_val: Value = serde_json::from_slice(vocab_bytes)?;
-    let vocab_obj = vocab_val
-        .as_object()
-        .ok_or_else(|| SdxlError::Config("CLIP vocab.json root must be a JSON object".into()))?;
-
-    let lookup_id = |tok: &str| -> Option<u32> {
-        vocab_obj
-            .get(tok)
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-    };
-    let bos_id = lookup_id("<|startoftext|>").unwrap_or(CLIP_BOS_TOKEN_ID);
-    let eos_id = lookup_id("<|endoftext|>").unwrap_or(CLIP_EOS_TOKEN_ID);
-    let pad_id = lookup_id(pad_token).unwrap_or(default_pad_id);
-
-    let merges_str = std::str::from_utf8(merges_bytes)
-        .map_err(|e| SdxlError::Config(format!("CLIP merges.txt is not valid UTF-8: {e}")))?;
-    let mut merges_json = Vec::new();
-    for raw_line in merges_str.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() || line.starts_with("#version") {
-            continue;
-        }
-        if let Some((a, b)) = line.split_once(' ') {
-            merges_json.push(json!([a, b]));
-        }
-    }
-
-    let mut vocab_clone: Map<String, Value> = vocab_obj.clone();
-    vocab_clone
-        .entry("<|startoftext|>".to_owned())
-        .or_insert_with(|| json!(bos_id));
-    vocab_clone
-        .entry("<|endoftext|>".to_owned())
-        .or_insert_with(|| json!(eos_id));
-
-    let doc = json!({
-        "version": "1.0",
-        "truncation": { "max_length": CLIP_MAX_SEQUENCE_LENGTH },
-        "padding": {
-            "length": CLIP_MAX_SEQUENCE_LENGTH,
-            "pad_id": pad_id,
-            "pad_token": pad_token,
-        },
-        "added_tokens": [
-            { "id": bos_id, "content": "<|startoftext|>", "special": true },
-            { "id": eos_id, "content": "<|endoftext|>", "special": true },
-        ],
-        "normalizer": { "type": "Lowercase" },
-        "pre_tokenizer": {
-            "type": "ByteLevel",
-            "add_prefix_space": false,
-            "use_regex": true,
-        },
-        "post_processor": {
-            "type": "TemplateProcessing",
-            "single": [
-                { "SpecialToken": { "id": "<|startoftext|>", "type_id": 0 } },
-                { "Sequence": { "id": "A", "type_id": 0 } },
-                { "SpecialToken": { "id": "<|endoftext|>", "type_id": 0 } },
-            ],
-            "special_tokens": {
-                "<|startoftext|>": { "id": "<|startoftext|>", "ids": [bos_id], "tokens": ["<|startoftext|>"] },
-                "<|endoftext|>": { "id": "<|endoftext|>", "ids": [eos_id], "tokens": ["<|endoftext|>"] },
-            }
-        },
-        "model": {
-            "type": "BPE",
-            "end_of_word_suffix": "</w>",
-            "unk_token": "<|endoftext|>",
-            "vocab": Value::Object(vocab_clone),
-            "merges": Value::Array(merges_json),
-        }
-    });
-
-    let tok = Tokenizer::from_json_value(&doc)
-        .map_err(|e| SdxlError::Config(format!("failed to build CLIP BPE tokenizer: {e}")))?;
-    Ok((tok, bos_id, eos_id, pad_id))
 }
 
 // ============================================================================

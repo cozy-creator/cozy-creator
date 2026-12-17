@@ -13,10 +13,11 @@ path = "src/lib.rs"
 
 [features]
 default = []
-cuda = ["strassen/cuda"]
+cuda = ["strassen/cuda", "strassen-components/cuda"]
 
 [dependencies]
 strassen = { path = "../../strassen" }
+strassen-components.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tensorfs = { workspace = true, default-features = false }

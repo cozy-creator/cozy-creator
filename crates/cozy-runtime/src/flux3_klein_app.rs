@@ -19,7 +19,8 @@ use std::time::Instant;
 use flux_3_klein::{
     FLUX3_BASE_DEFAULT_GUIDANCE, FLUX3_BASE_DEFAULT_STEPS, FLUX3_MAX_REFERENCES,
     FLUX3_PUP_SYSTEM_PROMPTS_ASSET, FLUX3_TURBO_DEFAULT_STEPS, FLUX3_UPSCALE_DEFAULT_DENOISE,
-    Flux3KleinPipeline, Flux3PupSystemPrompts, build_flux3_pup_plan, canvas_box,
+    Flux3KleinGenerateRequest, Flux3KleinPipeline, Flux3PupSystemPrompts, build_flux3_pup_plan,
+    canvas_box,
     detect_layout_table, flux3_pup_reference_size, is_finished_layout_caption,
     reconcile_layout_table, valid_box, with_layout_table,
 };
@@ -27,7 +28,7 @@ use serde_json::{Map, Value};
 use strassen::adapter::{AttentionBackend, InferenceProfile, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::model::{GenerateRequest, Pipeline, ReferenceMedia, ReferenceRole, TaskKind};
+use strassen::model::{ReferenceMedia, ReferenceRole, TaskKind};
 use crate::dispatch::ModelFamily;
 use strassen::tensor::DType;
 use strassen::{Error, Result};
@@ -1007,7 +1008,7 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
             return Ok((Vec::new(), rewritten_prompt, true, peak_vram_bytes));
         }
         let img_seed = params.seed.wrapping_add(u64::from(img_idx));
-        let mut gen_req = GenerateRequest::text_to_image(
+        let mut gen_req = Flux3KleinGenerateRequest::text_to_image(
             effective_w,
             effective_h,
             params.steps.max(1),

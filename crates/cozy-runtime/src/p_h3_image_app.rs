@@ -1094,7 +1094,7 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
         let mut cbs = IpcStepCallbacks::new(
             request_id,
             "denoising",
-            u64::from(img_idx) * (steps_per_img as u64) + 1,
+            u64::from(img_idx) * (steps_per_img as u64),
             Some(total_steps_all),
             Arc::clone(&cancel_flag),
             writer,

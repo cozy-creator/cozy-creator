@@ -33,9 +33,10 @@ pub use layout::{
     reconcile_layout_table, reference_canvas, split_layout_table, valid_box, with_layout_table,
 };
 pub use model::{
-    Flux3Embedders, Flux3KleinPipeline, Flux3KleinStepState, Flux3ParallelBlock,
-    Flux3Transformer2DModel, ModeModSegment, flux3_geometry_hash, image_position_ids,
-    joint_position_ids, reference_position_ids, text_position_ids, timestep_sinusoidal_bf16,
+    Flux3Embedders, Flux3KleinGenerateRequest, Flux3KleinPipeline, Flux3KleinStepState,
+    Flux3ParallelBlock, Flux3Transformer2DModel, ModeModSegment, flux3_geometry_hash,
+    image_position_ids, joint_position_ids, reference_position_ids, text_position_ids,
+    timestep_sinusoidal_bf16,
 };
 pub use strassen::scheduler::Flux3AlphaSchedule;
 pub use upsampler::{
