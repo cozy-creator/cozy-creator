@@ -239,8 +239,8 @@ class Proof:
             peers = current.body.get("peers")
             if isinstance(peers, list):
                 for peer in peers:
-                    if isinstance(peer, dict) and isinstance(peer.get("public_key"), str):
-                        self.call("DELETE", "/v1/machines/local/peers/" + quote(peer["public_key"], safe=""))
+                    if isinstance(peer, dict) and isinstance(public_key := peer.get("public_key"), str):
+                        self.call("DELETE", "/v1/machines/local/peers/" + quote(public_key, safe=""))
 
     def episode(self, index: int, update: Row) -> None:
         self.unshare_all()

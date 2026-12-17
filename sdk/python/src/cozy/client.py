@@ -715,7 +715,6 @@ class CozyClient:
                 raise err
             self._tried_start = False
             return conn, resp
-        return conn, resp
 
     def status(self) -> JsonObject:
         """Query `GET /v1/status` to inspect the live Calcifer daemon."""

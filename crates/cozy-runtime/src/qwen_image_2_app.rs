@@ -1028,7 +1028,7 @@ fn maybe_expand_qwen_image_2_prompt(
     for (w, h, rgba) in ref_decoded_rgba {
         let (pw, ph) = qwen_image_2::bound_qwen2_pe_image_size(*w, *h);
         let rgb = if pw == *w && ph == *h {
-            composite_rgba_over_white_rgb8(rgba)
+            strassen_media::image::composite_rgba8_over_white(rgba)
         } else {
             match resize_rgba8_and_rgb8(rgba, *w, *h, pw, ph) {
                 Ok((_, rgb)) => rgb,
@@ -1179,7 +1179,7 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
             let needs_framing = !effective_frame.is_identity()
                 || aspect_ratio_mismatches(w, h, params.width, params.height);
             if needs_framing {
-                let rgb_over_white = composite_rgba_over_white_rgb8(&rgba);
+                let rgb_over_white = strassen_media::image::composite_rgba8_over_white(&rgba);
                 let prepared_full = prepare_edit_frame(
                     &rgb_over_white,
                     w,
@@ -1244,7 +1244,7 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
             let needs_framing = !effective_frame.is_identity()
                 || aspect_ratio_mismatches(w, h, params.width, params.height);
             if needs_framing {
-                let rgb_over_white = composite_rgba_over_white_rgb8(&rgba);
+                let rgb_over_white = strassen_media::image::composite_rgba8_over_white(&rgba);
                 let prepared = prepare_edit_frame(
                     &rgb_over_white,
                     w,
@@ -1846,26 +1846,6 @@ pub(crate) fn calculate_qwen2_reference_dimensions(width: u32, height: u32) -> R
     Ok((snapped_w, snapped_h))
 }
 
-/// Composite RGBA8 pixels over pure white `[255, 255, 255]` so Qwen3-VL sees clean
-/// white-background cutouts (zero black-RGB halo on BiRefNet `.cleaned` alpha=0 borders).
-fn composite_rgba_over_white_rgb8(rgba: &[u8]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-    for px in rgba.as_chunks::<4>().0 {
-        let a = u16::from(px[3]);
-        if a == 255 {
-            rgb.extend_from_slice(&px[..3]);
-        } else if a == 0 {
-            rgb.extend_from_slice(&[255, 255, 255]);
-        } else {
-            let inv = 255 - a;
-            rgb.push(((u16::from(px[0]) * a + 255 * inv + 127) / 255) as u8);
-            rgb.push(((u16::from(px[1]) * a + 255 * inv + 127) / 255) as u8);
-            rgb.push(((u16::from(px[2]) * a + 255 * inv + 127) / 255) as u8);
-        }
-    }
-    rgb
-}
-
 fn resize_rgba8_and_rgb8(
     rgba: &[u8],
     src_w: u32,
@@ -1885,7 +1865,7 @@ fn resize_rgba8_and_rgb8(
             rgba.len()
         )));
     }
-    let rgb_over_white = composite_rgba_over_white_rgb8(rgba);
+    let rgb_over_white = strassen_media::image::composite_rgba8_over_white(rgba);
     if src_w == dst_w && src_h == dst_h {
         return Ok((rgba.to_vec(), rgb_over_white));
     }

@@ -513,11 +513,7 @@ impl ImageInputSource {
                 rgba,
             } => Ok((*width, *height, rgba.clone())),
             Self::InlineRgb { width, height, rgb } => {
-                let mut rgba = Vec::with_capacity((rgb.len() / 3) * 4);
-                for px in rgb.as_chunks::<3>().0 {
-                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-                }
-                Ok((*width, *height, rgba))
+                Ok((*width, *height, strassen_media::image::rgb8_to_rgba8(rgb)))
             }
             Self::Staged(path) => decode_file_rgba(path),
             Self::Ref { field, value } => {
@@ -526,7 +522,8 @@ impl ImageInputSource {
         }
     }
 
-    /// Decode to `(width, height, rgb8)` bytes (dropping alpha if present).
+    /// Decode to `(width, height, rgb8)` bytes, compositing straight-alpha transparency over
+    /// white `(255, 255, 255)`.
     pub fn decode_rgb(&self) -> Result<(u32, u32, Vec<u8>)> {
         match self {
             Self::InlineRgb { width, height, rgb } => Ok((*width, *height, rgb.clone())),
@@ -534,13 +531,11 @@ impl ImageInputSource {
                 width,
                 height,
                 rgba,
-            } => {
-                let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-                for px in rgba.as_chunks::<4>().0 {
-                    rgb.extend_from_slice(&px[..3]);
-                }
-                Ok((*width, *height, rgb))
-            }
+            } => Ok((
+                *width,
+                *height,
+                strassen_media::image::composite_rgba8_over_white(rgba),
+            )),
             Self::Staged(path) => decode_file_rgb(path),
             Self::Ref { field, value } => {
                 Err(Error::Config(StagedInputError::new(field, value).to_string()))
@@ -1118,6 +1113,30 @@ mod tests {
         let (dw, dh, drgba) = src.decode_rgba().unwrap();
         assert_eq!((dw, dh), (2, 1));
         assert_eq!(drgba, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+
+        // Inline RGBA preserves exact alpha on `decode_rgba()` and composites straight-alpha
+        // transparency over white `(255, 255, 255)` on `decode_rgb()` (matching `Staged`).
+        let rgba_src = ImageInputSource::InlineRgba {
+            width: 2,
+            height: 2,
+            rgba: vec![
+                0, 0, 0, 0,
+                17, 134, 241, 255,
+                100, 0, 200, 128,
+                20, 40, 60, 0,
+            ],
+        };
+        let (_, _, raw_rgba) = rgba_src.decode_rgba().unwrap();
+        assert_eq!(
+            raw_rgba,
+            vec![0, 0, 0, 0, 17, 134, 241, 255, 100, 0, 200, 128, 20, 40, 60, 0]
+        );
+        let (rw, rh, comp_rgb) = rgba_src.decode_rgb().unwrap();
+        assert_eq!((rw, rh), (2, 2));
+        assert_eq!(
+            comp_rgb,
+            vec![255, 255, 255, 17, 134, 241, 177, 127, 227, 255, 255, 255]
+        );
     }
 
     #[test]

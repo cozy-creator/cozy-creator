@@ -68,7 +68,8 @@ pub use fit::{SizeRule, VideoCanvasRule, cover, video_canvas};
 pub use image::{
     ImageFormat, ImageHeader, ImageOutputFormat, MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS,
     PixelIntegrityStats, PixelLayout, RgbImage, RgbaImage, WEBP_VP8L_MAX_DIMENSION, WebpHeader,
-    check_finite_rgb, check_pixel_limit, decode_webp_lossless_header, decode_webp_lossless_rgba,
+    check_finite_rgb, check_pixel_limit, composite_rgba8_over_white,
+    composite_rgba8_over_white_in_place, decode_webp_lossless_header, decode_webp_lossless_rgba,
     encode_image_rgb, encode_image_rgba, encode_png_rgb, encode_png_rgba, encode_png_rgba_auto,
     encode_ppm_rgb, encode_webp_rgb, encode_webp_rgba, f32_chw_to_rgb_u8, f32_chw_to_rgba_u8,
     nchw_f32_to_rgb8, plane_extrema_u8, probe_bytes, probe_file, probe_jpeg_orientation_file,

@@ -757,6 +757,68 @@ pub fn rgba8_to_rgb8(rgba: &[u8]) -> Vec<u8> {
     rgb
 }
 
+#[inline]
+fn composite_channel_over_white(c: u8, a: u8) -> u8 {
+    match a {
+        255 => c,
+        0 => 255,
+        _ => {
+            let af = u16::from(a);
+            let inv = 255 - af;
+            ((u16::from(c) * af + 255 * inv + 127) / 255) as u8
+        }
+    }
+}
+
+/// Convert packed RGBA8 (`[H, W, 4]`) into packed RGB8 (`[H, W, 3]`), compositing straight-alpha
+/// transparency over pure white `(255, 255, 255)`. Opaque pixels (`alpha == 255`) remain bit-exact.
+pub fn composite_rgba8_over_white(rgba: &[u8]) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
+    for px in rgba.as_chunks::<4>().0 {
+        match px[3] {
+            255 => rgb.extend_from_slice(&px[..3]),
+            0 => rgb.extend_from_slice(&[255, 255, 255]),
+            a => {
+                rgb.push(composite_channel_over_white(px[0], a));
+                rgb.push(composite_channel_over_white(px[1], a));
+                rgb.push(composite_channel_over_white(px[2], a));
+            }
+        }
+    }
+    rgb
+}
+
+/// In-place variant of [`composite_rgba8_over_white`], compacting `rgba` (`[H, W, 4]`) down to
+/// RGB8 (`[H, W, 3]`) without a second allocation.
+pub fn composite_rgba8_over_white_in_place(mut rgba: Vec<u8>) -> Vec<u8> {
+    let pixels = rgba.len() / 4;
+    for i in 0..pixels {
+        let r = rgba[i * 4];
+        let g = rgba[i * 4 + 1];
+        let b = rgba[i * 4 + 2];
+        let a = rgba[i * 4 + 3];
+        match a {
+            255 => {
+                rgba[i * 3] = r;
+                rgba[i * 3 + 1] = g;
+                rgba[i * 3 + 2] = b;
+            }
+            0 => {
+                rgba[i * 3] = 255;
+                rgba[i * 3 + 1] = 255;
+                rgba[i * 3 + 2] = 255;
+            }
+            a => {
+                rgba[i * 3] = composite_channel_over_white(r, a);
+                rgba[i * 3 + 1] = composite_channel_over_white(g, a);
+                rgba[i * 3 + 2] = composite_channel_over_white(b, a);
+            }
+        }
+    }
+    rgba.truncate(pixels * 3);
+    rgba
+}
+
 /// Returns `true` when any pixel in packed RGBA8 (`[H, W, 4]`) has `alpha < 255`.
 #[inline]
 pub fn rgba8_has_transparency(rgba: &[u8]) -> bool {
@@ -1099,14 +1161,9 @@ pub fn rgba8_to_nchw_neg1_1(
         let (g_plane, b_plane) = rest.split_at_mut(hw);
         for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
             let a = px[3];
-            let (r, g, b) = if a == 255 {
-                (px[0], px[1], px[2])
-            } else {
-                let af = u16::from(a);
-                let inv = 255 - af;
-                let blend = |c: u8| -> u8 { ((u16::from(c) * af + 255 * inv + 127) / 255) as u8 };
-                (blend(px[0]), blend(px[1]), blend(px[2]))
-            };
+            let r = composite_channel_over_white(px[0], a);
+            let g = composite_channel_over_white(px[1], a);
+            let b = composite_channel_over_white(px[2], a);
             r_plane[i] = f32::from(r) / 127.5 - 1.0;
             g_plane[i] = f32::from(g) / 127.5 - 1.0;
             b_plane[i] = f32::from(b) / 127.5 - 1.0;
@@ -2828,49 +2885,6 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-#[inline]
-fn composite_channel_over_white(c: u8, a: u8) -> u8 {
-    match a {
-        255 => c,
-        0 => 255,
-        _ => {
-            let af = u16::from(a);
-            let inv = 255 - af;
-            ((u16::from(c) * af + 255 * inv + 127) / 255) as u8
-        }
-    }
-}
-
-#[cfg(feature = "ffmpeg")]
-fn composite_rgba8_over_white_in_place(mut rgba: Vec<u8>) -> Vec<u8> {
-    let pixels = rgba.len() / 4;
-    for i in 0..pixels {
-        let r = rgba[i * 4];
-        let g = rgba[i * 4 + 1];
-        let b = rgba[i * 4 + 2];
-        let a = rgba[i * 4 + 3];
-        match a {
-            255 => {
-                rgba[i * 3] = r;
-                rgba[i * 3 + 1] = g;
-                rgba[i * 3 + 2] = b;
-            }
-            0 => {
-                rgba[i * 3] = 255;
-                rgba[i * 3 + 1] = 255;
-                rgba[i * 3 + 2] = 255;
-            }
-            a => {
-                rgba[i * 3] = composite_channel_over_white(r, a);
-                rgba[i * 3 + 1] = composite_channel_over_white(g, a);
-                rgba[i * 3 + 2] = composite_channel_over_white(b, a);
-            }
-        }
-    }
-    rgba.truncate(pixels * 3);
-    rgba
-}
-
 /// Pure-Rust fast-path decoder for standard 8-bit non-interlaced PNG images (color types
 /// 0=Gray, 2=RGB, 4=GrayAlpha, 6=RGBA; all 5 PNG scanline filters) returning `(width, height,
 /// pixels)` in either 3-channel RGB8 (`want_alpha == false`, compositing straight-alpha
@@ -3340,7 +3354,11 @@ pub fn decode_image_file_with_ffmpeg(
                     }
                 }
                 ImageFormat::Pam => {
-                    if let Some(decoded) = try_decode_pam_p7(&raw, layout.channels()) {
+                    if layout == PixelLayout::Rgb && hdr.alpha {
+                        if let Some((w, h, rgba)) = try_decode_pam_p7(&raw, 4) {
+                            return Ok((w, h, composite_rgba8_over_white_in_place(rgba)));
+                        }
+                    } else if let Some(decoded) = try_decode_pam_p7(&raw, layout.channels()) {
                         return Ok(decoded);
                     }
                 }

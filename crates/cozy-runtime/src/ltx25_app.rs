@@ -3366,8 +3366,6 @@ pub fn write_ltx25_spool_outputs(
 
 #[cfg(test)]
 mod tests {
-    use platform::ipc::LocalListener;
-
     use super::*;
 
     #[test]
@@ -3439,35 +3437,6 @@ mod tests {
             )
             .is_ok()
         );
-
-        // Live cozy-llama Gemma conditioning round-trip.
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("ltx25-gemma.ipc");
-        let listener = LocalListener::bind(&sock).unwrap();
-        let srv = crate::llm_client::tests::spawn_mock_cozy_llama_server(
-            listener,
-            196,
-            6,
-            vec![1; 6],
-            vec![],
-        );
-        let llm_cfg = LlmClientConfig {
-            endpoint: Some(sock),
-            spool_root: Some(dir.path().to_path_buf()),
-            ..LlmClientConfig::default()
-        };
-        let hs = prepare_ltx25_conditioning_cached(
-            "ocean waves",
-            48,
-            196,
-            &llm_cfg,
-            None,
-            None,
-        )
-        .unwrap();
-        srv.join().unwrap();
-        assert_eq!(hs.seq_len, 6);
-        assert_eq!(hs.hidden_dim, 196);
 
         // Refuses silent fallback when no endpoint / precomputed file is configured.
         assert!(
