@@ -14,7 +14,7 @@ B/v1/models/<org>/<name>/resolve          a model's commit, resolved (§2)
 B/v1/models/<org>/<name>/commits          a model's commits, recorded (§4)
 ```
 
-A directory (a store) keeps the repo document (`cozytensors.repo/1`) at `B/refs/<org>/<name>.json` instead of the
+A directory (a store) keeps the model document (`cozytensors.model/1`) at `B/refs/<org>/<name>.json` instead of the
 two model routes, and a client resolves it itself (cozytensors.md §7). A static host or bucket serves objects only:
 a commit is named by its id.
 
@@ -113,7 +113,7 @@ POST B/v1/models/<org>/<name>/commits {commit: {sha256, length}}      201 record
 
 | Endpoint | Reads | Writes |
 |---|---|---|
-| A directory, `file:///dir` | the files | objects by temp and rename, verified; commits in its repo document, under the store's record lock; an origin, so nothing expires or is evicted |
+| A directory, `file:///dir` | the files | objects by temp and rename, verified; checkpoints in its model document (`cozytensors.model/1`), under the store's record lock; an origin, so nothing expires or is evicted |
 | A static host (nginx, Caddy, `python -m http.server`) | as is | none (`405`) |
 | S3 or R2, `s3://bucket/prefix` | public, or SigV4 | SigV4: objects with `If-None-Match: *` and the checksum (the bucket verifies) |
 

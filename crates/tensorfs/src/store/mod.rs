@@ -186,8 +186,6 @@ pub struct Store {
     collections: Arc<Mutex<u64>>,
     /// What frees the machine's garbage before this store evicts a model (`on_short`).
     reclaim: Arc<OnceLock<Reclaim>>,
-    /// Atomic in-process GC lease table shared across every handle on this canonical root.
-    leases: Arc<crate::lease::LeaseTable>,
 }
 
 /// What frees disk outside a store for bytes coming in, before it evicts a model.
@@ -232,15 +230,16 @@ impl Store {
             let path = root.join(dir);
             fs::create_dir_all(&path).map_err(fail("create", &path))?;
         }
-        Ok(Store {
+        let store = Store {
             durability: Durability::of(&root),
             grace: GRACE,
-            leases: crate::lease::for_root(&root),
             root,
             cache: true,
             collections: Arc::default(),
             reclaim: Arc::default(),
-        })
+        };
+        store.convert_legacy_refs()?;
+        Ok(store)
     }
 
     /// Frees the machine's own garbage before this handle (and its clones) evicts a model:
@@ -262,36 +261,59 @@ impl Store {
         &self.root
     }
 
-    /// Atomic GC lease table shared across every handle on this canonical store root.
-    pub fn leases(&self) -> &Arc<crate::lease::LeaseTable> {
-        &self.leases
+    /// Hold explicit object SHA-256 digests (`<hex>` or `sha256:<hex>`) against GC and LRU eviction
+    /// until the returned [`retention::Hold`] drops.
+    pub fn hold_digests(&self, digests: impl IntoIterator<Item = String>) -> Result<Arc<retention::Hold>> {
+        let mut normalized = std::collections::BTreeSet::new();
+        for raw in digests {
+            let sha = normalize_digest(&raw);
+            self.blob(sha)?;
+            normalized.insert(sha.to_owned());
+        }
+        retention::Hold::new(self, normalized)
     }
 
-    /// Acquire an atomic RAII [`crate::lease::StoreLease`] pinning `scope` against GC and LRU
-    /// eviction for `owner` (with optional `ttl`).
-    ///
-    /// Resolves checkpoint/component closures under the store's shared GC fence and backs the
-    /// in-memory lease with an OS-level [`retention::Hold`] so both in-process and cross-process
-    /// GC atomically respect the pin.
-    pub fn acquire_lease(
-        &self,
-        scope: crate::lease::LeaseScope,
-        owner: impl Into<String>,
-        ttl: Option<Duration>,
-    ) -> Result<crate::lease::StoreLease> {
+    /// Hold a checkpoint manifest (header or commit tree digest) and its full closure against GC
+    /// and LRU eviction until the returned [`retention::Hold`] drops.
+    pub fn hold_checkpoint(&self, raw: &str) -> Result<Arc<retention::Hold>> {
         let _fence = retention::acquire(self)?;
-        let digests = self.resolve_lease_objects(&scope)?;
-        // Always back store leases with an OS `Hold` (even if initially empty) so subsequent
-        // `StoreLease::extend_objects` calls also protect newly added digests cross-process.
-        let hold = Some(retention::Hold::new(self, digests.iter().cloned())?);
-        Ok(self.leases.acquire_with_hold(scope, digests, owner, ttl, hold))
+        let sha = normalize_digest(raw);
+        self.blob(sha)?;
+        let mut digests = std::collections::BTreeSet::new();
+        digests.insert(sha.to_owned());
+        if let Ok((length, _)) = self.blob_length(sha) {
+            let root = ObjectRef { sha256: sha.to_owned(), length };
+            for obj in self.closure(&root)? {
+                digests.insert(obj.sha256);
+            }
+        }
+        retention::Hold::new(self, digests)
+    }
+
+    /// Hold a checkpoint manifest together with the selected components' chunks and companion assets
+    /// against GC and LRU eviction until the returned [`retention::Hold`] drops.
+    pub fn hold_components(&self, raw: &str, components: &[String]) -> Result<Arc<retention::Hold>> {
+        let _fence = retention::acquire(self)?;
+        let sha = normalize_digest(raw);
+        self.blob(sha)?;
+        let mut digests = std::collections::BTreeSet::new();
+        digests.insert(sha.to_owned());
+        if let Some((header_ref, header, tree_files)) = self.read_manifest_header(sha)? {
+            digests.insert(header_ref.sha256);
+            for file in tree_files {
+                digests.insert(file.sha256);
+            }
+            let query = (!components.is_empty()).then_some(components);
+            for obj in wanted(&header, query)? {
+                digests.insert(obj.sha256);
+            }
+        }
+        retention::Hold::new(self, digests)
     }
 
     /// Run a synchronous GC pass under the store's exclusive GC fence.
     ///
-    /// Never deletes any object pinned by an active [`crate::lease::StoreLease`], live
-    /// [`retention::Hold`], file root, or `local/` ref, and reports skipped leased objects and
-    /// bytes honestly in [`Collected`].
+    /// Never deletes any object pinned by a live [`retention::Hold`], file root, or `local/` ref.
     pub fn collect_garbage(&self, need: u64, older_than: Duration) -> Result<Collected> {
         if !self.cache {
             return Ok(Collected::default());
@@ -304,52 +326,6 @@ impl Store {
         let collected = self.collect_locked(need, older_than)?;
         *collections += 1;
         Ok(collected)
-    }
-
-    /// Resolve a [`crate::lease::LeaseScope`] into the concrete set of object SHA-256 digests
-    /// to pin. Must be called under `retention::acquire(self)`.
-    fn resolve_lease_objects(
-        &self,
-        scope: &crate::lease::LeaseScope,
-    ) -> Result<std::collections::BTreeSet<String>> {
-        let mut digests = std::collections::BTreeSet::new();
-        match scope {
-            crate::lease::LeaseScope::Objects(objects) => {
-                for raw in objects {
-                    let sha = crate::lease::normalize_digest(raw);
-                    self.blob(&sha)?;
-                    digests.insert(sha);
-                }
-            }
-            crate::lease::LeaseScope::Checkpoint(raw) => {
-                let sha = crate::lease::normalize_digest(raw);
-                self.blob(&sha)?;
-                digests.insert(sha.clone());
-                if let Ok((length, _)) = self.blob_length(&sha) {
-                    let root = ObjectRef { sha256: sha, length };
-                    for obj in self.closure(&root)? {
-                        digests.insert(obj.sha256);
-                    }
-                }
-            }
-            crate::lease::LeaseScope::Components { digest: raw, components } => {
-                let sha = crate::lease::normalize_digest(raw);
-                self.blob(&sha)?;
-                digests.insert(sha.clone());
-                if let Some((header_ref, header, tree_files)) = self.read_manifest_header(&sha)? {
-                    digests.insert(header_ref.sha256);
-                    for file in tree_files {
-                        digests.insert(file.sha256);
-                    }
-                    let comp_vec: Vec<String> = components.iter().cloned().collect();
-                    let query = (!comp_vec.is_empty()).then_some(comp_vec.as_slice());
-                    for obj in wanted(&header, query)? {
-                        digests.insert(obj.sha256);
-                    }
-                }
-            }
-        }
-        Ok(digests)
     }
 
     fn blob_length(&self, sha256: &str) -> Result<(u64, PathBuf)> {
@@ -587,15 +563,12 @@ impl Store {
         }
         let corrupt_id = FileId::of(&file).ok();
         drop(file);
-        if self.leases.is_object_leased(&object.sha256) {
-            return Ok(false);
-        }
         // Avoid failing with STORE_BUSY when called under an active shared fence
-        // (such as `Store::retain`) or while another reader momentarily holds the fence.
-        let Some(_fence) = retention::try_exclusive(self)? else {
+        // (such as `Store::retain`) or while another reader holds the fence.
+        let Some(_fence) = retention::try_collect(self)? else {
             return Ok(false);
         };
-        if self.leases.is_object_leased(&object.sha256) {
+        if self.holders_except(None, false)?.contains_key(&object.sha256) {
             return Ok(false);
         }
         // An admission can replace the damaged instance while this reader waits for GC.
@@ -1320,6 +1293,42 @@ impl Store {
         }
         Some(Box::new(()))
     }
+
+    /// Blocking counterpart to [`Store::claim`]: waits in the kernel on the `fetching-<sha256>`
+    /// file lock until any other process downloading `object` finishes or exits (tfs-311: event,
+    /// not a 250 ms poll).
+    pub fn claim_blocking(&self, object: &ObjectRef) -> Box<dyn Send + Sync> {
+        struct Claim(Option<File>, PathBuf);
+        impl Drop for Claim {
+            fn drop(&mut self) {
+                #[cfg(windows)]
+                self.0.take();
+                let _ = fs::remove_file(&self.1);
+                #[cfg(not(windows))]
+                self.0.take();
+            }
+        }
+        let path = self.root.join("tmp").join(format!("fetching-{}", object.sha256));
+        for _ in 0..64 {
+            let Ok(file) = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path) else {
+                return Box::new(());
+            };
+            if file.lock().is_err() {
+                return Box::new(());
+            }
+            match (FileId::of(&file), FileId::at(&path)) {
+                (Ok(held), Ok(named)) if held == named => return Box::new(Claim(Some(file), path)),
+                (Ok(_), Ok(_)) | (_, Err(_)) => continue,
+                (Err(_), _) => return Box::new(Claim(Some(file), path)),
+            }
+        }
+        Box::new(())
+    }
+}
+
+fn normalize_digest(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix("sha256:").unwrap_or(trimmed)
 }
 
 /// Hashes `file` from offset 0 to EOF, returning its actual digest and byte length.
@@ -1679,24 +1688,16 @@ mod tests {
         assert!(store.holds(&valid), "valid blob must remain intact on disk");
         assert_eq!(store.read(&valid).unwrap(), payload);
 
-        // 2. Genuinely corrupt blob on disk while leased -> returns Ok(false) and does NOT unlink.
+        // 2. Genuinely corrupt blob on disk while held -> returns Ok(false) and does NOT unlink.
         let expected_bytes = b"corrupt-on-disk-blob-expected";
         let expected_ref = ObjectRef::of(expected_bytes);
         let corrupt_path = store.path(&expected_ref).unwrap();
         fs::create_dir_all(corrupt_path.parent().unwrap()).unwrap();
         fs::write(&corrupt_path, b"truncated").unwrap();
-        let lease = store
-            .acquire_lease(
-                crate::lease::LeaseScope::Objects(std::collections::BTreeSet::from([
-                    expected_ref.sha256.clone(),
-                ])),
-                "test-holder",
-                None,
-            )
-            .unwrap();
+        let hold = store.hold(std::slice::from_ref(&expected_ref)).unwrap();
         assert!(!store.reuse(&expected_ref).unwrap());
-        assert!(corrupt_path.exists(), "leased blob must not be unlinked by reuse()");
-        drop(lease);
+        assert!(corrupt_path.exists(), "held blob must not be unlinked by reuse()");
+        drop(hold);
 
         // 3. Genuinely corrupt blob under an active shared fence (as in Store::retain) ->
         // returns Ok(false) cleanly without failing with STORE_BUSY.
@@ -1706,7 +1707,7 @@ mod tests {
             assert!(corrupt_path.exists());
         }
 
-        // 4. Once unleased and uncontended, reuse() removes the genuinely corrupt blob.
+        // 4. Once unheld and uncontended, reuse() removes the genuinely corrupt blob.
         assert!(!store.reuse(&expected_ref).unwrap());
         assert!(!corrupt_path.exists());
     }

@@ -291,47 +291,6 @@ impl Store {
         };
         Writer::open(Dest::Store(self.clone()), writers.join(name), key, base)
     }
-
-    /// Removes the directories of writers no process holds and nothing touched for `older_than`
-    /// (`tmp/writers/<key>`), and of imports as idle (`tmp/import/<id>`): the number removed.
-    pub(crate) fn sweep_writers(&self, older_than: std::time::Duration) -> Result<usize> {
-        let cutoff = std::time::SystemTime::now()
-            .checked_sub(older_than)
-            .unwrap_or(std::time::UNIX_EPOCH);
-        let mut removed = 0;
-        let tmp = self.root().join("tmp");
-        for (area, lock) in [("writers", None), ("import", Some(".lock"))] {
-            let dir = tmp.join(area);
-            let entries = match fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(fail("list", &dir)(e)),
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_dir() || newest(&path) >= cutoff {
-                    continue;
-                }
-                let fence = match lock {
-                    None => path.join(LOCK),
-                    Some(suffix) => dir.join(format!("{}{suffix}", entry.file_name().to_string_lossy())),
-                };
-                let held = match File::open(&fence) {
-                    Ok(file) => match file.try_lock() {
-                        Ok(()) => Some(file),
-                        Err(_) => continue,
-                    },
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                    Err(_) => continue,
-                };
-                if fs::remove_dir_all(&path).is_ok() {
-                    removed += 1;
-                }
-                drop(held);
-            }
-        }
-        Ok(removed)
-    }
 }
 
 impl Writer {
@@ -1482,20 +1441,6 @@ fn fence(dir: &Path) -> Result<File> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(fail("stat", &path)(e)),
         }
-    }
-}
-
-/// The newest modification under `path`: when a writer last wrote there.
-fn newest(path: &Path) -> std::time::SystemTime {
-    let own = fs::metadata(path)
-        .and_then(|m| m.modified())
-        .unwrap_or(std::time::UNIX_EPOCH);
-    match fs::read_dir(path) {
-        Ok(entries) => entries
-            .flatten()
-            .map(|entry| newest(&entry.path()))
-            .fold(own, std::cmp::max),
-        Err(_) => own,
     }
 }
 

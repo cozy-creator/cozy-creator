@@ -695,10 +695,7 @@ impl Service {
                 .map(|lane| (room.lane_exclusive_bytes(lane), lane))
                 .filter(|(bytes, _)| *bytes > 0)
                 .map(|(bytes, lane)| {
-                    let mut owners: BTreeSet<String> = lane.holders.iter().map(|&pid| who(pid)).collect();
-                    if lane.leased && owners.is_empty() {
-                        owners.insert("an active TensorFS lease".to_owned());
-                    }
+                    let owners: BTreeSet<String> = lane.holders.iter().map(|&pid| who(pid)).collect();
                     (bytes, format!("{} ({}, held by {})", lane.name, size(bytes), owners.into_iter().collect::<Vec<_>>().join(", ")))
                 })
                 .collect();

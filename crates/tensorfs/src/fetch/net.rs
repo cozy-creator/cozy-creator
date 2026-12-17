@@ -72,8 +72,14 @@ pub fn pem_roots(pem: &[u8]) -> Result<Vec<Vec<u8>>> {
 pub(crate) struct Answer {
     pub url: String,
     pub response: reqwest::Response,
-    /// When a redirect led here: until when its `Cache-Control: max-age` lets `url` be asked directly.
-    pub until: Option<Instant>,
+    /// True when at least one HTTP redirect led to `url`: the caller may reuse `url` directly for
+    /// subsequent ranges of the same object until storage refuses it (xs-210).
+    pub redirected: bool,
+    /// Whether the origin's `Cache-Control` explicitly allows shared caching (`public` without
+    /// `private` or `no-store`): `Some(true)` permits shared volume write-back, `Some(false)` or
+    /// `None` forbids it (tfs-309). For redirected blobs this comes from the redirect response, not
+    /// storage's own response headers.
+    pub cache_public: Option<bool>,
 }
 
 /// An exchange failure may be asked again; the caller's own verdict (its credential callback,
@@ -278,7 +284,8 @@ impl Client {
     }
 
     async fn get_authorized_with(&self, http: &reqwest::Client, url: &str, headers: &[(String, String)], mut provider: Option<&dyn TokenProvider>) -> std::result::Result<Answer, GetError> {
-        let (mut url, mut headers, mut challenged, mut until) = (url.to_owned(), headers.to_vec(), false, None::<Instant>);
+        let (mut url, mut headers, mut challenged) = (url.to_owned(), headers.to_vec(), false);
+        let (mut redirected, mut origin_public) = (false, None::<bool>);
         for _ in 0..=self.policy.max_redirects + 1 {
             let mut presented = headers.clone();
             if let Some(provider) = provider {
@@ -298,17 +305,23 @@ impl Client {
                 if let Some(encoding) = answer.header("content-encoding").filter(|e| !e.trim().is_empty() && !e.trim().eq_ignore_ascii_case("identity")) {
                     return Err(GetError::Exchange(Refusal { code: Code::TRANSFER_FAILED, detail: format!("{}: content-encoding {encoding:?} against `accept-encoding: identity`", shown(&url)) }));
                 }
-                answer.until = until;
+                answer.redirected = redirected;
+                answer.cache_public = if redirected {
+                    origin_public
+                } else {
+                    cache_public(answer.response.headers())
+                };
                 return Ok(answer);
             }
             let Some(next) = answer.header("location").and_then(|at| join(&url, at)) else {
                 return Err(GetError::Exchange(Refusal { code: Code::REDIRECT_REFUSED, detail: format!("{}: {status} without a usable Location", shown(&url)) }));
             };
-            let age = max_age(answer.response.headers()).map(|age| Instant::now() + age);
-            until = match (until, age) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            redirected = true;
+            match (origin_public, cache_public(answer.response.headers())) {
+                (_, Some(false)) => origin_public = Some(false),
+                (None, Some(true)) => origin_public = Some(true),
+                _ => {}
+            }
             // Read to its end, so its connection goes back to the pool.
             let _ = answer.said().await;
             if !same_origin(&url, &next) {
@@ -352,7 +365,7 @@ impl Client {
             }
         };
         match sent {
-            Ok(response) => Ok(Answer { url: url.to_owned(), response, until: None }),
+            Ok(response) => Ok(Answer { url: url.to_owned(), response, redirected: false, cache_public: None }),
             Err(error) => {
                 if error.is_connect() || error.is_timeout() {
                     // Answers nothing connects to are asked of the resolver again next time.
@@ -395,11 +408,29 @@ pub fn checked_dns() -> Arc<dyn reqwest::dns::Resolve> {
     Arc::new(LiveChecked)
 }
 
-/// A response's `Cache-Control: max-age`.
-fn max_age(headers: &HeaderMap) -> Option<Duration> {
-    let control = headers.get("cache-control")?.to_str().ok()?;
-    let age = control.split(',').find_map(|d| d.trim().strip_prefix("max-age="))?;
-    age.trim().parse().ok().map(Duration::from_secs)
+/// Whether a response's `Cache-Control` permits shared caching (`public` without `private` or
+/// `no-store`).
+fn cache_public(headers: &HeaderMap) -> Option<bool> {
+    let mut saw_public = false;
+    let mut saw_private = false;
+    for value in headers.get_all("cache-control") {
+        let Ok(control) = value.to_str() else { continue };
+        for directive in control.split(',') {
+            let token = directive.split('=').next().unwrap_or("").trim();
+            if token.eq_ignore_ascii_case("public") {
+                saw_public = true;
+            } else if token.eq_ignore_ascii_case("private") || token.eq_ignore_ascii_case("no-store") {
+                saw_private = true;
+            }
+        }
+    }
+    if saw_private {
+        Some(false)
+    } else if saw_public {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 /// `url` without its query or fragment, as errors and logs show it: a presigned URL's query is its credential.

@@ -544,9 +544,6 @@ mod tests {
         fn locate<'a>(&'a self, _objects: &'a [ObjectRef]) -> Boxed<'a, tensorfs::err::Result<Vec<Location>>> {
             Box::pin(async { Ok(vec![]) })
         }
-        fn public(&self) -> bool {
-            false
-        }
     }
 
     #[test]

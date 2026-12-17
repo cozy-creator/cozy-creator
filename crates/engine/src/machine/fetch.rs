@@ -69,13 +69,10 @@ impl Origin for Url {
                 .map(|_| Location::Url {
                     url: self.0.clone(),
                     headers: vec![],
+                    public: Some(false),
                 })
                 .collect())
         })
-    }
-
-    fn public(&self) -> bool {
-        false
     }
 }
 

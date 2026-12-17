@@ -3,8 +3,8 @@
 use super::{Checkpoint, Client, Download, Open, Selection};
 use crate::failure::{fail, Failure, Kind, Result};
 use crate::format::ObjectRef;
-use crate::lease::StoreLease;
-use std::{future::Future, time::Instant};
+use crate::store::retention::Hold;
+use std::{future::Future, sync::Arc, time::Instant};
 use tokio::sync::watch;
 
 /// A consumer chooses the operation's actual dependencies. Multiple selections
@@ -49,7 +49,7 @@ pub enum LoadPolicy {
 pub struct Ready {
     checkpoint: Checkpoint,
     objects: Vec<ObjectRef>,
-    _lease: StoreLease,
+    _hold: Arc<Hold>,
 }
 
 impl Ready {
@@ -268,7 +268,7 @@ impl Client {
 struct Prepared {
     checkpoint: Checkpoint,
     objects: Vec<ObjectRef>,
-    lease: StoreLease,
+    hold: Arc<Hold>,
     priority: u64,
 }
 
@@ -293,11 +293,11 @@ impl Checkpoint {
             .into_iter()
             .map(|(sha256, length)| ObjectRef { sha256, length })
             .collect();
-        let lease = self.lease_selection(&objects)?;
+        let hold = self.hold_selection(&objects)?;
         Ok(Prepared {
             checkpoint: self.clone(),
             objects,
-            lease,
+            hold,
             priority,
         })
     }
@@ -334,9 +334,6 @@ impl Prepared {
         self.finish()
     }
     fn finish(self) -> Result<Ready> {
-        if !self.lease.is_active() {
-            return fail(Kind::Conflict, "model lease expired before delivery");
-        }
         if let Some(missing) = self.checkpoint.absent(&self.objects)?.first() {
             return fail(
                 Kind::NotFound,
@@ -346,7 +343,7 @@ impl Prepared {
         Ok(Ready {
             checkpoint: self.checkpoint,
             objects: self.objects,
-            _lease: self.lease,
+            _hold: self.hold,
         })
     }
 }
@@ -440,13 +437,17 @@ mod tests {
             f.tokenizer
         );
         assert!(!f.client.store.holds(&ObjectRef::of(&f.weights)));
-        assert!(f
-            .client
-            .store
-            .leases()
-            .is_object_leased(&ObjectRef::of(&f.tokenizer).sha256));
+        let live_holds = || -> usize {
+            std::fs::read_dir(f.client.store.root().join("holds"))
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_str() != Some("gc.lock"))
+                .count()
+        };
+        assert!(f.client.store.is_held(&ObjectRef::of(&f.tokenizer).sha256));
+        assert!(live_holds() >= 1, "Ready must hold a live store Hold");
         drop(ready);
-        assert_eq!(f.client.store.leases().active_count(), 0);
+        assert_eq!(live_holds(), 0, "dropping Ready must release its store Hold");
         let LoadOutcome::Missing { objects, .. } =
             f.client.load(all, LoadPolicy::Offline).await.unwrap()
         else {
@@ -659,7 +660,7 @@ mod tests {
             panic!("expected Ready for valid blob")
         };
         assert!(f.client.store.holds(&x));
-        assert!(f.client.store.leases().is_object_leased(&x.sha256));
+        assert!(f.client.store.is_held(&x.sha256));
 
         // Caller B presents a bad header citing (X.sha256, L + 1) in offline mode.
         let (mut bad_header, _, _) = crate::store::file::tests::fixture();

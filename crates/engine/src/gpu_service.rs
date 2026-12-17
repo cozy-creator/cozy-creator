@@ -3926,11 +3926,11 @@ impl Pool {
     pub(crate) fn hold(&self, plan: &Plan) -> io::Result<Vec<tensorfs::store::Checkpoint>> {
         plan.selections().iter().map(|selected| crate::storage::checkpoint(&self.store, &selected.manifest)).collect()
     }
-    /// Acquire atomic GC [`tensorfs::lease::StoreLease`]s pinning every checkpoint `plan` binds.
-    pub(crate) fn lease_plan(&self, plan: &Plan, owner: &str) -> io::Result<Vec<tensorfs::lease::StoreLease>> {
+    /// Acquire [`tensorfs::store::retention::Hold`]s pinning every checkpoint `plan` binds.
+    pub(crate) fn hold_plan(&self, plan: &Plan) -> io::Result<Vec<Arc<tensorfs::store::retention::Hold>>> {
         plan.selections()
             .iter()
-            .map(|selected| crate::storage::lease_checkpoint(&self.store, &selected.manifest, owner))
+            .map(|selected| crate::storage::hold_checkpoint(&self.store, &selected.manifest))
             .collect()
     }
     /// Every object its calls may read is here, on-demand slots' too: `downloaded`.

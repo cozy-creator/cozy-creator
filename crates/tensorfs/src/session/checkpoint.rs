@@ -256,9 +256,11 @@ impl Checkpoint {
         self.absent(&self.wanted(selection)?)
     }
 
-    pub(super) fn lease_selection(&self, objects: &[ObjectRef]) -> Result<crate::StoreLease> {
-        let digests = std::iter::once(self.id()).chain(objects).map(|o| o.sha256.clone()).collect();
-        Ok(self.data.store.acquire_lease(crate::LeaseScope::Objects(digests), "load", None)?)
+    pub(super) fn hold_selection(&self, objects: &[ObjectRef]) -> Result<std::sync::Arc<crate::store::retention::Hold>> {
+        let mut pinned = Vec::with_capacity(objects.len() + 1);
+        pinned.push(self.id().clone());
+        pinned.extend(objects.iter().cloned());
+        Ok(self.data.store.hold(&pinned)?)
     }
 
     pub(super) fn absent(&self, objects: &[ObjectRef]) -> Result<Vec<ObjectRef>> {

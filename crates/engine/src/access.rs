@@ -26,17 +26,17 @@ use std::{
 use tensorfs::{
     err::{Code, Refusal},
     format::ObjectRef,
-    lease::StoreLease,
-    store::Checkpoint,
+    store::{retention::Hold, Checkpoint},
 };
 
 /// Where `header`, a checkpoint this machine pulled from a Hub (`held_models::Pulled`), comes
-/// from: `source`'s Hub. None for one never pulled (local).
-pub(crate) fn remote(machine: &Machine, source: &hub::Source, header: &ObjectRef) -> io::Result<Option<Remote>> {
-    if hub_pull(machine.store(), header)?.is_none() {
+/// from: `source`'s Hub, under one grant of its commit's `components` (none: all). None for one never pulled (local).
+pub(crate) fn remote(machine: &Machine, source: &hub::Source, header: &ObjectRef, components: &[String]) -> io::Result<Option<Remote>> {
+    let Some(pulled) = hub_pull(machine.store(), header)? else {
         return Ok(None);
-    }
-    origin::remote(machine, source).map(Some).map_err(io::Error::other)
+    };
+    let want = tensorfs::fetch::Wanted::Commit { tree: pulled.tree, components: components.to_vec(), structure: false };
+    origin::remote(machine, source, Some(want)).map(Some).map_err(io::Error::other)
 }
 
 /// The Hub checkpoint `header` is, as this machine pulled it; a view's (its LoRAs composed on a base, `adapter::compose`) is
@@ -347,8 +347,8 @@ pub(crate) struct Fetch {
     kept: Mutex<Vec<tokio::task::JoinHandle<tensorfs::err::Result<tensorfs::fetch::Landed>>>>,
     /// Its checkpoints, open until it ends: the store keeps their bytes.
     held: Mutex<Vec<Checkpoint>>,
-    /// Atomic GC leases pinning active/in-flight run checkpoints and components until `Fetch::end`.
-    leases: Mutex<Vec<StoreLease>>,
+    /// Store holds pinning active/in-flight run checkpoints and components until `Fetch::end`.
+    holds: Mutex<Vec<Arc<Hold>>>,
     /// What fetched for this call before it started: ended with it.
     replaced: Mutex<Option<Arc<Fetch>>>,
     /// Each wanted checkpoint not all here when it was wanted.
@@ -405,7 +405,7 @@ impl Fetch {
             stop: Stop::default(),
             kept: Mutex::default(),
             held: Mutex::default(),
-            leases: Mutex::default(),
+            holds: Mutex::default(),
             replaced: Mutex::default(),
             arriving: Mutex::default(),
             hinted: Mutex::default(),
@@ -427,29 +427,28 @@ impl Fetch {
     }
 
     /// Where the absent objects of `header` come from.
-    fn source(&self, header: &ObjectRef) -> io::Result<Option<Remote>> {
+    fn source(&self, header: &ObjectRef, components: &[String]) -> io::Result<Option<Remote>> {
         let Some(hub) = &self.hub else {
             return Ok(None);
         };
-        remote(&self.machine, hub, header)
+        remote(&self.machine, hub, header, components)
     }
 
     /// `checkpoints` held until it ends, as its own: a run's models from their resolution on, before it wants any (tfs-302).
     pub(crate) fn hold(&self, checkpoints: Vec<Checkpoint>) {
-        let owner = format!("run_fetch:{}", self.order);
-        let new_leases: Vec<StoreLease> = checkpoints
+        let new_holds: Vec<Arc<Hold>> = checkpoints
             .iter()
-            .filter_map(|ck| storage::lease_checkpoint(self.store(), &ck.id().sha256, &owner).ok())
+            .filter_map(|ck| storage::hold_checkpoint(self.store(), &ck.id().sha256).ok())
             .collect();
         self.held.lock().unwrap().extend(checkpoints);
-        self.leases.lock().unwrap().extend(new_leases);
+        self.holds.lock().unwrap().extend(new_holds);
     }
 
-    /// Attach existing atomic GC `StoreLease`s (e.g. from `Prepared` or `ModelNeed`) so they stay
+    /// Attach existing store [`Hold`]s (e.g. from `Prepared` or `ModelNeed`) so they stay
     /// pinned continuously until this fetch ends.
-    pub(crate) fn hold_leases(&self, leases: Vec<StoreLease>) {
-        if !leases.is_empty() {
-            self.leases.lock().unwrap().extend(leases);
+    pub(crate) fn hold_pins(&self, holds: Vec<Arc<Hold>>) {
+        if !holds.is_empty() {
+            self.holds.lock().unwrap().extend(holds);
         }
     }
 
@@ -670,7 +669,7 @@ impl Fetch {
         }
         for (header, components) in selected {
             let checkpoint = checkpoint(self.store(), header)?;
-            if let Some(remote) = self.source(checkpoint.id())? {
+            if let Some(remote) = self.source(checkpoint.id(), components)? {
                 let objects = storage::chunks(&checkpoint, components);
                 kept.push(self.machine.want(&remote, objects, priority::BEHIND).map_err(failed)?);
             }
@@ -698,7 +697,7 @@ impl Fetch {
             let (mut parts, mut held) = (vec![], vec![]);
             for (header, components) in set {
                 let checkpoint = checkpoint(self.store(), header)?;
-                match self.source(checkpoint.id())? {
+                match self.source(checkpoint.id(), components)? {
                     Some(remote) => {
                         let (model, release) = hub_pull(self.store(), checkpoint.id())?.map_or_else(|| (header.clone(), String::new()), |p| (p.model, p.release));
                         let each: Vec<Vec<String>> = match components.is_empty() {
@@ -743,13 +742,12 @@ impl Fetch {
                     // What of its needs is here already, each object once.
                     let whole: u64 = (parts.iter().flat_map(|part| &part.objects)).filter(|o| all.insert(o.sha256.clone())).map(|o| o.length).sum();
                     lined.account = Account { has: whole.saturating_sub(absent), needs: absent, extras: 0 };
-                    let owner = format!("run_needed:{}", self.order);
-                    let new_leases: Vec<StoreLease> = held
+                    let new_holds: Vec<Arc<Hold>> = held
                         .iter()
-                        .filter_map(|ck| storage::lease_checkpoint(self.store(), &ck.id().sha256, &owner).ok())
+                        .filter_map(|ck| storage::hold_checkpoint(self.store(), &ck.id().sha256).ok())
                         .collect();
                     self.held.lock().unwrap().extend(held);
-                    self.leases.lock().unwrap().extend(new_leases);
+                    self.holds.lock().unwrap().extend(new_holds);
                     for mut part in parts {
                         part.rank = rank;
                         lined.wants.push((sure(absent, rank), part));
@@ -1009,7 +1007,7 @@ impl Fetch {
             want.abort();
         }
         self.held.lock().unwrap().clear();
-        self.leases.lock().unwrap().clear();
+        self.holds.lock().unwrap().clear();
         if let Some(replaced) = self.replaced.lock().unwrap().take() {
             replaced.end();
         }
@@ -1163,9 +1161,6 @@ mod tests {
     impl Origin for DummyOrigin {
         fn locate<'a>(&'a self, _objects: &'a [ObjectRef]) -> Boxed<'a, tensorfs::err::Result<Vec<Location>>> {
             Box::pin(async { Ok(vec![]) })
-        }
-        fn public(&self) -> bool {
-            false
         }
     }
 

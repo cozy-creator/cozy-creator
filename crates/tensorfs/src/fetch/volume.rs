@@ -299,10 +299,6 @@ impl Origin for VolumeOrigin {
     fn locate<'a>(&'a self, objects: &'a [ObjectRef]) -> Boxed<'a, Result<Vec<Location>>> {
         Box::pin(async move { Ok(objects.iter().map(|object| Location::File(self.blob(object))).collect()) })
     }
-
-    fn public(&self) -> bool {
-        false
-    }
 }
 
 /// A held object's bytes, or why not as an I/O error.
