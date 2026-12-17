@@ -31,7 +31,8 @@ mod records;
 pub mod retention;
 
 pub use checkpoint::{
-    component_weights_fingerprint, wanted, wanted_exact, Checkpoint, ObjectFetcher, ResidencyPolicy,
+    component_weights_fingerprint, wanted, wanted_components, wanted_exact, Checkpoint,
+    ObjectFetcher, ResidencyPolicy,
 };
 pub(crate) use records::is_name;
 
