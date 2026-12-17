@@ -154,7 +154,7 @@ pub struct Software {
 #[serde(default)]
 pub struct WorkerAuthorizedKeys {
     pub worker_id: String,
-    /// Ed25519 public keys, unpadded base64url.
+    /// FIPS 204 `ML-DSA-65` public keys, unpadded base64url.
     #[serde(deserialize_with = "null_is_empty")]
     pub authorized_keys: Vec<String>,
     pub lease_seconds: i64,
@@ -932,7 +932,7 @@ pub struct RentalRequest {
     pub accelerator_count: Option<i64>,
     /// SHA-256 of the media token, 64 lowercase hex.
     pub media_token_sha256: String,
-    /// The rental's Ed25519 public key, unpadded base64url.
+    /// The rental's FIPS 204 `ML-DSA-65` public key, unpadded base64url.
     pub creator_public_key: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container_disk_gb: Option<i64>,
