@@ -5869,8 +5869,10 @@ impl StrassenKernelOps {
                 };
             }
             if rc == 0 {
+                crate::v1::telemetry::inc_attn_cudnn9();
                 return Ok(());
             }
+            crate::v1::telemetry::inc_attn_cudnn9_fallback_fa2();
             static WARN_CUDNN_SDPA_FALLBACK: Once = Once::new();
             WARN_CUDNN_SDPA_FALLBACK.call_once(|| {
                 tracing::warn!(
@@ -6060,6 +6062,7 @@ impl StrassenKernelOps {
             };
         }
         if rc == 0 {
+            crate::v1::telemetry::inc_attn_cudnn9_causal();
             return Ok(());
         }
         if rc == 801 {
@@ -6687,7 +6690,9 @@ impl StrassenKernelOps {
                 scale,
                 stream.raw(),
             )
-        })
+        })?;
+        crate::v1::telemetry::inc_attn_fa2_mma();
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6732,7 +6737,9 @@ impl StrassenKernelOps {
                 scale,
                 stream.raw(),
             )
-        })
+        })?;
+        crate::v1::telemetry::inc_attn_fa2_scalar();
+        Ok(())
     }
 
     /// Quantize BF16 activations `[m, k]` via ConvRot-256 Hadamard into INT8 `q` + per-row f32 `scales`.
@@ -9538,7 +9545,29 @@ impl StrassenKernelOps {
         // SAFETY: Caller supplies valid BF16 Q/K/V/O and workspace buffers matching sizes & strides.
         check_cu("strassen_attn_fwd", unsafe {
             func(&desc, workspace as *mut c_void, workspace_bytes, stream.raw())
-        })
+        })?;
+        match mode {
+            crate::kernels::abi::StrassenAttnDesc::MODE_INT8_DENSE => {
+                crate::v1::telemetry::inc_attn_int8_dense();
+            }
+            crate::kernels::abi::StrassenAttnDesc::MODE_SAGE2_FP8 => {
+                crate::v1::telemetry::inc_attn_sage2_fp8();
+            }
+            crate::kernels::abi::StrassenAttnDesc::MODE_FP8_DENSE => {
+                crate::v1::telemetry::inc_attn_fp8_dense();
+            }
+            crate::kernels::abi::StrassenAttnDesc::MODE_SOL_INT8 => {
+                crate::v1::telemetry::inc_attn_sol_int8();
+            }
+            crate::kernels::abi::StrassenAttnDesc::MODE_SOL_WGMMA => {
+                crate::v1::telemetry::inc_attn_sol_wgmma();
+            }
+            crate::kernels::abi::StrassenAttnDesc::MODE_SOL_FP8 => {
+                crate::v1::telemetry::inc_attn_sol_fp8();
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Compute deterministic scratch workspace bytes for `strassen_attn_{int8_dense,sol}_bf16`.
@@ -9636,7 +9665,9 @@ impl StrassenKernelOps {
                 next_ptr,
                 stream.raw(),
             )
-        })
+        })?;
+        crate::v1::telemetry::inc_attn_int8_dense();
+        Ok(())
     }
 
     /// Execute Category B Sol block-sparse (64x64 exact FP32 threshold + fused approx K_c/V_m) attention.
@@ -9704,7 +9735,9 @@ impl StrassenKernelOps {
                 next_ptr,
                 stream.raw(),
             )
-        })
+        })?;
+        crate::v1::telemetry::inc_attn_sol_int8();
+        Ok(())
     }
 
     /// Optional `cozy::attn4` INT4 QK^T attention (`sm_80`/`sm_86`/`sm_89`).
@@ -9772,7 +9805,9 @@ impl StrassenKernelOps {
                 out_strides.as_ptr(),
                 stream.raw(),
             )
-        })
+        })?;
+        crate::v1::telemetry::inc_attn_attn4();
+        Ok(())
     }
 }
 
@@ -13739,6 +13774,9 @@ impl StrassenKernelOps {
             )
         };
         let executed = rc == 0;
+        if executed {
+            crate::v1::telemetry::inc_attn_cudnn9_gqa();
+        }
         if !capturing {
             let entry_bytes = std::mem::size_of::<CudnnGqaSdpaPlanKey>() + 64;
             let mut cache = cudnn_sdpa_ex_plan_cache()

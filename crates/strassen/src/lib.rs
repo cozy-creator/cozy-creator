@@ -25,7 +25,7 @@
 mod v1;
 
 pub mod scheduler;
-pub use v1::{adapter, ctx, custom_kernel, engine, graph, model, nn, tensor, weights};
+pub use v1::{adapter, ctx, custom_kernel, engine, graph, model, nn, telemetry, tensor, weights};
 
 pub use crate::ctx::StepCtx;
 pub use crate::custom_kernel::{

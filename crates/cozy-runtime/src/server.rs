@@ -24,7 +24,7 @@ pub use executor_api::{
 };
 use executor_api::{
     Answer, CheckpointItem, Command, Event, Frame, Hello, Kind, Level, LoadFacts, Metrics, Outcome,
-    Output, RESULT_DOCUMENT, ResidencyTier, ResidentModel, ResultRef, SEALED_ENV_NAMES,
+    Output, RESULT_DOCUMENT, Residency, ResidencyTier, ResidentModel, ResultRef, SEALED_ENV_NAMES,
 };
 use platform::ipc::{LocalListener, LocalStream};
 use platform::process::{Birth, Exact};
@@ -2106,6 +2106,7 @@ pub struct ExecutorSession {
     prepared: BTreeMap<String, PreparedCall>,
     prepared_apps: BTreeMap<String, PreparedModelAppCall>,
     prepared_quantize: BTreeMap<String, PreparedQuantize>,
+    requested_attention_pins: BTreeMap<String, String>,
     app_registry: AppRegistry,
     wasm_plugin: Option<Arc<CompiledWasmPlugin>>,
     wasm_constructions: BTreeSet<String>,
@@ -2313,6 +2314,7 @@ impl ExecutorSession {
             prepared: BTreeMap::new(),
             prepared_apps: BTreeMap::new(),
             prepared_quantize: BTreeMap::new(),
+            requested_attention_pins: BTreeMap::new(),
             app_registry: AppRegistry::default_builtin(),
             wasm_plugin: None,
             wasm_constructions: BTreeSet::new(),
@@ -3891,6 +3893,11 @@ impl ExecutorSession {
             return frame;
         }
         Self::apply_attention_kernel_pin(&mut prep.payload.0, &prep.attention_kernel);
+        let pin_trimmed = prep.attention_kernel.trim();
+        if !pin_trimmed.is_empty() && !prep.request_id.is_empty() {
+            self.requested_attention_pins
+                .insert(prep.request_id.clone(), pin_trimmed.to_owned());
+        }
         if self.wasm_plugin.is_some() {
             if !self.wasm_constructions.contains(&prep.construction) {
                 return refusal(
@@ -5795,6 +5802,7 @@ impl ExecutorSession {
     fn on_cancel_cleanup(&mut self, request_id: &str) {
         self.prepared.remove(request_id);
         self.prepared_apps.remove(request_id);
+        self.requested_attention_pins.remove(request_id);
         self.prepared_quantize.remove(request_id);
         self.wasm_prepared.remove(request_id);
         self.preview_deadlines.remove(request_id);
@@ -6825,8 +6833,53 @@ impl ExecutorSession {
         writer: &mut W,
     ) -> io::Result<Frame> {
         let request_id = invoke.request_id.clone();
-        let res = self.on_invoke_inner(invoke, writer);
+        let construction = invoke.construction.clone();
+        let entrypoint = invoke.entrypoint.clone();
+        let prepared_pin = self
+            .requested_attention_pins
+            .remove(&request_id)
+            .unwrap_or_default();
+        let requested_pin = if !invoke.attention_kernel.trim().is_empty() {
+            invoke.attention_kernel.trim().to_owned()
+        } else {
+            prepared_pin
+        };
+        let dispatch_before = strassen::telemetry::snapshot();
+        #[cfg(feature = "cuda")]
+        let varena_before = snapshot_varena_device_stats(&self.devices);
+        let t_obs = Instant::now();
+
+        let mut res = self.on_invoke_inner(invoke, writer);
         self.preview_deadlines.remove(&request_id);
+
+        if let Ok(ref mut frame) = res {
+            let dispatch_delta = strassen::telemetry::snapshot().saturating_sub(dispatch_before);
+            #[cfg(feature = "cuda")]
+            let varena_after = snapshot_varena_device_stats(&self.devices);
+            #[cfg(not(feature = "cuda"))]
+            let varena_before: Vec<(i32, VarenaStatSnap)> = Vec::new();
+            #[cfg(not(feature = "cuda"))]
+            let varena_after: Vec<(i32, VarenaStatSnap)> = Vec::new();
+            let primary_gpu = first_device_ordinal(&self.devices);
+            let family_label = self
+                .constructions
+                .get(&construction)
+                .map(|c| c.family().as_str())
+                .unwrap_or("strassen");
+            attach_invoke_telemetry(
+                frame,
+                &request_id,
+                family_label,
+                &entrypoint,
+                &requested_pin,
+                primary_gpu,
+                self.config.target_arch,
+                &dispatch_delta,
+                &varena_before,
+                &varena_after,
+                t_obs.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
         res
     }
 
@@ -9072,6 +9125,319 @@ fn finalize_spool_result(
             }),
             ..Frame::default()
         },
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+struct VarenaStatSnap {
+    fills: u64,
+    filled_bytes: u64,
+    hits: u64,
+    evictions: u64,
+    reclaimed_bytes: u64,
+    resident_bytes: usize,
+    reserved_bytes: usize,
+    event_waits: u64,
+    context_joins: u64,
+}
+
+fn first_device_ordinal(devices: &str) -> Option<i32> {
+    devices
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .find_map(|tok| tok.strip_prefix("cuda:").unwrap_or(tok).parse::<i32>().ok())
+}
+
+#[cfg(feature = "cuda")]
+fn snapshot_varena_device_stats(devices: &str) -> Vec<(i32, VarenaStatSnap)> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for tok in devices.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Ok(dev) = tok.strip_prefix("cuda:").unwrap_or(tok).parse::<i32>() else {
+            continue;
+        };
+        if !seen.insert(dev) {
+            continue;
+        }
+        if let Ok(Some(st)) = varena::device_stats(dev) {
+            out.push((
+                dev,
+                VarenaStatSnap {
+                    fills: st.fills,
+                    filled_bytes: st.filled_bytes,
+                    hits: st.hits,
+                    evictions: st.evictions,
+                    reclaimed_bytes: st.reclaimed_bytes,
+                    resident_bytes: st.resident_bytes,
+                    reserved_bytes: st.reserved_bytes,
+                    event_waits: st.event_waits,
+                    context_joins: st.context_joins,
+                },
+            ));
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_invoke_telemetry(
+    frame: &mut Frame,
+    request_id: &str,
+    family: &str,
+    entrypoint: &str,
+    requested_pin: &str,
+    primary_gpu: Option<i32>,
+    arch: SmArch,
+    delta: &strassen::telemetry::DispatchSnapshot,
+    varena_before: &[(i32, VarenaStatSnap)],
+    varena_after: &[(i32, VarenaStatSnap)],
+    elapsed_ms: f64,
+) {
+    let attn_counts = delta.attention_counts();
+    let gemm_counts = delta.gemm_counts();
+    if !requested_pin.is_empty() && delta.pin_was_applied(requested_pin) {
+        frame.attention_applied = true;
+    }
+
+    let mut obs: Vec<Value> = Vec::new();
+    for &(name, calls) in &attn_counts {
+        obs.push(json!({
+            "name": "attention.selected",
+            "value": name,
+            "fields": {
+                "component": family,
+                "served": name,
+                "calls": calls,
+            }
+        }));
+    }
+    if delta.attn_cudnn9_fallback_fa2 > 0 {
+        obs.push(json!({
+            "name": "attention.fallback",
+            "value": "fa2-mma",
+            "fields": {
+                "component": family,
+                "wanted": "cudnn9",
+                "served": "fa2-mma",
+                "reason": "cudnn9_declined_shape",
+                "calls": delta.attn_cudnn9_fallback_fa2,
+            }
+        }));
+    }
+    if delta.attn_policy_fallbacks > 0 {
+        obs.push(json!({
+            "name": "attention.fallback",
+            "value": "dense",
+            "fields": {
+                "component": family,
+                "reason": "backend_unavailable",
+                "calls": delta.attn_policy_fallbacks,
+            }
+        }));
+    }
+    if delta.attn_exact_layer_overrides > 0 {
+        obs.push(json!({
+            "name": "attention.exact_layer",
+            "value": delta.attn_exact_layer_overrides,
+            "fields": { "component": family }
+        }));
+    }
+    if delta.attn_prefix_exact_calls > 0 {
+        obs.push(json!({
+            "name": "attention.prefix_exact",
+            "value": delta.attn_prefix_exact_calls,
+            "fields": { "component": family }
+        }));
+    }
+    for &(name, calls) in &gemm_counts {
+        obs.push(json!({
+            "name": "gemm.selected",
+            "value": name,
+            "fields": {
+                "component": family,
+                "format": name,
+                "served": name,
+                "calls": calls,
+            }
+        }));
+    }
+
+    let total_graphs = delta.graph_warmups
+        + delta.graph_captures
+        + delta.graph_replays
+        + delta.graph_eager_runs;
+    if total_graphs > 0 || delta.graph_invalidations > 0 || delta.graph_capture_fallbacks > 0 {
+        obs.push(json!({
+            "name": "kernel.step_graph",
+            "value": format!(
+                "warmups={} captures={} replays={} eager={} inv={} fallbacks={}",
+                delta.graph_warmups,
+                delta.graph_captures,
+                delta.graph_replays,
+                delta.graph_eager_runs,
+                delta.graph_invalidations,
+                delta.graph_capture_fallbacks,
+            ),
+            "fields": {
+                "component": family,
+                "warmups": delta.graph_warmups,
+                "captures": delta.graph_captures,
+                "replays": delta.graph_replays,
+                "eager": delta.graph_eager_runs,
+                "invalidations": delta.graph_invalidations,
+                "capture_fallbacks": delta.graph_capture_fallbacks,
+            }
+        }));
+    }
+
+    let mut varena_summary = String::new();
+    let mut residency_notes = serde_json::Map::new();
+    for &(dev, after) in varena_after {
+        let before = varena_before
+            .iter()
+            .find(|(d, _)| *d == dev)
+            .map(|(_, s)| *s)
+            .unwrap_or_default();
+        let d_fills = after.fills.saturating_sub(before.fills);
+        let d_filled_bytes = after.filled_bytes.saturating_sub(before.filled_bytes);
+        let d_hits = after.hits.saturating_sub(before.hits);
+        let d_evictions = after.evictions.saturating_sub(before.evictions);
+        let d_reclaimed = after.reclaimed_bytes.saturating_sub(before.reclaimed_bytes);
+        let d_waits = after.event_waits.saturating_sub(before.event_waits);
+        let d_joins = after.context_joins.saturating_sub(before.context_joins);
+        let text = format!(
+            "gpu={dev} fills={d_fills} filled_mib={:.1} hits={d_hits} evictions={d_evictions} reclaimed_mib={:.1} resident_mib={:.1} reserved_mib={:.1} waits={d_waits} joins={d_joins}",
+            d_filled_bytes as f64 / (1024.0 * 1024.0),
+            d_reclaimed as f64 / (1024.0 * 1024.0),
+            after.resident_bytes as f64 / (1024.0 * 1024.0),
+            after.reserved_bytes as f64 / (1024.0 * 1024.0),
+        );
+        if !varena_summary.is_empty() {
+            varena_summary.push_str("; ");
+        }
+        varena_summary.push_str(&text);
+        obs.push(json!({
+            "name": "kernel.varena",
+            "value": text,
+            "fields": {
+                "component": family,
+                "gpu": dev,
+                "fills": d_fills,
+                "filled_bytes": d_filled_bytes,
+                "hits": d_hits,
+                "evictions": d_evictions,
+                "reclaimed_bytes": d_reclaimed,
+                "resident_bytes": after.resident_bytes,
+                "reserved_bytes": after.reserved_bytes,
+                "event_waits": d_waits,
+                "context_joins": d_joins,
+            }
+        }));
+        residency_notes.insert(
+            format!("varena_gpu_{dev}"),
+            json!({
+                "fills": d_fills,
+                "filled_bytes": d_filled_bytes,
+                "hits": d_hits,
+                "evictions": d_evictions,
+                "reclaimed_bytes": d_reclaimed,
+                "resident_bytes": after.resident_bytes,
+                "reserved_bytes": after.reserved_bytes,
+                "event_waits": d_waits,
+                "context_joins": d_joins,
+            }),
+        );
+    }
+
+    if !obs.is_empty() {
+        frame.observations = Value::Array(obs);
+    }
+
+    if !attn_counts.is_empty() || !requested_pin.is_empty() {
+        let mut kernels: Vec<Value> = attn_counts
+            .iter()
+            .map(|&(name, calls)| {
+                json!({
+                    "kernel": name,
+                    "state": "served",
+                    "served": true,
+                    "detail": format!("{calls} calls"),
+                })
+            })
+            .collect();
+        if delta.attn_cudnn9_fallback_fa2 > 0 {
+            kernels.push(json!({
+                "kernel": "cudnn9->fa2-fallback",
+                "state": "fallback",
+                "served": false,
+                "detail": format!("{} calls", delta.attn_cudnn9_fallback_fa2),
+            }));
+        }
+        frame.execution = json!({
+            "gpus": [{
+                "gpu": primary_gpu.unwrap_or(0),
+                "arch": format!("sm_{}", arch.sm_code()),
+                "attention": {
+                    "requested": requested_pin,
+                    "kernels": kernels,
+                }
+            }]
+        });
+    }
+
+    if total_graphs > 0 || !residency_notes.is_empty() {
+        let mut graphs = BTreeMap::new();
+        if total_graphs > 0 {
+            let mut m = serde_json::Map::new();
+            m.insert("warmups".into(), json!(delta.graph_warmups));
+            m.insert("captures".into(), json!(delta.graph_captures));
+            m.insert("replays".into(), json!(delta.graph_replays));
+            m.insert("eager_runs".into(), json!(delta.graph_eager_runs));
+            m.insert("invalidations".into(), json!(delta.graph_invalidations));
+            m.insert("capture_fallbacks".into(), json!(delta.graph_capture_fallbacks));
+            graphs.insert(family.to_owned(), m);
+        }
+        frame.residency = Some(Residency {
+            notes: residency_notes,
+            graphs,
+            other: serde_json::Map::new(),
+        });
+    }
+
+    if !attn_counts.is_empty() || !gemm_counts.is_empty() || !varena_summary.is_empty() {
+        let attn_str = attn_counts
+            .iter()
+            .map(|(k, c)| format!("{k}:{c}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let gemm_str = gemm_counts
+            .iter()
+            .map(|(k, c)| format!("{k}:{c}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        tracing::info!(
+            request_id,
+            family,
+            entrypoint,
+            elapsed_ms = format_args!("{elapsed_ms:.1}"),
+            requested_pin,
+            attention_applied = frame.attention_applied,
+            attn = %attn_str,
+            cudnn_fallbacks = delta.attn_cudnn9_fallback_fa2,
+            exact_overrides = delta.attn_exact_layer_overrides,
+            prefix_exact = delta.attn_prefix_exact_calls,
+            gemm = %gemm_str,
+            graph_warmups = delta.graph_warmups,
+            graph_captures = delta.graph_captures,
+            graph_replays = delta.graph_replays,
+            graph_eager = delta.graph_eager_runs,
+            graph_inv = delta.graph_invalidations,
+            graph_fb = delta.graph_capture_fallbacks,
+            varena = %varena_summary,
+            "invoke dispatch telemetry"
+        );
     }
 }
 

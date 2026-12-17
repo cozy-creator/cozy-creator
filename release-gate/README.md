@@ -52,6 +52,7 @@ A suite is `suites/<name>/`: `cells.sh` (sourced in gate.sh: `cell`, `pkg`, `pro
 
 ## A gate
 
+0. **Upstream kernel pin audit (Owner decision 2026-12-17):** Run `scripts/check-upstream-kernels.sh [--strict]` before cutting or qualifying an RC branch so every pinned upstream CUDA dependency (`comfy-kitchen`, `CUTLASS`, `FlashAttention`, `SageAttention`, `Nunchaku`, `llama.cpp`) is verified current (or any intentional lag is explicitly documented).
 1. Validates unified Rust candidates (`cozy` engine tag/binary + optional `strassen` sidecar bundle/tag via `wheels.sh` & `tag_built`) at $0 (`-f rent=false` or `gate.sh --preflight`).
 2. Rents one fresh machine of the SKU and updates it with `--engine` (`cozy`) and `--strassen` (`strassen-v*` / `strassen-rc-*` / `strassen-rc-dev` / bundle), plus optional `--models` (held private releases).
 3. Runs each cell once, with new prompts and seeds, its weights downloaded first. A slow run goes on; a hung one stops
