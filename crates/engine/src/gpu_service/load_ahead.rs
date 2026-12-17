@@ -297,8 +297,8 @@ impl Pool {
             .sessions
             .lock()
             .unwrap()
-            .values()
-            .find(|session| session.executor.birth.pid == pid && session.start == start)
+            .get(&session_key(&item.predicted.plan.executor, start))
+            .filter(|session| session.executor.birth.pid == pid)
             .map(built);
         if idle == Some(false) {
             return None;
@@ -784,7 +784,8 @@ impl Pool {
         let mut short = None;
         let mut gpu = fit(Level::Gpu, &mut short);
         let freed = |start: &usize| self.free(&(*start..*start + degree));
-        if let Some(was) = item.state.lock().unwrap().gpu_short.filter(|_| self.in_ram(item)) {
+        let gpu_short = item.state.lock().unwrap().gpu_short;
+        if let Some(was) = gpu_short.filter(|_| self.in_ram(item)) {
             gpu.retain(|start| freed(start).is_some_and(|free| free > was));
             if gpu.is_empty() {
                 short.get_or_insert_with(|| format!("built, its GPU load waits for more than the {} it had free", gib(was)));
@@ -1048,7 +1049,10 @@ impl Pool {
             .flatten()
             .filter_map(|member| member.plan.as_ref().map(|plan| plan.construction.clone()))
             .collect();
-        let plan_node_daemon_pid = plan.executor_binary.as_deref().and_then(|key| {
+        let daemon_key =
+            node_daemon_strassen_binary(item.predicted.held.record.native_executor.as_ref())
+                .or_else(|| plan.executor_binary.clone());
+        let plan_node_daemon_pid = daemon_key.as_deref().and_then(|key| {
             let entry = self.node_daemons.lock().unwrap().get(key).cloned()?;
             let state = entry.state.lock().unwrap();
             match state.as_ref() {
@@ -1102,11 +1106,16 @@ impl Pool {
             .filter(|session| session.degree != 0 && session.lane().any(|d| lane.contains(&d)))
             .map(|session| {
                 let mut constructions: BTreeSet<String> = session.loaded.keys().cloned().collect();
-                for (key, entry) in levels.iter() {
-                    if entry.owner == session.executor.birth {
-                        let (construction, start) = parse_session_key(key);
-                        if start == session.start && !construction.starts_with(SIDECAR_LLM_PREFIX) {
-                            constructions.insert(construction.to_owned());
+                if !session.executor.is_lane_attached() {
+                    let session_width = (session.degree as usize).max(1);
+                    for (key, entry) in levels.iter() {
+                        if entry.owner == session.executor.birth && entry.width == session_width {
+                            let (construction, start) = parse_session_key(key);
+                            if start == session.start
+                                && !construction.starts_with(SIDECAR_LLM_PREFIX)
+                            {
+                                constructions.insert(construction.to_owned());
+                            }
                         }
                     }
                 }
