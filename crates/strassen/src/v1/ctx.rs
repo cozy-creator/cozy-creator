@@ -33,6 +33,80 @@ pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 /// Default initial scratch slab capacity (64 MiB logical reservation).
 pub const DEFAULT_SCRATCH_CAPACITY_BYTES: usize = 64 * 1024 * 1024;
 
+/// Minimum CUDA VMM physical page granularity (2 MiB) used to align scratch arena growth.
+pub const SCRATCH_VMM_GRANULARITY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Alignment quantum (32 MiB, an exact multiple of 2 MiB VMM granularity and 256B `SCRATCH_ALIGN`)
+/// for large (`>= 32 MiB`) scratch arena growth.
+pub const SCRATCH_GROWTH_QUANTUM_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum linear headroom cushion (256 MiB) added when growing large scratch arenas, preventing
+/// power-of-two doubling cliffs (`4.1 GiB -> 8 GiB`, `8.1 GiB -> 16 GiB`).
+pub const SCRATCH_GROWTH_MAX_CUSHION_BYTES: usize = 256 * 1024 * 1024;
+
+/// Compute the next [`ScratchArena`] capacity for `required_bytes` using VMM-granularity alignment
+/// and a bounded linear cushion (`+12.5%`, capped at `256 MiB`) instead of power-of-two doubling:
+/// - `< 2 MiB`: small power-of-two aligned to 256B so lightweight CPU/audio arenas stay compact.
+/// - `2 MiB .. 32 MiB`: `required + max(12.5%, 2 MiB)` aligned up to 2 MiB VMM granularity.
+/// - `>= 32 MiB`: `required + min(12.5%, 256 MiB)` aligned up to 32 MiB (`4.1 GiB -> 4.375 GiB`,
+///   `8.1 GiB -> 8.375 GiB`, never doubling to `8 GiB` / `16 GiB`).
+#[inline]
+pub const fn next_scratch_capacity_bytes(required_bytes: usize) -> usize {
+    if required_bytes == 0 {
+        return 0;
+    }
+    if required_bytes < SCRATCH_VMM_GRANULARITY_BYTES {
+        return match required_bytes.checked_next_power_of_two() {
+            Some(v) => match checked_align_up_256(v) {
+                Some(a) => a,
+                None => match checked_align_up_256(required_bytes) {
+                    Some(a) => a,
+                    None => required_bytes,
+                },
+            },
+            None => match checked_align_up_256(required_bytes) {
+                Some(a) => a,
+                None => required_bytes,
+            },
+        };
+    }
+    let raw_cushion = required_bytes / 8;
+    let (quantum, cushion) = if required_bytes < SCRATCH_GROWTH_QUANTUM_BYTES {
+        let c = if raw_cushion < SCRATCH_VMM_GRANULARITY_BYTES {
+            SCRATCH_VMM_GRANULARITY_BYTES
+        } else {
+            raw_cushion
+        };
+        (SCRATCH_VMM_GRANULARITY_BYTES, c)
+    } else {
+        let c = if raw_cushion > SCRATCH_GROWTH_MAX_CUSHION_BYTES {
+            SCRATCH_GROWTH_MAX_CUSHION_BYTES
+        } else {
+            raw_cushion
+        };
+        (SCRATCH_GROWTH_QUANTUM_BYTES, c)
+    };
+    let Some(with_cushion) = required_bytes.checked_add(cushion) else {
+        return match checked_align_up_256(required_bytes) {
+            Some(a) => a,
+            None => required_bytes,
+        };
+    };
+    let rem = with_cushion % quantum;
+    let aligned = if rem == 0 {
+        Some(with_cushion)
+    } else {
+        with_cushion.checked_add(quantum - rem)
+    };
+    match aligned {
+        Some(v) => v,
+        None => match checked_align_up_256(required_bytes) {
+            Some(a) => a,
+            None => required_bytes,
+        },
+    }
+}
+
 static NEXT_ARENA_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Checked round-up of `bytes` to the next multiple of [`SCRATCH_ALIGN`] (256 bytes).
@@ -195,10 +269,7 @@ impl ScratchArena {
                     self.inner.arena_id, st.capacity_bytes
                 )));
             }
-            let grown = end
-                .checked_next_power_of_two()
-                .and_then(checked_align_up_256)
-                .unwrap_or(end);
+            let grown = next_scratch_capacity_bytes(end);
             ensure_backing(self.inner.arena_id, offset, grown)?;
             grown
         } else {
@@ -1857,5 +1928,56 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == "vmm_pin" && e.label.as_deref() == Some("block_0"))
         );
+    }
+
+    #[test]
+    fn scratch_growth_uses_vmm_granularity_linear_cushion_not_power_of_two_doubling() {
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * 1024 * 1024;
+
+        // 4.1 GiB -> 4.375 GiB (4480 MiB), strictly within [4.2 GiB, 4.4 GiB] — NEVER 8 GiB!
+        let req_4_1 = (41 * GIB) / 10;
+        let cap_4_1 = next_scratch_capacity_bytes(req_4_1);
+        assert_eq!(cap_4_1, 4480 * MIB);
+        assert_eq!(cap_4_1 % SCRATCH_GROWTH_QUANTUM_BYTES, 0);
+        assert_eq!(cap_4_1 % SCRATCH_VMM_GRANULARITY_BYTES, 0);
+        assert_eq!(cap_4_1 % SCRATCH_ALIGN, 0);
+        assert!(cap_4_1 >= req_4_1);
+        assert!(cap_4_1 >= (42 * GIB) / 10 && cap_4_1 <= (44 * GIB) / 10);
+        assert!(cap_4_1 < 5 * GIB);
+
+        // 8.1 GiB -> 8.375 GiB (8576 MiB), strictly within [8.2 GiB, 8.4 GiB] — NEVER 16 GiB!
+        let req_8_1 = (81 * GIB) / 10;
+        let cap_8_1 = next_scratch_capacity_bytes(req_8_1);
+        assert_eq!(cap_8_1, 8576 * MIB);
+        assert_eq!(cap_8_1 % SCRATCH_GROWTH_QUANTUM_BYTES, 0);
+        assert_eq!(cap_8_1 % SCRATCH_VMM_GRANULARITY_BYTES, 0);
+        assert_eq!(cap_8_1 % SCRATCH_ALIGN, 0);
+        assert!(cap_8_1 >= req_8_1);
+        assert!(cap_8_1 >= (82 * GIB) / 10 && cap_8_1 <= (84 * GIB) / 10);
+        assert!(cap_8_1 < 9 * GIB);
+
+        // Boundary just over 4 GiB / 8 GiB saves ~3.7 GiB / ~7.7 GiB vs power-of-two doubling.
+        let cap_just_over_4 = next_scratch_capacity_bytes(4 * GIB + 256);
+        assert_eq!(cap_just_over_4, 4384 * MIB);
+        let cap_just_over_8 = next_scratch_capacity_bytes(8 * GIB + 256);
+        assert_eq!(cap_just_over_8, 8480 * MIB);
+
+        // Small (< 2 MiB) arenas stay compact, and medium (2..32 MiB) align to 2 MiB VMM granularity.
+        assert_eq!(next_scratch_capacity_bytes(5 * 1024), 8 * 1024);
+        assert_eq!(next_scratch_capacity_bytes(4 * MIB), 6 * MIB);
+        assert_eq!(next_scratch_capacity_bytes(512 * MIB), 576 * MIB);
+
+        // End-to-end ScratchArena growth tracks exact linear capacity on 4.1 GiB and 8.1 GiB.
+        let arena = ScratchArena::new(DEFAULT_SCRATCH_CAPACITY_BYTES);
+        let _a = arena.alloc_bytes(req_4_1).unwrap();
+        assert_eq!(arena.capacity_bytes(), cap_4_1);
+        arena.begin_step();
+        let _b = arena.alloc_bytes(req_8_1).unwrap();
+        assert_eq!(arena.capacity_bytes(), cap_8_1);
+
+        // Overflow safety near usize::MAX never wraps below required_bytes.
+        let near_max = usize::MAX - 512;
+        assert!(next_scratch_capacity_bytes(near_max) >= near_max);
     }
 }

@@ -23,16 +23,25 @@ pub use crate::kernels::QuantLane;
 /// `varena` pack alignment and CUDA TMA/vectorized load alignment).
 pub const VARENA_PART_ALIGN: u64 = 256;
 
-/// Upper ceiling for the process-wide default pinned host-RAM budget on large (`> 64 GiB`) hosts
-/// (`min(45% of host budget, 96 GiB)`).
+/// Default fraction of total host RAM eligible for DMA-pinned weight slabs (`70%`).
+pub const DEFAULT_PINNED_HOST_BUDGET_PCT: u64 = 70;
+
+/// Host-RAM OS headroom floor (`8 GiB`) reserved on hosts with `>= 32 GiB` total RAM.
+pub const PINNED_HOST_OS_FLOOR_STANDARD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Host-RAM OS headroom floor (`4 GiB`) reserved on low-RAM hosts (`< 32 GiB` total RAM).
+pub const PINNED_HOST_OS_FLOOR_SMALL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Host-RAM threshold (`32 GiB`) separating the 4 GiB and 8 GiB OS headroom floors.
+pub const PINNED_HOST_OS_FLOOR_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+
+/// Legacy upper-tier constant preserved for API compatibility (`96 GiB`).
 pub const MAX_DEFAULT_PINNED_HOST_BUDGET_LARGE_BYTES: usize = 96 * 1024 * 1024 * 1024;
 
-/// Conservative upper ceiling for the process-wide default pinned host-RAM budget on `<= 64 GiB`
-/// hosts (`min(35% of host budget, 20 GiB)`).
+/// Legacy small-tier constant preserved for API compatibility (`20 GiB`).
 pub const MAX_DEFAULT_PINNED_HOST_BUDGET_SMALL_BYTES: usize = 20 * 1024 * 1024 * 1024;
 
-/// Host-RAM threshold separating conservative (`<= 64 GiB`) and large (`> 64 GiB`) pinned-budget
-/// tiers.
+/// Legacy host-RAM tier threshold preserved for API compatibility (`64 GiB`).
 pub const LARGE_HOST_RAM_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 /// Upper ceiling for the process-wide default pinned host-RAM budget (`96 GiB`).
@@ -216,12 +225,14 @@ fn detect_host_ram_bytes() -> Option<u64> {
 }
 
 /// Compute the process-wide pinned host-RAM cap:
-/// 1. If `env_override_mib` (`COZY_PINNED_HOST_BUDGET_MIB`) parses as a non-negative integer MiB,
-///    use `mib * 1 MiB` (including `0` to disable pinned weight caching).
+/// 1. If `env_override_mib` parses as a non-negative integer MiB, use `mib * 1 MiB` (including `0`
+///    to disable pinned weight caching; production callers pass `None` — measured host RAM only).
 /// 2. Otherwise, if `host_ram_bytes` (`varena::ledger::host::budget().total`, fallback `/proc/meminfo`)
-///    is known:
-///    - On `> 64 GiB` hosts: `min(45% of total, 96 GiB)`.
-///    - On `<= 64 GiB` hosts: conservative `min(35% of total, 20 GiB)`.
+///    is known, size safely to `min(70% of total, total.saturating_sub(os_floor))`, where
+///    `os_floor` is `8 GiB` on `>= 32 GiB` hosts and `4 GiB` on smaller hosts (`< 32 GiB`), so
+///    streamed transformer weights stay DMA-pinned in host RAM instead of falling back to
+///    single-threaded `pread` through 32 MiB staging buffers. Live `cuMemHostAlloc` calls remain
+///    independently guarded by [`PINNED_HOST_SAFETY_FLOOR_BYTES`] (`6 GiB` live free admission).
 /// 3. Otherwise, fall back conservatively to `12 GiB`.
 pub fn compute_default_pinned_host_budget_bytes(
     host_ram_bytes: Option<u64>,
@@ -234,15 +245,16 @@ pub fn compute_default_pinned_host_budget_bytes(
         return usize::try_from(bytes).unwrap_or(usize::MAX);
     }
     match host_ram_bytes {
-        Some(total) if total > LARGE_HOST_RAM_THRESHOLD_BYTES => {
-            let pct45 = (u128::from(total) * 45) / 100;
-            let capped = pct45.min(MAX_DEFAULT_PINNED_HOST_BUDGET_LARGE_BYTES as u128);
-            usize::try_from(capped).unwrap_or(MAX_DEFAULT_PINNED_HOST_BUDGET_LARGE_BYTES)
-        }
         Some(total) => {
-            let pct35 = (u128::from(total) * 35) / 100;
-            let capped = pct35.min(MAX_DEFAULT_PINNED_HOST_BUDGET_SMALL_BYTES as u128);
-            usize::try_from(capped).unwrap_or(MAX_DEFAULT_PINNED_HOST_BUDGET_SMALL_BYTES)
+            let os_floor = if total >= PINNED_HOST_OS_FLOOR_THRESHOLD_BYTES {
+                PINNED_HOST_OS_FLOOR_STANDARD_BYTES
+            } else {
+                PINNED_HOST_OS_FLOOR_SMALL_BYTES
+            };
+            let pct70 = (u128::from(total) * u128::from(DEFAULT_PINNED_HOST_BUDGET_PCT)) / 100;
+            let headroom = u128::from(total.saturating_sub(os_floor));
+            let budgeted = pct70.min(headroom);
+            usize::try_from(budgeted).unwrap_or(usize::MAX)
         }
         None => FALLBACK_DEFAULT_PINNED_HOST_BUDGET_BYTES,
     }
@@ -5466,34 +5478,46 @@ mod tests {
     #[test]
     fn default_pinned_host_budget_respects_tier_caps_and_env_override() {
         let gib = 1024u64 * 1024 * 1024;
-        // <= 64 GiB hosts: conservative min(35% of total, 20 GiB)
-        // 32 GiB host -> 35% = 11.2 GiB (< 20 GiB cap)
+        // Low-RAM hosts (< 32 GiB): min(70% of RAM, total - 4 GiB OS floor)
+        // 8 GiB host -> min(5.6 GiB, 4 GiB) = 4 GiB (4 GiB OS floor dominates safely)
+        assert_eq!(
+            compute_default_pinned_host_budget_bytes(Some(8 * gib), None),
+            (4 * gib) as usize
+        );
+        // 16 GiB host -> min(11.2 GiB, 12 GiB) = 11.2 GiB (preserves 4.8 GiB for OS)
+        assert_eq!(
+            compute_default_pinned_host_budget_bytes(Some(16 * gib), None),
+            ((16 * gib as u128 * 70) / 100) as usize
+        );
+        // >= 32 GiB hosts: min(70% of RAM, total - 8 GiB OS floor)
+        // 32 GiB host -> min(22.4 GiB, 24 GiB) = 22.4 GiB (fits H3 hoisted 19.3 GB streamed DiT!)
         assert_eq!(
             compute_default_pinned_host_budget_bytes(Some(32 * gib), None),
-            ((32 * gib as u128 * 35) / 100) as usize
+            ((32 * gib as u128 * 70) / 100) as usize
         );
-        // 64 GiB host -> 35% = 22.4 GiB -> clamped to 20 GiB conservative cap
+        // 64 GiB host -> min(44.8 GiB, 56 GiB) = 44.8 GiB (was 20 GiB; keeps 19.2 GiB for OS)
         assert_eq!(
             compute_default_pinned_host_budget_bytes(Some(64 * gib), None),
-            MAX_DEFAULT_PINNED_HOST_BUDGET_SMALL_BYTES
+            ((64 * gib as u128 * 70) / 100) as usize
         );
-        // > 64 GiB hosts: min(45% of total, 96 GiB)
-        // 128 GiB host -> 45% = 57.6 GiB (< 96 GiB cap)
+        // 128 GiB host -> min(89.6 GiB, 120 GiB) = 89.6 GiB
         assert_eq!(
             compute_default_pinned_host_budget_bytes(Some(128 * gib), None),
-            ((128 * gib as u128 * 45) / 100) as usize
+            ((128 * gib as u128 * 70) / 100) as usize
         );
-        // 256 GiB host -> 45% = 115.2 GiB -> clamped to 96 GiB ceiling
+        // 256 GiB host -> min(179.2 GiB, 248 GiB) = 179.2 GiB
         assert_eq!(
             compute_default_pinned_host_budget_bytes(Some(256 * gib), None),
-            MAX_DEFAULT_PINNED_HOST_BUDGET_LARGE_BYTES
+            ((256 * gib as u128 * 70) / 100) as usize
         );
+        // Tiny 4 GiB host -> 4 GiB - 4 GiB floor = 0 B (never OOMs)
+        assert_eq!(compute_default_pinned_host_budget_bytes(Some(4 * gib), None), 0);
         // Unknown host RAM -> conservative 12 GiB fallback
         assert_eq!(
             compute_default_pinned_host_budget_bytes(None, None),
             FALLBACK_DEFAULT_PINNED_HOST_BUDGET_BYTES
         );
-        // Explicit `COZY_PINNED_HOST_BUDGET_MIB` override (including 0 to disable pinned caching)
+        // Explicit override (including 0 to disable pinned caching)
         assert_eq!(
             compute_default_pinned_host_budget_bytes(Some(128 * gib), Some("2048")),
             2048 * 1024 * 1024
@@ -5502,10 +5526,10 @@ mod tests {
             compute_default_pinned_host_budget_bytes(Some(128 * gib), Some("0")),
             0
         );
-        // Unparseable env string falls back to tiered formula
+        // Unparseable string falls back to measured-RAM formula
         assert_eq!(
             compute_default_pinned_host_budget_bytes(Some(32 * gib), Some("not-a-number")),
-            ((32 * gib as u128 * 35) / 100) as usize
+            ((32 * gib as u128 * 70) / 100) as usize
         );
         // Linux `/proc/meminfo` parser sanity
         let sample = "MemTotal:       65536000 kB\nMemFree:        123456 kB\n";

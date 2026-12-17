@@ -2,8 +2,9 @@
 //! transparent Ulysses Sequence Parallelism, `strassen::model::Pipeline`, and CPU/CUDA runner.
 //!
 //! Collapses the legacy `runner.rs`, `chunked.rs`, and `ptx_ops.rs` into a single `#![forbid(unsafe_code)]`
-//! implementation using `WeightLoader::sub_phase("adaln" | "attn" | "ffn")`, `StepCtx::chunked()`,
-//! `StepGraph`, and transparent multi-GPU Ulysses SP inside `nn::Attention`.
+//! implementation using `WeightLoader::sub_phase("attn" | "ffn")` with hoisted on-demand
+//! `adaln_proj` stage groups, `StepCtx::chunked()`, `StepGraph`, and transparent multi-GPU
+//! Ulysses SP inside `nn::Attention`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -218,7 +219,7 @@ fn local_packed_segments(shard: &H3RankShard) -> Vec<PackedSegment> {
 }
 
 // ============================================================================
-// Declarative v1 Model Weights (3-Phase Streamed Blocks: adaln / attn / ffn)
+// Declarative v1 Model Weights (2-Phase Streamed Blocks: attn / ffn + Hoisted AdaLN)
 // ============================================================================
 
 /// One plain pre-norm text token refiner block (`token_refiner.refiner_blocks.{0,1}`, 10 tensors).
@@ -303,13 +304,7 @@ pub struct MinimaxH3Pinned {
     pub refiner_blocks: Vec<MinimaxH3RefinerBlock>,
 }
 
-/// Sub-phase 1 of a main MiniMax-H3 block (`adaln`).
-#[derive(Debug, Clone)]
-pub struct H3AdalnPhase {
-    pub linear: Option<Linear>,
-}
-
-/// Sub-phase 2 of a main MiniMax-H3 block (`attn`).
+/// Sub-phase 1 of a main MiniMax-H3 streamed block (`attn`).
 #[derive(Debug, Clone)]
 pub struct H3AttnPhase {
     pub norm1: RMSNorm,
@@ -326,7 +321,7 @@ pub struct H3AttnPhase {
     pub has_outlier_keys: bool,
 }
 
-/// Sub-phase 3 of a main MiniMax-H3 block (`ffn`).
+/// Sub-phase 2 of a main MiniMax-H3 streamed block (`ffn`).
 #[derive(Debug, Clone)]
 pub struct H3FfnPhase {
     pub norm2: RMSNorm,
@@ -334,10 +329,14 @@ pub struct H3FfnPhase {
     pub ff_out: Linear,
 }
 
-/// One of the 50 main MiniMax-H3 blocks (`transformer_blocks.{i}`, 12 tensors in 3 sub-phases).
+/// One of the 50 main MiniMax-H3 streamed blocks (`transformer_blocks.{i}`, 10 tensors in 2
+/// sub-phases: `attn` and `ffn`).
+///
+/// The 520 MB BF16 `adaln_proj` linear (`[96768, 2688]`) depends solely on the timestep and is
+/// hoisted out of streamed blocks onto [`MinimaxH3Weights::adaln_projs`] as lazy stage groups,
+/// cutting streamed transformer weights from 45.3 GB -> 19.3 GB on INT8.
 #[derive(Debug, Clone)]
 pub struct MinimaxH3Block {
-    pub adaln: PhasedWeight<H3AdalnPhase>,
     pub attn: PhasedWeight<H3AttnPhase>,
     pub ffn: PhasedWeight<H3FfnPhase>,
     pub hidden_size: usize,
@@ -352,6 +351,257 @@ fn adaln_param(adaln_mod: &Tensor, t_slot: usize, tag: u8, slot: usize) -> stras
         .squeeze(0)?
         .narrow(0, slot, 1)?
         .squeeze(0)
+}
+
+/// Normalize `-0.0` to `+0.0` and return exact IEEE-754 binary32 bits for timestep lookup keys.
+#[inline]
+fn canonical_f32_bits(v: f32) -> u32 {
+    if v == 0.0 { 0.0_f32.to_bits() } else { v.to_bits() }
+}
+
+/// Schedule-scoped BF16 modulation tables computed ONCE before the denoising loop from the
+/// hoisted `adaln_proj` stage groups + `time_embedder` + `norm_out.linear`, then uploaded into
+/// fixed-VA device backing per step so 26.0 GB of BF16 `adaln_proj` weights never enter streamed
+/// VMM blocks and are evicted from VRAM before step 0 starts.
+struct PrecomputedAdalnHostBf16 {
+    hidden_size: usize,
+    timestep_to_idx: std::collections::BTreeMap<u32, usize>,
+    norm_out_bf16: Vec<u8>,
+    pair_to_row: std::collections::BTreeMap<(usize, u8), usize>,
+    block_rows_bf16: Vec<Vec<u8>>,
+}
+
+impl PrecomputedAdalnHostBf16 {
+    fn compute(
+        ctx: &StepCtx,
+        weights: &MinimaxH3Weights,
+        required_timesteps: &[f32],
+        required_pairs: &[(f32, u8)],
+    ) -> strassen::Result<Self> {
+        let cfg = &weights.config;
+        let h = cfg.hidden_size as usize;
+        let f_dim = cfg.freq_dim as usize;
+        let te_dim = cfg.time_embed_dim as usize;
+
+        let mut timestep_to_idx = std::collections::BTreeMap::new();
+        let mut unique_t = Vec::new();
+        for &tv in required_timesteps
+            .iter()
+            .chain(required_pairs.iter().map(|(t, _)| t))
+        {
+            let bits = canonical_f32_bits(tv);
+            if !timestep_to_idx.contains_key(&bits) {
+                let idx = unique_t.len();
+                timestep_to_idx.insert(bits, idx);
+                unique_t.push(tv);
+            }
+        }
+
+        let mut active_pairs: Vec<(usize, u8)> = Vec::with_capacity(required_pairs.len());
+        for &(tv, tag) in required_pairs {
+            if usize::from(tag) >= 3 {
+                return Err(strassen::Error::Schedule(format!(
+                    "invalid MiniMax-H3 modality tag {tag} (expected 0, 1, or 2)"
+                )));
+            }
+            let t_idx = timestep_to_idx[&canonical_f32_bits(tv)];
+            active_pairs.push((t_idx, tag));
+        }
+        active_pairs.sort_unstable();
+        active_pairs.dedup();
+        let mut pair_to_row = std::collections::BTreeMap::new();
+        for (compact_idx, &pair) in active_pairs.iter().enumerate() {
+            pair_to_row.insert(pair, compact_idx);
+        }
+
+        let num_t = unique_t.len();
+        if num_t == 0 {
+            return Ok(Self {
+                hidden_size: h,
+                timestep_to_idx,
+                norm_out_bf16: Vec::new(),
+                pair_to_row,
+                block_rows_bf16: vec![Vec::new(); cfg.num_layers],
+            });
+        }
+
+        let (tl1, tl2, nol) = match (
+            &weights.pinned.time_linear_1,
+            &weights.pinned.time_linear_2,
+            &weights.pinned.norm_out_linear,
+        ) {
+            (Some(tl1), Some(tl2), Some(nol)) => (tl1, tl2, nol),
+            _ => {
+                return Err(strassen::Error::Config(
+                    "MiniMax-H3 hoisted AdaLN precompute requires time_embedder and norm_out.linear weights"
+                        .into(),
+                ));
+            }
+        };
+        let projs = weights.adaln_projs.as_ref().ok_or_else(|| {
+            strassen::Error::Config(
+                "MiniMax-H3 hoisted AdaLN precompute requires adaln_proj weights when adaln_tables are not attached"
+                    .into(),
+            )
+        })?;
+        if projs.len() != cfg.num_layers {
+            return Err(strassen::Error::Config(format!(
+                "MiniMax-H3 adaln_projs count ({}) != num_layers ({})",
+                projs.len(),
+                cfg.num_layers
+            )));
+        }
+
+        // 1. Evaluate `time_embedder` + `norm_out.linear` ONCE for all `U` unique timesteps.
+        let mut sin_bf16 = Vec::with_capacity(num_t * f_dim * 2);
+        for &tv in &unique_t {
+            for v in timestep_sinusoidal_f32(tv, f_dim) {
+                sin_bf16.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+            }
+        }
+        let t_sin = ctx.from_host_bf16(&sin_bf16, [num_t, f_dim])?;
+        let mut all_temb_silu = ctx.alloc_persistent([num_t, te_dim], DType::Bf16)?;
+        let norm_out_bf16 = {
+            #[cfg(feature = "cuda")]
+            let _pin = weights.pinned.acquire_pin(ctx)?;
+            ctx.scope(|s| {
+                let h1 = silu(s, &tl1.forward(s, &t_sin)?)?;
+                let act = silu(s, &tl2.forward(s, &h1)?)?;
+                copy_into(s, &act, &mut all_temb_silu)?;
+                let nm = nol.forward(s, &all_temb_silu)?;
+                s.to_host_bytes(&nm)
+            })?
+        };
+
+        // 2. Evaluate each block's hoisted `adaln_proj` ONCE in chunks of up to 64 timesteps
+        //    (<= 12.4 MiB scratch output), retaining ONLY active `(t_idx, tag)` BF16 rows (~230 MB
+        //    for 30 steps) and immediately evicting each 520 MB BF16 `adaln_proj` region from VRAM
+        //    so denoising begins with 0 bytes of `adaln_proj` resident!
+        const MAX_TIMESTEP_CHUNK: usize = 64;
+        let row_bytes = 6 * h * 2;
+        let num_active = active_pairs.len();
+        let mut block_rows_bf16 = Vec::with_capacity(cfg.num_layers);
+
+        for proj_mod in projs {
+            ctx.check_cancelled()?;
+            let mut layer_buf = vec![0u8; num_active * row_bytes];
+            if num_active > 0 {
+                proj_mod.with_pinned(ctx, |lin| {
+                    let mut t_start = 0usize;
+                    while t_start < num_t {
+                        let t_len = (num_t - t_start).min(MAX_TIMESTEP_CHUNK);
+                        let t_end = t_start + t_len;
+                        let chunk_has_active = active_pairs
+                            .iter()
+                            .any(|&(ti, _)| ti >= t_start && ti < t_end);
+                        if chunk_has_active {
+                            let temb_chunk = all_temb_silu.narrow(0, t_start, t_len)?;
+                            let host_chunk = ctx.scope(|s| {
+                                let out = lin.forward(s, &temb_chunk)?;
+                                s.to_host_bytes(&out)
+                            })?;
+                            for (compact_idx, &(ti, tag)) in active_pairs.iter().enumerate() {
+                                if ti >= t_start && ti < t_end {
+                                    let src_row = (ti - t_start) * 3 + usize::from(tag);
+                                    let src_off = src_row * row_bytes;
+                                    let dst_off = compact_idx * row_bytes;
+                                    layer_buf[dst_off..dst_off + row_bytes]
+                                        .copy_from_slice(&host_chunk[src_off..src_off + row_bytes]);
+                                }
+                            }
+                        }
+                        t_start = t_end;
+                    }
+                    Ok(())
+                })?;
+                let _ = proj_mod.evict_vram();
+            }
+            block_rows_bf16.push(layer_buf);
+        }
+
+        Ok(Self {
+            hidden_size: h,
+            timestep_to_idx,
+            norm_out_bf16,
+            pair_to_row,
+            block_rows_bf16,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn populate_step(
+        &self,
+        ctx: &StepCtx,
+        unique_timesteps: &[f32],
+        segments: &[PackedSegment],
+        max_block_rows: usize,
+        norm_out_mod: &mut Tensor,
+        adaln_block_backing: &mut Tensor,
+        adaln_host_bf16: &mut [u8],
+    ) -> strassen::Result<()> {
+        let h = self.hidden_size;
+        let norm_row_bytes = 2 * h * 2;
+        let mut norm_out_host = vec![0u8; unique_timesteps.len() * norm_row_bytes];
+        for (slot_idx, &tv) in unique_timesteps.iter().enumerate() {
+            let t_idx = *self
+                .timestep_to_idx
+                .get(&canonical_f32_bits(tv))
+                .ok_or_else(|| {
+                    strassen::Error::Schedule(format!(
+                        "precomputed AdaLN table missing timestep {tv}"
+                    ))
+                })?;
+            let src_off = t_idx * norm_row_bytes;
+            let dst_off = slot_idx * norm_row_bytes;
+            norm_out_host[dst_off..dst_off + norm_row_bytes]
+                .copy_from_slice(&self.norm_out_bf16[src_off..src_off + norm_row_bytes]);
+        }
+        ctx.upload_bf16_into(norm_out_mod, &norm_out_host)?;
+
+        let mut active_pairs: Vec<(usize, u8)> = segments
+            .iter()
+            .map(|seg| (seg.t_slot, seg.tag))
+            .collect();
+        active_pairs.sort_unstable();
+        active_pairs.dedup();
+
+        let row_bytes = 6 * h * 2;
+        let layer_bytes = max_block_rows * row_bytes;
+        for &(t_slot, tag) in &active_pairs {
+            let tv = *unique_timesteps.get(t_slot).ok_or_else(|| {
+                strassen::Error::Schedule(format!(
+                    "segment t_slot {t_slot} out of bounds for {} unique timesteps",
+                    unique_timesteps.len()
+                ))
+            })?;
+            let t_idx = *self
+                .timestep_to_idx
+                .get(&canonical_f32_bits(tv))
+                .ok_or_else(|| {
+                    strassen::Error::Schedule(format!(
+                        "precomputed AdaLN table missing timestep {tv}"
+                    ))
+                })?;
+            let compact_idx = *self.pair_to_row.get(&(t_idx, tag)).ok_or_else(|| {
+                strassen::Error::Schedule(format!(
+                    "precomputed AdaLN table missing (timestep={tv}, tag={tag})"
+                ))
+            })?;
+            let row_idx = t_slot * 3 + usize::from(tag);
+            if row_idx >= max_block_rows {
+                return Err(strassen::Error::Schedule(format!(
+                    "AdaLN block row index {row_idx} >= backing capacity {max_block_rows}"
+                )));
+            }
+            let src_off = compact_idx * row_bytes;
+            for (layer_idx, layer_buf) in self.block_rows_bf16.iter().enumerate() {
+                let dst_off = layer_idx * layer_bytes + row_idx * row_bytes;
+                adaln_host_bf16[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&layer_buf[src_off..src_off + row_bytes]);
+            }
+        }
+        ctx.upload_bf16_into(adaln_block_backing, adaln_host_bf16)
+    }
 }
 
 /// Populate persistent `norm_out_mod` (`[num_slots, 2 * h]`) and `adaln_block_backing`
@@ -500,8 +750,7 @@ impl MinimaxH3Block {
         global_seq_len: usize,
         protected_prefix: usize,
         packed_hidden: &mut Tensor,
-        temb_silu: &Tensor,
-        adaln_table_row: Option<&Tensor>,
+        adaln_mod: Option<&Tensor>,
         rope: &RopeTable,
         segments: &[PackedSegment],
         chunk_rows: usize,
@@ -515,20 +764,8 @@ impl MinimaxH3Block {
         let (heads, hd) = (self.attn.attn.heads, self.attn.attn.head_dim);
 
         ctx.scope_mut(|s| {
-            // Phase 1 (`adaln`): [num_t_slots, te_dim] -> [num_t_slots * 3, 6, H]
-            let adaln_mod = match &self.adaln.linear {
-                Some(lin) => {
-                    let num_slots = temb_silu.dim(0)?;
-                    Some(
-                        lin.forward(s, temb_silu)?
-                            .view([num_slots * 3, 6, self.hidden_size])?,
-                    )
-                }
-                None => adaln_table_row.cloned(),
-            };
-
-            // Phase 2 (`attn`): chunked norm1 + QKV + partial RoPE -> full/Ulysses SDPA -> chunked to_out + residual.
-            // Scoped so Q/K/V/attn_out rewind BEFORE Phase 3 (FFN) begins!
+            // Phase 1 (`attn`): chunked norm1 + QKV + partial RoPE -> full/Ulysses SDPA -> chunked to_out + residual.
+            // Scoped so Q/K/V/attn_out rewind BEFORE Phase 2 (FFN) begins!
             s.scope_mut(|s_attn| {
                 let (q_full, k_full, v_full) = match ulysses_bufs {
                     Some(ub) => (ub.q.clone(), ub.k.clone(), ub.v.clone()),
@@ -545,7 +782,7 @@ impl MinimaxH3Block {
                         cs,
                         packed_hidden,
                         &self.attn.norm1,
-                        adaln_mod.as_ref(),
+                        adaln_mod,
                         segments,
                         range.clone(),
                         0,
@@ -633,7 +870,7 @@ impl MinimaxH3Block {
                         cs,
                         packed_hidden,
                         &o_sub,
-                        adaln_mod.as_ref(),
+                        adaln_mod,
                         segments,
                         range,
                         2,
@@ -641,7 +878,7 @@ impl MinimaxH3Block {
                 })
             })?;
 
-            // Phase 3 (`ffn`): chunked norm2 + SwiGLU (value-first `[up | gate]`, gate_first=false) + residual.
+            // Phase 2 (`ffn`): chunked norm2 + SwiGLU (value-first `[up | gate]`, gate_first=false) + residual.
             // Cap FFN chunking at `8192` tokens (matching `MinimaxH3Model::estimate_activation_bytes_chunked`)
             // so `ff_in` (`[chunk, 2*ffn_dim]`) never spikes 4-8 GiB of transient VRAM on long sequences!
             // When running 2+ FFN chunks on W4A8ConvRot, unpack `ff_in` & `ff_out` once into `s_ffn`
@@ -664,7 +901,7 @@ impl MinimaxH3Block {
                         cs,
                         packed_hidden,
                         &self.ffn.norm2,
-                        adaln_mod.as_ref(),
+                        adaln_mod,
                         segments,
                         range.clone(),
                         3,
@@ -681,7 +918,7 @@ impl MinimaxH3Block {
                         cs,
                         packed_hidden,
                         &ff_out,
-                        adaln_mod.as_ref(),
+                        adaln_mod,
                         segments,
                         range,
                         5,
@@ -693,13 +930,19 @@ impl MinimaxH3Block {
 }
 
 /// Complete declarative MiniMax-H3 model weights — single source of truth for both
-/// `WeightLoader::manifest()` (all 638 tensors, 313 quantizable linears, 3 sub-phases/block)
-/// and live CPU/CUDA runs.
+/// `WeightLoader::manifest()` (all 638 tensors, 313 quantizable linears) and live CPU/CUDA runs.
+///
+/// `blocks` holds ONLY the 50 streamed `attn + ffn` blocks (`10` tensors/block = 19.3 GB INT8);
+/// per-block BF16 `adaln_proj` weights (`26.0 GB` across 50 blocks) are hoisted into lazy
+/// stage-scoped `adaln_projs` so Turbo runs with `adaln_tables` touch 0 bytes of `adaln_proj`,
+/// and standard `Full` runs precompute modulation once per schedule and evict `adaln_proj` before
+/// denoising begins.
 #[derive(Debug)]
 pub struct MinimaxH3Weights {
     pub config: MinimaxH3Config,
     pub pinned: PinnedModule<MinimaxH3Pinned>,
     pub blocks: StreamedBlocks<MinimaxH3Block>,
+    pub adaln_projs: Option<Vec<PinnedModule<Linear>>>,
 }
 
 impl MinimaxH3Weights {
@@ -811,14 +1054,6 @@ impl MinimaxH3Weights {
             |i| format!("transformer_blocks.{i}"),
             |i, g| {
                 let b = g.pp(format!("transformer_blocks.{i}"));
-                let adaln = b.sub_phase("adaln", |p| {
-                    let linear = if cfg.modulation == MinimaxH3Modulation::Full {
-                        Some(p.pp("adaln_proj").linear_bias_no_quant("linear", te_dim, adaln_out)?)
-                    } else {
-                        None
-                    };
-                    Ok(H3AdalnPhase { linear })
-                })?;
                 let attn = b.sub_phase("attn", |p| {
                     let a = p.pp("attn");
                     let norm_k = a.rms_norm("norm_k", hd, cfg.qk_norm_eps)?;
@@ -848,7 +1083,6 @@ impl MinimaxH3Weights {
                     })
                 })?;
                 Ok(MinimaxH3Block {
-                    adaln,
                     attn,
                     ffn,
                     hidden_size: h,
@@ -857,10 +1091,27 @@ impl MinimaxH3Weights {
             },
         )?;
 
+        let adaln_projs = if cfg.modulation == MinimaxH3Modulation::Full {
+            let mut projs = Vec::with_capacity(cfg.num_layers);
+            for i in 0..cfg.num_layers {
+                let group_name = format!("transformer_blocks.{i}.adaln_proj");
+                let module = loader.stage_group(&group_name, |p| {
+                    p.pp(format!("transformer_blocks.{i}"))
+                        .pp("adaln_proj")
+                        .linear_bias_no_quant("linear", te_dim, adaln_out)
+                })?;
+                projs.push(module);
+            }
+            Some(projs)
+        } else {
+            None
+        };
+
         Ok(Self {
             config: cfg.clone(),
             pinned,
             blocks,
+            adaln_projs,
         })
     }
 }
@@ -917,7 +1168,7 @@ struct Ref2VaWarmGraphKey {
     eff_chunk: usize,
     world_size: usize,
     rank: usize,
-    has_adaln_tables: bool,
+    has_adaln_backing: bool,
     has_ulysses_bufs: bool,
     ulysses_num_steps: Option<usize>,
     use_graphs: bool,
@@ -936,7 +1187,6 @@ struct Ref2VaWarmGraphState {
     key: Ref2VaWarmGraphKey,
     captured_scratch_capacity: usize,
     packed_hidden: Tensor,
-    temb_silu_backing: Tensor,
     norm_out_mod_backing: Tensor,
     adaln_block_backing: Option<Tensor>,
     adaln_host_bf16: Option<Vec<u8>>,
@@ -1228,8 +1478,6 @@ impl MinimaxH3Pipeline {
         let v_dim = cfg.video_patch_dim() as usize;
         let a_dim = cfg.audio_in_channels as usize;
         let t_dim = cfg.text_dim as usize;
-        let f_dim = cfg.freq_dim as usize;
-        let te_dim = cfg.time_embed_dim as usize;
         let rotary_dim = cfg.rotary_dim();
 
         // Clear any cached ref2va StepGraph BEFORE taking `cached_ctx` so an early error/cancel
@@ -1324,10 +1572,6 @@ impl MinimaxH3Pipeline {
         } else {
             None
         };
-        let mut temb_silu = ctx.from_host_bf16(
-            &vec![0u8; num_t_slots * te_dim * 2],
-            [num_t_slots, te_dim],
-        )?;
         let mut norm_out_mod = ctx.alloc_persistent([num_t_slots, 2 * h], DType::Bf16)?;
         if cfg.modulation == MinimaxH3Modulation::AdalnPruned && self.adaln_tables.is_none() {
             return Err(strassen::Error::Config(
@@ -1335,17 +1579,43 @@ impl MinimaxH3Pipeline {
                     .into(),
             ));
         }
-        let (mut adaln_block_backing, mut adaln_host_bf16) =
-            if let Some(ref tbls) = self.adaln_tables {
-                if tbls.block_tables.len() != cfg.num_layers || tbls.hidden_size != h {
-                    return Err(strassen::Error::Config(format!(
-                        "AdalnPrunedHostTables ({} layers, hidden={}) do not match model ({} layers, hidden={h})",
-                        tbls.block_tables.len(),
-                        tbls.hidden_size,
-                        cfg.num_layers,
-                    )));
+        let num_steps = schedule.num_evaluations();
+        let precomputed_adaln = if let Some(ref tbls) = self.adaln_tables {
+            if tbls.block_tables.len() != cfg.num_layers || tbls.hidden_size != h {
+                return Err(strassen::Error::Config(format!(
+                    "AdalnPrunedHostTables ({} layers, hidden={}) do not match model ({} layers, hidden={h})",
+                    tbls.block_tables.len(),
+                    tbls.hidden_size,
+                    cfg.num_layers,
+                )));
+            }
+            None
+        } else {
+            let mut req_t = Vec::with_capacity(num_steps * num_t_slots);
+            let mut req_pairs = Vec::with_capacity(num_steps * segments.len());
+            for step_idx in 0..num_steps {
+                let t_video = schedule.video.timesteps[step_idx];
+                let t_audio = schedule.audio.timesteps[step_idx];
+                let mut t_slots = vec![t_video, t_audio];
+                if num_t_slots == 3 {
+                    t_slots.push(t_video.max(H3_KEYFRAME_NOISE_AUG));
                 }
-                let backing = ctx.alloc_persistent([cfg.num_layers, num_t_slots * 3, 6, h], DType::Bf16)?;
+                req_t.extend_from_slice(&t_slots);
+                for seg in &segments {
+                    req_pairs.push((t_slots[seg.t_slot], seg.tag));
+                }
+            }
+            Some(PrecomputedAdalnHostBf16::compute(
+                &ctx,
+                &self.weights,
+                &req_t,
+                &req_pairs,
+            )?)
+        };
+        let (mut adaln_block_backing, mut adaln_host_bf16) =
+            if self.adaln_tables.is_some() || precomputed_adaln.is_some() {
+                let backing =
+                    ctx.alloc_persistent([cfg.num_layers, num_t_slots * 3, 6, h], DType::Bf16)?;
                 let host = vec![0u8; cfg.num_layers * num_t_slots * 3 * 6 * h * 2];
                 (Some(backing), Some(host))
             } else {
@@ -1367,7 +1637,6 @@ impl MinimaxH3Pipeline {
 
         let mut step_graph = StepGraph::new(self.use_graphs);
         let _plan_guard = self.engine.denoise_plan_guard();
-        let num_steps = schedule.num_evaluations();
         let protected_prefix =
             geom.text_tokens + geom.condition_video_tokens + geom.audio_tokens;
         let mut per_step_ms = Vec::with_capacity(num_steps);
@@ -1397,7 +1666,8 @@ impl MinimaxH3Pipeline {
             let t_video = schedule.video.timesteps[step_idx];
             let t_audio = schedule.audio.timesteps[step_idx];
 
-            // 1-2. Timestep MLP (`silu(time_embedder(t))`) + local modality packing into `packed_hidden[0..s_r]`.
+            // 1-2. Populate precomputed AdaLN modulation buffers in-place (fixed VA) + local
+            //      modality packing into `packed_hidden[0..s_r]`.
             {
                 #[cfg(feature = "cuda")]
                 let _pin = self.weights.pinned.acquire_pin(&ctx)?;
@@ -1407,41 +1677,33 @@ impl MinimaxH3Pipeline {
                     t_slots.push(t_video.max(H3_KEYFRAME_NOISE_AUG));
                 }
 
-                if let (Some(tl1), Some(tl2)) = (
-                    &self.weights.pinned.time_linear_1,
-                    &self.weights.pinned.time_linear_2,
-                ) {
-                    let mut sin_bf16 = Vec::with_capacity(num_t_slots * f_dim * 2);
-                    for &tv in &t_slots {
-                        for v in timestep_sinusoidal_f32(tv, f_dim) {
-                            sin_bf16.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-                        }
+                if let (Some(backing), Some(host_bf16)) =
+                    (&mut adaln_block_backing, &mut adaln_host_bf16)
+                {
+                    if let Some(ref tbls) = self.adaln_tables {
+                        populate_adaln_tables_for_step(
+                            &ctx,
+                            tbls,
+                            &t_slots,
+                            &segments,
+                            num_t_slots * 3,
+                            cfg.num_layers,
+                            h,
+                            &mut norm_out_mod,
+                            backing,
+                            host_bf16,
+                        )?;
+                    } else if let Some(ref pre) = precomputed_adaln {
+                        pre.populate_step(
+                            &ctx,
+                            &t_slots,
+                            &segments,
+                            num_t_slots * 3,
+                            &mut norm_out_mod,
+                            backing,
+                            host_bf16,
+                        )?;
                     }
-                    let t_sin = ctx.from_host_bf16(&sin_bf16, [num_t_slots, f_dim])?;
-                    ctx.scope(|s| {
-                        let h1 = silu(s, &tl1.forward(s, &t_sin)?)?;
-                        let act = silu(s, &tl2.forward(s, &h1)?)?;
-                        copy_into(s, &act, &mut temb_silu)
-                    })?;
-                }
-
-                if let (Some(tbls), Some(backing), Some(host_bf16)) = (
-                    &self.adaln_tables,
-                    &mut adaln_block_backing,
-                    &mut adaln_host_bf16,
-                ) {
-                    populate_adaln_tables_for_step(
-                        &ctx,
-                        tbls,
-                        &t_slots,
-                        &segments,
-                        num_t_slots * 3,
-                        cfg.num_layers,
-                        h,
-                        &mut norm_out_mod,
-                        backing,
-                        host_bf16,
-                    )?;
                 }
 
                 if s_r > 0 {
@@ -1499,7 +1761,6 @@ impl MinimaxH3Pipeline {
                         geom.total_tokens,
                         protected_prefix,
                         &mut active_hidden,
-                        &temb_silu,
                         adaln_row.as_ref(),
                         &rope_local,
                         &segments,
@@ -1514,11 +1775,8 @@ impl MinimaxH3Pipeline {
                 #[cfg(feature = "cuda")]
                 let _pin = self.weights.pinned.acquire_pin(&ctx)?;
 
-                if let Some(ref nol) = self.weights.pinned.norm_out_linear {
-                    nol.forward_into(&ctx, &temb_silu, &mut norm_out_mod)?;
-                }
                 let has_norm_out_mod =
-                    self.weights.pinned.norm_out_linear.is_some() || self.adaln_tables.is_some();
+                    self.adaln_tables.is_some() || precomputed_adaln.is_some();
                 let v_dt = euler_dt(
                     schedule.video.sigmas[step_idx],
                     schedule.video.sigmas[step_idx + 1],
@@ -1630,8 +1888,6 @@ impl MinimaxH3Pipeline {
         let v_dim = cfg.video_patch_dim() as usize;
         let a_dim = cfg.audio_in_channels as usize;
         let t_dim = cfg.text_dim as usize;
-        let f_dim = cfg.freq_dim as usize;
-        let te_dim = cfg.time_embed_dim as usize;
         let rotary_dim = cfg.rotary_dim();
 
         if plan.video_patch_dim != v_dim {
@@ -1736,16 +1992,48 @@ impl MinimaxH3Pipeline {
                     .into(),
             ));
         }
-        if let Some(ref tbls) = self.adaln_tables
-            && (tbls.block_tables.len() != cfg.num_layers || tbls.hidden_size != h)
-        {
-            return Err(strassen::Error::Config(format!(
-                "AdalnPrunedHostTables ({} layers, hidden={}) do not match model ({} layers, hidden={h})",
-                tbls.block_tables.len(),
-                tbls.hidden_size,
-                cfg.num_layers,
-            )));
-        }
+        let precomputed_adaln = if let Some(ref tbls) = self.adaln_tables {
+            if tbls.block_tables.len() != cfg.num_layers || tbls.hidden_size != h {
+                return Err(strassen::Error::Config(format!(
+                    "AdalnPrunedHostTables ({} layers, hidden={}) do not match model ({} layers, hidden={h})",
+                    tbls.block_tables.len(),
+                    tbls.hidden_size,
+                    cfg.num_layers,
+                )));
+            }
+            None
+        } else {
+            let mut req_t = Vec::with_capacity(num_steps * 4);
+            let mut req_pairs = Vec::with_capacity(num_steps * 12);
+            for step_idx in 0..num_steps {
+                let step_plan = &plan.row_timestep_plan[step_idx];
+                req_t.extend_from_slice(&step_plan.unique_timesteps);
+                let mut seen_slot_tag = [[false; 3]; 4];
+                for (&slot, &tag) in step_plan
+                    .timestep_indices
+                    .iter()
+                    .zip(plan.token_tags.iter())
+                {
+                    if slot < step_plan.unique_timesteps.len() && usize::from(tag) < 3 {
+                        seen_slot_tag[slot][usize::from(tag)] = true;
+                    }
+                }
+                for (slot, &tv) in step_plan.unique_timesteps.iter().enumerate() {
+                    for tag in 0u8..3u8 {
+                        if seen_slot_tag[slot][usize::from(tag)] {
+                            req_pairs.push((tv, tag));
+                        }
+                    }
+                }
+            }
+            Some(PrecomputedAdalnHostBf16::compute(
+                &ctx,
+                &self.weights,
+                &req_t,
+                &req_pairs,
+            )?)
+        };
+        let has_adaln_backing = self.adaln_tables.is_some() || precomputed_adaln.is_some();
 
         // Build stage-0 sharded run maps and resolve (or allocate) the cached fixed-VA
         // `StepGraph` + staging buffer state keyed on `(H, W, seq_len, chunk, policies, loras)`.
@@ -1771,7 +2059,7 @@ impl MinimaxH3Pipeline {
             eff_chunk: stage.eff_chunk,
             world_size,
             rank,
-            has_adaln_tables: self.adaln_tables.is_some(),
+            has_adaln_backing,
             has_ulysses_bufs,
             ulysses_num_steps: has_ulysses_bufs.then_some(num_steps),
             use_graphs: self.use_graphs,
@@ -1808,7 +2096,6 @@ impl MinimaxH3Pipeline {
                     h,
                     heads,
                     hd,
-                    te_dim,
                     rotary_dim,
                 )?
             }
@@ -1910,7 +2197,7 @@ impl MinimaxH3Pipeline {
                             eff_chunk: stage.eff_chunk,
                             world_size,
                             rank,
-                            has_adaln_tables: self.adaln_tables.is_some(),
+                            has_adaln_backing,
                             has_ulysses_bufs: rebuild_ulysses,
                             ulysses_num_steps: rebuild_ulysses.then_some(num_steps),
                             use_graphs: self.use_graphs,
@@ -1934,7 +2221,6 @@ impl MinimaxH3Pipeline {
                             h,
                             heads,
                             hd,
-                            te_dim,
                             rotary_dim,
                         )?);
                         // Re-upload updated condition streams (dropped public video-ref rows are gone).
@@ -2079,57 +2365,43 @@ impl MinimaxH3Pipeline {
                 let warm = warm_slot
                     .as_mut()
                     .expect("warm Ref2VaWarmGraphState always populated during step loop");
-                let mut temb_silu = warm.temb_silu_backing.clone();
                 let mut norm_out_mod = warm.norm_out_mod_backing.clone();
 
-                // 1-2. Timestep MLP (`silu(time_embedder(t))` over sorted unique timesteps, padded to
-                //      4 fixed slots) + pack text, locked cond video/audio, and live target video/audio
-                //      into `packed_hidden`.
+                // 1-2. Populate precomputed AdaLN modulation buffers in-place (fixed VA) + pack
+                //      text, locked cond video/audio, and live target video/audio into
+                //      `packed_hidden`.
                 {
                     #[cfg(feature = "cuda")]
                     let _pin = self.weights.pinned.acquire_pin(&ctx)?;
 
-                    if let (Some(tl1), Some(tl2)) = (
-                        &self.weights.pinned.time_linear_1,
-                        &self.weights.pinned.time_linear_2,
-                    ) {
-                        let mut sin_bf16 = Vec::with_capacity(FIXED_TIMESTEP_SLOTS * f_dim * 2);
-                        for slot in 0..FIXED_TIMESTEP_SLOTS {
-                            let tv = step_plan
-                                .unique_timesteps
-                                .get(slot)
-                                .copied()
-                                .unwrap_or(0.0);
-                            for v in timestep_sinusoidal_f32(tv, f_dim) {
-                                sin_bf16.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-                            }
-                        }
-                        let t_sin = ctx.from_host_bf16(&sin_bf16, [FIXED_TIMESTEP_SLOTS, f_dim])?;
-                        ctx.scope(|s| {
-                            let h1 = silu(s, &tl1.forward(s, &t_sin)?)?;
-                            let act = silu(s, &tl2.forward(s, &h1)?)?;
-                            copy_into(s, &act, &mut temb_silu)
-                        })?;
-                    }
-
-                    if let (Some(tbls), Some(backing), Some(host_bf16)) = (
-                        &self.adaln_tables,
-                        &mut warm.adaln_block_backing,
-                        &mut warm.adaln_host_bf16,
-                    ) {
+                    if let (Some(backing), Some(host_bf16)) =
+                        (&mut warm.adaln_block_backing, &mut warm.adaln_host_bf16)
+                    {
                         let mut norm_out_active = norm_out_mod.narrow(0, 0, num_slots)?;
-                        populate_adaln_tables_for_step(
-                            &ctx,
-                            tbls,
-                            &step_plan.unique_timesteps,
-                            &segments,
-                            12,
-                            cfg.num_layers,
-                            h,
-                            &mut norm_out_active,
-                            backing,
-                            host_bf16,
-                        )?;
+                        if let Some(ref tbls) = self.adaln_tables {
+                            populate_adaln_tables_for_step(
+                                &ctx,
+                                tbls,
+                                &step_plan.unique_timesteps,
+                                &segments,
+                                12,
+                                cfg.num_layers,
+                                h,
+                                &mut norm_out_active,
+                                backing,
+                                host_bf16,
+                            )?;
+                        } else if let Some(ref pre) = precomputed_adaln {
+                            pre.populate_step(
+                                &ctx,
+                                &step_plan.unique_timesteps,
+                                &segments,
+                                12,
+                                &mut norm_out_active,
+                                backing,
+                                host_bf16,
+                            )?;
+                        }
                     }
 
                     if stage.s_len > 0 {
@@ -2213,7 +2485,6 @@ impl MinimaxH3Pipeline {
                             global_seq,
                             protected_prefix,
                             &mut active_hidden,
-                            &temb_silu,
                             adaln_row.as_ref(),
                             rope_local_ref,
                             &segments,
@@ -2229,11 +2500,7 @@ impl MinimaxH3Pipeline {
                     #[cfg(feature = "cuda")]
                     let _pin = self.weights.pinned.acquire_pin(&ctx)?;
 
-                    if let Some(ref nol) = self.weights.pinned.norm_out_linear {
-                        nol.forward_into(&ctx, &temb_silu, &mut norm_out_mod)?;
-                    }
-                    let has_norm_out_mod = self.weights.pinned.norm_out_linear.is_some()
-                        || self.adaln_tables.is_some();
+                    let has_norm_out_mod = has_adaln_backing;
                     let v_dt = euler_dt(
                         schedule.video.sigmas[step_idx],
                         schedule.video.sigmas[step_idx + 1],
@@ -2761,7 +3028,6 @@ impl Ref2VaWarmGraphState {
         h: usize,
         heads: usize,
         hd: usize,
-        te_dim: usize,
         rotary_dim: usize,
     ) -> strassen::Result<Self> {
         let half_rotary = rotary_dim / 2;
@@ -2779,9 +3045,8 @@ impl Ref2VaWarmGraphState {
         )?;
 
         let packed_hidden = ctx.alloc_persistent([key.s_len.max(1), h], DType::Bf16)?;
-        let temb_silu_backing = ctx.from_host_bf16(&vec![0u8; 4 * te_dim * 2], [4, te_dim])?;
         let norm_out_mod_backing = ctx.alloc_persistent([4, 2 * h], DType::Bf16)?;
-        let (adaln_block_backing, adaln_host_bf16) = if key.has_adaln_tables {
+        let (adaln_block_backing, adaln_host_bf16) = if key.has_adaln_backing {
             let backing = ctx.alloc_persistent([cfg.num_layers, 12, 6, h], DType::Bf16)?;
             let host = vec![0u8; cfg.num_layers * 12 * 6 * h * 2];
             (Some(backing), Some(host))
@@ -2804,7 +3069,6 @@ impl Ref2VaWarmGraphState {
             key,
             captured_scratch_capacity,
             packed_hidden,
-            temb_silu_backing,
             norm_out_mod_backing,
             adaln_block_backing,
             adaln_host_bf16,
@@ -3417,7 +3681,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_dry_run_packs_all_638_tensors_and_three_sub_phases_per_block() {
+    fn manifest_dry_run_packs_all_638_tensors_and_hoists_adaln_proj_out_of_streamed_blocks() {
         let model = MinimaxH3Model::fl2va();
         let manifest = model.manifest();
         assert_eq!(manifest.weights.len(), H3_CANONICAL_TENSOR_COUNT);
@@ -3425,20 +3689,212 @@ mod tests {
             manifest.weights.iter().filter(|w| w.quantizable).count(),
             H3_QUANTIZABLE_LINEAR_COUNT
         );
-        assert_eq!(manifest.groups.len(), 1 + 50);
+        // 1 pinned_shared + 50 streamed blocks (attn/ffn) + 50 stage-only hoisted adaln_proj groups.
+        assert_eq!(manifest.groups.len(), 1 + 50 + 50);
         for g in &manifest.groups {
             assert_eq!(g.aligned_bytes % 256, 0);
         }
-        // Verify each of the 50 main blocks declares the 3 streaming sub-phases: adaln, attn, ffn.
+        // Verify each of the 50 streamed main blocks declares ONLY `attn` and `ffn` sub-phases
+        // and EXCLUDES `adaln_proj` (saving 26.0 GB of streamed BF16 weights).
         let main_blocks: Vec<_> = manifest
             .groups
             .iter()
             .filter(|g| g.kind == strassen::internal::models::BlockGroupKind::StreamedBlock)
             .collect();
         assert_eq!(main_blocks.len(), 50);
-        for b in main_blocks {
-            assert_eq!(b.sub_phases, vec!["adaln", "attn", "ffn"]);
+        for b in &main_blocks {
+            assert_eq!(b.sub_phases, vec!["attn", "ffn"]);
+            assert!(
+                !b.weights.iter().any(|k| k.contains("adaln_proj")),
+                "streamed block {} must NOT contain adaln_proj weights",
+                b.name
+            );
+            assert_eq!(b.weights.len(), 10);
         }
+        // Verify the 50 hoisted `adaln_proj` groups are marked `stage_only = true` and excluded
+        // from `manifest.pinned_bytes()`.
+        let stage_adaln: Vec<_> = manifest
+            .groups
+            .iter()
+            .filter(|g| g.stage_only)
+            .collect();
+        assert_eq!(stage_adaln.len(), 50);
+        let total_adaln_bytes: u64 = stage_adaln.iter().map(|g| g.aligned_bytes).sum();
+        assert!(
+            total_adaln_bytes > 25 * 1024 * 1024 * 1024,
+            "hoisted adaln_proj stage groups should account for ~26 GB BF16, got {total_adaln_bytes} B"
+        );
+        assert!(
+            manifest.pinned_bytes() < 2 * 1024 * 1024 * 1024,
+            "stage-only adaln_proj must NOT inflate manifest.pinned_bytes() (got {} B)",
+            manifest.pinned_bytes()
+        );
+        for (i, g) in stage_adaln.iter().enumerate() {
+            assert_eq!(g.name, format!("transformer_blocks.{i}.adaln_proj"));
+            assert_eq!(
+                g.weights,
+                vec![
+                    format!("transformer_blocks.{i}.adaln_proj.linear.weight"),
+                    format!("transformer_blocks.{i}.adaln_proj.linear.bias"),
+                ]
+            );
+        }
+
+        // Also verify `MinimaxH3Weights::load` streamed block manifests exclude `adaln_proj`
+        // on both `Full` and `AdalnPruned` configs.
+        let mut pruned_cfg = mini_h3_config();
+        pruned_cfg.modulation = MinimaxH3Modulation::AdalnPruned;
+        let pruned_loader = WeightLoader::manifest();
+        let pruned_w = MinimaxH3Weights::load(&pruned_cfg, &pruned_loader).unwrap();
+        assert!(pruned_w.adaln_projs.is_none());
+        for bm in pruned_w.blocks.block_manifests() {
+            assert!(!bm.weights.iter().any(|k| k.contains("adaln_proj")));
+        }
+    }
+
+    #[test]
+    fn hoisted_adaln_precompute_matches_explicit_adaln_tables_bit_exact() {
+        use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout};
+        use strassen::model::NoopCallbacks;
+
+        let cfg = mini_h3_config();
+        let h = cfg.hidden_size as usize;
+        let engine = Engine::cpu(SmArch::Sm89);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 77);
+        let weights = MinimaxH3Weights::load(&cfg, &loader).unwrap();
+        for bm in weights.blocks.block_manifests() {
+            assert!(!bm.weights.iter().any(|k| k.contains("adaln_proj")));
+        }
+
+        let geom = H3SequenceGeometry::build(64, 64, 22, 4, Vec::new()).unwrap();
+        let schedule = H3DualSchedule::build(2, false).unwrap();
+        let v_elems = geom.target_video_tokens * cfg.video_patch_dim() as usize;
+        let a_elems = geom.audio_tokens * cfg.audio_in_channels as usize;
+        let p_elems = geom.text_tokens * cfg.text_dim as usize;
+        let v_in = deterministic_bf16_vec(101, v_elems, 0.5);
+        let a_in = deterministic_bf16_vec(202, a_elems, 0.5);
+        let p_in = deterministic_bf16_vec(303, p_elems, 0.25);
+
+        // 1. Run `Full` pipeline via hoisted pre-denoise `adaln_proj` precompute (`adaln_tables = None`).
+        let mut pipe_hoisted = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, false);
+        let mut cb = NoopCallbacks::new();
+        let (v_hoisted, a_hoisted, _, _, _) = pipe_hoisted
+            .denoise(
+                &geom,
+                &schedule,
+                &v_in,
+                &a_in,
+                &p_in,
+                None,
+                QuantPolicy::force_bf16(),
+                AttentionPolicy::auto(),
+                &mut cb,
+            )
+            .unwrap();
+        let dl_ctx = StepCtx::with_engine(Arc::clone(&engine), 4096).unwrap();
+        let v_hoisted_bytes = v_hoisted.to_host_bytes(&dl_ctx).unwrap();
+        let a_hoisted_bytes = a_hoisted.to_host_bytes(&dl_ctx).unwrap();
+
+        // 2. Build an `AdalnPrunedHostTables` from the exact same `Full` weights and run an
+        //    `AdalnPruned` pipeline (which has `adaln_projs == None`) with those tables attached.
+        let mut req_t = Vec::new();
+        let mut req_pairs = Vec::new();
+        for step_idx in 0..schedule.num_evaluations() {
+            let tv = schedule.video.timesteps[step_idx];
+            let ta = schedule.audio.timesteps[step_idx];
+            req_t.push(tv);
+            req_t.push(ta);
+            req_pairs.push((tv, H3_VIDEO_TAG));
+            req_pairs.push((tv, H3_TEXT_TAG));
+            req_pairs.push((ta, H3_AUDIO_TAG));
+        }
+        let pre = PrecomputedAdalnHostBf16::compute(
+            &dl_ctx,
+            &pipe_hoisted.weights,
+            &req_t,
+            &req_pairs,
+        )
+        .unwrap();
+        let mut unique_t = vec![0.0_f32; pre.timestep_to_idx.len()];
+        for (&bits, &idx) in &pre.timestep_to_idx {
+            unique_t[idx] = f32::from_bits(bits);
+        }
+        let mut block_keys = vec![(0usize, 0u8); pre.pair_to_row.len()];
+        for (&pair, &row) in &pre.pair_to_row {
+            block_keys[row] = pair;
+        }
+        let layout = AdalnTableLayout::new(unique_t, block_keys).unwrap();
+        let tables = Arc::new(AdalnPrunedHostTables {
+            layout,
+            hidden_size: h,
+            block_tables: pre
+                .block_rows_bf16
+                .iter()
+                .map(|b| bf16_bytes_to_f32(b))
+                .collect(),
+            norm_out_table: bf16_bytes_to_f32(&pre.norm_out_bf16),
+        });
+
+        let mut pruned_cfg = cfg.clone();
+        pruned_cfg.modulation = MinimaxH3Modulation::AdalnPruned;
+        let engine_pruned = Engine::cpu(SmArch::Sm89);
+        let pruned_loader =
+            WeightLoader::synthetic_on(Arc::clone(&engine_pruned), QuantLane::Bf16, 77);
+        let pruned_weights = MinimaxH3Weights::load(&pruned_cfg, &pruned_loader).unwrap();
+        let mut pipe_table =
+            MinimaxH3Pipeline::new(Arc::clone(&engine_pruned), pruned_weights, false)
+                .with_adaln_tables(Arc::clone(&tables));
+        let (v_table, a_table, _, _, _) = pipe_table
+            .denoise(
+                &geom,
+                &schedule,
+                &v_in,
+                &a_in,
+                &p_in,
+                None,
+                QuantPolicy::force_bf16(),
+                AttentionPolicy::auto(),
+                &mut cb,
+            )
+            .unwrap();
+        let dl_ctx_pruned = StepCtx::with_engine(Arc::clone(&engine_pruned), 4096).unwrap();
+        assert_eq!(
+            v_hoisted_bytes,
+            v_table.to_host_bytes(&dl_ctx_pruned).unwrap(),
+            "hoisted adaln_proj precompute must produce bit-identical video latents"
+        );
+        assert_eq!(
+            a_hoisted_bytes,
+            a_table.to_host_bytes(&dl_ctx_pruned).unwrap(),
+            "hoisted adaln_proj precompute must produce bit-identical audio latents"
+        );
+
+        // 3. Attaching `adaln_tables` onto a `Full` pipeline MUST use the attached tables directly
+        //    (never running or overwriting with `adaln_projs` or `norm_out_linear`)!
+        let mut zero_tables = (*tables).clone();
+        for bt in &mut zero_tables.block_tables {
+            bt.fill(0.0);
+        }
+        zero_tables.norm_out_table.fill(0.0);
+        pipe_hoisted.set_adaln_tables(Some(Arc::new(zero_tables)));
+        let (v_override, _, _, _, _) = pipe_hoisted
+            .denoise(
+                &geom,
+                &schedule,
+                &v_in,
+                &a_in,
+                &p_in,
+                None,
+                QuantPolicy::force_bf16(),
+                AttentionPolicy::auto(),
+                &mut cb,
+            )
+            .unwrap();
+        assert_ne!(
+            v_hoisted_bytes,
+            v_override.to_host_bytes(&dl_ctx).unwrap(),
+            "attached adaln_tables on a Full pipeline must take precedence over adaln_projs"
+        );
     }
 
     #[test]
@@ -3791,8 +4247,8 @@ mod tests {
 
         // On Sm90 (H100), native Hopper WGMMA `SolWgmma` engages at `seq >= 16_384`
         // (`H3_DATACENTER_MIN_SOL_SEQ_LEN`): short sequences (`< 16_384`) stay on dense
-        // `Sage2Fp8` (one StepGraph hash), while 5s–15s clips (`33k–99k`) invalidate StepGraph
-        // at the Step 3 (dense `Sage2Fp8`) -> Step 4 (sparse `SolWgmma`) boundary.
+        // `Cudnn9` BF16 (one StepGraph hash), while 5s–15s clips (`33k–99k`) invalidate StepGraph
+        // at the Step 3 (dense `Cudnn9`) -> Step 4 (sparse `SolWgmma`) boundary.
         let h100_policy =
             AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm90);
         let h100_gh = |pol: &AttentionPolicy, seq: usize, step_idx: usize| {
