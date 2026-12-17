@@ -1,5 +1,6 @@
 import { type CSSProperties, type MouseEvent, memo, type PointerEvent, useEffect, useRef, useState, useSyncExternalStore } from "react"
-import type { Asset, MainFile, Tool, ToolField } from "../api/calcifer"
+import { createPortal } from "react-dom"
+import type { MainFile, Tool, ToolField } from "../api/calcifer"
 import { Icon } from "../ui/Icon"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
@@ -31,7 +32,7 @@ import { buildApplyEditFramePatch, collectFocusReferences } from "./referenceCol
 import { computeCenterFitResize, ratioBoundsOf } from "./focusResizeMath"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "./RenderOnNew"
 import { SlowNotice } from "./RenderTime"
-import { orderTakes } from "./takeOrder"
+import { canDraftNewTake, orderTakes, shouldShowTakesRail } from "./takeOrder"
 import { TakeProgress } from "./TakeProgress"
 import { FailedTakePanel, shortFailureSummary } from "./FailedTakePanel"
 
@@ -94,19 +95,11 @@ function TakeThumb({ main, width, onShown }: { main: MainFile; width: number; on
   )
 }
 
-function canDraftNewTake(asset: Asset | undefined): boolean {
-  return Boolean(asset && asset.tool && !asset.timeline && !madeHere(asset.tool))
-}
-
-/** Its next take, offered once it has any, made, on its way or failed: its pinned 'New' tile is always at the top of the takes rail. */
+/** Its next take, offered via the pinned 'New' tile at the top of the takes rail. */
 function nextTake(store: CanvasStore, view: NodeRecord, name: string, tools: Map<string, Tool>) {
   const asset = view.asset!
-  const making = asset.making ?? []
-  const waiting = !making.length && (view.ui.queued || isRenderAsked(view))
   const writes = paints(view, tools)
   const pinned = canDraftNewTake(asset)
-  const any = Boolean(asset.prefixes?.length) || Boolean(asset.sha256) || takingOf(view).length > 0 || making.length > 0 || Boolean(waiting) || Boolean(asset.failure)
-  const adds = pinned && any
   const write = () => {
     const watching = Boolean(watched(view))
     const alreadyOnDraft = Boolean(view.ui.hereWords) && !watching
@@ -130,19 +123,17 @@ function nextTake(store: CanvasStore, view: NodeRecord, name: string, tools: Map
   }
   const label = writes ? "Its next take" : asset.kind === "video" ? "New video" : asset.kind === "audio" ? "New audio" : "New draft"
   const title = writes ? "New image" : asset.kind === "video" ? "New video" : asset.kind === "audio" ? "New audio" : "New draft"
-  return { adds, pinned, write, label, title, tool: tools.get(asset.tool ?? "")?.label, on: Boolean(view.ui.hereWords), word: pinned }
+  return { pinned, write, label, title, tool: tools.get(asset.tool ?? "")?.label, on: Boolean(view.ui.hereWords), word: pinned }
 }
 
-/** In Focus, on the title row above the frame's right edge, the same for every tool (Paul, 11-12): Crop / Edit Frame, New, then
- *  Render, never hidden while a take renders, so another can be queued. */
-function FocusActions({ view, name, canCrop, cropping, editMode, onToggleCrop }: { view: NodeRecord; name: string; canCrop?: boolean; cropping?: boolean; editMode?: boolean; onToggleCrop?: () => void }) {
+/** In Focus, on the title row's flex layout, the same for every tool: Crop / Edit Frame and Render, never hidden while a take renders. */
+function FocusActions({ view, name, canCrop, cropping, editMode, onToggleCrop, actionsSlot }: { view: NodeRecord; name: string; canCrop?: boolean; cropping?: boolean; editMode?: boolean; onToggleCrop?: () => void; actionsSlot?: HTMLDivElement | null }) {
   const store = useCanvasStore()
-  const tools = useSignal(store.tools)
   const hasTool = Boolean(view.asset?.tool)
   const attachedTo = view.ui.attachedTo
   if (!hasTool && !canCrop && !attachedTo) return null
-  const next = hasTool ? nextTake(store, view, name, tools) : null
-  return (
+  if (!actionsSlot) return null
+  const content = (
     <div className="focus-actions canvas-control">
       {attachedTo && (
         <span className="focus-attach-pill">
@@ -170,28 +161,10 @@ function FocusActions({ view, name, canCrop, cropping, editMode, onToggleCrop }:
           {editMode ? "Edit Frame" : "Crop"}
         </button>
       )}
-      {next?.adds && (
-        <button type="button" className={`tb take add focus-new ${next.on && !watched(view) ? "on" : ""}`} aria-label={next.label} title={next.title} onClick={next.write}>
-          <Icon name="plus" />
-          {next.label === "Its words" ? "Its words" : "New take"}
-        </button>
-      )}
       {hasTool && <RenderButton name={name} view={view} />}
     </div>
   )
-}
-
-/** Whether Focus renders the right-hand takes rail for this box. */
-function hasTakesRail(store: CanvasStore, view: NodeRecord, name: string, tools: Map<string, Tool>): boolean {
-  const asset = view.asset
-  if (!view.ui.here || !asset) return false
-  if (asset.kind === "text" && !asset.tool) return false
-  const versions = asset.prefixes ?? []
-  const pending = takingOf(view)
-  const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
-  const waiting = !pending.length && !making.length && (view.ui.queued || isRenderAsked(view))
-  const next = nextTake(store, view, name, tools)
-  return Boolean(next.pinned || versions.length || view.ui.joining || pending.length || making.length || waiting)
+  return createPortal(content, actionsSlot)
 }
 
 /** Each take or version beside the box in Focus, with a pinned 'New' draft tile at the top followed by takes strictly newest-queued first:
@@ -246,7 +219,7 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
   const comingTile = coming ? tileOf(coming) : undefined
   const draftTileStyle = comingTile ? { ...comingTile, minWidth: 140 } : undefined
   const next = nextTake(store, view, name, tools)
-  if (!next.pinned && !items.length && !view.ui.joining) return null
+  if (!shouldShowTakesRail(view)) return null
   const fields = asset.tool ? fieldsOf(asset, tools) : []
   const primaryField = mainText(fields)
   const rawMainPrompt = primaryField && typeof values[primaryField.field] === "string" ? (values[primaryField.field] as string) : ""
@@ -613,7 +586,7 @@ function Corner({ name, view, width }: { name: string; view: NodeRecord; width: 
   const drag = useRef<ActiveDrag | null>(null)
   const [nearest, setNearest] = useState<string | null>(null)
   const said = nearest ?? override
-  const label = said ? ratioWords(said) : dynamic ? autoWords(view) : ratioWords(defaultShape)
+  const label = said ? ratioWords(said) : dynamic ? shortAutoWords(view) : ratioWords(defaultShape)
 
   const beginDrag = (active: ActiveDrag): boolean => {
     if (active.stage) return true
@@ -789,8 +762,9 @@ function Corner({ name, view, width }: { name: string; view: NodeRecord; width: 
   )
 }
 
-/** Auto, as what it makes: `Auto · 9:16 from first frame` (se-128). */
+/** Auto, as what it makes: `Auto · 9:16 from first frame` (se-128) for tooltip, and compact `Auto · 9:16` for display. */
 const autoWords = (view: NodeRecord) => (view.ui.auto ? `Auto · ${ratioWords(view.ui.auto)}${view.ui.autoFrom ? ` from ${view.ui.autoFrom}` : ""}` : "Auto")
+const shortAutoWords = (view: NodeRecord) => (view.ui.auto ? `Auto · ${ratioWords(view.ui.auto)}` : "Auto")
 const compactAutoWords = (view: NodeRecord) => (view.ui.auto ? `Auto · ${ratioWords(view.ui.auto)}${view.ui.autoFrom ? ` · ${compactAutoFrom(view.ui.autoFrom)}` : ""}` : "Auto")
 
 /** What a shape field makes with none set, past Auto: its default, else its first ratio, else 1:1. */
@@ -896,7 +870,7 @@ function EditTargetBackdrop({
 }
 
 /** The box in Focus: its frame, its references beside it (left), its takes beside it (right), and under it its fields and Render, or what it says. */
-const CardBody = memo(function CardBody({ name, width }: { name: string; width: number }) {
+const CardBody = memo(function CardBody({ name, width, actionsSlot }: { name: string; width: number; actionsSlot?: HTMLDivElement | null }) {
   const store = useCanvasStore()
   const view = useElement(name)
   const here = Boolean(view?.ui.here)
@@ -1004,19 +978,31 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
   const looking = here && asset?.kind !== "image" && !view.ui.hereWords && paints(view, tools)
   // An Edit is a video editor: its cut playing in the frame, its timeline under it, its versions beside it (cl-957).
   const cut = Boolean(asset?.timeline)
-  const hasDescription = here && Boolean(asset) && !placing && !failedTake && showAssetDescription(asset, store.valueOf(name, "description"))
-  // Under it: its fields and Render, its description (on image assets with media), or what it says (Status).
-  const under = here && Boolean(asset) && !cut && !failedTake && (hasDescription || ((asset?.kind !== "image" || editing) && !(asset?.kind === "video" && !asset.timeline && !editing)))
+  const hasDescription = here && !cropping && Boolean(asset) && !placing && !failedTake && showAssetDescription(asset, store.valueOf(name, "description"))
+  // Under it: its fields and Render, its description (on image assets with media), or what it says (Status). Hidden while cropping.
+  const under = here && !cropping && Boolean(asset) && !cut && !failedTake && (hasDescription || ((asset?.kind !== "image" || editing) && !(asset?.kind === "video" && !asset.timeline && !editing)))
   // Any other video plays on the same transport and track, its segments on it (cl-965).
   const plays = asset?.kind === "video" && !asset.timeline && !editing && !failedTake
   // Its fields show under it, Render first (cl-938).
-  const fielded = here && Boolean(asset?.tool) && (asset?.kind !== "image" || editing) && !(asset?.kind === "video" && !asset.timeline && !editing) && !looking
+  const fielded = here && !cropping && Boolean(asset?.tool) && (asset?.kind !== "image" || editing) && !(asset?.kind === "video" && !asset.timeline && !editing) && !looking
   // An approved box says nothing but what's asked of it: what's wrong with its words is on its controls.
   // Looking at a take, nothing of its tool: its warnings and state are the next take's too.
   const warned = view.ui.warnings?.length && !(asset?.pinned && canFlip && face === "media") && !looking
-  const hasTakes = hasTakesRail(store, view, name, tools)
+  const hasTakes = shouldShowTakesRail(view)
   const focusRefs = here && asset && !placing && !cut ? collectFocusReferences(store, name, view, tools) : []
   const hasRefs = focusRefs.length > 0
+  const captionOnlyUnder = Boolean(
+    under &&
+      hasDescription &&
+      !fielded &&
+      !view.ui.slowOpen &&
+      !(view.ui.warned && warned) &&
+      asset?.kind === "image" &&
+      !view.ui.waiting &&
+      !view.ui.noRoom &&
+      !view.ui.noGpu &&
+      !(asset.standing === "making" && view.run?.stalled),
+  )
   const savedFrameDims =
     savedEditFrame && !isIdentityCrop(savedEditFrame)
       ? editTargetImg
@@ -1025,7 +1011,7 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
           ? computeFramePixels(savedEditFrame, shown.width, shown.height)
           : null
       : null
-  const footerRoom = cut ? 0 : fielded ? ((asset?.kind === "image" || asset?.kind === "video") && !asset.timeline ? 320 : 220) : hasDescription || view.ui.slowOpen ? 160 : 0
+  const footerRoom = cut || cropping ? 0 : fielded ? ((asset?.kind === "image" || asset?.kind === "video") && !asset.timeline ? 320 : 220) : captionOnlyUnder ? 120 : hasDescription || view.ui.slowOpen ? 160 : 0
   const style: CSSProperties & Record<`--${string}`, string | number> = { width: "100%", "--focus-footer-room": `${footerRoom}px` }
   return (
     <div
@@ -1037,7 +1023,7 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
       onClick={buttonsOnly}
     >
       <FocusReferences refs={focusRefs} />
-      {!placing && !cut && <FocusActions view={view} name={name} canCrop={canCrop} cropping={cropping} editMode={Boolean(editTargetImg)} onToggleCrop={toggleCrop} />}
+      {!placing && !cut && <FocusActions view={view} name={name} canCrop={canCrop} cropping={cropping} editMode={Boolean(editTargetImg)} onToggleCrop={toggleCrop} actionsSlot={actionsSlot} />}
       {cut ? <VideoEditor name={name} settings={here && asset?.tool && <AssetEdit name={name} view={view} editing />} /> : <FocusFrame aspect={frameAspect} pixels={failedTake ? undefined : framePixels} fitted={!failedTake && asset?.kind !== "text"} zooms={!failedTake} full={plays} cropping={cropping} under={plays ? <VideoTransport name={name} view={view} /> : undefined}>
         {failedTake && asset ? (
           <FailedTakePanel
@@ -1116,12 +1102,12 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
         )}
       </FocusFrame>}
       {plays && <Segments name={name} view={view} />}
-      {here && asset?.tool && !placing && <ToolLine name={name} view={view} width={width} />}
-      {here && asset && asset.kind !== "image" && !view.ui.hereWords && !placing && !looking && <ShapeLine name={name} view={view} />}
+      {here && !cropping && asset?.tool && !placing && <ToolLine name={name} view={view} width={width} />}
+      {here && !cropping && asset && asset.kind !== "image" && !view.ui.hereWords && !placing && !looking && <ShapeLine name={name} view={view} />}
       {view.ui.refused && <div className="refused-line">{view.ui.refused}</div>}
       {here && asset && (asset.kind !== "text" || asset.tool) && (!asset.timeline || cut) && <Takes view={view} name={name} width={width} />}
       {/* Slow here, opened from Render's row where nothing else is under the box (cl-1004). */}
-      {here && asset && !under && view.ui.slowOpen && (
+      {here && !cropping && asset && !under && view.ui.slowOpen && (
         <div className="here-under canvas-control">
           <div className="here-all">
             <SlowNotice name={name} view={view} />
@@ -1129,7 +1115,7 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
         </div>
       )}
       {under && asset && (
-        <div className="here-under canvas-control">
+        <div className={`here-under canvas-control ${captionOnlyUnder ? "is-caption-only" : ""}`}>
           <div className="here-all">
             {(asset.kind !== "text" || asset.tool) && <>
               {/* Slow here, opened from Render's row: first under the frame (cl-1004). */}
@@ -1157,9 +1143,9 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
   )
 })
 
-export function FocusedCard({ name }: { name: string }) {
+export function FocusedCard({ name, actionsSlot }: { name: string; actionsSlot?: HTMLDivElement | null }) {
   const store = useCanvasStore()
   const view = useElement(name)
   if (!view) return null
-  return <CardBody key={store.idOf(name) ?? name} name={name} width={store.poseOf(name)?.w ?? widthFor(view)} />
+  return <CardBody key={store.idOf(name) ?? name} name={name} width={store.poseOf(name)?.w ?? widthFor(view)} actionsSlot={actionsSlot} />
 }

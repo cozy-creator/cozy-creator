@@ -34,7 +34,6 @@ import { Dots, Sheet } from "./Sheet"
 import { aspectOf, bandOf, bodyBox, HEAD, madeHere, shownOf, viewedFailedVersion } from "./shown"
 import { isControl, pressBeganOutside } from "../ui/press"
 import { ToolPanel } from "./ToolPanel"
-import { Viewer } from "./Viewer"
 import { keys, stepZoom, ZOOMS, ZoomControl, type ZoomItem } from "./ZoomControl"
 
 /** The room left on the canvas by what floats over it: the tools at the left, the top bar, and the zoom control in the bottom corner. */
@@ -949,7 +948,6 @@ function Canvas({
     const key = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return
       // Bubbling up to here: a name field or the names offered in a text has taken its own Esc, and a menu goes first.
-      if (store.viewing.get()) return
       const here = store.inPlace?.name
       if (event.key === "Escape" && here && !store.menu.get() && store.get(here)?.ui.draftName === undefined) return leaveHere()
       // Never leak keystrokes into canvas hotkeys while gliding into Focus (its input is still hidden) or gliding back from it.
@@ -1015,13 +1013,13 @@ function Canvas({
     // A paste into review must never add a version to the underlying focused image.
     if (!active || comparing) return
     const copy = (event: ClipboardEvent) => {
-      if (typing(event.target) || store.viewing.get() || !event.clipboardData || !document.getSelection()?.isCollapsed) return
+      if (typing(event.target) || !event.clipboardData || !document.getSelection()?.isCollapsed) return
       const here = store.inPlace?.name
       if (copyBoxes(store, client, here ? [here] : chosen(), event.clipboardData)) event.preventDefault()
     }
     const paste = (event: ClipboardEvent) => {
       const data = event.clipboardData
-      if (typing(event.target) || store.viewing.get() || !data) return
+      if (typing(event.target) || !data) return
       const own = ownCopy(store, data)
       const files = [...data.files].filter((file) => file.type.startsWith("image/"))
       if (!own && !files.length) return
@@ -1177,7 +1175,6 @@ function Canvas({
       }} />}
       {opened && <Addressed name={opened} enter={enterAddressed} leave={leaveHere} pendingRenameTo={pendingRenameTo} />}
       {active && <AssetMenu />}
-      {active && <Viewer />}
       {comparing && readable && read && <CompareTakes project={readable} assets={read.assets} />}
       <input ref={picker} className="picker" type="file" multiple accept={ACCEPT} onChange={picked} aria-label="Add a file" />
       {history && createPortal(<HistoryControls onAddFiles={choose} />, history)}

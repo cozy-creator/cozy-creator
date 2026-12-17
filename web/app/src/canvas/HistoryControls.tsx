@@ -33,8 +33,8 @@ export function HistoryControls({ onAddFiles }: { onAddFiles: () => void }) {
       <button type="button" className="tb" aria-label="Redo" title={redo ? `Redo: ${redo.words} (${REDO_KEY})` : "Nothing to redo"} disabled={!redo} onClick={() => store.redo()}>
         <Icon name="redo" />
       </button>
-      <button type="button" className="tb" aria-label="Add files" title="Add files" onClick={onAddFiles}>
-        <Icon name="plus" />
+      <button type="button" className="tb" aria-label="Import files" title="Import files" onClick={onAddFiles}>
+        <Icon name="upload" />
       </button>
     </div>
   )

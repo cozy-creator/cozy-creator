@@ -30,6 +30,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
   const element = useRef<HTMLElement>(null)
   const nameButton = useRef<HTMLButtonElement>(null)
   const editingOnPress = useRef(false)
+  const [actionsSlot, setActionsSlot] = useState<HTMLDivElement | null>(null)
   const entering = useSignal(store.focusEntering)
   // Drawn once it has something to show: a box on its way in has nothing yet.
   const shown = Boolean(view?.asset || view?.entity)
@@ -175,7 +176,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
           )}
         </div>
         {!writing && !failedTake && version !== undefined && view.asset && !view.asset.timeline && <CompareButton asset={view.asset} number={version} />}
-        <button type="button" className="iconb" aria-label="Close focus" title="Close focus" onClick={onClose}><Icon name="close" /></button>
+        <div className="focus-heading-actions" ref={setActionsSlot} />
       </header>
       {view.asset?.rendering == null && !view.asset?.timeline && (onItsWay || arriving !== undefined ? <RunFace view={view} name={name} number={onItsWay ? makingRun(view) : arriving} full above /> : spoke?.name === name && view.asset?.prefixes?.some((held) => held.run === spoke.run && !held.failure) && <RunDone view={view} number={spoke.run} />)}
       <AnimatePresence initial={false}>
@@ -197,7 +198,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
           </motion.div>
         )}
       </AnimatePresence>
-      <div className="focus-body"><FocusedCard name={name} /></div>
+      <div className="focus-body"><FocusedCard name={name} actionsSlot={actionsSlot} /></div>
     </section>
   )
 }

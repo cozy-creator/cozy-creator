@@ -23,7 +23,7 @@ test('compare-takes', async ({ page, project, api, cli }) => {
   const [first, second] = before.nodes.shot.takes;
   const review = page.getByRole('dialog', { name: 'Compare takes' });
   const button = (name) => review.getByRole('button', { name, exact: true });
-  const time = review.getByLabel('Source time');
+  const time = review.getByLabel('Time');
   const unobstructed = (control) => control.evaluate((element) => {
     const box = element.getBoundingClientRect();
     return element.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
@@ -33,7 +33,13 @@ test('compare-takes', async ({ page, project, api, cli }) => {
 
   await page.reload();
   await fit(page);
-  const region = await focus(page, 'guide');
+  // Single-take imported image hides Compare cleanly.
+  const guideRegion = await focus(page, 'guide');
+  await expect(guideRegion.getByRole('button', { name: 'Compare', exact: true })).toHaveCount(0);
+  await leave(page);
+
+  // Two-take shot opens Compare with both takes; adding guide.1 brings all 3 together.
+  const region = await focus(page, 'shot');
   await region.getByRole('button', { name: 'Compare', exact: true }).click();
   // The canvas normally handles image paste by joining a new version to the focused picture.
   // Review must leave that handler disconnected, even when a clipboard event reaches window.
@@ -43,8 +49,7 @@ test('compare-takes', async ({ page, project, api, cli }) => {
     return el.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: transfer }));
   }, [...png(100)])).toBe(true);
   const add = review.getByLabel('Add take');
-  await add.selectOption({ label: 'shot.1' });
-  await add.selectOption({ label: 'shot.2' });
+  await add.selectOption({ label: 'guide.1' });
   await expect(review.locator('figure')).toHaveCount(3);
   await expect(review.locator('img')).toBeVisible();
   await button('Next frame').click();
@@ -66,14 +71,22 @@ test('compare-takes', async ({ page, project, api, cli }) => {
     return a !== null && a === b;
   }).toBe(true);
   const saved = await time.innerText();
-  await button('Get link').click();
-  const shared = new URL(await review.getByLabel('Comparison link').inputValue());
-  expect(shared.searchParams.getAll('compare')).toEqual([before.nodes.guide.takes[0].id, first.id, second.id]);
-  expect(Number(shared.searchParams.get('cursor')).toFixed(3) + ' s').toBe(saved);
+  await page.evaluate(() => {
+    window.__copiedCompareLink = null;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (text) => { window.__copiedCompareLink = text; } },
+    });
+  });
+  await button('Copy link').click();
+  await expect.poll(() => page.evaluate(() => window.__copiedCompareLink)).toBeTruthy();
+  const shared = new URL(await page.evaluate(() => window.__copiedCompareLink));
+  expect(shared.searchParams.getAll('compare')).toEqual([second.id, first.id, before.nodes.guide.takes[0].id]);
+  expect(Number(shared.searchParams.get('cursor')).toFixed(2) + ' s').toBe(saved);
   await page.keyboard.press('Escape');
   await expect(review).toHaveCount(0);
   await leave(page);
-  await (await focus(page, 'guide')).getByRole('button', { name: 'Compare', exact: true }).click();
+  await (await focus(page, 'shot')).getByRole('button', { name: 'Compare', exact: true }).click();
   await expect(time).toHaveText(saved);
   await expect(review.locator('figure')).toHaveCount(3);
   await button('Close comparison').click();

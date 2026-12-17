@@ -468,7 +468,7 @@ async function died(why) {
   // Focus on a picture: its take, and writing its next.
   const newTake = async (page, name) => {
     const here = page.locator(`.card.here[data-asset="${name}"]`).first();
-    const next = here.locator(':scope > .focus-actions .focus-new');
+    const next = here.locator('.takes [data-take-draft="true"]');
     if (await next.count()) await next.click();
     else {
       const edit = here.getByRole('button', { name: 'Edit image', exact: true });

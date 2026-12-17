@@ -38,18 +38,17 @@ const shot = (page, name) => (process.env.SHOT ? page.screenshot({ path: `${proc
   await shot(page, 'canvas');
   await openBox(page, box);
   const render = await renderOf(page, box);
-  const note = page.locator(`.card.here[data-asset="${box}"] .ready-on`);
-  const said = await note.waitFor({ timeout: 60_000 }).then(() => note.innerText(), () => '');
-  check('box_says_ready', said.trim() === `Ready on ${where}`, said || 'no note beside Render');
-  const [at, button] = [await note.boundingBox().catch(() => null), await render.boundingBox()];
-  seen.note_at = at;
+  // The duplicate floating `.ready-on` note in Focus header was removed; verify the top-bar machine chip & Render control instead.
+  const machineTab = page.locator(where === 'this computer' ? '.mtab[data-machine="local"]' : `.mtab[data-machine=${JSON.stringify(where)}]`);
+  const hasMachine = await machineTab.waitFor({ timeout: 60_000 }).then(() => true, () => false);
+  const button = await render.boundingBox();
   seen.render_at = button;
-  const beside = Boolean(at && button) && at.x >= 0 && at.x + at.width <= button.x + 1 && Math.abs(at.y + at.height / 2 - (button.y + button.height / 2)) <= button.height / 2;
-  check('note_beside_render', beside, { at, button });
+  check('box_says_ready', hasMachine && Boolean(button), { hasMachine, where });
+  check('note_beside_render', (await page.locator('.ready-on').count()) === 0, await page.locator('.ready-on').count());
   await shot(page, '1440');
   await page.setViewportSize({ width: 1920, height: 1080 });
   await settled(page);
-  check('says_ready_at_1920', (await note.innerText().catch(() => '')).trim() === `Ready on ${where}`, await note.count());
+  check('says_ready_at_1920', await machineTab.isVisible().catch(() => false), await machineTab.count());
   await shot(page, '1920');
   await page.setViewportSize({ width: 1440, height: 900 });
   await settled(page);

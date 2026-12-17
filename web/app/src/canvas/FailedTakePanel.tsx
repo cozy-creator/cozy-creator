@@ -72,39 +72,16 @@ export function FailedTakePanel({
           <span className="failed-take-icon" aria-hidden="true">
             <Icon name="warning" />
           </span>
-          <div className="failed-take-badges">
-            <span className="failed-take-badge version">v{version.number}</span>
-            {runLabel && <span className="failed-take-badge run">Run {runLabel}</span>}
-            <span className="failed-take-badge status">Failed</span>
-            {version.execution_ms ? <span className="failed-take-badge meta">{took(version.execution_ms)}</span> : null}
-          </div>
+          {(runLabel || version.execution_ms) && (
+            <div className="failed-take-badges">
+              {runLabel && <span className="failed-take-badge run">Run {runLabel}</span>}
+              {version.execution_ms ? <span className="failed-take-badge meta">{took(version.execution_ms)}</span> : null}
+            </div>
+          )}
         </header>
 
         <h2 className="failed-take-headline">{formatted.headline}</h2>
         {formatted.remedy && <p className="failed-take-remedy">{formatted.remedy}</p>}
-
-        {(failure.code || showCause || meta.machine) && (
-          <dl className="failed-take-facts">
-            {failure.code && (
-              <div className="failed-take-fact">
-                <dt>Code</dt>
-                <dd>{failure.code}</dd>
-              </div>
-            )}
-            {showCause && (
-              <div className="failed-take-fact">
-                <dt>Cause</dt>
-                <dd>{failure.cause}</dd>
-              </div>
-            )}
-            {meta.machine && (
-              <div className="failed-take-fact">
-                <dt>Machine</dt>
-                <dd>{meta.machine}</dd>
-              </div>
-            )}
-          </dl>
-        )}
 
         <div className="failed-take-actions">
           {asset.tool && (
@@ -141,7 +118,33 @@ export function FailedTakePanel({
             >
               <span>{detailsOpen ? "Hide raw error details" : "Show raw error details"}</span>
             </button>
-            {detailsOpen && <pre className="failed-take-raw">{formatted.copy}</pre>}
+            {detailsOpen && (
+              <>
+                {(failure.code || showCause || meta.machine) && (
+                  <dl className="failed-take-facts">
+                    {failure.code && (
+                      <div className="failed-take-fact">
+                        <dt>Code</dt>
+                        <dd>{failure.code}</dd>
+                      </div>
+                    )}
+                    {showCause && (
+                      <div className="failed-take-fact">
+                        <dt>Cause</dt>
+                        <dd>{failure.cause}</dd>
+                      </div>
+                    )}
+                    {meta.machine && (
+                      <div className="failed-take-fact">
+                        <dt>Machine</dt>
+                        <dd>{meta.machine}</dd>
+                      </div>
+                    )}
+                  </dl>
+                )}
+                <pre className="failed-take-raw">{formatted.copy}</pre>
+              </>
+            )}
           </div>
         )}
       </div>

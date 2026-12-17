@@ -1,5 +1,29 @@
-import type { ErrorBody } from "../api/calcifer"
-import type { Taking } from "./shown"
+import type { Asset, ErrorBody } from "../api/calcifer"
+import { madeHere, takingOf, type Taking } from "./shown"
+import { isRenderAsked, type NodeRecord } from "./state"
+
+export function canDraftNewTake(asset: Pick<Asset, "tool" | "timeline"> | undefined): boolean {
+  return Boolean(asset && asset.tool && !asset.timeline && !madeHere(asset.tool))
+}
+
+/**
+ * Whether Focus renders the right-hand Takes rail for `view`.
+ * - Hidden on true 0-take blank generator nodes so Focus reclaims the 280px rail width.
+ * - Shown whenever takes exist or are in-flight, OR when an imported/pinned media node
+ *   (`asset.sha256` with `prefixes = []`) has a draft-capable tool attached so users can
+ *   always reach the pinned `+ New` draft tile.
+ */
+export function shouldShowTakesRail(view: NodeRecord): boolean {
+  const asset = view.asset
+  if (!view.ui.here || !asset) return false
+  if (asset.kind === "text" && !asset.tool) return false
+  const versions = asset.prefixes ?? []
+  const pending = takingOf(view)
+  const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
+  const waiting = !pending.length && !making.length && (view.ui.queued || isRenderAsked(view))
+  const hasImportedDraftTarget = Boolean(asset.sha256 && canDraftNewTake(asset))
+  return Boolean(versions.length || view.ui.joining || pending.length || making.length || waiting || hasImportedDraftTarget)
+}
 
 export interface TakeVersionLike {
   number: number

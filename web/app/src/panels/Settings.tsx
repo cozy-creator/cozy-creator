@@ -1,11 +1,12 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import type { Appearance } from "../api/calcifer"
+import type { Appearance, Settings as SettingsDocument } from "../api/calcifer"
 import { appearanceQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { say } from "../ui/notes"
+import { ShowNsfw, useShowNsfw } from "../ui/Tags"
 import { THEMES, type Theme, optionOf, themeOf } from "../ui/theme"
 import { DrawerFrame } from "./Drawer"
-import { Section } from "./common"
+import { Failure, Section, useAsk } from "./common"
 import "./Settings.css"
 
 /** A theme and its own options, each a row of choices (cl-1097). */
@@ -39,11 +40,18 @@ export function AppearanceChoice({ value, onChange, label }: { value: Appearance
   )
 }
 
-/** This computer's settings for every page (cl-1097): how the page looks, unless a project has its own. */
+/** This computer's settings for every page (cl-1097): appearance, content filtering, and telemetry preferences. */
 export function Settings() {
   const { client } = useConnection()
   const queries = useQueryClient()
   const { data } = useQuery(appearanceQuery(client))
+  const [showNsfw, setShowNsfw] = useShowNsfw()
+  const ask = useAsk()
+  const { data: settings } = useQuery({
+    queryKey: ["settings"],
+    queryFn: ({ signal }) => client.settings(signal),
+    enabled: !client.transport.channel,
+  })
   const value = data ?? { theme: "paper" }
   const change = (next: Appearance) => {
     queries.setQueryData(["appearance"], next)
@@ -52,11 +60,42 @@ export function Settings() {
       say("Couldn't save how the page looks", error)
     })
   }
+  const changeSettings = (next: SettingsDocument) => {
+    const before = settings
+    queries.setQueryData(["settings"], next)
+    void ask.run(async () => {
+      try {
+        queries.setQueryData(["settings"], await client.changeSettings(next))
+      } catch (failure) {
+        queries.setQueryData(["settings"], before)
+        throw failure
+      }
+    })
+  }
   return (
     <DrawerFrame title="Settings">
       <Section title="Appearance">
         <p className="muted">How the page looks everywhere. A project can have its own in its settings.</p>
         <AppearanceChoice label="Appearance everywhere" value={value} onChange={change} />
+      </Section>
+      <Section title="Preferences">
+        <ShowNsfw shown={showNsfw} onChange={setShowNsfw} />
+        <p className="muted">Applies to every model and LoRA list in Cozy.</p>
+        {!client.transport.channel && (
+          <>
+            <label className="row center">
+              <input
+                type="checkbox"
+                checked={settings?.send_performance_data ?? true}
+                disabled={!settings}
+                onChange={(event) => settings && changeSettings({ ...settings, send_performance_data: event.target.checked })}
+              />
+              Send anonymous performance data
+            </label>
+            <p className="muted">Sends each run's package, models, GPU, size, timings, and errors under a random install ID. Never sends prompts, images, names, or account.</p>
+            <Failure error={ask.error} lead="Couldn't save the setting" />
+          </>
+        )}
       </Section>
     </DrawerFrame>
   )

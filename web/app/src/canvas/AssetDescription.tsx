@@ -222,7 +222,6 @@ export function AssetDescription({ name, view }: { name: string; view: NodeRecor
           >
             {shownDescription || "Add description…"}
           </button>
-          {autoButton}
         </div>
       )}
       {error && (

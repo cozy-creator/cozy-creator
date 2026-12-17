@@ -185,7 +185,7 @@ test('upload', { tag: '@engines' }, async ({ page, project, guards }) => {
     }
 
     const chooser = page.waitForEvent('filechooser');
-    await page.getByRole('button', { name: 'Add files', exact: true }).click();
+    await page.getByRole('button', { name: 'Import files', exact: true }).click();
     const chosen = await chooser;
     expect.soft(await chosen.element().getAttribute('accept'), 'it takes media').toBe('image/*,video/*,audio/*');
     await chosen.setFiles({ name: 'Hero.png', mimeType: 'image/png', buffer: png(120) });

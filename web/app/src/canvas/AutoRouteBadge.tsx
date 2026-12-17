@@ -6,7 +6,7 @@ import { useSignal } from "../ui/signal"
 import {
   buildPinSetupPatch,
   formatAutoRouteSummary,
-  formatParamValue,
+  shortModelName,
 } from "./autoRoute"
 import { placingOf, type NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
@@ -67,12 +67,8 @@ export function AutoRouteBadge({ name, view }: { name: string; view: NodeRecord 
   const loras = (routed.loras ?? []).filter(
     (lora) => Boolean(lora && typeof lora.model === "string" && lora.model.trim().length > 0),
   )
-  const params = Object.entries(routed.params ?? {}).filter(
-    ([key, value]) => key.trim().length > 0 && value !== undefined && value !== null,
-  )
   const warnings = (routed.warnings ?? []).filter((warning) => warning.trim().length > 0)
   const negativePrompt = routed.negative_prompt?.trim() ?? ""
-  const rationale = routed.rationale?.trim() ?? ""
 
   const pinSetup = () => {
     const patch = buildPinSetupPatch(routed, tools)
@@ -82,20 +78,30 @@ export function AutoRouteBadge({ name, view }: { name: string; view: NodeRecord 
 
   return (
     <div ref={wrapRef} className="auto-route-badge canvas-control" data-auto-routed="true">
-      <button
-        type="button"
-        className="auto-route-pill canvas-control"
-        aria-expanded={open}
-        aria-controls={drawerId}
-        title={open ? "Hide Auto routing details" : `Inspect Auto routing details (${summary.text})`}
-        onClick={() => setOpen((was) => !was)}
-      >
-        <Icon name="touch" />
-        <span className="auto-route-pill-text">{summary.text}</span>
-        <span className="auto-route-chevron" aria-hidden="true">
-          <Icon name="forward" />
-        </span>
-      </button>
+      <div className="auto-route-pill-row">
+        <button
+          type="button"
+          className="auto-route-pill canvas-control"
+          aria-expanded={open}
+          aria-controls={drawerId}
+          title={open ? "Hide Auto routing details" : `Inspect Auto routing details (${summary.text})`}
+          onClick={() => setOpen((was) => !was)}
+        >
+          <Icon name="touch" />
+          <span className="auto-route-pill-text">{summary.text}</span>
+          <span className="auto-route-chevron" aria-hidden="true">
+            <Icon name="forward" />
+          </span>
+        </button>
+        <button
+          type="button"
+          className="auto-route-pin-inline canvas-control"
+          title="Switch this node to the chosen model, checkpoint, and LoRAs without changing your prompt"
+          onClick={pinSetup}
+        >
+          Pin setup
+        </button>
+      </div>
       {open && (
         <div
           id={drawerId}
@@ -107,10 +113,7 @@ export function AutoRouteBadge({ name, view }: { name: string; view: NodeRecord 
         >
           <div className="auto-route-drawer-head">
             <div className="auto-route-drawer-title">
-              <span>Auto routing details</span>
-              {routed.router_model && (
-                <span className="auto-route-router-tag">{routed.router_model}</span>
-              )}
+              <span>Auto setup</span>
             </div>
             <button
               type="button"
@@ -124,22 +127,19 @@ export function AutoRouteBadge({ name, view }: { name: string; view: NodeRecord 
           </div>
           <dl className="auto-route-meta">
             <div className="auto-route-row">
-              <dt>Model / Tool</dt>
+              <dt>Model</dt>
               <dd>
                 <span className="auto-route-tool-label">{summary.toolLabel}</span>
-                <code className="auto-route-code">{routed.tool}</code>
               </dd>
             </div>
-            <div className="auto-route-row">
-              <dt>Checkpoint</dt>
-              <dd>
-                {routed.checkpoint?.trim() ? (
-                  <code className="auto-route-code">{routed.checkpoint.trim()}</code>
-                ) : (
-                  <span className="muted">Default</span>
-                )}
-              </dd>
-            </div>
+            {routed.checkpoint?.trim() && (
+              <div className="auto-route-row">
+                <dt>Checkpoint</dt>
+                <dd>
+                  <span title={routed.checkpoint.trim()}>{shortModelName(routed.checkpoint.trim())}</span>
+                </dd>
+              </div>
+            )}
             {loras.length > 0 && (
               <div className="auto-route-row">
                 <dt>LoRAs</dt>
@@ -147,7 +147,7 @@ export function AutoRouteBadge({ name, view }: { name: string; view: NodeRecord 
                   <ul className="auto-route-loras">
                     {loras.map((lora, index) => (
                       <li key={`${lora.model}:${index}`}>
-                        <code className="auto-route-code">{lora.model}</code>
+                        <span title={lora.model}>{shortModelName(lora.model)}</span>
                         {typeof lora.strength === "number" && Number.isFinite(lora.strength) && (
                           <span className="auto-route-strength">{lora.strength}</span>
                         )}
@@ -157,22 +157,10 @@ export function AutoRouteBadge({ name, view }: { name: string; view: NodeRecord 
                 </dd>
               </div>
             )}
-            {params.length > 0 && (
-              <div className="auto-route-row">
-                <dt>Parameters</dt>
-                <dd className="auto-route-params">
-                  {params.map(([key, value]) => (
-                    <span key={key} className="auto-route-param-pill">
-                      {key}={formatParamValue(value)}
-                    </span>
-                  ))}
-                </dd>
-              </div>
-            )}
           </dl>
           {routed.prompt?.trim() && (
             <div className="auto-route-section">
-              <div className="auto-route-section-label">Compiled Prompt</div>
+              <div className="auto-route-section-label">Compiled prompt</div>
               <p className="auto-route-prompt">{routed.prompt}</p>
             </div>
           )}
@@ -180,12 +168,6 @@ export function AutoRouteBadge({ name, view }: { name: string; view: NodeRecord 
             <div className="auto-route-section">
               <div className="auto-route-section-label">Negative prompt</div>
               <p className="auto-route-prompt auto-route-negative">{negativePrompt}</p>
-            </div>
-          )}
-          {rationale && (
-            <div className="auto-route-section">
-              <div className="auto-route-section-label">Rationale</div>
-              <p className="auto-route-rationale">{rationale}</p>
             </div>
           )}
           {warnings.length > 0 && (

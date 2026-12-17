@@ -399,7 +399,6 @@ export class CanvasStore {
   readonly names = signal(0)
   readonly ahead = signal<Map<number, Ahead>>(new Map())
   readonly menu = signal<{ name: string; x: number; y: number; number?: number } | null>(null)
-  readonly viewing = signal<string | null>(null)
   readonly focusedName = signal<string | null>(null)
   readonly snapPreview = signal<{ note: string; host: string; slot: Box } | null>(null)
   readonly servedRevision = signal(0)
@@ -663,7 +662,6 @@ export class CanvasStore {
     this.snapPreview.set(null)
     this.setHot(null)
     this.menu.set(null)
-    this.viewing.set(null)
     for (const told of [...this.hearing]) told()
   }
 
@@ -739,7 +737,6 @@ export class CanvasStore {
     this.named.clear()
     this.hearing.clear()
     this.menu.set(null)
-    this.viewing.set(null)
     this.snapPreview.set(null)
     this.inPlace = null
     this.restZoom = null
@@ -3329,7 +3326,6 @@ export class CanvasStore {
     forgetTriggers(this, localName)
     this.landings.delete(localName)
     if (this.menu.get()?.name === localName) this.menu.set(null)
-    if (this.viewing.get() === localName) this.viewing.set(null)
     if (this.landedNow.length) this.landedNow = this.landedNow.filter((item) => item.id !== id)
     if (this.focusing === localName) this.focusing = null
     if (this.writeOnOpen === localName) this.writeOnOpen = null
@@ -3390,7 +3386,6 @@ export class CanvasStore {
     renameTriggers(this, from, to)
     const menu = this.menu.get()
     if (menu?.name === from) this.menu.set({ ...menu, name: to })
-    if (this.viewing.get() === from) this.viewing.set(to)
     for (const item of this.landedNow) if (item.id === id) item.name = to
     if (this.focusing === from) this.focusing = to
     if (this.writeOnOpen === from) this.writeOnOpen = to

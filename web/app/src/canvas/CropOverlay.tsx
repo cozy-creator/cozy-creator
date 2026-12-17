@@ -525,14 +525,10 @@ export function CropOverlay({
   const pct = (value: number) => `${value * 100}%`
 
   const applyLabel = saving
-    ? "Cropping…"
-    : outpainting
-      ? "Apply Outpaint Frame"
-      : unchanged && hasSavedFrame
-        ? "Clear Frame"
-        : !canInstantCrop
-          ? "Apply Crop Frame"
-          : "Apply Crop"
+    ? "Applying…"
+    : unchanged && hasSavedFrame
+      ? "Clear"
+      : "Apply"
 
   const applyTitle = !canSubmit
     ? "Adjust the frame first"
@@ -544,9 +540,6 @@ export function CropOverlay({
 
   const showCenterGuideV = Boolean(outpainting && (dragMode === "move-source" || dragMode === "move") && snapGuides?.centerX)
   const showCenterGuideH = Boolean(outpainting && (dragMode === "move-source" || dragMode === "move") && snapGuides?.centerY)
-  const offsetText = marginInfo.centered
-    ? "Centered"
-    : `X ${marginInfo.offsetX >= 0 ? `+${marginInfo.offsetX}` : marginInfo.offsetX}, Y ${marginInfo.offsetY >= 0 ? `+${marginInfo.offsetY}` : marginInfo.offsetY}`
 
   const frameOverlay = (
     <div
@@ -627,9 +620,7 @@ export function CropOverlay({
           onPointerUp={finishDrag}
           onPointerCancel={abortDrag}
           onLostPointerCapture={abortDrag}
-        >
-          <span className="crop-source-tag" aria-hidden="true">Original · Drag to place</span>
-        </div>
+        />
       )}
 
       {/* Box 2: draggable/resizable output frame with rule-of-thirds guides, center-snap guides, and 8 tactile handles. */}
@@ -733,37 +724,39 @@ export function CropOverlay({
               Expand
             </button>
           </div>
-          <div className="crop-expand-scales" role="group" aria-label="Quick expand scale">
-            {[1.5, 2].map((factor) => {
-              const active = outpainting && marginInfo.centered && Math.abs(activeScaleFactor - factor) < 0.02
-              return (
+          {framingMode === "outpaint" && (
+            <div className="crop-expand-scales" role="group" aria-label="Quick expand scale">
+              {[1.5, 2].map((factor) => {
+                const active = outpainting && marginInfo.centered && Math.abs(activeScaleFactor - factor) < 0.02
+                return (
+                  <button
+                    key={factor}
+                    type="button"
+                    className={`crop-preset crop-scale-btn ${active ? "on" : ""}`}
+                    data-crop-expand={String(factor)}
+                    aria-pressed={active}
+                    title={`Expand canvas ${factor}× symmetrically around original image`}
+                    disabled={saving}
+                    onClick={() => applyExpandScale(factor)}
+                  >
+                    {factor}×
+                  </button>
+                )
+              })}
+              {outpainting && !marginInfo.centered && (
                 <button
-                  key={factor}
                   type="button"
-                  className={`crop-preset crop-scale-btn ${active ? "on" : ""}`}
-                  data-crop-expand={String(factor)}
-                  aria-pressed={active}
-                  title={`Expand canvas ${factor}× symmetrically around original image`}
+                  className="crop-preset crop-center-btn"
+                  data-crop-center="true"
+                  title="Center original image inside output canvas"
                   disabled={saving}
-                  onClick={() => applyExpandScale(factor)}
+                  onClick={centerSource}
                 >
-                  {factor}×
+                  Center
                 </button>
-              )
-            })}
-            {outpainting && !marginInfo.centered && (
-              <button
-                type="button"
-                className="crop-preset crop-center-btn"
-                data-crop-center="true"
-                title="Center original image inside output canvas"
-                disabled={saving}
-                onClick={centerSource}
-              >
-                Center
-              </button>
-            )}
-          </div>
+              )}
+            </div>
+          )}
         </>
       )}
 
@@ -772,16 +765,6 @@ export function CropOverlay({
       <span className="crop-pixels" data-crop-pixels={`${pxW}x${pxH}`} aria-live="polite">
         {pxW} × {pxH} px
       </span>
-      {outpainting && (
-        <>
-          <span className="crop-offset" data-crop-offset={`${marginInfo.offsetX},${marginInfo.offsetY}`}>
-            {offsetText}
-          </span>
-          <span className="crop-mode-badge" data-crop-mode="outpaint">
-            Outpaint
-          </span>
-        </>
-      )}
 
       <span className="crop-sep" aria-hidden="true" />
 

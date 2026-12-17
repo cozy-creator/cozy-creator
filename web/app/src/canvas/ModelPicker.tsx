@@ -8,6 +8,7 @@ import { PAGE_TRANSITION, POPOVER_TRANSITION } from "../ui/motion"
 import { NSFW, isNsfw, useShowNsfw } from "../ui/Tags"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore, useElement } from "./context"
+import { FACE_IDENTITY_UI_ENABLED } from "./faceIdentity"
 import { added, appended, promptOf } from "./triggers"
 import "./ModelPicker.css"
 
@@ -28,6 +29,17 @@ const title = (value: string) =>
     .map((part) => SPELLED.get(part.toLowerCase()) ?? (!/[aeiou]/i.test(part) ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1)))
     .join(" ")
     .replace(/\bIP Adapter\b/g, "IP-Adapter")
+const FACE_MODEL_SLOTS = new Set(["face_detector", "face_embedder", "face_swapper"])
+const PRIMARY_SLOT_PARAMS = new Set(["model", "checkpoint", "base", "base_model", "unet", "dit", "transformer", "full", "turbo_lora"])
+const isFaceModelSlot = (slot: PickerSlot) => FACE_MODEL_SLOTS.has(slot.param)
+export function visibleSlotsOf(tool: Tool | undefined): PickerSlot[] {
+  return slotsOf(tool).filter((slot) => FACE_IDENTITY_UI_ENABLED || !isFaceModelSlot(slot))
+}
+const isPrimarySlot = (slot: PickerSlot, models: Entry) => {
+  if (PRIMARY_SLOT_PARAMS.has(slot.param)) return true
+  const held = entryOf(models[slot.slot])
+  return typeof held.ref === "string" || adaptersOf(held.lora).length > 0
+}
 const SLOT_ORDER = [
   "model",
   "full",
@@ -119,26 +131,34 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
   const close = useRef(onClose)
   close.current = onClose
   const [showNsfw] = useShowNsfw()
-  const [page, setPage] = useState<string | null>(null)
-  const slideDir = useRef<1 | -1>(1)
-  const openPage = (next: string | null) => {
-    slideDir.current = next === null ? -1 : 1
-    setPage(next)
-  }
   const tool = tools.get(view?.asset?.tool ?? "")
   const qwen = tool?.package.split("/").at(-1) === "qwen-image-2"
   const funAcc = Boolean(qwen && slotsOf(tool).some((slot) => slot.slot === "turbo_lora" && (slot.class?.split(".").at(-1) === "FunAccLoRA" || identityOf(slot.default ?? "") === "alibaba-pai/qwen-image-2.1-fun-acc")))
   const imageEdit = store.mentionedPictures(name).length > 0
   const helper = imageEdit ? "expander_i2i" : "expander_t2i"
-  const slots = slotsOf(tool).filter((slot) => !qwen || (slot.slot !== "expander_t2i" && slot.slot !== "expander_i2i") || slot.slot === helper)
+  const slots = visibleSlotsOf(tool).filter(
+    (slot) => !qwen || (slot.slot !== "expander_t2i" && slot.slot !== "expander_i2i") || slot.slot === helper,
+  )
   const order = qwen ? [helper, "model", "text_encoder", "vae", "turbo_lora"] : SLOT_ORDER
   const at = (slot: PickerSlot) => {
     const idx = order.indexOf(slot.param)
     return idx >= 0 ? idx : order.length
   }
   slots.sort((a, b) => at(a) - at(b))
-  const active = slots.find((slot) => slot.slot === page)
+  const currentModels = entryOf(store.valueOf(name, "models"))
+  const primarySlots = slots.filter((slot) => isPrimarySlot(slot, currentModels))
+  const visiblePrimary = primarySlots.length ? primarySlots : slots
+  const advancedSlots = slots.filter((slot) => !visiblePrimary.includes(slot))
   const legacy = adaptersOf(store.valueOf(name, "lora"))
+  const singlePrimary = visiblePrimary.length === 1 && legacy.length === 0 ? visiblePrimary[0] : null
+  const [page, setPage] = useState<string | null>(() => singlePrimary?.slot ?? null)
+  const [showAdvanced, setShowAdvanced] = useState(false)
+  const slideDir = useRef<1 | -1>(1)
+  const openPage = (next: string | null) => {
+    slideDir.current = next === null ? -1 : 1
+    setPage(next)
+  }
+  const active = slots.find((slot) => slot.slot === page)
   useEffect(() => {
     const project = store.projectId
     const epoch = project ? bridge.projectEpoch(project) : 0
@@ -222,7 +242,11 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
         onClick={(event) => event.stopPropagation()}
       >
         <header className="model-picker-head">
-          {page && <button type="button" className="iconb model-picker-back" aria-label="Back to model slots" title="Back" onClick={() => openPage(null)}><Icon name="back" /></button>}
+          {page && !(singlePrimary && page === singlePrimary.slot && !advancedSlots.length) && (
+            <button type="button" className="iconb model-picker-back" aria-label="Back to model slots" title="Back" onClick={() => openPage(null)}>
+              <Icon name="back" />
+            </button>
+          )}
           <div className="model-picker-title"><h2>{active ? slotName(active, qwen, slots) : page === "__legacy" ? "Existing LoRAs" : "Overrides"}</h2></div>
           <button type="button" className="iconb" aria-label="Close model picker" title="Close" onClick={onClose}><Icon name="close" /></button>
         </header>
@@ -236,11 +260,72 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
           >
             {!page && <>
               {!slots.length && <p className="muted">No model settings for this tool.</p>}
-              <ul className="model-picker-slots">{slots.map((slot) => <li key={slot.slot}><button type="button" data-model-slot={slot.slot} onClick={() => openPage(slot.slot)}><span>{slotName(slot, qwen, slots)}</span><Icon name="forward" /></button></li>)}
-                {slots.length !== 1 && legacy.length > 0 && <li><button type="button" onClick={() => openPage("__legacy")}><span>Existing LoRAs</span><Icon name="forward" /></button></li>}
+              <ul className="model-picker-slots">
+                {visiblePrimary.map((slot) => (
+                  <li key={slot.slot}>
+                    <button type="button" data-model-slot={slot.slot} onClick={() => openPage(slot.slot)}>
+                      <span>{slotName(slot, qwen, slots)}</span>
+                      <Icon name="forward" />
+                    </button>
+                  </li>
+                ))}
+                {slots.length !== 1 && legacy.length > 0 && (
+                  <li>
+                    <button type="button" onClick={() => openPage("__legacy")}>
+                      <span>Existing LoRAs</span>
+                      <Icon name="forward" />
+                    </button>
+                  </li>
+                )}
               </ul>
+              {advancedSlots.length > 0 && (
+                <div className="model-picker-advanced">
+                  <button
+                    type="button"
+                    className="model-picker-advanced-toggle"
+                    aria-expanded={showAdvanced}
+                    onClick={() => setShowAdvanced((was) => !was)}
+                  >
+                    <span>Advanced components ({advancedSlots.length})</span>
+                    <span className="model-picker-advanced-chevron" aria-hidden="true">
+                      <Icon name="forward" />
+                    </span>
+                  </button>
+                  {showAdvanced && (
+                    <ul className="model-picker-slots">
+                      {advancedSlots.map((slot) => (
+                        <li key={slot.slot}>
+                          <button type="button" data-model-slot={slot.slot} onClick={() => openPage(slot.slot)}>
+                            <span>{slotName(slot, qwen, slots)}</span>
+                            <Icon name="forward" />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
             </>}
-            {active && <Slot key={active.slot} name={name} slot={active} funAcc={funAcc} showNsfw={showNsfw} legacy={slots.length === 1 ? legacy : []} />}
+            {active && (
+              <>
+                <Slot key={active.slot} name={name} slot={active} funAcc={funAcc} showNsfw={showNsfw} legacy={slots.length === 1 ? legacy : []} />
+                {singlePrimary && active.slot === singlePrimary.slot && advancedSlots.length > 0 && (
+                  <div className="model-picker-advanced">
+                    <button
+                      type="button"
+                      className="model-picker-advanced-toggle"
+                      onClick={() => {
+                        setShowAdvanced(true)
+                        openPage(null)
+                      }}
+                    >
+                      <span>Advanced components ({advancedSlots.length})</span>
+                      <Icon name="forward" />
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
             {page === "__legacy" && <section className="model-picker-slot">
               <AdapterList name={name} slot={null} families={slots.flatMap((slot) => slot.family ? [slot.family] : [])} adapters={legacy} />
             </section>}

@@ -124,15 +124,14 @@
   padding: 8px 14px;
   font-size: 19px;
 }
-/* Its × as tall as Back to canvas, its cross readable (cl-963). */
-.focus-heading > .iconb {
-  width: 44px;
-  height: 44px;
-  border-radius: 8px;
+.focus-heading-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
 }
-.focus-heading > .iconb .icon {
-  width: 24px;
-  height: 24px;
+.focus-heading-actions:empty {
+  display: none;
 }
 .focus-body {
   flex: 1;
@@ -337,16 +336,22 @@
   z-index: 3;
   box-shadow: 0 10px 40px var(--shadow);
 }
-/* What makes it reads as its name, not a field being typed in: a plain edge, as tall as Models & LoRAs beside it. */
+/* What makes it reads as its name, not a field being typed in: a plain edge, sitting cleanly on a single compact row beside MP and Overrides. */
 .focus-card .image-version-row {
-  flex-wrap: wrap;
-  gap: 6px;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
 }
 .focus-card .image-tool {
   flex: 1 1 180px;
-  min-width: 0;
+  min-width: 140px;
   min-height: 40px;
   border-color: var(--line2);
+}
+@media (max-width: 600px) {
+  .focus-card .image-version-row {
+    flex-wrap: wrap;
+  }
 }
 /* Its warnings, beside its name, big enough to see and hit. */
 .focus-heading .iconb.warned {
@@ -397,7 +402,7 @@ body:has(.focus-viewport) .zoom {
   justify-self: center;
   position: relative;
   left: auto;
-  width: min(640px, 100%);
+  width: min(720px, 100%);
   transform: none;
   z-index: 2;
 }
@@ -424,6 +429,32 @@ body:has(.focus-viewport) .zoom {
 }
 .focus-card.has-refs > .here-under {
   grid-column: 2;
+}
+.focus-card > .here-under.is-caption-only {
+  border: 0;
+  border-image-source: none;
+  background: transparent;
+  box-shadow: none;
+  justify-self: center;
+  width: min(640px, 100%);
+}
+.focus-card > .here-under.is-caption-only > .here-all {
+  padding: 2px 4px;
+}
+.focus-card > .here-under.is-caption-only .desc-row {
+  justify-content: center;
+  min-height: 24px;
+}
+.focus-card > .here-under.is-caption-only .desc-line {
+  flex: 0 1 auto;
+  text-align: center;
+  font-size: 14px;
+}
+.focus-card > .here-under.is-caption-only .desc-open {
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  background: var(--panel);
+  padding: 8px 10px;
 }
 /* Dedicated Left Reference Assets Column in Focus mode (non-edit references only). */
 .focus-references {
@@ -668,24 +699,26 @@ button.focus-ref-card:focus-visible {
   height: 24px;
 }
 .focus-card .media .ratio-rest {
-  font-size: 18px;
+  font-size: 13px;
+  font-weight: 500;
 }
 .focus-card .media:has(> .ratio-rest) .in-frame {
-  padding-bottom: 48px;
+  padding-bottom: 42px;
 }
-.media > .ratio-rest {
+.focus-card .media > .ratio-rest {
   position: absolute;
   top: auto;
-  bottom: 12px;
-  right: 30px;
+  bottom: 10px;
+  right: 28px;
   z-index: 8;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 8px;
-  border: 1px solid transparent;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
   border-radius: 6px;
   background: color-mix(in srgb, var(--panel) 88%, transparent);
+  color: var(--mute);
   pointer-events: auto;
 }
 .focus-viewer[data-resizing] .media > .ratio-rest {
@@ -695,8 +728,8 @@ button.focus-ref-card:focus-visible {
   color: #fff;
 }
 .focus-card .ratio-clear {
-  width: 26px;
-  height: 26px;
+  width: 20px;
+  height: 20px;
 }
 /* What's right under the frame, at its right edge: a video's Pick up from here (cl-950). */
 .focus-stack {
@@ -757,26 +790,19 @@ button.focus-ref-card:focus-visible {
   .card.focus-card.has-refs.has-no-takes { grid-template-columns: clamp(132px, 24vw, 176px) minmax(0, 1fr); }
   .focus-references { padding: 6px; }
   .focus-ref-thumb { width: 36px; height: 36px; }
-  .focus-heading { gap: 8px; }
+  .focus-heading { gap: 8px; flex-wrap: wrap; }
 }
-/* New and Render on the title row, above the frame's right edge, the same for every tool, never hidden while a take renders (Paul, 11-12). */
-.focus-card > .focus-actions {
-  position: absolute;
-  top: -12px;
-  right: calc(min(26vw, 280px) + 20px);
-  z-index: 4;
-  display: flex;
+/* Crop / Edit Frame and Render sit cleanly inside .focus-heading's flex layout (never negative-top absolute). */
+.focus-actions {
+  display: inline-flex;
   align-items: center;
-  gap: 12px;
-  transform: translateY(-100%);
+  gap: 10px;
+  flex: none;
 }
-.focus-card.has-no-takes > .focus-actions {
-  right: 60px;
-}
-/* A render's lines under the title push the card down by their 56px and the gap after them; they stay on the title row (cl-958). Not
-   fixed to the window: the minifier makes the card's transform a translate, which would hold them to the card anyway. */
-.focus-viewport:has(> .run-face.above) .focus-card > .focus-actions {
-  top: calc(-12px - 56px - 12px);
+.focus-actions .focus-crop {
+  height: 44px;
+  padding: 8px 14px;
+  font-size: 17px;
 }
 .focus-actions .run {
   min-height: 44px;
@@ -788,50 +814,28 @@ button.focus-ref-card:focus-visible {
   height: 20px;
 }
 .focus-actions .render-at {
-  gap: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
 }
-/* Status notes beside Render sit out of flow to the left of New take + Render so late Ready/estimate arrival never shifts either button. */
 .focus-actions .render-notes {
-  position: absolute;
-  right: calc(100% + 12px);
-  top: 50%;
-  transform: translateY(-50%);
-  gap: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
   white-space: nowrap;
 }
-.focus-actions .render-time,
-.focus-actions .ready-on {
-  color: var(--ink);
-  font-size: 17px;
+.focus-actions .render-time {
+  color: var(--mute);
+  font-size: 15px;
 }
 .focus-actions .slow-here {
-  min-height: 44px;
-  padding: 0 14px;
-  font-size: 17px;
+  min-height: 40px;
+  padding: 0 12px;
+  font-size: 15px;
 }
 .focus-actions .slow-here .icon {
-  width: 18px;
-  height: 18px;
-}
-.focus-actions .take.add.focus-new {
-  width: auto;
-  height: 44px;
-  gap: 6px;
-  padding: 8px 16px;
-  border: 1px solid var(--line2);
-  border-radius: var(--round);
-  background: var(--float);
-  color: var(--ink);
-  font: 600 19px / 1 var(--sans);
-}
-.focus-actions .take.add.focus-new.on {
-  border-color: var(--ember);
-  background: var(--tint);
-}
-.focus-actions .take.add.focus-new .icon {
-  width: 18px;
-  height: 18px;
-  vertical-align: 0;
+  width: 16px;
+  height: 16px;
 }
 .focus-actions .focus-attach-pill {
   display: inline-flex;
@@ -859,39 +863,10 @@ button.focus-ref-card:focus-visible {
 .focus-actions .focus-attach-pill .focus-detach:hover {
   border-color: var(--ember);
 }
-.focus-viewport:has(.focus-actions) .focus-title {
-  padding-right: 360px;
-}
-.focus-viewport:has(.focus-actions .focus-crop) .focus-title {
-  padding-right: 430px;
-}
-/* The render's time and Slow here beside Render take the title's room too (cl-1004). */
-.focus-viewport:has(.focus-actions .render-time) .focus-title {
-  padding-right: 480px;
-}
-.focus-viewport:has(.focus-actions .slow-here) .focus-title {
-  padding-right: 520px;
-}
-.focus-viewport:has(.focus-actions .render-time):has(.focus-actions .slow-here) .focus-title {
-  padding-right: 640px;
-}
-/* "Ready on kamitsure" beside them takes it as well (cl-1104). */
-.focus-viewport:has(.focus-actions .ready-on) .focus-title {
-  padding-right: 600px;
-}
-.focus-viewport:has(.focus-actions .ready-on):has(.focus-actions .render-time) .focus-title {
-  padding-right: 720px;
-}
-.focus-viewport:has(.focus-actions .ready-on):has(.focus-actions .slow-here) .focus-title {
-  padding-right: 760px;
-}
-.focus-viewport:has(.focus-actions .ready-on):has(.focus-actions .render-time):has(.focus-actions .slow-here) .focus-title {
-  padding-right: 880px;
-}
 @media (max-width: 760px) {
-  .focus-card > .focus-actions { right: calc(min(25vw, 150px) + 8px); }
-  .focus-card.has-no-takes > .focus-actions { right: 52px; }
-  .focus-viewport:has(.focus-actions) .focus-title { padding-right: 260px; }
+  .focus-actions { gap: 6px; }
+  .focus-actions .focus-crop { padding: 6px 10px; font-size: 15px; }
+  .focus-actions .run { padding: 6px 14px; font-size: 16px; }
 }
 /* A video in Focus is its own frames at their own size (cl-1080, cl-1214): until its first is decoded the frame shows nothing, never a
    thumbnail and never black. Nothing over the picture blurs it. */

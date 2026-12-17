@@ -665,7 +665,7 @@ export function Shell() {
             <span className="history-placeholder" aria-hidden="true" inert>
               <button type="button" className="tb" disabled tabIndex={-1}><Icon name="undo" /></button>
               <button type="button" className="tb" disabled tabIndex={-1}><Icon name="redo" /></button>
-              <button type="button" className="tb" disabled tabIndex={-1}><Icon name="plus" /></button>
+              <button type="button" className="tb" disabled tabIndex={-1}><Icon name="upload" /></button>
             </span>
           )}
         </span>
