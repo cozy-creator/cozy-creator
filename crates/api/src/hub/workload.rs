@@ -317,6 +317,20 @@ mod tests {
         assert_eq!(header["typ"], "dpop+jwt");
         assert_eq!(header["jwk"]["kty"], "AKP");
         assert_eq!(header["jwk"]["alg"], "ML-DSA-65");
+        assert_eq!(header["jwk"].as_object().unwrap().len(), 3);
+        let pub_b64 = header["jwk"]["pub"].as_str().unwrap();
+        assert_eq!(pub_b64.len(), 2603);
+        assert_eq!(
+            URL_SAFE_NO_PAD.decode(pub_b64).unwrap().len(),
+            crate::machine::capability::ML_DSA_65_PUBLIC_KEY_BYTES
+        );
+        // RFC 7638 / RFC 9964 thumbprint matches AuthKit's VerifyEmbeddedMLDSA65 byte-for-byte.
+        let expected_jkt = URL_SAFE_NO_PAD.encode(aws_lc_rs::digest::digest(
+            &aws_lc_rs::digest::SHA256,
+            format!(r#"{{"alg":"ML-DSA-65","kty":"AKP","pub":"{pub_b64}"}}"#).as_bytes(),
+        ));
+        assert_eq!(wk.thumbprint(), expected_jkt);
+        assert_eq!(parts[2].len(), 4412);
         let sig = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
         assert_eq!(sig.len(), crate::machine::capability::ML_DSA_65_SIGNATURE_BYTES);
         let signing_input = format!("{}.{}", parts[0], parts[1]);
@@ -324,6 +338,22 @@ mod tests {
             .verifying_key()
             .verify_strict(signing_input.as_bytes(), &sig)
             .expect("ML-DSA-65 DPoP proof verifies");
+
+        // jwt-bearer assertion also carries embedded AKP ML-DSA-65 JWK and verifies cleanly.
+        let assertion = wk.assertion("https://hub.example/oauth/token", "cap.jwt.placeholder");
+        let ap: Vec<&str> = assertion.split('.').collect();
+        assert_eq!(ap.len(), 3);
+        let a_header: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(ap[0]).unwrap()).unwrap();
+        assert_eq!(a_header["alg"], "ML-DSA-65");
+        assert_eq!(a_header["typ"], "JWT");
+        assert_eq!(a_header["jwk"]["pub"].as_str().unwrap(), pub_b64);
+        let a_sig = URL_SAFE_NO_PAD.decode(ap[2]).unwrap();
+        assert_eq!(a_sig.len(), crate::machine::capability::ML_DSA_65_SIGNATURE_BYTES);
+        wk.key
+            .verifying_key()
+            .verify_strict(format!("{}.{}", ap[0], ap[1]).as_bytes(), &a_sig)
+            .expect("ML-DSA-65 jwt-bearer assertion verifies");
     }
 
     #[test]
