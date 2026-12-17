@@ -129,19 +129,43 @@ pub fn parse_inference_profile_and_attention(
 }
 
 /// Resolve an image-model [`strassen::adapter::AttentionPolicy`] (with block-0 16-bit guard)
-/// from `(profile, explicit_backend, arch)`, validating arch compatibility loudly.
-pub fn resolve_image_attention_policy(
+/// from `(profile, explicit_backend, arch, quant_lane)`, validating arch compatibility loudly.
+///
+/// Owner decision (2026-12-17): on consumer `ArchClass::MmaSync` (`sm_80/86/89/120/121`) with a
+/// quantized weight lane (`Int8ConvRot` / `Fp8Rowwise` / `Fp8Tensorwise` / `Nvfp4` / `SvdqNvfp4` /
+/// `W4A8ConvRot`), default `InferenceProfile::Quality` routes dense attention (`head_dim == 128`,
+/// `seq_len >= 2048`, block `0` exact 16-bit) to `AttentionBackend::Int8Dense`. `--lane bf16` /
+/// `Fp16`, `InferenceProfile::Exact`, and datacenter `ArchClass::Wgmma` / `ArchClass::Tcgen05`
+/// remain exact 16-bit cuDNN.
+pub fn resolve_image_attention_policy_for_lane(
     profile: strassen::adapter::InferenceProfile,
     explicit_backend: Option<strassen::adapter::AttentionBackend>,
     arch: strassen::SmArch,
+    quant_lane: strassen::QuantLane,
 ) -> strassen::Result<strassen::adapter::AttentionPolicy> {
-    let policy = strassen::adapter::AttentionPolicy::from_table(
+    let policy = strassen::adapter::AttentionPolicy::from_table_for_lane(
         strassen::adapter::ModelWorkload::ImageDit,
         profile,
         arch,
+        quant_lane,
     );
     match explicit_backend {
         Some(backend) => policy.with_validated_backend(backend, arch),
         None => Ok(policy),
     }
+}
+
+/// Resolve an image-model [`strassen::adapter::AttentionPolicy`] (with block-0 16-bit guard)
+/// for an unquantized BF16 lane (`QuantLane::Bf16`, lossless under `InferenceProfile::Quality`).
+pub fn resolve_image_attention_policy(
+    profile: strassen::adapter::InferenceProfile,
+    explicit_backend: Option<strassen::adapter::AttentionBackend>,
+    arch: strassen::SmArch,
+) -> strassen::Result<strassen::adapter::AttentionPolicy> {
+    resolve_image_attention_policy_for_lane(
+        profile,
+        explicit_backend,
+        arch,
+        strassen::QuantLane::Bf16,
+    )
 }

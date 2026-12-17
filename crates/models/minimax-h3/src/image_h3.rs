@@ -1861,7 +1861,18 @@ impl MinimaxH3ImageBlock {
                     &h_attn_in,
                     &[&self.to_q, &self.to_k, &self.to_v],
                 )?;
-                let is_exact_layer = blk_idx <= 1 || self.has_outlier_keys;
+                let is_dense_layer = blk_idx <= 1;
+                let attn_policy = as_ctx.attn_policy();
+                let active_dense_is_coarser = if attn_policy.backend.is_sparse() {
+                    attn_policy.dense_step_backend.is_coarser_than_int8()
+                } else {
+                    attn_policy.backend.is_coarser_than_int8()
+                };
+                // Keep block 0 exact 16-bit for ImageDiT safety, outlier-key blocks exact 16-bit,
+                // and block 1 exact when dense attention quantizes coarser than INT8.
+                let is_exact_layer = blk_idx == 0
+                    || self.has_outlier_keys
+                    || (blk_idx == 1 && active_dense_is_coarser);
                 let attn_flat = if let Some(ub) = ulysses_bufs {
                     let mut q_2d = ub.q.view([s_r, heads * hd])?;
                     let mut k_2d = ub.k.view([s_r, heads * hd])?;
@@ -1902,6 +1913,7 @@ impl MinimaxH3ImageBlock {
                                     .with_total_steps(H3_IMAGE_STEPS)
                                     .with_global_seq(global_seq)
                                     .with_exact_layer(is_exact_layer)
+                                    .with_dense_layer(is_dense_layer)
                                     .with_ulysses(UlyssesMode::Auto),
                                 &mut dst,
                             )
@@ -1934,6 +1946,7 @@ impl MinimaxH3ImageBlock {
                                 .with_total_steps(H3_IMAGE_STEPS)
                                 .with_global_seq(global_seq)
                                 .with_exact_layer(is_exact_layer)
+                                .with_dense_layer(is_dense_layer)
                                 .with_ulysses(UlyssesMode::Disabled),
                         )?
                         .view([s_r, heads * hd])?

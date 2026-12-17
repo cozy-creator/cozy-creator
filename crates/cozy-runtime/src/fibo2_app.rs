@@ -34,9 +34,8 @@ use fibo_2::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use strassen::adapter::QuantPolicy;
+use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet, QuantPolicy};
 use crate::dispatch::ModelFamily;
-use strassen::adapter::LoraSet;
 #[cfg(feature = "cuda")]
 use strassen::adapter::parse_lora_key;
 use strassen::engine::Engine;
@@ -234,6 +233,8 @@ pub struct Fibo2RequestExtras {
     /// When `Some`, runs `briaai/RMBG-3.0` generative 4-step soft alpha matting and composites
     /// the Lanczos-resized matte back onto the original input image.
     pub rmbg3_mode: Option<Rmbg3OutputMode>,
+    pub profile: InferenceProfile,
+    pub attention_backend: Option<AttentionBackend>,
 }
 
 impl Default for Fibo2RequestExtras {
@@ -251,6 +252,8 @@ impl Default for Fibo2RequestExtras {
             explicit_dimensions: true,
             edit_frame: None,
             rmbg3_mode: None,
+            profile: InferenceProfile::Quality,
+            attention_backend: None,
         }
     }
 }
@@ -325,6 +328,7 @@ impl Fibo2RequestExtras {
                     );
                 }
             };
+            let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
             return Ok(Self {
                 images: vec![image],
                 reference_keys: Vec::new(),
@@ -338,6 +342,8 @@ impl Fibo2RequestExtras {
                 explicit_dimensions: false,
                 edit_frame: None,
                 rmbg3_mode: Some(rmbg_mode),
+                profile,
+                attention_backend,
             });
         }
 
@@ -470,6 +476,7 @@ impl Fibo2RequestExtras {
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
         let edit_frame = EditFrame::parse_field(obj)?;
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
         Ok(Self {
             images,
@@ -484,6 +491,8 @@ impl Fibo2RequestExtras {
             explicit_dimensions,
             edit_frame,
             rmbg3_mode: None,
+            profile,
+            attention_backend,
         })
     }
 
@@ -1149,6 +1158,7 @@ pub(crate) fn release_fibo2_gpu_ephemera(
 #[cfg(feature = "cuda")]
 pub struct WarmFibo2Runner {
     pipeline: Fibo2Pipeline,
+    dit_lane: strassen::QuantLane,
     active_adapters: Vec<WarmAdapterKey>,
     engine: Arc<Engine>,
 }
@@ -1315,7 +1325,10 @@ impl<'de> Deserialize<'de> for Fibo2AppRequest {
     {
         let raw = Value::deserialize(deserializer)?;
         let normalized = if raw.is_null() { json!({}) } else { raw };
-        let sanitized = strip_unconsumed_host_fields(&normalized, &["edit_frame"]);
+        let sanitized = strip_unconsumed_host_fields(
+            &normalized,
+            &["edit_frame", "profile", "attention_backend", "attention_kernel"],
+        );
         let _wire: Fibo2WireRequest = serde_json::from_value(sanitized.clone())
             .map_err(serde::de::Error::custom)?;
         let extras = Fibo2RequestExtras::from_payload_with_app(
@@ -1592,9 +1605,11 @@ impl ModelApp for Fibo2App {
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let transformer = BriaFibo2Transformer2DModel::load(&dit_cfg, &dit_loader)?;
+            let dit_lane = dit_loader.dominant_lane();
             let pipeline = Fibo2Pipeline::new(Arc::clone(&engine), transformer);
             Ok(WarmFibo2Runner {
                 pipeline,
+                dit_lane,
                 active_adapters: Vec::new(),
                 engine,
             })
@@ -1702,6 +1717,14 @@ impl ModelApp for Fibo2App {
             let llm_cache = ctx.llm_cache();
             let _incoming_engine_guard = llm_cache
                 .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&runner.engine)));
+
+            let attn_policy = crate::resolve_image_attention_policy_for_lane(
+                req.extras.profile,
+                req.extras.attention_backend,
+                runner.engine.arch(),
+                runner.dit_lane,
+            )?;
+            runner.pipeline.set_attn_policy(attn_policy);
 
             let request_id = ctx.request_id().to_owned();
             let cancel = ctx.cancel_token();

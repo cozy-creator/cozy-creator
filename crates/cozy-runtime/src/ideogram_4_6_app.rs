@@ -33,7 +33,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use strassen::adapter::{LoraSet, QuantPolicy};
 #[cfg(feature = "cuda")]
-use strassen::adapter::parse_lora_key;
+use strassen::adapter::{InferenceProfile, parse_lora_key};
 use strassen::engine::Engine;
 use strassen::{DenoiseGeometry, Error, Result};
 use strassen_media::image::RgbImage;
@@ -1021,6 +1021,7 @@ pub(crate) fn build_ideogram46_warm_key(
 #[cfg(feature = "cuda")]
 pub struct WarmIdeogram46Runner {
     pipeline: Ideogram46Pipeline,
+    dit_lane: strassen::QuantLane,
     active_adapters: Vec<WarmAdapterKey>,
     engine: Arc<Engine>,
 }
@@ -1500,10 +1501,19 @@ impl ModelApp for Ideogram46App {
             )?
             .with_vram_budget(engine.vram_budget_bytes(), activation_headroom_bytes);
             let transformer = Ideogram46Transformer::load(&dit_cfg, &dit_loader)?;
-            let pipeline =
-                Ideogram46Pipeline::new(Arc::clone(&engine), transformer).with_vae_bn_stats(bn_stats);
+            let dit_lane = dit_loader.dominant_lane();
+            let init_attn_policy = crate::resolve_image_attention_policy_for_lane(
+                InferenceProfile::Quality,
+                None,
+                engine.arch(),
+                dit_lane,
+            )?;
+            let pipeline = Ideogram46Pipeline::new(Arc::clone(&engine), transformer)
+                .with_vae_bn_stats(bn_stats)
+                .with_attn_policy(init_attn_policy);
             Ok(WarmIdeogram46Runner {
                 pipeline,
+                dit_lane,
                 active_adapters: Vec::new(),
                 engine,
             })
@@ -1601,6 +1611,14 @@ impl ModelApp for Ideogram46App {
             let llm_cache = ctx.llm_cache();
             let _incoming_engine_guard = llm_cache
                 .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&runner.engine)));
+
+            let attn_policy = crate::resolve_image_attention_policy_for_lane(
+                InferenceProfile::Quality,
+                None,
+                runner.engine.arch(),
+                runner.dit_lane,
+            )?;
+            runner.pipeline.set_attn_policy(attn_policy);
 
             let request_id = ctx.request_id().to_owned();
             let cancel_flag = ctx.cancel_token();

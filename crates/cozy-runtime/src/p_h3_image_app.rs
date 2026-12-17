@@ -438,7 +438,20 @@ impl PH3ImageRequest {
     }
 
     pub fn resolve_attention_policy(&self, arch: strassen::SmArch) -> Result<AttentionPolicy> {
-        crate::resolve_image_attention_policy(self.profile, self.attention_backend, arch)
+        self.resolve_attention_policy_for_lane(arch, strassen::QuantLane::Bf16)
+    }
+
+    pub fn resolve_attention_policy_for_lane(
+        &self,
+        arch: strassen::SmArch,
+        quant_lane: strassen::QuantLane,
+    ) -> Result<AttentionPolicy> {
+        crate::resolve_image_attention_policy_for_lane(
+            self.profile,
+            self.attention_backend,
+            arch,
+            quant_lane,
+        )
     }
 
     pub fn resolve_inputs(
@@ -823,6 +836,7 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send + ?Sized>(
     request_id: &str,
     req: &PH3ImageRequest,
     pipeline: &mut MinimaxH3Pipeline,
+    dit_lane: strassen::QuantLane,
     connector: &TextConnector,
     vae_bridge: &mut PH3ImageVaeBridge,
     llm_cfg: &LlmClientConfig,
@@ -1107,7 +1121,7 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send + ?Sized>(
             Arc::clone(&cancel_flag),
             writer,
         );
-        let attn_policy = req.resolve_attention_policy(engine.arch())?;
+        let attn_policy = req.resolve_attention_policy_for_lane(engine.arch(), dit_lane)?;
         let denoise_res = pipeline.denoise_ref2va(
             &mut plan,
             None,
@@ -1281,6 +1295,7 @@ pub(crate) fn build_p_h3_image_warm_key(
 pub struct WarmPH3ImageRunner {
     connector: TextConnector,
     pipeline: MinimaxH3Pipeline,
+    dit_lane: strassen::QuantLane,
     vae_bridge: PH3ImageVaeBridge,
     active_adapters: Vec<WarmAdapterKey>,
 }
@@ -1762,6 +1777,7 @@ impl ModelApp for PH3ImageApp {
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let weights = MinimaxH3Weights::load(&dit_cfg, &dit_loader)?;
+            let dit_lane = dit_loader.dominant_lane();
             let mut pipeline = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, true);
             if let Some(tables) = adaln_tables {
                 pipeline.set_adaln_tables(Some(tables));
@@ -1782,6 +1798,7 @@ impl ModelApp for PH3ImageApp {
             Ok(WarmPH3ImageRunner {
                 connector,
                 pipeline,
+                dit_lane,
                 vae_bridge,
                 active_adapters: Vec::new(),
             })
@@ -1862,6 +1879,7 @@ impl ModelApp for PH3ImageApp {
                     &request_id,
                     &req,
                     &mut runner.pipeline,
+                    runner.dit_lane,
                     &runner.connector,
                     &mut runner.vae_bridge,
                     &llm_cfg,
@@ -2472,6 +2490,32 @@ mod tests {
         assert_eq!(req.attention_backend, Some(AttentionBackend::Int8Dense));
         let pol = req.resolve_attention_policy(strassen::SmArch::Sm120).unwrap();
         assert_eq!(pol.backend, AttentionBackend::Int8Dense);
+        let def_req = PH3ImageRequest::from_payload(
+            &serde_json::json!({"prompt": "minimalist glass sculpture"}),
+            "generate",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        assert_eq!(def_req.profile, InferenceProfile::Quality);
+        let q_int8 = def_req
+            .resolve_attention_policy_for_lane(
+                strassen::SmArch::Sm120,
+                strassen::QuantLane::Int8ConvRot,
+            )
+            .unwrap();
+        assert_eq!(q_int8.backend, AttentionBackend::Int8Dense);
+        assert_eq!(q_int8.outlier_layers, vec![0]);
+        let q_bf16 = def_req
+            .resolve_attention_policy_for_lane(strassen::SmArch::Sm120, strassen::QuantLane::Bf16)
+            .unwrap();
+        assert_eq!(q_bf16.backend, AttentionBackend::Auto);
+        let q_h100 = def_req
+            .resolve_attention_policy_for_lane(
+                strassen::SmArch::Sm90,
+                strassen::QuantLane::Int8ConvRot,
+            )
+            .unwrap();
+        assert_eq!(q_h100.backend, AttentionBackend::Auto);
         assert!(
             PH3ImageRequest::from_payload(
                 &serde_json::json!({"prompt": "x", "attention_backend": "flash-attn3-fp8"}),

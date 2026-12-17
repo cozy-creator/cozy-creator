@@ -9908,6 +9908,100 @@ mod tests {
             strassen::adapter::IMAGE_QUANTIZED_DENSE_MIN_SEQ_LEN
         );
         assert_eq!(img_pol.outlier_layers, vec![0]);
+
+        // 6. Owner decision (2026-12-17): consumer `MmaSync` quantized image DiTs use `Int8Dense`
+        //    by default under `Quality` (block 0 exact, seq_len >= 2048), while `--lane bf16`,
+        //    `Exact`, and datacenter Hopper/Blackwell stay exact 16-bit `Auto`.
+        for arch in [SmArch::Sm80, SmArch::Sm86, SmArch::Sm89, SmArch::Sm120, SmArch::Sm121] {
+            for lane in [
+                strassen::QuantLane::Int8ConvRot,
+                strassen::QuantLane::Fp8Rowwise,
+                strassen::QuantLane::Nvfp4,
+            ] {
+                let q_pol = crate::resolve_image_attention_policy_for_lane(
+                    InferenceProfile::Quality,
+                    None,
+                    arch,
+                    lane,
+                )
+                .unwrap();
+                assert_eq!(q_pol.backend, AttentionBackend::Int8Dense);
+                assert_eq!(q_pol.outlier_layers, vec![0]);
+                assert_eq!(
+                    q_pol.min_seq_len,
+                    strassen::adapter::IMAGE_QUANTIZED_DENSE_MIN_SEQ_LEN
+                );
+                assert_eq!(
+                    q_pol.effective_backend(arch, 0, 0, 8, 4096, 0, false).unwrap(),
+                    AttentionBackend::Auto
+                );
+                assert_eq!(
+                    q_pol.effective_backend(arch, 1, 0, 8, 1024, 0, false).unwrap(),
+                    AttentionBackend::Auto
+                );
+                assert_eq!(
+                    q_pol.effective_backend(arch, 1, 0, 8, 4096, 0, false).unwrap(),
+                    AttentionBackend::Int8Dense
+                );
+            }
+            let bf16_pol = crate::resolve_image_attention_policy_for_lane(
+                InferenceProfile::Quality,
+                None,
+                arch,
+                strassen::QuantLane::Bf16,
+            )
+            .unwrap();
+            assert_eq!(bf16_pol.backend, AttentionBackend::Auto);
+            let exact_pol = crate::resolve_image_attention_policy_for_lane(
+                InferenceProfile::Exact,
+                None,
+                arch,
+                strassen::QuantLane::Int8ConvRot,
+            )
+            .unwrap();
+            assert_eq!(exact_pol.backend, AttentionBackend::Auto);
+        }
+        for dc_arch in [SmArch::Sm90, SmArch::Sm100, SmArch::Sm103] {
+            let dc_pol = crate::resolve_image_attention_policy_for_lane(
+                InferenceProfile::Quality,
+                None,
+                dc_arch,
+                strassen::QuantLane::Int8ConvRot,
+            )
+            .unwrap();
+            assert_eq!(dc_pol.backend, AttentionBackend::Auto);
+        }
+        // Fibo-2 and FLUX.2 also parse `profile` / `attention_backend` cleanly and refuse retired keys.
+        let fibo_def = crate::fibo2_app::Fibo2RequestExtras::from_payload(
+            &json!({}),
+            "generate",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(fibo_def.profile, InferenceProfile::Quality);
+        assert_eq!(fibo_def.attention_backend, None);
+        assert!(
+            crate::fibo2_app::Fibo2RequestExtras::from_payload(
+                &json!({"attention_backend": "flash-attn3-fp8"}),
+                "generate",
+                &inputs,
+            )
+            .is_err()
+        );
+        let flux2_def = crate::flux2_app::Flux2RequestExtras::from_payload(
+            &json!({}),
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(flux2_def.profile, InferenceProfile::Quality);
+        assert_eq!(flux2_def.attention_backend, None);
+        assert!(
+            crate::flux2_app::Flux2RequestExtras::from_payload(
+                &json!({"attention_backend": "flash-attn3-fp8"}),
+                &inputs,
+            )
+            .is_err()
+        );
     }
 
     #[test]

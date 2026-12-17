@@ -909,7 +909,20 @@ impl Krea2RequestExtras {
     }
 
     pub fn resolve_attention_policy(&self, arch: strassen::SmArch) -> Result<AttentionPolicy> {
-        crate::resolve_image_attention_policy(self.profile, self.attention_backend, arch)
+        self.resolve_attention_policy_for_lane(arch, strassen::QuantLane::Bf16)
+    }
+
+    pub fn resolve_attention_policy_for_lane(
+        &self,
+        arch: strassen::SmArch,
+        quant_lane: strassen::QuantLane,
+    ) -> Result<AttentionPolicy> {
+        crate::resolve_image_attention_policy_for_lane(
+            self.profile,
+            self.attention_backend,
+            arch,
+            quant_lane,
+        )
     }
 
     pub fn resolve_inputs(
@@ -1520,6 +1533,7 @@ fn execute_krea2_with_ctx<W: Write + Send + ?Sized>(
     request_id: &str,
     engine: Arc<Engine>,
     pipeline: &mut Krea2Pipeline,
+    dit_lane: strassen::QuantLane,
     warm_denoise_ctx: Option<&mut StepCtx>,
     params: &GenerationParams,
     extras: &Krea2RequestExtras,
@@ -1576,7 +1590,7 @@ fn execute_krea2_with_ctx<W: Write + Send + ?Sized>(
     let (grid_h, grid_w) = krea_params.patch_grid(stride);
     let img_tokens = grid_h * grid_w;
 
-    let attn_policy = extras.resolve_attention_policy(engine.arch())?;
+    let attn_policy = extras.resolve_attention_policy_for_lane(engine.arch(), dit_lane)?;
 
     // Keep VAE encode/decode & input upload on a separate `vae_ctx` so VAE scratch growth
     // never reallocates the warm denoising `StepCtx` scratch slab (preserving captured graphs!).
@@ -1979,6 +1993,7 @@ pub(crate) fn build_krea2_warm_key(
 pub struct WarmKrea2Runner {
     pipeline: Krea2Pipeline,
     denoise_ctx: StepCtx,
+    dit_lane: strassen::QuantLane,
     active_adapters: Vec<WarmAdapterKey>,
     engine: Arc<Engine>,
 }
@@ -2396,6 +2411,7 @@ impl ModelApp for Krea2App {
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let transformer = Krea2Transformer2DModel::load(&dit_cfg, &dit_loader)?;
+            let dit_lane = dit_loader.dominant_lane();
 
             let vae_loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
@@ -2407,10 +2423,11 @@ impl ModelApp for Krea2App {
                 .map_err(|e| Error::Weights(format!("Krea 2 VAE load failed: {e}")))?;
 
             let pipeline = Krea2Pipeline::new(transformer, Some(vae));
-            let init_attn_policy = crate::resolve_image_attention_policy(
+            let init_attn_policy = crate::resolve_image_attention_policy_for_lane(
                 InferenceProfile::Quality,
                 None,
                 engine.arch(),
+                dit_lane,
             )?;
             let denoise_ctx = StepCtx::with_engine(Arc::clone(&engine), 256 * 1024 * 1024)?
                 .with_quant_policy(QuantPolicy::auto())
@@ -2419,6 +2436,7 @@ impl ModelApp for Krea2App {
             Ok(WarmKrea2Runner {
                 pipeline,
                 denoise_ctx,
+                dit_lane,
                 active_adapters: Vec::new(),
                 engine,
             })
@@ -2475,6 +2493,7 @@ impl ModelApp for Krea2App {
                 &request_id,
                 Arc::clone(&runner.engine),
                 &mut runner.pipeline,
+                runner.dit_lane,
                 Some(&mut runner.denoise_ctx),
                 &req.params,
                 &req.extras,
@@ -2963,6 +2982,32 @@ mod tests {
         assert_eq!(extras.attention_backend, Some(AttentionBackend::Int8Dense));
         let pol = extras.resolve_attention_policy(strassen::SmArch::Sm120).unwrap();
         assert_eq!(pol.backend, AttentionBackend::Int8Dense);
+        let def_extras = Krea2RequestExtras::from_payload(
+            &serde_json::json!({"prompt": "editorial portrait"}),
+            "generate",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        assert_eq!(def_extras.profile, InferenceProfile::Quality);
+        let q_int8 = def_extras
+            .resolve_attention_policy_for_lane(
+                strassen::SmArch::Sm120,
+                strassen::QuantLane::Int8ConvRot,
+            )
+            .unwrap();
+        assert_eq!(q_int8.backend, AttentionBackend::Int8Dense);
+        assert_eq!(q_int8.outlier_layers, vec![0]);
+        let q_bf16 = def_extras
+            .resolve_attention_policy_for_lane(strassen::SmArch::Sm120, strassen::QuantLane::Bf16)
+            .unwrap();
+        assert_eq!(q_bf16.backend, AttentionBackend::Auto);
+        let q_h100 = def_extras
+            .resolve_attention_policy_for_lane(
+                strassen::SmArch::Sm90,
+                strassen::QuantLane::Int8ConvRot,
+            )
+            .unwrap();
+        assert_eq!(q_h100.backend, AttentionBackend::Auto);
         assert!(
             Krea2RequestExtras::from_payload(
                 &serde_json::json!({"prompt": "x", "attention_backend": "flash-attn3-fp8"}),

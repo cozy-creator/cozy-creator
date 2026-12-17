@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
-use strassen::adapter::LoraSet;
+use strassen::adapter::{AttentionPolicy, LoraSet};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::graph::{GraphStats, StepGraph};
@@ -353,6 +353,7 @@ pub struct Ideogram46Pipeline {
     vae_engine: Option<Arc<Engine>>,
     vae_bn_stats: Ideogram46Flux2VaeBnStats,
     tile_config: VaeTileConfig,
+    attn_policy: AttentionPolicy,
     loras: Option<Arc<LoraSet>>,
     graphs_enabled: bool,
     last_graph_stats: GraphStats,
@@ -372,6 +373,7 @@ impl Ideogram46Pipeline {
             vae_engine: None,
             vae_bn_stats: Ideogram46Flux2VaeBnStats::none(),
             tile_config,
+            attn_policy: AttentionPolicy::auto(),
             loras: None,
             graphs_enabled: true,
             last_graph_stats: GraphStats::default(),
@@ -441,6 +443,24 @@ impl Ideogram46Pipeline {
     pub fn with_tile_config(mut self, tile_config: VaeTileConfig) -> Self {
         self.tile_config = tile_config;
         self
+    }
+
+    pub fn with_attn_policy(mut self, attn_policy: AttentionPolicy) -> Self {
+        self.set_attn_policy(attn_policy);
+        self
+    }
+
+    /// Update the active [`AttentionPolicy`] on a warm [`Ideogram46Pipeline`], clearing cached
+    /// `StepGraph`s only when the policy actually changes.
+    pub fn set_attn_policy(&mut self, attn_policy: AttentionPolicy) {
+        if self.attn_policy != attn_policy {
+            self.clear_graph_cache();
+            self.attn_policy = attn_policy;
+        }
+    }
+
+    pub fn attn_policy(&self) -> &AttentionPolicy {
+        &self.attn_policy
     }
 
     pub fn with_loras(mut self, loras: Arc<LoraSet>) -> Self {
@@ -679,7 +699,8 @@ impl Ideogram46Pipeline {
             let ff = self.transformer.config.intermediate_size;
             let scratch_bytes = ((total_seq * (d * 8 + ff * 3) * 2) + 64 * 1024 * 1024)
                 .max(64 * 1024 * 1024);
-            let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), scratch_bytes)?;
+            let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), scratch_bytes)?
+                .with_attn_policy(self.attn_policy.clone());
             if let Some(ref loras) = self.loras {
                 ctx.set_loras(Arc::clone(loras));
             }

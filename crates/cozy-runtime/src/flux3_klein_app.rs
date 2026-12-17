@@ -1030,10 +1030,16 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send + ?Sized>(
         gen_req.prompt_embeds = Some(pos_t.clone());
         gen_req.neg_prompt_embeds = neg_t.clone();
         gen_req.quant_policy = QuantPolicy::auto();
-        gen_req.attn_policy = crate::resolve_image_attention_policy(
+        let dit_lane = gen_req.quant_policy.resolve_lane(
+            "",
+            pipeline.transformer().manifest.dominant_lane(),
+            engine.arch(),
+        );
+        gen_req.attn_policy = crate::resolve_image_attention_policy_for_lane(
             extras.profile,
             extras.attention_backend,
             engine.arch(),
+            dit_lane,
         )?;
 
         let mut cbs = IpcStepCallbacks::new(
