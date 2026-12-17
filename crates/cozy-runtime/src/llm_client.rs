@@ -65,13 +65,22 @@ const COMPANION_BIN_NAMES: &[&str] = &["cozy-llama"];
 /// Canonical MiniMax-H3 Qwen3-VL target layer (`l_out-49`, i.e., `outputs.hidden_states[50]`,
 /// pre-final-norm `[1, S, 5120]`).
 pub const H3_QWEN3_VL_LAYER_OUT: usize = 49;
+/// Exclusive 0-based decoder layer count cap for MiniMax-H3 Qwen3-VL-32B early exit
+/// (`l_out-49` requires `max_layer = 50`, pruning the remaining 14 layers `50..63` + final norm + head).
+pub const H3_QWEN3_VL_MAX_LAYER: usize = H3_QWEN3_VL_LAYER_OUT + 1;
 /// Canonical MiniMax-H3 Qwen3-VL hidden dimension.
 pub const H3_QWEN3_VL_HIDDEN_DIM: usize = 5120;
 
 /// Canonical FLUX.2 `[dev]` Mistral-Small-3.2 target layers (`[9, 19, 29]`, concat dim `15360`).
 pub const FLUX2_DEV_LAYERS: [usize; 3] = [9, 19, 29];
+/// Exclusive 0-based decoder layer count cap for FLUX.2 `[dev]` Mistral-Small-3.2 (`max_layer = 30`,
+/// pruning trailing layers `30..39` + final norm + head).
+pub const FLUX2_DEV_MAX_LAYER: usize = 30;
 /// Canonical FLUX.2 `[klein]` Qwen3 target layers (`[8, 17, 26]`, concat dim `12288` or `7680`).
 pub const FLUX2_KLEIN_LAYERS: [usize; 3] = [8, 17, 26];
+/// Exclusive 0-based decoder layer count cap for FLUX.2 `[klein]` Qwen3 (`max_layer = 27`,
+/// pruning trailing layers `27..35` + final norm + head).
+pub const FLUX2_KLEIN_MAX_LAYER: usize = 27;
 
 /// Default maximum hidden-state artifact byte limit (`512 MiB`).
 pub const DEFAULT_LLM_MAX_OUTPUT_BYTES: u64 = 512 * 1024 * 1024;
@@ -237,6 +246,10 @@ pub struct LlmClientConfig {
     pub model_need_relay: ModelNeedRelay,
     /// Optional cooperative cancellation flag interrupting in-flight `cozy-llama` RPCs.
     pub cancel_flag: CancelFlag,
+    /// Optional per-invoke stage memoization client (`Tier 0` host-RAM LRU + `Tier 1` Engine IPC
+    /// `StageMemoLookup`/`StageMemoStore`), checked BEFORE `ensure_vram_for_llm_load` or waking
+    /// `cozy-llama`.
+    pub stage_memo: crate::stage_memo::StageMemoHandle,
     /// Optional pre-computed stored weight footprint (bytes) of the target LLM component in
     /// `model_snapshot` (populated directly from an already-opened `Checkpoint` header when
     /// available). Used by [`SharedLlmClientCache::with_checked_out_for`] to ensure sufficient
@@ -271,6 +284,7 @@ impl Default for LlmClientConfig {
             spool_root: None,
             model_need_relay: ModelNeedRelay::default(),
             cancel_flag: CancelFlag::default(),
+            stage_memo: crate::stage_memo::StageMemoHandle::default(),
             estimated_weight_bytes: None,
         }
     }
@@ -318,6 +332,7 @@ impl LlmClientConfig {
             spool_root: self.spool_root.clone(),
             model_need_relay: self.model_need_relay.clone(),
             cancel_flag: self.cancel_flag.clone(),
+            stage_memo: self.stage_memo.clone(),
             estimated_weight_bytes: self.estimated_weight_bytes,
         }
     }
@@ -826,6 +841,16 @@ impl Flux2EncoderProfile {
         }
     }
 
+    /// Exclusive 0-based decoder layer count cap (`max_layer`) for `cozy-llama` early exit:
+    /// `30` for `[dev]` Mistral-Small-3.2 (`l_out-{9,19,29}`) and `27` for `[klein]` Qwen3
+    /// (`l_out-{8,17,26}`).
+    pub const fn max_layer(self) -> usize {
+        match self {
+            Self::Dev => FLUX2_DEV_MAX_LAYER,
+            Self::Klein9B | Self::Klein4B => FLUX2_KLEIN_MAX_LAYER,
+        }
+    }
+
     /// Expected concatenated hidden dimension (`3 * layer_dim`).
     pub const fn hidden_dim(self) -> usize {
         match self {
@@ -1018,7 +1043,7 @@ impl LlmHiddenStateQuery {
             drop_idx: 0,
             return_image_pad_mask: false,
             dtype: None,
-            max_layer: None,
+            max_layer: Some(H3_QWEN3_VL_MAX_LAYER),
             images: Vec::new(),
             expected_hidden_dim,
         }
@@ -1026,7 +1051,7 @@ impl LlmHiddenStateQuery {
 
     /// Build an Ideogram 4.6 dev Qwen3-VL-8B-Instruct 13-layer raw interleaved hidden-state
     /// request (`l_out-{0,3,6,9,12,15,18,21,24,27,30,33,35}`, `packing = "gemma_interleaved"`,
-    /// `[S, 13 * 4096 = 53248]` BF16).
+    /// `[S, 13 * 4096 = 53248]` BF16, `max_layer = 36` skipping final norm & `lm_head`).
     ///
     /// Uses `add_generation_prompt = !has_references` (`<|im_start|>assistant\n` for T2I only).
     pub fn ideogram_4_6(
@@ -1052,7 +1077,7 @@ impl LlmHiddenStateQuery {
             drop_idx: 0,
             return_image_pad_mask: false,
             dtype: None,
-            max_layer: None,
+            max_layer: Some(ideogram_4_6::IDEOGRAM46_QWEN3_VL_MAX_LAYER),
             images: Vec::new(),
             expected_hidden_dim,
         }
@@ -1239,7 +1264,7 @@ impl LlmHiddenStateQuery {
             drop_idx: 0,
             return_image_pad_mask: false,
             dtype: None,
-            max_layer: None,
+            max_layer: Some(profile.max_layer()),
             images: Vec::new(),
             expected_hidden_dim: Some(profile.hidden_dim()),
         }
@@ -1335,7 +1360,7 @@ impl LlmHiddenStateQuery {
             drop_idx: 0,
             return_image_pad_mask: false,
             dtype: None,
-            max_layer: None,
+            max_layer: Some(flux_3_klein::FLUX3_TEXT_MAX_LAYER),
             images: Vec::new(),
             expected_hidden_dim,
         }
@@ -1373,7 +1398,7 @@ impl LlmHiddenStateQuery {
             drop_idx: krea_2::KREA2_PREFIX_TOKENS,
             return_image_pad_mask: false,
             dtype: None,
-            max_layer: None,
+            max_layer: Some(krea_2::KREA2_TEXT_MAX_LAYER),
             images: Vec::new(),
             expected_hidden_dim,
         }
@@ -1428,7 +1453,7 @@ impl LlmHiddenStateQuery {
             drop_idx: krea_2::KREA2_PREFIX_TOKENS,
             return_image_pad_mask: false,
             dtype: None,
-            max_layer: None,
+            max_layer: Some(krea_2::KREA2_TEXT_MAX_LAYER),
             images,
             expected_hidden_dim,
         }
@@ -4351,14 +4376,29 @@ impl SharedLlmClientCache {
                 crate::pre_encode::PreEncodeTakeOutcome::Miss => {}
             }
         }
-        self.with_checked_out_routed(config, |c, cfg| {
+        let memo_pending = if let Some(memo) = config.stage_memo.0.as_ref() {
+            let (hit, pending) = memo.lookup_or_claim_bf16(config, query);
+            if let Some(hs) = hit {
+                crate::stage_memo::check_memo_hidden_dim(&hs, query.expected_hidden_dim)?;
+                emit("encoding prompt");
+                return Ok(hs);
+            }
+            Some(pending)
+        } else {
+            None
+        };
+        let hs = self.with_checked_out_routed(config, |c, cfg| {
             if client_needs_gpu_load(c.as_ref(), cfg).0 {
                 emit("loading text encoder");
                 CozyLlamaClient::ensure_loaded_cached(c, cfg)?;
             }
             emit("encoding prompt");
             CozyLlamaClient::extract_reusing(c, cfg, query)
-        })
+        })?;
+        if let Some(pending) = memo_pending {
+            pending.commit_bf16(&hs);
+        }
+        Ok(hs)
     }
 
     /// Ensure GPU VRAM has room for `config` before `cozy-llama` loads it. No-op when:
@@ -5903,12 +5943,27 @@ pub fn resolve_hidden_states_cached_with_stage(
         return match client_cache {
             Some(slot) => slot.extract_hidden_states_routed_with_stage(&eff, query, emit),
             None => {
+                let memo_pending = if let Some(memo) = eff.stage_memo.0.as_ref() {
+                    let (hit, pending) = memo.lookup_or_claim_bf16(&eff, query);
+                    if let Some(hs) = hit {
+                        crate::stage_memo::check_memo_hidden_dim(&hs, query.expected_hidden_dim)?;
+                        emit("encoding prompt");
+                        return Ok(hs);
+                    }
+                    Some(pending)
+                } else {
+                    None
+                };
                 if client_needs_gpu_load(None, &eff).0 {
                     emit("loading text encoder");
                 }
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 emit("encoding prompt");
-                client.extract_hidden_states(query)
+                let hs = client.extract_hidden_states(query)?;
+                if let Some(pending) = memo_pending {
+                    pending.commit_bf16(&hs);
+                }
+                Ok(hs)
             }
         };
     }
@@ -6491,6 +6546,17 @@ pub fn resolve_fibo2_bundles_cached_with_stage(
     }
     if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::fibo2(prompt, images, Some(expected_15_dim));
+        let memo_pending = if let Some(memo) = eff.stage_memo.0.as_ref() {
+            let (hit, pending) = memo.lookup_or_claim_f32(&eff, &query);
+            if let Some(raw) = hit {
+                crate::stage_memo::check_memo_hidden_dim_f32(&raw, Some(expected_15_dim))?;
+                emit("encoding prompt");
+                return assemble_fibo2_bundles_from_15_layers_f32(&raw, layer_dim);
+            }
+            Some(pending)
+        } else {
+            None
+        };
         let raw = match client_cache {
             Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
                 if client_needs_gpu_load(c.as_ref(), cfg).0 {
@@ -6509,6 +6575,9 @@ pub fn resolve_fibo2_bundles_cached_with_stage(
                 client.extract_hidden_states_f32(&query)?
             }
         };
+        if let Some(pending) = memo_pending {
+            pending.commit_f32(&raw);
+        }
         return assemble_fibo2_bundles_from_15_layers_f32(&raw, layer_dim);
     }
     emit("encoding prompt");
@@ -10432,5 +10501,142 @@ mod tests {
         assert_eq!(cache.active_or_shared_pid(), 77_777);
         cache.child_pid.store(88_888, Ordering::Release);
         assert_eq!(cache.active_or_shared_pid(), 88_888);
+    }
+
+    #[test]
+    fn early_exit_max_layer_matches_exact_tapped_layers_across_all_7_models() {
+        let dummy_img = LlmRgbImage::new(2, 2, vec![128; 12]).unwrap();
+
+        // Helper verifying zero off-by-one against `cozy-llama`'s exclusive 0-based count cap:
+        // - When `hf_hidden_state_index == false`, every `l_out-{idx}` must satisfy `idx < cap`
+        //   and `max(idx) + 1 == cap`.
+        // - When `hf_hidden_state_index == true`, HF index `k >= 1` maps to `l_out-(k - 1)`,
+        //   so `max(k) == cap`.
+        let assert_exact_cap = |name: &str, q: &LlmHiddenStateQuery, expected_cap: usize| {
+            assert_eq!(
+                q.max_layer,
+                Some(expected_cap),
+                "{name}: unexpected max_layer"
+            );
+            assert!(
+                !q.include_final_norm && !q.pre_final_norm,
+                "{name}: early-exit query must not request FinalNorm/LastPreNorm"
+            );
+            let max_layer_out = if q.hf_hidden_state_index {
+                q.layers
+                    .iter()
+                    .copied()
+                    .filter(|&k| k > 0)
+                    .map(|k| k - 1)
+                    .max()
+                    .expect("at least one transformer layer tapped")
+            } else {
+                q.layers
+                    .iter()
+                    .copied()
+                    .max()
+                    .expect("at least one transformer layer tapped")
+            };
+            assert_eq!(
+                max_layer_out + 1,
+                expected_cap,
+                "{name}: off-by-one between highest l_out-{max_layer_out} and max_layer={expected_cap}"
+            );
+            let wire = q.to_prepare_payload();
+            assert_eq!(
+                wire["max_layer"],
+                json!(expected_cap),
+                "{name}: wire PrepareRequest payload must serialize max_layer={expected_cap}"
+            );
+        };
+
+        // 1. Hy-Nomas Qwen2.5-VL-7B: l_out-25 -> max_layer = 26 (skips layers 26..27).
+        assert_exact_cap(
+            "hy_nomas",
+            &LlmHiddenStateQuery::hy_nomas("camera pans left", 0, Some(3584)),
+            26,
+        );
+
+        // 2. Fibo 2.0 Qwen3-VL-4B: l_out-[4..34] -> max_layer = 35 (skips layer 35).
+        assert_exact_cap(
+            "fibo2",
+            &LlmHiddenStateQuery::fibo2("studio portrait", vec![], Some(15 * 2560)),
+            35,
+        );
+
+        // 3. MiniMax-H3 & MiniMax-H3-Image Qwen3-VL-32B: l_out-49 -> max_layer = 50 (skips 50..63).
+        assert_exact_cap(
+            "minimax_h3",
+            &LlmHiddenStateQuery::minimax_h3_qwen3_vl(
+                "rain on neon street",
+                Qwen3VlMode::T2va,
+                vec![],
+                Some(H3_QWEN3_VL_HIDDEN_DIM),
+            ),
+            50,
+        );
+        assert_exact_cap(
+            "minimax_h3_image",
+            &LlmHiddenStateQuery::minimax_h3_image_qwen3_vl(
+                "editorial photo",
+                vec![],
+                Some(H3_QWEN3_VL_HIDDEN_DIM),
+            ),
+            50,
+        );
+
+        // 4. FLUX.2 Dev Mistral-Small-3.2 (l_out-[9,19,29] -> max_layer = 30) and
+        //    FLUX.2 Klein 4B/9B Qwen3 (l_out-[8,17,26] -> max_layer = 27).
+        assert_exact_cap(
+            "flux2_dev",
+            &LlmHiddenStateQuery::flux2("ceramic bowl", Flux2EncoderProfile::Dev),
+            30,
+        );
+        assert_exact_cap(
+            "flux2_klein_4b",
+            &LlmHiddenStateQuery::flux2("ceramic bowl", Flux2EncoderProfile::Klein4B),
+            27,
+        );
+        assert_exact_cap(
+            "flux2_klein_9b",
+            &LlmHiddenStateQuery::flux2("ceramic bowl", Flux2EncoderProfile::Klein9B),
+            27,
+        );
+
+        // 5. FLUX.3 Klein Qwen3-VL-4B: hf layers [4,8,12,16,20,24,28,32] -> l_out-31 -> max_layer = 32.
+        assert_exact_cap(
+            "flux3_klein",
+            &LlmHiddenStateQuery::flux3_klein_qwen3_vl("emerald teapot", Some(20_480)),
+            32,
+        );
+
+        // 6. Krea 2 Qwen3-VL-4B (T2I & multimodal): l_out-[1,4,..,34] -> max_layer = 35.
+        assert_exact_cap(
+            "krea2",
+            &LlmHiddenStateQuery::krea2_qwen3_vl("alpine lake", Some(30_720)),
+            35,
+        );
+        assert_exact_cap(
+            "krea2_with_pictures",
+            &LlmHiddenStateQuery::krea2_qwen3_vl_with_pictures(
+                "add snow",
+                vec![dummy_img],
+                true,
+                Some(30_720),
+            ),
+            35,
+        );
+
+        // 7. Ideogram 4.6 Qwen3-VL-8B: l_out-[0,3,..,35] -> max_layer = 36 (skips final norm + lm_head).
+        assert_exact_cap(
+            "ideogram_4_6_t2i",
+            &LlmHiddenStateQuery::ideogram_4_6("misty valley", false, Some(53_248)),
+            36,
+        );
+        assert_exact_cap(
+            "ideogram_4_6_i2i",
+            &LlmHiddenStateQuery::ideogram_4_6("add snow", true, Some(53_248)),
+            36,
+        );
     }
 }

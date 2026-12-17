@@ -30,6 +30,7 @@ use crate::llm_client::SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES;
 use crate::llm_client::{PreLlmVramHost, SharedLlmClientCache};
 use crate::pre_encode::{PreEncodeCache, PreEncodeMode};
 use crate::server::{ExecutorSession, ServerConfig, serve_ipc_stream_with_session};
+use crate::stage_memo::StageMemoCache;
 use crate::te_placement::{
     TeGpuTopologyPolicy, TePlacementMode, TePlacementRouter, VisibleGpuInfo, discover_visible_gpus,
 };
@@ -548,6 +549,7 @@ pub struct NodeDaemonState {
     te_placement_router: Arc<TePlacementRouter>,
     pre_encode_cache: Arc<PreEncodeCache>,
     pre_encode_mode: PreEncodeMode,
+    stage_memo_cache: Arc<StageMemoCache>,
     ulysses_runtime: Arc<UlyssesRuntime>,
     #[cfg(any(feature = "cuda", feature = "metal"))]
     shared_flux2_vae: SharedFlux2VaeCache,
@@ -614,6 +616,7 @@ impl NodeDaemonState {
                 te_placement_router,
                 pre_encode_cache,
                 pre_encode_mode,
+                stage_memo_cache: StageMemoCache::new(),
                 ulysses_runtime: Arc::new(UlyssesRuntime::new()),
                 #[cfg(any(feature = "cuda", feature = "metal"))]
                 shared_flux2_vae: SharedFlux2VaeCache::new(),
@@ -683,6 +686,11 @@ impl NodeDaemonState {
     /// Shared bounded, TTL-evicted, single-flight in-memory `PreEncodeText` cache.
     pub fn pre_encode_cache(&self) -> Arc<PreEncodeCache> {
         Arc::clone(&self.pre_encode_cache)
+    }
+
+    /// Shared process-wide Tier 0 stage memoization host-RAM LRU cache (`stage/1`).
+    pub fn stage_memo_cache(&self) -> Arc<StageMemoCache> {
+        Arc::clone(&self.stage_memo_cache)
     }
 
     /// Whether pipelined `PreEncodeText` overlap is enabled for this daemon (`COZY_PRE_ENCODE`).

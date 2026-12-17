@@ -1022,6 +1022,46 @@ impl StepCtx {
         Tensor::from_persistent(handle, shape, DType::Bf16)
     }
 
+    /// Upload a host FP16 buffer into a device/engine-backed persistent tensor; rejected loudly
+    /// while CUDA graph capture is active.
+    pub fn from_host_fp16(&self, data: &[u8], shape: impl IntoShape) -> Result<Tensor> {
+        self.reject_if_capturing("from_host_fp16")?;
+        let shape = shape.into_shape()?;
+        let expected_bytes = shape.byte_len(DType::Fp16)?;
+        if data.len() != expected_bytes {
+            return Err(Error::Config(format!(
+                "from_host_fp16 byte length {} does not match shape {:?} fp16 ({expected_bytes} B)",
+                data.len(),
+                shape.as_slice()
+            )));
+        }
+        self.record_host_transfer();
+        let id = self.next_persistent_id.fetch_add(1, Ordering::Relaxed);
+        let backing = self.engine.upload_persistent_bytes(data)?;
+        let handle = Arc::new(PersistentHandle::with_backing(
+            id,
+            expected_bytes,
+            None,
+            backing,
+        ));
+        Tensor::from_persistent(handle, shape, DType::Fp16)
+    }
+
+    /// Upload a host F32 slice encoded as FP16 into a device/engine-backed persistent tensor.
+    pub fn from_host_f32_as_fp16(&self, data: &[f32], shape: impl IntoShape) -> Result<Tensor> {
+        let shape = shape.into_shape()?;
+        let expected_elems = shape.numel()?;
+        if data.len() != expected_elems {
+            return Err(Error::Config(format!(
+                "from_host_f32_as_fp16 length {} does not match shape {:?} ({expected_elems} elems)",
+                data.len(),
+                shape.as_slice()
+            )));
+        }
+        let bytes = encode_f32_to_bytes(data, DType::Fp16)?;
+        self.from_host_fp16(&bytes, shape)
+    }
+
     /// Upload a host F32 buffer into a device/engine-backed persistent tensor; rejected loudly
     /// while CUDA graph capture is active.
     pub fn from_host_f32(&self, data: &[f32], shape: impl IntoShape) -> Result<Tensor> {

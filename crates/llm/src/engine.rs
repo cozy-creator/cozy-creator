@@ -5374,7 +5374,7 @@ pub mod live {
 
             let can_early_exit = spec.max_layer.is_some()
                 && spec.required_layer_count().is_some()
-                && (self.n_layer == 0 || spec.max_layer.is_some_and(|cap| cap < self.n_layer));
+                && (self.n_layer == 0 || spec.max_layer.is_some_and(|cap| cap <= self.n_layer));
 
             let (n_tokens, padded_len, token_tags, attention_mask, image_pad_mask, used_multimodal) =
                 match prepared_input {

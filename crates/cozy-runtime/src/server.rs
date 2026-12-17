@@ -2101,6 +2101,8 @@ pub struct ExecutorSession {
     external_vram_donors: BTreeMap<i32, varena::ExternalVramDonorGuard>,
     answer_rx: Option<mpsc::Receiver<Answer>>,
     active_fetcher: Arc<SwappableObjectFetcher>,
+    stage_memo_settings: Option<executor_api::MemoSettings>,
+    stage_memo_ipc: Option<Arc<crate::stage_memo::StageMemoIpcTransport>>,
 }
 
 impl Drop for ExecutorSession {
@@ -2254,6 +2256,7 @@ impl ExecutorSession {
         }
         let mut prewarm_llm_client = config.llm_client.clone();
         prewarm_llm_client.model_need_relay = ModelNeedRelay(None);
+        prewarm_llm_client.stage_memo = crate::stage_memo::StageMemoHandle(None);
         let prewarm_ctx = PrewarmRuntimeContext {
             devices: devices.clone(),
             vram_budget_bytes,
@@ -2302,6 +2305,8 @@ impl ExecutorSession {
             external_vram_donors: BTreeMap::new(),
             answer_rx: None,
             active_fetcher,
+            stage_memo_settings: None,
+            stage_memo_ipc: None,
         }
     }
 
@@ -2629,6 +2634,13 @@ impl ExecutorSession {
         self.answer_rx = Some(rx);
     }
 
+    fn set_stage_memo_ipc(
+        &mut self,
+        ipc: Option<Arc<crate::stage_memo::StageMemoIpcTransport>>,
+    ) {
+        self.stage_memo_ipc = ipc;
+    }
+
     fn has_quantize_entrypoint_for(&self, iface: Option<&Value>) -> bool {
         iface.or(self.package_interface.as_ref()).is_some_and(|iface| {
             api::interface::entrypoint(iface, api::interface::RECIPES).is_some()
@@ -2640,6 +2652,7 @@ impl ExecutorSession {
         // Background prewarm runs outside `engine`'s `DeviceExecutor::exchange`, so it must stay
         // strictly offline and never issue `Request::ModelNeed` frames while engine is idle.
         prewarm_llm_client.model_need_relay = ModelNeedRelay(None);
+        prewarm_llm_client.stage_memo = crate::stage_memo::StageMemoHandle(None);
         self.prewarm.update_context(PrewarmRuntimeContext {
             devices: self.devices.clone(),
             vram_budget_bytes: self.vram_budget_bytes,
@@ -3121,6 +3134,8 @@ impl ExecutorSession {
         }
         self.start_gpu_memory_limit = start.gpu_memory_limit.filter(|&n| n > 0);
         self.start_display_limit = start.display_limit;
+        self.stage_memo_settings = start.memo;
+        self.node_state.stage_memo_cache().configure(start.memo);
         self.shared_gpu = start.shared;
         strassen::engine::set_default_shared_gpu(self.shared_gpu);
         self.refresh_live_vram_policy();
@@ -6246,6 +6261,20 @@ impl ExecutorSession {
             llm_client_cfg.estimated_weight_bytes = loaded.text_encoder_estimated_weight_bytes();
         }
         llm_client_cfg.cancel_flag = CancelFlag(Some(Arc::clone(&cancel_flag)));
+        let stage_memo_numerics = crate::stage_memo::llm_numerics_tag(
+            &llm_client_cfg.devices,
+            &format!("{:?}", self.config.target_arch),
+        );
+        llm_client_cfg.stage_memo = crate::stage_memo::StageMemoHandle(Some(Arc::new(
+            crate::stage_memo::StageMemoClient::for_invoke(
+                self.node_state.stage_memo_cache(),
+                self.stage_memo_ipc.clone(),
+                Some(invoke.spool.clone()),
+                self.stage_memo_settings,
+                stage_memo_numerics,
+                Some(Arc::clone(&cancel_flag)),
+            ),
+        )));
 
         let staged_inputs = crate::media_io::StagedInputs::from_invoke(&invoke.inputs);
 
@@ -9585,8 +9614,16 @@ pub fn serve_stream_split_owned<R: Read + Send + 'static, W: Write + Send + 'sta
         Arc::clone(&session.request_seq),
         session.active_fetcher.cancel_slot(),
     ));
+    let stage_memo_ipc = Arc::new(crate::stage_memo::StageMemoIpcTransport::new(
+        shared_writer.frame_sink(),
+        Arc::clone(&demux),
+        Arc::clone(&session.request_seq),
+    ));
+    session.set_stage_memo_ipc(Some(stage_memo_ipc));
     let _fetcher_guard = session.active_fetcher.scoped(ipc_fetcher);
-    serve_stream_split_impl(reader, &mut shared_writer, session, demux)
+    let res = serve_stream_split_impl(reader, &mut shared_writer, session, demux);
+    session.set_stage_memo_ipc(None);
+    res
 }
 
 /// Serve `executor-api` commands over an already-connected cross-platform `platform::ipc::LocalStream`

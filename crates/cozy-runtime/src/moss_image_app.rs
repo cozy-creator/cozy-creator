@@ -871,38 +871,116 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send + ?Sized>(
     //    `SharedLlmClientCache` checkout so CFG runs encode both prompts in a single TE residency
     //    window without triggering post-TE VRAM reclaim between `pos_hs` and `neg_hs`.
     let use_cfg = effective_guidance > 1.0;
-    let encode_pair = |client: &mut Option<CozyLlamaClient>,
-                       active_llm_cfg: &LlmClientConfig|
-     -> Result<(ExtractedHiddenStates, Option<ExtractedHiddenStates>)> {
-        let pos = prepare_moss_image_conditioning_with_client(
-            &compiled_prompt,
-            expected_dim,
-            active_llm_cfg,
-            client,
-            None,
-        )?;
-        let neg = if use_cfg {
-            Some(prepare_moss_image_conditioning_with_client(
-                &params.negative_prompt,
-                expected_dim,
-                active_llm_cfg,
-                client,
-                None,
-            )?)
-        } else {
-            None
-        };
-        Ok((pos, neg))
-    };
     let eff_llm_cfg = llm_cfg.with_env_defaults();
-    let needs_live_llm = eff_llm_cfg.precomputed_safetensors.is_none();
-    let (pos_hs, neg_hs) = match (llm_cache, needs_live_llm) {
-        (Some(cache), true) => cache.with_checked_out_routed(&eff_llm_cfg, encode_pair)?,
-        (Some(cache), false) => cache.with_checked_out(|c| encode_pair(c, llm_cfg))?,
-        (None, _) => {
-            let mut local_client = None;
-            encode_pair(&mut local_client, llm_cfg)?
+    let needs_live_llm = eff_llm_cfg.precomputed_safetensors.is_none()
+        && (eff_llm_cfg.endpoint.is_some() || eff_llm_cfg.auto_spawn);
+    let same_pos_neg = use_cfg && compiled_prompt == params.negative_prompt;
+
+    // Check stage memoization BEFORE checking out `cozy-llama` / triggering VRAM relief so
+    // repeated prompts / seed sweeps / edits return cached conditioning in 0 ms without waking TE.
+    let (cached_pos, pos_pending) = if needs_live_llm
+        && let Some(memo) = eff_llm_cfg.stage_memo.0.as_ref()
+    {
+        let pos_q = LlmHiddenStateQuery::moss_image_qwen35(&compiled_prompt, Some(expected_dim));
+        let (hit, pending) = memo.lookup_or_claim_bf16(&eff_llm_cfg, &pos_q);
+        if let Some(ref hs) = hit {
+            crate::stage_memo::check_memo_hidden_dim(hs, Some(expected_dim))?;
         }
+        (hit, Some(pending))
+    } else {
+        (None, None)
+    };
+    let (cached_neg, neg_pending) = if use_cfg
+        && !same_pos_neg
+        && needs_live_llm
+        && let Some(memo) = eff_llm_cfg.stage_memo.0.as_ref()
+    {
+        let neg_q =
+            LlmHiddenStateQuery::moss_image_qwen35(&params.negative_prompt, Some(expected_dim));
+        let (hit, pending) = memo.lookup_or_claim_bf16(&eff_llm_cfg, &neg_q);
+        if let Some(ref hs) = hit {
+            crate::stage_memo::check_memo_hidden_dim(hs, Some(expected_dim))?;
+        }
+        (hit, Some(pending))
+    } else {
+        (None, None)
+    };
+
+    let can_skip_llm =
+        cached_pos.is_some() && (!use_cfg || same_pos_neg || cached_neg.is_some());
+    let (pos_hs, neg_hs) = if can_skip_llm {
+        let pos = cached_pos.expect("checked Some above");
+        let neg = if !use_cfg {
+            None
+        } else if same_pos_neg {
+            Some(pos.clone())
+        } else {
+            cached_neg
+        };
+        (pos, neg)
+    } else {
+        let mut cached_pos_opt = cached_pos;
+        let mut cached_neg_opt = cached_neg;
+        let mut encode_pair = |client: &mut Option<CozyLlamaClient>,
+                           active_llm_cfg: &LlmClientConfig|
+         -> Result<(
+            ExtractedHiddenStates,
+            Option<ExtractedHiddenStates>,
+            bool,
+            bool,
+        )> {
+            let (pos, pos_computed) = match cached_pos_opt.take() {
+                Some(hit) => (hit, false),
+                None => (
+                    prepare_moss_image_conditioning_with_client(
+                        &compiled_prompt,
+                        expected_dim,
+                        active_llm_cfg,
+                        client,
+                        None,
+                    )?,
+                    true,
+                ),
+            };
+            let (neg, neg_computed) = if !use_cfg {
+                (None, false)
+            } else if same_pos_neg {
+                (Some(pos.clone()), false)
+            } else {
+                match cached_neg_opt.take() {
+                    Some(hit) => (Some(hit), false),
+                    None => (
+                        Some(prepare_moss_image_conditioning_with_client(
+                            &params.negative_prompt,
+                            expected_dim,
+                            active_llm_cfg,
+                            client,
+                            None,
+                        )?),
+                        true,
+                    ),
+                }
+            };
+            Ok((pos, neg, pos_computed, neg_computed))
+        };
+        let (pos, neg, pos_computed, neg_computed) = match (llm_cache, needs_live_llm) {
+            (Some(cache), true) => cache.with_checked_out_routed(&eff_llm_cfg, encode_pair)?,
+            (Some(cache), false) => cache.with_checked_out(|c| encode_pair(c, llm_cfg))?,
+            (None, _) => {
+                let mut local_client = None;
+                encode_pair(&mut local_client, llm_cfg)?
+            }
+        };
+        if pos_computed && let Some(pending) = pos_pending {
+            pending.commit_bf16(&pos);
+        }
+        if neg_computed
+            && let Some(ref neg_ref) = neg
+            && let Some(pending) = neg_pending
+        {
+            pending.commit_bf16(neg_ref);
+        }
+        (pos, neg)
     };
 
     let task = if extras.upscale {

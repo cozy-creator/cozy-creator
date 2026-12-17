@@ -48,6 +48,10 @@ pub const KREA2_TEXT_SELECT_LAYERS: [usize; 12] = [2, 5, 8, 11, 14, 17, 20, 23, 
 /// 0-based Qwen3-VL-4B decoder layer indices (`l_out-{1,4,7,...,34}`) matching [`KREA2_TEXT_SELECT_LAYERS`].
 pub const KREA2_TEXT_LAYER_OUT_INDICES: [usize; 12] = [1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34];
 
+/// Early-exit `max_layer` passed to `cozy-llama` (exclusive 0-based count cap: evaluates decoder
+/// layers `0..35`, stopping right after `l_out-34`, pruning layer `35` + final norm + head).
+pub const KREA2_TEXT_MAX_LAYER: usize = 35;
+
 /// Maximum text tokens fed to the DiT after stripping the 34-token system prefix.
 pub const KREA2_MAX_TEXT_TOKENS: usize = 512;
 
