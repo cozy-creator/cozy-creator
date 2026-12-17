@@ -2017,6 +2017,13 @@ impl Region {
         matches!(self.uses.state(), Contents::Ready | Contents::Published | Contents::Loading)
     }
 
+    /// Lock-free check whether this region currently holds an active pin AND ready GPU contents
+    /// (`pins > 0 && contents == Contents::Ready`), guaranteeing its physical VRAM pages cannot
+    /// be evicted while pinned.
+    pub fn is_pinned_ready(&self) -> bool {
+        self.uses.pins.load(Ordering::Acquire) > 0 && self.uses.state() == Contents::Ready
+    }
+
     /// High: idle, it goes only once owner caches and peers were asked. Metadata only.
     pub fn set_high(&self, high: bool) -> Result<()> {
         self.gpu.lock()?.entries.get_mut(&self.id).expect("live region").high = high;

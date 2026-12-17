@@ -506,6 +506,17 @@ impl WarmRunnerKey {
     }
 }
 
+/// Lifecycle hook invoked whenever a cached runner is checked out from [`WarmRunnerCache`].
+///
+/// On CUDA, warm runners bind their owning [`strassen::engine::Engine`]'s primary CUDA context onto
+/// the calling thread (`Engine::bind_current_thread_context`) so multi-lane worker threads never
+/// enter driver, cuDNN, cuBLASLt, or `varena` calls with a null or stale thread context.
+pub trait WarmCacheValue {
+    fn on_checkout(&self) {}
+}
+
+impl WarmCacheValue for () {}
+
 /// Entry stored inside [`WarmRunnerCache`].
 pub struct WarmCacheEntry<T> {
     pub key: WarmRunnerKey,
@@ -652,7 +663,10 @@ impl<T> WarmRunnerCache<T> {
     /// If a runner is cached under a *different* key, it is evicted and dropped outside the lock
     /// before returning `(None, Some(evicted_device))` so callers can reclaim CUDA driver room
     /// prior to constructing the replacement runner.
-    pub fn take_matching_or_evict(&self, key: &WarmRunnerKey) -> (Option<T>, Option<i32>) {
+    pub fn take_matching_or_evict(&self, key: &WarmRunnerKey) -> (Option<T>, Option<i32>)
+    where
+        T: WarmCacheValue,
+    {
         let (matched, stale) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             match guard.as_ref() {
@@ -663,6 +677,9 @@ impl<T> WarmRunnerCache<T> {
         };
         let evicted_device = stale.as_ref().map(|entry| entry.key.device);
         drop(stale);
+        if let Some(ref runner) = matched {
+            runner.on_checkout();
+        }
         (matched, evicted_device)
     }
 
@@ -736,6 +753,20 @@ macro_rules! define_warm_runner {
                         Self::$variant(r) => r.engines(),
                     )*
                 }
+            }
+
+            /// Bind this warm runner's owning CUDA primary context onto the calling thread
+            /// (no-op on CPU/Metal).
+            pub(crate) fn bind_current_thread_context(&self) {
+                if let Some(engine) = self.engines().first() {
+                    let _ = engine.bind_current_thread_context();
+                }
+            }
+        }
+
+        impl WarmCacheValue for WarmRunner {
+            fn on_checkout(&self) {
+                self.bind_current_thread_context();
             }
         }
     };
@@ -839,6 +870,8 @@ mod tests {
             self.drops.fetch_add(1, Ordering::SeqCst);
         }
     }
+
+    impl WarmCacheValue for DropTracker {}
 
     fn base_key() -> WarmRunnerKey {
         WarmRunnerKey::new(

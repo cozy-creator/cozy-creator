@@ -31,6 +31,8 @@ use crate::v1::weights::WeightTensor;
 use crate::{Error, Result};
 
 #[cfg(feature = "cuda")]
+use std::collections::HashSet;
+#[cfg(feature = "cuda")]
 use crate::cuda_ffi::varena_bridge::{VarenaUploadContext, map_varena_err};
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::{
@@ -43,7 +45,7 @@ use crate::dist::gpu::UlyssesRankWorkspace;
 #[cfg(feature = "cuda")]
 use crate::nccl_ffi::{NcclDataType, NcclWorld};
 #[cfg(feature = "cuda")]
-use crate::raw_weights::varena_bind::BoundBlockRegion;
+use crate::raw_weights::varena_bind::{ActiveRegionPin, BoundBlockRegion};
 #[cfg(feature = "cuda")]
 use crate::v1::graph::CaptureSegmentError;
 #[cfg(feature = "metal")]
@@ -771,6 +773,17 @@ pub(crate) struct CudaEngineInner {
     vram_budget_bytes: u64,
     cublas_workspace: DeviceBuf,
     scratch_slabs: Mutex<HashMap<u64, CudaScratchSlab>>,
+    /// Centralized step/engine-scoped VMM pins acquired automatically by `resolve_va` /
+    /// `resolve_weight_part_va` whenever an unpinned `BoundBlockRegion` (e.g. a `PinnedModule`
+    /// that did not explicitly call `.acquire_pin(ctx)`) is accessed after `reclaim_own_vmm_weights`.
+    /// Declared strictly BEFORE `weight_regions` and `runtime` for safe teardown order.
+    auto_pinned_regions: Mutex<HashMap<String, ActiveRegionPin>>,
+    /// Weight group names whose auto-pins were released by `release_ephemeral_buffers`,
+    /// `reclaim_own_vmm_weights`, or `reclaim_driver_room` while captured graphs may still exist;
+    /// re-pinned automatically by `launch_graph` before `cuGraphLaunch`.
+    evicted_auto_pin_groups: Mutex<HashSet<String>>,
+    auto_pins_evicted: AtomicBool,
+    capturing: AtomicBool,
     weight_regions: Mutex<HashMap<String, Arc<BoundBlockRegion>>>,
     vmm_plans: VmmPlanRegistry,
     graph_slots: Mutex<GraphSlotTable>,
@@ -799,6 +812,7 @@ impl Drop for CudaEngineInner {
         if let Ok(mut rt) = self.runtime.lock() {
             rt.destroy_block_graphs();
         }
+        self.release_auto_pinned_regions(false);
         self.varena_upload.set_ahead_enabled(false);
         let _ = self.varena_upload.sync_copy_stream();
     }
@@ -1136,6 +1150,10 @@ impl Engine {
                 vram_budget_bytes,
                 cublas_workspace,
                 scratch_slabs: Mutex::new(HashMap::new()),
+                auto_pinned_regions: Mutex::new(HashMap::new()),
+                evicted_auto_pin_groups: Mutex::new(HashSet::new()),
+                auto_pins_evicted: AtomicBool::new(false),
+                capturing: AtomicBool::new(false),
                 weight_regions: Mutex::new(HashMap::new()),
                 vmm_plans: VmmPlanRegistry::default(),
                 graph_slots: Mutex::new(GraphSlotTable::new(config.max_graph_slots)),
@@ -1295,11 +1313,13 @@ impl Engine {
     /// Query `(used_bytes, total_bytes)` of GPU device memory (`None` on CPU).
     pub fn mem_info(&self) -> Option<(u64, u64)> {
         #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(c) = &self.backend
-            && let Ok(rt) = c.runtime.lock()
-            && let Ok((free, total)) = rt.mem_info()
-        {
-            return Some((total.saturating_sub(free) as u64, total as u64));
+        if let EngineBackend::Cuda(c) = &self.backend {
+            let _ctx = c.driver.push_context(c.context).ok();
+            if let Ok(rt) = c.runtime.lock()
+                && let Ok((free, total)) = rt.mem_info()
+            {
+                return Some((total.saturating_sub(free) as u64, total as u64));
+            }
         }
         #[cfg(feature = "metal")]
         if let EngineBackend::Metal(m) = &self.backend {
@@ -1362,6 +1382,7 @@ impl Engine {
     pub fn has_cudnn_sdpa_causal(&self) -> bool {
         #[cfg(feature = "cuda")]
         if let EngineBackend::Cuda(cuda) = &self.backend {
+            let _ = self.bind_current_thread_context();
             return cuda.ops.cudnn_sdpa_causal_available();
         }
         false
@@ -1394,27 +1415,28 @@ impl Engine {
         pad_w: usize,
     ) -> bool {
         #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend
-            && cuda.ops.cudnn_conv2d_available()
-        {
-            return cuda
-                .ops
-                .cudnn_conv2d_prepare(
-                    n as i32,
-                    c_in as i32,
-                    h_in as i32,
-                    w_in as i32,
-                    c_out as i32,
-                    kh as i32,
-                    kw as i32,
-                    stride_h as i32,
-                    stride_w as i32,
-                    pad_h as i32,
-                    pad_w as i32,
-                    1,
-                    1,
-                )
-                .is_ok();
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            let _ = self.bind_current_thread_context();
+            if cuda.ops.cudnn_conv2d_available() {
+                return cuda
+                    .ops
+                    .cudnn_conv2d_prepare(
+                        n as i32,
+                        c_in as i32,
+                        h_in as i32,
+                        w_in as i32,
+                        c_out as i32,
+                        kh as i32,
+                        kw as i32,
+                        stride_h as i32,
+                        stride_w as i32,
+                        pad_h as i32,
+                        pad_w as i32,
+                        1,
+                        1,
+                    )
+                    .is_ok();
+            }
         }
         #[cfg(not(feature = "cuda"))]
         let _ = (
@@ -1492,6 +1514,7 @@ impl Engine {
             c.deactivate_vmm_plans();
             let _ = c.sync_compute_stream();
             let _ = c.driver.synchronize_stream(c.copy_stream);
+            c.release_auto_pinned_regions(true);
             let _ = c.driver.device_graph_mem_trim(c.device);
             let _ = c.ops.cudnn_release_scratch(c.device);
             let _ = varena::reclaim_idle(c.device, true);
@@ -1647,6 +1670,7 @@ impl Engine {
             let _ = cuda.sync_compute_stream();
             let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
             let _ = cuda.varena_upload.sync_copy_stream();
+            cuda.release_auto_pinned_regions(true);
             let bounds: Vec<Arc<BoundBlockRegion>> = {
                 let map = cuda
                     .weight_regions
@@ -1976,6 +2000,7 @@ impl Engine {
                 let _ = cuda.sync_compute_stream();
                 let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
                 let _ = cuda.varena_upload.sync_copy_stream();
+                cuda.release_auto_pinned_regions(true);
 
                 let mut any_non_vmm_freed = false;
 
@@ -2152,6 +2177,7 @@ impl Engine {
                 let _ = cuda.sync_compute_stream();
                 let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
                 let _ = cuda.varena_upload.sync_copy_stream();
+                cuda.release_auto_pinned_regions(false);
                 if let Ok(mut rt) = cuda.runtime.lock() {
                     rt.destroy_block_graphs();
                 }
@@ -2278,9 +2304,11 @@ impl Engine {
                     regions.remove(group)
                 };
                 if let Some(region) = removed {
+                    let _ctx = cuda.driver.push_context(cuda.context).ok();
                     let _ = cuda.sync_compute_stream();
                     let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
                     let _ = cuda.varena_upload.sync_copy_stream();
+                    cuda.release_auto_pinned_group(group);
                     let mut ohwi = cuda
                         .conv_ohwi_cache
                         .lock()
@@ -2371,19 +2399,26 @@ impl Engine {
             }
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
-                let removed = {
+                let (removed, last_arena_dropped) = {
                     let mut slabs = cuda
                         .scratch_slabs
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    slabs.remove(&arena_id)
+                    let removed = slabs.remove(&arena_id);
+                    (removed, slabs.is_empty())
                 };
                 if let Some(buf) = removed {
                     // Push primary context before stream sync and buffer drop (caller thread may
                     // drop `StepCtx` without a CUDA context bound).
                     let _ctx = cuda.driver.push_context(cuda.context).ok();
                     let _ = cuda.sync_compute_stream();
+                    if last_arena_dropped {
+                        cuda.release_auto_pinned_regions(false);
+                    }
                     drop(buf);
+                } else if last_arena_dropped {
+                    let _ctx = cuda.driver.push_context(cuda.context).ok();
+                    cuda.release_auto_pinned_regions(false);
                 }
             }
             #[cfg(feature = "metal")]
@@ -2426,18 +2461,24 @@ impl Engine {
 
     /// Bind this engine's CUDA primary context as current on the calling thread (no-op on CPU/Metal).
     ///
-    /// Call at the start of any thread executing against a warm cached `Engine` (e.g., multi-GPU
-    /// rank workers or after cross-device NCCL initialization) so driver API calls always target
-    /// the owning GPU context.
-    pub fn make_current(&self) -> Result<()> {
+    /// Lock-free, idempotent, and fast (~5-10 ns when already current). Call before entering any
+    /// Strassen kernel, cuDNN, cuBLASLt, or `varena` path on a multi-lane worker thread that may
+    /// be reusing a warm cached [`Engine`] created on another OS thread.
+    #[inline]
+    pub fn bind_current_thread_context(&self) -> Result<()> {
         #[cfg(feature = "cuda")]
         if let EngineBackend::Cuda(c) = &self.backend {
-            c.runtime
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .make_current()?;
+            c.driver.set_context(c.context)?;
         }
         Ok(())
+    }
+
+    /// Bind this engine's CUDA primary context as current on the calling thread (no-op on CPU/Metal).
+    ///
+    /// Alias for [`Self::bind_current_thread_context`].
+    #[inline]
+    pub fn make_current(&self) -> Result<()> {
+        self.bind_current_thread_context()
     }
 
     /// Synchronize the compute stream (no-op on CPU).
@@ -3428,13 +3469,16 @@ impl CudaEngineInner {
                 buf.ptr_at(view_off)
             }
             StorageRef::Weight(slice) => {
-                let map = self.weight_regions.lock().unwrap_or_else(|e| e.into_inner());
-                let region = map.get(&slice.group).ok_or_else(|| {
-                    Error::Weights(format!(
-                        "weight group {:?} (key {:?}) is not bound on this CUDA Engine",
-                        slice.group, slice.key
-                    ))
-                })?;
+                let region = {
+                    let map = self.weight_regions.lock().unwrap_or_else(|e| e.into_inner());
+                    Arc::clone(map.get(&slice.group).ok_or_else(|| {
+                        Error::Weights(format!(
+                            "weight group {:?} (key {:?}) is not bound on this CUDA Engine",
+                            slice.group, slice.key
+                        ))
+                    })?)
+                };
+                self.ensure_weight_region_pinned(&slice.group, &region)?;
                 let base = region.tensor_va(&slice.key)?;
                 let rel = base.checked_sub(region.stable_va).ok_or_else(|| {
                     Error::Weights(format!(
@@ -3469,14 +3513,140 @@ impl CudaEngineInner {
 
     /// Resolve a named encoded part (e.g. `"scale"`, `"wscales"`, `"down"`, `"up"`) of a bound weight.
     pub(crate) fn resolve_weight_part_va(&self, w: &WeightTensor, role: &str) -> Result<CuDevicePtr> {
-        let map = self.weight_regions.lock().unwrap_or_else(|e| e.into_inner());
-        let region = map.get(&w.group).ok_or_else(|| {
-            Error::Weights(format!(
-                "weight group {:?} (key {:?}) is not bound on this CUDA Engine",
-                w.group, w.key
-            ))
-        })?;
+        let region = {
+            let map = self.weight_regions.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(map.get(&w.group).ok_or_else(|| {
+                Error::Weights(format!(
+                    "weight group {:?} (key {:?}) is not bound on this CUDA Engine",
+                    w.group, w.key
+                ))
+            })?)
+        };
+        self.ensure_weight_region_pinned(&w.group, &region)?;
         region.tensor_part_va(&w.key, role)
+    }
+
+    /// Guarantee `region` is physically mapped & pinned on `compute_stream` before returning its VA
+    /// to any GPU kernel, preventing Xid 31 GPU page faults for `PinnedModule`s that did not call
+    /// `.acquire_pin(ctx)` after `reclaim_own_vmm_weights()`.
+    ///
+    /// - Fast path: two atomic loads (`region.is_pinned_ready()`) with zero mutex locks (~1 ns).
+    /// - Slow path (unpinned / demoted region): fails closed during active CUDA graph capture;
+    ///   otherwise acquires a fenced `ActiveRegionPin` outside all Engine locks and retains it in
+    ///   `self.auto_pinned_regions` until step/engine teardown or explicit VMM reclaim.
+    fn ensure_weight_region_pinned(&self, group: &str, region: &Arc<BoundBlockRegion>) -> Result<()> {
+        if region.is_pinned_ready() {
+            return Ok(());
+        }
+        if self.capturing.load(Ordering::Acquire) {
+            return Err(Error::Schedule(format!(
+                "VMM weight group {group:?} is not pinned/resident during CUDA graph capture; \
+                 acquire_pin before capture or run an eager warmup step first"
+            )));
+        }
+        let pin = region.acquire_pin(self.compute_stream)?;
+        let prev = {
+            let mut pins = self
+                .auto_pinned_regions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pins.insert(group.to_owned(), pin)
+        };
+        drop(prev);
+        Ok(())
+    }
+
+    /// Release all auto-acquired `ActiveRegionPin`s outside the mutex lock so `varena` can
+    /// reclaim their physical pages cleanly. When `record_for_replay` is `true`, records the
+    /// released group names so `launch_graph` re-pins them before any preserved `CUgraphExec`
+    /// replay.
+    fn release_auto_pinned_regions(&self, record_for_replay: bool) {
+        let drained = {
+            let mut pins = self
+                .auto_pinned_regions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *pins)
+        };
+        if record_for_replay {
+            if !drained.is_empty() {
+                let mut evicted = self
+                    .evicted_auto_pin_groups
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for group in drained.keys() {
+                    evicted.insert(group.clone());
+                }
+                self.auto_pins_evicted.store(true, Ordering::Release);
+            }
+        } else {
+            self.evicted_auto_pin_groups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.auto_pins_evicted.store(false, Ordering::Release);
+        }
+        drop(drained);
+    }
+
+    /// Release a single group's auto-pin (if held) outside all locks before dropping that group.
+    fn release_auto_pinned_group(&self, group: &str) {
+        let removed = {
+            let mut pins = self
+                .auto_pinned_regions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pins.remove(group)
+        };
+        {
+            let mut evicted = self
+                .evicted_auto_pin_groups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            evicted.remove(group);
+            if evicted.is_empty() {
+                self.auto_pins_evicted.store(false, Ordering::Release);
+            }
+        }
+        drop(removed);
+    }
+
+    /// Re-pin any previously auto-pinned `PinnedModule` weight groups whose physical pages were
+    /// unmapped by `reclaim_own_vmm_weights()` / `release_ephemeral_buffers()` before replaying a
+    /// preserved `CUgraphExec`. Single atomic load on the hot path when nothing was evicted.
+    fn ensure_auto_pinned_for_replay(&self) -> Result<()> {
+        if !self.auto_pins_evicted.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let groups: Vec<String> = {
+            let evicted = self
+                .evicted_auto_pin_groups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            evicted.iter().cloned().collect()
+        };
+        for group in &groups {
+            let region = {
+                let map = self.weight_regions.lock().unwrap_or_else(|e| e.into_inner());
+                map.get(group).cloned()
+            };
+            if let Some(region) = region {
+                self.ensure_weight_region_pinned(group, &region)?;
+            }
+        }
+        {
+            let mut evicted = self
+                .evicted_auto_pin_groups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for group in &groups {
+                evicted.remove(group);
+            }
+            if evicted.is_empty() {
+                self.auto_pins_evicted.store(false, Ordering::Release);
+            }
+        }
+        Ok(())
     }
 
     /// Query the stored shape of a named encoded part (e.g. SVDQ `"down"` `[rank, K]`) on a bound weight.
@@ -3635,6 +3805,16 @@ impl CudaEngineInner {
         is_capturing: bool,
         f: impl FnOnce(&CudaScratchSlab, &CudaScratchSlab) -> Result<R>,
     ) -> Result<R> {
+        if is_capturing {
+            if self.conv_slabs_unmapped.load(Ordering::Acquire) {
+                return Err(Error::Schedule(
+                    "Conv2d VMM scratch slabs are unmapped during CUDA graph capture; rematerialize before capture"
+                        .into(),
+                ));
+            }
+        } else {
+            self.ensure_conv_scratch_rematerialized()?;
+        }
         let mut im2col = self.conv_im2col_buf.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_conv_slab(&mut im2col, min_im2col_bytes, is_capturing, "im2col")?;
         let mut out_b = self.conv_out_buf.lock().unwrap_or_else(|e| e.into_inner());
@@ -3804,9 +3984,12 @@ impl CudaEngineInner {
         &self,
         slot: usize,
     ) -> std::result::Result<Option<varena::GlobalCaptureGuard>, CaptureSegmentError> {
-        // Ensure any VMM conv scratch unmapped by `release_ephemeral_buffers()` between Warmup
-        // and Capture is remapped at its preserved VA BEFORE entering stream capture.
+        // Ensure any VMM conv scratch or auto-pinned weight regions unmapped by
+        // `release_ephemeral_buffers()` / `reclaim_own_vmm_weights()` between Warmup and Capture
+        // are remapped/re-pinned at their preserved VAs BEFORE entering stream capture.
         self.ensure_conv_scratch_rematerialized()
+            .map_err(CaptureSegmentError::Fatal)?;
+        self.ensure_auto_pinned_for_replay()
             .map_err(CaptureSegmentError::Fatal)?;
         let has_prior = {
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
@@ -3832,6 +4015,7 @@ impl CudaEngineInner {
                 CaptureSegmentError::Fatal(err)
             });
         }
+        self.capturing.store(true, Ordering::Release);
         Ok(cap_guard)
     }
 
@@ -3843,6 +4027,7 @@ impl CudaEngineInner {
         slot: usize,
         cap_guard: Option<varena::GlobalCaptureGuard>,
     ) -> std::result::Result<(), CaptureSegmentError> {
+        self.capturing.store(false, Ordering::Release);
         let end_res = {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.end_and_store_block_graph_classified(slot)
@@ -3865,6 +4050,7 @@ impl CudaEngineInner {
     /// Abort an actively open capture segment (called strictly when `segment_open == true`)
     /// and release `cap_guard`.
     pub(crate) fn abort_capture_segment(&self, cap_guard: Option<varena::GlobalCaptureGuard>) {
+        self.capturing.store(false, Ordering::Release);
         let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         rt.abort_stream_capture();
         drop(rt);
@@ -3875,6 +4061,7 @@ impl CudaEngineInner {
     /// `varena::enter_replay` so concurrent graph capture waits for replay to finish.
     pub(crate) fn launch_graph(&self, slot: usize) -> Result<()> {
         self.ensure_conv_scratch_rematerialized()?;
+        self.ensure_auto_pinned_for_replay()?;
         let _replay_guard = varena::enter_replay(self.device).map_err(map_varena_err)?;
         let rt = self.runtime.try_lock().map_err(|_| {
             Error::Schedule("cannot launch CUDA graph while capture holds runtime lock".into())

@@ -660,6 +660,8 @@ impl Conv2d {
             return Ok(out.clone());
         }
 
+        // Ensure this thread has the engine's CUDA primary context bound before cuDNN 9 / conv ops.
+        ctx.engine().bind_current_thread_context()?;
         if is_nhwc {
             // Native cuDNN 9 NHWC Tensor Core path.
             // Note: 1x1 OIHW [C_out, C_in, 1, 1] and OHWI [C_out, 1, 1, C_in] are identical in
@@ -1323,6 +1325,7 @@ impl Conv3d {
                 }
                 let (kt, kh, kw) = cfg.kernel;
 
+                ctx.engine().bind_current_thread_context()?;
                 // Primary path: native cuDNN 9 Graph 5D NDHWC Conv3d (BF16 or FP32) with native
                 // asymmetric pre/post causal temporal padding `(pt_l, pt_r)` and `varena`-backed
                 // workspace — zero temporal padding copies, zero activation permutes.
@@ -1608,6 +1611,7 @@ impl Conv3d {
                     if out.numel() == 0 {
                         return Ok(out);
                     }
+                    ctx.engine().bind_current_thread_context()?;
                     if self.weight.as_tensor().ndim() == 5
                         && self.weight.as_tensor().is_contiguous()
                         && cuda.ops().cudnn_conv3d_available()
@@ -1702,6 +1706,7 @@ impl Conv3d {
                     }
                     // Primary path: native cuDNN 9 5D Graph BF16 Conv3d with `varena`-backed
                     // workspace & NDHWC transpose scratch and native asymmetric `(pt_l, pt_r)`.
+                    ctx.engine().bind_current_thread_context()?;
                     if self.weight.as_tensor().ndim() == 5
                         && self.weight.as_tensor().is_contiguous()
                         && cuda.ops().cudnn_conv3d_available()

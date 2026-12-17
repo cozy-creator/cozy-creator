@@ -464,7 +464,7 @@ impl StepCtx {
 
     /// Construct a `StepCtx` bound to a live CUDA or CPU [`Engine`] with an initial scratch slab.
     pub fn with_engine(engine: Arc<Engine>, scratch_capacity_bytes: usize) -> Result<Self> {
-        engine.make_current()?;
+        engine.bind_current_thread_context()?;
         let scratch = ScratchArena::new(scratch_capacity_bytes);
         let cap = scratch.capacity_bytes();
         let slab_epoch = engine.scratch_slab_epoch();
@@ -604,6 +604,7 @@ impl StepCtx {
 
     /// Reset scratch bump cursor to `0` for a fresh denoising step.
     pub fn begin_step(&self) -> u64 {
+        let _ = self.engine.bind_current_thread_context();
         let step = self.scratch.begin_step();
         let _ = self.ensure_scratch_slab_materialized();
         {
