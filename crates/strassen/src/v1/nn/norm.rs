@@ -9,13 +9,14 @@
 use crate::v1::ctx::StepCtx;
 #[cfg(feature = "cuda")]
 use crate::v1::nn::ops::{
-    add_in_place, affine_modulate, copy_into, fused_blocks_enabled, to_layout,
+    add_in_place, affine_modulate, fused_blocks_enabled,
 };
-use crate::v1::nn::ops::{
-    GateMode, contiguous, gate_residual_in_place_with_mode, resolve_rows_per_mod,
-};
-#[cfg(feature = "metal")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::v1::nn::ops::to_dtype;
+use crate::v1::nn::ops::{
+    GateMode, causal_pad3d, contiguous, copy_into, gate_residual_in_place_with_mode,
+    resolve_rows_per_mod, to_layout,
+};
 use crate::v1::tensor::{DType, Layout, Tensor};
 use crate::v1::weights::WeightTensor;
 use crate::{Error, Result};
@@ -1655,6 +1656,252 @@ impl GroupNorm {
     /// Fused GroupNorm + SiLU activation (SDXL / FLUX.2 VAE ResNet blocks).
     pub fn forward_silu(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
         self.forward_inner(ctx, x, true)
+    }
+
+    /// Whether the active CUDA sidecar can serve `comfy-kitchen v0.2.44` `ops/group_norm_pad3d.cu`
+    /// (`strassen_ck_group_norm_pad3d`) for this [`GroupNorm`] layer and activation `dtype`.
+    #[inline]
+    pub fn can_use_ck_group_norm_pad3d(&self, ctx: &StepCtx, dtype: DType) -> bool {
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda()
+            && matches!(dtype, DType::Fp16 | DType::Bf16)
+            && self.channels > 0
+            && self.channels.is_multiple_of(8)
+            && self.channels <= 2048
+            && self.groups > 0
+            && self.groups <= 1024
+            && self.channels.is_multiple_of(self.groups)
+            && let Ok(cuda) = ctx.engine().cuda_inner()
+        {
+            return cuda.ops().has_ck_group_norm_pad3d();
+        }
+        let _ = (ctx, dtype);
+        false
+    }
+
+    /// Fused per-frame (time-isolated) 3D GroupNorm + optional SiLU + causal 3D padding
+    /// (`comfy-kitchen v0.2.44` `ops/group_norm_pad3d.cu` on CUDA, with exact fallback).
+    ///
+    /// Accepts 5D input `x` in EITHER NCDHW (`[B, C, T, H, W]`, `Layout::Contiguous | Layout::Nchw`)
+    /// OR NDHWC (`[B, T, H, W, C]`, `Layout::Nhwc`).
+    ///
+    /// - Temporal front padding `pad_t_left` is always zero-filled (matching `H3CausalConv3d` and
+    ///   `comfy-kitchen` #167).
+    /// - Spatial padding `spatial_pad = (pad_l, pad_r, pad_t, pad_b)` uses zero fill when
+    ///   `zero_pad == true`, or reflect fill when `zero_pad == false`.
+    /// - When the CUDA `ck_group_norm_pad3d` fast path fires, returns **NDHWC** (`Layout::Nhwc`)
+    ///   `[B, T + pad_t_left, H + pad_t + pad_b, W + pad_l + pad_r, C]` ready for direct zero-copy
+    ///   NDHWC `Conv3d` / `conv8_3d`. On fallback (CPU / Metal / F32 / older sidecar / unsupported
+    ///   dims), returns NCDHW (`Layout::Contiguous`) `[B, C, T + pad_t_left, H + pad_t + pad_b, W + pad_l + pad_r]`.
+    pub fn forward_silu_causal_pad3d(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        pad_t_left: usize,
+        spatial_pad: (usize, usize, usize, usize),
+        apply_silu: bool,
+        zero_pad: bool,
+    ) -> Result<Tensor> {
+        x.validate_live()?;
+        if x.ndim() != 5 {
+            return Err(Error::Config(format!(
+                "GroupNorm::forward_silu_causal_pad3d expects 5D [B, C, T, H, W] or NDHWC [B, T, H, W, C], got {:?}",
+                x.shape()
+            )));
+        }
+        let is_ndhwc = x.layout() == Layout::Nhwc;
+        let (b, c, t, h, w) = if is_ndhwc {
+            (x.dim(0)?, x.dim(4)?, x.dim(1)?, x.dim(2)?, x.dim(3)?)
+        } else {
+            (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?, x.dim(4)?)
+        };
+        if c != self.channels {
+            return Err(Error::Config(format!(
+                "GroupNorm channels {c} != configured {}",
+                self.channels
+            )));
+        }
+        if self.groups == 0 || !c.is_multiple_of(self.groups) {
+            return Err(Error::Config(format!(
+                "GroupNorm channels {c} not divisible by groups {}",
+                self.groups
+            )));
+        }
+        let (pad_l, pad_r, pad_t, pad_b) = spatial_pad;
+        if !zero_pad && (pad_l >= w || pad_r >= w || pad_t >= h || pad_b >= h) {
+            return Err(Error::Config(format!(
+                "GroupNorm::forward_silu_causal_pad3d reflect pad {spatial_pad:?} must be strictly less than spatial dims (H={h}, W={w})"
+            )));
+        }
+        let t_out = t + pad_t_left;
+        let h_out = h + pad_t + pad_b;
+        let w_out = w + pad_l + pad_r;
+
+        #[cfg(feature = "cuda")]
+        if self.can_use_ck_group_norm_pad3d(ctx, x.dtype())
+            && b > 0
+            && t > 0
+            && h > 0
+            && w > 0
+            && (b as i64) * (t_out as i64) <= 65_535
+            && let (
+                Ok(b_i),
+                Ok(c_i),
+                Ok(t_i),
+                Ok(h_i),
+                Ok(w_i),
+                Ok(g_i),
+                Ok(pl_i),
+                Ok(pr_i),
+                Ok(pt_i),
+                Ok(pb_i),
+                Ok(pf_i),
+            ) = (
+                i32::try_from(b),
+                i32::try_from(c),
+                i32::try_from(t),
+                i32::try_from(h),
+                i32::try_from(w),
+                i32::try_from(self.groups),
+                i32::try_from(pad_l),
+                i32::try_from(pad_r),
+                i32::try_from(pad_t),
+                i32::try_from(pad_b),
+                i32::try_from(pad_t_left),
+            )
+        {
+            let cuda = ctx.engine().cuda_inner()?;
+            let ws_bytes =
+                cuda.ops()
+                    .ck_group_norm_pad3d_workspace_bytes(b_i, c_i, t_i, h_i, w_i, g_i)?;
+            let row_stride: i64 = if is_ndhwc { (w * c) as i64 } else { -(t as i64) };
+            let dtype_code: i32 = if x.dtype() == DType::Fp16 { 1 } else { 2 };
+
+            return ctx
+                .scoped_out([b, t_out, h_out, w_out, c], x.dtype(), |s, out| {
+                    // Allocate every scratch buffer strictly BEFORE resolving any CUDA VA.
+                    let x_c = contiguous(s, x)?;
+                    let ws = s.alloc([ws_bytes.max(128)], DType::U8)?;
+                    let gamma = if self.weight.dtype == x_c.dtype() {
+                        self.weight.as_tensor().clone()
+                    } else {
+                        to_dtype(s, self.weight.as_tensor(), x_c.dtype())?
+                    };
+                    let beta = if self.bias.dtype == x_c.dtype() {
+                        self.bias.as_tensor().clone()
+                    } else {
+                        to_dtype(s, self.bias.as_tensor(), x_c.dtype())?
+                    };
+
+                    let x_va = cuda.resolve_va(&x_c)?;
+                    let gamma_va = cuda.resolve_va(&gamma)?;
+                    let beta_va = cuda.resolve_va(&beta)?;
+                    let out_va = cuda.resolve_va(out)?;
+                    let ws_va = cuda.resolve_va(&ws)?;
+                    cuda.ops().ck_group_norm_pad3d(
+                        x_va,
+                        Some(gamma_va),
+                        Some(beta_va),
+                        out_va,
+                        Some(ws_va),
+                        ws_bytes,
+                        None,
+                        b_i,
+                        c_i,
+                        t_i,
+                        h_i,
+                        w_i,
+                        g_i,
+                        self.eps,
+                        pl_i,
+                        pr_i,
+                        pt_i,
+                        pb_i,
+                        pf_i,
+                        apply_silu,
+                        zero_pad,
+                        row_stride,
+                        dtype_code,
+                        cuda.compute_stream(),
+                    )
+                })
+                .map(|t| t.with_layout(Layout::Nhwc));
+        }
+
+        // Exact fallback: time-isolated GroupNorm (+ optional SiLU) + causal 3D pad in NCDHW.
+        ctx.scoped_out([b, c, t_out, h_out, w_out], x.dtype(), |s, out| {
+            let x_ncdhw = if is_ndhwc {
+                to_layout(s, x, Layout::Nchw)?.with_layout(Layout::Contiguous)
+            } else {
+                x.clone()
+            };
+            let normed = self.forward_time_isolated(s, &x_ncdhw, apply_silu)?;
+            let needs_pad =
+                pad_t_left > 0 || pad_l > 0 || pad_r > 0 || pad_t > 0 || pad_b > 0;
+            if !needs_pad {
+                return copy_into(s, &normed, out);
+            }
+            if !zero_pad {
+                let padded = causal_pad3d(s, &normed, pad_t_left, spatial_pad)?;
+                return copy_into(s, &padded, out);
+            }
+            // Exact zero-fill causal + spatial padding fallback.
+            #[cfg(feature = "cuda")]
+            if s.engine().is_cuda() {
+                let cuda = s.engine().cuda_inner()?;
+                let normed_c = contiguous(s, &normed)?;
+                let out_va = cuda.resolve_va(out)?;
+                let src_va = cuda.resolve_va(&normed_c)?;
+                cuda.memset_d8_async(out_va, 0, out.byte_len())?;
+                let eb = out.dtype().byte_size();
+                let row_bytes = w * eb;
+                let dst_row_pitch = w_out * eb;
+                let src_plane_bytes = h * row_bytes;
+                let dst_plane_bytes = h_out * dst_row_pitch;
+                let src_ct_stride = t * src_plane_bytes;
+                let dst_ct_stride = t_out * dst_plane_bytes;
+                for bi in 0..b {
+                    for ci in 0..c {
+                        let bc = bi * c + ci;
+                        for ti in 0..t {
+                            let s_off = (bc * src_ct_stride + ti * src_plane_bytes) as u64;
+                            let d_off = (bc * dst_ct_stride
+                                + (ti + pad_t_left) * dst_plane_bytes
+                                + pad_t * dst_row_pitch) as u64;
+                            cuda.memcpy_2d_dtod_async(
+                                out_va + d_off,
+                                dst_row_pitch,
+                                pad_l * eb,
+                                src_va + s_off,
+                                row_bytes,
+                                0,
+                                row_bytes,
+                                h,
+                            )?;
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            let normed_c = contiguous(s, &normed)?;
+            let vals = s.engine().read_tensor_f32_cpu(&normed_c)?;
+            let mut res = vec![0.0f32; b * c * t_out * h_out * w_out];
+            for bi in 0..b {
+                for ci in 0..c {
+                    let bc = bi * c + ci;
+                    for ti in 0..t {
+                        let ot = ti + pad_t_left;
+                        for hi in 0..h {
+                            let oh = hi + pad_t;
+                            let src_row = ((bc * t + ti) * h + hi) * w;
+                            let dst_row = ((bc * t_out + ot) * h_out + oh) * w_out + pad_l;
+                            res[dst_row..dst_row + w].copy_from_slice(&vals[src_row..src_row + w]);
+                        }
+                    }
+                }
+            }
+            s.engine().write_tensor_f32_cpu(out, &res)
+        })
     }
 
     /// Time-isolated GroupNorm on 5D video latents `[B, C, T, H, W]`:

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::v1::ctx::StepCtx;
 #[cfg(feature = "cuda")]
-use crate::v1::nn::ops::{add_in_place, copy_into, to_dtype};
+use crate::v1::nn::ops::{add_in_place, copy_into, to_dtype, to_layout};
 use crate::v1::nn::ops::{cat, contiguous};
 use crate::v1::tensor::{DType, Layout, Tensor};
 use crate::v1::weights::{CausalPad3d, Conv2dConfig, Conv3dConfig, WeightTensor};
@@ -1221,16 +1221,12 @@ impl Conv3d {
                 && cfg.kernel.1 <= 8
                 && cfg.kernel.2 <= 8
             {
-                if !is_ndhwc {
-                    return Err(Error::Config(format!(
-                        "CUDA quantized Conv3d {:?} (conv8_3d) requires NDHWC input tagged with Layout::Nhwc ([N, T, H, W, C_in]), got layout {:?}",
-                        self.weight.key,
-                        x.layout()
-                    )));
-                }
-                let out = ctx
-                    .alloc([n, t_out, h_out, w_out, c_out], x.dtype())?
-                    .with_layout(Layout::Nhwc);
+                let out_shape = if is_ndhwc {
+                    [n, t_out, h_out, w_out, c_out]
+                } else {
+                    [n, c_out, t_out, h_out, w_out]
+                };
+                let out = ctx.alloc(out_shape, x.dtype())?.with_layout(x.layout());
                 if out.numel() == 0 {
                     return Ok(out);
                 }
@@ -1251,22 +1247,33 @@ impl Conv3d {
                     s_len,
                 )?;
                 return ctx.scope(|s| {
-                    // Allocate all scratch buffers and optional F32 bias cast strictly BEFORE
-                    // resolving any CUDA VAs so scratch slab growth cannot invalidate pointers.
+                    // Allocate all scratch buffers, optional NCDHW->NDHWC bridge, and optional F32
+                    // bias cast strictly BEFORE resolving any CUDA VAs so geometric scratch slab
+                    // growth cannot invalidate pointers.
+                    let x_ndhwc = if is_ndhwc {
+                        contiguous(s, x)?
+                    } else {
+                        to_layout(s, x, Layout::Nhwc)?
+                    };
                     let x_q = s.alloc([n, t_in, h_in, w_in, c_in], DType::I8)?;
                     let x_scales = s.alloc([voxels], DType::F32)?;
-                    let x_c = contiguous(s, x)?;
+                    let out_ndhwc = if is_ndhwc {
+                        out.clone()
+                    } else {
+                        s.alloc([n, t_out, h_out, w_out, c_out], x.dtype())?
+                            .with_layout(Layout::Nhwc)
+                    };
                     let bias_f32: Option<Tensor> = match &self.bias {
                         Some(b) if b.dtype == DType::F32 => Some(b.as_tensor().clone()),
                         Some(b) => Some(to_dtype(s, b.as_tensor(), DType::F32)?),
                         None => None,
                     };
-                    let x_c_va = cuda.resolve_va(&x_c)?;
+                    let x_c_va = cuda.resolve_va(&x_ndhwc)?;
                     let x_q_va = cuda.resolve_va(&x_q)?;
                     let x_scales_va = cuda.resolve_va(&x_scales)?;
                     let w_va = cuda.resolve_va(self.weight.as_tensor())?;
                     let ws_va = cuda.resolve_weight_part_va(&self.weight, "scale")?;
-                    let out_va = cuda.resolve_va(&out)?;
+                    let out_ndhwc_va = cuda.resolve_va(&out_ndhwc)?;
                     let bias_view = match &bias_f32 {
                         Some(b) => Some(TensorView::new(
                             cuda.resolve_va(b)?,
@@ -1281,7 +1288,7 @@ impl Conv3d {
                     gpu_ops::quantize_int8_convrot(
                         cuda.ops(),
                         arch,
-                        &TensorView::new(x_c_va, x_c.dtype(), vec![voxels, c_in])?,
+                        &TensorView::new(x_c_va, x_ndhwc.dtype(), vec![voxels, c_in])?,
                         &TensorView::new(x_q_va, DType::I8, vec![voxels, c_in])?,
                         &TensorView::new(x_scales_va, DType::F32, vec![voxels])?,
                         None,
@@ -1301,7 +1308,11 @@ impl Conv3d {
                         &TensorView::new(ws_va, DType::F32, ws_dims)?,
                         bias_view.as_ref(),
                         None,
-                        &TensorView::new(out_va, out.dtype(), vec![n, t_out, h_out, w_out, c_out])?,
+                        &TensorView::new(
+                            out_ndhwc_va,
+                            out_ndhwc.dtype(),
+                            vec![n, t_out, h_out, w_out, c_out],
+                        )?,
                         (
                             cfg.kernel.0 as i32,
                             cfg.kernel.1 as i32,
@@ -1311,6 +1322,23 @@ impl Conv3d {
                         ws_tap,
                         cuda.compute_stream(),
                     )?;
+                    if !is_ndhwc {
+                        if out.dtype() == DType::Bf16
+                            && let Some(conv_ops) = cuda.conv_vae_ops()
+                        {
+                            conv_ops.nhwc_to_nchw_bf16(
+                                cuda.resolve_va(&out_ndhwc)?,
+                                cuda.resolve_va(&out)?,
+                                n,
+                                c_out,
+                                t_out * h_out * w_out,
+                                cuda.compute_stream(),
+                            )?;
+                        } else {
+                            let y_ncdhw = to_layout(s, &out_ndhwc, Layout::Nchw)?;
+                            copy_into(s, &y_ncdhw, &mut out.clone())?;
+                        }
+                    }
                     Ok(out)
                 });
             }

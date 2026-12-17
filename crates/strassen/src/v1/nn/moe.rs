@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 
 use crate::v1::ctx::StepCtx;
 #[cfg(feature = "cuda")]
-use crate::v1::nn::ops::{add_in_place, copy_into, mul_spatial_gate_nchw};
+use crate::v1::nn::ops::{add_in_place, copy_into, mul_spatial_gate_nchw, swiglu};
 use crate::v1::nn::ops::{bmm_nt_f32, contiguous, to_dtype};
 use crate::v1::tensor::{DType, Tensor};
 use crate::v1::weights::WeightTensor;
@@ -956,6 +956,572 @@ pub fn moe_grouped_gemm_bf16(
                     acc += x_row[ki] * w_row[ki];
                 }
                 y_row[o] = acc;
+            }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(&out, &y_vals)?;
+    Ok(out)
+}
+
+/// Whether the active CUDA sidecar exports the fused SwiGLU MoE Grouped GEMM kernel
+/// (`strassen_moe_grouped_gemm_swiglu_bf16`) alongside `strassen_moe_grouped_gemm_bf16`.
+#[inline]
+pub fn has_moe_grouped_gemm_swiglu(ctx: &StepCtx) -> bool {
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda()
+        && let Ok(cuda) = ctx.engine().cuda_inner()
+    {
+        return cuda.ops().has_moe_grouped_gemm_swiglu() && cuda.ops().has_moe_gpu_routing();
+    }
+    let _ = ctx;
+    false
+}
+
+/// Persistent Tensor Core BF16 Grouped GEMM with fused exact IEEE FP32 SwiGLU epilogue
+/// (`strassen_moe_grouped_gemm_swiglu_bf16`): computes `[total_tokens, 2 * inter_dim]` expert
+/// projection and reduces directly to `[total_tokens, inter_dim]` in ONE launch, eliminating the
+/// `[total_tokens, 2 * inter_dim]` intermediate HBM write/read.
+///
+/// Set `gate_first = false` for `[up | gate]` layout (Hunyuan-Image-3: `up * silu(gate)`), or
+/// `gate_first = true` for `[gate | up]` layout (`silu(gate) * up`).
+///
+/// Automatically falls back to [`moe_grouped_gemm_bf16`] + [`swiglu`] on older CUDA sidecars
+/// and executes an exact FP32 reference implementation on CPU.
+pub fn moe_grouped_gemm_swiglu_bf16(
+    ctx: &StepCtx,
+    x_sorted: &Tensor,
+    weights_stacked: &WeightTensor,
+    biases_stacked: Option<&WeightTensor>,
+    routing: &MoeRoutingDevice,
+    gate_first: bool,
+) -> Result<Tensor> {
+    x_sorted.validate_live()?;
+    routing.expert_offsets.validate_live()?;
+    if x_sorted.ndim() != 2 {
+        return Err(Error::Config(format!(
+            "nn::moe_grouped_gemm_swiglu_bf16 expects 2D [T*K, K] input, got {:?}",
+            x_sorted.shape()
+        )));
+    }
+    if weights_stacked.shape.len() != 3 {
+        return Err(Error::Config(format!(
+            "nn::moe_grouped_gemm_swiglu_bf16 expects 3D [E, 2*inter_dim, K] stacked weights, got {:?}",
+            weights_stacked.shape.as_slice()
+        )));
+    }
+    let total_tokens = routing.num_tokens * routing.top_k;
+    let (rows, k_in) = (x_sorted.dim(0)?, x_sorted.dim(1)?);
+    let (e_w, n_out, k_w) = (
+        weights_stacked.shape[0],
+        weights_stacked.shape[1],
+        weights_stacked.shape[2],
+    );
+    if rows != total_tokens || e_w != routing.num_experts || k_w != k_in || !n_out.is_multiple_of(2)
+    {
+        return Err(Error::Config(format!(
+            "nn::moe_grouped_gemm_swiglu_bf16 shape mismatch: x=[{rows},{k_in}], w=[{e_w},{n_out},{k_w}], routing=(T*K={total_tokens}, E={})",
+            routing.num_experts
+        )));
+    }
+    let inter_dim = n_out / 2;
+    if let Some(b) = biases_stacked
+        && b.shape.as_slice() != [routing.num_experts, n_out]
+    {
+        return Err(Error::Config(format!(
+            "nn::moe_grouped_gemm_swiglu_bf16 bias shape {:?} != [{}, {n_out}]",
+            b.shape.as_slice(),
+            routing.num_experts
+        )));
+    }
+
+    let x_c = contiguous(ctx, x_sorted)?;
+    if total_tokens == 0 || inter_dim == 0 || k_in == 0 {
+        return ctx.alloc([total_tokens, inter_dim], x_c.dtype());
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        if x_c.dtype() != DType::Bf16 || weights_stacked.dtype != DType::Bf16 {
+            return Err(Error::Unsupported(format!(
+                "CUDA nn::moe_grouped_gemm_swiglu_bf16 requires BF16 input & weights (got x={}, w={})",
+                x_c.dtype(),
+                weights_stacked.dtype
+            )));
+        }
+        if let Some(b) = biases_stacked
+            && b.dtype != DType::Bf16
+        {
+            return Err(Error::Unsupported(format!(
+                "CUDA nn::moe_grouped_gemm_swiglu_bf16 requires BF16 bias (got {})",
+                b.dtype
+            )));
+        }
+        let cuda = ctx.engine().cuda_inner()?;
+        if !cuda.ops().has_moe_grouped_gemm_swiglu() {
+            return ctx.scoped_out([total_tokens, inter_dim], DType::Bf16, |s, out| {
+                let gate_up =
+                    moe_grouped_gemm_bf16(s, &x_c, weights_stacked, biases_stacked, routing)?;
+                let act = swiglu(s, &gate_up, gate_first)?;
+                copy_into(s, &act, out)
+            });
+        }
+        let out = ctx.alloc([total_tokens, inter_dim], x_c.dtype())?;
+        // Resolve all VAs strictly AFTER all `alloc` / `contiguous` calls.
+        let x_va = cuda.resolve_va(&x_c)?;
+        let w_va = cuda.resolve_va(weights_stacked.as_tensor())?;
+        let b_va = match biases_stacked {
+            Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
+            None => None,
+        };
+        let off_va = cuda.resolve_va(&routing.expert_offsets)?;
+        let y_va = cuda.resolve_va(&out)?;
+        cuda.ops().moe_grouped_gemm_swiglu_bf16(
+            x_va,
+            Some(w_va),
+            None,
+            b_va,
+            None,
+            off_va,
+            y_va,
+            i32::try_from(routing.num_experts)
+                .map_err(|_| Error::Config("num_experts overflows i32".into()))?,
+            i32::try_from(total_tokens)
+                .map_err(|_| Error::Config("total_tokens overflows i32".into()))?,
+            i32::try_from(inter_dim)
+                .map_err(|_| Error::Config("inter_dim overflows i32".into()))?,
+            i32::try_from(k_in).map_err(|_| Error::Config("k_in overflows i32".into()))?,
+            gate_first,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    let out = ctx.alloc([total_tokens, inter_dim], x_c.dtype())?;
+    let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let w_vals = ctx.engine().read_weight_f32_cpu(weights_stacked)?;
+    let b_vals = match biases_stacked {
+        Some(b) => Some(ctx.engine().read_weight_f32_cpu(b)?),
+        None => None,
+    };
+    let off_bytes = ctx.to_host_bytes(&routing.expert_offsets)?;
+    let offsets: Vec<usize> = off_bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize)
+        .collect();
+    let mut y_vals = vec![0.0f32; total_tokens * inter_dim];
+    for e in 0..routing.num_experts {
+        let start = offsets[e];
+        let end = offsets[e + 1];
+        let w0_base = e * n_out * k_in;
+        let w1_base = w0_base + inter_dim * k_in;
+        for r in start..end {
+            let x_row = &x_vals[r * k_in..(r + 1) * k_in];
+            let y_row = &mut y_vals[r * inter_dim..(r + 1) * inter_dim];
+            for o in 0..inter_dim {
+                let mut v0 = b_vals.as_ref().map_or(0.0f32, |b| b[e * n_out + o]);
+                let mut v1 = b_vals
+                    .as_ref()
+                    .map_or(0.0f32, |b| b[e * n_out + inter_dim + o]);
+                let w0_row = &w_vals[w0_base + o * k_in..w0_base + (o + 1) * k_in];
+                let w1_row = &w_vals[w1_base + o * k_in..w1_base + (o + 1) * k_in];
+                for ki in 0..k_in {
+                    v0 += x_row[ki] * w0_row[ki];
+                    v1 += x_row[ki] * w1_row[ki];
+                }
+                let (g, u) = if gate_first { (v0, v1) } else { (v1, v0) };
+                y_row[o] = (g / (1.0f32 + (-g).exp())) * u;
+            }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(&out, &y_vals)?;
+    Ok(out)
+}
+
+/// Persistent Tensor Core BF16 Grouped GEMM operating over per-expert pinned [`WeightTensor`]
+/// pointers (`weights[e]`: optional `[n_out, k_in]`, with `None` permitted for inactive experts
+/// whose `expert_offsets[e] == expert_offsets[e + 1]`).
+pub fn moe_grouped_gemm_ptrs_bf16(
+    ctx: &StepCtx,
+    x_sorted: &Tensor,
+    weights: &[Option<&WeightTensor>],
+    biases: Option<&[Option<&WeightTensor>]>,
+    expert_offsets: &Tensor,
+    n_out: usize,
+) -> Result<Tensor> {
+    x_sorted.validate_live()?;
+    expert_offsets.validate_live()?;
+    if x_sorted.ndim() != 2 {
+        return Err(Error::Config(format!(
+            "nn::moe_grouped_gemm_ptrs_bf16 expects 2D [total_tokens, K] input, got {:?}",
+            x_sorted.shape()
+        )));
+    }
+    let num_experts = weights.len();
+    if num_experts == 0 || expert_offsets.shape() != [num_experts + 1] || expert_offsets.dtype() != DType::I32 {
+        return Err(Error::Config(format!(
+            "nn::moe_grouped_gemm_ptrs_bf16 expects I32 expert_offsets [{}], got {:?} ({})",
+            num_experts + 1,
+            expert_offsets.shape(),
+            expert_offsets.dtype()
+        )));
+    }
+    let (total_tokens, k_in) = (x_sorted.dim(0)?, x_sorted.dim(1)?);
+    if let Some(bs) = biases
+        && bs.len() != num_experts
+    {
+        return Err(Error::Config(format!(
+            "nn::moe_grouped_gemm_ptrs_bf16 biases len {} != num_experts {num_experts}",
+            bs.len()
+        )));
+    }
+    for (e, w_opt) in weights.iter().enumerate() {
+        if let Some(w) = w_opt
+            && w.shape.as_slice() != [n_out, k_in]
+        {
+            return Err(Error::Config(format!(
+                "nn::moe_grouped_gemm_ptrs_bf16 expert {e} weight shape {:?} != [{n_out}, {k_in}]",
+                w.shape.as_slice()
+            )));
+        }
+    }
+    if let Some(bs) = biases {
+        for (e, b_opt) in bs.iter().enumerate() {
+            if let Some(b) = b_opt
+                && b.shape.as_slice() != [n_out]
+            {
+                return Err(Error::Config(format!(
+                    "nn::moe_grouped_gemm_ptrs_bf16 expert {e} bias shape {:?} != [{n_out}]",
+                    b.shape.as_slice()
+                )));
+            }
+        }
+    }
+    if total_tokens == 0 || n_out == 0 || k_in == 0 {
+        return ctx.alloc([total_tokens, n_out], x_sorted.dtype());
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        if x_sorted.dtype() != DType::Bf16 {
+            return Err(Error::Unsupported(format!(
+                "CUDA nn::moe_grouped_gemm_ptrs_bf16 requires BF16 input (got {})",
+                x_sorted.dtype()
+            )));
+        }
+        let cuda = ctx.engine().cuda_inner()?;
+        let mut w_vas = Vec::with_capacity(num_experts);
+        for (e, w_opt) in weights.iter().enumerate() {
+            match w_opt {
+                Some(w) => {
+                    if w.dtype != DType::Bf16 {
+                        return Err(Error::Unsupported(format!(
+                            "CUDA nn::moe_grouped_gemm_ptrs_bf16 expert {e} requires BF16 weight (got {})",
+                            w.dtype
+                        )));
+                    }
+                    w_vas.push(cuda.resolve_va(w.as_tensor())?);
+                }
+                None => w_vas.push(0u64),
+            }
+        }
+        let b_vas = match biases {
+            Some(bs) => {
+                let mut v = Vec::with_capacity(num_experts);
+                for (e, b_opt) in bs.iter().enumerate() {
+                    match b_opt {
+                        Some(b) => {
+                            if b.dtype != DType::Bf16 {
+                                return Err(Error::Unsupported(format!(
+                                    "CUDA nn::moe_grouped_gemm_ptrs_bf16 expert {e} requires BF16 bias (got {})",
+                                    b.dtype
+                                )));
+                            }
+                            v.push(cuda.resolve_va(b.as_tensor())?);
+                        }
+                        None => v.push(0u64),
+                    }
+                }
+                Some(v)
+            }
+            None => None,
+        };
+        return ctx.scoped_out([total_tokens, n_out], DType::Bf16, |s, out| {
+            let x_c = contiguous(s, x_sorted)?;
+            let w_ptrs_dev = s.from_host_u64(&w_vas, [num_experts])?;
+            let b_ptrs_dev = match &b_vas {
+                Some(v) => Some(s.from_host_u64(v, [num_experts])?),
+                None => None,
+            };
+            // Resolve all VAs strictly AFTER all scratch allocations!
+            let x_va = cuda.resolve_va(&x_c)?;
+            let w_ptrs_va = cuda.resolve_va(&w_ptrs_dev)?;
+            let b_ptrs_va = match &b_ptrs_dev {
+                Some(t) => Some(cuda.resolve_va(t)?),
+                None => None,
+            };
+            let off_va = cuda.resolve_va(expert_offsets)?;
+            let y_va = cuda.resolve_va(out)?;
+            cuda.ops().moe_grouped_gemm_bf16(
+                x_va,
+                None,
+                Some(w_ptrs_va),
+                None,
+                b_ptrs_va,
+                off_va,
+                y_va,
+                i32::try_from(num_experts)
+                    .map_err(|_| Error::Config("num_experts overflows i32".into()))?,
+                i32::try_from(total_tokens)
+                    .map_err(|_| Error::Config("total_tokens overflows i32".into()))?,
+                i32::try_from(n_out).map_err(|_| Error::Config("n_out overflows i32".into()))?,
+                i32::try_from(k_in).map_err(|_| Error::Config("k_in overflows i32".into()))?,
+                cuda.compute_stream(),
+            )
+        });
+    }
+
+    let x_c = contiguous(ctx, x_sorted)?;
+    let out = ctx.alloc([total_tokens, n_out], x_c.dtype())?;
+    let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let off_bytes = ctx.to_host_bytes(expert_offsets)?;
+    let offsets: Vec<usize> = off_bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize)
+        .collect();
+    let mut y_vals = vec![0.0f32; total_tokens * n_out];
+    for e in 0..num_experts {
+        let start = offsets[e];
+        let end = offsets[e + 1];
+        if start >= end {
+            continue;
+        }
+        let w = weights[e].ok_or_else(|| {
+            Error::Config(format!(
+                "nn::moe_grouped_gemm_ptrs_bf16 missing weight for active expert {e}"
+            ))
+        })?;
+        let w_vals = ctx.engine().read_weight_f32_cpu(w)?;
+        let b_vals = match biases.and_then(|bs| bs[e]) {
+            Some(b) => Some(ctx.engine().read_weight_f32_cpu(b)?),
+            None => None,
+        };
+        for r in start..end {
+            let x_row = &x_vals[r * k_in..(r + 1) * k_in];
+            let y_row = &mut y_vals[r * n_out..(r + 1) * n_out];
+            for o in 0..n_out {
+                let mut acc = b_vals.as_ref().map_or(0.0f32, |b| b[o]);
+                let w_row = &w_vals[o * k_in..(o + 1) * k_in];
+                for ki in 0..k_in {
+                    acc += x_row[ki] * w_row[ki];
+                }
+                y_row[o] = acc;
+            }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(&out, &y_vals)?;
+    Ok(out)
+}
+
+/// Persistent Tensor Core BF16 Grouped GEMM with fused exact IEEE FP32 SwiGLU epilogue operating
+/// over per-expert pinned [`WeightTensor`] pointers (`weights[e]`: optional `[2 * inter_dim, k_in]`,
+/// with `None` permitted for inactive experts whose `expert_offsets[e] == expert_offsets[e + 1]`).
+///
+/// Set `gate_first = false` for `[up | gate]` layout (Hunyuan-Image-3: `up * silu(gate)`), or
+/// `gate_first = true` for `[gate | up]` layout (`silu(gate) * up`).
+pub fn moe_grouped_gemm_swiglu_ptrs_bf16(
+    ctx: &StepCtx,
+    x_sorted: &Tensor,
+    weights: &[Option<&WeightTensor>],
+    biases: Option<&[Option<&WeightTensor>]>,
+    expert_offsets: &Tensor,
+    inter_dim: usize,
+    gate_first: bool,
+) -> Result<Tensor> {
+    x_sorted.validate_live()?;
+    expert_offsets.validate_live()?;
+    if x_sorted.ndim() != 2 {
+        return Err(Error::Config(format!(
+            "nn::moe_grouped_gemm_swiglu_ptrs_bf16 expects 2D [total_tokens, K] input, got {:?}",
+            x_sorted.shape()
+        )));
+    }
+    let num_experts = weights.len();
+    if num_experts == 0 || expert_offsets.shape() != [num_experts + 1] || expert_offsets.dtype() != DType::I32 {
+        return Err(Error::Config(format!(
+            "nn::moe_grouped_gemm_swiglu_ptrs_bf16 expects I32 expert_offsets [{}], got {:?} ({})",
+            num_experts + 1,
+            expert_offsets.shape(),
+            expert_offsets.dtype()
+        )));
+    }
+    let (total_tokens, k_in) = (x_sorted.dim(0)?, x_sorted.dim(1)?);
+    let n_out = inter_dim
+        .checked_mul(2)
+        .ok_or_else(|| Error::Config("inter_dim * 2 overflow".into()))?;
+    if let Some(bs) = biases
+        && bs.len() != num_experts
+    {
+        return Err(Error::Config(format!(
+            "nn::moe_grouped_gemm_swiglu_ptrs_bf16 biases len {} != num_experts {num_experts}",
+            bs.len()
+        )));
+    }
+    for (e, w_opt) in weights.iter().enumerate() {
+        if let Some(w) = w_opt
+            && w.shape.as_slice() != [n_out, k_in]
+        {
+            return Err(Error::Config(format!(
+                "nn::moe_grouped_gemm_swiglu_ptrs_bf16 expert {e} weight shape {:?} != [{n_out}, {k_in}]",
+                w.shape.as_slice()
+            )));
+        }
+    }
+    if let Some(bs) = biases {
+        for (e, b_opt) in bs.iter().enumerate() {
+            if let Some(b) = b_opt
+                && b.shape.as_slice() != [n_out]
+            {
+                return Err(Error::Config(format!(
+                    "nn::moe_grouped_gemm_swiglu_ptrs_bf16 expert {e} bias shape {:?} != [{n_out}]",
+                    b.shape.as_slice()
+                )));
+            }
+        }
+    }
+    if total_tokens == 0 || inter_dim == 0 || k_in == 0 {
+        return ctx.alloc([total_tokens, inter_dim], x_sorted.dtype());
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        if x_sorted.dtype() != DType::Bf16 {
+            return Err(Error::Unsupported(format!(
+                "CUDA nn::moe_grouped_gemm_swiglu_ptrs_bf16 requires BF16 input (got {})",
+                x_sorted.dtype()
+            )));
+        }
+        let cuda = ctx.engine().cuda_inner()?;
+        if !cuda.ops().has_moe_grouped_gemm_swiglu() {
+            return ctx.scoped_out([total_tokens, inter_dim], DType::Bf16, |s, out| {
+                let gate_up =
+                    moe_grouped_gemm_ptrs_bf16(s, x_sorted, weights, biases, expert_offsets, n_out)?;
+                let act = swiglu(s, &gate_up, gate_first)?;
+                copy_into(s, &act, out)
+            });
+        }
+        let mut w_vas = Vec::with_capacity(num_experts);
+        for (e, w_opt) in weights.iter().enumerate() {
+            match w_opt {
+                Some(w) => {
+                    if w.dtype != DType::Bf16 {
+                        return Err(Error::Unsupported(format!(
+                            "CUDA nn::moe_grouped_gemm_swiglu_ptrs_bf16 expert {e} requires BF16 weight (got {})",
+                            w.dtype
+                        )));
+                    }
+                    w_vas.push(cuda.resolve_va(w.as_tensor())?);
+                }
+                None => w_vas.push(0u64),
+            }
+        }
+        let b_vas = match biases {
+            Some(bs) => {
+                let mut v = Vec::with_capacity(num_experts);
+                for (e, b_opt) in bs.iter().enumerate() {
+                    match b_opt {
+                        Some(b) => {
+                            if b.dtype != DType::Bf16 {
+                                return Err(Error::Unsupported(format!(
+                                    "CUDA nn::moe_grouped_gemm_swiglu_ptrs_bf16 expert {e} requires BF16 bias (got {})",
+                                    b.dtype
+                                )));
+                            }
+                            v.push(cuda.resolve_va(b.as_tensor())?);
+                        }
+                        None => v.push(0u64),
+                    }
+                }
+                Some(v)
+            }
+            None => None,
+        };
+        return ctx.scoped_out([total_tokens, inter_dim], DType::Bf16, |s, out| {
+            let x_c = contiguous(s, x_sorted)?;
+            let w_ptrs_dev = s.from_host_u64(&w_vas, [num_experts])?;
+            let b_ptrs_dev = match &b_vas {
+                Some(v) => Some(s.from_host_u64(v, [num_experts])?),
+                None => None,
+            };
+            // Resolve all VAs strictly AFTER all scratch allocations!
+            let x_va = cuda.resolve_va(&x_c)?;
+            let w_ptrs_va = cuda.resolve_va(&w_ptrs_dev)?;
+            let b_ptrs_va = match &b_ptrs_dev {
+                Some(t) => Some(cuda.resolve_va(t)?),
+                None => None,
+            };
+            let off_va = cuda.resolve_va(expert_offsets)?;
+            let y_va = cuda.resolve_va(out)?;
+            cuda.ops().moe_grouped_gemm_swiglu_bf16(
+                x_va,
+                None,
+                Some(w_ptrs_va),
+                None,
+                b_ptrs_va,
+                off_va,
+                y_va,
+                i32::try_from(num_experts)
+                    .map_err(|_| Error::Config("num_experts overflows i32".into()))?,
+                i32::try_from(total_tokens)
+                    .map_err(|_| Error::Config("total_tokens overflows i32".into()))?,
+                i32::try_from(inter_dim)
+                    .map_err(|_| Error::Config("inter_dim overflows i32".into()))?,
+                i32::try_from(k_in).map_err(|_| Error::Config("k_in overflows i32".into()))?,
+                gate_first,
+                cuda.compute_stream(),
+            )
+        });
+    }
+
+    let x_c = contiguous(ctx, x_sorted)?;
+    let out = ctx.alloc([total_tokens, inter_dim], x_c.dtype())?;
+    let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let off_bytes = ctx.to_host_bytes(expert_offsets)?;
+    let offsets: Vec<usize> = off_bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize)
+        .collect();
+    let mut y_vals = vec![0.0f32; total_tokens * inter_dim];
+    for e in 0..num_experts {
+        let start = offsets[e];
+        let end = offsets[e + 1];
+        if start >= end {
+            continue;
+        }
+        let w = weights[e].ok_or_else(|| {
+            Error::Config(format!(
+                "nn::moe_grouped_gemm_swiglu_ptrs_bf16 missing weight for active expert {e}"
+            ))
+        })?;
+        let w_vals = ctx.engine().read_weight_f32_cpu(w)?;
+        let b_vals = match biases.and_then(|bs| bs[e]) {
+            Some(b) => Some(ctx.engine().read_weight_f32_cpu(b)?),
+            None => None,
+        };
+        let w1_base = inter_dim * k_in;
+        for r in start..end {
+            let x_row = &x_vals[r * k_in..(r + 1) * k_in];
+            let y_row = &mut y_vals[r * inter_dim..(r + 1) * inter_dim];
+            for o in 0..inter_dim {
+                let mut v0 = b_vals.as_ref().map_or(0.0f32, |b| b[o]);
+                let mut v1 = b_vals.as_ref().map_or(0.0f32, |b| b[inter_dim + o]);
+                let w0_row = &w_vals[o * k_in..(o + 1) * k_in];
+                let w1_row = &w_vals[w1_base + o * k_in..w1_base + (o + 1) * k_in];
+                for ki in 0..k_in {
+                    v0 += x_row[ki] * w0_row[ki];
+                    v1 += x_row[ki] * w1_row[ki];
+                }
+                let (g, u) = if gate_first { (v0, v1) } else { (v1, v0) };
+                y_row[o] = (g / (1.0f32 + (-g).exp())) * u;
             }
         }
     }
