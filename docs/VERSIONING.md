@@ -14,7 +14,7 @@ Patch releases are **strictly non-breaking** across all eight locked API and for
 4. **Executor IPC protocol** (`crates/executor-api`): persistent GPU worker RPC framing, request/response schemas, and error codes remain wire-compatible within `0.x.*`.
 5. **Project storage (`project.db` / Automerge)** (`crates/project-vault`, `crates/project-mount`): SQLite schemas and Automerge document structures remain readable and writable without breaking existing projects within `0.x.*`.
 6. **TensorFS checkpoints (`.cozytensors` / `selection.json`)** (`crates/tensorfs`): CBOR header format, chunk layout, and `selection.json` manifests remain backwards-compatible within `0.x.*`.
-7. **CUDA kernel sidecar C-ABI (`libstrassen_kernels_sm*.so`)** (`crates/strassen/src/kernels/abi.rs`): exported symbol signatures and ABI semantics stay frozen within `0.x.*` and are runtime-guarded by `cozy_kernels_abi_version()`.
+7. **CUDA kernel sidecar C-ABI (`libstrassen_kernels_sm*.so`)** (`crates/strassen/src/kernels/abi.rs`; see [KERNEL-ARCHITECTURE.md](KERNEL-ARCHITECTURE.md)): exported symbol signatures and ABI semantics stay frozen within `0.x.*` and are runtime-guarded by `cozy_kernels_abi_version()`.
 8. **`strassen` Rust crate API** (`crates/strassen`): the `#![forbid(unsafe_code)]` public crate-root surface (`tensor`, `engine`, `ctx`, `weights`, `nn`, `graph`, `adapter`, `model`, `scheduler`, `prelude`) follows SemVer-compatible patch stability (with `#[non_exhaustive]` on extensible enums/configs). Items under `#[doc(hidden)] strassen::internal` are explicitly excluded and may change at any time.
 
 ### Minor Releases (`v0.x` -> `v0.(x+1)`)
