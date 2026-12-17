@@ -354,6 +354,7 @@ cudaError_t launch_tiled_layout_transpose(
     return cudaGetLastError();
 }
 
+}  // namespace
 }  // namespace strassen_conv
 
 cudaError_t strassen_launch_batched_transpose_bf16(
@@ -379,6 +380,7 @@ cudaError_t strassen_launch_batched_transpose_f32(
 }
 
 namespace strassen_conv {
+namespace {
 
 // ============================================================================
 // 5. NCHW channel bias add, affine LayerNorm, and Diffusers GEGLU
