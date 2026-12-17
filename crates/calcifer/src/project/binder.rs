@@ -432,6 +432,16 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
         let said = format!("{}: {} asks for an angle, but {name} isn't an orbit video.", call.name, said.join(", "));
         return Err(Error::new(Kind::Validation, "mention_not_orbit", said).remedy(format!("Turn on Orbit for {name}'s box, or name its frames instead, like <{name}:48-120>.")));
     }
+    // A text-only prompt can expand project text, but a saved media mention must
+    // not turn into a bare name just because this field no longer accepts media.
+    for field in &declared.fields {
+        if matches!(field.ty.plain(), Type::Prompt(spec) if spec.kinds().is_empty())
+            && let Some(unused) = binder.bound.unused.iter().find(|item| item.at == field.name)
+        {
+            return Err(Error::new(Kind::Validation, "reference_unbound", unused.line(call.name))
+                .remedy(format!("Remove <{}> from {} or describe it in words.", unused.mention, field.name)));
+        }
+    }
     let mut payload = std::mem::take(&mut binder.bound.payload);
     binder.rows(declared, &mut payload, call.name);
     binder.bound.payload = payload;

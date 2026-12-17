@@ -236,6 +236,9 @@ pub struct MinimaxH3Request {
     pub last_frame: Option<MediaSource>,
     pub plate: Option<PlateMode>,
     pub guide_video: Option<MediaSource>,
+    /// A video edit reference is moved into `guide_video` during binding. A
+    /// dedicated plate or source video uses the same slot without being a reference.
+    pub has_ref_anchor: bool,
     pub continuation: Option<ContinuationRequest>,
     pub pickup: Option<PickupRequest>,
     pub retake: Option<RetakeRequest>,
@@ -389,11 +392,28 @@ impl MinimaxH3Request {
                 Ok(())
             };
 
-        if let Some(p_val) = obj.get("prompt").filter(|v| !v.is_null()) {
-            collect_prompt_refs(p_val, "prompt")?;
-        } else if let Some(i_val) = obj.get("instructions").filter(|v| !v.is_null()) {
-            collect_prompt_refs(i_val, "instructions")?;
+        // Calcifer has already bound these fields against the Original. Collect their
+        // attachments independently of which field supplies the Enhanced story text.
+        for field in ["prompt", "instructions", "summary"] {
+            if let Some(value) = obj.get(field) {
+                collect_prompt_refs(value, field)?;
+            }
         }
+        if let Some(beats) = obj.get("beats").and_then(Value::as_array) {
+            for (idx, beat) in beats.iter().enumerate() {
+                if let Some(desc) = beat.get("description") {
+                    collect_prompt_refs(desc, &format!("beats.{idx}.description"))?;
+                }
+            }
+        }
+        // Visual subjects keep the first picture slots even when used in audio fields.
+        for field in ["soundscape", "music"] {
+            if let Some(value) = obj.get(field) {
+                collect_prompt_refs(value, field)?;
+            }
+        }
+        drop(collect_prompt_refs);
+        let bound_count = embedded_ref_entries.len();
 
         let soundscape_txt = match obj.get("soundscape") {
             Some(v) if !v.is_null() => extract_text_field(v),
@@ -414,10 +434,7 @@ impl MinimaxH3Request {
         {
             used_beats_schema = true;
             let summary_txt = match obj.get("summary") {
-                Some(v) if !v.is_null() => {
-                    collect_prompt_refs(v, "summary")?;
-                    extract_text_field(v)
-                }
+                Some(v) if !v.is_null() => extract_text_field(v),
                 _ => String::new(),
             };
 
@@ -425,7 +442,7 @@ impl MinimaxH3Request {
             let mut total_dur_s: u32 = 0;
             let mut raw_single_beat: Option<String> = None;
             if let Some(beats) = obj.get("beats").and_then(Value::as_array) {
-                for (bidx, beat) in beats.iter().enumerate() {
+                for beat in beats {
                     let Some(bmap) = beat.as_object() else {
                         continue;
                     };
@@ -440,7 +457,6 @@ impl MinimaxH3Request {
                         .filter(|&d| d > 0)
                         .unwrap_or(15);
                     if let Some(desc) = bmap.get("description") {
-                        collect_prompt_refs(desc, &format!("beats.{bidx}.description"))?;
                         let txt = extract_text_field(desc);
                         if !txt.is_empty() {
                             if beats.len() == 1 && summary_txt.is_empty() {
@@ -510,15 +526,6 @@ impl MinimaxH3Request {
                 prompt = body;
             }
         }
-        // Collect `soundscape` and `music` refs AFTER `prompt`/`summary`/`beats` so primary visual
-        // references in `summary`/`beats` always claim `<Picture 1>`, `<Picture 2>`, ... first.
-        if let Some(v) = obj.get("soundscape").filter(|v| !v.is_null()) {
-            collect_prompt_refs(v, "soundscape")?;
-        }
-        if let Some(v) = obj.get("music").filter(|v| !v.is_null()) {
-            collect_prompt_refs(v, "music")?;
-        }
-        drop(collect_prompt_refs);
 
         // Plate / video-edit mode (`character_swap | head_swap | style_transfer | vfx_edit | motion_transfer`).
         // Supports BOTH the official `minimax-h3.json` `edit` schema (`edit`: mode string defaulting
@@ -622,8 +629,7 @@ impl MinimaxH3Request {
             ));
         }
 
-        // Ordered references: embedded `prompt`/`summary`/`beats`/`soundscape`/`music` refs,
-        // plus either unified `references` array or flat `images`/`videos`/`audios`.
+        // Keep the bound prefix separate from the optional top-level story asset pool.
         let mut parsed_refs = embedded_ref_entries;
         if let Some(refs_val) = obj.get("references").filter(|v| !v.is_null()) {
             let arr = refs_val
@@ -825,12 +831,14 @@ impl MinimaxH3Request {
             }
             warnings.extend(h3_story::unique_names(&mut story_refs));
 
+            // Use the unique names, including any renamed duplicates. Named assets in
+            // the top-level pool still require selection by a story mention or slot.
             let mut forced = BTreeSet::new();
             for sref in &story_refs {
                 if sref.kind == StoryReferenceKind::AnchorVideo {
                     forced.insert(sref.name.clone());
                 } else if let Some(idx) = sref.source_index
-                    && parsed_refs[idx].always_include
+                    && (idx < bound_count || parsed_refs[idx].always_include)
                 {
                     forced.insert(sref.name.clone());
                 }
@@ -848,6 +856,22 @@ impl MinimaxH3Request {
             };
             let call = h3_story::segment_call(&story_base_text, &story_refs, &opts);
             warnings.extend(call.warnings);
+
+            // The story selector may trim optional assets to fit H3's media limits.
+            // Never silently trim a bound attachment or its companion voice.
+            for (idx, bound) in story_refs.iter().take(bound_count).enumerate() {
+                let selected = |voice: bool| {
+                    call.references.iter().any(|r| {
+                        r.source_index == Some(idx) && r.voice_owner.is_some() == voice
+                    })
+                };
+                if !selected(false) || (bound.has_voice && !selected(true)) {
+                    return Err(format!(
+                        "H3 could not include all media bound to <{}>. Check the reference limits and include a visual reference with audio.",
+                        bound.name
+                    ));
+                }
+            }
 
             let mut final_refs = Vec::with_capacity(call.references.len());
             for sref in &call.references {
@@ -1123,6 +1147,7 @@ impl MinimaxH3Request {
             last_frame,
             plate,
             guide_video,
+            has_ref_anchor,
             continuation,
             pickup,
             retake,
@@ -1225,6 +1250,7 @@ impl MinimaxH3Request {
             last_frame,
             plate: None,
             guide_video: None,
+            has_ref_anchor: false,
             continuation: None,
             pickup: None,
             retake: None,
@@ -5532,7 +5558,7 @@ impl MinimaxH3UpscaleRequest {
     /// Parse and validate a `minimax-h3/upscale` JSON payload (matching `UPSCALE.md` and `h3.py`):
     /// - `video` (required: staged asset ref string, media object, or `ShotVideo` `{file, latents, description}`)
     /// - `latents` (optional `.safetensors` latent input, overriding `video.latents`)
-    /// - `prompt` (optional string; falls back to `video.description`; strips `<Name>` mentions)
+    /// - `prompt` (optional text or text-only prompt object, falling back to `video.description`)
     /// - `to` / `resolution` (`768p` | `1080p` | `1440p` [default] | `2160p`)
     /// - `strength` (default `0.7`, snapped to `[0.7, 0.8, 0.909375]` with warning if snapped)
     /// - `quality` / `preset` (`full` | `standard` [default] | `draft`)
@@ -5587,6 +5613,24 @@ impl MinimaxH3UpscaleRequest {
             .transpose()?;
         let latents = top_latents.or(shot_latents);
 
+        // Older manifests advertised image attachments here. Regenerate only
+        // conditions on the source video and text. Refuse stale structured calls
+        // during preparation, before extracting just the text or invoking the GPU.
+        for field in [Some(payload), obj.get("prompt"), obj.get("instructions")]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(refs) = field.get("references") {
+                match refs {
+                    Value::Null => {}
+                    Value::Array(items) if items.is_empty() => {}
+                    Value::Object(items) if items.is_empty() => {}
+                    _ => return Err(
+                        "minimax-h3/upscale accepts only text in its prompt. Supply the source through `video` and remove prompt attachments.".into(),
+                    ),
+                }
+            }
+        }
         let raw_prompt = crate::media_io::extract_prompt_and_references(obj, staged_inputs)?.text;
 
         let mut warnings = Vec::new();
