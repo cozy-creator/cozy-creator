@@ -2873,7 +2873,14 @@ fn video_runner_mp4_validation_resume_and_scorecard_rendering() {
         overwrite: false,
         ..RunnerConfig::default()
     };
-    let log = run_suite(&[CheckpointTarget::from_model(ltx)], &[item], &cfg).unwrap();
+    let target = CheckpointTarget::from_model(ltx);
+    let mut prior = crate::runner::run_one(&target, item, &RunnerConfig {
+        dry_run: true, ..cfg.clone()
+    }).unwrap();
+    prior.status = RunStatus::Ok;
+    let key = crate::runner::render_key(&target, item, &cfg, prior.request.as_ref().unwrap()).unwrap();
+    crate::render_cache::save(&existing_mp4.with_extension("meta.json"), &existing_mp4, &key, &prior, true).unwrap();
+    let log = run_suite(&[target], &[item], &cfg).unwrap();
     assert_eq!(log.total, 1);
     assert_eq!(log.skipped_existing, 1);
     assert_eq!(log.records[0].status, RunStatus::SkippedExisting);
@@ -6845,4 +6852,391 @@ fn ocr_exact_match_handles_outer_sentence_punctuation_and_fullwidth_chars() {
     let res_neg = score_ocr_targets(&["CAT".to_owned()], "SCATTERED");
     assert_eq!(res_neg.exact_match_accuracy, 0.0);
     assert_eq!(res_neg.word_accuracy, 0.0);
+}
+
+#[test]
+fn compare_requires_matching_samples_with_no_duplicates() {
+    let report = |ids: &[&str]| {
+        let protocol = EvalProtocol::new("suite", EvalLane::QualityBenchmark, vec![], 42);
+        let rows: Vec<_> = ids.iter()
+            .map(|id| make_scored_item("sdxl", EvalTrack::TextToImage, id, 9., 9., None, false))
+            .collect();
+        let models = vec!["sdxl".to_owned()];
+        let agg = aggregate_report(&rows, &models, &BTreeMap::new());
+        let gate = evaluate_gate(&protocol, &agg, &GateThresholds::default(), None).unwrap();
+        EvalReport::build(protocol, models, vec![EvalTrack::TextToImage], agg, gate, rows).unwrap()
+    };
+    let base = report(&["a", "b"]);
+    for ids in [&["c", "d"][..], &["a"], &["a", "b", "b"], &["b", "c"]] {
+        let cmp = compare_reports(&base, &report(ids), &ComparisonConfig::default()).unwrap();
+        assert_eq!(cmp.verdict, Verdict::Indeterminate, "{ids:?}");
+        assert!(!cmp.warnings.is_empty());
+        assert!(cmp.models.is_empty());
+    }
+    let matched = compare_reports(&base, &report(&["b", "a"]), &ComparisonConfig::default()).unwrap();
+    assert_eq!(matched.verdict, Verdict::Pass);
+    assert_eq!(matched.models.len(), 1);
+
+    let mut bad_total = report(&["a", "b"]);
+    bad_total.aggregates.get_mut("sdxl").unwrap().total = 99;
+    let cmp_total = compare_reports(&base, &bad_total, &ComparisonConfig::default()).unwrap();
+    assert_eq!(cmp_total.verdict, Verdict::Indeterminate);
+    assert!(
+        cmp_total
+            .warnings
+            .iter()
+            .any(|w| w.contains("aggregate total mismatch")),
+        "expected aggregate total mismatch warning, got: {:?}",
+        cmp_total.warnings
+    );
+}
+
+#[test]
+fn render_cache_binds_request_reference_bytes_and_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let model = default_model_catalog().into_iter().find(|m| m.name == "sdxl").unwrap();
+    let mut target = CheckpointTarget::from_model(model);
+    target.step = Some(50);
+    let mut item = sample_image_suite().items.remove(0);
+    item.input_image = Some("ref.png".to_owned());
+    let mut cfg = RunnerConfig {
+        results_dir: dir.join("results"),
+        datasets_dir: dir.to_path_buf(),
+        lane: Some("bf16".to_owned()),
+        cozy_bin: dir.join("never-executed").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let path = cfg.results_dir.join(&target.label).join(item.track.as_str())
+        .join(format!("{}.png", item.id));
+    let meta = path.with_extension("meta.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    write_image_rgb(&path, &gradient_image(128, 128, 0).data, 128, 128).unwrap();
+    std::fs::write(dir.join("ref.png"), b"reference").unwrap();
+    let make_key = |t: &CheckpointTarget, i: &EvalItem, c: &RunnerConfig| {
+        let request = build_request_payload(&t.model, i, dir, c.seed, c.megapixels_override).unwrap();
+        crate::runner::render_key(t, i, c, &request).unwrap()
+    };
+    let key = make_key(&target, &item, &cfg);
+    let mut record = crate::runner::run_one(&target, &item, &RunnerConfig {
+        dry_run: true, ..cfg.clone()
+    }).unwrap();
+    record.status = RunStatus::Ok;
+    crate::render_cache::save(&meta, &path, &key, &record, true).unwrap();
+    let hit = crate::runner::run_one(&target, &item, &cfg).unwrap();
+    assert_eq!(hit.status, RunStatus::SkippedExisting);
+    assert_eq!(hit.request, record.request);
+    cfg.seed = 999;
+    assert_ne!(key.input_key, make_key(&target, &item, &cfg).input_key);
+    assert!(crate::runner::run_one(&target, &item, &cfg).is_err());
+    cfg.seed = 42;
+    cfg.lane = Some("int8".into());
+    assert_ne!(key.input_key, make_key(&target, &item, &cfg).input_key);
+    cfg.lane = Some("bf16".into());
+    target.step = Some(900);
+    assert_ne!(key.input_key, make_key(&target, &item, &cfg).input_key);
+    target.step = Some(50);
+    cfg.extra_lora_overrides.push("changed".into());
+    assert_ne!(key.input_key, make_key(&target, &item, &cfg).input_key);
+    cfg.extra_lora_overrides.clear();
+    item.prompt.push('!');
+    assert_ne!(key.input_key, make_key(&target, &item, &cfg).input_key);
+    item.prompt.pop();
+    std::fs::write(dir.join("ref.png"), b"changed").unwrap();
+    assert_ne!(key.input_key, make_key(&target, &item, &cfg).input_key);
+    write_image_rgb(&path, &gradient_image(128, 128, 9).data, 128, 128).unwrap();
+    assert!(crate::render_cache::load::<serde_json::Value>(&meta, &path, &key, false).unwrap().is_none());
+    assert!(crate::render_cache::load::<serde_json::Value>(&meta, &path, &key, true).is_err());
+}
+
+#[test]
+fn runner_cross_pod_resume_survives_relocated_datasets_dir_with_identical_ref_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let pod_a_datasets = temp.path().join("pod_a/datasets");
+    let pod_b_datasets = temp.path().join("pod_b/datasets");
+    std::fs::create_dir_all(&pod_a_datasets).unwrap();
+    std::fs::create_dir_all(&pod_b_datasets).unwrap();
+    std::fs::write(pod_a_datasets.join("ref.png"), b"identical-reference-bytes").unwrap();
+    std::fs::write(pod_b_datasets.join("ref.png"), b"identical-reference-bytes").unwrap();
+
+    let model = default_model_catalog()
+        .into_iter()
+        .find(|m| m.name == "qwen-image-2")
+        .unwrap();
+    let target = CheckpointTarget::from_model(model);
+    let mut item = sample_image_suite().items.remove(0);
+    item.track = EvalTrack::ImageEdit;
+    item.input_image = Some("ref.png".to_owned());
+
+    let cfg_a = RunnerConfig {
+        results_dir: temp.path().join("results"),
+        datasets_dir: pod_a_datasets.clone(),
+        lane: Some("bf16".to_owned()),
+        cozy_bin: temp.path().join("never-executed").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let path = cfg_a
+        .results_dir
+        .join(&target.label)
+        .join(item.track.as_str())
+        .join(format!("{}.png", item.id));
+    let meta = path.with_extension("meta.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    write_image_rgb(&path, &gradient_image(64, 64, 3).data, 64, 64).unwrap();
+
+    let payload_a =
+        build_request_payload(&target.model, &item, &pod_a_datasets, cfg_a.seed, None).unwrap();
+    let key_a = crate::runner::render_key(&target, &item, &cfg_a, &payload_a).unwrap();
+    let mut record = crate::runner::run_one(
+        &target,
+        &item,
+        &RunnerConfig {
+            dry_run: true,
+            ..cfg_a.clone()
+        },
+    )
+    .unwrap();
+    record.status = RunStatus::Ok;
+    crate::render_cache::save(&meta, &path, &key_a, &record, true).unwrap();
+
+    // Relocate datasets_dir to pod_b with identical bytes: live resume must hit!
+    let mut cfg_b = RunnerConfig {
+        datasets_dir: pod_b_datasets.clone(),
+        ..cfg_a
+    };
+    let payload_b =
+        build_request_payload(&target.model, &item, &pod_b_datasets, cfg_b.seed, None).unwrap();
+    let key_b = crate::runner::render_key(&target, &item, &cfg_b, &payload_b).unwrap();
+    assert_eq!(key_a.input_key, key_b.input_key);
+    assert_eq!(key_a.runtime_key, key_b.runtime_key);
+    let resumed = crate::runner::run_one(&target, &item, &cfg_b).unwrap();
+    assert_eq!(resumed.status, RunStatus::SkippedExisting);
+
+    // Switching --machine in live mode must invalidate runtime_key and attempt fresh render.
+    cfg_b.machine = Some("gpu-pod-2".to_owned());
+    let key_other_machine = crate::runner::render_key(&target, &item, &cfg_b, &payload_b).unwrap();
+    assert_eq!(key_a.input_key, key_other_machine.input_key);
+    assert_ne!(key_a.runtime_key, key_other_machine.runtime_key);
+    assert!(crate::runner::run_one(&target, &item, &cfg_b).is_err());
+}
+
+#[test]
+fn score_only_allows_rubric_and_git_sha_changes_but_rejects_render_input_or_media_changes() {
+    use crate::prompt_expander::{
+        ArmOutcome, ArmRunStatus, PromptExpanderArm, PromptExpanderConfig, PromptExpanderItem,
+        arm_key, cached_arm, prompt_expander_model_catalog,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut model = prompt_expander_model_catalog()
+        .into_iter()
+        .find(|spec| spec.name == "qwen-image-2")
+        .unwrap();
+    let mut item = PromptExpanderItem {
+        id: "test_edit_01".to_owned(),
+        track: EvalTrack::ImageEdit,
+        category: "image_edit".to_owned(),
+        draft_prompt: "give <edit:ref1> a blue wool beanie".to_owned(),
+        intent_plain: "Original intent statement".to_owned(),
+        reference: Some(ReferenceAsset {
+            path: Some("ref.png".to_owned()),
+            url: None,
+            sha256: None,
+            width: None,
+            height: None,
+        }),
+        extra_references: Vec::new(),
+        aspect_ratio: Some("1:1".to_owned()),
+        duration_s: None,
+        expect_audio: false,
+        seed: 4201,
+        is_human: true,
+        expect_scene_change: false,
+        expected_text: Vec::new(),
+        expected_checks: vec!["beanie present".to_owned()],
+        dialect_tags: Vec::new(),
+        dpg_questions: Vec::new(),
+        geneval_constraints: Vec::new(),
+        absence_checks: Vec::new(),
+        forbid_unsolicited_text: false,
+    };
+    std::fs::write(dir.path().join("ref.png"), b"ref-bytes-v1").unwrap();
+
+    let media = dir.path().join("out.png");
+    let meta = dir.path().join("out.meta.json");
+    write_image_rgb(&media, &gradient_image(64, 64, 5).data, 64, 64).unwrap();
+
+    let render_cfg = PromptExpanderConfig {
+        datasets_dir: dir.path().to_owned(),
+        git_sha: "aaaa1111".to_owned(),
+        machine: Some("pod-a".to_owned()),
+        cozy_bin: "/opt/pod-a/cozy".to_owned(),
+        lane: Some("bf16".to_owned()),
+        score_only: false,
+        ..Default::default()
+    };
+    let rendered_key = arm_key(
+        &model,
+        &item,
+        PromptExpanderArm::UniversalQwen4,
+        item.seed,
+        &render_cfg,
+        Some("rewriter=qwen4-v1|calcifer=http://127.0.0.1:4100/projects/p1"),
+    )
+    .unwrap();
+    let record = ArmOutcome {
+        arm: PromptExpanderArm::UniversalQwen4,
+        status: ArmRunStatus::Ok,
+        prompt_sent: "rewritten prompt preserved".to_owned(),
+        negative_prompt_sent: None,
+        expanded_prompt: Some("rewritten prompt preserved".to_owned()),
+        expander_label: Some("calcifer:qwen-image-2-edit".to_owned()),
+        rewrite_latency_ms: Some(120),
+        render_elapsed_s: Some(4.5),
+        output_image: Some(media.to_string_lossy().into_owned()),
+        output_video: None,
+        output_size: Some([64, 64]),
+        contracts: None,
+        signal: None,
+        copy_paste: None,
+        video: None,
+        vlm: None,
+        vlm_components: BTreeMap::new(),
+        ocr: None,
+        geneval: None,
+        dpg: None,
+        absence: None,
+        dinov2_i: None,
+        error: String::new(),
+    };
+    crate::render_cache::save(&meta, &media, &rendered_key, &record, true).unwrap();
+
+    // Mutate judge-only fields, display-only ModelSpec fields, git_sha, machine, cozy_bin, and Arm 3 rewriter.
+    model.notes = "updated operational note".to_owned();
+    model.primary = !model.primary;
+    item.intent_plain = "updated plain intent for judge".to_owned();
+    item.expected_checks.push("new rubric check".to_owned());
+    item.dpg_questions.push(DpgQuestion {
+        id: "q_new".to_owned(),
+        question: "Is the hat blue?".to_owned(),
+        parent_ids: Vec::new(),
+        expected: None,
+    });
+    item.geneval_constraints.push(GenEvalConstraint::Colors {
+        object: "hat".to_owned(),
+        color: "blue".to_owned(),
+    });
+    item.absence_checks.push("no watermark".to_owned());
+    item.expected_text.push("HELLO".to_owned());
+    item.forbid_unsolicited_text = !item.forbid_unsolicited_text;
+    item.is_human = !item.is_human;
+    item.expect_scene_change = !item.expect_scene_change;
+
+    let score_cfg = PromptExpanderConfig {
+        datasets_dir: dir.path().to_owned(),
+        git_sha: "bbbb2222".to_owned(),
+        machine: Some("pod-b".to_owned()),
+        cozy_bin: "/usr/local/bin/cozy".to_owned(),
+        lane: Some("bf16".to_owned()),
+        score_only: true,
+        ..Default::default()
+    };
+    let score_key = arm_key(
+        &model,
+        &item,
+        PromptExpanderArm::UniversalQwen4,
+        item.seed,
+        &score_cfg,
+        None,
+    )
+    .unwrap();
+    assert_eq!(rendered_key.input_key, score_key.input_key);
+    assert_ne!(rendered_key.runtime_key, score_key.runtime_key);
+
+    // `--score-only` must succeed and preserve the original cached metadata!
+    let hit = cached_arm(&media, &meta, &score_key, false, &score_cfg)
+        .unwrap()
+        .expect("score-only hit expected");
+    assert_eq!(hit.prompt_sent, "rewritten prompt preserved");
+    assert_eq!(hit.expander_label.as_deref(), Some("calcifer:qwen-image-2-edit"));
+
+    // Live resume mode (`score_only = false`) must invalidate when machine OR Arm 3 rewriter identity changes!
+    let live_other_machine = PromptExpanderConfig {
+        machine: Some("pod-other".to_owned()),
+        ..render_cfg.clone()
+    };
+    let key_other_machine = arm_key(
+        &model,
+        &item,
+        PromptExpanderArm::UniversalQwen4,
+        item.seed,
+        &live_other_machine,
+        Some("rewriter=qwen4-v1|calcifer=http://127.0.0.1:4100/projects/p1"),
+    )
+    .unwrap();
+    assert!(
+        cached_arm(&media, &meta, &key_other_machine, false, &live_other_machine)
+            .unwrap()
+            .is_none()
+    );
+
+    let key_other_rewriter = arm_key(
+        &model,
+        &item,
+        PromptExpanderArm::UniversalQwen4,
+        item.seed,
+        &render_cfg,
+        Some("rewriter=qwen4-v2|calcifer=http://127.0.0.1:4100/projects/p1"),
+    )
+    .unwrap();
+    assert!(
+        cached_arm(&media, &meta, &key_other_rewriter, false, &render_cfg)
+            .unwrap()
+            .is_none()
+    );
+
+    // `--score-only` must still reject prompt, seed, lane, or output byte changes!
+    let mut prompt_changed = item.clone();
+    prompt_changed.draft_prompt.push_str(" extra");
+    let bad_prompt_key = arm_key(
+        &model,
+        &prompt_changed,
+        PromptExpanderArm::UniversalQwen4,
+        item.seed,
+        &score_cfg,
+        None,
+    )
+    .unwrap();
+    assert!(cached_arm(&media, &meta, &bad_prompt_key, false, &score_cfg).is_err());
+
+    let bad_seed_key = arm_key(
+        &model,
+        &item,
+        PromptExpanderArm::UniversalQwen4,
+        item.seed + 1,
+        &score_cfg,
+        None,
+    )
+    .unwrap();
+    assert!(cached_arm(&media, &meta, &bad_seed_key, false, &score_cfg).is_err());
+
+    let bad_lane_cfg = PromptExpanderConfig {
+        lane: Some("fp8".to_owned()),
+        ..score_cfg.clone()
+    };
+    let bad_lane_key = arm_key(
+        &model,
+        &item,
+        PromptExpanderArm::UniversalQwen4,
+        item.seed,
+        &bad_lane_cfg,
+        None,
+    )
+    .unwrap();
+    assert!(cached_arm(&media, &meta, &bad_lane_key, false, &bad_lane_cfg).is_err());
+
+    // Tamper output bytes -> `--score-only` and `verify_cached_output_digest` must reject!
+    write_image_rgb(&media, &gradient_image(64, 64, 99).data, 64, 64).unwrap();
+    assert!(cached_arm(&media, &meta, &score_key, false, &score_cfg).is_err());
+    assert!(crate::runner::verify_cached_output_digest(&meta, &media).is_err());
 }

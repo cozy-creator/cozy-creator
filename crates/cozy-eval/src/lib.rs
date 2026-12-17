@@ -21,6 +21,7 @@ pub mod manifest;
 pub mod metrics;
 pub mod prompt_expander;
 pub mod protocols;
+mod render_cache;
 pub mod report;
 pub mod runner;
 pub mod sheet;

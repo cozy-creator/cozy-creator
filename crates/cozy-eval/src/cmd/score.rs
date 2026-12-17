@@ -266,6 +266,11 @@ impl ScoreArgs {
                     out_png.is_file()
                 };
 
+                if media_present {
+                    let media_path = if is_video_track { &out_mp4 } else { &out_png };
+                    cozy_eval::runner::verify_cached_output_digest(&meta_json, media_path)?;
+                }
+
                 if !media_present
                     && catalog_by_name
                         .get(model)
