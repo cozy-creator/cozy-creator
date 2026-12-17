@@ -676,7 +676,7 @@ fn authored_versions(project: &Project, doc: &Doc, lock: &folder::Lock, stand: &
                 let mut fields = reading.doc.authoring_fields(at);
                 for (from, to) in &lock.walk.renames {
                     if doc.find(from).is_none() && doc.find(to).is_some() {
-                        fields.values_mut().for_each(|value| super::written::mentions_renamed(value, &|name| super::graph::mention_moved(name, from, to)));
+                        fields.iter_mut().for_each(|(key, value)| super::written::rename_field_mentions(key, value, &|name| super::graph::mention_moved(name, from, to)));
                     }
                 }
                 fields
