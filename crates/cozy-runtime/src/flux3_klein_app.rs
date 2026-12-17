@@ -9,6 +9,7 @@
 //!   edit & upscale).
 //! - Shared `AutoencoderKLFlux2` ([`flux_3_klein::Flux2Vae`]) + PNG / lossless WebP output encoding.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -24,14 +25,15 @@ use flux_3_klein::{
     detect_layout_table, flux3_pup_reference_size, is_finished_layout_caption,
     reconcile_layout_table, valid_box, with_layout_table,
 };
-use serde_json::{Map, Value};
-use strassen::adapter::{AttentionBackend, InferenceProfile, QuantPolicy};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::model::{ReferenceMedia, ReferenceRole, TaskKind};
 use crate::dispatch::ModelFamily;
 use strassen::tensor::DType;
-use strassen::{Error, Result};
+use strassen::{DenoiseGeometry, Error, Result};
 use tensorfs::store::Checkpoint;
 
 use crate::edit_frame::{EditFrame, prepare_edit_frame};
@@ -44,13 +46,17 @@ use crate::media_io::{
     encode_rgba_with_format, maybe_preserve_edit_rgba8, parse_reference_role_field,
     record_edit_reference_index,
 };
-use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
-use crate::warm_cache::WarmRunnerKey;
-#[cfg(feature = "cuda")]
-use crate::warm_cache::{
-    ConstructionWarmCache, SharedFlux2VaeCache, SharedFlux2VaeEntry, SharedVaeKey, WarmAdapterKey,
-    WarmRunner,
+use crate::model_app::{
+    AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
+    Runner, strip_unconsumed_host_fields,
 };
+use crate::server::{
+    GeneratedImage, GenerationParams, OutputSchema, parse_generation_params, send_progress_frame,
+    send_stage_frame,
+};
+use crate::warm_cache::{SharedVaeKey, WarmRunnerKey};
+#[cfg(feature = "cuda")]
+use crate::warm_cache::{SharedFlux2VaeEntry, WarmAdapterKey};
 
 #[cfg(feature = "cuda")]
 use flux_3_klein::{Flux2Vae, Flux3KleinConfig, Flux3Transformer2DModel};
@@ -862,7 +868,7 @@ fn maybe_expand_flux3_klein_prompt(
 /// Returns `(images, rewritten_prompt, cancelled, peak_vram_bytes)`.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
+pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send + ?Sized>(
     request_id: &str,
     engine: Arc<Engine>,
     pipeline: &mut Flux3KleinPipeline,
@@ -1121,195 +1127,653 @@ pub(crate) fn build_flux3_klein_warm_key(
 /// Field declaration order is safety-critical: `pipeline` (which owns `cached_ctx`) drops BEFORE
 /// `engine`.
 #[cfg(feature = "cuda")]
-pub(crate) struct WarmFlux3KleinRunner {
+pub struct WarmFlux3KleinRunner {
     pipeline: Flux3KleinPipeline,
     active_adapters: Vec<WarmAdapterKey>,
     engine: Arc<Engine>,
 }
 
-#[cfg(feature = "cuda")]
-impl WarmFlux3KleinRunner {
-    pub(crate) fn release_gpu_ephemera(&mut self) {
-        self.pipeline.clear_cached_ctx();
-        self.pipeline.detach_shared_vae();
-        self.engine.release_ephemeral_buffers();
-        self.engine.reclaim_own_vmm_weights();
+#[cfg(not(feature = "cuda"))]
+pub struct WarmFlux3KleinRunner {
+    _unused: (),
+}
+
+impl Runner for WarmFlux3KleinRunner {
+    fn engines(&self) -> Vec<Arc<Engine>> {
+        #[cfg(feature = "cuda")]
+        {
+            let mut out = vec![Arc::clone(&self.engine)];
+            if let Some(vae_engine) = self.pipeline.vae_engine() {
+                out.push(Arc::clone(vae_engine));
+            }
+            out
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            Vec::new()
+        }
     }
 
-    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
-        let mut out = vec![Arc::clone(&self.engine)];
-        if let Some(vae_engine) = self.pipeline.vae_engine() {
-            out.push(Arc::clone(vae_engine));
+    fn supports_host_ram_demotion(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.engines().iter().any(|e| e.use_vmm_streaming())
         }
-        out
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    fn set_loras(&mut self, set: Option<Arc<LoraSet>>) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            self.pipeline
+                .set_loras(set.unwrap_or_else(LoraSet::empty_arc));
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = set;
+        }
+        Ok(())
+    }
+
+    fn release_ephemera(&mut self) {
+        #[cfg(feature = "cuda")]
+        {
+            self.pipeline.clear_cached_ctx();
+            self.pipeline.detach_shared_vae();
+            self.engine.release_ephemeral_buffers();
+            self.engine.reclaim_own_vmm_weights();
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
     }
 }
 
-/// Live CUDA GPU execution for `ModelFamily::Flux3Klein`.
+/// Resolve the optional FLUX.3 Klein official prompt upsampler (`flux-3-image-klein-pup`) slot
+/// strictly when `prompt_upsampling == true` so cold runs never trigger on-demand downloads.
 #[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
-    request_id: &str,
-    primary_checkpoint: Arc<Checkpoint>,
-    vae_checkpoint: Option<Arc<Checkpoint>>,
-    lora_slots: &[(String, Arc<Checkpoint>, f32)],
-    warm_cache: &ConstructionWarmCache,
-    shared_flux2_vae: &SharedFlux2VaeCache,
-    device: i32,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    sidecar_path: &Path,
-    params: &GenerationParams,
-    extras: &Flux3KleinRequestExtras,
-    llm_cfg: &LlmClientConfig,
-    expander_slot: Option<&Flux3KleinExpanderSlot>,
-    llm_cache: Option<&SharedLlmClientCache>,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
-    let vae_source = vae_checkpoint
-        .or_else(|| {
-            primary_checkpoint
-                .header()
-                .component("vae")
-                .is_some()
-                .then(|| Arc::clone(&primary_checkpoint))
-        })
-        .ok_or_else(|| {
-            Error::Config(
-                "FLUX.3 Klein checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models"
-                    .into(),
-            )
-        })?;
-
-    let quant_policy = QuantPolicy::auto();
-    let requested_adapters = crate::lora_slots::transformer_adapter_keys(lora_slots);
-    let vae_key = SharedVaeKey::from_flux2_vae_checkpoint(device, &vae_source);
-    let vae_warm_tag = vae_key.warm_key_tag();
-    let warm_key = build_flux3_klein_warm_key(
-        device,
-        vram_budget_bytes,
-        &primary_checkpoint.id().sha256,
-        &vae_warm_tag,
-        quant_policy.clone(),
-    );
-
-    let get_or_load_shared_vae = || -> Result<SharedFlux2VaeEntry> {
-        let (shared_vae, vae_hit) = shared_flux2_vae.get_or_try_insert_with(
-            vae_key.clone(),
-            || -> Result<SharedFlux2VaeEntry> {
-                let vae_engine = Engine::cuda(
-                    EngineConfig::new()
-                        .with_device(device)
-                        .with_sidecar_path(sidecar_path),
-                )?;
-                let vae =
-                    Flux2Vae::from_checkpoint(Arc::clone(&vae_engine), Arc::clone(&vae_source))?;
-                Ok(SharedFlux2VaeEntry {
-                    vae: Arc::new(vae),
-                    engine: vae_engine,
-                })
-            },
-        )?;
-        if vae_hit {
-            tracing::info!(
-                vae_weights_fp = %vae_key.weights_fingerprint,
-                vae_config_fp = %vae_key.config_fingerprint,
-                "FLUX.3 Klein reused shared Flux2Vae by weight+config fingerprint (0s reload)"
+fn resolve_flux3_klein_expander_from_binding(
+    bind: &AppBinding<'_>,
+    prompt_upsampling: bool,
+) -> Option<Flux3KleinExpanderSlot> {
+    if !prompt_upsampling {
+        return None;
+    }
+    if let Some((snap, store, comp, ck)) = bind
+        .expander_binding
+        .filter(|_| !bind.is_slot_leaf_unbound("expander"))
+    {
+        let comp_name = ck
+            .header()
+            .component("model")
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| comp.clone());
+        match Flux3KleinExpanderSlot::from_checkpoint(
+            snap.clone(),
+            store.clone(),
+            comp_name,
+            ck,
+        ) {
+            Ok(slot) => return Some(slot),
+            Err(err) => {
+                tracing::warn!(
+                    "flux.3-klein expander asset load failed ({err}); rendering prompt as written"
+                );
+                return None;
+            }
+        }
+    }
+    if let Some((snap, store, comp)) = bind
+        .upsampler_binding
+        .filter(|_| !bind.is_slot_leaf_unbound("upsampler"))
+    {
+        return Some(Flux3KleinExpanderSlot {
+            snapshot: snap.clone(),
+            store: store.clone(),
+            component: comp.clone(),
+            estimated_weight_bytes: 0,
+            system_prompts: Flux3PupSystemPrompts::canonical(),
+        });
+    }
+    match bind.open_invoke_source_checkpoints() {
+        Ok(source_slots) => {
+            for (param, ck) in source_slots {
+                let leaf = param.rsplit('.').next().unwrap_or(param.as_str());
+                if leaf != "expander" && leaf != "upsampler" {
+                    continue;
+                }
+                let Some(manifest) = bind.invoke_sources.get(&param) else {
+                    continue;
+                };
+                let Some(comp) = ck
+                    .header()
+                    .component("model")
+                    .or_else(|| ck.header().components().first())
+                else {
+                    continue;
+                };
+                let store = bind
+                    .invoke_store
+                    .or_else(|| bind.any_slot_store_path())
+                    .or(bind.store_root)
+                    .map(Path::to_path_buf);
+                match Flux3KleinExpanderSlot::from_checkpoint(
+                    PathBuf::from(manifest.trim()),
+                    store,
+                    comp.name.clone(),
+                    &ck,
+                ) {
+                    Ok(slot) => return Some(slot),
+                    Err(err) => {
+                        tracing::warn!(
+                            "flux.3-klein on_demand expander asset load failed ({err}); rendering prompt as written"
+                        );
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                "flux.3-klein on_demand expander open failed ({err}); rendering prompt as written"
             );
         }
-        Ok(shared_vae)
-    };
+    }
+    None
+}
 
-    let mut lease = warm_cache.acquire_typed_lease(
-        warm_key,
-        |r| match r {
-            WarmRunner::Flux3Klein(b) => Ok(*b),
-            other => Err(other),
-        },
-        |u| WarmRunner::Flux3Klein(Box::new(u)),
-        |ev_dev| {
-            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-        },
-        || -> Result<WarmFlux3KleinRunner> {
+/// Strict serde wire schema for `flux3-klein` (`#[serde(deny_unknown_fields)]`, `cr-362`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct Flux3KleinWireRequest {
+    #[serde(default)]
+    prompt: Option<Value>,
+    #[serde(default)]
+    instructions: Option<Value>,
+    #[serde(default)]
+    negative_prompt: Option<Value>,
+    #[serde(default)]
+    aspect_ratio: Option<Value>,
+    #[serde(default)]
+    megapixels: Option<Value>,
+    #[serde(default)]
+    width: Option<Value>,
+    #[serde(default)]
+    height: Option<Value>,
+    #[serde(default)]
+    seed: Option<Value>,
+    #[serde(default)]
+    steps: Option<Value>,
+    #[serde(default)]
+    num_inference_steps: Option<Value>,
+    #[serde(default)]
+    guidance: Option<Value>,
+    #[serde(default)]
+    guidance_scale: Option<Value>,
+    #[serde(default)]
+    turbo: Option<Value>,
+    #[serde(default)]
+    num_images: Option<Value>,
+    #[serde(default)]
+    batch_size: Option<Value>,
+    #[serde(default)]
+    boxes: Option<Value>,
+    #[serde(default)]
+    regions: Option<Value>,
+    #[serde(default)]
+    prompt_drafting: Option<Value>,
+    #[serde(default)]
+    prompt_upsampling: Option<Value>,
+    #[serde(default)]
+    image: Option<Value>,
+    #[serde(default)]
+    init_image: Option<Value>,
+    #[serde(default)]
+    references: Option<Value>,
+    #[serde(default)]
+    reference_images: Option<Value>,
+    #[serde(default)]
+    pictures: Option<Value>,
+    #[serde(default)]
+    denoise: Option<Value>,
+    #[serde(default)]
+    strength: Option<Value>,
+    #[serde(default)]
+    upscale: Option<Value>,
+    #[serde(default)]
+    output_format: Option<Value>,
+    #[serde(default)]
+    profile: Option<Value>,
+    #[serde(default)]
+    attention_backend: Option<Value>,
+    #[serde(default)]
+    attention_kernel: Option<Value>,
+    #[serde(default)]
+    lora_mode: Option<Value>,
+    #[serde(default)]
+    edit_frame: Option<Value>,
+    #[serde(default)]
+    face_identity: Option<Value>,
+}
+
+/// Strongly-typed `flux3-klein` request parsed and validated by [`Flux3KleinApp`].
+#[derive(Debug, Clone)]
+pub struct Flux3KleinAppRequest {
+    pub params: GenerationParams,
+    pub extras: Flux3KleinRequestExtras,
+}
+
+impl<'de> Deserialize<'de> for Flux3KleinAppRequest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let normalized = if raw.is_null() { json!({}) } else { raw };
+        let sanitized = strip_unconsumed_host_fields(
+            &normalized,
+            &["profile", "attention_backend", "attention_kernel"],
+        );
+        let _wire: Flux3KleinWireRequest = serde_json::from_value(sanitized.clone())
+            .map_err(serde::de::Error::custom)?;
+        let extras =
+            Flux3KleinRequestExtras::from_payload(&sanitized, "generate", &StagedInputs::empty())
+                .map_err(serde::de::Error::custom)?;
+        let params = parse_generation_params(
+            &sanitized,
+            "generate",
+            ModelFamily::Flux3Klein,
+            "flux-3-klein-4b",
+        )
+        .map_err(serde::de::Error::custom)?;
+        Ok(Self { params, extras })
+    }
+}
+
+/// `ModelApp` implementation for `flux3-klein` (`cr-362`).
+pub struct Flux3KleinApp;
+
+const FLUX3_KLEIN_COMMON_FIELDS: &[&str] = &[
+    "prompt",
+    "instructions",
+    "negative_prompt",
+    "aspect_ratio",
+    "megapixels",
+    "width",
+    "height",
+    "seed",
+    "steps",
+    "num_inference_steps",
+    "guidance",
+    "guidance_scale",
+    "turbo",
+    "num_images",
+    "batch_size",
+    "boxes",
+    "regions",
+    "prompt_drafting",
+    "prompt_upsampling",
+    "image",
+    "init_image",
+    "references",
+    "reference_images",
+    "pictures",
+    "denoise",
+    "strength",
+    "upscale",
+    "output_format",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
+];
+
+const FLUX3_KLEIN_ENTRYPOINTS: &[EntrypointSchema] = &[
+    EntrypointSchema {
+        name: "generate",
+        aliases: &[""],
+        fields: FLUX3_KLEIN_COMMON_FIELDS,
+    },
+    EntrypointSchema {
+        name: "generate_turbo",
+        aliases: &[],
+        fields: FLUX3_KLEIN_COMMON_FIELDS,
+    },
+    EntrypointSchema {
+        name: "image",
+        aliases: &[],
+        fields: FLUX3_KLEIN_COMMON_FIELDS,
+    },
+    EntrypointSchema {
+        name: "upscale",
+        aliases: &[],
+        fields: FLUX3_KLEIN_COMMON_FIELDS,
+    },
+];
+
+impl ModelApp for Flux3KleinApp {
+    const FAMILY: &'static str = "flux3-klein";
+    type Request = Flux3KleinAppRequest;
+    type Runner = WarmFlux3KleinRunner;
+
+    fn info() -> AppInfo {
+        AppInfo {
+            family: Self::FAMILY,
+            entrypoints: FLUX3_KLEIN_ENTRYPOINTS,
+            supports_host_ram_demotion: true,
+            parallel_degrees: &[1],
+            latent_space: None,
+        }
+    }
+
+    fn parse_request(
+        entrypoint: &str,
+        payload: &Value,
+        staged: &StagedInputs,
+        meta: &PrepareMeta<'_>,
+    ) -> std::result::Result<(Self::Request, Vec<Value>, Option<LlmHiddenStateQuery>), String> {
+        let normalized = if payload.is_null() {
+            json!({})
+        } else {
+            payload.clone()
+        };
+        let _wire: Flux3KleinWireRequest = serde_json::from_value(normalized.clone())
+            .map_err(|e| format!("invalid flux3-klein request: {e}"))?;
+        let extras = Flux3KleinRequestExtras::from_payload(&normalized, entrypoint, staged)?;
+        let params = parse_generation_params(
+            &normalized,
+            entrypoint,
+            ModelFamily::Flux3Klein,
+            meta.variant_name,
+        )?;
+        if matches!(meta.output_schema, Some(OutputSchema::Single(_))) && params.num_images > 1 {
+            return Err(format!(
+                "entrypoint {:?} declares a single-image output schema and cannot return num_images={}",
+                entrypoint, params.num_images
+            ));
+        }
+        let pre_encode_query = if extras.prompt_upsampling {
+            None
+        } else {
+            let effective_prompt = resolve_flux3_klein_effective_prompt(&params.prompt, &extras);
+            Some(LlmHiddenStateQuery::flux3_klein_qwen3_vl(&effective_prompt, None))
+        };
+        let adjustments = params.adjustments.clone();
+        Ok((
+            Flux3KleinAppRequest { params, extras },
+            adjustments,
+            pre_encode_query,
+        ))
+    }
+
+    fn resolve_inputs(
+        req: &mut Self::Request,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        req.extras.resolve_inputs(staged)
+    }
+
+    fn denoise_geometry(req: &Self::Request) -> Option<DenoiseGeometry> {
+        Some(
+            DenoiseGeometry::image(req.params.width, req.params.height)
+                .with_text_tokens(flux_2::FLUX2_MAX_TEXT_TOKENS)
+                .with_reference_tokens(crate::server::estimate_reference_tokens(
+                    req.params.width,
+                    req.params.height,
+                    req.extras.references.len() as u32,
+                )),
+        )
+    }
+
+    fn summary_features(req: &Self::Request, meta: &PrepareMeta<'_>) -> BTreeMap<String, Value> {
+        let mut features = BTreeMap::new();
+        features.insert("width".into(), Value::from(req.params.width));
+        features.insert("height".into(), Value::from(req.params.height));
+        features.insert("steps".into(), Value::from(req.params.steps));
+        features.insert(
+            "guidance_scale".into(),
+            Value::from(req.params.guidance_scale),
+        );
+        features.insert("seed".into(), Value::from(req.params.seed));
+        features.insert("num_images".into(), Value::from(req.params.num_images));
+        features.insert("turbo".into(), Value::from(req.params.turbo));
+        features.insert("block_count".into(), Value::from(meta.block_count));
+        if let Some(ref ar) = req.params.aspect_ratio {
+            features.insert("aspect_ratio".into(), Value::from(ar.as_str()));
+        }
+        if let Some(ref mode) = meta.residency_mode {
+            features.insert("residency_mode".into(), mode.clone());
+        }
+        features.insert(
+            "output_format".into(),
+            Value::from(req.extras.output_format.as_str()),
+        );
+        features.insert(
+            "reference_count".into(),
+            Value::from(req.extras.references.len()),
+        );
+        if req.extras.upscale {
+            features.insert("upscale".into(), Value::from(true));
+            features.insert("denoise".into(), Value::from(req.extras.denoise));
+        }
+        if req.extras.has_edit_target {
+            features.insert("edit_preserve".into(), Value::from(true));
+        }
+        features.insert(
+            "prompt_upsampling".into(),
+            Value::from(req.extras.prompt_upsampling),
+        );
+        features
+    }
+
+    fn key(bind: &AppBinding<'_>, req: &Self::Request, ctx: &LoadCtx<'_>) -> WarmRunnerKey {
+        let (active_dit, active_vae) = bind.select_dit_and_vae(req.params.turbo);
+        let vae_source = active_vae.unwrap_or_else(|| Arc::clone(&active_dit));
+        let vae_key = SharedVaeKey::from_flux2_vae_checkpoint(ctx.device, &vae_source);
+        let vae_warm_tag = vae_key.warm_key_tag();
+        build_flux3_klein_warm_key(
+            ctx.device,
+            ctx.vram_budget_bytes,
+            &active_dit.id().sha256,
+            &vae_warm_tag,
+            QuantPolicy::auto(),
+        )
+    }
+
+    fn load(bind: &AppBinding<'_>, key: &WarmRunnerKey, ctx: &LoadCtx<'_>) -> Result<Self::Runner> {
+        #[cfg(feature = "cuda")]
+        {
+            let active_dit = bind
+                .find_checkpoint_by_sha(&key.primary_sha256)
+                .unwrap_or_else(|| Arc::clone(&bind.primary_checkpoint));
+            let has_vae = active_dit.header().component("vae").is_some()
+                || bind.vae_checkpoint.is_some()
+                || bind.active_slots().any(|(k, _)| {
+                    matches!(
+                        k.rsplit('.').next().unwrap_or(k).to_ascii_lowercase().as_str(),
+                        "vae" | "video_vae" | "vae_decoder"
+                    )
+                });
+            if !has_vae {
+                return Err(Error::Config(
+                    "FLUX.3 Klein checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models"
+                        .into(),
+                ));
+            }
             let engine = Engine::cuda(
                 EngineConfig::new()
-                    .with_device(device)
-                    .with_sidecar_path(sidecar_path)
-                    .with_optional_vram_budget_bytes(vram_cap_bytes),
+                    .with_device(ctx.device)
+                    .with_sidecar_path(ctx.sidecar_path)
+                    .with_optional_vram_budget_bytes(ctx.vram_cap_bytes),
             )?;
-
-            let dit_comp = primary_checkpoint
+            let dit_comp = active_dit
                 .component("transformer")
                 .map_err(|e| Error::Weights(e.to_string()))?;
             let dit_cfg = Flux3KleinConfig::from_component(dit_comp)
                 .map_err(|e| Error::Config(e.to_string()))?;
             let dit_loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
-                Arc::clone(&primary_checkpoint),
+                Arc::clone(&active_dit),
                 "transformer",
-                quant_policy,
+                QuantPolicy::auto(),
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let transformer = Flux3Transformer2DModel::load(dit_cfg, &dit_loader)?;
-            let lora_set =
-                crate::lora_slots::load_transformer_lora_set("FLUX.3 Klein", lora_slots)?;
-
-            let shared_vae = get_or_load_shared_vae()?;
-
-            // Leave `start_denoise_override` unset so each request's `StartFrame` `ReferenceMedia.weight`
-            // supplies its exact `extras.denoise` without leaking across cached invocations.
+            // Leave `start_denoise_override` unset so each request's `StartFrame`
+            // `ReferenceMedia.weight` supplies its exact `extras.denoise` without leaking across
+            // cached invocations.
             let pipeline = Flux3KleinPipeline::new(Arc::clone(&engine), transformer, true)
-                .with_shared_vae(shared_vae.vae, shared_vae.engine)
-                .with_loras(lora_set);
+                .with_loras(LoraSet::empty_arc());
             Ok(WarmFlux3KleinRunner {
                 pipeline,
-                active_adapters: requested_adapters.clone(),
+                active_adapters: Vec::new(),
                 engine,
             })
-        },
-    )?;
-    if !lease.pipeline.has_vae() {
-        let shared_vae = get_or_load_shared_vae()?;
-        lease
-            .pipeline
-            .set_shared_vae(shared_vae.vae, shared_vae.engine);
-    }
-    if lease.active_adapters != requested_adapters {
-        let t_swap = Instant::now();
-        let lora_set =
-            crate::lora_slots::load_transformer_lora_set("FLUX.3 Klein", lora_slots)?;
-        lease.pipeline.set_loras(lora_set);
-        lease.active_adapters = requested_adapters.clone();
-        tracing::info!(
-            lora_slots = lora_slots.len(),
-            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-            "FLUX.3 Klein hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
-        );
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (bind, key, ctx);
+            Err(Error::Unsupported(
+                "FLUX.3 Klein requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
     }
 
-    // Register the active engine while leased so `ensure_vram_for_llm_load` and
-    // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
-    let _incoming_engine_guard =
-        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&lease.engine)));
+    fn run(
+        runner: &mut Self::Runner,
+        req: Self::Request,
+        ctx: &mut RunCtx<'_>,
+    ) -> Result<AppOutputs> {
+        #[cfg(feature = "cuda")]
+        {
+            let bind = ctx.binding();
+            let (active_dit, active_vae) = bind.select_dit_and_vae(req.params.turbo);
+            let vae_source = active_vae
+                .or_else(|| {
+                    active_dit
+                        .header()
+                        .component("vae")
+                        .is_some()
+                        .then(|| Arc::clone(&active_dit))
+                })
+                .ok_or_else(|| {
+                    Error::Config(
+                        "FLUX.3 Klein checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models"
+                            .into(),
+                    )
+                })?;
+            let policies = ctx.policies().clone();
+            let shared_flux2_vae = ctx.shared_flux2_vae().ok_or_else(|| {
+                Error::Config("FLUX.3 Klein RunCtx missing shared_flux2_vae cache".into())
+            })?;
+            if !runner.pipeline.has_vae() {
+                let vae_key = SharedVaeKey::from_flux2_vae_checkpoint(policies.device, &vae_source);
+                let (shared_vae, vae_hit) = shared_flux2_vae.get_or_try_insert_with(
+                    vae_key.clone(),
+                    || -> Result<SharedFlux2VaeEntry> {
+                        let vae_engine = Engine::cuda(
+                            EngineConfig::new()
+                                .with_device(policies.device)
+                                .with_sidecar_path(&policies.sidecar_path),
+                        )?;
+                        let vae = Flux2Vae::from_checkpoint(
+                            Arc::clone(&vae_engine),
+                            Arc::clone(&vae_source),
+                        )?;
+                        Ok(SharedFlux2VaeEntry {
+                            vae: Arc::new(vae),
+                            engine: vae_engine,
+                        })
+                    },
+                )?;
+                if vae_hit {
+                    tracing::info!(
+                        vae_weights_fp = %vae_key.weights_fingerprint,
+                        vae_config_fp = %vae_key.config_fingerprint,
+                        "FLUX.3 Klein reused shared Flux2Vae by weight+config fingerprint (0s reload)"
+                    );
+                }
+                runner
+                    .pipeline
+                    .set_shared_vae(shared_vae.vae, shared_vae.engine);
+            }
 
-    let res = {
-        let warm = &mut *lease;
-        execute_flux3_klein_with_pipeline(
-            request_id,
-            Arc::clone(&warm.engine),
-            &mut warm.pipeline,
-            params,
-            extras,
-            llm_cfg,
-            expander_slot,
-            llm_cache,
-            cancel_flag,
-            writer,
-        )
-    };
-    lease.finish_result(&res);
-    res
+            let lora_slots = crate::lora_slots::extract_transformer_lora_slots(
+                &active_dit,
+                bind.active_slots()
+                    .filter(|(k, _)| !matches!(k.rsplit('.').next().unwrap_or(k), "full" | "model")),
+            );
+            let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
+            if runner.active_adapters != requested_adapters {
+                let t_swap = Instant::now();
+                let lora_set =
+                    crate::lora_slots::load_transformer_lora_set("FLUX.3 Klein", &lora_slots)?;
+                runner.pipeline.set_loras(lora_set);
+                runner.active_adapters = requested_adapters.clone();
+                tracing::info!(
+                    lora_slots = lora_slots.len(),
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "FLUX.3 Klein hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+                );
+            }
+
+            let active_expander =
+                resolve_flux3_klein_expander_from_binding(bind, req.extras.prompt_upsampling);
+            let llm_cfg = ctx
+                .llm_cfg()
+                .ok_or_else(|| Error::Config("FLUX.3 Klein RunCtx missing llm_cfg".into()))?
+                .clone();
+            let llm_cache = ctx.llm_cache();
+            let _incoming_engine_guard = llm_cache
+                .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&runner.engine)));
+
+            let request_id = ctx.request_id().to_owned();
+            let cancel = ctx.cancel_token();
+            let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
+                execute_flux3_klein_with_pipeline(
+                    &request_id,
+                    Arc::clone(&runner.engine),
+                    &mut runner.pipeline,
+                    &req.params,
+                    &req.extras,
+                    &llm_cfg,
+                    active_expander.as_ref(),
+                    llm_cache,
+                    cancel,
+                    ctx.writer_mut(),
+                )?;
+            if cancelled {
+                return Ok(AppOutputs::Cancelled { peak_vram_bytes });
+            }
+            let out_w = images.first().map_or(req.params.width, |i| i.width);
+            let out_h = images.first().map_or(req.params.height, |i| i.height);
+            Ok(AppOutputs::GeneratedImages {
+                images,
+                format: req.extras.output_format,
+                prompt: rewritten_prompt.unwrap_or(req.params.prompt),
+                width: out_w,
+                height: out_h,
+                steps: req.params.steps,
+                guidance_scale: req.params.guidance_scale,
+                seed: req.params.seed,
+                peak_vram_bytes,
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (runner, req, ctx);
+            Err(Error::Unsupported(
+                "FLUX.3 Klein requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
+    }
 }
 
 #[cfg(test)]

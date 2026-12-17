@@ -6,11 +6,13 @@
 //! - [`sdxl::vae::VaeEncoder`] (img2img latent encoding with `scaling_factor = 0.13025`)
 //! - [`sdxl::vae::VaeDecoder::decode_tiled`] + [`sdxl::vae::check_finite_rgb`] integrity gate!
 
+use std::any::Any;
 use std::collections::BTreeMap;
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use std::io::Write;
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use std::path::Path;
+#[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -66,10 +68,10 @@ use sdxl::vae::{VaeDecoder, VaeEncoder, VaeTileConfig};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::SDXL_DEFAULT_TEXT_TOKENS;
 use sdxl::SDXL_LATENT_SCALE;
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
-#[cfg(any(feature = "cuda", feature = "metal"))]
 use strassen::engine::Engine;
 use crate::dispatch::ModelFamily;
 use strassen::internal::tokenizer::Tokenizer;
@@ -78,23 +80,27 @@ use strassen::nn;
 use strassen::tensor::{Layout, Tensor};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use strassen::weights::WeightLoader;
-use strassen::{Error, Result};
+use strassen::{DenoiseGeometry, Error, Result};
 use tensorfs::store::Checkpoint;
 
 use crate::edit_frame::EditFrame;
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::edit_frame::{PreparedEditFrame, prepare_edit_frame, resolve_effective_edit_frame};
+use crate::llm_client::LlmHiddenStateQuery;
 use crate::media_io::{
     ImageFormat, ImageInputSource, StagedInputError, StagedInputs, apply_rgb_postprocess_to_rgba8,
     encode_rgba_with_format, maybe_preserve_edit_rgba8, parse_reference_role_field,
     record_edit_reference_index,
 };
 use crate::minimax_h3_app::MediaSource;
+use crate::model_app::{
+    AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
+    Runner, strip_unconsumed_host_fields,
+};
 #[cfg(any(feature = "cuda", feature = "metal"))]
-use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
+use crate::server::{GeneratedImage, send_progress_frame};
+use crate::server::{GenerationParams, OutputSchema, parse_generation_params};
 use crate::warm_cache::WarmRunnerKey;
-#[cfg(any(feature = "cuda", feature = "metal"))]
-use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
 /// Default positive prompt for `sdxl/upscale` when caller omits `prompt`
 /// (matching `packages/origin/rc/0.28.0:sdxl/sdxl/__init__.py:920`).
@@ -1490,11 +1496,13 @@ pub(crate) fn build_sdxl_warm_key(
     key
 }
 
-/// Cached resident SDXL GPU runner held on `LoadedConstruction` across warm invokes
-/// (`Engine` + `SdxlPromptEncoder` + `SdxlUnet` + `VaeDecoder` + lazy `VaeEncoder` + lazy
-/// IP-Adapter Plus & ControlNet Union + step graph).
+/// Dual CLIP + SDXL UNet + VAE fit comfortably co-resident in >= 10 GiB VRAM.
 #[cfg(any(feature = "cuda", feature = "metal"))]
-pub(crate) struct WarmSdxlRunner {
+const SDXL_CORESIDENT_MIN_VRAM: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Resident co-resident SDXL GPU state (`>= 10 GiB` VRAM).
+#[cfg(any(feature = "cuda", feature = "metal"))]
+struct WarmSdxlCoresident {
     engine: Arc<Engine>,
     model_cfg: sdxl::SdxlConfig,
     vae_cfg: VaeConfig,
@@ -1513,22 +1521,583 @@ pub(crate) struct WarmSdxlRunner {
 }
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
-impl WarmSdxlRunner {
-    /// Drop cached GPU step activation tensors and ephemeral scratch slabs before reclaiming VRAM
-    /// on `Map(Level::Ram)`.
-    pub(crate) fn release_gpu_ephemera(&mut self) {
+impl WarmSdxlCoresident {
+    fn release_gpu_ephemera(&mut self) {
         self.step_cache = None;
         self.vae_ctx = None;
         self.engine.release_ephemeral_buffers();
         self.engine.reclaim_own_vmm_weights();
     }
+}
 
-    #[cfg_attr(
-        not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
-        allow(dead_code)
-    )]
-    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
-        vec![Arc::clone(&self.engine)]
+/// Cached resident SDXL GPU runner held on `LoadedConstruction` across warm invokes
+/// (`coresident = Some(...)` when VRAM >= 10 GiB; `coresident = None` for constrained `< 10 GiB`
+/// phased execution so two heavy stages are never co-resident).
+#[cfg(any(feature = "cuda", feature = "metal"))]
+pub struct WarmSdxlRunner {
+    coresident: Option<Box<WarmSdxlCoresident>>,
+}
+
+#[cfg(not(any(feature = "cuda", feature = "metal")))]
+pub struct WarmSdxlRunner {
+    _unused: (),
+}
+
+impl Runner for WarmSdxlRunner {
+    fn engines(&self) -> Vec<Arc<Engine>> {
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        {
+            self.coresident
+                .as_ref()
+                .map(|c| vec![Arc::clone(&c.engine)])
+                .unwrap_or_default()
+        }
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
+        {
+            Vec::new()
+        }
+    }
+
+    fn supports_host_ram_demotion(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.engines().iter().any(|e| e.use_vmm_streaming())
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    fn release_ephemera(&mut self) {
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        {
+            if let Some(c) = self.coresident.as_mut() {
+                c.release_gpu_ephemera();
+            }
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
+    }
+}
+
+/// Strict serde wire schema for `sdxl` (`#[serde(deny_unknown_fields)]`, `cr-362`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct SdxlWireRequest {
+    #[serde(default)]
+    prompt: Option<Value>,
+    #[serde(default)]
+    instructions: Option<Value>,
+    #[serde(default)]
+    negative_prompt: Option<Value>,
+    #[serde(default)]
+    aspect_ratio: Option<Value>,
+    #[serde(default)]
+    megapixels: Option<Value>,
+    #[serde(default)]
+    width: Option<Value>,
+    #[serde(default)]
+    height: Option<Value>,
+    #[serde(default)]
+    seed: Option<Value>,
+    #[serde(default)]
+    steps: Option<Value>,
+    #[serde(default)]
+    num_inference_steps: Option<Value>,
+    #[serde(default)]
+    guidance: Option<Value>,
+    #[serde(default)]
+    guidance_scale: Option<Value>,
+    #[serde(default)]
+    turbo: Option<Value>,
+    #[serde(default)]
+    num_images: Option<Value>,
+    #[serde(default)]
+    batch_size: Option<Value>,
+    #[serde(default)]
+    scheduler: Option<Value>,
+    #[serde(default)]
+    hidiffusion: Option<Value>,
+    #[serde(default)]
+    image: Option<Value>,
+    #[serde(default)]
+    init_image: Option<Value>,
+    #[serde(default)]
+    strength: Option<Value>,
+    #[serde(default)]
+    denoise: Option<Value>,
+    #[serde(default)]
+    upscale: Option<Value>,
+    #[serde(default)]
+    reference_strength: Option<Value>,
+    #[serde(default)]
+    reference_images: Option<Value>,
+    #[serde(default)]
+    references: Option<Value>,
+    #[serde(default)]
+    pictures: Option<Value>,
+    #[serde(default)]
+    control: Option<Value>,
+    #[serde(default)]
+    edit_frame: Option<Value>,
+    #[serde(default)]
+    output_format: Option<Value>,
+    #[serde(default)]
+    profile: Option<Value>,
+    #[serde(default)]
+    attention_backend: Option<Value>,
+    #[serde(default)]
+    attention_kernel: Option<Value>,
+    #[serde(default)]
+    lora_mode: Option<Value>,
+    #[serde(default)]
+    face_identity: Option<Value>,
+}
+
+/// Strongly-typed `sdxl` request parsed and validated by [`SdxlApp`].
+#[derive(Debug, Clone)]
+pub struct SdxlAppRequest {
+    pub params: GenerationParams,
+    pub extras: SdxlRequestExtras,
+}
+
+impl<'de> Deserialize<'de> for SdxlAppRequest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let normalized = if raw.is_null() { json!({}) } else { raw };
+        let sanitized = strip_unconsumed_host_fields(&normalized, &["edit_frame"]);
+        sdxl::options::validate_sdxl_request_options(&sanitized)
+            .map_err(|e| serde::de::Error::custom(e.to_string()))?;
+        let _wire: SdxlWireRequest = serde_json::from_value(sanitized.clone())
+            .map_err(serde::de::Error::custom)?;
+        let extras = SdxlRequestExtras::from_payload_with_entrypoint(
+            &sanitized,
+            "generate",
+            &StagedInputs::empty(),
+        )
+        .map_err(serde::de::Error::custom)?;
+        let mut params = parse_generation_params(
+            &sanitized,
+            "generate",
+            ModelFamily::Sdxl,
+            "sdxl-base-1.0",
+        )
+        .map_err(serde::de::Error::custom)?;
+        if sanitized
+            .as_object()
+            .is_none_or(|o| o.get("steps").is_none() && o.get("num_inference_steps").is_none())
+            && !params.turbo
+        {
+            params.steps = extras.scheduler.default_steps();
+        }
+        Ok(Self { params, extras })
+    }
+}
+
+/// `ModelApp` implementation for `sdxl` (`cr-362`).
+pub struct SdxlApp;
+
+const SDXL_COMMON_FIELDS: &[&str] = &[
+    "prompt",
+    "instructions",
+    "negative_prompt",
+    "aspect_ratio",
+    "megapixels",
+    "width",
+    "height",
+    "seed",
+    "steps",
+    "num_inference_steps",
+    "guidance",
+    "guidance_scale",
+    "turbo",
+    "num_images",
+    "batch_size",
+    "scheduler",
+    "hidiffusion",
+    "image",
+    "init_image",
+    "strength",
+    "denoise",
+    "upscale",
+    "reference_strength",
+    "reference_images",
+    "references",
+    "pictures",
+    "control",
+    "edit_frame",
+    "output_format",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
+];
+
+const SDXL_ENTRYPOINTS: &[EntrypointSchema] = &[
+    EntrypointSchema {
+        name: "generate",
+        aliases: &[""],
+        fields: SDXL_COMMON_FIELDS,
+    },
+    EntrypointSchema {
+        name: "image",
+        aliases: &[],
+        fields: SDXL_COMMON_FIELDS,
+    },
+    EntrypointSchema {
+        name: "upscale",
+        aliases: &[],
+        fields: SDXL_COMMON_FIELDS,
+    },
+];
+
+impl ModelApp for SdxlApp {
+    const FAMILY: &'static str = "sdxl";
+    type Request = SdxlAppRequest;
+    type Runner = WarmSdxlRunner;
+
+    fn info() -> AppInfo {
+        AppInfo {
+            family: Self::FAMILY,
+            entrypoints: SDXL_ENTRYPOINTS,
+            supports_host_ram_demotion: true,
+            parallel_degrees: &[1],
+            latent_space: None,
+        }
+    }
+
+    fn parse_request(
+        entrypoint: &str,
+        payload: &Value,
+        staged: &StagedInputs,
+        meta: &PrepareMeta<'_>,
+    ) -> std::result::Result<(Self::Request, Vec<Value>, Option<LlmHiddenStateQuery>), String> {
+        let normalized = if payload.is_null() {
+            json!({})
+        } else {
+            payload.clone()
+        };
+        // Run retired-key validation (FaceID / FaceLoRA) before `deny_unknown_fields` so callers
+        // receive the explicit Rule #2 refusal message.
+        sdxl::options::validate_sdxl_request_options(&normalized).map_err(|e| e.to_string())?;
+        let _wire: SdxlWireRequest = serde_json::from_value(normalized.clone())
+            .map_err(|e| format!("invalid sdxl request: {e}"))?;
+
+        let extras =
+            SdxlRequestExtras::from_payload_with_entrypoint(&normalized, entrypoint, staged)?;
+        let mut params = parse_generation_params(
+            &normalized,
+            entrypoint,
+            ModelFamily::Sdxl,
+            meta.variant_name,
+        )?;
+        if normalized
+            .as_object()
+            .is_none_or(|o| o.get("steps").is_none() && o.get("num_inference_steps").is_none())
+            && !params.turbo
+        {
+            params.steps = extras.scheduler.default_steps();
+        }
+        if matches!(meta.output_schema, Some(OutputSchema::Single(_))) && params.num_images > 1 {
+            return Err(format!(
+                "entrypoint {:?} declares a single-image output schema and cannot return num_images={}",
+                entrypoint, params.num_images
+            ));
+        }
+        let adjustments = params.adjustments.clone();
+        Ok((SdxlAppRequest { params, extras }, adjustments, None))
+    }
+
+    fn resolve_inputs(
+        req: &mut Self::Request,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        req.extras.resolve_inputs(staged)
+    }
+
+    fn denoise_geometry(req: &Self::Request) -> Option<DenoiseGeometry> {
+        Some(
+            DenoiseGeometry::image(req.params.width, req.params.height)
+                .with_text_tokens(sdxl::SDXL_DEFAULT_TEXT_TOKENS),
+        )
+    }
+
+    fn summary_features(req: &Self::Request, meta: &PrepareMeta<'_>) -> BTreeMap<String, Value> {
+        let mut features = BTreeMap::new();
+        features.insert("width".into(), Value::from(req.params.width));
+        features.insert("height".into(), Value::from(req.params.height));
+        features.insert("steps".into(), Value::from(req.params.steps));
+        features.insert(
+            "guidance_scale".into(),
+            Value::from(req.params.guidance_scale),
+        );
+        features.insert("seed".into(), Value::from(req.params.seed));
+        features.insert("num_images".into(), Value::from(req.params.num_images));
+        features.insert("turbo".into(), Value::from(req.params.turbo));
+        features.insert("block_count".into(), Value::from(meta.block_count));
+        if let Some(ref ar) = req.params.aspect_ratio {
+            features.insert("aspect_ratio".into(), Value::from(ar.as_str()));
+        }
+        if let Some(ref mode) = meta.residency_mode {
+            features.insert("residency_mode".into(), mode.clone());
+        }
+        let resolved_hd = resolve_sdxl_hidiffusion(
+            req.params.width,
+            req.params.height,
+            req.params.steps,
+            req.params.guidance_scale,
+            &req.params.negative_prompt,
+            &req.extras,
+        );
+        features.insert(
+            "output_format".into(),
+            Value::from(req.extras.output_format.as_str()),
+        );
+        features.insert("hidiffusion".into(), Value::from(resolved_hd.applied));
+        features.insert(
+            "scheduler".into(),
+            Value::from(resolved_hd.scheduler.as_str()),
+        );
+        if resolved_hd.applied {
+            features.insert("steps".into(), Value::from(resolved_hd.steps));
+            features.insert(
+                "guidance_scale".into(),
+                Value::from(resolved_hd.guidance_scale),
+            );
+        }
+        if req.extras.init_image.is_some() {
+            features.insert("img2img".into(), Value::from(true));
+            features.insert("strength".into(), Value::from(req.extras.strength));
+        }
+        if req.extras.has_edit_target {
+            features.insert("edit_preserve".into(), Value::from(true));
+        }
+        features
+    }
+
+    fn key(bind: &AppBinding<'_>, _req: &Self::Request, ctx: &LoadCtx<'_>) -> WarmRunnerKey {
+        let mut all_checkpoints = vec![Arc::clone(&bind.primary_checkpoint)];
+        for (_, ck) in bind.active_slots() {
+            all_checkpoints.push(Arc::clone(ck));
+        }
+        let vae_sha = bind
+            .vae_checkpoint
+            .as_ref()
+            .map(|ck| ck.id().sha256.as_str())
+            .or_else(|| {
+                bind.primary_checkpoint
+                    .header()
+                    .component("vae")
+                    .is_some()
+                    .then_some(bind.primary_checkpoint.id().sha256.as_str())
+            })
+            .unwrap_or("");
+        let te1_sha = all_checkpoints
+            .iter()
+            .find(|ck| ck.header().component("text_encoder").is_some())
+            .map(|ck| ck.id().sha256.as_str());
+        let te2_sha = all_checkpoints
+            .iter()
+            .find(|ck| ck.header().component("text_encoder_2").is_some())
+            .map(|ck| ck.id().sha256.as_str());
+        build_sdxl_warm_key(
+            ctx.device,
+            ctx.vram_budget_bytes,
+            &bind.primary_checkpoint.id().sha256,
+            vae_sha,
+            te1_sha,
+            te2_sha,
+            false,
+            sdxl::options::sdxl_unet_default_quant_policy(),
+        )
+    }
+
+    fn load(bind: &AppBinding<'_>, _key: &WarmRunnerKey, ctx: &LoadCtx<'_>) -> Result<Self::Runner> {
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        {
+            use sdxl::options::sdxl_unet_default_quant_policy;
+            use sdxl::{SdxlConfig, SdxlModel, SdxlUnet};
+
+            if ctx.vram_budget_bytes < SDXL_CORESIDENT_MIN_VRAM {
+                return Ok(WarmSdxlRunner { coresident: None });
+            }
+
+            let vae_source = bind
+                .vae_checkpoint
+                .clone()
+                .or_else(|| {
+                    bind.primary_checkpoint
+                        .header()
+                        .component("vae")
+                        .is_some()
+                        .then(|| Arc::clone(&bind.primary_checkpoint))
+                })
+                .ok_or_else(|| {
+                    Error::Config(
+                        "SDXL checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models"
+                            .into(),
+                    )
+                })?;
+            let mut all_checkpoints = vec![Arc::clone(&bind.primary_checkpoint)];
+            for (_, ck) in bind.active_slots() {
+                all_checkpoints.push(Arc::clone(ck));
+            }
+            let engine = crate::server::build_gpu_engine(
+                ctx.device,
+                ctx.sidecar_path,
+                ctx.vram_cap_bytes,
+            )?;
+            let model_cfg = SdxlConfig::from_component(
+                bind.primary_checkpoint
+                    .component("unet")
+                    .map_err(|e| Error::Weights(e.to_string()))?,
+            )
+            .map_err(|e| Error::Config(e.to_string()))?;
+            let vae_cfg = VaeConfig::from_component(
+                vae_source
+                    .component("vae")
+                    .map_err(|e| Error::Weights(e.to_string()))?,
+            )
+            .unwrap_or_else(|_| VaeConfig::sdxl());
+            let prediction_type =
+                detect_sdxl_prediction_type(&bind.primary_checkpoint, &all_checkpoints);
+            if prediction_type == PredictionType::VPrediction {
+                tracing::info!(
+                    ?prediction_type,
+                    "SDXL checkpoint scheduler_config.json specifies v_prediction"
+                );
+            }
+            let prompt_encoder = try_load_sdxl_prompt_encoder(
+                Arc::clone(&engine),
+                &all_checkpoints,
+                bind.tokenizer.clone(),
+                bind.tokenizer_2.clone(),
+            )?;
+            if prompt_encoder.is_none() {
+                return Err(Error::Config(
+                    "SDXL prompt conditioning requires `text_encoder` + `text_encoder_2` weights and tokenizers; refusing silent fallback to random embeddings".into(),
+                ));
+            }
+            // Keep `WarmRunnerKey` resolution-independent so warm SDXL is reused across aspect
+            // ratios via `WarmSdxlStepCache`, and budget UNet activations for 2 MP (`1408x1408`,
+            // CFG batch 2) so quantization/spill admission stays safe without per-resolution reload.
+            let act_est =
+                SdxlModel::new(model_cfg.clone()).estimate_activation_bytes_for(1408, 1408, 2);
+            let unet_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(&bind.primary_checkpoint),
+                "unet",
+                sdxl_unet_default_quant_policy(),
+            )?
+            .with_vram_budget(engine.vram_budget_bytes(), act_est);
+            let unet = SdxlUnet::load(model_cfg.clone(), &unet_loader)?;
+            let vae_dec_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(&vae_source),
+                "vae",
+                QuantPolicy::force_bf16(),
+            )?;
+            let vae_decoder = VaeDecoder::load(vae_cfg.clone(), &vae_dec_loader)?;
+            let _ = engine.prepare_cudnn_conv2d(1, 256, 512, 512, 128, 3, 3, 1, 1, 1, 1);
+            Ok(WarmSdxlRunner {
+                coresident: Some(Box::new(WarmSdxlCoresident {
+                    engine,
+                    model_cfg,
+                    vae_cfg,
+                    prediction_type,
+                    prompt_encoder,
+                    unet,
+                    vae_decoder,
+                    vae_encoder: None,
+                    ip_encoder: None,
+                    ip_attn: None,
+                    controlnet: None,
+                    vae_decoder_primed: false,
+                    vae_encoder_primed_hw: None,
+                    vae_ctx: None,
+                    step_cache: None,
+                })),
+            })
+        }
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
+        {
+            let _ = (bind, ctx);
+            Err(Error::Unsupported(
+                "SDXL requires a CUDA or Metal build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
+    }
+
+    fn run(
+        runner: &mut Self::Runner,
+        req: Self::Request,
+        ctx: &mut RunCtx<'_>,
+    ) -> Result<AppOutputs> {
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        {
+            let bind = ctx.binding();
+            let primary_checkpoint = Arc::clone(&bind.primary_checkpoint);
+            let vae_checkpoint = bind.vae_checkpoint.clone();
+            let mut all_checkpoints = vec![Arc::clone(&bind.primary_checkpoint)];
+            for (_, ck) in bind.active_slots() {
+                all_checkpoints.push(Arc::clone(ck));
+            }
+            let fallback_tokenizer_1 = bind.tokenizer.clone();
+            let fallback_tokenizer_2 = bind.tokenizer_2.clone();
+            let policies = ctx.policies().clone();
+            let request_id = ctx.request_id().to_owned();
+            let cancel = ctx.cancel_token();
+            let (images, cancelled, peak_vram_bytes) = run_sdxl_on_warm_runner(
+                runner,
+                &request_id,
+                primary_checkpoint,
+                vae_checkpoint,
+                &all_checkpoints,
+                fallback_tokenizer_1,
+                fallback_tokenizer_2,
+                policies.device,
+                policies.vram_cap_bytes,
+                &policies.sidecar_path,
+                &req.params,
+                &req.extras,
+                false,
+                &cancel,
+                ctx.writer_mut(),
+            )?;
+            if cancelled {
+                return Ok(AppOutputs::Cancelled { peak_vram_bytes });
+            }
+            let out_w = images.first().map_or(req.params.width, |i| i.width);
+            let out_h = images.first().map_or(req.params.height, |i| i.height);
+            Ok(AppOutputs::GeneratedImages {
+                images,
+                format: req.extras.output_format,
+                prompt: req.params.prompt,
+                width: out_w,
+                height: out_h,
+                steps: req.params.steps,
+                guidance_scale: req.params.guidance_scale,
+                seed: req.params.seed,
+                peak_vram_bytes,
+            })
+        }
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
+        {
+            let _ = (runner, req, ctx);
+            Err(Error::Unsupported(
+                "SDXL requires a CUDA or Metal build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
     }
 }
 
@@ -1778,7 +2347,7 @@ fn build_controlnet_sample(
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
 #[allow(clippy::too_many_arguments)]
-fn run_sdxl_denoise_loop<W: Write>(
+fn run_sdxl_denoise_loop<W: Write + ?Sized>(
     request_id: &str,
     engine: &Engine,
     unet: &mut sdxl::SdxlUnet,
@@ -2247,22 +2816,19 @@ fn build_synthetic_sdxl_conditioning(
     }
 }
 
-/// Live CUDA GPU execution for SDXL using real [`SdxlPromptEncoder`],
-/// [`DpmSolverMultistepScheduler`] (30-step DPM++ 2M Karras), [`VaeEncoder`] (img2img), and
-/// [`VaeDecoder::decode_tiled`] + [`check_finite_rgb`], with warm runner residency caching on
-/// `LoadedConstruction` when VRAM permits co-residency.
+/// Live CUDA/Metal GPU execution for SDXL on a leased [`WarmSdxlRunner`] (`coresident = Some`
+/// for `>= 10 GiB` VRAM, or phased single-stage execution when `coresident = None`).
 #[cfg(any(feature = "cuda", feature = "metal"))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
+fn run_sdxl_on_warm_runner<W: Write + ?Sized>(
+    runner: &mut WarmSdxlRunner,
     request_id: &str,
     primary_checkpoint: Arc<Checkpoint>,
     vae_checkpoint: Option<Arc<Checkpoint>>,
     all_checkpoints: &[Arc<Checkpoint>],
     fallback_tokenizer_1: Option<Arc<Tokenizer>>,
     fallback_tokenizer_2: Option<Arc<Tokenizer>>,
-    warm_cache: &ConstructionWarmCache,
     device: i32,
-    vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
     params: &GenerationParams,
@@ -2274,9 +2840,6 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
     use sdxl::options::sdxl_unet_default_quant_policy;
     use sdxl::{SdxlConfig, SdxlModel, SdxlStepState, SdxlUnet};
     use strassen::graph::StepGraph;
-
-    // Dual CLIP + SDXL UNet + VAE fit comfortably co-resident in >= 10 GiB VRAM.
-    const SDXL_CORESIDENT_MIN_VRAM: u64 = 10 * 1024 * 1024 * 1024;
 
     let vae_source = vae_checkpoint
         .clone()
@@ -2398,117 +2961,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
     let w0 = (params.width / SDXL_LATENT_SCALE) as usize;
     let num_images = params.num_images.max(1);
 
-    if vram_budget_bytes >= SDXL_CORESIDENT_MIN_VRAM {
-        let te1_sha = all_checkpoints
-            .iter()
-            .find(|ck| ck.header().component("text_encoder").is_some())
-            .map(|ck| ck.id().sha256.as_str());
-        let te2_sha = all_checkpoints
-            .iter()
-            .find(|ck| ck.header().component("text_encoder_2").is_some())
-            .map(|ck| ck.id().sha256.as_str());
-        let quant_policy = sdxl_unet_default_quant_policy();
-        let warm_key = build_sdxl_warm_key(
-            device,
-            vram_budget_bytes,
-            &primary_checkpoint.id().sha256,
-            &vae_source.id().sha256,
-            te1_sha,
-            te2_sha,
-            allow_synthetic_conditioning,
-            quant_policy.clone(),
-        );
-        let mut lease = warm_cache.acquire_typed_lease(
-            warm_key,
-            |r| match r {
-                WarmRunner::Sdxl(b) => Ok(*b),
-                other => Err(other),
-            },
-            |u| WarmRunner::Sdxl(Box::new(u)),
-            |ev_dev| {
-                crate::server::reclaim_gpu_idle(ev_dev);
-            },
-            || -> Result<WarmSdxlRunner> {
-                let engine = crate::server::build_gpu_engine(
-                    device,
-                    sidecar_path,
-                    vram_cap_bytes,
-                )?;
-                let model_cfg = SdxlConfig::from_component(
-                    primary_checkpoint
-                        .component("unet")
-                        .map_err(|e| Error::Weights(e.to_string()))?,
-                )
-                .map_err(|e| Error::Config(e.to_string()))?;
-                let vae_cfg = VaeConfig::from_component(
-                    vae_source
-                        .component("vae")
-                        .map_err(|e| Error::Weights(e.to_string()))?,
-                )
-                .unwrap_or_else(|_| VaeConfig::sdxl());
-                let prediction_type =
-                    detect_sdxl_prediction_type(&primary_checkpoint, all_checkpoints);
-                if prediction_type == PredictionType::VPrediction {
-                    tracing::info!(
-                        ?prediction_type,
-                        "SDXL checkpoint scheduler_config.json specifies v_prediction"
-                    );
-                }
-                let prompt_encoder = try_load_sdxl_prompt_encoder(
-                    Arc::clone(&engine),
-                    all_checkpoints,
-                    fallback_tokenizer_1,
-                    fallback_tokenizer_2,
-                )?;
-                if prompt_encoder.is_none() && !allow_synthetic_conditioning {
-                    return Err(Error::Config(
-                        "SDXL prompt conditioning requires `text_encoder` + `text_encoder_2` weights and tokenizers; refusing silent fallback to random embeddings".into(),
-                    ));
-                }
-                let act_est = SdxlModel::new(model_cfg.clone()).estimate_activation_bytes_for(
-                    params.width.max(1024),
-                    params.height.max(1024),
-                    2,
-                );
-                let unet_loader = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    Arc::clone(&primary_checkpoint),
-                    "unet",
-                    quant_policy,
-                )?
-                .with_vram_budget(engine.vram_budget_bytes(), act_est);
-                let unet = SdxlUnet::load(model_cfg.clone(), &unet_loader)?;
-                let vae_dec_loader = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    Arc::clone(&vae_source),
-                    "vae",
-                    QuantPolicy::force_bf16(),
-                )?;
-                let vae_decoder = VaeDecoder::load(vae_cfg.clone(), &vae_dec_loader)?;
-                // Pre-warm cuDNN 9 NHWC Graph Conv2d scratch for the largest default VAE decoder tile
-                // (`1×256×512×512 -> 128, 3×3, pad=1, stride=1`) so first VAE decode never triggers a
-                // post-capture cuDNN scratch reallocation underneath resident UNet CUDA graphs.
-                let _ = engine.prepare_cudnn_conv2d(1, 256, 512, 512, 128, 3, 3, 1, 1, 1, 1);
-                Ok(WarmSdxlRunner {
-                    engine,
-                    model_cfg,
-                    vae_cfg,
-                    prediction_type,
-                    prompt_encoder,
-                    unet,
-                    vae_decoder,
-                    vae_encoder: None,
-                    ip_encoder: None,
-                    ip_attn: None,
-                    controlnet: None,
-                    vae_decoder_primed: false,
-                    vae_encoder_primed_hw: None,
-                    vae_ctx: None,
-                    step_cache: None,
-                })
-            },
-        )?;
-        let warm = &mut *lease;
+    if let Some(warm) = runner.coresident.as_deref_mut() {
 
         let run_res = (|| -> Result<(Vec<GeneratedImage>, bool, u64)> {
             // Phase 1: Dual-CLIP prompt conditioning on resident `SdxlPromptEncoder`.
@@ -2868,14 +3321,10 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
             Ok((images, false, peak_vram_bytes))
         })();
 
-        lease.finish_result(&run_res);
         return run_res;
     }
 
     // Constrained-VRAM fallback (< 10 GiB): drop each phase before loading the next.
-    if let Some(ev_dev) = warm_cache.clear() {
-        crate::server::reclaim_gpu_idle(ev_dev);
-    }
     let engine = crate::server::build_gpu_engine(device, sidecar_path, vram_cap_bytes)?;
     let model_cfg = SdxlConfig::from_component(
         primary_checkpoint

@@ -35,20 +35,15 @@ use tensorfs::store::{Checkpoint, ObjectFetcher, Store};
 
 use crate::anima_app::AnimaRequestExtras;
 use crate::dispatch::{ResolvedModel, resolve_model};
-use crate::face_identity_app::{
-    FaceIdentityBindings, FaceIdentityRequest, extract_face_identity_bindings,
-    write_face_identity_spool_outputs,
-};
+use crate::face_identity_app::{FaceIdentityBindings, extract_face_identity_bindings};
 use crate::fibo2_app::Fibo2RequestExtras;
-#[cfg(feature = "cuda")]
-use crate::fibo2_app::extract_fibo2_lora_slots;
+use crate::flux3_klein_app::Flux3KleinRequestExtras;
+use crate::hidream_o1_app::HiDreamO1RequestExtras;
 use crate::ideogram_4_6_app::Ideogram46RequestExtras;
 use crate::hy_nomas_app::{HyNomasRequest, write_hy_nomas_spool_outputs};
 #[cfg(feature = "cuda")]
 use crate::ideogram_4_6_app::extract_ideogram46_lora_slots;
 use crate::flux2_app::default_flux2_guidance;
-use crate::flux3_klein_app::Flux3KleinRequestExtras;
-use crate::hidream_o1_app::HiDreamO1RequestExtras;
 #[cfg(feature = "cuda")]
 use crate::hunyuan_image_3_app::extract_hunyuan_image_3_lora_slots;
 use crate::hunyuan_image_3_app::HunyuanImage3RequestExtras;
@@ -82,9 +77,8 @@ use crate::orbit_app::{OrbitRequest, is_orbit_request, write_orbit_spool_outputs
 use crate::p_h3_image_app::PH3ImageRequest;
 use crate::pre_encode::PreEncodeRequestGuard;
 use crate::quantize::{self, QuantizeRequest};
-use crate::qwen_image_2_app::{QwenImage2RequestExtras, format_qwen_image_2_effective_prompt};
+use crate::qwen_image_2_app::QwenImage2RequestExtras;
 use crate::relayvsr_app::{RelayVsrRequest, write_relayvsr_spool_outputs};
-use crate::sdxl_app::SdxlRequestExtras;
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 use crate::vram_authority::{
     AdmissionAction, AdmissionPolicy, CudnnAndGraphPool, LlmSidecarResidency, SharedFlux2VaePool,
@@ -787,18 +781,11 @@ struct PreparedCall {
     ltx25: Option<Ltx25Request>,
     kandinsky6: Option<Kandinsky6Request>,
     hy_nomas: Option<HyNomasRequest>,
-    qwen_image_2_extras: QwenImage2RequestExtras,
-    flux3_klein_extras: Flux3KleinRequestExtras,
     krea2_extras: Krea2RequestExtras,
     moss_image_extras: MossImageRequestExtras,
-    fibo2_extras: Fibo2RequestExtras,
     ideogram46_extras: Ideogram46RequestExtras,
-    anima_extras: AnimaRequestExtras,
-    hidream_o1_extras: HiDreamO1RequestExtras,
     hunyuan_image_3_extras: HunyuanImage3RequestExtras,
     relayvsr: Option<RelayVsrRequest>,
-    face_identity: Option<FaceIdentityRequest>,
-    sdxl_extras: SdxlRequestExtras,
     precomputed_hidden_states: Option<PathBuf>,
     cancelled: Arc<AtomicBool>,
 }
@@ -3756,6 +3743,10 @@ impl ExecutorSession {
         let variant = model.variant_name();
         let family = model.family();
         if let Some(ref doc) = construction_interface
+            && doc
+                .get("family")
+                .and_then(Value::as_str)
+                .is_none_or(|f| f == family.as_str())
             && let Err(detail) = self.app_registry.validate_load_manifest(family.as_str(), doc)
         {
             return refusal("load", "manifest_field_unsupported", &detail);
@@ -4073,6 +4064,7 @@ impl ExecutorSession {
         // and enforces `deny_unknown_fields` on every migrated family's typed `Request`.
         if let Some(app) = self.app_registry.get(family.as_str()) {
             let meta = PrepareMeta {
+                application: construction_app,
                 variant_name: &variant,
                 block_count,
                 residency_mode,
@@ -4160,18 +4152,11 @@ impl ExecutorSession {
                     ltx25: None,
                     kandinsky6: None,
                     hy_nomas: None,
-                    qwen_image_2_extras: QwenImage2RequestExtras::default(),
-                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
-                    fibo2_extras: Fibo2RequestExtras::default(),
                     ideogram46_extras: Ideogram46RequestExtras::default(),
-                    anima_extras: AnimaRequestExtras::default(),
-                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
-                    face_identity: None,
-                    sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
                 },
@@ -4227,18 +4212,11 @@ impl ExecutorSession {
                     ltx25: None,
                     kandinsky6: None,
                     hy_nomas: None,
-                    qwen_image_2_extras: QwenImage2RequestExtras::default(),
-                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
-                    fibo2_extras: Fibo2RequestExtras::default(),
                     ideogram46_extras: Ideogram46RequestExtras::default(),
-                    anima_extras: AnimaRequestExtras::default(),
-                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
-                    face_identity: None,
-                    sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
                 },
@@ -4299,18 +4277,11 @@ impl ExecutorSession {
                     ltx25: None,
                     kandinsky6: None,
                     hy_nomas: None,
-                    qwen_image_2_extras: QwenImage2RequestExtras::default(),
-                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
-                    fibo2_extras: Fibo2RequestExtras::default(),
                     ideogram46_extras: Ideogram46RequestExtras::default(),
-                    anima_extras: AnimaRequestExtras::default(),
-                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
-                    face_identity: None,
-                    sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
                 },
@@ -4372,18 +4343,11 @@ impl ExecutorSession {
                     ltx25: None,
                     kandinsky6: None,
                     hy_nomas: None,
-                    qwen_image_2_extras: QwenImage2RequestExtras::default(),
-                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
-                    fibo2_extras: Fibo2RequestExtras::default(),
                     ideogram46_extras: Ideogram46RequestExtras::default(),
-                    anima_extras: AnimaRequestExtras::default(),
-                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
-                    face_identity: None,
-                    sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
                 },
@@ -4445,18 +4409,11 @@ impl ExecutorSession {
                     ltx25: None,
                     kandinsky6: None,
                     hy_nomas: None,
-                    qwen_image_2_extras: QwenImage2RequestExtras::default(),
-                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
-                    fibo2_extras: Fibo2RequestExtras::default(),
                     ideogram46_extras: Ideogram46RequestExtras::default(),
-                    anima_extras: AnimaRequestExtras::default(),
-                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
-                    face_identity: None,
-                    sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
                 },
@@ -4521,18 +4478,11 @@ impl ExecutorSession {
                     ltx25: Some(ltx_req),
                     kandinsky6: None,
                     hy_nomas: None,
-                    qwen_image_2_extras: QwenImage2RequestExtras::default(),
-                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
-                    fibo2_extras: Fibo2RequestExtras::default(),
                     ideogram46_extras: Ideogram46RequestExtras::default(),
-                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
-                    anima_extras: AnimaRequestExtras::default(),
                     hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
-                    face_identity: None,
-                    sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
                 },
@@ -4599,18 +4549,11 @@ impl ExecutorSession {
                     ltx25: None,
                     kandinsky6: Some(k6_req),
                     hy_nomas: None,
-                    qwen_image_2_extras: QwenImage2RequestExtras::default(),
-                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
-                    fibo2_extras: Fibo2RequestExtras::default(),
                     ideogram46_extras: Ideogram46RequestExtras::default(),
-                    anima_extras: AnimaRequestExtras::default(),
-                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
-                    face_identity: None,
-                    sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
                 },
@@ -4670,18 +4613,11 @@ impl ExecutorSession {
                     ltx25: None,
                     kandinsky6: None,
                     hy_nomas: Some(hn_req),
-                    qwen_image_2_extras: QwenImage2RequestExtras::default(),
-                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
-                    fibo2_extras: Fibo2RequestExtras::default(),
                     ideogram46_extras: Ideogram46RequestExtras::default(),
-                    anima_extras: AnimaRequestExtras::default(),
-                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
-                    face_identity: None,
-                    sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
                 },
@@ -4733,18 +4669,11 @@ impl ExecutorSession {
                     ltx25: None,
                     kandinsky6: None,
                     hy_nomas: None,
-                    qwen_image_2_extras: QwenImage2RequestExtras::default(),
-                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
                     krea2_extras: Krea2RequestExtras::default(),
                     moss_image_extras: MossImageRequestExtras::default(),
-                    fibo2_extras: Fibo2RequestExtras::default(),
                     ideogram46_extras: Ideogram46RequestExtras::default(),
-                    anima_extras: AnimaRequestExtras::default(),
-                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: Some(rvsr_req),
-                    face_identity: None,
-                    sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
                 },
@@ -4752,101 +4681,6 @@ impl ExecutorSession {
             return make_prepare_ok(prep.request_id, features);
         }
 
-        if family == ModelFamily::FaceIdentity {
-            let face_req = match FaceIdentityRequest::from_payload(
-                &prep.payload.0,
-                &prep.entrypoint,
-                &empty_staged,
-            ) {
-                Ok(r) => r,
-                Err(detail) => return make_prepare_err(prep.request_id, detail),
-            };
-            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
-            let features = face_req.summary_features();
-            self.prepared.insert(
-                prep.request_id.clone(),
-                PreparedCall {
-                    construction: prep.construction,
-                    params: GenerationParams {
-                        prompt: String::new(),
-                        negative_prompt: String::new(),
-                        width: 0,
-                        height: 0,
-                        steps: 1,
-                        guidance_scale: 1.0,
-                        seed: 0,
-                        num_images: 1,
-                        turbo: false,
-                        aspect_ratio: None,
-                        adjustments: Vec::new(),
-                    },
-                    geometry: DenoiseGeometry::image_1024(),
-                    timesteps: Vec::new(),
-                    prompt_tokens: None,
-                    negative_tokens: None,
-                    minimax_h3: None,
-                    minimax_h3_upscale: None,
-                    orbit: None,
-                    minimax_h3_image: None,
-                    p_h3_image: None,
-                    ltx25: None,
-                    kandinsky6: None,
-                    hy_nomas: None,
-                    qwen_image_2_extras: QwenImage2RequestExtras::default(),
-                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
-                    krea2_extras: Krea2RequestExtras::default(),
-                    moss_image_extras: MossImageRequestExtras::default(),
-                    fibo2_extras: Fibo2RequestExtras::default(),
-                    ideogram46_extras: Ideogram46RequestExtras::default(),
-                    anima_extras: AnimaRequestExtras::default(),
-                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
-                    hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
-                    relayvsr: None,
-                    face_identity: Some(face_req),
-                    sdxl_extras: SdxlRequestExtras::default(),
-                    precomputed_hidden_states: None,
-                    cancelled,
-                },
-            );
-            return make_prepare_ok(prep.request_id, features);
-        }
-
-        let sdxl_extras = if family == ModelFamily::Sdxl {
-            match SdxlRequestExtras::from_payload_with_entrypoint(
-                &prep.payload.0,
-                &prep.entrypoint,
-                &empty_staged,
-            ) {
-                Ok(ex) => ex,
-                Err(detail) => return make_prepare_err(prep.request_id, detail),
-            }
-        } else {
-            SdxlRequestExtras::default()
-        };
-        let qwen_image_2_extras = if family == ModelFamily::QwenImage2 {
-            match QwenImage2RequestExtras::from_payload_with_entrypoint(
-                &prep.payload.0,
-                &prep.entrypoint,
-                &empty_staged,
-            ) {
-                Ok(ex) => ex,
-                Err(detail) => return make_prepare_err(prep.request_id, detail),
-            }
-        } else {
-            QwenImage2RequestExtras::default()
-        };
-        let flux3_klein_extras = if family == ModelFamily::Flux3Klein {
-            match Flux3KleinRequestExtras::from_payload(
-                &prep.payload.0,
-                &prep.entrypoint,
-                &empty_staged,
-            ) {
-                Ok(ex) => ex,
-                Err(detail) => return make_prepare_err(prep.request_id, detail),
-            }
-        } else {
-            Flux3KleinRequestExtras::default()
-        };
         let krea2_extras = if family == ModelFamily::Krea2 {
             match Krea2RequestExtras::from_payload(
                 &prep.payload.0,
@@ -4871,19 +4705,6 @@ impl ExecutorSession {
         } else {
             MossImageRequestExtras::default()
         };
-        let fibo2_extras = if family == ModelFamily::Fibo2 {
-            match Fibo2RequestExtras::from_payload_with_app(
-                &prep.payload.0,
-                construction_app,
-                &prep.entrypoint,
-                &empty_staged,
-            ) {
-                Ok(ex) => ex,
-                Err(detail) => return make_prepare_err(prep.request_id, detail),
-            }
-        } else {
-            Fibo2RequestExtras::default()
-        };
         let ideogram46_extras = if family == ModelFamily::Ideogram46 {
             match Ideogram46RequestExtras::from_payload(&prep.payload.0, &empty_staged) {
                 Ok(ex) => ex,
@@ -4891,30 +4712,6 @@ impl ExecutorSession {
             }
         } else {
             Ideogram46RequestExtras::default()
-        };
-        let anima_extras = if family == ModelFamily::Anima {
-            match AnimaRequestExtras::from_payload(
-                &prep.payload.0,
-                &prep.entrypoint,
-                &empty_staged,
-            ) {
-                Ok(ex) => ex,
-                Err(detail) => return make_prepare_err(prep.request_id, detail),
-            }
-        } else {
-            AnimaRequestExtras::default()
-        };
-        let hidream_o1_extras = if family == ModelFamily::HiDreamO1 {
-            match HiDreamO1RequestExtras::from_payload(
-                &prep.payload.0,
-                &prep.entrypoint,
-                &empty_staged,
-            ) {
-                Ok(ex) => ex,
-                Err(detail) => return make_prepare_err(prep.request_id, detail),
-            }
-        } else {
-            HiDreamO1RequestExtras::default()
         };
         let hunyuan_image_3_extras = if family == ModelFamily::HunyuanImage3 {
             match HunyuanImage3RequestExtras::from_payload(&prep.payload.0, &empty_staged) {
@@ -4926,41 +4723,11 @@ impl ExecutorSession {
         };
         let precomputed_hidden_states: Option<PathBuf> = None;
 
-        let mut params =
+        let params =
             match parse_generation_params(&prep.payload.0, &prep.entrypoint, family, &variant) {
                 Ok(p) => p,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
             };
-        if family == ModelFamily::Sdxl
-            && prep
-                .payload
-                .0
-                .as_object()
-                .is_none_or(|o| o.get("steps").is_none() && o.get("num_inference_steps").is_none())
-            && !params.turbo
-        {
-            params.steps = sdxl_extras.scheduler.default_steps();
-        }
-        if family == ModelFamily::Fibo2 && fibo2_extras.rmbg3_mode.is_some() {
-            let obj = prep.payload.0.as_object();
-            params.prompt = crate::fibo2_app::rmbg3_prompt_json();
-            params.turbo = true;
-            if obj.is_none_or(|o| {
-                o.get("steps").is_none_or(Value::is_null)
-                    && o.get("num_inference_steps").is_none_or(Value::is_null)
-            }) {
-                params.steps = crate::fibo2_app::RMBG3_STEPS;
-            }
-            if obj.is_none_or(|o| {
-                o.get("guidance").is_none_or(Value::is_null)
-                    && o.get("guidance_scale").is_none_or(Value::is_null)
-            }) {
-                params.guidance_scale = crate::fibo2_app::RMBG3_GUIDANCE;
-            }
-            if obj.is_none_or(|o| o.get("seed").is_none_or(Value::is_null)) {
-                params.seed = 0;
-            }
-        }
 
         if matches!(output_schema, OutputSchema::Single(_)) && params.num_images > 1 {
             return make_prepare_err(
@@ -4972,14 +4739,8 @@ impl ExecutorSession {
             );
         }
 
-        let text_tokens = match family {
-            ModelFamily::Sdxl => sdxl::SDXL_DEFAULT_TEXT_TOKENS,
-            _ => flux_2::FLUX2_MAX_TEXT_TOKENS,
-        };
-        let encode_opts = match family {
-            ModelFamily::Sdxl => EncodeOptions::clip_77(),
-            _ => EncodeOptions::flux2_512(),
-        };
+        let text_tokens = flux_2::FLUX2_MAX_TEXT_TOKENS;
+        let encode_opts = EncodeOptions::flux2_512();
         let prompt_tokens = loaded
             .tokenizer
             .as_ref()
@@ -4994,16 +4755,12 @@ impl ExecutorSession {
         };
 
         let ref_image_count: u32 = match family {
-            ModelFamily::Flux3Klein => flux3_klein_extras.references.len() as u32,
-            ModelFamily::Fibo2 => fibo2_extras.images.len() as u32,
             ModelFamily::Ideogram46 => ideogram46_extras.references.len() as u32,
             ModelFamily::Krea2 => krea2_extras.reference_images.len() as u32,
             ModelFamily::MossImage => {
                 (moss_image_extras.references.len() + moss_image_extras.controls.len()) as u32
             }
-            ModelFamily::HiDreamO1 => hidream_o1_extras.pictures.len() as u32,
             ModelFamily::HunyuanImage3 => hunyuan_image_3_extras.pictures.len() as u32,
-            ModelFamily::QwenImage2 => qwen_image_2_extras.reference_images.len() as u32,
             _ => 0,
         };
         let geometry = DenoiseGeometry::image(params.width, params.height)
@@ -5041,84 +4798,6 @@ impl ExecutorSession {
             features.insert("residency_mode".into(), mode);
         }
 
-        if family == ModelFamily::Sdxl {
-            let resolved_hd = crate::sdxl_app::resolve_sdxl_hidiffusion(
-                params.width,
-                params.height,
-                params.steps,
-                params.guidance_scale,
-                &params.negative_prompt,
-                &sdxl_extras,
-            );
-            features.insert(
-                "output_format".into(),
-                Value::from(sdxl_extras.output_format.as_str()),
-            );
-            features.insert("hidiffusion".into(), Value::from(resolved_hd.applied));
-            features.insert(
-                "scheduler".into(),
-                Value::from(resolved_hd.scheduler.as_str()),
-            );
-            if resolved_hd.applied {
-                features.insert("steps".into(), Value::from(resolved_hd.steps));
-                features.insert(
-                    "guidance_scale".into(),
-                    Value::from(resolved_hd.guidance_scale),
-                );
-            }
-            if sdxl_extras.init_image.is_some() {
-                features.insert("img2img".into(), Value::from(true));
-                features.insert("strength".into(), Value::from(sdxl_extras.strength));
-            }
-            if sdxl_extras.has_edit_target {
-                features.insert("edit_preserve".into(), Value::from(true));
-            }
-        }
-        if family == ModelFamily::QwenImage2 {
-            features.insert(
-                "output_format".into(),
-                Value::from(qwen_image_2_extras.output_format.as_str()),
-            );
-            features.insert(
-                "reference_count".into(),
-                Value::from(qwen_image_2_extras.reference_images.len()),
-            );
-            if qwen_image_2_extras.init_image.is_some() {
-                features.insert("img2img".into(), Value::from(true));
-                features.insert("strength".into(), Value::from(qwen_image_2_extras.strength));
-            }
-            if qwen_image_2_extras.has_edit_target {
-                features.insert("edit_preserve".into(), Value::from(true));
-            }
-            features.insert(
-                "prompt_upsampling".into(),
-                Value::from(qwen_image_2_extras.prompt_upsampling),
-            );
-            if qwen_image_2_extras.transparent {
-                features.insert("transparent".into(), Value::from(true));
-            }
-        }
-        if family == ModelFamily::Flux3Klein {
-            features.insert(
-                "output_format".into(),
-                Value::from(flux3_klein_extras.output_format.as_str()),
-            );
-            features.insert(
-                "reference_count".into(),
-                Value::from(flux3_klein_extras.references.len()),
-            );
-            if flux3_klein_extras.upscale {
-                features.insert("upscale".into(), Value::from(true));
-                features.insert("denoise".into(), Value::from(flux3_klein_extras.denoise));
-            }
-            if flux3_klein_extras.has_edit_target {
-                features.insert("edit_preserve".into(), Value::from(true));
-            }
-            features.insert(
-                "prompt_upsampling".into(),
-                Value::from(flux3_klein_extras.prompt_upsampling),
-            );
-        }
         if family == ModelFamily::Krea2 {
             features.insert(
                 "output_format".into(),
@@ -5154,26 +4833,6 @@ impl ExecutorSession {
                 features.insert("edit_preserve".into(), Value::from(true));
             }
         }
-        if family == ModelFamily::Fibo2 {
-            features.insert(
-                "output_format".into(),
-                Value::from(fibo2_extras.output_format.as_str()),
-            );
-            features.insert(
-                "reference_count".into(),
-                Value::from(fibo2_extras.images.len()),
-            );
-            features.insert(
-                "prompt_upsampling".into(),
-                Value::from(fibo2_extras.prompt_upsampling),
-            );
-            if fibo2_extras.has_edit_target {
-                features.insert("edit_preserve".into(), Value::from(true));
-            }
-            if let Some(rmbg_mode) = fibo2_extras.rmbg3_mode {
-                features.insert("output_mode".into(), Value::from(rmbg_mode.as_str()));
-            }
-        }
         if family == ModelFamily::Ideogram46 {
             features.insert(
                 "output_format".into(),
@@ -5186,50 +4845,6 @@ impl ExecutorSession {
             if ideogram46_extras.has_edit_target {
                 features.insert("edit_preserve".into(), Value::from(true));
             }
-        }
-        if family == ModelFamily::Anima {
-            features.insert(
-                "output_format".into(),
-                Value::from(anima_extras.output_format.as_str()),
-            );
-            features.insert(
-                "cfg_interval_start".into(),
-                Value::from(anima_extras.cfg_interval_start),
-            );
-            features.insert(
-                "cfg_interval_stop".into(),
-                Value::from(anima_extras.cfg_interval_stop),
-            );
-            if anima_extras.first_block_cache > 0.0 {
-                features.insert(
-                    "first_block_cache".into(),
-                    Value::from(anima_extras.first_block_cache),
-                );
-            }
-            if anima_extras.image.is_some() {
-                features.insert("img2img".into(), Value::from(true));
-                features.insert("strength".into(), Value::from(anima_extras.strength));
-            }
-            if anima_extras.mask_image.is_some() || anima_extras.inpaint_control.is_some() {
-                features.insert("inpaint".into(), Value::from(true));
-            }
-            if !anima_extras.loras.is_empty() {
-                features.insert("lora_count".into(), Value::from(anima_extras.loras.len()));
-            }
-        }
-        if family == ModelFamily::HiDreamO1 {
-            features.insert(
-                "output_format".into(),
-                Value::from(hidream_o1_extras.output_format.as_str()),
-            );
-            features.insert(
-                "pictures".into(),
-                Value::from(hidream_o1_extras.pictures.len()),
-            );
-            features.insert(
-                "guidance_interval".into(),
-                Value::from(hidream_o1_extras.guidance_interval),
-            );
         }
         if family == ModelFamily::HunyuanImage3 {
             features.insert(
@@ -5265,18 +4880,11 @@ impl ExecutorSession {
                 ltx25: None,
                 kandinsky6: None,
                 hy_nomas: None,
-                qwen_image_2_extras,
-                flux3_klein_extras,
                 krea2_extras,
                 moss_image_extras,
-                fibo2_extras,
                 ideogram46_extras,
-                anima_extras,
-                hidream_o1_extras,
                 hunyuan_image_3_extras,
                 relayvsr: None,
-                face_identity: None,
-                sdxl_extras,
                 precomputed_hidden_states,
                 cancelled,
             },
@@ -7487,6 +7095,7 @@ impl ExecutorSession {
                 Some(p) => (p.request, p.adjustments),
                 None => {
                     let meta = PrepareMeta {
+                        application: &construction_application,
                         variant_name: &variant_name,
                         block_count,
                         residency_mode: loaded.residency_mode_value(),
@@ -7532,6 +7141,11 @@ impl ExecutorSession {
                 .iter()
                 .map(|(k, s)| (k.as_str(), Arc::clone(&s.checkpoint)))
                 .collect();
+            let slot_store_paths: BTreeMap<&str, Option<&Path>> = loaded
+                .slots
+                .iter()
+                .map(|(k, s)| (k.as_str(), s.store_path.as_deref()))
+                .collect();
             let binding = AppBinding {
                 variant_name: &variant_name,
                 model: &loaded.model,
@@ -7539,7 +7153,17 @@ impl ExecutorSession {
                 vae_checkpoint: loaded.vae_checkpoint.clone(),
                 vae_explicit: loaded.vae_explicit,
                 slots: slots_view,
+                slot_store_paths,
                 unbound_slots,
+                tokenizer: loaded.tokenizer.clone(),
+                tokenizer_2: loaded.tokenizer_2.clone(),
+                face_identity_bindings: &loaded.face_identity_bindings,
+                upsampler_binding: loaded.upsampler_binding.as_ref(),
+                edit_upsampler_binding: loaded.edit_upsampler_binding.as_ref(),
+                expander_binding: loaded.expander_binding.as_ref(),
+                store_root: loaded.store_root.as_deref(),
+                invoke_sources: &invoke.sources,
+                invoke_store: invoke.store.as_deref(),
             };
             let load_ctx = LoadCtx {
                 device: device_ordinal,
@@ -8077,64 +7701,6 @@ impl ExecutorSession {
             ));
         }
 
-        if family == ModelFamily::FaceIdentity {
-            let mut face_req = match prepared.and_then(|p| p.face_identity) {
-                Some(r) => r,
-                None => match FaceIdentityRequest::from_payload(
-                    &json!({}),
-                    &invoke.entrypoint,
-                    &staged_inputs,
-                ) {
-                    Ok(r) => r,
-                    Err(detail) => {
-                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                        return Ok(refusal("invoke", "invalid_request", &detail));
-                    }
-                },
-            };
-            if let Err(err) = face_req.resolve_inputs(&staged_inputs) {
-                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
-            }
-            let face_res = run_face_identity_gpu_dispatch(
-                loaded,
-                &invoke,
-                &devices,
-                vram_budget_bytes,
-                vram_cap_bytes,
-                target_arch,
-                target_arch_explicit,
-                sidecar_override.as_deref(),
-                &face_req,
-                &cancel_flag,
-                writer,
-            );
-            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-            let face_out = match face_res {
-                Ok(out) => out,
-                Err(err) => {
-                    return invoke_error_to_frame(
-                        err,
-                        invoke.request_id,
-                        &variant_name,
-                        block_count,
-                        verified_peak_vram,
-                        t0,
-                    );
-                }
-            };
-            if face_out.cancelled {
-                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
-            }
-            return Ok(finalize_spool_result(
-                write_face_identity_spool_outputs(&invoke, &variant_name, &face_req, &face_out),
-                &invoke,
-                face_out.peak_vram_bytes.max(verified_peak_vram),
-                !devices.is_empty(),
-                t0,
-            ));
-        }
-
         if family == ModelFamily::RelayVsr {
             let mut rvsr_req = match prepared.and_then(|p| p.relayvsr) {
                 Some(r) => r,
@@ -8210,15 +7776,9 @@ impl ExecutorSession {
             _prompt_tokens,
             _negative_tokens,
             _geometry,
-            mut sdxl_extras,
-            mut qwen2_extras,
-            mut flux3_klein_extras,
             mut krea2_extras,
             mut moss_image_extras,
-            mut fibo2_extras,
             mut ideogram46_extras,
-            mut anima_extras,
-            mut hidream_o1_extras,
             mut hunyuan_image_3_extras,
             mut h3_image_req,
             mut ph3_image_req,
@@ -8230,15 +7790,9 @@ impl ExecutorSession {
                 p.prompt_tokens,
                 p.negative_tokens,
                 p.geometry,
-                p.sdxl_extras,
-                p.qwen_image_2_extras,
-                p.flux3_klein_extras,
                 p.krea2_extras,
                 p.moss_image_extras,
-                p.fibo2_extras,
                 p.ideogram46_extras,
-                p.anima_extras,
-                p.hidream_o1_extras,
                 p.hunyuan_image_3_extras,
                 p.minimax_h3_image,
                 p.p_h3_image,
@@ -8265,15 +7819,9 @@ impl ExecutorSession {
                         None,
                         None,
                         geom,
-                        SdxlRequestExtras::default(),
-                        QwenImage2RequestExtras::default(),
-                        Flux3KleinRequestExtras::default(),
                         Krea2RequestExtras::default(),
                         MossImageRequestExtras::default(),
-                        Fibo2RequestExtras::default(),
                         Ideogram46RequestExtras::default(),
-                        AnimaRequestExtras::default(),
-                        HiDreamO1RequestExtras::default(),
                         HunyuanImage3RequestExtras::default(),
                         Some(img_req),
                         None,
@@ -8304,15 +7852,9 @@ impl ExecutorSession {
                         None,
                         None,
                         geom,
-                        SdxlRequestExtras::default(),
-                        QwenImage2RequestExtras::default(),
-                        Flux3KleinRequestExtras::default(),
                         Krea2RequestExtras::default(),
                         MossImageRequestExtras::default(),
-                        Fibo2RequestExtras::default(),
                         Ideogram46RequestExtras::default(),
-                        AnimaRequestExtras::default(),
-                        HiDreamO1RequestExtras::default(),
                         HunyuanImage3RequestExtras::default(),
                         None,
                         Some(ph3_req),
@@ -8322,12 +7864,8 @@ impl ExecutorSession {
                     let default_params =
                         parse_generation_params(&json!({}), &invoke.entrypoint, family, &variant_name)
                             .expect("empty payload uses valid model defaults");
-                    let text_tokens = match family {
-                        ModelFamily::Sdxl => sdxl::SDXL_DEFAULT_TEXT_TOKENS,
-                        _ => flux_2::FLUX2_MAX_TEXT_TOKENS,
-                    };
                     let geom = DenoiseGeometry::image(default_params.width, default_params.height)
-                        .with_text_tokens(text_tokens);
+                        .with_text_tokens(flux_2::FLUX2_MAX_TEXT_TOKENS);
                     let ts = loaded
                         .model
                         .as_dit()
@@ -8339,15 +7877,9 @@ impl ExecutorSession {
                         None,
                         None,
                         geom,
-                        SdxlRequestExtras::default(),
-                        QwenImage2RequestExtras::default(),
-                        Flux3KleinRequestExtras::default(),
                         Krea2RequestExtras::default(),
                         MossImageRequestExtras::default(),
-                        Fibo2RequestExtras::default(),
                         Ideogram46RequestExtras::default(),
-                        AnimaRequestExtras::default(),
-                        HiDreamO1RequestExtras::default(),
                         HunyuanImage3RequestExtras::default(),
                         None,
                         None,
@@ -8358,15 +7890,9 @@ impl ExecutorSession {
         };
 
         let resolve_res = (|| -> std::result::Result<(), crate::media_io::StagedInputError> {
-            sdxl_extras.resolve_inputs(&staged_inputs)?;
-            qwen2_extras.resolve_inputs(&staged_inputs)?;
-            flux3_klein_extras.resolve_inputs(&staged_inputs)?;
             krea2_extras.resolve_inputs(&staged_inputs)?;
             moss_image_extras.resolve_inputs(&staged_inputs)?;
-            fibo2_extras.resolve_inputs(&staged_inputs)?;
             ideogram46_extras.resolve_inputs(&staged_inputs)?;
-            anima_extras.resolve_inputs(&staged_inputs)?;
-            hidream_o1_extras.resolve_inputs(&staged_inputs)?;
             hunyuan_image_3_extras.resolve_inputs(&staged_inputs)?;
             if let Some(ref mut r) = h3_image_req {
                 r.resolve_inputs(&staged_inputs)?;
@@ -8417,15 +7943,9 @@ impl ExecutorSession {
         }
 
         let image_format = match family {
-            ModelFamily::Sdxl => sdxl_extras.output_format,
-            ModelFamily::QwenImage2 => qwen2_extras.output_format,
-            ModelFamily::Flux3Klein => flux3_klein_extras.output_format,
             ModelFamily::Krea2 => krea2_extras.output_format,
             ModelFamily::MossImage => moss_image_extras.output_format,
-            ModelFamily::Fibo2 => fibo2_extras.output_format,
             ModelFamily::Ideogram46 => ideogram46_extras.output_format,
-            ModelFamily::Anima => anima_extras.output_format,
-            ModelFamily::HiDreamO1 => hidream_o1_extras.output_format,
             ModelFamily::HunyuanImage3 => hunyuan_image_3_extras.output_format,
             ModelFamily::MinimaxH3Image => h3_image_req
                 .as_ref()
@@ -8450,15 +7970,9 @@ impl ExecutorSession {
             target_arch_explicit,
             sidecar_override.as_deref(),
             &params,
-            &sdxl_extras,
-            &qwen2_extras,
-            &flux3_klein_extras,
             &krea2_extras,
             &moss_image_extras,
-            &fibo2_extras,
             &ideogram46_extras,
-            &anima_extras,
-            &hidream_o1_extras,
             &hunyuan_image_3_extras,
             h3_image_req.as_ref(),
             ph3_image_req.as_ref(),
@@ -8666,23 +8180,6 @@ fn build_opportunistic_pre_encode_query(
         return None;
     }
     match loaded.family() {
-        ModelFamily::QwenImage2 => {
-            if !prep.qwen_image_2_extras.reference_images.is_empty()
-                || prep.qwen_image_2_extras.prompt_upsampling
-            {
-                return None;
-            }
-            let effective_prompt = format_qwen_image_2_effective_prompt(
-                &prep.params.prompt,
-                &prep.qwen_image_2_extras,
-            );
-            Some(LlmHiddenStateQuery::qwen_image_2(
-                &effective_prompt,
-                Vec::new(),
-                prep.qwen_image_2_extras.drop_idx,
-                None,
-            ))
-        }
         ModelFamily::MinimaxH3Image => {
             let req = prep.minimax_h3_image.as_ref()?;
             if req.prompt_upsampling || !req.references.is_empty() {
@@ -8721,15 +8218,6 @@ fn build_opportunistic_pre_encode_query(
             Some(LlmHiddenStateQuery::ideogram_4_6(
                 &prep.params.prompt,
                 has_references,
-                None,
-            ))
-        }
-        ModelFamily::Flux3Klein => {
-            if prep.flux3_klein_extras.prompt_upsampling {
-                return None;
-            }
-            Some(LlmHiddenStateQuery::flux3_klein_qwen3_vl(
-                &prep.params.prompt,
                 None,
             ))
         }
@@ -10703,78 +10191,9 @@ fn run_relayvsr_gpu_dispatch<W: Write>(
     .map_err(map_strassen_invoke_err)
 }
 
-#[cfg(not(feature = "cuda"))]
-#[allow(clippy::too_many_arguments)]
-fn run_face_identity_gpu_dispatch<W: Write>(
-    loaded: &LoadedConstruction,
-    _invoke: &executor_api::Invoke,
-    _devices: &str,
-    _vram_budget_bytes: u64,
-    _vram_cap_bytes: Option<u64>,
-    _target_arch: SmArch,
-    _target_arch_explicit: bool,
-    _sidecar_override: Option<&Path>,
-    _req: &FaceIdentityRequest,
-    _cancel_flag: &AtomicBool,
-    _writer: &mut W,
-) -> std::result::Result<crate::face_identity_app::FaceIdentityOutput, InvokeError> {
-    #[cfg(feature = "metal")]
-    {
-        Err(unsupported_on_metal_err(loaded.family()))
-    }
-    #[cfg(not(feature = "metal"))]
-    Err(InvokeError::CudaUnavailable(format!(
-        "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {}",
-        loaded.variant_name(),
-    )))
-}
-
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn run_face_identity_gpu_dispatch<W: Write>(
-    loaded: &LoadedConstruction,
-    invoke: &executor_api::Invoke,
-    devices: &str,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    target_arch: SmArch,
-    target_arch_explicit: bool,
-    sidecar_override: Option<&Path>,
-    req: &FaceIdentityRequest,
-    cancel_flag: &AtomicBool,
-    writer: &mut W,
-) -> std::result::Result<crate::face_identity_app::FaceIdentityOutput, InvokeError> {
-    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
-        loaded,
-        devices,
-        target_arch,
-        target_arch_explicit,
-        sidecar_override,
-    )?;
-    let ResolvedModel::FaceIdentity { .. } = &loaded.model else {
-        return Err(InvokeError::ExecutionFailed(
-            "expected ResolvedModel::FaceIdentity".into(),
-        ));
-    };
-    crate::face_identity_app::run_face_identity_real_gpu_pipeline(
-        &invoke.request_id,
-        req,
-        &loaded.primary_checkpoint.id().sha256,
-        &loaded.face_identity_bindings,
-        &loaded.warm_runner,
-        device_ordinal,
-        vram_budget_bytes,
-        vram_cap_bytes,
-        &sidecar_path,
-        cancel_flag,
-        writer,
-    )
-    .map_err(map_strassen_invoke_err)
-}
-
 /// Emit a stage-only `Event::Progress` (`Kind::Progress`) frame with no step count or fraction,
 /// used to surface GPU weight loading, prompt encoding, and reference encoding sub-stages cleanly.
-pub fn send_stage_frame<W: Write>(
+pub fn send_stage_frame<W: Write + ?Sized>(
     writer: &mut W,
     request_id: &str,
     stage: &str,
@@ -10835,15 +10254,9 @@ fn run_gpu_pipeline<W: Write + Send>(
     _target_arch_explicit: bool,
     _sidecar_override: Option<&Path>,
     _params: &GenerationParams,
-    _sdxl_extras: &SdxlRequestExtras,
-    _qwen2_extras: &QwenImage2RequestExtras,
-    _flux3_klein_extras: &Flux3KleinRequestExtras,
     _krea2_extras: &Krea2RequestExtras,
     _moss_image_extras: &MossImageRequestExtras,
-    _fibo2_extras: &Fibo2RequestExtras,
     _ideogram46_extras: &Ideogram46RequestExtras,
-    _anima_extras: &AnimaRequestExtras,
-    _hidream_o1_extras: &HiDreamO1RequestExtras,
     _hunyuan_image_3_extras: &HunyuanImage3RequestExtras,
     _h3_image_req: Option<&MinimaxH3ImageRequest>,
     _ph3_image_req: Option<&PH3ImageRequest>,
@@ -10864,73 +10277,30 @@ fn run_gpu_pipeline<W: Write + Send>(
 #[allow(clippy::too_many_arguments)]
 fn run_gpu_pipeline<W: Write + Send>(
     loaded: &mut LoadedConstruction,
-    shared_flux2_vae: &SharedFlux2VaeCache,
-    invoke: &executor_api::Invoke,
+    _shared_flux2_vae: &SharedFlux2VaeCache,
+    _invoke: &executor_api::Invoke,
     _devices: &str,
     _target_devices: &[i32],
     _ulysses_runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
+    _vram_budget_bytes: u64,
+    _vram_cap_bytes: Option<u64>,
     _target_arch: SmArch,
     _target_arch_explicit: bool,
-    sidecar_override: Option<&Path>,
-    params: &GenerationParams,
-    sdxl_extras: &SdxlRequestExtras,
-    _qwen2_extras: &QwenImage2RequestExtras,
-    _flux3_klein_extras: &Flux3KleinRequestExtras,
+    _sidecar_override: Option<&Path>,
+    _params: &GenerationParams,
     _krea2_extras: &Krea2RequestExtras,
     _moss_image_extras: &MossImageRequestExtras,
-    _fibo2_extras: &Fibo2RequestExtras,
     _ideogram46_extras: &Ideogram46RequestExtras,
-    _anima_extras: &AnimaRequestExtras,
-    _hidream_o1_extras: &HiDreamO1RequestExtras,
     _hunyuan_image_3_extras: &HunyuanImage3RequestExtras,
     _h3_image_req: Option<&MinimaxH3ImageRequest>,
     _ph3_image_req: Option<&PH3ImageRequest>,
-    llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&SharedLlmClientCache>,
-    precomputed_override: Option<&Path>,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
+    _llm_cfg: &LlmClientConfig,
+    _llm_cache: Option<&SharedLlmClientCache>,
+    _precomputed_override: Option<&Path>,
+    _cancel_flag: Arc<AtomicBool>,
+    _writer: &mut W,
 ) -> std::result::Result<ExecutionOutcome, InvokeError> {
-    let variant_name = loaded.variant_name();
-    match loaded.family() {
-        ModelFamily::Sdxl => {
-            let (device_ordinal, metallib_path) = probe_metal_runtime_ready(sidecar_override);
-            let mut all_checkpoints = vec![Arc::clone(&loaded.primary_checkpoint)];
-            for (slot_name, slot) in &loaded.slots {
-                if !is_slot_unbound(invoke, slot_name) {
-                    all_checkpoints.push(Arc::clone(&slot.checkpoint));
-                }
-            }
-            let (images, cancelled, peak_vram_bytes) = crate::sdxl_app::run_sdxl_real_gpu_pipeline(
-                &invoke.request_id,
-                Arc::clone(&loaded.primary_checkpoint),
-                loaded.vae_checkpoint.clone(),
-                &all_checkpoints,
-                loaded.tokenizer.clone(),
-                loaded.tokenizer_2.clone(),
-                &loaded.warm_runner,
-                device_ordinal,
-                vram_budget_bytes,
-                vram_cap_bytes,
-                &metallib_path,
-                params,
-                sdxl_extras,
-                false,
-                &cancel_flag,
-                writer,
-            )
-            .map_err(map_strassen_invoke_err)?;
-            Ok(ExecutionOutcome {
-                images,
-                rewritten_prompt: None,
-                cancelled,
-                peak_vram_bytes,
-            })
-        }
-        other => Err(unsupported_on_metal_err(other)),
-    }
+    Err(unsupported_on_metal_err(loaded.family()))
 }
 
 /// Resolve the optional `MiniMax-H3-Image-PE` (`expander`) slot only when
@@ -11012,104 +10382,6 @@ fn resolve_minimax_h3_image_expander(
         Err(err) => {
             tracing::warn!(
                 "minimax-h3-image on_demand expander open failed ({err}); rendering prompt as written"
-            );
-        }
-    }
-    None
-}
-
-/// Resolve the optional FLUX.3 Klein official prompt upsampler (`flux-3-image-klein-pup`) slot
-/// only when `prompt_upsampling` is explicitly enabled so cold `prompt_upsampling = false` runs
-/// never trigger on-demand model downloads.
-#[cfg(feature = "cuda")]
-fn resolve_flux3_klein_expander(
-    loaded: &LoadedConstruction,
-    invoke: &executor_api::Invoke,
-    prompt_upsampling: bool,
-) -> Option<crate::flux3_klein_app::Flux3KleinExpanderSlot> {
-    if !prompt_upsampling {
-        return None;
-    }
-    if let Some((snap, store, comp, ck)) = loaded.expander_binding.as_ref().filter(|_| {
-        !loaded
-            .slots
-            .keys()
-            .any(|k| slot_leaf_name(k) == "expander" && is_slot_unbound(invoke, k))
-    }) {
-        let comp_name = ck
-            .header()
-            .component("model")
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| comp.clone());
-        match crate::flux3_klein_app::Flux3KleinExpanderSlot::from_checkpoint(
-            snap.clone(),
-            store.clone(),
-            comp_name,
-            ck,
-        ) {
-            Ok(slot) => return Some(slot),
-            Err(err) => {
-                tracing::warn!(
-                    "flux.3-klein expander asset load failed ({err}); rendering prompt as written"
-                );
-                return None;
-            }
-        }
-    }
-    if let Some((snap, store, comp)) = loaded.upsampler_binding.as_ref().filter(|_| {
-        !loaded
-            .slots
-            .keys()
-            .any(|k| slot_leaf_name(k) == "upsampler" && is_slot_unbound(invoke, k))
-    }) {
-        return Some(crate::flux3_klein_app::Flux3KleinExpanderSlot {
-            snapshot: snap.clone(),
-            store: store.clone(),
-            component: comp.clone(),
-            estimated_weight_bytes: 0,
-            system_prompts: flux_3_klein::Flux3PupSystemPrompts::canonical(),
-        });
-    }
-    match open_invoke_source_checkpoints(invoke, &loaded.slots, loaded.store_root.as_deref()) {
-        Ok(source_slots) => {
-            for (param, ck) in source_slots {
-                let leaf = slot_leaf_name(&param);
-                if leaf != "expander" && leaf != "upsampler" {
-                    continue;
-                }
-                let Some(manifest) = invoke.sources.get(&param) else {
-                    continue;
-                };
-                let Some(comp) = ck
-                    .header()
-                    .component("model")
-                    .or_else(|| ck.header().components().first())
-                else {
-                    continue;
-                };
-                let store = invoke
-                    .store
-                    .clone()
-                    .or_else(|| loaded.slots.values().find_map(|s| s.store_path.clone()))
-                    .or_else(|| loaded.store_root.clone());
-                match crate::flux3_klein_app::Flux3KleinExpanderSlot::from_checkpoint(
-                    PathBuf::from(manifest.trim()),
-                    store,
-                    comp.name.clone(),
-                    &ck,
-                ) {
-                    Ok(slot) => return Some(slot),
-                    Err(err) => {
-                        tracing::warn!(
-                            "flux.3-klein on_demand expander asset load failed ({err}); rendering prompt as written"
-                        );
-                    }
-                }
-            }
-        }
-        Err(err) => {
-            tracing::warn!(
-                "flux.3-klein on_demand expander open failed ({err}); rendering prompt as written"
             );
         }
     }
@@ -11302,15 +10574,9 @@ fn run_gpu_pipeline<W: Write + Send>(
     target_arch_explicit: bool,
     sidecar_override: Option<&Path>,
     params: &GenerationParams,
-    sdxl_extras: &SdxlRequestExtras,
-    qwen2_extras: &QwenImage2RequestExtras,
-    flux3_klein_extras: &Flux3KleinRequestExtras,
     krea2_extras: &Krea2RequestExtras,
     moss_image_extras: &MossImageRequestExtras,
-    fibo2_extras: &Fibo2RequestExtras,
     ideogram46_extras: &Ideogram46RequestExtras,
-    anima_extras: &AnimaRequestExtras,
-    hidream_o1_extras: &HiDreamO1RequestExtras,
     hunyuan_image_3_extras: &HunyuanImage3RequestExtras,
     h3_image_req: Option<&MinimaxH3ImageRequest>,
     ph3_image_req: Option<&PH3ImageRequest>,
@@ -11330,183 +10596,6 @@ fn run_gpu_pipeline<W: Write + Send>(
     )?;
 
     match loaded.family() {
-        ModelFamily::Sdxl => {
-            let mut all_checkpoints = vec![Arc::clone(&loaded.primary_checkpoint)];
-            for (slot_name, slot) in &loaded.slots {
-                if !is_slot_unbound(invoke, slot_name) {
-                    all_checkpoints.push(Arc::clone(&slot.checkpoint));
-                }
-            }
-            let (images, cancelled, peak_vram_bytes) = crate::sdxl_app::run_sdxl_real_gpu_pipeline(
-                &invoke.request_id,
-                Arc::clone(&loaded.primary_checkpoint),
-                loaded.vae_checkpoint.clone(),
-                &all_checkpoints,
-                loaded.tokenizer.clone(),
-                loaded.tokenizer_2.clone(),
-                &loaded.warm_runner,
-                device_ordinal,
-                vram_budget_bytes,
-                vram_cap_bytes,
-                &sidecar_path,
-                params,
-                sdxl_extras,
-                false,
-                &cancel_flag,
-                writer,
-            )
-            .map_err(map_strassen_invoke_err)?;
-            Ok(ExecutionOutcome {
-                images,
-                rewritten_prompt: None,
-                cancelled,
-                peak_vram_bytes,
-            })
-        }
-        ModelFamily::QwenImage2 => {
-            let (active_dit, active_vae) =
-                select_active_dit_and_vae(loaded, invoke, params.turbo);
-            let adapter_slots = crate::qwen_image_2_app::extract_qwen_image_2_adapter_slots(
-                &active_dit,
-                loaded
-                    .slots
-                    .iter()
-                    .filter(|(k, _)| {
-                        !is_slot_unbound(invoke, k)
-                            && (params.turbo || slot_leaf_name(k) != "turbo_lora")
-                    })
-                    .map(|(k, s)| (k.as_str(), &s.checkpoint)),
-            );
-            let mut expander_slots = crate::qwen_image_2_app::QwenImage2ExpanderSlots::default();
-            if qwen2_extras.prompt_upsampling && !qwen2_extras.upscale {
-                let wanted_leaf = if qwen2_extras.reference_images.is_empty() {
-                    "expander_t2i"
-                } else {
-                    "expander_i2i"
-                };
-                let mut resolved_expander: Option<crate::qwen_image_2_app::QwenImage2ExpanderSlot> =
-                    loaded
-                        .slots
-                        .iter()
-                        .find(|(k, _)| {
-                            slot_leaf_name(k) == wanted_leaf && !is_slot_unbound(invoke, k)
-                        })
-                        .and_then(|(_, s)| {
-                            let comp = s
-                                .checkpoint
-                                .header()
-                                .component("model")
-                                .or_else(|| s.checkpoint.header().components().first())?;
-                            let snap =
-                                PathBuf::from(format!("sha256:{}", s.checkpoint.id().sha256));
-                            let store = s.store_path.clone().or_else(|| loaded.store_root.clone());
-                            match crate::qwen_image_2_app::QwenImage2ExpanderSlot::from_checkpoint(
-                                snap,
-                                store,
-                                comp.name.clone(),
-                                &s.checkpoint,
-                            ) {
-                                Ok(slot) => Some(slot),
-                                Err(err) => {
-                                    tracing::warn!(
-                                        slot = wanted_leaf,
-                                        "qwen-image-2 expander asset load failed ({err}); rendering prompt as written"
-                                    );
-                                    None
-                                }
-                            }
-                        });
-                if resolved_expander.is_none() {
-                    match open_invoke_source_checkpoints(
-                        invoke,
-                        &loaded.slots,
-                        loaded.store_root.as_deref(),
-                    ) {
-                        Ok(source_slots) => {
-                            for (param, ck) in source_slots {
-                                if slot_leaf_name(&param) != wanted_leaf {
-                                    continue;
-                                }
-                                let Some(manifest) = invoke.sources.get(&param) else {
-                                    continue;
-                                };
-                                let Some(comp) = ck
-                                    .header()
-                                    .component("model")
-                                    .or_else(|| ck.header().components().first())
-                                else {
-                                    continue;
-                                };
-                                let store = invoke
-                                    .store
-                                    .clone()
-                                    .or_else(|| {
-                                        loaded
-                                            .slots
-                                            .values()
-                                            .find_map(|s| s.store_path.clone())
-                                    })
-                                    .or_else(|| loaded.store_root.clone());
-                                match crate::qwen_image_2_app::QwenImage2ExpanderSlot::from_checkpoint(
-                                    PathBuf::from(manifest.trim()),
-                                    store,
-                                    comp.name.clone(),
-                                    &ck,
-                                ) {
-                                    Ok(slot) => {
-                                        resolved_expander = Some(slot);
-                                        break;
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            slot = wanted_leaf,
-                                            "qwen-image-2 on_demand expander asset load failed ({err}); rendering prompt as written"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                slot = wanted_leaf,
-                                "qwen-image-2 on_demand expander open failed ({err}); rendering prompt as written"
-                            );
-                        }
-                    }
-                }
-                if wanted_leaf == "expander_i2i" {
-                    expander_slots.i2i = resolved_expander;
-                } else {
-                    expander_slots.t2i = resolved_expander;
-                }
-            }
-            let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
-                crate::qwen_image_2_app::run_qwen_image_2_real_gpu_pipeline(
-                    &invoke.request_id,
-                    active_dit,
-                    active_vae,
-                    &adapter_slots,
-                    &loaded.warm_runner,
-                    device_ordinal,
-                    vram_budget_bytes,
-                    vram_cap_bytes,
-                    &sidecar_path,
-                    params,
-                    qwen2_extras,
-                    llm_cfg,
-                    &expander_slots,
-                    llm_cache,
-                    cancel_flag,
-                    writer,
-                )
-                .map_err(map_strassen_invoke_err)?;
-            Ok(ExecutionOutcome {
-                images,
-                rewritten_prompt,
-                cancelled,
-                peak_vram_bytes,
-            })
-        }
         ModelFamily::MinimaxH3Image => {
             let owned_req;
             let req_ref = match h3_image_req {
@@ -11609,53 +10698,6 @@ fn run_gpu_pipeline<W: Write + Send>(
                     vram_budget_bytes,
                     vram_cap_bytes,
                     &sidecar_path,
-                    llm_cfg,
-                    active_expander.as_ref(),
-                    llm_cache,
-                    cancel_flag,
-                    writer,
-                )
-                .map_err(map_strassen_invoke_err)?;
-            Ok(ExecutionOutcome {
-                images,
-                rewritten_prompt,
-                cancelled,
-                peak_vram_bytes,
-            })
-        }
-        ModelFamily::Flux3Klein => {
-            let (active_dit, active_vae) =
-                select_active_dit_and_vae(loaded, invoke, params.turbo);
-            let lora_slots = crate::lora_slots::extract_transformer_lora_slots(
-                &active_dit,
-                loaded
-                    .slots
-                    .iter()
-                    .filter(|(k, _)| {
-                        !is_slot_unbound(invoke, k)
-                            && !matches!(slot_leaf_name(k), "full" | "model")
-                    })
-                    .map(|(k, s)| (k.as_str(), &s.checkpoint)),
-            );
-            let active_expander = resolve_flux3_klein_expander(
-                loaded,
-                invoke,
-                flux3_klein_extras.prompt_upsampling,
-            );
-            let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
-                crate::flux3_klein_app::run_flux3_klein_real_gpu_pipeline(
-                    &invoke.request_id,
-                    active_dit,
-                    active_vae,
-                    &lora_slots,
-                    &loaded.warm_runner,
-                    shared_flux2_vae,
-                    device_ordinal,
-                    vram_budget_bytes,
-                    vram_cap_bytes,
-                    &sidecar_path,
-                    params,
-                    flux3_klein_extras,
                     llm_cfg,
                     active_expander.as_ref(),
                     llm_cache,
@@ -11797,64 +10839,6 @@ fn run_gpu_pipeline<W: Write + Send>(
                 peak_vram_bytes,
             })
         }
-        ModelFamily::Fibo2 => {
-            // Canvas box `image` binds both `image.models.full` (`!request.turbo`) and
-            // `image.models.model` (`request.turbo`) as on-demand DiT slots; pick the bound
-            // active checkpoint and never open unbound sibling slots.
-            let (active_dit, active_vae) =
-                select_active_dit_and_vae(loaded, invoke, params.turbo);
-            let lora_slots = extract_fibo2_lora_slots(
-                &active_dit,
-                loaded
-                    .slots
-                    .iter()
-                    .filter(|(k, _)| {
-                        !is_slot_unbound(invoke, k)
-                            && !matches!(slot_leaf_name(k), "full" | "model")
-                    })
-                    .map(|(k, v)| (k.as_str(), &v.checkpoint)),
-            );
-            let active_upsampler = loaded.upsampler_binding.as_ref().filter(|_| {
-                !loaded
-                    .slots
-                    .keys()
-                    .any(|k| slot_leaf_name(k) == "upsampler" && is_slot_unbound(invoke, k))
-            });
-            let active_edit_upsampler = loaded.edit_upsampler_binding.as_ref().filter(|_| {
-                !loaded
-                    .slots
-                    .keys()
-                    .any(|k| slot_leaf_name(k) == "edit_upsampler" && is_slot_unbound(invoke, k))
-            });
-            let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
-                crate::fibo2_app::run_fibo2_real_gpu_pipeline(
-                    &invoke.request_id,
-                    active_dit,
-                    active_vae,
-                    &lora_slots,
-                    &loaded.warm_runner,
-                    shared_flux2_vae,
-                    device_ordinal,
-                    vram_budget_bytes,
-                    vram_cap_bytes,
-                    &sidecar_path,
-                    params,
-                    fibo2_extras,
-                    llm_cfg,
-                    active_upsampler,
-                    active_edit_upsampler,
-                    llm_cache,
-                    cancel_flag,
-                    writer,
-                )
-                .map_err(map_strassen_invoke_err)?;
-            Ok(ExecutionOutcome {
-                images,
-                rewritten_prompt,
-                cancelled,
-                peak_vram_bytes,
-            })
-        }
         ModelFamily::Ideogram46 => {
             let (active_dit, active_vae) =
                 select_active_dit_and_vae(loaded, invoke, params.turbo);
@@ -11895,78 +10879,6 @@ fn run_gpu_pipeline<W: Write + Send>(
             Ok(ExecutionOutcome {
                 images,
                 rewritten_prompt,
-                cancelled,
-                peak_vram_bytes,
-            })
-        }
-        ModelFamily::Anima => {
-            let conditioner_checkpoint = loaded
-                .slots
-                .values()
-                .find(|s| {
-                    s.checkpoint
-                        .header()
-                        .component(anima::ANIMA_CONDITIONER_COMPONENT)
-                        .is_some()
-                })
-                .map(|s| Arc::clone(&s.checkpoint));
-            let lora_sources = crate::anima_app::extract_anima_lora_sources(
-                &loaded.primary_checkpoint,
-                loaded
-                    .slots
-                    .iter()
-                    .map(|(k, s)| (k.as_str(), &s.checkpoint)),
-                &anima_extras.loras,
-            )
-            .map_err(map_strassen_invoke_err)?;
-            let (images, cancelled, peak_vram_bytes) =
-                crate::anima_app::run_anima_real_gpu_pipeline(
-                    &invoke.request_id,
-                    Arc::clone(&loaded.primary_checkpoint),
-                    loaded.vae_checkpoint.clone(),
-                    conditioner_checkpoint,
-                    loaded.tokenizer_2.as_ref(),
-                    &lora_sources,
-                    &loaded.warm_runner,
-                    device_ordinal,
-                    vram_budget_bytes,
-                    vram_cap_bytes,
-                    &sidecar_path,
-                    params,
-                    anima_extras,
-                    llm_cfg,
-                    llm_cache,
-                    cancel_flag,
-                    writer,
-                )
-                .map_err(map_strassen_invoke_err)?;
-            Ok(ExecutionOutcome {
-                images,
-                rewritten_prompt: None,
-                cancelled,
-                peak_vram_bytes,
-            })
-        }
-        ModelFamily::HiDreamO1 => {
-            let (images, cancelled, peak_vram_bytes) =
-                crate::hidream_o1_app::run_hidream_o1_real_gpu_pipeline(
-                    &invoke.request_id,
-                    Arc::clone(&loaded.primary_checkpoint),
-                    loaded.tokenizer.as_ref(),
-                    &loaded.warm_runner,
-                    device_ordinal,
-                    vram_budget_bytes,
-                    vram_cap_bytes,
-                    &sidecar_path,
-                    params,
-                    hidream_o1_extras,
-                    cancel_flag,
-                    writer,
-                )
-                .map_err(map_strassen_invoke_err)?;
-            Ok(ExecutionOutcome {
-                images,
-                rewritten_prompt: None,
                 cancelled,
                 peak_vram_bytes,
             })
@@ -12535,7 +11447,7 @@ fn probe_model_app_device(
     }
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
     {
-        if loaded.family() == ModelFamily::Flux2 {
+        if matches!(loaded.family(), ModelFamily::Flux2 | ModelFamily::Sdxl) {
             Ok(probe_metal_runtime_ready(sidecar_override))
         } else {
             Err(unsupported_on_metal_err(loaded.family()))
@@ -12606,6 +11518,66 @@ fn write_model_app_spool_outputs(
             doc.insert("width".into(), json!(width));
             doc.insert("height".into(), json!(height));
             doc.insert("has_alpha".into(), json!(has_alpha));
+            for (k, v) in extra_doc_fields {
+                doc.insert(k.clone(), v.clone());
+            }
+            let doc_bytes = serde_json::to_vec(&Value::Object(doc))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            write_spool_file_checked(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
+            let result_ref = ResultRef {
+                digest: format!("sha256:{}", hex_digest(&doc_bytes)),
+                length: doc_bytes.len() as u64,
+            };
+            Ok((result_ref, outputs))
+        }
+        AppOutputs::ImageCollection {
+            images,
+            media_type,
+            extra_doc_fields,
+            ..
+        } => {
+            validate_spool_dir(&invoke.spool)?;
+            let mut total_bytes = 0u64;
+            let mut outputs = Vec::with_capacity(images.len());
+            let mut asset_objects = Vec::with_capacity(images.len());
+            for (idx, item) in images.iter().enumerate() {
+                let size_bytes = item.bytes.len() as u64;
+                total_bytes = total_bytes.saturating_add(size_bytes);
+                if invoke.max_output_bytes > 0 && total_bytes > invoke.max_output_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Output image bytes ({total_bytes}) exceed the maximum allowed size ({} bytes).",
+                            invoke.max_output_bytes
+                        ),
+                    ));
+                }
+                let asset_ref = format!("attempt:{}/image/{idx}", invoke.request_id);
+                write_spool_file_checked(&invoke.spool.join(format!("image-{idx}")), &item.bytes)?;
+                let digest = format!("sha256:{}", hex_digest(&item.bytes));
+                outputs.push(Output {
+                    output_id: format!("images[{idx}]"),
+                    asset_ref: asset_ref.clone(),
+                    kind: "image".into(),
+                    media_type: (*media_type).into(),
+                    size_bytes: Some(size_bytes),
+                });
+                let mut item_doc = serde_json::Map::new();
+                item_doc.insert("asset_ref".into(), json!(asset_ref));
+                item_doc.insert("kind".into(), json!("image"));
+                item_doc.insert("media_type".into(), json!(media_type));
+                item_doc.insert("width".into(), json!(item.width));
+                item_doc.insert("height".into(), json!(item.height));
+                item_doc.insert("digest".into(), json!(digest));
+                item_doc.insert("length".into(), json!(size_bytes));
+                for (k, v) in &item.extra_fields {
+                    item_doc.insert(k.clone(), v.clone());
+                }
+                asset_objects.push(Value::Object(item_doc));
+            }
+            let mut doc = serde_json::Map::new();
+            doc.insert("images".into(), Value::Array(asset_objects));
+            doc.insert("model".into(), json!(variant_name));
             for (k, v) in extra_doc_fields {
                 doc.insert(k.clone(), v.clone());
             }
@@ -13695,6 +12667,94 @@ fn invoke_source_stores(
         push_store(root);
     }
     candidate_stores
+}
+
+/// Open per-invoke `weights: true` checkpoints from an [`AppBinding`] (shared by migrated
+/// [`ModelApp`] prompt expanders such as `flux3-klein` and `qwen-image-2`).
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+pub(crate) fn open_invoke_source_checkpoints_from_binding(
+    bind: &AppBinding<'_>,
+) -> Result<Vec<(String, Arc<Checkpoint>)>> {
+    if bind.invoke_sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut candidate_stores: Vec<PathBuf> = Vec::new();
+    let mut push_store = |p: &Path| {
+        if !p.as_os_str().is_empty()
+            && p.is_dir()
+            && p.join("format").is_file()
+            && !candidate_stores.iter().any(|existing| existing == p)
+        {
+            candidate_stores.push(p.to_path_buf());
+        }
+    };
+    for p in bind.slot_store_paths.values().copied().flatten() {
+        push_store(p);
+    }
+    if let Some(inv_store) = bind.invoke_store {
+        push_store(inv_store);
+    }
+    if let Some(root) = bind.store_root {
+        push_store(root);
+    }
+    let mut opened = Vec::new();
+    for (param, manifest) in bind.invoke_sources {
+        let trimmed = manifest.trim();
+        if trimmed.is_empty()
+            || bind.is_slot_unbound(param)
+            || bind.slots.iter().any(|(k, _)| *k == param.as_str())
+            || bind
+                .active_slots()
+                .any(|(k, _)| slot_leaf_name(k) == slot_leaf_name(param))
+        {
+            continue;
+        }
+        if Path::new(trimmed).exists() {
+            let ck = Checkpoint::folder(Path::new(trimmed), None).map_err(|e| {
+                Error::Weights(format!(
+                    "invoke source slot {param:?}: failed to open local checkpoint {trimmed:?}: {e}"
+                ))
+            })?;
+            opened.push((param.clone(), Arc::new(ck)));
+            continue;
+        }
+        if candidate_stores.is_empty() {
+            return Err(Error::Weights(format!(
+                "invoke source slot {param:?} ({trimmed:?}): no TensorFS store path available to open checkpoint"
+            )));
+        }
+        let mut last_err: Option<Error> = None;
+        let mut found: Option<Checkpoint> = None;
+        for store_path in &candidate_stores {
+            let binding = executor_api::Binding {
+                store: store_path.to_string_lossy().into_owned(),
+                snapshot: trimmed.to_owned(),
+                model: param.clone(),
+                model_parameter_name: param.clone(),
+                ..executor_api::Binding::default()
+            };
+            match open_binding_checkpoint(&binding, param, bind.store_root) {
+                Ok(ck) => {
+                    found = Some(ck);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        match found {
+            Some(ck) => opened.push((param.clone(), Arc::new(ck))),
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    Error::Weights(format!(
+                        "invoke source slot {param:?} ({trimmed:?}): failed to open checkpoint"
+                    ))
+                }));
+            }
+        }
+    }
+    Ok(opened)
 }
 
 /// Open any bound per-invoke `weights: true` (`Weights[M]`) checkpoints delivered in

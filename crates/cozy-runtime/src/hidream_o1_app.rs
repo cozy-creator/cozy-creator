@@ -9,9 +9,11 @@
 //! - Unified [`ConstructionWarmCache`] (`WarmHiDreamO1Runner`), `Map(Level::Ram)` host-RAM
 //!   residency, and `release_gpu_ephemera`.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -21,25 +23,32 @@ use hidream_o1::{
     HIDREAM_O1_FULL_STEPS, HIDREAM_O1_MAX_PICTURES, HiDreamO1GenerateParams, HiDreamO1Pipeline,
     NormalizedBox, PlacedReference, t2i_default_size,
 };
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use strassen::adapter::QuantPolicy;
+use strassen::engine::Engine;
 use crate::dispatch::ModelFamily;
 use strassen::internal::tokenizer::Tokenizer;
-use strassen::{Error, Result};
+use strassen::{DenoiseGeometry, Error, Result};
 use strassen_media::image::RgbImage;
 use tensorfs::store::Checkpoint;
 
+use crate::llm_client::LlmHiddenStateQuery;
 use crate::media_io::{
     ImageFormat, ImageInputSource, StagedInputError, StagedInputs, encode_rgb_with_format,
     parse_reference_role_field, record_edit_reference_index,
 };
-use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
+use crate::model_app::{
+    AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
+    Runner, strip_unconsumed_host_fields,
+};
+use crate::server::{
+    GeneratedImage, GenerationParams, OutputSchema, parse_generation_params, send_progress_frame,
+};
 use crate::warm_cache::WarmRunnerKey;
-#[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
 #[cfg(feature = "cuda")]
-use strassen::engine::{Engine, EngineConfig};
+use strassen::engine::EngineConfig;
 
 /// One picture input parsed from a HiDream-O1 request payload (`PlacedPicture`).
 #[derive(Debug, Clone)]
@@ -578,7 +587,7 @@ pub(crate) fn build_hidream_o1_warm_key(
 /// Shared HiDream-O1 execution helper used by both live CUDA GPU runners and CPU unit tests.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn execute_hidream_o1_with_pipeline<W: Write + Send>(
+pub(crate) fn execute_hidream_o1_with_pipeline<W: Write + Send + ?Sized>(
     request_id: &str,
     pipeline: &mut HiDreamO1Pipeline,
     params: &GenerationParams,
@@ -675,91 +684,367 @@ pub(crate) fn execute_hidream_o1_with_pipeline<W: Write + Send>(
 ///
 /// Field declaration order is safety-critical: `pipeline` drops BEFORE `engine`.
 #[cfg(feature = "cuda")]
-pub(crate) struct WarmHiDreamO1Runner {
+pub struct WarmHiDreamO1Runner {
     pipeline: HiDreamO1Pipeline,
     engine: Arc<Engine>,
 }
 
-#[cfg(feature = "cuda")]
-impl WarmHiDreamO1Runner {
-    pub(crate) fn release_gpu_ephemera(&mut self) {
-        self.engine.release_ephemeral_buffers();
-        self.engine.reclaim_own_vmm_weights();
+#[cfg(not(feature = "cuda"))]
+pub struct WarmHiDreamO1Runner {
+    _unused: (),
+}
+
+impl Runner for WarmHiDreamO1Runner {
+    fn engines(&self) -> Vec<Arc<Engine>> {
+        #[cfg(feature = "cuda")]
+        {
+            vec![Arc::clone(&self.engine)]
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            Vec::new()
+        }
     }
 
-    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
-        vec![Arc::clone(&self.engine)]
+    fn supports_host_ram_demotion(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.engines().iter().any(|e| e.use_vmm_streaming())
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    fn release_ephemera(&mut self) {
+        #[cfg(feature = "cuda")]
+        {
+            self.engine.release_ephemeral_buffers();
+            self.engine.reclaim_own_vmm_weights();
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
     }
 }
 
-/// Live CUDA GPU execution for `ModelFamily::HiDreamO1` backed by unified [`ConstructionWarmCache`].
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_hidream_o1_real_gpu_pipeline<W: Write + Send>(
-    request_id: &str,
-    checkpoint: Arc<Checkpoint>,
-    cached_tokenizer: Option<&Arc<Tokenizer>>,
-    warm_cache: &ConstructionWarmCache,
-    device: i32,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    sidecar_path: &Path,
-    params: &GenerationParams,
-    extras: &HiDreamO1RequestExtras,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, bool, u64)> {
-    let quant_policy = QuantPolicy::auto();
-    let warm_key = build_hidream_o1_warm_key(
-        device,
-        vram_budget_bytes,
-        &checkpoint.id().sha256,
-        quant_policy.clone(),
-    );
+/// Strict serde wire schema for `hidream-o1` (`#[serde(deny_unknown_fields)]`, `cr-362`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct HiDreamO1WireRequest {
+    #[serde(default)]
+    prompt: Option<Value>,
+    #[serde(default)]
+    instructions: Option<Value>,
+    #[serde(default)]
+    negative_prompt: Option<Value>,
+    #[serde(default)]
+    pictures: Option<Value>,
+    #[serde(default)]
+    images: Option<Value>,
+    #[serde(default)]
+    references: Option<Value>,
+    #[serde(default)]
+    image: Option<Value>,
+    #[serde(default)]
+    aspect_ratio: Option<Value>,
+    #[serde(default)]
+    megapixels: Option<Value>,
+    #[serde(default)]
+    width: Option<Value>,
+    #[serde(default)]
+    height: Option<Value>,
+    #[serde(default)]
+    seed: Option<Value>,
+    #[serde(default)]
+    steps: Option<Value>,
+    #[serde(default)]
+    num_inference_steps: Option<Value>,
+    #[serde(default)]
+    guidance: Option<Value>,
+    #[serde(default)]
+    guidance_scale: Option<Value>,
+    #[serde(default)]
+    turbo: Option<Value>,
+    #[serde(default)]
+    guidance_interval: Option<Value>,
+    #[serde(default)]
+    num_images: Option<Value>,
+    #[serde(default)]
+    batch_size: Option<Value>,
+    #[serde(default)]
+    output_format: Option<Value>,
+    #[serde(default)]
+    profile: Option<Value>,
+    #[serde(default)]
+    attention_backend: Option<Value>,
+    #[serde(default)]
+    attention_kernel: Option<Value>,
+    #[serde(default)]
+    lora_mode: Option<Value>,
+    #[serde(default)]
+    edit_frame: Option<Value>,
+    #[serde(default)]
+    face_identity: Option<Value>,
+}
 
-    let mut lease = warm_cache.acquire_typed_lease(
-        warm_key,
-        |r| match r {
-            WarmRunner::HiDreamO1(b) => Ok(*b),
-            other => Err(other),
-        },
-        |u| WarmRunner::HiDreamO1(Box::new(u)),
-        |ev_dev| {
-            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-        },
-        || -> Result<WarmHiDreamO1Runner> {
-            let tokenizer = load_hidream_o1_tokenizer(
-                &checkpoint,
-                cached_tokenizer,
-            )?;
+/// Strongly-typed `hidream-o1` request parsed and validated by [`HiDreamO1App`].
+#[derive(Debug, Clone)]
+pub struct HiDreamO1AppRequest {
+    pub params: GenerationParams,
+    pub extras: HiDreamO1RequestExtras,
+}
+
+impl<'de> Deserialize<'de> for HiDreamO1AppRequest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let normalized = if raw.is_null() { json!({}) } else { raw };
+        let sanitized = strip_unconsumed_host_fields(&normalized, &[]);
+        let _wire: HiDreamO1WireRequest = serde_json::from_value(sanitized.clone())
+            .map_err(serde::de::Error::custom)?;
+        let extras =
+            HiDreamO1RequestExtras::from_payload(&sanitized, "generate", &StagedInputs::empty())
+                .map_err(serde::de::Error::custom)?;
+        let params = parse_generation_params(
+            &sanitized,
+            "generate",
+            ModelFamily::HiDreamO1,
+            "hidream-o1",
+        )
+        .map_err(serde::de::Error::custom)?;
+        Ok(Self { params, extras })
+    }
+}
+
+/// `ModelApp` implementation for `hidream-o1` (`cr-362`).
+pub struct HiDreamO1App;
+
+const HIDREAM_O1_COMMON_FIELDS: &[&str] = &[
+    "prompt",
+    "instructions",
+    "negative_prompt",
+    "pictures",
+    "images",
+    "references",
+    "image",
+    "aspect_ratio",
+    "megapixels",
+    "width",
+    "height",
+    "seed",
+    "steps",
+    "num_inference_steps",
+    "guidance",
+    "guidance_scale",
+    "turbo",
+    "guidance_interval",
+    "num_images",
+    "batch_size",
+    "output_format",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
+];
+
+const HIDREAM_O1_ENTRYPOINTS: &[EntrypointSchema] = &[
+    EntrypointSchema {
+        name: "generate",
+        aliases: &["", "image", "edit", "ref"],
+        fields: HIDREAM_O1_COMMON_FIELDS,
+    },
+    EntrypointSchema {
+        name: "generate_turbo",
+        aliases: &[],
+        fields: HIDREAM_O1_COMMON_FIELDS,
+    },
+];
+
+impl ModelApp for HiDreamO1App {
+    const FAMILY: &'static str = "hidream-o1";
+    type Request = HiDreamO1AppRequest;
+    type Runner = WarmHiDreamO1Runner;
+
+    fn info() -> AppInfo {
+        AppInfo {
+            family: Self::FAMILY,
+            entrypoints: HIDREAM_O1_ENTRYPOINTS,
+            supports_host_ram_demotion: true,
+            parallel_degrees: &[1],
+            latent_space: None,
+        }
+    }
+
+    fn parse_request(
+        entrypoint: &str,
+        payload: &Value,
+        staged: &StagedInputs,
+        meta: &PrepareMeta<'_>,
+    ) -> std::result::Result<(Self::Request, Vec<Value>, Option<LlmHiddenStateQuery>), String> {
+        let normalized = if payload.is_null() {
+            json!({})
+        } else {
+            payload.clone()
+        };
+        let _wire: HiDreamO1WireRequest = serde_json::from_value(normalized.clone())
+            .map_err(|e| format!("invalid hidream-o1 request: {e}"))?;
+        let extras = HiDreamO1RequestExtras::from_payload(&normalized, entrypoint, staged)?;
+        let params = parse_generation_params(
+            &normalized,
+            entrypoint,
+            ModelFamily::HiDreamO1,
+            meta.variant_name,
+        )?;
+        if matches!(meta.output_schema, Some(OutputSchema::Single(_))) && params.num_images > 1 {
+            return Err(format!(
+                "entrypoint {:?} declares a single-image output schema and cannot return num_images={}",
+                entrypoint, params.num_images
+            ));
+        }
+        let adjustments = params.adjustments.clone();
+        Ok((HiDreamO1AppRequest { params, extras }, adjustments, None))
+    }
+
+    fn resolve_inputs(
+        req: &mut Self::Request,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        req.extras.resolve_inputs(staged)
+    }
+
+    fn denoise_geometry(req: &Self::Request) -> Option<DenoiseGeometry> {
+        Some(
+            DenoiseGeometry::image(req.params.width, req.params.height)
+                .with_text_tokens(flux_2::FLUX2_MAX_TEXT_TOKENS)
+                .with_reference_tokens(crate::server::estimate_reference_tokens(
+                    req.params.width,
+                    req.params.height,
+                    req.extras.pictures.len() as u32,
+                )),
+        )
+    }
+
+    fn summary_features(req: &Self::Request, meta: &PrepareMeta<'_>) -> BTreeMap<String, Value> {
+        let mut features = BTreeMap::new();
+        features.insert("width".into(), Value::from(req.params.width));
+        features.insert("height".into(), Value::from(req.params.height));
+        features.insert("steps".into(), Value::from(req.params.steps));
+        features.insert(
+            "guidance_scale".into(),
+            Value::from(req.params.guidance_scale),
+        );
+        features.insert("seed".into(), Value::from(req.params.seed));
+        features.insert("num_images".into(), Value::from(req.params.num_images));
+        features.insert("turbo".into(), Value::from(req.params.turbo));
+        features.insert("block_count".into(), Value::from(meta.block_count));
+        if let Some(ref ar) = req.params.aspect_ratio {
+            features.insert("aspect_ratio".into(), Value::from(ar.as_str()));
+        }
+        if let Some(ref mode) = meta.residency_mode {
+            features.insert("residency_mode".into(), mode.clone());
+        }
+        features.insert(
+            "output_format".into(),
+            Value::from(req.extras.output_format.as_str()),
+        );
+        features.insert("pictures".into(), Value::from(req.extras.pictures.len()));
+        features.insert(
+            "guidance_interval".into(),
+            Value::from(req.extras.guidance_interval),
+        );
+        features
+    }
+
+    fn key(bind: &AppBinding<'_>, _req: &Self::Request, ctx: &LoadCtx<'_>) -> WarmRunnerKey {
+        build_hidream_o1_warm_key(
+            ctx.device,
+            ctx.vram_budget_bytes,
+            &bind.primary_checkpoint.id().sha256,
+            QuantPolicy::auto(),
+        )
+    }
+
+    fn load(bind: &AppBinding<'_>, _key: &WarmRunnerKey, ctx: &LoadCtx<'_>) -> Result<Self::Runner> {
+        #[cfg(feature = "cuda")]
+        {
+            let tokenizer =
+                load_hidream_o1_tokenizer(&bind.primary_checkpoint, bind.tokenizer.as_ref())?;
             let engine = Engine::cuda(
                 EngineConfig::new()
-                    .with_device(device)
-                    .with_sidecar_path(sidecar_path)
-                    .with_optional_vram_budget_bytes(vram_cap_bytes),
+                    .with_device(ctx.device)
+                    .with_sidecar_path(ctx.sidecar_path)
+                    .with_optional_vram_budget_bytes(ctx.vram_cap_bytes),
             )?;
             let pipeline = HiDreamO1Pipeline::from_checkpoint_live(
                 Arc::clone(&engine),
-                Arc::clone(&checkpoint),
+                Arc::clone(&bind.primary_checkpoint),
                 tokenizer,
-                quant_policy,
+                QuantPolicy::auto(),
                 true,
             )?;
             Ok(WarmHiDreamO1Runner { pipeline, engine })
-        },
-    )?;
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (bind, ctx);
+            Err(Error::Unsupported(
+                "HiDream-O1 requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
+    }
 
-    let res = execute_hidream_o1_with_pipeline(
-        request_id,
-        &mut lease.pipeline,
-        params,
-        extras,
-        cancel_flag,
-        writer,
-    );
-    let peak_vram_bytes = lease.engine.mem_info().map_or(0, |(used, _)| used);
-    lease.finish_result(&res);
-    res.map(|(images, cancelled, _)| (images, cancelled, peak_vram_bytes))
+    fn run(
+        runner: &mut Self::Runner,
+        req: Self::Request,
+        ctx: &mut RunCtx<'_>,
+    ) -> Result<AppOutputs> {
+        #[cfg(feature = "cuda")]
+        {
+            let request_id = ctx.request_id().to_owned();
+            let cancel = ctx.cancel_token();
+            let (images, cancelled, _) = execute_hidream_o1_with_pipeline(
+                &request_id,
+                &mut runner.pipeline,
+                &req.params,
+                &req.extras,
+                cancel,
+                ctx.writer_mut(),
+            )?;
+            let peak_vram_bytes = runner.engine.mem_info().map_or(0, |(used, _)| used);
+            if cancelled {
+                return Ok(AppOutputs::Cancelled { peak_vram_bytes });
+            }
+            let out_w = images.first().map_or(req.params.width, |i| i.width);
+            let out_h = images.first().map_or(req.params.height, |i| i.height);
+            Ok(AppOutputs::GeneratedImages {
+                images,
+                format: req.extras.output_format,
+                prompt: req.params.prompt,
+                width: out_w,
+                height: out_h,
+                steps: req.params.steps,
+                guidance_scale: req.params.guidance_scale,
+                seed: req.params.seed,
+                peak_vram_bytes,
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (runner, req, ctx);
+            Err(Error::Unsupported(
+                "HiDream-O1 requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
+    }
 }
 
 #[cfg(test)]

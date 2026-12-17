@@ -14,10 +14,9 @@
 //!   text-image noise gate `t <= 0.9`, multi-ref editing, pure-Rust 20px `text_render` glyph
 //!   strips) + shared `AutoencoderKLFlux2` (`Flux2Vae`) + PNG / lossless WebP output encoding.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::io::Write;
-#[cfg(feature = "cuda")]
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,12 +32,15 @@ use fibo_2::{
     draw_text_image, extract_text_render_strings, fibo2_hires_base_size,
     prepare_edit_prompt, prepare_t2i_prompt,
 };
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use strassen::adapter::QuantPolicy;
 use crate::dispatch::ModelFamily;
+use strassen::adapter::LoraSet;
 #[cfg(feature = "cuda")]
-use strassen::adapter::{LoraSet, parse_lora_key};
-use strassen::{Error, Result};
+use strassen::adapter::parse_lora_key;
+use strassen::engine::Engine;
+use strassen::{DenoiseGeometry, Error, Result};
 use strassen_media::image::RgbImage;
 #[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
@@ -47,26 +49,31 @@ use crate::edit_frame::{
     EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
 };
 use crate::llm_client::{
-    SharedLlmClientCache, LlmClientConfig, LlmRgbImage, resolve_fibo2_bundles_cached,
-    resolve_fibo2_upsampler_caption,
+    LlmClientConfig, LlmHiddenStateQuery, LlmRgbImage, SharedLlmClientCache,
+    resolve_fibo2_bundles_cached, resolve_fibo2_upsampler_caption,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, ReferenceRole, StagedInputError, StagedInputs,
     encode_rgba_with_format, maybe_preserve_edit_rgba8_masked, parse_reference_role_field,
     record_edit_reference_index,
 };
-use crate::sdxl_app::deterministic_gaussian_f32;
-use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
-use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
-#[cfg(feature = "cuda")]
-use crate::warm_cache::{
-    ConstructionWarmCache, SharedFlux2VaeCache, SharedFlux2VaeEntry, SharedVaeKey, WarmRunner,
+use crate::model_app::{
+    AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
+    Runner, strip_unconsumed_host_fields,
 };
+use crate::sdxl_app::deterministic_gaussian_f32;
+use crate::server::{
+    GeneratedImage, GenerationParams, OutputSchema, parse_generation_params, send_progress_frame,
+    send_stage_frame,
+};
+use crate::warm_cache::{SharedVaeKey, WarmAdapterKey, WarmRunnerKey};
+#[cfg(feature = "cuda")]
+use crate::warm_cache::SharedFlux2VaeEntry;
 
 #[cfg(feature = "cuda")]
 use fibo_2::{BriaFibo2Transformer2DModel, Fibo2Config, Flux2Vae};
 #[cfg(feature = "cuda")]
-use strassen::engine::{Engine, EngineConfig};
+use strassen::engine::EngineConfig;
 #[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
 
@@ -684,7 +691,7 @@ fn resolve_caption(
 /// Returns `(images, rewritten_prompt, cancelled, peak_vram_bytes)`.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
+pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
     request_id: &str,
     pipeline: &mut Fibo2Pipeline,
     params: &GenerationParams,
@@ -1134,196 +1141,602 @@ pub(crate) fn release_fibo2_gpu_ephemera(
 /// Field declaration order is safety-critical: `pipeline` (which owns the cached `StepGraph`,
 /// persistent FP32 latents/staging buffers, and `StepCtx`) drops BEFORE `engine`.
 #[cfg(feature = "cuda")]
-pub(crate) struct WarmFibo2Runner {
+pub struct WarmFibo2Runner {
     pipeline: Fibo2Pipeline,
     active_adapters: Vec<WarmAdapterKey>,
     engine: Arc<Engine>,
 }
 
-#[cfg(feature = "cuda")]
-impl WarmFibo2Runner {
-    pub(crate) fn release_gpu_ephemera(&mut self) {
-        let _ = release_fibo2_gpu_ephemera(&mut self.pipeline, &self.engine);
+#[cfg(not(feature = "cuda"))]
+pub struct WarmFibo2Runner {
+    _unused: (),
+}
+
+impl Runner for WarmFibo2Runner {
+    fn engines(&self) -> Vec<Arc<Engine>> {
+        #[cfg(feature = "cuda")]
+        {
+            let mut out = vec![Arc::clone(&self.engine)];
+            if let Some(vae_engine) = self.pipeline.vae_engine() {
+                out.push(Arc::clone(vae_engine));
+            }
+            out
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            Vec::new()
+        }
     }
 
-    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
-        let mut out = vec![Arc::clone(&self.engine)];
-        if let Some(vae_engine) = self.pipeline.vae_engine() {
-            out.push(Arc::clone(vae_engine));
+    fn supports_host_ram_demotion(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.engines().iter().any(|e| e.use_vmm_streaming())
         }
-        out
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    fn set_loras(&mut self, set: Option<Arc<LoraSet>>) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            self.pipeline.set_loras(set);
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = set;
+        }
+        Ok(())
+    }
+
+    fn release_ephemera(&mut self) {
+        #[cfg(feature = "cuda")]
+        {
+            let _ = release_fibo2_gpu_ephemera(&mut self.pipeline, &self.engine);
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
     }
 }
 
-/// Live CUDA GPU execution for `ModelFamily::Fibo2` backed by unified [`ConstructionWarmCache`].
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
-    request_id: &str,
-    dit_checkpoint: Arc<Checkpoint>,
-    vae_checkpoint: Option<Arc<Checkpoint>>,
-    lora_slots: &[Fibo2LoraSlot],
-    warm_cache: &ConstructionWarmCache,
-    shared_flux2_vae: &SharedFlux2VaeCache,
-    device: i32,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    sidecar_path: &Path,
-    params: &GenerationParams,
-    extras: &Fibo2RequestExtras,
-    llm_cfg: &LlmClientConfig,
-    upsampler_binding: Option<&UpsamplerSlotBinding>,
-    edit_upsampler_binding: Option<&UpsamplerSlotBinding>,
-    llm_cache: Option<&SharedLlmClientCache>,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
-    let vae_source = vae_checkpoint
-        .or_else(|| {
-            dit_checkpoint
-                .header()
-                .component("vae")
-                .is_some()
-                .then(|| Arc::clone(&dit_checkpoint))
-        })
-        .ok_or_else(|| {
-            Error::Config(
-                "Fibo 2.0 checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models"
-                    .into(),
-            )
-        })?;
+/// Strict serde wire schema for `fibo-2` (`#[serde(deny_unknown_fields)]`, `cr-362`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct Fibo2WireRequest {
+    #[serde(default)]
+    prompt: Option<Value>,
+    #[serde(default)]
+    instructions: Option<Value>,
+    #[serde(default)]
+    negative_prompt: Option<Value>,
+    #[serde(default)]
+    aspect_ratio: Option<Value>,
+    #[serde(default)]
+    megapixels: Option<Value>,
+    #[serde(default)]
+    width: Option<Value>,
+    #[serde(default)]
+    height: Option<Value>,
+    #[serde(default)]
+    seed: Option<Value>,
+    #[serde(default)]
+    steps: Option<Value>,
+    #[serde(default)]
+    num_inference_steps: Option<Value>,
+    #[serde(default)]
+    guidance: Option<Value>,
+    #[serde(default)]
+    guidance_scale: Option<Value>,
+    #[serde(default)]
+    turbo: Option<Value>,
+    #[serde(default)]
+    num_images: Option<Value>,
+    #[serde(default)]
+    batch_size: Option<Value>,
+    #[serde(default)]
+    prompt_upsampling: Option<Value>,
+    #[serde(default)]
+    render_text_images: Option<Value>,
+    #[serde(default)]
+    edit_frame: Option<Value>,
+    #[serde(default)]
+    mask: Option<Value>,
+    #[serde(default)]
+    mask_image: Option<Value>,
+    #[serde(default)]
+    image: Option<Value>,
+    #[serde(default)]
+    images: Option<Value>,
+    #[serde(default)]
+    references: Option<Value>,
+    #[serde(default)]
+    pictures: Option<Value>,
+    #[serde(default)]
+    output_format: Option<Value>,
+    #[serde(default)]
+    profile: Option<Value>,
+    #[serde(default)]
+    attention_backend: Option<Value>,
+    #[serde(default)]
+    attention_kernel: Option<Value>,
+    #[serde(default)]
+    lora_mode: Option<Value>,
+    #[serde(default)]
+    face_identity: Option<Value>,
+}
 
-    let quant_policy = QuantPolicy::auto();
-    let vae_key = SharedVaeKey::from_flux2_vae_checkpoint(device, &vae_source);
-    let vae_warm_tag = vae_key.warm_key_tag();
-    let lora_digests: Vec<(String, String)> = lora_slots
-        .iter()
-        .map(|s| (s.slot_name.clone(), s.sha256.clone()))
-        .collect();
-    let requested_adapters = fibo2_adapter_keys(&lora_digests);
-    let warm_key = build_fibo2_warm_key(
-        device,
-        vram_budget_bytes,
-        &dit_checkpoint.id().sha256,
-        &vae_warm_tag,
-        &lora_digests,
-        quant_policy.clone(),
-    );
+/// Strict serde wire schema for `rmbg-3` (`remove_background`, `family = "fibo-2"`, `cr-362`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct Rmbg3WireRequest {
+    #[serde(default)]
+    image: Option<Value>,
+    #[serde(default)]
+    picture: Option<Value>,
+    #[serde(default)]
+    input: Option<Value>,
+    #[serde(default)]
+    output_mode: Option<Value>,
+    #[serde(default)]
+    mode: Option<Value>,
+    #[serde(default)]
+    output_format: Option<Value>,
+    #[serde(default)]
+    seed: Option<Value>,
+}
 
-    let get_or_load_shared_vae = || -> Result<SharedFlux2VaeEntry> {
-        let (shared_vae, vae_hit) = shared_flux2_vae.get_or_try_insert_with(
-            vae_key.clone(),
-            || -> Result<SharedFlux2VaeEntry> {
-                let vae_engine = Engine::cuda(
-                    EngineConfig::new()
-                        .with_device(device)
-                        .with_sidecar_path(sidecar_path),
-                )?;
-                let vae =
-                    Flux2Vae::from_checkpoint(Arc::clone(&vae_engine), Arc::clone(&vae_source))?;
-                Ok(SharedFlux2VaeEntry {
-                    vae: Arc::new(vae),
-                    engine: vae_engine,
-                })
-            },
-        )?;
-        if vae_hit {
-            tracing::info!(
-                vae_weights_fp = %vae_key.weights_fingerprint,
-                vae_config_fp = %vae_key.config_fingerprint,
-                "Fibo 2.0 reused shared Flux2Vae by weight+config fingerprint (0s reload)"
-            );
+/// Strongly-typed `fibo-2` (and `rmbg-3`) request parsed and validated by [`Fibo2App`].
+#[derive(Debug, Clone)]
+pub struct Fibo2AppRequest {
+    pub params: GenerationParams,
+    pub extras: Fibo2RequestExtras,
+}
+
+impl<'de> Deserialize<'de> for Fibo2AppRequest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let normalized = if raw.is_null() { json!({}) } else { raw };
+        let sanitized = strip_unconsumed_host_fields(&normalized, &["edit_frame"]);
+        let _wire: Fibo2WireRequest = serde_json::from_value(sanitized.clone())
+            .map_err(serde::de::Error::custom)?;
+        let extras = Fibo2RequestExtras::from_payload_with_app(
+            &sanitized,
+            "",
+            "generate",
+            &StagedInputs::empty(),
+        )
+        .map_err(serde::de::Error::custom)?;
+        let params = parse_generation_params(
+            &sanitized,
+            "generate",
+            ModelFamily::Fibo2,
+            "fibo-2-dev",
+        )
+        .map_err(serde::de::Error::custom)?;
+        Ok(Self { params, extras })
+    }
+}
+
+/// `ModelApp` implementation for `fibo-2` (Bria Fibo 2.0 Dev/Turbo & RMBG 3.0, `cr-362`).
+pub struct Fibo2App;
+
+const FIBO2_COMMON_FIELDS: &[&str] = &[
+    "prompt",
+    "instructions",
+    "negative_prompt",
+    "aspect_ratio",
+    "megapixels",
+    "width",
+    "height",
+    "seed",
+    "steps",
+    "num_inference_steps",
+    "guidance",
+    "guidance_scale",
+    "turbo",
+    "num_images",
+    "batch_size",
+    "prompt_upsampling",
+    "render_text_images",
+    "edit_frame",
+    "mask",
+    "mask_image",
+    "image",
+    "images",
+    "references",
+    "pictures",
+    "output_format",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
+];
+
+const RMBG3_FIELDS: &[&str] = &[
+    "image",
+    "picture",
+    "input",
+    "output_mode",
+    "mode",
+    "output_format",
+    "seed",
+];
+
+const FIBO2_ENTRYPOINTS: &[EntrypointSchema] = &[
+    EntrypointSchema {
+        name: "generate",
+        aliases: &[""],
+        fields: FIBO2_COMMON_FIELDS,
+    },
+    EntrypointSchema {
+        name: "generate_turbo",
+        aliases: &[],
+        fields: FIBO2_COMMON_FIELDS,
+    },
+    EntrypointSchema {
+        name: "image",
+        aliases: &[],
+        fields: FIBO2_COMMON_FIELDS,
+    },
+    EntrypointSchema {
+        name: "remove_background",
+        aliases: &[],
+        fields: RMBG3_FIELDS,
+    },
+];
+
+impl ModelApp for Fibo2App {
+    const FAMILY: &'static str = "fibo-2";
+    type Request = Fibo2AppRequest;
+    type Runner = WarmFibo2Runner;
+
+    fn info() -> AppInfo {
+        AppInfo {
+            family: Self::FAMILY,
+            entrypoints: FIBO2_ENTRYPOINTS,
+            supports_host_ram_demotion: true,
+            parallel_degrees: &[1],
+            latent_space: None,
         }
-        Ok(shared_vae)
-    };
+    }
 
-    let mut lease = warm_cache.acquire_typed_lease(
-        warm_key,
-        |r| match r {
-            WarmRunner::Fibo2(b) => Ok(*b),
-            other => Err(other),
-        },
-        |u| WarmRunner::Fibo2(Box::new(u)),
-        |ev_dev| {
-            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-        },
-        || -> Result<WarmFibo2Runner> {
-            let _ = send_stage_frame(writer, request_id, &format!("loading transformer on GPU {device}"));
+    fn parse_request(
+        entrypoint: &str,
+        payload: &Value,
+        staged: &StagedInputs,
+        meta: &PrepareMeta<'_>,
+    ) -> std::result::Result<(Self::Request, Vec<Value>, Option<LlmHiddenStateQuery>), String> {
+        let normalized = if payload.is_null() {
+            json!({})
+        } else {
+            payload.clone()
+        };
+        if is_rmbg3_request(meta.application, entrypoint) {
+            let sanitized = strip_unconsumed_host_fields(&normalized, &[]);
+            let _wire: Rmbg3WireRequest = serde_json::from_value(sanitized)
+                .map_err(|e| format!("invalid rmbg-3 request: {e}"))?;
+        } else {
+            let _wire: Fibo2WireRequest = serde_json::from_value(normalized.clone())
+                .map_err(|e| format!("invalid fibo-2 request: {e}"))?;
+        }
+        let extras = Fibo2RequestExtras::from_payload_with_app(
+            &normalized,
+            meta.application,
+            entrypoint,
+            staged,
+        )?;
+        let mut params = parse_generation_params(
+            &normalized,
+            entrypoint,
+            ModelFamily::Fibo2,
+            meta.variant_name,
+        )?;
+        if extras.rmbg3_mode.is_some() {
+            let obj = normalized.as_object();
+            params.prompt = rmbg3_prompt_json();
+            params.turbo = true;
+            if obj.is_none_or(|o| {
+                o.get("steps").is_none_or(Value::is_null)
+                    && o.get("num_inference_steps").is_none_or(Value::is_null)
+            }) {
+                params.steps = RMBG3_STEPS;
+            }
+            if obj.is_none_or(|o| {
+                o.get("guidance").is_none_or(Value::is_null)
+                    && o.get("guidance_scale").is_none_or(Value::is_null)
+            }) {
+                params.guidance_scale = RMBG3_GUIDANCE;
+            }
+            if obj.is_none_or(|o| o.get("seed").is_none_or(Value::is_null)) {
+                params.seed = 0;
+            }
+        }
+        if matches!(meta.output_schema, Some(OutputSchema::Single(_))) && params.num_images > 1 {
+            return Err(format!(
+                "entrypoint {:?} declares a single-image output schema and cannot return num_images={}",
+                entrypoint, params.num_images
+            ));
+        }
+        let adjustments = params.adjustments.clone();
+        Ok((Fibo2AppRequest { params, extras }, adjustments, None))
+    }
+
+    fn resolve_inputs(
+        req: &mut Self::Request,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        req.extras.resolve_inputs(staged)
+    }
+
+    fn denoise_geometry(req: &Self::Request) -> Option<DenoiseGeometry> {
+        Some(
+            DenoiseGeometry::image(req.params.width, req.params.height)
+                .with_text_tokens(flux_2::FLUX2_MAX_TEXT_TOKENS)
+                .with_reference_tokens(crate::server::estimate_reference_tokens(
+                    req.params.width,
+                    req.params.height,
+                    req.extras.images.len() as u32,
+                )),
+        )
+    }
+
+    fn summary_features(req: &Self::Request, meta: &PrepareMeta<'_>) -> BTreeMap<String, Value> {
+        let mut features = BTreeMap::new();
+        features.insert("width".into(), Value::from(req.params.width));
+        features.insert("height".into(), Value::from(req.params.height));
+        features.insert("steps".into(), Value::from(req.params.steps));
+        features.insert(
+            "guidance_scale".into(),
+            Value::from(req.params.guidance_scale),
+        );
+        features.insert("seed".into(), Value::from(req.params.seed));
+        features.insert("num_images".into(), Value::from(req.params.num_images));
+        features.insert("turbo".into(), Value::from(req.params.turbo));
+        features.insert("block_count".into(), Value::from(meta.block_count));
+        if let Some(ref ar) = req.params.aspect_ratio {
+            features.insert("aspect_ratio".into(), Value::from(ar.as_str()));
+        }
+        if let Some(ref mode) = meta.residency_mode {
+            features.insert("residency_mode".into(), mode.clone());
+        }
+        features.insert(
+            "output_format".into(),
+            Value::from(req.extras.output_format.as_str()),
+        );
+        features.insert(
+            "reference_count".into(),
+            Value::from(req.extras.images.len()),
+        );
+        features.insert(
+            "prompt_upsampling".into(),
+            Value::from(req.extras.prompt_upsampling),
+        );
+        if req.extras.has_edit_target {
+            features.insert("edit_preserve".into(), Value::from(true));
+        }
+        if let Some(rmbg_mode) = req.extras.rmbg3_mode {
+            features.insert("output_mode".into(), Value::from(rmbg_mode.as_str()));
+        }
+        features
+    }
+
+    fn key(bind: &AppBinding<'_>, req: &Self::Request, ctx: &LoadCtx<'_>) -> WarmRunnerKey {
+        let (active_dit, active_vae) = bind.select_dit_and_vae(req.params.turbo);
+        let vae_source = active_vae.unwrap_or_else(|| Arc::clone(&active_dit));
+        let vae_key = SharedVaeKey::from_flux2_vae_checkpoint(ctx.device, &vae_source);
+        let vae_warm_tag = vae_key.warm_key_tag();
+        build_fibo2_warm_key(
+            ctx.device,
+            ctx.vram_budget_bytes,
+            &active_dit.id().sha256,
+            &vae_warm_tag,
+            &[],
+            QuantPolicy::auto(),
+        )
+    }
+
+    fn load(bind: &AppBinding<'_>, key: &WarmRunnerKey, ctx: &LoadCtx<'_>) -> Result<Self::Runner> {
+        #[cfg(feature = "cuda")]
+        {
+            let active_dit = bind
+                .find_checkpoint_by_sha(&key.primary_sha256)
+                .unwrap_or_else(|| Arc::clone(&bind.primary_checkpoint));
+            let has_vae = active_dit.header().component("vae").is_some()
+                || bind.vae_checkpoint.is_some()
+                || bind.active_slots().any(|(k, _)| {
+                    matches!(
+                        k.rsplit('.').next().unwrap_or(k).to_ascii_lowercase().as_str(),
+                        "vae" | "video_vae" | "vae_decoder"
+                    )
+                });
+            if !has_vae {
+                return Err(Error::Config(
+                    "Fibo 2.0 checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models"
+                        .into(),
+                ));
+            }
             let engine = Engine::cuda(
                 EngineConfig::new()
-                    .with_device(device)
-                    .with_sidecar_path(sidecar_path)
-                    .with_optional_vram_budget_bytes(vram_cap_bytes),
+                    .with_device(ctx.device)
+                    .with_sidecar_path(ctx.sidecar_path)
+                    .with_optional_vram_budget_bytes(ctx.vram_cap_bytes),
             )?;
-
-            let dit_comp = dit_checkpoint
+            let dit_comp = active_dit
                 .component("transformer")
                 .map_err(|e| Error::Weights(e.to_string()))?;
             let dit_cfg = Fibo2Config::from_component(dit_comp)
                 .map_err(|e| Error::Config(e.to_string()))?;
             let dit_loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
-                Arc::clone(&dit_checkpoint),
+                Arc::clone(&active_dit),
                 "transformer",
-                quant_policy,
+                QuantPolicy::auto(),
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let transformer = BriaFibo2Transformer2DModel::load(&dit_cfg, &dit_loader)?;
-
-            let shared_vae = get_or_load_shared_vae()?;
-
-            let mut pipeline = Fibo2Pipeline::new(Arc::clone(&engine), transformer)
-                .with_shared_vae(shared_vae.vae, shared_vae.engine);
-            if let Some(lora_set) = load_fibo2_lora_set(lora_slots)? {
-                pipeline = pipeline.with_loras(lora_set);
-            }
+            let pipeline = Fibo2Pipeline::new(Arc::clone(&engine), transformer);
             Ok(WarmFibo2Runner {
                 pipeline,
-                active_adapters: requested_adapters.clone(),
+                active_adapters: Vec::new(),
                 engine,
             })
-        },
-    )?;
-    if !lease.pipeline.has_vae() {
-        let shared_vae = get_or_load_shared_vae()?;
-        lease
-            .pipeline
-            .set_shared_vae(shared_vae.vae, shared_vae.engine);
-    }
-    if lease.active_adapters != requested_adapters {
-        let t_swap = Instant::now();
-        let lora_set = load_fibo2_lora_set(lora_slots)?;
-        lease.pipeline.set_loras(lora_set);
-        lease.active_adapters = requested_adapters.clone();
-        tracing::info!(
-            lora_slots = lora_slots.len(),
-            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-            "Fibo 2.0 hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
-        );
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (bind, key, ctx);
+            Err(Error::Unsupported(
+                "Fibo 2.0 requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
     }
 
-    // Register the active engine while leased so `ensure_vram_for_llm_load` and
-    // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
-    let _incoming_engine_guard =
-        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&lease.engine)));
+    fn run(
+        runner: &mut Self::Runner,
+        req: Self::Request,
+        ctx: &mut RunCtx<'_>,
+    ) -> Result<AppOutputs> {
+        #[cfg(feature = "cuda")]
+        {
+            let bind = ctx.binding();
+            let (active_dit, active_vae) = bind.select_dit_and_vae(req.params.turbo);
+            let vae_source = active_vae
+                .or_else(|| {
+                    active_dit
+                        .header()
+                        .component("vae")
+                        .is_some()
+                        .then(|| Arc::clone(&active_dit))
+                })
+                .ok_or_else(|| {
+                    Error::Config(
+                        "Fibo 2.0 checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models"
+                            .into(),
+                    )
+                })?;
+            let policies = ctx.policies().clone();
+            let shared_flux2_vae = ctx.shared_flux2_vae().ok_or_else(|| {
+                Error::Config("Fibo 2.0 RunCtx missing shared_flux2_vae cache".into())
+            })?;
+            if !runner.pipeline.has_vae() {
+                let vae_key = SharedVaeKey::from_flux2_vae_checkpoint(policies.device, &vae_source);
+                let (shared_vae, vae_hit) = shared_flux2_vae.get_or_try_insert_with(
+                    vae_key.clone(),
+                    || -> Result<SharedFlux2VaeEntry> {
+                        let vae_engine = Engine::cuda(
+                            EngineConfig::new()
+                                .with_device(policies.device)
+                                .with_sidecar_path(&policies.sidecar_path),
+                        )?;
+                        let vae = Flux2Vae::from_checkpoint(
+                            Arc::clone(&vae_engine),
+                            Arc::clone(&vae_source),
+                        )?;
+                        Ok(SharedFlux2VaeEntry {
+                            vae: Arc::new(vae),
+                            engine: vae_engine,
+                        })
+                    },
+                )?;
+                if vae_hit {
+                    tracing::info!(
+                        vae_weights_fp = %vae_key.weights_fingerprint,
+                        vae_config_fp = %vae_key.config_fingerprint,
+                        "Fibo 2.0 reused shared Flux2Vae by weight+config fingerprint (0s reload)"
+                    );
+                }
+                runner
+                    .pipeline
+                    .set_shared_vae(shared_vae.vae, shared_vae.engine);
+            }
 
-    let res = execute_fibo2_with_pipeline(
-        request_id,
-        &mut lease.pipeline,
-        params,
-        extras,
-        llm_cfg,
-        upsampler_binding,
-        edit_upsampler_binding,
-        llm_cache,
-        cancel_flag,
-        writer,
-    );
-    let peak_vram_bytes = lease.engine.mem_info().map_or(0, |(used, _)| used);
-    lease.finish_result(&res);
-    res.map(|(images, rewritten_prompt, cancelled, _)| {
-        (images, rewritten_prompt, cancelled, peak_vram_bytes)
-    })
+            let lora_slots = extract_fibo2_lora_slots(
+                &active_dit,
+                bind.active_slots()
+                    .filter(|(k, _)| !matches!(k.rsplit('.').next().unwrap_or(k), "full" | "model")),
+            );
+            let lora_digests: Vec<(String, String)> = lora_slots
+                .iter()
+                .map(|s| (s.slot_name.clone(), s.sha256.clone()))
+                .collect();
+            let requested_adapters = fibo2_adapter_keys(&lora_digests);
+            if runner.active_adapters != requested_adapters {
+                let t_swap = Instant::now();
+                let lora_set = load_fibo2_lora_set(&lora_slots)?;
+                runner.pipeline.set_loras(lora_set);
+                runner.active_adapters = requested_adapters.clone();
+                tracing::info!(
+                    lora_slots = lora_slots.len(),
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "Fibo 2.0 hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+                );
+            }
+
+            let active_upsampler = bind
+                .upsampler_binding
+                .filter(|_| !bind.is_slot_leaf_unbound("upsampler"));
+            let active_edit_upsampler = bind
+                .edit_upsampler_binding
+                .filter(|_| !bind.is_slot_leaf_unbound("edit_upsampler"));
+            let llm_cfg = ctx
+                .llm_cfg()
+                .ok_or_else(|| Error::Config("Fibo 2.0 RunCtx missing llm_cfg".into()))?
+                .clone();
+            let llm_cache = ctx.llm_cache();
+            let _incoming_engine_guard = llm_cache
+                .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&runner.engine)));
+
+            let request_id = ctx.request_id().to_owned();
+            let cancel = ctx.cancel_token();
+            let (images, rewritten_prompt, cancelled, _) = execute_fibo2_with_pipeline(
+                &request_id,
+                &mut runner.pipeline,
+                &req.params,
+                &req.extras,
+                &llm_cfg,
+                active_upsampler,
+                active_edit_upsampler,
+                llm_cache,
+                cancel,
+                ctx.writer_mut(),
+            )?;
+            let peak_vram_bytes = runner.engine.mem_info().map_or(0, |(used, _)| used);
+            if cancelled {
+                return Ok(AppOutputs::Cancelled { peak_vram_bytes });
+            }
+            let out_w = images.first().map_or(req.params.width, |i| i.width);
+            let out_h = images.first().map_or(req.params.height, |i| i.height);
+            Ok(AppOutputs::GeneratedImages {
+                images,
+                format: req.extras.output_format,
+                prompt: rewritten_prompt.unwrap_or(req.params.prompt),
+                width: out_w,
+                height: out_h,
+                steps: req.params.steps,
+                guidance_scale: req.params.guidance_scale,
+                seed: req.params.seed,
+                peak_vram_bytes,
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (runner, req, ctx);
+            Err(Error::Unsupported(
+                "Fibo 2.0 requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
+    }
 }
 
 #[cfg(test)]

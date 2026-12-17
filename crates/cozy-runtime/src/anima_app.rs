@@ -13,9 +13,12 @@
 //!   feathered inpainting + caller LoRAs on `transformer` & `text_conditioner`).
 //! - Lossless WebP (`ImageFormat::Webp` default) or PNG output encoding.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -27,29 +30,35 @@ use anima::{
     ANIMA_INPAINT_GROW_PX, ANIMA_MAX_MEGAPIXELS, ANIMA_MAX_SIDE, ANIMA_MIN_MEGAPIXELS,
     ANIMA_SIZE_GRID, AnimaGenerateParams, AnimaInpaintInput, AnimaPipeline, AnimaStartImage,
 };
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use strassen::adapter::{
     LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole, QuantPolicy, parse_lora_key,
 };
 use strassen::engine::Engine;
 use crate::dispatch::ModelFamily;
 use strassen::internal::tokenizer::{EncodeOptions, Tokenizer, TokenizerKind};
-use strassen::{Error, Result};
+use strassen::{DenoiseGeometry, Error, Result};
 use strassen_components::fixture::convert_bytes_to_f32;
 use strassen_media::aspect::{AspectGridSpec, BINARY_MEGAPIXEL, parse_aspect_pair};
 use strassen_media::resize::{RoundingMode, cover_crop_region, resize_cover_crop_rgb8};
 use tensorfs::store::Checkpoint;
 
 use crate::llm_client::{
-    SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig, resolve_anima_hidden_states_cached,
+    ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache,
+    resolve_anima_hidden_states_cached,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, StagedInputError, StagedInputs, encode_rgba_with_format,
 };
-use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
+use crate::model_app::{
+    AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
+    Runner, strip_unconsumed_host_fields,
+};
+use crate::server::{
+    GeneratedImage, GenerationParams, OutputSchema, parse_generation_params, send_progress_frame,
+};
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
-#[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
 #[cfg(feature = "cuda")]
 use anima::{
@@ -798,7 +807,7 @@ fn decode_and_resize_rgb(
 /// Execute Anima generation against any loaded [`AnimaPipeline`] (CPU tests or live CUDA GPU).
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn execute_anima_with_pipeline<W: Write + Send>(
+pub(crate) fn execute_anima_with_pipeline<W: Write + Send + ?Sized>(
     request_id: &str,
     engine: Arc<Engine>,
     pipeline: &mut AnimaPipeline,
@@ -1029,115 +1038,426 @@ pub(crate) fn build_anima_warm_key(
 
 /// Resident GPU runner for `ModelFamily::Anima` cached across warm invokes.
 #[cfg(feature = "cuda")]
-pub(crate) struct WarmAnimaRunner {
+pub struct WarmAnimaRunner {
     engine: Arc<Engine>,
     pipeline: AnimaPipeline,
     active_adapters: Vec<WarmAdapterKey>,
     t5_tokenizer: Arc<Tokenizer>,
 }
 
-#[cfg(feature = "cuda")]
-impl WarmAnimaRunner {
-    pub(crate) fn release_gpu_ephemera(&mut self) {
-        self.engine.release_ephemeral_buffers();
-        self.engine.reclaim_own_vmm_weights();
+#[cfg(not(feature = "cuda"))]
+pub struct WarmAnimaRunner {
+    _unused: (),
+}
+
+impl Runner for WarmAnimaRunner {
+    fn engines(&self) -> Vec<Arc<Engine>> {
+        #[cfg(feature = "cuda")]
+        {
+            vec![Arc::clone(&self.engine)]
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            Vec::new()
+        }
     }
 
-    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
-        vec![Arc::clone(&self.engine)]
+    fn supports_host_ram_demotion(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.engines().iter().any(|e| e.use_vmm_streaming())
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    fn set_loras(&mut self, set: Option<Arc<LoraSet>>) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            self.pipeline
+                .set_loras(set.unwrap_or_else(LoraSet::empty_arc));
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = set;
+        }
+        Ok(())
+    }
+
+    fn release_ephemera(&mut self) {
+        #[cfg(feature = "cuda")]
+        {
+            self.engine.release_ephemeral_buffers();
+            self.engine.reclaim_own_vmm_weights();
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
     }
 }
 
-/// Live CUDA GPU execution for `ModelFamily::Anima`.
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_anima_real_gpu_pipeline<W: Write + Send>(
-    request_id: &str,
-    primary_checkpoint: Arc<Checkpoint>,
-    vae_checkpoint: Option<Arc<Checkpoint>>,
-    conditioner_checkpoint: Option<Arc<Checkpoint>>,
-    cached_tokenizer_2: Option<&Arc<Tokenizer>>,
-    lora_sources: &[AnimaLoraSource],
-    warm_cache: &ConstructionWarmCache,
-    device: i32,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    sidecar_path: &Path,
-    params: &GenerationParams,
-    extras: &AnimaRequestExtras,
-    llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&SharedLlmClientCache>,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, bool, u64)> {
-    let vae_source = vae_checkpoint
-        .or_else(|| {
-            primary_checkpoint
-                .header()
-                .component("vae")
-                .is_some()
-                .then(|| Arc::clone(&primary_checkpoint))
-        })
-        .ok_or_else(|| {
-            Error::Config(
-                "Anima checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models"
-                    .into(),
-            )
-        })?;
-    let cond_source = conditioner_checkpoint
-        .or_else(|| {
-            primary_checkpoint
-                .header()
-                .component(ANIMA_CONDITIONER_COMPONENT)
-                .is_some()
-                .then(|| Arc::clone(&primary_checkpoint))
-        })
-        .ok_or_else(|| {
-            Error::Config(
-                "Anima checkpoint is missing required `text_conditioner` component and no companion binding was provided"
-                    .into(),
-            )
-        })?;
+/// Strict serde wire schema for `anima` (`#[serde(deny_unknown_fields)]`, `cr-362`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct AnimaWireRequest {
+    #[serde(default)]
+    prompt: Option<Value>,
+    #[serde(default)]
+    instructions: Option<Value>,
+    #[serde(default)]
+    negative_prompt: Option<Value>,
+    #[serde(default)]
+    aspect_ratio: Option<Value>,
+    #[serde(default)]
+    megapixels: Option<Value>,
+    #[serde(default)]
+    width: Option<Value>,
+    #[serde(default)]
+    height: Option<Value>,
+    #[serde(default)]
+    seed: Option<Value>,
+    #[serde(default)]
+    steps: Option<Value>,
+    #[serde(default)]
+    num_inference_steps: Option<Value>,
+    #[serde(default)]
+    guidance: Option<Value>,
+    #[serde(default)]
+    guidance_scale: Option<Value>,
+    #[serde(default)]
+    turbo: Option<Value>,
+    #[serde(default)]
+    num_images: Option<Value>,
+    #[serde(default)]
+    batch_size: Option<Value>,
+    #[serde(default)]
+    image: Option<Value>,
+    #[serde(default)]
+    strength: Option<Value>,
+    #[serde(default)]
+    control: Option<Value>,
+    #[serde(default)]
+    mask: Option<Value>,
+    #[serde(default)]
+    mask_image: Option<Value>,
+    #[serde(default)]
+    inpaint_mask: Option<Value>,
+    #[serde(default)]
+    cfg_interval_start: Option<Value>,
+    #[serde(default)]
+    cfg_interval_stop: Option<Value>,
+    #[serde(default)]
+    first_block_cache: Option<Value>,
+    #[serde(default)]
+    output_format: Option<Value>,
+    #[serde(default)]
+    loras: Option<Value>,
+    #[serde(default)]
+    reference_strength: Option<Value>,
+    #[serde(default)]
+    references: Option<Value>,
+    #[serde(default)]
+    pictures: Option<Value>,
+    #[serde(default)]
+    profile: Option<Value>,
+    #[serde(default)]
+    attention_backend: Option<Value>,
+    #[serde(default)]
+    attention_kernel: Option<Value>,
+    #[serde(default)]
+    lora_mode: Option<Value>,
+    #[serde(default)]
+    edit_frame: Option<Value>,
+    #[serde(default)]
+    face_identity: Option<Value>,
+}
 
-    let quant_policy = QuantPolicy::auto();
-    let requested_adapters = anima_adapter_keys(lora_sources);
-    let warm_key = build_anima_warm_key(
-        device,
-        vram_budget_bytes,
-        &primary_checkpoint.id().sha256,
-        &vae_source.id().sha256,
-        &cond_source.id().sha256,
-        lora_sources,
-        quant_policy.clone(),
-    );
+/// Strongly-typed `anima` request parsed and validated by [`AnimaApp`].
+#[derive(Debug, Clone)]
+pub struct AnimaAppRequest {
+    pub params: GenerationParams,
+    pub extras: AnimaRequestExtras,
+}
 
-    let mut lease = warm_cache.acquire_typed_lease(
-        warm_key,
-        |r| match r {
-            WarmRunner::Anima(b) => Ok(*b),
-            other => Err(other),
-        },
-        |u| WarmRunner::Anima(Box::new(u)),
-        |ev_dev| {
-            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-        },
-        || -> Result<WarmAnimaRunner> {
+impl<'de> Deserialize<'de> for AnimaAppRequest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let normalized = if raw.is_null() { json!({}) } else { raw };
+        let sanitized = strip_unconsumed_host_fields(&normalized, &[]);
+        let _wire: AnimaWireRequest = serde_json::from_value(sanitized.clone())
+            .map_err(serde::de::Error::custom)?;
+        let extras =
+            AnimaRequestExtras::from_payload(&sanitized, "generate", &StagedInputs::empty())
+                .map_err(serde::de::Error::custom)?;
+        let params = parse_generation_params(
+            &sanitized,
+            "generate",
+            ModelFamily::Anima,
+            "anima-base-28l-2048d",
+        )
+        .map_err(serde::de::Error::custom)?;
+        Ok(Self { params, extras })
+    }
+}
+
+/// `ModelApp` implementation for `anima` (`cr-362`).
+pub struct AnimaApp;
+
+const ANIMA_COMMON_FIELDS: &[&str] = &[
+    "prompt",
+    "instructions",
+    "negative_prompt",
+    "aspect_ratio",
+    "megapixels",
+    "width",
+    "height",
+    "seed",
+    "steps",
+    "num_inference_steps",
+    "guidance",
+    "guidance_scale",
+    "turbo",
+    "num_images",
+    "batch_size",
+    "image",
+    "strength",
+    "control",
+    "mask",
+    "mask_image",
+    "inpaint_mask",
+    "cfg_interval_start",
+    "cfg_interval_stop",
+    "first_block_cache",
+    "output_format",
+    "loras",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
+];
+
+const ANIMA_ENTRYPOINTS: &[EntrypointSchema] = &[
+    EntrypointSchema {
+        name: "generate",
+        aliases: &[""],
+        fields: ANIMA_COMMON_FIELDS,
+    },
+    EntrypointSchema {
+        name: "image",
+        aliases: &[],
+        fields: ANIMA_COMMON_FIELDS,
+    },
+];
+
+impl ModelApp for AnimaApp {
+    const FAMILY: &'static str = "anima";
+    type Request = AnimaAppRequest;
+    type Runner = WarmAnimaRunner;
+
+    fn info() -> AppInfo {
+        AppInfo {
+            family: Self::FAMILY,
+            entrypoints: ANIMA_ENTRYPOINTS,
+            supports_host_ram_demotion: true,
+            parallel_degrees: &[1],
+            latent_space: None,
+        }
+    }
+
+    fn parse_request(
+        entrypoint: &str,
+        payload: &Value,
+        staged: &StagedInputs,
+        meta: &PrepareMeta<'_>,
+    ) -> std::result::Result<(Self::Request, Vec<Value>, Option<LlmHiddenStateQuery>), String> {
+        let normalized = if payload.is_null() {
+            json!({})
+        } else {
+            payload.clone()
+        };
+        let _wire: AnimaWireRequest = serde_json::from_value(normalized.clone())
+            .map_err(|e| format!("invalid anima request: {e}"))?;
+        let extras = AnimaRequestExtras::from_payload(&normalized, entrypoint, staged)?;
+        let params = parse_generation_params(
+            &normalized,
+            entrypoint,
+            ModelFamily::Anima,
+            meta.variant_name,
+        )?;
+        if matches!(meta.output_schema, Some(OutputSchema::Single(_))) && params.num_images > 1 {
+            return Err(format!(
+                "entrypoint {:?} declares a single-image output schema and cannot return num_images={}",
+                entrypoint, params.num_images
+            ));
+        }
+        let adjustments = params.adjustments.clone();
+        Ok((AnimaAppRequest { params, extras }, adjustments, None))
+    }
+
+    fn resolve_inputs(
+        req: &mut Self::Request,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        req.extras.resolve_inputs(staged)
+    }
+
+    fn denoise_geometry(req: &Self::Request) -> Option<DenoiseGeometry> {
+        Some(
+            DenoiseGeometry::image(req.params.width, req.params.height)
+                .with_text_tokens(flux_2::FLUX2_MAX_TEXT_TOKENS),
+        )
+    }
+
+    fn summary_features(req: &Self::Request, meta: &PrepareMeta<'_>) -> BTreeMap<String, Value> {
+        let mut features = BTreeMap::new();
+        features.insert("width".into(), Value::from(req.params.width));
+        features.insert("height".into(), Value::from(req.params.height));
+        features.insert("steps".into(), Value::from(req.params.steps));
+        features.insert(
+            "guidance_scale".into(),
+            Value::from(req.params.guidance_scale),
+        );
+        features.insert("seed".into(), Value::from(req.params.seed));
+        features.insert("num_images".into(), Value::from(req.params.num_images));
+        features.insert("turbo".into(), Value::from(req.params.turbo));
+        features.insert("block_count".into(), Value::from(meta.block_count));
+        if let Some(ref ar) = req.params.aspect_ratio {
+            features.insert("aspect_ratio".into(), Value::from(ar.as_str()));
+        }
+        if let Some(ref mode) = meta.residency_mode {
+            features.insert("residency_mode".into(), mode.clone());
+        }
+        features.insert(
+            "output_format".into(),
+            Value::from(req.extras.output_format.as_str()),
+        );
+        features.insert(
+            "cfg_interval_start".into(),
+            Value::from(req.extras.cfg_interval_start),
+        );
+        features.insert(
+            "cfg_interval_stop".into(),
+            Value::from(req.extras.cfg_interval_stop),
+        );
+        if req.extras.first_block_cache > 0.0 {
+            features.insert(
+                "first_block_cache".into(),
+                Value::from(req.extras.first_block_cache),
+            );
+        }
+        if req.extras.image.is_some() {
+            features.insert("img2img".into(), Value::from(true));
+            features.insert("strength".into(), Value::from(req.extras.strength));
+        }
+        if req.extras.mask_image.is_some() || req.extras.inpaint_control.is_some() {
+            features.insert("inpaint".into(), Value::from(true));
+        }
+        if !req.extras.loras.is_empty() {
+            features.insert("lora_count".into(), Value::from(req.extras.loras.len()));
+        }
+        features
+    }
+
+    fn key(bind: &AppBinding<'_>, _req: &Self::Request, ctx: &LoadCtx<'_>) -> WarmRunnerKey {
+        let vae_sha = bind
+            .vae_checkpoint
+            .as_ref()
+            .map(|ck| ck.id().sha256.as_str())
+            .or_else(|| {
+                bind.primary_checkpoint
+                    .header()
+                    .component("vae")
+                    .is_some()
+                    .then_some(bind.primary_checkpoint.id().sha256.as_str())
+            })
+            .unwrap_or("");
+        let cond_sha = bind
+            .active_slots()
+            .find(|(_, ck)| ck.header().component(ANIMA_CONDITIONER_COMPONENT).is_some())
+            .map(|(_, ck)| ck.id().sha256.as_str())
+            .or_else(|| {
+                bind.primary_checkpoint
+                    .header()
+                    .component(ANIMA_CONDITIONER_COMPONENT)
+                    .is_some()
+                    .then_some(bind.primary_checkpoint.id().sha256.as_str())
+            })
+            .unwrap_or("");
+        build_anima_warm_key(
+            ctx.device,
+            ctx.vram_budget_bytes,
+            &bind.primary_checkpoint.id().sha256,
+            vae_sha,
+            cond_sha,
+            &[],
+            QuantPolicy::auto(),
+        )
+    }
+
+    fn load(bind: &AppBinding<'_>, _key: &WarmRunnerKey, ctx: &LoadCtx<'_>) -> Result<Self::Runner> {
+        #[cfg(feature = "cuda")]
+        {
+            let vae_source = bind
+                .vae_checkpoint
+                .clone()
+                .or_else(|| {
+                    bind.primary_checkpoint
+                        .header()
+                        .component("vae")
+                        .is_some()
+                        .then(|| Arc::clone(&bind.primary_checkpoint))
+                })
+                .ok_or_else(|| {
+                    Error::Config(
+                        "Anima checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models"
+                            .into(),
+                    )
+                })?;
+            let cond_source = bind
+                .active_slots()
+                .find(|(_, ck)| ck.header().component(ANIMA_CONDITIONER_COMPONENT).is_some())
+                .map(|(_, ck)| Arc::clone(ck))
+                .or_else(|| {
+                    bind.primary_checkpoint
+                        .header()
+                        .component(ANIMA_CONDITIONER_COMPONENT)
+                        .is_some()
+                        .then(|| Arc::clone(&bind.primary_checkpoint))
+                })
+                .ok_or_else(|| {
+                    Error::Config(
+                        "Anima checkpoint is missing required `text_conditioner` component and no companion binding was provided"
+                            .into(),
+                    )
+                })?;
+
             let engine = Engine::cuda(
                 EngineConfig::new()
-                    .with_device(device)
-                    .with_sidecar_path(sidecar_path)
-                    .with_optional_vram_budget_bytes(vram_cap_bytes),
+                    .with_device(ctx.device)
+                    .with_sidecar_path(ctx.sidecar_path)
+                    .with_optional_vram_budget_bytes(ctx.vram_cap_bytes),
             )?;
 
-            let dit_comp = primary_checkpoint
+            let dit_comp = bind
+                .primary_checkpoint
                 .component(ANIMA_TRANSFORMER_COMPONENT)
                 .map_err(|e| Error::Weights(e.to_string()))?;
             let dit_cfg = AnimaConfig::from_component(dit_comp)?;
             let dit_loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
-                Arc::clone(&primary_checkpoint),
+                Arc::clone(&bind.primary_checkpoint),
                 ANIMA_TRANSFORMER_COMPONENT,
-                quant_policy,
+                QuantPolicy::auto(),
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let transformer = CosmosTransformer3DModel::load(&dit_cfg, &dit_loader)?;
@@ -1175,54 +1495,103 @@ pub(crate) fn run_anima_real_gpu_pipeline<W: Write + Send>(
             let vae = AnimaVae::load(vae_cfg, &vae_loader)
                 .map_err(|e| Error::Weights(format!("Anima VAE load failed: {e}")))?;
 
-            let loras = load_anima_lora_set(lora_sources)?;
-            let t5_tokenizer = load_anima_t5_tokenizer(
-                &primary_checkpoint,
-                cached_tokenizer_2,
-            )?;
-            let pipeline = AnimaPipeline::new(transformer, conditioner, Some(vae)).with_loras(loras);
+            let t5_tokenizer =
+                load_anima_t5_tokenizer(&bind.primary_checkpoint, bind.tokenizer_2.as_ref())?;
+            let pipeline = AnimaPipeline::new(transformer, conditioner, Some(vae))
+                .with_loras(LoraSet::empty_arc());
             Ok(WarmAnimaRunner {
                 engine,
                 pipeline,
-                active_adapters: requested_adapters.clone(),
+                active_adapters: Vec::new(),
                 t5_tokenizer,
             })
-        },
-    )?;
-    if lease.active_adapters != requested_adapters {
-        let t_swap = Instant::now();
-        let loras = load_anima_lora_set(lora_sources)?;
-        lease.pipeline.set_loras(loras);
-        lease.active_adapters = requested_adapters.clone();
-        tracing::info!(
-            adapters = requested_adapters.len(),
-            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-            "Anima hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
-        );
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (bind, ctx);
+            Err(Error::Unsupported(
+                "Anima requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
     }
 
-    // Register the active engine while leased so `ensure_vram_for_llm_load` and
-    // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
-    let _incoming_engine_guard =
-        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&lease.engine)));
+    fn run(
+        runner: &mut Self::Runner,
+        req: Self::Request,
+        ctx: &mut RunCtx<'_>,
+    ) -> Result<AppOutputs> {
+        #[cfg(feature = "cuda")]
+        {
+            let bind = ctx.binding();
+            let lora_sources = extract_anima_lora_sources(
+                &bind.primary_checkpoint,
+                bind.active_slots(),
+                &req.extras.loras,
+            )?;
+            let requested_adapters = anima_adapter_keys(&lora_sources);
+            if runner.active_adapters != requested_adapters {
+                let t_swap = Instant::now();
+                let loras = load_anima_lora_set(&lora_sources)?;
+                runner.pipeline.set_loras(loras);
+                runner.active_adapters = requested_adapters.clone();
+                tracing::info!(
+                    adapters = requested_adapters.len(),
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "Anima hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+                );
+            }
+            let llm_cfg = ctx
+                .llm_cfg()
+                .ok_or_else(|| Error::Config("Anima RunCtx missing llm_cfg".into()))?
+                .clone();
+            let llm_cache = ctx.llm_cache();
+            // Register the active engine while leased so `ensure_vram_for_llm_load` and
+            // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
+            let _incoming_engine_guard = llm_cache
+                .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&runner.engine)));
 
-    let res = {
-        let warm = &mut *lease;
-        execute_anima_with_pipeline(
-            request_id,
-            Arc::clone(&warm.engine),
-            &mut warm.pipeline,
-            &warm.t5_tokenizer,
-            params,
-            extras,
-            llm_cfg,
-            llm_cache,
-            cancel_flag,
-            writer,
-        )
-    };
-    lease.finish_result(&res);
-    res
+            let request_id = ctx.request_id().to_owned();
+            let cancel = ctx.cancel_token();
+            let (images, cancelled, mut peak_vram_bytes) = execute_anima_with_pipeline(
+                &request_id,
+                Arc::clone(&runner.engine),
+                &mut runner.pipeline,
+                &runner.t5_tokenizer,
+                &req.params,
+                &req.extras,
+                &llm_cfg,
+                llm_cache,
+                cancel,
+                ctx.writer_mut(),
+            )?;
+            if let Some((used, _)) = runner.engine.mem_info() {
+                peak_vram_bytes = peak_vram_bytes.max(used);
+            }
+            if cancelled {
+                return Ok(AppOutputs::Cancelled { peak_vram_bytes });
+            }
+            let out_w = images.first().map_or(req.params.width, |i| i.width);
+            let out_h = images.first().map_or(req.params.height, |i| i.height);
+            Ok(AppOutputs::GeneratedImages {
+                images,
+                format: req.extras.output_format,
+                prompt: req.params.prompt,
+                width: out_w,
+                height: out_h,
+                steps: req.params.steps,
+                guidance_scale: req.params.guidance_scale,
+                seed: req.params.seed,
+                peak_vram_bytes,
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (runner, req, ctx);
+            Err(Error::Unsupported(
+                "Anima requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
+    }
 }
 
 #[cfg(test)]

@@ -23,10 +23,12 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet, QuantPolicy};
 use strassen::engine::Engine;
+use strassen::internal::tokenizer::Tokenizer;
 use strassen::{DenoiseGeometry, Error, Result};
 use tensorfs::store::Checkpoint;
 
 use crate::dispatch::ResolvedModel;
+use crate::face_identity_app::FaceIdentityBindings;
 use crate::llm_client::{LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache};
 use crate::media_io::{ImageFormat, StagedInputError, StagedInputs};
 use crate::server::{GeneratedImage, OutputSchema, send_progress_frame};
@@ -280,8 +282,19 @@ pub struct AppBinding<'a> {
     pub vae_checkpoint: Option<Arc<Checkpoint>>,
     pub vae_explicit: bool,
     pub slots: Vec<(&'a str, Arc<Checkpoint>)>,
+    /// Optional per-slot TensorFS store paths matching `LoadedSlot.store_path`.
+    pub slot_store_paths: BTreeMap<&'a str, Option<&'a Path>>,
     /// Slot names explicitly unbound on this `Invoke` (`invoke.sources.get(k) == Some("")`).
     pub unbound_slots: BTreeSet<String>,
+    pub tokenizer: Option<Arc<Tokenizer>>,
+    pub tokenizer_2: Option<Arc<Tokenizer>>,
+    pub face_identity_bindings: &'a FaceIdentityBindings,
+    pub upsampler_binding: Option<&'a (PathBuf, Option<PathBuf>, String)>,
+    pub edit_upsampler_binding: Option<&'a (PathBuf, Option<PathBuf>, String)>,
+    pub expander_binding: Option<&'a (PathBuf, Option<PathBuf>, String, Arc<Checkpoint>)>,
+    pub store_root: Option<&'a Path>,
+    pub invoke_sources: &'a BTreeMap<String, String>,
+    pub invoke_store: Option<&'a Path>,
 }
 
 fn slot_leaf_name(slot: &str) -> &str {
@@ -293,6 +306,14 @@ impl AppBinding<'_> {
     pub fn is_slot_unbound(&self, slot_name: &str) -> bool {
         self.unbound_slots.contains(slot_name)
             || self.unbound_slots.contains(slot_leaf_name(slot_name))
+    }
+
+    /// Returns `true` when any explicitly unbound slot matches `leaf` directly or has `leaf` as
+    /// its final dot-separated segment (e.g. `"image.models.upsampler"` matches `"upsampler"`).
+    pub fn is_slot_leaf_unbound(&self, leaf: &str) -> bool {
+        self.unbound_slots
+            .iter()
+            .any(|u| u == leaf || slot_leaf_name(u) == leaf)
     }
 
     /// Iterate over active (non-unbound) checkpoint slots as `(slot_name, &Arc<Checkpoint>)`.
@@ -346,10 +367,44 @@ impl AppBinding<'_> {
 
         (active_dit, active_vae)
     }
+
+    /// Find any bound active checkpoint matching `sha256` across `primary_checkpoint`,
+    /// `vae_checkpoint`, and `active_slots()`.
+    pub fn find_checkpoint_by_sha(&self, sha256: &str) -> Option<Arc<Checkpoint>> {
+        if self.primary_checkpoint.id().sha256 == sha256 {
+            return Some(Arc::clone(&self.primary_checkpoint));
+        }
+        if let Some(vae) = self.vae_checkpoint.as_ref()
+            && vae.id().sha256 == sha256
+        {
+            return Some(Arc::clone(vae));
+        }
+        self.active_slots()
+            .find(|(_, ck)| ck.id().sha256 == sha256)
+            .map(|(_, ck)| Arc::clone(ck))
+    }
+
+    /// Return the TensorFS store path recorded for a bound slot, if any.
+    pub fn slot_store_path(&self, slot_name: &str) -> Option<&Path> {
+        self.slot_store_paths.get(slot_name).copied().flatten()
+    }
+
+    /// Return the first available TensorFS store path from any bound slot.
+    pub fn any_slot_store_path(&self) -> Option<&Path> {
+        self.slot_store_paths.values().copied().flatten().next()
+    }
+
+    /// Lazily open any bound per-invoke `weights: true` checkpoints delivered in `invoke_sources`
+    /// (such as `on_demand` prompt expanders), skipping slots already bound or marked unbound.
+    #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+    pub fn open_invoke_source_checkpoints(&self) -> Result<Vec<(String, Arc<Checkpoint>)>> {
+        crate::server::open_invoke_source_checkpoints_from_binding(self)
+    }
 }
 
 /// Metadata available during `PrepareRequest` before device execution.
 pub struct PrepareMeta<'a> {
+    pub application: &'a str,
     pub variant_name: &'a str,
     pub block_count: usize,
     pub residency_mode: Option<Value>,
@@ -584,12 +639,22 @@ impl<'a> RunCtx<'a> {
     }
 }
 
+/// One encoded image item returned inside [`AppOutputs::ImageCollection`].
+#[derive(Debug, Clone)]
+pub struct AppImageItem {
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub extra_fields: BTreeMap<String, Value>,
+}
+
 /// Typed outputs produced by [`ModelApp::run`] for unified host spool serialization.
 #[derive(Debug, Clone)]
 pub enum AppOutputs {
     /// Run was cooperatively cancelled before completion.
     Cancelled { peak_vram_bytes: u64 },
-    /// Single image artifact (used by `birefnet`, `upscale-dat2`, etc.).
+    /// Single image artifact (used by `birefnet`, `upscale-dat2`, `face-identity/refine_faces`,
+    /// `face-identity/swap_face`, etc.).
     SingleImage {
         bytes: Vec<u8>,
         media_type: &'static str,
@@ -599,7 +664,16 @@ pub enum AppOutputs {
         extra_doc_fields: BTreeMap<String, Value>,
         peak_vram_bytes: u64,
     },
-    /// One or more generated images with generation metadata (used by `flux2`, etc.).
+    /// Zero or more image artifacts with per-image metadata and extra top-level result document
+    /// fields (used by `face-identity/extract_faces`, etc.).
+    ImageCollection {
+        images: Vec<AppImageItem>,
+        media_type: &'static str,
+        extra_doc_fields: BTreeMap<String, Value>,
+        peak_vram_bytes: u64,
+    },
+    /// One or more generated images with generation metadata (used by `flux2`, `sdxl`, `anima`,
+    /// `fibo-2`, `flux3-klein`, `hidream-o1`, `qwen-image-2`, etc.).
     GeneratedImages {
         images: Vec<GeneratedImage>,
         format: ImageFormat,
@@ -618,6 +692,7 @@ impl AppOutputs {
         match self {
             Self::Cancelled { peak_vram_bytes }
             | Self::SingleImage { peak_vram_bytes, .. }
+            | Self::ImageCollection { peak_vram_bytes, .. }
             | Self::GeneratedImages { peak_vram_bytes, .. } => *peak_vram_bytes,
         }
     }
@@ -890,13 +965,21 @@ impl AppRegistry {
         }
     }
 
-    /// Build the default runtime registry populated with all Wave-1 migrated `ModelApp` families
-    /// (`bi-ref-net`, `upscale-dat2`, `flux2`).
+    /// Build the default runtime registry populated with all Wave-1 + Wave-2A migrated `ModelApp`
+    /// families (`bi-ref-net`, `upscale-dat2`, `flux2`, `face-identity`, `sdxl`, `anima`,
+    /// `fibo-2`, `flux3-klein`, `hidream-o1`, `qwen-image-2`).
     pub fn default_builtin() -> Self {
         let mut reg = Self::new();
         reg.register(crate::birefnet_app::BiRefNetApp);
         reg.register(crate::upscale_dat2_app::UpscaleDat2App);
         reg.register(crate::flux2_app::Flux2App);
+        reg.register(crate::face_identity_app::FaceIdentityApp);
+        reg.register(crate::sdxl_app::SdxlApp);
+        reg.register(crate::anima_app::AnimaApp);
+        reg.register(crate::fibo2_app::Fibo2App);
+        reg.register(crate::flux3_klein_app::Flux3KleinApp);
+        reg.register(crate::hidream_o1_app::HiDreamO1App);
+        reg.register(crate::qwen_image_2_app::QwenImage2App);
         reg
     }
 
@@ -1162,6 +1245,7 @@ mod tests {
         reg.register(TestEchoApp);
         let app = reg.get("test-echo").unwrap();
         let meta = PrepareMeta {
+            application: "",
             variant_name: "test-echo-v1",
             block_count: 1,
             residency_mode: None,
@@ -1237,6 +1321,8 @@ mod tests {
             variant: "test".into(),
             key_prefix: String::new(),
         };
+        let empty_face = FaceIdentityBindings::default();
+        let empty_sources = BTreeMap::new();
         let binding = AppBinding {
             variant_name: "test",
             model: &resolved,
@@ -1244,7 +1330,17 @@ mod tests {
             vae_checkpoint: None,
             vae_explicit: false,
             slots: Vec::new(),
+            slot_store_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::new(),
+            tokenizer: None,
+            tokenizer_2: None,
+            face_identity_bindings: &empty_face,
+            upsampler_binding: None,
+            edit_upsampler_binding: None,
+            expander_binding: None,
+            store_root: None,
+            invoke_sources: &empty_sources,
+            invoke_store: None,
         };
 
         let mut buf = Vec::new();
@@ -1303,6 +1399,7 @@ mod tests {
     fn host_envelope_pin_and_system_fields_accepted_on_birefnet_upscale_and_flux2_while_unknown_rejected() {
         let reg = AppRegistry::default_builtin();
         let meta = PrepareMeta {
+            application: "",
             variant_name: "flux-2-klein-9b",
             block_count: 1,
             residency_mode: None,
@@ -1494,6 +1591,8 @@ mod tests {
         };
 
         // 1. Both `full` and `model` bound: `turbo=true` picks `model`, `turbo=false` picks `full`.
+        let empty_face = FaceIdentityBindings::default();
+        let empty_sources = BTreeMap::new();
         let slots = vec![
             ("image.models.full", Arc::clone(&full_ck)),
             ("image.models.model", Arc::clone(&model_ck)),
@@ -1505,7 +1604,17 @@ mod tests {
             vae_checkpoint: Some(Arc::clone(&full_ck)),
             vae_explicit: false,
             slots: slots.clone(),
+            slot_store_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::new(),
+            tokenizer: None,
+            tokenizer_2: None,
+            face_identity_bindings: &empty_face,
+            upsampler_binding: None,
+            edit_upsampler_binding: None,
+            expander_binding: None,
+            store_root: None,
+            invoke_sources: &empty_sources,
+            invoke_store: None,
         };
         let (dit_t, vae_t) = binding.select_dit_and_vae(true);
         assert_eq!(dit_t.id().sha256, model_ck.id().sha256);
@@ -1523,7 +1632,17 @@ mod tests {
             vae_checkpoint: Some(Arc::clone(&full_ck)),
             vae_explicit: false,
             slots: slots.clone(),
+            slot_store_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::from(["image.models.full".to_owned()]),
+            tokenizer: None,
+            tokenizer_2: None,
+            face_identity_bindings: &empty_face,
+            upsampler_binding: None,
+            edit_upsampler_binding: None,
+            expander_binding: None,
+            store_root: None,
+            invoke_sources: &empty_sources,
+            invoke_store: None,
         };
         let (dit_fb, vae_fb) = binding_unbound_full.select_dit_and_vae(false);
         assert_eq!(dit_fb.id().sha256, model_ck.id().sha256);
@@ -1542,7 +1661,17 @@ mod tests {
             vae_checkpoint: Some(Arc::clone(&explicit_vae_ck)),
             vae_explicit: true,
             slots: slots_with_vae.clone(),
+            slot_store_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::new(),
+            tokenizer: None,
+            tokenizer_2: None,
+            face_identity_bindings: &empty_face,
+            upsampler_binding: None,
+            edit_upsampler_binding: None,
+            expander_binding: None,
+            store_root: None,
+            invoke_sources: &empty_sources,
+            invoke_store: None,
         };
         let (_, vae_exp) = binding_explicit_vae.select_dit_and_vae(true);
         assert_eq!(vae_exp.unwrap().id().sha256, explicit_vae_ck.id().sha256);
@@ -1555,7 +1684,17 @@ mod tests {
                 vae_checkpoint: Some(Arc::clone(&explicit_vae_ck)),
                 vae_explicit: true,
                 slots: slots_with_vae.clone(),
+                slot_store_paths: BTreeMap::new(),
                 unbound_slots: BTreeSet::from([unbound_key.to_owned()]),
+                tokenizer: None,
+                tokenizer_2: None,
+                face_identity_bindings: &empty_face,
+                upsampler_binding: None,
+                edit_upsampler_binding: None,
+                expander_binding: None,
+                store_root: None,
+                invoke_sources: &empty_sources,
+                invoke_store: None,
             };
             let (dit_u, vae_u) = binding_unbound_vae.select_dit_and_vae(true);
             assert_eq!(dit_u.id().sha256, model_ck.id().sha256);
@@ -1578,10 +1717,55 @@ mod tests {
                 ("image.models.model", Arc::clone(&dit_no_vae_ck)),
                 ("image.models.vae", Arc::clone(&explicit_vae_ck)),
             ],
+            slot_store_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::from(["vae".to_owned()]),
+            tokenizer: None,
+            tokenizer_2: None,
+            face_identity_bindings: &empty_face,
+            upsampler_binding: None,
+            edit_upsampler_binding: None,
+            expander_binding: None,
+            store_root: None,
+            invoke_sources: &empty_sources,
+            invoke_store: None,
         };
         let (_, vae_fallback) = binding_no_bundled_vae.select_dit_and_vae(true);
         assert_eq!(vae_fallback.unwrap().id().sha256, fallback_vae_ck.id().sha256);
+
+        // 5. `is_slot_leaf_unbound` matches both qualified unbound paths (like
+        //    `"image.models.upsampler"`, `"generate.models.edit_upsampler"`,
+        //    `"image.models.expander"`) and bare leaf names, without false positives.
+        let binding_qualified_unbound = AppBinding {
+            variant_name: "test",
+            model: &resolved,
+            primary_checkpoint: Arc::clone(&model_ck),
+            vae_checkpoint: None,
+            vae_explicit: false,
+            slots: Vec::new(),
+            slot_store_paths: BTreeMap::new(),
+            unbound_slots: BTreeSet::from([
+                "image.models.upsampler".to_owned(),
+                "generate.models.edit_upsampler".to_owned(),
+                "image.models.expander".to_owned(),
+            ]),
+            tokenizer: None,
+            tokenizer_2: None,
+            face_identity_bindings: &empty_face,
+            upsampler_binding: None,
+            edit_upsampler_binding: None,
+            expander_binding: None,
+            store_root: None,
+            invoke_sources: &empty_sources,
+            invoke_store: None,
+        };
+        assert!(binding_qualified_unbound.is_slot_leaf_unbound("upsampler"));
+        assert!(binding_qualified_unbound.is_slot_leaf_unbound("edit_upsampler"));
+        assert!(binding_qualified_unbound.is_slot_leaf_unbound("expander"));
+        assert!(!binding_qualified_unbound.is_slot_leaf_unbound("vae"));
+        assert!(!binding_qualified_unbound.is_slot_leaf_unbound("model"));
+        // Sanity check: bare `is_slot_unbound("upsampler")` does NOT match qualified-only entries;
+        // callers checking a bare leaf name MUST use `is_slot_leaf_unbound`.
+        assert!(!binding_qualified_unbound.is_slot_unbound("upsampler"));
     }
 
     #[test]
@@ -1589,6 +1773,7 @@ mod tests {
         let reg = AppRegistry::default_builtin();
         let flux2 = reg.get("flux2").expect("flux2 registered");
         let meta = PrepareMeta {
+            application: "",
             variant_name: "flux-2-klein-9b",
             block_count: 1,
             residency_mode: None,
@@ -1633,5 +1818,242 @@ mod tests {
             .with_text_tokens(flux_2::FLUX2_MAX_TEXT_TOKENS)
             .with_reference_tokens(crate::server::estimate_reference_tokens(1024, 1024, 2));
         assert_eq!(prep_edit.geometry, Some(expected_edit));
+    }
+
+    #[test]
+    fn default_builtin_registry_validates_every_builtin_manifest_file_for_registered_families() {
+        let reg = AppRegistry::default_builtin();
+        let expected_families = [
+            "bi-ref-net",
+            "upscale-dat2",
+            "flux2",
+            "face-identity",
+            "sdxl",
+            "anima",
+            "fibo-2",
+            "flux3-klein",
+            "hidream-o1",
+            "qwen-image-2",
+        ];
+        for fam in expected_families {
+            assert!(reg.contains(fam), "expected family `{fam}` registered in AppRegistry");
+        }
+
+        // Load EVERY real built-in manifest file directly from `crates/api/builtins/*.json`
+        // (including `rmbg-3.json` which shares `family: "fibo-2"`!) and prove
+        // `validate_package_interface` succeeds on 100% of registered families.
+        let builtins_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates/")
+            .join("api")
+            .join("builtins");
+        let mut validated_files: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(&builtins_dir).expect("read crates/api/builtins") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).expect("read builtin manifest json");
+            let doc: Value = serde_json::from_str(&raw).expect("parse builtin manifest json");
+            let Some(family) = doc.get("family").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(app) = reg.get(family) {
+                app.validate_package_interface(&doc).unwrap_or_else(|e| {
+                    panic!(
+                        "builtin manifest {} (family `{family}`) failed Load-time validation: {e}",
+                        path.display()
+                    )
+                });
+                validated_files.push(
+                    path.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                );
+            }
+        }
+        validated_files.sort();
+        for required in [
+            "anima.json",
+            "birefnet.json",
+            "face-identity.json",
+            "fibo-2.json",
+            "flux-2.json",
+            "flux.3-klein.json",
+            "hidream-o1.json",
+            "qwen-image-2.json",
+            "rmbg-3.json",
+            "sdxl.json",
+            "upscale-models.json",
+        ] {
+            assert!(
+                validated_files.iter().any(|f| f == required),
+                "expected builtin manifest {required} to be validated; saw {validated_files:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave2a_apps_enforce_host_envelope_deny_unknown_fields_and_denoise_geometry() {
+        let reg = AppRegistry::default_builtin();
+        let staged = StagedInputs::empty();
+
+        // 1. face-identity: non-VMM utility, no DenoiseGeometry, accepts host envelope, refuses unknown.
+        let face = reg.get("face-identity").expect("face-identity registered");
+        assert!(!face.info().supports_host_ram_demotion);
+        let face_meta = PrepareMeta {
+            application: "face_identity:app",
+            variant_name: "face-identity",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let mut face_payload = json!({
+            "image": {"asset": "img-0"},
+            "references": [{"asset": "ref-0"}],
+            "strength": 0.5,
+            "lora_mode": "bake",
+            "edit_frame": null,
+            "face_identity": "off",
+        });
+        crate::server::ExecutorSession::apply_attention_kernel_pin(&mut face_payload, "profile=fast");
+        let face_prep = face
+            .parse_prepared("refine_faces", &face_payload, &staged, &face_meta)
+            .expect("face-identity must accept host envelope");
+        assert!(face_prep.geometry.is_none());
+        assert!(
+            face.parse_prepared(
+                "refine_faces",
+                &json!({"image": {"asset": "img-0"}, "bogus_knob": 1}),
+                &staged,
+                &face_meta,
+            )
+            .is_err()
+        );
+
+        // 2. Diffusion Wave 2A families: verify host envelope accepted, unknown refused,
+        //    and DenoiseGeometry populated cleanly.
+        let cases: &[(&str, &str, &str, &str, u32)] = &[
+            ("sdxl", "sdxl:app", "sdxl-base-1.0", "generate", sdxl::SDXL_DEFAULT_TEXT_TOKENS),
+            ("anima", "anima:app", "anima-base-28l-2048d", "generate", flux_2::FLUX2_MAX_TEXT_TOKENS),
+            ("fibo-2", "fibo_2:app", "fibo-2-dev", "generate", flux_2::FLUX2_MAX_TEXT_TOKENS),
+            ("flux3-klein", "flux_3_klein:app", "flux-3-klein-4b", "generate", flux_2::FLUX2_MAX_TEXT_TOKENS),
+            ("hidream-o1", "hidream_o1:app", "hidream-o1", "generate", flux_2::FLUX2_MAX_TEXT_TOKENS),
+            ("qwen-image-2", "qwen_image_2:app", "qwen-image-2.1", "generate", flux_2::FLUX2_MAX_TEXT_TOKENS),
+        ];
+        for &(family, app_name, variant, ep, expected_txt_tokens) in cases {
+            let app = reg.get(family).unwrap_or_else(|| panic!("{family} registered"));
+            let meta = PrepareMeta {
+                application: app_name,
+                variant_name: variant,
+                block_count: 1,
+                residency_mode: None,
+                output_schema: None,
+            };
+            let mut payload = json!({
+                "prompt": "a ceramic teapot on a wooden desk",
+                "width": 1024,
+                "height": 1024,
+                "lora_mode": "bake",
+                "face_identity": "off",
+            });
+            crate::server::ExecutorSession::apply_attention_kernel_pin(&mut payload, "profile=fast");
+            let prep = app
+                .parse_prepared(ep, &payload, &staged, &meta)
+                .unwrap_or_else(|e| panic!("{family} rejected valid payload + host envelope: {e}"));
+            assert_eq!(
+                prep.geometry,
+                Some(DenoiseGeometry::image(1024, 1024).with_text_tokens(expected_txt_tokens)),
+                "{family} DenoiseGeometry mismatch"
+            );
+
+            let err = app
+                .parse_prepared(ep, &json!({"prompt": "hi", "rogue_field": 123}), &staged, &meta)
+                .err()
+                .unwrap_or_else(|| panic!("{family} must reject unknown field"));
+            assert!(
+                err.contains("rogue_field") || err.contains("unknown field"),
+                "{family} unexpected unknown-field error: {err}"
+            );
+        }
+
+        // 3. rmbg-3 via `fibo-2` family sets RMBG-3 defaults and enforces deny_unknown_fields.
+        let fibo2 = reg.get("fibo-2").expect("fibo-2 registered");
+        let rmbg_meta = PrepareMeta {
+            application: "rmbg_3:app",
+            variant_name: "rmbg-3.0",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let rmbg_prep = fibo2
+            .parse_prepared(
+                "remove_background",
+                &json!({"image": {"asset": "img-0"}, "output_mode": "rgba", "lora_mode": "bake"}),
+                &staged,
+                &rmbg_meta,
+            )
+            .expect("rmbg-3 remove_background must succeed");
+        assert_eq!(rmbg_prep.features.get("output_mode"), Some(&json!("rgba")));
+        let rmbg_req = rmbg_prep
+            .request
+            .downcast_ref::<crate::fibo2_app::Fibo2AppRequest>()
+            .expect("Fibo2AppRequest");
+        assert!(rmbg_req.params.turbo);
+        assert_eq!(rmbg_req.params.steps, crate::fibo2_app::RMBG3_STEPS);
+        assert_eq!(rmbg_req.params.seed, 0);
+        assert!(
+            fibo2
+                .parse_prepared(
+                    "remove_background",
+                    &json!({"image": {"asset": "img-0"}, "rogue_rmbg_field": true}),
+                    &staged,
+                    &rmbg_meta,
+                )
+                .is_err()
+        );
+
+        // 4. Rule #2 retired-key messages preserved on SDXL (`face_id`) and Qwen-Image 2.1 (`keep_unchanged`).
+        let sdxl_meta = PrepareMeta {
+            application: "sdxl:app",
+            variant_name: "sdxl-base-1.0",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let sdxl_err = reg
+            .get("sdxl")
+            .unwrap()
+            .parse_prepared("generate", &json!({"prompt": "hi", "face_id": true}), &staged, &sdxl_meta)
+            .err()
+            .expect("sdxl face_id refused");
+        assert!(
+            sdxl_err.to_ascii_lowercase().contains("face"),
+            "expected SDXL retired FaceID message, got: {sdxl_err}"
+        );
+
+        let qwen_meta = PrepareMeta {
+            application: "qwen_image_2:app",
+            variant_name: "qwen-image-2.1",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let qwen_err = reg
+            .get("qwen-image-2")
+            .unwrap()
+            .parse_prepared(
+                "generate",
+                &json!({"prompt": "hi", "keep_unchanged": true}),
+                &staged,
+                &qwen_meta,
+            )
+            .err()
+            .expect("qwen-image-2 keep_unchanged refused");
+        assert!(
+            qwen_err.contains("<edit:name>"),
+            "expected Qwen-Image 2.1 retired keep_unchanged message, got: {qwen_err}"
+        );
     }
 }

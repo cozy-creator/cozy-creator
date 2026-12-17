@@ -996,7 +996,7 @@ pub(crate) fn decode_with_vram_guard_and_retry<T>(
 ///
 /// Every caller passes 1-based `step` (`1..=total_steps`); defensive `step.max(1)` guarantees
 /// emitted progress frames are always strictly 1-based (`step_offset + 1 ..= step_offset + total`).
-pub(crate) struct IpcStepCallbacks<'a, W: Write + Send> {
+pub(crate) struct IpcStepCallbacks<'a, W: Write + Send + ?Sized> {
     request_id: String,
     stage: &'static str,
     step_offset: u64,
@@ -1007,7 +1007,7 @@ pub(crate) struct IpcStepCallbacks<'a, W: Write + Send> {
     io_error: Option<std::io::Error>,
 }
 
-impl<'a, W: Write + Send> IpcStepCallbacks<'a, W> {
+impl<'a, W: Write + Send + ?Sized> IpcStepCallbacks<'a, W> {
     pub(crate) fn new(
         request_id: impl Into<String>,
         stage: &'static str,
@@ -1033,7 +1033,7 @@ impl<'a, W: Write + Send> IpcStepCallbacks<'a, W> {
     }
 }
 
-impl<W: Write + Send> RunCallbacks for IpcStepCallbacks<'_, W> {
+impl<W: Write + Send + ?Sized> RunCallbacks for IpcStepCallbacks<'_, W> {
     fn on_progress(&mut self, step: usize, total_steps: usize, _sigma: f64) {
         if self.io_error.is_some() || self.cancel.load(Ordering::Acquire) {
             return;
