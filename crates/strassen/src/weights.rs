@@ -2505,6 +2505,13 @@ pub mod varena_bind {
             region.holds_contents()
         }
 
+        /// Lock-free check whether this region is currently pinned and holds ready GPU contents
+        /// (`pins > 0 && contents == Contents::Ready`).
+        pub fn is_pinned_ready(&self) -> bool {
+            let RegionBacking::Varena(region) = &self.backing;
+            region.is_pinned_ready()
+        }
+
         /// Mark this region as high priority (kept resident ahead of streamed blocks).
         pub fn set_high(&self, high: bool) -> Result<()> {
             let RegionBacking::Varena(region) = &self.backing;

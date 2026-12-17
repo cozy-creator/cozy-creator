@@ -383,6 +383,7 @@ struct CudnnApi {
 
     // Core
     size_t (*get_version)() = nullptr;
+    const char* (*get_error_string)(int) = nullptr;
     int (*create)(cudnnHandle_t*) = nullptr;
     int (*destroy)(cudnnHandle_t) = nullptr;
     int (*set_stream)(cudnnHandle_t, cudaStream_t) = nullptr;
@@ -542,6 +543,7 @@ struct CudnnApi {
             load_sym("cudnnCreate", create) &&
             load_sym("cudnnDestroy", destroy) &&
             load_sym("cudnnSetStream", set_stream);
+        (void)load_sym("cudnnGetErrorString", get_error_string);
         if (!core_ok) {
             std::fprintf(
                 stderr,
@@ -938,6 +940,44 @@ int current_cuda_device() {
         return 0;
     }
     return dev;
+}
+
+const char* cudnn_status_name(const CudnnApi& api, int status) {
+    if (api.get_error_string != nullptr) {
+        const char* s = api.get_error_string(status);
+        if (s != nullptr) {
+            return s;
+        }
+    }
+    return "unknown";
+}
+
+void log_cudnn_exec_failure(
+    const CudnnApi& api,
+    const char* op,
+    const char* stage,
+    int cudnn_status,
+    int dev,
+    size_t ws_needed,
+    const void* ws_ptr,
+    size_t ws_cap,
+    const char* detail) {
+    const cudaError_t cuda_err = cudaPeekAtLastError();
+    std::fprintf(
+        stderr,
+        "[strassen_cudnn] %s failed at stage=%s cudnn_status=%d (%s) cuda_err=%d (%s) "
+        "dev=%d ws_needed=%zu ws_ptr=%p ws_cap=%zu %s\n",
+        op,
+        stage,
+        cudnn_status,
+        cudnn_status_name(api, cudnn_status),
+        static_cast<int>(cuda_err),
+        cudaGetErrorName(cuda_err),
+        dev,
+        ws_needed,
+        ws_ptr,
+        ws_cap,
+        detail != nullptr ? detail : "");
 }
 
 bool stream_is_capturing(cudaStream_t stream) {
@@ -1560,13 +1600,23 @@ int execute_conv2d_nhwc_graph_locked(
     }
 
     const auto& api = g.api;
-    if (api.set_stream(ds.handle, stream) != kCudnnStatusSuccess) {
+    int st = api.set_stream(ds.handle, stream);
+    if (st != kCudnnStatusSuccess) {
+        char detail[160];
+        std::snprintf(
+            detail, sizeof(detail),
+            "N=%d Cin=%d Hin=%d Win=%d Cout=%d kh=%d kw=%d",
+            key.n, key.c_in, key.h_in, key.w_in, key.c_out, key.kh, key.kw);
+        log_cudnn_exec_failure(
+            api, "conv2d_nhwc", "set_stream", st, key.device, ws_needed, ws_ptr, ds.workspace_cap, detail);
         return static_cast<int>(cudaErrorUnknown);
     }
 
     cudnnBackendDescriptor_t vpack = nullptr;
-    if (api.backend_create_desc(kCudnnBackendVariantPackDesc, &vpack) != kCudnnStatusSuccess ||
-        vpack == nullptr) {
+    st = api.backend_create_desc(kCudnnBackendVariantPackDesc, &vpack);
+    if (st != kCudnnStatusSuccess || vpack == nullptr) {
+        log_cudnn_exec_failure(
+            api, "conv2d_nhwc", "create_vpack", st, key.device, ws_needed, ws_ptr, ds.workspace_cap, "");
         return static_cast<int>(cudaErrorUnknown);
     }
 
@@ -1577,19 +1627,37 @@ int execute_conv2d_nhwc_graph_locked(
         y_nhwc,
     };
 
-    int rc = static_cast<int>(cudaErrorUnknown);
-    if (api.backend_set_attr(vpack, kCudnnAttrVariantPackUniqueIds, kCudnnTypeInt64, 3, uids) ==
-            kCudnnStatusSuccess &&
-        api.backend_set_attr(vpack, kCudnnAttrVariantPackDataPtrs, kCudnnTypeVoidPtr, 3, ptrs) ==
-            kCudnnStatusSuccess &&
-        api.backend_set_attr(vpack, kCudnnAttrVariantPackWorkspace, kCudnnTypeVoidPtr, 1, &ws_ptr) ==
-            kCudnnStatusSuccess &&
-        api.backend_finalize(vpack) == kCudnnStatusSuccess &&
-        api.backend_execute(ds.handle, it->second.plan, vpack) == kCudnnStatusSuccess) {
-        rc = static_cast<int>(cudaSuccess);
+    const char* fail_stage = nullptr;
+    st = api.backend_set_attr(vpack, kCudnnAttrVariantPackUniqueIds, kCudnnTypeInt64, 3, uids);
+    if (st != kCudnnStatusSuccess) {
+        fail_stage = "vpack_set_uids";
+    } else if ((st = api.backend_set_attr(
+                    vpack, kCudnnAttrVariantPackDataPtrs, kCudnnTypeVoidPtr, 3, ptrs)) !=
+               kCudnnStatusSuccess) {
+        fail_stage = "vpack_set_ptrs";
+    } else if ((st = api.backend_set_attr(
+                    vpack, kCudnnAttrVariantPackWorkspace, kCudnnTypeVoidPtr, 1, &ws_ptr)) !=
+               kCudnnStatusSuccess) {
+        fail_stage = "vpack_set_workspace";
+    } else if ((st = api.backend_finalize(vpack)) != kCudnnStatusSuccess) {
+        fail_stage = "vpack_finalize";
+    } else if ((st = api.backend_execute(ds.handle, it->second.plan, vpack)) !=
+               kCudnnStatusSuccess) {
+        fail_stage = "backend_execute";
     }
+
     api.backend_destroy_desc(vpack);
-    return rc;
+    if (fail_stage != nullptr) {
+        char detail[160];
+        std::snprintf(
+            detail, sizeof(detail),
+            "N=%d Cin=%d Hin=%d Win=%d Cout=%d kh=%d kw=%d",
+            key.n, key.c_in, key.h_in, key.w_in, key.c_out, key.kh, key.kw);
+        log_cudnn_exec_failure(
+            api, "conv2d_nhwc", fail_stage, st, key.device, ws_needed, ws_ptr, ds.workspace_cap, detail);
+        return static_cast<int>(cudaErrorUnknown);
+    }
+    return static_cast<int>(cudaSuccess);
 }
 
 int execute_conv2d_classic_locked(
@@ -1868,13 +1936,25 @@ int execute_sdpa_bf16_impl(
     }
 
     const auto& api = g.api;
-    if (api.set_stream(ds->handle, stream) != kCudnnStatusSuccess) {
+    const char* op_name = causal ? "sdpa_causal_bf16" : "sdpa_bf16";
+    void* ws_ptr = it->second.workspace_bytes > 0 ? ds->workspace : nullptr;
+    int st = api.set_stream(ds->handle, stream);
+    if (st != kCudnnStatusSuccess) {
+        char detail[160];
+        std::snprintf(
+            detail, sizeof(detail),
+            "B=%d H=%d Sq=%d Sk=%d D=%d causal=%d",
+            batch, heads, seq_q, seq_k, head_dim, causal ? 1 : 0);
+        log_cudnn_exec_failure(
+            api, op_name, "set_stream", st, dev, ws_needed, ws_ptr, ds->workspace_cap, detail);
         return static_cast<int>(cudaErrorUnknown);
     }
 
     cudnnBackendDescriptor_t vpack = nullptr;
-    if (api.backend_create_desc(kCudnnBackendVariantPackDesc, &vpack) != kCudnnStatusSuccess ||
-        vpack == nullptr) {
+    st = api.backend_create_desc(kCudnnBackendVariantPackDesc, &vpack);
+    if (st != kCudnnStatusSuccess || vpack == nullptr) {
+        log_cudnn_exec_failure(
+            api, op_name, "create_vpack", st, dev, ws_needed, ws_ptr, ds->workspace_cap, "");
         return static_cast<int>(cudaErrorUnknown);
     }
 
@@ -1909,24 +1989,39 @@ int execute_sdpa_bf16_impl(
             ++num_ptrs;
         }
     }
-    void* ws_ptr = it->second.workspace_bytes > 0 ? ds->workspace : nullptr;
 
-    int rc = static_cast<int>(cudaErrorUnknown);
-    if (api.backend_set_attr(
-            vpack, kCudnnAttrVariantPackUniqueIds, kCudnnTypeInt64, num_ptrs, uids) ==
-            kCudnnStatusSuccess &&
-        api.backend_set_attr(
-            vpack, kCudnnAttrVariantPackDataPtrs, kCudnnTypeVoidPtr, num_ptrs, ptrs) ==
-            kCudnnStatusSuccess &&
-        api.backend_set_attr(
-            vpack, kCudnnAttrVariantPackWorkspace, kCudnnTypeVoidPtr, 1, &ws_ptr) ==
-            kCudnnStatusSuccess &&
-        api.backend_finalize(vpack) == kCudnnStatusSuccess &&
-        api.backend_execute(ds->handle, it->second.plan, vpack) == kCudnnStatusSuccess) {
-        rc = static_cast<int>(cudaSuccess);
+    const char* fail_stage = nullptr;
+    st = api.backend_set_attr(
+        vpack, kCudnnAttrVariantPackUniqueIds, kCudnnTypeInt64, num_ptrs, uids);
+    if (st != kCudnnStatusSuccess) {
+        fail_stage = "vpack_set_uids";
+    } else if ((st = api.backend_set_attr(
+                    vpack, kCudnnAttrVariantPackDataPtrs, kCudnnTypeVoidPtr, num_ptrs, ptrs)) !=
+               kCudnnStatusSuccess) {
+        fail_stage = "vpack_set_ptrs";
+    } else if ((st = api.backend_set_attr(
+                    vpack, kCudnnAttrVariantPackWorkspace, kCudnnTypeVoidPtr, 1, &ws_ptr)) !=
+               kCudnnStatusSuccess) {
+        fail_stage = "vpack_set_workspace";
+    } else if ((st = api.backend_finalize(vpack)) != kCudnnStatusSuccess) {
+        fail_stage = "vpack_finalize";
+    } else if ((st = api.backend_execute(ds->handle, it->second.plan, vpack)) !=
+               kCudnnStatusSuccess) {
+        fail_stage = "backend_execute";
     }
+
     api.backend_destroy_desc(vpack);
-    return rc;
+    if (fail_stage != nullptr) {
+        char detail[160];
+        std::snprintf(
+            detail, sizeof(detail),
+            "B=%d H=%d Sq=%d Sk=%d D=%d causal=%d",
+            batch, heads, seq_q, seq_k, head_dim, causal ? 1 : 0);
+        log_cudnn_exec_failure(
+            api, op_name, fail_stage, st, dev, ws_needed, ws_ptr, ds->workspace_cap, detail);
+        return static_cast<int>(cudaErrorUnknown);
+    }
+    return static_cast<int>(cudaSuccess);
 }
 
 int execute_conv2d_nchw_impl(
@@ -2278,13 +2373,23 @@ int execute_conv3d_ndhwc_graph_locked(
     }
 
     const auto& api = g.api;
-    if (api.set_stream(ds.handle, stream) != kCudnnStatusSuccess) {
+    int st = api.set_stream(ds.handle, stream);
+    if (st != kCudnnStatusSuccess) {
+        char detail[192];
+        std::snprintf(
+            detail, sizeof(detail),
+            "N=%d Cin=%d Din=%d Hin=%d Win=%d Cout=%d kt=%d kh=%d kw=%d",
+            key.n, key.c_in, key.d_in, key.h_in, key.w_in, key.c_out, key.kt, key.kh, key.kw);
+        log_cudnn_exec_failure(
+            api, "conv3d_ndhwc", "set_stream", st, key.device, ws_needed, ws_ptr, ds.workspace_cap, detail);
         return static_cast<int>(cudaErrorUnknown);
     }
 
     cudnnBackendDescriptor_t vpack = nullptr;
-    if (api.backend_create_desc(kCudnnBackendVariantPackDesc, &vpack) != kCudnnStatusSuccess ||
-        vpack == nullptr) {
+    st = api.backend_create_desc(kCudnnBackendVariantPackDesc, &vpack);
+    if (st != kCudnnStatusSuccess || vpack == nullptr) {
+        log_cudnn_exec_failure(
+            api, "conv3d_ndhwc", "create_vpack", st, key.device, ws_needed, ws_ptr, ds.workspace_cap, "");
         return static_cast<int>(cudaErrorUnknown);
     }
 
@@ -2295,19 +2400,37 @@ int execute_conv3d_ndhwc_graph_locked(
         y_ndhwc,
     };
 
-    int rc = static_cast<int>(cudaErrorUnknown);
-    if (api.backend_set_attr(vpack, kCudnnAttrVariantPackUniqueIds, kCudnnTypeInt64, 3, uids) ==
-            kCudnnStatusSuccess &&
-        api.backend_set_attr(vpack, kCudnnAttrVariantPackDataPtrs, kCudnnTypeVoidPtr, 3, ptrs) ==
-            kCudnnStatusSuccess &&
-        api.backend_set_attr(vpack, kCudnnAttrVariantPackWorkspace, kCudnnTypeVoidPtr, 1, &ws_ptr) ==
-            kCudnnStatusSuccess &&
-        api.backend_finalize(vpack) == kCudnnStatusSuccess &&
-        api.backend_execute(ds.handle, it->second.plan, vpack) == kCudnnStatusSuccess) {
-        rc = static_cast<int>(cudaSuccess);
+    const char* fail_stage = nullptr;
+    st = api.backend_set_attr(vpack, kCudnnAttrVariantPackUniqueIds, kCudnnTypeInt64, 3, uids);
+    if (st != kCudnnStatusSuccess) {
+        fail_stage = "vpack_set_uids";
+    } else if ((st = api.backend_set_attr(
+                    vpack, kCudnnAttrVariantPackDataPtrs, kCudnnTypeVoidPtr, 3, ptrs)) !=
+               kCudnnStatusSuccess) {
+        fail_stage = "vpack_set_ptrs";
+    } else if ((st = api.backend_set_attr(
+                    vpack, kCudnnAttrVariantPackWorkspace, kCudnnTypeVoidPtr, 1, &ws_ptr)) !=
+               kCudnnStatusSuccess) {
+        fail_stage = "vpack_set_workspace";
+    } else if ((st = api.backend_finalize(vpack)) != kCudnnStatusSuccess) {
+        fail_stage = "vpack_finalize";
+    } else if ((st = api.backend_execute(ds.handle, it->second.plan, vpack)) !=
+               kCudnnStatusSuccess) {
+        fail_stage = "backend_execute";
     }
+
     api.backend_destroy_desc(vpack);
-    return rc;
+    if (fail_stage != nullptr) {
+        char detail[192];
+        std::snprintf(
+            detail, sizeof(detail),
+            "N=%d Cin=%d Din=%d Hin=%d Win=%d Cout=%d kt=%d kh=%d kw=%d",
+            key.n, key.c_in, key.d_in, key.h_in, key.w_in, key.c_out, key.kt, key.kh, key.kw);
+        log_cudnn_exec_failure(
+            api, "conv3d_ndhwc", fail_stage, st, key.device, ws_needed, ws_ptr, ds.workspace_cap, detail);
+        return static_cast<int>(cudaErrorUnknown);
+    }
+    return static_cast<int>(cudaSuccess);
 }
 
 int execute_conv3d_ndhwc_impl(

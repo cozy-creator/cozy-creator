@@ -556,6 +556,21 @@ impl CudaDriver {
         unsafe { self.ctx_push_current(ctx.raw()) }.map(Some)
     }
 
+    /// Safe, lock-free, idempotent wrapper around [`Self::ctx_set_current`] for a retained
+    /// [`ContextHandle`] owned by a live [`CudaBlockGraphRuntime`].
+    ///
+    /// Fast path checks `cuCtxGetCurrent` first (~5-10 ns no-op when already bound on this thread).
+    pub fn set_context(&self, ctx: ContextHandle) -> Result<()> {
+        if ctx.raw().is_null() {
+            return Ok(());
+        }
+        if self.current_context() == Some(ctx.raw()) {
+            return Ok(());
+        }
+        // SAFETY: `ContextHandle` wraps a live retained primary CUDA context.
+        unsafe { self.ctx_set_current(ctx.raw()) }
+    }
+
     fn current_device(&self) -> Option<CuDevice> {
         let f = self.cu_ctx_get_device?;
         let mut dev: CuDevice = 0;
@@ -4607,16 +4622,94 @@ static LOADED_CUDNN_SIDECARS: std::sync::Mutex<
     Vec<std::sync::Weak<KernelSidecarBundle>>,
 > = std::sync::Mutex::new(Vec::new());
 
+fn sync_sidecar_cudnn_scratch_locked(
+    sidecar: &KernelSidecarBundle,
+    map: &std::collections::HashMap<i32, CudnnVarenaScratch>,
+) {
+    let Some(cudnn) = sidecar.cudnn() else {
+        return;
+    };
+    for (&dev, entry) in map {
+        if let Some(set_ext) = cudnn.set_external_workspace {
+            // SAFETY: `sidecar` keeps the loaded library alive; `entry` holds either live
+            // `varena::working` allocations owned by `CUDNN_VARENA_SCRATCH` or zeros.
+            let _ = unsafe {
+                set_ext(
+                    dev,
+                    entry.workspace_ptr as *mut c_void,
+                    entry.workspace_cap,
+                    entry.conv_scratch_ptr as *mut c_void,
+                    entry.conv_scratch_cap,
+                )
+            };
+        } else if entry.workspace_ptr == 0
+            && entry.conv_scratch_ptr == 0
+            && let Some(rel) = cudnn.release_scratch
+        {
+            // SAFETY: `sidecar` keeps the loaded library alive; clears stale C++ pointers.
+            let _ = unsafe { rel(dev) };
+        }
+    }
+}
+
 fn register_loaded_cudnn_sidecar(sidecar: &Arc<KernelSidecarBundle>) {
     if !sidecar.has_cudnn_release_scratch() {
         return;
     }
-    let mut list = LOADED_CUDNN_SIDECARS
+    let map = CUDNN_VARENA_SCRATCH
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    list.retain(|w| w.strong_count() > 0);
-    if !list.iter().any(|w| w.ptr_eq(&Arc::downgrade(sidecar))) {
-        list.push(Arc::downgrade(sidecar));
+    {
+        let mut list = LOADED_CUDNN_SIDECARS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        list.retain(|w| w.strong_count() > 0);
+        if !list.iter().any(|w| w.ptr_eq(&Arc::downgrade(sidecar))) {
+            list.push(Arc::downgrade(sidecar));
+        }
+    }
+    // Synchronize the newly loaded sidecar's process-global `strassen_cudnn.cu` pointers with the
+    // authoritative `CUDNN_VARENA_SCRATCH` table so a pinned `.so` singleton can NEVER retain
+    // dangling unmapped pointers after a prior `release_loaded_cudnn_scratch` ran with 0 live handles.
+    sync_sidecar_cudnn_scratch_locked(sidecar, &map);
+}
+
+/// Clear `strassen_cudnn.cu` external workspace pointers when the final live sidecar handle drops,
+/// preventing a pinned `.so` singleton from retaining dangling pointers across a subsequent
+/// `release_loaded_cudnn_scratch(dev)` (e.g. `ExecutorSession::drop`, `on_release`, `clear_warm_runner`).
+fn clear_cudnn_sidecar_ptrs_if_last(sidecar: &Arc<KernelSidecarBundle>) {
+    let Some(rel) = sidecar.cudnn().and_then(|c| c.release_scratch) else {
+        return;
+    };
+    let map = CUDNN_VARENA_SCRATCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let sidecar_weak = Arc::downgrade(sidecar);
+    let this_is_last_owner = Arc::strong_count(sidecar) <= 1;
+    let has_other_live = {
+        let mut list = LOADED_CUDNN_SIDECARS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut other = false;
+        list.retain(|w| {
+            if w.ptr_eq(&sidecar_weak) {
+                return !this_is_last_owner;
+            }
+            if w.strong_count() > 0 {
+                other = true;
+                true
+            } else {
+                false
+            }
+        });
+        other
+    };
+    if this_is_last_owner && !has_other_live {
+        for &dev in map.keys() {
+            // SAFETY: `sidecar` keeps the loaded library alive during `Drop`; `release_scratch`
+            // is a pure CPU-side mutex + pointer-zeroing call (zero CUDA driver calls).
+            let _ = unsafe { rel(dev) };
+        }
     }
 }
 
@@ -5026,22 +5119,26 @@ pub fn release_loaded_cudnn_scratch(device: i32) {
     } else {
         cudnn_current_device()
     };
-    let live = collect_live_cudnn_sidecars();
-    let removed = {
+    let (live, prev) = {
         let mut map = CUDNN_VARENA_SCRATCH
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let live = collect_live_cudnn_sidecars();
         for sidecar in &live {
             if let Some(f) = sidecar.cudnn().and_then(|c| c.release_scratch) {
                 // SAFETY: `sidecar` holds the `Library` alive for the full duration of this call;
                 // `strassen_cudnn_release_scratch` clears external pointers and bumps generation
-                // atomically with `map.remove(&target_dev)` under `CUDNN_VARENA_SCRATCH`.
+                // atomically with zeroing `map[target_dev]` under `CUDNN_VARENA_SCRATCH`.
                 let _ = unsafe { f(target_dev) };
             }
         }
-        map.remove(&target_dev)
+        // Keep a zeroed entry for `target_dev` (instead of `map.remove`) so any subsequent
+        // `register_loaded_cudnn_sidecar` on a CUDA-pinned `.so` wipes stale C++ pointers.
+        let prev = map.get_mut(&target_dev).map(std::mem::take);
+        (live, prev)
     };
-    if let Some(entry) = removed {
+    drop(live);
+    if let Some(entry) = prev {
         sync_and_free_cudnn_varena_ptrs(
             target_dev,
             &[entry.workspace_ptr, entry.conv_scratch_ptr],
@@ -5056,6 +5153,12 @@ pub fn release_loaded_cudnn_scratch(device: i32) {
 /// `&self` so no function pointer can ever outlive the loaded `Library`.
 pub struct StrassenKernelOps {
     sidecar: Arc<KernelSidecarBundle>,
+}
+
+impl Drop for StrassenKernelOps {
+    fn drop(&mut self) {
+        clear_cudnn_sidecar_ptrs_if_last(&self.sidecar);
+    }
 }
 
 impl StrassenKernelOps {
@@ -5203,26 +5306,28 @@ impl StrassenKernelOps {
         } else {
             cudnn_current_device()
         };
-        let live = collect_live_cudnn_sidecars();
-        let (ok, removed) = {
+        let (ok, live, prev) = {
             let mut map = CUDNN_VARENA_SCRATCH
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let live = collect_live_cudnn_sidecars();
             // SAFETY: `self.sidecar` keeps the loaded sidecar `Library` alive; `f` clears external
-            // pointers and bumps `scratch_generation` atomically with `map.remove(&target_dev)`.
+            // pointers and bumps `scratch_generation` atomically with zeroing `map[target_dev]`.
             let ok = unsafe { f(target_dev) == 0 };
             for sidecar in &live {
                 if !Arc::ptr_eq(sidecar, &self.sidecar)
                     && let Some(other_f) = sidecar.cudnn().and_then(|c| c.release_scratch)
                 {
                     // SAFETY: `sidecar` holds the `Library` alive; prevents any sibling sidecar
-                    // handle from retaining dangling pointers after `map.remove(&target_dev)`.
+                    // handle from retaining dangling pointers after `map[target_dev]` is cleared.
                     let _ = unsafe { other_f(target_dev) };
                 }
             }
-            (ok, map.remove(&target_dev))
+            let prev = map.get_mut(&target_dev).map(std::mem::take);
+            (ok, live, prev)
         };
-        if let Some(entry) = removed {
+        drop(live);
+        if let Some(entry) = prev {
             sync_and_free_cudnn_varena_ptrs(
                 target_dev,
                 &[entry.workspace_ptr, entry.conv_scratch_ptr],
@@ -11321,9 +11426,15 @@ impl Drop for CudaCustomModule {
 /// Owns [`KernelSidecarBundle`] directly and borrows resolved function tables through `&self`
 /// so no function pointer can ever outlive the loaded `Library`.
 pub struct StrassenConvVaeOps {
-    sidecar: KernelSidecarBundle,
+    sidecar: Arc<KernelSidecarBundle>,
     cudnn_conv2d_ready: bool,
     cudnn_sdpa_ready: bool,
+}
+
+impl Drop for StrassenConvVaeOps {
+    fn drop(&mut self) {
+        clear_cudnn_sidecar_ptrs_if_last(&self.sidecar);
+    }
 }
 
 impl StrassenConvVaeOps {
@@ -11331,9 +11442,10 @@ impl StrassenConvVaeOps {
     /// `strassen_conv_vae` symbol tables exist. Eagerly probes runtime `libcudnn.so.9` Conv2d and
     /// SDPA availability (outside CUDA Graph capture).
     pub fn load(path: &Path) -> Result<Self> {
-        let sidecar = KernelSidecarBundle::load(path)?;
+        let sidecar = Arc::new(KernelSidecarBundle::load(path)?);
         let _ = sidecar.require_elementwise()?;
         let _ = sidecar.require_conv_vae()?;
+        register_loaded_cudnn_sidecar(&sidecar);
         let cudnn_conv2d_ready = sidecar
             .cudnn()
             .and_then(|c| c.conv2d_available)

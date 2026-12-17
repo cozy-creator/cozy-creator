@@ -3,10 +3,23 @@
 from __future__ import annotations
 
 import argparse, base64, io, json, mimetypes, os, shutil, subprocess, sys, tempfile, textwrap, time, urllib.error, urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 from PIL import Image, ImageDraw, ImageFont
+
+
+class JobSpec(TypedDict):
+    name: str
+    refs: list[Path]
+    cozy_prompt: str
+    fal_prompt: str
+
+
+class ParityRow(JobSpec):
+    cozy: dict[str, object]
+    fal: dict[str, object]
 
 
 @dataclass(frozen=True)
@@ -127,20 +140,20 @@ def cozy_to_fal_tags(text: str, n: int, style: str) -> str:
     return text
 
 
-def build_fal_payload(spec: ModelSpec, prompt: str, refs: list[Path], seed: int) -> tuple[str | None, dict]:
+def build_fal_payload(spec: ModelSpec, prompt: str, refs: list[Path], seed: int) -> tuple[str | None, dict[str, object]]:
     if refs:
         if not spec.fal_edit:
             return None, {}
         urls = [f"data:{mimetypes.guess_type(p.name)[0] or 'image/jpeg'};base64,{base64.b64encode(p.read_bytes()).decode('ascii')}" for p in refs]
         if spec.mode == "ideogram":
-            body: dict = {"prompt": prompt, "image_url": urls[0], "quality": "medium", "seed": seed, "num_images": 1}
+            body: dict[str, object] = {"prompt": prompt, "image_url": urls[0], "quality": "medium", "seed": seed, "num_images": 1}
             return spec.fal_edit, (body | {"reference_image_urls": urls[1:]} if len(urls) > 1 else body)
         if spec.mode == "fibo":
             return spec.fal_edit, {"instruction": prompt, "image_urls": urls, "seed": seed}
         body = {"prompt": prompt, "image_urls": urls, "output_format": "png", "num_images": 1}
         if spec.mode == "minimax":
             return spec.fal_edit, body | {"image_size": "auto"}
-        extra = {"num_inference_steps": 4} if spec.mode == "flux2" else {"enable_prompt_expansion": False}
+        extra: dict[str, object] = {"num_inference_steps": 4} if spec.mode == "flux2" else {"enable_prompt_expansion": False}
         return spec.fal_edit, body | {"seed": seed} | extra
     if spec.mode == "minimax":
         return spec.fal_t2i, {"prompt": prompt, "image_size": {"width": 2048, "height": 2048}, "output_format": "png", "enable_prompt_expansion": False, "num_images": 1}
@@ -156,10 +169,11 @@ def save_png(raw: bytes, out_png: Path) -> tuple[int, int]:
     out_png.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(io.BytesIO(raw)) as im:
         im.convert("RGB").save(out_png, "PNG")
-        return im.size
+        w, h = im.size
+        return int(w), int(h)
 
 
-def run_fal(spec: ModelSpec, prompt: str, refs: list[Path], out_png: Path, seed: int, fal_key: str) -> dict:
+def run_fal(spec: ModelSpec, prompt: str, refs: list[Path], out_png: Path, seed: int, fal_key: str) -> dict[str, object]:
     ep, payload = build_fal_payload(spec, prompt, refs, seed)
     if not ep:
         return {"status": "skipped", "note": "T2I-only on fal"}
@@ -187,6 +201,27 @@ def run_fal(spec: ModelSpec, prompt: str, refs: list[Path], out_png: Path, seed:
         return {"status": "error", "note": str(e)[:120], "sec": round(time.monotonic() - t0, 2)}
 
 
+def _extract_ask_texts(obj: object) -> list[str]:
+    if not isinstance(obj, dict):
+        return []
+    candidates: list[object] = [obj.get("texts")]
+    for key in ("result", "outputs"):
+        sub = obj.get(key)
+        if isinstance(sub, dict):
+            candidates.append(sub.get("texts"))
+    run_obj = obj.get("run")
+    if isinstance(run_obj, dict):
+        run_res = run_obj.get("result")
+        if isinstance(run_res, dict):
+            candidates.append(run_res.get("texts"))
+    for cand in candidates:
+        if isinstance(cand, list):
+            strs = [item.strip() for item in cand if isinstance(item, str) and item.strip()]
+            if strs:
+                return strs
+    return []
+
+
 def rewrite_prompt(prompt: str, refs: list[Path], model: str, spec: ModelSpec, proj_dir: Path, proj_id: str | None, machine: str, calcifer_url: str) -> str:
     if calcifer_url and proj_id and not refs:
         try:
@@ -194,10 +229,13 @@ def rewrite_prompt(prompt: str, refs: list[Path], model: str, spec: ModelSpec, p
             req = urllib.request.Request(f"{calcifer_url.rstrip('/')}/v1/projects/{proj_id}/rewrite", data=body, headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=90) as r:
                 for line in r.read().decode("utf-8", "ignore").splitlines():
-                    if line.startswith("data:") and '"prompt"' in line and (p := json.loads(line[5:]).get("prompt")):
-                        return p.strip()
-        except Exception:
-            pass
+                    if line.startswith("data:") and '"prompt"' in line:
+                        parsed = json.loads(line[5:])
+                        rewritten = parsed.get("prompt") if isinstance(parsed, dict) else None
+                        if isinstance(rewritten, str) and rewritten.strip():
+                            return rewritten.strip()
+        except Exception as e:
+            print(f"[rewrite] Calcifer rewrite failed ({e}); falling back to qwen4/ask", file=sys.stderr)
     req_path = proj_dir / f"rw_{time.monotonic_ns()}.json"
     sys_msg = f"Rewrite into one concrete production prompt for {model}. Keep every constraint, exact quoted text, and <refN>/<edit:refN> token verbatim. Output ONLY the prompt."
     req_path.write_text(json.dumps({"system": sys_msg, "prompt": prompt, "images": [str(p.resolve()) for p in refs], "temperature": 0, "max_tokens": 768}), encoding="utf-8")
@@ -205,22 +243,29 @@ def rewrite_prompt(prompt: str, refs: list[Path], model: str, spec: ModelSpec, p
         proc = subprocess.run(["cozy", "run", "qwen4/ask", "--on", machine, "--input", str(req_path), "--json"], cwd=proj_dir, capture_output=True, text=True, timeout=240)
         for line in reversed(proc.stdout.splitlines()):
             if '"texts"' in line:
-                obj = json.loads(line)
-                texts = obj.get("texts") or (obj.get("outputs") or {}).get("texts") or []
-                if texts and isinstance(texts[0], str) and texts[0].strip():
-                    return texts[0].strip()
-    except Exception:
-        pass
+                texts = _extract_ask_texts(json.loads(line))
+                if texts:
+                    return texts[0]
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["qwen4/ask failed"]
+            print(f"[rewrite] qwen4/ask exited {proc.returncode}: {err[0][:160]}; using raw prompt", file=sys.stderr)
+        else:
+            print("[rewrite] qwen4/ask returned no texts in JSON output; using raw prompt", file=sys.stderr)
+    except Exception as e:
+        print(f"[rewrite] qwen4/ask exception ({e}); using raw prompt", file=sys.stderr)
     finally:
         req_path.unlink(missing_ok=True)
     return prompt
 
 
-def run_cozy(spec: ModelSpec, prompt: str, refs: list[Path], out_png: Path, seed: int, proj_dir: Path, machine: str) -> dict:
+def run_cozy(spec: ModelSpec, prompt: str, refs: list[Path], out_png: Path, seed: int, proj_dir: Path, machine: str) -> dict[str, object]:
     t0 = time.monotonic()
     exp_dir = Path(tempfile.mkdtemp(prefix="cozy-out-", dir=proj_dir))
-    payload: dict = {"instructions": prompt, "seed": seed, "megapixels": spec.mp}
-    payload |= {"references": [{"name": f"ref{i}", "image": str(p.resolve())} for i, p in enumerate(refs, 1)]} if refs else {"aspect_ratio": "1:1"}
+    payload: dict[str, object] = {"instructions": prompt, "seed": seed, "megapixels": spec.mp}
+    if refs:
+        payload["references"] = [{"name": f"ref{i}", "image": str(p.resolve())} for i, p in enumerate(refs, 1)]
+    else:
+        payload["aspect_ratio"] = "1:1"
     if spec.turbo is not None:
         payload["turbo"] = spec.turbo
     (exp_dir / "req.json").write_text(json.dumps(payload), encoding="utf-8")
@@ -252,7 +297,7 @@ def fit_tile(im: Image.Image, size: int) -> Image.Image:
     return c
 
 
-def refs_tile(refs: list[Path], size: int, font: ImageFont.ImageFont) -> Image.Image:
+def refs_tile(refs: list[Path], size: int, font: ImageFont.FreeTypeFont | ImageFont.ImageFont) -> Image.Image:
     c = Image.new("RGB", (size, size), (24, 24, 28))
     if not refs:
         ImageDraw.Draw(c).text((16, size // 2 - 10), "Text-to-Image (no ref)", fill=(150, 155, 165), font=font)
@@ -269,18 +314,23 @@ def refs_tile(refs: list[Path], size: int, font: ImageFont.ImageFont) -> Image.I
     return c
 
 
-def result_tile(res: dict, size: int, font: ImageFont.ImageFont) -> Image.Image:
-    if res.get("status") == "ok" and res.get("path") and Path(res["path"]).is_file():
-        with Image.open(res["path"]) as im:
+def result_tile(res: dict[str, object], size: int, font: ImageFont.FreeTypeFont | ImageFont.ImageFont) -> Image.Image:
+    path_val = res.get("path")
+    if res.get("status") == "ok" and isinstance(path_val, str) and Path(path_val).is_file():
+        with Image.open(path_val) as im:
             return fit_tile(im, size)
-    err = res.get("status") == "error"
+    status_val = res.get("status")
+    status_str = status_val if isinstance(status_val, str) else "none"
+    note_val = res.get("note")
+    note_str = note_val if isinstance(note_val, str) else ""
+    err = status_str == "error"
     c = Image.new("RGB", (size, size), (48, 24, 28) if err else (32, 34, 40))
-    msg = f"[{res.get('status', 'none').upper()}]\n" + textwrap.fill(res.get("note", ""), width=36)
+    msg = f"[{status_str.upper()}]\n" + textwrap.fill(note_str, width=36)
     ImageDraw.Draw(c).multiline_text((16, 20), msg, fill=(255, 160, 160) if err else (165, 170, 180), font=font, spacing=4)
     return c
 
 
-def render_contact_sheet(model: str, rows: list[dict], out_path: Path, machine: str, seed: int) -> None:
+def render_contact_sheet(model: str, rows: list[ParityRow], out_path: Path, machine: str, seed: int) -> None:
     tile, pad, hdr, sub = 512, 16, 62, 34
     w, h = pad * 4 + tile * 3, hdr + pad + len(rows) * (sub + tile + pad)
     sheet = Image.new("RGB", (w, h), (16, 17, 20))
@@ -345,7 +395,8 @@ def main() -> int:
     try:
         custom_ss = [Path(s.strip()) for s in args.same_subject_refs.split(",") if s.strip()]
         for model in models:
-            spec, mdir, jobs = MODELS[model], args.out / model, []
+            spec, mdir = MODELS[model], args.out / model
+            jobs: list[JobSpec] = []
             mdir.mkdir(parents=True, exist_ok=True)
             for key in pkeys:
                 ref_names, edit_role, tmpl = PROMPTS[key]
@@ -360,8 +411,24 @@ def main() -> int:
                     fp = cozy_to_fal_tags(cp, len(refs), spec.ref_style) if refs else cp
                     jobs.append({"name": name, "refs": refs, "cozy_prompt": cp, "fal_prompt": fp})
             with ThreadPoolExecutor(max_workers=min(5, max(1, len(jobs)))) as pool:
-                futs = {j["name"]: pool.submit(run_fal, spec, j["fal_prompt"], j["refs"], mdir / f"{j['name']}_fal.png", args.seed, fal_key) if not args.cozy_only else None for j in jobs}
-                rows = [{**j, "cozy": {"status": "skipped", "note": "--fal-only"} if (args.fal_only or not scratch) else run_cozy(spec, j["cozy_prompt"], j["refs"], mdir / f"{j['name']}_cozy.png", args.seed, scratch, args.on), "fal": futs[j["name"]].result() if futs[j["name"]] else {"status": "skipped", "note": "--cozy-only"}} for j in jobs]
+                futs: dict[str, Future[dict[str, object]] | None] = {
+                    j["name"]: (
+                        pool.submit(run_fal, spec, j["fal_prompt"], j["refs"], mdir / f"{j['name']}_fal.png", args.seed, fal_key)
+                        if not args.cozy_only
+                        else None
+                    )
+                    for j in jobs
+                }
+                rows: list[ParityRow] = []
+                for j in jobs:
+                    fut = futs[j["name"]]
+                    cozy_res: dict[str, object] = (
+                        {"status": "skipped", "note": "--fal-only"}
+                        if (args.fal_only or not scratch)
+                        else run_cozy(spec, j["cozy_prompt"], j["refs"], mdir / f"{j['name']}_cozy.png", args.seed, scratch, args.on)
+                    )
+                    fal_res: dict[str, object] = fut.result() if fut is not None else {"status": "skipped", "note": "--cozy-only"}
+                    rows.append({**j, "cozy": cozy_res, "fal": fal_res})
             sheet = mdir / "contact_sheet.png"
             render_contact_sheet(model, rows, sheet, args.on, args.seed)
             (mdir / "summary.json").write_text(json.dumps([{**r, "refs": [str(p) for p in r["refs"]]} for r in rows], indent=2), encoding="utf-8")

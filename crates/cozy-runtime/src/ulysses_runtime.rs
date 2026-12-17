@@ -852,6 +852,18 @@ impl FollowerDitRunner {
     }
 }
 
+#[cfg(feature = "cuda")]
+impl crate::warm_cache::WarmCacheValue for FollowerDitRunner {
+    fn on_checkout(&self) {
+        let engine = match self {
+            Self::MinimaxH3 { engine, .. } | Self::Kandinsky6 { engine, .. } => engine,
+            Self::MinimaxH3Image { pipeline, .. } => pipeline.engine(),
+            Self::Ltx25 { pipeline } => pipeline.engine(),
+        };
+        let _ = engine.bind_current_thread_context();
+    }
+}
+
 /// Per-device warm DiT-only cache for multi-rank follower GPUs (`1..P-1`).
 #[cfg(feature = "cuda")]
 #[derive(Default)]

@@ -1550,6 +1550,9 @@ impl Attention {
             eff_prefix,
             spec.is_exact_layer,
         )?;
+        // Ensure this thread has the engine's CUDA primary context bound before any cuDNN 9
+        // runtime/driver call (multi-lane warm reuse can execute on a fresh OS thread).
+        ctx.engine().bind_current_thread_context()?;
         let mut ran_native_gqa = false;
         if should_try_native_cudnn_gqa(
             h_q,
