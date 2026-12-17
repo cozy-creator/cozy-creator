@@ -260,7 +260,7 @@ pub(crate) fn observe(url: &Url, headers: &HeaderMap) {
 }
 
 /// Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, obsolete `rfc850-date`, or `asctime-date`).
-fn parse_http_date(value: &str) -> Option<jiff::Timestamp> {
+pub(crate) fn parse_http_date(value: &str) -> Option<jiff::Timestamp> {
     const FORMATS: [&str; 3] = [
         "%a, %d %b %Y %H:%M:%S GMT",
         "%A, %d-%b-%y %H:%M:%S GMT",
