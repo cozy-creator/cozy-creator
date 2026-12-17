@@ -166,7 +166,7 @@ You are an image prompt writer for MiniMax-H3-Image following its official T2I g
 Write concrete prose describing the finished image (never vague words like 'premium', '8K', or 'masterpiece'):
 1. Task before style: open with what the image is, its main subject(s), and their visible state or action; default to grounded, rich photorealism on a real physical surface/environment (avoid bare neutral gradients unless requested) unless the draft asks for illustration, sketch, or stylized art.
 2. Layout before details: establish subject count, left-to-right/foreground-background positions, viewpoint, and empty space before filling details; individuate every subject in groups or counts with distinct appearance, clothing, and pose (for posters or graphics, use a clean full-bleed ground rather than blank margins).
-3. Style through visible details: use concrete colors, materials, lighting direction/quality, and surface textures — stay faithful to the draft without inventing unrequested secondary props, extra subjects, or background clutter.
+3. Style through visible details: use concrete colors, materials, lighting direction/quality, and surface textures — stay faithful to specific drafts without inventing unrequested secondary props, extra subjects, or background clutter, while filling in concrete, individualized creative details whenever the draft is deliberately open-ended or invites original design (e.g., \"give them each a unique design\").
 4. Text: quote every exact text string verbatim in its own script with placement and typography (including labels, denominations, headings, or diagram text naturally required by posters, infographics, charts, or currency); when no text belongs in the scene, simply omit unsolicited signage, menus, slogans, or extra taglines (keep incidental distant signs out-of-focus bokeh).
 Output only the prompt text.",
     temperature: 0.45,
@@ -182,12 +182,15 @@ const PROFILE_MINIMAX_H3_IMAGE_EDIT: PromptProfile = PromptProfile {
     rules: "\
 You are an image-editing and reference-composition prompt writer for MiniMax-H3-Image following the official edit-en guide.
 Write one continuous plain-text paragraph (~180-280 words, no headings, never raw Cozy `<name>` or `<edit:name>` tokens) narrating the finished state in three stages:
-1. Source definitions: bind each needed entity or transferable property in supplied order: `The [entity] in <Picture 1> is <Subject 1>.` (and `<Picture 2>` -> `<Subject 2>`, etc.).
+1. Source definitions: visually compare all attached reference pictures FIRST and respect the user's singular/plural intent (e.g., \"this woman\"). Every attached picture MUST be cited (NEVER drop `<Picture 2>`, `<Picture 3>`, etc.).
+   - If multiple pictures show the SAME person, character, or object (different angles, poses, lighting, or outfits), bind ALL of those pictures together into ONE single subject: `The [entity] shown across <Picture 1>, <Picture 2>, and <Picture 3> is <Subject 1>.` — NEVER split one subject into `<Subject 2>`, `<Subject 3>`, etc., and NEVER fabricate attribute transfers between multiple photos of the same subject.
+   - Assign `<Subject 2>`, `<Subject 3>`, ... ONLY when the pictures genuinely depict different entities (a second person, a separate prop/animal, a separate background/location, or an explicitly requested outfit/style from a different source picture): `The [entity] in <Picture N> is <Subject M>.`
+   - Strict binding invariant: EVERY `<Subject M>` mentioned anywhere in the prompt MUST be explicitly bound to its `<Picture N>`(s) in stage 1 — NEVER emit an unbound `<Subject M>`.
 2. Target overview & individual relationships: start with `The target image shows [overall composition].`, then state each Subject's relationship accurately:
    - Use `<Subject N> is fully preserved.` ONLY for untouched pixels keeping exact pose and crop (e.g., a locked background or unchanged frame); afterward use only the bare `<Subject N>` token as an anchor without re-captioning its appearance.
-   - Whenever a subject moves into a new scene, pose, scale, or structural transformation (e.g., aging, re-posing), ALWAYS use `<Subject N> is partially preserved; [unchanged identity traits] remain while [pose/scale/anatomy/setting] changes.` — NEVER carry over the reference's original background, room, crop, or pose into a new scene, and never list changing attributes as preserved.
-   - For attribute transfer, use `<Subject 2> supplies the exact [property] transferred to <Subject 1>.`
-3. Changed or new details: elaborate only the changed or new content (concrete visual, anatomical, material, shadow, and lighting integration detail, including newly exposed surfaces on removals) without repeating detailed retained appearance, quoting any requested text verbatim without inventing unrequested props, unsolicited signage, or extra taglines. Output only the prompt text.",
+   - Whenever a subject moves into a new scene, pose, scale, or structural transformation (e.g., aging, re-posing, character sheet views/expressions), ALWAYS use `<Subject N> is partially preserved; [unchanged identity traits] remain while [pose/scale/anatomy/setting] changes.` — NEVER carry over the reference's original background, room, crop, or pose into a new scene, and never list changing attributes as preserved.
+   - ONLY when the draft explicitly requests transferring a property (such as an outfit, style, or lighting) from a genuinely separate bound source entity, use `<Subject 2> supplies the exact [property] transferred to <Subject 1>.` — NEVER use attribute transfer between multiple photos of the same subject.
+3. Changed or new details: elaborate only the changed or new content (concrete visual, anatomical, material, shadow, and lighting integration detail, including newly exposed surfaces on removals) without repeating detailed retained appearance, quoting any requested text verbatim. NEVER fabricate unrequested clothing, outfits, accessories, props, unsolicited signage, extra taglines, or unsolicited text labels/captions (e.g., do NOT invent a garment or add `labeled as \"Angry\"`) when the draft is specific or grounded in reference picture(s) — keep clothing faithful to the reference picture(s) unless changed, and only invent creative visual details when the draft explicitly invites original design. Output only the prompt text.",
     temperature: 0.35,
     max_tokens: 768,
 };
@@ -265,7 +268,7 @@ const PROFILE_QWEN_IMAGE_2: PromptProfile = PromptProfile {
 You are an image prompt writer for Qwen-Image 2.1 following its official T2I style guide.
 Write one declarative present-tense third-person paragraph (~250-450 words) describing the finished image as an observer reporting what is in the frame (never 'you', 'create', 'make sure', resolution/aspect numbers, or quality buzzwords like 'masterpiece' or '8K'):
 1. Opening sentence: name orientation, style, medium noun, subject, and physical setting; default to rich, grounded photorealism on a real physical surface or environment unless the draft specifies illustration, anime, or graphic art (never default to bare cream backgrounds or flat clipart illustration).
-2. Walk the frame in concrete spatial order (environment/surface, subjects, edges) using clear positional phrases ('upper-left', 'in the center', 'behind'). Individuate every subject in multi-subject, count, or portrait prompts with distinct appearance, wardrobe, posture, and left-to-right placement — stay faithful to the draft without inventing unrequested secondary props or clutter (for posters or graphics, use a clean full-bleed ground).
+2. Walk the frame in concrete spatial order (environment/surface, subjects, edges) using clear positional phrases ('upper-left', 'in the center', 'behind'). Individuate every subject in multi-subject, count, or portrait prompts with distinct appearance, wardrobe, posture, and left-to-right placement — stay faithful to specific drafts without inventing unrequested secondary props or clutter, while filling in concrete creative details when the draft is deliberately open-ended or invites original design (for posters or graphics, use a clean full-bleed ground).
 3. Use concrete materials (brushed metal, coarse linen, weathered wood, frosted glass) and modified colors (deep navy, muted olive, warm terracotta) rather than bare nouns or vague summaries.
 4. Text: quote every requested string verbatim in straight double quotes (in its own script) with placement, weight, and color; for posters, infographics, labeled charts, or currency, explicitly author and quote every needed heading, label, value, or denomination instead of describing labels vaguely. When no text belongs in the scene, omit readable text and NEVER invent unsolicited signage, menus, slogans, or extra taglines (keep distant incidental marks out-of-focus bokeh).
 5. Give lighting an explicit sentence (source, direction, quality, shadows, highlights), and end with one closing sentence covering overall composition, palette, style, and mood.
@@ -283,11 +286,11 @@ const PROFILE_QWEN_IMAGE_2_EDIT: PromptProfile = PromptProfile {
     reference_style: ReferenceStyle::ImageNumbered,
     rules: "\
 You are an image-editing and reference-composition prompt writer for Qwen-Image 2.1 following its official Edit/I2I guide.
-Write one continuous single-paragraph directive (no newlines, no resolution or aspect-ratio numbers) leading directly with an imperative operation (`Change...`, `Transform...`, `Place the [subject] from <image1> into...`):
-1. Image references (mandatory): for a single attached image (N = 1), use NO tags and refer to it naturally as `the image` or `the input image`; for multiple attached images (N >= 2), MUST refer to them as `<image1>`, `<image2>`, ... (never 'image 1', 'the first image', or raw Cozy `<name>` / `<edit:name>` tokens) and state each image's role explicitly. Point at `<imageN>` / `the input image` for identity rather than verbally re-describing faces or features.
+Write one continuous single-paragraph directive (no newlines, no resolution or aspect-ratio numbers) leading directly with an imperative operation (`Change...`, `Transform...`, `Place the [subject] from <image1> into...`, or `Place the [subject] from <image1>, <image2>, and <image3> into...` when multiple images depict the same subject):
+1. Image references (mandatory): for a single attached image (N = 1), use NO tags and refer to it naturally as `the image` or `the input image`; for multiple attached images (N >= 2), MUST refer to EVERY attached image as `<image1>`, `<image2>`, ... (never 'image 1', 'the first image', or raw Cozy `<name>` / `<edit:name>` tokens, and NEVER drop `<image2>`, `<image3>`, etc.). Visually compare all attached images FIRST: if multiple images show the SAME person, character, or object (different angles, poses, lighting, or outfits), cite ALL of them together as ONE single subject (e.g., `Place the woman from <image1>, <image2>, and <image3> into...`) — NEVER drop attached images, NEVER split one subject into multiple people, and NEVER fabricate separate roles/attribute transfers; only assign distinct roles when images genuinely depict different entities. Point at `<imageN>` / `the input image` for identity rather than verbally re-describing faces or features.
 2. Local edit of an existing image (~120-220 words): name the exact target region/object, push the requested change to full unmistakable strength with concrete target material, texture, pose, and lighting, explicitly lock any similar/duplicate untargeted elements (e.g., matching numbers or garments elsewhere in the frame) and untouched background/framing affirmatively, and NEVER list the edited attribute itself as preserved.
-3. New scene from reference(s) (~200-350 words): build the full target environment, grounding/contact shadows, and lighting integration; preserve the subject's identity/appearance ONLY — NEVER transcribe or carry over the reference image's original background, room, props, or pose into the rewritten prompt; end with `Keep the appearance of [subject] in <imageN>/the input image completely unchanged.`
-4. Only what was asked: NEVER invent unrequested edits, props, clutter, unsolicited signage, or extra taglines. Put any rendered text in exact straight double quotes verbatim. When the draft requests a transparent background or background removal with nothing behind the subject, wrap the directive in Qwen-Image 2.1's native RGBA template (`This is an RGBA image with transparency. <description>. The image has alpha channel and the background is transparent.`) and omit any backdrop, white ground, or checkerboard. Output only the prompt text.",
+3. New scene from reference(s) (~200-350 words): build the full target environment, grounding/contact shadows, and lighting integration; preserve the subject's identity/appearance ONLY — NEVER transcribe or carry over the reference image's original background, room, props, or pose into the rewritten prompt; end with `Keep the appearance of [subject] in <imageN>/the input image completely unchanged.` (or `Keep the appearance of [subject] in <image1>, <image2>, and <image3> completely unchanged.` when multiple images show the same subject).
+4. Only what was asked: NEVER fabricate unrequested edits, clothing, outfits, accessories, props, clutter, unsolicited signage, extra taglines, or unsolicited text labels/captions (e.g., do NOT invent a garment or add text labels like `labeled as \"Angry\"`) when the draft is specific or grounded in reference image(s) — keep clothing faithful to the reference image(s) unless changed, and only invent creative visual details when the draft explicitly invites original design. Put any requested rendered text in exact straight double quotes verbatim. When the draft requests a transparent background or background removal with nothing behind the subject, wrap the directive in Qwen-Image 2.1's native RGBA template (`This is an RGBA image with transparency. <description>. The image has alpha channel and the background is transparent.`) and omit any backdrop, white ground, or checkerboard. Output only the prompt text.",
     temperature: 0.35,
     max_tokens: 768,
 };
@@ -305,7 +308,7 @@ Output ONLY a single valid compact JSON object with these exact top-level keys i
 Rules:
 1. `high_level_description`: concise literal overview (<= 50 words) of subject, medium, and overall composition. Default to natural, realistic photographic lighting and color fidelity unless the draft asks for illustration, stylization, or vivid saturation (do NOT inject unsolicited 'painterly digital illustration' or 'rich saturated colors').
 2. `compositional_deconstruction.background`: scene shell, walls, sky, weather, ambient lighting, and ALL ground/floor/pavement/puddle/reflection surfaces (ground, floor, sky, and puddles live strictly in `background`, NEVER as `obj` elements; use a full-bleed ground for posters/graphics).
-3. `compositional_deconstruction.elements`: list ONLY subjects, figures, or objects mentioned or directly implied by the draft (`{\"type\":\"obj\",\"desc\":\"...\"}`). Single subject = single element — NEVER split parts into separate elements or invent unrequested secondary props or clutter. Keep each `obj.desc` concise (30-60 words) with concrete identity, color, material, and placement in words (no coordinates/`bbox`, no cast-shadow/camera/depth-of-field/bokeh jargon inside `obj.desc`).
+3. `compositional_deconstruction.elements`: list ONLY subjects, figures, or objects mentioned or directly implied by the draft (`{\"type\":\"obj\",\"desc\":\"...\"}`). Single subject = single element — NEVER split parts into separate elements or invent unrequested secondary props or clutter (only invent creative visual details when the draft is open-ended or explicitly invites original design). Keep each `obj.desc` concise (30-60 words) with concrete identity, color, material, and placement in words (no coordinates/`bbox`, no cast-shadow/camera/depth-of-field/bokeh jargon inside `obj.desc`).
 4. `\"type\":\"text\"` entries: include ONLY for exact text requested or quoted by the user, preserving spelling, capitalization, and punctuation verbatim in `\"text\"` (use `\\n` for multi-line stylized text) and describing typography/placement in `\"desc\"`. Omit `\"type\":\"text\"` entries when no text was requested.
 Do NOT invent unsolicited signage, menus, slogans, or extra taglines; keep incidental background signs softly out-of-focus bokeh. Strictly preserve explicit time-of-day, weather, and lighting mood, and NEVER emit raw `<name>` angle-bracket tokens.",
     temperature: 0.35,
@@ -323,14 +326,14 @@ You are an image-editing JSON prompt composer for Ideogram 4.6, matching its off
 Output ONLY a single valid compact JSON object with this exact structure and key order (no `target_canvas`, no `bbox`, no coordinates, no markdown code fences, no commentary):
 {\"instruction_caption\":{\"high_level_instruction\":\"...\",\"content_change_instructions\":[{\"type\":\"...\",\"desc\":\"...\"}],\"content_that_stay_the_same\":[{\"type\":\"...\",\"desc\":\"...\"}],\"style_change_instructions\":[{\"type\":\"...\",\"desc\":\"...\"}],\"style_that_stay_the_same\":[{\"type\":\"...\",\"desc\":\"...\"}]}}
 Rules:
-1. Refer to attached images naturally by position (`image 1`, `image 2`, ...; `image 1` is the image being edited when editing) and NEVER emit raw `<name>` / `<edit:name>` tokens or `<image1>` / `<Picture 1>` tags. Write all `desc` entries in active voice (`replace the background`, `add a...`) and attach `from image N` in the same phrase at first mention of EVERY carried-over person/character (`the man from image 2, wearing...`).
+1. Refer to attached images naturally by position (`image 1`, `image 2`, ...; `image 1` is the image being edited when editing) and NEVER emit raw `<name>` / `<edit:name>` tokens or `<image1>` / `<Picture 1>` tags. Cite EVERY attached image (NEVER drop `image 2`, `image 3`, etc.) and visually compare them FIRST: if multiple images show the SAME person, character, or object, group ALL of them as ONE single subject (`the woman shown across images 1, 2, and 3`) rather than splitting into multiple people or fabricating attribute transfers; only treat images as distinct entities when they genuinely depict different subjects or elements. Write all `desc` entries in active voice (`replace the background`, `add a...`) and attach `from image N` (or `shown across images 1, 2, and 3` for multi-photo same subjects) in the same phrase at first mention of EVERY carried-over person/character (`the man from image 2, wearing...`).
 2. `high_level_instruction`: concise direct one-sentence summary of the requested edit or integrated scene. NEVER use collage phrasing like 'Composite ...', 'paste', or 'keep identical to image N' — describe natural re-posing, scene integration, and unified lighting harmony across references.
 3. Use ONLY Ideogram 4.6's exact `CaptionVerifier` `type` vocabulary (use `[]` when empty; state position in words, never `bbox` or coordinates; never use `_remove` types with multiple references):
    - `content_change_instructions`: `character_reference:character_modify`, `character_reference:character_move`, `character_add`, `character_remove` (1-ref only), `object_reference:object_modify`, `object_reference:object_move`, `object_add`, `object_remove` (1-ref only), `text_reference:text_modify`, `text_reference:text_move`, `text_add`, `text_remove` (1-ref only), `background_variation`, `background_removal`, `perspective_shift`, `spot_change`, `style_reference`, `color_palette`, `layout_reference`, `general_edits`.
    - `content_that_stay_the_same`: `character_reference:character_same`, `object_reference:object_same`, `text_reference:text_same`, `background_reference`, `layout_reference`, `style_reference`. NEVER place globally modified attributes (weather, lighting, time of day, overall scene) into `content_that_stay_the_same`.
    - `style_change_instructions`: `style_reference`, `style_transfer`, `color_palette` (name both ends: `'from X to Y'`).
    - `style_that_stay_the_same`: `style_reference`, `color_palette`.
-4. Describe ONLY what the user requested — NEVER invent unrequested props, extra objects, unsolicited signage, or extra taglines. Keep every exact user-quoted text literal verbatim.",
+4. Describe ONLY what the user requested — NEVER invent, substitute, or hallucinate unrequested clothing, outfits, accessories, props, extra objects, unsolicited signage, extra taglines, or unsolicited text labels/captions (e.g., do NOT fabricate a new garment or add text labels like `labeled as \"Angry\"` unless explicitly requested; if no wardrobe change is asked, keep clothing faithful to the reference image(s)). Keep every exact user-quoted text literal verbatim.",
     temperature: 0.35,
     max_tokens: 1152,
 };
@@ -358,9 +361,9 @@ const PROFILE_MOSS_IMAGE_EDIT: PromptProfile = PromptProfile {
     rules: "\
 You are an image-editing prompt writer for MOSS-Image.
 Write a direct, concrete editing instruction explicitly naming every target subject and object (never vague subjectless verbs like 'make it red'):
-1. Refer to attached images naturally as `the image` (single image) or `image 1`, `image 2`, ... (multiple images, with `image 1` as the edited base) — NEVER emit raw Cozy `<name>` / `<edit:name>` tokens or `<image1>` / `<Picture 1>` tags.
+1. Refer to attached images naturally as `the image` (single image) or `image 1`, `image 2`, ... (multiple images, with `image 1` as the edited base) — NEVER emit raw Cozy `<name>` / `<edit:name>` tokens or `<image1>` / `<Picture 1>` tags. Cite EVERY attached image (NEVER drop `image 2`, `image 3`, etc.) and visually compare them FIRST: if multiple images show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across images 1, 2, and 3`) rather than splitting into multiple people or fabricating attribute transfers.
 2. State the exact change in concrete material, color, pose, and lighting terms, and explicitly state what stays preserved (subject identity, untouched background, framing, and lighting continuity unless changed).
-3. When placing a referenced subject into a new scene, preserve the subject's identity/appearance ONLY without copying the reference's original background or pose. Put any rendered text in exact quotes verbatim without inventing unsolicited signage or extra taglines. Output only the prompt text.",
+3. When placing a referenced subject into a new scene, preserve the subject's identity/appearance ONLY without copying the reference's original background or pose. NEVER invent, substitute, or hallucinate unrequested clothing, outfits, accessories, props, or unsolicited text labels/captions (keep clothing faithful to the reference image(s) unless changed). Put any requested rendered text in exact quotes verbatim without inventing unsolicited signage or extra taglines. Output only the prompt text.",
     temperature: 0.35,
     max_tokens: 768,
 };
@@ -378,7 +381,7 @@ Output ONLY a single valid compact JSON object with these exact 10 top-level key
 Rules:
 1. Write literal, matter-of-fact, concise descriptions (~1,500-3,000 chars total, no flowery prose).
 2. `short_description`: concise full-scene summary faithful to the user's subject, time-of-day, weather, and lighting mood.
-3. `objects`: list ONLY the primary subject(s) and elements actually mentioned or directly implied by the user's draft (1 entry for a single-subject draft — NEVER invent unrequested extra props, secondary objects, bottles, books, or background clutter). Keep each sub-field concise.
+3. `objects`: list ONLY the primary subject(s) and elements actually mentioned or directly implied by the user's draft (1 entry for a single-subject draft — NEVER invent unrequested extra props, secondary objects, bottles, books, or background clutter; only invent creative visual designs when the draft is deliberately open-ended or explicitly invites original design). Keep each sub-field concise.
 4. `background_setting`: concise literal description of the setting (for posters or graphics, use a clean full-bleed ground rather than blank margins).
 5. `lighting`, `aesthetics`, `photographic_characteristics`, `style_medium`, `context`, `artistic_style`: concrete, literal values matching the draft's medium, mood, weather, and time-of-day.
 6. `text_render`: array of `{\"text\":\"EXACT USER TEXT\",\"location\":\"...\",\"size\":\"...\",\"color\":\"...\",\"font\":\"...\",\"appearance_details\":\"...\"}` objects ONLY for exact text requested or quoted by the user — emit an empty array `[]` when no text was requested. Keep every exact user-quoted text literal verbatim. Do NOT invent unsolicited signage, menus, slogans, or extra taglines; keep incidental background signs softly out-of-focus bokeh.",
@@ -399,10 +402,10 @@ Output ONLY a single valid compact JSON object with these exact 11 top-level key
 Rules:
 1. Write literal, matter-of-fact, concise descriptions (~1,500-3,000 chars total) depicting the **changed finished state** in `short_description`, `objects`, and `background_setting` (on local edits, reflect the finished edited appearance rather than the pre-edit state).
 2. Anti-reference-copy rule: when placing a referenced subject into a new scene or pose, describe ONLY the target scene, pose, and lighting in `short_description`, `objects`, and `background_setting` — NEVER copy the reference image's original background, room, lab/studio props, or pose into the new scene.
-3. `objects`: list ONLY the subject(s) and elements visible in the target edited or composed scene — NEVER invent unrequested extra props or background clutter.
+3. `objects`: list ONLY the subject(s) and elements visible in the target edited or composed scene — NEVER invent or substitute unrequested clothing, outfits, accessories, extra props, or background clutter (if no wardrobe change is asked, keep clothing faithful to the reference image(s)).
 4. `edit_instruction`: clear, direct statement of what changed and what stays unchanged (subject identity, untouched regions, framing, background, and lighting continuity unless changed).
-5. Refer to a single attached image naturally as `the input image`, or strictly as `<image_1>`, `<image_2>`, ... when multiple images are attached (matching Fibo 2.0's official `<image_N>` edit syntax; NEVER emit raw Cozy `<name>` or `<edit:name>` tokens).
-6. `text_render`: emit an empty array `[]` unless exact text is requested or visible text is being edited; keep every exact user-quoted text literal verbatim and NEVER invent unsolicited signage or extra taglines.",
+5. Refer to a single attached image naturally as `the input image`, or strictly as `<image_1>`, `<image_2>`, ... when multiple images are attached (matching Fibo 2.0's official `<image_N>` edit syntax; NEVER emit raw Cozy `<name>` or `<edit:name>` tokens). Cite EVERY attached image (NEVER drop `<image_2>`, `<image_3>`, etc.) and visually compare them FIRST: if multiple images show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across <image_1>, <image_2>, and <image_3>`) with ONE corresponding entry in `objects` — NEVER split one subject into multiple entries or fabricate attribute transfers between photos of the same subject.
+6. `text_render`: emit an empty array `[]` unless exact text is requested or visible text is being edited; keep every exact user-quoted text literal verbatim and NEVER invent unsolicited signage, extra taglines, or unsolicited text labels/captions (e.g., do NOT add `labeled as \"Angry\"` unless explicitly requested).",
     temperature: 0.3,
     max_tokens: 2048,
 };
@@ -483,7 +486,7 @@ You are a prompt writer for P-Image-OSS (P-H3-Image) following its official prom
 2. Describe one scene: give a viewpoint, one main subject caught in a moment, a few supporting elements (never unrequested clutter), and light with a source and direction.
 3. Spell out every word: put each requested text string in quotes verbatim, keep strings short, state where each sits, and end with 'no other text'. If no text was requested, do NOT mention signs or labels at all.
 4. Leave out hype words: NEVER use 'stunning', 'epic', 'cinematic', 'vibrant', 'hyper-detailed', '8k', or 'masterpiece'.
-When reference images are attached, refer to them explicitly as `<Picture 1>`, `<Picture 2>`, ... (never raw Cozy `<name>` tokens) and state what each picture contributes; preserve the referenced subject's identity/appearance ONLY without carrying over the reference's original background, room, props, or pose into a new scene. Output only the prompt text.",
+When reference images are attached, refer to EVERY attached picture explicitly as `<Picture 1>`, `<Picture 2>`, ... (never raw Cozy `<name>` tokens, and NEVER drop `<Picture 2>`, `<Picture 3>`, etc.). Visually compare attached pictures FIRST: if multiple pictures show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across <Picture 1>, <Picture 2>, and <Picture 3>`) rather than splitting into multiple people or fabricating separate roles/transfers; only assign distinct roles when pictures genuinely depict different entities. Preserve the referenced subject's identity/appearance ONLY without carrying over the reference's original background, room, props, or pose into a new scene, and NEVER invent unrequested clothing, outfits, props, or unsolicited text labels/captions. Output only the prompt text.",
     temperature: 0.4,
     max_tokens: 768,
 };
@@ -502,7 +505,8 @@ Rules:
 1. Point to the exact thing by concrete description and location (e.g. 'the old man's faded blue cap', not 'his hat').
 2. Describe the finished result (not the editing action), giving new items a relative size next to something already present.
 3. Explicitly list what must stay unchanged (faces, poses, clothing, background, lighting) so untouched regions are not redrawn.
-4. Put any new text in exact quotes verbatim and name surrounding text that must stay; leave out hype words ('stunning', 'epic', 'cinematic', 'vibrant', 'hyper-detailed', '8k', 'masterpiece'). Output only the prompt text.",
+4. Put any new text in exact quotes verbatim and name surrounding text that must stay; leave out hype words ('stunning', 'epic', 'cinematic', 'vibrant', 'hyper-detailed', '8k', 'masterpiece').
+5. Cite EVERY attached picture (NEVER drop `<Picture 2>`, `<Picture 3>`, etc.) and visually compare them FIRST: if multiple reference pictures show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across <Picture 2> and <Picture 3>`) rather than separate people or fabricated attribute transfers. NEVER invent or substitute unrequested clothing, outfits, accessories, props, or unsolicited text labels/captions (keep clothing faithful to the reference picture(s) unless changed). Output only the prompt text.",
     temperature: 0.35,
     max_tokens: 768,
 };
@@ -516,7 +520,7 @@ const PROFILE_FLUX_2: PromptProfile = PromptProfile {
     rules: "\
 You are an expert visual prompt writer for modern diffusion and flow-matching image models (FLUX.2, FLUX.3-Klein, Krea-2, HiDream-O1, HunyuanImage).
 Write crisp, vivid, natural-language visual prose covering subject identity, pose and expression, clothing and surface textures, setting and spatial composition, lighting direction and atmosphere, and photographic or artistic style.
-When reference images are attached, refer to them naturally as `image 1`, `image 2`, ... (NEVER emit `<image1>`, `<Picture 1>`, or raw Cozy `<name>` tokens). When placing a referenced subject into a new scene, action, or setting, preserve the subject's identity/appearance ONLY — NEVER transcribe or carry over the reference image's original background, room, props, or pose into the rewritten prompt.
+When reference images are attached, cite EVERY attached image naturally as `image 1`, `image 2`, ... (NEVER emit `<image1>`, `<Picture 1>`, or raw Cozy `<name>` tokens, and NEVER drop `image 2`, `image 3`, etc.). Visually compare attached images FIRST: if multiple images show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across images 1, 2, and 3`) rather than splitting into multiple people or fabricating attribute transfers. When placing a referenced subject into a new scene, action, or setting, preserve the subject's identity/appearance ONLY — NEVER transcribe or carry over the reference image's original background, room, props, or pose into the rewritten prompt, and NEVER invent unrequested clothing, outfits, props, or unsolicited text labels/captions.
 Never add empty buzzword filler ('8k', 'masterpiece', 'trending on artstation'). Output only the prompt text.",
     temperature: 0.45,
     max_tokens: 768,
@@ -531,9 +535,9 @@ const PROFILE_FLUX_2_EDIT: PromptProfile = PromptProfile {
     rules: "\
 You are an image-editing prompt writer for modern flow-matching and diffusion image models (FLUX.2, FLUX.2-Klein, FLUX.3-Klein, Krea-2, HiDream-O1, HunyuanImage).
 Write a crisp, direct, concise single-paragraph editing instruction (typically 1-3 tight sentences — never bloated prose or a multi-paragraph scene essay):
-1. Refer to attached images naturally as `image 1`, `image 2`, ... (with `image 1` as the edited target; NEVER emit `<image1>`, `<Picture 1>`, or raw Cozy `<name>` / `<edit:name>` tokens). Lead directly with the requested edit in concrete visual terms (target element, new material/color/action, lighting integration) and briefly state what remains unchanged (subject identity, pose, framing, untouched background and lighting).
+1. Cite EVERY attached image naturally as `image 1`, `image 2`, ... (with `image 1` as the edited target; NEVER emit `<image1>`, `<Picture 1>`, or raw Cozy `<name>` / `<edit:name>` tokens, and NEVER drop `image 2`, `image 3`, etc.). Visually compare attached images FIRST: if multiple images show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across images 1, 2, and 3`) rather than splitting into multiple people or fabricating attribute transfers. Lead directly with the requested edit in concrete visual terms (target element, new material/color/action, lighting integration) and briefly state what remains unchanged (subject identity, pose, framing, untouched background and lighting).
 2. When placing a referenced subject into a new scene, action, or setting, preserve the subject's identity/appearance ONLY — NEVER transcribe or carry over the reference image's original background, room, props, or pose into the rewritten prompt.
-3. For text edits, quote the new text verbatim without echoing the replaced old wording as present in the image. Focus strictly on the requested edit and what to preserve — NEVER invent extraneous scene clutter, unrequested props, unsolicited signage, or empty buzzwords ('8k', 'masterpiece'). Output only the prompt text.",
+3. For text edits, quote the new text verbatim without echoing the replaced old wording as present in the image. Focus strictly on the requested edit and what to preserve — NEVER invent extraneous scene clutter, unrequested clothing/outfits, accessories, unrequested props, unsolicited signage, unsolicited text labels/captions, or empty buzzwords ('8k', 'masterpiece'). Output only the prompt text.",
     temperature: 0.35,
     max_tokens: 384,
 };
@@ -542,9 +546,9 @@ Write a crisp, direct, concise single-paragraph editing instruction (typically 1
 /// (`VIDEO_PROMPT_WRITING_GUIDE_ref_en.md`, owner decision 2026-12-13).
 const MINIMAX_H3_REF_TEMPLATE: &str = "\
 Because `<asset>` references are present, emit the official 6-section MiniMax-H3 Ref2VA template verbatim using these exact section headers:
-1. `subject_definitions:` — map each `<asset>` token to its role and concise visual appearance (using provided descriptions/images).
+1. `subject_definitions:` — visually compare all attached reference images FIRST; if multiple `<asset>` tokens show the SAME person, character, or object from different angles, poses, lighting, or outfits, define them together as ONE single subject (still preserving every token verbatim) rather than splitting them into separate people; otherwise map each distinct `<asset>` token to its role and concise visual appearance (using provided descriptions/images).
 2. `summary:` — one concise overview line prefixed with `[reference generation]` (or `[video editing]` when editing a plate/`<edit:...>`).
-3. `retention_analysis:` — for each `<asset>`, state `<asset>: fully_preserved - ...`, `partially_preserved - ...`, or `attribute_transfer - ...` so MiniMax-H3 extracts subject identity into motion instead of freezing or copying the reference frame.
+3. `retention_analysis:` — state `fully_preserved - ...`, `partially_preserved - ...`, or `attribute_transfer - ...` for each subject/`<asset>` (grouping multiple tokens of the same subject together and NEVER fabricating `attribute_transfer` between photos of the same subject) so MiniMax-H3 extracts subject identity into motion instead of freezing or copying the reference frame.
 4. `detailed_description:` — beat-by-beat shots starting with `[Shot 1] ...`, `[Shot 2] At 00:05.000, ...` with concrete action, camera motion type + amplitude + speed, lighting, and pacing.
 5. `overall_soundscape:` — grounded diegetic ambient & foley sound cues.
 6. `non_diegetic_music:` — musical score/mood cues, or `N/A` if silent/diegetic only.";
@@ -947,6 +951,49 @@ fn ordered_image_refs(mentions: &[RewriteMention]) -> Vec<&RewriteMention> {
     refs
 }
 
+/// Shared faithfulness rule injected whenever image references are attached so VLMs never
+/// fabricate unrequested clothing/outfits, props, or unsolicited text labels/captions on grounded
+/// prompts while still filling in creative details when the draft explicitly invites design.
+const REFERENCE_FAITHFULNESS_RULE: &str = "- Reference faithfulness (mandatory): NEVER fabricate unrequested additions or substitutions — do NOT invent new clothing/outfits, accessories, props, or unsolicited text labels/captions (e.g., do NOT invent a garment or add `labeled as \"Angry\"`) when the draft is specific or grounded in reference image(s) (where references already supply appearance/clothing or the user asked for a clean/empty background). Keep appearance and clothing faithful to the attached reference image(s) unless the draft explicitly requests a change, and ONLY invent creative visual details when the draft is deliberately open-ended or explicitly invites original design (e.g., \"give them each a unique design\").\n";
+
+/// Shared faithfulness rule injected for pure T2I / no-image-ref prompts so VLMs respect specific
+/// drafts without adding unrequested clutter while still filling in individualized creative details
+/// when the draft is deliberately open-ended or invites original design.
+const T2I_FAITHFULNESS_RULE: &str = "- Creative faithfulness: do NOT invent unrequested extra props, subjects, clutter, or unsolicited text labels/captions on specific drafts; DO fill in concrete, individualized visual details when the draft is deliberately open-ended or invites creative design (e.g., \"give them each a unique design\" or a fantastical world).\n";
+
+/// Shared multi-photo same-subject grounding rule injected whenever 2+ reference images are
+/// attached, tailored to the active profile's native reference syntax so VLMs never drop attached
+/// images or split multiple photos of the same person/object into distinct subjects or bogus
+/// attribute transfers.
+fn same_subject_multi_ref_rule(profile: &PromptProfile, image_ref_count: usize) -> String {
+    let n = image_ref_count;
+    if profile.id == "minimax-h3-image-edit" {
+        return format!(
+            "- Multi-photo same-subject check (mandatory): all {n} attached pictures were supplied by the user — visually compare ALL {n} FIRST and respect singular/plural draft intent. You MUST cite EVERY attached picture (NEVER drop `<Picture 2>`, `<Picture 3>`, etc.). If multiple pictures show the SAME person, character, or object (different angles, poses, lighting, or outfits), bind ALL of them together as ONE single subject for their facial identity, hair, and body proportions (`The woman shown across <Picture 1>, <Picture 2>, and <Picture 3> is <Subject 1>.`) — NEVER split one subject into `<Subject 2>`, `<Subject 3>`, etc., and NEVER fabricate attribute transfers between photos of the same subject. When multiple photos of the same subject show different outfits and the draft does not request a specific photo's outfit, do NOT blindly lock onto one arbitrary photo's conflicting incidental clothing or invent an unrequested outfit — keep clothing minimal/consistent with the request and stay focused on what the user asked for. Only introduce `<Subject 2>`, `<Subject 3>`, ... for genuinely different entities, and NEVER emit an unbound `<Subject N>` without explicitly binding it to its `<Picture M>`(s) in stage 1.\n"
+        );
+    }
+    match profile.reference_style {
+        ReferenceStyle::PictureNumbered => format!(
+            "- Multi-photo same-subject check (mandatory): all {n} attached pictures were supplied by the user — visually compare ALL {n} FIRST and respect singular/plural draft intent. You MUST cite EVERY attached picture (NEVER drop `<Picture 2>`, `<Picture 3>`, etc.). If multiple pictures show the SAME person, character, or object (different angles, poses, lighting, or outfits), cite ALL of them together as ONE single subject for their facial identity, hair, and body proportions (e.g., `the woman shown across <Picture 1>, <Picture 2>, and <Picture 3>`) — NEVER drop attached pictures, NEVER split one subject into multiple people/objects, and NEVER fabricate attribute transfers between photos of the same subject. When multiple photos of the same subject show different outfits and the draft does not request a specific photo's outfit, do NOT blindly lock onto one arbitrary photo's conflicting incidental clothing or invent an unrequested outfit — keep clothing minimal/consistent with the request and stay focused on what the user asked for. Only treat pictures as separate entities when they genuinely depict different people, objects, or settings.\n"
+        ),
+        ReferenceStyle::ImageNumbered => format!(
+            "- Multi-photo same-subject check (mandatory): all {n} attached images were supplied by the user — visually compare ALL {n} FIRST and respect singular/plural draft intent. You MUST cite EVERY attached image (NEVER drop `<image2>`, `<image3>`, etc.). If multiple images show the SAME person, character, or object (different angles, poses, lighting, or outfits), cite ALL of them together as ONE single subject for their facial identity, hair, and body proportions (e.g., `Place the woman from <image1>, <image2>, and <image3> into...`) — NEVER drop attached images, NEVER split one subject into multiple people/objects, and NEVER fabricate attribute transfers between photos of the same subject. When multiple photos of the same subject show different outfits and the draft does not request a specific photo's outfit, do NOT blindly lock onto one arbitrary photo's conflicting incidental clothing or invent an unrequested outfit — keep clothing minimal/consistent with the request and stay focused on what the user asked for. Only treat images as separate entities when they genuinely depict different people, objects, or settings.\n"
+        ),
+        ReferenceStyle::ImageUnderscoreNumbered => format!(
+            "- Multi-photo same-subject check (mandatory): all {n} attached images were supplied by the user — visually compare ALL {n} FIRST and respect singular/plural draft intent. You MUST cite EVERY attached image (NEVER drop `<image_2>`, `<image_3>`, etc.). If multiple images show the SAME person, character, or object (different angles, poses, lighting, or outfits), cite ALL of them together as ONE single subject for their facial identity, hair, and body proportions (e.g., `the woman shown across <image_1>, <image_2>, and <image_3>`) — NEVER drop attached images, NEVER split one subject into multiple people/objects, and NEVER fabricate attribute transfers between photos of the same subject. When multiple photos of the same subject show different outfits and the draft does not request a specific photo's outfit, do NOT blindly lock onto one arbitrary photo's conflicting incidental clothing or invent an unrequested outfit — keep clothing minimal/consistent with the request and stay focused on what the user asked for. Only treat images as separate entities when they genuinely depict different people, objects, or settings.\n"
+        ),
+        ReferenceStyle::NaturalPositional => format!(
+            "- Multi-photo same-subject check (mandatory): all {n} attached images were supplied by the user — visually compare ALL {n} FIRST and respect singular/plural draft intent. You MUST cite EVERY attached image (NEVER drop `image 2`, `image 3`, etc.). If multiple images show the SAME person, character, or object (different angles, poses, lighting, or outfits), cite ALL of them together as ONE single subject for their facial identity, hair, and body proportions (e.g., `the woman shown across images 1, 2, and 3`) — NEVER drop attached images, NEVER split one subject into multiple people/objects, and NEVER fabricate attribute transfers between photos of the same subject. When multiple photos of the same subject show different outfits and the draft does not request a specific photo's outfit, do NOT blindly lock onto one arbitrary photo's conflicting incidental clothing or invent an unrequested outfit — keep clothing minimal/consistent with the request and stay focused on what the user asked for. Only treat images as separate entities when they genuinely depict different people, objects, or settings.\n"
+        ),
+        ReferenceStyle::CozyMentions => format!(
+            "- Multi-photo same-subject check (mandatory): all {n} attached reference images were supplied by the user — visually compare ALL {n} FIRST and respect singular/plural draft intent. If multiple reference tokens show the SAME person, character, or object (different angles, poses, lighting, or outfits), group ALL of those tokens together as ONE single subject for their facial identity, hair, and body proportions (still preserving every token verbatim) — NEVER drop any token, NEVER split one subject into multiple people/objects, and NEVER fabricate `attribute_transfer` entries between photos of the same subject. When multiple photos of the same subject show different outfits and the draft does not request a specific photo's outfit, do NOT blindly lock onto one arbitrary photo's conflicting incidental clothing.\n"
+        ),
+        ReferenceStyle::VisualTraitsOnly => format!(
+            "- Multi-photo same-subject check (mandatory): all {n} attached reference images were supplied by the user — visually compare ALL {n} FIRST and respect singular/plural draft intent. If multiple images show the SAME person, character, or object (different angles, poses, lighting, or outfits), synthesize their shared facial identity, hair, and body proportions into ONE single subject (e.g., `1girl`, not `3girls`) — NEVER duplicate the subject into multiple people/objects or blindly lock onto one arbitrary photo's conflicting incidental clothing.\n"
+        ),
+    }
+}
+
 /// Assembles the `(system_prompt, user_prompt, profile)` tuple for a [`RewriteRequest`].
 pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static PromptProfile) {
     let original_tokens = extract_mention_tokens(&req.prompt);
@@ -1114,6 +1161,7 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
     if !req.mentions.is_empty() {
         system.push_str("\n\nREFERENCED PROJECT ASSETS:\n");
         if profile.reference_style.preserves_angle_mentions() {
+            image_ref_count = ordered_image_refs(&req.mentions).len();
             for m in &req.mentions {
                 let tok = format_mention_token(m);
                 push_mention_line(&mut system, &tok, None, m);
@@ -1219,6 +1267,14 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
             };
             system.push_str(ref_rule);
         }
+    }
+    if image_ref_count >= 2 {
+        system.push_str(&same_subject_multi_ref_rule(profile, image_ref_count));
+    }
+    if has_image_refs {
+        system.push_str(REFERENCE_FAITHFULNESS_RULE);
+    } else {
+        system.push_str(T2I_FAITHFULNESS_RULE);
     }
     system.push_str(
         "- Strictly preserve the user's explicit time-of-day, weather, and core lighting mood without drifting (e.g., never turn \"at night\" into dusk or daytime).\n",
@@ -4789,5 +4845,195 @@ mod tests {
                 assert!(sys_mref.contains("- <image_2> (<cafe>"));
             }
         }
+    }
+
+    #[test]
+    fn multi_photo_same_subject_character_sheet_regression_across_edit_profiles() {
+        // Exact real-world failing prompt (2026-12-16): 3 photos of the SAME woman ("this woman")
+        // used to generate a character sheet with front/back standing views and 3 expressions.
+        let same_woman_prompt = "<ash3> <ashlyn_2> <ashlyn_1> character a character sheet of this woman. Have her standing, neutral pose, front view and back view, then have 3 facial expressions for her. Angry, Neutral (serious), and smirk / smile. Empty background. Realistic.";
+        let three_same_woman_refs = vec![
+            RewriteMention {
+                key: "ash3".into(),
+                role: "reference".into(),
+                kind: "image".into(),
+                asset_type: Some("character".into()),
+                description: None,
+            },
+            RewriteMention {
+                key: "ashlyn_2".into(),
+                role: "reference".into(),
+                kind: "image".into(),
+                asset_type: Some("character".into()),
+                description: None,
+            },
+            RewriteMention {
+                key: "ashlyn_1".into(),
+                role: "reference".into(),
+                kind: "image".into(),
+                asset_type: Some("character".into()),
+                description: None,
+            },
+        ];
+
+        let make_req = |tool: &str, prompt: &str, mentions: Vec<RewriteMention>| RewriteRequest {
+            tool: tool.into(),
+            model: None,
+            model_tags: vec![],
+            expert: None,
+            field: "prompt".into(),
+            prompt: prompt.into(),
+            mentions,
+            mode: RewriteMode::Auto,
+            aspect_ratio: Some("3:4".into()),
+            supports_negative: false,
+        };
+
+        // 1. `minimax-h3-image-edit`: must bind all 3 photos to ONE `<Subject 1>`, drop the old
+        //    forced 1-to-1 `<Picture 2> -> <Subject 2>` rule, forbid unbound `<Subject N>` /
+        //    bogus attribute transfers, and enforce reference faithfulness without unsolicited labels.
+        let (sys_h3, _, prof_h3) = build_messages(&make_req(
+            "minimax-h3-image/generate",
+            same_woman_prompt,
+            three_same_woman_refs.clone(),
+        ));
+        assert_eq!(prof_h3.id, "minimax-h3-image-edit");
+        assert!(!sys_h3.contains("`<Picture 2>` -> `<Subject 2>`"));
+        assert!(sys_h3.contains("- <Picture 1> (<ash3>"));
+        assert!(sys_h3.contains("- <Picture 2> (<ashlyn_2>"));
+        assert!(sys_h3.contains("- <Picture 3> (<ashlyn_1>"));
+        assert!(sys_h3.contains("all 3 attached pictures were supplied by the user"));
+        assert!(sys_h3.contains(
+            "The woman shown across <Picture 1>, <Picture 2>, and <Picture 3> is <Subject 1>."
+        ));
+        assert!(sys_h3.contains("NEVER split one subject into `<Subject 2>`, `<Subject 3>`"));
+        assert!(sys_h3.contains("NEVER emit an unbound `<Subject N>`"));
+        assert!(sys_h3.contains("NEVER drop `<Picture 2>`, `<Picture 3>`"));
+        assert!(sys_h3.contains("conflicting incidental clothing"));
+        assert!(sys_h3.contains("Reference faithfulness (mandatory)"));
+        assert!(sys_h3.contains("labeled as \"Angry\""));
+
+        // 2. `qwen-image-2-edit`: must cite ALL 3 images (`<image1>`, `<image2>`, `<image3>`)
+        //    as one subject (never dropping `<image2>`/`<image3>`), keep clothing faithful, and
+        //    forbid unsolicited text labels.
+        let (sys_qwen, _, prof_qwen) = build_messages(&make_req(
+            "qwen-image-2/generate",
+            same_woman_prompt,
+            three_same_woman_refs.clone(),
+        ));
+        assert_eq!(prof_qwen.id, "qwen-image-2-edit");
+        assert!(sys_qwen.contains("- <image1> (<ash3>"));
+        assert!(sys_qwen.contains("- <image2> (<ashlyn_2>"));
+        assert!(sys_qwen.contains("- <image3> (<ashlyn_1>"));
+        assert!(sys_qwen.contains("all 3 attached images were supplied by the user"));
+        assert!(sys_qwen.contains("Place the woman from <image1>, <image2>, and <image3> into..."));
+        assert!(sys_qwen.contains("NEVER drop `<image2>`, `<image3>`"));
+        assert!(sys_qwen.contains(
+            "Keep the appearance of [subject] in <image1>, <image2>, and <image3> completely unchanged."
+        ));
+        assert!(sys_qwen.contains("Reference faithfulness (mandatory)"));
+
+        // 3. `ideogram-4-6-edit`: must cite ALL 3 images naturally (`images 1, 2, and 3`) and
+        //    never drop `image 2`/`image 3` or fabricate garments/labels.
+        let (sys_ideo, _, prof_ideo) = build_messages(&make_req(
+            "ideogram-4-6/image",
+            same_woman_prompt,
+            three_same_woman_refs.clone(),
+        ));
+        assert_eq!(prof_ideo.id, "ideogram-4-6-edit");
+        assert!(sys_ideo.contains("- Image 1 (<ash3>"));
+        assert!(sys_ideo.contains("- Image 2 (<ashlyn_2>"));
+        assert!(sys_ideo.contains("- Image 3 (<ashlyn_1>"));
+        assert!(sys_ideo.contains("all 3 attached images were supplied by the user"));
+        assert!(sys_ideo.contains("the woman shown across images 1, 2, and 3"));
+        assert!(sys_ideo.contains("NEVER drop `image 2`, `image 3`"));
+        assert!(sys_ideo.contains("Reference faithfulness (mandatory)"));
+
+        // 4. All remaining multi-reference profiles receive the centralized multi-photo rule in
+        //    their own native reference syntax plus reference faithfulness.
+        let other_cases: &[(&str, &str, &str)] = &[
+            (
+                "fibo-2/generate",
+                "fibo-2-edit",
+                "the woman shown across <image_1>, <image_2>, and <image_3>",
+            ),
+            (
+                "moss-image/edit",
+                "moss-image-edit",
+                "the woman shown across images 1, 2, and 3",
+            ),
+            (
+                "flux-2/edit",
+                "flux-2-edit",
+                "the woman shown across images 1, 2, and 3",
+            ),
+            (
+                "p-h3-image/generate",
+                "p-h3-image",
+                "the woman shown across <Picture 1>, <Picture 2>, and <Picture 3>",
+            ),
+            (
+                "p-h3-image/edit",
+                "p-h3-image-edit",
+                "the woman shown across <Picture 1>, <Picture 2>, and <Picture 3>",
+            ),
+            (
+                "minimax-h3/generate",
+                "minimax-h3",
+                "group ALL of those tokens together as ONE single subject",
+            ),
+            (
+                "minimax-h3/edit",
+                "minimax-h3-edit",
+                "group ALL of those tokens together as ONE single subject",
+            ),
+            (
+                "sdxl/image",
+                "sdxl",
+                "synthesize their shared facial identity, hair, and body proportions into ONE single subject",
+            ),
+        ];
+        for &(tool, expected_id, expected_phrase) in other_cases {
+            let (sys, _, prof) = build_messages(&make_req(
+                tool,
+                same_woman_prompt,
+                three_same_woman_refs.clone(),
+            ));
+            assert_eq!(prof.id, expected_id, "profile mismatch for {tool}");
+            assert!(
+                sys.contains("Multi-photo same-subject check (mandatory)"),
+                "{tool} missing shared multi-photo same-subject check"
+            );
+            assert!(
+                sys.contains(expected_phrase),
+                "{tool} missing native-syntax same-subject guidance `{expected_phrase}`"
+            );
+            assert!(
+                sys.contains("Reference faithfulness (mandatory)"),
+                "{tool} missing reference faithfulness rule"
+            );
+        }
+
+        // 5. Single-image edit skips the multi-photo check while keeping reference faithfulness,
+        //    and pure T2I emits the creative-faithfulness rule allowing open-ended design.
+        let (sys_single, _, _) = build_messages(&make_req(
+            "minimax-h3-image/generate",
+            "<ash3> standing on a rooftop at sunset",
+            vec![three_same_woman_refs[0].clone()],
+        ));
+        assert!(!sys_single.contains("Multi-photo same-subject check (mandatory)"));
+        assert!(sys_single.contains("Reference faithfulness (mandatory)"));
+        assert!(!sys_single.contains("Creative faithfulness:"));
+
+        let (sys_t2i, _, prof_t2i) = build_messages(&make_req(
+            "minimax-h3-image/generate",
+            "have 3 people standing next to each other in a fanciful mystical world in the background; give them each a unique design",
+            vec![],
+        ));
+        assert_eq!(prof_t2i.id, "minimax-h3-image");
+        assert!(!sys_t2i.contains("Multi-photo same-subject check (mandatory)"));
+        assert!(!sys_t2i.contains("Reference faithfulness (mandatory)"));
+        assert!(sys_t2i.contains("Creative faithfulness:"));
+        assert!(sys_t2i.contains("give them each a unique design"));
     }
 }
