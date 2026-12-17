@@ -3821,10 +3821,13 @@ impl<B> StreamedBlocks<B> {
     /// Under `--features cuda` with a live CUDA `Engine`:
     /// - Acquires `varena::Pin` on `compute_stream` before each block and releases via fenced
     ///   `release_pin_fenced` on drop (no forced per-block `sync_compute()` stall).
-    /// - Keeps background `varena-ahead` / `plan.activate("denoise")` disabled only while any block
-    ///   still needs CUDA Graph capture, activating the always-armed plan strictly AFTER all blocks
-    ///   are captured (eliminating the capture race while preserving continuous sliding-window
-    ///   prefetch on every GPU tier).
+    /// - Keeps `varena-ahead` + `plan.activate("denoise")` active on eager runs, Step-0 warmup
+    ///   (including after `geometry_hash` / scratch-generation changes where zero blocks capture),
+    ///   and Step-2+ steady-state replay (`cr-373`).
+    /// - During Step-1 capture (`any_will_capture_now`), disables background `varena-ahead` so
+    ///   `acquire_pin` never races with `varena::enter_capture`, and instead overlaps block
+    ///   `idx + 1`'s async H2D prefetch via `try_prefetch_pin` immediately AFTER block `idx`
+    ///   closes capture and launches its `CUgraphExec` on `compute_stream`.
     pub fn for_each_with_geometry(
         &mut self,
         ctx: &mut StepCtx,
@@ -3836,9 +3839,19 @@ impl<B> StreamedBlocks<B> {
         let block_id_offset = self.block_id_offset;
         let phase_id = self.phase_id;
         #[cfg(feature = "cuda")]
-        if let Some(ref mut cs) = self.cuda_streaming {
+        let outer_capturing = ctx.is_capturing();
+        #[cfg(feature = "cuda")]
+        let mut use_single_block_prefetch = false;
+        #[cfg(feature = "cuda")]
+        if !outer_capturing
+            && let Some(ref mut cs) = self.cuda_streaming
+        {
             let graphs_enabled = graphs.as_ref().is_some_and(|g| g.is_enabled());
             let current_scratch_gen = cs.engine.graph_scratch_generation();
+            // Only activate multi-block `varena-ahead` once all blocks are captured for the active
+            // `(geometry_hash, current_scratch_gen)` (so Step-0 scratch high-water is stable and
+            // cannot OOM tight-VRAM cards) or when CUDA Graphs are disabled. During Step-0 warmup
+            // and Step-1 capture, use safe best-effort single-block `try_prefetch_pin` instead.
             let all_captured_before = graphs_enabled
                 && (0..self.blocks.len()).all(|i| {
                     let gid = block_id_offset + i;
@@ -3848,6 +3861,7 @@ impl<B> StreamedBlocks<B> {
                             && g.scratch_gen_of(gid, phase_id) == Some(current_scratch_gen)
                     })
                 });
+            use_single_block_prefetch = graphs_enabled && !all_captured_before;
             let plan_active = cs.is_plan_active();
             if should_activate_plan_before_loop(graphs_enabled, all_captured_before, plan_active) {
                 if let Some(ref upload) = cs.upload {
@@ -3861,10 +3875,20 @@ impl<B> StreamedBlocks<B> {
                     plan.activate("denoise").map_err(map_varena_err)?;
                 }
                 cs.plan_activated.store(true, Ordering::Release);
-            } else if graphs_enabled && !all_captured_before {
-                // Keep async commit + lookahead disabled (and deactivate any previously active
-                // lookahead plan after a geometry change or from a sibling `StreamedBlocks` on the
-                // same engine!) so `varena::enter_capture` NEVER races with `varena-ahead`!
+            } else if !graphs_enabled || all_captured_before {
+                if let Some(ref upload) = cs.upload {
+                    upload.set_async_enabled(true);
+                    upload.set_ahead_enabled(true);
+                }
+            } else {
+                // Step-0 warmup or Step-1 capture pass: keep background `varena-ahead` disabled
+                // so it neither races `varena::enter_capture` nor speculatively oversubscribes
+                // VRAM while Step-0 scratch is growing. Single-block `try_prefetch_pin` below
+                // overlaps at most 1 next block on `copy_stream` on a best-effort basis.
+                if let Some(ref upload) = cs.upload {
+                    upload.set_ahead_enabled(false);
+                    upload.set_async_enabled(false);
+                }
                 if let Ok(cuda) = cs.engine.cuda_inner() {
                     cuda.deactivate_vmm_plans();
                 }
@@ -3877,17 +3901,19 @@ impl<B> StreamedBlocks<B> {
                     }
                 }
                 cs.plan_activated.store(false, Ordering::Release);
-                if let Some(ref upload) = cs.upload {
-                    upload.set_async_enabled(false);
-                    upload.set_ahead_enabled(false);
-                }
             }
         }
+
+        #[cfg(feature = "cuda")]
+        let mut next_prefetched_pin: Option<ActiveRegionPin> = None;
 
         for (idx, block) in self.blocks.iter().enumerate() {
             ctx.check_cancelled()?;
             #[cfg(feature = "cuda")]
-            let active_pin = if let Some(ref cs) = self.cuda_streaming {
+            let active_pin = if let Some(pin) = next_prefetched_pin.take() {
+                ctx.record_timeline_event("vmm_pin", Some(&self.manifests[idx].name));
+                Some(pin)
+            } else if let Some(ref cs) = self.cuda_streaming {
                 let cuda = cs.engine.cuda_inner()?;
                 let pin = cs.regions[idx].acquire_pin(cuda.compute_stream())?;
                 ctx.record_timeline_event("vmm_pin", Some(&self.manifests[idx].name));
@@ -3912,12 +3938,39 @@ impl<B> StreamedBlocks<B> {
             run_res?;
             ctx.record_block_executed();
             self.total_runs += 1;
+
+            // Step-1 capture overlap (`cr-373`): capture for block `idx` is now closed and its
+            // instantiated `CUgraphExec` is running asynchronously on `compute_stream`. Kick off
+            // async H2D prefetch of block `idx + 1` on `copy_stream` (ordered via hardware event)
+            // so PCIe DMA overlaps with block `idx`'s GPU compute without racing `enter_capture`.
+            #[cfg(feature = "cuda")]
+            if use_single_block_prefetch
+                && !outer_capturing
+                && !ctx.is_capturing()
+                && idx + 1 < self.blocks.len()
+                && let Some(ref cs) = self.cuda_streaming
+                && !cs.regions[idx + 1].holds_contents()
+            {
+                let cuda = cs.engine.cuda_inner()?;
+                if let Some(ref upload) = cs.upload {
+                    upload.set_async_enabled(true);
+                }
+                let prefetch_res = cs.regions[idx + 1].try_prefetch_pin(cuda.compute_stream());
+                if let Some(ref upload) = cs.upload {
+                    upload.set_async_enabled(false);
+                }
+                // Best-effort speculative prefetch: when VRAM is tight while block `idx`'s
+                // captured graph is still draining on `compute_stream`, drop the miss and let
+                // the next iteration's `acquire_pin` wait/evict cleanly rather than failing OOM.
+                next_prefetched_pin = prefetch_res.ok().flatten();
+            }
         }
 
         // Deferred `plan.activate("denoise")` immediately AFTER all blocks finish capturing
         // for the active `geometry_hash`!
         #[cfg(feature = "cuda")]
-        if let Some(ref mut cs) = self.cuda_streaming
+        if !outer_capturing
+            && let Some(ref mut cs) = self.cuda_streaming
             && !cs.is_plan_active()
             && let Some(ref g) = graphs
             && g.is_enabled()
@@ -4791,13 +4844,15 @@ mod tests {
         assert!(should_activate_plan_before_loop(false, false, false));
         assert!(!should_activate_plan_before_loop(false, false, true));
 
-        // Graphs enabled, blocks still need warmup/capture: MUST stay disabled before loop.
+        // Graphs enabled, blocks still need warmup/capture (`all_captured_before == false`):
+        // MUST stay disabled before loop so lookahead never triggers OOM on eager warmup or races
+        // with `varena::enter_capture` (single-block prefetch handles Step 0/1 instead).
         assert!(!should_activate_plan_before_loop(true, false, false));
         assert!(!should_activate_plan_before_loop(true, false, true));
 
         // Graphs enabled, all blocks already captured at matching (geometry, scratch_gen)
-        // (warm re-invoke after DenoisePlanGuard drop, or steady-state multi-StreamedBlocks):
-        // MUST activate BEFORE Step 0's block loop!
+        // (`all_captured_before == true` — warm re-invoke or steady-state replay):
+        // MUST activate BEFORE the block loop!
         assert!(should_activate_plan_before_loop(true, true, false));
         assert!(!should_activate_plan_before_loop(true, true, true));
     }

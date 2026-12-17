@@ -1869,6 +1869,29 @@ pub struct GlobalCaptureGuard {
     tracked_thread: Option<std::thread::ThreadId>,
 }
 
+impl GlobalCaptureGuard {
+    /// Detach the submitting thread's ID from `holder_threads` when transferring ownership of a
+    /// live `ProducerGuard` to a background completion/retirement worker (`FillSession::seal`).
+    ///
+    /// Keeps `self.count` (`producers`) incremented until the worker retires the guard, while
+    /// ensuring the original submitting thread can wait cleanly in [`enter_capture`] instead of
+    /// triggering a false Rule-2 self-deadlock error (`cr-373`).
+    pub(crate) fn detach_holder_thread(&mut self) {
+        if self.pid == std::process::id() {
+            if let Some(tid) = self.tracked_thread.take() {
+                let mut threads = self
+                    .device
+                    .holder_threads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = threads.iter().position(|id| *id == tid) {
+                    threads.swap_remove(pos);
+                }
+            }
+        }
+    }
+}
+
 impl Drop for GlobalCaptureGuard {
     fn drop(&mut self) {
         if self.pid == std::process::id() {

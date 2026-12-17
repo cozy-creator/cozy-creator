@@ -11042,6 +11042,28 @@ pub mod varena_bridge {
         unsafe { region.use_on(consumer_stream.as_u64()) }.map_err(map_varena_err)
     }
 
+    /// Opportunistically prefetch `region` asynchronously ahead of demand on `consumer_stream`
+    /// outside CUDA Graph capture (`varena::Region::use_ahead`), returning `Ok(Some(pin))` if
+    /// admitted and stream-ordered or `Ok(None)` if already resident, capture is active, or VRAM
+    /// headroom declined prefetch (`cr-373`).
+    pub fn prefetch_region_on(
+        region: &Arc<varena::Region>,
+        consumer_stream: StreamHandle,
+    ) -> Result<Option<varena::Pin>> {
+        if region.holds_contents() {
+            return Ok(None);
+        }
+        // SAFETY: `consumer_stream` is a live CUDA stream on this device's primary context and no
+        // dependent kernels referencing `region` are submitted before the returned pin is held.
+        match unsafe { region.use_ahead(consumer_stream.as_u64()) } {
+            Ok(pin) => Ok(pin),
+            Err(varena::Error::Poisoned(reason)) => {
+                Err(map_varena_err(varena::Error::Poisoned(reason)))
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Release `pin` with a stream fence on `consumer_stream` so `varena` only waits on that
     /// stream if it later reclaims this region (zero context-join stall).
     pub fn release_pin_fenced(pin: varena::Pin, consumer_stream: StreamHandle) {

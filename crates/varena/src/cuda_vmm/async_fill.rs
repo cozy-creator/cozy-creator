@@ -355,7 +355,14 @@ impl FillSession {
                 return Err(error);
             }
         };
-        let payload = self.payload.take().expect("submitted payload");
+        let mut payload = self.payload.take().expect("submitted payload");
+        // Custody of the `ProducerGuard` now transfers to the background `varena-fill` /
+        // `varena-retire` workers: detach the submitting thread from `holder_threads` so a
+        // subsequent `enter_capture` on this thread waits cleanly for DMA retirement instead of
+        // misclassifying the handed-off guard as a same-thread self-deadlock (`cr-373`).
+        if let Some(guard) = payload.guard.as_mut() {
+            guard.detach_holder_thread();
+        }
         if let Err(error) = self
             .sender
             .as_ref()

@@ -1950,7 +1950,7 @@ pub mod varena_bind {
         global_pinned_slab_registry,
     };
     use crate::cuda_ffi::varena_bridge::{
-        VarenaUploadContext, map_varena_err, release_pin_fenced, use_region_on,
+        VarenaUploadContext, map_varena_err, prefetch_region_on, release_pin_fenced, use_region_on,
     };
     use crate::cuda_ffi::{
         CuDevicePtr, CudaBlockGraphRuntime, PinnedHostBuf, StreamHandle,
@@ -2493,6 +2493,21 @@ pub mod varena_bind {
                 pin: Some(pin),
                 stream,
             })
+        }
+
+        /// Opportunistically prefetch this region asynchronously for `stream` outside CUDA graph
+        /// capture (`varena::Region::use_ahead`), returning `Ok(Some(ActiveRegionPin))` when
+        /// admitted and ordered on `stream`, or `Ok(None)` when already resident or declined
+        /// (`cr-373`).
+        pub fn try_prefetch_pin(&self, stream: StreamHandle) -> Result<Option<ActiveRegionPin>> {
+            let RegionBacking::Varena(region) = &self.backing;
+            let Some(pin) = prefetch_region_on(region, stream)? else {
+                return Ok(None);
+            };
+            Ok(Some(ActiveRegionPin {
+                pin: Some(pin),
+                stream,
+            }))
         }
 
         /// Lock-free check whether this region already holds or has prefetched GPU contents.

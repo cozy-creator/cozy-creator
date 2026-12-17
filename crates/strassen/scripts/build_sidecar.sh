@@ -159,10 +159,17 @@ echo "[strassen-kernels] compiling strassen_audio_f32.cu for sm_${ARCH} (strict-
 OBJS+=("${BUILD_TMP}/strassen_audio_f32.o")
 
 if [[ -f "${CSRC_DIR}/strassen_nvfp4.cu" ]]; then
-    echo "[strassen-kernels] compiling strassen_nvfp4.cu for sm_${ARCH} (plain block-scaled NVFP4 GEMM/GEMV)..."
-    "${NVCC}" "${COMMON_FLAGS[@]}" \
-        -c "${CSRC_DIR}/strassen_nvfp4.cu" \
-        -o "${BUILD_TMP}/strassen_nvfp4.o"
+    if [[ "${ARCH}" == "100" || "${ARCH}" == "103" || "${ARCH}" == "120" || "${ARCH}" == "121" ]]; then
+        echo "[strassen-kernels] compiling strassen_nvfp4.cu for sm_${ARCH}a (hardware Blackwell block-scaled NVFP4 GEMM/GEMV)..."
+        "${NVCC}" "${COMMON_A_FLAGS[@]}" \
+            -c "${CSRC_DIR}/strassen_nvfp4.cu" \
+            -o "${BUILD_TMP}/strassen_nvfp4.o"
+    else
+        echo "[strassen-kernels] compiling strassen_nvfp4.cu for sm_${ARCH} (plain block-scaled NVFP4 GEMM/GEMV fallback)..."
+        "${NVCC}" "${COMMON_FLAGS[@]}" \
+            -c "${CSRC_DIR}/strassen_nvfp4.cu" \
+            -o "${BUILD_TMP}/strassen_nvfp4.o"
+    fi
     OBJS+=("${BUILD_TMP}/strassen_nvfp4.o")
 fi
 
