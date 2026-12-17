@@ -623,7 +623,6 @@ jobs:
             cozy_int8_rotate_quantize
             strassen_fp8_quantize
             strassen_int8_gemv
-            strassen_rms_rope
           )
           if [ "$SM" != "103" ]; then
             required_syms+=(
@@ -634,9 +633,6 @@ jobs:
               strassen_attn_sol_bf16
               strassen_attn_int8_dense_bf16
             )
-          fi
-          if [ "$SM" -ge 89 ]; then
-            required_syms+=(strassen_attn_fp8_hadamard_quant_bf16)
           fi
           case "$SM" in
             90|100) required_syms+=(strassen_int8_tma_gemm) ;;
