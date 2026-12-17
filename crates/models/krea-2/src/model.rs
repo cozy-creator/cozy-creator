@@ -1287,7 +1287,7 @@ impl Krea2TransformerBlock {
 
 /// Upload a 1D F32 slice into the deterministic scratch arena (`StorageRef::Scratch`) so CUDA
 /// `StepGraph` replay always binds the exact same scratch-arena VA across steps (never a transient
-/// `StorageRef::Persistent` `DeviceBuf` that would be freed at step end).
+/// `StorageRef::Persistent` device buffer that would be freed at step end).
 fn upload_f32_to_scratch(ctx: &StepCtx, vals: &[f32]) -> Result<Tensor> {
     let mut buf = ctx.alloc([vals.len()], DType::F32)?;
     let host = Tensor::from_host_f32(vals, [vals.len()])?;

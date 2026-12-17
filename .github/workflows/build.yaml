@@ -149,6 +149,9 @@ jobs:
       # Every workflow and composite action runs each third-party action by its 40-hex commit SHA, never a mutable tag (xs-196, xs-248).
       - if: steps.scope.outputs.run == 'true'
         run: scripts/ci/pinned-actions.sh
+      # xs-254: every production Rust env read and bounded timer/deadline must be allowlisted in env.txt / timers.txt, and set_var is forbidden outside tests.
+      - if: steps.scope.outputs.run == 'true'
+        run: python3 scripts/ci/check-timers-and-env.py
       # cargo clippy already compiles and typechecks every workspace target; a separate cargo check is redundant.
       - if: steps.scope.outputs.run == 'true'
         run: cargo clippy --workspace --all-targets --locked

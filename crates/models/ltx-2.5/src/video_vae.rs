@@ -195,7 +195,7 @@ impl Ltx25VideoTileConfig {
 
 /// Preserve `strassen::Error::OutOfMemory` (and other typed `strassen::Error` variants) when
 /// converting `Ltx25Error` back across `StepCtx::scope` / `scoped_out` boundaries so
-/// `varena::run_adaptive` always sees OOMs and steps down instead of failing mid-run.
+/// `strassen::adaptive::run_adaptive` always sees OOMs and steps down instead of failing mid-run.
 #[inline]
 fn ltx_err_to_strassen(err: Ltx25Error) -> strassen::Error {
     match err {
@@ -206,7 +206,7 @@ fn ltx_err_to_strassen(err: Ltx25Error) -> strassen::Error {
 
 /// Adaptive `(temporal_chunk, spatial_tile)` granularity for 3D causal LTX-2.5 Video VAE
 /// decoding, ordered strictly from smallest (minimum atomic unit) to largest (fastest untiled
-/// pass) so `Ord` matches `varena::AdaptiveOp::step_down`'s strict-decrease invariant.
+/// pass) so `Ord` matches `strassen::adaptive::AdaptiveOp::step_down`'s strict-decrease invariant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Ltx25DecodeLevel {
     /// 1-latent temporal stride (`M=1, S=1` -> 9 pixel frames/chunk) + 256×256 spatial tiles.
@@ -3032,7 +3032,7 @@ impl AutoencoderKLLTX2Video {
         Ok((out_shape, out_host))
     }
 
-    /// Adaptive reactive-OOM 3D causal Video VAE decode backed by `varena::run_adaptive`:
+    /// Adaptive reactive-OOM 3D causal Video VAE decode backed by `strassen::adaptive::run_adaptive`:
     /// tries `(Full, Full)` first for maximum throughput on 48–96 GB GPUs, and steps down
     /// `(Full, Full) -> (half_t, Full) -> (half_t, 512) -> (1, 512) -> (1, 256)` on `OutOfMemory`
     /// with zero hardcoded VRAM threshold ladders!

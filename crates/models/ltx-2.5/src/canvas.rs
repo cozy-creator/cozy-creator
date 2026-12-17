@@ -1375,7 +1375,7 @@ pub fn run_two_stage_av(
     )?;
 
     // 5. Release Stage-2 DiT ephemeral buffers + idle streamed block VRAM pages before 3D causal
-    //    Video VAE decode, then denormalize & decode final video via reactive `varena::run_adaptive`
+    //    Video VAE decode, then denormalize & decode final video via reactive `strassen::adaptive::run_adaptive`
     //    `(temporal_chunk, spatial_tile)` step-down (+ optional audio VAE -> BWE vocoder).
     debug_assert_eq!(ctx.scratch().cursor(), 0);
     pipeline.release_streamed_residency();

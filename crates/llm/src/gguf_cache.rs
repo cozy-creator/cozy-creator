@@ -2040,7 +2040,8 @@ mod tests {
             .unwrap();
 
         // Create two sibling entries that are NEWER than `old_time` (300s and 200s ago), plus
-        // one stale `.tmp.` file (2000s old) and one fresh `.tmp.` file (5s old).
+        // one orphaned `.tmp.<dead-pid>.*` file (dead owner PID, cleaned by cr-364 PID liveness)
+        // and one active `.tmp.<live-pid>.*` file (live owner PID, preserved while the writer is alive).
         let make_sized = |name: &str, size: u64, age_secs: u64| -> PathBuf {
             let p = cache_dir.join(name);
             let f = File::create(&p).unwrap();
@@ -2051,8 +2052,12 @@ mod tests {
         };
         let older_unused = make_sized("1111_v1.gguf", 4000, 300);
         let newer_unused = make_sized("2222_v1.gguf", 4000, 200);
-        let stale_tmp = make_sized("3333_v1.gguf.tmp.99999.0", 2048, 2000);
-        let fresh_tmp = make_sized("4444_v1.gguf.tmp.99999.1", 2048, 5);
+        let live_pid = std::process::id();
+        let dead_pid = (999_999u32..u32::MAX)
+            .find(|&pid| !platform::liveness::pid_is_live(pid))
+            .expect("must find a non-existent PID");
+        let stale_tmp = make_sized(&format!("3333_v1.gguf.tmp.{dead_pid}.0"), 2048, 2000);
+        let fresh_tmp = make_sized(&format!("4444_v1.gguf.tmp.{live_pid}.1"), 2048, 5);
 
         // Cache hit on `hit_entry` MUST refresh its mtime to now -> now `older_unused` is LRU!
         let looked_up = lookup_cached_gguf(dir.path(), &key_hit, &plan, &layout)

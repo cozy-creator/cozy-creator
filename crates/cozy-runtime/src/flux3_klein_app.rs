@@ -1677,11 +1677,34 @@ mod tests {
 
         // 2. Placed reference via `boxes` + new `regions` in edit mode emit `from`/`src_bbox`/`tgt_bbox`
         //    rows and keep default canvas instead of snapping to the placed element's dimensions.
-        let edit_payload = json!({
+        //    `cr-359`: references must use staged input keys (never raw filesystem `{"path": ...}`).
+        let raw_path_payload = json!({
             "prompt": {
                 "text": "Place <mug> on the table with a title",
                 "references": [
                     {"key": "mug", "type": "image", "file": {"path": "/tmp/mug.png"}}
+                ]
+            }
+        });
+        assert!(
+            Flux3KleinRequestExtras::from_payload(
+                &raw_path_payload,
+                "generate_turbo",
+                &StagedInputs::empty(),
+            )
+            .is_err(),
+            "raw filesystem path in prompt.references.0.file must fail closed (cr-359)"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mug_path = dir.path().join("mug.png");
+        std::fs::write(&mug_path, b"placeholder").unwrap();
+        let staged = StagedInputs::from_pairs([("mug", mug_path)]);
+        let edit_payload = json!({
+            "prompt": {
+                "text": "Place <mug> on the table with a title",
+                "references": [
+                    {"key": "mug", "type": "image", "file": "mug"}
                 ]
             },
             "boxes": {
@@ -1692,7 +1715,7 @@ mod tests {
             ]
         });
         let edit =
-            Flux3KleinRequestExtras::from_payload(&edit_payload, "generate_turbo", &StagedInputs::empty())
+            Flux3KleinRequestExtras::from_payload(&edit_payload, "generate_turbo", &staged)
                 .unwrap();
         assert!(edit.prompt_drafting);
         assert!(edit.has_placed_references());

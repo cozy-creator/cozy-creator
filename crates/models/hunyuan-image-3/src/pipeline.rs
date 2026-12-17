@@ -1745,7 +1745,7 @@ impl HunyuanImage3Pipeline {
         }
 
         // Drop KV cache, base_hidden, and RoPE tables, reset scratch arena, and reclaim streamed
-        // 80B MoE weights from varena idle pages before pinning the 3D VAE decoder!
+        // 80B MoE weights from idle VMM pages before pinning the 3D VAE decoder!
         drop(kv_cache);
         drop(base_hidden);
         drop(rope_full);
