@@ -586,6 +586,194 @@ class PlumbingAndLintTests(unittest.TestCase):
             bad_res = subprocess.run([str(RG / 'verify.sh'), str(g1), str(g2)], capture_output=True, text=True, check=False)
             self.assertNotEqual(bad_res.returncode, 0)
 
+    def test_verify_sh_fail_closed_run_checks_and_publish_upload_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            mock_bin = t / 'bin'
+            mock_bin.mkdir()
+            fixtures = t / 'fixtures'
+            fixtures.mkdir()
+
+            # Build a real cozy tarball + sha256.sum for live prerelease verification.
+            fake_cozy = b'#!/bin/sh\necho cozy 0.29.0\n'
+            cozy_sha = hashlib.sha256(fake_cozy).hexdigest()
+            tar_path = fixtures / 'cozy-x86_64-unknown-linux-gnu.tar.gz'
+            with tarfile.open(tar_path, 'w:gz') as tf:
+                info = tarfile.TarInfo('cozy-x86_64-unknown-linux-gnu/cozy')
+                info.size = len(fake_cozy)
+                info.mode = 0o755
+                tf.addfile(info, io.BytesIO(fake_cozy))
+            tar_sha = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+            sums_text = f'{tar_sha}  cozy-x86_64-unknown-linux-gnu.tar.gz\n'
+            (fixtures / 'sha256.sum').write_text(sums_text)
+            sums_sha = hashlib.sha256(sums_text.encode()).hexdigest()
+
+            cand = {
+                'label': 'cozy0.29.0-rtx4090',
+                'cozy': '0.29.0',
+                'cozy_sha256': cozy_sha,
+                'cozy_sums_sha256': sums_sha,
+                'strassen': '',
+                'strassen_sha256': '',
+                'models': [],
+            }
+            matrix_json = json.dumps({
+                'matrix': [
+                    {'sku': 'rtx-4090', 'suite': 'quality', 'key': 'quality'},
+                    {'sku': 'rtx-5090', 'suite': 'quality', 'key': 'quality'},
+                ]
+            })
+            (fixtures / 'gate-matrix.json').write_text(matrix_json)
+
+            # Create mock gate artifacts.
+            for sku in ('rtx-4090', 'rtx-5090'):
+                gdir = fixtures / f'gate-{sku}-quality'
+                gdir.mkdir()
+                (gdir / 'verdict.txt').write_text('VERDICT PASS (1 cell)\n')
+                (gdir / 'baseline-key').write_text(f'{sku}-quality\n')
+                (gdir / 'suites').write_text('quality\n')
+                (gdir / 'candidate.json').write_text(json.dumps(cand, sort_keys=True))
+
+            # Mock `gh` CLI controlled via MOCK_GH_MODE env var.
+            gh_script = mock_bin / 'gh'
+            gh_script.write_text(f"""#!/usr/bin/env python3
+import json, os, shutil, sys
+from pathlib import Path
+
+mode = os.environ["MOCK_GH_MODE"]
+fx = Path({str(fixtures)!r})
+args = sys.argv[1:]
+log = Path({str(t / 'gh.log')!r})
+with log.open("a") as f:
+    f.write(" ".join(args) + "\\n")
+
+if args[0] == "api":
+    endpoint = next(a for a in args[1:] if not a.startswith("-") and "/" in a)
+    if endpoint.endswith("/actions/runs/1001"):
+        conclusion = "failure" if mode == "failed_run" else "success"
+        branch = "proof/unreviewed" if mode == "untrusted_branch" else "rc/0.29.0"
+        print(json.dumps({{
+            "repository": {{"full_name": "cozy-creator/cozy-creator"}},
+            "head_repository": {{"full_name": "cozy-creator/cozy-creator"}},
+            "event": "workflow_dispatch",
+            "path": ".github/workflows/release-gate.yml",
+            "status": "completed",
+            "conclusion": conclusion,
+            "head_branch": branch,
+            "head_sha": "a" * 40,
+        }}))
+        sys.exit(0)
+    if "/compare/" in endpoint:
+        status = "diverged" if mode == "bad_ancestry" else "identical"
+        if "-q" in args:
+            print(status)
+        else:
+            print(json.dumps({{"status": status}}))
+        sys.exit(0)
+    if endpoint.endswith("/actions/runs/1001/jobs"):
+        print(json.dumps({{"jobs": [
+            {{"name": "select", "conclusion": "success"}},
+            {{"name": "gate rtx-4090 quality", "conclusion": "success"}},
+            {{"name": "gate rtx-5090 quality", "conclusion": "success"}},
+        ]}}))
+        sys.exit(0)
+    sys.exit(1)
+
+if args[0] == "run" and args[1] == "download":
+    dest = Path(args[args.index("-D") + 1])
+    dest.mkdir(parents=True, exist_ok=True)
+    if "-n" in args and args[args.index("-n") + 1] == "gate-matrix":
+        shutil.copy2(fx / "gate-matrix.json", dest / "gate-matrix.json")
+        sys.exit(0)
+    skus = ["rtx-4090"] if mode == "missing_sku" else ["rtx-4090", "rtx-5090"]
+    for sku in skus:
+        shutil.copytree(fx / f"gate-{{sku}}-quality", dest / f"gate-{{sku}}-quality", dirs_exist_ok=True)
+    sys.exit(0)
+
+if args[0] == "release" and args[1] == "view":
+    if mode == "publish_upload_fail":
+        if "-q" in args:
+            print("gate-rtx-4090.json\\nref-rtx-4090.png\\nref-rtx-4090.jpg")
+        sys.exit(0)
+    if "-q" in args:
+        print("sha256.sum\\ncozy-x86_64-unknown-linux-gnu.tar.gz")
+    else:
+        print(json.dumps({{"assets": [{{"name": "sha256.sum"}}]}}))
+    sys.exit(0)
+
+if args[0] == "release" and args[1] == "download":
+    pat = args[args.index("-p") + 1]
+    dest = Path(args[args.index("-D") + 1])
+    dest.mkdir(parents=True, exist_ok=True)
+    if pat == "sha256.sum" and mode == "tampered_sums":
+        (dest / "sha256.sum").write_text("0" * 64 + "  cozy-x86_64-unknown-linux-gnu.tar.gz\\n")
+        sys.exit(0)
+    shutil.copy2(fx / pat, dest / pat)
+    sys.exit(0)
+
+if args[0] == "release" and args[1] == "upload":
+    if mode == "publish_upload_fail":
+        sys.stderr.write("HTTP 403 read-only token\\n")
+        sys.exit(1)
+    sys.exit(0)
+
+if args[0] == "release" and args[1] == "delete-asset":
+    sys.exit(0)
+
+sys.exit(1)
+""")
+            gh_script.chmod(0o755)
+
+            base_env = dict(os.environ)
+            base_env['PATH'] = f"{mock_bin}:{base_env['PATH']}"
+
+            # 1. Failed workflow run MUST be refused.
+            env = {**base_env, 'MOCK_GH_MODE': 'failed_run'}
+            res = subprocess.run([str(RG / 'verify.sh'), '--tag', 'v0.29.0', '1001'], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0, 'failed run must be refused')
+
+            # 2. Untrusted branch (proof/*) MUST be refused.
+            env = {**base_env, 'MOCK_GH_MODE': 'untrusted_branch'}
+            res = subprocess.run([str(RG / 'verify.sh'), '--tag', 'v0.29.0', '1001'], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0, 'proof/* branch must be refused')
+
+            # 3. Bad commit ancestry MUST be refused.
+            env = {**base_env, 'MOCK_GH_MODE': 'bad_ancestry'}
+            res = subprocess.run([str(RG / 'verify.sh'), '--tag', 'v0.29.0', '1001'], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0, 'diverged commit ancestry must be refused')
+
+            # 4. Missing SKU artifact MUST be refused.
+            env = {**base_env, 'MOCK_GH_MODE': 'missing_sku'}
+            res = subprocess.run([str(RG / 'verify.sh'), '--tag', 'v0.29.0', '1001'], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0, 'missing SKU artifact must be refused')
+            self.assertIn('expected 2 gate artifacts', res.stderr)
+
+            # 5. Tampered live prerelease sha256.sum MUST be refused.
+            env = {**base_env, 'MOCK_GH_MODE': 'tampered_sums'}
+            res = subprocess.run([str(RG / 'verify.sh'), '--tag', 'v0.29.0', '1001'], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0, 'tampered live sha256.sum must be refused')
+            self.assertIn('does not match', res.stderr)
+
+            # 6. Fully valid run MUST pass.
+            env = {**base_env, 'MOCK_GH_MODE': 'ok'}
+            res = subprocess.run([str(RG / 'verify.sh'), '--tag', 'v0.29.0', '1001'], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(json.loads(res.stdout)['cozy_sha256'], cozy_sha)
+
+            # 7. publish.sh with failing upload MUST fail non-zero and NEVER call delete-asset.
+            pub_out = t / 'pub-gate'
+            (pub_out / 'baseline').mkdir(parents=True)
+            (pub_out / 'verdict.txt').write_text('VERDICT PASS (1 cell)\n')
+            (pub_out / 'baseline' / 'gate-rtx-4090.json').write_text('{}')
+            (pub_out / 'baseline' / 'ref-rtx-4090.png').write_bytes(b'png')
+            (t / 'gh.log').unlink(missing_ok=True)
+            env = {**base_env, 'MOCK_GH_MODE': 'publish_upload_fail'}
+            pub_res = subprocess.run([str(RG / 'publish.sh'), str(pub_out), 'rtx-4090'], env=env, capture_output=True, text=True)
+            self.assertNotEqual(pub_res.returncode, 0, 'publish.sh must fail when upload fails')
+            gh_calls = (t / 'gh.log').read_text()
+            self.assertIn('release upload', gh_calls)
+            self.assertNotIn('delete-asset', gh_calls, 'stale assets must never be deleted before upload succeeds')
+
     def test_verify_sh_strassen_rc_dev_never_falls_back_to_cozy_commit(self) -> None:
         # Directly exercise verify.sh --release `at()` when candidate strassen='strassen-rc-dev':
         # must fail closed (missing immutable strassen ref) rather than silently borrowing cozy_commit.
@@ -884,8 +1072,31 @@ ab_arm base 6 sdxl ab-sdxl-6 -released
         self.assertEqual(nightly_inputs['gpu_suites']['default'], 'quality')
 
         promote_txt = (ROOT / '.github' / 'workflows' / 'cozy-promote.yaml').read_text()
-        self.assertIn('release-gate/verify.sh "$GATE"', promote_txt)
+        self.assertIn('release-gate/verify.sh --release --tag "$TAG"', promote_txt)
+        self.assertNotIn('https://*)', promote_txt)
+        self.assertIn('environment: promote', promote_txt)
         self.assertIn('.cozy_sha256', promote_txt)
+
+        # xs-249: promote.sh refuses --record <URL> and bare URLs loudly.
+        rec_res = subprocess.run(
+            [str(RG / 'promote.sh'), '--record', 'https://example.com', '/tmp/nonexistent'],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(rec_res.returncode, 2)
+        self.assertIn('retired', rec_res.stderr.lower())
+
+        url_res = subprocess.run(
+            [str(RG / 'promote.sh'), 'https://example.com'],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(url_res.returncode, 2)
+
+        # xs-248: expanded pinned-actions guard passes across all workflows and composite actions.
+        pin_res = subprocess.run(
+            [str(ROOT / 'scripts' / 'ci' / 'pinned-actions.sh')],
+            cwd=str(ROOT), capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(pin_res.returncode, 0, pin_res.stdout + pin_res.stderr)
 
         # Ensure zero removed built-in targets or legacy unbound variables remain in active suite scripts/TSVs.
         active_files = list((RG / 'suites').glob('*/cells.sh')) + [

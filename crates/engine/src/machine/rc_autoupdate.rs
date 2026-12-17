@@ -851,7 +851,8 @@ fn validate_native_strassen_binary(
     }
 }
 
-/// Checks `rc-<x.y.z>` `SHA256SUMS` for a newer `cozy` Engine binary on boot.
+/// Checks `rc-<x.y.z>` `SHA256SUMS` (Sigstore-verified via `api::prerelease::verify_rc_sums` and
+/// `api::prerelease::verify_rc_build`, xs-248) for a newer `cozy` Engine binary on boot.
 /// Returns `Ok(Some(version))` if a new `cozy` binary was staged & swapped (caller must exit
 /// `EXEC_EXIT` so the supervisor execs it), or `Ok(None)` if already current/skipped.
 fn sync_cozy_on_boot(
@@ -860,25 +861,86 @@ fn sync_cozy_on_boot(
     updates: &Updates,
     transport: &dyn Transport,
 ) -> Result<Option<String>, AutoUpdateError> {
-    if updates.has_pending_activation() {
-        return Ok(None);
-    }
     let Some(launch) = super::binary::launch() else {
         return Ok(None);
     };
     let rc_minor = normalize_rc_channel(rc_minor)?;
-    let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
     let base_url = ::api::prerelease::rc("cozy-creator", &rc_minor);
+    let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
+    sync_cozy_on_boot_with(
+        &base_url,
+        &rc_minor,
+        &platform,
+        &launch.path,
+        paths,
+        updates,
+        transport,
+        |rc, sums, bundles_url, bundles_text| {
+            ::api::prerelease::verify_rc_sums(rc, sums, bundles_url, bundles_text)
+                .map(|v| v.signer)
+                .map_err(api_verify_error)
+        },
+        |rc, build, bundles_url, bundles_text| {
+            ::api::prerelease::verify_rc_build(rc, build, bundles_url, bundles_text)
+                .map(|v| v.signer)
+                .map_err(api_verify_error)
+        },
+    )
+}
+
+fn api_verify_error(e: ::api::error::Error) -> AutoUpdateError {
+    let code = match e.code.as_str() {
+        "unattested" => "unattested",
+        "rc_tag_invalid" => "rc_channel_invalid",
+        _ => "rc_verify_failed",
+    };
+    AutoUpdateError::new(code, e.message.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_cozy_on_boot_with<F, G>(
+    base_url: &str,
+    rc_minor: &str,
+    platform: &str,
+    launch_path: &Path,
+    paths: &Paths,
+    updates: &Updates,
+    transport: &dyn Transport,
+    verify_sums: F,
+    verify_build: G,
+) -> Result<Option<String>, AutoUpdateError>
+where
+    F: Fn(&str, &str, &str, &str) -> Result<String, AutoUpdateError>,
+    G: Fn(&str, &::api::prerelease::Build, &str, &str) -> Result<String, AutoUpdateError>,
+{
+    if updates.has_pending_activation() {
+        return Ok(None);
+    }
+    let rc_minor = normalize_rc_channel(rc_minor)?;
     let (_sums_url, sums_text) =
-        fetch_with_fallback(transport, &base_url, "SHA256SUMS", "SHA256SUMS.old")?;
-    let Some(build) = ::api::prerelease::rc_build(&sums_text, "cozy", &platform) else {
+        fetch_with_fallback(transport, base_url, "SHA256SUMS", "SHA256SUMS.old")?;
+    let (sums_bundles_url, sums_bundles_text) = fetch_with_fallback(
+        transport,
+        base_url,
+        ::api::prerelease::RC_SUMS_BUNDLES,
+        ::api::prerelease::RC_SUMS_BUNDLES_OLD,
+    )
+    .map_err(|e| {
+        if e.code == "not_found" || e.code == "manifest_missing" {
+            AutoUpdateError::new("unattested", format!("missing Sigstore bundle for RC SHA256SUMS: {}", e.message))
+        } else {
+            e
+        }
+    })?;
+    let _sums_signer = verify_sums(&rc_minor, &sums_text, &sums_bundles_url, &sums_bundles_text)?;
+    let Some(build) = ::api::prerelease::rc_build(&sums_text, "cozy", platform) else {
         return Ok(None);
     };
     validate_safe_filename(&build.file)?;
     if build.version == ::api::VERSION {
         return Ok(None);
     }
-    if let Ok(Some(local_sha)) = file_sha256(&launch.path) {
+    if let Ok(Some(local_sha)) = file_sha256(launch_path) {
         if local_sha == build.sha256 {
             return Ok(None);
         }
@@ -893,6 +955,18 @@ fn sync_cozy_on_boot(
         );
         return Ok(None);
     }
+
+    let build_bundles_url = format!(
+        "{base_url}/{}",
+        ::api::prerelease::rc_build_bundle_asset(&build.file)
+    );
+    let build_bundles_text = transport.get_text(&build_bundles_url)?.ok_or_else(|| {
+        AutoUpdateError::new(
+            "unattested",
+            format!("rolling RC build {} has no Sigstore bundle at {build_bundles_url}", build.file),
+        )
+    })?;
+    let _build_signer = verify_build(&rc_minor, &build, &build_bundles_url, &build_bundles_text)?;
 
     let rand_suffix = super::identity::random::<8>()
         .map(|bytes| hex_lower(&bytes))
@@ -941,7 +1015,7 @@ fn sync_cozy_on_boot(
         ));
     }
     updates
-        .begin_boot_cozy_swap(&operation, &launch.path, &staged, &build.version)
+        .begin_boot_cozy_swap(&operation, launch_path, &staged, &build.version)
         .map_err(|e| AutoUpdateError::new("swap_failed", format!("cozy boot swap failed: {e}")))?;
     Ok(Some(build.version))
 }
@@ -2367,5 +2441,113 @@ mod tests {
             fs::read(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
             new_sm90
         );
+    }
+
+    #[test]
+    fn sync_cozy_on_boot_refuses_unsigned_and_tampered_rc_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        fs::create_dir_all(&engine_dir).unwrap();
+        let paths = Paths::new(&engine_dir, dir.path());
+        let store = crate::storage::open(&dir.path().join("store")).expect("open store");
+        let exec = crate::execution::Engine::open(&engine_dir, store)
+            .expect("open execution engine");
+        let updates = Updates::open(paths.clone(), exec, None, None).unwrap();
+        let launch_path = dir.path().join("cozy");
+        fs::write(&launch_path, b"baked-cozy").unwrap();
+
+        let new_cozy = b"#!/bin/sh\necho cozy 0.29.0-dev+gdeadbeef\n";
+        let new_sha = sha256_bytes(new_cozy);
+        let asset = "cozy-0.29.0-dev+gdeadbeef-linux-x86_64";
+        let sums = format!("{new_sha}  {asset}\n");
+        let base = "https://example.invalid/rc-0.29.0";
+
+        let real_verify_sums = |rc: &str, sums: &str, url: &str, lines: &str| {
+            ::api::prerelease::verify_rc_sums(rc, sums, url, lines)
+                .map(|v| v.signer)
+                .map_err(api_verify_error)
+        };
+        let real_verify_build = |rc: &str, build: &::api::prerelease::Build, url: &str, lines: &str| {
+            ::api::prerelease::verify_rc_build(rc, build, url, lines)
+                .map(|v| v.signer)
+                .map_err(api_verify_error)
+        };
+
+        // 1. Missing SHA256SUMS.sigstore.jsonl -> refused with `unattested`, zero binary download.
+        let transport = MockTransport::new();
+        transport.set_text(format!("{base}/SHA256SUMS"), Ok(Some(sums.clone())));
+        transport.set_blob(format!("{base}/{asset}"), new_cozy.to_vec());
+        let err = sync_cozy_on_boot_with(
+            base,
+            "0.29.0",
+            "linux/x86_64",
+            &launch_path,
+            &paths,
+            &updates,
+            &transport,
+            real_verify_sums,
+            real_verify_build,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "unattested");
+        assert!(transport.downloads().is_empty(), "must never download unsigned RC binary");
+        assert_eq!(fs::read(&launch_path).unwrap(), b"baked-cozy");
+
+        // 2. Tampered / forged SHA256SUMS.sigstore.jsonl -> refused with `unattested`.
+        transport.set_text(
+            format!("{base}/SHA256SUMS.sigstore.jsonl"),
+            Ok(Some("{\"mediaType\":\"forged\"}\n".into())),
+        );
+        let err = sync_cozy_on_boot_with(
+            base,
+            "0.29.0",
+            "linux/x86_64",
+            &launch_path,
+            &paths,
+            &updates,
+            &transport,
+            real_verify_sums,
+            real_verify_build,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "unattested");
+        assert!(transport.downloads().is_empty());
+
+        // 3. Even if SHA256SUMS verified, missing per-file `<asset>.sigstore.jsonl` -> refused with `unattested`.
+        let err = sync_cozy_on_boot_with(
+            base,
+            "0.29.0",
+            "linux/x86_64",
+            &launch_path,
+            &paths,
+            &updates,
+            &transport,
+            |_rc, _s, _u, _l| Ok("mock-sums".into()),
+            real_verify_build,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "unattested");
+        assert!(transport.downloads().is_empty());
+
+        // 4. Forged per-file `<asset>.sigstore.jsonl` -> refused with `unattested`.
+        transport.set_text(
+            format!("{base}/{asset}.sigstore.jsonl"),
+            Ok(Some("{\"mediaType\":\"forged\"}\n".into())),
+        );
+        let err = sync_cozy_on_boot_with(
+            base,
+            "0.29.0",
+            "linux/x86_64",
+            &launch_path,
+            &paths,
+            &updates,
+            &transport,
+            |_rc, _s, _u, _l| Ok("mock-sums".into()),
+            real_verify_build,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "unattested");
+        assert!(transport.downloads().is_empty());
+        assert_eq!(fs::read(&launch_path).unwrap(), b"baked-cozy");
     }
 }

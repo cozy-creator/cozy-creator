@@ -71,7 +71,7 @@ jobs:
       COZY_HUB_URL: ${{ inputs.hub == 'isolated' && vars.COZY_TEST_HUB_URL || '' }}
       COZY_TEST_HUB_ORIGIN: ${{ inputs.hub == 'isolated' && vars.COZY_TEST_HUB_ORIGIN || '' }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           sparse-checkout: |
             release-gate/sessions
@@ -103,13 +103,13 @@ jobs:
           . creator/e2e/test-hub.sh
           require_ci_rental_hub "$HUB" || exit 2
           echo "### Hub: $HUB (${COZY_HUB_URL:-https://tensorhub.com})" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         if: inputs.packages_refs != ''
         with:
           repository: cozy-creator/packages
           fetch-depth: 0
           path: packages.git
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         if: inputs.script == 'bench' || inputs.script == 'upscale'
         with:
           repository: cozy-creator/benchmarks
@@ -159,7 +159,7 @@ jobs:
           ref=$ASKED
           if [ -z "$ref" ] && [[ $BRANCH == rc/* ]] && gh api "repos/cozy-creator/cozy-runtime/branches/$BRANCH" -q .name > /dev/null 2>&1; then ref=$BRANCH; fi
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         if: steps.runtime.outputs.ref != ''
         with:
           repository: cozy-creator/cozy-runtime
@@ -169,11 +169,11 @@ jobs:
           fetch-depth: 0
           filter: tree:0
       # uv: a Runtime wheel built here, and the Triton sets a package from a packages_refs checkout carries (sessions/lib.sh `kernels`).
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
       - if: steps.runtime.outputs.ref != ''
         run: echo "RUNTIME_WHEEL=$(bash creator/e2e/candidates/build.sh runtime runtime.src "$RUNNER_TEMP/candidates")" >> "$GITHUB_ENV"
       # ffmpeg and ffprobe from the tool cache: `sudo apt-get install ffmpeg` hung three times on GitHub's runners.
-      - uses: AnimMouse/setup-ffmpeg@v1
+      - uses: AnimMouse/setup-ffmpeg@178e0b4a408f06ce40d896c3cd79f50fa6f8b0c3 # v1
       - name: Prepare local service session
         env:
           KEY: ${{ inputs.hub == 'prod' && secrets.COZY_CI_DEVICE_KEY || '' }}

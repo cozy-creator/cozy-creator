@@ -1,32 +1,39 @@
 name: cozy-promote
 # A cozy candidate (cozy-publish.yaml) is a GitHub prerelease, which `cozy update`, the tensorhub.com installer and
-# Homebrew don't follow. Once the release agent's chosen suites passed (release testing is manual, recorded), it
-# becomes what users get: GitHub's latest and Homebrew's formula, the same files, nothing rebuilt (tracker design
-# ci-v2, pre-release and promotion). By hand, or from release-gate/promote.sh:
-#   gh workflow run cozy-promote.yaml -R cozy-creator/cozy-creator -f tag=v0.12.0 -f gate=<release-gate run id | record URL>
+# Homebrew don't follow. Once the release gate runs pass, verify checks every gate run with release-gate/verify.sh --release
+# and promote (behind the `promote` approval environment) makes it Latest and updates Homebrew's formula (xs-249).
+#   gh workflow run cozy-promote.yaml -R cozy-creator/cozy-creator -f tag=v0.29.0 -f gate=<release-gate run id(s)>
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: The candidate's tag (a prerelease)
+        description: The candidate's tag (a prerelease, e.g. v0.29.0)
         type: string
         required: true
       gate:
-        description: "The passing gate: a release-gate.yml run id (verified), or the URL of a recorded hand gate"
+        description: "Passing release-gate.yml run ID(s), space or comma separated (verified with verify.sh --release)"
         type: string
         required: true
+      dry_run:
+        description: "Verify the gate runs and candidate digests only; do not promote Latest or Homebrew"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
-  contents: write
+  contents: read
   actions: read
 
 concurrency:
   group: cozy-promote
 
 jobs:
-  promote:
+  verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ inputs.tag }}
@@ -36,19 +43,43 @@ jobs:
         with:
           persist-credentials: false
           path: creator
-      - name: The gate passed exactly this candidate
+      - name: Verify release gate runs and candidate digests
         run: |
+          set -euo pipefail
           [ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isPrerelease -q .isPrerelease)" = true ] \
             || { echo "::error::$TAG is not a candidate (a prerelease)"; exit 1; }
-          case $GATE in
-            https://*) echo "$TAG: gated by hand, recorded at $GATE" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0 ;;
-            *[!0-9]* | '') echo "::error::gate is a release-gate run id or a record URL, not '$GATE'"; exit 1 ;;
-          esac
-          set_=$(creator/release-gate/verify.sh "$GATE")
+          # xs-249: bare URLs never skip gate verification; require one or more numeric release-gate run IDs.
+          gates_norm=${GATE//,/ }
+          read -ra run_ids <<< "$gates_norm"
+          [ "${#run_ids[@]}" -gt 0 ] || { echo "::error::gate must name at least one numeric release-gate.yml run ID"; exit 1; }
+          for id in "${run_ids[@]}"; do
+            [[ "$id" =~ ^[0-9]+$ ]] || { echo "::error::gate must be numeric release-gate.yml run ID(s), not '$id' (bare URLs are not accepted)"; exit 1; }
+          done
+          set_=$(creator/release-gate/verify.sh --release --tag "$TAG" "${run_ids[@]}")
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p cozy-x86_64-unknown-linux-gnu.tar.gz -D c
           tar -xzf c/cozy-x86_64-unknown-linux-gnu.tar.gz -C c
           sha=$(sha256sum c/cozy-x86_64-unknown-linux-gnu/cozy | cut -d' ' -f1)
-          [ "$(jq -r .cozy_sha256 <<< "$set_")" = "$sha" ] || { echo "::error::gate $GATE ran another cozy than $TAG"; exit 1; }
+          [ "$(jq -r .cozy_sha256 <<< "$set_")" = "$sha" ] || { echo "::error::gate ${run_ids[*]} ran another cozy than $TAG"; exit 1; }
+          {
+            echo "### Promotion verification passed for \`$TAG\`"
+            echo ""
+            echo "- Gate runs: \`${run_ids[*]}\`"
+            echo "- Verified \`cozy_sha256\`: \`$sha\`"
+            echo "- Dry run: \`${{ inputs.dry_run }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  promote:
+    needs: verify
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: promote
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+    steps:
       - name: Latest, for `cozy update` and the installer
         run: gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --prerelease=false --latest
       # dist's homebrew job, moved here: the formula the release carries, pushed over SSH with the tap's deploy key.

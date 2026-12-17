@@ -479,14 +479,32 @@ async fn engine_component(ctx: &Context, value: Option<String>) -> Result<Option
     let Some(value) = value else { return Ok(None) };
     let path = Path::new(&value);
     let file = match () {
-        _ if path.is_file() => path.to_path_buf(),
-        _ if path.is_dir() => build_engine(path)?,
+        _ if path.is_file() => {
+            require_dev_path(ctx, "--engine")?;
+            path.to_path_buf()
+        }
+        _ if path.is_dir() => {
+            require_dev_path(ctx, "--engine")?;
+            build_engine(path)?
+        }
         _ => return Ok(Some(Component::Version(value))),
     };
     let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let version = says(&file);
     let sha256 = crate::send::Sender::new(ctx).await?.file(&file).await?;
     Ok(Some(Component::File(api::calcifer::DevBuild { sha256, name, version })))
+}
+
+fn require_dev_path(ctx: &Context, flag: &str) -> Result<(), Error> {
+    if ctx.config.dev {
+        return Ok(());
+    }
+    Err(Error::new(
+        Kind::Usage,
+        "dev_only",
+        format!("`cozy machine update {flag} <path>` is dev-only"),
+    )
+    .remedy("put `dev = true` at the top of ~/.cozy/config.toml"))
 }
 
 /// Classification of a `--strassen <TAG|PATH>` CLI argument.
@@ -574,6 +592,7 @@ async fn strassen_component(ctx: &Context, value: Option<String>) -> Result<Opti
     match classify_strassen_arg(&value)? {
         StrassenArg::ReleaseTag(tag) => Ok(Some(Component::Version(tag))),
         StrassenArg::File(path) => {
+            require_dev_path(ctx, "--strassen")?;
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -586,6 +605,7 @@ async fn strassen_component(ctx: &Context, value: Option<String>) -> Result<Opti
             })))
         }
         StrassenArg::ArtifactDir(dir) => {
+            require_dev_path(ctx, "--strassen")?;
             let temp = tempfile::tempdir().map_err(|e| {
                 Error::new(Kind::Unavailable, "strassen_pack_failed", format!("creating staging dir: {e}"))
             })?;
@@ -606,6 +626,7 @@ async fn strassen_component(ctx: &Context, value: Option<String>) -> Result<Opti
             })))
         }
         StrassenArg::Workspace(dir) => {
+            require_dev_path(ctx, "--strassen")?;
             let built = build_strassen_workspace(&dir)?;
             let name = built
                 .file_name()

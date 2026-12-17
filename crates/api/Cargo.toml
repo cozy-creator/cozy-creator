@@ -39,7 +39,7 @@ semver = { workspace = true, optional = true }
 
 [features]
 # The Hub's client (`hub`), which Calcifer and Engine share: the only HTTP here.
-hub = ["dep:aws-lc-rs", "dep:percent-encoding", "dep:reqwest", "dep:tokio", "dep:tracing", "tensorfs/net"]
+hub = ["dep:aws-lc-rs", "dep:percent-encoding", "dep:reqwest", "dep:tokio", "dep:tracing", "platform/fetch", "tensorfs/net"]
 # cozy's own update (`update`), which `cozy update` and Calcifer share (cl-978): releases fetched and verified.
 update = ["hub", "platform/fetch", "dep:semver", "tokio/rt"]
 # The tools cozy fetches on demand (ffmpeg, uv), which `cozy doctor --fix` and Calcifer share (cl-1030, cl-1332).

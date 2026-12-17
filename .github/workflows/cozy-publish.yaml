@@ -68,6 +68,27 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
+      # HAND-EDITED (dist-workspace.toml allow-dirty, xs-248): refuse overwriting an existing release
+      # or publishing a versioned v* release from anything other than its exact git tag at GITHUB_SHA.
+      - name: Release tag is immutable and matches GITHUB_SHA
+        if: ${{ inputs.tag != '' && inputs.tag != 'dry-run' }}
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/tags/$TAG" ]; then
+            echo "::error::release '$TAG' must run from refs/tags/$TAG (got $GITHUB_REF)"
+            exit 1
+          fi
+          tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" -q .sha 2>/dev/null || true)
+          if [ -z "$tag_commit" ] || [ "$tag_commit" != "$GITHUB_SHA" ]; then
+            echo "::error::git tag '$TAG' resolves to '${tag_commit:-<missing>}', expected GITHUB_SHA '$GITHUB_SHA'"
+            exit 1
+          fi
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::release '$TAG' already exists; versioned releases are immutable and cannot be overwritten"
+            exit 1
+          fi
       # HAND-EDITED (dist-workspace.toml allow-dirty): a release, dry or not, refuses unless every
       # must_contain commit is in the commit it releases.
       - name: The release contains every must_contain commit

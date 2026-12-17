@@ -57,13 +57,12 @@ jobs:
             echo run=true >> "$GITHUB_OUTPUT"
           fi
       - if: steps.scope.outputs.run == 'true'
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
       - if: steps.scope.outputs.run == 'true' && github.event_name == 'merge_group'
         name: The PR names the requested features it removes
-        # Report-only until 0.26.0 is promoted (release lead, 11-15); then blocking (tracker xs-199).
-        continue-on-error: true
+        # Blocking guard (tracker xs-199, xs-249): any PR deleting a requested feature must name it under `## Removed`.
         env:
           GH_TOKEN: ${{ github.token }}
           BASE: ${{ github.event.merge_group.base_sha }}
@@ -78,7 +77,7 @@ jobs:
         name: Select the source cohort's Hub contract
         run: echo "ref=$(cat ci/hub-ref)" >> "$GITHUB_OUTPUT"
       - if: steps.scope.outputs.run == 'true'
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/tensorhub
           ref: ${{ steps.hub_contract.outputs.ref }}
@@ -103,11 +102,11 @@ jobs:
         run: scripts/web-routes.sh
       # The type check (mypy --strict, scripts/typecheck.sh): new errors fail, .mypy-baseline.txt holds the known ones.
       - if: steps.scope.outputs.run == 'true'
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
           enable-cache: true
       - if: steps.scope.outputs.run == 'true'
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             .venv-typecheck
@@ -117,18 +116,18 @@ jobs:
       - if: steps.scope.outputs.run == 'true'
         run: scripts/typecheck.sh
       - if: steps.scope.outputs.run == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
       - if: steps.scope.outputs.run == 'true'
-        uses: pnpm/setup@v1
+        uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
         with:
           package-json-file: web/app/package.json
           install: false
       - if: steps.scope.outputs.run == 'true'
         run: web/build.sh
       - if: steps.scope.outputs.run == 'true'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
       - if: steps.scope.outputs.run == 'true'
@@ -147,12 +146,9 @@ jobs:
       # cl-1204: release-gate/ and e2e/ shell sets errexit only as a script's first command.
       - if: steps.scope.outputs.run == 'true'
         run: release-gate/errexit-lint.sh
-      # The release and signing workflows run each action by its commit, never a tag that can move (xs-196).
+      # Every workflow and composite action runs each third-party action by its 40-hex commit SHA, never a mutable tag (xs-196, xs-248).
       - if: steps.scope.outputs.run == 'true'
-        run: |
-          cd .github/workflows
-          ! grep -nE '^\s*(- )?uses: *[^. ]' cozy-publish.yaml cozy-attestations.yaml cozy-promote.yaml rc-dev.yaml strassen-rc-dev.yaml dev-build.yaml \
-            | grep -vE '@[0-9a-f]{40} # '
+        run: scripts/ci/pinned-actions.sh
       # cargo clippy already compiles and typechecks every workspace target; a separate cargo check is redundant.
       - if: steps.scope.outputs.run == 'true'
         run: cargo clippy --workspace --all-targets --locked
@@ -181,9 +177,9 @@ jobs:
             echo run=true >> "$GITHUB_OUTPUT"
           fi
       - if: steps.scope.outputs.run == 'true'
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - if: steps.scope.outputs.run == 'true'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
       - if: steps.scope.outputs.run == 'true'
@@ -198,8 +194,8 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
-      - uses: actions/checkout@v5
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: dev-remote
       - run: cargo build --locked -p cozy --bin cozy

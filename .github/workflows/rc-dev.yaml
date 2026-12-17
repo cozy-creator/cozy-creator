@@ -81,17 +81,22 @@ jobs:
     needs: [changed, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+      attestations: write
+      id-token: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: '*-${{ github.sha }}'
           path: artifacts
-      # New files first, SHA256SUMS next (a reader sees the last builds or these, whole), builds past the newest KEEP of
-      # their kind last. A kind not built this time keeps its files and lines. SHA256SUMS is swapped by name, never deleted
-      # under a reader (cl-1128: `--clobber` deleted it, then uploaded the new one): the new one uploaded as SHA256SUMS.new, the
-      # last renamed SHA256SUMS.old, the new renamed SHA256SUMS. A reader that finds no SHA256SUMS reads SHA256SUMS.old (Calcifer's
-      # rc.rs), which stays until the next swap. A reader beside the swap, bounded, says what it read: never neither.
-      - name: The RC's prerelease holds this build and the newest earlier ones
+      # Prepare new unique RC binary + SHA256SUMS first, attest BOTH with Sigstore (xs-248), then
+      # upload the binary + its bundle (no --clobber) and atomically swap SHA256SUMS.sigstore.jsonl
+      # BEFORE SHA256SUMS so every reader (cozy update --rc, Calcifer rc.rs, pod-boot rc_autoupdate)
+      # always verifies a Sigstore-attested index and binary even mid-swap.
+      - id: prepare
+        name: Stage RC binary and assemble SHA256SUMS
         env:
           BUILD: ${{ needs.changed.outputs.build }}
           KEEP: 20
@@ -103,8 +108,9 @@ jobs:
             cozy-creator/${{ github.sha }}/scripts/typecheck-requirements.txt
         run: |
           set -euo pipefail
+          case "$BRANCH" in rc/*) ;; *) echo "::error::$BRANCH is no RC branch"; exit 1 ;; esac
           tag="rc-${BRANCH#rc/}"
-          mkdir up
+          mkdir -p up
           # A pin file its repo doesn't have (404) pins nothing; one that can't be read fails the push's publish, which deletes nothing.
           pinned=
           for pin in $PINS; do
@@ -116,12 +122,14 @@ jobs:
             esac
           done
           echo "pinned TensorFS builds: ${pinned:-none}"
+          cozy_asset=""
           if [[ $BUILD == *cozy* ]]; then
             bin=artifacts/cozy-$SHA/cozy-linux-x86_64
             chmod +x "$bin"
             version=$("$bin" --version | awk '{print $2}')
             case $version in *"+dev.g${SHA:0:8}" | *"-dev+g${SHA:0:8}") ;; *) echo "::error::the dev cozy says $version"; exit 1 ;; esac
-            cp "$bin" "up/cozy-$version-linux-x86_64"
+            cozy_asset="cozy-$version-linux-x86_64"
+            cp "$bin" "up/$cozy_asset"
           fi
           if ! gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
             gh release create "$tag" -R "$REPO" --target "$SHA" --prerelease --latest=false \
@@ -129,7 +137,9 @@ jobs:
           fi
           gh api -X PATCH "repos/$REPO/git/refs/tags/$tag" -f sha="$SHA" -F force=true >/dev/null
           held=$(gh release view "$tag" -R "$REPO" --json assets --jq '.assets[].name')
-          old=$(gh release download "$tag" -R "$REPO" -p SHA256SUMS -O - 2>/dev/null || true)
+          old=$(gh release download "$tag" -R "$REPO" -p SHA256SUMS -O - 2>/dev/null \
+            || gh release download "$tag" -R "$REPO" -p SHA256SUMS.old -O - 2>/dev/null \
+            || true)
           cd up
           files=(*)
           # This push's files, then each earlier one the last SHA256SUMS names (newest first, as it wrote them) and the
@@ -145,7 +155,10 @@ jobs:
               fi
             done <<< "$old"
             for name in $held; do
-              case $name in SHA256SUMS | SHA256SUMS.old | SHA256SUMS.new) continue ;; esac
+              case $name in
+                SHA256SUMS | SHA256SUMS.old | SHA256SUMS.new | SHA256SUMS.sigstore.jsonl | SHA256SUMS.sigstore.jsonl.old | SHA256SUMS.sigstore.jsonl.new | *.sigstore.jsonl)
+                  continue ;;
+              esac
               if ! grep -qxF "$name" <<< "$named" && ! printf '%s\n' "${files[@]}" | grep -qxF "$name"; then
                 gh release download "$tag" -R "$REPO" -p "$name" -D ../unnamed --clobber
                 (cd ../unnamed && sha256sum "$name")
@@ -157,9 +170,77 @@ jobs:
                 if (count[kind] <= keep || ($2 in pin)) print $1 "  " $2
               }' > SHA256SUMS
           cat SHA256SUMS
-          gh release upload "$tag" -R "$REPO" --clobber "${files[@]}"
+          {
+            echo "tag=$tag"
+            echo "cozy_asset=$cozy_asset"
+          } >> "$GITHUB_OUTPUT"
+
+      - id: attest_cozy
+        if: ${{ steps.prepare.outputs.cozy_asset != '' }}
+        name: Attest RC cozy binary
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: up/${{ steps.prepare.outputs.cozy_asset }}
+
+      - id: attest_sums
+        name: Attest RC SHA256SUMS
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: up/SHA256SUMS
+
+      - name: Upload attested RC build and atomically swap SHA256SUMS
+        env:
+          BUILD: ${{ needs.changed.outputs.build }}
+          KEEP: 20
+          KEEP_BUNDLES: 5
+          TAG: ${{ steps.prepare.outputs.tag }}
+          COZY_ASSET: ${{ steps.prepare.outputs.cozy_asset }}
+          COZY_BUNDLE: ${{ steps.attest_cozy.outputs.bundle-path }}
+          SUMS_BUNDLE: ${{ steps.attest_sums.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          tag="$TAG"
+          [ -n "$SUMS_BUNDLE" ] && [ -f "$SUMS_BUNDLE" ] || { echo "::error::missing SHA256SUMS attestation bundle"; exit 1; }
+          cd up
+          held=$(gh release view "$tag" -R "$REPO" --json assets --jq '.assets[].name')
+          # Upload unique RC binary and its per-file Sigstore bundle WITHOUT --clobber (xs-248).
+          if [ -n "$COZY_ASSET" ]; then
+            [ -n "$COZY_BUNDLE" ] && [ -f "$COZY_BUNDLE" ] || { echo "::error::missing $COZY_ASSET attestation bundle"; exit 1; }
+            jq -c . "$COZY_BUNDLE" > "$COZY_ASSET.sigstore.jsonl"
+            if grep -qxF "$COZY_ASSET" <<< "$held"; then
+              echo "::error::RC asset '$COZY_ASSET' already exists on $tag; refusing to overwrite immutable RC build"
+              exit 1
+            fi
+            gh release upload "$tag" -R "$REPO" -- "$COZY_ASSET" "$COZY_ASSET.sigstore.jsonl"
+          fi
+
+          # Prepend the new SHA256SUMS bundle to prior bundles (newest first, up to KEEP_BUNDLES)
+          # so any reader seeing either SHA256SUMS or SHA256SUMS.old during the swap verifies cleanly.
+          prev_bundles=$(gh release download "$tag" -R "$REPO" -p SHA256SUMS.sigstore.jsonl -O - 2>/dev/null \
+            || gh release download "$tag" -R "$REPO" -p SHA256SUMS.sigstore.jsonl.old -O - 2>/dev/null \
+            || true)
+          {
+            jq -c . "$SUMS_BUNDLE"
+            if [ -n "$prev_bundles" ]; then
+              printf '%s\n' "$prev_bundles"
+            fi
+          } | awk -v keep="$KEEP_BUNDLES" 'NF && ++c <= keep' > SHA256SUMS.sigstore.jsonl
+
           asset() { gh api "repos/$REPO/releases/tags/$tag" --jq ".assets[] | select(.name == \"$1\") | .id"; }
           rename_asset() { gh api -X PATCH "repos/$REPO/releases/assets/$1" -f name="$2" > /dev/null; }
+          atomic_swap() {
+            local file="$1"
+            local gone last
+            gone=$(asset "$file.new"); [ -z "$gone" ] || gh api -X DELETE "repos/$REPO/releases/assets/$gone"
+            cp "$file" "$file.new" && gh release upload "$tag" -R "$REPO" "$file.new"
+            gone=$(asset "$file.old"); [ -z "$gone" ] || gh api -X DELETE "repos/$REPO/releases/assets/$gone"
+            last=$(asset "$file"); [ -z "$last" ] || rename_asset "$last" "$file.old"
+            rename_asset "$(asset "$file.new")" "$file" || { [ -z "$last" ] || rename_asset "$last" "$file"; exit 1; }
+          }
+
+          # Swap attestation bundles FIRST (holds both old+new), then SHA256SUMS SECOND.
+          atomic_swap SHA256SUMS.sigstore.jsonl
+
           gone=$(asset SHA256SUMS.new); [ -z "$gone" ] || gh api -X DELETE "repos/$REPO/releases/assets/$gone"
           cp SHA256SUMS SHA256SUMS.new && gh release upload "$tag" -R "$REPO" SHA256SUMS.new
           base="https://github.com/$REPO/releases/download/$tag"
@@ -182,7 +263,9 @@ jobs:
           read -r sums old neither < watched
           echo "$tag's index swapped: a reader beside it read SHA256SUMS $sums times, SHA256SUMS.old $old, neither $neither" | tee -a "$GITHUB_STEP_SUMMARY"
           [ "$neither" = 0 ] || { echo "::error::a reader found no index $neither times during the swap"; exit 1; }
-          listed=" $(awk '{print $2}' SHA256SUMS | tr '\n' ' ') SHA256SUMS SHA256SUMS.old SHA256SUMS.new "
+
+          kept_files=$(awk '{print $2}' SHA256SUMS)
+          listed=" $(printf '%s\n' "$kept_files" | tr '\n' ' ') $(printf '%s\n' "$kept_files" | awk 'NF {print $1 ".sigstore.jsonl"}' | tr '\n' ' ') SHA256SUMS SHA256SUMS.old SHA256SUMS.new SHA256SUMS.sigstore.jsonl SHA256SUMS.sigstore.jsonl.old SHA256SUMS.sigstore.jsonl.new "
           for name in $held; do
             case $listed in *" $name "*) ;; *) gh release delete-asset "$tag" "$name" -R "$REPO" -y ;; esac
           done

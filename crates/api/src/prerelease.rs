@@ -134,6 +134,88 @@ pub fn dev(version: &str) -> bool {
     version.contains("+dev.g") || version.contains("-dev") || version.parse::<pep440_rs::Version>().is_ok_and(|version| version.is_dev())
 }
 
+/// Checksum index Sigstore bundle asset names published beside `SHA256SUMS` by `rc-dev.yaml`.
+pub const RC_SUMS_BUNDLES: &str = "SHA256SUMS.sigstore.jsonl";
+pub const RC_SUMS_BUNDLES_OLD: &str = "SHA256SUMS.sigstore.jsonl.old";
+
+/// Per-file Sigstore bundle asset name published beside a rolling RC `cozy` binary by `rc-dev.yaml`.
+pub fn rc_build_bundle_asset(file: &str) -> String {
+    format!("{file}.sigstore.jsonl")
+}
+
+/// Extracts the commit hex prefix (`<sha8>`) from a rolling RC version (`0.29.0-dev+g1a2b3c4d`
+/// or `0.29.0+dev.g1a2b3c4d`).
+pub fn rc_build_commit_prefix(version: &str) -> Option<&str> {
+    let hex = if let Some((_, rest)) = version.split_once("+dev.g") {
+        rest
+    } else if let Some((_, rest)) = version.split_once("+g") {
+        rest
+    } else {
+        return None;
+    };
+    let prefix = hex.split(['-', '.', '+']).next().unwrap_or("");
+    (prefix.len() >= 7 && prefix.bytes().all(|b| b.is_ascii_hexdigit())).then_some(prefix)
+}
+
+/// Shared Sigstore check for rolling RC `SHA256SUMS` across all RC install/update paths
+/// (`cozy update --rc`, Calcifer's dev-rental push, and pod-boot self-update) (xs-248).
+/// Refuses any unsigned, tampered, or wrong-branch `SHA256SUMS` with `code == "unattested"`.
+#[cfg(any(feature = "hub", feature = "update"))]
+pub fn verify_rc_sums(
+    rc_version: &str,
+    sums: &str,
+    bundles_url: &str,
+    bundles_text: &str,
+) -> Result<platform::release::VerifiedBundle, crate::error::Error> {
+    if bundles_text.trim().is_empty() {
+        return Err(crate::error::Error::new(
+            crate::error::Kind::Validation,
+            "unattested",
+            format!("rolling RC rc-{rc_version} SHA256SUMS has no Sigstore bundle at {bundles_url}"),
+        ));
+    }
+    platform::release::rc_dev_sums(rc_version, sums, bundles_url, bundles_text).map_err(|e| {
+        crate::error::Error::new(crate::error::Kind::Validation, e.code, e.message)
+    })
+}
+
+/// Shared Sigstore check for a rolling RC `cozy` binary across all RC install/update paths (xs-248).
+/// Verifies `<file>.sigstore.jsonl` was signed by `rc-dev.yaml` on `refs/heads/rc/<rc_version>`
+/// for `build.sha256` AND that the signed commit matches the build's `+g<sha8>`.
+#[cfg(any(feature = "hub", feature = "update"))]
+pub fn verify_rc_build(
+    rc_version: &str,
+    build: &Build,
+    bundles_url: &str,
+    bundles_text: &str,
+) -> Result<platform::release::VerifiedBundle, crate::error::Error> {
+    let Some(commit_prefix) = rc_build_commit_prefix(&build.version) else {
+        return Err(crate::error::Error::new(
+            crate::error::Kind::Validation,
+            "unattested",
+            format!(
+                "rolling RC build {} ({}) has no +g<sha> commit suffix to verify against Sigstore",
+                build.file, build.version
+            ),
+        ));
+    };
+    if bundles_text.trim().is_empty() {
+        return Err(crate::error::Error::new(
+            crate::error::Kind::Validation,
+            "unattested",
+            format!("rolling RC build {} has no Sigstore bundle at {bundles_url}", build.file),
+        ));
+    }
+    platform::release::rc_dev_build(
+        rc_version,
+        &build.sha256,
+        commit_prefix,
+        bundles_url,
+        bundles_text,
+    )
+    .map_err(|e| crate::error::Error::new(crate::error::Kind::Validation, e.code, e.message))
+}
+
 /// What a dev build is called in a line: the RC's Runtime or TensorFS by its version (`0.47.0.dev2260`), another by its commit
 /// (`b976b092` of `0.45.0+dev.gb976b092`, `1a2b3c4d` of the RC's cozy `0.26.0-dev+g1a2b3c4d`); a release as it is.
 pub fn shown(version: &str) -> &str {
@@ -144,6 +226,48 @@ pub fn shown(version: &str) -> &str {
         Some((public, local)) if public.contains("-dev") => local.strip_prefix('g').unwrap_or(local),
         Some((public, _)) if dev(public) => public,
         _ => version,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rc_build_commit_prefix_parses_dev_versions_and_rejects_missing() {
+        assert_eq!(rc_build_commit_prefix("0.29.0-dev+gdeadbeef"), Some("deadbeef"));
+        assert_eq!(rc_build_commit_prefix("0.29.0+dev.g1a2b3c4d"), Some("1a2b3c4d"));
+        assert_eq!(rc_build_commit_prefix("0.29.0"), None);
+        assert_eq!(rc_build_commit_prefix("0.29.0-dev+g123"), None);
+        assert_eq!(rc_build_commit_prefix("0.29.0-dev+gzzzzzzzz"), None);
+    }
+
+    #[cfg(any(feature = "hub", feature = "update"))]
+    #[test]
+    fn verify_rc_sums_and_build_refuse_unsigned_or_tampered_bundles() {
+        let sha = "a".repeat(64);
+        let sums = format!("{sha}  cozy-0.29.0-dev+gdeadbeef-linux-x86_64\n");
+        let err = verify_rc_sums("0.29.0", &sums, "https://example.invalid/SHA256SUMS.sigstore.jsonl", "").unwrap_err();
+        assert_eq!(err.code, "unattested");
+
+        let err = verify_rc_sums("0.29.0", &sums, "https://example.invalid/SHA256SUMS.sigstore.jsonl", "{not-json}\n").unwrap_err();
+        assert_eq!(err.code, "unattested");
+
+        let build = Build {
+            file: "cozy-0.29.0-dev+gdeadbeef-linux-x86_64".into(),
+            sha256: sha,
+            version: "0.29.0-dev+gdeadbeef".into(),
+        };
+        let err = verify_rc_build("0.29.0", &build, "https://example.invalid/cozy.sigstore.jsonl", "").unwrap_err();
+        assert_eq!(err.code, "unattested");
+
+        let no_commit = Build {
+            file: "cozy-0.29.0-linux-x86_64".into(),
+            sha256: "b".repeat(64),
+            version: "0.29.0".into(),
+        };
+        let err = verify_rc_build("0.29.0", &no_commit, "https://example.invalid/cozy.sigstore.jsonl", "{}").unwrap_err();
+        assert_eq!(err.code, "unattested");
     }
 }
 
