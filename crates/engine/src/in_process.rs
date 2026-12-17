@@ -257,6 +257,7 @@ impl InProcessHost {
                 dev,
                 vault_enabled,
                 vault_quota_bytes,
+                encrypt_objects,
                 ..
             } = loaded;
             let layout = grant.layout.clone();
@@ -319,7 +320,15 @@ impl InProcessHost {
             let origin = crate::origin::Machine::new(store.clone(), layout.cache.as_deref())?;
             let cpu_slots = std::thread::available_parallelism()
                 .map_or(1, |cores| (cores.get() / 4).max(1));
-            let service = crate::service::Service::open(&engine, &generations, cpu_slots, store.clone())?;
+            let service = crate::service::Service::open_with_options(
+                &engine,
+                &generations,
+                cpu_slots,
+                store.clone(),
+                false,
+                encrypt_objects,
+                false,
+            )?;
             let mut service_guard = ServiceGuard(Some(service.clone()));
             crate::objects::restore(&service.engine)?;
             let reclaimer = Arc::downgrade(&service);

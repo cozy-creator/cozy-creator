@@ -10,7 +10,7 @@ use crate::runs::{actor_id, OutputSnapshot, Runs};
 use platform::tail as logs;
 use axum::{
     body::{Body, Bytes},
-    extract::{rejection::QueryRejection, DefaultBodyLimit, Path, Query, State},
+    extract::{rejection::QueryRejection, DefaultBodyLimit, Path, Query, RawQuery, State},
     http::{header, HeaderMap, HeaderValue, StatusCode, Request},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -60,8 +60,22 @@ pub(crate) fn router(identity: Arc<MachineIdentity>, runs: Arc<Runs>) -> Router 
     let vaults = super::vault::router(identity.clone());
     routes()
         .route(path::PRIVATE_CLOSE, post(private_close_request))
-        .route(path::PROJECT_EXECUTION, get(private_request).post(private_request).put(private_request))
-        .route(path::LOCAL_PRIVATE, get(private_request).post(private_request).put(private_request))
+        .route(
+            path::PROJECT_EXECUTION,
+            get(private_request)
+                .head(private_request)
+                .post(private_request)
+                .put(private_request)
+                .delete(private_request),
+        )
+        .route(
+            path::LOCAL_PRIVATE,
+            get(private_request)
+                .head(private_request)
+                .post(private_request)
+                .put(private_request)
+                .delete(private_request),
+        )
         .with_state(Machine { identity, runs })
         .merge(vaults)
 }
@@ -82,7 +96,13 @@ fn routes() -> Router<Machine> {
         .route(path::OUTPUT, get(output))
         .route(path::PREVIEW, get(preview))
         .route(path::LOG, get(log))
-        .route(path::OBJECT, put(put_object).get(follow_object))
+        .route(
+            path::OBJECT,
+            put(put_object)
+                .get(get_object)
+                .head(head_object)
+                .delete(delete_object),
+        )
         .route(path::OBJECTS_HELD, post(held_objects).layer(DefaultBodyLimit::max(16 << 20)))
         .route(path::OBJECTS, put(put_objects))
         .route(path::UPCOMING, put(upcoming))
@@ -274,6 +294,26 @@ impl Caller {
             true => Ok(()),
             false => Err(Error::forbidden("capability_scope", "the capability does not grant this")),
         }
+    }
+    /// Authorizes reading `digest` (`sha256:<hex>`): either a machine-scope cap (reading the
+    /// signer's own objects) or an object-scoped selective read grant covering `digest` (reading
+    /// the grantor's objects). Returns the object owner's actor id.
+    fn object_read(&self, digest: &str) -> Result<String, Error> {
+        if self.grant.action == capability::MACHINE {
+            return Ok(actor_id(self.actor));
+        }
+        if self.grant.allows_object(digest) {
+            let grantor = if self.grant.grantor.is_empty() {
+                actor_id(self.actor)
+            } else {
+                self.grant.grantor.clone()
+            };
+            return Ok(grantor);
+        }
+        Err(Error::forbidden(
+            "capability_scope",
+            "the capability does not grant access to this object",
+        ))
     }
 }
 
@@ -1121,12 +1161,195 @@ struct Length {
     length: u64,
 }
 
+fn has_length_query(raw: Option<&str>) -> bool {
+    raw.is_some_and(|q| {
+        q.split('&')
+            .any(|pair| pair.split_once('=').map_or(pair, |(k, _)| k) == "length")
+    })
+}
+
+fn parse_client_sealed(headers: &HeaderMap) -> Result<bool, Error> {
+    let Some(raw) = headers.get(v1::SEALED) else {
+        return Ok(false);
+    };
+    let value = raw
+        .to_str()
+        .map_err(|_| Error::validation("invalid_sealed_format", "Cozy-Sealed header must be ASCII"))?
+        .trim();
+    if value.eq_ignore_ascii_case(v1::SEALED_CZVB1) {
+        Ok(true)
+    } else {
+        Err(Error::validation(
+            "invalid_sealed_format",
+            format!(
+                "unsupported Cozy-Sealed format {value:?}; expected {:?}",
+                v1::SEALED_CZVB1
+            ),
+        ))
+    }
+}
+
+/// Content-negotiated `GET /v1/objects/sha256:<hex>`:
+/// - When `Accept: text/event-stream` OR `?length=` is present: SSE upload progress (`follow_object`).
+/// - Otherwise: direct byte download with `Accept-Ranges: bytes`, `Range` / `206 Partial Content`,
+///   `ETag`, `Content-Length`, and `StreamAuthority` (supports both machine-scope and selective
+///   object-scoped `Cozy-Cap` grants).
+async fn get_object(
+    State(m): State<Machine>,
+    Path(digest): Path<String>,
+    RawQuery(raw_query): RawQuery,
+    length: Result<Query<Length>, QueryRejection>,
+    headers: HeaderMap,
+) -> Answer {
+    if wants_events(&headers) || has_length_query(raw_query.as_deref()) {
+        return follow_object(m, digest, length, headers).await;
+    }
+    let caller = m.caller(&headers)?;
+    crate::objects::valid(&digest).map_err(Error::from)?;
+    let owner = caller.object_read(&digest)?;
+    let digest_for_open = digest.clone();
+    let Some((part, stat)) = m
+        .call(move |runs| {
+            runs.objects
+                .open(&owner, &digest_for_open)
+                .map_err(|e| Error::internal("object_unreadable", e.to_string()))
+        })
+        .await?
+    else {
+        return Err(Error::not_found(
+            "object_not_found",
+            format!("this machine holds no object {digest} for this caller"),
+        )
+        .into());
+    };
+    let tag = format!("\"sha256:{}\"", stat.sha256);
+    let held_etag = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
+    if held_etag.is_some_and(|held| held.trim() == "*" || held.split(',').any(|t| t.trim() == tag)) {
+        let mut resp = (StatusCode::NOT_MODIFIED, [(header::ETAG, tag)]).into_response();
+        resp.headers_mut()
+            .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        if stat.client_sealed {
+            resp.headers_mut().insert(
+                header::HeaderName::from_static(v1::SEALED),
+                HeaderValue::from_static(v1::SEALED_CZVB1),
+            );
+        }
+        return Ok(resp);
+    }
+    let mut response = ranged(
+        &headers,
+        vec![(part, stat.length)],
+        stat.length,
+        m.authority(&caller),
+        m.identity.lifecycle.clone(),
+    )?;
+    let out_headers = response.headers_mut();
+    out_headers.insert(
+        header::ETAG,
+        HeaderValue::from_str(&tag).expect("a digest ETag is ASCII"),
+    );
+    out_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if stat.client_sealed {
+        out_headers.insert(
+            header::HeaderName::from_static(v1::SEALED),
+            HeaderValue::from_static(v1::SEALED_CZVB1),
+        );
+    }
+    Ok(response)
+}
+
+/// `HEAD /v1/objects/sha256:<hex>`: checks existence and returns `Content-Length`, `ETag`,
+/// `Accept-Ranges: bytes` (and `Cozy-Sealed: czvb1` when client-sealed) or `404`.
+async fn head_object(
+    State(m): State<Machine>,
+    Path(digest): Path<String>,
+    headers: HeaderMap,
+) -> Answer {
+    let caller = m.caller(&headers)?;
+    crate::objects::valid(&digest).map_err(Error::from)?;
+    let owner = caller.object_read(&digest)?;
+    let digest_for_stat = digest.clone();
+    let Some(stat) = m
+        .call(move |runs| {
+            runs.objects
+                .stat(&owner, &digest_for_stat)
+                .map_err(|e| Error::internal("object_unreadable", e.to_string()))
+        })
+        .await?
+    else {
+        return Err(Error::not_found(
+            "object_not_found",
+            format!("this machine holds no object {digest} for this caller"),
+        )
+        .into());
+    };
+    let tag = format!("\"sha256:{}\"", stat.sha256);
+    let mut response = Response::new(Body::empty());
+    let out_headers = response.headers_mut();
+    out_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(stat.length));
+    out_headers.insert(
+        header::ETAG,
+        HeaderValue::from_str(&tag).expect("a digest ETag is ASCII"),
+    );
+    out_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    out_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if stat.client_sealed {
+        out_headers.insert(
+            header::HeaderName::from_static(v1::SEALED),
+            HeaderValue::from_static(v1::SEALED_CZVB1),
+        );
+    }
+    Ok(response)
+}
+
+/// `DELETE /v1/objects/sha256:<hex>`: actor-scoped object deletion; refuses `409 Conflict` when
+/// pinned by a live run and unlinks backing bytes immediately when unreferenced.
+async fn delete_object(
+    State(m): State<Machine>,
+    Path(digest): Path<String>,
+    headers: HeaderMap,
+) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    crate::objects::valid(&digest).map_err(Error::from)?;
+    let actor = actor_id(caller.actor);
+    let digest_for_del = digest.clone();
+    let outcome = m
+        .call(move |runs| {
+            runs.objects
+                .delete(&actor, &digest_for_del)
+                .map_err(Error::from)
+        })
+        .await?;
+    match outcome {
+        crate::project_objects::DeleteObjectOutcome::NotFound => Err(Error::not_found(
+            "object_not_found",
+            format!("this machine holds no object {digest} for this caller"),
+        )
+        .into()),
+        crate::project_objects::DeleteObjectOutcome::InUse => Err(Error::conflict(
+            "object_in_use",
+            format!("cannot delete {digest}: pinned by a live run"),
+        )
+        .into()),
+        crate::project_objects::DeleteObjectOutcome::Deleted { .. } => {
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+    }
+}
+
 /// `GET /v1/objects/sha256:<hex>?length=N` as SSE: `held` events, the bytes this signer's upload of
 /// the object holds as they land (after each MiB more), ending once it holds all N. A stored object
 /// answers N at once.
 async fn follow_object(
-    State(m): State<Machine>,
-    Path(digest): Path<String>,
+    m: Machine,
+    digest: String,
     length: Result<Query<Length>, QueryRejection>,
     headers: HeaderMap,
 ) -> Answer {
@@ -1205,9 +1428,68 @@ async fn put_object(
     caller.machine()?;
     drop(m.admit()?);
     let background = is_background_transfer(&headers);
+    let client_sealed = parse_client_sealed(&headers)?;
     let (start, end, length) = span(&headers)?;
+    if client_sealed && (start != 0 || end != length) {
+        return Err(Error::validation(
+            "invalid_range",
+            "Cozy-Sealed: czvb1 uploads must be sent as a whole object",
+        )
+        .into());
+    }
     let (runs, actor) = (m.runs.clone(), actor_id(caller.actor));
     let (objects, named) = (runs.clone(), digest.clone());
+    if start == 0 && end == length && runs.objects.should_stream_whole(client_sealed) {
+        let stream_upload = blocking(&objects, move |runs| {
+            runs.objects
+                .begin_whole_stream(&actor, &digest, length, client_sealed)
+                .map_err(Into::into)
+        })
+        .await?;
+        let Some(mut stream_upload) = stream_upload else {
+            return Ok((StatusCode::NO_CONTENT, [(v1::HELD, held(&[(0, length)]))]).into_response());
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<Bytes>(8);
+        let private = crate::private_io::current();
+        let writer = tokio::task::spawn_blocking(move || {
+            crate::private_io::within(private, || -> Result<Vec<(u64, u64)>, crate::objects::Refused> {
+                while let Some(data) = receiver.blocking_recv() {
+                    stream_upload.write(&data)?;
+                }
+                drop(receiver);
+                stream_upload.finish(&runs.objects)
+            })
+        });
+        let mut frames = m.authority(&caller).wrap(Box::pin(body.into_data_stream().map(|frame| {
+            frame.map_err(|e| Error::validation("request_body_failed", e.to_string()))
+        })));
+        let mut failed = None;
+        while let Some(frame) = frames.next().await {
+            match frame {
+                Ok(data) => {
+                    if !background {
+                        m.identity.lifecycle.transferred();
+                    }
+                    if sender.send(data).await.is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
+            }
+        }
+        drop(sender);
+        let written = writer
+            .await
+            .map_err(|_| Error::internal("machine_operation_stopped", "machine operation stopped"))?;
+        if let Some(error) = failed {
+            return Err(error.into());
+        }
+        let held = written.map_err(Error::from)?;
+        return Ok((StatusCode::NO_CONTENT, [(v1::HELD, self::held(&held))]).into_response());
+    }
     let Some(upload) = blocking(&objects, move |runs| runs.objects.upload(&actor, &digest, length).map_err(Into::into)).await? else {
         return Ok((StatusCode::NO_CONTENT, [(v1::HELD, held(&[(0, length)]))]).into_response());
     };
@@ -1510,5 +1792,610 @@ mod tests {
 
         headers.insert(v1::BACKGROUND, HeaderValue::from_static("false"));
         assert!(!is_background_transfer(&headers));
+    }
+
+    fn test_router(
+        dir: &std::path::Path,
+        worker_id: &str,
+        keys: crate::api::auth::Keys,
+        encrypt_objects: api::config::EncryptObjects,
+    ) -> (Router, Arc<Runs>) {
+        let root = dir.join("root");
+        let engine = root.join("var/lib/cozy/engine");
+        let generations = engine.join("generations");
+        let store_dir = dir.join("store");
+        let logs = dir.join("logs");
+        let store_logs = store_dir.join("logs");
+        std::fs::create_dir_all(&engine).unwrap();
+        std::fs::create_dir_all(&generations).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&store_logs).unwrap();
+
+        let store = crate::storage::open(&store_dir).unwrap();
+        let origin = crate::origin::Machine::new(store.clone(), None).unwrap();
+        let service = crate::service::Service::open_with_options(
+            &engine,
+            &generations,
+            1,
+            store,
+            false,
+            encrypt_objects,
+            false,
+        )
+        .unwrap();
+        let objects = Arc::new(crate::objects::Objects::new(service.engine.clone()));
+        let paths = crate::machine::update::Paths::new(&engine, &root);
+        let publisher = crate::published::Publisher::new(origin.clone());
+        let lifecycle =
+            crate::machine::lifecycle::Lifecycle::open(dir.join("idle.json"), false, true, 900_000)
+                .unwrap();
+        let updates = crate::machine::update::Updates::open(
+            paths.clone(),
+            service.engine.clone(),
+            Some(lifecycle.clone()),
+            Some(origin),
+        )
+        .unwrap();
+
+        let authority = crate::api::auth::Authority {
+            worker_id: worker_id.to_owned(),
+            boot_id: "boot-http-test-1".into(),
+            keys,
+        };
+        let identity = Arc::new(crate::api::MachineIdentity {
+            authority,
+            cert_pem: String::new(),
+            key_pem: String::new(),
+            cert_der: Vec::new(),
+            readiness: crate::machine::receipt::Readiness::open(None, false).unwrap(),
+            started_at_ms: 1,
+            lifecycle,
+            hubs: Vec::new(),
+            updates,
+            webrtc: None,
+            player: crate::machine::player::Reach::default(),
+            webrtc_bound: None,
+            store: store_dir,
+            store_logs,
+            logs,
+            gpus: Vec::new(),
+            gpu_problems: Vec::new(),
+            gpu_memory_limit: None,
+            gpu_samples: None,
+            mode: "shared",
+            stuck: crate::machine::stuck::Before::watch(Vec::new(), paths, false),
+            broken: None,
+            reach_addresses: Arc::default(),
+            home: platform::paths::Home::under(dir),
+            pairing: Arc::new(crate::machine::pair::PairingStore::new()),
+            vault_store: None,
+        });
+        let runs = Arc::new(Runs {
+            service,
+            objects: objects.clone(),
+            local: Arc::new(crate::local_source::LocalSources::new(
+                objects,
+                publisher.clone(),
+                &generations,
+            )),
+            publisher,
+            own_hub: None,
+            contexts: Default::default(),
+            projection: Default::default(),
+            workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+        });
+        (router(identity, Arc::clone(&runs)), runs)
+    }
+
+    fn machine_cap(key: &ed25519_dalek::SigningKey, worker_id: &str) -> String {
+        let token = capability::mint(
+            key,
+            Grant {
+                machine: worker_id.into(),
+                action: capability::MACHINE.into(),
+                expires: unix_now() + 600,
+                ..Grant::default()
+            },
+        );
+        format!("{}{token}", capability::SCHEME)
+    }
+
+    fn object_cap(
+        key: &ed25519_dalek::SigningKey,
+        worker_id: &str,
+        digests: Vec<String>,
+    ) -> String {
+        let token = capability::mint(key, Grant::for_objects(worker_id, digests, unix_now() + 600));
+        format!("{}{token}", capability::SCHEME)
+    }
+
+    fn scan_dir_contains(dir: &std::path::Path, needle: &[u8]) -> Vec<std::path::PathBuf> {
+        let mut hits = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&cur) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(bytes) = std::fs::read(&path) {
+                    if bytes.windows(needle.len()).any(|w| w == needle) {
+                        hits.push(path);
+                    }
+                }
+            }
+        }
+        hits
+    }
+
+    async fn send(router: &mut Router, request: Request<Body>) -> Response {
+        let ready = std::future::poll_fn(|cx| {
+            <Router as tower_service::Service<Request<Body>>>::poll_ready(router, cx)
+        })
+        .await;
+        ready.unwrap();
+        router.call(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn encrypted_streaming_upload_o1_range_read_shred_and_zero_plaintext_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_a = ed25519_dalek::SigningKey::from_bytes(&[0x31u8; 32]);
+        let worker_id = "worker-enc-http-1";
+        let keys = crate::api::auth::Keys::fixed(vec![key_a.verifying_key()]);
+        let (mut app, runs) =
+            test_router(dir.path(), worker_id, keys, api::config::EncryptObjects::Ephemeral);
+        assert!(runs.service.engine.is_encrypted_fallback());
+        let auth_a = machine_cap(&key_a, worker_id);
+
+        // 210 KiB payload (>3 64 KiB chunks) with a unique canary embedded across chunk boundaries.
+        let canary = b"CANARY_STREAMING_ENCRYPTED_UPLOAD_ZERO_PLAINTEXT_9a8b7c6d";
+        let mut payload: Vec<u8> = (0..215_000usize).map(|i| ((i * 37 + 5) % 251) as u8).collect();
+        payload[100..100 + canary.len()].copy_from_slice(canary);
+        payload[150_100..150_100 + canary.len()].copy_from_slice(canary);
+        let hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(&payload));
+        let digest = format!("sha256:{hex}");
+
+        // 1. Streaming whole-object PUT -> 204 No Content.
+        let req = Request::builder()
+            .method("PUT")
+            .uri(format!("/v1/objects/{digest}"))
+            .header(header::AUTHORIZATION, &auth_a)
+            .header(header::CONTENT_LENGTH, payload.len().to_string())
+            .body(Body::from(payload.clone()))
+            .unwrap();
+        let resp = send(&mut app, req).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        // Canary plaintext MUST appear NOWHERE on disk under the entire temp dir!
+        let hits = scan_dir_contains(dir.path(), canary);
+        assert!(
+            hits.is_empty(),
+            "canary plaintext leaked to disk during encrypted upload: {hits:?}"
+        );
+        let sealed_path = runs.service.engine.ephemeral().unwrap().sealed_path(&hex);
+        assert!(std::fs::read(&sealed_path).unwrap().starts_with(project_vault::blob::BLOB_MAGIC));
+
+        // 2. Also test ranged encrypted PUT for a second payload -> zero plaintext on disk.
+        let ranged_canary = b"CANARY_RANGED_ENCRYPTED_UPLOAD_ZERO_PLAINTEXT_1f2e3d4c";
+        let mut ranged_payload = vec![0x5Au8; 140_000];
+        ranged_payload[70_000..70_000 + ranged_canary.len()].copy_from_slice(ranged_canary);
+        let ranged_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(&ranged_payload));
+        let ranged_digest = format!("sha256:{ranged_hex}");
+        for (start, end) in [(70_000usize, 140_000usize), (0usize, 70_000usize)] {
+            let chunk = ranged_payload[start..end].to_vec();
+            let req = Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/objects/{ranged_digest}"))
+                .header(header::AUTHORIZATION, &auth_a)
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{}/{}", end - 1, ranged_payload.len()),
+                )
+                .header(header::CONTENT_LENGTH, chunk.len().to_string())
+                .body(Body::from(chunk))
+                .unwrap();
+            let resp = send(&mut app, req).await;
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        }
+        assert!(scan_dir_contains(dir.path(), ranged_canary).is_empty());
+        assert_eq!(
+            runs.objects.read(&crate::runs::actor_id(VerifiedActor {
+                public_key: key_a.verifying_key().to_bytes(),
+                owner: false,
+            }), &ranged_digest).unwrap().as_deref(),
+            Some(ranged_payload.as_slice())
+        );
+
+        // 3. HEAD /v1/objects/{digest} -> 200 OK with Content-Length, ETag, Accept-Ranges.
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("HEAD")
+                .uri(format!("/v1/objects/{digest}"))
+                .header(header::AUTHORIZATION, &auth_a)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &payload.len().to_string()
+        );
+        assert_eq!(
+            resp.headers().get(header::ETAG).unwrap(),
+            &format!("\"{digest}\"")
+        );
+        assert_eq!(resp.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+
+        // 4. O(1) HTTP Range read -> 206 Partial Content matching exact plaintext slice.
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/objects/{digest}"))
+                .header(header::AUTHORIZATION, &auth_a)
+                .header(header::RANGE, "bytes=150000-154095")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_RANGE).unwrap(),
+            &format!("bytes 150000-154095/{}", payload.len())
+        );
+        assert_eq!(resp.headers().get(header::CONTENT_LENGTH).unwrap(), "4096");
+        let range_bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(&range_bytes[..], &payload[150_000..154_096]);
+
+        // 5. Existing SSE follow_object via `?length=` is preserved!
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/objects/{digest}?length={}", payload.len()))
+                .header(header::AUTHORIZATION, &auth_a)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("text/event-stream"));
+        let sse_body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let sse_text = String::from_utf8(sse_body.to_vec()).unwrap();
+        assert!(sse_text.contains("event: held"));
+        assert!(sse_text.contains(&payload.len().to_string()));
+
+        // 6. shred_all() makes sealed object unreadable immediately BEFORE unlink!
+        runs.service
+            .engine
+            .ephemeral()
+            .unwrap()
+            .keyring()
+            .unwrap()
+            .shred_all();
+        assert!(sealed_path.is_file());
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/objects/{digest}"))
+                .header(header::AUTHORIZATION, &auth_a)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn direct_object_delete_scoped_multi_client_download_and_client_sealed_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_a = ed25519_dalek::SigningKey::from_bytes(&[0x41u8; 32]);
+        let key_b = ed25519_dalek::SigningKey::from_bytes(&[0x42u8; 32]);
+        let worker_id = "worker-share-http-1";
+        let keys = crate::api::auth::Keys::fixed(vec![key_a.verifying_key(), key_b.verifying_key()]);
+        let (mut app, runs) =
+            test_router(dir.path(), worker_id, keys, api::config::EncryptObjects::Ephemeral);
+        let auth_a = machine_cap(&key_a, worker_id);
+        let auth_b = machine_cap(&key_b, worker_id);
+        let actor_a_id = crate::runs::actor_id(VerifiedActor {
+            public_key: key_a.verifying_key().to_bytes(),
+            owner: false,
+        });
+
+        let data_1 = b"client-a-shared-object-one";
+        let hex_1 = tensorfs::sha256::hex(&tensorfs::sha256::digest(data_1));
+        let digest_1 = format!("sha256:{hex_1}");
+
+        let data_2 = b"client-a-private-object-two";
+        let hex_2 = tensorfs::sha256::hex(&tensorfs::sha256::digest(data_2));
+        let digest_2 = format!("sha256:{hex_2}");
+
+        // Client A uploads both objects.
+        for (digest, data) in [(&digest_1, data_1.as_slice()), (&digest_2, data_2.as_slice())] {
+            let resp = send(
+                &mut app,
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/v1/objects/{digest}"))
+                    .header(header::AUTHORIZATION, &auth_a)
+                    .header(header::CONTENT_LENGTH, data.len().to_string())
+                    .body(Body::from(data.to_vec()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        }
+
+        // Client B's own machine cap cannot see Client A's objects (404).
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/objects/{digest_1}"))
+                .header(header::AUTHORIZATION, &auth_b)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Client A mints a selective object-scoped Cozy-Cap granting ONLY digest_1.
+        let scoped = object_cap(&key_a, worker_id, vec![digest_1.clone()]);
+
+        // Authorized digest succeeds (HEAD + GET).
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("HEAD")
+                .uri(format!("/v1/objects/{digest_1}"))
+                .header(header::AUTHORIZATION, &scoped)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &data_1.len().to_string()
+        );
+
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/objects/{digest_1}"))
+                .header(header::AUTHORIZATION, &scoped)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let got = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(&got[..], data_1);
+
+        // Unauthorized digest_2 is refused with 403 Forbidden.
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/objects/{digest_2}"))
+                .header(header::AUTHORIZATION, &scoped)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Scoped object cap cannot delete objects or call machine-scope endpoints.
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v1/objects/{digest_1}"))
+                .header(header::AUTHORIZATION, &scoped)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/runs")
+                .header(header::AUTHORIZATION, &scoped)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // DELETE /v1/objects/{digest_1}:
+        // 1) Another actor gets 404 and cannot delete Client A's object.
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v1/objects/{digest_1}"))
+                .header(header::AUTHORIZATION, &auth_b)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // 2) Pin digest_1 in a live run -> DELETE refuses 409 Conflict.
+        let obj1_ref = tensorfs::format::ObjectRef {
+            sha256: hex_1.clone(),
+            length: data_1.len() as u64,
+        };
+        let (exec, _) = runs
+            .service
+            .engine
+            .accept_runs(
+                &actor_a_id,
+                vec![crate::journal::Accepting {
+                    id: "req-pin-del-1",
+                    digest: "sha256:req-pin-del-1",
+                    invocation: crate::journal::Invocation::default(),
+                    objects: std::slice::from_ref(&obj1_ref),
+                    spec: b"{}",
+                }],
+                false,
+            )
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v1/objects/{digest_1}"))
+                .header(header::AUTHORIZATION, &auth_a)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        // 3) Finish run -> DELETE succeeds (204) and unlinks sealed file from disk.
+        assert!(runs
+            .service
+            .engine
+            .with_journal(|j| j.claim(&exec.id, 0))
+            .unwrap());
+        runs.service
+            .engine
+            .finish(
+                &exec.id,
+                crate::journal::Outcome::Completed(crate::journal::ResultRecord {
+                    value: serde_json::Value::Null,
+                    artifacts: vec![],
+                    asset_bindings: vec![],
+                    adjustments: vec![],
+                }),
+            )
+            .unwrap();
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v1/objects/{digest_1}"))
+                .header(header::AUTHORIZATION, &auth_a)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert!(!runs.service.engine.ephemeral().unwrap().has_sealed(&hex_1));
+
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("HEAD")
+                .uri(format!("/v1/objects/{digest_1}"))
+                .header(header::AUTHORIZATION, &auth_a)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Zero-knowledge Cozy-Sealed: czvb1 relay round-trip between Client A and Client B.
+        let client_key = project_vault::blob::BlobKey::generate().unwrap();
+        let client_aad = project_vault::blob::BlobAadContext {
+            domain: b"cozy-client-relay/1\0",
+            scope: "proj-zk",
+            generation: 1,
+            blob_id: "asset-42",
+        };
+        let secret_plaintext = b"ZERO_KNOWLEDGE_CLIENT_SEALED_CANARY_PAYLOAD";
+        let sealed_wire =
+            project_vault::blob::seal_bytes(&client_key, client_aad, secret_plaintext).unwrap();
+        let sealed_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(&sealed_wire));
+        let sealed_digest = format!("sha256:{sealed_hex}");
+
+        // Reject bogus non-CZVB1 payload with Cozy-Sealed: czvb1.
+        let bad_payload = b"not-a-czvb1-blob-at-all-012345678901234567890123456789";
+        let bad_digest = format!(
+            "sha256:{}",
+            tensorfs::sha256::hex(&tensorfs::sha256::digest(bad_payload))
+        );
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/objects/{bad_digest}"))
+                .header(header::AUTHORIZATION, &auth_a)
+                .header(v1::SEALED, v1::SEALED_CZVB1)
+                .header(header::CONTENT_LENGTH, bad_payload.len().to_string())
+                .body(Body::from(bad_payload.to_vec()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Valid Cozy-Sealed: czvb1 PUT succeeds and is relayed verbatim to Client B via scoped cap.
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/objects/{sealed_digest}"))
+                .header(header::AUTHORIZATION, &auth_a)
+                .header(v1::SEALED, v1::SEALED_CZVB1)
+                .header(header::CONTENT_LENGTH, sealed_wire.len().to_string())
+                .body(Body::from(sealed_wire.clone()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        let relay_cap = object_cap(&key_a, worker_id, vec![sealed_digest.clone()]);
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("HEAD")
+                .uri(format!("/v1/objects/{sealed_digest}"))
+                .header(header::AUTHORIZATION, &relay_cap)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(v1::SEALED).unwrap(), v1::SEALED_CZVB1);
+
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/objects/{sealed_digest}"))
+                .header(header::AUTHORIZATION, &relay_cap)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(v1::SEALED).unwrap(), v1::SEALED_CZVB1);
+        let relayed_wire = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(&relayed_wire[..], sealed_wire.as_slice());
+
+        // Client B decrypts using the shared client key -> exact original plaintext!
+        let decrypted =
+            project_vault::blob::open_bytes(&client_key, client_aad, &relayed_wire).unwrap();
+        assert_eq!(decrypted, secret_plaintext);
+        assert!(scan_dir_contains(dir.path(), secret_plaintext).is_empty());
     }
 }

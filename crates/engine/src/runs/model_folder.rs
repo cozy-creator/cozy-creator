@@ -113,12 +113,18 @@ pub(super) fn prepare(
 ) -> Result<Option<Folder>, Refused> {
     let Some(input) = input(spec, choice)? else { return Ok(None) };
     let missing = || refused("model_folder_absent", "the retained model folder input is absent or changed");
-    let (manifest, length) = runs.objects.path(actor, &input.digest)?.ok_or_else(missing)?;
-    if length != input.length {
+    let manifest_bytes = runs.objects.read(actor, &input.digest)?.ok_or_else(missing)?;
+    if manifest_bytes.len() as u64 != input.length {
         return Err(missing());
     }
-    let files = crate::trees::parse(&fs::read(manifest)?)?;
-    let scratch = runs.objects.store()?.root().join("tmp/model-folders");
+    let files = crate::trees::parse(&manifest_bytes)?;
+    let scratch = if runs.service.engine.is_zero_trace()
+        || runs.service.engine.is_encrypted_fallback()
+    {
+        runs.service.engine.run_data_root().join("tmp/model-folders")
+    } else {
+        runs.objects.store()?.root().join("tmp/model-folders")
+    };
     let staging = Staging::new(&scratch)?;
     let folder = staging.root.join("folder");
     fs::create_dir(&folder)?;
@@ -126,16 +132,14 @@ pub(super) fn prepare(
         if stoppable.stop.is_cancelled() {
             return Err(refused(crate::published::CANCELED, "the folder upload was canceled before admission"));
         }
-        let (source, length) = runs.objects.path(actor, &object.id())?.ok_or_else(missing)?;
-        if length != object.length {
-            return Err(missing());
-        }
         let path = folder.join(name);
         fs::create_dir_all(path.parent().expect("a tree member has a parent"))?;
-        // The input CAS is immutable. TensorFS reads these links and verifies admission; it
-        // never rewrites the folder. Copy only if the two stores occupy different volumes.
-        if fs::hard_link(&source, &path).is_err() {
-            fs::copy(&source, &path)?;
+        let length = runs
+            .objects
+            .materialize_to(actor, &object.id(), &path)?
+            .ok_or_else(missing)?;
+        if length != object.length {
+            return Err(missing());
         }
     }
     let invalid = |error| refused("model_folder_invalid", format!("{error}"));

@@ -7,7 +7,7 @@ use crate::machine::{
     grant::{Grant, Lifetime},
 };
 use executor_api::DisplayPace;
-use api::config::{self as shared, Loaded, MachineConfig, MachineMode, ENV};
+use api::config::{self as shared, EncryptObjects, Loaded, MachineConfig, MachineMode, ENV};
 use std::{
     collections::BTreeMap,
     io,
@@ -75,6 +75,9 @@ pub(crate) struct Config {
     pub vault_enabled: bool,
     /// Optional ciphertext storage quota for `<engine_root>/vaults/` (`machine.vault_quota_bytes`).
     pub vault_quota_bytes: Option<u64>,
+    /// Whether worker run objects and results are encrypted at rest (`machine.encrypt_objects`).
+    /// Defaults to `Off` for local machines and `Ephemeral` for `--rental`.
+    pub encrypt_objects: EncryptObjects,
 }
 
 /// The one load, which declares the origins this machine fetches at a local address.
@@ -106,6 +109,7 @@ pub(crate) fn for_local(home: &platform::paths::Home, config: &shared::Config) -
         dev: config.dev,
         vault_enabled: machine.vault_enabled,
         vault_quota_bytes: machine.vault_quota_bytes,
+        encrypt_objects: encrypt_objects(Lifetime::Local, machine),
     })
 }
 
@@ -123,7 +127,16 @@ pub(crate) fn reread(config: &mut Config) -> io::Result<()> {
     config.vault_enabled =
         config.grant.lifetime == Lifetime::Local && loaded.config.machine.vault_enabled;
     config.vault_quota_bytes = loaded.config.machine.vault_quota_bytes;
+    config.encrypt_objects = encrypt_objects(config.grant.lifetime, &loaded.config.machine);
     Ok(())
+}
+
+/// `machine.encrypt_objects`, else `Ephemeral` on a rental and `Off` on a local machine.
+fn encrypt_objects(lifetime: Lifetime, machine: &MachineConfig) -> EncryptObjects {
+    machine.encrypt_objects.unwrap_or(match lifetime {
+        Lifetime::Rental => EncryptObjects::Ephemeral,
+        Lifetime::Local => EncryptObjects::Off,
+    })
 }
 
 /// `machine.display_pace` (absent: the default) on a shared machine whose pace pauses at all.
@@ -172,6 +185,7 @@ fn from_loaded(lifetime: Lifetime, loaded: Loaded, environment: &BTreeMap<String
         dev: loaded.config.dev,
         vault_enabled: !rental && machine.vault_enabled,
         vault_quota_bytes: machine.vault_quota_bytes,
+        encrypt_objects: encrypt_objects(lifetime, machine),
     })
 }
 

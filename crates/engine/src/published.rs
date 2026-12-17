@@ -2932,13 +2932,14 @@ pub(crate) fn card_wasm_sha256(card_bytes: &[u8]) -> Option<String> {
 /// local source's is.
 pub(crate) fn card_objects(objects: &crate::objects::Objects, actor: &str, digest: &str) -> Result<Vec<ObjectRef>, Refused> {
     let unwritten = |what: &str| Refused { code: "release_card_incomplete", message: format!("{what} of the release's install card was not written to this machine") };
-    let (path, length) = objects.path(actor, digest)?.ok_or_else(|| unwritten("the card"))?;
-    let card: Card = serde_json::from_slice(&fs::read(path)?)
+    let card_bytes = objects.read(actor, digest)?.ok_or_else(|| unwritten("the card"))?;
+    let length = card_bytes.len() as u64;
+    let card: Card = serde_json::from_slice(&card_bytes)
         .map_err(|e| Refused { code: "release_card_invalid", message: format!("the release's install card: {e}") })?;
     let mut held = vec![ObjectRef { sha256: digest.trim_start_matches("sha256:").to_owned(), length }];
     for wheel in &card.wheels {
-        match objects.path(actor, &format!("sha256:{}", wheel.sha256))? {
-            Some((_, length)) => held.push(ObjectRef { sha256: wheel.sha256.clone(), length }),
+        match objects.stat(actor, &format!("sha256:{}", wheel.sha256))? {
+            Some(stat) => held.push(ObjectRef { sha256: wheel.sha256.clone(), length: stat.length }),
             None => return Err(unwritten(&wheel.name)),
         }
     }
@@ -2955,8 +2956,8 @@ pub(crate) fn card_objects(objects: &crate::objects::Objects, actor: &str, diges
                 message: format!("the release's install card carries an invalid wasm sha256: {:?}", wasm.sha256),
             });
         }
-        match objects.path(actor, &format!("sha256:{sha}"))? {
-            Some((_, length)) => held.push(ObjectRef { sha256: sha, length }),
+        match objects.stat(actor, &format!("sha256:{sha}"))? {
+            Some(stat) => held.push(ObjectRef { sha256: sha, length: stat.length }),
             None if wasm.url.trim().is_empty() => return Err(unwritten("module.wasm")),
             None => {}
         }

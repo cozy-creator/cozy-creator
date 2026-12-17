@@ -318,7 +318,7 @@ impl Runs {
                 ));
             }
             let digest = format!("sha256:{}", existing.sha256);
-            if self.objects.path(&raw_actor, &digest).map_err(problem)?.is_none() {
+            if self.objects.stat(&raw_actor, &digest).map_err(problem)?.is_none() {
                 drop(_custody);
                 let _ = self.service.engine.release_artifact_lease(&actor_key, lease_id);
                 return Err(Error::not_found(
@@ -389,13 +389,13 @@ impl Runs {
         } else if let Some(asked) = req.artifact.as_deref() {
             let hex = parse_artifact_hex(asked)?;
             let digest = format!("sha256:{hex}");
-            let Some((_, length)) = self.objects.path(&raw_actor, &digest).map_err(problem)? else {
+            let Some(stat) = self.objects.stat(&raw_actor, &digest).map_err(problem)? else {
                 return Err(Error::not_found(
                     "artifact_not_found",
                     format!("this machine does not hold artifact:{digest} for this caller"),
                 ));
             };
-            (hex, length)
+            (hex, stat.length)
         } else {
             return Err(Error::validation(
                 "invalid_request",

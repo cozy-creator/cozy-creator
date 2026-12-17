@@ -279,8 +279,28 @@ impl Engine {
         zero_trace: bool,
         register_global: bool,
     ) -> io::Result<Arc<Self>> {
+        let encrypt_objects = if zero_trace {
+            api::config::EncryptObjects::Ephemeral
+        } else {
+            api::config::EncryptObjects::Off
+        };
+        Self::open_with_options(root, store, zero_trace, encrypt_objects, register_global)
+    }
+
+    pub(crate) fn open_with_options(
+        root: &Path,
+        store: Arc<crate::storage::Store>,
+        zero_trace: bool,
+        encrypt_objects: api::config::EncryptObjects,
+        register_global: bool,
+    ) -> io::Result<Arc<Self>> {
         let ephemeral = if zero_trace {
             Some(Arc::new(crate::ephemeral::EphemeralRoot::open(
+                root,
+                register_global,
+            )?))
+        } else if encrypt_objects == api::config::EncryptObjects::Ephemeral {
+            Some(Arc::new(crate::ephemeral::EphemeralRoot::open_encrypted(
                 root,
                 register_global,
             )?))
@@ -308,7 +328,7 @@ impl Engine {
         zero_trace: bool,
         ephemeral: Option<Arc<crate::ephemeral::EphemeralRoot>>,
     ) -> io::Result<Arc<Self>> {
-        let (mut journal, reader) = if zero_trace {
+        let (journal, reader) = if zero_trace {
             Journal::remove_stale_disk_files(root);
             let uri = format!(
                 "file:cozy_engine_journal_{}?mode=memory&cache=shared",
@@ -370,7 +390,7 @@ impl Engine {
     pub(crate) fn is_encrypted_fallback(&self) -> bool {
         self.ephemeral
             .as_ref()
-            .is_some_and(|ephemeral| ephemeral.cipher().is_some())
+            .is_some_and(|ephemeral| ephemeral.keyring().is_some())
     }
 
     /// Root directory for per-run files (`staging/`, `results/`, `scratch/`, `tmp/`, `executors/`).
@@ -610,11 +630,11 @@ impl Engine {
     }
 
     /// Writes a run object (input/output/tree manifest) into the appropriate run store, sealing
-    /// it with the per-process AES-256-GCM key when zero-trace fell back off `/dev/shm`.
+    /// it in streaming 64 KiB `CZVB1` frames when encrypted object storage is enabled.
     pub(crate) fn put_run_object(
         &self,
         run: Option<&str>,
-        mut src: impl Read,
+        src: impl Read,
         expect: Option<&tensorfs::format::ObjectRef>,
     ) -> io::Result<tensorfs::format::ObjectRef> {
         let scope = match run {
@@ -623,23 +643,8 @@ impl Engine {
         };
         if scope.is_none() {
             if let Some(ephemeral) = self.ephemeral.as_ref() {
-                if ephemeral.cipher().is_some() {
-                    let mut bytes = Vec::new();
-                    src.read_to_end(&mut bytes)?;
-                    let actual = tensorfs::format::ObjectRef {
-                        sha256: tensorfs::sha256::hex(&tensorfs::sha256::digest(&bytes)),
-                        length: bytes.len() as u64,
-                    };
-                    if let Some(expected) = expect {
-                        if *expected != actual {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("object {} differs from expected digest", expected.id()),
-                            ));
-                        }
-                    }
-                    ephemeral.seal_object(&actual, &bytes)?;
-                    return Ok(actual);
+                if ephemeral.keyring().is_some() {
+                    return ephemeral.seal_object_stream(src, expect);
                 }
             }
         }
@@ -650,8 +655,8 @@ impl Engine {
         crate::storage::put(&store, src, expect)
     }
 
-    /// Reads a run object's plaintext bytes into memory, decrypting when zero-trace fell back
-    /// off `/dev/shm`.
+    /// Reads a run object's plaintext bytes into memory, decrypting when encrypted object storage
+    /// is enabled.
     pub(crate) fn read_run_object(
         &self,
         run: Option<&str>,
@@ -663,7 +668,7 @@ impl Engine {
         };
         if scope.is_none() {
             if let Some(ephemeral) = self.ephemeral.as_ref() {
-                if ephemeral.cipher().is_some() {
+                if ephemeral.keyring().is_some() {
                     return ephemeral.open_object(object);
                 }
             }
@@ -675,8 +680,7 @@ impl Engine {
         store.read(object).map_err(crate::storage::io_error)
     }
 
-    /// Opens a run object as a [`crate::ephemeral::Part`] for streaming or staging, decrypting in
-    /// RAM when zero-trace fell back off `/dev/shm`.
+    /// Opens a run object as a [`crate::ephemeral::Part`] for O(1) seekable streaming or staging.
     pub(crate) fn open_run_part(
         &self,
         run: Option<&str>,
@@ -688,10 +692,28 @@ impl Engine {
         };
         if scope.is_none() {
             if let Some(ephemeral) = self.ephemeral.as_ref() {
-                if ephemeral.cipher().is_some() {
-                    return Ok(crate::ephemeral::Part::Bytes(io::Cursor::new(
-                        ephemeral.open_object(object)?,
-                    )));
+                if ephemeral.keyring().is_some() {
+                    return ephemeral.open_object_part(object);
+                }
+            }
+        }
+        let store = match scope {
+            Some(scope) => crate::private_io::store(&scope)?,
+            None => self.run_store().clone(),
+        };
+        Ok(crate::ephemeral::Part::File(crate::storage::file(&store, object)?))
+    }
+
+    /// Opens an opaque client-sealed `CZVB1` blob (`Cozy-Sealed: czvb1`) directly as raw bytes.
+    pub(crate) fn open_client_sealed_part(
+        &self,
+        object: &tensorfs::format::ObjectRef,
+    ) -> io::Result<crate::ephemeral::Part> {
+        let scope = crate::private_io::current();
+        if scope.is_none() {
+            if let Some(ephemeral) = self.ephemeral.as_ref() {
+                if ephemeral.keyring().is_some() {
+                    return ephemeral.open_client_sealed_part(object);
                 }
             }
         }
@@ -1979,7 +2001,7 @@ impl Engine {
             let private = crate::private_io::current();
             if private.is_none() {
                 if let Some(ephemeral) = self.ephemeral.as_ref() {
-                    if ephemeral.cipher().is_some() {
+                    if ephemeral.keyring().is_some() {
                         for obj in &purged.candidate_objects {
                             if !keep_set.contains(obj.sha256.as_str()) {
                                 ephemeral.remove_sealed(&obj.sha256);
@@ -2304,18 +2326,12 @@ impl Engine {
         for (index, name) in paths.into_iter().enumerate() {
             let mut source = open_artifact(output_root, Path::new(&name))?;
             if encrypt {
-                let cipher = self
+                let ephemeral = self
                     .ephemeral
                     .as_ref()
-                    .and_then(|ephemeral| ephemeral.cipher())
-                    .expect("encrypted fallback requires ephemeral cipher");
-                let mut plaintext = Vec::new();
-                source.read_to_end(&mut plaintext)?;
-                let length = plaintext.len() as u64;
-                let digest = tensorfs::sha256::hex(&tensorfs::sha256::digest(&plaintext));
-                let filename = format!("{index}-{digest}");
-                let rel = format!("results/{id}/{filename}");
-                cipher.seal_file(&destination.join(&filename), &format!("result:{rel}"), &plaintext)?;
+                    .expect("encrypted fallback requires ephemeral root");
+                let (digest, length, rel) =
+                    ephemeral.seal_result_stream(&destination, id, index, source)?;
                 artifacts.push(Artifact {
                     name,
                     path: rel,
@@ -2391,23 +2407,13 @@ impl Engine {
                     "durable result artifact is unavailable",
                 )
             })?;
-        let mut file = open_artifact(&self.custody_root(id)?, Path::new(&artifact.path))?;
+        let file = open_artifact(&self.custody_root(id)?, Path::new(&artifact.path))?;
         if self.private_storage(id)?.is_none() && self.is_encrypted_fallback() {
-            let cipher = self
+            let ephemeral = self
                 .ephemeral
                 .as_ref()
-                .and_then(|ephemeral| ephemeral.cipher())
-                .expect("encrypted fallback requires ephemeral cipher");
-            let mut ciphertext = Vec::new();
-            file.read_to_end(&mut ciphertext)?;
-            let plaintext = cipher.open_bytes(&format!("result:{}", artifact.path), &ciphertext)?;
-            if plaintext.len() as u64 != artifact.length {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "durable result content changed",
-                ));
-            }
-            return Ok(crate::ephemeral::Part::Bytes(io::Cursor::new(plaintext)));
+                .expect("encrypted fallback requires ephemeral root");
+            return ephemeral.open_result_part(file, id, index, artifact.length);
         }
         if file.metadata()?.len() != artifact.length {
             return Err(io::Error::new(
@@ -2932,30 +2938,64 @@ mod tests {
     }
 
     #[test]
-    fn ephemeral_cipher_round_trip_and_tamper_detection() {
-        let cipher = crate::ephemeral::EphemeralCipher::generate().unwrap();
-        // Reject empty 0-frame header-only blobs.
-        assert!(cipher.open_bytes("aad-key", b"CZEF1").is_err());
-        for payload in [
-            Vec::new(),
-            b"small-secret-prompt".to_vec(),
-            vec![0xABu8; (1 << 20) + 137],
-        ] {
-            let sealed = cipher.seal_bytes("aad-key", &payload).unwrap();
-            assert_eq!(cipher.open_bytes("aad-key", &sealed).unwrap(), payload);
-            assert!(cipher.open_bytes("wrong-aad", &sealed).is_err());
-            let mut tampered = sealed.clone();
-            let last = tampered.len() - 1;
-            tampered[last] ^= 0xFF;
-            assert!(cipher.open_bytes("aad-key", &tampered).is_err());
-        }
-        // Reject truncating a multi-chunk blob to just its first chunk (final-chunk AAD check).
-        let multi = cipher
-            .seal_bytes("aad-key", &vec![0xCDu8; (1 << 20) + 64])
-            .unwrap();
-        let first_len = u32::from_le_bytes([multi[5], multi[6], multi[7], multi[8]]) as usize;
-        let first_chunk_only = &multi[..5 + 4 + 12 + first_len];
-        assert!(cipher.open_bytes("aad-key", first_chunk_only).is_err());
+    fn ephemeral_key_ring_shred_all_and_epoch_rotation_invalidate_sealed_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("weights")).unwrap();
+        let engine = Engine::open_zero_trace_encrypted_fallback(&dir.path().join("engine"), store).unwrap();
+        let ephemeral = Arc::clone(engine.ephemeral().expect("ephemeral root"));
+        let keyring = ephemeral.keyring().expect("keyring");
+
+        let payload: Vec<u8> = (0..180_000usize).map(|i| ((i * 53 + 11) % 251) as u8).collect();
+        let hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(&payload));
+        let obj = tensorfs::format::ObjectRef {
+            sha256: hex.clone(),
+            length: payload.len() as u64,
+        };
+        ephemeral.seal_object(&obj, &payload).unwrap();
+
+        // Sealed file starts with CZVB1 magic and contains zero plaintext slices.
+        let sealed_path = ephemeral.sealed_path(&hex);
+        let raw_disk = fs::read(&sealed_path).unwrap();
+        assert!(raw_disk.starts_with(project_vault::blob::BLOB_MAGIC));
+        assert!(!raw_disk.windows(64).any(|w| w == &payload[..64]));
+
+        // O(1) random-access Part::Encrypted read works before shredding.
+        let part = ephemeral.open_object_part(&obj).unwrap();
+        let mut tail = vec![0u8; 256];
+        part.read_exact_at(&mut tail, 150_000).unwrap();
+        assert_eq!(tail, payload[150_000..150_256]);
+        drop(part);
+
+        // Epoch rotation drops epoch 1 key -> sealed epoch-1 file is immediately unreadable
+        // even though the file is still on disk!
+        let epoch1 = keyring.current_epoch().unwrap();
+        let epoch2 = keyring.rotate_epoch().unwrap();
+        assert_eq!(epoch2, epoch1 + 1);
+        assert!(sealed_path.is_file());
+        assert_eq!(
+            ephemeral.open_object_part(&obj).err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // Seal a new object under epoch 2 -> readable, then shred_all() makes it immediately
+        // unreadable BEFORE unlink!
+        let payload2 = b"CANARY_CRYPTO_SHRED_EPOCH_2_SECRET_PAYLOAD";
+        let hex2 = tensorfs::sha256::hex(&tensorfs::sha256::digest(payload2));
+        let obj2 = tensorfs::format::ObjectRef {
+            sha256: hex2.clone(),
+            length: payload2.len() as u64,
+        };
+        ephemeral.seal_object(&obj2, payload2).unwrap();
+        assert_eq!(ephemeral.open_object(&obj2).unwrap(), payload2);
+
+        keyring.shred_all();
+        assert!(keyring.is_shredded());
+        assert!(ephemeral.sealed_path(&hex2).is_file(), "file still on disk before unlink");
+        assert_eq!(
+            ephemeral.open_object_part(&obj2).err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied,
+            "shred_all() must make sealed ciphertext unreadable immediately before unlink"
+        );
     }
 
     #[test]
@@ -3018,7 +3058,7 @@ mod tests {
             length: payload.len() as u64,
         };
         objects.carried(actor, &digest, payload).unwrap();
-        assert!(objects.path(actor, &digest).unwrap().is_some());
+        assert!(objects.stat(actor, &digest).unwrap().is_some());
 
         let now_ms = crate::machine::lifecycle::now_ms();
         let exp1 = now_ms + 60_000;
@@ -3052,7 +3092,7 @@ mod tests {
             crate::journal::DeleteLeaseOutcome::Deleted { .. }
         ));
         assert!(
-            objects.path(actor, &digest).unwrap().is_some(),
+            objects.stat(actor, &digest).unwrap().is_some(),
             "artifact must stay retained while lease-2 is active"
         );
 
@@ -3062,7 +3102,7 @@ mod tests {
             crate::journal::DeleteLeaseOutcome::Deleted { .. }
         ));
         assert!(
-            objects.path(actor, &digest).unwrap().is_none(),
+            objects.stat(actor, &digest).unwrap().is_none(),
             "artifact must be unlinked once zero active leases remain"
         );
         if encrypted_fallback {
@@ -3079,9 +3119,9 @@ mod tests {
             .with_journal(|j| j.create_artifact_lease("lease-exp", actor, &object, short_exp, now_ms))
             .unwrap();
         assert_eq!(engine.purge_expired_artifact_leases_at(short_exp - 1).unwrap(), 0);
-        assert!(objects.path(actor, &digest).unwrap().is_some());
+        assert!(objects.stat(actor, &digest).unwrap().is_some());
         assert_eq!(engine.purge_expired_artifact_leases_at(short_exp + 1).unwrap(), 1);
-        assert!(objects.path(actor, &digest).unwrap().is_none());
+        assert!(objects.stat(actor, &digest).unwrap().is_none());
         if encrypted_fallback {
             assert!(!engine.ephemeral().unwrap().has_sealed(&hex));
         } else {
@@ -3144,9 +3184,9 @@ mod tests {
             engine.release_artifact_lease(actor_a, "lease-a").unwrap(),
             crate::journal::DeleteLeaseOutcome::Deleted { .. }
         ));
-        assert!(objects.path(actor_a, &digest).unwrap().is_none());
+        assert!(objects.stat(actor_a, &digest).unwrap().is_none());
         assert!(
-            objects.path(actor_b, &digest).unwrap().is_some(),
+            objects.stat(actor_b, &digest).unwrap().is_some(),
             "releasing actor A's lease must never remove actor B's object ownership"
         );
         let obj_path = engine.run_store().path(&object).unwrap();
@@ -3160,7 +3200,7 @@ mod tests {
             engine.release_artifact_lease(actor_b, "lease-b").unwrap(),
             crate::journal::DeleteLeaseOutcome::Deleted { .. }
         ));
-        assert!(objects.path(actor_b, &digest).unwrap().is_none());
+        assert!(objects.stat(actor_b, &digest).unwrap().is_none());
         assert!(!obj_path.exists());
         assert!(engine.next_artifact_lease_wait().is_none());
     }

@@ -173,6 +173,27 @@ pub struct MachineConfig {
     /// e.g. `100GiB` or bytes). Absent: 100 GiB.
     #[serde(deserialize_with = "size")]
     pub vault_quota_bytes: Option<u64>,
+    /// Whether worker run objects and results are encrypted at rest (`off` or `ephemeral`).
+    /// Absent: `off` on a local machine, `ephemeral` on a rental (`--rental`).
+    pub encrypt_objects: Option<EncryptObjects>,
+}
+
+/// How a machine encrypts its worker object store at rest (`machine.encrypt_objects`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "lowercase")]
+pub enum EncryptObjects {
+    Off,
+    Ephemeral,
+}
+
+impl EncryptObjects {
+    pub fn name(self) -> &'static str {
+        match self {
+            EncryptObjects::Off => "off",
+            EncryptObjects::Ephemeral => "ephemeral",
+        }
+    }
 }
 
 /// How a machine shares its computer (`machine.mode`).
@@ -795,6 +816,31 @@ mod tests {
         assert!(Config::parse("[calcifer]\nport = 65536\n", "test").is_err());
         assert_eq!(Config::parse("[calcifer]\nport = 65535\n", "test").unwrap().0.calcifer.port, Some(65535));
         assert_eq!(Config::parse("[machine]\nport = 0\n", "test").unwrap().0.machine.port, Some(0));
+    }
+
+    #[test]
+    fn machine_encrypt_objects_config_parses_off_ephemeral_and_rejects_unknown() {
+        assert_eq!(
+            Config::parse("", "test").unwrap().0.machine.encrypt_objects,
+            None
+        );
+        assert_eq!(
+            Config::parse("[machine]\nencrypt_objects = \"off\"\n", "test")
+                .unwrap()
+                .0
+                .machine
+                .encrypt_objects,
+            Some(EncryptObjects::Off)
+        );
+        assert_eq!(
+            Config::parse("[machine]\nencrypt_objects = \"ephemeral\"\n", "test")
+                .unwrap()
+                .0
+                .machine
+                .encrypt_objects,
+            Some(EncryptObjects::Ephemeral)
+        );
+        assert!(Config::parse("[machine]\nencrypt_objects = \"bogus\"\n", "test").is_err());
     }
 
     #[test]

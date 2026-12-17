@@ -65,7 +65,7 @@ executor-api = { path = "crates/executor-api" }
 needs = { path = "crates/needs" }
 # Only `signal` unless a member asks for `seams` or `fetch`: varena links nothing else.
 platform = { path = "crates/platform", default-features = false }
-project-vault = { path = "crates/project-vault" }
+project-vault = { path = "crates/project-vault", default-features = false }
 project-mount = { path = "crates/project-mount" }
 engine = { path = "crates/engine" }
 strassen-components = { path = "crates/strassen-components" }

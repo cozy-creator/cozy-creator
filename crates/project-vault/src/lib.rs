@@ -12,26 +12,68 @@
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
+pub mod blob;
+#[cfg(feature = "keybag")]
 pub mod sync;
 
+use std::io;
+
+#[cfg(feature = "keybag")]
 use std::{
     fmt,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{Read, Write},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime},
 };
 
+#[cfg(feature = "keybag")]
 use argon2::{Algorithm, Argon2, Params, Version};
+#[cfg(feature = "keybag")]
 use aws_lc_rs::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
     hkdf,
 };
+#[cfg(feature = "keybag")]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+#[cfg(feature = "keybag")]
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "keybag")]
 use sha2::{Digest, Sha256};
+#[cfg(feature = "keybag")]
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+/// Errors intentionally never contain credentials, decrypted payloads or secret bytes.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("project vault I/O: {0}")]
+    Io(#[from] io::Error),
+    #[error("invalid project keybag: {0}")]
+    Format(&'static str),
+    #[error("the project keybag uses an unsupported format or cipher suite")]
+    Unsupported,
+    #[error("passphrase must not be empty")]
+    EmptyPassphrase,
+    #[error("the passphrase or recovery secret did not unlock this project")]
+    Unlock,
+    #[error("recovery secret has an invalid format or checksum")]
+    Recovery,
+    #[error("project secret does not belong to this project key generation")]
+    WrongProject,
+    #[error("could not encrypt the project key envelope")]
+    Encrypt,
+    #[error("could not obtain operating-system randomness")]
+    Random,
+    #[error("project key generation is exhausted")]
+    GenerationExhausted,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(feature = "keybag")]
+mod keybag_impl {
+    use super::*;
 
 /// Explicitly owned, redacted and zeroizing credential material.
 #[derive(Clone)]
@@ -72,33 +114,6 @@ const KDF_HKDF: &str = "hkdf-sha256";
 const RECOVERY_INFO: &[u8] = b"cozy-project-vault-recovery-v1";
 const MAX_SECRET_PAYLOAD: usize = 2048;
 const RECOVERY_PREFIX: &str = "cozy1";
-
-/// Errors intentionally never contain credentials, decrypted payloads or secret bytes.
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error("project vault I/O: {0}")]
-    Io(#[from] io::Error),
-    #[error("invalid project keybag: {0}")]
-    Format(&'static str),
-    #[error("the project keybag uses an unsupported format or cipher suite")]
-    Unsupported,
-    #[error("passphrase must not be empty")]
-    EmptyPassphrase,
-    #[error("the passphrase or recovery secret did not unlock this project")]
-    Unlock,
-    #[error("recovery secret has an invalid format or checksum")]
-    Recovery,
-    #[error("project secret does not belong to this project key generation")]
-    WrongProject,
-    #[error("could not encrypt the project key envelope")]
-    Encrypt,
-    #[error("could not obtain operating-system randomness")]
-    Random,
-    #[error("project key generation is exhausted")]
-    GenerationExhausted,
-}
-
-pub type Result<T> = std::result::Result<T, Error>;
 
 /// Public keybag information suitable for a local status response.
 #[derive(Clone, Debug, Serialize)]
@@ -535,7 +550,7 @@ impl Keybag {
     }
 }
 
-fn validate_project_id(project_id: &str) -> Result<()> {
+    pub(crate) fn validate_project_id(project_id: &str) -> Result<()> {
     if project_id.is_empty() || project_id.len() > 256 || project_id.chars().any(char::is_control) {
         return Err(Error::Format("invalid project identity"));
     }
@@ -968,8 +983,18 @@ impl SessionTimer {
         self.held
     }
 }
+}
 
-#[cfg(test)]
+#[cfg(feature = "keybag")]
+pub use keybag_impl::{
+    CreatedKeybag, Credential, ENVELOPE_SUITE, FORMAT_VERSION, Hold, KEYBAG_FILE, Keybag,
+    KeybagInfo, MAX_KEYBAG_BYTES, ProjectSecret, RecoverySecret, SecretString, SessionPolicy,
+    SessionTimer,
+};
+#[cfg(feature = "keybag")]
+pub(crate) use keybag_impl::validate_project_id;
+
+#[cfg(all(test, feature = "keybag"))]
 mod restore_tests {
     use super::*;
 
