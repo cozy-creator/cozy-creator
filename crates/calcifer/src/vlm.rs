@@ -4,13 +4,12 @@
 //! the Universal Live Prompt Rewriter (`POST /v1/projects/{id}/rewrite`).
 //!
 //! Resolution order (`VlmBackend::resolve`):
-//! 1. Explicit OpenAI-compatible BYOK endpoint (`COZY_VLM_BASE_URL`, optional `COZY_VLM_API_KEY`,
-//!    `COZY_VLM_MODEL` defaulting to `"openuncensored/qwen4-35b-a3b-uncensored"`).
-//! 2. Local `cozy-llama` HTTP server (`COZY_LLAMA_URL`).
-//! 3. Ready GPU machine via Calcifer `qwen4/ask` run (respecting the project's pinned machines
+//! 1. Refuse if any retired VLM env var (`COZY_VLM_BASE_URL`, `COZY_VLM_API_KEY`, `COZY_VLM_MODEL`,
+//!    `COZY_LLAMA_URL`, `COZY_LLAMA_API_KEY`) is set (`config_retired`, cl-1378).
+//! 2. Ready GPU machine via Calcifer `qwen4/ask` run (respecting the project's pinned machines
 //!    first, then ranking by VLM checkpoint warmth in VRAM, on-disk cache, and remote-before-local
 //!    load), pinned strictly to an already-ready machine so it never triggers a rental.
-//! 4. Actionable `Kind::Unavailable` (`vlm_unavailable`) refusal when no backend is available.
+//! 3. Actionable `Kind::Unavailable` (`vlm_unavailable`) refusal when no backend is available.
 use std::{
     collections::VecDeque,
     fmt,
@@ -30,7 +29,7 @@ use futures_util::{
     StreamExt as _,
     stream::{self, BoxStream},
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use tokio::{
     sync::{broadcast, watch},
     time::Instant,
@@ -38,8 +37,6 @@ use tokio::{
 
 use crate::{api::Api, store::RunJournal};
 
-/// Default model name sent to OpenAI-compatible VLM endpoints (`COZY_VLM_BASE_URL` / `COZY_LLAMA_URL`).
-pub(crate) const DEFAULT_VLM_MODEL: &str = "openuncensored/qwen4-35b-a3b-uncensored";
 /// Default TensorHub checkpoint used when routing through a ready GPU machine's `qwen4/ask` tool,
 /// derived from the built-in `qwen4` package manifest's `ask` model slot default.
 pub(crate) fn default_qwen4_checkpoint() -> &'static str {
@@ -59,9 +56,9 @@ pub(crate) fn default_qwen4_checkpoint() -> &'static str {
         .as_str()
 }
 /// Minimum GPU VRAM required to auto-select a cold machine for the default 4-bit Qwen4-35B
-/// checkpoint unless the model is already cached/warm there or `COZY_VLM_MODEL` is overridden.
+/// checkpoint unless the model is already cached/warm there.
 const DEFAULT_VLM_MIN_VRAM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-/// Default upper bound for a single VLM chat completion or active generation stall timeout.
+/// Default upper bound for active generation stall timeout on a Calcifer VLM run.
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Maximum cumulative cold-start budget while a remote GPU run is queued, downloading weights
 /// (such as the default Qwen4-35B checkpoint on a fresh pod), or starting its executor before
@@ -73,16 +70,11 @@ const RUN_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Maximum number of preparation runs (`Submitted { preparing: true, .. }`, such as a fresh
 /// machine's runtime update or local package install) to wait out before re-submitting `qwen4/ask`.
 const MAX_PREPARE_ATTEMPTS: usize = 3;
-/// Maximum error response body bytes captured from a failing HTTP VLM backend.
-const MAX_ERROR_BODY: usize = 4096;
-/// Maximum buffered length of a single SSE line from an upstream VLM stream (1 MiB).
-const MAX_SSE_LINE_BYTES: usize = 1 << 20;
 
 /// An image attached to a multimodal VLM user turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VlmImage {
-    pub(crate) mime_type: String,
-    /// Standard base64-encoded image bytes (without the `data:<mime>;base64,` prefix).
+    /// Standard base64-encoded image bytes (used only if `file_sha256` is absent).
     pub(crate) base64: String,
     /// Optional project CAS digest (`sha256:<hex>`) so Calcifer machine runs can reference the
     /// file directly without re-staging bytes.
@@ -90,32 +82,13 @@ pub(crate) struct VlmImage {
 }
 
 impl VlmImage {
-    /// Encodes raw image bytes into a multimodal `VlmImage`, detecting its MIME type via magic bytes.
-    pub(crate) fn from_bytes(bytes: &[u8], file_sha256: Option<String>) -> Self {
-        let mime_type = infer::get(bytes)
-            .map(|kind| kind.mime_type().to_owned())
-            .unwrap_or_else(|| "image/png".to_owned());
-        let base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-        Self {
-            mime_type,
-            base64,
-            file_sha256,
-        }
-    }
-
     /// Creates a digest-only image reference for `CalciferRun` backends without reading or
     /// base64-encoding file bytes from disk.
     pub(crate) fn from_sha256(file_sha256: String) -> Self {
         Self {
-            mime_type: String::new(),
             base64: String::new(),
             file_sha256: Some(file_sha256),
         }
-    }
-
-    /// Formats this image as an OpenAI-compatible `data:<mime>;base64,...` URI.
-    pub(crate) fn data_uri(&self) -> String {
-        format!("data:{};base64,{}", self.mime_type, self.base64)
     }
 }
 
@@ -149,12 +122,6 @@ impl fmt::Debug for ChatRequest {
 /// Resolved backend for fast VLM chat completions.
 #[derive(Clone)]
 pub(crate) enum VlmBackend {
-    /// OpenAI-compatible `/v1/chat/completions` endpoint (BYOK or local `cozy-llama` HTTP server).
-    OpenAi {
-        base_url: String,
-        api_key: Option<String>,
-        model: String,
-    },
     /// Ready GPU machine reachable through Calcifer's `qwen4/ask` run path.
     CalciferRun {
         api: Arc<Api>,
@@ -167,16 +134,6 @@ pub(crate) enum VlmBackend {
 impl fmt::Debug for VlmBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::OpenAi {
-                base_url,
-                api_key,
-                model,
-            } => f
-                .debug_struct("VlmBackend::OpenAi")
-                .field("base_url", base_url)
-                .field("api_key", &api_key.as_ref().map(|_| "[redacted]"))
-                .field("model", model)
-                .finish(),
             Self::CalciferRun {
                 project_id,
                 machine,
@@ -195,8 +152,9 @@ impl fmt::Debug for VlmBackend {
 impl VlmBackend {
     /// Resolves a ready GPU machine from [`crate::placement::candidates`] (`qwen4/ask`), strictly
     /// never routing outside the machine list and never sending an encrypted project's work to a
-    /// peer.
+    /// peer. Refuses loudly (`config_retired`) if any retired VLM env var is set (cl-1378).
     pub(crate) fn resolve(calcifer_ctx: Option<(&Arc<Api>, &str)>) -> Result<Self, Error> {
+        ::api::config::check_retired_vlm_env()?;
         if let Some((api, project_id)) = calcifer_ctx
             && let Some(machine_backend) = Self::resolve_machine(api, project_id)
         {
@@ -271,14 +229,12 @@ impl VlmBackend {
             }
         }
 
-        let explicit_model = ::api::config::vlm_model();
-        let model_overridden = explicit_model.is_some();
-        let checkpoint = explicit_model.unwrap_or_else(|| default_qwen4_checkpoint().to_owned());
+        let checkpoint = default_qwen4_checkpoint().to_owned();
         let machine = select_vlm_machine(
             &candidates,
             &eligible_names,
             &checkpoint,
-            VlmSelectionOptions { model_overridden },
+            VlmSelectionOptions::default(),
         )?
         .to_owned();
 
@@ -301,11 +257,7 @@ pub(crate) struct VlmMachineCandidate {
 
 /// Additional routing constraints for VLM machine selection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct VlmSelectionOptions {
-    /// When `true`, `COZY_VLM_MODEL` was explicitly overridden, bypassing the default 16 GiB
-    /// cold-GPU VRAM floor for Qwen4-35B.
-    pub(crate) model_overridden: bool,
-}
+pub(crate) struct VlmSelectionOptions {}
 
 /// Parsed target checkpoint used to match `StatusFrame::{warm, resident, models}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -529,7 +481,7 @@ fn gpu_load(frame: &v1::StatusFrame) -> (u8, u64, usize) {
 /// 1. Safety filters: excludes broken, non-ready, `serving_gpus == 0`, out-of-service, and
 ///    VRAM-capped test pods (`memory_limit_bytes > 0`); skips `MachineKind::Peer` for encrypted
 ///    projects; and enforces a 16 GiB VRAM floor on cold GPUs for the default Qwen4-35B
-///    checkpoint unless already warm/cached there or `COZY_VLM_MODEL` is overridden.
+///    checkpoint unless already warm/cached there.
 /// 2. Scope filter: when `pinned` (from the project's configured machines) is non-empty,
 ///    restricts candidates to matching pinned machines first. If none of the pinned machines
 ///    are currently ready, falls back to ready non-`Added` GPU machines (`Rental` / `Local`),
@@ -545,10 +497,10 @@ pub(crate) fn select_vlm_machine<'a>(
     candidates: &'a [VlmMachineCandidate],
     pinned: &[String],
     checkpoint: &str,
-    options: VlmSelectionOptions,
+    _options: VlmSelectionOptions,
 ) -> Option<&'a str> {
     let target = TargetCheckpoint::parse(checkpoint);
-    let enforce_vram_floor = !options.model_overridden && target.is_default_qwen4();
+    let enforce_vram_floor = target.is_default_qwen4();
 
     let ready_gpus: Vec<&VlmMachineCandidate> = candidates
         .iter()
@@ -626,80 +578,6 @@ pub(crate) fn select_vlm_machine<'a>(
             )
         })
         .map(|c| c.name.as_str())
-}
-
-/// Resolves the OpenAI Chat Completions URL from a configured base URL.
-pub(crate) fn chat_completions_url(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.ends_with("/chat/completions") {
-        trimmed.to_owned()
-    } else if trimmed.ends_with("/v1") {
-        format!("{trimmed}/chat/completions")
-    } else {
-        format!("{trimmed}/v1/chat/completions")
-    }
-}
-
-/// Builds the OpenAI-compatible `/v1/chat/completions` JSON request body (text-only or multimodal).
-pub(crate) fn build_openai_payload(model: &str, req: &ChatRequest, stream: bool) -> Value {
-    let mut messages = Vec::new();
-    if !req.system.trim().is_empty() {
-        messages.push(json!({
-            "role": "system",
-            "content": req.system,
-        }));
-    }
-    let user_content = if req.images.is_empty() {
-        Value::String(req.user.clone())
-    } else {
-        let mut parts = Vec::with_capacity(req.images.len() + 1);
-        for image in &req.images {
-            parts.push(json!({
-                "type": "image_url",
-                "image_url": {
-                    "url": image.data_uri(),
-                },
-            }));
-        }
-        parts.push(json!({
-            "type": "text",
-            "text": req.user,
-        }));
-        Value::Array(parts)
-    };
-    messages.push(json!({
-        "role": "user",
-        "content": user_content,
-    }));
-
-    json!({
-        "model": model,
-        "messages": messages,
-        "max_tokens": req.max_tokens,
-        "temperature": req.temperature,
-        "stream": stream,
-    })
-}
-
-/// Builds an HTTP client with TLS roots configured for both HTTPS BYOK endpoints and localhost HTTP.
-fn http_client(timeout: Duration) -> Result<reqwest::Client, Error> {
-    tensorfs::fetch::http(&[])
-        .map_err(|e| {
-            Error::new(
-                Kind::Unavailable,
-                "vlm_http_client",
-                format!("Failed to initialize VLM HTTP client: {e}"),
-            )
-        })?
-        .timeout(timeout)
-        .build()
-        .map_err(|e| {
-            Error::new(
-                Kind::Unavailable,
-                "vlm_http_client",
-                format!("Failed to build VLM HTTP client: {e}"),
-            )
-        })
 }
 
 /// Strips `<think>...</think>` reasoning blocks cleanly across arbitrary streaming chunk boundaries.
@@ -829,170 +707,6 @@ fn trailing_prefix_len(text: &str, tag: &str) -> usize {
     0
 }
 
-/// One parsed event from an OpenAI-compatible SSE stream.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SseEvent {
-    Delta(String),
-    Done,
-}
-
-/// Incremental OpenAI SSE (`data: {...}\n\n`) byte-stream parser.
-#[derive(Debug, Default)]
-pub(crate) struct SseParser {
-    buf: Vec<u8>,
-}
-
-impl SseParser {
-    /// Pushes raw HTTP bytes and returns all parsed SSE events from complete lines.
-    pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, Error> {
-        let mut events = Vec::new();
-        let mut rest = bytes;
-        while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
-            let segment = &rest[..pos];
-            if self.buf.len().saturating_add(segment.len()) > MAX_SSE_LINE_BYTES {
-                self.buf.clear();
-                return Err(Error::new(
-                    Kind::Unavailable,
-                    "vlm_stream_line_too_long",
-                    "VLM stream line exceeded the 1 MiB limit.",
-                ));
-            }
-            self.buf.extend_from_slice(segment);
-            let mut line_bytes = std::mem::take(&mut self.buf);
-            if line_bytes.ends_with(b"\r") {
-                line_bytes.pop();
-            }
-            let line = String::from_utf8_lossy(&line_bytes);
-            if let Some(event) = parse_sse_line(&line)? {
-                events.push(event);
-            }
-            rest = &rest[pos + 1..];
-        }
-        if self.buf.len().saturating_add(rest.len()) > MAX_SSE_LINE_BYTES {
-            self.buf.clear();
-            return Err(Error::new(
-                Kind::Unavailable,
-                "vlm_stream_line_too_long",
-                "VLM stream line exceeded the 1 MiB limit.",
-            ));
-        }
-        self.buf.extend_from_slice(rest);
-        Ok(events)
-    }
-
-    /// Parses any trailing unterminated line at EOF.
-    pub(crate) fn finish(&mut self) -> Result<Vec<SseEvent>, Error> {
-        if self.buf.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut line_bytes = std::mem::take(&mut self.buf);
-        if line_bytes.ends_with(b"\r") {
-            line_bytes.pop();
-        }
-        let line = String::from_utf8_lossy(&line_bytes);
-        let mut events = Vec::new();
-        if let Some(event) = parse_sse_line(&line)? {
-            events.push(event);
-        }
-        Ok(events)
-    }
-}
-
-/// Parses a single OpenAI SSE line (`data: {...}` or `data: [DONE]`).
-pub(crate) fn parse_sse_line(line: &str) -> Result<Option<SseEvent>, Error> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with(':') {
-        return Ok(None);
-    }
-    let Some(rest) = trimmed.strip_prefix("data:") else {
-        return Ok(None);
-    };
-    let payload = rest.trim();
-    if payload.is_empty() {
-        return Ok(None);
-    }
-    if payload == "[DONE]" {
-        return Ok(Some(SseEvent::Done));
-    }
-    let value: Value = serde_json::from_str(payload).map_err(|e| {
-        Error::new(
-            Kind::Unavailable,
-            "vlm_stream_parse",
-            format!("VLM stream emitted invalid JSON: {e}"),
-        )
-    })?;
-    if let Some(err_val) = value.get("error").filter(|v| !v.is_null()) {
-        let message = err_val
-            .get("message")
-            .and_then(Value::as_str)
-            .or_else(|| err_val.as_str())
-            .unwrap_or("VLM backend reported a streaming error")
-            .to_owned();
-        return Err(Error::new(Kind::Unavailable, "vlm_stream_error", message));
-    }
-    let choice = value
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|choices| choices.first());
-    let content = choice
-        .and_then(|choice| choice.get("delta"))
-        .and_then(|delta| delta.get("content"))
-        .and_then(Value::as_str);
-    if let Some(text) = content.filter(|text| !text.is_empty()) {
-        return Ok(Some(SseEvent::Delta(text.to_owned())));
-    }
-    let finished = choice
-        .and_then(|choice| choice.get("finish_reason"))
-        .and_then(Value::as_str)
-        .is_some_and(|reason| !reason.trim().is_empty());
-    if finished {
-        return Ok(Some(SseEvent::Done));
-    }
-    Ok(None)
-}
-
-/// Parses a non-streaming OpenAI `/v1/chat/completions` JSON response and strips `<think>` blocks.
-pub(crate) fn parse_openai_completion(body: &str) -> Result<String, Error> {
-    let value: Value = serde_json::from_str(body).map_err(|e| {
-        Error::new(
-            Kind::Unavailable,
-            "vlm_response_parse",
-            format!("VLM backend returned invalid JSON: {e}"),
-        )
-    })?;
-    if let Some(err_val) = value.get("error").filter(|v| !v.is_null()) {
-        let message = err_val
-            .get("message")
-            .and_then(Value::as_str)
-            .or_else(|| err_val.as_str())
-            .unwrap_or("VLM backend returned an error")
-            .to_owned();
-        return Err(Error::new(Kind::Unavailable, "vlm_error", message));
-    }
-    let content_val = value
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|choices| choices.first())
-        .and_then(|choice| choice.get("message"))
-        .and_then(|message| message.get("content"));
-    let raw = match content_val {
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter_map(|part| part.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join(""),
-        _ => {
-            return Err(Error::new(
-                Kind::Unavailable,
-                "vlm_empty_response",
-                "VLM backend returned no assistant message content.",
-            ));
-        }
-    };
-    Ok(strip_think_blocks(&raw).trim().to_owned())
-}
-
 /// Streams assistant text deltas from the resolved VLM backend with `<think>...</think>` stripped.
 pub(crate) async fn stream_chat(
     backend: &VlmBackend,
@@ -1006,11 +720,6 @@ pub(crate) async fn stream_chat(
         ));
     }
     match backend {
-        VlmBackend::OpenAi {
-            base_url,
-            api_key,
-            model,
-        } => stream_openai(base_url, api_key.as_deref(), model, req).await,
         VlmBackend::CalciferRun {
             api,
             project_id,
@@ -1029,21 +738,12 @@ pub(crate) async fn complete_chat(backend: &VlmBackend, req: ChatRequest) -> Res
             "VLM request was canceled.",
         ));
     }
-    match backend {
-        VlmBackend::OpenAi {
-            base_url,
-            api_key,
-            model,
-        } => complete_openai(base_url, api_key.as_deref(), model, req).await,
-        VlmBackend::CalciferRun { .. } => {
-            let mut stream = stream_chat(backend, req).await?;
-            let mut out = String::new();
-            while let Some(chunk) = stream.next().await {
-                out.push_str(&chunk?);
-            }
-            Ok(out.trim().to_owned())
-        }
+    let mut stream = stream_chat(backend, req).await?;
+    let mut out = String::new();
+    while let Some(chunk) = stream.next().await {
+        out.push_str(&chunk?);
     }
+    Ok(out.trim().to_owned())
 }
 
 fn is_canceled(cancel: Option<&watch::Receiver<bool>>) -> bool {
@@ -1057,204 +757,6 @@ async fn wait_canceled(cancel: Option<&mut watch::Receiver<bool>>) {
         }
         None => std::future::pending::<()>().await,
     }
-}
-
-fn map_http_status_error(status: reqwest::StatusCode, body: &str) -> Error {
-    let snippet: String = body.trim().chars().take(512).collect();
-    let kind = if matches!(status.as_u16(), 401 | 403) {
-        Kind::Credential
-    } else {
-        Kind::Unavailable
-    };
-    let msg = if snippet.is_empty() {
-        format!("VLM backend returned HTTP {}", status.as_u16())
-    } else {
-        format!("VLM backend returned HTTP {}: {snippet}", status.as_u16())
-    };
-    Error::new(kind, "vlm_http_error", msg)
-}
-
-async fn send_openai_request(
-    base_url: &str,
-    api_key: Option<&str>,
-    model: &str,
-    req: &ChatRequest,
-    stream: bool,
-    mut cancel: Option<watch::Receiver<bool>>,
-) -> Result<reqwest::Response, Error> {
-    let client = http_client(req.timeout)?;
-    let url = chat_completions_url(base_url);
-    let payload = build_openai_payload(model, req, stream);
-    let mut builder = client.post(&url).json(&payload);
-    if let Some(key) = api_key.filter(|k| !k.is_empty()) {
-        builder = builder.bearer_auth(key);
-    }
-    let send_fut = builder.send();
-    let response = tokio::select! {
-        res = send_fut => res.map_err(|e| {
-            let safe = e.without_url();
-            tracing::warn!(error = %safe, "VLM HTTP request failed");
-            Error::new(
-                Kind::Unavailable,
-                "vlm_request_failed",
-                format!("Failed to reach configured VLM endpoint: {safe}"),
-            )
-        })?,
-        () = wait_canceled(cancel.as_mut()) => {
-            return Err(Error::new(Kind::Conflict, "canceled", "VLM request was canceled."));
-        }
-    };
-    let status = response.status();
-    if !status.is_success() {
-        let body = response
-            .text()
-            .await
-            .unwrap_or_default()
-            .chars()
-            .take(MAX_ERROR_BODY)
-            .collect::<String>();
-        return Err(map_http_status_error(status, &body));
-    }
-    Ok(response)
-}
-
-async fn complete_openai(
-    base_url: &str,
-    api_key: Option<&str>,
-    model: &str,
-    req: ChatRequest,
-) -> Result<String, Error> {
-    let deadline = Instant::now() + req.timeout;
-    let mut cancel = req.cancel.clone();
-    let response =
-        send_openai_request(base_url, api_key, model, &req, false, cancel.clone()).await?;
-    let body = tokio::select! {
-        res = response.text() => res.map_err(|e| {
-            Error::new(Kind::Unavailable, "vlm_read_failed", format!("Failed to read VLM response: {e}"))
-        })?,
-        () = tokio::time::sleep_until(deadline) => {
-            return Err(Error::new(Kind::Unavailable, "vlm_timeout", "Timed out waiting for VLM response."));
-        }
-        () = wait_canceled(cancel.as_mut()) => {
-            return Err(Error::new(Kind::Conflict, "canceled", "VLM request was canceled."));
-        }
-    };
-    parse_openai_completion(&body)
-}
-
-struct OpenAiStreamState {
-    bytes: BoxStream<'static, Result<bytes::Bytes, reqwest::Error>>,
-    parser: SseParser,
-    stripper: ThinkStripper,
-    pending: VecDeque<Result<String, Error>>,
-    deadline: Instant,
-    cancel: Option<watch::Receiver<bool>>,
-    done: bool,
-}
-
-async fn stream_openai(
-    base_url: &str,
-    api_key: Option<&str>,
-    model: &str,
-    req: ChatRequest,
-) -> Result<BoxStream<'static, Result<String, Error>>, Error> {
-    let deadline = Instant::now() + req.timeout;
-    let cancel = req.cancel.clone();
-    let response =
-        send_openai_request(base_url, api_key, model, &req, true, cancel.clone()).await?;
-    let state = OpenAiStreamState {
-        bytes: response.bytes_stream().boxed(),
-        parser: SseParser::default(),
-        stripper: ThinkStripper::default(),
-        pending: VecDeque::new(),
-        deadline,
-        cancel,
-        done: false,
-    };
-
-    let s = stream::unfold(state, |mut st| async move {
-        loop {
-            if let Some(item) = st.pending.pop_front() {
-                let is_err = item.is_err();
-                if is_err {
-                    st.done = true;
-                }
-                return Some((item, st));
-            }
-            if st.done {
-                return None;
-            }
-            let next_chunk = tokio::select! {
-                chunk = st.bytes.next() => chunk,
-                () = tokio::time::sleep_until(st.deadline) => {
-                    st.done = true;
-                    return Some((Err(Error::new(Kind::Unavailable, "vlm_timeout", "Timed out while streaming from VLM backend.")), st));
-                }
-                () = wait_canceled(st.cancel.as_mut()) => {
-                    st.done = true;
-                    return Some((Err(Error::new(Kind::Conflict, "canceled", "VLM stream was canceled.")), st));
-                }
-            };
-            match next_chunk {
-                Some(Ok(chunk)) => match st.parser.push(&chunk) {
-                    Ok(events) => {
-                        for event in events {
-                            match event {
-                                SseEvent::Delta(delta) => {
-                                    let visible = st.stripper.push(&delta);
-                                    if !visible.is_empty() {
-                                        st.pending.push_back(Ok(visible));
-                                    }
-                                }
-                                SseEvent::Done => {
-                                    let tail = st.stripper.finish();
-                                    if !tail.is_empty() {
-                                        st.pending.push_back(Ok(tail));
-                                    }
-                                    st.done = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        st.done = true;
-                        return Some((Err(err), st));
-                    }
-                },
-                Some(Err(err)) => {
-                    st.done = true;
-                    return Some((
-                        Err(Error::new(
-                            Kind::Unavailable,
-                            "vlm_stream_io",
-                            format!("VLM stream interrupted: {err}"),
-                        )),
-                        st,
-                    ));
-                }
-                None => {
-                    if let Ok(events) = st.parser.finish() {
-                        for event in events {
-                            if let SseEvent::Delta(delta) = event {
-                                let visible = st.stripper.push(&delta);
-                                if !visible.is_empty() {
-                                    st.pending.push_back(Ok(visible));
-                                }
-                            }
-                        }
-                    }
-                    let tail = st.stripper.finish();
-                    if !tail.is_empty() {
-                        st.pending.push_back(Ok(tail));
-                    }
-                    st.done = true;
-                }
-            }
-        }
-    });
-
-    Ok(s.boxed())
 }
 
 struct CalciferRunGuard {
@@ -2016,13 +1518,11 @@ async fn stream_calcifer_run(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
-    #[test]
-    fn resolve_without_calcifer_context_returns_vlm_unavailable() {
-        let err = VlmBackend::resolve(None).unwrap_err();
-        assert_eq!(err.code, "vlm_unavailable");
-    }
+    const TEST_VLM_MODEL: &str = "openuncensored/qwen4-35b-a3b-uncensored";
 
     #[test]
     fn default_qwen4_checkpoint_matches_builtin_qwen4_ask_slot_default() {
@@ -2037,75 +1537,6 @@ mod tests {
             .expect("qwen4/ask model slot default");
         assert_eq!(default_qwen4_checkpoint(), expected);
         assert!(TargetCheckpoint::parse(default_qwen4_checkpoint()).is_default_qwen4());
-    }
-
-    #[test]
-    fn sse_parser_rejects_oversized_lines() {
-        let mut parser = SseParser::default();
-        let oversized = vec![b'a'; MAX_SSE_LINE_BYTES + 1];
-        let err = parser.push(&oversized).unwrap_err();
-        assert_eq!(err.kind, Kind::Unavailable);
-        assert_eq!(err.code, "vlm_stream_line_too_long");
-    }
-
-    #[test]
-    fn chat_completions_url_normalizes_trailing_slashes_and_v1() {
-        assert_eq!(
-            chat_completions_url("http://127.0.0.1:8080"),
-            "http://127.0.0.1:8080/v1/chat/completions"
-        );
-        assert_eq!(
-            chat_completions_url("http://127.0.0.1:8080/"),
-            "http://127.0.0.1:8080/v1/chat/completions"
-        );
-        assert_eq!(
-            chat_completions_url("https://api.example.com/v1/"),
-            "https://api.example.com/v1/chat/completions"
-        );
-        assert_eq!(
-            chat_completions_url("https://api.example.com/v1/chat/completions"),
-            "https://api.example.com/v1/chat/completions"
-        );
-    }
-
-    #[test]
-    fn build_openai_payload_supports_text_only_and_multimodal_images() {
-        let text_req = ChatRequest {
-            system: "You are a prompt expert.".into(),
-            user: "Expand <hero> walking in rain".into(),
-            images: vec![],
-            max_tokens: 512,
-            temperature: 0.4,
-            timeout: DEFAULT_TIMEOUT,
-            cancel: None,
-        };
-        let payload = build_openai_payload("qwen4", &text_req, true);
-        assert_eq!(payload["model"], json!("qwen4"));
-        assert_eq!(payload["stream"], json!(true));
-        assert_eq!(payload["max_tokens"], json!(512));
-        assert_eq!(payload["messages"].as_array().unwrap().len(), 2);
-        assert_eq!(payload["messages"][0]["role"], json!("system"));
-        assert_eq!(
-            payload["messages"][1]["content"],
-            json!("Expand <hero> walking in rain")
-        );
-
-        // Minimal PNG header so `infer` detects `image/png`.
-        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
-        let img = VlmImage::from_bytes(png_bytes, Some("sha256:abc".into()));
-        assert_eq!(img.mime_type, "image/png");
-        let mm_req = ChatRequest {
-            images: vec![img.clone()],
-            ..text_req
-        };
-        let mm_payload = build_openai_payload("qwen4", &mm_req, false);
-        assert_eq!(mm_payload["stream"], json!(false));
-        let parts = mm_payload["messages"][1]["content"].as_array().unwrap();
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0]["type"], json!("image_url"));
-        assert_eq!(parts[0]["image_url"]["url"], json!(img.data_uri()));
-        assert_eq!(parts[1]["type"], json!("text"));
-        assert_eq!(parts[1]["text"], json!("Expand <hero> walking in rain"));
     }
 
     #[test]
@@ -2146,64 +1577,17 @@ mod tests {
     }
 
     #[test]
-    fn sse_parser_handles_deltas_split_lines_comments_done_and_errors() {
-        let mut parser = SseParser::default();
-
-        // Split across TCP chunks and CRLF line endings + comment heartbeat + reasoning_content ignored.
-        let part1 = b": keep-alive\r\n\r\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"secret\"}}]}\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"Hel";
-        let part2 = b"lo \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"<hero>\"}}]}\ndata: [DONE]\n";
-
-        let ev1 = parser.push(part1).unwrap();
-        assert!(ev1.is_empty());
-
-        let ev2 = parser.push(part2).unwrap();
-        assert_eq!(
-            ev2,
-            vec![
-                SseEvent::Delta("Hello ".into()),
-                SseEvent::Delta("<hero>".into()),
-                SseEvent::Done,
-            ]
-        );
-
-        // Stream-level JSON error produces an actionable Unavailable error.
-        let mut err_parser = SseParser::default();
-        let err = err_parser
-            .push(b"data: {\"error\":{\"message\":\"context length exceeded\"}}\n")
-            .unwrap_err();
+    fn resolve_without_machine_returns_vlm_unavailable_without_env_hints() {
+        let err = VlmBackend::resolve(None).unwrap_err();
         assert_eq!(err.kind, Kind::Unavailable);
-        assert_eq!(err.code, "vlm_stream_error");
-        assert!(err.message.contains("context length exceeded"));
-    }
-
-    #[test]
-    fn parse_openai_completion_strips_think_and_reports_errors() {
-        let ok_body = r#"{"choices":[{"message":{"content":"<think>plan</think>\n\nA tall red-haired woman in a waxed canvas coat."}}]}"#;
-        assert_eq!(
-            parse_openai_completion(ok_body).unwrap(),
-            "A tall red-haired woman in a waxed canvas coat."
+        assert_eq!(err.code, "vlm_unavailable");
+        assert!(!err.message.contains("COZY_VLM_BASE_URL"));
+        assert!(!err.message.contains("COZY_LLAMA_URL"));
+        assert!(
+            err.remedy
+                .as_deref()
+                .is_none_or(|r| !r.contains("COZY_VLM_BASE_URL") && !r.contains("COZY_LLAMA_URL"))
         );
-
-        let err_body = r#"{"error":{"message":"invalid api key"}}"#;
-        let err = parse_openai_completion(err_body).unwrap_err();
-        assert_eq!(err.code, "vlm_error");
-        assert!(err.message.contains("invalid api key"));
-
-        let empty_body = r#"{"choices":[]}"#;
-        let err_empty = parse_openai_completion(empty_body).unwrap_err();
-        assert_eq!(err_empty.code, "vlm_empty_response");
-    }
-
-    #[test]
-    fn debug_redacts_api_key() {
-        let backend = VlmBackend::OpenAi {
-            base_url: "https://example.com/v1".into(),
-            api_key: Some("super-secret-token".into()),
-            model: DEFAULT_VLM_MODEL.into(),
-        };
-        let rendered = format!("{backend:?}");
-        assert!(!rendered.contains("super-secret-token"));
-        assert!(rendered.contains("[redacted]"));
     }
 
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -2283,7 +1667,7 @@ mod tests {
         gremmy
             .frame
             .warm
-            .push(warm_vlm_item(DEFAULT_VLM_MODEL, "0.2.0", "gpu"));
+            .push(warm_vlm_item(TEST_VLM_MODEL, "0.2.0", "gpu"));
         let zodd = ready_gpu_candidate("zodd", MachineKind::Rental);
         let candidates = vec![gremmy, zodd];
 
@@ -2301,7 +1685,7 @@ mod tests {
         // Multiple pinned machines restrict scope to pinned candidates and still rank within them.
         let mut kuro = ready_gpu_candidate("kuro", MachineKind::Rental);
         kuro.frame.models.push(cached_vlm_model(
-            DEFAULT_VLM_MODEL,
+            TEST_VLM_MODEL,
             "0.2.0",
             "sha256:kuro",
             Some(true),
@@ -2352,7 +1736,7 @@ mod tests {
         zodd_warm
             .frame
             .warm
-            .push(warm_vlm_item(DEFAULT_VLM_MODEL, "0.2.0", "gpu"));
+            .push(warm_vlm_item(TEST_VLM_MODEL, "0.2.0", "gpu"));
         assert_eq!(
             select_vlm_machine(
                 &[gremmy_cold.clone(), zodd_warm],
@@ -2366,7 +1750,7 @@ mod tests {
         // Warm via idle executor residency (`frame.resident` + `frame.models`) also wins.
         let mut zodd_resident = ready_gpu_candidate("zodd", MachineKind::Rental);
         zodd_resident.frame.models.push(cached_vlm_model(
-            DEFAULT_VLM_MODEL,
+            TEST_VLM_MODEL,
             "0.2.0",
             "sha256:qwen4v02",
             Some(true),
@@ -2389,7 +1773,7 @@ mod tests {
         // Warm in VRAM beats merely cached on disk.
         let mut gremmy_cached = ready_gpu_candidate("gremmy", MachineKind::Rental);
         gremmy_cached.frame.models.push(cached_vlm_model(
-            DEFAULT_VLM_MODEL,
+            TEST_VLM_MODEL,
             "0.2.0",
             "sha256:qwen4v02",
             Some(true),
@@ -2407,20 +1791,20 @@ mod tests {
         // Complete on disk (`frame.models`) beats partial download and wrong release.
         let mut gremmy_partial = ready_gpu_candidate("gremmy", MachineKind::Rental);
         gremmy_partial.frame.models.push(cached_vlm_model(
-            DEFAULT_VLM_MODEL,
+            TEST_VLM_MODEL,
             "0.2.0",
             "sha256:partial",
             Some(false),
         ));
         gremmy_partial.frame.models.push(cached_vlm_model(
-            DEFAULT_VLM_MODEL,
+            TEST_VLM_MODEL,
             "0.1.0",
             "sha256:old",
             Some(true),
         ));
         let mut zodd_cached = ready_gpu_candidate("zodd", MachineKind::Rental);
         zodd_cached.frame.models.push(cached_vlm_model(
-            DEFAULT_VLM_MODEL,
+            TEST_VLM_MODEL,
             "0.2.0",
             "sha256:qwen4v02",
             Some(true),
@@ -2437,7 +1821,7 @@ mod tests {
 
         // Unpinned checkpoint ref without `@release` still matches cached checkpoint of the repo.
         assert_eq!(
-            select_vlm_machine(&[gremmy_cold, zodd_cached], &[], DEFAULT_VLM_MODEL, opts),
+            select_vlm_machine(&[gremmy_cold, zodd_cached], &[], TEST_VLM_MODEL, opts),
             Some("zodd")
         );
     }
@@ -2606,7 +1990,7 @@ mod tests {
         // 8 GiB GPU is allowed when the checkpoint is already downloaded/complete on disk.
         let mut local_8gb_cached = local_8gb.clone();
         local_8gb_cached.frame.models.push(cached_vlm_model(
-            DEFAULT_VLM_MODEL,
+            TEST_VLM_MODEL,
             "0.2.0",
             "sha256:qwen4v02",
             Some(true),
@@ -2616,16 +2000,13 @@ mod tests {
             Some("local")
         );
 
-        // 8 GiB GPU is allowed when `COZY_VLM_MODEL` is explicitly overridden.
-        let override_opts = VlmSelectionOptions {
-            model_overridden: true,
-        };
+        // Non-default smaller checkpoint is not subject to the default Qwen4-35B 16 GiB floor.
         assert_eq!(
             select_vlm_machine(
                 &[local_8gb],
                 &[],
                 "custom/small-vlm-4b@0.1.0",
-                override_opts,
+                opts,
             ),
             Some("local")
         );

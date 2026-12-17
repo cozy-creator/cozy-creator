@@ -639,7 +639,18 @@ async fn checkpoint(api: &Api, hub: &str, written: &str, lane: Option<&str>) -> 
 /// counts the fetch of what it lacks of these (cl-816, cl-1047): exactly the call's needs less what it has. Its extras are no part of
 /// it, as no call waits for them; what the Hub doesn't say in time is left out.
 pub(super) async fn checkpoints(api: &Api, hub: &str, package: &super::Package, function: &str, made: &Map<String, Value>, request: Option<&Value>) -> Vec<api::machine::ModelRef> {
-    held(api, hub, package, function, made, super::wants(package, function, request)).await
+    let wanted = match request {
+        Some(req) => {
+            let package_owned = package.clone();
+            let function_owned = function.to_owned();
+            let req_owned = req.clone();
+            tokio::task::spawn_blocking(move || super::wants(&package_owned, &function_owned, Some(&req_owned)))
+                .await
+                .unwrap_or_default()
+        }
+        None => super::wants(package, function, None),
+    };
+    held(api, hub, package, function, made, wanted).await
 }
 
 /// Reads ahead what a quote of any request of `function` reads of the Hub (its slots' cards and headers, whatever its rules say), so

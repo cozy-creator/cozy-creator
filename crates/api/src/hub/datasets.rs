@@ -563,22 +563,11 @@ pub fn parse_org_name(raw: &str) -> Result<(String, String), String> {
 
 // ---------------------------------------------------------------- local dataset CAS & materializer
 
-/// How `materialize_tree` places files into the destination directory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MaterializeMode {
-    /// Hardlink from local CAS (zero extra disk space), falling back to copy across filesystems.
-    #[default]
-    Link,
-    /// Always copy bytes out of the local CAS.
-    Copy,
-}
-
 /// Summary of a tree materialization.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct MaterializeSummary {
     pub files_written: usize,
     pub total_bytes: u64,
-    pub hardlinked: usize,
     pub copied: usize,
 }
 
@@ -716,15 +705,16 @@ impl LocalDatasetCas {
 
     /// Materializes files from `tree` (optionally filtered by `path_filters`) into `dest_dir`.
     ///
-    /// Rejects any invalid or path-traversal entry before touching the filesystem, walks and
-    /// creates subdirectories component-by-component (Windows `\\?\`-safe), and refuses any symlink
-    /// ancestor directory or symlink/non-file target collision.
+    /// Always copies bytes out of the local CAS (`std::fs::copy`, which uses CoW reflinks
+    /// automatically where supported) so a pulled file never shares a writable hard-link with the
+    /// shared cache (cl-1366). Rejects any invalid or path-traversal entry before touching the
+    /// filesystem, walks and creates subdirectories component-by-component (Windows `\\?\`-safe),
+    /// and refuses any symlink ancestor directory or symlink/non-file target collision.
     pub fn materialize_tree(
         &self,
         tree: &DatasetTree,
         dest_dir: &Path,
         path_filters: &[String],
-        mode: MaterializeMode,
     ) -> Result<MaterializeSummary, String> {
         tree.validate()?;
         if let Ok(meta) = fs::symlink_metadata(dest_dir) {
@@ -795,8 +785,8 @@ impl LocalDatasetCas {
                 }
             }
             let target = cursor.join(file_name);
-            // Refuse symlink or non-file collisions; remove any existing regular file so we never
-            // mutate a hardlinked CAS blob in place.
+            // Refuse symlink or non-file collisions; remove any existing regular file before copying
+            // fresh bytes from the CAS.
             match fs::symlink_metadata(&target) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() {
@@ -819,31 +809,14 @@ impl LocalDatasetCas {
                     return Err(format!("stat {}: {e}", target.display()));
                 }
             }
-            match mode {
-                MaterializeMode::Link => match fs::hard_link(&blob_path, &target) {
-                    Ok(()) => summary.hardlinked += 1,
-                    Err(_) => {
-                        fs::copy(&blob_path, &target).map_err(|e| {
-                            format!(
-                                "copy CAS blob {} -> {}: {e}",
-                                blob_path.display(),
-                                target.display()
-                            )
-                        })?;
-                        summary.copied += 1;
-                    }
-                },
-                MaterializeMode::Copy => {
-                    fs::copy(&blob_path, &target).map_err(|e| {
-                        format!(
-                            "copy CAS blob {} -> {}: {e}",
-                            blob_path.display(),
-                            target.display()
-                        )
-                    })?;
-                    summary.copied += 1;
-                }
-            }
+            fs::copy(&blob_path, &target).map_err(|e| {
+                format!(
+                    "copy CAS blob {} -> {}: {e}",
+                    blob_path.display(),
+                    target.display()
+                )
+            })?;
+            summary.copied += 1;
             summary.files_written += 1;
             summary.total_bytes += entry.length.max(0) as u64;
         }
@@ -857,7 +830,6 @@ impl LocalDatasetCas {
 #[derive(Debug, Clone)]
 pub struct PullOptions {
     pub paths: Vec<String>,
-    pub mode: MaterializeMode,
     pub concurrency: usize,
 }
 
@@ -865,7 +837,6 @@ impl Default for PullOptions {
     fn default() -> Self {
         Self {
             paths: Vec::new(),
-            mode: MaterializeMode::Link,
             concurrency: DEFAULT_CONCURRENCY,
         }
     }
@@ -885,7 +856,6 @@ pub struct PullResult {
     pub downloaded_objects: usize,
     pub downloaded_bytes: u64,
     pub cached_objects: usize,
-    pub hardlinked: usize,
     pub copied: usize,
 }
 
@@ -983,7 +953,7 @@ pub async fn pull_dataset(
     };
 
     let mat = cas
-        .materialize_tree(&tree, &target_dir, &opts.paths, opts.mode)
+        .materialize_tree(&tree, &target_dir, &opts.paths)
         .map_err(Error::Answer)?;
 
     // Total unique objects in selection (files + tree) minus freshly downloaded objects.
@@ -1001,7 +971,6 @@ pub async fn pull_dataset(
         downloaded_objects,
         downloaded_bytes,
         cached_objects,
-        hardlinked: mat.hardlinked,
         copied: mat.copied,
     })
 }
@@ -1946,8 +1915,7 @@ mod tests {
         assert_eq!(pulled.total_files, 4);
         // 3 unique file blobs + 1 tree blob downloaded across paginated grant pages.
         assert_eq!(pulled.downloaded_objects, 4);
-        assert_eq!(pulled.hardlinked, 4);
-        assert_eq!(pulled.copied, 0);
+        assert_eq!(pulled.copied, 4);
         assert_eq!(
             fs::read(out_dir.path().join("manifest.json")).unwrap(),
             br#"{"suite":"demo"}"#
@@ -1961,7 +1929,24 @@ mod tests {
             b"PNG-BYTES-02"
         );
 
-        // 4. Repeat pull into a new output directory -> 100% cache hit (0 objects downloaded)!
+        // cl-1366: Editing a pulled file in place must NEVER mutate the shared CAS blob or corrupt
+        // later pulls. Verify both independent inode (on Unix) and uncorrupted repeat pull bytes.
+        let pulled_file = out_dir.path().join("images/ref/01.png");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let blob_sha = hex::encode(Sha256::digest(b"PNG-BYTES-01"));
+            let blob_path = cas.blob_path(&blob_sha).unwrap();
+            assert_ne!(
+                fs::metadata(&pulled_file).unwrap().ino(),
+                fs::metadata(&blob_path).unwrap().ino(),
+                "pulled dataset file must not hard-link the CAS blob"
+            );
+        }
+        fs::write(&pulled_file, b"USER-CORRUPTED-EDIT").unwrap();
+
+        // 4. Repeat pull into a new output directory -> 100% cache hit (0 objects downloaded)
+        // and still gets the original published bytes!
         let out_dir2 = tempfile::tempdir().unwrap();
         let pulled_repeat = pull_dataset(
             &client,
@@ -1975,7 +1960,7 @@ mod tests {
         assert_eq!(pulled_repeat.downloaded_objects, 0);
         assert_eq!(pulled_repeat.downloaded_bytes, 0);
         assert_eq!(pulled_repeat.cached_objects, 4);
-        assert_eq!(pulled_repeat.hardlinked, 4);
+        assert_eq!(pulled_repeat.copied, 4);
         assert_eq!(
             fs::read(out_dir2.path().join("images/ref/01.png")).unwrap(),
             b"PNG-BYTES-01"
@@ -2020,7 +2005,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), dest.path().join("images")).unwrap();
 
         let err = cas
-            .materialize_tree(&tree, dest.path(), &[], MaterializeMode::Link)
+            .materialize_tree(&tree, dest.path(), &[])
             .unwrap_err();
         assert!(
             err.contains("symlink"),

@@ -937,115 +937,11 @@ pub(crate) fn measured(ffmpeg: &Path, ffprobe: &Path, path: &Path, field: &str) 
 }
 
 /// A PNG's, GIF's, WebP's or JPEG's displayed size `(width, height)` and whether it may contain
-/// transparency (`may_have_alpha`), read directly from its header without spawning ffprobe/ffmpeg.
-/// A JPEG is oriented by its EXIF tag, matching `shape_of` and browser rendering.
+/// transparency (`may_have_alpha`), read directly from its header via `strassen_media::image::probe_file`
+/// without spawning ffprobe/ffmpeg (cl-1365).
 pub(crate) fn image_header_info(path: &Path) -> Option<(u32, u32, bool)> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut head = [0u8; 32];
-    let mut read = 0;
-    while read < head.len() {
-        match file.read(&mut head[read..]).ok()? {
-            0 => break,
-            n => read += n,
-        }
-    }
-    let head = &head[..read];
-    let u16_le = |at: usize| head.get(at..at + 2).map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])));
-    let u24_le = |at: usize| head.get(at..at + 3).map(|b| u32::from(b[0]) | u32::from(b[1]) << 8 | u32::from(b[2]) << 16);
-    let u32_be = |at: usize| head.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
-    let (width, height, may_have_alpha) = if head.starts_with(b"\x89PNG\r\n\x1a\n") && head.get(12..16) == Some(b"IHDR") {
-        let ihdr_len = u32_be(8)?;
-        if ihdr_len < 13 {
-            return None;
-        }
-        let width = u32_be(16)?;
-        let height = u32_be(20)?;
-        let color_type = *head.get(25)?;
-        let may_have_alpha = match color_type {
-            // Grayscale (0) or RGB (2): opaque unless a `tRNS` chunk precedes `IDAT`.
-            0 | 2 => png_has_trns(&mut file, 8 + 12 + u64::from(ihdr_len)),
-            // Indexed (3), Gray+Alpha (4), RGBA (6), or unknown: conservatively allow alpha.
-            _ => true,
-        };
-        (width, height, may_have_alpha)
-    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
-        (u16_le(6)?, u16_le(8)?, true)
-    } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
-        match head.get(12..16)? {
-            b"VP8 " if head.get(23..26) == Some(&[0x9d, 0x01, 0x2a]) => (u16_le(26)? & 0x3fff, u16_le(28)? & 0x3fff, false),
-            b"VP8L" if head.get(20) == Some(&0x2f) => {
-                let bits = u32::from_le_bytes(head.get(21..25)?.try_into().ok()?);
-                ((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1, ((bits >> 28) & 1) != 0)
-            }
-            b"VP8X" => {
-                let flags = *head.get(20)?;
-                (u24_le(24)? + 1, u24_le(27)? + 1, (flags & 0x10) != 0)
-            }
-            _ => return None,
-        }
-    } else if head.starts_with(&[0xff, 0xd8]) {
-        // Segment by segment to the frame's header: an EXIF or ICC profile before it can be any size.
-        file.seek(SeekFrom::Start(2)).ok()?;
-        let mut marker = [0u8; 4];
-        loop {
-            file.read_exact(&mut marker[..2]).ok()?;
-            if marker[0] != 0xff {
-                return None;
-            }
-            match marker[1] {
-                0xff => {
-                    file.seek(SeekFrom::Current(-1)).ok()?;
-                    continue;
-                }
-                0x01 | 0xd0..=0xd7 => continue,
-                0xd9 | 0xda => return None,
-                _ => {}
-            }
-            file.read_exact(&mut marker[2..]).ok()?;
-            let length = i64::from(u16::from_be_bytes([marker[2], marker[3]]));
-            if length < 2 {
-                return None;
-            }
-            if (0xc0..=0xcf).contains(&marker[1]) && ![0xc4, 0xc8, 0xcc].contains(&marker[1]) {
-                let mut frame = [0u8; 5];
-                file.read_exact(&mut frame).ok()?;
-                let (height, width) = (u32::from(u16::from_be_bytes([frame[1], frame[2]])), u32::from(u16::from_be_bytes([frame[3], frame[4]])));
-                let (width, height) = if orientation(path) >= 5 { (height, width) } else { (width, height) };
-                break (width, height, false);
-            }
-            file.seek(SeekFrom::Current(length - 2)).ok()?;
-        }
-    } else {
-        return None;
-    };
-    (width > 0 && height > 0).then_some((width, height, may_have_alpha))
-}
-
-/// Scans PNG chunks starting at `offset` (right after `IHDR`) for a `tRNS` chunk before `IDAT`.
-/// Returns `true` conservatively if the stream ends early or exceeds the chunk budget.
-fn png_has_trns(file: &mut std::fs::File, offset: u64) -> bool {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    if file.seek(SeekFrom::Start(offset)).is_err() {
-        return true;
-    }
-    let mut header = [0u8; 8];
-    for _ in 0..256 {
-        if file.read_exact(&mut header).is_err() {
-            return true;
-        }
-        let chunk_len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-        match &header[4..8] {
-            b"tRNS" => return true,
-            b"IDAT" | b"IEND" => return false,
-            _ => {
-                if file.seek(SeekFrom::Current(i64::from(chunk_len) + 4)).is_err() {
-                    return true;
-                }
-            }
-        }
-    }
-    true
+    let header = strassen_media::image::probe_file(path)?;
+    Some((header.width, header.height, header.alpha))
 }
 
 /// A PNG's, GIF's, WebP's or JPEG's size as it's drawn, read from its header: what ffprobe measures of it, a JPEG turned by its EXIF as
@@ -1056,60 +952,9 @@ pub(crate) fn shape_of(path: &Path) -> Option<(u64, u64)> {
     Some((u64::from(width), u64::from(height)))
 }
 
-/// A JPEG's EXIF orientation, 1 to 8, which every browser draws it by: 1 for one that says none, or anything else. FFmpeg draws and
-/// measures a picture as it's stored.
+/// A JPEG's EXIF orientation, 1 to 8, which every browser draws it by: 1 for one that says none, or anything else.
 pub(crate) fn orientation(path: &Path) -> u8 {
-    use std::io::Read as _;
-    let mut head = Vec::with_capacity(256 * 1024);
-    let read = std::fs::File::open(path).and_then(|file| file.take(256 * 1024).read_to_end(&mut head));
-    if read.is_err() { 1 } else { orientation_in(&head) }
-}
-
-fn orientation_in(bytes: &[u8]) -> u8 {
-    let u16_at = |at: usize, little: bool| bytes.get(at..at + 2).map(|b| if little { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) });
-    if bytes.get(..2) != Some(&[0xff, 0xd8][..]) {
-        return 1;
-    }
-    let mut at = 2;
-    while at + 4 <= bytes.len() {
-        if bytes[at] != 0xff {
-            return 1;
-        }
-        let marker = bytes[at + 1];
-        if marker == 0xff {
-            at += 1;
-            continue;
-        }
-        if marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
-            at += 2;
-            continue;
-        }
-        // The frame or its scan, with no EXIF before it.
-        if marker == 0xda || ((0xc0..=0xcf).contains(&marker) && ![0xc4, 0xc8, 0xcc].contains(&marker)) {
-            return 1;
-        }
-        let Some(length) = u16_at(at + 2, false).map(usize::from) else { return 1 };
-        if marker == 0xe1 && bytes.get(at + 4..at + 10) == Some(&b"Exif\0\0"[..]) {
-            let tiff = at + 10;
-            let end = (at + 2 + length).min(bytes.len());
-            let little = match bytes.get(tiff..tiff + 2) {
-                Some(b"II") => true,
-                Some(b"MM") => false,
-                _ => return 1,
-            };
-            let Some(ifd) = bytes.get(tiff + 4..tiff + 8).map(|b| if little { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) }) else { return 1 };
-            let ifd = tiff + ifd as usize;
-            let Some(entries) = u16_at(ifd, little).filter(|_| ifd + 2 <= end) else { return 1 };
-            for entry in (0..usize::from(entries)).map(|i| ifd + 2 + i * 12).take_while(|entry| entry + 12 <= end) {
-                if u16_at(entry, little) == Some(0x0112) {
-                    return u16_at(entry + 8, little).and_then(|turn| u8::try_from(turn).ok()).filter(|turn| (1..=8).contains(turn)).unwrap_or(1);
-                }
-            }
-            return 1;
-        }
-        at += 2 + length;
-    }
-    1
+    strassen_media::image::probe_jpeg_orientation_file(path)
 }
 
 /// How many frames the video at `path` holds, when ffprobe reads it.

@@ -17,6 +17,7 @@ bytes.workspace = true
 platform = { workspace = true, features = ["fetch", "allocator", "sqlite"] }
 api = { workspace = true, features = ["hub", "tools", "update"] }
 needs.workspace = true
+strassen-media.workspace = true
 ed25519-dalek = { workspace = true, features = ["pem", "pkcs8"] }
 futures-util = { workspace = true, features = ["alloc"] }
 getrandom.workspace = true

@@ -25,8 +25,18 @@ pub const HOME_ENV: &str = "COZY_HOME";
 /// Environment variable providing a default worker container image override for rentals when
 /// `--image` / `NewMachine::Rent::image` is omitted.
 pub const ENV_RENTAL_IMAGE: &str = "COZY_RENTAL_IMAGE";
-/// Environment variable overriding the default VLM model/checkpoint name.
-pub const ENV_VLM_MODEL: &str = "COZY_VLM_MODEL";
+/// Retired VLM endpoint/model environment variables (cl-1378).
+///
+/// Setting any of these variables is explicitly refused (`config_retired`) rather than silently
+/// ignored so a shell variable can never silently redirect an encrypted project's prompts or
+/// images to another host.
+pub const RETIRED_VLM_ENVS: [&str; 5] = [
+    "COZY_VLM_BASE_URL",
+    "COZY_VLM_API_KEY",
+    "COZY_VLM_MODEL",
+    "COZY_LLAMA_URL",
+    "COZY_LLAMA_API_KEY",
+];
 
 /// Every environment variable the load reads, with its key: credentials for model sources, by the
 /// names their own tools use; the Hub (dev and CI point one command elsewhere with it) and the
@@ -618,6 +628,7 @@ pub fn load() -> Result<Loaded, Error> {
 
 /// The load over a given environment and user home (what tests drive).
 pub(crate) fn load_from(environment: &BTreeMap<String, String>, user_home: PathBuf) -> Result<Loaded, Error> {
+    check_retired_vlm_env_in(environment)?;
     let home = environment
         .get(HOME_ENV)
         .filter(|value| !value.is_empty())
@@ -716,9 +727,35 @@ pub fn rental_image() -> Option<String> {
     env_non_empty(ENV_RENTAL_IMAGE)
 }
 
-/// Optional VLM model/checkpoint override from [`ENV_VLM_MODEL`].
-pub fn vlm_model() -> Option<String> {
-    env_non_empty(ENV_VLM_MODEL)
+fn retired_vlm_env_error(var: &str) -> Error {
+    Error::new(
+        Kind::Usage,
+        "config_retired",
+        format!(
+            "{var}: retired environment variable refused; VLM requests route only through ready Cozy GPU machines so shell variables cannot redirect encrypted project prompts"
+        ),
+    )
+    .remedy(format!("unset {var}"))
+}
+
+fn check_retired_vlm_env_in(environment: &BTreeMap<String, String>) -> Result<(), Error> {
+    for var in RETIRED_VLM_ENVS {
+        if environment.get(var).is_some_and(|v| !v.trim().is_empty()) {
+            return Err(retired_vlm_env_error(var));
+        }
+    }
+    Ok(())
+}
+
+/// Fails loudly (`config_retired`) if any retired VLM endpoint/model environment variable is set
+/// in the current process environment (cl-1378).
+pub fn check_retired_vlm_env() -> Result<(), Error> {
+    for var in RETIRED_VLM_ENVS {
+        if env_non_empty(var).is_some() {
+            return Err(retired_vlm_env_error(var));
+        }
+    }
+    Ok(())
 }
 
 fn invalid(file: &str, key: &str, detail: &str) -> Error {
@@ -876,6 +913,26 @@ mod tests {
         assert_eq!(err.code, "config_retired");
         assert!(err.message.contains("calcifer.packages"), "unexpected message: {}", err.message);
         assert!(err.remedy.as_deref().is_some_and(|r| r.contains("[calcifer]")));
+    }
+
+    #[test]
+    fn retired_vlm_env_vars_fail_loudly() {
+        let dir = tempfile::tempdir().unwrap();
+        for var in RETIRED_VLM_ENVS {
+            let mut env = BTreeMap::new();
+            env.insert(HOME_ENV.into(), dir.path().display().to_string());
+            env.insert(var.into(), "http://127.0.0.1:9999/v1".into());
+            let err = load_from(&env, dir.path().to_path_buf()).unwrap_err();
+            assert_eq!(err.kind, Kind::Usage, "var={var}");
+            assert_eq!(err.code, "config_retired", "var={var}");
+            assert!(err.message.contains(var), "var={var} message={}", err.message);
+            assert!(err.remedy.as_deref().is_some_and(|r| r.contains(var)), "var={var}");
+        }
+        // Empty / whitespace values are treated as unset.
+        let mut blank_env = BTreeMap::new();
+        blank_env.insert(HOME_ENV.into(), dir.path().display().to_string());
+        blank_env.insert("COZY_VLM_BASE_URL".into(), "   ".into());
+        assert!(load_from(&blank_env, dir.path().to_path_buf()).is_ok());
     }
 
     #[test]

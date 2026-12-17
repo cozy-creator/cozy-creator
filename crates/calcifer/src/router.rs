@@ -1451,7 +1451,6 @@ pub(crate) fn validate_and_finalize_plan(
 
 fn router_model_name(backend: &VlmBackend) -> Option<String> {
     match backend {
-        VlmBackend::OpenAi { model, .. } => Some(model.clone()),
         VlmBackend::CalciferRun { checkpoint, .. } => Some(checkpoint.clone()),
     }
 }

@@ -52,6 +52,22 @@ pub(crate) struct Package {
     /// Set strictly when resolved via built-in Strassen fallback (no Hub package exists yet).
     pub builtin_card: Option<&'static api::builtins::BuiltinPackage>,
     document: Value,
+    admitted: Arc<::needs::Admitted>,
+}
+
+fn admit_document(package: &str, release: &str, document: &Value) -> Arc<::needs::Admitted> {
+    let admitted = ::needs::Admitted::of(document);
+    for fault in admitted.faults() {
+        tracing::warn!(
+            package,
+            release,
+            function = %fault.function,
+            slot = %fault.slot,
+            reason = %fault.reason,
+            "package rule fault at admission; treating slot as unruled"
+        );
+    }
+    Arc::new(admitted)
 }
 
 impl Package {
@@ -65,14 +81,20 @@ impl Package {
         builtin_card: Option<&'static api::builtins::BuiltinPackage>,
     ) -> Self {
         let document = card.interface_document().clone();
+        let admitted = admit_document(&package, &card.release, &document);
         let (digest, summary) = (card.digest().unwrap_or_default().to_owned(), card.summary().to_owned());
         let builtin_override = crate::runs::builtin_override_for(&package, &card.release, explicit_release, is_wasm);
-        Self { name: package, release: card.release.clone(), local: None, manifest: String::new(), moved: None, named: function, digest, summary, builtin_override, builtin_card, document }
+        Self { name: package, release: card.release.clone(), local: None, manifest: String::new(), moved: None, named: function, digest, summary, builtin_override, builtin_card, document, admitted }
     }
 
     /// Its interface, as its card or its source says.
     pub(crate) fn document(&self) -> &Value {
         &self.document
+    }
+
+    /// Its admitted, pre-compiled `needs` and `estimate` rules (cl-1364).
+    pub(crate) fn admitted(&self) -> &Arc<::needs::Admitted> {
+        &self.admitted
     }
 
     /// It in words, as what's said of it names it: MiniMax H3 (`tool::title`).
@@ -346,9 +368,10 @@ impl Host {
                 let said = format!("{with} isn't installed on {on:?} yet, so its first render installs it.");
                 return Err(Error::new(Kind::Unavailable, "renderer_not_described", said));
             };
-            let release = prepared.source.manifest.trim_start_matches("sha256:").chars().take(12).collect();
+            let release: String = prepared.source.manifest.trim_start_matches("sha256:").chars().take(12).collect();
             let summary = String::new();
-            return Ok(Package { name: prepared.package, release, local: Some(path), manifest: prepared.source.manifest, moved: None, named, digest: String::new(), summary, builtin_override: None, builtin_card: None, document });
+            let admitted = admit_document(&prepared.package, &release, &document);
+            return Ok(Package { name: prepared.package, release, local: Some(path), manifest: prepared.source.manifest, moved: None, named, digest: String::new(), summary, builtin_override: None, builtin_card: None, document, admitted });
         }
         let first = on.first().cloned().unwrap_or_else(|| On::Machine("local".into()));
         self.published(hub, with, Some(&first)).await
@@ -370,10 +393,11 @@ impl Host {
             let read = local_code::foreseen(&self.api, &code, &first, hub).await?;
             // Its estimate names it by its manifest (`Package::estimated`): without it, no machine quotes it.
             let manifest = read.source.manifest;
-            let release = manifest.trim_start_matches("sha256:").chars().take(12).collect();
+            let release: String = manifest.trim_start_matches("sha256:").chars().take(12).collect();
             let summary = String::new();
             let document = read.interface.unwrap_or_default();
-            Ok(Package { name: read.package, release, local: Some(path), manifest, moved: None, named, digest: String::new(), summary, builtin_override: None, builtin_card: None, document })
+            let admitted = admit_document(&read.package, &release, &document);
+            Ok(Package { name: read.package, release, local: Some(path), manifest, moved: None, named, digest: String::new(), summary, builtin_override: None, builtin_card: None, document, admitted })
         }).await
     }
 
@@ -395,7 +419,8 @@ impl Host {
     pub(crate) async fn described(&self, with: &str, folder: &Path) -> Result<Package, Error> {
         let hub = self.api.machines.hubs.default_origin();
         let found = crate::runs::target::describe(&self.api, &hub, with, None, Some(folder), &crate::runs::default_on(&self.api)).await?;
-        Ok(Package { name: found.package, release: found.release, local: None, manifest: String::new(), moved: None, named: found.function, digest: String::new(), summary: found.summary, builtin_override: None, builtin_card: None, document: found.interface })
+        let admitted = admit_document(&found.package, &found.release, &found.interface);
+        Ok(Package { name: found.package, release: found.release, local: None, manifest: String::new(), moved: None, named: found.function, digest: String::new(), summary: found.summary, builtin_override: None, builtin_card: None, document: found.interface, admitted })
     }
 
     /// A published package, by `[org/]package[@release]`, for a call `on` the machine it goes to, which moves to a Runtime that runs it

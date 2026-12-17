@@ -622,7 +622,16 @@ async fn item(api: &Arc<Api>, host: &Host, project: &Project, hub: &str, (name, 
     };
     let request = crate::stages::stage("bind", async { asking.request(name, &package, &renderer.function) }).await;
     // What its request is, as its machine will plan it: the fields it sends, and what its rules make of them.
-    let answers = (request.as_ref().zip(api::interface::entrypoint(package.document(), &renderer.function))).map(|(request, entry)| ::needs::answers(entry, request));
+    // Evaluated off the tokio worker pool using the package's admitted rules (cl-1364).
+    let answers = match request.as_ref() {
+        Some(req) => {
+            let admitted = package.admitted().clone();
+            let function = renderer.function.clone();
+            let req = req.clone();
+            tokio::task::spawn_blocking(move || admitted.answers(&function, &req)).await.ok()
+        }
+        None => None,
+    };
     let fields: Option<Vec<&String>> = request.as_ref().and_then(Value::as_object).map(|fields| fields.keys().collect());
     // What its prompts reference, by field and kind: what an edit's rules read (a picture box's own picture is one).
     let references: Vec<String> = (request.as_ref().and_then(Value::as_object).into_iter().flatten())

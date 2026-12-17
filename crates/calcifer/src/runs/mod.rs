@@ -885,7 +885,17 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     // Placed by its machines' quotes, the payload bound: a published release among several, and every machine when asked for them.
     let input: Option<serde_json::Value> = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
     // Its size and cost as its function's estimate reads the payload (cl-1286): its own variables, else the guess.
-    let cost = input.as_ref().map(|input| std::sync::Arc::new(::needs::Cost::declared(&callable.request, &callable.estimate, input)));
+    let cost = match input.as_ref() {
+        Some(inp) => {
+            let req_schema = callable.request.clone();
+            let estimate = callable.estimate.clone();
+            let inp = inp.clone();
+            tokio::task::spawn_blocking(move || std::sync::Arc::new(::needs::Cost::declared(&req_schema, &estimate, &inp)))
+                .await
+                .ok()
+        }
+        None => None,
+    };
     let size = cost.as_ref().map(|cost| cost.size.clone()).unwrap_or_default();
     // Existing machines always schedule multi-GPU width automatically (`0`); `ask.gpus` only
     // selects the rental size when provisioning with `--on new[:sku]`.

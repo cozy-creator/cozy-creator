@@ -722,6 +722,141 @@ fn create_new_file_no_follow(path: &Path) -> Result<File> {
     Ok(opts.open(path)?)
 }
 
+/// Allowlisted `ffmpeg`/`ffprobe` demuxers for untrusted media files (cl-1365).
+///
+/// Excludes `image2` (sequence glob expansion), `concat`, `hls`, and playlist demuxers so a
+/// crafted file can never instruct ffmpeg/ffprobe to open neighboring files or remote URLs.
+#[cfg(feature = "ffmpeg")]
+pub const FFMPEG_DEMUXERS: &str = "mov,matroska,avi,asf,mpeg,mpegts,flv,png_pipe,apng,jpeg_pipe,webp_pipe,gif,bmp_pipe,tiff_pipe,jpegxl_pipe,jpegxl_anim,psd_pipe,ico,mp3,ogg,flac,wav,aac,aiff,amr,ape,dsf";
+
+/// Single-file picture demuxer selected from the first 12 bytes of `path` (or glob-safe extension
+/// fallback when the path contains `*`, `?`, or `{`).
+#[cfg(feature = "ffmpeg")]
+pub fn ffmpeg_picture_demuxer(path: &Path) -> Option<&'static str> {
+    let mut head = [0u8; 12];
+    let read = File::open(path)
+        .and_then(|mut file| file.read(&mut head))
+        .unwrap_or(0);
+    let by_content = match &head[..read] {
+        [0xFF, 0xD8, 0xFF, ..] => Some("jpeg_pipe"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P'] => Some("webp_pipe"),
+        [b'G', b'I', b'F', b'8', ..] => Some("gif"),
+        [b'B', b'M', _, _, _, _, 0, 0, 0, 0, ..] => Some("bmp_pipe"),
+        [b'I', b'I', 0x2A, 0, ..] | [b'M', b'M', 0, 0x2A, ..] => Some("tiff_pipe"),
+        [b'8', b'B', b'P', b'S', ..] => Some("psd_pipe"),
+        _ => None,
+    };
+    if by_content.is_some() || !path.to_string_lossy().contains(['*', '?', '{']) {
+        return by_content;
+    }
+    path.extension()
+        .and_then(OsStr::to_str)
+        .and_then(|extension| match extension.to_ascii_lowercase().as_str() {
+            "png" => Some("png_pipe"),
+            "apng" => Some("apng"),
+            "jxl" => Some("jpegxl_pipe"),
+            "ico" => Some("ico"),
+            _ => None,
+        })
+}
+
+/// Shared hardened `ffmpeg`/`ffprobe` input arguments (cl-1365): enforces `-max_pixels` at
+/// [`crate::image::MAX_IMAGE_PIXELS`], restricts protocols to `file` (or `file,pipe`), restricts
+/// demuxers to [`FFMPEG_DEMUXERS`], pins single-file picture demuxers, and appends `-i <path>`.
+#[cfg(feature = "ffmpeg")]
+pub fn ffmpeg_input_args(
+    path: &Path,
+    allow_pipe: bool,
+    use_file_prefix: bool,
+) -> Result<Vec<OsString>> {
+    validate_local_path_no_nul(path)?;
+    let whitelist = if allow_pipe { "file,pipe" } else { "file" };
+    let mut args: Vec<OsString> = vec![
+        OsString::from("-max_pixels"),
+        OsString::from(crate::image::MAX_IMAGE_PIXELS.to_string()),
+        OsString::from("-protocol_whitelist"),
+        OsString::from(whitelist),
+        OsString::from("-format_whitelist"),
+        OsString::from(FFMPEG_DEMUXERS),
+    ];
+    if let Some(demuxer) = ffmpeg_picture_demuxer(path) {
+        args.push(OsString::from("-f"));
+        args.push(OsString::from(demuxer));
+    }
+    args.push(OsString::from("-i"));
+    if use_file_prefix {
+        args.push(ffmpeg_file_arg(path)?);
+    } else {
+        args.push(path.as_os_str().to_os_string());
+    }
+    Ok(args)
+}
+
+/// Spawn `cmd`, read at most `max_stdout_bytes` from stdout (never unbounded `.output()`), drain
+/// stderr concurrently with a tail cap, and verify exit status.
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn run_ffmpeg_stdout_bounded(
+    mut cmd: Command,
+    max_stdout_bytes: u64,
+    context: &str,
+) -> Result<Vec<u8>> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| MediaError::Runtime(format!("failed to invoke {context}: {e}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| MediaError::Runtime(format!("{context} missing piped stdout")))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| MediaError::Runtime(format!("{context} missing piped stderr")))?;
+    let stderr_handle = spawn_stderr_drain(stderr);
+
+    let mut out = Vec::new();
+    let limit = max_stdout_bytes.saturating_add(1);
+    let read_res = stdout.take(limit).read_to_end(&mut out);
+    if (out.len() as u64) > max_stdout_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr_handle.join();
+        return Err(MediaError::Geometry(format!(
+            "image_too_large: {context} output exceeded bounded limit of {max_stdout_bytes} bytes"
+        )));
+    }
+    if let Err(e) = read_res {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr_handle.join();
+        return Err(MediaError::Runtime(format!(
+            "failed reading {context} stdout: {e}"
+        )));
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| MediaError::Runtime(format!("failed waiting on {context}: {e}")))?;
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        if stderr_text.contains("exceeds specified max pixel count") {
+            return Err(MediaError::Geometry(format!(
+                "image_too_large: {context} refused input over {} MP: {}",
+                crate::image::MAX_IMAGE_PIXELS / 1_000_000,
+                stderr_text.trim()
+            )));
+        }
+        return Err(MediaError::Runtime(format!(
+            "{context} failed ({status}): {}",
+            stderr_text.trim()
+        )));
+    }
+    Ok(out)
+}
+
 /// Format a local filesystem path as an explicit `file:<path>` `OsString` argument for
 /// `ffmpeg`/`ffprobe` (paired with `-protocol_whitelist file[,pipe]`).
 #[cfg(feature = "ffmpeg")]
@@ -1767,20 +1902,18 @@ impl Mp4Reader {
                 data: Vec::new(),
             });
         }
-        let frame_bytes = (probe.width as usize)
-            .checked_mul(probe.height as usize)
-            .and_then(|px| px.checked_mul(3))
+        let pixel_count = crate::image::check_pixel_limit(
+            probe.width,
+            probe.height,
+            &path.display().to_string(),
+        )?;
+        let frame_bytes = pixel_count
+            .checked_mul(3)
             .ok_or_else(|| MediaError::Geometry("decoded RGB8 frame size overflow".into()))?;
-        let file_arg = ffmpeg_file_arg(path)?;
+        let input_args = ffmpeg_input_args(path, true, true)?;
         let mut cmd = Command::new("ffmpeg");
-        cmd.args([
-            "-loglevel",
-            "error",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-i",
-        ])
-        .arg(&file_arg);
+        cmd.args(["-loglevel", "error", "-nostdin"])
+            .args(&input_args);
         if start_frame > 0 {
             let end_expr = match max_frames {
                 Some(n) => {
@@ -1800,23 +1933,14 @@ impl Mp4Reader {
         } else if let Some(n) = max_frames {
             cmd.args(["-frames:v", &n.to_string()]);
         }
-        cmd.args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
 
-        let out = cmd
-            .output()
-            .map_err(|e| MediaError::Runtime(format!("failed to invoke ffmpeg decode: {e}")))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(MediaError::Runtime(format!(
-                "ffmpeg video decode failed ({}): {}",
-                out.status,
-                stderr.trim()
-            )));
-        }
-        let data = out.stdout;
+        // Bound stdout to the frames requested (or probed frame count when max_frames is None).
+        let expected_frames = max_frames
+            .or_else(|| probe.frame_count.filter(|&n| n > 0).map(|n| n as usize))
+            .unwrap_or(10_000);
+        let max_stdout = (frame_bytes as u64).saturating_mul(expected_frames.max(1) as u64);
+        let data = run_ffmpeg_stdout_bounded(cmd, max_stdout, "ffmpeg video decode")?;
         if frame_bytes == 0 || !data.len().is_multiple_of(frame_bytes) {
             return Err(MediaError::Runtime(format!(
                 "decoded RGB8 byte len {} is not a multiple of frame_bytes {frame_bytes}",

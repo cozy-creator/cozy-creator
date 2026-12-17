@@ -800,7 +800,7 @@ pub(super) async fn caption_asset(
     let asset_type = doc.assets[i].asset_type.clone();
     let prefer_cleaned = asset_type.as_deref() != Some("environment");
 
-    let (sha, image_path) = asset_image_file(
+    let (sha, _image_path) = asset_image_file(
         &project.folder,
         &doc,
         &lock,
@@ -817,36 +817,7 @@ pub(super) async fn caption_asset(
         ))
     })?;
 
-    let image = if matches!(backend, VlmBackend::CalciferRun { .. }) {
-        VlmImage::from_sha256(sha)
-    } else {
-        let bytes = tokio::task::spawn_blocking(move || std::fs::read(&image_path))
-            .await
-            .map_err(|e| {
-                Refusal(Error::new(
-                    Kind::Internal,
-                    "caption_read_task",
-                    e.to_string(),
-                ))
-            })?
-            .map_err(|e| {
-                Refusal(Error::new(
-                    Kind::Unavailable,
-                    "caption_image_unreadable",
-                    format!("Cozy couldn't read {canonical_name}'s image file: {e}"),
-                ))
-            })?;
-        if bytes.is_empty() || (bytes.len() as u64) > MAX_VLM_IMAGE_BYTES {
-            return Err(Refusal(Error::new(
-                Kind::Validation,
-                "caption_image_invalid",
-                format!(
-                    "{canonical_name}'s image file is empty or exceeds the {MAX_VLM_IMAGE_BYTES}-byte VLM limit."
-                ),
-            )));
-        }
-        VlmImage::from_bytes(&bytes, Some(sha))
-    };
+    let image = VlmImage::from_sha256(sha);
 
     let (system, user) = rewrite::caption_prompts(&canonical_name, asset_type.as_deref());
     let chat_req = ChatRequest {
@@ -896,35 +867,15 @@ pub(super) async fn caption_asset(
     Ok(Json(payload))
 }
 
-/// Loads bounded multimodal [`VlmImage`] thumbnails for `image_targets` (using digest-only
-/// references for `VlmBackend::CalciferRun` and bounded disk reads for `VlmBackend::OpenAi`).
+/// Builds digest-only [`VlmImage`] references for `image_targets`.
 pub(super) async fn load_vlm_images(
-    backend: &VlmBackend,
+    _backend: &VlmBackend,
     image_targets: Vec<(String, PathBuf)>,
 ) -> Result<Vec<VlmImage>, Error> {
-    if image_targets.is_empty() {
-        return Ok(Vec::new());
-    }
-    if matches!(backend, VlmBackend::CalciferRun { .. }) {
-        return Ok(image_targets
-            .into_iter()
-            .map(|(sha, _)| VlmImage::from_sha256(sha))
-            .collect());
-    }
-    tokio::task::spawn_blocking(move || {
-        let mut loaded = Vec::with_capacity(image_targets.len());
-        for (sha, path) in image_targets {
-            if let Ok(bytes) = std::fs::read(&path)
-                && !bytes.is_empty()
-                && (bytes.len() as u64) <= MAX_VLM_IMAGE_BYTES
-            {
-                loaded.push(VlmImage::from_bytes(&bytes, Some(sha)));
-            }
-        }
-        loaded
-    })
-    .await
-    .map_err(|e| Error::new(Kind::Internal, "vlm_image_read", e.to_string()))
+    Ok(image_targets
+        .into_iter()
+        .map(|(sha, _)| VlmImage::from_sha256(sha))
+        .collect())
 }
 
 /// Persists a compiled `{ prompt, negative_prompt }` into the node's per-model Automerge CRDT

@@ -9,11 +9,11 @@ use std::sync::Arc;
 use api::error::{Error, Kind};
 use api::hub::datasets::{
     DEFAULT_CONCURRENCY, DatasetRef, DatasetSource, DatasetTarget, DatasetTree, DatasetTreeFile,
-    DatasetUpdate, LocalDatasetCas, MaterializeMode, PullOptions, PushOptions, guess_media_type,
+    DatasetUpdate, LocalDatasetCas, PullOptions, PushOptions, guess_media_type,
     normalize_sha256, parse_org_name, pull_dataset, push_directory, validate_dataset_path,
 };
 use api::hub::{Client as HubClient, Credential};
-use clap::{Subcommand, ValueEnum};
+use clap::Subcommand;
 use serde_json::json;
 use tokio::sync::{Mutex, Semaphore};
 
@@ -129,21 +129,6 @@ struct CloneArgs {
     concurrency: usize,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum PullMode {
-    Link,
-    Copy,
-}
-
-impl From<PullMode> for MaterializeMode {
-    fn from(mode: PullMode) -> Self {
-        match mode {
-            PullMode::Link => MaterializeMode::Link,
-            PullMode::Copy => MaterializeMode::Copy,
-        }
-    }
-}
-
 #[derive(clap::Args, Debug)]
 struct Pull {
     /// Dataset reference (`<org>/<name>`, `<org>/<name>@<release>`, or `<org>/<name>@sha256:<hex>`).
@@ -155,9 +140,6 @@ struct Pull {
     /// Only pull files matching this exact path or directory prefix ending in `/` (e.g. `train/`). Repeat for multiple paths.
     #[arg(long = "path", value_name = "PREFIX")]
     paths: Vec<String>,
-    /// Materialization mode: `link` (hardlink from local CAS with copy fallback) or `copy`.
-    #[arg(long, value_enum, default_value_t = PullMode::Link)]
-    mode: PullMode,
     /// Maximum concurrent object downloads (1-32).
     #[arg(long, default_value_t = DEFAULT_CONCURRENCY)]
     concurrency: usize,
@@ -684,7 +666,6 @@ async fn pull(ctx: &Context, args: Pull) -> Result<ExitCode, Error> {
     let cas = LocalDatasetCas::default_cache();
     let opts = PullOptions {
         paths: args.paths,
-        mode: args.mode.into(),
         concurrency: args.concurrency.clamp(1, 32),
     };
     let result = pull_dataset(&client, &cas, &dataset_ref, args.to.as_deref(), &opts)
@@ -708,7 +689,7 @@ async fn pull(ctx: &Context, args: Pull) -> Result<ExitCode, Error> {
         .field("size", output::bytes(result.total_bytes))
         .field("downloaded", format!("{} object(s) ({})", result.downloaded_objects, output::bytes(result.downloaded_bytes)))
         .field("cached", format!("{} object(s)", result.cached_objects))
-        .field("materialized", format!("{} linked, {} copied", result.hardlinked, result.copied));
+        .field("materialized", format!("{} copied", result.copied));
     rec.print(ctx);
     Ok(ExitCode::SUCCESS)
 }

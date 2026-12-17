@@ -52,23 +52,32 @@ pub enum MediaError {
 /// Convenience result alias for `strassen-media`.
 pub type Result<T> = std::result::Result<T, MediaError>;
 
+impl MediaError {
+    /// Returns `true` when this error is a pixel-count refusal (`image_too_large`).
+    pub fn is_image_too_large(&self) -> bool {
+        matches!(self, Self::Geometry(msg) if msg.starts_with("image_too_large"))
+    }
+}
+
 pub use aspect::{
     AspectGridSpec, BINARY_MEGAPIXEL, ResolutionTier, bound_short_edge, parse_aspect_pair,
     picture_size, resolve_standard_aspect_ratio, size_at_area, size_in_range, snap_to_multiple,
 };
 pub use image::{
-    ImageOutputFormat, PixelIntegrityStats, RgbImage, RgbaImage, WEBP_VP8L_MAX_DIMENSION,
-    WebpHeader, check_finite_rgb, decode_webp_lossless_header, decode_webp_lossless_rgba,
+    ImageFormat, ImageHeader, ImageOutputFormat, MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS,
+    PixelIntegrityStats, PixelLayout, RgbImage, RgbaImage, WEBP_VP8L_MAX_DIMENSION, WebpHeader,
+    check_finite_rgb, check_pixel_limit, decode_webp_lossless_header, decode_webp_lossless_rgba,
     encode_image_rgb, encode_image_rgba, encode_png_rgb, encode_png_rgba, encode_png_rgba_auto,
     encode_ppm_rgb, encode_webp_rgb, encode_webp_rgba, f32_chw_to_rgb_u8, f32_chw_to_rgba_u8,
-    nchw_f32_to_rgb8, plane_extrema_u8, rgb8_to_nchw_f32, rgb8_to_nchw_imagenet,
-    rgb8_to_nchw_neg1_1, rgb8_to_rgba8, rgba8_has_transparency, rgba8_to_nchw_neg1_1,
-    rgba8_to_rgb8, try_decode_ppm_p6, write_image_rgb,
+    nchw_f32_to_rgb8, plane_extrema_u8, probe_bytes, probe_file, probe_jpeg_orientation_file,
+    rgb8_to_nchw_f32, rgb8_to_nchw_imagenet, rgb8_to_nchw_neg1_1, rgb8_to_rgba8,
+    rgba8_has_transparency, rgba8_to_nchw_neg1_1, rgba8_to_rgb8, try_decode_ppm_p6,
+    write_image_rgb,
 };
 #[cfg(feature = "ffmpeg")]
 pub use image::{
-    decode_image_file_rgb, decode_image_file_rgba, decode_image_rgb_via_ffmpeg,
-    decode_image_rgba_via_ffmpeg,
+    decode_image_file_rgb, decode_image_file_rgba, decode_image_file_with_ffmpeg,
+    decode_image_rgb_via_ffmpeg, decode_image_rgba_via_ffmpeg,
 };
 pub use mask::{
     AlphaMatte, DEFAULT_INPAINT_BOX_BLUR_PASSES, DEFAULT_INPAINT_FADE_PX, DEFAULT_INPAINT_GROW_PX,
@@ -87,9 +96,9 @@ pub use mux::{
 };
 #[cfg(feature = "ffmpeg")]
 pub use mux::{
-    DecodedAudioStereoF32, DecodedVideoRgb8, Mp4AudioConfig, Mp4Probe, Mp4Reader, Mp4StreamWriter,
-    Mp4StreamWriterConfig, Mp4WriteSummary, VideoColorRange, ffmpeg_available, ffprobe_available,
-    splice_mp4_packet_copy,
+    DecodedAudioStereoF32, DecodedVideoRgb8, FFMPEG_DEMUXERS, Mp4AudioConfig, Mp4Probe, Mp4Reader,
+    Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, VideoColorRange, ffmpeg_available,
+    ffmpeg_input_args, ffmpeg_picture_demuxer, ffprobe_available, splice_mp4_packet_copy,
 };
 pub use rational::Rational;
 pub use resize::{

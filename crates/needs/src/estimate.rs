@@ -27,7 +27,7 @@ use serde_json::{json, Map, Value};
 
 use crate::{
     compiled,
-    expr::{Context, Value as ExprValue},
+    expr::{Budget, Context, Program, Value as ExprValue},
     first_line, named, value,
 };
 
@@ -55,10 +55,6 @@ impl Declared {
         };
         let outputs = pairs(estimate).into_iter().filter(|(name, _)| OUTPUTS.contains(&name.as_str())).collect();
         Declared { size: pairs(&estimate["size"]), outputs }
-    }
-
-    fn output(&self, name: &str) -> Option<&str> {
-        self.outputs.iter().find(|(held, _)| held == name).map(|(_, expression)| expression.as_str())
     }
 }
 
@@ -114,9 +110,49 @@ pub struct Estimated {
     pub unanswered: Vec<(String, String)>,
 }
 
+/// Pre-checked, pre-compiled `estimate` programs for one admitted entrypoint (cl-1364).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct AdmittedEstimate {
+    pub(crate) declared: Declared,
+    pub(crate) size: Vec<(String, Program)>,
+    pub(crate) outputs: Vec<(String, Program)>,
+    pub(crate) faults: Vec<String>,
+}
+
+impl AdmittedEstimate {
+    pub(crate) fn compile(declared: Declared, request: &Struct) -> Self {
+        let faults = crate::declared_faults(&declared, request);
+        if !faults.is_empty() {
+            return Self {
+                declared: Declared::default(),
+                size: Vec::new(),
+                outputs: Vec::new(),
+                faults,
+            };
+        }
+        let mut size = Vec::with_capacity(declared.size.len());
+        for (name, expr) in &declared.size {
+            if let Ok(program) = compiled(expr) {
+                size.push((name.clone(), program));
+            }
+        }
+        let mut outputs = Vec::with_capacity(declared.outputs.len());
+        for (name, expr) in &declared.outputs {
+            if let Ok(program) = compiled(expr) {
+                outputs.push((name.clone(), program));
+            }
+        }
+        Self { declared, size, outputs, faults }
+    }
+
+    fn output(&self, name: &str) -> Option<&Program> {
+        self.outputs.iter().find(|(held, _)| held == name).map(|(_, program)| program)
+    }
+}
+
 /// One request as its function's estimate reads it (cl-1286): filled at its defaults, sized, and what its function declares of its
-/// cost; what it costs on a machine is `Cost::on`. Built from the interface's entry (`Cost::of`) or a parsed callable's request and
-/// `estimate` (`Cost::declared`), one path.
+/// cost; what it costs on a machine is `Cost::on`. Built from an admitted manifest (`Admitted::cost`), an interface's entry (`Cost::of`)
+/// or a parsed callable's request and `estimate` (`Cost::declared`), one path.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Cost {
     /// Its size: its function's declared variables, else `JobSize::of`'s guess.
@@ -127,7 +163,7 @@ pub struct Cost {
     /// guessed size and time). Refused where a package is read (`estimate_faults`); a run of one read before only says so.
     pub faults: Vec<String>,
     request: Value,
-    declared: Declared,
+    admitted: AdmittedEstimate,
 }
 
 impl Cost {
@@ -139,25 +175,42 @@ impl Cost {
                 let declared = Declared::parse(&entry["estimate"]);
                 let why = format!("its request can't be read: {error}");
                 let size_unanswered = declared.size.iter().map(|(name, _)| (name.clone(), why.clone())).collect();
-                Cost { size: JobSize::of(sent), size_unanswered, faults: vec![], request: sent.clone(), declared }
+                Cost {
+                    size: JobSize::of(sent),
+                    size_unanswered,
+                    faults: vec![],
+                    request: sent.clone(),
+                    admitted: AdmittedEstimate::default(),
+                }
             }
         }
     }
 
     /// The request `sent` to a function whose request is `request` and whose `estimate` is `estimate` (null: none declared).
     pub fn declared(request: &Struct, estimate: &Value, sent: &Value) -> Self {
-        let (mut declared, faults) = (Declared::parse(estimate), crate::declared_faults(&Declared::parse(estimate), request));
-        if !faults.is_empty() {
-            declared = Declared::default();
+        let admitted = AdmittedEstimate::compile(Declared::parse(estimate), request);
+        Self::from_admitted(request, &admitted, sent)
+    }
+
+    pub(crate) fn fallback(sent: &Value, size_unanswered: Vec<(String, String)>) -> Self {
+        Cost {
+            size: JobSize::of(sent),
+            size_unanswered,
+            faults: vec![],
+            request: sent.clone(),
+            admitted: AdmittedEstimate::default(),
         }
-        let request = Value::Object(crate::fields(&request.fields, sent.as_object().unwrap_or(&Map::new())));
+    }
+
+    pub(crate) fn from_admitted(request: &Struct, admitted: &AdmittedEstimate, sent: &Value) -> Self {
+        let request_val = Value::Object(crate::fields(&request.fields, sent.as_object().unwrap_or(&Map::new())));
         let (mut size, mut size_unanswered) = (JobSize::default(), vec![]);
-        if declared.size.is_empty() {
+        if admitted.size.is_empty() {
             size = JobSize::of(sent);
         }
-        let context = context(&request, None, HashMap::new());
-        for (name, expression) in &declared.size {
-            match number(expression, &context) {
+        let context = context(&request_val, None, HashMap::new());
+        for (name, program) in &admitted.size {
+            match number_program(program, &context) {
                 Ok(n) if n >= 0.0 => {
                     size.values.insert(name.clone(), n);
                 }
@@ -165,7 +218,13 @@ impl Cost {
                 Err(why) => size_unanswered.push((name.clone(), why)),
             }
         }
-        Cost { size, size_unanswered, faults, request, declared }
+        Cost {
+            size,
+            size_unanswered,
+            faults: admitted.faults.clone(),
+            request: request_val,
+            admitted: admitted.clone(),
+        }
     }
 
     /// Its formula's time on `card` at each of `sizes` but its own, once each (cl-1286): what a past run of it at that size is scaled
@@ -184,35 +243,35 @@ impl Cost {
 
     /// Its function declares its own size variables.
     pub fn sized(&self) -> bool {
-        !self.declared.size.is_empty()
+        !self.admitted.size.is_empty()
     }
 
     /// Its function declares its own time.
     pub fn timed(&self) -> bool {
-        self.declared.output("ms").is_some()
+        self.admitted.output("ms").is_some()
     }
 
     /// What it costs on `card`, its function (`[org/]package/function`, as `References` keys it) timed by its rows in `references`: its
     /// declared outputs; where it declares no `ms`, or its `ms` gives none here, the platform's default (`References::estimate`), a
     /// warm call's; and its row's peaks and first call where it declares none.
     pub fn on(&self, function: &str, card: &Card, references: &References) -> Estimated {
-        on(&self.declared, function, &self.request, &self.size, card, references)
+        on(&self.admitted, function, &self.request, &self.size, card, references)
     }
 }
 
-fn on(declared: &Declared, function: &str, request: &Value, size: &JobSize, card: &Card, references: &References) -> Estimated {
+fn on(admitted: &AdmittedEstimate, function: &str, request: &Value, size: &JobSize, card: &Card, references: &References) -> Estimated {
     let pick = |function: &str| references.estimate(function, &card.gpu, card.memory_bytes, size, card.runs(), true);
     let own = pick(function);
     let mut rows = HashMap::from([(String::new(), own)]);
     let package = function.rsplit_once('/').map_or("", |(package, _)| package);
-    for (_, expression) in &declared.outputs {
-        for other in crate::measured_names(expression).into_iter().filter(|other| !other.is_empty()) {
+    for (_, program) in &admitted.outputs {
+        for other in crate::measured_names_in_expr(program.expr()).into_iter().filter(|other| !other.is_empty()) {
             let key = format!("{package}/{other}");
             rows.entry(other).or_insert_with(|| pick(&key));
         }
     }
     // A formula's time stands on the least sure of the rows it reads: a card's own, else scaled; one that reads none, on its author.
-    let read = declared.output("ms").map(crate::measured_names).unwrap_or_default();
+    let read = admitted.output("ms").map(|program| crate::measured_names_in_expr(program.expr())).unwrap_or_default();
     // A row a formula reads with a placeholder may be absent: it then stands on the rows it does read. One read without a placeholder
     // and absent gives no time at all (below).
     let present: Vec<Basis> = read.iter().filter_map(|name| rows.get(name).copied().flatten().map(|pick| pick.basis)).collect();
@@ -222,10 +281,10 @@ fn on(declared: &Declared, function: &str, request: &Value, size: &JobSize, card
         (false, None) => Basis::None,
     };
     let context = context(request, Some((size, card)), rows.iter().map(|(name, pick)| (name.clone(), pick.as_ref().map(row))).collect());
-    let mut estimated = Estimated { basis, declared: declared.output("ms").is_some(), ..Estimated::default() };
+    let mut estimated = Estimated { basis, declared: admitted.output("ms").is_some(), ..Estimated::default() };
     for name in OUTPUTS {
-        let Some(expression) = declared.output(name) else { continue };
-        match number(expression, &context) {
+        let Some(program) = admitted.output(name) else { continue };
+        match number_program(program, &context) {
             Ok(n) if n >= 0.0 => *slot(&mut estimated, name) = Some(n),
             Ok(n) => estimated.unanswered.push((name.to_owned(), format!("it gives {n}, below 0"))),
             Err(why) => estimated.unanswered.push((name.to_owned(), why)),
@@ -293,12 +352,16 @@ fn context(request: &Value, machine: Option<(&JobSize, &Card)>, rows: HashMap<St
         context.add_var("size", value(&json!(size.values)));
         context.add_var("machine", value(&card.value()));
     }
-    context.add_fn("pow", |args| match (args.first().and_then(real), args.get(1).and_then(real)) {
-        (Some(x), Some(y)) => Ok(ExprValue::Float(x.powf(y))),
-        _ => Err("pow(x, y) takes two numbers".into()),
+    context.add_fn("pow", |args, budget: &mut Budget| {
+        budget.step(1)?;
+        match (args.first().and_then(real), args.get(1).and_then(real)) {
+            (Some(x), Some(y)) => Ok(ExprValue::Float(x.powf(y))),
+            _ => Err("pow(x, y) takes two numbers".into()),
+        }
     });
     for (name, pick) in [("min", f64::min as fn(f64, f64) -> f64), ("max", f64::max)] {
-        context.add_fn(name, move |args| {
+        context.add_fn(name, move |args, budget: &mut Budget| {
+            budget.step(args.len().max(1))?;
             let numbers: Option<Vec<f64>> = args.iter().map(real).collect();
             match numbers.and_then(|numbers| numbers.into_iter().reduce(pick)) {
                 Some(n) => Ok(ExprValue::Float(n)),
@@ -306,23 +369,43 @@ fn context(request: &Value, machine: Option<(&JobSize, &Card)>, rows: HashMap<St
             }
         });
     }
-    context.add_fn("sum", |args| {
+    context.add_fn("sum", |args, budget: &mut Budget| {
         let Some(ExprValue::List(items)) = args.first() else {
             return Err("sum(list) adds a list".into());
         };
-        items.iter().map(real).sum::<Option<f64>>().map(ExprValue::Float).ok_or_else(|| "sum(list) adds numbers".into())
+        let mut total = 0.0f64;
+        for item in items.iter() {
+            budget.step(1)?;
+            let Some(n) = real(item) else {
+                return Err("sum(list) adds numbers".into());
+            };
+            total += n;
+        }
+        Ok(ExprValue::Float(total))
     });
-    context.add_fn("words", |args| match args.first() {
-        Some(ExprValue::String(text)) => Ok(ExprValue::Float(text.split_whitespace().count() as f64)),
+    context.add_fn("words", |args, budget: &mut Budget| match args.first() {
+        Some(ExprValue::String(text)) => {
+            budget.step(1 + text.len() / 64)?;
+            let mut count = 0usize;
+            for _ in text.split_whitespace() {
+                budget.step(1)?;
+                count += 1;
+            }
+            Ok(ExprValue::Float(count as f64))
+        }
         _ => Err("words(text) counts a text's words".into()),
     });
-    context.add_fn("measured", move |args| {
+    context.add_fn("measured", move |args, budget: &mut Budget| {
+        budget.step(1)?;
         let function = match args.get(1) {
-            Some(ExprValue::String(name)) => name.clone(),
+            Some(ExprValue::String(name)) => name.as_ref().to_owned(),
             _ => String::new(),
         };
         match (rows.get(&function), args.get(2)) {
-            (Some(Some(row)), _) => Ok(value(row)),
+            (Some(Some(row)), _) => {
+                budget.alloc(256)?;
+                Ok(value(row))
+            }
             (_, Some(placeholder @ ExprValue::Map(_))) => Ok(placeholder.clone()),
             _ => Err("nothing measured relates to this machine".into()),
         }
@@ -339,9 +422,8 @@ fn real(held: &ExprValue) -> Option<f64> {
     }
 }
 
-/// `expression`'s number in `context`; why not, in words.
-fn number(expression: &str, context: &Context) -> Result<f64, String> {
-    let program = compiled(expression)?;
+/// `program`'s number in `context`; why not, in words.
+fn number_program(program: &Program, context: &Context) -> Result<f64, String> {
     match program.eval(context) {
         Ok(held) => match real(&held) {
             Some(n) if n.is_finite() => Ok(n),
