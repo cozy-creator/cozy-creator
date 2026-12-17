@@ -14,10 +14,13 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
+#[cfg(feature = "cuda")]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "cuda")]
+use std::sync::atomic::AtomicBool;
 #[cfg(feature = "cuda")]
 use std::time::Instant;
 
@@ -26,13 +29,13 @@ use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
 use strassen_media::mux::Mp4Reader;
 use strassen_media::mux::Mp4StreamWriter;
 #[cfg(feature = "cuda")]
-use minimax_h3::orbit::plan_bridged_loop;
+use minimax_h3::orbit::{compute_seam_psnr_db, plan_bridged_loop, plan_pinned_loop};
 use minimax_h3::orbit::{
     ORBIT_GENERATED_FRAMES, ORBIT_LOOP_FRAMES, ORBIT_LORA_REF, OrbitBackdrop, OrbitLoopMode,
-    OrbitOrchestrationPlan, compute_seam_psnr_db, orbit_metadata_json, orbit_mp4_config,
-    plan_orbit_turn, plan_pinned_loop,
+    OrbitOrchestrationPlan, orbit_metadata_json, orbit_mp4_config, plan_orbit_turn,
 };
 use minimax_h3::{H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, resolve_canvas_size};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use strassen::{Error, Result};
 use tensorfs::sha256::hex_digest;
@@ -41,16 +44,17 @@ use tensorfs::sha256::hex_digest;
 use crate::llm_client::{LlmClientConfig, SharedLlmClientCache};
 use crate::media_io::{ImageInputSource, StagedInputError, StagedInputs};
 use crate::minimax_h3_app::{MinimaxH3Request, resize_rgb8};
-use crate::server::{
-    send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
-};
+use crate::model_app::{AppBinding, AppOutputs, strip_unconsumed_host_fields};
+use crate::server::{validate_spool_dir_pub, write_spool_file_checked_pub};
+#[cfg(feature = "cuda")]
+use crate::server::send_progress_frame;
 
 #[cfg(feature = "cuda")]
-use crate::minimax_h3_app::{MinimaxH3Checkpoints, run_minimax_h3_gpu_pipeline_cached};
+use crate::minimax_h3_app::{
+    MinimaxH3Checkpoints, WarmMinimaxH3Runner, execute_minimax_h3_on_warm_runner,
+};
 #[cfg(feature = "cuda")]
 use crate::ulysses_runtime::UlyssesRuntime;
-#[cfg(feature = "cuda")]
-use crate::warm_cache::ConstructionWarmCache;
 
 /// Detect whether an incoming request targets the `orbit` (`orb360`) turntable orchestrator.
 pub fn is_orbit_request(application: &str, entrypoint: &str, payload: &Value) -> bool {
@@ -410,15 +414,197 @@ fn mux_silent_orbit_mp4(
     Ok(fs::read(&mp4_path)?)
 }
 
-/// Live CUDA GPU execution for `orbit` over `minimax-h3`.
+/// Strict serde wire schema for `orbit` (`#[serde(deny_unknown_fields)]`, `cr-362`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct OrbitWireRequest {
+    #[serde(default)]
+    instructions: Option<Value>,
+    #[serde(default)]
+    prompt: Option<Value>,
+    #[serde(default)]
+    subject: Option<Value>,
+    #[serde(default)]
+    image: Option<Value>,
+    #[serde(default)]
+    first_frame: Option<Value>,
+    #[serde(default)]
+    reference: Option<Value>,
+    #[serde(default)]
+    subject_mention: Option<Value>,
+    #[serde(default)]
+    subject_name: Option<Value>,
+    #[serde(default)]
+    loop_mode: Option<Value>,
+    #[serde(default)]
+    aspect_ratio: Option<Value>,
+    #[serde(default)]
+    width: Option<Value>,
+    #[serde(default)]
+    height: Option<Value>,
+    #[serde(default)]
+    seed: Option<Value>,
+    #[serde(default)]
+    turbo: Option<Value>,
+    #[serde(default)]
+    orbit: Option<Value>,
+    #[serde(default)]
+    mode: Option<Value>,
+}
+
+pub(crate) const ORBIT_FIELDS: &[&str] = &[
+    "instructions",
+    "prompt",
+    "subject",
+    "image",
+    "first_frame",
+    "reference",
+    "subject_mention",
+    "subject_name",
+    "loop_mode",
+    "aspect_ratio",
+    "width",
+    "height",
+    "seed",
+    "turbo",
+    "orbit",
+    "mode",
+];
+
+pub(crate) fn parse_orbit_wire_request(
+    payload: &Value,
+    entrypoint: &str,
+    staged_inputs: &StagedInputs,
+) -> std::result::Result<OrbitRequest, String> {
+    let normalized = if payload.is_null() {
+        json!({})
+    } else {
+        payload.clone()
+    };
+    let _wire: OrbitWireRequest = serde_json::from_value(normalized.clone())
+        .map_err(|e| format!("invalid orbit request: {e}"))?;
+    OrbitRequest::from_payload(&normalized, entrypoint, staged_inputs)
+}
+
+impl<'de> Deserialize<'de> for OrbitRequest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let normalized = if raw.is_null() { json!({}) } else { raw };
+        let sanitized = strip_unconsumed_host_fields(&normalized, &[]);
+        parse_orbit_wire_request(&sanitized, "orbit", &StagedInputs::empty())
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Locate and open the bound `matlowai/orb360` LoRA checkpoint from [`AppBinding`]
+/// (`Invoke.sources["lora"]` or `bind.active_slots()["lora"]`), explicitly refusing when unbound.
+pub(crate) fn resolve_orbit_orb360_lora_checkpoint_from_binding(
+    bind: &AppBinding<'_>,
+) -> Result<Arc<tensorfs::store::Checkpoint>> {
+    let source_slots = bind.open_invoke_source_checkpoints()?;
+    let is_orb_slot = |k: &str| {
+        matches!(
+            k.rsplit('.').next().unwrap_or(k),
+            "lora" | "orb360" | "orb360_lora"
+        )
+    };
+    source_slots
+        .iter()
+        .find(|(k, _)| is_orb_slot(k))
+        .map(|(_, ck)| Arc::clone(ck))
+        .or_else(|| {
+            bind.active_slots()
+                .find(|(k, _)| is_orb_slot(k))
+                .map(|(_, ck)| Arc::clone(ck))
+        })
+        .ok_or_else(|| {
+            Error::Config(
+                "orbit GPU execution requires a bound `matlowai/orb360` LoRA (`Invoke.sources[\"lora\"]` or `loaded.slots[\"lora\"]`); refusing to silently render a non-orbit video"
+                    .into(),
+            )
+        })
+}
+
+/// Resolve and require the `matlowai/orb360` LoRA path for live GPU orbit execution from
+/// [`AppBinding`]: extracts `Invoke.sources["lora"]` (or `bind.active_slots()["lora"]`) into
+/// `work_dir/orb360_lora.safetensors`, and explicitly refuses when unbound.
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+pub(crate) fn require_orbit_orb360_lora_path_from_binding(
+    bind: &AppBinding<'_>,
+    work_dir: &Path,
+) -> Result<PathBuf> {
+    let lora_ck = resolve_orbit_orb360_lora_checkpoint_from_binding(bind)?;
+    let bytes = extract_orb360_lora_safetensors(&lora_ck)?;
+    let out_path = work_dir.join("orb360_lora.safetensors");
+    fs::write(&out_path, &bytes).map_err(|e| {
+        Error::Io(io::Error::other(format!(
+            "failed to write extracted orb360 LoRA safetensors {}: {e}",
+            out_path.display()
+        )))
+    })?;
+    Ok(out_path)
+}
+
+/// Convert a completed [`OrbitOutput`] into unified [`AppOutputs::Video`] preserving 100% wire
+/// parity with [`write_orbit_spool_outputs`].
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn orbit_output_to_app_outputs(
+    active_variant_name: String,
+    out: OrbitOutput,
+) -> AppOutputs {
+    if out.cancelled {
+        return AppOutputs::Cancelled {
+            peak_vram_bytes: out.peak_vram_bytes,
+        };
+    }
+    let orbit_meta = orbit_metadata_json();
+    let mut video_fields = BTreeMap::new();
+    video_fields.insert("num_frames".into(), json!(out.loop_frames));
+    video_fields.insert("fps".into(), json!(24));
+    video_fields.insert("has_audio".into(), json!(false));
+    video_fields.insert("keyframe_interval".into(), json!(1));
+    video_fields.insert("seed".into(), json!(out.seed));
+    video_fields.insert("metadata".into(), orbit_meta.clone());
+
+    let mut extra_doc_fields = BTreeMap::new();
+    extra_doc_fields.insert("orbit".into(), orbit_meta["orbit"].clone());
+    extra_doc_fields.insert("backdrop".into(), json!(out.backdrop.as_str()));
+    extra_doc_fields.insert(
+        "loop_mode".into(),
+        json!(match out.loop_mode {
+            OrbitLoopMode::Pinned => "pinned",
+            OrbitLoopMode::Bridged => "bridged",
+        }),
+    );
+    extra_doc_fields.insert("seam_psnr_db".into(), json!(out.seam_psnr_db));
+    extra_doc_fields.insert("caption".into(), json!(out.caption));
+    extra_doc_fields.insert("seed".into(), json!(out.seed));
+
+    AppOutputs::Video {
+        bytes: out.mp4_bytes,
+        media_type: "video/mp4",
+        width: out.width,
+        height: out.height,
+        model_override: Some(active_variant_name),
+        video_fields,
+        sidecars: Vec::new(),
+        extra_doc_fields,
+        peak_vram_bytes: out.peak_vram_bytes,
+    }
+}
+
+/// Live CUDA GPU execution for `orbit` over an already-leased [`WarmMinimaxH3Runner`].
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_orbit_real_gpu_pipeline<W: Write + Send>(
+pub(crate) fn run_orbit_on_warm_runner<W: Write + Send + ?Sized>(
     request_id: &str,
     req: &OrbitRequest,
     checkpoints: &MinimaxH3Checkpoints,
-    warm_cache: Option<&ConstructionWarmCache>,
-    device: i32,
+    warm: &mut WarmMinimaxH3Runner,
     target_devices: &[i32],
     ulysses_runtime: Option<Arc<UlyssesRuntime>>,
     vram_budget_bytes: u64,
@@ -432,12 +618,11 @@ pub(crate) fn run_orbit_real_gpu_pipeline<W: Write + Send>(
 ) -> Result<OrbitOutput> {
     let ((sw, sh, srgb), plan) = prepare_orbit_plan(req)?;
     let h3_req = build_orbit_h3_request(req, &plan, &srgb, sw, sh)?;
-    let h3_out = run_minimax_h3_gpu_pipeline_cached(
+    let h3_out = execute_minimax_h3_on_warm_runner(
         request_id,
         &h3_req,
         checkpoints,
-        warm_cache,
-        device,
+        warm,
         target_devices,
         ulysses_runtime,
         vram_budget_bytes,

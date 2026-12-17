@@ -19,6 +19,7 @@
 //!    decode (`H3AudioVae::decode_stereo`) -> playable BT.709 H.264+AAC MP4 via `Mp4StreamWriter`
 //!    (or `splice_retake_mp4` for `retake`), plus `AVContext` v3 `.safetensors` sidecar export!
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
@@ -78,6 +79,7 @@ use minimax_h3::{
     frames_for_duration, patchify_video_latents, resolve_canvas_size, unpatchify_video_latents,
     video_latent_num_frames,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use steppe_h3_video::{
     SpatialTilingConfig as SteppeSpatialTilingConfig, SteppeH3VideoPipeline, SteppeMode,
@@ -94,7 +96,7 @@ use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 #[cfg(feature = "cuda")]
 use strassen::engine::ProcessGroup;
-use strassen::{QuantLane, SmArch};
+use strassen::{DenoiseGeometry, SmArch};
 use strassen::model::RunCallbacks;
 use crate::dispatch::ModelFamily;
 #[cfg(feature = "cuda")]
@@ -108,12 +110,20 @@ use crate::llm_client::{
     LlmVideoClip, Qwen3VlMode, SharedLlmClientCache, resolve_hidden_states_cached,
 };
 use crate::media_io::{IpcStepCallbacks, StagedInputError, StagedInputs};
+use crate::model_app::{
+    AppBinding, AppInfo, AppOutputs, AppSidecarArtifact, EntrypointSchema, LoadCtx, ModelApp,
+    PrepareMeta, RunCtx, Runner, strip_unconsumed_host_fields,
+};
+use crate::orbit_app::{
+    ORBIT_FIELDS, OrbitRequest, is_orbit_request, parse_orbit_wire_request,
+    resolve_orbit_orb360_lora_checkpoint_from_binding,
+};
+#[cfg(feature = "cuda")]
+use crate::orbit_app::{orbit_output_to_app_outputs, require_orbit_orb360_lora_path_from_binding};
 use crate::server::{send_progress_frame, send_stage_frame};
 #[cfg(feature = "cuda")]
 use crate::ulysses_runtime::{FollowerDitRunner, UlyssesRuntime};
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey, local_file_fingerprint};
-#[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
 /// Default video duration in seconds when omitted from the request payload.
 pub const H3_DEFAULT_DURATION_S: u32 = 5;
@@ -2238,7 +2248,7 @@ struct H3MultiGpuConfig<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_minimax_h3_with_components_inner<W: Write + Send>(
+fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
     request_id: &str,
     req: &MinimaxH3Request,
     pipeline: &mut MinimaxH3Pipeline,
@@ -3422,6 +3432,42 @@ pub(crate) fn minimax_h3_adapter_keys(
 ///
 /// Owner decision (2026-12-10, #4296): runtime LoRAs (`req.loras`, strengths) and PDD-8 Turbo
 /// overlay (`req.turbo`) are intentionally decoupled from `WarmRunnerKey` because base DiT,
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_minimax_h3_warm_key_with_vae_int8(
+    device: i32,
+    vram_budget_bytes: u64,
+    primary_sha256: &str,
+    trunk_name: &str,
+    effective_trunk: MinimaxH3Variant,
+    video_vae_sha256: &str,
+    video_vae_comp_name: &str,
+    audio_vae_sha256: &str,
+    vae_int8: bool,
+    dist_tag: Option<(usize, usize)>,
+    quant_policy: QuantPolicy,
+) -> WarmRunnerKey {
+    let mut key = WarmRunnerKey::new(
+        ModelFamily::MinimaxH3,
+        device,
+        vram_budget_bytes,
+        primary_sha256,
+        video_vae_sha256,
+        quant_policy,
+    )
+    .with_companion("video_vae_comp", video_vae_comp_name)
+    .with_companion("audio_vae", audio_vae_sha256)
+    .with_flag("trunk_name", trunk_name)
+    .with_flag("effective_trunk", format!("{effective_trunk:?}"))
+    .with_flag("vae_int8", if vae_int8 { "1" } else { "0" });
+
+    if let Some((rank, world_size)) = dist_tag {
+        key = key.with_flag("dist", format!("{rank}/{world_size}"));
+    }
+
+    key
+}
+
 /// Video VAE, and Audio VAE weights are immutable and adapters hot-swap in-place via
 /// `pipeline.set_loras` / `set_pdd8_heads` / `set_adaln_tables`.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -3441,32 +3487,19 @@ pub(crate) fn build_minimax_h3_warm_key(
     dist_tag: Option<(usize, usize)>,
     quant_policy: QuantPolicy,
 ) -> WarmRunnerKey {
-    let mut key = WarmRunnerKey::new(
-        ModelFamily::MinimaxH3,
+    build_minimax_h3_warm_key_with_vae_int8(
         device,
         vram_budget_bytes,
         primary_sha256,
+        trunk_name,
+        effective_trunk,
         video_vae_sha256,
+        video_vae_comp_name,
+        audio_vae_sha256,
+        _req.profile.allows_consumer_int8_vae(),
+        dist_tag,
         quant_policy,
     )
-    .with_companion("video_vae_comp", video_vae_comp_name)
-    .with_companion("audio_vae", audio_vae_sha256)
-    .with_flag("trunk_name", trunk_name)
-    .with_flag("effective_trunk", format!("{effective_trunk:?}"))
-    .with_flag(
-        "vae_int8",
-        if _req.profile.allows_consumer_int8_vae() {
-            "1"
-        } else {
-            "0"
-        },
-    );
-
-    if let Some((rank, world_size)) = dist_tag {
-        key = key.with_flag("dist", format!("{rank}/{world_size}"));
-    }
-
-    key
 }
 
 #[cfg(feature = "cuda")]
@@ -3505,34 +3538,101 @@ impl CachedH3Adapters {
     }
 }
 
-/// Resident GPU runner for `ModelFamily::MinimaxH3` (shared by `minimax-h3` and `orbit`) cached
-/// across warm invokes.
 #[cfg(feature = "cuda")]
-pub(crate) struct WarmMinimaxH3Runner {
+impl Default for CachedH3Adapters {
+    fn default() -> Self {
+        Self {
+            lora_set: None,
+            pdd8_heads: None,
+            adaln_layout: None,
+            adaln_tables: None,
+            pdd8_manifest_sha256: None,
+            applied_names: Vec::new(),
+        }
+    }
+}
+
+/// Resident GPU runner for `ModelFamily::MinimaxH3` (shared by `minimax-h3`, `minimax-h3/upscale`,
+/// and `orbit`) cached across warm invokes via `WarmRunner::ModelApp`.
+pub struct WarmMinimaxH3Runner {
+    #[cfg(feature = "cuda")]
     engine: Arc<Engine>,
+    #[cfg(feature = "cuda")]
     model_cfg: MinimaxH3Config,
+    #[cfg(feature = "cuda")]
     pipeline: MinimaxH3Pipeline,
+    #[cfg(feature = "cuda")]
     video_encoder: Option<H3VaeEncoder>,
+    #[cfg(feature = "cuda")]
     video_decoder: H3ViTDecoder,
+    #[cfg(feature = "cuda")]
     audio_ctx: StepCtx,
-    audio_vae: H3AudioVae,
+    #[cfg(feature = "cuda")]
+    audio_vae: Option<H3AudioVae>,
+    #[cfg(feature = "cuda")]
     active_turbo: bool,
+    #[cfg(feature = "cuda")]
+    adapters_initialized: bool,
+    #[cfg(feature = "cuda")]
     active_vae_quant_policy: QuantPolicy,
+    #[cfg(feature = "cuda")]
     active_adapters: Vec<WarmAdapterKey>,
+    #[cfg(feature = "cuda")]
     adapters: CachedH3Adapters,
 }
 
-#[cfg(feature = "cuda")]
-impl WarmMinimaxH3Runner {
-    pub(crate) fn release_gpu_ephemera(&mut self) {
-        self.video_decoder.clear_graph_state();
-        self.pipeline.clear_cached_ctx();
-        self.engine.release_ephemeral_buffers();
-        self.engine.reclaim_own_vmm_weights();
+impl Runner for WarmMinimaxH3Runner {
+    fn engines(&self) -> Vec<Arc<Engine>> {
+        #[cfg(feature = "cuda")]
+        {
+            vec![Arc::clone(&self.engine)]
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            Vec::new()
+        }
     }
 
-    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
-        vec![Arc::clone(&self.engine)]
+    fn supports_host_ram_demotion(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.engine.use_vmm_streaming()
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    fn set_loras(&mut self, set: Option<Arc<LoraSet>>) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            self.pipeline.set_loras(set);
+            self.adapters_initialized = false;
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = set;
+        }
+        Ok(())
+    }
+
+    fn release_ephemera(&mut self) {
+        #[cfg(feature = "cuda")]
+        {
+            self.video_decoder.clear_graph_state();
+            self.pipeline.clear_cached_ctx();
+            self.engine.release_ephemeral_buffers();
+            self.engine.reclaim_own_vmm_weights();
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
     }
 }
 
@@ -3543,6 +3643,210 @@ fn minimax_h3_request_needs_video_encoder(req: &MinimaxH3Request) -> bool {
         || req.guide_video.is_some()
         || req.references.iter().any(|r| r.kind != RefKind::Audio)
         || req.retake.as_ref().is_some_and(|r| r.source_video.is_some())
+}
+
+/// Select the active MiniMax-H3 checkpoints for `trunk` from an [`AppBinding`].
+pub(crate) fn select_minimax_h3_checkpoints_from_binding(
+    bind: &AppBinding<'_>,
+    trunk: MinimaxH3Variant,
+) -> MinimaxH3Checkpoints {
+    let find_slot = |leaf: &str| -> Option<Arc<Checkpoint>> {
+        bind.active_slots()
+            .find(|(k, _)| k.rsplit('.').next().unwrap_or(k) == leaf)
+            .map(|(_, ck)| Arc::clone(ck))
+    };
+    let (primary, pdd8) = if trunk == MinimaxH3Variant::Ref2va {
+        let ref_base = find_slot("ref2va_segment_base_model")
+            .unwrap_or_else(|| Arc::clone(&bind.primary_checkpoint));
+        let ref_pdd8 =
+            find_slot("ref2va_segment_turbo_lora").or_else(|| bind.pdd8_checkpoint.clone());
+        (ref_base, ref_pdd8)
+    } else {
+        (
+            Arc::clone(&bind.primary_checkpoint),
+            bind.pdd8_checkpoint.clone(),
+        )
+    };
+    let distinct_ref_base = trunk == MinimaxH3Variant::Ref2va
+        && primary.id().sha256 != bind.primary_checkpoint.id().sha256;
+    let video_vae = if distinct_ref_base
+        && primary.header().component("vae").is_some()
+        && bind
+            .vae_checkpoint
+            .as_ref()
+            .is_some_and(|v| v.id().sha256 == bind.primary_checkpoint.id().sha256)
+    {
+        Some(Arc::clone(&primary))
+    } else {
+        bind.vae_checkpoint.clone()
+    };
+    let audio_vae = if distinct_ref_base
+        && primary.header().component("audio_vae").is_some()
+        && bind
+            .audio_vae_checkpoint
+            .as_ref()
+            .is_some_and(|a| a.id().sha256 == bind.primary_checkpoint.id().sha256)
+    {
+        Some(Arc::clone(&primary))
+    } else {
+        bind.audio_vae_checkpoint.clone()
+    };
+    MinimaxH3Checkpoints {
+        primary: Some(primary),
+        plate_lora: None,
+        video_vae,
+        audio_vae,
+        pdd8_overlay_bytes: None,
+        pdd8_checkpoint: pdd8,
+        regenerate_lora: bind.regenerate_lora_checkpoint.clone(),
+        latent_upscaler: bind.latent_upsampler_checkpoint.clone(),
+    }
+}
+
+/// Resolve Video VAE `(checkpoint, component_name)` and optional/required Audio VAE checkpoint for
+/// `checkpoints`.
+fn resolve_minimax_h3_vaes<'a>(
+    checkpoints: &'a MinimaxH3Checkpoints,
+    require_audio_vae: bool,
+) -> Result<(&'a Arc<Checkpoint>, &'static str, Option<&'a Arc<Checkpoint>>)> {
+    let primary_ck = checkpoints.primary.as_ref().ok_or_else(|| {
+        Error::Config("MiniMax-H3 GPU invoke missing primary DiT checkpoint".into())
+    })?;
+    let vae_ck = checkpoints
+        .video_vae
+        .as_ref()
+        .or_else(|| {
+            (primary_ck.header().component("vae").is_some()
+                || primary_ck.header().component("video_vae").is_some())
+            .then_some(primary_ck)
+        })
+        .ok_or_else(|| {
+            Error::Config(
+                "MiniMax-H3 GPU invoke missing required Video VAE checkpoint (`video_vae` / `vae` component)".into(),
+            )
+        })?;
+    let vae_comp_name = if vae_ck.header().component("video_vae").is_some() {
+        "video_vae"
+    } else {
+        "vae"
+    };
+    let audio_vae_ck = checkpoints.audio_vae.as_ref().or_else(|| {
+        primary_ck
+            .header()
+            .component("audio_vae")
+            .is_some()
+            .then_some(primary_ck)
+    });
+    if require_audio_vae && audio_vae_ck.is_none() {
+        return Err(Error::Config(
+            "MiniMax-H3 GPU invoke missing required `audio_vae` checkpoint component; refusing silent zero-audio fallback".into(),
+        ));
+    }
+    Ok((vae_ck, vae_comp_name, audio_vae_ck))
+}
+
+/// Construct a fresh [`WarmMinimaxH3Runner`] with immutable base DiT + Video VAE + (required or
+/// optional) Audio VAE weights. Validates all required companion components BEFORE allocating 18B
+/// DiT GPU VRAM.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn load_warm_minimax_h3_runner(
+    checkpoints: &MinimaxH3Checkpoints,
+    requested_trunk: MinimaxH3Variant,
+    vae_int8: bool,
+    require_audio_vae: bool,
+    device: i32,
+    vram_cap_bytes: Option<u64>,
+    sidecar_path: &Path,
+    quant_policy: QuantPolicy,
+    dist: Option<Arc<ProcessGroup>>,
+) -> Result<WarmMinimaxH3Runner> {
+    use strassen::engine::EngineConfig;
+
+    let primary_ck = checkpoints.primary.as_ref().ok_or_else(|| {
+        Error::Config("MiniMax-H3 GPU invoke missing primary DiT checkpoint".into())
+    })?;
+    let (trunk_name, _effective_trunk) = resolve_effective_trunk(primary_ck, requested_trunk);
+    // Fail fast on missing Video VAE / Audio VAE BEFORE allocating 18B DiT GPU VRAM.
+    let (vae_ck, vae_comp_name, audio_vae_ck) =
+        resolve_minimax_h3_vaes(checkpoints, require_audio_vae)?;
+
+    let comp = primary_ck
+        .component(trunk_name)
+        .map_err(|e| Error::Weights(e.to_string()))?;
+    let cfg = MinimaxH3Config::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
+
+    let engine = Engine::cuda(
+        EngineConfig::new()
+            .with_device(device)
+            .with_sidecar_path(sidecar_path)
+            .with_optional_vram_budget_bytes(vram_cap_bytes),
+    )?;
+    let loader = WeightLoader::from_checkpoint_live(
+        Arc::clone(&engine),
+        Arc::clone(primary_ck),
+        trunk_name,
+        quant_policy,
+    )?
+    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+
+    let (weights, _empty_loras) = MinimaxH3Weights::load_with_loras(&cfg, &loader, None)?;
+    let mut pipeline = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, true);
+    if let Some(ref pg) = dist {
+        pipeline = pipeline.with_dist(Arc::clone(pg));
+    }
+
+    let init_profile = if vae_int8 {
+        InferenceProfile::Fast
+    } else {
+        InferenceProfile::Quality
+    };
+    let vae_quant_policy = minimax_h3::video_vae::resolve_h3_vae_quant_policy(
+        minimax_h3::video_vae::H3DecoderMode::Video3d,
+        minimax_h3::video_vae::H3_VAE_INT8_MIN_TILE_TOKENS,
+        init_profile,
+        engine.arch(),
+    );
+    let vae_dec_cfg = vae_ck
+        .component(vae_comp_name)
+        .ok()
+        .and_then(|c| {
+            H3ViTDecoderConfig::from_component(
+                c,
+                minimax_h3::video_vae::decoder::H3DecoderMode::Video3d,
+            )
+            .ok()
+        })
+        .unwrap_or_else(H3ViTDecoderConfig::video_3d);
+    let v_dec_loader = WeightLoader::from_checkpoint_live(
+        Arc::clone(&engine),
+        Arc::clone(vae_ck),
+        vae_comp_name,
+        vae_quant_policy.clone(),
+    )?;
+    let video_decoder = H3ViTDecoder::load(vae_dec_cfg, &v_dec_loader)
+        .map_err(|e| Error::Config(format!("H3ViTDecoder::load failed: {e}")))?;
+
+    let audio_ctx = build_audio_vae_step_ctx(&engine)?;
+    let audio_vae = match audio_vae_ck {
+        Some(ck) => Some(load_audio_vae_from_checkpoint(ck, &audio_ctx)?),
+        None => None,
+    };
+
+    Ok(WarmMinimaxH3Runner {
+        engine,
+        model_cfg: cfg,
+        pipeline,
+        video_encoder: None,
+        video_decoder,
+        audio_ctx,
+        audio_vae,
+        active_turbo: false,
+        adapters_initialized: false,
+        active_vae_quant_policy: vae_quant_policy,
+        active_adapters: Vec::new(),
+        adapters: CachedH3Adapters::default(),
+    })
 }
 
 /// Live CUDA GPU execution entrypoint for `ModelFamily::MinimaxH3` (uncached convenience wrapper).
@@ -3562,12 +3866,22 @@ pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<MinimaxH3Output> {
-    run_minimax_h3_gpu_pipeline_cached(
+    let mut warm = load_warm_minimax_h3_runner(
+        checkpoints,
+        req.target_trunk(),
+        req.profile.allows_consumer_int8_vae(),
+        true,
+        device,
+        Some(vram_budget_bytes),
+        sidecar_path,
+        QuantPolicy::auto(),
+        dist.clone(),
+    )?;
+    execute_minimax_h3_on_warm_runner(
         request_id,
         req,
         checkpoints,
-        None,
-        device,
+        &mut warm,
         &[device],
         None,
         vram_budget_bytes,
@@ -3582,7 +3896,6 @@ pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
     )
 }
 
-/// Live CUDA GPU execution entrypoint for `ModelFamily::MinimaxH3` (and `orbit`) with unified
 /// Guard invoked at the MiniMax-H3 GPU execution boundary: when `req.turbo == true`, at least one
 /// PDD-8 overlay source (`pdd8_overlay_bytes` or `pdd8_checkpoint`) MUST be
 /// bound so we never silently run the 8-step PDD-8 schedule on the un-distilled base model.
@@ -3600,15 +3913,14 @@ pub(crate) fn ensure_h3_turbo_overlay_present(
     Ok(())
 }
 
-/// [`ConstructionWarmCache`] residency reuse.
+/// Execute a standard MiniMax-H3 (or Orbit) request against an already-leased [`WarmMinimaxH3Runner`].
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
+pub(crate) fn execute_minimax_h3_on_warm_runner<W: Write + Send + ?Sized>(
     request_id: &str,
     req: &MinimaxH3Request,
     checkpoints: &MinimaxH3Checkpoints,
-    warm_cache: Option<&ConstructionWarmCache>,
-    device: i32,
+    warm: &mut WarmMinimaxH3Runner,
     target_devices: &[i32],
     ulysses_runtime: Option<Arc<UlyssesRuntime>>,
     vram_budget_bytes: u64,
@@ -3621,51 +3933,12 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<MinimaxH3Output> {
-    use strassen::engine::EngineConfig;
-
     let primary_ck = checkpoints.primary.as_ref().ok_or_else(|| {
         Error::Config("MiniMax-H3 GPU invoke missing primary DiT checkpoint".into())
     })?;
     let (trunk_name, effective_trunk) = resolve_effective_trunk(primary_ck, req.target_trunk());
+    let (vae_ck, vae_comp_name, audio_vae_ck) = resolve_minimax_h3_vaes(checkpoints, true)?;
 
-    // Resolve Video VAE & Audio VAE checkpoints upfront so the cache key is exact before allocation.
-    let vae_ck = checkpoints
-        .video_vae
-        .as_ref()
-        .or_else(|| {
-            (primary_ck.header().component("vae").is_some()
-                || primary_ck.header().component("video_vae").is_some())
-            .then_some(primary_ck)
-        })
-        .ok_or_else(|| {
-            Error::Config(
-                "MiniMax-H3 GPU invoke missing required Video VAE checkpoint (`video_vae` / `vae` component)".into(),
-            )
-        })?;
-    let vae_comp_name = if vae_ck.header().component("video_vae").is_some() {
-        "video_vae"
-    } else {
-        "vae"
-    };
-
-    let audio_vae_ck = checkpoints
-        .audio_vae
-        .as_ref()
-        .or_else(|| {
-            primary_ck
-                .header()
-                .component("audio_vae")
-                .is_some()
-                .then_some(primary_ck)
-        })
-        .ok_or_else(|| {
-            Error::Config(
-                "MiniMax-H3 GPU invoke missing required `audio_vae` checkpoint component; refusing silent zero-audio fallback".into(),
-            )
-        })?;
-
-    let quant_policy = QuantPolicy::auto();
-    let dist_tag = dist.as_ref().map(|pg| (pg.rank(), pg.world_size()));
     let pdd8_sha = checkpoints
         .pdd8_checkpoint
         .as_ref()
@@ -3700,21 +3973,6 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
         checkpoints.pdd8_overlay_bytes.as_deref(),
         plate_sha,
         req,
-    );
-    let warm_key = build_minimax_h3_warm_key(
-        device,
-        vram_budget_bytes,
-        &primary_ck.id().sha256,
-        trunk_name,
-        effective_trunk,
-        &vae_ck.id().sha256,
-        vae_comp_name,
-        &audio_vae_ck.id().sha256,
-        pdd8_sha,
-        checkpoints.pdd8_overlay_bytes.as_deref(),
-        req,
-        dist_tag,
-        quant_policy.clone(),
     );
 
     ensure_h3_turbo_overlay_present(
@@ -3761,113 +4019,16 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
         Ok(built)
     };
 
-    enum H3WarmHolder<'a> {
-        Leased(crate::warm_cache::TypedWarmLease<'a, WarmRunner, WarmMinimaxH3Runner>),
-        Owned(Box<WarmMinimaxH3Runner>),
-    }
-    impl H3WarmHolder<'_> {
-        fn as_mut(&mut self) -> &mut WarmMinimaxH3Runner {
-            match self {
-                Self::Leased(l) => l,
-                Self::Owned(b) => b,
-            }
-        }
-        fn finish_result<R>(&mut self, res: &Result<R>) {
-            if let Self::Leased(l) = self {
-                l.finish_result(res);
-            }
-        }
-    }
-
-    let build_fresh = || -> Result<WarmMinimaxH3Runner> {
-            let _ = send_stage_frame(writer, request_id, &format!("loading transformer on GPU {device}"));
-            let comp = primary_ck
-                .component(trunk_name)
-                .map_err(|e| Error::Weights(e.to_string()))?;
-            let cfg =
-                MinimaxH3Config::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
-
-            let engine = Engine::cuda(
-                EngineConfig::new()
-                    .with_device(device)
-                    .with_sidecar_path(sidecar_path)
-                    .with_optional_vram_budget_bytes(vram_cap_bytes),
-            )?;
-            let loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(primary_ck),
-                trunk_name,
-                quant_policy,
-            )?
-            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-
-            let mut pre_adapters = build_runtime_h3_adapters(&cfg)?;
-            let (weights, validated_loras) =
-                MinimaxH3Weights::load_with_loras(&cfg, &loader, pre_adapters.lora_set.take())?;
-            pre_adapters.lora_set = validated_loras;
-            let mut pipeline = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, true);
-            if let Some(ref pg) = dist {
-                pipeline = pipeline.with_dist(Arc::clone(pg));
-            }
-
-            let _ = send_stage_frame(writer, request_id, &format!("loading video decoder on GPU {device}"));
-            let vae_quant_policy = minimax_h3::video_vae::resolve_h3_vae_quant_policy(
-                minimax_h3::video_vae::H3DecoderMode::Video3d,
-                minimax_h3::video_vae::H3_VAE_INT8_MIN_TILE_TOKENS,
-                req.profile,
-                engine.arch(),
-            );
-            let v_dec_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(vae_ck),
-                vae_comp_name,
-                vae_quant_policy.clone(),
-            )?;
-            let video_decoder = H3ViTDecoder::load(H3ViTDecoderConfig::video_3d(), &v_dec_loader)
-                .map_err(|e| Error::Config(format!("H3ViTDecoder::load failed: {e}")))?;
-
-            let _ = send_stage_frame(writer, request_id, &format!("loading audio decoder on GPU {device}"));
-            let audio_ctx = build_audio_vae_step_ctx(&engine)?;
-            let audio_vae = load_audio_vae_from_checkpoint(audio_vae_ck, &audio_ctx)?;
-
-            Ok(WarmMinimaxH3Runner {
-                engine,
-                model_cfg: cfg,
-                pipeline,
-                video_encoder: None,
-                video_decoder,
-                audio_ctx,
-                audio_vae,
-                active_turbo: req.turbo,
-                active_vae_quant_policy: vae_quant_policy,
-                active_adapters: requested_adapters.clone(),
-                adapters: CachedH3Adapters::from_built(pre_adapters),
-            })
-    };
-
-    let mut warm_holder = if let Some(cache) = warm_cache {
-        H3WarmHolder::Leased(cache.acquire_typed_lease(
-            warm_key,
-            |r| match r {
-                WarmRunner::MinimaxH3(b) => Ok(*b),
-                other => Err(other),
-            },
-            |u| WarmRunner::MinimaxH3(Box::new(u)),
-            |ev_dev| {
-                let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-            },
-            build_fresh,
-        )?)
-    } else {
-        H3WarmHolder::Owned(Box::new(build_fresh()?))
-    };
-    let warm = warm_holder.as_mut();
-    if warm.active_turbo != req.turbo || warm.active_adapters != requested_adapters {
+    if !warm.adapters_initialized
+        || warm.active_turbo != req.turbo
+        || warm.active_adapters != requested_adapters
+    {
         let t_swap = Instant::now();
         let pre_adapters = build_runtime_h3_adapters(&warm.model_cfg)?;
         warm.adapters = CachedH3Adapters::from_built(pre_adapters);
         warm.active_turbo = req.turbo;
         warm.active_adapters = requested_adapters.clone();
+        warm.adapters_initialized = true;
         tracing::info!(
             turbo = req.turbo,
             adapters = requested_adapters.len(),
@@ -3875,6 +4036,7 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
             "MiniMax-H3 hot-swapped runtime adapters/PDD-8 on warm base runner (0 base weight reload)"
         );
     }
+
     let desired_vae_quant_policy = minimax_h3::video_vae::resolve_h3_vae_quant_policy(
         minimax_h3::video_vae::H3DecoderMode::Video3d,
         minimax_h3::video_vae::H3_VAE_INT8_MIN_TILE_TOKENS,
@@ -3891,6 +4053,12 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
         warm.video_decoder = H3ViTDecoder::load(H3ViTDecoderConfig::video_3d(), &v_dec_loader)
             .map_err(|e| Error::Config(format!("H3ViTDecoder::load failed: {e}")))?;
         warm.active_vae_quant_policy = desired_vae_quant_policy;
+    }
+
+    if warm.audio_vae.is_none()
+        && let Some(ck) = audio_vae_ck
+    {
+        warm.audio_vae = Some(load_audio_vae_from_checkpoint(ck, &warm.audio_ctx)?);
     }
 
     let plate_adapter = plate
@@ -3960,9 +4128,8 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
         None
     };
 
-    // Register the active engine (including freshly built cold runners) while held out of
-    // `warm_cache` so `ensure_vram_for_llm_load` and `LlmClientCheckout::drop` account for its
-    // live VRAM across `cozy-llama` calls.
+    // Register the active engine while leased so `ensure_vram_for_llm_load` and
+    // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
     let _incoming_engine_guard =
         llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
 
@@ -3984,13 +4151,13 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
         None
     };
 
-    let res = execute_minimax_h3_with_components_inner(
+    execute_minimax_h3_with_components_inner(
         request_id,
         req,
         &mut warm.pipeline,
         warm.video_encoder.as_ref(),
         Some(&mut warm.video_decoder),
-        Some(&warm.audio_vae),
+        warm.audio_vae.as_ref(),
         &warm.audio_ctx,
         llm_cfg,
         llm_cache,
@@ -4011,10 +4178,7 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
             out.peak_vram_bytes = out.peak_vram_bytes.max(used);
         }
         out
-    });
-
-    warm_holder.finish_result(&res);
-    res
+    })
 }
 
 // ============================================================================
@@ -5988,7 +6152,7 @@ fn cancelled_h3_upscale_output(req: &MinimaxH3UpscaleRequest) -> MinimaxH3Output
 /// pre-built `MinimaxH3Pipeline` + `LatentResizer3D` + `H3VaeEncoder` + `H3ViTDecoder` +
 /// `H3AudioVae` (works identically on both CPU and CUDA engines!).
 #[allow(clippy::too_many_arguments)]
-pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
+pub fn execute_minimax_h3_upscale_with_components<W: Write + Send + ?Sized>(
     request_id: &str,
     req: &MinimaxH3UpscaleRequest,
     pipeline: &mut MinimaxH3Pipeline,
@@ -6403,6 +6567,11 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
         }
     }
 
+    // Drop Regenerate-2K LoRA & AdaLN table overlays immediately after denoising so adapter GPU
+    // buffers are freed before VAE decode and never remain pinned idle on the warm runner.
+    pipeline.set_loras(None);
+    pipeline.set_adaln_tables(None);
+
     // 9. Fail loudly on any non-finite refined latent before VAE decode, then unpatchify ->
     //    stream decode via `H3ViTDecoder` -> center-crop `(comp_h, comp_w) -> (kept_h, kept_w)` ->
     //    trim to `src.orig_frames` -> mux MP4 with original stereo audio and original fps!
@@ -6645,25 +6814,21 @@ fn encode_upscale_draft_video(
     )
 }
 
-/// Live CUDA GPU execution entrypoint for `minimax-h3/upscale` (NVIDIA Open-H3-Regenerate-2K).
+/// Live CUDA GPU execution entrypoint for `minimax-h3/upscale` (NVIDIA Open-H3-Regenerate-2K)
+/// against an already-leased [`WarmMinimaxH3Runner`].
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_minimax_h3_upscale_gpu_pipeline_cached<W: Write + Send>(
+fn execute_minimax_h3_upscale_on_warm_runner<W: Write + Send + ?Sized>(
     request_id: &str,
     req: &MinimaxH3UpscaleRequest,
     checkpoints: &MinimaxH3Checkpoints,
-    device: i32,
-    _vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    sidecar_path: &Path,
+    warm: &mut WarmMinimaxH3Runner,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<MinimaxH3Output> {
-    use strassen::engine::EngineConfig;
-
     let primary_ck = checkpoints.primary.as_ref().ok_or_else(|| {
         Error::Config("minimax-h3/upscale GPU invoke missing primary FL2VA DiT checkpoint".into())
     })?;
@@ -6671,65 +6836,17 @@ pub(crate) fn run_minimax_h3_upscale_gpu_pipeline_cached<W: Write + Send>(
         "transformer"
     } else {
         return Err(Error::Config(
-            "minimax-h3/upscale requires the FL2VA `transformer` component on primary checkpoint".into(),
+            "minimax-h3/upscale requires the FL2VA `transformer` component on primary checkpoint"
+                .into(),
         ));
     };
+    let (vae_ck, vae_comp_name, _) = resolve_minimax_h3_vaes(checkpoints, false)?;
 
-    let vae_ck = checkpoints
-        .video_vae
-        .as_ref()
-        .or_else(|| {
-            (primary_ck.header().component("vae").is_some()
-                || primary_ck.header().component("video_vae").is_some())
-            .then_some(primary_ck)
-        })
-        .ok_or_else(|| {
-            Error::Config(
-                "minimax-h3/upscale GPU invoke missing Video VAE (`video_vae` / `vae` component)".into(),
-            )
-        })?;
-    let vae_comp_name = if vae_ck.header().component("video_vae").is_some() {
-        "video_vae"
-    } else {
-        "vae"
-    };
+    // Regenerate-2K mutates `pipeline.set_loras` / `set_adaln_tables`, so invalidate standard
+    // adapter cache state so any subsequent standard invoke reloads its adapters cleanly.
+    warm.adapters_initialized = false;
+    warm.pipeline.set_dist(None);
 
-    let audio_vae_ck = checkpoints
-        .audio_vae
-        .as_ref()
-        .or_else(|| {
-            primary_ck
-                .header()
-                .component("audio_vae")
-                .is_some()
-                .then_some(primary_ck)
-        });
-
-    let engine = Engine::cuda(
-        EngineConfig::new()
-            .with_device(device)
-            .with_sidecar_path(sidecar_path)
-            .with_optional_vram_budget_bytes(vram_cap_bytes),
-    )?;
-    let quant_policy = QuantPolicy::auto();
-
-    let comp = primary_ck
-        .component(trunk_name)
-        .map_err(|e| Error::Weights(e.to_string()))?;
-    let cfg = MinimaxH3Config::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
-    let loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        Arc::clone(primary_ck),
-        trunk_name,
-        quant_policy,
-    )?
-    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-    let weights = MinimaxH3Weights::load(&cfg, &loader)?;
-    let mut pipeline = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, true);
-
-    // Load Open-H3-Regenerate-2K LoRA + baked AdaLN tables from companion checkpoint if present,
-    // falling back to base trunk `norm_out.table` when the regenerate overlay is absent or lacks
-    // baked AdaLN tables (matching `run_minimax_h3_gpu_pipeline_cached`).
     let mut prebuilt_overlay = if let Some(ref reg_ck) = checkpoints.regenerate_lora {
         let fallback_plan = Regenerate2kPlan::build(
             2,
@@ -6741,7 +6858,7 @@ pub(crate) fn run_minimax_h3_upscale_gpu_pipeline_cached<W: Write + Send>(
         .map_err(|e| Error::Config(e.to_string()))?;
         Some(load_regenerate_2k_overlay_from_checkpoint(
             reg_ck,
-            &cfg,
+            &warm.model_cfg,
             &fallback_plan.adaln_layout,
         )?)
     } else {
@@ -6752,7 +6869,7 @@ pub(crate) fn run_minimax_h3_upscale_gpu_pipeline_cached<W: Write + Send>(
         .is_none_or(|ov| ov.adaln_tables.is_none());
     if needs_base_adaln
         && let Some(base_tables) =
-            load_base_adaln_tables_from_checkpoint(primary_ck, trunk_name, &cfg)?
+            load_base_adaln_tables_from_checkpoint(primary_ck, trunk_name, &warm.model_cfg)?
     {
         if let Some(ref mut ov) = prebuilt_overlay {
             ov.adaln_tables = Some(base_tables);
@@ -6765,7 +6882,6 @@ pub(crate) fn run_minimax_h3_upscale_gpu_pipeline_cached<W: Write + Send>(
         }
     }
 
-    // Load 345M `LatentResizer3D` from companion `upscaler` / `latent_upsampler` / `upsampler` checkpoint.
     let resizer = if let Some(ref up_ck) = checkpoints.latent_upscaler {
         let up_comp_name = if up_ck.header().component("upscaler").is_some() {
             "upscaler"
@@ -6784,7 +6900,7 @@ pub(crate) fn run_minimax_h3_upscale_gpu_pipeline_cached<W: Write + Send>(
         let up_cfg = LatentResizer3DConfig::from_component(up_comp)
             .map_err(|e| Error::Config(e.to_string()))?;
         let up_loader = WeightLoader::from_checkpoint_live(
-            Arc::clone(&engine),
+            Arc::clone(&warm.engine),
             Arc::clone(up_ck),
             up_comp_name,
             QuantPolicy::force_bf16(),
@@ -6797,62 +6913,57 @@ pub(crate) fn run_minimax_h3_upscale_gpu_pipeline_cached<W: Write + Send>(
         None
     };
 
-    let video_encoder = if req.latents.is_none() {
+    if req.latents.is_none() && warm.video_encoder.is_none() {
         let vae_enc_loader = WeightLoader::from_checkpoint_live(
-            Arc::clone(&engine),
+            Arc::clone(&warm.engine),
             Arc::clone(vae_ck),
             vae_comp_name,
             QuantPolicy::force_bf16(),
         )?;
-        Some(
+        warm.video_encoder = Some(
             H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &vae_enc_loader)
                 .map_err(|e| Error::Config(format!("upscale H3VaeEncoder init failed: {e}")))?,
-        )
-    } else {
-        None
-    };
+        );
+    }
 
-    let vae_dec_comp = vae_ck
-        .component(vae_comp_name)
-        .map_err(|e| Error::Weights(e.to_string()))?;
-    let vae_dec_cfg = H3ViTDecoderConfig::from_component(
-        vae_dec_comp,
-        minimax_h3::video_vae::decoder::H3DecoderMode::Video3d,
-    )
-    .map_err(|e| Error::Config(format!("upscale H3ViTDecoder config failed: {e}")))?;
-    let vae_quant_policy = minimax_h3::video_vae::resolve_h3_vae_quant_policy(
+    let desired_vae_quant_policy = minimax_h3::video_vae::resolve_h3_vae_quant_policy(
         minimax_h3::video_vae::H3DecoderMode::Video3d,
         minimax_h3::video_vae::H3_VAE_INT8_MIN_TILE_TOKENS,
         req.profile,
-        engine.arch(),
+        warm.engine.arch(),
     );
-    let vae_dec_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        Arc::clone(vae_ck),
-        vae_comp_name,
-        vae_quant_policy,
-    )?;
-    let mut video_decoder = H3ViTDecoder::load(vae_dec_cfg, &vae_dec_loader)
-        .map_err(|e| Error::Config(format!("upscale H3ViTDecoder init failed: {e}")))?;
-
-    let audio_ctx = build_audio_vae_step_ctx(&engine)?;
-    let audio_vae = match audio_vae_ck {
-        Some(ck) => Some(load_audio_vae_from_checkpoint(ck, &audio_ctx)?),
-        None => None,
-    };
+    if warm.active_vae_quant_policy != desired_vae_quant_policy {
+        let vae_dec_comp = vae_ck
+            .component(vae_comp_name)
+            .map_err(|e| Error::Weights(e.to_string()))?;
+        let vae_dec_cfg = H3ViTDecoderConfig::from_component(
+            vae_dec_comp,
+            minimax_h3::video_vae::decoder::H3DecoderMode::Video3d,
+        )
+        .map_err(|e| Error::Config(format!("upscale H3ViTDecoder config failed: {e}")))?;
+        let vae_dec_loader = WeightLoader::from_checkpoint_live(
+            Arc::clone(&warm.engine),
+            Arc::clone(vae_ck),
+            vae_comp_name,
+            desired_vae_quant_policy.clone(),
+        )?;
+        warm.video_decoder = H3ViTDecoder::load(vae_dec_cfg, &vae_dec_loader)
+            .map_err(|e| Error::Config(format!("upscale H3ViTDecoder init failed: {e}")))?;
+        warm.active_vae_quant_policy = desired_vae_quant_policy;
+    }
 
     let _incoming_engine_guard =
-        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&engine)));
+        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
 
-    execute_minimax_h3_upscale_with_components(
+    let res = execute_minimax_h3_upscale_with_components(
         request_id,
         req,
-        &mut pipeline,
+        &mut warm.pipeline,
         resizer.as_ref(),
-        video_encoder.as_ref(),
-        Some(&mut video_decoder),
-        audio_vae.as_ref(),
-        &audio_ctx,
+        warm.video_encoder.as_ref(),
+        Some(&mut warm.video_decoder),
+        warm.audio_vae.as_ref(),
+        &warm.audio_ctx,
         llm_cfg,
         llm_cache,
         prebuilt_overlay,
@@ -6860,7 +6971,941 @@ pub(crate) fn run_minimax_h3_upscale_gpu_pipeline_cached<W: Write + Send>(
         work_dir,
         cancel_flag,
         writer,
-    )
+    );
+    // Always clear Regenerate-2K adapters even on cancellation or mid-run error so the warm runner
+    // never retains stale adapter weights between invokes.
+    warm.pipeline.set_loras(None);
+    warm.pipeline.set_adaln_tables(None);
+    res
+}
+
+/// Convert a completed [`MinimaxH3Output`] into unified [`AppOutputs::Video`] preserving 100% wire
+/// parity with [`write_minimax_h3_spool_outputs`].
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn minimax_h3_output_to_app_outputs(
+    active_variant_name: String,
+    out: MinimaxH3Output,
+) -> AppOutputs {
+    if out.cancelled {
+        return AppOutputs::Cancelled {
+            peak_vram_bytes: out.peak_vram_bytes,
+        };
+    }
+
+    let mut video_fields = BTreeMap::new();
+    video_fields.insert("num_frames".into(), json!(out.num_frames));
+    video_fields.insert("fps".into(), json!(out.fps));
+    video_fields.insert("duration_s".into(), json!(out.duration_s));
+    video_fields.insert("seed".into(), json!(out.seed));
+
+    let mut sidecars = Vec::new();
+    if let Some(ctx_bytes) = out.av_context_safetensors {
+        let mut extra_fields = BTreeMap::new();
+        extra_fields.insert("filename".into(), json!("tensor-av_context.safetensors"));
+        extra_fields.insert("version".into(), json!(3));
+        extra_fields.insert("provenance".into(), json!(out.av_context_provenance));
+        sidecars.push(AppSidecarArtifact {
+            output_id: "av_context".into(),
+            ref_name: "av_context.safetensors".into(),
+            spool_filename: "tensor-av_context.safetensors".into(),
+            kind: "tensor".into(),
+            media_type: "application/x-safetensors".into(),
+            bytes: ctx_bytes,
+            extra_fields,
+        });
+    }
+
+    let mut extra_doc_fields = BTreeMap::new();
+    extra_doc_fields.insert("prompt".into(), json!(out.effective_prompt));
+    extra_doc_fields.insert("width".into(), json!(out.width));
+    extra_doc_fields.insert("height".into(), json!(out.height));
+    extra_doc_fields.insert("num_frames".into(), json!(out.num_frames));
+    extra_doc_fields.insert("fps".into(), json!(out.fps));
+    extra_doc_fields.insert("turbo".into(), json!(out.turbo));
+    extra_doc_fields.insert("steps".into(), json!(out.steps));
+    extra_doc_fields.insert("seed".into(), json!(out.seed));
+    if let Some(mode) = out.plate_mode {
+        extra_doc_fields.insert("plate".into(), json!(mode));
+    }
+    if let Some(receipt) = out.plate_adapter {
+        extra_doc_fields.insert("plate_adapter".into(), receipt);
+    }
+    if !out.adapter_names.is_empty() {
+        extra_doc_fields.insert("adapters".into(), json!(out.adapter_names));
+    }
+    if !out.warnings.is_empty() {
+        extra_doc_fields.insert("warnings".into(), json!(out.warnings));
+    }
+    if let Some(res) = out.upscale_resolution {
+        extra_doc_fields.insert("resolution".into(), json!(res));
+    }
+    if let Some(st) = out.upscale_strength {
+        extra_doc_fields.insert("strength".into(), json!(st));
+    }
+
+    AppOutputs::Video {
+        bytes: out.mp4_bytes,
+        media_type: "video/mp4",
+        width: out.width,
+        height: out.height,
+        model_override: Some(active_variant_name),
+        video_fields,
+        sidecars,
+        extra_doc_fields,
+        peak_vram_bytes: out.peak_vram_bytes,
+    }
+}
+
+/// Unified typed request enum for `minimax-h3` (covering standard `generate`/`edit`/`retake`/
+/// `fl2va_segment`/`ref2va_segment`, Regenerate-2K `upscale`/`regenerate_shot`, and `orbit`).
+#[derive(Debug, Clone)]
+pub enum MinimaxH3AppRequest {
+    Standard(Box<MinimaxH3Request>),
+    Upscale(Box<MinimaxH3UpscaleRequest>),
+    Orbit(Box<OrbitRequest>),
+}
+
+/// Strict serde wire schema for `minimax-h3` standard entrypoints (`#[serde(deny_unknown_fields)]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct MinimaxH3WireRequest {
+    #[serde(default)]
+    prompt: Option<Value>,
+    #[serde(default)]
+    instructions: Option<Value>,
+    #[serde(default)]
+    summary: Option<Value>,
+    #[serde(default)]
+    beats: Option<Value>,
+    #[serde(default)]
+    soundscape: Option<Value>,
+    #[serde(default)]
+    music: Option<Value>,
+    #[serde(default)]
+    plate: Option<Value>,
+    #[serde(default)]
+    edit: Option<Value>,
+    #[serde(default)]
+    edit_mode: Option<Value>,
+    #[serde(default)]
+    guide_video: Option<Value>,
+    #[serde(default)]
+    plate_video: Option<Value>,
+    #[serde(default)]
+    source_video: Option<Value>,
+    #[serde(default)]
+    video: Option<Value>,
+    #[serde(default)]
+    references: Option<Value>,
+    #[serde(default)]
+    images: Option<Value>,
+    #[serde(default)]
+    image_references: Option<Value>,
+    #[serde(default)]
+    videos: Option<Value>,
+    #[serde(default)]
+    video_references: Option<Value>,
+    #[serde(default)]
+    audios: Option<Value>,
+    #[serde(default)]
+    audio_references: Option<Value>,
+    #[serde(default)]
+    first_frame: Option<Value>,
+    #[serde(default)]
+    last_frame: Option<Value>,
+    #[serde(default)]
+    continuation: Option<Value>,
+    #[serde(default)]
+    av_context: Option<Value>,
+    #[serde(default)]
+    pickup: Option<Value>,
+    #[serde(default)]
+    retake: Option<Value>,
+    #[serde(default)]
+    start_s: Option<Value>,
+    #[serde(default)]
+    start: Option<Value>,
+    #[serde(default)]
+    end_s: Option<Value>,
+    #[serde(default)]
+    end: Option<Value>,
+    #[serde(default)]
+    suffix_av_context: Option<Value>,
+    #[serde(default)]
+    suffix: Option<Value>,
+    #[serde(default)]
+    aspect_ratio: Option<Value>,
+    #[serde(default)]
+    width: Option<Value>,
+    #[serde(default)]
+    height: Option<Value>,
+    #[serde(default)]
+    num_frames: Option<Value>,
+    #[serde(default)]
+    frames: Option<Value>,
+    #[serde(default)]
+    duration_s: Option<Value>,
+    #[serde(default)]
+    duration: Option<Value>,
+    #[serde(default)]
+    turbo: Option<Value>,
+    #[serde(default)]
+    quality: Option<Value>,
+    #[serde(default)]
+    steps: Option<Value>,
+    #[serde(default)]
+    num_inference_steps: Option<Value>,
+    #[serde(default)]
+    seed: Option<Value>,
+    #[serde(default)]
+    export_av_context: Option<Value>,
+    #[serde(default)]
+    carry_frames: Option<Value>,
+    #[serde(default)]
+    carried_frames: Option<Value>,
+    #[serde(default)]
+    carry_audio: Option<Value>,
+    #[serde(default)]
+    steppe_upscale: Option<Value>,
+    #[serde(default)]
+    steppe: Option<Value>,
+    #[serde(default)]
+    profile: Option<Value>,
+    #[serde(default)]
+    attention_backend: Option<Value>,
+    #[serde(default)]
+    attention_kernel: Option<Value>,
+}
+
+/// Strict serde wire schema for internal segment entrypoints (`fl2va_segment`, `ref2va_segment`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct MinimaxH3SegmentWireRequest {
+    #[serde(flatten)]
+    base: MinimaxH3WireRequest,
+    #[serde(default)]
+    canvas: Option<Value>,
+    #[serde(default)]
+    next_context_frames: Option<Value>,
+    #[serde(default)]
+    next_context_audio: Option<Value>,
+    #[serde(default)]
+    latents: Option<Value>,
+    #[serde(default)]
+    context_frames: Option<Value>,
+    #[serde(default)]
+    context_audio: Option<Value>,
+    #[serde(default)]
+    previous_provenance: Option<Value>,
+    #[serde(default)]
+    context: Option<Value>,
+    #[serde(default)]
+    held: Option<Value>,
+    #[serde(default)]
+    new_frames: Option<Value>,
+    #[serde(default)]
+    suffix_frames: Option<Value>,
+    #[serde(default)]
+    suffix_audio: Option<Value>,
+    #[serde(default)]
+    tail: Option<Value>,
+    #[serde(default)]
+    lead: Option<Value>,
+    #[serde(default)]
+    closes: Option<Value>,
+    #[serde(default)]
+    picture_edges: Option<Value>,
+    #[serde(default)]
+    characters: Option<Value>,
+    #[serde(default)]
+    earlier_latents: Option<Value>,
+    #[serde(default)]
+    earlier_videos: Option<Value>,
+    #[serde(default)]
+    assets: Option<Value>,
+}
+
+/// Strict serde wire schema for `minimax-h3/upscale` & `regenerate_shot` (`#[serde(deny_unknown_fields)]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct MinimaxH3UpscaleWireRequest {
+    #[serde(default)]
+    video: Option<Value>,
+    #[serde(default)]
+    source_video: Option<Value>,
+    #[serde(default)]
+    input_video: Option<Value>,
+    #[serde(default)]
+    latents: Option<Value>,
+    #[serde(default)]
+    input_latents: Option<Value>,
+    #[serde(default)]
+    prompt: Option<Value>,
+    #[serde(default)]
+    instructions: Option<Value>,
+    #[serde(default)]
+    to: Option<Value>,
+    #[serde(default)]
+    resolution: Option<Value>,
+    #[serde(default)]
+    strength: Option<Value>,
+    #[serde(default)]
+    quality: Option<Value>,
+    #[serde(default)]
+    preset: Option<Value>,
+    #[serde(default)]
+    seed: Option<Value>,
+    #[serde(default)]
+    profile: Option<Value>,
+    #[serde(default)]
+    attention_backend: Option<Value>,
+    #[serde(default)]
+    attention_kernel: Option<Value>,
+}
+
+impl<'de> Deserialize<'de> for MinimaxH3AppRequest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let normalized = if raw.is_null() { json!({}) } else { raw };
+        let sanitized = strip_unconsumed_host_fields(
+            &normalized,
+            &["profile", "attention_backend", "attention_kernel"],
+        );
+        if is_orbit_request("", "", &sanitized) {
+            let req = parse_orbit_wire_request(&sanitized, "orbit", &StagedInputs::empty())
+                .map_err(serde::de::Error::custom)?;
+            return Ok(Self::Orbit(Box::new(req)));
+        }
+        let _wire: MinimaxH3WireRequest =
+            serde_json::from_value(sanitized.clone()).map_err(serde::de::Error::custom)?;
+        let req = MinimaxH3Request::from_payload(&sanitized, "generate", &StagedInputs::empty())
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self::Standard(Box::new(req)))
+    }
+}
+
+/// `ModelApp` implementation for `minimax-h3` (covering `minimax-h3.json` and `orbit.json`, `cr-362`).
+pub struct MinimaxH3App;
+
+const MINIMAX_H3_COMMON_FIELDS: &[&str] = &[
+    "prompt",
+    "instructions",
+    "summary",
+    "beats",
+    "soundscape",
+    "music",
+    "plate",
+    "edit",
+    "edit_mode",
+    "guide_video",
+    "plate_video",
+    "source_video",
+    "video",
+    "references",
+    "images",
+    "image_references",
+    "videos",
+    "video_references",
+    "audios",
+    "audio_references",
+    "first_frame",
+    "last_frame",
+    "continuation",
+    "av_context",
+    "pickup",
+    "retake",
+    "start_s",
+    "start",
+    "end_s",
+    "end",
+    "suffix_av_context",
+    "suffix",
+    "aspect_ratio",
+    "width",
+    "height",
+    "num_frames",
+    "frames",
+    "duration_s",
+    "duration",
+    "turbo",
+    "quality",
+    "steps",
+    "num_inference_steps",
+    "seed",
+    "export_av_context",
+    "carry_frames",
+    "carried_frames",
+    "carry_audio",
+    "steppe_upscale",
+    "steppe",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
+];
+
+const MINIMAX_H3_FL2VA_SEGMENT_FIELDS: &[&str] = &[
+    "prompt",
+    "seed",
+    "duration_s",
+    "steps",
+    "turbo",
+    "quality",
+    "first_frame",
+    "last_frame",
+    "canvas",
+    "next_context_frames",
+    "next_context_audio",
+    "latents",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
+];
+
+const MINIMAX_H3_REF2VA_SEGMENT_FIELDS: &[&str] = &[
+    "prompt",
+    "seed",
+    "duration_s",
+    "steps",
+    "turbo",
+    "frames",
+    "videos",
+    "canvas",
+    "context_frames",
+    "context_audio",
+    "next_context_frames",
+    "next_context_audio",
+    "previous_provenance",
+    "context",
+    "held",
+    "new_frames",
+    "suffix",
+    "suffix_frames",
+    "suffix_audio",
+    "tail",
+    "lead",
+    "closes",
+    "first_frame",
+    "last_frame",
+    "picture_edges",
+    "characters",
+    "latents",
+    "earlier_latents",
+    "earlier_videos",
+    "quality",
+    "assets",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
+];
+
+const MINIMAX_H3_UPSCALE_FIELDS: &[&str] = &[
+    "video",
+    "source_video",
+    "input_video",
+    "latents",
+    "input_latents",
+    "prompt",
+    "instructions",
+    "to",
+    "resolution",
+    "strength",
+    "quality",
+    "preset",
+    "seed",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
+];
+
+const MINIMAX_H3_ENTRYPOINTS: &[EntrypointSchema] = &[
+    EntrypointSchema {
+        name: "generate",
+        aliases: &["", "generate_turbo"],
+        fields: MINIMAX_H3_COMMON_FIELDS,
+    },
+    EntrypointSchema {
+        name: "edit",
+        aliases: &[],
+        fields: MINIMAX_H3_COMMON_FIELDS,
+    },
+    EntrypointSchema {
+        name: "retake",
+        aliases: &[],
+        fields: MINIMAX_H3_COMMON_FIELDS,
+    },
+    EntrypointSchema {
+        name: "upscale",
+        aliases: &["regenerate", "regenerate_2k"],
+        fields: MINIMAX_H3_UPSCALE_FIELDS,
+    },
+    EntrypointSchema {
+        name: "regenerate_shot",
+        aliases: &[],
+        fields: MINIMAX_H3_UPSCALE_FIELDS,
+    },
+    EntrypointSchema {
+        name: "orbit",
+        aliases: &["orb360", "turntable", "turn"],
+        fields: ORBIT_FIELDS,
+    },
+    EntrypointSchema {
+        name: "fl2va_segment",
+        aliases: &[],
+        fields: MINIMAX_H3_FL2VA_SEGMENT_FIELDS,
+    },
+    EntrypointSchema {
+        name: "ref2va_segment",
+        aliases: &[],
+        fields: MINIMAX_H3_REF2VA_SEGMENT_FIELDS,
+    },
+    // Python-package diagnostic/workflow helper functions declared in `minimax-h3.json`; refused
+    // explicitly if invoked directly on native `cozy-runtime`.
+    EntrypointSchema {
+        name: "latent_upscale",
+        aliases: &[],
+        fields: &["latents", "resolution"],
+    },
+    EntrypointSchema {
+        name: "render_shot",
+        aliases: &[],
+        fields: &["shot", "loras"],
+    },
+    EntrypointSchema {
+        name: "vae_encode_picture",
+        aliases: &[],
+        fields: &["image"],
+    },
+    EntrypointSchema {
+        name: "vae_round_trip",
+        aliases: &[],
+        fields: &["video", "latents"],
+    },
+];
+
+fn requested_trunk_from_warm_key(key: &WarmRunnerKey) -> MinimaxH3Variant {
+    key.extra_flags
+        .iter()
+        .find(|(k, _)| k == "requested_trunk")
+        .or_else(|| key.extra_flags.iter().find(|(k, _)| k == "effective_trunk"))
+        .map(|(_, v)| match v.as_str() {
+            "Ref2va" => MinimaxH3Variant::Ref2va,
+            "Custom" => MinimaxH3Variant::Custom,
+            _ => MinimaxH3Variant::Fl2va,
+        })
+        .unwrap_or(MinimaxH3Variant::Fl2va)
+}
+
+impl ModelApp for MinimaxH3App {
+    const FAMILY: &'static str = "minimax-h3";
+    type Request = MinimaxH3AppRequest;
+    type Runner = WarmMinimaxH3Runner;
+
+    fn info() -> AppInfo {
+        AppInfo {
+            family: Self::FAMILY,
+            entrypoints: MINIMAX_H3_ENTRYPOINTS,
+            supports_host_ram_demotion: true,
+            parallel_degrees: &[1, 2, 3, 4, 7, 8],
+            latent_space: None,
+        }
+    }
+
+    fn parse_request(
+        entrypoint: &str,
+        payload: &Value,
+        staged: &StagedInputs,
+        meta: &PrepareMeta<'_>,
+    ) -> std::result::Result<(Self::Request, Vec<Value>, Option<LlmHiddenStateQuery>), String> {
+        let ep_lower = entrypoint.trim().to_ascii_lowercase();
+        if matches!(
+            ep_lower.as_str(),
+            "latent_upscale" | "render_shot" | "vae_encode_picture" | "vae_round_trip"
+        ) {
+            return Err(format!(
+                "minimax-h3 entrypoint `{entrypoint}` is a Python-package helper not supported by native cozy-runtime"
+            ));
+        }
+
+        let normalized = if payload.is_null() {
+            json!({})
+        } else {
+            payload.clone()
+        };
+
+        if is_orbit_request(meta.application, entrypoint, &normalized) {
+            let orbit_sanitized = strip_unconsumed_host_fields(&normalized, &[]);
+            let req = parse_orbit_wire_request(&orbit_sanitized, entrypoint, staged)?;
+            return Ok((MinimaxH3AppRequest::Orbit(Box::new(req)), Vec::new(), None));
+        }
+
+        if is_minimax_h3_upscale_entrypoint(entrypoint) {
+            let _wire: MinimaxH3UpscaleWireRequest = serde_json::from_value(normalized.clone())
+                .map_err(|e| format!("invalid minimax-h3/upscale request: {e}"))?;
+            let req = MinimaxH3UpscaleRequest::from_payload(&normalized, staged)?;
+            return Ok((MinimaxH3AppRequest::Upscale(Box::new(req)), Vec::new(), None));
+        }
+
+        if matches!(ep_lower.as_str(), "fl2va_segment" | "ref2va_segment") {
+            let _wire: MinimaxH3SegmentWireRequest = serde_json::from_value(normalized.clone())
+                .map_err(|e| format!("invalid minimax-h3 segment request: {e}"))?;
+        } else {
+            let _wire: MinimaxH3WireRequest = serde_json::from_value(normalized.clone())
+                .map_err(|e| format!("invalid minimax-h3 request: {e}"))?;
+        }
+        let req = MinimaxH3Request::from_payload(&normalized, entrypoint, staged)?;
+        let pre_encode_query =
+            if req.qwen3vl_mode() == Qwen3VlMode::T2va && req.references.is_empty() {
+                Some(LlmHiddenStateQuery::minimax_h3_qwen3_vl(
+                    &req.effective_prompt,
+                    Qwen3VlMode::T2va,
+                    Vec::new(),
+                    None,
+                ))
+            } else {
+                None
+            };
+        Ok((
+            MinimaxH3AppRequest::Standard(Box::new(req)),
+            Vec::new(),
+            pre_encode_query,
+        ))
+    }
+
+    fn resolve_inputs(
+        req: &mut Self::Request,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        match req {
+            MinimaxH3AppRequest::Standard(r) => r.resolve_inputs(staged),
+            MinimaxH3AppRequest::Upscale(r) => r.resolve_inputs(staged),
+            MinimaxH3AppRequest::Orbit(r) => r.resolve_inputs(staged),
+        }
+    }
+
+    fn denoise_geometry(req: &Self::Request) -> Option<DenoiseGeometry> {
+        match req {
+            MinimaxH3AppRequest::Standard(r) => Some(
+                DenoiseGeometry::video(r.width, r.height, r.num_frames)
+                    .with_reference_tokens(r.references.len() as u32),
+            ),
+            MinimaxH3AppRequest::Upscale(r) => {
+                let (comp_h, comp_w, _kept_h) = r.resolution.canonical_16_9();
+                Some(DenoiseGeometry::video(
+                    comp_w,
+                    comp_h,
+                    minimax_h3::H3_MIN_FRAMES,
+                ))
+            }
+            MinimaxH3AppRequest::Orbit(r) => Some(
+                DenoiseGeometry::video(r.width, r.height, minimax_h3::ORBIT_GENERATED_FRAMES)
+                    .with_reference_tokens(1),
+            ),
+        }
+    }
+
+    fn active_variant_name(req: &Self::Request, fallback: &str) -> Option<String> {
+        match req {
+            MinimaxH3AppRequest::Standard(r) => Some(
+                crate::server::minimax_h3_active_variant_name_pub(fallback, r.target_trunk()),
+            ),
+            MinimaxH3AppRequest::Orbit(_) => Some(
+                crate::server::minimax_h3_active_variant_name_pub(
+                    fallback,
+                    MinimaxH3Variant::Ref2va,
+                ),
+            ),
+            MinimaxH3AppRequest::Upscale(_) => None,
+        }
+    }
+
+    fn summary_features(req: &Self::Request, meta: &PrepareMeta<'_>) -> BTreeMap<String, Value> {
+        let mut features = match req {
+            MinimaxH3AppRequest::Standard(r) => r.summary_features(),
+            MinimaxH3AppRequest::Upscale(r) => r.summary_features(),
+            MinimaxH3AppRequest::Orbit(r) => r.summary_features(),
+        };
+        features.insert("block_count".into(), Value::from(meta.block_count));
+        if let Some(ref mode) = meta.residency_mode {
+            features.insert("residency_mode".into(), mode.clone());
+        }
+        features
+    }
+
+    fn validate_before_load(bind: &AppBinding<'_>, req: &Self::Request) -> Result<()> {
+        match req {
+            MinimaxH3AppRequest::Standard(h3_req) => {
+                let trunk = h3_req.target_trunk();
+                let checkpoints = select_minimax_h3_checkpoints_from_binding(bind, trunk);
+                ensure_h3_turbo_overlay_present(
+                    h3_req,
+                    checkpoints.pdd8_overlay_bytes.is_some(),
+                    checkpoints.pdd8_checkpoint.is_some(),
+                )?;
+                let has_explicit_plate_lora = h3_req.plate.is_some_and(|mode| {
+                    h3_req
+                        .loras
+                        .iter()
+                        .any(|lora| lora.kind == H3AdapterKind::Plate(mode))
+                });
+                let _ = crate::server::resolve_h3_plate_lora_from_binding(
+                    bind,
+                    h3_req.plate,
+                    has_explicit_plate_lora,
+                )?;
+                Ok(())
+            }
+            MinimaxH3AppRequest::Orbit(orbit_req) => {
+                let checkpoints =
+                    select_minimax_h3_checkpoints_from_binding(bind, MinimaxH3Variant::Ref2va);
+                if orbit_req.turbo && checkpoints.pdd8_checkpoint.is_none() {
+                    return Err(Error::Config(
+                        "minimax-h3 turbo mode (default) requires a bound turbo_lora / PDD-8 overlay; bind turbo_lora or pass turbo=false"
+                            .into(),
+                    ));
+                }
+                let _ = resolve_orbit_orb360_lora_checkpoint_from_binding(bind)?;
+                Ok(())
+            }
+            MinimaxH3AppRequest::Upscale(_) => {
+                if bind.primary_checkpoint.header().component("transformer").is_none() {
+                    return Err(Error::Config(
+                        "minimax-h3/upscale requires the FL2VA `transformer` component on primary checkpoint"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn key(bind: &AppBinding<'_>, req: &Self::Request, ctx: &LoadCtx<'_>) -> WarmRunnerKey {
+        let (requested_trunk, vae_int8, require_audio_vae) = match req {
+            MinimaxH3AppRequest::Standard(r) => {
+                (r.target_trunk(), r.profile.allows_consumer_int8_vae(), true)
+            }
+            MinimaxH3AppRequest::Orbit(_) => (
+                MinimaxH3Variant::Ref2va,
+                InferenceProfile::Fast.allows_consumer_int8_vae(),
+                true,
+            ),
+            MinimaxH3AppRequest::Upscale(r) => {
+                (MinimaxH3Variant::Fl2va, r.profile.allows_consumer_int8_vae(), false)
+            }
+        };
+        let checkpoints = select_minimax_h3_checkpoints_from_binding(bind, requested_trunk);
+        let primary_ck = checkpoints
+            .primary
+            .as_ref()
+            .unwrap_or(&bind.primary_checkpoint);
+        let (trunk_name, effective_trunk) = resolve_effective_trunk(primary_ck, requested_trunk);
+        let (vae_sha, vae_comp_name, audio_sha) = match resolve_minimax_h3_vaes(&checkpoints, false)
+        {
+            Ok((vck, vcomp, ack)) => (
+                vck.id().sha256.clone(),
+                vcomp,
+                ack.map_or_else(|| "none".to_owned(), |c| c.id().sha256.clone()),
+            ),
+            Err(_) => (primary_ck.id().sha256.clone(), "missing", "none".to_owned()),
+        };
+        let requested_trunk_str = match requested_trunk {
+            MinimaxH3Variant::Ref2va => "Ref2va",
+            MinimaxH3Variant::Fl2va => "Fl2va",
+            MinimaxH3Variant::Custom => "Custom",
+        };
+        let key = build_minimax_h3_warm_key_with_vae_int8(
+            ctx.device,
+            ctx.vram_budget_bytes,
+            &primary_ck.id().sha256,
+            trunk_name,
+            effective_trunk,
+            &vae_sha,
+            vae_comp_name,
+            &audio_sha,
+            vae_int8,
+            None,
+            QuantPolicy::auto(),
+        )
+        .with_flag("requested_trunk", requested_trunk_str);
+        // Share the exact same warm runner key between FL2VA `generate` and `upscale` whenever
+        // `audio_vae` is bound (`audio_sha != "none"`), avoiding 36 GiB cold-reloads when
+        // alternating between generate and upscale. Only disambiguate `require_audio_vae` when
+        // `audio_vae` is absent (`audio_sha == "none"`) so Standard/Orbit fail fast while Upscale
+        // can still run without audio VAE.
+        if audio_sha == "none" {
+            key.with_flag("require_audio_vae", if require_audio_vae { "1" } else { "0" })
+        } else {
+            key
+        }
+    }
+
+    fn load(bind: &AppBinding<'_>, key: &WarmRunnerKey, ctx: &LoadCtx<'_>) -> Result<Self::Runner> {
+        #[cfg(feature = "cuda")]
+        {
+            let requested_trunk = requested_trunk_from_warm_key(key);
+            let vae_int8 = key
+                .extra_flags
+                .iter()
+                .find(|(k, _)| k == "vae_int8")
+                .is_none_or(|(_, v)| v != "0");
+            let require_audio_vae = key
+                .extra_flags
+                .iter()
+                .find(|(k, _)| k == "require_audio_vae")
+                .is_none_or(|(_, v)| v != "0");
+            let checkpoints = select_minimax_h3_checkpoints_from_binding(bind, requested_trunk);
+            load_warm_minimax_h3_runner(
+                &checkpoints,
+                requested_trunk,
+                vae_int8,
+                require_audio_vae,
+                ctx.device,
+                ctx.vram_cap_bytes,
+                ctx.sidecar_path,
+                QuantPolicy::auto(),
+                None,
+            )
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (bind, key, ctx);
+            Err(Error::Unsupported(
+                "minimax-h3 requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
+    }
+
+    fn run(
+        runner: &mut Self::Runner,
+        req: Self::Request,
+        ctx: &mut RunCtx<'_>,
+    ) -> Result<AppOutputs> {
+        #[cfg(feature = "cuda")]
+        {
+            let bind = ctx.binding();
+            let policies = ctx.policies().clone();
+            let target_devices = ctx.target_devices();
+            let effective_devices: Vec<i32> = if target_devices.is_empty() {
+                vec![policies.device]
+            } else {
+                target_devices.to_vec()
+            };
+            let llm_cfg = ctx
+                .llm_cfg()
+                .ok_or_else(|| Error::Config("minimax-h3 RunCtx missing llm_cfg".into()))?
+                .clone();
+            let llm_cache = ctx.llm_cache();
+            let work_dir = ctx.create_work_dir()?;
+            let request_id = ctx.request_id().to_owned();
+            let cancel_flag = ctx.cancel_token();
+            let fallback_variant = bind.variant_name.to_owned();
+
+            match req {
+                MinimaxH3AppRequest::Orbit(mut orbit_req) => {
+                    let checkpoints =
+                        select_minimax_h3_checkpoints_from_binding(bind, MinimaxH3Variant::Ref2va);
+                    orbit_req.orb360_lora_path =
+                        Some(require_orbit_orb360_lora_path_from_binding(bind, work_dir.path())?);
+                    let ulysses = ctx.ulysses_runtime();
+                    let orbit_out = crate::orbit_app::run_orbit_on_warm_runner(
+                        &request_id,
+                        &orbit_req,
+                        &checkpoints,
+                        runner,
+                        &effective_devices,
+                        ulysses,
+                        policies.vram_budget_bytes,
+                        policies.vram_cap_bytes,
+                        &policies.sidecar_path,
+                        &llm_cfg,
+                        llm_cache,
+                        work_dir.path(),
+                        cancel_flag,
+                        ctx.writer_mut(),
+                    )?;
+                    let active_variant = crate::server::minimax_h3_active_variant_name_pub(
+                        &fallback_variant,
+                        MinimaxH3Variant::Ref2va,
+                    );
+                    Ok(orbit_output_to_app_outputs(active_variant, orbit_out))
+                }
+                MinimaxH3AppRequest::Upscale(up_req) => {
+                    let checkpoints = MinimaxH3Checkpoints {
+                        plate_lora: None,
+                        primary: Some(Arc::clone(&bind.primary_checkpoint)),
+                        video_vae: bind.vae_checkpoint.clone(),
+                        audio_vae: bind.audio_vae_checkpoint.clone(),
+                        pdd8_overlay_bytes: None,
+                        pdd8_checkpoint: bind.pdd8_checkpoint.clone(),
+                        regenerate_lora: bind.regenerate_lora_checkpoint.clone(),
+                        latent_upscaler: bind.latent_upsampler_checkpoint.clone(),
+                    };
+                    let up_out = execute_minimax_h3_upscale_on_warm_runner(
+                        &request_id,
+                        &up_req,
+                        &checkpoints,
+                        runner,
+                        &llm_cfg,
+                        llm_cache,
+                        work_dir.path(),
+                        cancel_flag,
+                        ctx.writer_mut(),
+                    )?;
+                    Ok(minimax_h3_output_to_app_outputs(fallback_variant, up_out))
+                }
+                MinimaxH3AppRequest::Standard(h3_req) => {
+                    let trunk = h3_req.target_trunk();
+                    let mut checkpoints = select_minimax_h3_checkpoints_from_binding(bind, trunk);
+                    let has_explicit_plate_lora = h3_req.plate.is_some_and(|mode| {
+                        h3_req
+                            .loras
+                            .iter()
+                            .any(|lora| lora.kind == H3AdapterKind::Plate(mode))
+                    });
+                    checkpoints.plate_lora = crate::server::resolve_h3_plate_lora_from_binding(
+                        bind,
+                        h3_req.plate,
+                        has_explicit_plate_lora,
+                    )?;
+                    let ulysses = ctx.ulysses_runtime();
+                    let h3_out = execute_minimax_h3_on_warm_runner(
+                        &request_id,
+                        &h3_req,
+                        &checkpoints,
+                        runner,
+                        &effective_devices,
+                        ulysses,
+                        policies.vram_budget_bytes,
+                        policies.vram_cap_bytes,
+                        &policies.sidecar_path,
+                        &llm_cfg,
+                        llm_cache,
+                        None,
+                        work_dir.path(),
+                        cancel_flag,
+                        ctx.writer_mut(),
+                    )?;
+                    let active_variant = crate::server::minimax_h3_active_variant_name_pub(
+                        &fallback_variant,
+                        trunk,
+                    );
+                    Ok(minimax_h3_output_to_app_outputs(active_variant, h3_out))
+                }
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (runner, req, ctx);
+            Err(Error::Unsupported(
+                "minimax-h3 requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9664,6 +10709,275 @@ mod tests {
         assert!(
             raw_pickup.resolve_inputs(&staged).is_err(),
             "unstaged raw path in pickup.take.file must fail resolve_inputs"
+        );
+    }
+
+    #[test]
+    fn minimax_h3_warm_key_preserves_requested_trunk_shares_generate_and_upscale_when_audio_bound_and_validates_before_load() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata,
+            Tensor as TfsTensor,
+        };
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store")).unwrap();
+        let make_ckpt = |tag: &[u8], comp_names: &[&str]| -> Arc<Checkpoint> {
+            let obj = store.put_bytes(tag).unwrap();
+            let comps: Vec<Component> = comp_names
+                .iter()
+                .map(|name| Component {
+                    name: (*name).into(),
+                    class: ClassRef::new("test", "1", "Comp"),
+                    config: Config::default(),
+                    tensors: vec![TfsTensor {
+                        key: "w".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![1],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: 0,
+                            length: 2,
+                        }),
+                    }],
+                    assets: BTreeMap::new(),
+                    ..Default::default()
+                })
+                .collect();
+            let header = Header::new(vec![obj], None, comps, Metadata::new()).unwrap();
+            let href = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&href.sha256).unwrap())
+        };
+
+        let fl2va_only = make_ckpt(b"fl2va-01", &["transformer", "vae"]);
+        let ref2va_only = make_ckpt(b"ref2va-2", &["ref2va", "vae"]);
+        let audio_ck = make_ckpt(b"audio-03", &["audio_vae"]);
+        let pdd8_ck = make_ckpt(b"pdd8--04", &["lora"]);
+        let orb360_ck = make_ckpt(b"orb36-05", &["lora"]);
+
+        let model = crate::dispatch::ResolvedModel::BiRefNet {
+            component_name: "model".into(),
+            config: birefnet::BiRefNetConfig::tiny_test(),
+            variant: "minimax-h3-fl2va".into(),
+            key_prefix: String::new(),
+        };
+        let face_id = crate::face_identity_app::FaceIdentityBindings::default();
+        let empty_unbound_set = BTreeSet::new();
+        let empty_invoke_unbound = BTreeMap::new();
+        let empty_sources = BTreeMap::new();
+        let load_ctx = LoadCtx {
+            device: 0,
+            vram_budget_bytes: 24 * 1024 * 1024 * 1024,
+            vram_cap_bytes: None,
+            sidecar_path: Path::new("/tmp/fake.so"),
+            quant_policy: QuantPolicy::auto(),
+        };
+
+        let make_binding = |primary: Arc<Checkpoint>,
+                            audio_vae: Option<Arc<Checkpoint>>,
+                            pdd8: Option<Arc<Checkpoint>>,
+                            extra_slots: Vec<(&'static str, Arc<Checkpoint>)>| {
+            AppBinding {
+                variant_name: "minimax-h3-fl2va",
+                model: &model,
+                primary_checkpoint: Arc::clone(&primary),
+                vae_checkpoint: Some(primary),
+                vae_explicit: false,
+                audio_vae_checkpoint: audio_vae,
+                vocoder_checkpoint: None,
+                connectors_checkpoint: None,
+                latent_upsampler_checkpoint: None,
+                pdd8_checkpoint: pdd8,
+                regenerate_lora_checkpoint: None,
+                flash_vsr_checkpoint: None,
+                text_connector_checkpoint: None,
+                slots: extra_slots,
+                slot_store_paths: BTreeMap::new(),
+                slot_snapshot_paths: BTreeMap::new(),
+                unbound_slots: empty_unbound_set.clone(),
+                invoke_unbound: &empty_invoke_unbound,
+                tokenizer: None,
+                tokenizer_2: None,
+                face_identity_bindings: &face_id,
+                upsampler_binding: None,
+                edit_upsampler_binding: None,
+                expander_binding: None,
+                magic_prompt_lora_binding: None,
+                store_root: None,
+                invoke_sources: &empty_sources,
+                invoke_store: None,
+                object_fetcher: None,
+            }
+        };
+
+        let staged = StagedInputs::empty();
+        let gen_fl2va = MinimaxH3AppRequest::Standard(Box::new(
+            MinimaxH3Request::from_payload(
+                &json!({"prompt": "wind over alpine ridge", "turbo": true}),
+                "generate",
+                &staged,
+            )
+            .unwrap(),
+        ));
+        let gen_fl2va_no_turbo = MinimaxH3AppRequest::Standard(Box::new(
+            MinimaxH3Request::from_payload(
+                &json!({"prompt": "wind over alpine ridge", "turbo": false}),
+                "generate",
+                &staged,
+            )
+            .unwrap(),
+        ));
+        let gen_ref2va = MinimaxH3AppRequest::Standard(Box::new(
+            MinimaxH3Request::from_payload(
+                &json!({
+                    "prompt": {
+                        "text": "subject <r:hero> walking",
+                        "references": [{"kind": "image", "file": {"asset": "r1"}, "label": "hero"}]
+                    },
+                    "turbo": false
+                }),
+                "generate",
+                &staged,
+            )
+            .unwrap(),
+        ));
+        let edit_plate = MinimaxH3AppRequest::Standard(Box::new(
+            MinimaxH3Request::from_payload(
+                &json!({
+                    "prompt": "add falling cherry blossoms",
+                    "edit": "vfx_edit",
+                    "plate": {"asset": "v0"},
+                    "turbo": false
+                }),
+                "edit",
+                &staged,
+            )
+            .unwrap(),
+        ));
+        let upscale_req = MinimaxH3AppRequest::Upscale(Box::new(
+            MinimaxH3UpscaleRequest::from_payload(
+                &json!({"video": {"asset": "v0"}, "resolution": "1080p"}),
+                &staged,
+            )
+            .unwrap(),
+        ));
+        let orbit_req = MinimaxH3AppRequest::Orbit(Box::new(
+            OrbitRequest::from_payload(
+                &json!({"image": {"asset": "img0"}, "instructions": "smooth 360 orbit"}),
+                "orbit",
+                &staged,
+            )
+            .unwrap(),
+        ));
+
+        // P1-2a: When `audio_vae` IS bound, FL2VA `generate` and `upscale` produce the EXACT same
+        // WarmRunnerKey (zero 36 GiB cache thrash when alternating generate <-> upscale!).
+        let bind_with_audio = make_binding(
+            Arc::clone(&fl2va_only),
+            Some(Arc::clone(&audio_ck)),
+            Some(Arc::clone(&pdd8_ck)),
+            Vec::new(),
+        );
+        let key_gen_audio = MinimaxH3App::key(&bind_with_audio, &gen_fl2va, &load_ctx);
+        let key_up_audio = MinimaxH3App::key(&bind_with_audio, &upscale_req, &load_ctx);
+        assert_eq!(
+            key_gen_audio, key_up_audio,
+            "FL2VA generate and upscale must share an identical WarmRunnerKey when audio_vae is bound"
+        );
+        assert!(
+            !key_gen_audio.extra_flags.iter().any(|(k, _)| k == "require_audio_vae"),
+            "require_audio_vae flag must be omitted when audio_vae is bound"
+        );
+
+        // P1-2b: When `audio_vae` is NOT bound, `generate` and `upscale` produce distinct
+        // `require_audio_vae` flags ("1" vs "0") so Standard fails fast while Upscale proceeds.
+        let bind_no_audio = make_binding(
+            Arc::clone(&fl2va_only),
+            None,
+            Some(Arc::clone(&pdd8_ck)),
+            Vec::new(),
+        );
+        let key_gen_no_audio = MinimaxH3App::key(&bind_no_audio, &gen_fl2va, &load_ctx);
+        let key_up_no_audio = MinimaxH3App::key(&bind_no_audio, &upscale_req, &load_ctx);
+        assert_ne!(
+            key_gen_no_audio, key_up_no_audio,
+            "generate and upscale must disambiguate require_audio_vae when audio_vae is absent"
+        );
+        assert!(key_gen_no_audio
+            .extra_flags
+            .iter()
+            .any(|(k, v)| k == "require_audio_vae" && v == "1"));
+        assert!(key_up_no_audio
+            .extra_flags
+            .iter()
+            .any(|(k, v)| k == "require_audio_vae" && v == "0"));
+
+        // P1-1: `requested_trunk` is preserved distinctly from `effective_trunk` on the warm key
+        // even when the checkpoint only carries FL2VA (`effective_trunk == Fl2va`, `requested_trunk == Ref2va`).
+        let key_ref2va_fallback = MinimaxH3App::key(&bind_with_audio, &gen_ref2va, &load_ctx);
+        assert!(key_ref2va_fallback
+            .extra_flags
+            .iter()
+            .any(|(k, v)| k == "effective_trunk" && v == "Fl2va"));
+        assert!(key_ref2va_fallback
+            .extra_flags
+            .iter()
+            .any(|(k, v)| k == "requested_trunk" && v == "Ref2va"));
+        assert_eq!(
+            requested_trunk_from_warm_key(&key_ref2va_fallback),
+            MinimaxH3Variant::Ref2va
+        );
+        assert_eq!(
+            requested_trunk_from_warm_key(&key_gen_audio),
+            MinimaxH3Variant::Fl2va
+        );
+
+        // P2-1: `validate_before_load` fails fast BEFORE allocating 18B DiT on missing pdd8,
+        // missing plate LoRA, missing orb360 LoRA, or upscale on a checkpoint lacking `transformer`.
+        let bind_missing_pdd8 = make_binding(
+            Arc::clone(&fl2va_only),
+            Some(Arc::clone(&audio_ck)),
+            None,
+            Vec::new(),
+        );
+        assert!(
+            MinimaxH3App::validate_before_load(&bind_missing_pdd8, &gen_fl2va).is_err(),
+            "turbo=true without pdd8 must fail fast in validate_before_load"
+        );
+        assert!(
+            MinimaxH3App::validate_before_load(&bind_missing_pdd8, &gen_fl2va_no_turbo).is_ok(),
+            "turbo=false without pdd8 must pass validate_before_load"
+        );
+        let plate_err = MinimaxH3App::validate_before_load(&bind_with_audio, &edit_plate)
+            .expect_err("edit plate without bound adapter source must fail fast in validate_before_load");
+        assert!(plate_err.to_string().contains("vfx_edit"));
+        assert!(
+            MinimaxH3App::validate_before_load(&bind_with_audio, &orbit_req).is_err(),
+            "orbit without orb360 lora must fail fast in validate_before_load"
+        );
+        let bind_orbit_ok = make_binding(
+            Arc::clone(&fl2va_only),
+            Some(Arc::clone(&audio_ck)),
+            Some(Arc::clone(&pdd8_ck)),
+            vec![("orbit.models.lora", Arc::clone(&orb360_ck))],
+        );
+        assert!(
+            MinimaxH3App::validate_before_load(&bind_orbit_ok, &orbit_req).is_ok(),
+            "orbit with bound pdd8 + orb360 lora must pass validate_before_load"
+        );
+        let bind_ref2va_only = make_binding(
+            Arc::clone(&ref2va_only),
+            Some(Arc::clone(&audio_ck)),
+            Some(Arc::clone(&pdd8_ck)),
+            Vec::new(),
+        );
+        let up_err = MinimaxH3App::validate_before_load(&bind_ref2va_only, &upscale_req)
+            .expect_err("upscale without FL2VA `transformer` component must fail fast in validate_before_load");
+        assert!(up_err.to_string().contains("transformer"));
+        assert!(
+            MinimaxH3App::validate_before_load(&bind_with_audio, &upscale_req).is_ok(),
+            "upscale with FL2VA `transformer` component must pass validate_before_load"
         );
     }
 }

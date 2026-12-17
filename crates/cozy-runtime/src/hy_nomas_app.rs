@@ -13,52 +13,60 @@
 //!   36-layer 1-step DMD2 decoder (clearly marked NVIDIA One-Way Noncommercial).
 //! - 24 fps H.264 MP4 muxing via `hy_nomas::encode_rgb_frames_to_mp4` (`strassen-media`).
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+#[cfg(feature = "cuda")]
 use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::io;
+#[cfg(feature = "cuda")]
+use std::io::Write;
 use std::sync::Arc;
+#[cfg(feature = "cuda")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "cuda")]
 use std::time::Instant;
 
 use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
 use hy_nomas::{
     CameraExtrinsics, CameraPreset, CameraTrajectory, DecoderKind, HY_NOMAS_DEFAULT_FRAMES,
     HY_NOMAS_DEFAULT_HEIGHT, HY_NOMAS_DEFAULT_STEPS, HY_NOMAS_DEFAULT_WIDTH, HY_NOMAS_FLOW_SHIFT,
-    HY_NOMAS_FPS, HY_NOMAS_SPATIAL_COMPRESSION, HY_NOMAS_TEMPORAL_COMPRESSION,
-    HY_NOMAS_TEXT_EMBED_DIM, KvStorageDtype, WasdCameraInput, encode_rgb_frames_to_mp4,
+    HY_NOMAS_FPS, HY_NOMAS_SPATIAL_COMPRESSION, HY_NOMAS_TEMPORAL_COMPRESSION, KvStorageDtype,
+    WasdCameraInput,
 };
 #[cfg(feature = "cuda")]
 use hy_nomas::{
     DcaeV, DcaeVConfig, HyNomasCallback, HyNomasConditioning, HyNomasConfig, HyNomasDiT,
     HyNomasPipeline, HyNomasSession, HyNomasTurnParams, HyNomasVideoDecoder, PixelUmmConfig,
-    PixelUmmDecoder,
+    PixelUmmDecoder, encode_rgb_frames_to_mp4,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
-use strassen::adapter::QuantPolicy;
+use strassen::adapter::{LoraSet, QuantPolicy};
+use strassen::engine::Engine;
 use crate::dispatch::ModelFamily;
-#[cfg(feature = "cuda")]
-use strassen::Error;
-use strassen::Result;
+use strassen::{DenoiseGeometry, Error, Result};
 use tensorfs::sha256::hex_digest;
+use tensorfs::store::Checkpoint;
 
-use crate::llm_client::{
-    LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache, resolve_hidden_states_cached,
-};
+use crate::llm_client::LlmHiddenStateQuery;
+#[cfg(feature = "cuda")]
+use crate::llm_client::resolve_hidden_states_cached;
 use crate::media_io::{ImageInputSource, StagedInputError, StagedInputs};
-use crate::server::{
-    send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
+use crate::model_app::{
+    AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
+    Runner, strip_unconsumed_host_fields,
 };
+use crate::server::{validate_spool_dir_pub, write_spool_file_checked_pub};
+#[cfg(feature = "cuda")]
+use crate::server::send_progress_frame;
 use crate::warm_cache::WarmRunnerKey;
 #[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey, WarmRunner};
+use crate::warm_cache::WarmAdapterKey;
 
 #[cfg(feature = "cuda")]
-use strassen::engine::{Engine, EngineConfig};
+use strassen::engine::EngineConfig;
 #[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
-#[cfg(feature = "cuda")]
-use tensorfs::store::Checkpoint;
 
 /// Validated Hy-Nomas generation / continuation request parsed during `PrepareRequest` / `Invoke`.
 #[derive(Debug, Clone)]
@@ -454,34 +462,77 @@ impl<V> BoundedSessionPool<V> {
 /// `LoadedConstruction`, preserving a bounded LRU pool of per-`session_id` multi-turn KV caches!
 ///
 /// Field declaration order is safety-critical: `sessions` and `pipeline` drop BEFORE `engine`.
-#[cfg(feature = "cuda")]
-pub(crate) struct WarmHyNomasRunner {
+pub struct WarmHyNomasRunner {
+    #[cfg(feature = "cuda")]
     sessions: BoundedSessionPool<HyNomasSession>,
+    #[cfg(feature = "cuda")]
     pipeline: HyNomasPipeline,
+    #[cfg(feature = "cuda")]
     active_adapters: Vec<WarmAdapterKey>,
+    #[cfg(feature = "cuda")]
     engine: Arc<Engine>,
 }
 
-#[cfg(feature = "cuda")]
-impl WarmHyNomasRunner {
-    pub(crate) fn release_gpu_ephemera(&mut self) {
-        // Release active GPU KV buffers on every cached session while preserving CPU archives so
-        // the next turn lazily rebuilds GPU buffers transparently on resume.
-        for session in self.sessions.values_mut() {
-            session.kv_cache.release_gpu_active();
+impl Runner for WarmHyNomasRunner {
+    fn engines(&self) -> Vec<Arc<Engine>> {
+        #[cfg(feature = "cuda")]
+        {
+            vec![Arc::clone(&self.engine)]
         }
-        self.pipeline.release_gpu_ephemera();
-        self.engine.release_ephemeral_buffers();
-        self.engine.reclaim_own_vmm_weights();
+        #[cfg(not(feature = "cuda"))]
+        {
+            Vec::new()
+        }
     }
 
-    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
-        vec![Arc::clone(&self.engine)]
+    fn supports_host_ram_demotion(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.engine.use_vmm_streaming()
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    fn set_loras(&mut self, set: Option<Arc<LoraSet>>) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            self.pipeline.set_loras(set);
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = set;
+        }
+        Ok(())
+    }
+
+    fn release_ephemera(&mut self) {
+        #[cfg(feature = "cuda")]
+        {
+            // Release active GPU KV buffers on every cached session while preserving CPU archives
+            // so the next turn lazily rebuilds GPU buffers transparently on resume.
+            for session in self.sessions.values_mut() {
+                session.kv_cache.release_gpu_active();
+            }
+            self.pipeline.release_gpu_ephemera();
+            self.engine.release_ephemeral_buffers();
+            self.engine.reclaim_own_vmm_weights();
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
     }
 }
 
 #[cfg(feature = "cuda")]
-struct RuntimeProgressCb<'a, W: Write + Send> {
+struct RuntimeProgressCb<'a, W: Write + Send + ?Sized> {
     request_id: &'a str,
     cancel_flag: Arc<AtomicBool>,
     writer: &'a mut W,
@@ -489,14 +540,16 @@ struct RuntimeProgressCb<'a, W: Write + Send> {
 }
 
 #[cfg(feature = "cuda")]
-impl<W: Write + Send> HyNomasCallback for RuntimeProgressCb<'_, W> {
+impl<W: Write + Send + ?Sized> HyNomasCallback for RuntimeProgressCb<'_, W> {
     fn on_step(&mut self, step: usize, total_steps: usize) {
+        let one_based = (step as u64).max(1);
+        let one_based_total = (total_steps as u64).max(one_based);
         let _ = send_progress_frame(
             self.writer,
             self.request_id,
             "denoising",
-            step as u64,
-            total_steps as u64,
+            one_based,
+            one_based_total,
             self.started.elapsed().as_secs_f64() * 1000.0,
             1,
         );
@@ -507,114 +560,245 @@ impl<W: Write + Send> HyNomasCallback for RuntimeProgressCb<'_, W> {
     }
 }
 
-/// Live CUDA GPU execution for `ModelFamily::HyNomas` with persistent multi-turn KV session
-/// caching on [`ConstructionWarmCache`].
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
-    request_id: &str,
-    dit_checkpoint: Arc<Checkpoint>,
-    vae_checkpoint: Option<Arc<Checkpoint>>,
-    decoder_checkpoint: Option<Arc<Checkpoint>>,
-    lora_slots: &[(String, Arc<Checkpoint>, f32)],
-    warm_cache: &ConstructionWarmCache,
-    device: i32,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    sidecar_path: &Path,
-    req: &HyNomasRequest,
-    llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&SharedLlmClientCache>,
-    work_dir: &Path,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> Result<HyNomasOutput> {
-    let started = Instant::now();
-    if cancel_flag.load(Ordering::Acquire) {
-        return Ok(HyNomasOutput {
-            mp4_bytes: Vec::new(),
-            width: req.width,
-            height: req.height,
-            num_frames: req.num_frames,
-            fps: req.fps,
-            seed: req.seed,
-            prompt: req.prompt.clone(),
-            session_id: req.session_id.clone(),
-            turn_index: 0,
-            global_frame_start: 0,
-            global_frame_end: 0,
-            decoder: req.decoder,
-            cancelled: true,
-            peak_vram_bytes: 0,
-        });
+fn has_pixelumm_component(ck: &Checkpoint) -> bool {
+    ck.header().component("decoder").is_some()
+        || ck.header().components().iter().any(|c| {
+            c.tensors
+                .iter()
+                .any(|t| t.key == "decoder.cond_proj.weight")
+        })
+}
+
+fn resolve_hy_nomas_decoder_checkpoint(bind: &AppBinding<'_>) -> Option<Arc<Checkpoint>> {
+    bind.active_slots()
+        .find(|(_, ck)| has_pixelumm_component(ck))
+        .map(|(_, ck)| Arc::clone(ck))
+        .or_else(|| {
+            bind.vae_checkpoint
+                .as_ref()
+                .filter(|c| has_pixelumm_component(c))
+                .cloned()
+        })
+        .or_else(|| {
+            has_pixelumm_component(&bind.primary_checkpoint)
+                .then(|| Arc::clone(&bind.primary_checkpoint))
+        })
+}
+
+/// Strict serde wire schema for `hy-nomas` (`#[serde(deny_unknown_fields)]`, `cr-362`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct HyNomasWireRequest {
+    #[serde(default)]
+    prompt: Option<Value>,
+    #[serde(default)]
+    instructions: Option<Value>,
+    #[serde(default)]
+    first_frame: Option<Value>,
+    #[serde(default)]
+    image: Option<Value>,
+    #[serde(default)]
+    session_id: Option<Value>,
+    #[serde(default)]
+    reset_session: Option<Value>,
+    #[serde(default)]
+    rollback_turn: Option<Value>,
+    #[serde(default)]
+    camera_preset: Option<Value>,
+    #[serde(default)]
+    camera_extrinsics: Option<Value>,
+    #[serde(default)]
+    camera_wasd: Option<Value>,
+    #[serde(default)]
+    decoder: Option<Value>,
+    #[serde(default)]
+    kv_precision: Option<Value>,
+    #[serde(default)]
+    duration_s: Option<Value>,
+    #[serde(default)]
+    num_frames: Option<Value>,
+    #[serde(default)]
+    fps: Option<Value>,
+    #[serde(default)]
+    aspect_ratio: Option<Value>,
+    #[serde(default)]
+    width: Option<Value>,
+    #[serde(default)]
+    height: Option<Value>,
+    #[serde(default)]
+    steps: Option<Value>,
+    #[serde(default)]
+    flow_shift: Option<Value>,
+    #[serde(default)]
+    seed: Option<Value>,
+}
+
+impl<'de> Deserialize<'de> for HyNomasRequest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let normalized = if raw.is_null() { json!({}) } else { raw };
+        let sanitized = strip_unconsumed_host_fields(&normalized, &[]);
+        let _wire: HyNomasWireRequest =
+            serde_json::from_value(sanitized.clone()).map_err(serde::de::Error::custom)?;
+        Self::from_payload(&sanitized, "generate", &StagedInputs::empty())
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// `ModelApp` implementation for `hy-nomas` (`cr-362`).
+pub struct HyNomasApp;
+
+const HY_NOMAS_FIELDS: &[&str] = &[
+    "prompt",
+    "instructions",
+    "first_frame",
+    "image",
+    "session_id",
+    "reset_session",
+    "rollback_turn",
+    "camera_preset",
+    "camera_extrinsics",
+    "camera_wasd",
+    "decoder",
+    "kv_precision",
+    "duration_s",
+    "num_frames",
+    "fps",
+    "aspect_ratio",
+    "width",
+    "height",
+    "steps",
+    "flow_shift",
+    "seed",
+];
+
+const HY_NOMAS_ENTRYPOINTS: &[EntrypointSchema] = &[EntrypointSchema {
+    name: "generate",
+    aliases: &[""],
+    fields: HY_NOMAS_FIELDS,
+}];
+
+impl ModelApp for HyNomasApp {
+    const FAMILY: &'static str = "hy-nomas";
+    type Request = HyNomasRequest;
+    type Runner = WarmHyNomasRunner;
+
+    fn info() -> AppInfo {
+        AppInfo {
+            family: Self::FAMILY,
+            entrypoints: HY_NOMAS_ENTRYPOINTS,
+            supports_host_ram_demotion: true,
+            parallel_degrees: &[1],
+            latent_space: None,
+        }
     }
 
-    let quant_policy = QuantPolicy::auto();
-    let requested_adapters = crate::lora_slots::transformer_adapter_keys(lora_slots);
-    let codec_sha = match req.decoder {
-        DecoderKind::DcAeV => vae_checkpoint
-            .as_ref()
-            .map_or_else(|| dit_checkpoint.id().sha256.clone(), |c| c.id().sha256.clone()),
-        DecoderKind::PixelUmm => decoder_checkpoint
-            .as_ref()
-            .map_or_else(|| dit_checkpoint.id().sha256.clone(), |c| c.id().sha256.clone()),
-    };
+    fn parse_request(
+        entrypoint: &str,
+        payload: &Value,
+        staged: &StagedInputs,
+        _meta: &PrepareMeta<'_>,
+    ) -> std::result::Result<(Self::Request, Vec<Value>, Option<LlmHiddenStateQuery>), String> {
+        let normalized = if payload.is_null() {
+            json!({})
+        } else {
+            payload.clone()
+        };
+        let _wire: HyNomasWireRequest = serde_json::from_value(normalized.clone())
+            .map_err(|e| format!("invalid hy-nomas request: {e}"))?;
+        let req = HyNomasRequest::from_payload(&normalized, entrypoint, staged)?;
+        Ok((req, Vec::new(), None))
+    }
 
-    let warm_key = build_hy_nomas_warm_key(
-        device,
-        vram_budget_bytes,
-        &dit_checkpoint.id().sha256,
-        &codec_sha,
-        req.decoder,
-        req.kv_storage,
-        quant_policy.clone(),
-    );
+    fn resolve_inputs(
+        req: &mut Self::Request,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        req.resolve_inputs(staged)
+    }
 
-    let mut lease = warm_cache.acquire_typed_lease(
-        warm_key,
-        |r| match r {
-            WarmRunner::HyNomas(b) => Ok(*b),
-            other => Err(other),
-        },
-        |u| WarmRunner::HyNomas(Box::new(u)),
-        |ev_dev| {
-            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-        },
-        || -> Result<WarmHyNomasRunner> {
-            let engine = Engine::cuda(
-                EngineConfig::new()
-                    .with_device(device)
-                    .with_sidecar_path(sidecar_path)
-                    .with_optional_vram_budget_bytes(vram_cap_bytes),
-            )?;
+    fn denoise_geometry(req: &Self::Request) -> Option<DenoiseGeometry> {
+        Some(
+            DenoiseGeometry::video(req.width, req.height, req.num_frames)
+                .with_reference_tokens(u32::from(req.first_frame.is_some())),
+        )
+    }
 
-            let dit_comp_name = if dit_checkpoint.header().component("transformer").is_some() {
-                "transformer"
-            } else {
-                "model"
-            };
-            let dit_comp = dit_checkpoint
-                .component(dit_comp_name)
-                .map_err(|e| Error::Weights(e.to_string()))?;
-            let mut dit_cfg = HyNomasConfig::from_component(dit_comp)?;
-            dit_cfg.decoder_kind = req.decoder;
+    fn summary_features(req: &Self::Request, meta: &PrepareMeta<'_>) -> BTreeMap<String, Value> {
+        let mut features = req.summary_features();
+        features.insert("block_count".into(), Value::from(meta.block_count));
+        if let Some(ref mode) = meta.residency_mode {
+            features.insert("residency_mode".into(), mode.clone());
+        }
+        features
+    }
 
-            let dit_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(&dit_checkpoint),
-                dit_comp_name,
-                quant_policy.clone(),
-            )?
-            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-            let dit = HyNomasDiT::load(&dit_cfg, &dit_loader)?;
+    fn key(bind: &AppBinding<'_>, req: &Self::Request, ctx: &LoadCtx<'_>) -> WarmRunnerKey {
+        let decoder_ckpt = resolve_hy_nomas_decoder_checkpoint(bind);
+        let codec_sha = match req.decoder {
+            DecoderKind::DcAeV => bind
+                .vae_checkpoint
+                .as_ref()
+                .map_or_else(
+                    || bind.primary_checkpoint.id().sha256.clone(),
+                    |c| c.id().sha256.clone(),
+                ),
+            DecoderKind::PixelUmm => decoder_ckpt
+                .as_ref()
+                .map_or_else(
+                    || bind.primary_checkpoint.id().sha256.clone(),
+                    |c| c.id().sha256.clone(),
+                ),
+        };
+        let kv_tag = match req.kv_storage {
+            KvStorageDtype::Float => "float",
+            KvStorageDtype::Int8 => "int8",
+        };
+        build_hy_nomas_warm_key(
+            ctx.device,
+            ctx.vram_budget_bytes,
+            &bind.primary_checkpoint.id().sha256,
+            &codec_sha,
+            req.decoder,
+            req.kv_storage,
+            QuantPolicy::auto(),
+        )
+        .with_flag("decoder", req.decoder.as_str())
+        .with_flag("kv_storage", kv_tag)
+    }
 
-            let vae_src = vae_checkpoint.or_else(|| {
+    fn load(bind: &AppBinding<'_>, key: &WarmRunnerKey, ctx: &LoadCtx<'_>) -> Result<Self::Runner> {
+        #[cfg(feature = "cuda")]
+        {
+            let decoder = key
+                .extra_flags
+                .iter()
+                .find(|(k, _)| k == "decoder")
+                .and_then(|(_, v)| DecoderKind::parse_str(v).ok())
+                .unwrap_or(DecoderKind::DcAeV);
+            let kv_storage = key
+                .extra_flags
+                .iter()
+                .find(|(k, _)| k == "kv_storage")
+                .map(|(_, v)| match v.as_str() {
+                    "int8" => KvStorageDtype::Int8,
+                    _ => KvStorageDtype::Float,
+                })
+                .unwrap_or(KvStorageDtype::Float);
+
+            let dit_checkpoint = Arc::clone(&bind.primary_checkpoint);
+            let vae_src = bind.vae_checkpoint.clone().or_else(|| {
                 dit_checkpoint
                     .header()
                     .component("vae")
                     .is_some()
                     .then(|| Arc::clone(&dit_checkpoint))
             });
+            let decoder_checkpoint = resolve_hy_nomas_decoder_checkpoint(bind);
 
             let resolve_comp_name = |ck: &Checkpoint, preferred: &[&str]| -> Option<String> {
                 preferred
@@ -624,40 +808,32 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
                     .or_else(|| ck.header().components().first().map(|c| c.name.clone()))
             };
 
-            let (video_decoder, dcae_encoder) = match req.decoder {
+            // Fail fast on missing required video codec BEFORE allocating 8.5B DiT GPU VRAM.
+            let (dcae_src_and_comp, px_src_and_comp) = match decoder {
                 DecoderKind::DcAeV => {
-                    let src = vae_src.ok_or_else(|| {
+                    let src = vae_src.clone().ok_or_else(|| {
                         Error::Config(
                             "Hy-Nomas default Apache/MIT DC-AE-V decoder requires a `vae` component"
                                 .into(),
                         )
                     })?;
-                    let vae_comp = resolve_comp_name(&src, &["vae", "model"]).ok_or_else(|| {
+                    let comp = resolve_comp_name(&src, &["vae", "model"]).ok_or_else(|| {
                         Error::Config("Hy-Nomas `vae` checkpoint has no components".into())
                     })?;
-                    let loader = WeightLoader::from_checkpoint_live(
-                        Arc::clone(&engine),
-                        src,
-                        &vae_comp,
-                        QuantPolicy::force_bf16(),
-                    )?;
-                    let vae = DcaeV::load_full(&DcaeVConfig::f32t4c32(), &loader)?;
-                    (
-                        HyNomasVideoDecoder::DcAeV(vae.decoder.expect("full DcaeV has decoder")),
-                        vae.encoder,
-                    )
+                    (Some((src, comp)), None)
                 }
                 DecoderKind::PixelUmm => {
-                    tracing::warn!(
-                        "Hy-Nomas opt-in PixelUMM decoder enabled: upstream PixelUMM weights carry NVIDIA One-Way Noncommercial terms (research/evaluation only)"
-                    );
                     let px_src = decoder_checkpoint
                         .or_else(|| {
                             vae_src.as_ref().and_then(|v| {
                                 v.header()
                                     .components()
                                     .iter()
-                                    .any(|c| c.tensors.iter().any(|t| t.key == "decoder.cond_proj.weight"))
+                                    .any(|c| {
+                                        c.tensors
+                                            .iter()
+                                            .any(|t| t.key == "decoder.cond_proj.weight")
+                                    })
                                     .then(|| Arc::clone(v))
                             })
                         })
@@ -674,13 +850,65 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
                                     .into(),
                             )
                         })?;
-                    let px_comp = resolve_comp_name(&px_src, &["decoder", "vae", "model"])
+                    let comp = resolve_comp_name(&px_src, &["decoder", "vae", "model"])
                         .ok_or_else(|| {
                             Error::Config("Hy-Nomas PixelUMM checkpoint has no components".into())
                         })?;
+                    (None, Some((px_src, comp)))
+                }
+            };
+
+            let engine = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(ctx.device)
+                    .with_sidecar_path(ctx.sidecar_path)
+                    .with_optional_vram_budget_bytes(ctx.vram_cap_bytes),
+            )?;
+            let quant_policy = QuantPolicy::auto();
+
+            let dit_comp_name = if dit_checkpoint.header().component("transformer").is_some() {
+                "transformer"
+            } else {
+                "model"
+            };
+            let dit_comp = dit_checkpoint
+                .component(dit_comp_name)
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let mut dit_cfg = HyNomasConfig::from_component(dit_comp)?;
+            dit_cfg.decoder_kind = decoder;
+
+            let dit_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(&dit_checkpoint),
+                dit_comp_name,
+                quant_policy.clone(),
+            )?
+            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+            let dit = HyNomasDiT::load(&dit_cfg, &dit_loader)?;
+
+            let (video_decoder, dcae_encoder) = match decoder {
+                DecoderKind::DcAeV => {
+                    let (src, vae_comp) = dcae_src_and_comp.expect("validated above");
+                    let loader = WeightLoader::from_checkpoint_live(
+                        Arc::clone(&engine),
+                        src,
+                        &vae_comp,
+                        QuantPolicy::force_bf16(),
+                    )?;
+                    let vae = DcaeV::load_full(&DcaeVConfig::f32t4c32(), &loader)?;
+                    (
+                        HyNomasVideoDecoder::DcAeV(vae.decoder.expect("full DcaeV has decoder")),
+                        vae.encoder,
+                    )
+                }
+                DecoderKind::PixelUmm => {
+                    tracing::warn!(
+                        "Hy-Nomas opt-in PixelUMM decoder enabled: upstream PixelUMM weights carry NVIDIA One-Way Noncommercial terms (research/evaluation only)"
+                    );
+                    let (px_src, px_comp) = px_src_and_comp.expect("validated above");
                     let px_loader = WeightLoader::from_checkpoint_live(
                         Arc::clone(&engine),
-                        Arc::clone(&px_src),
+                        px_src,
                         &px_comp,
                         quant_policy.clone(),
                     )?;
@@ -708,172 +936,208 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
                 }
             };
 
-            let lora_set = crate::lora_slots::load_transformer_lora_set("hy-nomas", lora_slots)?;
             let pipeline = HyNomasPipeline::new(
                 Arc::clone(&engine),
                 dit,
                 video_decoder,
                 dcae_encoder,
             )
-            .with_kv_storage(req.kv_storage)
-            .with_quant_policy(quant_policy)
-            .with_loras((!lora_set.is_empty()).then_some(lora_set));
+            .with_kv_storage(kv_storage)
+            .with_quant_policy(quant_policy);
 
             Ok(WarmHyNomasRunner {
                 sessions: BoundedSessionPool::new(HY_NOMAS_MAX_WARM_SESSIONS),
                 pipeline,
-                active_adapters: requested_adapters.clone(),
+                active_adapters: Vec::new(),
                 engine,
             })
-        },
-    )?;
-    if lease.active_adapters != requested_adapters {
-        let t_swap = Instant::now();
-        let lora_set = crate::lora_slots::load_transformer_lora_set("hy-nomas", lora_slots)?;
-        lease
-            .pipeline
-            .set_loras((!lora_set.is_empty()).then_some(lora_set));
-        lease.active_adapters = requested_adapters.clone();
-        tracing::info!(
-            lora_slots = lora_slots.len(),
-            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-            "hy-nomas hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
-        );
-    }
-    let warm = &mut *lease;
-
-    // Retrieve or create persistent multi-turn KV session for `req.session_id`.
-    if req.reset_session {
-        warm.sessions.remove(&req.session_id);
-    }
-    let mut session = match warm.sessions.take(&req.session_id) {
-        Some(s) => s,
-        None => warm.pipeline.new_session()?,
-    };
-    if req.rollback_turn {
-        let _ = warm.pipeline.rollback_last_turn(&mut session)?;
-    }
-
-    // Register the active engine while held out of `warm_cache` so `ensure_vram_for_llm_load` and
-    // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
-    let _incoming_engine_guard =
-        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
-
-    let turn_idx = session.committed_turns();
-    let text_hs = resolve_hidden_states_cached(
-        llm_cfg,
-        llm_cache,
-        None,
-        &LlmHiddenStateQuery::hy_nomas(
-            &req.prompt,
-            turn_idx,
-            Some(warm.pipeline.dit.config.text_embed_dim),
-        ),
-        "Hy-Nomas Qwen2.5-VL-7B hidden states",
-    )?;
-    let hs_f32: Vec<f32> = text_hs
-        .hidden_states_bf16
-        .chunks_exact(2)
-        .map(|b| strassen::scheduler::bf16_bits_to_f32(u16::from_le_bytes([b[0], b[1]])))
-        .collect();
-    let cond = HyNomasConditioning::new(hs_f32, text_hs.seq_len, text_hs.hidden_dim)?;
-
-    // Optional I2V repeated-frame reference seeding on turn 0 when `first_frame` is provided.
-    if turn_idx == 0
-        && let Some(ref src) = req.first_frame
-    {
-        let (iw, ih, irgb) = src.decode_rgb()?;
-        let resized = strassen_media::fit::cover(&irgb, iw, ih, req.width, req.height)
-            .map_err(|e| Error::Media(format!("Hy-Nomas first_frame cover-crop failed: {e}")))?;
-        let _ = warm.pipeline.seed_reference_image(
-            &mut session,
-            &resized,
-            req.width,
-            req.height,
-            req.num_frames,
-            &cond,
-            req.seed,
-        )?;
-    }
-
-    let turn_params = HyNomasTurnParams {
-        width: req.width,
-        height: req.height,
-        num_frames: req.num_frames,
-        fps: req.fps,
-        steps: req.steps,
-        flow_shift: req.flow_shift,
-        seed: req.seed,
-        camera: req.camera.clone(),
-        update_kv_cache: true,
-    };
-
-    let mut cb = RuntimeProgressCb {
-        request_id,
-        cancel_flag: Arc::clone(&cancel_flag),
-        writer,
-        started,
-    };
-    let turn_res = warm
-        .pipeline
-        .generate_turn(&mut session, &turn_params, &cond, Some(&mut cb));
-
-    // Re-insert session so multi-turn KV history persists; the RAII `lease` returns the warm
-    // runner on Ok, Cancel, request error, and OOM automatically.
-    warm.sessions.insert(req.session_id.clone(), session);
-    let peak_vram_bytes = warm.engine.mem_info().map_or(0, |(used, _)| used);
-    let final_res = match turn_res {
-        Ok(res) => {
-            let mp4_path = work_dir.join("hy_nomas_out.mp4");
-            encode_rgb_frames_to_mp4(
-                &mp4_path,
-                res.width,
-                res.height,
-                res.fps,
-                res.num_frames,
-                &res.rgb_frames,
-            )?;
-            let mp4_bytes = fs::read(&mp4_path)?;
-            Ok(HyNomasOutput {
-                mp4_bytes,
-                width: res.width,
-                height: res.height,
-                num_frames: res.num_frames,
-                fps: res.fps,
-                seed: req.seed,
-                prompt: req.prompt.clone(),
-                session_id: req.session_id.clone(),
-                turn_index: res.turn_index,
-                global_frame_start: res.global_frame_start,
-                global_frame_end: res.global_frame_end,
-                decoder: res.decoder_kind,
-                cancelled: false,
-                peak_vram_bytes,
-            })
         }
-        Err(err) if cancel_flag.load(Ordering::Acquire) => {
-            let _ = err;
-            Ok(HyNomasOutput {
-                mp4_bytes: Vec::new(),
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (bind, key, ctx);
+            Err(Error::Unsupported(
+                "hy-nomas requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
+    }
+
+    fn run(
+        runner: &mut Self::Runner,
+        req: Self::Request,
+        ctx: &mut RunCtx<'_>,
+    ) -> Result<AppOutputs> {
+        #[cfg(feature = "cuda")]
+        {
+            let started = Instant::now();
+            if ctx.is_cancelled() {
+                return Ok(AppOutputs::Cancelled { peak_vram_bytes: 0 });
+            }
+            let bind = ctx.binding();
+            let lora_slots = crate::lora_slots::extract_transformer_lora_slots(
+                &bind.primary_checkpoint,
+                bind.active_slots()
+                    .filter(|(k, _)| !matches!(k.rsplit('.').next().unwrap_or(k), "full" | "model")),
+            );
+            let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
+            if runner.active_adapters != requested_adapters {
+                let t_swap = Instant::now();
+                let lora_set =
+                    crate::lora_slots::load_transformer_lora_set("hy-nomas", &lora_slots)?;
+                runner
+                    .pipeline
+                    .set_loras((!lora_set.is_empty()).then_some(lora_set));
+                runner.active_adapters = requested_adapters;
+                tracing::info!(
+                    lora_slots = lora_slots.len(),
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "hy-nomas hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+                );
+            }
+
+            if req.reset_session {
+                runner.sessions.remove(&req.session_id);
+            }
+            let mut session = match runner.sessions.take(&req.session_id) {
+                Some(s) => s,
+                None => runner.pipeline.new_session()?,
+            };
+            if req.rollback_turn {
+                let _ = runner.pipeline.rollback_last_turn(&mut session)?;
+            }
+
+            let llm_cfg = ctx
+                .llm_cfg()
+                .ok_or_else(|| Error::Config("hy-nomas RunCtx missing llm_cfg".into()))?
+                .clone();
+            let llm_cache = ctx.llm_cache();
+            let _incoming_engine_guard = llm_cache
+                .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&runner.engine)));
+
+            let turn_idx = session.committed_turns();
+            let text_hs = resolve_hidden_states_cached(
+                &llm_cfg,
+                llm_cache,
+                ctx.precomputed_override(),
+                &LlmHiddenStateQuery::hy_nomas(
+                    &req.prompt,
+                    turn_idx,
+                    Some(runner.pipeline.dit.config.text_embed_dim),
+                ),
+                "Hy-Nomas Qwen2.5-VL-7B hidden states",
+            )?;
+            let hs_f32: Vec<f32> = text_hs
+                .hidden_states_bf16
+                .chunks_exact(2)
+                .map(|b| strassen::scheduler::bf16_bits_to_f32(u16::from_le_bytes([b[0], b[1]])))
+                .collect();
+            let cond = HyNomasConditioning::new(hs_f32, text_hs.seq_len, text_hs.hidden_dim)?;
+
+            if turn_idx == 0
+                && let Some(ref src) = req.first_frame
+            {
+                let (iw, ih, irgb) = src.decode_rgb()?;
+                let resized = strassen_media::fit::cover(&irgb, iw, ih, req.width, req.height)
+                    .map_err(|e| {
+                        Error::Media(format!("Hy-Nomas first_frame cover-crop failed: {e}"))
+                    })?;
+                let _ = runner.pipeline.seed_reference_image(
+                    &mut session,
+                    &resized,
+                    req.width,
+                    req.height,
+                    req.num_frames,
+                    &cond,
+                    req.seed,
+                )?;
+            }
+
+            let turn_params = HyNomasTurnParams {
                 width: req.width,
                 height: req.height,
                 num_frames: req.num_frames,
                 fps: req.fps,
+                steps: req.steps,
+                flow_shift: req.flow_shift,
                 seed: req.seed,
-                prompt: req.prompt.clone(),
-                session_id: req.session_id.clone(),
-                turn_index: turn_idx,
-                global_frame_start: 0,
-                global_frame_end: 0,
-                decoder: req.decoder,
-                cancelled: true,
-                peak_vram_bytes,
-            })
+                camera: req.camera.clone(),
+                update_kv_cache: true,
+            };
+
+            let work_dir = ctx.create_work_dir()?;
+            let request_id = ctx.request_id().to_owned();
+            let cancel_flag = ctx.cancel_token();
+            let turn_res = {
+                let mut cb = RuntimeProgressCb {
+                    request_id: &request_id,
+                    cancel_flag: Arc::clone(&cancel_flag),
+                    writer: ctx.writer_mut(),
+                    started,
+                };
+                runner
+                    .pipeline
+                    .generate_turn(&mut session, &turn_params, &cond, Some(&mut cb))
+            };
+
+            runner.sessions.insert(req.session_id.clone(), session);
+            let peak_vram_bytes = runner.engine.mem_info().map_or(0, |(used, _)| used);
+            match turn_res {
+                Ok(res) => {
+                    let mp4_path = work_dir.path().join("hy_nomas_out.mp4");
+                    encode_rgb_frames_to_mp4(
+                        &mp4_path,
+                        res.width,
+                        res.height,
+                        res.fps,
+                        res.num_frames,
+                        &res.rgb_frames,
+                    )?;
+                    let mp4_bytes = fs::read(&mp4_path)?;
+
+                    let mut video_fields = BTreeMap::new();
+                    video_fields.insert("frame_count".into(), json!(res.num_frames));
+                    video_fields.insert("fps".into(), json!(res.fps));
+                    video_fields.insert("seed".into(), json!(req.seed));
+
+                    let mut extra_doc_fields = BTreeMap::new();
+                    extra_doc_fields.insert("width".into(), json!(res.width));
+                    extra_doc_fields.insert("height".into(), json!(res.height));
+                    extra_doc_fields.insert("fps".into(), json!(res.fps));
+                    extra_doc_fields.insert("frame_count".into(), json!(res.num_frames));
+                    extra_doc_fields.insert("seed".into(), json!(req.seed));
+                    extra_doc_fields.insert("prompt".into(), json!(req.prompt));
+                    extra_doc_fields.insert("session_id".into(), json!(req.session_id));
+                    extra_doc_fields.insert("turn_index".into(), json!(res.turn_index));
+                    extra_doc_fields
+                        .insert("global_frame_start".into(), json!(res.global_frame_start));
+                    extra_doc_fields.insert("global_frame_end".into(), json!(res.global_frame_end));
+                    extra_doc_fields.insert("decoder".into(), json!(res.decoder_kind.as_str()));
+
+                    Ok(AppOutputs::Video {
+                        bytes: mp4_bytes,
+                        media_type: "video/mp4",
+                        width: res.width,
+                        height: res.height,
+                        model_override: None,
+                        video_fields,
+                        sidecars: Vec::new(),
+                        extra_doc_fields,
+                        peak_vram_bytes,
+                    })
+                }
+                Err(_) if cancel_flag.load(Ordering::Acquire) => {
+                    Ok(AppOutputs::Cancelled { peak_vram_bytes })
+                }
+                Err(err) => Err(err),
+            }
         }
-        Err(err) => Err(err),
-    };
-    lease.finish_result(&final_res);
-    final_res
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (runner, req, ctx);
+            Err(Error::Unsupported(
+                "hy-nomas requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
+    }
 }
 
 /// Spool Hy-Nomas MP4 video + canonical `result.canonical` JSON document into `invoke.spool`.

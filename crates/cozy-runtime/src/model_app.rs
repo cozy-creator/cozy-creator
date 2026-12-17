@@ -25,7 +25,7 @@ use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet, QuantPolicy
 use strassen::engine::Engine;
 use strassen::internal::tokenizer::Tokenizer;
 use strassen::{DenoiseGeometry, Error, Result};
-use tensorfs::store::Checkpoint;
+use tensorfs::store::{Checkpoint, ObjectFetcher};
 
 use crate::dispatch::ResolvedModel;
 use crate::face_identity_app::FaceIdentityBindings;
@@ -287,6 +287,13 @@ pub struct AppBinding<'a> {
     pub vae_checkpoint: Option<Arc<Checkpoint>>,
     pub vae_explicit: bool,
     pub text_connector_checkpoint: Option<Arc<Checkpoint>>,
+    pub audio_vae_checkpoint: Option<Arc<Checkpoint>>,
+    pub vocoder_checkpoint: Option<Arc<Checkpoint>>,
+    pub connectors_checkpoint: Option<Arc<Checkpoint>>,
+    pub latent_upsampler_checkpoint: Option<Arc<Checkpoint>>,
+    pub pdd8_checkpoint: Option<Arc<Checkpoint>>,
+    pub regenerate_lora_checkpoint: Option<Arc<Checkpoint>>,
+    pub flash_vsr_checkpoint: Option<Arc<Checkpoint>>,
     pub slots: Vec<(&'a str, Arc<Checkpoint>)>,
     /// Optional per-slot TensorFS store paths matching `LoadedSlot.store_path`.
     pub slot_store_paths: BTreeMap<&'a str, Option<&'a Path>>,
@@ -294,6 +301,8 @@ pub struct AppBinding<'a> {
     pub slot_snapshot_paths: BTreeMap<&'a str, Option<&'a Path>>,
     /// Slot names explicitly unbound on this `Invoke` (`invoke.sources.get(k) == Some("")`).
     pub unbound_slots: BTreeSet<String>,
+    /// Structured `(code, reason)` map from `Invoke.unbound` for rich per-invoke refusal messages.
+    pub invoke_unbound: &'a BTreeMap<String, (String, String)>,
     pub tokenizer: Option<Arc<Tokenizer>>,
     pub tokenizer_2: Option<Arc<Tokenizer>>,
     pub face_identity_bindings: &'a FaceIdentityBindings,
@@ -304,6 +313,7 @@ pub struct AppBinding<'a> {
     pub store_root: Option<&'a Path>,
     pub invoke_sources: &'a BTreeMap<String, String>,
     pub invoke_store: Option<&'a Path>,
+    pub object_fetcher: Option<Arc<dyn ObjectFetcher>>,
 }
 
 fn slot_leaf_name(slot: &str) -> &str {
@@ -461,6 +471,23 @@ pub struct LoadCtx<'a> {
     pub quant_policy: QuantPolicy,
 }
 
+/// RAII temporary working directory under `invoke.scratch` / `invoke.spool` that removes itself
+/// deterministically on drop (even on early error, cancellation, or panic).
+pub struct ScopedWorkDir(PathBuf);
+
+impl ScopedWorkDir {
+    #[inline]
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScopedWorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Unified host runtime context passed into [`ModelApp::run`].
 ///
 /// Owns cooperative cancellation, unified 1-based progress emission, structured run warnings,
@@ -483,6 +510,7 @@ pub struct RunCtx<'a> {
     llm_cfg: Option<&'a LlmClientConfig>,
     llm_cache: Option<&'a SharedLlmClientCache>,
     precomputed_override: Option<&'a Path>,
+    scratch_base: Option<&'a Path>,
 }
 
 impl<'a> RunCtx<'a> {
@@ -513,7 +541,13 @@ impl<'a> RunCtx<'a> {
             llm_cfg: None,
             llm_cache: None,
             precomputed_override: None,
+            scratch_base: None,
         }
+    }
+
+    pub fn with_scratch_base(mut self, base: &'a Path) -> Self {
+        self.scratch_base = Some(base);
+        self
     }
 
     #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -598,6 +632,17 @@ impl<'a> RunCtx<'a> {
     #[inline]
     pub fn precomputed_override(&self) -> Option<&'a Path> {
         self.precomputed_override
+    }
+
+    /// Allocate an exclusively-owned, non-predictable RAII working directory under the invoke's
+    /// scratch/spool root (automatically removed on drop).
+    #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+    pub fn create_work_dir(&self) -> Result<ScopedWorkDir> {
+        let base = self
+            .scratch_base
+            .ok_or_else(|| Error::Config("RunCtx missing scratch/spool base directory".into()))?;
+        let dir = crate::server::create_unique_work_dir_pub(base).map_err(Error::Io)?;
+        Ok(ScopedWorkDir(dir))
     }
 
     #[inline]
@@ -708,6 +753,19 @@ pub struct AppImageItem {
     pub extra_fields: BTreeMap<String, Value>,
 }
 
+/// Optional sidecar binary artifact spooled alongside a video output (e.g. MiniMax-H3 `AVContext`
+/// v3 `tensor-av_context.safetensors`).
+#[derive(Debug, Clone)]
+pub struct AppSidecarArtifact {
+    pub output_id: String,
+    pub ref_name: String,
+    pub spool_filename: String,
+    pub kind: String,
+    pub media_type: String,
+    pub bytes: Vec<u8>,
+    pub extra_fields: BTreeMap<String, Value>,
+}
+
 /// Typed outputs produced by [`ModelApp::run`] for unified host spool serialization.
 #[derive(Debug, Clone)]
 pub enum AppOutputs {
@@ -745,6 +803,20 @@ pub enum AppOutputs {
         seed: u64,
         peak_vram_bytes: u64,
     },
+    /// Encoded video artifact (`<spool>/video-0`) with optional sidecar artifacts and exact
+    /// per-family `video` & top-level `result.canonical` metadata fields (used by `ltx25`,
+    /// `hy-nomas`, `kandinsky-6`, `minimax-h3`, `orbit`, `relay-vsr`).
+    Video {
+        bytes: Vec<u8>,
+        media_type: &'static str,
+        width: u32,
+        height: u32,
+        model_override: Option<String>,
+        video_fields: BTreeMap<String, Value>,
+        sidecars: Vec<AppSidecarArtifact>,
+        extra_doc_fields: BTreeMap<String, Value>,
+        peak_vram_bytes: u64,
+    },
 }
 
 impl AppOutputs {
@@ -753,7 +825,8 @@ impl AppOutputs {
             Self::Cancelled { peak_vram_bytes }
             | Self::SingleImage { peak_vram_bytes, .. }
             | Self::ImageCollection { peak_vram_bytes, .. }
-            | Self::GeneratedImages { peak_vram_bytes, .. } => *peak_vram_bytes,
+            | Self::GeneratedImages { peak_vram_bytes, .. }
+            | Self::Video { peak_vram_bytes, .. } => *peak_vram_bytes,
         }
     }
 
@@ -769,6 +842,7 @@ pub struct PreparedAppRequest {
     pub features: BTreeMap<String, Value>,
     pub adjustments: Vec<Value>,
     pub pre_encode_query: Option<LlmHiddenStateQuery>,
+    pub variant_name: Option<String>,
 }
 
 // ============================================================================
@@ -816,8 +890,22 @@ pub trait ModelApp: Send + Sync + 'static {
         None
     }
 
+    /// Optional per-request variant label override (e.g. MiniMax-H3 reporting
+    /// `"minimax-h3-ref2va"` on Ref2VA/Orbit calls instead of `"minimax-h3-fl2va"` on spool
+    /// outputs and invoke error messages).
+    fn active_variant_name(_req: &Self::Request, _fallback: &str) -> Option<String> {
+        None
+    }
+
     /// Produce summary features returned in `PrepareRequest`.
     fn summary_features(req: &Self::Request, meta: &PrepareMeta<'_>) -> BTreeMap<String, Value>;
+
+    /// Optional pre-load validation hook called by the host right BEFORE `acquire_typed_lease` /
+    /// `Self::load` so missing per-request adapters or required components fail fast before
+    /// allocating multi-gigabyte DiT/VAE weights on GPU.
+    fn validate_before_load(_bind: &AppBinding<'_>, _req: &Self::Request) -> Result<()> {
+        Ok(())
+    }
 
     /// Compute the deterministic warm-cache key for `(bind, req, ctx)`.
     fn key(bind: &AppBinding<'_>, req: &Self::Request, ctx: &LoadCtx<'_>) -> WarmRunnerKey;
@@ -906,12 +994,14 @@ impl<A: ModelApp> ErasedModelApp for A {
             A::parse_request(entrypoint, &sanitized, staged, meta)?;
         let geometry = A::denoise_geometry(&typed);
         let features = A::summary_features(&typed, meta);
+        let variant_name = A::active_variant_name(&typed, meta.variant_name);
         Ok(PreparedAppRequest {
             request: Box::new(typed),
             geometry,
             features,
             adjustments,
             pre_encode_query,
+            variant_name,
         })
     }
 
@@ -937,29 +1027,27 @@ impl<A: ModelApp> ErasedModelApp for A {
         let typed = *req
             .downcast::<A::Request>()
             .map_err(|_| Error::Config(format!("mismatched request type for app `{}`", A::FAMILY)))?;
+        A::validate_before_load(bind, &typed)?;
         let warm_key = A::key(bind, &typed, load_ctx);
 
         #[cfg(any(feature = "cuda", feature = "metal"))]
         {
             let mut lease = warm_cache.acquire_typed_lease(
                 warm_key.clone(),
-                |r| match r {
-                    WarmRunner::ModelApp(boxed) => {
-                        let any_box: Box<dyn Any + Send> = boxed.0.into_any();
-                        match any_box.downcast::<A::Runner>() {
-                            Ok(runner) => Ok(*runner),
-                            Err(other) => {
-                                // Type mismatch on the warm slot: drop cleanly by returning Err
-                                // with a fresh placeholder would panic, so downcast failure is
-                                // prevented by WarmRunnerKey carrying `ModelFamily`.
-                                drop(other);
-                                Err(WarmRunner::ModelApp(Box::new(WarmModelAppRunner(Box::new(
-                                    NullPlaceholderRunner,
-                                )))))
-                            }
+                |r| {
+                    let WarmRunner::ModelApp(boxed) = r;
+                    let any_box: Box<dyn Any + Send> = boxed.0.into_any();
+                    match any_box.downcast::<A::Runner>() {
+                        Ok(runner) => Ok(*runner),
+                        Err(other) => {
+                            // Type mismatch on the warm slot: drop cleanly; WarmRunnerKey carries
+                            // `ModelFamily` so this branch is defensive only.
+                            drop(other);
+                            Err(WarmRunner::ModelApp(Box::new(WarmModelAppRunner(Box::new(
+                                NullPlaceholderRunner,
+                            )))))
                         }
                     }
-                    other => Err(other),
                 },
                 |runner| {
                     WarmRunner::ModelApp(Box::new(WarmModelAppRunner(Box::new(runner))))
@@ -1025,10 +1113,12 @@ impl AppRegistry {
         }
     }
 
-    /// Build the default runtime registry populated with all Wave-1 + Wave-2A + Wave-2B migrated
-    /// `ModelApp` families (16 total: `bi-ref-net`, `upscale-dat2`, `flux2`, `face-identity`,
-    /// `sdxl`, `anima`, `fibo-2`, `flux3-klein`, `hidream-o1`, `qwen-image-2`, `hunyuan-image-3`,
-    /// `ideogram-4-6`, `krea2`, `moss-image`, `p-h3-image`, `minimax-h3-image`).
+    /// Build the default runtime registry populated with ALL 21 migrated `ModelApp` families
+    /// across Waves 1, 2A, 2B, and 2C (100% of `ModelFamily` variants: `bi-ref-net`,
+    /// `upscale-dat2`, `flux2`, `face-identity`, `sdxl`, `anima`, `fibo-2`, `flux3-klein`,
+    /// `hidream-o1`, `qwen-image-2`, `hunyuan-image-3`, `ideogram-4-6`, `krea2`, `moss-image`,
+    /// `p-h3-image`, `minimax-h3-image`, `ltx25`, `hy-nomas`, `kandinsky-6`, `minimax-h3`,
+    /// `relay-vsr`).
     pub fn default_builtin() -> Self {
         let mut reg = Self::new();
         reg.register(crate::birefnet_app::BiRefNetApp);
@@ -1047,6 +1137,11 @@ impl AppRegistry {
         reg.register(crate::moss_image_app::MossImageApp);
         reg.register(crate::p_h3_image_app::PH3ImageApp);
         reg.register(crate::minimax_h3_image_app::MinimaxH3ImageApp);
+        reg.register(crate::ltx25_app::Ltx25App);
+        reg.register(crate::hy_nomas_app::HyNomasApp);
+        reg.register(crate::kandinsky_6_app::Kandinsky6App);
+        reg.register(crate::minimax_h3_app::MinimaxH3App);
+        reg.register(crate::relayvsr_app::RelayVsrApp);
         reg
     }
 
@@ -1390,6 +1485,7 @@ mod tests {
         };
         let empty_face = FaceIdentityBindings::default();
         let empty_sources = BTreeMap::new();
+        let empty_unbound = BTreeMap::new();
         let binding = AppBinding {
             variant_name: "test",
             model: &resolved,
@@ -1397,10 +1493,18 @@ mod tests {
             vae_checkpoint: None,
             vae_explicit: false,
             text_connector_checkpoint: None,
+            audio_vae_checkpoint: None,
+            vocoder_checkpoint: None,
+            connectors_checkpoint: None,
+            latent_upsampler_checkpoint: None,
+            pdd8_checkpoint: None,
+            regenerate_lora_checkpoint: None,
+            flash_vsr_checkpoint: None,
             slots: Vec::new(),
             slot_store_paths: BTreeMap::new(),
             slot_snapshot_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::new(),
+            invoke_unbound: &empty_unbound,
             tokenizer: None,
             tokenizer_2: None,
             face_identity_bindings: &empty_face,
@@ -1411,6 +1515,7 @@ mod tests {
             store_root: None,
             invoke_sources: &empty_sources,
             invoke_store: None,
+            object_fetcher: None,
         };
 
         let mut buf = Vec::new();
@@ -1663,6 +1768,7 @@ mod tests {
         // 1. Both `full` and `model` bound: `turbo=true` picks `model`, `turbo=false` picks `full`.
         let empty_face = FaceIdentityBindings::default();
         let empty_sources = BTreeMap::new();
+        let empty_unbound = BTreeMap::new();
         let slots = vec![
             ("image.models.full", Arc::clone(&full_ck)),
             ("image.models.model", Arc::clone(&model_ck)),
@@ -1674,10 +1780,18 @@ mod tests {
             vae_checkpoint: Some(Arc::clone(&full_ck)),
             vae_explicit: false,
             text_connector_checkpoint: None,
+            audio_vae_checkpoint: None,
+            vocoder_checkpoint: None,
+            connectors_checkpoint: None,
+            latent_upsampler_checkpoint: None,
+            pdd8_checkpoint: None,
+            regenerate_lora_checkpoint: None,
+            flash_vsr_checkpoint: None,
             slots: slots.clone(),
             slot_store_paths: BTreeMap::new(),
             slot_snapshot_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::new(),
+            invoke_unbound: &empty_unbound,
             tokenizer: None,
             tokenizer_2: None,
             face_identity_bindings: &empty_face,
@@ -1688,6 +1802,7 @@ mod tests {
             store_root: None,
             invoke_sources: &empty_sources,
             invoke_store: None,
+            object_fetcher: None,
         };
         let (dit_t, vae_t) = binding.select_dit_and_vae(true);
         assert_eq!(dit_t.id().sha256, model_ck.id().sha256);
@@ -1699,26 +1814,8 @@ mod tests {
 
         // 2. Unbinding `image.models.full` forces `turbo=false` to fall back to `model`.
         let binding_unbound_full = AppBinding {
-            variant_name: "test",
-            model: &resolved,
-            primary_checkpoint: Arc::clone(&full_ck),
-            vae_checkpoint: Some(Arc::clone(&full_ck)),
-            vae_explicit: false,
-            text_connector_checkpoint: None,
-            slots: slots.clone(),
-            slot_store_paths: BTreeMap::new(),
-            slot_snapshot_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::from(["image.models.full".to_owned()]),
-            tokenizer: None,
-            tokenizer_2: None,
-            face_identity_bindings: &empty_face,
-            upsampler_binding: None,
-            edit_upsampler_binding: None,
-            expander_binding: None,
-            magic_prompt_lora_binding: None,
-            store_root: None,
-            invoke_sources: &empty_sources,
-            invoke_store: None,
+            ..binding
         };
         let (dit_fb, vae_fb) = binding_unbound_full.select_dit_and_vae(false);
         assert_eq!(dit_fb.id().sha256, model_ck.id().sha256);
@@ -1731,26 +1828,12 @@ mod tests {
             ("image.models.vae", Arc::clone(&explicit_vae_ck)),
         ];
         let binding_explicit_vae = AppBinding {
-            variant_name: "test",
-            model: &resolved,
             primary_checkpoint: Arc::clone(&model_ck),
             vae_checkpoint: Some(Arc::clone(&explicit_vae_ck)),
             vae_explicit: true,
-            text_connector_checkpoint: None,
             slots: slots_with_vae.clone(),
-            slot_store_paths: BTreeMap::new(),
-            slot_snapshot_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::new(),
-            tokenizer: None,
-            tokenizer_2: None,
-            face_identity_bindings: &empty_face,
-            upsampler_binding: None,
-            edit_upsampler_binding: None,
-            expander_binding: None,
-            magic_prompt_lora_binding: None,
-            store_root: None,
-            invoke_sources: &empty_sources,
-            invoke_store: None,
+            ..binding_unbound_full
         };
         let (_, vae_exp) = binding_explicit_vae.select_dit_and_vae(true);
         assert_eq!(vae_exp.unwrap().id().sha256, explicit_vae_ck.id().sha256);
@@ -1763,10 +1846,18 @@ mod tests {
                 vae_checkpoint: Some(Arc::clone(&explicit_vae_ck)),
                 vae_explicit: true,
                 text_connector_checkpoint: None,
+                audio_vae_checkpoint: None,
+                vocoder_checkpoint: None,
+                connectors_checkpoint: None,
+                latent_upsampler_checkpoint: None,
+                pdd8_checkpoint: None,
+                regenerate_lora_checkpoint: None,
+                flash_vsr_checkpoint: None,
                 slots: slots_with_vae.clone(),
                 slot_store_paths: BTreeMap::new(),
                 slot_snapshot_paths: BTreeMap::new(),
                 unbound_slots: BTreeSet::from([unbound_key.to_owned()]),
+                invoke_unbound: &empty_unbound,
                 tokenizer: None,
                 tokenizer_2: None,
                 face_identity_bindings: &empty_face,
@@ -1777,6 +1868,7 @@ mod tests {
                 store_root: None,
                 invoke_sources: &empty_sources,
                 invoke_store: None,
+                object_fetcher: None,
             };
             let (dit_u, vae_u) = binding_unbound_vae.select_dit_and_vae(true);
             assert_eq!(dit_u.id().sha256, model_ck.id().sha256);
@@ -1790,29 +1882,15 @@ mod tests {
         // 4. `vae_explicit=true` + unbound VAE + `active_dit` with NO bundled `"vae"` falls back
         //    to `self.vae_checkpoint`.
         let binding_no_bundled_vae = AppBinding {
-            variant_name: "test",
-            model: &resolved,
             primary_checkpoint: Arc::clone(&dit_no_vae_ck),
             vae_checkpoint: Some(Arc::clone(&fallback_vae_ck)),
             vae_explicit: true,
-            text_connector_checkpoint: None,
             slots: vec![
                 ("image.models.model", Arc::clone(&dit_no_vae_ck)),
                 ("image.models.vae", Arc::clone(&explicit_vae_ck)),
             ],
-            slot_store_paths: BTreeMap::new(),
-            slot_snapshot_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::from(["vae".to_owned()]),
-            tokenizer: None,
-            tokenizer_2: None,
-            face_identity_bindings: &empty_face,
-            upsampler_binding: None,
-            edit_upsampler_binding: None,
-            expander_binding: None,
-            magic_prompt_lora_binding: None,
-            store_root: None,
-            invoke_sources: &empty_sources,
-            invoke_store: None,
+            ..binding_explicit_vae
         };
         let (_, vae_fallback) = binding_no_bundled_vae.select_dit_and_vae(true);
         assert_eq!(vae_fallback.unwrap().id().sha256, fallback_vae_ck.id().sha256);
@@ -1821,30 +1899,16 @@ mod tests {
         //    `"image.models.upsampler"`, `"generate.models.edit_upsampler"`,
         //    `"image.models.expander"`) and bare leaf names, without false positives.
         let binding_qualified_unbound = AppBinding {
-            variant_name: "test",
-            model: &resolved,
             primary_checkpoint: Arc::clone(&model_ck),
             vae_checkpoint: None,
             vae_explicit: false,
-            text_connector_checkpoint: None,
             slots: Vec::new(),
-            slot_store_paths: BTreeMap::new(),
-            slot_snapshot_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::from([
                 "image.models.upsampler".to_owned(),
                 "generate.models.edit_upsampler".to_owned(),
                 "image.models.expander".to_owned(),
             ]),
-            tokenizer: None,
-            tokenizer_2: None,
-            face_identity_bindings: &empty_face,
-            upsampler_binding: None,
-            edit_upsampler_binding: None,
-            expander_binding: None,
-            magic_prompt_lora_binding: None,
-            store_root: None,
-            invoke_sources: &empty_sources,
-            invoke_store: None,
+            ..binding_no_bundled_vae
         };
         assert!(binding_qualified_unbound.is_slot_leaf_unbound("upsampler"));
         assert!(binding_qualified_unbound.is_slot_leaf_unbound("edit_upsampler"));
@@ -1928,6 +1992,11 @@ mod tests {
             "moss-image",
             "p-h3-image",
             "minimax-h3-image",
+            "ltx25",
+            "hy-nomas",
+            "kandinsky-6",
+            "minimax-h3",
+            "relay-vsr",
         ];
         assert_eq!(reg.families().len(), expected_families.len());
         for fam in expected_families {
@@ -1935,40 +2004,54 @@ mod tests {
         }
 
         // Load EVERY real built-in manifest file directly from `crates/api/builtins/*.json`
-        // (including `rmbg-3.json` which shares `family: "fibo-2"`!) and prove
-        // `validate_package_interface` succeeds on 100% of registered families.
+        // (including `rmbg-3.json` which shares `family: "fibo-2"` and `orbit.json` which shares
+        // `family: "minimax-h3"`!) and prove `validate_package_interface` succeeds on 100% of
+        // non-LLM manifests (only pure LLM packages served by `cozy-llama` have `family: "llm"`).
         let builtins_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("crates/")
             .join("api")
             .join("builtins");
         let mut validated_files: Vec<String> = Vec::new();
+        let mut skipped_llm_files: Vec<String> = Vec::new();
         for entry in std::fs::read_dir(&builtins_dir).expect("read crates/api/builtins") {
             let path = entry.expect("dir entry").path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_owned();
             let raw = std::fs::read_to_string(&path).expect("read builtin manifest json");
             let doc: Value = serde_json::from_str(&raw).expect("parse builtin manifest json");
             let Some(family) = doc.get("family").and_then(Value::as_str) else {
-                continue;
+                panic!("builtin manifest {file_name} is missing a top-level `family` string");
             };
-            if let Some(app) = reg.get(family) {
-                app.validate_package_interface(&doc).unwrap_or_else(|e| {
-                    panic!(
-                        "builtin manifest {} (family `{family}`) failed Load-time validation: {e}",
-                        path.display()
-                    )
-                });
-                validated_files.push(
-                    path.file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_owned(),
-                );
+            if family == "llm" {
+                skipped_llm_files.push(file_name);
+                continue;
             }
+            let app = reg.get(family).unwrap_or_else(|| {
+                panic!(
+                    "builtin manifest {file_name} declares non-LLM family `{family}` which is NOT registered in AppRegistry::default_builtin()"
+                )
+            });
+            app.validate_package_interface(&doc).unwrap_or_else(|e| {
+                panic!(
+                    "builtin manifest {} (family `{family}`) failed Load-time validation: {e}",
+                    path.display()
+                )
+            });
+            validated_files.push(file_name);
         }
         validated_files.sort();
+        skipped_llm_files.sort();
+        assert!(
+            !skipped_llm_files.is_empty(),
+            "expected pure LLM builtin manifests (`family: \"llm\"`) to be present"
+        );
         for required in [
             "anima.json",
             "birefnet.json",
@@ -1978,12 +2061,18 @@ mod tests {
             "flux.3-klein.json",
             "hidream-o1.json",
             "hunyuan-image-3.json",
+            "hy-nomas.json",
             "ideogram-4-6.json",
+            "kandinsky-6.json",
             "krea-2.json",
+            "ltx-2.5.json",
             "minimax-h3-image.json",
+            "minimax-h3.json",
             "moss-image.json",
+            "orbit.json",
             "p-h3-image.json",
             "qwen-image-2.json",
+            "relayvsr.json",
             "rmbg-3.json",
             "sdxl.json",
             "upscale-models.json",
@@ -2444,5 +2533,340 @@ mod tests {
             .downcast_ref::<crate::minimax_h3_image_app::MinimaxH3ImageRequest>()
             .expect("MinimaxH3ImageRequest");
         assert!(mh3_req.edit_frame.is_some());
+    }
+
+    #[test]
+    fn wave2c_apps_enforce_host_envelope_deny_unknown_fields_denoise_geometry_and_pre_encode() {
+        let reg = AppRegistry::default_builtin();
+        let staged = StagedInputs::empty();
+
+        // 1. RelayVSR (`relay-vsr`): accepts HOST_ENVELOPE_FIELDS, refuses unknown fields,
+        //    returns DenoiseGeometry::image_1024(), no pre_encode_query.
+        let rvsr = reg.get("relay-vsr").expect("relay-vsr registered");
+        let rvsr_meta = PrepareMeta {
+            application: "relayvsr:app",
+            variant_name: "relay-vsr",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let mut rvsr_payload = json!({
+            "video": {"asset": "vid-0"},
+            "seed": 42,
+        });
+        for field in HOST_ENVELOPE_FIELDS {
+            rvsr_payload
+                .as_object_mut()
+                .unwrap()
+                .insert((*field).into(), json!(null));
+        }
+        crate::server::ExecutorSession::apply_attention_kernel_pin(
+            &mut rvsr_payload,
+            "profile=fast",
+        );
+        let rvsr_prep = rvsr
+            .parse_prepared("upscale", &rvsr_payload, &staged, &rvsr_meta)
+            .expect("relay-vsr host envelope parse_prepared");
+        assert_eq!(rvsr_prep.geometry, Some(DenoiseGeometry::image_1024()));
+        assert!(rvsr_prep.pre_encode_query.is_none());
+        let rvsr_err = rvsr
+            .parse_prepared(
+                "upscale",
+                &json!({"video": {"asset": "vid-0"}, "rogue_field": 1}),
+                &staged,
+                &rvsr_meta,
+            )
+            .err()
+            .expect("relay-vsr must reject unknown field");
+        assert!(rvsr_err.contains("rogue_field") || rvsr_err.contains("unknown field"));
+
+        // 2. Hy-Nomas (`hy-nomas`): accepts HOST_ENVELOPE_FIELDS, refuses unknown fields,
+        //    computes DenoiseGeometry::video, and clamps oversized width/height (`cl-1384`).
+        let hn = reg.get("hy-nomas").expect("hy-nomas registered");
+        let hn_meta = PrepareMeta {
+            application: "hy_nomas:app",
+            variant_name: "hy-nomas",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let mut hn_payload = json!({
+            "prompt": "camera panning through a misty cedar forest",
+            "width": 6000,
+            "height": 1080,
+            "duration_s": 4.0,
+        });
+        for field in HOST_ENVELOPE_FIELDS {
+            hn_payload
+                .as_object_mut()
+                .unwrap()
+                .insert((*field).into(), json!(null));
+        }
+        let hn_prep = hn
+            .parse_prepared("generate", &hn_payload, &staged, &hn_meta)
+            .expect("hy-nomas oversized width clamp parse_prepared");
+        let hn_req = hn_prep
+            .request
+            .downcast_ref::<crate::hy_nomas_app::HyNomasRequest>()
+            .expect("HyNomasRequest");
+        assert!(
+            hn_req.width <= 4096 && hn_req.height <= 4096 && !hn_req.warnings.is_empty(),
+            "hy-nomas must clamp oversized 6000x1080 dimensions to <=4096 with warning; got {}x{} warnings={:?}",
+            hn_req.width,
+            hn_req.height,
+            hn_req.warnings
+        );
+        assert_eq!(
+            hn_prep.geometry,
+            Some(DenoiseGeometry::video(hn_req.width, hn_req.height, hn_req.num_frames))
+        );
+        let hn_err = hn
+            .parse_prepared(
+                "generate",
+                &json!({"prompt": "hi", "rogue_field": true}),
+                &staged,
+                &hn_meta,
+            )
+            .err()
+            .expect("hy-nomas must reject unknown field");
+        assert!(hn_err.contains("rogue_field") || hn_err.contains("unknown field"));
+
+        // 3. Kandinsky 6 (`kandinsky-6`): supports `generate` & `upscale`, exposes multi-GPU
+        //    Ulysses `parallel_degrees`, enforces HOST_ENVELOPE_FIELDS & deny_unknown_fields.
+        let k6 = reg.get("kandinsky-6").expect("kandinsky-6 registered");
+        assert_eq!(k6.info().parallel_degrees, &[1, 2, 3, 4, 7, 8]);
+        let k6_meta = PrepareMeta {
+            application: "kandinsky_6:app",
+            variant_name: "kandinsky-6",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let mut k6_payload = json!({
+            "prompt": "ocean waves crashing at dusk",
+            "duration": 5,
+        });
+        for field in HOST_ENVELOPE_FIELDS {
+            k6_payload
+                .as_object_mut()
+                .unwrap()
+                .insert((*field).into(), json!(null));
+        }
+        let k6_prep = k6
+            .parse_prepared("generate", &k6_payload, &staged, &k6_meta)
+            .expect("kandinsky-6 generate parse_prepared");
+        let k6_req = k6_prep
+            .request
+            .downcast_ref::<crate::kandinsky_6_app::Kandinsky6Request>()
+            .expect("Kandinsky6Request");
+        assert!(!k6_req.upscale);
+        assert_eq!(
+            k6_prep.geometry,
+            Some(DenoiseGeometry::video(k6_req.width, k6_req.height, k6_req.num_frames))
+        );
+        let k6_up_prep = k6
+            .parse_prepared("upscale", &json!({"video": {"asset": "v0"}}), &staged, &k6_meta)
+            .expect("kandinsky-6 upscale parse_prepared");
+        let k6_up_req = k6_up_prep
+            .request
+            .downcast_ref::<crate::kandinsky_6_app::Kandinsky6Request>()
+            .expect("Kandinsky6Request upscale");
+        assert!(k6_up_req.upscale);
+        let k6_err = k6
+            .parse_prepared(
+                "generate",
+                &json!({"prompt": "hi", "rogue_field": 9}),
+                &staged,
+                &k6_meta,
+            )
+            .err()
+            .expect("kandinsky-6 must reject unknown field");
+        assert!(k6_err.contains("rogue_field") || k6_err.contains("unknown field"));
+
+        // 4. LTX-2.5 (`ltx25`): preserves 1080p default (`cl-1384`), multi-GPU Ulysses
+        //    `parallel_degrees`, Rule #2 retired `negative_prompt` refusal, and deny_unknown_fields.
+        let ltx = reg.get("ltx25").expect("ltx25 registered");
+        assert_eq!(ltx.info().parallel_degrees, &[1, 2, 3, 4, 7, 8]);
+        let ltx_meta = PrepareMeta {
+            application: "ltx_2_5:app",
+            variant_name: "ltx-2.5",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let mut ltx_payload = json!({
+            "prompt": "slow dolly shot through a neon alley in rain",
+            "duration_s": 5,
+        });
+        for field in HOST_ENVELOPE_FIELDS {
+            ltx_payload
+                .as_object_mut()
+                .unwrap()
+                .insert((*field).into(), json!(null));
+        }
+        let ltx_prep = ltx
+            .parse_prepared("generate", &ltx_payload, &staged, &ltx_meta)
+            .expect("ltx25 default 1080p parse_prepared");
+        let ltx_req = ltx_prep
+            .request
+            .downcast_ref::<crate::ltx25_app::Ltx25Request>()
+            .expect("Ltx25Request");
+        assert_eq!(
+            (ltx_req.width, ltx_req.height),
+            (1920, 1088),
+            "ltx25 default resolution must remain 1080p (1920x1088, cl-1384)"
+        );
+        assert_eq!(
+            ltx_prep.geometry,
+            Some(DenoiseGeometry::video(ltx_req.width, ltx_req.height, ltx_req.num_frames))
+        );
+        let ltx_ret_err = ltx
+            .parse_prepared(
+                "generate",
+                &json!({"prompt": "hi", "negative_prompt": "blurry"}),
+                &staged,
+                &ltx_meta,
+            )
+            .err()
+            .expect("ltx25 must refuse retired negative_prompt");
+        assert!(ltx_ret_err.contains("negative_prompt"));
+        let ltx_err = ltx
+            .parse_prepared(
+                "generate",
+                &json!({"prompt": "hi", "rogue_field": "x"}),
+                &staged,
+                &ltx_meta,
+            )
+            .err()
+            .expect("ltx25 must reject unknown field");
+        assert!(ltx_err.contains("rogue_field") || ltx_err.contains("unknown field"));
+
+        // 5. MiniMax-H3 (`minimax-h3`) + Orbit (`orbit:app` sharing `minimax-h3`):
+        //    - T2VA populates `pre_encode_query` and reports `minimax-h3-fl2va`
+        //    - Ref2VA skips `pre_encode_query` and overrides `variant_name` to `minimax-h3-ref2va`
+        //    - Upscale skips `pre_encode_query`
+        //    - Orbit routes via `application: "orbit:app"` / `entrypoint: "orbit"`, skips
+        //      `pre_encode_query`, overrides `variant_name` to `minimax-h3-ref2va`, and populates
+        //      ORBIT_GENERATED_FRAMES geometry
+        //    - Legacy Python diagnostic helpers (`latent_upscale`, etc.) are refused explicitly.
+        let h3 = reg.get("minimax-h3").expect("minimax-h3 registered");
+        assert_eq!(h3.info().parallel_degrees, &[1, 2, 3, 4, 7, 8]);
+        let h3_meta = PrepareMeta {
+            application: "minimax_h3:app",
+            variant_name: "minimax-h3-fl2va",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let mut h3_t2va_payload = json!({
+            "prompt": "cinematic aerial over snow-covered pines",
+            "duration_s": 5,
+        });
+        for field in HOST_ENVELOPE_FIELDS {
+            h3_t2va_payload
+                .as_object_mut()
+                .unwrap()
+                .insert((*field).into(), json!(null));
+        }
+        let h3_t2va_prep = h3
+            .parse_prepared("generate", &h3_t2va_payload, &staged, &h3_meta)
+            .expect("minimax-h3 T2VA parse_prepared");
+        assert!(
+            h3_t2va_prep.pre_encode_query.is_some(),
+            "minimax-h3 pure T2VA must populate pre_encode_query"
+        );
+        assert_eq!(
+            h3_t2va_prep.variant_name.as_deref(),
+            Some("minimax-h3-fl2va")
+        );
+
+        let h3_ref_prep = h3
+            .parse_prepared(
+                "generate",
+                &json!({
+                    "prompt": {
+                        "text": "subject <r:hero> walking down a street",
+                        "references": [{"kind": "image", "file": {"asset": "r1"}, "label": "hero"}]
+                    }
+                }),
+                &staged,
+                &h3_meta,
+            )
+            .expect("minimax-h3 Ref2VA parse_prepared");
+        assert!(
+            h3_ref_prep.pre_encode_query.is_none(),
+            "minimax-h3 Ref2VA with references must skip opportunistic pre_encode_query"
+        );
+        assert_eq!(
+            h3_ref_prep.variant_name.as_deref(),
+            Some("minimax-h3-ref2va")
+        );
+
+        let h3_up_prep = h3
+            .parse_prepared(
+                "upscale",
+                &json!({"video": {"asset": "v0"}, "resolution": "2k"}),
+                &staged,
+                &h3_meta,
+            )
+            .expect("minimax-h3 upscale parse_prepared");
+        assert!(h3_up_prep.pre_encode_query.is_none());
+
+        let h3_diag_err = h3
+            .parse_prepared("latent_upscale", &json!({}), &staged, &h3_meta)
+            .err()
+            .expect("minimax-h3 must explicitly refuse legacy latent_upscale helper");
+        assert!(h3_diag_err.contains("latent_upscale"));
+
+        let h3_err = h3
+            .parse_prepared(
+                "generate",
+                &json!({"prompt": "hi", "rogue_field": 7}),
+                &staged,
+                &h3_meta,
+            )
+            .err()
+            .expect("minimax-h3 must reject unknown field");
+        assert!(h3_err.contains("rogue_field") || h3_err.contains("unknown field"));
+
+        let orbit_meta = PrepareMeta {
+            application: "orbit:app",
+            variant_name: "minimax-h3-fl2va",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let mut orbit_payload = json!({
+            "image": {"asset": "img-0"},
+            "instructions": "slow clockwise 360 degree orbit",
+        });
+        for field in HOST_ENVELOPE_FIELDS {
+            orbit_payload
+                .as_object_mut()
+                .unwrap()
+                .insert((*field).into(), json!(null));
+        }
+        let orbit_prep = h3
+            .parse_prepared("orbit", &orbit_payload, &staged, &orbit_meta)
+            .expect("orbit parse_prepared via minimax-h3");
+        assert!(orbit_prep.pre_encode_query.is_none());
+        assert_eq!(
+            orbit_prep.variant_name.as_deref(),
+            Some("minimax-h3-ref2va")
+        );
+        assert!(matches!(
+            orbit_prep.geometry,
+            Some(ref g) if g.frames == minimax_h3::ORBIT_GENERATED_FRAMES && g.reference_tokens == 1
+        ));
+        let orbit_err = h3
+            .parse_prepared(
+                "orbit",
+                &json!({"image": {"asset": "img-0"}, "rogue_field": 3}),
+                &staged,
+                &orbit_meta,
+            )
+            .err()
+            .expect("orbit must reject unknown field");
+        assert!(orbit_err.contains("rogue_field") || orbit_err.contains("unknown field"));
     }
 }
