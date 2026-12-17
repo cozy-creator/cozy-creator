@@ -35,7 +35,7 @@ class ModelSpec:
 
 MODELS: dict[str, ModelSpec] = {
     "minimax-h3-image": ModelSpec("minimax-h3-image/generate", "minimax/h3-image/text-to-image", "minimax/h3-image/edit", "picture", "minimax", None, 4),
-    "qwen-image-2": ModelSpec("qwen-image-2/image", "fal-ai/qwen-image-2/text-to-image", "fal-ai/qwen-image-2/edit", "image", "standard", True, 1),
+    "qwen-image-2": ModelSpec("qwen-image-2/image", "fal-ai/qwen-image-2/text-to-image", "fal-ai/qwen-image-2/edit", "image", "standard", False, 1),
     "ideogram-4-6": ModelSpec("ideogram-4-6/image", "ideogram/v4.6", "ideogram/v4.6/edit", "natural", "ideogram", None, 1),
     "fibo-2": ModelSpec("fibo-2/image", "bria/fibo-2/generate", "bria/fibo-2/edit", "image_u", "fibo", False, 1),
     "flux-2": ModelSpec("flux-2/image", "fal-ai/flux-2/klein/9b", "fal-ai/flux-2/klein/9b/edit", "natural", "flux2", True, 1),
@@ -76,9 +76,9 @@ PROMPTS: dict[str, tuple[list[str], bool, str]] = {
     "multi_char": (["oc_multi_character_0103_ref1.jpg", "oc_multi_character_0103_ref2.jpg"], False, (
         "Dynamic low-angle 28mm wide candid photograph inside a crowded Tokyo arcade at night, crouching "
         "side-by-side on a rain-slicked checkered floor in front of a glowing magenta-and-cyan glass UFO claw "
-        "machine packed with capsule plushies: the woman from {ref1}, wearing a worn mustard canvas utility "
+        "machine packed with capsule plushies: the young man from {ref1}, wearing a worn mustard canvas utility "
         "jacket over a dark knit top, leans forward intently pointing her finger at a yellow plush inside the "
-        "glass, while the man from {ref2} in his crisp white collared shirt presses both palms curiously against "
+        "glass, while the blonde toddler from {ref2} in his crisp white collared shirt presses both palms curiously against "
         "the glass looking upward at the descending metal claw. Harsh mixed neon rim light, wet floor "
         "reflections, shallow depth of field. Preserve both subjects' exact faces, hair, and identities unchanged."
     )),
@@ -194,7 +194,13 @@ def run_fal(spec: ModelSpec, prompt: str, refs: list[Path], out_png: Path, seed:
             with urllib.request.urlopen(url, timeout=120) as dr:
                 raw = dr.read()
         w, h = save_png(raw, out_png)
-        return {"status": "ok", "path": str(out_png), "w": w, "h": h, "sec": round(time.monotonic() - t0, 2)}
+        return {
+            "status": "ok", "path": str(out_png), "w": w, "h": h,
+            "sec": round(time.monotonic() - t0, 3), "endpoint": ep,
+            "steps": payload.get("num_inference_steps"), "seed": data.get("seed"),
+            "precision": data.get("precision"), "turbo": data.get("turbo"),
+            "vgl": data.get("vgl") if spec.mode == "fibo" else None,
+        }
     except urllib.error.HTTPError as e:
         return {"status": "error", "note": f"HTTP {e.code}: {e.read().decode('utf-8', 'ignore')[:120]}", "sec": round(time.monotonic() - t0, 2)}
     except Exception as e:
