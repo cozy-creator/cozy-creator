@@ -2101,7 +2101,7 @@ pub type FnStrassenBatchNormEvalNchw = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-/// PyTorch-exact bilinear interpolation on NCHW `[B, C, H_in, W_in] -> [B, C, out_h, out_w]`.
+/// PyTorch-exact bilinear/bicubic interpolation on NCHW `[B, C, H_in, W_in] -> [B, C, out_h, out_w]`.
 pub type FnStrassenBilinearInterpolateNchw = unsafe extern "C" fn(
     src: *const c_void,
     dst: *mut c_void,
@@ -2112,6 +2112,15 @@ pub type FnStrassenBilinearInterpolateNchw = unsafe extern "C" fn(
     out_h: c_int,
     out_w: c_int,
     align_corners: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// Convert NCHW `[B, 3, H, W]` in `[-1, 1]` directly to packed RGB8 `[B, H, W, 3]`.
+pub type FnStrassenNchwToRgb8 = unsafe extern "C" fn(
+    src: *const c_void,
+    dst: *mut c_void,
+    batch: c_int,
+    hw: i64,
     stream: CuStream,
 ) -> CuResult;
 
@@ -2226,6 +2235,10 @@ pub(crate) struct StrassenConvVaeBundle {
     pub(crate) batch_norm_eval_nchw_f32: Option<FnStrassenBatchNormEvalNchw>,
     pub(crate) bilinear_interpolate_nchw_bf16: Option<FnStrassenBilinearInterpolateNchw>,
     pub(crate) bilinear_interpolate_nchw_f32: Option<FnStrassenBilinearInterpolateNchw>,
+    pub(crate) bicubic_interpolate_nchw_bf16: Option<FnStrassenBilinearInterpolateNchw>,
+    pub(crate) bicubic_interpolate_nchw_f32: Option<FnStrassenBilinearInterpolateNchw>,
+    pub(crate) nchw_to_rgb8_bf16: Option<FnStrassenNchwToRgb8>,
+    pub(crate) nchw_to_rgb8_f32: Option<FnStrassenNchwToRgb8>,
     pub(crate) mul_spatial_gate_nchw_bf16: Option<FnStrassenMulSpatialGateNchw>,
     pub(crate) mul_spatial_gate_nchw_f32: Option<FnStrassenMulSpatialGateNchw>,
     pub(crate) adaptive_avg_pool2d_1x1_bf16: Option<FnStrassenAdaptiveAvgPool2d1x1>,
@@ -2378,6 +2391,26 @@ impl StrassenConvVaeBundle {
                     .get::<FnStrassenBilinearInterpolateNchw>(
                         b"strassen_bilinear_interpolate_nchw_f32\0",
                     )
+                    .ok()
+                    .map(|s| *s),
+                bicubic_interpolate_nchw_bf16: lib
+                    .get::<FnStrassenBilinearInterpolateNchw>(
+                        b"strassen_bicubic_interpolate_nchw_bf16\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                bicubic_interpolate_nchw_f32: lib
+                    .get::<FnStrassenBilinearInterpolateNchw>(
+                        b"strassen_bicubic_interpolate_nchw_f32\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                nchw_to_rgb8_bf16: lib
+                    .get::<FnStrassenNchwToRgb8>(b"strassen_nchw_to_rgb8_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                nchw_to_rgb8_f32: lib
+                    .get::<FnStrassenNchwToRgb8>(b"strassen_nchw_to_rgb8_f32\0")
                     .ok()
                     .map(|s| *s),
                 mul_spatial_gate_nchw_bf16: lib
@@ -4248,6 +4281,10 @@ mod tests {
             "STRASSEN_EXPORT int strassen_batch_norm_eval_nchw_f32(",
             "STRASSEN_EXPORT int strassen_bilinear_interpolate_nchw_bf16(",
             "STRASSEN_EXPORT int strassen_bilinear_interpolate_nchw_f32(",
+            "STRASSEN_EXPORT int strassen_bicubic_interpolate_nchw_bf16(",
+            "STRASSEN_EXPORT int strassen_bicubic_interpolate_nchw_f32(",
+            "STRASSEN_EXPORT int strassen_nchw_to_rgb8_bf16(",
+            "STRASSEN_EXPORT int strassen_nchw_to_rgb8_f32(",
             "STRASSEN_EXPORT int strassen_mul_spatial_gate_nchw_bf16(",
             "STRASSEN_EXPORT int strassen_mul_spatial_gate_nchw_f32(",
             "STRASSEN_EXPORT int strassen_adaptive_avg_pool2d_1x1_bf16(",

@@ -19,8 +19,8 @@ use strassen::engine::{Engine, ProcessGroup};
 use strassen::QuantLane;
 use strassen::model::RunCallbacks;
 use strassen::nn::{
-    AttnSpec, Attention, Linear, RMSNorm, RopeLayout, RopeTable, UlyssesMode, add_in_place, cat,
-    copy_into, euler_step_in_place, gate_residual_in_place, silu, to_dtype,
+    AttnSpec, Attention, Linear, PreparedW4a8Weight, RMSNorm, RopeLayout, RopeTable, UlyssesMode,
+    add_in_place, cat, copy_into, euler_step_in_place, gate_residual_in_place, silu, to_dtype,
 };
 use strassen::scheduler::f32_to_bf16_bits;
 use strassen::graph::{GraphStats, StepGraph, geometry_hash};
@@ -644,32 +644,49 @@ impl MinimaxH3Block {
             // Phase 3 (`ffn`): chunked norm2 + SwiGLU (value-first `[up | gate]`, gate_first=false) + residual.
             // Cap FFN chunking at `8192` tokens (matching `MinimaxH3Model::estimate_activation_bytes_chunked`)
             // so `ff_in` (`[chunk, 2*ffn_dim]`) never spikes 4-8 GiB of transient VRAM on long sequences!
+            // When running 2+ FFN chunks on W4A8ConvRot, unpack `ff_in` & `ff_out` once into `s_ffn`
+            // scratch and reuse across all chunks (automatically discarded on scope exit, CUDA-Graph safe).
             let ffn_chunk = eff_chunk.min(8192);
-            s.chunked(s_r, ffn_chunk, |cs, range| {
-                let n2 = norm_adaln_chunk(
-                    cs,
-                    packed_hidden,
-                    &self.ffn.norm2,
-                    adaln_mod.as_ref(),
-                    segments,
-                    range.clone(),
-                    3,
-                    4,
-                )?;
-                let ff0 = self.ffn.ff_in.forward(cs, &n2)?;
-                let ff_out = self
-                    .ffn
-                    .ff_out
-                    .forward_with_swiglu_prologue(cs, &ff0, false)?;
-                gate_residual_chunk(
-                    cs,
-                    packed_hidden,
-                    &ff_out,
-                    adaln_mod.as_ref(),
-                    segments,
-                    range,
-                    5,
-                )
+            s.scope(|s_ffn| {
+                let reuse_w4a8 = s_r > ffn_chunk;
+                let ff_in_w4a8 = if reuse_w4a8 {
+                    self.ffn.ff_in.prepare_w4a8_weight(s_ffn, ffn_chunk)?
+                } else {
+                    PreparedW4a8Weight::none()
+                };
+                let ff_out_w4a8 = if reuse_w4a8 {
+                    self.ffn.ff_out.prepare_w4a8_weight(s_ffn, ffn_chunk)?
+                } else {
+                    PreparedW4a8Weight::none()
+                };
+                s_ffn.chunked(s_r, ffn_chunk, |cs, range| {
+                    let n2 = norm_adaln_chunk(
+                        cs,
+                        packed_hidden,
+                        &self.ffn.norm2,
+                        adaln_mod.as_ref(),
+                        segments,
+                        range.clone(),
+                        3,
+                        4,
+                    )?;
+                    let ff0 = self.ffn.ff_in.forward_with_w4a8(cs, &n2, &ff_in_w4a8)?;
+                    let ff_out = self.ffn.ff_out.forward_with_swiglu_prologue_w4a8(
+                        cs,
+                        &ff0,
+                        false,
+                        &ff_out_w4a8,
+                    )?;
+                    gate_residual_chunk(
+                        cs,
+                        packed_hidden,
+                        &ff_out,
+                        adaln_mod.as_ref(),
+                        segments,
+                        range,
+                        5,
+                    )
+                })
             })
         })
     }
@@ -1051,7 +1068,22 @@ impl MinimaxH3Pipeline {
     }
 
     /// Replace or clear the active runtime [`LoraSet`] on this pipeline.
+    ///
+    /// No-op (preserving cached `StepCtx` and warm `StepGraph` state) when both the existing and
+    /// incoming LoRA sets are effectively empty (`None` or `LoraSet::is_empty()`) or share the
+    /// exact same `Arc`.
     pub fn set_loras(&mut self, loras: Option<Arc<LoraSet>>) {
+        let old_empty = self.loras.as_ref().is_none_or(|l| l.is_empty());
+        let new_empty = loras.as_ref().is_none_or(|l| l.is_empty());
+        let unchanged = match (&self.loras, &loras) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || (old_empty && new_empty),
+            _ => old_empty && new_empty,
+        };
+        if unchanged {
+            self.loras = loras;
+            return;
+        }
         self.clear_cached_ctx();
         self.loras = loras;
     }
@@ -1144,7 +1176,17 @@ impl MinimaxH3Pipeline {
     }
 
     /// Replace or clear the active [`AdalnPrunedHostTables`] on this pipeline.
+    ///
+    /// No-op when unchanged (`(None, None)` or identical `Arc`), avoiding spurious graph clears.
     pub fn set_adaln_tables(&mut self, tables: Option<Arc<AdalnPrunedHostTables>>) {
+        let unchanged = match (&self.adaln_tables, &tables) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
         self.clear_warm_ref2va_graph();
         self.adaln_tables = tables;
     }
@@ -3819,5 +3861,29 @@ mod tests {
             AttentionPolicyKey::from(&ap_auto),
             AttentionPolicyKey::from(&ap_explicit),
         );
+    }
+
+    #[test]
+    fn set_loras_noop_when_empty_preserves_cached_ctx() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let cfg = mini_h3_config();
+        let mut pipe =
+            MinimaxH3Pipeline::synthetic(Arc::clone(&engine), cfg, QuantLane::Bf16, 42, false)
+                .unwrap();
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024).unwrap();
+        pipe.cached_ctx = Some(ctx);
+
+        // Clearing an already-empty LoRA set (None -> None, None -> Some(empty), Some(empty) -> None)
+        // must be a no-op that preserves `cached_ctx`.
+        pipe.set_loras(None);
+        assert!(pipe.cached_ctx.is_some());
+        pipe.set_loras(Some(LoraSet::empty_arc()));
+        assert!(pipe.cached_ctx.is_some());
+        pipe.set_loras(None);
+        assert!(pipe.cached_ctx.is_some());
+
+        // `set_adaln_tables(None)` on already-None tables is also a no-op.
+        pipe.set_adaln_tables(None);
+        assert!(pipe.cached_ctx.is_some());
     }
 }

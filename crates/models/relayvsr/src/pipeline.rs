@@ -584,6 +584,65 @@ fn pack_hwc_bf16_to_rgb_canvas(
     RgbFrame::new(canvas.0, canvas.1, rgb)
 }
 
+/// Download a contiguous NCHW `[1, 3, H, W]` tensor directly as packed RGB8 `[H, W, 3]` bytes
+/// on CUDA (halving PCIe D2H traffic vs BF16 with bit-exact `bf16_to_rgb8_lut` rounding), or
+/// fall back to compact HWC BF16 D2H + Rayon 64 KiB LUT pack on CPU / older sidecars.
+fn download_nchw_to_rgb_canvas(
+    ctx: &StepCtx,
+    nchw: &Tensor,
+    fit_w: usize,
+    fit_h: usize,
+    canvas: (usize, usize),
+) -> Result<RgbFrame> {
+    let maybe_rgb8: Option<Vec<u8>> = ctx.scope(|s| {
+        let bf16 = nn::to_dtype(s, nchw, DType::Bf16)?.with_layout(Layout::Nchw);
+        match nn::nchw_to_rgb8_neg1_pos1_cuda_if_supported(s, &bf16)? {
+            Some(rgb8) => Ok(Some(s.to_host_bytes(&rgb8)?)),
+            None => Ok(None),
+        }
+    })?;
+    if let Some(hwc_rgb8) = maybe_rgb8 {
+        return pack_hwc_rgb8_to_rgb_canvas(hwc_rgb8, fit_w, fit_h, canvas);
+    }
+    let hwc_bf16 = ctx.scope(|s| download_nchw_as_hwc_bf16_bytes(s, nchw))?;
+    pack_hwc_bf16_to_rgb_canvas(&hwc_bf16, fit_w, fit_h, canvas)
+}
+
+/// Pack contiguous HWC `[fit_h, fit_w, 3]` RGB8 bytes into a centered black RGB8 `canvas`
+/// (zero-copy when `canvas == (fit_w, fit_h)`).
+fn pack_hwc_rgb8_to_rgb_canvas(
+    hwc_rgb8: Vec<u8>,
+    fit_w: usize,
+    fit_h: usize,
+    canvas: (usize, usize),
+) -> Result<RgbFrame> {
+    let expected = fit_h
+        .checked_mul(fit_w)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| Error::Config("pack_hwc_rgb8_to_rgb_canvas byte length overflow".into()))?;
+    if hwc_rgb8.len() != expected {
+        return Err(Error::Config(format!(
+            "pack_hwc_rgb8_to_rgb_canvas got {} bytes != expected {expected} for {fit_w}x{fit_h}x3 rgb8",
+            hwc_rgb8.len()
+        )));
+    }
+    if canvas == (fit_w, fit_h) {
+        return RgbFrame::new(fit_w, fit_h, hwc_rgb8);
+    }
+    let mut rgb = vec![0u8; canvas.0 * canvas.1 * 3];
+    let left = (canvas.0 - fit_w) / 2;
+    let top = (canvas.1 - fit_h) / 2;
+    let dst_row_bytes = canvas.0 * 3;
+    let src_row_bytes = fit_w * 3;
+    rgb[top * dst_row_bytes..(top + fit_h) * dst_row_bytes]
+        .par_chunks_mut(dst_row_bytes)
+        .zip(hwc_rgb8.par_chunks_exact(src_row_bytes))
+        .for_each(|(dst_row, src_row)| {
+            dst_row[left * 3..(left + fit_w) * 3].copy_from_slice(src_row);
+        });
+    RgbFrame::new(canvas.0, canvas.1, rgb)
+}
+
 /// Crop a padded 4× frame `[1, 3, H_4x_pad, W_4x_pad]` in `[-1, 1]` to `4 × (src_height, src_width)`,
 /// scale to `fitted` (`area` if downscaling, `bicubic` if upscaling), quantize to RGB8, and center
 /// on a black `canvas` (matching `relayvsr::__init__::finish`).
@@ -627,34 +686,32 @@ pub fn finish_frame_to_rgb8(
 
     let (fit_w, fit_h) = fitted;
     if (crop_w, crop_h) == fitted {
-        // Fast path: crop -> GPU BF16 NHWC transpose (`nchw_to_nhwc_bf16`) -> compact 2B/elem D2H
-        // -> Rayon L1-hot 64 KiB LUT pack straight into the output RGB8 canvas (zero `Vec<f32>`).
-        let hwc_bf16 = ctx.scope(|s| {
+        // Fast path: crop -> GPU packed RGB8 (`nchw_to_rgb8`, 1B/elem D2H, zero CPU LUT) when
+        // available on CUDA, falling back to compact BF16 NHWC D2H + Rayon 64 KiB LUT pack.
+        return ctx.scope(|s| {
             let cropped = nn::contiguous(
                 s,
                 &upscaled_4x.narrow(2, 0, crop_h)?.narrow(3, 0, crop_w)?,
             )?;
-            download_nchw_as_hwc_bf16_bytes(s, &cropped)
-        })?;
-        return pack_hwc_bf16_to_rgb_canvas(&hwc_bf16, fit_w, fit_h, canvas);
+            download_nchw_to_rgb_canvas(s, &cropped, fit_w, fit_h, canvas)
+        });
     }
 
-    if fit_w >= crop_w
-        && ctx.engine().is_cuda()
-        && crop_w.saturating_mul(fit_w) <= 16_000_000
-        && crop_h.saturating_mul(fit_h) <= 16_000_000
-    {
-        // Fast GPU separable Keys bicubic (cached 1D weight matrices + cuBLASLt linear_f32)
-        // followed by GPU BF16 NHWC transpose + compact 2B/elem D2H + Rayon LUT pack.
-        let hwc_bf16 = ctx.scope(|s| {
+    let gpu_bicubic_ok = ctx.engine().is_cuda()
+        && (nn::has_cuda_compact_bicubic(ctx, upscaled_4x.dtype())
+            || (crop_w.saturating_mul(fit_w) <= 16_000_000
+                && crop_h.saturating_mul(fit_h) <= 16_000_000));
+    if fit_w >= crop_w && gpu_bicubic_ok {
+        // Fast GPU compact 4-tap Keys bicubic (or dense cuBLASLt fallback) followed by GPU
+        // packed RGB8 conversion + 1B/elem D2H (halving PCIe readback vs BF16).
+        return ctx.scope(|s| {
             let cropped = nn::contiguous(
                 s,
                 &upscaled_4x.narrow(2, 0, crop_h)?.narrow(3, 0, crop_w)?,
             )?;
             let resized = nn::interpolate_2d_bicubic(s, &cropped, fit_h, fit_w, false)?;
-            download_nchw_as_hwc_bf16_bytes(s, &resized)
-        })?;
-        return pack_hwc_bf16_to_rgb_canvas(&hwc_bf16, fit_w, fit_h, canvas);
+            download_nchw_to_rgb_canvas(s, &resized, fit_w, fit_h, canvas)
+        });
     }
 
     let crop_f32 = ctx.scope(|s| {

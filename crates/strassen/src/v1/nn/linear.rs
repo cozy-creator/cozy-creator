@@ -45,6 +45,41 @@ use crate::v1::nn::ops::to_dtype;
 /// `choose(M, N, K[, sms])` selector instead of pinning config `0`.
 pub const DEFAULT_AUTO_GEMM_CONFIG: i32 = -1;
 
+/// Scratch-allocated INT8 unpacked weight matrix for a [`QuantLane::W4A8ConvRot`] [`Linear`]
+/// layer, amortized across multiple chunked invocations within a single [`StepCtx`] scope.
+///
+/// Allocated strictly inside the caller's scratch scope so it is automatically discarded when the
+/// block/phase scope exits and maintains deterministic scratch VAs for CUDA `StepGraph` capture.
+/// Holds `None` when the layer is not `W4A8ConvRot` or when the chunk size does not select
+/// `W4a8ExecPath::UnpackToInt8`, making callers completely lane-agnostic.
+#[derive(Debug)]
+pub struct PreparedW4a8Weight {
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    weight_name: String,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    out_features: usize,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    in_features: usize,
+    levels: Option<Tensor>,
+}
+
+impl PreparedW4a8Weight {
+    /// Construct an empty (no-op) handle for non-W4A8 layers or single-chunk invocations.
+    pub fn none() -> Self {
+        Self {
+            weight_name: String::new(),
+            out_features: 0,
+            in_features: 0,
+            levels: None,
+        }
+    }
+
+    /// Whether this handle holds a live pre-unpacked INT8 `[N, K]` weight matrix.
+    pub fn is_unpacked(&self) -> bool {
+        self.levels.is_some()
+    }
+}
+
 #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
 #[inline]
 fn lane_needs_per_row_scale(lane: QuantLane) -> bool {
@@ -873,6 +908,116 @@ impl Linear {
         self.forward_with_prologue_into(ctx, gate, LinearPrologue::SwiGluSplit { up }, out)
     }
 
+    /// Pre-unpack a [`QuantLane::W4A8ConvRot`] weight into caller-scoped INT8 `[N, K]` scratch
+    /// once so chunked loops (such as H3's 14-chunk FFN) reuse the unpacked matrix across every
+    /// chunk instead of re-unpacking 147 MiB per chunk.
+    ///
+    /// Returns [`PreparedW4a8Weight::none()`] cleanly on non-CUDA engines, non-W4A8 lanes,
+    /// row-concatenated weights, or when `chunk_rows` does not select `UnpackToInt8`.
+    pub fn prepare_w4a8_weight(
+        &self,
+        ctx: &StepCtx,
+        chunk_rows: usize,
+    ) -> Result<PreparedW4a8Weight> {
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() && self.weight.concat_info().is_none() {
+            let arch = ctx.engine().arch();
+            if self.resolved_effective_lane(ctx.quant_policy(), arch)
+                == Some(QuantLane::W4A8ConvRot)
+            {
+                let k = self.in_features;
+                let n = self.out_features;
+                if k.is_multiple_of(256) && n >= 8 && n.is_multiple_of(8) {
+                    let cuda = ctx.engine().cuda_inner()?;
+                    let caps = QuantKernelCapabilities::from_ops(cuda.ops());
+                    if matches!(
+                        select_w4a8_exec_path(
+                            arch,
+                            chunk_rows,
+                            k,
+                            DEFAULT_AUTO_GEMM_CONFIG,
+                            cuda.ops().has_w4a8_unpack(),
+                            caps,
+                        ),
+                        Some(W4a8ExecPath::UnpackToInt8(_))
+                    ) {
+                        let levels = ctx.alloc([n, k], DType::I8)?;
+                        // Resolve all VAs strictly after `ctx.alloc`.
+                        let w_va = cuda.resolve_va(self.weight.as_tensor())?;
+                        let gs_va = cuda.resolve_weight_part_va(&self.weight, "group_scale")?;
+                        let cb_va = cuda.resolve_weight_part_va(&self.weight, "codebook").ok();
+                        let levels_va = cuda.resolve_va(&levels)?;
+                        let n_i32 = i32::try_from(n)
+                            .map_err(|_| Error::Config(format!("n={n} exceeds i32::MAX")))?;
+                        let k_i32 = i32::try_from(k)
+                            .map_err(|_| Error::Config(format!("k={k} exceeds i32::MAX")))?;
+                        cuda.ops().w4a8_unpack(
+                            w_va,
+                            gs_va,
+                            cb_va,
+                            levels_va,
+                            n_i32,
+                            k_i32,
+                            ctx.engine().sm_count(),
+                            cuda.compute_stream(),
+                        )?;
+                        return Ok(PreparedW4a8Weight {
+                            weight_name: self.name().to_owned(),
+                            out_features: n,
+                            in_features: k,
+                            levels: Some(levels),
+                        });
+                    }
+                }
+            }
+        }
+        let _ = (ctx, chunk_rows);
+        Ok(PreparedW4a8Weight::none())
+    }
+
+    /// Execute linear projection reusing an optional pre-unpacked [`PreparedW4a8Weight`].
+    pub fn forward_with_w4a8(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        w4a8: &PreparedW4a8Weight,
+    ) -> Result<Tensor> {
+        self.forward_with_prologue_w4a8(ctx, x, LinearPrologue::None, Some(w4a8))
+    }
+
+    /// Execute fused packed SwiGLU prologue + linear projection reusing an optional pre-unpacked
+    /// [`PreparedW4a8Weight`].
+    pub fn forward_with_swiglu_prologue_w4a8(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        gate_first: bool,
+        w4a8: &PreparedW4a8Weight,
+    ) -> Result<Tensor> {
+        self.forward_with_prologue_w4a8(
+            ctx,
+            x,
+            LinearPrologue::SwiGlu { gate_first },
+            Some(w4a8),
+        )
+    }
+
+    /// Execute fused prologue + linear projection into a newly allocated scratch tensor,
+    /// optionally reusing a pre-unpacked [`PreparedW4a8Weight`].
+    pub fn forward_with_prologue_w4a8(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        prologue: LinearPrologue<'_>,
+        w4a8: Option<&PreparedW4a8Weight>,
+    ) -> Result<Tensor> {
+        x.validate_live()?;
+        let out_shape = self.validated_out_shape(x, &prologue)?;
+        ctx.scoped_out(out_shape, x.dtype(), |s, out| {
+            self.forward_with_prologue_w4a8_into(s, x, prologue, w4a8, out)
+        })
+    }
+
     /// Execute fused prologue + linear projection into a newly allocated scratch tensor.
     pub fn forward_with_prologue(
         &self,
@@ -880,11 +1025,7 @@ impl Linear {
         x: &Tensor,
         prologue: LinearPrologue<'_>,
     ) -> Result<Tensor> {
-        x.validate_live()?;
-        let out_shape = self.validated_out_shape(x, &prologue)?;
-        ctx.scoped_out(out_shape, x.dtype(), |s, out| {
-            self.forward_with_prologue_into(s, x, prologue, out)
-        })
+        self.forward_with_prologue_w4a8(ctx, x, prologue, None)
     }
 
     /// Execute fused prologue + linear projection directly into `out`.
@@ -893,6 +1034,19 @@ impl Linear {
         ctx: &StepCtx,
         x: &Tensor,
         prologue: LinearPrologue<'_>,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        self.forward_with_prologue_w4a8_into(ctx, x, prologue, None, out)
+    }
+
+    /// Execute fused prologue + linear projection directly into `out`, optionally reusing a
+    /// pre-unpacked [`PreparedW4a8Weight`].
+    pub fn forward_with_prologue_w4a8_into(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        prologue: LinearPrologue<'_>,
+        w4a8: Option<&PreparedW4a8Weight>,
         out: &mut Tensor,
     ) -> Result<()> {
         x.validate_live()?;
@@ -917,14 +1071,16 @@ impl Linear {
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
-            return self.forward_cuda_into(ctx, x, prologue, out);
+            return self.forward_cuda_into_inner(ctx, x, prologue, w4a8, out);
         }
 
         #[cfg(feature = "metal")]
         if ctx.engine().is_metal() {
+            let _ = w4a8;
             return self.forward_metal_into(ctx, x, prologue, out);
         }
 
+        let _ = w4a8;
         self.forward_cpu_into(ctx, x, prologue, out)
     }
 
@@ -1256,11 +1412,12 @@ impl Linear {
     }
 
     #[cfg(feature = "cuda")]
-    fn forward_cuda_into(
+    fn forward_cuda_into_inner(
         &self,
         ctx: &StepCtx,
         x: &Tensor,
         prologue: LinearPrologue<'_>,
+        pre_unpacked_w4a8: Option<&PreparedW4a8Weight>,
         out: &mut Tensor,
     ) -> Result<()> {
         if !out.is_contiguous() {
@@ -1605,8 +1762,59 @@ impl Linear {
                         Some(va) => Some(TensorView::new(va, DType::F32, vec![16])?),
                         None => None,
                     };
+                    let pre_levels = match pre_unpacked_w4a8 {
+                        Some(prep) => match &prep.levels {
+                            Some(t) => {
+                                t.validate_live()?;
+                                if prep.weight_name != self.name()
+                                    || prep.out_features != n
+                                    || prep.in_features != k
+                                {
+                                    return Err(Error::Config(format!(
+                                        "PreparedW4a8Weight ({:?} [{}, {}]) does not match Linear {:?} [{n}, {k}]",
+                                        prep.weight_name,
+                                        prep.out_features,
+                                        prep.in_features,
+                                        self.name()
+                                    )));
+                                }
+                                Some(t)
+                            }
+                            None => None,
+                        },
+                        None => None,
+                    };
                     let caps = QuantKernelCapabilities::from_ops(cuda.ops());
-                    if matches!(
+                    if let Some(levels) = pre_levels {
+                        // Reuse already-unpacked INT8 `[N, K]` matrix across chunks (zero
+                        // per-chunk scratch allocation and zero redundant `w4a8_unpack`).
+                        gpu_ops::quantize_int8_convrot(
+                            cuda.ops(),
+                            arch,
+                            &x_view,
+                            &q_view,
+                            &as_view,
+                            quant_prologue_opt.as_ref().map(|p| &p.c),
+                            cuda.compute_stream(),
+                        )?;
+                        let levels_va = cuda.resolve_va(levels)?;
+                        let levels_view = TensorView::new(levels_va, DType::I8, vec![n, k])?;
+                        let ws_view = TensorView::new(ws_va, DType::F32, vec![n])?;
+                        gpu_ops::linear_int8_prepared(
+                            cuda.ops(),
+                            arch,
+                            &q_view,
+                            &as_view,
+                            &levels_view,
+                            &ws_view,
+                            bias_view.as_ref(),
+                            &out_view,
+                            s.engine().sm_count(),
+                            DEFAULT_AUTO_GEMM_CONFIG,
+                            cuda.cublas_workspace(),
+                            cuda.compute_stream(),
+                        )?;
+                    } else if matches!(
                         select_w4a8_exec_path(
                             arch,
                             m,

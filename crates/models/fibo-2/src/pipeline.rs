@@ -228,13 +228,19 @@ impl Fibo2TextBundles {
         Ok(())
     }
 
-    /// Upload all 6 bundles to persistent `[1, seq_len, cap_feat_dim]` BF16 tensors.
+    /// Upload all 6 bundles to persistent `[1, seq_len, cap_feat_dim]` BF16 tensors with zero
+    /// redundant D2D copies (`from_host_bf16` already allocates persistent storage) and aliasing
+    /// bundle 3 to bundle 0 whenever their bytes are identical (`[8, 19, 30]`, 75 MiB vs 90 MiB).
     pub fn upload(&self, ctx: &StepCtx) -> Result<Vec<Tensor>> {
         self.validate()?;
-        let mut out = Vec::with_capacity(6);
-        for raw in &self.bundles_bf16 {
-            let t = ctx.from_host_bf16(raw, [1, self.seq_len, self.cap_feat_dim])?;
-            out.push(persist_tensor(ctx, &t)?);
+        let alias_b3 = self.bundles_bf16[3] == self.bundles_bf16[0];
+        let mut out: Vec<Tensor> = Vec::with_capacity(6);
+        for (i, raw) in self.bundles_bf16.iter().enumerate() {
+            if i == 3 && alias_b3 {
+                out.push(out[0].clone());
+            } else {
+                out.push(ctx.from_host_bf16(raw, [1, self.seq_len, self.cap_feat_dim])?);
+            }
         }
         Ok(out)
     }
@@ -386,37 +392,70 @@ struct Fibo2WarmGraphState {
     ctx_tensors: Vec<Tensor>,
 }
 
-fn copy_precomputed_text_into(
+/// Upload host [`Fibo2TextBundles`] directly into existing fixed-VA `dst` buffers (zero extra
+/// allocation, zero D2D copy on injection bundles) and recompute Perceiver gist tokens in-place.
+///
+/// When bundle 0 equals bundle 3 (standard Fibo-2 `[8, 19, 30]`), `perceiver` reads directly
+/// from the already-uploaded `dst.injection_bundles[2]` without a duplicate H2D upload.
+fn stage_text_bundles_into(
+    transformer: &BriaFibo2Transformer2DModel,
     ctx: &StepCtx,
-    src: &Fibo2PrecomputedText,
+    raw: &Fibo2TextBundles,
     dst: &mut Fibo2PrecomputedText,
 ) -> Result<()> {
-    nn::copy_into(ctx, &src.gist, &mut dst.gist)?;
-    for (s, d) in src
-        .injection_bundles
-        .iter()
-        .zip(dst.injection_bundles.iter_mut())
-    {
-        nn::copy_into(ctx, s, d)?;
+    raw.validate()?;
+    let expected = transformer.config.injection_layer_ids.len();
+    if dst.injection_bundles.len() != expected || expected + 1 != raw.bundles_bf16.len() {
+        return Err(Error::Config(format!(
+            "Fibo2 stage_text_bundles_into expected {} injection bundles, got {} (raw={})",
+            expected,
+            dst.injection_bundles.len(),
+            raw.bundles_bf16.len()
+        )));
+    }
+    for (i, dst_b) in dst.injection_bundles.iter_mut().enumerate() {
+        ctx.upload_bf16_into(dst_b, &raw.bundles_bf16[i + 1])?;
+    }
+    if expected > 2 && raw.bundles_bf16[0] == raw.bundles_bf16[3] {
+        dst.num_gist_tokens =
+            transformer.precompute_gist_into(ctx, &dst.injection_bundles[2], &mut dst.gist)?;
+    } else {
+        let b0 = ctx.from_host_bf16(&raw.bundles_bf16[0], [1, raw.seq_len, raw.cap_feat_dim])?;
+        dst.num_gist_tokens = transformer.precompute_gist_into(ctx, &b0, &mut dst.gist)?;
     }
     Ok(())
 }
 
-fn allocate_staged_text(
+/// Allocate fixed-VA persistent staging buffers for [`Fibo2TextBundles`] by uploading the 5
+/// injection bundles once directly into their final persistent buffers (zero D2D copy) and
+/// computing Perceiver gist tokens from aliased bundle 3 when identical to bundle 0.
+fn stage_text_bundles_new(
+    transformer: &BriaFibo2Transformer2DModel,
     ctx: &StepCtx,
-    src: &Fibo2PrecomputedText,
+    raw: &Fibo2TextBundles,
 ) -> Result<Fibo2PrecomputedText> {
-    let mut gist = ctx.alloc_persistent(src.gist.dim_vec(), src.gist.dtype())?;
-    nn::copy_into(ctx, &src.gist, &mut gist)?;
-    let mut injection_bundles = Vec::with_capacity(src.injection_bundles.len());
-    for b in &src.injection_bundles {
-        let mut dst = ctx.alloc_persistent(b.dim_vec(), b.dtype())?;
-        nn::copy_into(ctx, b, &mut dst)?;
-        injection_bundles.push(dst);
+    raw.validate()?;
+    let expected = transformer.config.injection_layer_ids.len();
+    if expected + 1 != raw.bundles_bf16.len() {
+        return Err(Error::Config(format!(
+            "Fibo2 stage_text_bundles_new expected {} bundles, got {}",
+            expected + 1,
+            raw.bundles_bf16.len()
+        )));
     }
+    let mut injection_bundles = Vec::with_capacity(expected);
+    for b in &raw.bundles_bf16[1..] {
+        injection_bundles.push(ctx.from_host_bf16(b, [1, raw.seq_len, raw.cap_feat_dim])?);
+    }
+    let (gist, num_gist_tokens) = if expected > 2 && raw.bundles_bf16[0] == raw.bundles_bf16[3] {
+        transformer.precompute_gist(ctx, &injection_bundles[2])?
+    } else {
+        let b0 = ctx.from_host_bf16(&raw.bundles_bf16[0], [1, raw.seq_len, raw.cap_feat_dim])?;
+        transformer.precompute_gist(ctx, &b0)?
+    };
     Ok(Fibo2PrecomputedText {
         gist,
-        num_gist_tokens: src.num_gist_tokens,
+        num_gist_tokens,
         injection_bundles,
     })
 }
@@ -603,7 +642,8 @@ impl Fibo2Pipeline {
     }
 
     /// Activate (or allocate and insert at MRU) a warm state matching `target_geom`, uploading
-    /// `context_latents`, `cond_pre`, and optional `neg_pre` into its fixed-VA staging buffers.
+    /// `context_latents`, `cond_raw`, and optional `neg_raw` directly into its fixed-VA staging
+    /// buffers (75 MiB H2D per prompt, zero redundant D2D copies).
     ///
     /// On a cache hit, moves the entry to the MRU back and returns `true`; on a miss (evicting
     /// the LRU entry if full), allocates fresh fixed-VA buffers + `StepGraph` and returns `false`.
@@ -617,8 +657,8 @@ impl Fibo2Pipeline {
         img_tokens: usize,
         patch_c: usize,
         context_latents: &[Fibo2ContextLatent],
-        cond_pre: &Fibo2PrecomputedText,
-        neg_pre: Option<&Fibo2PrecomputedText>,
+        cond_raw: &Fibo2TextBundles,
+        neg_raw: Option<&Fibo2TextBundles>,
     ) -> Result<bool> {
         let cur_cap = self
             .step_ctx
@@ -637,9 +677,18 @@ impl Fibo2Pipeline {
                 for (clat, dst) in context_latents.iter().zip(w.ctx_tensors.iter_mut()) {
                     step_ctx.upload_bf16_into(dst, &clat.tokens_bf16)?;
                 }
-                copy_precomputed_text_into(step_ctx, cond_pre, &mut w.cond_text)?;
-                if let (Some(src_n), Some(dst_n)) = (neg_pre, w.neg_text.as_mut()) {
-                    copy_precomputed_text_into(step_ctx, src_n, dst_n)?;
+                stage_text_bundles_into(&self.transformer, step_ctx, cond_raw, &mut w.cond_text)?;
+                if let (Some(src_n), Some(dst_n)) = (neg_raw, w.neg_text.as_mut()) {
+                    stage_text_bundles_into(&self.transformer, step_ctx, src_n, dst_n)?;
+                }
+                // Guard against the unlikely case where Perceiver expanded scratch capacity.
+                let post_cap = step_ctx.scratch().capacity_bytes();
+                if post_cap != w.captured_scratch_capacity {
+                    if self.engine.is_cuda() {
+                        self.engine.sync_compute()?;
+                    }
+                    w.graph.invalidate_all();
+                    w.captured_scratch_capacity = post_cap;
                 }
                 self.warm_states.push(w);
                 self.graph_cache_hits += 1;
@@ -688,6 +737,12 @@ impl Fibo2Pipeline {
             ctx_tensors.push(dst);
         }
 
+        let cond_text = stage_text_bundles_new(&self.transformer, step_ctx, cond_raw)?;
+        let neg_text = match neg_raw {
+            Some(nr) => Some(stage_text_bundles_new(&self.transformer, step_ctx, nr)?),
+            None => None,
+        };
+
         let img_rope = persist_rope(
             step_ctx,
             &build_fibo2_image_rope_scaled(
@@ -704,31 +759,26 @@ impl Fibo2Pipeline {
             &build_fibo2_joint_rope_scaled(
                 step_ctx,
                 &self.transformer.config,
-                cond_pre.num_gist_tokens,
+                cond_text.num_gist_tokens,
                 rows,
                 cols,
                 &target_geom.ctx_grids,
                 target_geom.rope_base_grid,
             )?,
         )?;
-        let neg_rope = match neg_pre {
-            Some(np) => Some(persist_rope(
+        let neg_rope = match neg_text.as_ref() {
+            Some(nt) => Some(persist_rope(
                 step_ctx,
                 &build_fibo2_joint_rope_scaled(
                     step_ctx,
                     &self.transformer.config,
-                    np.num_gist_tokens,
+                    nt.num_gist_tokens,
                     rows,
                     cols,
                     &target_geom.ctx_grids,
                     target_geom.rope_base_grid,
                 )?,
             )?),
-            None => None,
-        };
-        let cond_text = allocate_staged_text(step_ctx, cond_pre)?;
-        let neg_text = match neg_pre {
-            Some(np) => Some(allocate_staged_text(step_ctx, np)?),
             None => None,
         };
 
@@ -923,6 +973,15 @@ impl Fibo2Pipeline {
             .map(|c| (c.rows, c.cols))
             .collect();
 
+        // Validate all conditioning bundles up front before mutating warm cache state.
+        cond.prompt.validate()?;
+        if let Some(ref b) = cond.base {
+            b.validate()?;
+        }
+        if do_cfg {
+            cond.negative.as_ref().expect("checked above").validate()?;
+        }
+
         // Ensure the reusable StepCtx exists (keeping the same scratch arena across warm calls!).
         if self.step_ctx.is_none() {
             let mut c = StepCtx::with_engine(Arc::clone(&self.engine), 256 * 1024 * 1024)?
@@ -933,60 +992,26 @@ impl Fibo2Pipeline {
             self.step_ctx = Some(c);
         }
 
-        // Precompute Perceiver gist tokens ONCE before stepping using the shared StepCtx.
-        let (prompt_pre, base_pre, neg_pre, lora_count, lora_fp) = {
+        let (lora_count, lora_fp) = {
             let prep_ctx = self.step_ctx.as_ref().expect("step_ctx initialized");
-            prep_ctx.begin_step();
-            let prompt_bundles = cond.prompt.upload(prep_ctx)?;
-            let prompt_pre = self.transformer.precompute_text(prep_ctx, &prompt_bundles)?;
-            let base_pre = match cond.base {
-                Some(ref b) => {
-                    prep_ctx.begin_step();
-                    let bb = b.upload(prep_ctx)?;
-                    Some(self.transformer.precompute_text(prep_ctx, &bb)?)
-                }
-                None => None,
-            };
-            let neg_pre = if do_cfg {
-                prep_ctx.begin_step();
-                let nb = cond
-                    .negative
-                    .as_ref()
-                    .expect("checked above")
-                    .upload(prep_ctx)?;
-                Some(self.transformer.precompute_text(prep_ctx, &nb)?)
-            } else {
-                None
-            };
-            (
-                prompt_pre,
-                base_pre,
-                neg_pre,
-                prep_ctx.loras().len(),
-                prep_ctx.loras().fingerprint() as usize,
-            )
+            (prep_ctx.loras().len(), prep_ctx.loras().fingerprint() as usize)
         };
 
         let total_steps = sigmas.len() - 1;
 
         let initial_use_base =
-            base_pre.is_some() && sigmas[0] > params.text_images_max_noise_level;
-        let initial_cond_pre = if initial_use_base {
-            base_pre.as_ref().expect("checked")
+            cond.base.is_some() && sigmas[0] > params.text_images_max_noise_level;
+        let initial_cond_raw = if initial_use_base {
+            cond.base.as_ref().expect("checked")
         } else {
-            &prompt_pre
+            &cond.prompt
         };
-        let initial_cond_text_len = initial_cond_pre
-            .injection_bundles
-            .first()
-            .map_or(Ok(0), |t| t.dim(1))?;
-        let (neg_text_len, neg_gist_tokens) = match neg_pre {
-            Some(ref np) => (
-                np.injection_bundles
-                    .first()
-                    .map_or(Ok(0), |t| t.dim(1))?,
-                np.num_gist_tokens,
-            ),
+        let neg_raw = do_cfg.then(|| cond.negative.as_ref().expect("checked above"));
+
+        let initial_cond_text_len = initial_cond_raw.seq_len;
+        let initial_cond_gist_tokens = self.transformer.compute_gist_for_len(initial_cond_text_len);
+        let (neg_text_len, neg_gist_tokens) = match neg_raw {
+            Some(nr) => (nr.seq_len, self.transformer.compute_gist_for_len(nr.seq_len)),
             None => (0, 0),
         };
 
@@ -995,7 +1020,7 @@ impl Fibo2Pipeline {
             cols,
             rope_base_grid,
             cond_text_len: initial_cond_text_len,
-            cond_gist_tokens: initial_cond_pre.num_gist_tokens,
+            cond_gist_tokens: initial_cond_gist_tokens,
             neg_text_len,
             neg_gist_tokens,
             do_cfg,
@@ -1014,8 +1039,8 @@ impl Fibo2Pipeline {
             img_tokens,
             patch_c,
             &cond.context_latents,
-            initial_cond_pre,
-            neg_pre.as_ref(),
+            initial_cond_raw,
+            neg_raw,
         )?;
 
         // Upload initial FP32 latents into the active warm entry's fixed-VA `latents_f32`.
@@ -1044,27 +1069,38 @@ impl Fibo2Pipeline {
             let t_f32 = [sigma as f32];
 
             // T2I text-image noise gate: switch `base` -> `prompt` once `sigma <= max_noise_level`.
-            let use_base = base_pre.is_some() && sigma > params.text_images_max_noise_level;
+            let use_base = cond.base.is_some() && sigma > params.text_images_max_noise_level;
             if use_base != active_is_base {
-                let next_pre = if use_base {
-                    base_pre.as_ref().expect("checked")
+                let next_raw = if use_base {
+                    cond.base.as_ref().expect("checked")
                 } else {
-                    &prompt_pre
+                    &cond.prompt
                 };
-                let next_text_len = next_pre
-                    .injection_bundles
-                    .first()
-                    .map_or(Ok(0), |t| t.dim(1))?;
+                let next_text_len = next_raw.seq_len;
+                let next_gist_tokens = self.transformer.compute_gist_for_len(next_text_len);
                 let same_text_geom = {
                     let active = self.warm_states.last().expect("active warm state");
                     next_text_len == active.geometry.cond_text_len
-                        && next_pre.num_gist_tokens == active.geometry.cond_gist_tokens
+                        && next_gist_tokens == active.geometry.cond_gist_tokens
                 };
                 if same_text_geom {
-                    // Matching text geometry: update staging buffers in-place with ZERO graph switch!
+                    // Matching text geometry: upload directly into staging buffers with ZERO graph switch!
                     let step_ctx = self.step_ctx.as_ref().expect("step_ctx initialized");
                     let active = self.warm_states.last_mut().expect("active warm state");
-                    copy_precomputed_text_into(step_ctx, next_pre, &mut active.cond_text)?;
+                    stage_text_bundles_into(
+                        &self.transformer,
+                        step_ctx,
+                        next_raw,
+                        &mut active.cond_text,
+                    )?;
+                    let post_cap = step_ctx.scratch().capacity_bytes();
+                    if post_cap != active.captured_scratch_capacity {
+                        if self.engine.is_cuda() {
+                            self.engine.sync_compute()?;
+                        }
+                        active.graph.invalidate_all();
+                        active.captured_scratch_capacity = post_cap;
+                    }
                 } else {
                     // Text length or gist count changed: switch to (or allocate) the matching LRU
                     // entry while keeping BOTH `base` and `prompt` graphs warm across requests,
@@ -1080,7 +1116,7 @@ impl Fibo2Pipeline {
                         cols,
                         rope_base_grid,
                         cond_text_len: next_text_len,
-                        cond_gist_tokens: next_pre.num_gist_tokens,
+                        cond_gist_tokens: next_gist_tokens,
                         neg_text_len,
                         neg_gist_tokens,
                         do_cfg,
@@ -1097,8 +1133,8 @@ impl Fibo2Pipeline {
                         img_tokens,
                         patch_c,
                         &cond.context_latents,
-                        next_pre,
-                        neg_pre.as_ref(),
+                        next_raw,
+                        neg_raw,
                     )?;
                     let step_ctx = self.step_ctx.as_ref().expect("step_ctx initialized");
                     let active = self.warm_states.last_mut().expect("active warm state");

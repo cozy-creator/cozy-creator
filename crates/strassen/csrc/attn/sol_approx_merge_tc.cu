@@ -652,7 +652,10 @@ __global__ void __launch_bounds__(kThreads, 2) sol_approx_merge_pooled_tc_kernel
 
     bool had_any_approx = false;
     int j_cursor = 0;
-    while (j_cursor < num_k_blk) {
+    // Uniform loop exit via `s_batch_cnt == 0` (matching `sol_approx_merge_bitmask_tc_kernel`):
+    // only thread 0 advances `j_cursor`, so testing `j_cursor < num_k_blk` in the loop condition
+    // causes thread 0 to exit while peers re-enter `__syncthreads()` on nonempty final tails!
+    while (true) {
         if (tid == 0) {
             int cnt = 0;
             while (cnt < kCtaK && j_cursor < num_k_blk) {
