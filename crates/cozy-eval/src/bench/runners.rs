@@ -1,0 +1,1804 @@
+//! Benchmark runners:
+//! - [`CozyRunner`]: executes real `cozy run` jobs with `COZY_HOME` unset on disposable scratch
+//!   projects, parses `cozy run show <id> --full --json` for [`KernelTelemetry`], and records
+//!   cold + N warm latencies.
+//! - [`PromptRewriter`]: calls Calcifer `POST /v1/projects/{id}/rewrite` (SSE) for `"default"`
+//!   (Qwen-4) and `"native"` (Official PE), measuring rewrite latency.
+//! - [`FalRunner`]: calls `https://fal.run/{endpoint}` using `FAL_API_KEY` from env or
+//!   `/home/fidika/cozy_v2/tensorhub/.env` (never printed or logged), handling HTTP 410 cleanly.
+//! - [`PodManager`] & [`RentedPod`]: safe GPU rental lifecycle via `cozy machine rent --json`
+//!   availability probe, pre-rent announcement, graceful `"unavailable"` handling, background
+//!   `cozy machine keepalive` thread, and guaranteed RAII `Drop` teardown (`cozy machine end <pod> -y`).
+//! - [`ComfyRunner`]: probes ComfyUI git SHA + `custom_nodes` + `comfy_kitchen` + `torch` via
+//!   `cozy machine ssh` FIRST, skips execution on cache hit, and retries `--lowvram` / `--novram`
+//!   on OOM for 12–16 GiB GPUs.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::future::Future;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use api::calcifer::{
+    PROCESS_HEADER as CALCIFER_PROCESS_HEADER,
+    project::{Open as CalciferProjectOpen, Opened as CalciferProjectOpened},
+};
+use base64::Engine as _;
+use jiff::Timestamp;
+use serde_json::{Map, Value, json};
+use strassen_media::decode_image_file_rgb;
+
+use super::cache::{BenchCache, comfy_cache_key, cozy_cache_key, fal_cache_key};
+use super::schema::{
+    CacheRecord, GpuProfile, KernelTelemetry, ModelBenchSpec, PromptCase, gpu_profile,
+    normalize_gpu_id,
+};
+use crate::prompt_expander::{
+    discover_calcifer_holder, parse_calcifer_rewrite_sse_detailed, percent_encode_path_segment,
+};
+use crate::runner::{find_exported_image, find_exported_video};
+use crate::{EvalError, Result};
+
+/// Default `.env` fallback path for `FAL_API_KEY` (never printed or logged).
+pub const DEFAULT_FAL_ENV_PATH: &str = "/home/fidika/cozy_v2/tensorhub/.env";
+
+/// Default ComfyUI installation path on rented GPU pods.
+pub const DEFAULT_POD_COMFY_DIR: &str = "/var/tmp/cozy-bench-comfy";
+
+/// Run an async future synchronously without panicking if already inside a Tokio runtime.
+fn run_async<F, T>(fut: F) -> Result<T>
+where
+    F: Future<Output = Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    let exec = || -> Result<T> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| EvalError::Runner(format!("tokio runtime init failed: {e}")))?;
+        rt.block_on(fut)
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        thread::spawn(exec)
+            .join()
+            .map_err(|_| EvalError::Runner("async worker thread panicked".into()))?
+    } else {
+        exec()
+    }
+}
+
+/// Build a `cozy` CLI `Command` with `COZY_HOME` strictly unset so user/dev state is never mixed.
+fn cozy_cmd(cozy_bin: &Path) -> Command {
+    let mut cmd = Command::new(cozy_bin);
+    cmd.env_remove("COZY_HOME");
+    cmd
+}
+
+/// Guard against ever mutating user or owner Cozy projects (`~/cozy_v2/projects/*`, Documents, Desktop).
+fn assert_scratch_project_path(project_dir: &Path) -> Result<()> {
+    let s = project_dir.to_string_lossy().to_ascii_lowercase();
+    for bad in ["documents", "desktop", "/cozy_v2/projects", "\\cozy_v2\\projects"] {
+        if s.contains(bad) {
+            return Err(EvalError::ProtectedProjectPath(format!(
+                "{} matches protected substring `{bad}`; benchmarks must use disposable temp dirs",
+                project_dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Initialize an isolated unencrypted scratch Cozy project with `COZY_HOME` unset.
+fn init_scratch_project(cozy_bin: &Path, project_dir: &Path) -> Result<()> {
+    assert_scratch_project_path(project_dir)?;
+    if project_dir.join("project.db").exists() || project_dir.join(".cozy").exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(project_dir)?;
+    let out = cozy_cmd(cozy_bin)
+        .args(["new", "--unencrypted", "--no-open", "-y"])
+        .arg(project_dir)
+        .output()
+        .map_err(|e| {
+            EvalError::Runner(format!(
+                "failed to initialize scratch project with `{}`: {e}",
+                cozy_bin.display()
+            ))
+        })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(EvalError::Runner(format!(
+            "`cozy new` failed for scratch project {}: {}",
+            project_dir.display(),
+            stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Compute the median of a non-empty slice of finite seconds.
+fn median_f64(values: &[f64]) -> Option<f64> {
+    let mut v: Vec<f64> = values.iter().copied().filter(|x| x.is_finite()).collect();
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    let mid = v.len() / 2;
+    if v.len().is_multiple_of(2) {
+        Some((v[mid - 1] + v[mid]) / 2.0)
+    } else {
+        Some(v[mid])
+    }
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+// ---------------------------------------------------------------------------
+// PromptRewriter (Calcifer POST /v1/projects/{id}/rewrite SSE)
+// ---------------------------------------------------------------------------
+
+/// Result of a Calcifer prompt rewrite call.
+#[derive(Debug, Clone)]
+pub struct RewriteOutcome {
+    pub rewritten_prompt: String,
+    pub negative_prompt: Option<String>,
+    pub profile_id: Option<String>,
+    pub rewrite_s: f64,
+}
+
+/// Client for Calcifer's `POST /v1/projects/{id}/rewrite` SSE endpoint (`"default"` = Qwen-4,
+/// `"native"` = Official PE).
+#[derive(Debug, Clone)]
+pub struct PromptRewriter {
+    base_url: String,
+    bearer_token: Option<String>,
+    project_id: String,
+    timeout_secs: u64,
+    _scratch_dir: Arc<tempfile::TempDir>,
+}
+
+impl PromptRewriter {
+    /// Connect to a running Calcifer instance (explicit `base_url` or auto-discovered from lockfile)
+    /// and open an isolated disposable scratch project (never touching user projects).
+    pub fn connect(
+        base_url: Option<String>,
+        bearer_token: Option<String>,
+        timeout_secs: u64,
+    ) -> Result<Self> {
+        let (resolved_url, resolved_token) = match base_url {
+            Some(url) => (url.trim_end_matches('/').to_owned(), bearer_token),
+            None => {
+                if let Ok(env_url) = std::env::var("CALCIFER_URL")
+                    && !env_url.trim().is_empty()
+                {
+                    (
+                        env_url.trim().trim_end_matches('/').to_owned(),
+                        bearer_token.or_else(|| std::env::var("CALCIFER_TOKEN").ok()),
+                    )
+                } else if let Some(holder) = discover_calcifer_holder() {
+                    (
+                        format!("http://{}", holder.address),
+                        bearer_token.or(Some(holder.token)),
+                    )
+                } else {
+                    return Err(EvalError::Runner(
+                        "no running Calcifer instance found for prompt rewriting (start Calcifer or set CALCIFER_URL)"
+                            .into(),
+                    ));
+                }
+            }
+        };
+
+        let scratch_dir = tempfile::Builder::new()
+            .prefix("cozy_bench_rewrite_")
+            .tempdir()?;
+        let scratch_path = scratch_dir.path().to_path_buf();
+        assert_scratch_project_path(&scratch_path)?;
+
+        let url_clone = resolved_url.clone();
+        let tok_clone = resolved_token.clone();
+        let timeout = Duration::from_secs(timeout_secs.max(15));
+        let project_id = run_async(async move {
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(timeout)
+                .build()
+                .map_err(|e| EvalError::Runner(format!("Calcifer HTTP client init failed: {e}")))?;
+            let open_url = format!("{url_clone}/v1/projects");
+            let open_body = CalciferProjectOpen {
+                path: scratch_path,
+                starter: false,
+                unencrypted: true,
+                passphrase: None,
+            };
+            let mut req = client
+                .post(&open_url)
+                .header(CALCIFER_PROCESS_HEADER, std::process::id().to_string())
+                .json(&open_body);
+            if let Some(ref tok) = tok_clone
+                && !tok.trim().is_empty()
+            {
+                req = req.bearer_auth(tok.trim());
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| EvalError::Runner(format!("Calcifer POST {open_url} failed: {e}")))?;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return Err(EvalError::Runner(format!(
+                    "Calcifer POST {open_url} returned {status}: {text}"
+                )));
+            }
+            let opened: CalciferProjectOpened = serde_json::from_str(&text).map_err(|e| {
+                EvalError::Runner(format!("invalid Calcifer Opened JSON: {e}"))
+            })?;
+            Ok(opened.id)
+        })?;
+
+        Ok(Self {
+            base_url: resolved_url,
+            bearer_token: resolved_token,
+            project_id,
+            timeout_secs: timeout_secs.max(30),
+            _scratch_dir: Arc::new(scratch_dir),
+        })
+    }
+
+    /// Rewrite `prompt` for `model` using `rewriter_mode` (`"default"` for Qwen-4 or `"native"`
+    /// for Official PE), streaming SSE until completion and measuring `rewrite_s`.
+    pub fn rewrite(
+        &self,
+        model: &ModelBenchSpec,
+        case: &PromptCase,
+        rewriter_mode: &str,
+        machine: Option<&str>,
+    ) -> Result<RewriteOutcome> {
+        let proj = percent_encode_path_segment(&self.project_id);
+        let url = format!("{}/v1/projects/{proj}/rewrite", self.base_url);
+        let raw_prompt = case.cozy_prompt.as_deref().unwrap_or(&case.prompt);
+        let mut body = json!({
+            "tool": model.cozy_target_for_case(case),
+            "field": "prompt",
+            "prompt": raw_prompt,
+            "mode": "auto",
+            "rewriter": rewriter_mode,
+            "aspect_ratio": case.aspect_ratio,
+            "include_images": !case.ref_paths.is_empty(),
+        });
+        if let Some(m) = machine
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("machine".to_owned(), Value::String(m.to_owned()));
+        }
+
+        let token = self.bearer_token.clone();
+        let timeout = Duration::from_secs(self.timeout_secs);
+        let t0 = Instant::now();
+        let raw_sse = run_async(async move {
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(timeout)
+                .build()
+                .map_err(|e| EvalError::Runner(format!("Calcifer HTTP client init failed: {e}")))?;
+            let mut req = client
+                .post(&url)
+                .header(CALCIFER_PROCESS_HEADER, std::process::id().to_string())
+                .header(reqwest::header::ACCEPT, "text/event-stream")
+                .json(&body);
+            if let Some(ref tok) = token
+                && !tok.trim().is_empty()
+            {
+                req = req.bearer_auth(tok.trim());
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| EvalError::Runner(format!("Calcifer rewrite POST {url} failed: {e}")))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(EvalError::Runner(format!(
+                    "Calcifer rewrite returned {status}: {text}"
+                )));
+            }
+            let mut resp = resp;
+            let mut raw = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                EvalError::Runner(format!("failed reading Calcifer rewrite SSE stream: {e}"))
+            })? {
+                raw.extend_from_slice(&chunk);
+            }
+            Ok(String::from_utf8_lossy(&raw).into_owned())
+        })?;
+
+        let rewrite_s = round3(t0.elapsed().as_secs_f64());
+        let done = parse_calcifer_rewrite_sse_detailed(&raw_sse)?;
+        Ok(RewriteOutcome {
+            rewritten_prompt: done.rewritten_prompt,
+            negative_prompt: done.negative_prompt,
+            profile_id: done.profile_id,
+            rewrite_s,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CozyRunner (disposable project, env_remove("COZY_HOME"), kernel telemetry)
+// ---------------------------------------------------------------------------
+
+/// Configuration for [`CozyRunner`].
+#[derive(Debug, Clone)]
+pub struct CozyRunnerConfig {
+    pub cozy_bin: PathBuf,
+    pub cozy_version: String,
+    pub worker_sha: Option<String>,
+    pub machine: Option<String>,
+    pub gpu_sku: Option<String>,
+    pub lane: Option<String>,
+    pub warm_runs: usize,
+    pub timeout_secs: u64,
+    pub refresh: bool,
+    pub dry_run: bool,
+}
+
+impl Default for CozyRunnerConfig {
+    fn default() -> Self {
+        Self {
+            cozy_bin: PathBuf::from("cozy"),
+            cozy_version: "current".to_owned(),
+            worker_sha: None,
+            machine: None,
+            gpu_sku: None,
+            lane: None,
+            warm_runs: 1,
+            timeout_secs: 600,
+            refresh: false,
+            dry_run: false,
+        }
+    }
+}
+
+/// Runs real `cozy run` jobs inside isolated `tempfile::tempdir()` projects with `COZY_HOME`
+/// explicitly removed, extracting [`KernelTelemetry`] via `cozy run show <id> --full --json`.
+#[derive(Debug, Clone)]
+pub struct CozyRunner {
+    cfg: CozyRunnerConfig,
+}
+
+impl CozyRunner {
+    pub fn new(cfg: CozyRunnerConfig) -> Self {
+        Self { cfg }
+    }
+
+    /// Execute (or return cached) a Cozy benchmark run for `(model, case, arm)`.
+    ///
+    /// Supported arms: `"raw"`, `"official"`, `"qwen4"`.
+    pub fn run_case(
+        &self,
+        cache: &BenchCache,
+        model: &ModelBenchSpec,
+        case: &PromptCase,
+        arm: &str,
+        rewriter: Option<&PromptRewriter>,
+    ) -> Result<CacheRecord> {
+        let ref_sha256s: Vec<String> = case
+            .ref_paths
+            .iter()
+            .map(|p| BenchCache::file_sha256(Path::new(p)))
+            .collect();
+
+        let base_prompt = case.cozy_prompt.as_deref().unwrap_or(&case.prompt);
+        let mut prompt_sent = base_prompt.to_owned();
+        let mut rewrite_s: Option<f64> = None;
+
+        if arm == "qwen4" {
+            if let Some(rw) = rewriter {
+                match rw.rewrite(model, case, "default", self.cfg.machine.as_deref()) {
+                    Ok(out) => {
+                        prompt_sent = out.rewritten_prompt;
+                        rewrite_s = Some(out.rewrite_s);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "warning: Qwen-4 rewrite failed for {}/{}: {err}",
+                            model.id, case.id
+                        );
+                    }
+                }
+            }
+        } else if arm == "official"
+            && model.official_pe_mode.as_deref() == Some("native")
+            && let Some(rw) = rewriter
+        {
+            match rw.rewrite(model, case, "native", self.cfg.machine.as_deref()) {
+                Ok(out) => {
+                    prompt_sent = out.rewritten_prompt;
+                    rewrite_s = Some(out.rewrite_s);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "warning: Native PE rewrite failed for {}/{}: {err}",
+                        model.id, case.id
+                    );
+                }
+            }
+        }
+
+        let gpu_norm = self.cfg.gpu_sku.as_deref().map(normalize_gpu_id);
+        let cache_key = cozy_cache_key(
+            &self.cfg.cozy_version,
+            self.cfg.worker_sha.as_deref(),
+            &model.id,
+            &case.id,
+            arm,
+            gpu_norm.as_deref(),
+            self.cfg.lane.as_deref(),
+            None,
+            &prompt_sent,
+            &ref_sha256s,
+            Some(case.seed),
+            model.default_steps,
+            case.width,
+            case.height,
+        )?;
+
+        if !self.cfg.refresh
+            && let Some(hit) = cache.get_record("cozy", &cache_key)?
+            && hit.status == "ok"
+        {
+            return Ok(hit);
+        }
+
+        let now = Timestamp::now().to_string();
+        if self.cfg.dry_run {
+            return Ok(CacheRecord {
+                arm: arm.to_owned(),
+                cache_key,
+                case_id: case.id.clone(),
+                cold_s: None,
+                comfy_fingerprint: BTreeMap::new(),
+                cozy_version: Some(self.cfg.cozy_version.clone()),
+                created_at: now,
+                error: None,
+                execution_s: None,
+                fal_endpoint: None,
+                gpu_sku: gpu_norm,
+                height: case.height,
+                lane: self.cfg.lane.clone(),
+                media_kind: case.media_kind.clone(),
+                metadata: BTreeMap::new(),
+                model: model.id.clone(),
+                notes: "dry-run".to_owned(),
+                output_blob: None,
+                output_sha256: None,
+                precision: None,
+                prompt_original: case.prompt.clone(),
+                prompt_sent,
+                ref_paths: case.ref_paths.clone(),
+                ref_sha256s,
+                rewrite_s,
+                run_id: None,
+                seed: Some(case.seed),
+                source: "dry_run".to_owned(),
+                status: "dry_run".to_owned(),
+                steps: model.default_steps,
+                telemetry: KernelTelemetry::default(),
+                track: "cozy".to_owned(),
+                wall_s: None,
+                warm_median_s: None,
+                warm_times_s: Vec::new(),
+                width: case.width,
+                worker_sha: self.cfg.worker_sha.clone(),
+            });
+        }
+
+        let scratch_proj = tempfile::Builder::new()
+            .prefix("cozy_bench_proj_")
+            .tempdir()?;
+        init_scratch_project(&self.cfg.cozy_bin, scratch_proj.path())?;
+
+        // Build request payload JSON.
+        let payload = build_cozy_bench_payload(model, case, arm, &prompt_sent);
+        let req_path = scratch_proj.path().join("request.json");
+        fs::write(&req_path, serde_json::to_string_pretty(&payload)?)?;
+
+        let total_iters = 1 + self.cfg.warm_runs;
+        let mut cold_s: Option<f64> = None;
+        let mut warm_times_s: Vec<f64> = Vec::new();
+        let mut last_run_id: Option<String> = None;
+        let mut last_output_blob: Option<String> = None;
+        let mut last_output_sha: Option<String> = None;
+        let mut last_width = case.width;
+        let mut last_height = case.height;
+        let mut last_telemetry = KernelTelemetry::default();
+        let mut last_exec_s: Option<f64> = None;
+        let mut last_worker_sha = self.cfg.worker_sha.clone();
+        let mut last_precision: Option<String> = None;
+        let mut last_steps = model.default_steps;
+        let mut last_err: Option<String> = None;
+
+        for iter in 0..total_iters {
+            let export_dir = scratch_proj.path().join(format!("export_{iter}"));
+            fs::create_dir_all(&export_dir)?;
+
+            let mut cmd = cozy_cmd(&self.cfg.cozy_bin);
+            cmd.current_dir(scratch_proj.path())
+                .arg("run")
+                .arg(model.cozy_target_for_case(case))
+                .arg("--input")
+                .arg(&req_path)
+                .arg("-o")
+                .arg(&export_dir)
+                .arg("-y");
+            if let Some(ref m) = self.cfg.machine {
+                cmd.arg("--on").arg(m);
+            }
+            if let Some(ref lane) = self.cfg.lane {
+                cmd.arg("--lane").arg(lane);
+            }
+
+            let t0 = Instant::now();
+            let output = cmd.output().map_err(|e| {
+                EvalError::Runner(format!(
+                    "failed to spawn `{}`: {e}",
+                    self.cfg.cozy_bin.display()
+                ))
+            })?;
+            let elapsed = round3(t0.elapsed().as_secs_f64());
+
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            if !output.status.success() {
+                last_err = Some(format!(
+                    "cozy run exited {:?}: {}",
+                    output.status.code(),
+                    stderr.trim().chars().take(400).collect::<String>()
+                ));
+                break;
+            }
+
+            if iter == 0 {
+                cold_s = Some(elapsed);
+            } else {
+                warm_times_s.push(elapsed);
+            }
+
+            if let Some(run_id) = extract_run_id(&stdout).or_else(|| extract_run_id(&stderr)) {
+                last_run_id = Some(run_id.clone());
+                if let Ok(show_val) = self.fetch_run_show_json(&run_id) {
+                    last_telemetry = KernelTelemetry::extract_from_run_show(&show_val);
+                    if let Some(ms) = show_val
+                        .get("execution_ms")
+                        .and_then(Value::as_f64)
+                        .or_else(|| {
+                            show_val
+                                .get("execution")
+                                .and_then(|e| e.get("duration_ms"))
+                                .and_then(Value::as_f64)
+                        })
+                    {
+                        last_exec_s = Some(round3(ms / 1000.0));
+                    }
+                    if let Some(sha) = show_val
+                        .get("software")
+                        .and_then(|s| s.get("engine"))
+                        .and_then(Value::as_str)
+                        .or_else(|| show_val.get("worker").and_then(Value::as_str))
+                    {
+                        last_worker_sha = Some(sha.to_owned());
+                    }
+                    if let Some(prec) = show_val
+                        .get("metadata")
+                        .and_then(|m| m.get("precision"))
+                        .and_then(Value::as_str)
+                        .or_else(|| show_val.get("precision").and_then(Value::as_str))
+                    {
+                        last_precision = Some(prec.to_owned());
+                    }
+                    if let Some(st) = show_val
+                        .get("metadata")
+                        .and_then(|m| m.get("steps"))
+                        .and_then(Value::as_u64)
+                    {
+                        last_steps = Some(st as u32);
+                    }
+                }
+            }
+
+            // Capture exported media blob.
+            let exported = if case.media_kind.eq_ignore_ascii_case("video") {
+                find_exported_video(&export_dir)
+            } else {
+                find_exported_image(&export_dir)
+            };
+            if let Some(media_path) = exported {
+                if !case.media_kind.eq_ignore_ascii_case("video")
+                    && let Ok((w, h, _)) = decode_image_file_rgb(&media_path)
+                {
+                    last_width = Some(w);
+                    last_height = Some(h);
+                }
+                let (sha, rel) = cache.put_blob_file(&media_path)?;
+                last_output_sha = Some(sha);
+                last_output_blob = Some(rel);
+            }
+        }
+
+        let warm_median_s = median_f64(&warm_times_s).map(round3);
+        let wall_s = warm_median_s.or(cold_s);
+        let status = if last_err.is_some() {
+            "failed".to_owned()
+        } else {
+            "ok".to_owned()
+        };
+
+        let rec = CacheRecord {
+            arm: arm.to_owned(),
+            cache_key,
+            case_id: case.id.clone(),
+            cold_s,
+            comfy_fingerprint: BTreeMap::new(),
+            cozy_version: Some(self.cfg.cozy_version.clone()),
+            created_at: now,
+            error: last_err,
+            execution_s: last_exec_s,
+            fal_endpoint: None,
+            gpu_sku: gpu_norm,
+            height: last_height,
+            lane: self.cfg.lane.clone(),
+            media_kind: case.media_kind.clone(),
+            metadata: BTreeMap::new(),
+            model: model.id.clone(),
+            notes: String::new(),
+            output_blob: last_output_blob,
+            output_sha256: last_output_sha,
+            precision: last_precision,
+            prompt_original: case.prompt.clone(),
+            prompt_sent,
+            ref_paths: case.ref_paths.clone(),
+            ref_sha256s,
+            rewrite_s,
+            run_id: last_run_id,
+            seed: Some(case.seed),
+            source: "live".to_owned(),
+            status,
+            steps: last_steps,
+            telemetry: last_telemetry,
+            track: "cozy".to_owned(),
+            wall_s,
+            warm_median_s,
+            warm_times_s,
+            width: last_width,
+            worker_sha: last_worker_sha,
+        };
+        cache.put_record(&rec)?;
+        Ok(rec)
+    }
+
+    /// Query `cozy run show <run_id> --full --json` (with `COZY_HOME` removed) and parse JSON.
+    pub fn fetch_run_show_json(&self, run_id: &str) -> Result<Value> {
+        let out = cozy_cmd(&self.cfg.cozy_bin)
+            .args(["run", "show", run_id, "--full", "--json"])
+            .output()
+            .map_err(|e| EvalError::Runner(format!("cozy run show failed: {e}")))?;
+        if !out.status.success() {
+            return Err(EvalError::Runner(format!(
+                "cozy run show {run_id} exited {:?}",
+                out.status.code()
+            )));
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        serde_json::from_str::<Value>(stdout.trim()).map_err(EvalError::Json)
+    }
+}
+
+fn build_cozy_bench_payload(
+    model: &ModelBenchSpec,
+    case: &PromptCase,
+    arm: &str,
+    prompt_sent: &str,
+) -> Value {
+    let mut map = Map::new();
+    map.insert("prompt".to_owned(), Value::String(prompt_sent.to_owned()));
+    map.insert("seed".to_owned(), json!(case.seed));
+    if let Some(w) = case.width {
+        map.insert("width".to_owned(), json!(w));
+    }
+    if let Some(h) = case.height {
+        map.insert("height".to_owned(), json!(h));
+    }
+    if let Some(ref ar) = case.aspect_ratio {
+        map.insert("aspect_ratio".to_owned(), Value::String(ar.clone()));
+    }
+    if let Some(steps) = model.default_steps {
+        map.insert("steps".to_owned(), json!(steps));
+    }
+    if let Some(dur) = case.duration_s {
+        map.insert("duration".to_owned(), json!(dur));
+    }
+    for (k, v) in &model.extra_cozy_fields {
+        map.insert(k.clone(), v.clone());
+    }
+    if !case.ref_paths.is_empty() {
+        let refs: Vec<Value> = case
+            .ref_paths
+            .iter()
+            .map(|p| Value::String(p.clone()))
+            .collect();
+        if refs.len() == 1 {
+            map.insert("image".to_owned(), refs[0].clone());
+        }
+        map.insert("images".to_owned(), Value::Array(refs));
+    }
+    // Control official PE flags explicitly so Raw & Qwen-4 never double-expand.
+    match model.official_pe_mode.as_deref() {
+        Some("prompt_upsampling") => {
+            map.insert("prompt_upsampling".to_owned(), Value::Bool(arm == "official"));
+        }
+        Some("magic_prompt") => {
+            map.insert("magic_prompt".to_owned(), Value::Bool(arm == "official"));
+        }
+        _ => {}
+    }
+    Value::Object(map)
+}
+
+fn extract_run_id(text: &str) -> Option<String> {
+    for token in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '{' | '}' | ':' | '(' | ')')) {
+        if let Some(rest) = token.strip_prefix("run-")
+            && rest.len() >= 8
+            && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Some(token.to_owned());
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// FalRunner (https://fal.run/{endpoint}, secret-safe key resolution, 410 handling)
+// ---------------------------------------------------------------------------
+
+/// Client for running and permanently caching fal.ai reference/oracle benchmarks.
+#[derive(Debug, Clone)]
+pub struct FalRunner {
+    api_key: Option<String>,
+    timeout_secs: u64,
+    refresh: bool,
+    dry_run: bool,
+}
+
+impl FalRunner {
+    /// Construct a [`FalRunner`], reading `FAL_API_KEY` (or `FAL_KEY`) from environment or
+    /// `/home/fidika/cozy_v2/tensorhub/.env`. The key is NEVER logged, printed, or serialized.
+    pub fn from_env(timeout_secs: u64, refresh: bool, dry_run: bool) -> Self {
+        let api_key = resolve_fal_api_key(Path::new(DEFAULT_FAL_ENV_PATH));
+        Self {
+            api_key,
+            timeout_secs: timeout_secs.max(30),
+            refresh,
+            dry_run,
+        }
+    }
+
+    /// Whether a fal.ai API key is available.
+    pub fn has_api_key(&self) -> bool {
+        self.api_key.as_deref().is_some_and(|k| !k.is_empty())
+    }
+
+    /// Run (or return permanently cached) fal.ai inference for `(model, case)`.
+    pub fn run_case(
+        &self,
+        cache: &BenchCache,
+        model: &ModelBenchSpec,
+        case: &PromptCase,
+    ) -> Result<Option<CacheRecord>> {
+        let Some(endpoint) = model.fal_endpoint_for_case(case) else {
+            return Ok(None);
+        };
+        let ref_sha256s: Vec<String> = case
+            .ref_paths
+            .iter()
+            .map(|p| BenchCache::file_sha256(Path::new(p)))
+            .collect();
+        let cache_key = fal_cache_key(
+            &model.id,
+            &case.id,
+            endpoint,
+            &case.prompt,
+            &ref_sha256s,
+            Some(case.seed),
+            case.width,
+            case.height,
+        )?;
+
+        if !self.refresh
+            && let Some(hit) = cache.get_record("fal", &cache_key)?
+            && (hit.status == "ok" || hit.status == "gone_410")
+        {
+            return Ok(Some(hit));
+        }
+
+        let now = Timestamp::now().to_string();
+        if self.dry_run {
+            return Ok(Some(CacheRecord {
+                arm: "fal".to_owned(),
+                cache_key,
+                case_id: case.id.clone(),
+                cold_s: None,
+                comfy_fingerprint: BTreeMap::new(),
+                cozy_version: None,
+                created_at: now,
+                error: None,
+                execution_s: None,
+                fal_endpoint: Some(endpoint.to_owned()),
+                gpu_sku: None,
+                height: case.height,
+                lane: None,
+                media_kind: case.media_kind.clone(),
+                metadata: BTreeMap::new(),
+                model: model.id.clone(),
+                notes: "dry-run".to_owned(),
+                output_blob: None,
+                output_sha256: None,
+                precision: None,
+                prompt_original: case.prompt.clone(),
+                prompt_sent: case.prompt.clone(),
+                ref_paths: case.ref_paths.clone(),
+                ref_sha256s,
+                rewrite_s: None,
+                run_id: None,
+                seed: Some(case.seed),
+                source: "dry_run".to_owned(),
+                status: "dry_run".to_owned(),
+                steps: None,
+                telemetry: KernelTelemetry::default(),
+                track: "fal".to_owned(),
+                wall_s: None,
+                warm_median_s: None,
+                warm_times_s: Vec::new(),
+                width: case.width,
+                worker_sha: None,
+            }));
+        }
+
+        let Some(ref api_key) = self.api_key else {
+            return Err(EvalError::Config(
+                "FAL_API_KEY not found in environment or /home/fidika/cozy_v2/tensorhub/.env"
+                    .into(),
+            ));
+        };
+
+        let mut body = Map::new();
+        body.insert("prompt".to_owned(), Value::String(case.prompt.clone()));
+        body.insert("seed".to_owned(), json!(case.seed));
+        if let (Some(w), Some(h)) = (case.width, case.height) {
+            body.insert("image_size".to_owned(), json!({ "width": w, "height": h }));
+        }
+        if !case.ref_paths.is_empty() {
+            let mut data_uris = Vec::new();
+            for p in &case.ref_paths {
+                let bytes = fs::read(p)?;
+                let mime = if p.to_ascii_lowercase().ends_with(".png") {
+                    "image/png"
+                } else if p.to_ascii_lowercase().ends_with(".webp") {
+                    "image/webp"
+                } else {
+                    "image/jpeg"
+                };
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                data_uris.push(Value::String(format!("data:{mime};base64,{b64}")));
+            }
+            if data_uris.len() == 1 {
+                body.insert("image_url".to_owned(), data_uris[0].clone());
+            }
+            body.insert("image_urls".to_owned(), Value::Array(data_uris));
+        }
+
+        let url = format!("https://fal.run/{}", endpoint.trim_start_matches('/'));
+        let auth_header = format!("Key {api_key}");
+        let timeout = Duration::from_secs(self.timeout_secs);
+        let payload = Value::Object(body);
+
+        let t0 = Instant::now();
+        let (http_status, resp_body) = run_async(async move {
+            let client = reqwest::Client::builder()
+                .timeout(timeout)
+                .build()
+                .map_err(|e| EvalError::Runner(format!("fal HTTP client init failed: {e}")))?;
+            let resp = client
+                .post(&url)
+                .header(reqwest::header::AUTHORIZATION, auth_header)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| EvalError::Runner(format!("fal request failed: {e}")))?;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            Ok((status.as_u16(), text))
+        })?;
+        let wall_s = round3(t0.elapsed().as_secs_f64());
+
+        if http_status == 410 {
+            let rec = CacheRecord {
+                arm: "fal".to_owned(),
+                cache_key,
+                case_id: case.id.clone(),
+                cold_s: None,
+                comfy_fingerprint: BTreeMap::new(),
+                cozy_version: None,
+                created_at: now,
+                error: Some("HTTP 410 Gone (endpoint retired on fal.ai)".to_owned()),
+                execution_s: None,
+                fal_endpoint: Some(endpoint.to_owned()),
+                gpu_sku: None,
+                height: case.height,
+                lane: None,
+                media_kind: case.media_kind.clone(),
+                metadata: BTreeMap::new(),
+                model: model.id.clone(),
+                notes: "HTTP 410 Gone".to_owned(),
+                output_blob: None,
+                output_sha256: None,
+                precision: None,
+                prompt_original: case.prompt.clone(),
+                prompt_sent: case.prompt.clone(),
+                ref_paths: case.ref_paths.clone(),
+                ref_sha256s,
+                rewrite_s: None,
+                run_id: None,
+                seed: Some(case.seed),
+                source: "live".to_owned(),
+                status: "gone_410".to_owned(),
+                steps: None,
+                telemetry: KernelTelemetry::default(),
+                track: "fal".to_owned(),
+                wall_s: Some(wall_s),
+                warm_median_s: None,
+                warm_times_s: Vec::new(),
+                width: case.width,
+                worker_sha: None,
+            };
+            cache.put_record(&rec)?;
+            return Ok(Some(rec));
+        }
+
+        if !(200..300).contains(&http_status) {
+            let snippet: String = resp_body.trim().chars().take(300).collect();
+            let rec = CacheRecord {
+                arm: "fal".to_owned(),
+                cache_key,
+                case_id: case.id.clone(),
+                cold_s: None,
+                comfy_fingerprint: BTreeMap::new(),
+                cozy_version: None,
+                created_at: now,
+                error: Some(format!("HTTP {http_status}: {snippet}")),
+                execution_s: None,
+                fal_endpoint: Some(endpoint.to_owned()),
+                gpu_sku: None,
+                height: case.height,
+                lane: None,
+                media_kind: case.media_kind.clone(),
+                metadata: BTreeMap::new(),
+                model: model.id.clone(),
+                notes: String::new(),
+                output_blob: None,
+                output_sha256: None,
+                precision: None,
+                prompt_original: case.prompt.clone(),
+                prompt_sent: case.prompt.clone(),
+                ref_paths: case.ref_paths.clone(),
+                ref_sha256s,
+                rewrite_s: None,
+                run_id: None,
+                seed: Some(case.seed),
+                source: "live".to_owned(),
+                status: "failed".to_owned(),
+                steps: None,
+                telemetry: KernelTelemetry::default(),
+                track: "fal".to_owned(),
+                wall_s: Some(wall_s),
+                warm_median_s: None,
+                warm_times_s: Vec::new(),
+                width: case.width,
+                worker_sha: None,
+            };
+            cache.put_record(&rec)?;
+            return Ok(Some(rec));
+        }
+
+        let val: Value = serde_json::from_str(&resp_body)?;
+        let media_url = extract_fal_media_url(&val).ok_or_else(|| {
+            EvalError::Runner(format!(
+                "fal.ai response for `{endpoint}` contained no output image/video URL"
+            ))
+        })?;
+
+        let dl_url = media_url.clone();
+        let dl_timeout = Duration::from_secs(self.timeout_secs);
+        let (bytes, ext) = run_async(async move {
+            let client = reqwest::Client::builder()
+                .timeout(dl_timeout)
+                .build()
+                .map_err(|e| EvalError::Runner(format!("fal download client failed: {e}")))?;
+            let resp = client
+                .get(&dl_url)
+                .send()
+                .await
+                .map_err(|e| EvalError::Runner(format!("fal media download failed: {e}")))?;
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let raw = resp
+                .bytes()
+                .await
+                .map_err(|e| EvalError::Runner(format!("fal media bytes read failed: {e}")))?;
+            let ext = if ct.contains("mp4") || dl_url.contains(".mp4") {
+                "mp4"
+            } else if ct.contains("webp") || dl_url.contains(".webp") {
+                "webp"
+            } else if ct.contains("jpeg") || ct.contains("jpg") || dl_url.contains(".jpg") {
+                "jpg"
+            } else {
+                "png"
+            };
+            Ok((raw.to_vec(), ext.to_owned()))
+        })?;
+
+        let (sha, rel) = cache.put_blob_bytes(&bytes, &ext)?;
+        let mut width = case.width;
+        let mut height = case.height;
+        if ext != "mp4"
+            && let Ok((w, h, _)) = decode_image_file_rgb(&cache.blob_abs_path(&rel))
+        {
+            width = Some(w);
+            height = Some(h);
+        }
+
+        let rec = CacheRecord {
+            arm: "fal".to_owned(),
+            cache_key,
+            case_id: case.id.clone(),
+            cold_s: None,
+            comfy_fingerprint: BTreeMap::new(),
+            cozy_version: None,
+            created_at: now,
+            error: None,
+            execution_s: None,
+            fal_endpoint: Some(endpoint.to_owned()),
+            gpu_sku: None,
+            height,
+            lane: None,
+            media_kind: if ext == "mp4" {
+                "video".to_owned()
+            } else {
+                case.media_kind.clone()
+            },
+            metadata: BTreeMap::new(),
+            model: model.id.clone(),
+            notes: String::new(),
+            output_blob: Some(rel),
+            output_sha256: Some(sha),
+            precision: None,
+            prompt_original: case.prompt.clone(),
+            prompt_sent: case.prompt.clone(),
+            ref_paths: case.ref_paths.clone(),
+            ref_sha256s,
+            rewrite_s: None,
+            run_id: None,
+            seed: Some(case.seed),
+            source: "live".to_owned(),
+            status: "ok".to_owned(),
+            steps: None,
+            telemetry: KernelTelemetry::default(),
+            track: "fal".to_owned(),
+            wall_s: Some(wall_s),
+            warm_median_s: None,
+            warm_times_s: Vec::new(),
+            width,
+            worker_sha: None,
+        };
+        cache.put_record(&rec)?;
+        Ok(Some(rec))
+    }
+}
+
+fn resolve_fal_api_key(env_file: &Path) -> Option<String> {
+    for var in ["FAL_API_KEY", "FAL_KEY"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    let raw = fs::read_to_string(env_file).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cleaned = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+        if let Some((k, v)) = cleaned.split_once('=')
+            && matches!(k.trim(), "FAL_API_KEY" | "FAL_KEY")
+        {
+            let unquoted = v.trim().trim_matches('"').trim_matches('\'').trim();
+            if !unquoted.is_empty() {
+                return Some(unquoted.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn extract_fal_media_url(val: &Value) -> Option<String> {
+    if let Some(url) = val
+        .get("images")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|obj| obj.get("url").and_then(Value::as_str))
+    {
+        return Some(url.to_owned());
+    }
+    if let Some(url) = val
+        .get("image")
+        .and_then(|obj| obj.get("url").and_then(Value::as_str))
+    {
+        return Some(url.to_owned());
+    }
+    if let Some(url) = val
+        .get("video")
+        .and_then(|obj| obj.get("url").and_then(Value::as_str))
+    {
+        return Some(url.to_owned());
+    }
+    val.get("url").and_then(Value::as_str).map(str::to_owned)
+}
+
+// ---------------------------------------------------------------------------
+// PodManager & RentedPod (safe rent + keepalive + guaranteed RAII Drop teardown)
+// ---------------------------------------------------------------------------
+
+/// Outcome of attempting to rent a GPU pod via [`PodManager`].
+#[derive(Debug)]
+pub enum PodRentOutcome {
+    /// Successfully rented a live pod (automatically torn down on [`Drop`]).
+    Rented(RentedPod),
+    /// Requested GPU SKU (and all fallbacks) is currently out of stock / unavailable.
+    Unavailable {
+        requested_gpu: String,
+        reason: String,
+    },
+}
+
+/// RAII handle to a rented Cozy GPU pod with background `cozy machine keepalive` thread and
+/// guaranteed teardown via `cozy machine end <pod> -y` on drop.
+#[derive(Debug)]
+pub struct RentedPod {
+    cozy_bin: PathBuf,
+    pod_name: String,
+    gpu_sku: String,
+    rented_sku: String,
+    stop_keepalive: Arc<AtomicBool>,
+    keepalive_handle: Option<JoinHandle<()>>,
+    ended: bool,
+}
+
+impl RentedPod {
+    /// Cozy machine/pod name (`--on <name>` / `cozy machine ssh <name>`).
+    pub fn name(&self) -> &str {
+        &self.pod_name
+    }
+
+    /// Canonical [`GpuProfile::id`] this pod represents.
+    pub fn gpu_sku(&self) -> &str {
+        &self.gpu_sku
+    }
+
+    /// Concrete GPU SKU rented (may be a fallback such as `h100-nvl`).
+    pub fn rented_sku(&self) -> &str {
+        &self.rented_sku
+    }
+
+    /// Explicitly tear down the pod now (idempotent; also called automatically on `Drop`).
+    pub fn teardown(&mut self) -> Result<()> {
+        if self.ended {
+            return Ok(());
+        }
+        self.ended = true;
+        self.stop_keepalive.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.keepalive_handle.take() {
+            let _ = handle.join();
+        }
+        eprintln!(
+            "[pod] Ending rented pod `{}` (gpu={}) via `cozy machine end {} -y`",
+            self.pod_name, self.rented_sku, self.pod_name
+        );
+        let out = cozy_cmd(&self.cozy_bin)
+            .args(["machine", "end", &self.pod_name, "-y"])
+            .output()
+            .map_err(|e| EvalError::Runner(format!("cozy machine end failed: {e}")))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(EvalError::Runner(format!(
+                "cozy machine end {} failed: {}",
+                self.pod_name,
+                stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RentedPod {
+    fn drop(&mut self) {
+        if let Err(err) = self.teardown() {
+            eprintln!(
+                "warning: failed to tear down rented pod `{}` on drop: {err}",
+                self.pod_name
+            );
+        }
+    }
+}
+
+/// Safe GPU rental manager wrapping `cozy machine rent --json`, `keepalive`, and `end -y`.
+#[derive(Debug, Clone)]
+pub struct PodManager {
+    cozy_bin: PathBuf,
+    keepalive_interval_secs: u64,
+}
+
+impl PodManager {
+    pub fn new(cozy_bin: PathBuf) -> Self {
+        Self {
+            cozy_bin,
+            keepalive_interval_secs: 60,
+        }
+    }
+
+    /// Check GPU availability via `cozy machine rent --json` (returning available candidate SKUs).
+    pub fn check_available_skus(&self) -> Result<Vec<String>> {
+        let out = cozy_cmd(&self.cozy_bin)
+            .args(["machine", "rent", "--json"])
+            .output()
+            .map_err(|e| EvalError::Runner(format!("cozy machine rent --json failed: {e}")))?;
+        if !out.status.success() {
+            return Ok(Vec::new());
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) else {
+            return Ok(Vec::new());
+        };
+        let mut skus = Vec::new();
+        let items = val
+            .as_array()
+            .or_else(|| val.get("gpus").and_then(Value::as_array))
+            .or_else(|| val.get("offers").and_then(Value::as_array))
+            .or_else(|| val.get("machines").and_then(Value::as_array));
+        if let Some(arr) = items {
+            for item in arr {
+                let avail = item
+                    .get("available")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if !avail {
+                    continue;
+                }
+                if let Some(sku) = item
+                    .get("gpu")
+                    .or_else(|| item.get("sku"))
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    skus.push(sku.to_ascii_lowercase());
+                }
+            }
+        }
+        Ok(skus)
+    }
+
+    /// Probe availability, announce rental explicitly on stderr, rent a GPU pod matching `gpu_id`
+    /// (with configured fallbacks such as `h100-nvl` / `h100-pcie`), and start background keepalive.
+    pub fn rent_gpu(&self, gpu_id: &str) -> Result<PodRentOutcome> {
+        let canonical = normalize_gpu_id(gpu_id);
+        let candidates: Vec<String> = match gpu_profile(&canonical) {
+            Some(p) => p.rent_candidates.iter().map(|s| (*s).to_owned()).collect(),
+            None => vec![canonical.clone()],
+        };
+
+        let available = self.check_available_skus().unwrap_or_default();
+        let ordered_candidates: Vec<String> = if available.is_empty() {
+            candidates
+        } else {
+            let matching: Vec<String> = candidates
+                .iter()
+                .filter(|c| available.iter().any(|a| a == c.as_str()))
+                .cloned()
+                .collect();
+            if matching.is_empty() {
+                return Ok(PodRentOutcome::Unavailable {
+                    requested_gpu: canonical,
+                    reason: format!(
+                        "no matching SKU in stock (checked {}; available pool has {} SKUs)",
+                        candidates.join(", "),
+                        available.len()
+                    ),
+                });
+            }
+            matching
+        };
+
+        let mut last_reason = String::new();
+        for sku in ordered_candidates {
+            eprintln!(
+                "[pod] Renting GPU pod for `{canonical}` (candidate SKU `{sku}`) — will auto-teardown via `cozy machine end -y` on completion"
+            );
+            let out = cozy_cmd(&self.cozy_bin)
+                .args(["machine", "rent", &sku, "-y", "--json"])
+                .output()
+                .map_err(|e| EvalError::Runner(format!("cozy machine rent {sku} failed: {e}")))?;
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            if !out.status.success() {
+                let msg = stderr.trim().to_owned();
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("unavailable")
+                    || lower.contains("out of stock")
+                    || lower.contains("no capacity")
+                    || lower.contains("not available")
+                {
+                    last_reason = msg;
+                    continue;
+                }
+                last_reason = format!("exit {:?}: {msg}", out.status.code());
+                continue;
+            }
+
+            let pod_name = extract_rented_pod_name(&stdout)
+                .ok_or_else(|| {
+                    EvalError::Runner(format!(
+                        "could not parse rented pod name from `cozy machine rent {sku} -y --json` output"
+                    ))
+                })?;
+
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop_clone = Arc::clone(&stop_flag);
+            let bin_clone = self.cozy_bin.clone();
+            let name_clone = pod_name.clone();
+            let interval = self.keepalive_interval_secs.max(15);
+
+            let handle = thread::spawn(move || {
+                while !stop_clone.load(Ordering::SeqCst) {
+                    for _ in 0..interval {
+                        if stop_clone.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_secs(1));
+                    }
+                    if stop_clone.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let _ = cozy_cmd(&bin_clone)
+                        .args(["machine", "keepalive", &name_clone])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            });
+
+            eprintln!("[pod] Rented `{pod_name}` (SKU `{sku}`) with keepalive active.");
+            return Ok(PodRentOutcome::Rented(RentedPod {
+                cozy_bin: self.cozy_bin.clone(),
+                pod_name,
+                gpu_sku: canonical,
+                rented_sku: sku,
+                stop_keepalive: stop_flag,
+                keepalive_handle: Some(handle),
+                ended: false,
+            }));
+        }
+
+        Ok(PodRentOutcome::Unavailable {
+            requested_gpu: canonical,
+            reason: if last_reason.is_empty() {
+                "all GPU rent candidates unavailable".to_owned()
+            } else {
+                last_reason
+            },
+        })
+    }
+}
+
+fn extract_rented_pod_name(stdout: &str) -> Option<String> {
+    if let Ok(val) = serde_json::from_str::<Value>(stdout.trim())
+        && let Some(name) = val
+            .get("name")
+            .or_else(|| val.get("machine"))
+            .or_else(|| val.get("id"))
+            .and_then(Value::as_str)
+    {
+        return Some(name.to_owned());
+    }
+    for line in stdout.lines().rev() {
+        if let Ok(val) = serde_json::from_str::<Value>(line.trim())
+            && let Some(name) = val
+                .get("name")
+                .or_else(|| val.get("machine"))
+                .or_else(|| val.get("id"))
+                .and_then(Value::as_str)
+        {
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// ComfyRunner (POSIX shell probe + cache-first + --lowvram/--novram OOM retry)
+// ---------------------------------------------------------------------------
+
+/// Runs and caches ComfyUI benchmarks on a rented GPU pod via `cozy machine ssh` using a minimal
+/// POSIX shell wrapper targeting `/var/tmp/cozy-bench-comfy` (zero Python files in `cozy-creator`).
+#[derive(Debug, Clone)]
+pub struct ComfyRunner {
+    cozy_bin: PathBuf,
+    comfy_dir: String,
+    warm_runs: usize,
+    refresh: bool,
+    dry_run: bool,
+}
+
+impl ComfyRunner {
+    pub fn new(cozy_bin: PathBuf, warm_runs: usize, refresh: bool, dry_run: bool) -> Self {
+        Self {
+            cozy_bin,
+            comfy_dir: DEFAULT_POD_COMFY_DIR.to_owned(),
+            warm_runs,
+            refresh,
+            dry_run,
+        }
+    }
+
+    /// Override the ComfyUI installation directory on the remote pod.
+    pub fn with_comfy_dir(mut self, dir: impl Into<String>) -> Self {
+        self.comfy_dir = dir.into();
+        self
+    }
+
+    /// Probe ComfyUI git SHA, `custom_nodes`, `comfy-kitchen` version, and `torch` version on
+    /// `pod_name` via `cozy machine ssh` BEFORE executing any workload.
+    pub fn probe_fingerprint(&self, pod_name: &str, gpu_sku: &str) -> Result<BTreeMap<String, Value>> {
+        let dir = &self.comfy_dir;
+        let script = format!(
+            "set -eu\n\
+             DIR='{dir}'\n\
+             SHA=$(git -C \"$DIR\" rev-parse --short HEAD 2>/dev/null || echo 'missing')\n\
+             NODES=$(if [ -d \"$DIR/custom_nodes\" ]; then for d in \"$DIR/custom_nodes\"/*; do [ -d \"$d/.git\" ] && printf '%s@%s,' \"$(basename \"$d\")\" \"$(git -C \"$d\" rev-parse --short HEAD 2>/dev/null || echo '?')\"; done; fi)\n\
+             PY=\"$DIR/.venv/bin/python\"\n\
+             [ -x \"$PY\" ] || PY=\"$(command -v python3 || echo python3)\"\n\
+             KITCHEN=$(\"$PY\" -c 'import importlib.metadata as m; print(m.version(\"comfy-kitchen\"))' 2>/dev/null || echo 'none')\n\
+             TORCH=$(\"$PY\" -c 'import torch; print(torch.__version__)' 2>/dev/null || echo 'none')\n\
+             printf 'comfyui_sha=%s\\ncustom_nodes=%s\\ncomfy_kitchen=%s\\ntorch=%s\\n' \"$SHA\" \"$NODES\" \"$KITCHEN\" \"$TORCH\"\n"
+        );
+
+        let stdout = run_pod_shell(&self.cozy_bin, pod_name, &script)?;
+        let mut fp = BTreeMap::new();
+        fp.insert("gpu_sku".to_owned(), Value::String(normalize_gpu_id(gpu_sku)));
+        for line in stdout.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                fp.insert(k.trim().to_owned(), Value::String(v.trim().to_owned()));
+            }
+        }
+        Ok(fp)
+    }
+
+    /// Run (or skip on cache hit!) a ComfyUI benchmark cell on `pod_name` for `(model, case, gpu_sku)`.
+    ///
+    /// For 12–16 GiB cards (`rtx-5070-ti`, `rtx-3060`, i.e., `GpuProfile::lowvram_retry`), retries
+    /// automatically with `--lowvram` then `--novram` if CUDA OOM is encountered.
+    pub fn run_case(
+        &self,
+        cache: &BenchCache,
+        pod_name: &str,
+        gpu_sku: &str,
+        model: &ModelBenchSpec,
+        case: &PromptCase,
+        base_fingerprint: &BTreeMap<String, Value>,
+    ) -> Result<CacheRecord> {
+        let gpu_norm = normalize_gpu_id(gpu_sku);
+        let profile: Option<&GpuProfile> = gpu_profile(&gpu_norm);
+        let ref_sha256s: Vec<String> = case
+            .ref_paths
+            .iter()
+            .map(|p| BenchCache::file_sha256(Path::new(p)))
+            .collect();
+
+        let retry_flag_tiers: &[&str] = if profile.is_some_and(|p| p.lowvram_retry) {
+            &["", "--lowvram", "--novram"]
+        } else {
+            &[""]
+        };
+
+        // Check cache FIRST across flag tiers before touching the pod GPU!
+        if !self.refresh {
+            for flags in retry_flag_tiers {
+                let mut fp = base_fingerprint.clone();
+                if !flags.is_empty() {
+                    fp.insert("flags".to_owned(), Value::String((*flags).to_owned()));
+                }
+                let key = comfy_cache_key(
+                    &model.id,
+                    &case.id,
+                    &gpu_norm,
+                    &fp,
+                    &case.prompt,
+                    &ref_sha256s,
+                    Some(case.seed),
+                    model.default_steps,
+                    case.width,
+                    case.height,
+                )?;
+                if let Some(hit) = cache.get_record("comfyui", &key)?
+                    && hit.status == "ok"
+                {
+                    return Ok(hit);
+                }
+            }
+        }
+
+        let now = Timestamp::now().to_string();
+        if self.dry_run {
+            let key = comfy_cache_key(
+                &model.id,
+                &case.id,
+                &gpu_norm,
+                base_fingerprint,
+                &case.prompt,
+                &ref_sha256s,
+                Some(case.seed),
+                model.default_steps,
+                case.width,
+                case.height,
+            )?;
+            return Ok(CacheRecord {
+                arm: "comfyui".to_owned(),
+                cache_key: key,
+                case_id: case.id.clone(),
+                cold_s: None,
+                comfy_fingerprint: base_fingerprint.clone(),
+                cozy_version: None,
+                created_at: now,
+                error: None,
+                execution_s: None,
+                fal_endpoint: None,
+                gpu_sku: Some(gpu_norm),
+                height: case.height,
+                lane: None,
+                media_kind: case.media_kind.clone(),
+                metadata: BTreeMap::new(),
+                model: model.id.clone(),
+                notes: "dry-run".to_owned(),
+                output_blob: None,
+                output_sha256: None,
+                precision: None,
+                prompt_original: case.prompt.clone(),
+                prompt_sent: case.prompt.clone(),
+                ref_paths: case.ref_paths.clone(),
+                ref_sha256s,
+                rewrite_s: None,
+                run_id: None,
+                seed: Some(case.seed),
+                source: "dry_run".to_owned(),
+                status: "dry_run".to_owned(),
+                steps: model.default_steps,
+                telemetry: KernelTelemetry::default(),
+                track: "comfyui".to_owned(),
+                wall_s: None,
+                warm_median_s: None,
+                warm_times_s: Vec::new(),
+                width: case.width,
+                worker_sha: None,
+            });
+        }
+
+        let mut last_err: Option<String> = None;
+        let mut final_flags = "";
+        let mut cold_s: Option<f64> = None;
+        let mut warm_times_s: Vec<f64> = Vec::new();
+        let mut status = "failed".to_owned();
+
+        let non_fp8_flag = if profile.is_some_and(|p| !p.supports_fp8) {
+            "--force-fp16"
+        } else {
+            ""
+        };
+
+        for flags in retry_flag_tiers {
+            final_flags = flags;
+            let combined_flags = [non_fp8_flag, *flags]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+
+            let dir = &self.comfy_dir;
+            let model_slug = shell_safe(&model.id);
+            let case_slug = shell_safe(&case.id);
+            let iters = 1 + self.warm_runs;
+            let script = format!(
+                "set -eu\n\
+                 DIR='{dir}'\n\
+                 if [ ! -x \"$DIR/run-bench-cell.sh\" ]; then\n\
+                   echo 'COMFY_RUNNER_MISSING: expected /var/tmp/cozy-bench-comfy/run-bench-cell.sh' >&2\n\
+                   exit 2\n\
+                 fi\n\
+                 \"$DIR/run-bench-cell.sh\" --model '{model_slug}' --case '{case_slug}' --iters '{iters}' --flags '{combined_flags}'\n"
+            );
+
+            match run_pod_shell(&self.cozy_bin, pod_name, &script) {
+                Ok(stdout) => {
+                    let parsed = parse_comfy_timing_stdout(&stdout);
+                    cold_s = parsed.0;
+                    warm_times_s = parsed.1;
+                    status = "ok".to_owned();
+                    last_err = None;
+                    break;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let lower = msg.to_ascii_lowercase();
+                    let is_oom = lower.contains("out of memory")
+                        || lower.contains("cudaerrormemoryallocation")
+                        || lower.contains("oom");
+                    last_err = Some(msg);
+                    if is_oom {
+                        eprintln!(
+                            "[comfy] OOM on {gpu_norm} for {}/{} with flags `{combined_flags}`; retrying next VRAM tier",
+                            model.id, case.id
+                        );
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+
+        let mut fp = base_fingerprint.clone();
+        let all_flags = [non_fp8_flag, final_flags]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !all_flags.is_empty() {
+            fp.insert("flags".to_owned(), Value::String(all_flags.clone()));
+        }
+
+        let cache_key = comfy_cache_key(
+            &model.id,
+            &case.id,
+            &gpu_norm,
+            &fp,
+            &case.prompt,
+            &ref_sha256s,
+            Some(case.seed),
+            model.default_steps,
+            case.width,
+            case.height,
+        )?;
+        let warm_median_s = median_f64(&warm_times_s).map(round3);
+        let wall_s = warm_median_s.or(cold_s);
+        let notes = if all_flags.is_empty() {
+            format!("ComfyUI run on pod {pod_name}")
+        } else {
+            format!("ComfyUI run on pod {pod_name} (flags: {all_flags})")
+        };
+
+        let rec = CacheRecord {
+            arm: "comfyui".to_owned(),
+            cache_key,
+            case_id: case.id.clone(),
+            cold_s,
+            comfy_fingerprint: fp,
+            cozy_version: None,
+            created_at: now,
+            error: last_err,
+            execution_s: None,
+            fal_endpoint: None,
+            gpu_sku: Some(gpu_norm),
+            height: case.height,
+            lane: None,
+            media_kind: case.media_kind.clone(),
+            metadata: BTreeMap::new(),
+            model: model.id.clone(),
+            notes,
+            output_blob: None,
+            output_sha256: None,
+            precision: if profile.is_some_and(|p| !p.supports_fp8) {
+                Some("fp16".to_owned())
+            } else {
+                None
+            },
+            prompt_original: case.prompt.clone(),
+            prompt_sent: case.prompt.clone(),
+            ref_paths: case.ref_paths.clone(),
+            ref_sha256s,
+            rewrite_s: None,
+            run_id: None,
+            seed: Some(case.seed),
+            source: "live".to_owned(),
+            status,
+            steps: model.default_steps,
+            telemetry: KernelTelemetry::default(),
+            track: "comfyui".to_owned(),
+            wall_s,
+            warm_median_s,
+            warm_times_s,
+            width: case.width,
+            worker_sha: None,
+        };
+        cache.put_record(&rec)?;
+        Ok(rec)
+    }
+}
+
+fn run_pod_shell(cozy_bin: &Path, pod_name: &str, script: &str) -> Result<String> {
+    let mut child = cozy_cmd(cozy_bin)
+        .args(["machine", "ssh", pod_name, "--", "sh", "-s"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| EvalError::Runner(format!("cozy machine ssh {pod_name} failed to spawn: {e}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(script.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    if !out.status.success() {
+        return Err(EvalError::Runner(format!(
+            "pod `{pod_name}` shell exited {:?}: {}",
+            out.status.code(),
+            stderr.trim().chars().take(400).collect::<String>()
+        )));
+    }
+    Ok(stdout)
+}
+
+fn shell_safe(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect()
+}
+
+fn parse_comfy_timing_stdout(stdout: &str) -> (Option<f64>, Vec<f64>) {
+    let mut cold = None;
+    let mut warms = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("cold_s=")
+            && let Ok(s) = val.trim().parse::<f64>()
+        {
+            cold = Some(round3(s));
+        } else if let Some(val) = trimmed.strip_prefix("warm_s=")
+            && let Ok(s) = val.trim().parse::<f64>()
+        {
+            warms.push(round3(s));
+        }
+    }
+    (cold, warms)
+}

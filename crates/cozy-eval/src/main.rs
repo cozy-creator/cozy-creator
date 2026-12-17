@@ -58,6 +58,8 @@ enum Commands {
     /// position-swap de-biased Bradley-Terry Elo (95% bootstrap CIs).
     #[command(name = "prompt-expander", visible_alias = "pe-bench")]
     PromptExpander(cmd::prompt_expander::PromptExpanderArgs),
+    /// General-purpose cached benchmark & checking system (`seed-cache`, `status`, `run`, `report`, `serve`).
+    Bench(cmd::bench::BenchArgs),
 }
 
 impl Commands {
@@ -73,6 +75,7 @@ impl Commands {
             Self::Arena(args) => args.run(),
             Self::Distribution(args) => args.run(),
             Self::PromptExpander(args) => args.run(),
+            Self::Bench(args) => args.run(),
         }
     }
 }

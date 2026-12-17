@@ -23,6 +23,7 @@ use cozy_eval::metrics::vlm_judge::{
 use cozy_eval::{EvalError, Result};
 
 pub(crate) mod arena;
+pub(crate) mod bench;
 pub(crate) mod compare;
 pub(crate) mod distribution;
 pub(crate) mod list_models;
