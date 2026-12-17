@@ -69,7 +69,7 @@ pub(crate) fn check(path: &Path) -> Result<String, String> {
 }
 
 /// Verifies that `path` is a native executable or shared library matching this machine's OS/arch
-/// and glibc version (checked before `drain()` holds admission).
+/// (checked before `drain()` holds admission).
 pub(crate) fn check_native_header(path: &Path) -> Result<(), String> {
     use std::io::Read as _;
     let mut head = vec![0u8; 512];
@@ -81,9 +81,6 @@ pub(crate) fn check_native_header(path: &Path) -> Result<(), String> {
         None => return Err("not a valid executable or shared library for this platform (unrecognized binary header)".into()),
         Some(built) if built != here => return Err(format!("built for {built}, but this machine is {here}")),
         Some(_) => {}
-    }
-    if let Some((need, have)) = glibc_needed(path) {
-        return Err(format!("requires glibc {need}, but this machine only has {have}"));
     }
     Ok(())
 }
@@ -306,14 +303,23 @@ fn built_for(head: &[u8]) -> Option<String> {
 }
 
 /// The newest glibc `path` asks for and this machine's, when this machine's is older.
+/// Used only as a post-failure diagnostic hint; bounded so huge shared libraries are never slurped
+/// whole into RAM.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn glibc_needed(path: &Path) -> Option<(String, String)> {
+    use std::io::Read as _;
+    const MAX_GLIBC_SCAN_BYTES: u64 = 16 * 1024 * 1024;
     let parse = |text: &[u8]| -> Option<(u32, u32)> {
         let text = std::str::from_utf8(text).ok()?;
         let (major, minor) = text.split_once('.')?;
         Some((major.parse().ok()?, minor.parse().ok()?))
     };
-    let bytes = std::fs::read(path).ok()?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_GLIBC_SCAN_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
     let need = bytes
         .windows(6)
         .enumerate()

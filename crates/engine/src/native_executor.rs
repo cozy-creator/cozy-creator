@@ -330,11 +330,8 @@ impl NativeDiscovery {
 
     /// Select the native Rust executor binary for `package` (e.g. `"cozy-creator/flux-2"`).
     pub(crate) fn select(&self, package: &str) -> Result<NativeExecutor, NativeRefusal> {
-        let runtime_bin = self.runtime_bin.clone()?;
-        let llm_bin = self.llm_bin.clone()?;
-
         match classify_package(package) {
-            Some(NativeFamily::Llm) => match llm_bin {
+            Some(NativeFamily::Llm) => match self.llm_bin.clone()? {
                 Some(path) => Ok(NativeExecutor::Llm(path)),
                 None => Err(missing_binary_refusal(
                     LLM_BIN_NAME,
@@ -342,7 +339,7 @@ impl NativeDiscovery {
                     "Strassen native execution",
                 )),
             },
-            Some(NativeFamily::Strassen) | None => match runtime_bin {
+            Some(NativeFamily::Strassen) | None => match self.runtime_bin.clone()? {
                 Some(resolved) => Ok(resolved.into_strassen_executor()),
                 None => Err(missing_embedded_runtime_refusal(
                     package,

@@ -1607,16 +1607,41 @@ where
     let _cleanup = StagingCleanup(staging_dir.clone());
 
     let mut swap_items = Vec::with_capacity(pending.len());
+    let mut first_err: Option<ProvisionError> = None;
     for (name, kind, target_path, url, expected_sha) in pending {
         let staged = staging_dir.join(&name);
-        let actual_sha = transport.download_to_file(&url, &staged)?;
+        let actual_sha = match transport.download_to_file(&url, &staged) {
+            Ok(sha) => sha,
+            Err(err) => {
+                let _ = fs::remove_file(&staged);
+                tracing::warn!(
+                    target: crate::config::MACHINE,
+                    item = %name,
+                    "skipping strassen-rc-dev item whose download failed during local sync: {err}"
+                );
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                continue;
+            }
+        };
         if actual_sha != expected_sha {
-            return Err(ProvisionError::new(
+            let _ = fs::remove_file(&staged);
+            let err = ProvisionError::new(
                 "sha256_mismatch",
                 format!(
                     "{name}: downloaded sha256 {actual_sha} does not match manifest {expected_sha}"
                 ),
-            ));
+            );
+            tracing::warn!(
+                target: crate::config::MACHINE,
+                item = %name,
+                "rejecting strassen-rc-dev item with sha256 mismatch during local sync: {err}"
+            );
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+            continue;
         }
         #[cfg(unix)]
         {
@@ -1643,7 +1668,6 @@ where
     }
     let lib_dirs: Vec<&Path> = lib_dir_bufs.iter().map(PathBuf::as_path).collect();
     let mut valid_items = Vec::with_capacity(swap_items.len());
-    let mut first_err: Option<ProvisionError> = None;
     for item in swap_items {
         match validate_item(&item, &lib_dirs) {
             Ok(()) => valid_items.push(item),

@@ -1147,7 +1147,17 @@ impl Publisher {
     ) -> io::Result<Option<Prepared>> {
         let held = match &request.installed {
             Some(installed) => Some(installed.clone()),
-            None => self.held_by_alias(service, actor, request)?,
+            None => match self.held_by_alias(service, actor, request) {
+                Ok(held) => held,
+                Err(error) => {
+                    tracing::warn!(
+                        package = %request.package,
+                        %error,
+                        "treating unreadable cached installation as cache miss"
+                    );
+                    return Ok(None);
+                }
+            },
         };
         let Some(installation) = held else {
             return Ok(None);
@@ -1189,10 +1199,32 @@ impl Publisher {
         let Some(id) = service.engine.read_journal(|j| j.resolution(actor, &key))? else {
             return Ok(None);
         };
-        let Some(preparation) = service.engine.preparation(actor, &id)? else {
+        let Some(preparation) = (match service.engine.preparation(actor, &id) {
+            Ok(preparation) => preparation,
+            Err(error) => {
+                tracing::warn!(
+                    package = %request.package,
+                    preparation = %id,
+                    %error,
+                    "treating unreadable cached preparation as cache miss"
+                );
+                return Ok(None);
+            }
+        }) else {
             return Ok(None);
         };
-        let plan = gpu.plan(&preparation)?;
+        let plan = match gpu.plan(&preparation) {
+            Ok(plan) => plan,
+            Err(error) => {
+                tracing::warn!(
+                    package = %request.package,
+                    preparation = %id,
+                    %error,
+                    "treating unreadable cached model plan as cache miss"
+                );
+                return Ok(None);
+            }
+        };
         if plan.generation != installation.generation {
             return Ok(None);
         }
@@ -1230,7 +1262,17 @@ impl Publisher {
     ) -> Result<Prepared, Failure> {
         let held = match &request.installed {
             Some(installed) => Some(installed.clone()),
-            None => self.held_by_alias(service, actor, request).map_err(io_failure)?,
+            None => match self.held_by_alias(service, actor, request) {
+                Ok(held) => held,
+                Err(error) => {
+                    tracing::warn!(
+                        package = %request.package,
+                        %error,
+                        "treating unreadable cached installation as cache miss"
+                    );
+                    None
+                }
+            },
         };
         let installation = match held {
             Some(held) if service.catalog.resolve(&held.generation).is_ok() => held,
@@ -1280,10 +1322,6 @@ impl Publisher {
             "release_root_invalid",
             "Package name must be in `org/name` format.".to_string(),
         ))?;
-        let sent_card = request
-            .card
-            .as_deref()
-            .and_then(|bytes| serde_json::from_slice::<Card>(bytes).ok());
         let catalog = || -> Result<Catalog, Failure> {
             let source = request.hub("a release")?;
             Catalog::new(source).map_err(|e| ("catalog_read_failed", e.0))
@@ -1293,19 +1331,15 @@ impl Publisher {
                 .or_else(|err| builtin_fallback_release(&request.package, err))?,
             false => request.release.clone(),
         };
-        if sent_card.as_ref().is_some_and(|card| card.wasm.is_some()) {
-            let card = self.card(service, actor, request, &release, &catalog)?;
-            return self.install_wasm(service, actor, request, &release, card, job);
-        }
-        // Built-in Strassen / LLM packages or Hub-published Wasm releases: read the card first
-        // when Hub-fetched so a Hub Wasm release routes to `install_wasm`.
-        let native = crate::native_executor::NativeDiscovery::from_env()
-            .select(&request.package)
-            .map_err(|refusal| (refusal.code, refusal.detail))?;
+        // Read the card first so Hub-published or controller-pushed `.wasm` releases route straight
+        // to `install_wasm` without requiring native binaries (`cozy-llama` / Strassen runtime).
         let card = self.card(service, actor, request, &release, &catalog)?;
         if card.wasm.is_some() {
             return self.install_wasm(service, actor, request, &release, card, job);
         }
+        let native = crate::native_executor::NativeDiscovery::from_env()
+            .select(&request.package)
+            .map_err(|refusal| (refusal.code, refusal.detail))?;
         self.install_native(service, actor, request, &release, card, native, job)
     }
 

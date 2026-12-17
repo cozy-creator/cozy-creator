@@ -190,7 +190,8 @@ impl Store {
         Ok(())
     }
 
-    /// Every model record, by name.
+    /// Every model record, by name. Strict: fails on any unreadable or corrupt ref file so GC and
+    /// retention never drop objects referenced by a ref they could not read.
     pub fn refs(&self) -> Result<Vec<Model>> {
         let dir = self.root.join("refs");
         let mut repos = Vec::new();
@@ -203,6 +204,69 @@ impl Store {
                 let path = entry.map_err(fail("list", &org))?.path();
                 if path.extension().is_some_and(|ext| ext == "json") {
                     repos.extend(Self::parse_ref(&path)?);
+                }
+            }
+        }
+        repos.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(repos)
+    }
+
+    /// Every readable model record, by name. Best-effort for UI/CLI listing: logs a warning and
+    /// skips individual ref files or org directories that cannot be read or decoded instead of
+    /// failing the entire listing. Never use for GC root protection; use [`Store::refs`] there.
+    pub fn refs_best_effort(&self) -> Result<Vec<Model>> {
+        let dir = self.root.join("refs");
+        let mut repos = Vec::new();
+        for org in fs::read_dir(&dir).map_err(fail("list", &dir))? {
+            let org = match org {
+                Ok(entry) => entry.path(),
+                Err(error) => {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        %error,
+                        "skipping unreadable entry while listing model refs"
+                    );
+                    continue;
+                }
+            };
+            if !org.is_dir() {
+                continue;
+            }
+            let entries = match fs::read_dir(&org) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    tracing::warn!(
+                        dir = %org.display(),
+                        %error,
+                        "skipping unreadable org directory while listing model refs"
+                    );
+                    continue;
+                }
+            };
+            for entry in entries {
+                let path = match entry {
+                    Ok(entry) => entry.path(),
+                    Err(error) => {
+                        tracing::warn!(
+                            dir = %org.display(),
+                            %error,
+                            "skipping unreadable ref entry while listing model refs"
+                        );
+                        continue;
+                    }
+                };
+                if path.extension().is_some_and(|ext| ext == "json") {
+                    match Self::parse_ref(&path) {
+                        Ok(model) => repos.extend(model),
+                        Err(error) => {
+                            tracing::warn!(
+                                path = %path.display(),
+                                %error,
+                                "skipping corrupt or unreadable model ref file"
+                            );
+                        }
+                    }
                 }
             }
         }

@@ -55,7 +55,7 @@ impl Pulled {
     /// The Hub checkpoint whose header is `header`, as this machine pulled it; None for one never
     /// pulled.
     pub(crate) fn of(store: &Store, header: &ObjectRef) -> io::Result<Option<Pulled>> {
-        for model in store.refs().map_err(storage::io_error)? {
+        for model in store.refs_best_effort().map_err(storage::io_error)? {
             if model.name.starts_with("local/") {
                 continue;
             }
@@ -142,7 +142,7 @@ pub(crate) fn listing(root: &Path, drive: Option<&Arc<Machine>>) -> Listing {
 
 fn seen(store: &Store) -> std::io::Result<Seen> {
     let mut seen = Seen::new();
-    for model in store.refs().map_err(storage::io_error)? {
+    for model in store.refs_best_effort().map_err(storage::io_error)? {
         for (release, lane, reference) in entries(&model) {
             // Read off disk, as a reader does: no lock of the store's (cl-1202).
             let read = store.path(reference).map_err(storage::io_error).and_then(std::fs::read);

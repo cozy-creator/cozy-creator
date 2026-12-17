@@ -4430,10 +4430,10 @@ impl Pool {
                     ..Default::default()
                 };
                 let placeable = model.get("placeable").and_then(serde_json::Value::as_array).into_iter().flatten()
-                    .map(|c| c.as_str().map(str::to_owned).ok_or_else(|| invalid("declared placeable component is not a name")))
+                    .map(|c| c.as_str().map(str::to_owned).ok_or_else(|| invalid("A model's placeable component entry must be a string name.")))
                     .collect::<io::Result<Vec<_>>>()?;
                 if placeable.iter().any(|c| !binding.components.contains(c)) {
-                    return Err(invalid(&format!("a placeable component of {path} is not one it loads")));
+                    return Err(invalid(&format!("Model slot '{path}' lists a placeable component that is not in its loaded components.")));
                 }
                 Ok(PlanSlot {
                     binding,
@@ -5748,7 +5748,7 @@ impl Pool {
         let native = held.record.native_executor.clone().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "legacy_python_executor_retired: generation has no native Strassen/LLM executor",
+                "This cached package installation uses the retired Python runtime and can no longer run. Retry the run to reinstall the native version.",
             )
         })?;
         Ok(ExecutorConfig {
@@ -6396,14 +6396,14 @@ impl Pool {
                     }) => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
-                            "custom_gpu_kernel_isolation_required: custom-GPU-kernel .wasm packages cannot attach to the shared node daemon",
+                            "Custom-GPU-kernel .wasm packages must run in an isolated process and cannot attach to the shared node daemon.",
                         ));
                     }
                     Some(other) => other.clone(),
                     None => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
-                            "legacy_python_executor_retired: generation has no native Strassen/LLM executor",
+                            "This cached package installation uses the retired Python runtime and can no longer run. Retry the run to reinstall the native version.",
                         ));
                     }
                 },

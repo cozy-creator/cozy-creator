@@ -509,10 +509,18 @@ pub(crate) fn read(conn: &Connection, at: &Path) -> Result<(i64, Stored), Error>
 /// what its rows can't (two boxes of one name).
 pub(crate) fn load(conn: &Connection, at: &Path) -> Result<Stored, Error> {
     let (mut stored, from_doc) = match rows_kept(conn, at)? {
-        Some(kept) => match read_rows(conn, at)? {
-            (rows, read) if read == kept => (rows, false),
-            _ => {
+        Some(kept) => match read_rows(conn, at) {
+            Ok((rows, read)) if read == kept => (rows, false),
+            Ok(_) => {
                 tracing::warn!("{}: its rows aren't as its last commit left them; it's read from its document, and its next write writes them again", at.display());
+                (from_document(read_document(conn, at)?)?, true)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "{}: its cached rows couldn't be read ({}); rebuilding from its document",
+                    at.display(),
+                    error.message
+                );
                 (from_document(read_document(conn, at)?)?, true)
             }
         },
@@ -528,13 +536,31 @@ pub(crate) fn load(conn: &Connection, at: &Path) -> Result<Stored, Error> {
     stored.lock = Arc::new(lock);
     stored.seq = meta(conn, "seq").and_then(|seq| seq.parse().ok()).unwrap_or(0);
     if let Some(record) = conn.query_row("SELECT record FROM walk WHERE id = 1", [], |row| row.get::<_, String>(0)).optional().map_err(|e| sql(at, e))? {
-        stored.walk = Arc::new(serde_json::from_str(&record).map_err(|e| err(at, e))?);
+        match serde_json::from_str::<WalkFile>(&record) {
+            Ok(walk) => stored.walk = Arc::new(walk),
+            Err(error) => {
+                tracing::warn!(
+                    "{}: cached walk state could not be decoded ({error}); resetting to default",
+                    at.display()
+                );
+            }
+        }
     }
     let mut measured = BTreeMap::new();
     let mut rows = conn.prepare("SELECT sha256, record FROM measured").map_err(|e| sql(at, e))?;
     for row in rows.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(|e| sql(at, e))? {
         let (hash, record) = row.map_err(|e| sql(at, e))?;
-        measured.insert(hash, serde_json::from_str(&record).map_err(|e| err(at, e))?);
+        match serde_json::from_str::<Measured>(&record) {
+            Ok(entry) => {
+                measured.insert(hash, entry);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "{}: skipping undecodable cached measurement for {hash} ({error})",
+                    at.display()
+                );
+            }
+        }
     }
     stored.measured = Arc::new(measured);
     Ok(stored)

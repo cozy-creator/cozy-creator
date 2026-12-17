@@ -380,7 +380,7 @@ fn resolve_store_checkpoint(
         return Ok((ck, root.id()));
     }
     let refs = store
-        .refs()
+        .refs_best_effort()
         .map_err(|e| format!("list store refs (or pass --header <sha256>): {e}"))?;
     let mut roots = Vec::new();
     for model in &refs {
