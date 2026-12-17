@@ -4,8 +4,6 @@
 //! Mirrors `packages/flux-2/flux_2/__init__.py` (`_said`, `SIZES`, `MAX_PICTURES`, `UPSCALE_PROMPT`)
 //! and `packages/flux-2/flux_2/model.py` (`prepare_references`, BFL `default_prep`).
 
-use serde::{Deserialize, Serialize};
-
 use crate::{FLUX2_PATCH_PX, Flux2Error, Result};
 
 /// Maximum number of reference images accepted by FLUX.2 (`packages/flux-2/flux_2/__init__.py::MAX_PICTURES`).
@@ -35,59 +33,6 @@ pub const MULTI_REFERENCE_PIXELS: u64 = 1024 * 1024;
 /// Canonical prompt used by the FLUX.2 `upscale` tool (`packages/flux-2/flux_2/__init__.py::UPSCALE_PROMPT`).
 pub const UPSCALE_PROMPT: &str = "Upscale image 1 to a higher resolution. Keep the picture exactly as it is: \
 the same composition, framing, colours, lighting and every detail; only make it sharper and more finely detailed.";
-
-/// Result of rewriting `<key>` mentions in a FLUX.2 prompt to 1-based `image N` labels.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MentionRewriteResult {
-    /// Rewritten prompt text with kept `<key>` occurrences replaced by `image 1`, `image 2`, ...
-    pub prompt: String,
-    /// Ordered keys kept (at most [`MAX_REFERENCES`]).
-    pub kept_keys: Vec<String>,
-    /// Overflow keys beyond [`MAX_REFERENCES`], in original mention order.
-    pub dropped_keys: Vec<String>,
-    /// Human-readable adjustment warnings (non-empty when `reference_keys.len() > MAX_REFERENCES`).
-    pub warnings: Vec<String>,
-}
-
-/// Rewrite `<key>` mentions into FLUX.2's 1-based `image N` convention (matching Python `_said`),
-/// capping at [`MAX_REFERENCES`] (`10`) and emitting an adjustment warning on overflow.
-pub fn rewrite_prompt_mentions<S: AsRef<str>>(
-    prompt: &str,
-    reference_keys: &[S],
-) -> MentionRewriteResult {
-    let mut warnings = Vec::new();
-    let (kept_slice, dropped_slice) = if reference_keys.len() > MAX_REFERENCES {
-        let (kept, dropped) = reference_keys.split_at(MAX_REFERENCES);
-        let dropped_labels: Vec<String> = dropped
-            .iter()
-            .map(|k| format!("<{}>", k.as_ref()))
-            .collect();
-        warnings.push(format!(
-            "FLUX.2 takes {MAX_REFERENCES} pictures, so it goes without {}",
-            dropped_labels.join(", ")
-        ));
-        (kept, dropped)
-    } else {
-        (reference_keys, &reference_keys[0..0])
-    };
-
-    let kept_keys: Vec<String> = kept_slice.iter().map(|k| k.as_ref().to_owned()).collect();
-    let dropped_keys: Vec<String> = dropped_slice.iter().map(|k| k.as_ref().to_owned()).collect();
-
-    let mut said = prompt.to_owned();
-    for (idx, key) in kept_keys.iter().enumerate() {
-        let token = format!("<{key}>");
-        let label = format!("image {}", idx + 1);
-        said = said.replace(&token, &label);
-    }
-
-    MentionRewriteResult {
-        prompt: said,
-        kept_keys,
-        dropped_keys,
-        warnings,
-    }
-}
 
 pub use strassen_components::vae::autoencoder_kl::ReferencePrepPlan;
 
@@ -260,43 +205,6 @@ pub fn prepare_reference_rgb(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn mention_rewrite_handles_up_to_10_refs_and_warns_on_overflow() {
-        let keys: Vec<String> = (1..=3).map(|i| format!("pic{i}")).collect();
-        let res = rewrite_prompt_mentions(
-            "Put <pic1> next to <pic2> in the style of <pic3>, keep <pic1> smiling",
-            &keys,
-        );
-        assert_eq!(
-            res.prompt,
-            "Put image 1 next to image 2 in the style of image 3, keep image 1 smiling"
-        );
-        assert_eq!(res.kept_keys, keys);
-        assert!(res.dropped_keys.is_empty());
-        assert!(res.warnings.is_empty());
-
-        // Exactly 10 references -> no warning.
-        let ten_keys: Vec<String> = (1..=10).map(|i| format!("r{i}")).collect();
-        let ten_res = rewrite_prompt_mentions("Combine <r1> and <r10>", &ten_keys);
-        assert_eq!(ten_res.prompt, "Combine image 1 and image 10");
-        assert_eq!(ten_res.kept_keys.len(), MAX_REFERENCES);
-        assert!(ten_res.dropped_keys.is_empty());
-        assert!(ten_res.warnings.is_empty());
-
-        // 12 references -> capped at 10, dropped keys left unreplaced, explicit warning emitted.
-        let twelve_keys: Vec<String> = (1..=12).map(|i| format!("img{i}")).collect();
-        let over = rewrite_prompt_mentions(
-            "Use <img1>, <img10>, <img11>, and <img12>",
-            &twelve_keys,
-        );
-        assert_eq!(over.kept_keys.len(), 10);
-        assert_eq!(over.dropped_keys, vec!["img11", "img12"]);
-        assert_eq!(over.prompt, "Use image 1, image 10, <img11>, and <img12>");
-        assert_eq!(over.warnings.len(), 1);
-        assert!(over.warnings[0].contains("FLUX.2 takes 10 pictures"));
-        assert!(over.warnings[0].contains("<img11>, <img12>"));
-    }
 
     #[test]
     fn prepare_reference_size_enforces_8_to_1_min64_area_caps_and_16px_grid() {

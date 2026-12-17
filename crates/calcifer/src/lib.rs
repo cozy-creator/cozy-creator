@@ -2769,14 +2769,14 @@ impl Calcifer {
                         ));
                     }
                     let key = machines::signer(&row.key).map_err(|e| e.into_message())?;
-                    let kem = self
+                    let scratch_secret = self
                         .machines()
-                        .and_then(|m| crate::machine_client::load_device_kem(m.hubs.home()));
+                        .and_then(|m| crate::machine_client::load_scratch_secret(m.hubs.home()));
                     let link = Link::new(
                         endpoint,
                         key,
                         row.kind == ::api::calcifer::MachineKind::Rental,
-                        kem,
+                        scratch_secret,
                     )
                     .map_err(|e| e.to_string())?;
                     entry.link = Some((endpoint.clone(), link.clone()));
@@ -3147,7 +3147,7 @@ impl Calcifer {
                     true => vec![],
                 };
                 self.known_warm(&row, machine, link).await?;
-                Ok::<_, Stop>((self.sent_spec(&row, own_face_crops).await?, carried))
+                Ok::<_, Stop>((self.sent_spec(&row, machine, own_face_crops).await?, carried))
             };
             let spec = match spec.await {
                 Ok((spec, more)) => {
@@ -3688,8 +3688,33 @@ impl Calcifer {
                 .machines()
                 .and_then(|machines| machines.live_frame(machine))
                 .is_some_and(|frame| frame.node.has_capability(v1::node_cap::CARRIED_OBJECTS));
+        let legacy_card = self.legacy_card_override(run, machine).await;
+        let mut override_paths: HashMap<Digest, PathBuf> = HashMap::new();
         for (digest, length) in run.inputs.iter().copied() {
             let room = room.saturating_sub(carried.iter().map(|object: &v1::CarriedObject| object.data.len() as u64).sum());
+            if let Some((orig_digest, legacy_digest, ref legacy_bytes)) = legacy_card
+                && digest == orig_digest
+            {
+                let legacy_len = legacy_bytes.len() as u64;
+                if carries && legacy_len > 0 && legacy_len <= CARRIED_EACH.min(room) {
+                    carried.push(v1::CarriedObject {
+                        digest: legacy_digest.to_string(),
+                        data: legacy_bytes.clone(),
+                    });
+                } else {
+                    let held_digest = crate::runs::files::hold(legacy_bytes)
+                        .map_err(|e| Stop::Broken("legacy_card_hold".into(), e.to_string()))?;
+                    let held_path = crate::runs::files::held(&held_digest).ok_or_else(|| {
+                        Stop::Broken(
+                            "legacy_card_missing".into(),
+                            "legacy projected install card disappeared from held store".into(),
+                        )
+                    })?;
+                    override_paths.insert(held_digest, held_path);
+                    inputs.push((held_digest, legacy_len));
+                }
+                continue;
+            }
             let read = match carries && length > 0 && length <= CARRIED_EACH.min(room) {
                 true => tokio::fs::read(input_root.join(hex::encode(digest.bytes()))).await.ok().filter(|data| data.len() as u64 == length),
                 false => None,
@@ -3731,7 +3756,11 @@ impl Calcifer {
                     Some(field) => field.to_string(),
                     None => format!("sha256:{}", &hex[..12]),
                 };
-                Lacking { digest: *digest, length: *length, path: input_root.join(&hex), name, held }
+                let path = override_paths
+                    .get(digest)
+                    .cloned()
+                    .unwrap_or_else(|| input_root.join(&hex));
+                Lacking { digest: *digest, length: *length, path, name, held }
             })
             .collect();
         let transfer = source.then(|| {
@@ -4044,14 +4073,51 @@ impl Calcifer {
         Ok(())
     }
 
+    /// When delivering to a pre-`xs-247` Engine pod that does not advertise `node_cap::PACKAGE_V1`,
+    /// project a staged `cozy.package/1` install card into `cozy.package.interface/1` so rolling
+    /// deploys never fail on older pods with `entrypoint_absent`.
+    async fn legacy_card_override(
+        &self,
+        run: &RunRow,
+        machine: &str,
+    ) -> Option<(Digest, Digest, Vec<u8>)> {
+        let supports_v1 = self
+            .machines()
+            .and_then(|machines| machines.live_frame(machine))
+            .is_some_and(|frame| frame.node.has_capability(v1::node_cap::PACKAGE_V1));
+        if supports_v1 {
+            return None;
+        }
+        let Some(v1::Source::Release(release)) = &run.spec.source else {
+            return None;
+        };
+        if release.card.is_empty() {
+            return None;
+        }
+        let orig_digest: Digest = release.card.parse().ok()?;
+        let input_root = self.run_input_root(run).ok()?;
+        let card_bytes = tokio::fs::read(input_root.join(hex::encode(orig_digest.bytes())))
+            .await
+            .ok()?;
+        let (legacy_digest, legacy_bytes) =
+            project_card_for_pod(supports_v1, &release.package, &card_bytes)?;
+        Some((orig_digest, legacy_digest, legacy_bytes))
+    }
+
     /// The spec as the machine is sent it, under the machine's send lock: a warm set merged into
     /// what the machine reported after the runs sent before it, then the access minted for it.
     async fn sent_spec(
         &self,
         run: &RunRow,
+        machine: &str,
         face_crops: Option<&[face_workflow::ExtractedFaceArtifact]>,
     ) -> Result<v1::RunSpec, Stop> {
         let mut spec = run.spec.clone();
+        if let Some((_, legacy_digest, _)) = self.legacy_card_override(run, machine).await
+            && let Some(v1::Source::Release(release)) = &mut spec.source
+        {
+            release.card = legacy_digest.to_string();
+        }
         if !face_workflow::is_face_identity_run(run) {
             face_workflow::strip_face_identity_from_spec(&mut spec);
             if let Some(crops) = face_crops {
@@ -4452,4 +4518,46 @@ mod tests {
         let at_floor = v1::Operation { kind: "download".into(), bytes_per_s: 64_000.0, ..Default::default() };
         assert!(download_moving(&at_floor));
     }
+
+    #[test]
+    fn pod_capability_gates_legacy_card_projection() {
+        let flux = ::api::builtins::find("_/flux-2").expect("flux-2 builtin");
+        let card_bytes = serde_json::to_vec(&serde_json::json!({
+            "interface": flux.interface_value(),
+            "digest": ""
+        }))
+        .unwrap();
+
+        // Modern pod advertising PACKAGE_V1 receives native cozy.package/1 untouched.
+        assert!(
+            project_card_for_pod(true, "_/flux-2", &card_bytes).is_none(),
+            "PACKAGE_V1 pod must receive native cozy.package/1 card"
+        );
+
+        // Pre-xs-247 pod lacking PACKAGE_V1 receives legacy cozy.package.interface/1 projection.
+        let (legacy_digest, legacy_bytes) = project_card_for_pod(false, "_/flux-2", &card_bytes)
+            .expect("pre-xs-247 pod must receive legacy projection");
+        assert_eq!(legacy_digest, Digest::of(&legacy_bytes));
+        assert_ne!(legacy_digest, Digest::of(&card_bytes));
+        let doc: serde_json::Value = serde_json::from_slice(&legacy_bytes).unwrap();
+        assert_eq!(doc["interface"]["format"], ::api::package_manifest::LEGACY_INTERFACE_FORMAT);
+        assert!(doc["interface"]["entrypoints"].is_array());
+        assert_eq!(doc["interface"]["application"], flux.application);
+    }
+}
+
+/// Pure pod-capability projection helper used at run delivery (`P0-4`): returns `Some((digest, bytes))`
+/// with a `cozy.package.interface/1` card when targeting a pod that lacks `node_cap::PACKAGE_V1`.
+fn project_card_for_pod(
+    supports_package_v1: bool,
+    package: &str,
+    card_bytes: &[u8],
+) -> Option<(Digest, Vec<u8>)> {
+    if supports_package_v1 {
+        return None;
+    }
+    let fallback_app = ::api::builtins::find(package).map(|b| b.application);
+    let legacy_bytes = ::api::package_manifest::project_legacy_card_bytes(card_bytes, fallback_app)?;
+    let legacy_digest = Digest::of(&legacy_bytes);
+    Some((legacy_digest, legacy_bytes))
 }

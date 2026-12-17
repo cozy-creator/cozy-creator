@@ -5309,9 +5309,12 @@ impl Pool {
     /// loads only inside its root's lane: once bound, until released.
     pub(crate) fn prefetch(self: &Arc<Self>, engine: &Arc<Engine>, held: HeldGeneration, plan: Plan, (root, family): (u64, Option<String>), owner: String, fetch: Arc<crate::access::Fetch>) {
         let (pool, engine) = (self.clone(), engine.clone());
+        let active_scope = crate::sealed_vault::current_scope();
         let started = std::thread::Builder::new()
             .name("executor-prefetch".into())
             .spawn(move || {
+                let scope_for_watch = active_scope.clone();
+                crate::sealed_vault::within_optional_scope(active_scope, move || {
                 let active = || pool.allocations.registered(root) && engine.get(&owner).is_ok_and(|record| {
                     record.state == State::Running && record.cancel_actor.is_none()
                 });
@@ -5346,19 +5349,22 @@ impl Pool {
                 let stop = engine.stoppable(&format!("prefetch:{owner}:{key}"));
                 let done = std::sync::atomic::AtomicBool::new(false);
                 let _ = std::thread::scope(|scope| {
-                    scope.spawn(|| loop {
-                        let epoch = engine.activity_epoch();
-                        if done.load(std::sync::atomic::Ordering::Acquire) { return; }
-                        if !active() || pool.allocations.bound(root).is_some_and(|lane| lane.is_none()) {
-                            pool.notes.note(serde_json::json!({"event": "prefetch_halted", "plan": key, "owner": owner}));
-                            return stop.halt();
-                        }
-                        engine.wait_activity(epoch, None);
+                    scope.spawn(|| {
+                        crate::sealed_vault::within_optional_scope(scope_for_watch, || loop {
+                            let epoch = engine.activity_epoch();
+                            if done.load(std::sync::atomic::Ordering::Acquire) { return; }
+                            if !active() || pool.allocations.bound(root).is_some_and(|lane| lane.is_none()) {
+                                pool.notes.note(serde_json::json!({"event": "prefetch_halted", "plan": key, "owner": owner}));
+                                return stop.halt();
+                            }
+                            engine.wait_activity(epoch, None);
+                        });
                     });
                     let result = pool.prewarm(&engine, &held, plan, start, Some(fetch), Some(&stop));
                     done.store(true, std::sync::atomic::Ordering::Release);
                     engine.notify_activity();
                     result
+                });
                 });
             });
         if let Err(error) = started {

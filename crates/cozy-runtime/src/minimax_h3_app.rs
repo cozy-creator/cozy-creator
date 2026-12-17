@@ -5390,29 +5390,6 @@ pub fn is_minimax_h3_upscale_entrypoint(entrypoint: &str) -> bool {
     )
 }
 
-/// Strip mention angle-brackets (`<Ada>` -> `Ada`) matching `packages/minimax-h3/h3.py::_names`.
-pub fn strip_h3_mention_brackets(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'<'
-            && let Some(rel_end) = text[i + 1..].find('>')
-        {
-            let inner = &text[i + 1..i + 1 + rel_end];
-            if !inner.contains('<') && !inner.is_empty() {
-                out.push_str(inner);
-                i += rel_end + 2;
-                continue;
-            }
-        }
-        let ch = text[i..].chars().next().expect("valid utf8 boundary");
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out.trim().to_owned()
-}
-
 /// Snap a requested Regenerate-2K strength onto the nearest served start sigma in
 /// [`H3_REGENERATE_STARTS`] (`[0.7, 0.8, 0.909375]`), returning `(snapped, optional_warning)`
 /// matching `packages/minimax-h3/h3.py::upscale`.
@@ -5517,11 +5494,11 @@ impl MinimaxH3UpscaleRequest {
         let raw_prompt = crate::media_io::extract_prompt_and_references(obj, staged_inputs)?.text;
 
         let mut warnings = Vec::new();
-        let mut prompt = strip_h3_mention_brackets(&raw_prompt);
+        let mut prompt = raw_prompt.trim().to_owned();
         if prompt.is_empty()
             && let Some(ref desc) = shot_description
         {
-            prompt = strip_h3_mention_brackets(desc);
+            prompt = desc.trim().to_owned();
         }
         if prompt.is_empty() && latents.is_none() {
             warnings.push(
@@ -5881,7 +5858,7 @@ fn load_upscale_input_latents(
         .get("__metadata__")
         .and_then(|m| m.get("text"))
         .and_then(Value::as_str)
-        .map(strip_h3_mention_brackets)
+        .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
     let entry = hdr

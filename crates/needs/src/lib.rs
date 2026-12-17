@@ -54,12 +54,24 @@ pub struct Answers {
 /// Each rule of an interface's entrypoint: a model slot's by its parameter, a called function's by its name.
 pub fn rules(entry: &Value) -> Vec<(String, String)> {
     let slots = api::interface::models(entry).iter().filter_map(|slot| {
-        let parameter = api::interface::slot_path(slot)?.rsplit_once(".models.")?.1;
+        let parameter = api::interface::slot_param(slot)?;
         Some((parameter.to_owned(), slot["needs"].as_str()?.to_owned()))
     });
     let calls = (entry["calls"].as_array().into_iter().flatten())
         .filter_map(|call| Some((call["function"].as_str()?.to_owned(), call["needs"].as_str()?.to_owned())));
     slots.chain(calls).collect()
+}
+
+/// Deserialize a function's request schema from either `entry["request"]` or `cozy.package/1`'s `entry["fields"]`.
+fn request_struct_of(entry: &Value) -> Result<Struct, String> {
+    if let Some(req) = entry.get("request").filter(|v| !v.is_null()) {
+        Struct::deserialize(req).map_err(|error| format!("its request can't be read: {error}"))
+    } else if let Some(fields) = entry.get("fields").filter(|v| v.is_array()) {
+        let wrapped = serde_json::json!({ "fields": fields });
+        Struct::deserialize(&wrapped).map_err(|error| format!("its fields can't be read: {error}"))
+    } else {
+        Ok(Struct::default())
+    }
 }
 
 /// One rule or estimate fault found when admitting a package manifest (cl-1364).
@@ -103,8 +115,7 @@ impl Admitted {
             let Some(function) = api::interface::name(entry) else { continue };
             let raw_rules = rules(entry);
             let has_estimate = entry.get("estimate").is_some();
-            let request = Struct::deserialize(&entry["request"])
-                .map_err(|error| format!("its request can't be read: {error}"));
+            let request = request_struct_of(entry);
             let mut compiled_rules = Vec::with_capacity(raw_rules.len());
             let admitted_estimate = match &request {
                 Ok(schema) => {
@@ -119,6 +130,16 @@ impl Admitted {
                                 });
                                 compiled_rules.push((slot, Err(reason)));
                             }
+                        }
+                    }
+                    // Also validate every prompt field's `labels[].when` rules at admission (xs-253).
+                    for (field_name, rule_idx, when_expr) in prompt_label_when_rules(schema) {
+                        if let Err(reason) = check_label_when(&when_expr, schema) {
+                            faults.push(RuleFault {
+                                function: function.to_owned(),
+                                slot: format!("{field_name}.labels[{rule_idx}].when"),
+                                reason,
+                            });
                         }
                     }
                     if has_estimate {
@@ -254,10 +275,9 @@ pub fn answers(entry: &Value, sent: &Value) -> Answers {
     if rules.is_empty() {
         return answers;
     }
-    let schema = match Struct::deserialize(&entry["request"]) {
+    let schema = match request_struct_of(entry) {
         Ok(schema) => schema,
-        Err(error) => {
-            let why = format!("its request can't be read: {error}");
+        Err(why) => {
             answers.unanswered = rules.into_iter().map(|(name, _)| (name, why.clone())).collect();
             return answers;
         }
@@ -583,16 +603,94 @@ pub fn faults(document: &Value) -> Vec<String> {
             continue;
         }
         let function = api::interface::name(entry).unwrap_or_default();
-        let request = match Struct::deserialize(&entry["request"]) {
+        let request = match request_struct_of(entry) {
             Ok(request) => request,
             Err(error) => {
-                faults.push(format!("{function}: its request can't be read, so its rules can't either: {error}"));
+                faults.push(format!("{function}: {error}"));
                 continue;
             }
         };
         for (name, rule) in rules {
             if let Err(why) = check(&rule, &request) {
                 faults.push(format!("{function}: the rule for {name}, `{rule}`: {why}"));
+            }
+        }
+    }
+    faults
+}
+
+/// Collect `(field_name, label_index, when_expr)` for every prompt field label rule carrying `when`.
+fn prompt_label_when_rules(schema: &Struct) -> Vec<(String, usize, String)> {
+    let mut out = Vec::new();
+    for field in &schema.fields {
+        if let Type::Prompt(spec) = field.ty.plain() {
+            for (idx, rule) in spec.labels.iter().enumerate() {
+                if let Some(when) = rule.when.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    out.push((field.name.clone(), idx, when.to_owned()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Validate a single prompt-label `when` CEL rule against `request` (declared fields), `references`, and `ref`.
+pub fn check_label_when(rule: &str, request: &Struct) -> Result<(), String> {
+    let program = compiled(rule)?;
+    match (Checker { request: &request.fields, mode: Mode::LabelWhen }).of(program.expr(), &[], 0)? {
+        Kind::Bool | Kind::Any => Ok(()),
+        other => Err(format!("it gives {}, not true or false", other.said())),
+    }
+}
+
+/// Evaluate a prompt-label `when` CEL rule safely under `MAX_STEPS` / `MAX_ALLOC_BYTES` (`xs-253`).
+pub fn eval_label_when(
+    rule: &str,
+    request_schema: &Struct,
+    sent: &Value,
+    references: &[Value],
+    current_ref: &Value,
+) -> Result<bool, String> {
+    let program = compiled(rule)?;
+    match (Checker { request: &request_schema.fields, mode: Mode::LabelWhen }).of(program.expr(), &[], 0)? {
+        Kind::Bool | Kind::Any => {}
+        other => return Err(format!("it gives {}, not true or false", other.said())),
+    }
+    let req = fill_request(request_schema, sent);
+    let mut context = Context::default();
+    context.add_var(REQUEST, value(&req));
+    context.add_var("references", value(&Value::Array(references.to_vec())));
+    context.add_var("ref", value(current_ref));
+    eval_bool_program(&program, &context)
+}
+
+/// Each prompt-label `when` rule or placeholder fault in `document`, in words (`xs-253`).
+pub fn label_when_faults(document: &Value) -> Vec<String> {
+    let mut faults = Vec::new();
+    for entry in api::interface::entrypoints(document) {
+        let function = api::interface::name(entry).unwrap_or_default();
+        let request = match request_struct_of(entry) {
+            Ok(request) => request,
+            Err(error) => {
+                faults.push(format!("{function}: {error}"));
+                continue;
+            }
+        };
+        for field in &request.fields {
+            if let Type::Prompt(spec) = field.ty.plain() {
+                if let Err(why) = spec.validate() {
+                    faults.push(format!("{function}.{}: {why}", field.name));
+                }
+                for (idx, rule) in spec.labels.iter().enumerate() {
+                    if let Some(when) = rule.when.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        if let Err(why) = check_label_when(when, &request) {
+                            faults.push(format!(
+                                "{function}.{}.labels[{idx}].when (`{when}`): {why}",
+                                field.name
+                            ));
+                        }
+                    }
+                }
             }
         }
     }
@@ -606,10 +704,10 @@ pub fn estimate_faults(document: &Value) -> Vec<String> {
     for entry in api::interface::entrypoints(document).filter(|entry| entry.get("estimate").is_some()) {
         let function = api::interface::name(entry).unwrap_or_default();
         let declared = Declared::of(entry);
-        let request = match Struct::deserialize(&entry["request"]) {
+        let request = match request_struct_of(entry) {
             Ok(request) => request,
             Err(error) => {
-                faults.push(format!("{function}: its request can't be read, so its estimate can't either: {error}"));
+                faults.push(format!("{function}: {error}"));
                 continue;
             }
         };
@@ -815,6 +913,8 @@ enum Kind<'a> {
     Machine,
     /// A benchmark row (`measured`).
     Row,
+    /// A prompt reference entry (`n`, `i`, `role`, `kind`, `name`, `description`).
+    Ref,
     /// The schema doesn't say: its evaluation answers.
     Any,
 }
@@ -836,6 +936,7 @@ impl Kind<'_> {
             Kind::Size(_) => "the size variables",
             Kind::Machine => "the machine",
             Kind::Row => "a benchmark row",
+            Kind::Ref => "a reference",
             Kind::Any => "a value",
         }
     }
@@ -919,6 +1020,11 @@ fn member<'a>(held: &Kind<'a>, field: &str) -> Result<Kind<'a>, String> {
             _ if estimate::ROW.contains(&field) => Ok(Kind::Float),
             _ => Err(absent(estimate::ROW.to_vec())),
         },
+        Kind::Ref => match field {
+            "n" | "i" => Ok(Kind::Int),
+            "role" | "kind" | "type" | "name" | "key" | "description" => Ok(Kind::Text),
+            _ => Err(absent(vec!["n", "i", "role", "kind", "name", "description"])),
+        },
         Kind::Map(item) => Ok((**item).clone()),
         Kind::Any => Ok(Kind::Any),
         other => Err(format!("it is {}, which has no fields", other.said())),
@@ -938,6 +1044,7 @@ struct Checker<'a> {
 #[derive(Clone, Copy)]
 enum Mode<'a> {
     Rule,
+    LabelWhen,
     Size,
     Output(&'a [String]),
 }
@@ -970,6 +1077,9 @@ impl<'a> Checker<'a> {
                     (Mode::Output(_), _) => Err(format!("`{name}` isn't known: an estimate reads `{REQUEST}`, `size` and `machine`")),
                     (Mode::Size, _) => Err(format!("`{name}` isn't known: a size variable reads `{REQUEST}` alone")),
                     (Mode::Rule, _) => Err(format!("`{name}` isn't known: a rule reads `{REQUEST}` alone")),
+                    (Mode::LabelWhen, "references") => Ok(Kind::List(Box::new(Kind::Ref))),
+                    (Mode::LabelWhen, "ref") => Ok(Kind::Ref),
+                    (Mode::LabelWhen, _) => Err(format!("`{name}` isn't known: a label `when` rule reads `{REQUEST}`, `references` and `ref`")),
                 },
             },
             Expr::Select { operand, field, test } => {
@@ -1640,6 +1750,11 @@ mod tests {
     fn all_builtin_interfaces_pass_needs_and_estimate_static_checks() {
         for builtin in api::builtins::all() {
             let doc = builtin.interface_value();
+            let manifest = api::package_manifest::PackageManifest::from_value(&doc)
+                .unwrap_or_else(|e| panic!("builtin `{}` failed PackageManifest parse: {e}", builtin.package));
+            manifest
+                .validate_static()
+                .unwrap_or_else(|errs| panic!("builtin `{}` failed static manifest validation: {errs:?}", builtin.package));
             let rule_faults = faults(&doc);
             assert!(
                 rule_faults.is_empty(),
@@ -1650,6 +1765,12 @@ mod tests {
             assert!(
                 est_faults.is_empty(),
                 "builtin `{}` failed static `estimate` check: {est_faults:?}",
+                builtin.package
+            );
+            let when_faults = label_when_faults(&doc);
+            assert!(
+                when_faults.is_empty(),
+                "builtin `{}` failed static prompt label `when` check: {when_faults:?}",
                 builtin.package
             );
         }

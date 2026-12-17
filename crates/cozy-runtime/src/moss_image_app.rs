@@ -17,7 +17,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-pub use moss_image::rewrite_moss_prompt_mentions;
 use moss_image::{
     LayoutRegion, MOSS_DEFAULT_GUIDANCE, MOSS_DEFAULT_STEPS, MOSS_EDIT_DEFAULT_GUIDANCE,
     MOSS_EDIT_DEFAULT_STEPS, MOSS_MAX_REFERENCES, MossImagePipeline, compile_layout_prompt,
@@ -847,17 +846,11 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
         params.guidance_scale
     };
 
-    // 2. Rewrite `<key>` mention tags in edit mode (and ignore layout `regions`), substitute
-    //    `MOSS_UPSCALE_PROMPT` when `upscale` has an empty prompt, or compile structured layout
-    //    JSON in text-to-image mode.
+    // 2. Substitute `MOSS_UPSCALE_PROMPT` when `upscale` has an empty prompt; in edit mode
+    //    mentions are already rendered by Calcifer's binder (`xs-253`), while T2I compiles layout JSON.
     let base_prompt = resolve_moss_effective_prompt(&params.prompt, extras);
     let compiled_prompt = if is_edit {
-        let ref_keys: Vec<String> = extras
-            .references
-            .iter()
-            .map(|(k, _)| k.clone())
-            .collect();
-        rewrite_moss_prompt_mentions(&base_prompt, &ref_keys)
+        base_prompt
     } else {
         compile_layout_prompt(
             &base_prompt,
@@ -1514,11 +1507,6 @@ mod tests {
             MossImageRequestExtras::resolve_edit_dimensions(1920, 1080, Some(1.0)).unwrap(),
             (1360, 768)
         );
-        let keys: Vec<String> = extras.references.iter().map(|(k, _)| k.clone()).collect();
-        assert_eq!(
-            rewrite_moss_prompt_mentions("Put <cat.1> on <sofa.2>", &keys),
-            "Put image 1 on image 2"
-        );
 
         // Exceeding MOSS_MAX_REFERENCES (4) is rejected loudly.
         let five_refs = json!({
@@ -1653,14 +1641,6 @@ mod tests {
         assert_eq!(extras.references.len(), 2);
         assert_eq!(extras.resolved_default_steps(), 30);
         assert_eq!(extras.resolved_default_guidance(), 4.0);
-        let keys: Vec<String> = extras.references.iter().map(|(k, _)| k.clone()).collect();
-        assert_eq!(
-            rewrite_moss_prompt_mentions(
-                "<img_7312>  <img_7311> create a character sheet",
-                &keys
-            ),
-            "image 1  image 2 create a character sheet"
-        );
     }
 
     #[test]

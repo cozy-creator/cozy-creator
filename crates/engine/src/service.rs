@@ -157,10 +157,10 @@ impl Service {
         let mut seen = HashSet::new();
         let mut startup_gpu_births = vec![];
         let started_ticks = Birth::own()?.start_ticks;
-        let rental_locked_at_boot = engine
-            .sealed_vault()
-            .is_some_and(|v| v.is_rental_locked());
-        if !rental_locked_at_boot {
+        // Sealed-vault workers boot with zero keys in RAM (all scopes start locked), so there is
+        // no unlocked journal at boot to scan prior GPU births.
+        let skip_startup_journal = engine.sealed_vault().is_some();
+        if !skip_startup_journal {
             loop {
                 let page = engine.gpu_births_after(cursor, 256)?;
                 if page.is_empty() {
@@ -213,7 +213,7 @@ impl Service {
             reclaim_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             reclaim_thread: Mutex::new(None),
         });
-        if !rental_locked_at_boot {
+        if !skip_startup_journal {
             service.engine.reconcile()?;
             // Its first sweep is the reclaim thread's (`reclaim_loop`): a long one never delays serving.
             // Keep queued runs' generations alive, including a prior boot's.
@@ -437,7 +437,7 @@ impl Service {
             }
             if let Some(vault) = self.engine.sealed_vault() {
                 for scope_id in vault.unlocked_scopes() {
-                    crate::sealed_vault::within_scope(Some(scope_id), || {
+                    crate::sealed_vault::within_scope(scope_id, || {
                         if let Err(error) = self.engine.reconcile() {
                             tracing::warn!("executor birth observation: {error}");
                         }
@@ -561,7 +561,7 @@ impl Service {
         if let Some(gpu) = self.gpu() {
             gpu.drop_members(actor, &generations.difference(&kept).cloned().collect());
         }
-        let bound = self.engine.read_journal(|j| j.bound_generations())?;
+        let bound = self.engine.bound_generations()?;
         let (mut reclaimed, mut retained) = (0u64, vec![]);
         for generation in generations.iter().filter(|g| !bound.contains(*g)) {
             if let Some(gpu) = self.gpu() {
@@ -853,6 +853,17 @@ impl Service {
     /// call takes CPU room; one waiting on its own call takes none. Each root left queued shows
     /// its place in line and what it waits for, which this machine's log says as it changes.
     fn dispatch_ready(&self) -> io::Result<()> {
+        if crate::sealed_vault::current_scope().is_none() {
+            if let Some(vault) = self.engine.sealed_vault() {
+                for scope_id in vault.unlocked_scopes() {
+                    crate::sealed_vault::within_scope(scope_id, || self.dispatch_ready_scoped())?;
+                }
+                return Ok(());
+            }
+        }
+        self.dispatch_ready_scoped()
+    }
+    fn dispatch_ready_scoped(&self) -> io::Result<()> {
         let stopped = self.stopped.lock().unwrap();
         if *stopped {
             return Ok(());

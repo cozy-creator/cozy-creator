@@ -632,7 +632,7 @@ impl Engine {
     /// At start: every project journaled here none of whose folders holds it any more is forgotten (cl-1031), as Calcifer
     /// asks when it finds a folder gone and this machine wasn't running to hear it.
     pub(crate) fn forget_gone_projects(&self) {
-        if self.sealed_vault.as_ref().is_some_and(|v| v.is_rental_locked()) {
+        if self.sealed_vault.is_some() {
             return;
         }
         let projects = match self.read_journal(|j| j.project_roots()) {
@@ -760,6 +760,19 @@ impl Engine {
         self.read_journal(|j| j.installation_for_generation(actor, generation))
     }
     pub(crate) fn bound_generations(&self) -> io::Result<std::collections::HashSet<String>> {
+        if crate::sealed_vault::current_scope().is_none() {
+            if let Some(vault) = &self.sealed_vault {
+                let mut out = std::collections::HashSet::new();
+                for scope_id in vault.unlocked_scopes() {
+                    if let Ok(gens) = crate::sealed_vault::within_scope(scope_id, || {
+                        self.read_journal(|j| j.bound_generations())
+                    }) {
+                        out.extend(gens);
+                    }
+                }
+                return Ok(out);
+            }
+        }
         self.read_journal(|j| j.bound_generations())
     }
     pub(crate) fn installations(&self, actor: &str) -> io::Result<Vec<crate::journal::Installation>> {
@@ -1115,6 +1128,21 @@ impl Engine {
     }
     /// See `Journal::jobs`.
     pub(crate) fn jobs(&self, since: i64) -> io::Result<(bool, i64)> {
+        if crate::sealed_vault::current_scope().is_none() {
+            if let Some(vault) = &self.sealed_vault {
+                let mut working = false;
+                let mut ended = since;
+                for scope_id in vault.unlocked_scopes() {
+                    if let Ok((w, e)) = crate::sealed_vault::within_scope(scope_id, || {
+                        self.read_journal(|j| j.jobs(since))
+                    }) {
+                        working |= w;
+                        ended = ended.max(e);
+                    }
+                }
+                return Ok((working, ended));
+            }
+        }
         self.read_journal(|j| j.jobs(since))
     }
     /// Whether this machine run supervises `id`.
@@ -1139,6 +1167,20 @@ impl Engine {
         after: u64,
         limit: usize,
     ) -> io::Result<Vec<(u64, Birth)>> {
+        if crate::sealed_vault::current_scope().is_none() {
+            if let Some(vault) = &self.sealed_vault {
+                let mut out = Vec::new();
+                for scope_id in vault.unlocked_scopes() {
+                    if let Ok(page) = crate::sealed_vault::within_scope(scope_id, || {
+                        self.read_journal(|j| j.gpu_births_after(after, limit))
+                    }) {
+                        out.extend(page);
+                    }
+                }
+                out.truncate(limit);
+                return Ok(out);
+            }
+        }
         self.read_journal(|j| j.gpu_births_after(after, limit))
     }
     /// See `Journal::run_times`.
@@ -1158,6 +1200,20 @@ impl Engine {
         self.select(|journal| journal.nonterminal(limit))
     }
     pub(crate) fn active(&self, limit: usize) -> io::Result<Vec<Execution>> {
+        if crate::sealed_vault::current_scope().is_none() {
+            if let Some(vault) = &self.sealed_vault {
+                let mut out = Vec::new();
+                for scope_id in vault.unlocked_scopes() {
+                    if let Ok(records) = crate::sealed_vault::within_scope(scope_id, || {
+                        self.select(|journal| journal.active(limit))
+                    }) {
+                        out.extend(records);
+                    }
+                }
+                out.truncate(limit);
+                return Ok(out);
+            }
+        }
         self.select(|journal| journal.active(limit))
     }
     fn select(
@@ -3017,6 +3073,13 @@ mod tests {
         let objects = Arc::new(crate::objects::Objects::new(engine.clone()));
         let actor = "actor-lease-a";
         let other_actor = "actor-lease-b";
+        let scope_id = "scratch:0123456789abcdef0123456789abcdef";
+        engine
+            .sealed_vault()
+            .unwrap()
+            .unlock_scope(scope_id, [0x42u8; 32], actor)
+            .unwrap();
+        crate::sealed_vault::within_scope(scope_id.to_owned(), || {
         let payload = b"REMOTE_ARTIFACT_LEASE_PAYLOAD_ZERO_TRACE";
         let hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(payload));
         let digest = format!("sha256:{hex}");
@@ -3076,6 +3139,7 @@ mod tests {
             "artifact must be unlinked once zero active leases remain"
         );
         assert!(!engine.active_scope().unwrap().has_sealed(&hex));
+        });
     }
 
     #[test]
@@ -3099,6 +3163,19 @@ mod tests {
 
         let actor_a = "actor-multi-a";
         let actor_b = "actor-multi-b";
+        let scope_id = "scratch:fedcba9876543210fedcba9876543210";
+        let scope_key = [0x55u8; 32];
+        engine
+            .sealed_vault()
+            .unwrap()
+            .unlock_scope(scope_id, scope_key, actor_a)
+            .unwrap();
+        engine
+            .sealed_vault()
+            .unwrap()
+            .unlock_scope(scope_id, scope_key, actor_b)
+            .unwrap();
+        crate::sealed_vault::within_scope(scope_id.to_owned(), || {
         let payload = b"SHARED_MULTI_ACTOR_ARTIFACT_PAYLOAD";
         let hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(payload));
         let digest = format!("sha256:{hex}");
@@ -3144,5 +3221,70 @@ mod tests {
         ));
         assert!(objects.stat(actor_b, &digest).unwrap().is_none());
         assert!(!engine.active_scope().unwrap().has_sealed(&hex));
+        });
+    }
+
+    #[test]
+    fn sealed_vault_background_queries_aggregate_unlocked_scopes_without_ambient_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let store_dir = dir.path().join("store");
+        std::fs::create_dir_all(&engine_dir).unwrap();
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let store = crate::storage::open(&store_dir).unwrap();
+        let engine = Engine::open_with_options(
+            &engine_dir,
+            store,
+            false,
+            api::config::EncryptObjects::Ephemeral,
+            false,
+        )
+        .unwrap();
+
+        // Clean boot with zero unlocked scopes: background queries must succeed cleanly.
+        assert_eq!(engine.jobs(1234).unwrap(), (false, 1234));
+        assert!(engine.bound_generations().unwrap().is_empty());
+        assert!(engine.active(16).unwrap().is_empty());
+        assert!(engine.gpu_births_after(0, 16).unwrap().is_empty());
+
+        // Unlock two independent scopes and bind an installation generation in each.
+        let vault = engine.sealed_vault().unwrap();
+        vault.unlock_scope("project:bg-a", [0x11; 32], "actor-a").unwrap();
+        vault.unlock_scope("project:bg-b", [0x22; 32], "actor-b").unwrap();
+
+        crate::sealed_vault::within_scope("project:bg-a".into(), || {
+            engine
+                .bind_installation(crate::journal::Installation {
+                    actor: "actor-a".into(),
+                    alias: "pkg-a".into(),
+                    package: "org/a".into(),
+                    release: "1.0.0".into(),
+                    generation: "gen-alpha".into(),
+                    interface: b"{}".to_vec(),
+                    hub: String::new(),
+                    manifest: String::new(),
+                })
+                .unwrap();
+        });
+        crate::sealed_vault::within_scope("project:bg-b".into(), || {
+            engine
+                .bind_installation(crate::journal::Installation {
+                    actor: "actor-b".into(),
+                    alias: "pkg-b".into(),
+                    package: "org/b".into(),
+                    release: "1.0.0".into(),
+                    generation: "gen-beta".into(),
+                    interface: b"{}".to_vec(),
+                    hub: String::new(),
+                    manifest: String::new(),
+                })
+                .unwrap();
+        });
+
+        let bound = engine.bound_generations().unwrap();
+        assert!(bound.contains("gen-alpha"));
+        assert!(bound.contains("gen-beta"));
+        assert_eq!(engine.jobs(500).unwrap(), (false, 500));
+        assert!(engine.active(16).unwrap().is_empty());
     }
 }

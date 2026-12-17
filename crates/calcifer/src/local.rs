@@ -330,7 +330,7 @@ impl Local {
                 "on a rental, its image starts the machine, and it isn't running now".into(),
             ));
         }
-        let actor_public_key = crate::machines::signer(&key)?.verifying_key().to_bytes();
+        let actor_public_key = crate::machines::signer(&key)?.verifying_key().actor_bytes();
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let (on_restart, on_idle_stop) = make_hooks(generation);
         let began = Instant::now();
