@@ -181,6 +181,72 @@ async fn resolve_workflow_machine(
     ))
 }
 
+// Only inputs explicitly staged by a client are transferred. A machine's existing
+// artifact references need no local copy and are passed through unchanged.
+fn bind_inputs(
+    inputs: &mut std::collections::BTreeMap<String, String>,
+) -> Result<Vec<api::ids::Digest>, Error> {
+    let mut staged = std::collections::BTreeSet::new();
+    for (name, value) in inputs {
+        let Some(raw) = value.strip_prefix(api::workflow::STAGED_INPUT_PREFIX) else {
+            continue;
+        };
+        let digest = raw.parse::<api::ids::Digest>().map_err(|why| {
+            Error::validation("workflow_input_invalid", format!("Input {name}: {why}"))
+        })?;
+        staged.insert(digest);
+        *value = format!("artifact:{digest}");
+    }
+    Ok(staged.into_iter().collect())
+}
+
+fn map_input_transfer_error(machine: &str, err: LinkError) -> Error {
+    match err {
+        LinkError::NotFound | LinkError::NoRun => Error::new(
+            Kind::Unavailable,
+            "workflow_input_transfer_unsupported",
+            format!("{machine} does not support object store transfers for workflow inputs"),
+        ),
+        other => map_link_error(machine, other),
+    }
+}
+
+async fn transfer_inputs(
+    calcifer: &crate::Calcifer,
+    machine: &str,
+    link: &Link,
+    inputs: &mut std::collections::BTreeMap<String, String>,
+) -> Result<(), Error> {
+    let digests = bind_inputs(inputs)?;
+    if digests.is_empty() {
+        return Ok(());
+    }
+    let held = link
+        .held_many(&digests)
+        .await
+        .map_err(|e| map_input_transfer_error(machine, e))?;
+    let missing = tokio::task::spawn_blocking(move || {
+        let mut missing = Vec::new();
+        for (digest, held) in digests.into_iter().zip(held) {
+            let path = crate::runs::files::held(&digest).ok_or_else(|| {
+                Error::validation("workflow_input_missing", format!("Re-upload workflow input {digest}"))
+            })?;
+            let length = std::fs::metadata(&path).map_err(|e| {
+                Error::validation("workflow_input_unreadable", format!("{digest}: {e}"))
+            })?.len();
+            if !crate::whole(&held, length) {
+                missing.push(crate::Lacking { digest, length, path, name: digest.to_string(), held });
+            }
+        }
+        Ok::<_, Error>(missing)
+    })
+    .await.map_err(|e| Error::internal("workflow_input_transfer", e.to_string()))??;
+    calcifer
+        .lacking_to(link, machine, missing, 0, crate::RUN, &|_| {})
+        .await
+        .map_err(|e| map_input_transfer_error(machine, e))
+}
+
 /// `POST /v1/workflows`: validate `.wasm` magic header and launch on the target machine.
 pub(crate) async fn create(
     State(api): State<Arc<Api>>,
@@ -203,6 +269,9 @@ pub(crate) async fn create(
 
     let requested_machine = req.machine.take();
     let (machine_name, link) = resolve_target_machine(&api, requested_machine.as_deref())
+        .await
+        .map_err(Refusal)?;
+    transfer_inputs(&api.calcifer, &machine_name, &link, &mut req.inputs)
         .await
         .map_err(Refusal)?;
     let mut state = link
@@ -548,6 +617,169 @@ pub(crate) async fn output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bind_only_staged_digests_once_before_admission() {
+        let digest = api::ids::Digest::of(b"input");
+        let mut inputs = std::collections::BTreeMap::from([
+            ("a".to_owned(), format!("staged:{digest}")),
+            ("b".to_owned(), format!("staged:{digest}")),
+            ("c".to_owned(), "run:child/outputs/image".into()),
+        ]);
+        assert_eq!(bind_inputs(&mut inputs).unwrap(), vec![digest]);
+        assert_eq!(inputs["a"], format!("artifact:{digest}"));
+        assert_eq!(inputs["b"], inputs["a"]);
+        assert_eq!(inputs["c"], "run:child/outputs/image");
+        assert!(bind_inputs(&mut inputs).unwrap().is_empty());
+        inputs.insert("d".to_owned(), "staged:./file.png".into());
+        assert!(bind_inputs(&mut inputs).is_err());
+    }
+
+    #[test]
+    fn input_transfer_not_found_maps_to_unsupported_instead_of_workflow_not_found() {
+        let err = map_input_transfer_error("gpu-1", LinkError::NotFound);
+        assert_eq!(err.kind, Kind::Unavailable);
+        assert_eq!(err.code, "workflow_input_transfer_unsupported");
+        assert!(
+            !err.message.contains("no workflow found"),
+            "unexpected misleading message: {}",
+            err.message
+        );
+    }
+
+    const TRANSFER_FIXTURE_ENV: &str = "COZY_WORKFLOW_INPUT_TRANSFER_FIXTURE";
+    const TRANSFER_FIXTURE_TEST: &str =
+        "workflows::tests::stage_and_transfer_workflow_inputs_fixture";
+
+    #[test]
+    fn stage_and_transfer_workflow_inputs_end_to_end() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TRANSFER_FIXTURE_TEST, "--nocapture"])
+            .env(TRANSFER_FIXTURE_ENV, root.path())
+            .env("TENSORFS_HOME", root.path().join("calcifer-tensorfs"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "workflow input transfer fixture failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn stage_and_transfer_workflow_inputs_fixture() {
+        let Some(root) = std::env::var_os(TRANSFER_FIXTURE_ENV) else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+
+        // 1. Stage a non-empty file and an empty file through Calcifer's `/v1/files/{digest}` handler.
+        let non_empty_bytes = b"workflow input payload bytes";
+        let non_empty_digest = api::ids::Digest::of(non_empty_bytes);
+        let empty_bytes: &[u8] = b"";
+        let empty_digest = api::ids::Digest::of(empty_bytes);
+        let passthrough_digest = api::ids::Digest::of(b"already-on-remote-machine");
+        let missing_digest = api::ids::Digest::of(b"never-uploaded-to-calcifer");
+
+        for (digest, bytes) in [
+            (non_empty_digest, non_empty_bytes.as_slice()),
+            (empty_digest, empty_bytes),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&bytes.len().to_string()).unwrap(),
+            );
+            let resp = crate::runs::files::put(
+                Path(digest.to_string()),
+                headers,
+                axum::body::Body::from(bytes.to_vec()),
+            )
+            .await
+            .expect("PUT /v1/files/{digest} stages file");
+            assert_eq!(resp.status(), StatusCode::CREATED);
+        }
+
+        // 2. Boot a real in-process Engine with a separate TensorFS object store.
+        let home = platform::paths::Home::under(&root.join("home"));
+        home.open().unwrap();
+        let machine_root = root.join("engine-root");
+        let engine_store_dir = root.join("engine-tensorfs");
+
+        let mut cfg = api::config::Config::default();
+        cfg.machine.root = Some(machine_root);
+        cfg.machine.store = Some(engine_store_dir.clone());
+        cfg.machine.visible_devices = Some(String::new());
+
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let machines = crate::machines::Machines::start(calcifer.clone(), home, &root, &cfg);
+        machines.local_up().await.unwrap();
+        let link = calcifer.link("local").unwrap().expect("in-process local link");
+
+        // 3. Transfer staged non-empty + empty files and pass through valid `artifact:` ref unchanged.
+        let mut inputs = std::collections::BTreeMap::from([
+            (
+                "hero".to_owned(),
+                format!("{}{}", api::workflow::STAGED_INPUT_PREFIX, non_empty_digest),
+            ),
+            (
+                "empty".to_owned(),
+                format!("{}{}", api::workflow::STAGED_INPUT_PREFIX, empty_digest),
+            ),
+            (
+                "remote".to_owned(),
+                format!("artifact:{passthrough_digest}"),
+            ),
+        ]);
+        transfer_inputs(&calcifer, "local", &link, &mut inputs)
+            .await
+            .expect("transfer_inputs succeeds");
+
+        assert_eq!(inputs["hero"], format!("artifact:{non_empty_digest}"));
+        assert_eq!(inputs["empty"], format!("artifact:{empty_digest}"));
+        assert_eq!(inputs["remote"], format!("artifact:{passthrough_digest}"));
+
+        // Verify non-empty object is held whole on Engine's object store.
+        let held = link.held_many(&[non_empty_digest]).await.unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(
+            api::machine::held_bytes(&held[0]),
+            non_empty_bytes.len() as u64
+        );
+
+        // 4. Missing staged digest must fail before launch with `workflow_input_missing`.
+        let mut missing_inputs = std::collections::BTreeMap::from([(
+            "missing".to_owned(),
+            format!("{}{}", api::workflow::STAGED_INPUT_PREFIX, missing_digest),
+        )]);
+        let err = transfer_inputs(&calcifer, "local", &link, &mut missing_inputs)
+            .await
+            .expect_err("missing staged digest must fail");
+        assert_eq!(err.code, "workflow_input_missing");
+
+        // Shut down Engine cleanly, then verify both non-empty and empty objects landed in Engine's store.
+        machines.close();
+        calcifer.close();
+
+        let engine_store = tensorfs::store::Store::open(&engine_store_dir).unwrap();
+        let non_empty_ref = tensorfs::format::ObjectRef {
+            sha256: hex::encode(non_empty_digest.bytes()),
+            length: non_empty_bytes.len() as u64,
+        };
+        assert!(engine_store.reuse(&non_empty_ref).unwrap());
+        let stored_path = engine_store.path(&non_empty_ref).unwrap();
+        assert_eq!(std::fs::read(&stored_path).unwrap(), non_empty_bytes);
+
+        let empty_ref = tensorfs::format::ObjectRef {
+            sha256: hex::encode(empty_digest.bytes()),
+            length: 0,
+        };
+        assert!(engine_store.reuse(&empty_ref).unwrap());
+        let stored_empty_path = engine_store.path(&empty_ref).unwrap();
+        assert_eq!(std::fs::read(&stored_empty_path).unwrap(), empty_bytes);
+    }
 
     #[tokio::test]
     async fn workflow_output_response_sanitizes_media_type_and_supports_partial_range() {

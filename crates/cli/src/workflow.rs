@@ -229,13 +229,91 @@ fn parse_params(raw_params: &[String]) -> Result<BTreeMap<String, serde_json::Va
     Ok(map)
 }
 
-fn parse_inputs(raw_inputs: &[String]) -> Result<BTreeMap<String, String>, Error> {
+#[derive(Debug, PartialEq, Eq)]
+enum WorkflowInput {
+    ArtifactRef(String),
+    LocalFile(PathBuf),
+}
+
+fn is_valid_artifact_ref(value: &str) -> bool {
+    value
+        .strip_prefix("artifact:")
+        .and_then(|s| s.parse::<api::ids::Digest>().ok())
+        .is_some()
+}
+
+fn parse_inputs(
+    raw_inputs: &[String],
+    cwd: &Path,
+    user_home: &Path,
+) -> Result<BTreeMap<String, WorkflowInput>, Error> {
     let mut map = BTreeMap::new();
     for entry in raw_inputs {
         let (k, v) = parse_kv(entry, "--input")?;
-        map.insert(k, v);
+        if v.starts_with("artifact:") {
+            if !is_valid_artifact_ref(&v) {
+                return Err(Error::validation(
+                    "workflow_input_invalid",
+                    format!(
+                        "--input {k} has invalid artifact reference {v:?}; expected artifact:sha256:<64 lowercase hex>"
+                    ),
+                ));
+            }
+            map.insert(k, WorkflowInput::ArtifactRef(v));
+            continue;
+        }
+        if v.starts_with("run:") || v.starts_with("attempt:") {
+            return Err(Error::validation(
+                "workflow_input_invalid",
+                format!(
+                    "--input {k} cannot use {v:?} as an initial workflow input (run: and attempt: references only resolve child runs produced inside the same workflow); pass a local file path or artifact:sha256:<64 lowercase hex>"
+                ),
+            ));
+        }
+        let path = api::target::spelled(&v, cwd, user_home);
+        if !path.is_file() {
+            return Err(Error::validation(
+                "workflow_input_unreadable",
+                format!(
+                    "--input {k} requires a readable file or artifact:sha256:<64 lowercase hex> reference, got {v:?}"
+                ),
+            ));
+        }
+        map.insert(k, WorkflowInput::LocalFile(path));
     }
     Ok(map)
+}
+
+// Stage through the same file store and project-scope checks as ordinary run inputs.
+// The client is the only process that ever opens a user-supplied path.
+async fn stage_inputs(ctx: &Context, raw: &[String]) -> Result<BTreeMap<String, String>, Error> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| Error::new(Kind::Internal, "cwd", format!("the working directory: {e}")))?;
+    let parsed = parse_inputs(raw, &cwd, &ctx.user_home)?;
+    let needs_staging = parsed
+        .values()
+        .any(|input| matches!(input, WorkflowInput::LocalFile(_)));
+    let sender = if needs_staging {
+        Some(crate::send::Sender::new(ctx).await?.quiet())
+    } else {
+        None
+    };
+    let mut inputs = BTreeMap::new();
+    for (k, input) in parsed {
+        let wire = match input {
+            WorkflowInput::ArtifactRef(value) => value,
+            WorkflowInput::LocalFile(path) => {
+                let digest = sender
+                    .as_ref()
+                    .expect("sender initialized when local files present")
+                    .file(&path)
+                    .await?;
+                format!("{}{digest}", api::workflow::STAGED_INPUT_PREFIX)
+            }
+        };
+        inputs.insert(k, wire);
+    }
+    Ok(inputs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -252,7 +330,7 @@ async fn run(
 ) -> Result<ExitCode, Error> {
     let (bytes, sha256) = read_wasm_file_validated(file)?;
     let params = parse_params(raw_params)?;
-    let inputs = parse_inputs(raw_inputs)?;
+    let inputs = stage_inputs(ctx, raw_inputs).await?;
     let label = name.unwrap_or_else(|| {
         file.file_name()
             .and_then(|s| s.to_str())
@@ -597,6 +675,60 @@ mod tests {
     use super::*;
     use crate::Cli;
     use clap::Parser as _;
+
+    #[test]
+    fn validate_local_files_before_any_upload_and_keep_machine_refs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("cwd");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let file = cwd.join("img=a.png");
+        let input = format!("hero={}", file.display());
+        assert!(parse_inputs(std::slice::from_ref(&input), &cwd, &home).is_err());
+        assert!(parse_inputs(&[format!("hero={}", cwd.display())], &cwd, &home).is_err());
+
+        fs::write(&file, b"hero").unwrap();
+        let home_file = home.join("in.png");
+        fs::write(&home_file, b"from-home").unwrap();
+
+        let reference = format!("artifact:{}", api::ids::Digest::of(b"remote"));
+        let inputs = parse_inputs(
+            &[
+                input,
+                "tilde=~/in.png".to_owned(),
+                "rel=img=a.png".to_owned(),
+                format!("other={reference}"),
+            ],
+            &cwd,
+            &home,
+        )
+        .unwrap();
+        assert_eq!(inputs["hero"], WorkflowInput::LocalFile(file.clone()));
+        assert_eq!(inputs["tilde"], WorkflowInput::LocalFile(home_file));
+        assert_eq!(inputs["rel"], WorkflowInput::LocalFile(file));
+        assert_eq!(inputs["other"], WorkflowInput::ArtifactRef(reference));
+    }
+
+    #[test]
+    fn parse_inputs_rejects_malformed_and_unusable_refs() {
+        let tmp = tempfile::tempdir().unwrap();
+        for bad in [
+            "hero=artifact:bad",
+            "hero=artifact:sha256:nothex",
+            "hero=artifact:sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "hero=attempt:1",
+            "hero=attempt:r1/image/0",
+            "hero=run:wf-1/outputs/image",
+        ] {
+            let err = parse_inputs(&[bad.to_owned()], tmp.path(), tmp.path()).unwrap_err();
+            assert_eq!(
+                err.code, "workflow_input_invalid",
+                "expected workflow_input_invalid for {bad:?}, got {err:?}"
+            );
+        }
+    }
 
     #[test]
     fn cli_parses_all_workflow_subcommands() {

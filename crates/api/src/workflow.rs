@@ -17,6 +17,10 @@ pub const MAX_WORKFLOW_WASM_BYTES: usize = 32 * 1024 * 1024;
 /// Standard WebAssembly binary magic header (`\0asm`).
 pub const WASM_MAGIC: &[u8; 4] = b"\0asm";
 
+/// Prefix for a file already uploaded to Calcifer. Calcifer transfers its bytes
+/// to the selected machine and replaces the prefix with `artifact:` before launch.
+pub const STAGED_INPUT_PREFIX: &str = "staged:";
+
 /// Request body for `POST /v1/workflows` (Engine and Calcifer).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowRequest {
@@ -35,7 +39,7 @@ pub struct WorkflowRequest {
     /// Named JSON parameters exposed to the guest via `get-param(name)`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, serde_json::Value>,
-    /// Named input asset references or staged paths exposed via `get-input(name)`.
+    /// Named input asset references or staged digests exposed via `get-input(name)`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, String>,
     /// Optional wall-clock execution limit in seconds (clamped by Engine).
