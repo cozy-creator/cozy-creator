@@ -19,15 +19,13 @@ pub(crate) fn owns(
     actor: VerifiedActor,
     id: &str,
 ) -> Result<bool, Error> {
-    if runs
-        .service
-        .engine
-        .sealed_vault()
-        .is_some_and(|v| v.is_rental_locked())
-    {
+    let actor = actor_id(actor);
+    if runs.service.engine.sealed_vault().is_some_and(|v| {
+        crate::sealed_vault::current_scope()
+            .is_none_or(|scope| !v.is_scope_accessible(&scope, &actor))
+    }) {
         return Ok(identity.updates.update(id).is_some());
     }
-    let actor = actor_id(actor);
     // Another signer's machine-wide update never shadows this actor's own run.
     match runs.service.engine.get_public(Some(&actor), id) {
         Ok(_) => return Ok(false),
@@ -92,17 +90,21 @@ pub(crate) async fn submit(
     let owner = actor_id(actor);
     let stopped = |_| Error::internal("machine_operation_stopped", "machine operation stopped");
     let (reserving, reserved) = (runs.clone(), id.clone());
-    if !reserving
-        .service
-        .engine
-        .sealed_vault()
-        .is_some_and(|v| v.is_rental_locked())
-    {
+    let vault_scope = crate::sealed_vault::current_scope();
+    let can_reserve = match reserving.service.engine.sealed_vault() {
+        None => true,
+        Some(v) => vault_scope
+            .as_deref()
+            .is_some_and(|scope| v.is_scope_accessible(scope, &owner)),
+    };
+    if can_reserve {
         tokio::task::spawn_blocking(move || {
-            reserving
-                .service
-                .engine
-                .with_journal(|journal| journal.reserve_update_run(&owner, &reserved))
+            crate::sealed_vault::within_optional_scope(vault_scope, || {
+                reserving
+                    .service
+                    .engine
+                    .with_journal(|journal| journal.reserve_update_run(&owner, &reserved))
+            })
         })
         .await
         .map_err(stopped)?

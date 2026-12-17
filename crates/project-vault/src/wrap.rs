@@ -1,15 +1,16 @@
-//! Post-quantum FIPS 203 ML-KEM-1024 key wrapping, worker vault keybags, HMAC blob naming,
-//! and deterministic `ProjectSecret` -> remote project scope key derivation.
+//! Uniform client-key-only worker vault keybags, X.509 SPKI identity extraction, HMAC blob naming,
+//! and deterministic SPKI-bound worker scope/key derivation.
+//!
+//! Zero key material ever touches worker disk: [`WorkerKeybag`] (version 2) stores only the scope
+//! identifier and a keyed `HMAC-SHA256` check tag (`key_check_mac`) used to verify client-supplied
+//! scope keys in constant time.
 //!
 //! All cryptographic primitives come directly from `aws-lc-rs`:
-//! - `aws_lc_rs::kem::ML_KEM_1024` (NIST FIPS 203 post-quantum KEM — zero ECC)
 //! - `aws_lc_rs::hkdf::HKDF_SHA256`
-//! - `aws_lc_rs::aead::AES_256_GCM`
 //! - `aws_lc_rs::hmac::HMAC_SHA256`
 //! - `aws_lc_rs::constant_time::verify_slices_are_equal`
 //! - `aws_lc_rs::rand::SystemRandom`
 use std::{
-    collections::{BTreeMap, BTreeSet},
     fmt,
     fs::{self, OpenOptions},
     io::{self, Write},
@@ -17,46 +18,27 @@ use std::{
 };
 
 use aws_lc_rs::{
-    aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
     constant_time::verify_slices_are_equal,
     hkdf, hmac,
-    kem::{Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_1024},
     rand::{SecureRandom, SystemRandom},
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{Error, Result, blob::BlobKey};
 
-/// Canonical algorithm identifier for ML-KEM-1024 wrapped key slots.
-pub const ML_KEM_1024_ALG: &str = "ml-kem-1024";
-/// FIPS 203 ML-KEM-1024 encapsulation (public) key length in bytes.
-pub const ML_KEM_1024_PK_BYTES: usize = 1568;
-/// FIPS 203 ML-KEM-1024 decapsulation (secret) key length in bytes.
-pub const ML_KEM_1024_SK_BYTES: usize = 3168;
-/// FIPS 203 ML-KEM-1024 ciphertext length in bytes.
-pub const ML_KEM_1024_CT_BYTES: usize = 1568;
-/// Current `WorkerKeybag` format version.
-pub const WORKER_KEYBAG_VERSION: u32 = 1;
-/// Maximum accepted on-disk `WorkerKeybag` size (256 KiB).
-pub const MAX_WORKER_KEYBAG_BYTES: u64 = 256 * 1024;
+/// Current `WorkerKeybag` format version (uniform client-key-only, zero wrapped key slots).
+pub const WORKER_KEYBAG_VERSION: u32 = 2;
+/// Maximum accepted on-disk `WorkerKeybag` size (64 KiB).
+pub const MAX_WORKER_KEYBAG_BYTES: u64 = 64 * 1024;
 
-const WRAP_HKDF_INFO: &[u8] = b"cozy-worker-mlkem1024-wrap/1";
 const KEYCHECK_DOMAIN: &[u8] = b"cozy-worker-keycheck/1\0";
-const SCOPE_WRAP_AAD_DOMAIN: &[u8] = b"cozy-worker-scope/1\0";
 const BLOB_NAME_DOMAIN: &[u8] = b"cozy-blob-name/1\0";
-const WORKER_SCOPE_ID_INFO: &[u8] = b"cozy-worker-project-scope-id/1";
-const WORKER_VAULT_KEY_INFO: &[u8] = b"cozy-worker-project-vault-key/1";
-const DEVICE_KEM_FILE_VERSION: u32 = 1;
-
-/// Computes the deterministic 16-hex-char identifier of an ML-KEM-1024 encapsulation public key:
-/// `hex(sha256(recipient_pk))[..16]`.
-pub fn mlkem1024_key_id(recipient_pk: &[u8]) -> String {
-    let digest = Sha256::digest(recipient_pk);
-    hex::encode(&digest[..8])
-}
+const WORKER_ROOT_INFO: &[u8] = b"cozy-worker-root/2";
+const WORKER_SCOPE_ID_INFO: &[u8] = b"cozy-worker-scope-id/2";
+const WORKER_VAULT_KEY_INFO: &[u8] = b"cozy-worker-vault-key/2";
+const SCRATCH_LABEL: &[u8] = b"scratch";
 
 /// Computes a deterministic, scope-keyed HMAC-SHA256 filename for an on-disk encrypted blob:
 /// `hex(HMAC-SHA256(key, "cozy-blob-name/1\0" || logical_name))`.
@@ -70,261 +52,141 @@ pub fn hmac_blob_name(key: &[u8; 32], logical_name: &str) -> String {
     hex::encode(ctx.sign().as_ref())
 }
 
-/// Persistent device ML-KEM-1024 keypair (`public_key` + redacted/zeroizing `secret_key`).
-///
-/// `aws_lc_rs::kem::DecapsulationKey::new` from raw secret bytes does not reconstruct the public
-/// encapsulation key, so both components are stored together.
-#[derive(Clone)]
-pub struct MlKem1024Keypair {
-    public_key: Vec<u8>,
-    secret_key: Zeroizing<Vec<u8>>,
-}
-
-impl fmt::Debug for MlKem1024Keypair {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MlKem1024Keypair")
-            .field("algorithm", &ML_KEM_1024_ALG)
-            .field("key_id", &self.key_id())
-            .field("secret_key", &"[REDACTED]")
-            .finish()
+/// Parses one strict ASN.1 DER TLV element from `input`.
+/// Returns `(tag, full_tlv, value, remainder)`.
+fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8], &[u8])> {
+    if input.len() < 2 {
+        return Err(Error::Format("truncated DER TLV"));
     }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoredDeviceKem {
-    version: u32,
-    algorithm: String,
-    public_key_b64: String,
-    secret_key_b64: String,
-}
-
-impl MlKem1024Keypair {
-    /// Generates a fresh FIPS 203 ML-KEM-1024 keypair using `aws-lc-rs`.
-    pub fn generate() -> Result<Self> {
-        let dk = DecapsulationKey::generate(&ML_KEM_1024).map_err(|_| Error::Random)?;
-        let sk = dk.key_bytes().map_err(|_| Error::Encrypt)?;
-        let ek = dk.encapsulation_key().map_err(|_| Error::Encrypt)?;
-        let pk = ek.key_bytes().map_err(|_| Error::Encrypt)?;
-        Self::from_parts(pk.as_ref().to_vec(), sk.as_ref().to_vec())
+    let tag = input[0];
+    if (tag & 0x1F) == 0x1F {
+        return Err(Error::Format("unsupported DER high-tag-number form"));
     }
-
-    /// Constructs a validated ML-KEM-1024 keypair from raw public and secret key bytes.
-    pub fn from_parts(public_key: Vec<u8>, secret_key: Vec<u8>) -> Result<Self> {
-        if public_key.len() != ML_KEM_1024_PK_BYTES || secret_key.len() != ML_KEM_1024_SK_BYTES {
-            return Err(Error::Format("invalid ML-KEM-1024 key length"));
+    let len_byte = input[1];
+    let (header_len, value_len) = if (len_byte & 0x80) == 0 {
+        (2usize, usize::from(len_byte))
+    } else {
+        let count = usize::from(len_byte & 0x7F);
+        if count == 0 || count > 4 {
+            return Err(Error::Format("invalid DER length encoding"));
         }
-        // Validate both halves with aws-lc-rs up front.
-        EncapsulationKey::new(&ML_KEM_1024, &public_key)
-            .map_err(|_| Error::Format("invalid ML-KEM-1024 public key"))?;
-        DecapsulationKey::new(&ML_KEM_1024, &secret_key)
-            .map_err(|_| Error::Format("invalid ML-KEM-1024 secret key"))?;
-        Ok(Self {
-            public_key,
-            secret_key: Zeroizing::new(secret_key),
-        })
-    }
-
-    /// Loads an existing ML-KEM-1024 keypair from `path`, or generates and atomically saves one
-    /// with mode `0o600` if `path` does not exist.
-    pub fn load_or_create(path: &Path) -> Result<Self> {
-        match fs::read(path) {
-            Ok(bytes) => {
-                let mut stored: StoredDeviceKem = serde_json::from_slice(&bytes)
-                    .map_err(|_| Error::Format("invalid device KEM keypair JSON"))?;
-                if stored.version != DEVICE_KEM_FILE_VERSION || stored.algorithm != ML_KEM_1024_ALG {
-                    return Err(Error::Unsupported);
-                }
-                let pk = STANDARD
-                    .decode(&stored.public_key_b64)
-                    .map_err(|_| Error::Format("invalid device KEM public key base64"))?;
-                let sk = STANDARD
-                    .decode(&stored.secret_key_b64)
-                    .map_err(|_| Error::Format("invalid device KEM secret key base64"))?;
-                zeroize::Zeroize::zeroize(&mut stored.secret_key_b64);
-                Self::from_parts(pk, sk)
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                let pair = Self::generate()?;
-                pair.save(path)?;
-                Ok(pair)
-            }
-            Err(err) => Err(Error::Io(err)),
+        if input.len() < 2 + count {
+            return Err(Error::Format("truncated DER length bytes"));
         }
+        if input[2] == 0 {
+            return Err(Error::Format("non-canonical DER length leading zero"));
+        }
+        let mut len = 0usize;
+        for &b in &input[2..2 + count] {
+            len = (len << 8) | usize::from(b);
+        }
+        if len < 128 {
+            return Err(Error::Format("non-canonical DER short length in long form"));
+        }
+        (2 + count, len)
+    };
+    let total = header_len
+        .checked_add(value_len)
+        .ok_or(Error::Format("DER length overflow"))?;
+    if total > input.len() {
+        return Err(Error::Format("DER value exceeds input buffer"));
     }
-
-    /// Atomically persists the keypair with mode `0o600`.
-    pub fn save(&self, path: &Path) -> Result<()> {
-        let stored = StoredDeviceKem {
-            version: DEVICE_KEM_FILE_VERSION,
-            algorithm: ML_KEM_1024_ALG.to_owned(),
-            public_key_b64: STANDARD.encode(&self.public_key),
-            secret_key_b64: STANDARD.encode(self.secret_key.as_slice()),
-        };
-        let bytes = Zeroizing::new(
-            serde_json::to_vec_pretty(&stored)
-                .map_err(|_| Error::Format("cannot serialize device KEM keypair"))?,
-        );
-        atomic_write_private(path, &bytes)
-    }
-
-    pub fn public_key(&self) -> &[u8] {
-        &self.public_key
-    }
-
-    pub fn secret_key(&self) -> &[u8] {
-        self.secret_key.as_slice()
-    }
-
-    pub fn public_key_b64(&self) -> String {
-        STANDARD.encode(&self.public_key)
-    }
-
-    pub fn key_id(&self) -> String {
-        mlkem1024_key_id(&self.public_key)
-    }
+    Ok((tag, &input[..total], &input[header_len..total], &input[total..]))
 }
 
-/// One ML-KEM-1024 + HKDF-SHA256 + AES-256-GCM wrapped 32-byte key slot.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WrappedSlot {
-    pub algorithm: String,
-    pub key_id: String,
-    pub kem_ct_b64: String,
-    pub nonce_b64: String,
-    pub wrapped_b64: String,
-}
-
-fn derive_kek(kem_ct: &[u8], recipient_pk: &[u8], shared_secret: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
-    let mut salt_hash = Sha256::new();
-    salt_hash.update(kem_ct);
-    salt_hash.update(recipient_pk);
-    let salt = salt_hash.finalize();
-
-    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt).extract(shared_secret);
-    let okm = prk
-        .expand(&[WRAP_HKDF_INFO], hkdf::HKDF_SHA256)
-        .map_err(|_| Error::Encrypt)?;
-    let mut kek = Zeroizing::new([0u8; 32]);
-    okm.fill(&mut *kek).map_err(|_| Error::Encrypt)?;
-    Ok(kek)
-}
-
-/// Wraps a 32-byte symmetric key `key` for an ML-KEM-1024 encapsulation public key `recipient_pk`
-/// bound to `aad`.
-pub fn wrap_key_mlkem1024(key: &[u8; 32], recipient_pk: &[u8], aad: &[u8]) -> Result<WrappedSlot> {
-    if recipient_pk.len() != ML_KEM_1024_PK_BYTES {
-        return Err(Error::Format("invalid ML-KEM-1024 public key length"));
-    }
-    let ek = EncapsulationKey::new(&ML_KEM_1024, recipient_pk).map_err(|_| Error::Encrypt)?;
-    let (ct, ss) = ek.encapsulate().map_err(|_| Error::Encrypt)?;
-    let kek = derive_kek(ct.as_ref(), recipient_pk, ss.as_ref())?;
-
-    let mut nonce = [0u8; 12];
-    SystemRandom::new()
-        .fill(&mut nonce)
-        .map_err(|_| Error::Random)?;
-
-    let cipher = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &*kek).map_err(|_| Error::Encrypt)?);
-    let mut buf = Zeroizing::new(Vec::with_capacity(32 + 16));
-    buf.extend_from_slice(key);
-    cipher
-        .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut *buf)
-        .map_err(|_| Error::Encrypt)?;
-
-    Ok(WrappedSlot {
-        algorithm: ML_KEM_1024_ALG.to_owned(),
-        key_id: mlkem1024_key_id(recipient_pk),
-        kem_ct_b64: STANDARD.encode(ct.as_ref()),
-        nonce_b64: STANDARD.encode(nonce),
-        wrapped_b64: STANDARD.encode(buf.as_slice()),
-    })
-}
-
-/// Unwraps a 32-byte symmetric key from `slot` using an ML-KEM-1024 decapsulation secret key,
-/// its matching public key, and the expected `aad`.
-pub fn unwrap_key_mlkem1024(
-    slot: &WrappedSlot,
-    secret_key: &[u8],
-    recipient_pk: &[u8],
-    aad: &[u8],
-) -> Result<Zeroizing<[u8; 32]>> {
-    if slot.algorithm != ML_KEM_1024_ALG {
-        return Err(Error::Unsupported);
-    }
-    if secret_key.len() != ML_KEM_1024_SK_BYTES || recipient_pk.len() != ML_KEM_1024_PK_BYTES {
-        return Err(Error::Unlock);
-    }
-    if slot.key_id != mlkem1024_key_id(recipient_pk) {
-        return Err(Error::Unlock);
-    }
-    let ct_bytes = STANDARD.decode(&slot.kem_ct_b64).map_err(|_| Error::Unlock)?;
-    if ct_bytes.len() != ML_KEM_1024_CT_BYTES {
-        return Err(Error::Unlock);
-    }
-    let nonce_vec = STANDARD.decode(&slot.nonce_b64).map_err(|_| Error::Unlock)?;
-    let nonce: [u8; 12] = nonce_vec.try_into().map_err(|_| Error::Unlock)?;
-    let mut wrapped = Zeroizing::new(STANDARD.decode(&slot.wrapped_b64).map_err(|_| Error::Unlock)?);
-    if wrapped.len() != 32 + 16 {
-        return Err(Error::Unlock);
-    }
-
-    let dk = DecapsulationKey::new(&ML_KEM_1024, secret_key).map_err(|_| Error::Unlock)?;
-    let ss = dk
-        .decapsulate(Ciphertext::from(ct_bytes.as_slice()))
-        .map_err(|_| Error::Unlock)?;
-    let kek = derive_kek(&ct_bytes, recipient_pk, ss.as_ref())?;
-
-    let cipher = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &*kek).map_err(|_| Error::Unlock)?);
-    let opened = cipher
-        .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut *wrapped)
-        .map_err(|_| Error::Unlock)?;
-    let raw: [u8; 32] = opened.try_into().map_err(|_| Error::Unlock)?;
-    Ok(Zeroizing::new(raw))
-}
-
-/// On-disk ciphertext-only keybag for one encrypted worker vault scope (`__rental__` or
-/// `project:<opaque_id>`).
+/// Extracts the exact DER-encoded `SubjectPublicKeyInfo` TLV bytes from an X.509 certificate.
 ///
-/// - For device-key-wrapped scopes (`client_key_only: false`, e.g. `__rental__`), `slots` holds
-///   ML-KEM-1024 wrapped copies of `K_scope` keyed by recipient `key_id` so authorized account
-///   devices can auto-unlock after engine restart.
-/// - For encrypted project-secret-bound scopes (`client_key_only: true`), `slots` is ALWAYS empty:
-///   no device key on the worker can ever unwrap `K_scope`; only a client holding the project's
-///   `ProjectSecret` can derive and supply `K_scope`.
+/// Algorithm-agnostic: navigates RFC 5280 `Certificate -> TBSCertificate -> SubjectPublicKeyInfo`
+/// without inspecting or restricting signature/key OIDs, so it works identically for ECDSA P-256,
+/// RSA, Ed25519, ML-DSA-65, and any future X.509v3 key algorithm.
+pub fn x509_spki_der(cert_der: &[u8]) -> Result<&[u8]> {
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    let (cert_tag, _, cert_body, cert_rest) = read_der_tlv(cert_der)?;
+    if cert_tag != 0x30 || !cert_rest.is_empty() {
+        return Err(Error::Format("X.509 certificate must be a single DER SEQUENCE"));
+    }
+    // TBSCertificate ::= SEQUENCE { ... }
+    let (tbs_tag, _, mut cursor, _) = read_der_tlv(cert_body)?;
+    if tbs_tag != 0x30 {
+        return Err(Error::Format("X.509 TBSCertificate must be a DER SEQUENCE"));
+    }
+    // Optional version: [0] EXPLICIT Version DEFAULT v1 (tag 0xA0)
+    if cursor.first() == Some(&0xA0) {
+        let (_, _, _, rest) = read_der_tlv(cursor)?;
+        cursor = rest;
+    }
+    // serialNumber: INTEGER (0x02)
+    let (serial_tag, _, _, rest) = read_der_tlv(cursor)?;
+    if serial_tag != 0x02 {
+        return Err(Error::Format("X.509 serialNumber must be a DER INTEGER"));
+    }
+    cursor = rest;
+    // signature (AlgorithmIdentifier), issuer (Name), validity (Validity), subject (Name):
+    // all four are DER SEQUENCEs (0x30).
+    for _ in 0..4 {
+        let (tag, _, _, rest) = read_der_tlv(cursor)?;
+        if tag != 0x30 {
+            return Err(Error::Format("X.509 TBSCertificate field must be a DER SEQUENCE"));
+        }
+        cursor = rest;
+    }
+    // subjectPublicKeyInfo: SEQUENCE { algorithm AlgorithmIdentifier (0x30), subjectPublicKey BIT STRING (0x03) }
+    let (spki_tag, spki_tlv, spki_body, _) = read_der_tlv(cursor)?;
+    if spki_tag != 0x30 || spki_body.is_empty() {
+        return Err(Error::Format(
+            "X.509 SubjectPublicKeyInfo must be a non-empty DER SEQUENCE",
+        ));
+    }
+    let (alg_tag, _, alg_body, after_alg) = read_der_tlv(spki_body)?;
+    if alg_tag != 0x30 || alg_body.is_empty() {
+        return Err(Error::Format(
+            "X.509 SubjectPublicKeyInfo algorithm must be a DER SEQUENCE",
+        ));
+    }
+    let (pk_tag, _, pk_body, after_pk) = read_der_tlv(after_alg)?;
+    if pk_tag != 0x03 || pk_body.is_empty() || !after_pk.is_empty() {
+        return Err(Error::Format(
+            "X.509 SubjectPublicKeyInfo must end with a BIT STRING",
+        ));
+    }
+    Ok(spki_tlv)
+}
+
+/// Computes `worker_spki_id = SHA-256(SubjectPublicKeyInfo DER)` from a DER-encoded X.509 leaf
+/// certificate.
+///
+/// Binding worker vaults to the certificate's `SubjectPublicKeyInfo` rather than the full leaf
+/// digest allows certificate metadata (validity window, serial, SANs) to be renewed around the
+/// same public key without invalidating the encrypted cache.
+pub fn x509_spki_sha256(cert_der: &[u8]) -> Result<[u8; 32]> {
+    let spki_der = x509_spki_der(cert_der)?;
+    Ok(Sha256::digest(spki_der).into())
+}
+
+/// On-disk key-check metadata for one encrypted worker vault scope (`project:<opaque_id>` or
+/// `scratch:<opaque_id>`).
+///
+/// Stores ZERO key material and ZERO wrapped key slots: every worker vault scope is strictly
+/// client-key-only in RAM. On restart or explicit lock, only an authorized client able to
+/// re-derive `K_scope_worker` from its own secret and the worker's verified TLS SPKI can unlock
+/// the scope.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerKeybag {
     pub version: u32,
     pub scope_id: String,
-    #[serde(default)]
-    pub client_key_only: bool,
     /// Hex-encoded `HMAC-SHA256(K_scope, "cozy-worker-keycheck/1\0" || scope_id)`.
     pub key_check_mac: String,
-    /// ML-KEM-1024 `key_id` -> wrapped slot (ALWAYS empty when `client_key_only == true`).
-    #[serde(default)]
-    pub slots: BTreeMap<String, WrappedSlot>,
 }
 
 impl WorkerKeybag {
-    /// Creates a new `WorkerKeybag` for `scope_id` authenticated by `key`.
-    pub fn new(scope_id: &str, key: &[u8; 32], client_key_only: bool) -> Self {
+    /// Creates a new version-2 `WorkerKeybag` for `scope_id` authenticated by `key`.
+    pub fn new(scope_id: &str, key: &[u8; 32]) -> Self {
         Self {
             version: WORKER_KEYBAG_VERSION,
             scope_id: scope_id.to_owned(),
-            client_key_only,
             key_check_mac: Self::compute_key_check_mac(scope_id, key),
-            slots: BTreeMap::new(),
         }
-    }
-
-    /// Canonical AAD bound into every ML-KEM-1024 wrapped slot for `scope_id`.
-    pub fn wrap_aad(scope_id: &str) -> Vec<u8> {
-        let mut aad = Vec::with_capacity(SCOPE_WRAP_AAD_DOMAIN.len() + scope_id.len());
-        aad.extend_from_slice(SCOPE_WRAP_AAD_DOMAIN);
-        aad.extend_from_slice(scope_id.as_bytes());
-        aad
     }
 
     /// Computes `hex(HMAC-SHA256(key, "cozy-worker-keycheck/1\0" || scope_id))`.
@@ -352,77 +214,6 @@ impl WorkerKeybag {
         verify_slices_are_equal(actual.as_ref(), &expected).is_ok()
     }
 
-    /// Adds or updates a single ML-KEM-1024 recipient slot.
-    ///
-    /// Strictly refuses (returns `Ok(false)` and leaves `slots` empty) when `self.client_key_only`
-    /// is `true`.
-    pub fn add_recipient(&mut self, key: &[u8; 32], recipient_pk: &[u8]) -> Result<bool> {
-        if self.client_key_only {
-            self.slots.clear();
-            return Ok(false);
-        }
-        if !self.verify_key(key) {
-            return Err(Error::Unlock);
-        }
-        let key_id = mlkem1024_key_id(recipient_pk);
-        if self.slots.contains_key(&key_id) {
-            return Ok(false);
-        }
-        let aad = Self::wrap_aad(&self.scope_id);
-        let slot = wrap_key_mlkem1024(key, recipient_pk, &aad)?;
-        self.slots.insert(key_id, slot);
-        Ok(true)
-    }
-
-    /// Synchronizes `self.slots` to match the exact set of authorized ML-KEM-1024 public keys:
-    /// prunes revoked recipients and wraps `key` for newly added recipients.
-    ///
-    /// Always keeps `slots` empty when `self.client_key_only` is `true`.
-    pub fn sync_recipients(&mut self, key: &[u8; 32], recipients: &[Vec<u8>]) -> Result<bool> {
-        if self.client_key_only {
-            let had = !self.slots.is_empty();
-            self.slots.clear();
-            return Ok(had);
-        }
-        if !self.verify_key(key) {
-            return Err(Error::Unlock);
-        }
-        let mut desired: BTreeMap<String, &[u8]> = BTreeMap::new();
-        for pk in recipients {
-            if pk.len() != ML_KEM_1024_PK_BYTES {
-                return Err(Error::Format("invalid ML-KEM-1024 recipient public key length"));
-            }
-            desired.insert(mlkem1024_key_id(pk), pk.as_slice());
-        }
-        let desired_ids: BTreeSet<String> = desired.keys().cloned().collect();
-        let before_len = self.slots.len();
-        self.slots.retain(|id, _| desired_ids.contains(id));
-        let mut changed = self.slots.len() != before_len;
-
-        let aad = Self::wrap_aad(&self.scope_id);
-        for (key_id, pk) in desired {
-            if !self.slots.contains_key(&key_id) {
-                let slot = wrap_key_mlkem1024(key, pk, &aad)?;
-                self.slots.insert(key_id, slot);
-                changed = true;
-            }
-        }
-        Ok(changed)
-    }
-
-    /// Removes a specific recipient `key_id` from `slots`.
-    pub fn remove_recipient(&mut self, key_id: &str) -> bool {
-        self.slots.remove(key_id).is_some()
-    }
-
-    /// Returns the wrapped slot for `key_id`, if present (always `None` for `client_key_only`).
-    pub fn slot_for_key_id(&self, key_id: &str) -> Option<&WrappedSlot> {
-        if self.client_key_only {
-            return None;
-        }
-        self.slots.get(key_id)
-    }
-
     /// Validates structural invariants of this keybag.
     pub fn validate(&self) -> Result<()> {
         if self.version != WORKER_KEYBAG_VERSION {
@@ -435,16 +226,6 @@ impl WorkerKeybag {
             || !self.key_check_mac.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return Err(Error::Format("invalid worker keybag key_check_mac"));
-        }
-        if self.client_key_only && !self.slots.is_empty() {
-            return Err(Error::Format(
-                "client_key_only worker keybag must not contain wrapped slots",
-            ));
-        }
-        for (id, slot) in &self.slots {
-            if slot.algorithm != ML_KEM_1024_ALG || &slot.key_id != id {
-                return Err(Error::Format("invalid worker keybag slot entry"));
-            }
         }
         Ok(())
     }
@@ -471,15 +252,46 @@ impl WorkerKeybag {
     }
 }
 
-/// Deterministic opaque remote worker scope ID derived from raw project secret bytes:
-/// `project:<32 lowercase hex chars>`.
+/// One-way RAM-only intermediate root derived from `(ProjectSecret, project_id, generation)` via
+/// `HKDF-SHA256(ProjectSecret, salt = project_id || generation.to_be_bytes(), info = "cozy-worker-root/2")`.
 ///
-/// The worker never learns plaintext project IDs or names.
-pub fn worker_scope_id_from_raw(
+/// Allows callers (e.g. `Machine`) to lazily derive per-worker SPKI-bound `(scope_id_W, K_proj_worker_W)`
+/// without ever exposing or copying `ProjectSecret` outside vault management.
+#[derive(Clone)]
+pub struct WorkerProjectRoot(Zeroizing<[u8; 32]>);
+
+impl fmt::Debug for WorkerProjectRoot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WorkerProjectRoot([REDACTED])")
+    }
+}
+
+impl WorkerProjectRoot {
+    /// Derives `scope_id_W = "project:" + hex(HKDF(root, salt = worker_spki_id, info = "cozy-worker-scope-id/2")[..16])`.
+    pub fn scope_id(&self, worker_spki_id: &[u8; 32]) -> Result<String> {
+        derive_prefixed_scope_id("project", self.0.as_slice(), worker_spki_id)
+    }
+
+    /// Derives `K_proj_worker_W = HKDF(root, salt = scope_id_W || worker_spki_id, info = "cozy-worker-vault-key/2")`.
+    pub fn vault_key(&self, scope_id: &str, worker_spki_id: &[u8; 32]) -> Result<BlobKey> {
+        derive_spki_vault_key(self.0.as_slice(), scope_id, worker_spki_id)
+    }
+
+    /// Derives both `(scope_id_W, K_proj_worker_W)` for `worker_spki_id`.
+    pub fn derive_scope(&self, worker_spki_id: &[u8; 32]) -> Result<(String, BlobKey)> {
+        let scope_id = self.scope_id(worker_spki_id)?;
+        let key = self.vault_key(&scope_id, worker_spki_id)?;
+        Ok((scope_id, key))
+    }
+}
+
+/// Derives the one-way intermediate [`WorkerProjectRoot`] from raw project secret bytes,
+/// `project_id`, and `generation`.
+pub fn worker_project_root_from_raw(
     secret_bytes: &[u8],
     project_id: &str,
     generation: u64,
-) -> Result<String> {
+) -> Result<WorkerProjectRoot> {
     if secret_bytes.is_empty() || project_id.is_empty() || generation == 0 {
         return Err(Error::Format("invalid worker project scope parameters"));
     }
@@ -488,20 +300,46 @@ pub fn worker_scope_id_from_raw(
     salt.extend_from_slice(&generation.to_be_bytes());
     let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt).extract(secret_bytes);
     let okm = prk
+        .expand(&[WORKER_ROOT_INFO], hkdf::HKDF_SHA256)
+        .map_err(|_| Error::Encrypt)?;
+    let mut raw = Zeroizing::new([0u8; 32]);
+    okm.fill(&mut *raw).map_err(|_| Error::Encrypt)?;
+    Ok(WorkerProjectRoot(raw))
+}
+
+/// Derives the one-way intermediate [`WorkerProjectRoot`] from an unlocked [`crate::ProjectSecret`].
+#[cfg(feature = "keybag")]
+pub fn worker_project_root(secret: &crate::ProjectSecret) -> Result<WorkerProjectRoot> {
+    secret.with_bytes(|ikm| {
+        worker_project_root_from_raw(ikm, secret.project_id(), secret.generation())
+    })
+}
+
+fn derive_prefixed_scope_id(prefix: &str, ikm: &[u8], salt: &[u8]) -> Result<String> {
+    if ikm.is_empty() || salt.is_empty() {
+        return Err(Error::Format("invalid worker scope parameters"));
+    }
+    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, salt).extract(ikm);
+    let okm = prk
         .expand(&[WORKER_SCOPE_ID_INFO], hkdf::HKDF_SHA256)
         .map_err(|_| Error::Encrypt)?;
     let mut raw = [0u8; 32];
     okm.fill(&mut raw).map_err(|_| Error::Encrypt)?;
-    Ok(format!("project:{}", hex::encode(&raw[..16])))
+    Ok(format!("{prefix}:{}", hex::encode(&raw[..16])))
 }
 
-/// Deterministic 32-byte remote worker vault key (`K_proj_remote`) derived via HKDF-SHA256 from
-/// raw project secret bytes and `scope_id`. Never stored on disk on either client or worker.
-pub fn worker_vault_key_from_raw(secret_bytes: &[u8], scope_id: &str) -> Result<BlobKey> {
-    if secret_bytes.is_empty() || scope_id.is_empty() {
+fn derive_spki_vault_key(
+    ikm: &[u8],
+    scope_id: &str,
+    worker_spki_id: &[u8; 32],
+) -> Result<BlobKey> {
+    if ikm.is_empty() || scope_id.is_empty() {
         return Err(Error::Format("invalid worker vault key parameters"));
     }
-    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, scope_id.as_bytes()).extract(secret_bytes);
+    let mut salt = Vec::with_capacity(scope_id.len() + 32);
+    salt.extend_from_slice(scope_id.as_bytes());
+    salt.extend_from_slice(worker_spki_id);
+    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt).extract(ikm);
     let okm = prk
         .expand(&[WORKER_VAULT_KEY_INFO], hkdf::HKDF_SHA256)
         .map_err(|_| Error::Encrypt)?;
@@ -510,20 +348,146 @@ pub fn worker_vault_key_from_raw(secret_bytes: &[u8], scope_id: &str) -> Result<
     Ok(BlobKey::from_bytes(*raw))
 }
 
-/// Deterministic opaque remote worker scope ID derived from an unlocked [`crate::ProjectSecret`].
+/// Deterministic opaque SPKI-bound remote worker project scope ID derived from raw project secret
+/// bytes: `project:<32 lowercase hex chars>`.
+///
+/// The worker never learns plaintext project IDs or names, and two workers with distinct TLS keys
+/// receive cryptographically independent scope IDs.
+pub fn worker_scope_id_from_raw(
+    secret_bytes: &[u8],
+    project_id: &str,
+    generation: u64,
+    worker_spki_id: &[u8; 32],
+) -> Result<String> {
+    worker_project_root_from_raw(secret_bytes, project_id, generation)?.scope_id(worker_spki_id)
+}
+
+/// Deterministic 32-byte SPKI-bound remote worker vault key (`K_proj_worker_W`) derived via
+/// HKDF-SHA256 from raw project secret bytes, `(project_id, generation)`, `scope_id`, and
+/// `worker_spki_id`. Never stored on disk on either client or worker.
+pub fn worker_vault_key_from_raw(
+    secret_bytes: &[u8],
+    project_id: &str,
+    generation: u64,
+    scope_id: &str,
+    worker_spki_id: &[u8; 32],
+) -> Result<BlobKey> {
+    worker_project_root_from_raw(secret_bytes, project_id, generation)?
+        .vault_key(scope_id, worker_spki_id)
+}
+
+/// Deterministic opaque SPKI-bound remote worker project scope ID derived from an unlocked
+/// [`crate::ProjectSecret`].
 #[cfg(feature = "keybag")]
-pub fn worker_scope_id(secret: &crate::ProjectSecret, project_id: &str) -> Result<String> {
+pub fn worker_scope_id(
+    secret: &crate::ProjectSecret,
+    project_id: &str,
+    worker_spki_id: &[u8; 32],
+) -> Result<String> {
     if secret.project_id() != project_id {
         return Err(Error::WrongProject);
     }
-    secret.with_bytes(|ikm| worker_scope_id_from_raw(ikm, project_id, secret.generation()))
+    worker_project_root(secret)?.scope_id(worker_spki_id)
 }
 
-/// Deterministic 32-byte remote worker vault key (`K_proj_remote`) derived from an unlocked
-/// [`crate::ProjectSecret`] and `scope_id`.
+/// Deterministic 32-byte SPKI-bound remote worker vault key (`K_proj_worker_W`) derived from an
+/// unlocked [`crate::ProjectSecret`], `scope_id`, and `worker_spki_id`.
 #[cfg(feature = "keybag")]
-pub fn worker_vault_key(secret: &crate::ProjectSecret, scope_id: &str) -> Result<BlobKey> {
-    secret.with_bytes(|ikm| worker_vault_key_from_raw(ikm, scope_id))
+pub fn worker_vault_key(
+    secret: &crate::ProjectSecret,
+    scope_id: &str,
+    worker_spki_id: &[u8; 32],
+) -> Result<BlobKey> {
+    worker_project_root(secret)?.vault_key(scope_id, worker_spki_id)
+}
+
+/// Deterministic opaque SPKI-bound non-project scratch scope ID:
+/// `scratch:<32 lowercase hex chars>`, bound to `(scratch_secret, worker_spki_id)`.
+pub fn scratch_scope_id(
+    scratch_secret: &[u8; 32],
+    worker_spki_id: &[u8; 32],
+) -> Result<String> {
+    let mut salt = Vec::with_capacity(SCRATCH_LABEL.len() + 32);
+    salt.extend_from_slice(SCRATCH_LABEL);
+    salt.extend_from_slice(worker_spki_id);
+    derive_prefixed_scope_id("scratch", scratch_secret, &salt)
+}
+
+/// Deterministic 32-byte SPKI-bound non-project scratch vault key (`K_scratch_worker_W`):
+/// `HKDF-SHA256(scratch_secret, salt = scope_id || worker_spki_id, info = "cozy-worker-vault-key/2")`.
+pub fn scratch_vault_key(
+    scratch_secret: &[u8; 32],
+    scope_id: &str,
+    worker_spki_id: &[u8; 32],
+) -> Result<BlobKey> {
+    derive_spki_vault_key(scratch_secret, scope_id, worker_spki_id)
+}
+
+/// Local 32-byte device scratch secret stored with mode `0o600` in Calcifer's state directory.
+///
+/// Used for non-project remote worker runs so they use the exact same uniform SPKI-bound
+/// RAM-only client-key unlock flow as encrypted projects (`scratch:<hex>`).
+#[derive(Clone)]
+pub struct ScratchVaultSecret(Zeroizing<[u8; 32]>);
+
+impl fmt::Debug for ScratchVaultSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ScratchVaultSecret([REDACTED])")
+    }
+}
+
+impl ScratchVaultSecret {
+    /// Generates a fresh random 32-byte scratch secret using `aws-lc-rs`.
+    pub fn generate() -> Result<Self> {
+        let mut raw = Zeroizing::new([0u8; 32]);
+        SystemRandom::new()
+            .fill(&mut *raw)
+            .map_err(|_| Error::Random)?;
+        Ok(Self(raw))
+    }
+
+    /// Constructs a `ScratchVaultSecret` from 32 raw secret bytes.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    /// Loads an existing 32-byte scratch secret from `path`, or generates and atomically saves
+    /// one with mode `0o600` if `path` does not exist.
+    pub fn load_or_create(path: &Path) -> Result<Self> {
+        match fs::read(path) {
+            Ok(bytes) => {
+                let bytes = Zeroizing::new(bytes);
+                let raw: [u8; 32] = bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Format("invalid scratch vault secret length"))?;
+                Ok(Self(Zeroizing::new(raw)))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let secret = Self::generate()?;
+                atomic_write_private(path, &*secret.0)?;
+                Ok(secret)
+            }
+            Err(err) => Err(Error::Io(err)),
+        }
+    }
+
+    /// Derives `scratch:<32 hex>` bound to `worker_spki_id`.
+    pub fn scope_id(&self, worker_spki_id: &[u8; 32]) -> Result<String> {
+        scratch_scope_id(&self.0, worker_spki_id)
+    }
+
+    /// Derives `K_scratch_worker_W` bound to `(scope_id, worker_spki_id)`.
+    pub fn vault_key(&self, scope_id: &str, worker_spki_id: &[u8; 32]) -> Result<BlobKey> {
+        scratch_vault_key(&self.0, scope_id, worker_spki_id)
+    }
+
+    /// Derives both `(scratch:<hex>, K_scratch_worker_W)` for `worker_spki_id`.
+    pub fn derive_scope(&self, worker_spki_id: &[u8; 32]) -> Result<(String, BlobKey)> {
+        let scope_id = self.scope_id(worker_spki_id)?;
+        let key = self.vault_key(&scope_id, worker_spki_id)?;
+        Ok((scope_id, key))
+    }
 }
 
 fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -569,111 +533,165 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn mlkem1024_wrap_unwrap_roundtrip_and_rejections() {
-        let alice = MlKem1024Keypair::generate().unwrap();
-        let bob = MlKem1024Keypair::generate().unwrap();
+    fn der_encode_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = body.len();
+        if len < 128 {
+            out.push(len as u8);
+        } else if len <= 0xFF {
+            out.push(0x81);
+            out.push(len as u8);
+        } else if len <= 0xFFFF {
+            out.push(0x82);
+            out.push((len >> 8) as u8);
+            out.push((len & 0xFF) as u8);
+        } else {
+            out.push(0x83);
+            out.push((len >> 16) as u8);
+            out.push(((len >> 8) & 0xFF) as u8);
+            out.push((len & 0xFF) as u8);
+        }
+        out.extend_from_slice(body);
+        out
+    }
 
-        let mut key = [0u8; 32];
-        SystemRandom::new().fill(&mut key).unwrap();
-        let aad = WorkerKeybag::wrap_aad("__rental__");
+    fn build_synthetic_x509_v3(serial: u8, alg_id_body: &[u8], spki_tlv: &[u8]) -> Vec<u8> {
+        let version = der_encode_tlv(0xA0, &der_encode_tlv(0x02, &[0x02])); // v3
+        let serial = der_encode_tlv(0x02, &[serial]);
+        let sig_alg = der_encode_tlv(0x30, alg_id_body);
+        let issuer = der_encode_tlv(0x30, &[]);
+        let validity = der_encode_tlv(0x30, &[]);
+        let subject = der_encode_tlv(0x30, &[]);
 
-        let slot = wrap_key_mlkem1024(&key, alice.public_key(), &aad).unwrap();
-        assert_eq!(slot.algorithm, ML_KEM_1024_ALG);
-        assert_eq!(slot.key_id, alice.key_id());
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&version);
+        tbs_body.extend_from_slice(&serial);
+        tbs_body.extend_from_slice(&sig_alg);
+        tbs_body.extend_from_slice(&issuer);
+        tbs_body.extend_from_slice(&validity);
+        tbs_body.extend_from_slice(&subject);
+        tbs_body.extend_from_slice(spki_tlv);
+        let tbs = der_encode_tlv(0x30, &tbs_body);
 
-        // Right key unwraps exact bytes.
-        let unwrapped = unwrap_key_mlkem1024(&slot, alice.secret_key(), alice.public_key(), &aad).unwrap();
-        assert_eq!(*unwrapped, key);
-
-        // Wrong key pair fails.
-        assert!(unwrap_key_mlkem1024(&slot, bob.secret_key(), bob.public_key(), &aad).is_err());
-        // Mismatched secret key with Alice's public key fails (implicit rejection -> wrong KEK -> GCM tag mismatch).
-        assert!(unwrap_key_mlkem1024(&slot, bob.secret_key(), alice.public_key(), &aad).is_err());
-        // Tampered AAD fails.
-        assert!(
-            unwrap_key_mlkem1024(
-                &slot,
-                alice.secret_key(),
-                alice.public_key(),
-                &WorkerKeybag::wrap_aad("project:other"),
-            )
-            .is_err()
-        );
-        // Tampered ciphertext fails.
-        let mut tampered = slot.clone();
-        let mut ct = STANDARD.decode(&tampered.kem_ct_b64).unwrap();
-        ct[0] ^= 0xFF;
-        tampered.kem_ct_b64 = STANDARD.encode(ct);
-        assert!(unwrap_key_mlkem1024(&tampered, alice.secret_key(), alice.public_key(), &aad).is_err());
+        let sig_val = der_encode_tlv(0x03, &[0x00, 0xDE, 0xAD, 0xBE, 0xEF]);
+        let mut cert_body = Vec::new();
+        cert_body.extend_from_slice(&tbs);
+        cert_body.extend_from_slice(&sig_alg);
+        cert_body.extend_from_slice(&sig_val);
+        der_encode_tlv(0x30, &cert_body)
     }
 
     #[test]
-    fn worker_keybag_sync_recipients_and_client_key_only_invariant() {
-        let dev_a = MlKem1024Keypair::generate().unwrap();
-        let dev_b = MlKem1024Keypair::generate().unwrap();
-        let dev_c = MlKem1024Keypair::generate().unwrap();
+    fn x509_spki_extraction_supports_p256_and_mldsa65_and_survives_cert_renewal() {
+        // 1. ECDSA P-256 SPKI: id-ecPublicKey (1.2.840.10045.2.1) + prime256v1 (1.2.840.10045.3.1.7)
+        let p256_alg = der_encode_tlv(
+            0x30,
+            &[
+                0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, // 1.2.840.10045.2.1
+                0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, // 1.2.840.10045.3.1.7
+            ],
+        );
+        let mut p256_key_bits = vec![0x00, 0x04]; // unused-bits=0, uncompressed point 0x04
+        p256_key_bits.extend_from_slice(&[0x42u8; 64]);
+        let mut p256_spki_body = p256_alg.clone();
+        p256_spki_body.extend_from_slice(&der_encode_tlv(0x03, &p256_key_bits));
+        let p256_spki = der_encode_tlv(0x30, &p256_spki_body);
 
+        let p256_cert_1 = build_synthetic_x509_v3(0x01, &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02], &p256_spki);
+        let p256_cert_renewed = build_synthetic_x509_v3(0x02, &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02], &p256_spki);
+        assert_ne!(p256_cert_1, p256_cert_renewed);
+
+        let extracted_p256 = x509_spki_der(&p256_cert_1).unwrap();
+        assert_eq!(extracted_p256, p256_spki.as_slice());
+        let spki_hash_1 = x509_spki_sha256(&p256_cert_1).unwrap();
+        let spki_hash_renewed = x509_spki_sha256(&p256_cert_renewed).unwrap();
+        assert_eq!(spki_hash_1, spki_hash_renewed, "cert renewal around same key must preserve SPKI ID");
+        assert_eq!(spki_hash_1, <[u8; 32]>::from(Sha256::digest(&p256_spki)));
+
+        // 2. Synthetic NIST FIPS 204 ML-DSA-65 cert: OID 2.16.840.1.101.3.4.3.18 + 1952-byte public key.
+        let mldsa65_oid = [0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12];
+        let mldsa65_alg = der_encode_tlv(0x30, &mldsa65_oid);
+        let mut mldsa65_key_bits = vec![0x00]; // unused-bits=0
+        mldsa65_key_bits.extend(std::iter::repeat_n(0xA7u8, 1952));
+        let mut mldsa65_spki_body = mldsa65_alg.clone();
+        mldsa65_spki_body.extend_from_slice(&der_encode_tlv(0x03, &mldsa65_key_bits));
+        let mldsa65_spki = der_encode_tlv(0x30, &mldsa65_spki_body);
+
+        let mldsa65_cert = build_synthetic_x509_v3(0x07, &mldsa65_oid, &mldsa65_spki);
+        let extracted_mldsa = x509_spki_der(&mldsa65_cert).unwrap();
+        assert_eq!(extracted_mldsa, mldsa65_spki.as_slice());
+        let spki_hash_mldsa = x509_spki_sha256(&mldsa65_cert).unwrap();
+        assert_eq!(spki_hash_mldsa, <[u8; 32]>::from(Sha256::digest(&mldsa65_spki)));
+        assert_ne!(spki_hash_p256_vs_mldsa(spki_hash_1, spki_hash_mldsa), true);
+
+        // 3. Reject malformed / truncated / trailing-garbage DER.
+        assert!(x509_spki_sha256(&[]).is_err());
+        assert!(x509_spki_sha256(&p256_cert_1[..p256_cert_1.len() - 1]).is_err());
+        let mut with_trailing = p256_cert_1.clone();
+        with_trailing.push(0x00);
+        assert!(x509_spki_sha256(&with_trailing).is_err());
+    }
+
+    fn spki_hash_p256_vs_mldsa(a: [u8; 32], b: [u8; 32]) -> bool {
+        a == b
+    }
+
+    #[test]
+    fn worker_keybag_v2_stores_zero_keys_and_verifies_mac_only() {
         let key = [0x5Au8; 32];
         let wrong_key = [0xA5u8; 32];
 
-        // 1. Device-key-wrapped scope (__rental__)
-        let mut rental_bag = WorkerKeybag::new("__rental__", &key, false);
-        assert!(rental_bag.verify_key(&key));
-        assert!(!rental_bag.verify_key(&wrong_key));
+        let bag = WorkerKeybag::new("project:deadbeef0123456789abcdef01234567", &key);
+        assert_eq!(bag.version, WORKER_KEYBAG_VERSION);
+        assert_eq!(bag.version, 2);
+        assert!(bag.verify_key(&key));
+        assert!(!bag.verify_key(&wrong_key));
 
-        assert!(
-            rental_bag
-                .sync_recipients(&key, &[dev_a.public_key().to_vec(), dev_b.public_key().to_vec()])
-                .unwrap()
-        );
-        assert_eq!(rental_bag.slots.len(), 2);
-        let aad = WorkerKeybag::wrap_aad("__rental__");
-        for dev in [&dev_a, &dev_b] {
-            let slot = rental_bag.slot_for_key_id(&dev.key_id()).unwrap();
-            let k = unwrap_key_mlkem1024(slot, dev.secret_key(), dev.public_key(), &aad).unwrap();
-            assert_eq!(*k, key);
-        }
-
-        // Sync again with dev_a removed and dev_c added -> dev_a pruned, dev_b kept, dev_c added.
-        assert!(
-            rental_bag
-                .sync_recipients(&key, &[dev_b.public_key().to_vec(), dev_c.public_key().to_vec()])
-                .unwrap()
-        );
-        assert!(rental_bag.slot_for_key_id(&dev_a.key_id()).is_none());
-        assert!(rental_bag.slot_for_key_id(&dev_b.key_id()).is_some());
-        let slot_c = rental_bag.slot_for_key_id(&dev_c.key_id()).unwrap();
-        assert_eq!(
-            *unwrap_key_mlkem1024(slot_c, dev_c.secret_key(), dev_c.public_key(), &aad).unwrap(),
-            key
-        );
-
-        // Save + load round-trip.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("keybag.json");
-        rental_bag.save(&path).unwrap();
-        let loaded = WorkerKeybag::load(&path).unwrap();
-        assert_eq!(loaded, rental_bag);
+        bag.save(&path).unwrap();
 
-        // 2. Project-secret-bound scope (client_key_only = true) MUST NEVER wrap to device keys.
-        let mut proj_bag = WorkerKeybag::new("project:deadbeef", &key, true);
-        assert!(proj_bag.verify_key(&key));
-        assert!(!proj_bag.add_recipient(&key, dev_a.public_key()).unwrap());
-        assert!(!proj_bag.sync_recipients(&key, &[dev_a.public_key().to_vec()]).unwrap());
-        assert!(proj_bag.slots.is_empty());
-        assert!(proj_bag.slot_for_key_id(&dev_a.key_id()).is_none());
+        let raw_json = fs::read_to_string(&path).unwrap();
+        assert!(!raw_json.contains("slots"));
+        assert!(!raw_json.contains("client_key_only"));
+        assert!(!raw_json.contains(&hex::encode(key)));
+
+        let loaded = WorkerKeybag::load(&path).unwrap();
+        assert_eq!(loaded, bag);
+
+        // Legacy v1 keybag with wrapped slots is strictly rejected.
+        let v1_json = serde_json::json!({
+            "version": 1,
+            "scope_id": "__rental__",
+            "client_key_only": false,
+            "key_check_mac": bag.key_check_mac,
+            "slots": {}
+        });
+        let v1_path = dir.path().join("v1.json");
+        fs::write(&v1_path, serde_json::to_vec(&v1_json).unwrap()).unwrap();
+        assert!(WorkerKeybag::load(&v1_path).is_err());
     }
 
     #[test]
-    fn device_kem_load_or_create_persists_roundtrip() {
+    fn scratch_secret_load_or_create_and_spki_separation() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("device_kem.json");
-        let first = MlKem1024Keypair::load_or_create(&path).unwrap();
-        let second = MlKem1024Keypair::load_or_create(&path).unwrap();
-        assert_eq!(first.public_key(), second.public_key());
-        assert_eq!(first.secret_key(), second.secret_key());
-        assert_eq!(first.key_id(), second.key_id());
+        let path = dir.path().join("scratch-vault.key");
+        let first = ScratchVaultSecret::load_or_create(&path).unwrap();
+        let second = ScratchVaultSecret::load_or_create(&path).unwrap();
+
+        let spki_w1 = [0x11u8; 32];
+        let spki_w2 = [0x22u8; 32];
+
+        let (scope_1a, key_1a) = first.derive_scope(&spki_w1).unwrap();
+        let (scope_1b, key_1b) = second.derive_scope(&spki_w1).unwrap();
+        let (scope_2, key_2) = first.derive_scope(&spki_w2).unwrap();
+
+        assert!(scope_1a.starts_with("scratch:"));
+        assert_eq!(scope_1a, scope_1b);
+        assert_eq!(key_1a.as_bytes(), key_1b.as_bytes());
+        assert_ne!(scope_1a, scope_2, "different workers must get different scratch scope_ids");
+        assert_ne!(key_1a.as_bytes(), key_2.as_bytes(), "different workers must get different scratch keys");
+        assert!(format!("{first:?}").contains("[REDACTED]"));
     }
 
     #[test]
@@ -692,25 +710,49 @@ mod tests {
 
     #[cfg(feature = "keybag")]
     #[test]
-    fn project_secret_derives_deterministic_opaque_worker_scope_and_key() {
-        let created_a = crate::Keybag::create("proj-alpha", crate::SecretString::from("pass-alpha".to_owned())).unwrap();
-        let created_b = crate::Keybag::create("proj-beta", crate::SecretString::from("pass-beta".to_owned())).unwrap();
+    fn project_secret_derives_spki_bound_deterministic_worker_scope_and_key() {
+        let created_a = crate::Keybag::create(
+            "proj-alpha",
+            crate::SecretString::from("pass-alpha".to_owned()),
+        )
+        .unwrap();
+        let created_b = crate::Keybag::create(
+            "proj-beta",
+            crate::SecretString::from("pass-beta".to_owned()),
+        )
+        .unwrap();
 
-        let scope_a = worker_scope_id(&created_a.secret, "proj-alpha").unwrap();
-        let scope_a2 = worker_scope_id(&created_a.secret, "proj-alpha").unwrap();
-        let scope_b = worker_scope_id(&created_b.secret, "proj-beta").unwrap();
-        assert!(scope_a.starts_with("project:"));
-        assert!(!scope_a.contains("proj-alpha"));
-        assert_eq!(scope_a, scope_a2);
-        assert_ne!(scope_a, scope_b);
+        let spki_w1 = [0xA1u8; 32];
+        let spki_w2 = [0xB2u8; 32];
 
-        let key_a = worker_vault_key(&created_a.secret, &scope_a).unwrap();
-        let key_a2 = worker_vault_key(&created_a.secret, &scope_a).unwrap();
-        let key_b = worker_vault_key(&created_b.secret, &scope_b).unwrap();
-        assert_eq!(key_a.as_bytes(), key_a2.as_bytes());
-        assert_ne!(key_a.as_bytes(), key_b.as_bytes());
+        let scope_a_w1 = worker_scope_id(&created_a.secret, "proj-alpha", &spki_w1).unwrap();
+        let scope_a_w1_again = worker_scope_id(&created_a.secret, "proj-alpha", &spki_w1).unwrap();
+        let scope_a_w2 = worker_scope_id(&created_a.secret, "proj-alpha", &spki_w2).unwrap();
+        let scope_b_w1 = worker_scope_id(&created_b.secret, "proj-beta", &spki_w1).unwrap();
+
+        assert!(scope_a_w1.starts_with("project:"));
+        assert!(!scope_a_w1.contains("proj-alpha"));
+        assert_eq!(scope_a_w1, scope_a_w1_again);
+        assert_ne!(scope_a_w1, scope_a_w2, "same project on different workers must get different scope_id");
+        assert_ne!(scope_a_w1, scope_b_w1, "different projects on same worker must get different scope_id");
+
+        let key_a_w1 = worker_vault_key(&created_a.secret, &scope_a_w1, &spki_w1).unwrap();
+        let key_a_w1_again = worker_vault_key(&created_a.secret, &scope_a_w1, &spki_w1).unwrap();
+        let key_a_w2 = worker_vault_key(&created_a.secret, &scope_a_w2, &spki_w2).unwrap();
+        let key_b_w1 = worker_vault_key(&created_b.secret, &scope_b_w1, &spki_w1).unwrap();
+
+        assert_eq!(key_a_w1.as_bytes(), key_a_w1_again.as_bytes());
+        assert_ne!(key_a_w1.as_bytes(), key_a_w2.as_bytes(), "same project on different workers must get different K_proj_worker");
+        assert_ne!(key_a_w1.as_bytes(), key_b_w1.as_bytes());
+
+        // WorkerProjectRoot produces identical values and redacts Debug.
+        let root = worker_project_root(&created_a.secret).unwrap();
+        assert!(format!("{root:?}").contains("[REDACTED]"));
+        let (root_scope, root_key) = root.derive_scope(&spki_w1).unwrap();
+        assert_eq!(root_scope, scope_a_w1);
+        assert_eq!(root_key.as_bytes(), key_a_w1.as_bytes());
 
         // Wrong project_id rejected.
-        assert!(worker_scope_id(&created_a.secret, "proj-beta").is_err());
+        assert!(worker_scope_id(&created_a.secret, "proj-beta", &spki_w1).is_err());
     }
 }

@@ -903,8 +903,14 @@ impl Machines {
             reason: None,
             tier: Some(claimed.tier),
         };
-        let kem = crate::machine_client::load_device_kem(&self.home);
-        let link = Link::new(row.endpoint.as_ref().expect("set"), signing_key, false, kem).map_err(|e| {
+        let scratch_secret = crate::machine_client::load_scratch_secret(&self.home);
+        let link = Link::new(
+            row.endpoint.as_ref().expect("set"),
+            signing_key,
+            false,
+            scratch_secret,
+        )
+        .map_err(|e| {
             Error::new(
                 Kind::Unavailable,
                 "machine_unreachable",
@@ -1379,53 +1385,55 @@ impl Machines {
         rows.into_iter().filter(|row| row.state != MachineState::Ended).map(|row| row.name).collect()
     }
 
-    /// Whether any non-local live machine is currently registered.
-    pub(crate) fn has_live_remote_machines(&self) -> bool {
-        self.store()
-            .live_machines()
-            .unwrap_or_default()
-            .into_iter()
-            .any(|row| row.name != "local" && row.state != MachineState::Ended)
-    }
-
-    /// Best-effort concurrent fan-out of `POST /v1/vault-scopes/{scope_id}/lock` across all known
-    /// live remote machines with a short bounded timeout so remote workers immediately flush
-    /// `journal.czvb1`, drop the project's SQLite connection, and zeroize `K_proj_remote` from RAM
-    /// without blocking local locking when a remote machine is offline/unreachable.
-    pub(crate) async fn lock_project_scope(&self, scope_id: &str, timeout: Duration) {
-        let rows = match self.store().live_machines() {
-            Ok(rows) => rows,
-            Err(_) => return,
+    /// Returns `(machine_name, worker_spki_id)` for every known live remote machine whose verified
+    /// TLS `SubjectPublicKeyInfo` digest has been observed in memory.
+    pub(crate) fn live_remote_spki_ids(&self) -> Vec<(String, [u8; 32])> {
+        let Ok(rows) = self.store().live_machines() else {
+            return Vec::new();
         };
-        let targets: Vec<(String, Link)> = rows
-            .into_iter()
+        rows.into_iter()
             .filter(|row| row.name != "local" && row.state != MachineState::Ended)
             .filter_map(|row| {
-                let link = self.calcifer.link(&row.name).ok().flatten()?;
-                Some((row.name, link))
+                let endpoint = row.endpoint?;
+                let spki_id = crate::machine_client::cached_pin_spki(endpoint.pin)?;
+                Some((row.name, spki_id))
+            })
+            .collect()
+    }
+
+    /// Best-effort concurrent fan-out of `POST /v1/vault-scopes/{scope_id_W}/lock` across the
+    /// given `(machine_name, scope_id_W)` targets with a short bounded timeout so remote workers
+    /// immediately flush `journal.czvb1`, drop the project's SQLite connection, and zeroize
+    /// `K_proj_worker_W` from RAM without blocking local locking when a remote machine is offline.
+    pub(crate) async fn lock_project_scopes(
+        &self,
+        targets: Vec<(String, String)>,
+        timeout: Duration,
+    ) {
+        let resolved: Vec<(String, Link, String)> = targets
+            .into_iter()
+            .filter_map(|(name, scope_id)| {
+                let link = self.calcifer.link(&name).ok().flatten()?;
+                Some((name, link, scope_id))
             })
             .collect();
-        if targets.is_empty() {
+        if resolved.is_empty() {
             return;
         }
-        let scope = scope_id.to_owned();
-        let futs = targets.into_iter().map(|(name, link)| {
-            let scope = scope.clone();
-            async move {
-                match tokio::time::timeout(timeout, link.lock_vault_scope(&scope)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(LinkError::NotFound)) => {}
-                    Ok(Err(LinkError::Refused { ref code, .. }))
-                        if matches!(
-                            code.as_str(),
-                            "vault_scope_not_found" | "vault_not_sealed" | "route_not_found"
-                        ) => {}
-                    Ok(Err(error)) => {
-                        tracing::debug!(machine = %name, scope = %scope, "remote project vault lock skipped: {error}");
-                    }
-                    Err(_) => {
-                        tracing::debug!(machine = %name, scope = %scope, "remote project vault lock timed out");
-                    }
+        let futs = resolved.into_iter().map(|(name, link, scope)| async move {
+            match tokio::time::timeout(timeout, link.lock_vault_scope(&scope)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(LinkError::NotFound)) => {}
+                Ok(Err(LinkError::Refused { ref code, .. }))
+                    if matches!(
+                        code.as_str(),
+                        "vault_scope_not_found" | "vault_not_sealed" | "route_not_found"
+                    ) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(machine = %name, scope = %scope, "remote project vault lock skipped: {error}");
+                }
+                Err(_) => {
+                    tracing::debug!(machine = %name, scope = %scope, "remote project vault lock timed out");
                 }
             }
         });
@@ -2069,23 +2077,6 @@ impl Machines {
                     warn!(machine = name, "updating peer addresses: {e}");
                 }
             }
-        }
-        if frame.vault_locked
-            && let Ok((_, Some(link), _, _)) = self.calcifer.machine(name)
-        {
-            let frame_for_unlock = frame.clone();
-            let machine_name = name.to_owned();
-            self.calcifer.spawn_task(async move {
-                match link.unlock_rental_from_frame(&frame_for_unlock).await {
-                    Ok(true) => {
-                        tracing::info!(machine = %machine_name, "auto-unlocked sealed rental vault after worker restart");
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        tracing::warn!(machine = %machine_name, "auto-unlocking sealed rental vault failed: {error}");
-                    }
-                }
-            });
         }
         self.calcifer.observe_warm(name, frame.warm.clone());
         self.calcifer.observe_downloads(name, &frame.activity);

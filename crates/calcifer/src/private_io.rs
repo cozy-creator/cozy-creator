@@ -147,7 +147,7 @@ async fn execution_link_inner(
     // Never send this computer's mounted path or proof token to a remote worker.
     // Canonical inputs, history and downloaded results remain in this project.
     // Encrypted projects execute inside their isolated `Cozy-Project-Scope` remote vault derived
-    // from the unlocked `ProjectSecret` in RAM (never falling back to `__rental__`).
+    // from the unlocked `ProjectSecret` in RAM (never falling back to a scratch scope).
     if machine != "local" {
         let logical = crate::project::vault::logical(project_root);
         if crate::project::vault::encrypted(&logical) {
