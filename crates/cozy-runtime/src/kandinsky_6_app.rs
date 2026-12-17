@@ -155,6 +155,9 @@ impl Kandinsky6Request {
         };
 
         let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, staged)?;
+        if !extracted_prompt.image_references.is_empty() {
+            return Err("This video model takes images in dedicated frame inputs. Use first_frame instead of prompt references.".into());
+        }
         let prompt = extracted_prompt.text;
         let negative_prompt = match obj.get("negative_prompt") {
             None | Some(Value::Null) => String::new(),
@@ -494,6 +497,7 @@ fn return_default_duration() -> f64 {
 /// Completed Kandinsky 6.0 output ready for spooling and `ResultRef` emission.
 #[derive(Debug, Clone)]
 pub struct Kandinsky6Output {
+    pub(crate) generation: crate::generation::Generation,
     pub mp4_bytes: Vec<u8>,
     pub width: u32,
     pub height: u32,
@@ -1446,6 +1450,7 @@ fn run_kandinsky6_sr_real_gpu_pipeline<W: Write + Send>(
                 audio_sample_rate: audio_sr,
                 seed: req.seed,
                 prompt: req.prompt.clone(),
+                generation: Default::default(),
                 cancelled: true,
                 peak_vram_bytes: 0,
             });
@@ -1506,6 +1511,7 @@ fn run_kandinsky6_sr_real_gpu_pipeline<W: Write + Send>(
                     audio_sample_rate: audio_sr,
                     seed: req.seed,
                     prompt: req.prompt.clone(),
+                    generation: Default::default(),
                     cancelled: true,
                     peak_vram_bytes: 0,
                 });
@@ -1521,6 +1527,7 @@ fn run_kandinsky6_sr_real_gpu_pipeline<W: Write + Send>(
                     audio_sample_rate: audio_sr,
                     seed: req.seed,
                     prompt: req.prompt.clone(),
+                    generation: Default::default(),
                     cancelled: true,
                     peak_vram_bytes: 0,
                 });
@@ -1541,6 +1548,7 @@ fn run_kandinsky6_sr_real_gpu_pipeline<W: Write + Send>(
                 audio_sample_rate: audio_sr,
                 seed: req.seed,
                 prompt: req.prompt.clone(),
+                generation: Default::default(),
                 cancelled: true,
                 peak_vram_bytes: 0,
             });
@@ -1587,6 +1595,7 @@ fn run_kandinsky6_sr_real_gpu_pipeline<W: Write + Send>(
             audio_sample_rate: audio_sr,
             seed: req.seed,
             prompt: req.prompt.clone(),
+            generation: crate::generation::Generation::new(0, false, steps, false),
             cancelled: false,
             peak_vram_bytes,
         })
@@ -1620,6 +1629,7 @@ fn execute_kandinsky6_with_runner<W: Write + Send>(
             audio_sample_rate: KANDINSKY6_AUDIO_SAMPLE_RATE,
             seed: req.seed,
             prompt: req.prompt.clone(),
+            generation: Default::default(),
             cancelled: true,
             peak_vram_bytes: 0,
         });
@@ -2082,6 +2092,7 @@ fn execute_kandinsky6_with_runner<W: Write + Send>(
                 audio_sample_rate: KANDINSKY6_AUDIO_SAMPLE_RATE,
                 seed: req.seed,
                 prompt: effective_prompt,
+                generation: Default::default(),
                 cancelled: true,
                 peak_vram_bytes: 0,
             });
@@ -2097,6 +2108,7 @@ fn execute_kandinsky6_with_runner<W: Write + Send>(
                 audio_sample_rate: KANDINSKY6_AUDIO_SAMPLE_RATE,
                 seed: req.seed,
                 prompt: effective_prompt,
+                generation: Default::default(),
                 cancelled: true,
                 peak_vram_bytes: 0,
             });
@@ -2117,6 +2129,7 @@ fn execute_kandinsky6_with_runner<W: Write + Send>(
             audio_sample_rate: KANDINSKY6_AUDIO_SAMPLE_RATE,
             seed: req.seed,
             prompt: req.prompt.clone(),
+            generation: Default::default(),
             cancelled: true,
             peak_vram_bytes: 0,
         });
@@ -2161,6 +2174,7 @@ fn execute_kandinsky6_with_runner<W: Write + Send>(
         audio_sample_rate: out.audio_sample_rate,
         seed: req.seed,
         prompt: effective_prompt,
+        generation: crate::generation::Generation::new(0, false, steps, false),
         cancelled: false,
         peak_vram_bytes,
     })
@@ -2214,6 +2228,7 @@ pub fn write_kandinsky6_spool_outputs(
             "seed": out.seed,
         },
         "model": variant_name,
+        "metadata": out.generation.metadata(out.width, out.height),
         "width": out.width,
         "height": out.height,
         "fps": out.fps,

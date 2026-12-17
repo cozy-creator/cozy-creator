@@ -2456,6 +2456,9 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
         );
     }
     let params = &effective_params;
+    if !extras.reference_images.is_empty() && extras.reference_strength <= 0.0 {
+        return Err(Error::Config("SDXL references require positive reference_strength".into()));
+    }
 
     let mut peak_vram_bytes = 0u64;
     let h0 = (params.height / SDXL_LATENT_SCALE) as usize;
@@ -2631,11 +2634,9 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                             conditioning.batch == 2,
                         )?)
                     } else {
-                        tracing::warn!(
-                            num_references = extras.reference_images.len(),
-                            "SDXL reference images provided without bound `image_encoder` + `ip_adapter` checkpoints"
-                        );
-                        None
+                        return Err(Error::Config(
+                            "SDXL references require bound image_encoder and ip_adapter checkpoints".into(),
+                        ));
                     }
                 } else {
                     None
@@ -2923,6 +2924,12 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                     global_step + (img_idx as u64) + 1,
                 )?;
                 images.push(GeneratedImage {
+                    generation: crate::generation::Generation::new(
+                        extras.reference_images.len() + usize::from(extras.has_edit_target),
+                        extras.has_edit_target,
+                        (global_step / u64::from(num_images)) as usize,
+                        params.turbo,
+                    ),
                     png_bytes,
                     width: params.width,
                     height: params.height,
@@ -3003,11 +3010,9 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                 crate::server::reclaim_gpu_idle(device);
                 (Some(toks), Some(ip_cks))
             } else {
-                tracing::warn!(
-                    num_references = extras.reference_images.len(),
-                    "SDXL reference images provided without bound `image_encoder` + `ip_adapter` checkpoints"
-                );
-                (None, None)
+                return Err(Error::Config(
+                    "SDXL references require bound image_encoder and ip_adapter checkpoints".into(),
+                ));
             }
         } else {
             (None, None)
@@ -3276,6 +3281,12 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
             global_step + (img_idx as u64) + 1,
         )?;
         images.push(GeneratedImage {
+            generation: crate::generation::Generation::new(
+                extras.reference_images.len() + usize::from(extras.has_edit_target),
+                extras.has_edit_target,
+                (global_step / u64::from(num_images)) as usize,
+                params.turbo,
+            ),
             png_bytes,
             width: params.width,
             height: params.height,

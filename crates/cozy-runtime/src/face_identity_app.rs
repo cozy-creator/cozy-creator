@@ -1442,6 +1442,7 @@ pub fn write_face_identity_spool_outputs(
     out: &FaceIdentityOutput,
 ) -> io::Result<(ResultRef, Vec<Output>)> {
     validate_spool_dir_pub(&invoke.spool)?;
+    let generation = crate::generation::Generation::new(req.references.len(), false, 0, false);
 
     if req.entrypoint == FaceIdentityEntrypoint::ExtractFaces {
         let mut total_bytes = 0u64;
@@ -1496,6 +1497,8 @@ pub fn write_face_identity_spool_outputs(
             json!(out.faces_processed),
         );
         doc.insert("source_ref_indices".into(), json!(source_ref_indices));
+        let (width, height) = out.extracted_images.first().map_or((0, 0), |crop| (crop.width, crop.height));
+        doc.insert("metadata".into(), generation.metadata(width, height));
 
         let doc_bytes = serde_json::to_vec(&Value::Object(doc))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -1549,6 +1552,7 @@ pub fn write_face_identity_spool_outputs(
     doc.insert("entrypoint".into(), json!(req.entrypoint.as_str()));
     doc.insert("width".into(), json!(out.width));
     doc.insert("height".into(), json!(out.height));
+    doc.insert("metadata".into(), generation.metadata(out.width, out.height));
     doc.insert("faces_detected".into(), json!(out.faces_detected));
     doc.insert(
         req.entrypoint.processed_field_name().into(),

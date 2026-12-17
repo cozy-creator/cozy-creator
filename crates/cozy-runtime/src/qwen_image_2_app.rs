@@ -1495,6 +1495,12 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
             total_steps_all + u64::from(img_idx) + 1,
         )?;
         images.push(GeneratedImage {
+            generation: crate::generation::Generation::new(
+                ref_sources.len() + usize::from(extras.edit_from_init_image),
+                extras.has_edit_target,
+                steps_per_img as usize,
+                params.turbo || pipeline.adapters().pdd_plan().is_some(),
+            ),
             png_bytes: encoded_bytes,
             width: out_w,
             height: out_h,

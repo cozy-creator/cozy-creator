@@ -861,6 +861,9 @@ impl MinimaxH3Request {
                     final_refs.push(parsed_refs[idx].input.clone());
                 }
             }
+            if final_refs.is_empty() && !parsed_refs.is_empty() && !has_ref_anchor {
+                return Err("The prompt did not select any supplied H3 references. Mention each by name or position.".into());
+            }
             if !final_refs.is_empty() {
                 let kinds: Vec<RefKind> = final_refs.iter().map(|r| r.kind).collect();
                 validate_reference_policy(&kinds).map_err(|e| e.to_string())?;
@@ -1395,6 +1398,7 @@ impl MinimaxH3Request {
 /// Output produced by [`execute_minimax_h3_with_components`].
 #[derive(Debug, Clone)]
 pub struct MinimaxH3Output {
+    pub(crate) generation: crate::generation::Generation,
     /// Playable BT.709 H.264+AAC MP4 bytes (empty if `cancelled == true`).
     pub mp4_bytes: Vec<u8>,
     pub width: u32,
@@ -3356,6 +3360,12 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
     };
 
     Ok(MinimaxH3Output {
+        generation: crate::generation::Generation::new(
+            req.references.len() + usize::from(req.guide_video.is_some()),
+            req.guide_video.is_some(),
+            schedule.num_evaluations(),
+            req.turbo,
+        ),
         mp4_bytes,
         width: out_width,
         height: out_height,
@@ -5191,6 +5201,7 @@ pub fn fit_cover_center_crop_rgb8(
 
 fn cancelled_h3_output(req: &MinimaxH3Request) -> MinimaxH3Output {
     MinimaxH3Output {
+        generation: Default::default(),
         mp4_bytes: Vec::new(),
         width: req.width,
         height: req.height,
@@ -5303,6 +5314,7 @@ pub fn write_minimax_h3_spool_outputs(
     }
 
     doc.insert("model".into(), json!(variant_name));
+    doc.insert("metadata".into(), out.generation.metadata(out.width, out.height));
     doc.insert("prompt".into(), json!(out.effective_prompt));
     doc.insert("width".into(), json!(out.width));
     doc.insert("height".into(), json!(out.height));
@@ -6018,6 +6030,7 @@ pub fn load_regenerate_2k_overlay_from_checkpoint(
 fn cancelled_h3_upscale_output(req: &MinimaxH3UpscaleRequest) -> MinimaxH3Output {
     let (_comp_h, comp_w, kept_h) = req.resolution.canonical_16_9();
     MinimaxH3Output {
+        generation: Default::default(),
         mp4_bytes: Vec::new(),
         width: comp_w,
         height: kept_h,
@@ -6105,6 +6118,7 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
             fs::read(&passthrough_path)?
         };
         return Ok(MinimaxH3Output {
+            generation: Default::default(),
             mp4_bytes,
             width: src.orig_width,
             height: src.orig_height,
@@ -6578,6 +6592,7 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
 
     let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
     Ok(MinimaxH3Output {
+        generation: crate::generation::Generation::new(0, false, plan.num_steps(), false),
         mp4_bytes,
         width: kept_w,
         height: kept_h,

@@ -258,6 +258,7 @@ impl OrbitRequest {
 /// Output produced by an `orbit` turntable generation.
 #[derive(Debug, Clone)]
 pub struct OrbitOutput {
+    pub(crate) generation: crate::generation::Generation,
     pub mp4_bytes: Vec<u8>,
     pub width: u32,
     pub height: u32,
@@ -461,6 +462,7 @@ pub(crate) fn run_orbit_real_gpu_pipeline<W: Write + Send>(
             seam_psnr_db: 0.0,
             caption: plan.caption,
             seed: req.seed,
+            generation: Default::default(),
             cancelled: true,
             peak_vram_bytes: h3_out.peak_vram_bytes,
         });
@@ -530,6 +532,7 @@ pub(crate) fn run_orbit_real_gpu_pipeline<W: Write + Send>(
         seam_psnr_db,
         caption: plan.caption,
         seed: req.seed,
+        generation: crate::generation::Generation::new(1, false, h3_out.steps, h3_out.turbo),
         cancelled: false,
         peak_vram_bytes: h3_out.peak_vram_bytes,
     })
@@ -586,6 +589,7 @@ pub fn write_orbit_spool_outputs(
         },
         "orbit": orbit_meta["orbit"],
         "model": variant_name,
+        "metadata": out.generation.metadata(out.width, out.height),
         "backdrop": out.backdrop.as_str(),
         "loop_mode": match out.loop_mode {
             OrbitLoopMode::Pinned => "pinned",

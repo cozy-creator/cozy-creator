@@ -962,6 +962,12 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send>(
             }
         };
         images.push(GeneratedImage {
+            generation: crate::generation::Generation::new(
+                extras.references.len(),
+                extras.has_edit_target,
+                out.steps_executed,
+                false,
+            ),
             png_bytes: encoded,
             width: out_w,
             height: out_h,

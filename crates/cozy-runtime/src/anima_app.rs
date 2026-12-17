@@ -970,6 +970,12 @@ pub(crate) fn execute_anima_with_pipeline<W: Write + Send>(
         let out_h = rgba.height as u32;
         let encoded = encode_rgba_with_format(&rgba.data, out_w, out_h, extras.output_format)?;
         images.push(GeneratedImage {
+            generation: crate::generation::Generation::new(
+                0,
+                false,
+                out.steps_run,
+                false,
+            ),
             png_bytes: encoded,
             width: out_w,
             height: out_h,

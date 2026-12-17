@@ -422,6 +422,7 @@ pub fn write_birefnet_spool_outputs(
             "length": size_bytes,
         },
         "model": variant_name,
+        "metadata": crate::generation::Generation::default().metadata(out.width, out.height),
         "output_mode": req.output_mode.as_str(),
         "width": out.width,
         "height": out.height,

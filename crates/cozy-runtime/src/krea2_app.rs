@@ -1381,7 +1381,7 @@ fn encode_krea2_conditioning(
     //      with centered fractional RoPE origins, `beside` column placement, and `boost = 2.0`.
     //    - ai-toolkit context-concat control maps (Pose/Lineart/Inpaint without `img_in_override`)
     //      go AFTER target (`Branch.after`) with `t = 0.0` modulation and `-inf` isolation mask.
-    let mut edit_sources: Vec<&ImageInputSource> =
+    let edit_sources: Vec<&ImageInputSource> =
         if extras.control_mode == Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit) {
             extras
                 .control_image
@@ -1392,12 +1392,10 @@ fn encode_krea2_conditioning(
             extras.reference_images.iter().collect()
         };
     if edit_sources.len() > KREA2_EDIT_MAX_PICTURES {
-        tracing::warn!(
-            requested = edit_sources.len(),
-            max = KREA2_EDIT_MAX_PICTURES,
-            "krea-2 Identity Edit supports at most 2 reference pictures; truncating extra references"
-        );
-        edit_sources.truncate(KREA2_EDIT_MAX_PICTURES);
+        return Err(Error::Config(format!(
+            "Krea 2 Identity Edit supports at most {KREA2_EDIT_MAX_PICTURES} reference pictures (got {})",
+            edit_sources.len()
+        )));
     }
 
     let context_control_source: Option<(&ImageInputSource, Krea2BuiltinAdapter)> =
@@ -1981,6 +1979,12 @@ fn execute_krea2_with_ctx<W: Write + Send>(
             total_steps_all + u64::from(img_idx) + 1,
         )?;
         images.push(GeneratedImage {
+            generation: crate::generation::Generation::new(
+                extras.reference_images.len(),
+                extras.has_edit_target,
+                steps_per_img as usize,
+                params.turbo,
+            ),
             png_bytes: encoded,
             width: out_w,
             height: out_h,

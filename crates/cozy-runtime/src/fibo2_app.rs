@@ -350,7 +350,7 @@ impl Fibo2RequestExtras {
 
         // 1. Structured `Prompt[Image]` object on `prompt` or `instructions`:
         //    promotes `<edit:name>` (`role == "edit"`) to index `0` BEFORE mention rewriting and
-        //    before truncating to `FIBO2_MAX_EDIT_PICTURES` (4).
+        //    before checking `FIBO2_MAX_EDIT_PICTURES` (4).
         let mut extracted = crate::media_io::extract_prompt_and_references(obj, staged)?;
         if !extracted.image_references.is_empty() {
             has_edit_target = extracted.promote_edit_to_front();
@@ -408,16 +408,11 @@ impl Fibo2RequestExtras {
             }
         }
 
-        // Truncate excess pictures beyond `FIBO2_MAX_EDIT_PICTURES` (4) matching `packages/fibo-2`.
         if images.len() > FIBO2_MAX_EDIT_PICTURES {
-            tracing::warn!(
-                "Fibo 2.0 edits at most {FIBO2_MAX_EDIT_PICTURES} pictures (got {}); keeping first {FIBO2_MAX_EDIT_PICTURES}",
+            return Err(format!(
+                "Fibo 2.0 supports at most {FIBO2_MAX_EDIT_PICTURES} edit pictures (got {})",
                 images.len()
-            );
-            images.truncate(FIBO2_MAX_EDIT_PICTURES);
-            if reference_keys.len() > FIBO2_MAX_EDIT_PICTURES {
-                reference_keys.truncate(FIBO2_MAX_EDIT_PICTURES);
-            }
+            ));
         }
 
         let mask = obj
@@ -1035,6 +1030,12 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
             let encoded =
                 encode_rgba_with_format(&final_rgba, orig_w, orig_h, extras.output_format)?;
             images.push(GeneratedImage {
+                generation: crate::generation::Generation::new(
+                    0,
+                    false,
+                    out.steps_executed,
+                    params.turbo,
+                ),
                 png_bytes: encoded,
                 width: orig_w,
                 height: orig_h,
@@ -1059,6 +1060,12 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
             }
         };
         images.push(GeneratedImage {
+            generation: crate::generation::Generation::new(
+                edit_images.len(),
+                extras.has_edit_target,
+                out.steps_executed,
+                params.turbo,
+            ),
             png_bytes: encoded,
             width: out_w,
             height: out_h,

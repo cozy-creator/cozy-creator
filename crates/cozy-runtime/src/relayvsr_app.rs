@@ -724,6 +724,7 @@ pub fn write_relayvsr_spool_outputs(
             "seed": out.seed,
         },
         "model": variant_name,
+        "metadata": crate::generation::Generation::default().metadata(out.width, out.height),
         "resolution": req.resolution.as_str(),
         "keyframes_generated": out.keyframes_generated,
         "warnings": out.warnings,

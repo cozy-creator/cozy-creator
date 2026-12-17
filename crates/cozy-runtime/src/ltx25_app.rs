@@ -217,6 +217,9 @@ impl Ltx25Request {
         };
 
         let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, staged_inputs)?;
+        if !extracted_prompt.image_references.is_empty() {
+            return Err("This video model takes images in dedicated frame inputs. Use first_frame instead of prompt references.".into());
+        }
         let prompt = extracted_prompt.text;
         // LTX-2.5 (`lightricks/ltx-2.5`) is strictly CFG-free distilled (single forward pass per
         // step, zero negative conditioning); refuse non-empty `negative_prompt` explicitly instead
@@ -808,6 +811,7 @@ impl Ltx25Request {
 /// Output produced by an LTX-2.5 generation pass.
 #[derive(Debug, Clone)]
 pub struct Ltx25Output {
+    pub(crate) generation: crate::generation::Generation,
     pub mp4_bytes: Vec<u8>,
     pub width: u32,
     pub height: u32,
@@ -1383,6 +1387,7 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
             has_audio: false,
             audio_sample_rate: LTX25_VOCODER_OUTPUT_SAMPLE_RATE,
             seed: req.seed,
+            generation: Default::default(),
             cancelled: true,
             peak_vram_bytes: 0,
             effective_prompt: None,
@@ -1814,6 +1819,7 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
             has_audio: false,
             audio_sample_rate: LTX25_VOCODER_OUTPUT_SAMPLE_RATE,
             seed: req.seed,
+            generation: Default::default(),
             cancelled: true,
             peak_vram_bytes: 0,
             effective_prompt: enhanced_prompt,
@@ -1864,6 +1870,7 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
         has_audio,
         audio_sample_rate: ts_out.audio_output_sample_rate,
         seed: req.seed,
+        generation: crate::generation::Generation::new(0, false, total_steps as usize, false),
         cancelled: false,
         peak_vram_bytes,
         effective_prompt: enhanced_prompt,
@@ -2117,6 +2124,7 @@ fn execute_ltx25_retake<W: Write + Send>(
                 has_audio: false,
                 audio_sample_rate: out_sr,
                 seed: req.seed,
+                generation: Default::default(),
                 cancelled: true,
                 peak_vram_bytes,
                 effective_prompt: enhanced_prompt,
@@ -2307,6 +2315,7 @@ fn execute_ltx25_retake<W: Write + Send>(
         has_audio,
         audio_sample_rate: out_sr,
         seed: req.seed,
+        generation: crate::generation::Generation::new(0, false, total_steps as usize, false),
         cancelled: false,
         peak_vram_bytes,
         effective_prompt: enhanced_prompt,
@@ -2464,6 +2473,7 @@ fn execute_ltx25_pickup<W: Write + Send>(
             has_audio: false,
             audio_sample_rate: out_sr,
             seed: req.seed,
+            generation: Default::default(),
             cancelled: true,
             peak_vram_bytes: 0,
             effective_prompt: enhanced_prompt,
@@ -2541,6 +2551,7 @@ fn execute_ltx25_pickup<W: Write + Send>(
         has_audio,
         audio_sample_rate: out_sr,
         seed: req.seed,
+        generation: crate::generation::Generation::new(0, false, total_steps as usize, false),
         cancelled: false,
         peak_vram_bytes,
         effective_prompt: enhanced_prompt,
@@ -3341,6 +3352,7 @@ pub fn write_ltx25_spool_outputs(
             "seed": out.seed,
         },
         "model": variant_name,
+        "metadata": out.generation.metadata(out.width, out.height),
         "width": out.width,
         "height": out.height,
         "num_frames": out.num_frames,

@@ -1136,6 +1136,12 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                 total_steps_all + (img_idx as u64) + 1,
             )?;
             images.push(GeneratedImage {
+                generation: crate::generation::Generation::new(
+                    extras.references.len(),
+                    extras.has_edit_target,
+                    actual_per_img_steps as usize,
+                    params.turbo,
+                ),
                 png_bytes,
                 width: params.width,
                 height: params.height,

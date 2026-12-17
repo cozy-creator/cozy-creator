@@ -23,6 +23,7 @@ pub mod face_identity_app;
 pub mod fibo2_app;
 pub mod flux2_app;
 pub mod flux3_klein_app;
+mod generation;
 pub mod hidream_o1_app;
 pub mod hunyuan_image_3_app;
 pub mod hy_nomas_app;

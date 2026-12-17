@@ -1017,6 +1017,12 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
             total_steps_all + u64::from(img_idx) + 1,
         )?;
         images.push(GeneratedImage {
+            generation: crate::generation::Generation::new(
+                extras.references.len(),
+                extras.has_edit_target,
+                steps_per_img as usize,
+                false,
+            ),
             png_bytes: encoded,
             width: out_w,
             height: out_h,

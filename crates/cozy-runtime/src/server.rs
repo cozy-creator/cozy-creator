@@ -799,6 +799,7 @@ struct PreparedCall {
 }
 
 pub(crate) struct GeneratedImage {
+    pub(crate) generation: crate::generation::Generation,
     pub(crate) png_bytes: Vec<u8>,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -7545,6 +7546,7 @@ impl ExecutorSession {
         let variant_name = loaded.variant_name();
         let block_count = loaded.block_count();
         let verified_peak_vram = loaded.verified_peak_vram();
+        let precision = loaded.dit_plan.as_ref().map(|plan| plan.weights.dominant_lane);
         let mut llm_client_cfg = resolve_llm_client_config(
             &llm_client_cfg,
             &devices,
@@ -7618,7 +7620,7 @@ impl ExecutorSession {
             let _ = fs::remove_dir_all(&work_dir);
             let active_variant_name =
                 minimax_h3_active_variant_name(&variant_name, minimax_h3::MinimaxH3Variant::Ref2va);
-            let orbit_out = match orbit_res {
+            let mut orbit_out = match orbit_res {
                 Ok(out) => out,
                 Err(err) => {
                     return invoke_error_to_frame(
@@ -7631,6 +7633,7 @@ impl ExecutorSession {
                     );
                 }
             };
+            orbit_out.generation.precision = precision;
             if orbit_out.cancelled {
                 return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
             }
@@ -7694,7 +7697,7 @@ impl ExecutorSession {
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             let _ = fs::remove_dir_all(&work_dir);
 
-            let up_out = match up_res {
+            let mut up_out = match up_res {
                 Ok(out) => out,
                 Err(err) => {
                     return invoke_error_to_frame(
@@ -7708,6 +7711,7 @@ impl ExecutorSession {
                 }
             };
 
+            up_out.generation.precision = precision;
             if up_out.cancelled {
                 return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
             }
@@ -7776,7 +7780,7 @@ impl ExecutorSession {
 
             let active_variant_name =
                 minimax_h3_active_variant_name(&variant_name, h3_req.target_trunk());
-            let h3_out = match h3_res {
+            let mut h3_out = match h3_res {
                 Ok(out) => out,
                 Err(err) => {
                     return invoke_error_to_frame(
@@ -7790,6 +7794,7 @@ impl ExecutorSession {
                 }
             };
 
+            h3_out.generation.precision = precision;
             if h3_out.cancelled {
                 return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
             }
@@ -7854,7 +7859,7 @@ impl ExecutorSession {
             );
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             let _ = fs::remove_dir_all(&work_dir);
-            let ltx_out = match ltx_res {
+            let mut ltx_out = match ltx_res {
                 Ok(out) => out,
                 Err(err) => {
                     return invoke_error_to_frame(
@@ -7867,6 +7872,7 @@ impl ExecutorSession {
                     );
                 }
             };
+            ltx_out.generation.precision = precision;
             if ltx_out.cancelled {
                 return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
             }
@@ -7930,7 +7936,7 @@ impl ExecutorSession {
             );
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             let _ = fs::remove_dir_all(&work_dir);
-            let k6_out = match k6_res {
+            let mut k6_out = match k6_res {
                 Ok(out) => out,
                 Err(err) => {
                     return invoke_error_to_frame(
@@ -7943,6 +7949,7 @@ impl ExecutorSession {
                     );
                 }
             };
+            k6_out.generation.precision = precision;
             if k6_out.cancelled {
                 return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
             }
@@ -8004,7 +8011,7 @@ impl ExecutorSession {
             );
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             let _ = fs::remove_dir_all(&work_dir);
-            let hn_out = match hn_res {
+            let mut hn_out = match hn_res {
                 Ok(out) => out,
                 Err(err) => {
                     return invoke_error_to_frame(
@@ -8017,6 +8024,7 @@ impl ExecutorSession {
                     );
                 }
             };
+            hn_out.generation.precision = precision;
             if hn_out.cancelled {
                 return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
             }
@@ -8547,7 +8555,7 @@ impl ExecutorSession {
 
         clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
 
-        let outcome = match exec_result {
+        let mut outcome = match exec_result {
             Ok(out) => out,
             Err(err) => {
                 return invoke_error_to_frame(
@@ -8566,6 +8574,10 @@ impl ExecutorSession {
         }
         if let Some(rewritten) = outcome.rewritten_prompt {
             params.prompt = rewritten;
+        }
+
+        for image in &mut outcome.images {
+            image.generation.precision = precision;
         }
 
         // Write generated WebP/PNG artifacts into `<spool>/image-{i}` and canonical `result.canonical`
@@ -12828,7 +12840,10 @@ fn write_invoke_outputs_with_format(
     doc.insert("prompt".into(), json!(params.prompt));
     doc.insert("width".into(), json!(out_width));
     doc.insert("height".into(), json!(out_height));
-    doc.insert("steps".into(), json!(params.steps));
+    if let Some(first) = images.first() {
+        doc.insert("metadata".into(), first.generation.metadata(out_width, out_height));
+        doc.insert("steps".into(), json!(first.generation.steps));
+    }
     doc.insert("guidance_scale".into(), json!(params.guidance_scale));
     doc.insert("seed".into(), json!(params.seed));
 
@@ -19359,6 +19374,7 @@ mod tests {
         let expanded = r#"{"short_description":"A red neon sign reading OPEN"}"#.to_owned();
         let outcome = ExecutionOutcome {
             images: vec![GeneratedImage {
+                generation: Default::default(),
                 png_bytes: vec![0u8; 16],
                 width: 64,
                 height: 64,

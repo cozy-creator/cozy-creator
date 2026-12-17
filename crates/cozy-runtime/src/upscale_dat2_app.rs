@@ -365,6 +365,7 @@ pub fn write_upscale_dat2_spool_outputs(
             "length": size_bytes,
         },
         "model": variant_name,
+        "metadata": crate::generation::Generation::default().metadata(out.width, out.height),
         "resolution": req.resolution_str(),
         "passes": out.passes,
         "width": out.width,

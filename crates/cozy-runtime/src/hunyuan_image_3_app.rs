@@ -58,6 +58,8 @@ use tensorfs::store::Checkpoint;
 /// Request extensions specific to `Hunyuan-Image-3` parsed alongside [`GenerationParams`].
 #[derive(Debug, Clone)]
 pub struct HunyuanImage3RequestExtras {
+    /// An edit target promoted to the first picture.
+    pub has_edit_target: bool,
     /// Ordered reference pictures (`0..=3`), each carrying its mention name (`<Name>` -> `图1..图3`).
     pub pictures: Vec<(String, ImageInputSource)>,
     /// Explicit target `(width, height)` when `aspect_ratio` or `width`/`height` was requested;
@@ -78,6 +80,7 @@ impl Default for HunyuanImage3RequestExtras {
     fn default() -> Self {
         Self {
             pictures: Vec::new(),
+            has_edit_target: false,
             target_size: None,
             megapixels: None,
             prompt_upsampling: false,
@@ -163,6 +166,7 @@ impl HunyuanImage3RequestExtras {
                     extracted.image_references.len()
                 ));
             }
+            edit_ref_index = extracted.edit_reference_index;
             extracted.promote_edit_to_front();
             for (name, src) in extracted.image_references {
                 pictures.push((name, src));
@@ -219,6 +223,7 @@ impl HunyuanImage3RequestExtras {
 
         Ok(Self {
             pictures,
+            has_edit_target: edit_ref_index.is_some(),
             target_size,
             megapixels,
             prompt_upsampling,
@@ -444,6 +449,12 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send>(
         )?;
 
         images.push(GeneratedImage {
+            generation: crate::generation::Generation::new(
+                pictures.len(),
+                extras.has_edit_target,
+                total_img_steps as usize,
+                pipeline.config.use_meanflow,
+            ),
             png_bytes: encoded,
             width: out.width as u32,
             height: out.height as u32,

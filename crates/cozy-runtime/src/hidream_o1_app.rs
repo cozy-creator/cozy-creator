@@ -53,6 +53,8 @@ pub struct HiDreamO1PictureInput {
 /// `generate_turbo`.
 #[derive(Debug, Clone)]
 pub struct HiDreamO1RequestExtras {
+    /// An edit target promoted to the first picture.
+    pub has_edit_target: bool,
     /// Ordered reference pictures (up to `HIDREAM_O1_MAX_PICTURES` = 10) with optional boxes.
     pub pictures: Vec<HiDreamO1PictureInput>,
     /// Full-model limited-interval CFG (first 80% of steps only). Default `true`.
@@ -76,6 +78,7 @@ impl Default for HiDreamO1RequestExtras {
     fn default() -> Self {
         Self {
             pictures: Vec::new(),
+            has_edit_target: false,
             guidance_interval: true,
             aspect_ratio: None,
             megapixels: None,
@@ -412,11 +415,10 @@ impl HiDreamO1RequestExtras {
         }
 
         if pictures.len() > HIDREAM_O1_MAX_PICTURES {
-            tracing::warn!(
-                "HiDream-O1 accepts at most {HIDREAM_O1_MAX_PICTURES} pictures (got {}); truncating",
+            return Err(format!(
+                "HiDream-O1 accepts at most {HIDREAM_O1_MAX_PICTURES} pictures (got {})",
                 pictures.len()
-            );
-            pictures.truncate(HIDREAM_O1_MAX_PICTURES);
+            ));
         }
 
         let guidance_interval = obj
@@ -466,6 +468,7 @@ impl HiDreamO1RequestExtras {
 
         Ok(Self {
             pictures,
+            has_edit_target: edit_ref_index.is_some(),
             guidance_interval,
             aspect_ratio,
             megapixels,
@@ -666,6 +669,12 @@ pub(crate) fn execute_hidream_o1_with_pipeline<W: Write + Send>(
             other => encode_rgb_with_format(&out.image.data, out.width, out.height, other)?,
         };
         images.push(GeneratedImage {
+            generation: crate::generation::Generation::new(
+                extras.pictures.len(),
+                extras.has_edit_target,
+                out.steps_executed,
+                params.turbo,
+            ),
             png_bytes: encoded,
             width: out.width,
             height: out.height,

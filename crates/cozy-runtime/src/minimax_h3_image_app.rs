@@ -1210,6 +1210,12 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send>(
             total_steps_all + u64::from(img_idx) + 1,
         )?;
         images.push(GeneratedImage {
+            generation: crate::generation::Generation::new(
+                ref_latents_owned.len(),
+                req.has_edit_target,
+                H3_IMAGE_STEPS,
+                true,
+            ),
             png_bytes: encoded,
             width: chunk.width as u32,
             height: chunk.height as u32,

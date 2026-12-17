@@ -112,6 +112,9 @@ impl HyNomasRequest {
         };
 
         let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, staged)?;
+        if !extracted_prompt.image_references.is_empty() {
+            return Err("This video model takes images in dedicated frame inputs. Use first_frame instead of prompt references.".into());
+        }
         let prompt = extracted_prompt.text;
 
         let first_frame = match obj
@@ -342,6 +345,7 @@ fn parse_camera_trajectory(
 /// Completed Hy-Nomas generation output ready for spooling.
 #[derive(Debug, Clone)]
 pub struct HyNomasOutput {
+    pub(crate) generation: crate::generation::Generation,
     pub mp4_bytes: Vec<u8>,
     pub width: u32,
     pub height: u32,
@@ -544,6 +548,7 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
             global_frame_start: 0,
             global_frame_end: 0,
             decoder: req.decoder,
+            generation: Default::default(),
             cancelled: true,
             peak_vram_bytes: 0,
         });
@@ -847,6 +852,7 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
                 global_frame_start: res.global_frame_start,
                 global_frame_end: res.global_frame_end,
                 decoder: res.decoder_kind,
+                generation: crate::generation::Generation::new(0, false, req.steps, false),
                 cancelled: false,
                 peak_vram_bytes,
             })
@@ -866,6 +872,7 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
                 global_frame_start: 0,
                 global_frame_end: 0,
                 decoder: req.decoder,
+                generation: Default::default(),
                 cancelled: true,
                 peak_vram_bytes,
             })
@@ -921,6 +928,7 @@ pub fn write_hy_nomas_spool_outputs(
             "seed": out.seed,
         },
         "model": variant_name,
+        "metadata": out.generation.metadata(out.width, out.height),
         "width": out.width,
         "height": out.height,
         "fps": out.fps,
