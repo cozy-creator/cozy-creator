@@ -12,9 +12,10 @@
 //!    strict-AND item scoring (`1.0` only if all constraints pass) and per-category breakdown.
 //! 4. **GEdit-Bench** Official Aggregator (`--protocol gedit`): per-edit-category `G_SC`, `G_PQ`,
 //!    `G_O = sqrt(G_SC * G_PQ)` and overall mean.
-//! 5. **VBench-2.0** Official 5-Pillar Rollup (`--protocol vbench2`): `Human Fidelity`,
-//!    `Controllability`, `Creativity`, `Physics`, and `Commonsense` combining native temporal,
-//!    motion, flicker, subject, FaceID, audio metrics, and VLM dimension scores.
+//! 5. **Cozy Video Heuristic Proxy Rollup** (`--protocol vbench2`, legacy CLI slug; NOT official
+//!    VBench-2.0): heuristic 5-pillar rollup (`Human Fidelity`, `Controllability`, `Creativity`,
+//!    `Physics`, and `Commonsense`) combining native temporal, motion, flicker, subject, FaceID,
+//!    audio metrics, and VLM dimension scores.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -27,7 +28,7 @@ use strassen_media::RgbImage;
 use crate::manifest::{DpgQuestion, EvalItem, EvalTrack, GenEvalConstraint};
 use crate::metrics::vlm_judge::{
     DEFAULT_VLM_MAX_TOKENS, VlmImage, VlmJudgeBackend, VlmRequest, collect_json_candidates,
-    resize_for_vlm, strip_think_blocks, truncate_chars,
+    complete_and_parse_with_retry, resize_for_vlm, strip_think_blocks, truncate_chars,
 };
 use crate::validity::{FailureFlag, ItemEvalScore};
 use crate::{EvalError, Result};
@@ -61,7 +62,7 @@ pub enum EvalProtocolMode {
     GenEval,
     /// GEdit-Bench per-category `G_SC`, `G_PQ`, `G_O = sqrt(G_SC * G_PQ)` aggregation.
     GEdit,
-    /// VBench-2.0 5-pillar video quality rollup.
+    /// Cozy Video Heuristic Proxy Rollup (not official VBench-2.0; legacy `vbench2` CLI slug).
     VBench2,
 }
 
@@ -630,8 +631,9 @@ pub fn grade_dpg_item<B: VlmJudgeBackend>(
         temperature: 0.0,
         seed: 0,
     };
-    let raw = backend.complete(&req)?;
-    let answers = parse_dpg_vqa_response(&raw, &questions)?;
+    let answers = complete_and_parse_with_retry(backend, &req, |raw| {
+        parse_dpg_vqa_response(raw, &questions)
+    })?;
     Ok(Some(evaluate_dpg_dependency_graph(&questions, &answers)))
 }
 
@@ -1177,8 +1179,11 @@ pub fn build_ocr_prompt(_item: &EvalItem) -> String {
         .to_owned()
 }
 
-/// Parse a VLM OCR response JSON (`{"text": "...", "lines": [...]}`), falling back cleanly to
-/// trimmed plain text if the VLM replied without JSON.
+/// Strictly parse a VLM OCR response JSON (`{"text": "...", "lines": [...]}`).
+///
+/// Fails closed with [`EvalError::Judge`] if no valid JSON object containing a `text`,
+/// `extracted_text`, `transcription`, or `lines` field can be extracted, preventing raw VLM
+/// refusals or conversational prose from being scored as transcribed image text.
 pub fn parse_ocr_response(raw: &str) -> Result<String> {
     let cleaned = strip_think_blocks(raw);
     for candidate in collect_json_candidates(&cleaned) {
@@ -1207,7 +1212,10 @@ pub fn parse_ocr_response(raw: &str) -> Result<String> {
             return Ok(joined);
         }
     }
-    Ok(cleaned)
+    Err(EvalError::Judge(format!(
+        "OCR response contained no valid JSON object with `text`/`lines` field: {}",
+        truncate_chars(&cleaned, 240)
+    )))
 }
 
 /// Run OCR exact-text verification for one item using `backend`.
@@ -1246,8 +1254,7 @@ pub fn grade_ocr_with_targets<B: VlmJudgeBackend>(
         temperature: 0.0,
         seed: 0,
     };
-    let raw = backend.complete(&req)?;
-    let extracted = parse_ocr_response(&raw)?;
+    let extracted = complete_and_parse_with_retry(backend, &req, parse_ocr_response)?;
     Ok(score_ocr_targets(targets, &extracted))
 }
 
@@ -1501,8 +1508,9 @@ pub fn grade_geneval_item<B: VlmJudgeBackend>(
         temperature: 0.0,
         seed: 0,
     };
-    let raw = backend.complete(&req)?;
-    let verdicts = parse_geneval_response(&raw, &item.geneval_constraints)?;
+    let verdicts = complete_and_parse_with_retry(backend, &req, |raw| {
+        parse_geneval_response(raw, &item.geneval_constraints)
+    })?;
     Ok(Some(evaluate_geneval_results(
         &item.geneval_constraints,
         &verdicts,
@@ -1588,14 +1596,19 @@ pub fn aggregate_geneval_protocol(
 // 4. GEdit-Bench Official Aggregator (`--protocol gedit`)
 // ============================================================================
 
-/// Per-edit-category GEdit-Bench statistics (`G_SC`, `G_PQ`, `G_O = sqrt(G_SC * G_PQ)`).
+/// Per-edit-category GEdit-Bench statistics (`G_SC`, optional `G_PQ`, optional `G_O = sqrt(G_SC * G_PQ)`).
+///
+/// When `vlm.pq` is absent (e.g. SC-only VIEScore), `g_pq` and `g_o` remain `None` rather than
+/// silently collapsing to `g_sc`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GEditCategoryScore {
     pub category: String,
     pub count: usize,
     pub g_sc: f64,
-    pub g_pq: f64,
-    pub g_o: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g_pq: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g_o: Option<f64>,
     pub copy_paste_count: usize,
 }
 
@@ -1605,8 +1618,10 @@ pub struct GEditProtocolSummary {
     pub model: String,
     pub items_evaluated: usize,
     pub overall_g_sc: f64,
-    pub overall_g_pq: f64,
-    pub overall_g_o: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_g_pq: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_g_o: Option<f64>,
     pub categories: BTreeMap<String, GEditCategoryScore>,
 }
 
@@ -1627,6 +1642,9 @@ fn canonical_gedit_category(raw: &str) -> String {
 
 /// Aggregate official GEdit-Bench `G_SC`, `G_PQ`, `G_O = sqrt(G_SC * G_PQ)` per edit category
 /// and overall mean.
+///
+/// Leaves `g_pq` / `g_o` (and `overall_g_pq` / `overall_g_o`) as `None` whenever `vlm.pq` was not
+/// scored on the evaluated rows rather than silently fabricating PQ from SC.
 pub fn aggregate_gedit_protocol(
     items: &[ItemEvalScore],
     models: &[String],
@@ -1663,23 +1681,31 @@ pub fn aggregate_gedit_protocol(
                     .sum::<f64>()
                     / n,
             );
-            let g_pq = round2(
-                rows.iter()
-                    .filter_map(|r| r.vlm.as_ref().map(|v| v.pq.unwrap_or(v.sc)))
-                    .sum::<f64>()
-                    / n,
-            );
-            // Official Step1X-Edit GEdit-Bench: mean of per-item geometric mean `sqrt(SC * PQ)`.
-            let g_o = round2(
-                rows.iter()
-                    .filter_map(|r| {
-                        r.vlm
-                            .as_ref()
-                            .map(|v| (v.sc.max(0.0) * v.pq.unwrap_or(v.sc).max(0.0)).sqrt())
-                    })
-                    .sum::<f64>()
-                    / n,
-            );
+            let all_have_pq = rows
+                .iter()
+                .all(|r| r.vlm.as_ref().is_some_and(|v| v.pq.is_some()));
+            let (g_pq, g_o) = if all_have_pq {
+                let pq_mean = round2(
+                    rows.iter()
+                        .filter_map(|r| r.vlm.as_ref().and_then(|v| v.pq))
+                        .sum::<f64>()
+                        / n,
+                );
+                // Official Step1X-Edit GEdit-Bench: mean of per-item geometric mean `sqrt(SC * PQ)`.
+                let o_mean = round2(
+                    rows.iter()
+                        .filter_map(|r| {
+                            r.vlm.as_ref().and_then(|v| {
+                                v.pq.map(|pq| (v.sc.max(0.0) * pq.max(0.0)).sqrt())
+                            })
+                        })
+                        .sum::<f64>()
+                        / n,
+                );
+                (Some(pq_mean), Some(o_mean))
+            } else {
+                (None, None)
+            };
             let copy_paste_count = rows
                 .iter()
                 .filter(|r| r.failure_flags.contains(&FailureFlag::VerbatimCopy))
@@ -1705,24 +1731,32 @@ pub fn aggregate_gedit_protocol(
                 .sum::<f64>()
                 / n_all,
         );
-        let overall_g_pq = round2(
-            edit_rows
-                .iter()
-                .filter_map(|r| r.vlm.as_ref().map(|v| v.pq.unwrap_or(v.sc)))
-                .sum::<f64>()
-                / n_all,
-        );
-        let overall_g_o = round2(
-            edit_rows
-                .iter()
-                .filter_map(|r| {
-                    r.vlm
-                        .as_ref()
-                        .map(|v| (v.sc.max(0.0) * v.pq.unwrap_or(v.sc).max(0.0)).sqrt())
-                })
-                .sum::<f64>()
-                / n_all,
-        );
+        let all_edit_have_pq = edit_rows
+            .iter()
+            .all(|r| r.vlm.as_ref().is_some_and(|v| v.pq.is_some()));
+        let (overall_g_pq, overall_g_o) = if all_edit_have_pq {
+            let pq_mean = round2(
+                edit_rows
+                    .iter()
+                    .filter_map(|r| r.vlm.as_ref().and_then(|v| v.pq))
+                    .sum::<f64>()
+                    / n_all,
+            );
+            let o_mean = round2(
+                edit_rows
+                    .iter()
+                    .filter_map(|r| {
+                        r.vlm
+                            .as_ref()
+                            .and_then(|v| v.pq.map(|pq| (v.sc.max(0.0) * pq.max(0.0)).sqrt()))
+                    })
+                    .sum::<f64>()
+                    / n_all,
+            );
+            (Some(pq_mean), Some(o_mean))
+        } else {
+            (None, None)
+        };
 
         out.insert(
             model.clone(),
@@ -1740,35 +1774,59 @@ pub fn aggregate_gedit_protocol(
 }
 
 // ============================================================================
-// 5. VBench-2.0 Official 5-Pillar Rollup (`--protocol vbench2`)
+// 5. Cozy Video Heuristic Proxy Rollup (not official VBench-2.0; legacy --protocol vbench2)
 // ============================================================================
 
-/// Model-level VBench-2.0 5-pillar video evaluation rollup (all pillar scores in `[0.0, 1.0]`).
+/// Explicit provenance note attached to [`VBench2ProtocolSummary`] clarifying that this rollup is
+/// Cozy's heuristic video proxy rather than the official VBench-2.0 benchmark suite.
+pub const VBENCH2_PROXY_PROTOCOL_NOTE: &str = "heuristic_proxy_not_official_vbench2";
+
+fn default_vbench2_protocol_note() -> String {
+    VBENCH2_PROXY_PROTOCOL_NOTE.to_owned()
+}
+
+/// Model-level Cozy Video Heuristic Proxy Rollup (not official VBench-2.0; all pillar proxy scores
+/// in `[0.0, 1.0]`).
+///
+/// Struct name and JSON field keys are retained for backwards compatibility with downstream report
+/// parsers; [`Self::protocol_note`] explicitly marks this summary as
+/// `"heuristic_proxy_not_official_vbench2"`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VBench2ProtocolSummary {
     pub model: String,
     pub items_evaluated: usize,
-    /// Pillar 1: Human Fidelity (FaceID, keyframe FaceID consistency, subject consistency, anatomy PQ).
+    /// Explicit provenance marker (`"heuristic_proxy_not_official_vbench2"`).
+    #[serde(default = "default_vbench2_protocol_note")]
+    pub protocol_note: String,
+    /// Pillar 1 proxy: Human Fidelity (FaceID, keyframe FaceID consistency, subject consistency,
+    /// and optional VLM PQ when scored).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_fidelity: Option<f64>,
-    /// Pillar 2: Controllability (VLM SC, CLIP-T text alignment, A/V duration sync when audio present).
+    /// Pillar 2 proxy: Controllability (VLM SC, container audio-video duration delta
+    /// `av_duration_delta_s` when audio present — not onset sync).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controllability: Option<f64>,
-    /// Pillar 3: Creativity (VLM overall, dynamic motion energy, non-frozen progression).
+    /// Pillar 3 proxy: Creativity (VLM overall, dynamic motion energy, non-frozen progression).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creativity: Option<f64>,
-    /// Pillar 4: Physics (temporal SSIM, low flicker, non-blank frames, physical plausibility PQ).
+    /// Pillar 4 proxy: Physics (temporal SSIM, low flicker, non-blank frames, and optional VLM PQ
+    /// when scored).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physics: Option<f64>,
-    /// Pillar 5: Commonsense (semantic & perceptual coherence, zero degenerate/copy flags, clean audio).
+    /// Pillar 5 proxy: Commonsense (VLM semantic/perceptual coherence when scored, zero
+    /// degenerate/copy flags, clean audio).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commonsense: Option<f64>,
-    /// Unweighted mean across all populated VBench-2.0 pillars in `[0.0, 1.0]`.
+    /// Unweighted mean across all populated heuristic proxy pillars in `[0.0, 1.0]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_score: Option<f64>,
 }
 
-/// Aggregate VBench-2.0 5-pillar scores over `EvalTrack::VideoGeneration` rows.
+/// Aggregate Cozy Video Heuristic Proxy Rollup (not official VBench-2.0) over
+/// `EvalTrack::VideoGeneration` rows.
+///
+/// Never fabricates `vlm.pq` from `vlm.sc`: when `vlm.pq` is `None`, PQ sub-signals are omitted
+/// rather than collapsed to SC.
 pub fn aggregate_vbench2_protocol(
     items: &[ItemEvalScore],
     models: &[String],
@@ -1795,7 +1853,7 @@ pub fn aggregate_vbench2_protocol(
         let mut commonsense_signals = Vec::new();
 
         for r in &vid_rows {
-            // 1. Human Fidelity
+            // 1. Human Fidelity proxy
             let mut h_parts = Vec::new();
             if let Some(sim) = r.face_id.as_ref().and_then(|f| f.similarity) {
                 h_parts.push(sim.clamp(0.0, 1.0));
@@ -1813,17 +1871,20 @@ pub fn aggregate_vbench2_protocol(
                 h_parts.push(v.subject_consistency.clamp(0.0, 1.0));
             }
             if r.is_human
-                && let Some(ref vlm) = r.vlm
+                && let Some(pq) = r.vlm.as_ref().and_then(|vlm| vlm.pq)
+                && pq.is_finite()
             {
-                h_parts.push((vlm.pq.unwrap_or(vlm.sc) / 10.0).clamp(0.0, 1.0));
+                h_parts.push((pq / 10.0).clamp(0.0, 1.0));
             }
             if let Some(m) = mean_opt(&h_parts) {
                 human_signals.push(m);
             }
 
-            // 2. Controllability
+            // 2. Controllability proxy
             let mut c_parts = Vec::new();
-            if let Some(ref vlm) = r.vlm {
+            if let Some(ref vlm) = r.vlm
+                && vlm.sc.is_finite()
+            {
                 c_parts.push((vlm.sc / 10.0).clamp(0.0, 1.0));
             }
             if let Some(ref v) = r.video
@@ -1831,20 +1892,23 @@ pub fn aggregate_vbench2_protocol(
                 && aud.has_audio
                 && let Some(delta) = aud.av_duration_delta_s
             {
-                // Full credit at 0s drift, linear decay to 0.0 at >= 1.0s A/V drift.
+                // Container duration parity proxy (not onset sync): full credit at 0s delta,
+                // linear decay to 0.0 at >= 1.0s container duration delta.
                 c_parts.push((1.0 - delta.abs()).clamp(0.0, 1.0));
             }
             if let Some(m) = mean_opt(&c_parts) {
                 control_signals.push(m);
             }
 
-            // 3. Creativity
+            // 3. Creativity proxy
             let mut cr_parts = Vec::new();
-            if let Some(ref vlm) = r.vlm {
+            if let Some(ref vlm) = r.vlm
+                && vlm.overall.is_finite()
+            {
                 cr_parts.push((vlm.overall / 10.0).clamp(0.0, 1.0));
             }
             if let Some(ref v) = r.video {
-                // Smooth dynamic degree score: peaks around healthy motion energy (~0.08..0.25),
+                // Smooth dynamic degree proxy: peaks around healthy motion energy (~0.08..0.25),
                 // gently saturates at 1.0.
                 let motion_norm = (v.motion_energy / 0.12).clamp(0.0, 1.0);
                 cr_parts.push(motion_norm);
@@ -1854,24 +1918,32 @@ pub fn aggregate_vbench2_protocol(
                 creativity_signals.push(m);
             }
 
-            // 4. Physics
+            // 4. Physics proxy
             let mut p_parts = Vec::new();
             if let Some(ref v) = r.video {
                 p_parts.push(v.mean_temporal_ssim.clamp(0.0, 1.0));
                 p_parts.push((1.0 - v.temporal_flicker * 4.0).clamp(0.0, 1.0));
                 p_parts.push((1.0 - v.blank_frame_ratio).clamp(0.0, 1.0));
             }
-            if let Some(ref vlm) = r.vlm {
-                p_parts.push((vlm.pq.unwrap_or(vlm.sc) / 10.0).clamp(0.0, 1.0));
+            if let Some(pq) = r.vlm.as_ref().and_then(|vlm| vlm.pq)
+                && pq.is_finite()
+            {
+                p_parts.push((pq / 10.0).clamp(0.0, 1.0));
             }
             if let Some(m) = mean_opt(&p_parts) {
                 physics_signals.push(m);
             }
 
-            // 5. Commonsense
+            // 5. Commonsense proxy
             let mut cs_parts = Vec::new();
-            if let Some(ref vlm) = r.vlm {
-                cs_parts.push(((vlm.sc + vlm.pq.unwrap_or(vlm.sc)) / 20.0).clamp(0.0, 1.0));
+            if let Some(ref vlm) = r.vlm
+                && vlm.sc.is_finite()
+            {
+                if let Some(pq) = vlm.pq.filter(|p| p.is_finite()) {
+                    cs_parts.push(((vlm.sc + pq) / 20.0).clamp(0.0, 1.0));
+                } else {
+                    cs_parts.push((vlm.sc / 10.0).clamp(0.0, 1.0));
+                }
             }
             let compliance = if r.failure_flags.contains(&FailureFlag::DegenerateOutput)
                 || r.failure_flags.contains(&FailureFlag::VerbatimCopy)
@@ -1919,6 +1991,7 @@ pub fn aggregate_vbench2_protocol(
             VBench2ProtocolSummary {
                 model: model.clone(),
                 items_evaluated: vid_rows.len(),
+                protocol_note: default_vbench2_protocol_note(),
                 human_fidelity,
                 controllability,
                 creativity,
@@ -2111,8 +2184,9 @@ pub fn grade_absence_item<B: VlmJudgeBackend>(
         temperature: 0.0,
         seed: 0,
     };
-    let raw = backend.complete(&req)?;
-    let verdicts = parse_absence_response(&raw, constraints)?;
+    let verdicts = complete_and_parse_with_retry(backend, &req, |raw| {
+        parse_absence_response(raw, constraints)
+    })?;
     Ok(Some(evaluate_absence_results(constraints, &verdicts)))
 }
 

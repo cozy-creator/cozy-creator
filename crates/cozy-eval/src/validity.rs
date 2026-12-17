@@ -21,12 +21,18 @@ use crate::{EvalError, Result};
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 
 /// Minimum VLM Semantic Consistency (`SC`) required for an Edit/Ref item to count toward gated
-/// preservation and identity aggregates (`Edit SSIM`, `DINOv2-I`, `ArcFace` / `FaceID`).
+/// preservation and identity aggregates (`Edit SSIM`, `PSNR`, `CLIP-I`, `DINOv2-I`, `Subject Sim`,
+/// `ArcFace` / `FaceID`).
 pub const PRESERVATION_GATE_MIN_VLM_SC: f64 = 8.0;
+
+/// Maximum fraction of degenerate/blank keyframes tolerated before flagging a video clip as
+/// [`FailureFlag::DegenerateOutput`] (`0.20` allows a single-frame 1/8 black fade-in/out while
+/// rejecting clips that are substantially blank).
+pub const MAX_BLANK_FRAME_RATIO: f64 = 0.20;
 
 /// Return `true` when an evaluated item passes the success gate (`VLM SC >= 8.0 && !vlm_cp`)
 /// required for preservation/identity aggregation so ignored no-op edits and copy-pastes cannot
-/// inflate `Edit SSIM`, `DINOv2-I`, or `FaceID`.
+/// inflate `Edit SSIM`, non-paired-parity `PSNR`, `CLIP-I`, `DINOv2-I`, `Subject Sim`, or `FaceID`.
 ///
 /// When no VLM judge ran on the cohort (`any_vlm_judged == false`), unjudged items (`vlm == None`)
 /// remain eligible so offline / paired-parity / `--skip-judge` runs continue to summarize raw
@@ -199,6 +205,9 @@ pub struct ItemEvalScore {
     /// Recorded error when the VLM judge failed or produced an unparseable reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vlm_error: Option<String>,
+    /// Recorded structured errors when protocol VLM graders (`dpg`, `ocr`, `geneval`) failed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub protocol_errors: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject_sim: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -229,7 +238,7 @@ impl ItemEvalScore {
             flags.insert(FailureFlag::RenderError);
         }
         let is_degenerate = if let Some(ref v) = self.video {
-            v.blank_frame_ratio >= 0.9
+            v.blank_frame_ratio >= MAX_BLANK_FRAME_RATIO
         } else {
             self.signal.as_ref().is_some_and(|s| s.is_degenerate)
         };
@@ -242,7 +251,7 @@ impl ItemEvalScore {
         {
             flags.insert(FailureFlag::FrozenVideo);
         }
-        if self.vlm_error.is_some() {
+        if self.vlm_error.is_some() || !self.protocol_errors.is_empty() {
             flags.insert(FailureFlag::JudgeError);
         }
         let cp_vlm = self.vlm.as_ref().is_some_and(|v| v.copy_paste_detected);
@@ -494,7 +503,11 @@ pub fn aggregate_report(
                         .collect::<Vec<_>>(),
                 ),
                 subject_sim: MetricStats::from_values(
-                    &ok_items.iter().filter_map(|r| r.subject_sim).collect::<Vec<_>>(),
+                    &ok_items
+                        .iter()
+                        .filter(|r| passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged))
+                        .filter_map(|r| r.subject_sim)
+                        .collect::<Vec<_>>(),
                 ),
                 image_text_sim: MetricStats::from_values(
                     &ok_items
@@ -503,7 +516,11 @@ pub fn aggregate_report(
                         .collect::<Vec<_>>(),
                 ),
                 clip_i_sim: MetricStats::from_values(
-                    &ok_items.iter().filter_map(|r| r.clip_i_sim).collect::<Vec<_>>(),
+                    &ok_items
+                        .iter()
+                        .filter(|r| passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged))
+                        .filter_map(|r| r.clip_i_sim)
+                        .collect::<Vec<_>>(),
                 ),
                 dinov2_i: MetricStats::from_values(
                     &ok_items
@@ -616,7 +633,11 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
                 .collect::<Vec<_>>(),
         ),
         subject_sim: MetricStats::from_values(
-            &ok_items.iter().filter_map(|r| r.subject_sim).collect::<Vec<_>>(),
+            &ok_items
+                .iter()
+                .filter(|r| passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged))
+                .filter_map(|r| r.subject_sim)
+                .collect::<Vec<_>>(),
         ),
         image_text_sim: MetricStats::from_values(
             &ok_items
@@ -625,7 +646,11 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
                 .collect::<Vec<_>>(),
         ),
         clip_i_sim: MetricStats::from_values(
-            &ok_items.iter().filter_map(|r| r.clip_i_sim).collect::<Vec<_>>(),
+            &ok_items
+                .iter()
+                .filter(|r| passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged))
+                .filter_map(|r| r.clip_i_sim)
+                .collect::<Vec<_>>(),
         ),
         dinov2_i: MetricStats::from_values(
             &ok_items
@@ -670,6 +695,7 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
             MetricStats::from_values(
                 &ok_items
                     .iter()
+                    .filter(|r| passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged))
                     .filter_map(|r| r.copy_paste.as_ref().map(|c| c.psnr_db))
                     .collect::<Vec<_>>(),
             )

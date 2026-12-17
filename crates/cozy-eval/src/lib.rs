@@ -131,22 +131,25 @@ pub use metrics::similarity::{
     perceptual_hash_similarity, rgb_histogram_similarity,
 };
 pub use metrics::ssim::{
-    CopyPasteConfig, CopyPasteReport, ImageSignalMetric, ImageSignalStats, SsimMetric,
-    compute_copy_paste_report, compute_image_signal_stats, compute_ms_ssim_luma, compute_psnr,
-    compute_ssim_luma, compute_ssim_rgb, edge_preservation_diff,
+    CopyPasteConfig, CopyPasteReport, DEFAULT_SSIM_SIGMA, DEFAULT_SSIM_WINDOW, ImageSignalMetric,
+    ImageSignalStats, SsimMetric, compute_copy_paste_report, compute_image_signal_stats,
+    compute_ms_ssim_luma, compute_psnr, compute_ssim_luma, compute_ssim_rgb,
+    edge_preservation_diff,
 };
 pub use metrics::video::{
     AudioQualityMetrics, DEFAULT_VIDEO_KEYFRAMES, ExtractedVideoData, VideoEvalConfig,
     VideoExtractionOutcome, VideoProbeInfo, VideoQualityMetrics, compute_audio_metrics,
-    compute_video_face_id_consistency, compute_video_frame_metrics, evaluate_video_file,
+    compute_audio_metrics_with_channels, compute_video_face_id_consistency,
+    compute_video_face_id_consistency_multi_ref, compute_video_frame_metrics, evaluate_video_file,
     extract_video_data, probe_video_file, render_filmstrip, save_filmstrip_png,
 };
 pub use metrics::vlm_judge::{
     CozyLlamaJudge, CozyLlamaTransport, CozyRunPromptInput, DEFAULT_COZY_VLM_BATCH_SIZE,
-    DEFAULT_COZY_VLM_TARGET, DEFAULT_VLM_MAX_SIDE, DEFAULT_VLM_MAX_TOKENS,
-    MAX_COZY_RUN_BATCH_SIZE, PairwiseChoice, PairwiseVerdict, ScoredWithComponents, VieScore,
-    VieScoreJudge, VlmAestheticRubricScore, VlmBackend, VlmBatchItem, VlmBatchMedia, VlmImage,
-    VlmJudgeBackend, VlmRequest, VlmRewardRubricScore, VlmRubricPreset,
+    DEFAULT_COZY_VLM_TARGET, DEFAULT_VLM_MAX_RETRIES, DEFAULT_VLM_MAX_SIDE,
+    DEFAULT_VLM_MAX_TOKENS, MAX_COZY_RUN_BATCH_SIZE, PairwiseChoice, PairwiseVerdict,
+    ScoredWithComponents, VieScore, VieScoreJudge, VlmAestheticRubricScore, VlmBackend,
+    VlmBatchItem, VlmBatchMedia, VlmImage, VlmJudgeBackend, VlmRequest, VlmRewardRubricScore,
+    VlmRubricPreset,
     build_cozy_run_ask_payload, build_cozy_run_vlm_command, build_pairwise_prompt,
     build_pairwise_prompt_with_refs, build_rubric_prompt, build_rubric_prompt_with_refs,
     build_viescore_prompt, build_viescore_prompt_with_refs, build_vlm_aesthetic_rubric_prompt,
@@ -190,7 +193,8 @@ pub use protocols::{
     EvalProtocolMode, GEditCategoryScore, GEditProtocolSummary, GEDIT_OFFICIAL_CATEGORIES,
     GenEvalCategoryStats, GenEvalConstraintResult, GenEvalItemResult, GenEvalProtocolSummary,
     MAX_OCR_CHARS, MAX_OCR_WORDS, OcrItemResult, OcrProtocolSummary, OcrTargetScore,
-    ProtocolReports, VBench2ProtocolSummary, aggregate_dpg_protocol, aggregate_gedit_protocol,
+    ProtocolReports, VBENCH2_PROXY_PROTOCOL_NOTE, VBench2ProtocolSummary, aggregate_dpg_protocol,
+    aggregate_gedit_protocol,
     aggregate_geneval_protocol, aggregate_ocr_protocol, aggregate_vbench2_protocol,
     build_absence_prompt, build_dpg_vqa_prompt, build_geneval_prompt, build_ocr_prompt,
     compute_protocol_reports, dpg_expected_count, dpg_expected_yes, effective_expected_text,
@@ -217,8 +221,9 @@ pub use sheet::{
 };
 pub use validity::{
     CheckpointPoint, ComparisonConfig, ComparisonReport, EvalProtocol, EvalSeries, FailureFlag,
-    GateThresholds, GateVerdict, ItemEvalScore, MetricDelta, MetricStats, ModelAggregate,
-    NullControlReport, PRESERVATION_GATE_MIN_VLM_SC, TrackAggregate, TrajectoryAlert,
+    GateThresholds, GateVerdict, ItemEvalScore, MAX_BLANK_FRAME_RATIO, MetricDelta, MetricStats,
+    ModelAggregate, NullControlReport, PRESERVATION_GATE_MIN_VLM_SC, TrackAggregate,
+    TrajectoryAlert,
     TrajectoryReport, Verdict, aggregate_report, analyze_trajectory, compare_reports,
     evaluate_gate, measure_null_control, passes_preservation_gate, validate_lane_for_changes,
 };

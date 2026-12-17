@@ -17,6 +17,12 @@ use crate::{EvalError, Result};
 /// Classic Wang et al. (2003) 5-scale MS-SSIM exponent weights.
 const MS_SSIM_WEIGHTS: [f64; 5] = [0.0448, 0.2856, 0.3001, 0.2363, 0.1333];
 
+/// Canonical Wang et al. (2004) Gaussian SSIM window size (`11x11`).
+pub const DEFAULT_SSIM_WINDOW: usize = 11;
+
+/// Canonical Wang et al. (2004) Gaussian SSIM standard deviation (`sigma = 1.5`).
+pub const DEFAULT_SSIM_SIGMA: f64 = 1.5;
+
 /// Stability constants for 8-bit normalized `[0, 1]` SSIM (`K1 = 0.01`, `K2 = 0.03`).
 const SSIM_C1: f64 = 0.01 * 0.01;
 const SSIM_C2: f64 = 0.03 * 0.03;
@@ -24,9 +30,9 @@ const SSIM_C2: f64 = 0.03 * 0.03;
 /// Configuration for paired structural similarity / pixel-change analysis.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CopyPasteConfig {
-    /// Canonical square comparison size (default `512`).
+    /// Maximum side length (pixels) for aspect-preserving comparison (default `512`).
     pub compare_size: usize,
-    /// Block size for windowed SSIM (default `8`).
+    /// Gaussian SSIM window size (default `11`, Wang et al. 2004 with `sigma = 1.5`).
     pub ssim_block: usize,
     /// Pixel channel-mean L1 delta above which a pixel counts as "changed" (default `0.05`).
     pub changed_pixel_threshold: f64,
@@ -36,7 +42,7 @@ impl Default for CopyPasteConfig {
     fn default() -> Self {
         Self {
             compare_size: 512,
-            ssim_block: 8,
+            ssim_block: DEFAULT_SSIM_WINDOW,
             changed_pixel_threshold: 0.05,
         }
     }
@@ -107,71 +113,152 @@ fn channel_plane(img: &RgbImage, ch: usize) -> Vec<f64> {
     plane
 }
 
-/// Compute block-windowed SSIM and contrast-structure (`cs`) components over two single-channel
-/// `[0, 1]` planes of equal dimensions.
+/// Resolve an odd Wang et al. (2004) Gaussian SSIM window size from a caller hint.
+///
+/// Legacy callers passing `0` or `8` (the retired 8x8 box-block default) automatically map to the
+/// canonical 11-tap Gaussian window (`DEFAULT_SSIM_WINDOW = 11`); other even hints round up to the
+/// next odd tap count so the kernel stays symmetric.
+fn resolve_ssim_window(window_hint: usize) -> usize {
+    if window_hint == 0 || window_hint == 8 {
+        DEFAULT_SSIM_WINDOW
+    } else if window_hint.is_multiple_of(2) {
+        window_hint + 1
+    } else {
+        window_hint
+    }
+}
+
+/// Build a normalized symmetric 1D Gaussian kernel of odd length `win` (`sigma = 1.5` for Wang 2004).
+fn gaussian_kernel_1d(win: usize, sigma: f64) -> Vec<f64> {
+    let half = (win / 2) as f64;
+    let inv_2sig2 = 1.0 / (2.0 * sigma * sigma);
+    let mut k = Vec::with_capacity(win);
+    let mut sum = 0.0_f64;
+    for i in 0..win {
+        let d = (i as f64) - half;
+        let w = (-d * d * inv_2sig2).exp();
+        k.push(w);
+        sum += w;
+    }
+    let inv_sum = 1.0 / sum.max(1e-12);
+    for w in &mut k {
+        *w *= inv_sum;
+    }
+    k
+}
+
+/// Separable 2D valid convolution of a single-channel `(height, width)` plane with a symmetric 1D
+/// kernel `k` (length `win <= min(width, height)`), producing an `(height - win + 1, width - win + 1)`
+/// plane matching Wang et al. (2004) valid-boundary SSIM.
+fn conv2d_valid_separable(src: &[f64], width: usize, height: usize, k: &[f64]) -> Vec<f64> {
+    let win = k.len();
+    let ow = width - win + 1;
+    let oh = height - win + 1;
+
+    // Horizontal pass: [height, width] -> [height, ow]
+    let mut tmp = vec![0.0_f64; height * ow];
+    for y in 0..height {
+        let src_row = y * width;
+        let dst_row = y * ow;
+        for x in 0..ow {
+            let mut acc = 0.0_f64;
+            for (t, &wt) in k.iter().enumerate() {
+                acc += src[src_row + x + t] * wt;
+            }
+            tmp[dst_row + x] = acc;
+        }
+    }
+
+    // Vertical pass: [height, ow] -> [oh, ow]
+    let mut out = vec![0.0_f64; oh * ow];
+    for y in 0..oh {
+        let dst_row = y * ow;
+        for x in 0..ow {
+            let mut acc = 0.0_f64;
+            for (t, &wt) in k.iter().enumerate() {
+                acc += tmp[(y + t) * ow + x] * wt;
+            }
+            out[dst_row + x] = acc;
+        }
+    }
+    out
+}
+
+/// Compute Wang et al. (2004) Gaussian-windowed SSIM (`11x11`, `sigma = 1.5`, separable valid
+/// convolution) and contrast-structure (`cs`) components over two single-channel `[0, 1]` planes
+/// of equal dimensions.
 fn plane_ssim_and_cs(
     a: &[f64],
     b: &[f64],
     width: usize,
     height: usize,
-    block: usize,
+    window_hint: usize,
 ) -> (f64, f64) {
-    let eff_block = block.max(1).min(width).min(height);
-    let bx_count = (width / eff_block).max(1);
-    let by_count = (height / eff_block).max(1);
-    let inv_n = 1.0 / ((eff_block * eff_block) as f64);
+    let min_dim = width.min(height);
+    if min_dim == 0 {
+        return (1.0, 1.0);
+    }
+    let desired = resolve_ssim_window(window_hint);
+    let max_odd = if min_dim.is_multiple_of(2) {
+        min_dim.saturating_sub(1).max(1)
+    } else {
+        min_dim
+    };
+    let eff_win = desired.min(max_odd).max(1);
 
-    let mut ssim_sum = 0.0;
-    let mut cs_sum = 0.0;
-    let mut blocks = 0usize;
-
-    for by in 0..by_count {
-        let y0 = by * eff_block;
-        for bx in 0..bx_count {
-            let x0 = bx * eff_block;
-            let mut sum_a = 0.0;
-            let mut sum_b = 0.0;
-            for dy in 0..eff_block {
-                let row = (y0 + dy) * width + x0;
-                for dx in 0..eff_block {
-                    sum_a += a[row + dx];
-                    sum_b += b[row + dx];
-                }
-            }
-            let mu_a = sum_a * inv_n;
-            let mu_b = sum_b * inv_n;
-
-            let mut var_a = 0.0;
-            let mut var_b = 0.0;
-            let mut cov_ab = 0.0;
-            for dy in 0..eff_block {
-                let row = (y0 + dy) * width + x0;
-                for dx in 0..eff_block {
-                    let da = a[row + dx] - mu_a;
-                    let db = b[row + dx] - mu_b;
-                    var_a += da * da;
-                    var_b += db * db;
-                    cov_ab += da * db;
-                }
-            }
-            var_a *= inv_n;
-            var_b *= inv_n;
-            cov_ab *= inv_n;
-
-            let l_num = 2.0 * mu_a * mu_b + SSIM_C1;
-            let l_den = (mu_a * mu_a + mu_b * mu_b + SSIM_C1).max(1e-12);
-            let cs_num = 2.0 * cov_ab + SSIM_C2;
-            let cs_den = (var_a + var_b + SSIM_C2).max(1e-12);
-            let cs = cs_num / cs_den;
-            let ssim = (l_num / l_den) * cs;
-
-            ssim_sum += ssim;
-            cs_sum += cs;
-            blocks += 1;
+    if eff_win == 1 {
+        let n = (width * height).max(1) as f64;
+        let mut ssim_sum = 0.0_f64;
+        for (&va, &vb) in a.iter().zip(b.iter()) {
+            let l_num = 2.0 * va * vb + SSIM_C1;
+            let l_den = (va * va + vb * vb + SSIM_C1).max(1e-12);
+            ssim_sum += l_num / l_den;
         }
+        return ((ssim_sum / n).clamp(-1.0, 1.0), 1.0);
     }
 
-    let denom = blocks.max(1) as f64;
+    let kernel = gaussian_kernel_1d(eff_win, DEFAULT_SSIM_SIGMA);
+    let n_px = width * height;
+    let mut aa = Vec::with_capacity(n_px);
+    let mut bb = Vec::with_capacity(n_px);
+    let mut ab = Vec::with_capacity(n_px);
+    for (&va, &vb) in a.iter().zip(b.iter()) {
+        aa.push(va * va);
+        bb.push(vb * vb);
+        ab.push(va * vb);
+    }
+
+    let mu_a = conv2d_valid_separable(a, width, height, &kernel);
+    let mu_b = conv2d_valid_separable(b, width, height, &kernel);
+    let mu_aa = conv2d_valid_separable(&aa, width, height, &kernel);
+    let mu_bb = conv2d_valid_separable(&bb, width, height, &kernel);
+    let mu_ab = conv2d_valid_separable(&ab, width, height, &kernel);
+
+    let out_len = mu_a.len();
+    let mut ssim_sum = 0.0_f64;
+    let mut cs_sum = 0.0_f64;
+    for i in 0..out_len {
+        let ma = mu_a[i];
+        let mb = mu_b[i];
+        let ma2 = ma * ma;
+        let mb2 = mb * mb;
+        let mab = ma * mb;
+        let var_a = (mu_aa[i] - ma2).max(0.0);
+        let var_b = (mu_bb[i] - mb2).max(0.0);
+        let cov_ab = mu_ab[i] - mab;
+
+        let l_num = 2.0 * mab + SSIM_C1;
+        let l_den = (ma2 + mb2 + SSIM_C1).max(1e-12);
+        let cs_num = 2.0 * cov_ab + SSIM_C2;
+        let cs_den = (var_a + var_b + SSIM_C2).max(1e-12);
+        let cs = cs_num / cs_den;
+        let ssim = (l_num / l_den) * cs;
+
+        ssim_sum += ssim;
+        cs_sum += cs;
+    }
+
+    let denom = out_len.max(1) as f64;
     (
         (ssim_sum / denom).clamp(-1.0, 1.0),
         (cs_sum / denom).clamp(-1.0, 1.0),
@@ -199,51 +286,59 @@ fn downsample_plane_2x(plane: &[f64], width: usize, height: usize) -> (Vec<f64>,
     (out, nw, nh)
 }
 
-fn ensure_matching_dimensions<'a>(
-    a: &'a RgbImage,
-    b: &'a RgbImage,
-    target_size: Option<usize>,
-) -> Result<(RgbImage, RgbImage)> {
-    a.validate()?;
-    b.validate()?;
-    if let Some(sz) = target_size {
-        let ra = resize_to_square(a, sz)?;
-        let rb = resize_to_square(b, sz)?;
-        return Ok((ra, rb));
-    }
-    if a.width == b.width && a.height == b.height {
-        return Ok((a.clone(), b.clone()));
-    }
-    let resized_b = resize_lanczos3_rgb8(
-        &b.data,
-        b.width,
-        b.height,
-        a.width,
-        a.height,
-        RoundingMode::HalfAwayFromZero,
-    )?;
-    Ok((a.clone(), RgbImage::new(a.width, a.height, resized_b)?))
-}
-
-fn resize_to_square(img: &RgbImage, size: usize) -> Result<RgbImage> {
-    if size == 0 {
+/// Compute aspect-preserving `(target_w, target_h)` fitting `(src_w, src_h)` within `max_side`
+/// without upscaling or stretching non-square images.
+fn fit_within_max_side(src_w: usize, src_h: usize, max_side: usize) -> Result<(usize, usize)> {
+    if max_side == 0 {
         return Err(EvalError::Config("compare_size must be > 0".into()));
     }
-    if img.width == size && img.height == size {
+    let longest = src_w.max(src_h);
+    if longest <= max_side {
+        return Ok((src_w, src_h));
+    }
+    let scale = (max_side as f64) / (longest as f64);
+    let tw = ((src_w as f64) * scale).round().max(1.0) as usize;
+    let th = ((src_h as f64) * scale).round().max(1.0) as usize;
+    Ok((tw.min(max_side), th.min(max_side)))
+}
+
+fn resize_to_dims(img: &RgbImage, target_w: usize, target_h: usize) -> Result<RgbImage> {
+    if img.width == target_w && img.height == target_h {
         return Ok(img.clone());
     }
     let data = resize_lanczos3_rgb8(
         &img.data,
         img.width,
         img.height,
-        size,
-        size,
+        target_w,
+        target_h,
         RoundingMode::HalfAwayFromZero,
     )?;
-    Ok(RgbImage::new(size, size, data)?)
+    Ok(RgbImage::new(target_w, target_h, data)?)
 }
 
-/// Compute windowed luminance SSIM in `[-1.0, 1.0]` between two RGB images.
+fn ensure_matching_dimensions<'a>(
+    a: &'a RgbImage,
+    b: &'a RgbImage,
+    max_side: Option<usize>,
+) -> Result<(RgbImage, RgbImage)> {
+    a.validate()?;
+    b.validate()?;
+    if let Some(limit) = max_side {
+        let (tw, th) = fit_within_max_side(a.width, a.height, limit)?;
+        let ra = resize_to_dims(a, tw, th)?;
+        let rb = resize_to_dims(b, tw, th)?;
+        return Ok((ra, rb));
+    }
+    if a.width == b.width && a.height == b.height {
+        return Ok((a.clone(), b.clone()));
+    }
+    let resized_b = resize_to_dims(b, a.width, a.height)?;
+    Ok((a.clone(), resized_b))
+}
+
+/// Compute Wang et al. (2004) 11x11 Gaussian (`sigma = 1.5`) Rec.601 luminance SSIM in `[-1.0, 1.0]`
+/// between two RGB images.
 pub fn compute_ssim_luma(a: &RgbImage, b: &RgbImage, block: usize) -> Result<f64> {
     let (ra, rb) = ensure_matching_dimensions(a, b, None)?;
     let la = to_luma_plane(&ra);
@@ -252,7 +347,8 @@ pub fn compute_ssim_luma(a: &RgbImage, b: &RgbImage, block: usize) -> Result<f64
     Ok(ssim)
 }
 
-/// Compute mean 3-channel RGB windowed SSIM in `[-1.0, 1.0]` between two RGB images.
+/// Compute mean 3-channel RGB Wang et al. (2004) 11x11 Gaussian (`sigma = 1.5`) SSIM in `[-1.0, 1.0]`
+/// between two RGB images.
 pub fn compute_ssim_rgb(a: &RgbImage, b: &RgbImage, block: usize) -> Result<f64> {
     let (ra, rb) = ensure_matching_dimensions(a, b, None)?;
     let mut sum = 0.0;
@@ -265,31 +361,58 @@ pub fn compute_ssim_rgb(a: &RgbImage, b: &RgbImage, block: usize) -> Result<f64>
     Ok(sum / 3.0)
 }
 
-/// Compute 5-scale luminance MS-SSIM in `[0.0, 1.0]` using Wang et al. (2003) scale weights.
+/// Compute 5-scale luminance MS-SSIM in `[0.0, 1.0]` using Wang et al. (2003) scale weights and
+/// 11x11 Gaussian (`sigma = 1.5`) windows.
+///
+/// Stops descending pyramid scales as soon as the next 2x-downsampled level would drop below the
+/// Gaussian window size (`min(h, w) < 11`) and renormalizes the active scale weights to sum to
+/// `1.0` (never clamping down to `1x1` where `cs = 1.0`).
 pub fn compute_ms_ssim_luma(a: &RgbImage, b: &RgbImage, block: usize) -> Result<f64> {
     let (ra, rb) = ensure_matching_dimensions(a, b, None)?;
     let mut cur_a = to_luma_plane(&ra);
     let mut cur_b = to_luma_plane(&rb);
     let mut w = ra.width;
     let mut h = ra.height;
+    let eff_win = resolve_ssim_window(block);
 
-    let mut prod = 1.0_f64;
+    if w < eff_win || h < eff_win {
+        let (ssim, _) = plane_ssim_and_cs(&cur_a, &cur_b, w, h, eff_win);
+        return Ok(ssim.clamp(0.0, 1.0));
+    }
+
+    let mut scales: Vec<(f64, f64, f64)> = Vec::with_capacity(MS_SSIM_WEIGHTS.len());
     for (idx, &weight) in MS_SSIM_WEIGHTS.iter().enumerate() {
-        let (ssim, cs) = plane_ssim_and_cs(&cur_a, &cur_b, w, h, block);
-        let term = if idx + 1 == MS_SSIM_WEIGHTS.len() {
-            ssim.max(0.0)
-        } else {
-            cs.max(0.0)
-        };
-        prod *= term.powf(weight);
-        if idx + 1 < MS_SSIM_WEIGHTS.len() && w >= 2 && h >= 2 {
+        let (ssim, cs) = plane_ssim_and_cs(&cur_a, &cur_b, w, h, eff_win);
+        scales.push((ssim, cs, weight));
+        let next_w = w / 2;
+        let next_h = h / 2;
+        if idx + 1 < MS_SSIM_WEIGHTS.len() && next_w >= eff_win && next_h >= eff_win {
             let (na, nw, nh) = downsample_plane_2x(&cur_a, w, h);
             let (nb, _, _) = downsample_plane_2x(&cur_b, w, h);
             cur_a = na;
             cur_b = nb;
             w = nw;
             h = nh;
+        } else {
+            break;
         }
+    }
+
+    let weight_sum: f64 = scales.iter().map(|(_, _, wt)| *wt).sum();
+    let inv_w = if weight_sum > 0.0 {
+        1.0 / weight_sum
+    } else {
+        1.0
+    };
+    let mut prod = 1.0_f64;
+    for (idx, &(ssim, cs, weight)) in scales.iter().enumerate() {
+        let norm_w = weight * inv_w;
+        let term = if idx + 1 == scales.len() {
+            ssim.max(0.0)
+        } else {
+            cs.max(0.0)
+        };
+        prod *= term.powf(norm_w);
     }
     Ok(prod.clamp(0.0, 1.0))
 }
@@ -514,7 +637,9 @@ pub struct SsimMetric {
 
 impl Default for SsimMetric {
     fn default() -> Self {
-        Self { block: 8 }
+        Self {
+            block: DEFAULT_SSIM_WINDOW,
+        }
     }
 }
 
@@ -522,11 +647,11 @@ impl Metric for SsimMetric {
     fn spec(&self) -> MetricSpec {
         MetricSpec {
             name: "ssim_parity".to_owned(),
-            impl_version: "cozy-eval/ssim-parity@1".to_owned(),
+            impl_version: "cozy-eval/ssim-parity@2".to_owned(),
             cost_class: MetricCostClass::CheapDeterministic,
             scope: MetricScope::PairedReference,
             admissible_lanes: vec![EvalLane::PairedParity],
-            description: "Luminance/RGB SSIM, 5-scale MS-SSIM, and PSNR for same-trajectory paired parity".to_owned(),
+            description: "Wang (2004) 11x11 Gaussian luminance/RGB SSIM, 5-scale MS-SSIM, and PSNR for same-trajectory paired parity".to_owned(),
         }
     }
 

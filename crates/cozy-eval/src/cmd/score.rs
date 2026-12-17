@@ -8,14 +8,16 @@ use strassen_media::{RgbImage, decode_image_file_rgb};
 
 use cozy_eval::manifest::{ChangeKind, EvalItem, EvalLane, EvalTrack, ModelSpec};
 use cozy_eval::metrics::MetricRegistry;
+use cozy_eval::metrics::clip::{NativeClipScorer, clip_cosine_similarity};
+use cozy_eval::metrics::dinov2::NativeDinov2Scorer;
 use cozy_eval::metrics::similarity::{
     ColorHistogramScorer, SubjectSimilarityScorer, compute_set_diversity,
 };
 use cozy_eval::metrics::ssim::{
-    CopyPasteConfig, compute_copy_paste_report, compute_image_signal_stats,
+    CopyPasteConfig, CopyPasteReport, compute_copy_paste_report, compute_image_signal_stats,
 };
 use cozy_eval::metrics::video::{
-    DEFAULT_VIDEO_KEYFRAMES, VideoEvalConfig, compute_video_face_id_consistency,
+    DEFAULT_VIDEO_KEYFRAMES, VideoEvalConfig, compute_video_face_id_consistency_multi_ref,
     evaluate_video_file, save_filmstrip_png,
 };
 use cozy_eval::metrics::vlm_judge::{CozyLlamaJudge, VieScoreJudge, VlmBatchItem, VlmBatchMedia};
@@ -104,6 +106,111 @@ pub(crate) struct ScoreArgs {
     /// Protocol metadata: RNG seed.
     #[arg(long, default_value_t = 42)]
     seed: u64,
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
+
+/// Evaluate structural copy-paste similarity against EVERY input reference image in `refs` and
+/// return the worst (highest-similarity / closest-copy) match so copying `ref_imgs[1..]` cannot
+/// evade detection. Identical to single-ref when `refs.len() == 1`.
+fn worst_copy_paste_across_refs(
+    refs: &[RgbImage],
+    output: &RgbImage,
+    cfg: &CopyPasteConfig,
+) -> Result<Option<CopyPasteReport>> {
+    let mut worst: Option<CopyPasteReport> = None;
+    for r_img in refs {
+        let rep = compute_copy_paste_report(r_img, output, cfg)?;
+        let replace = worst.as_ref().is_none_or(|w| {
+            rep.ssim_luma
+                .total_cmp(&w.ssim_luma)
+                .then_with(|| rep.ms_ssim.total_cmp(&w.ms_ssim))
+                .then_with(|| w.norm_l1.total_cmp(&rep.norm_l1))
+                .then_with(|| rep.psnr_db.total_cmp(&w.psnr_db))
+                .is_gt()
+        });
+        if replace {
+            worst = Some(rep);
+        }
+    }
+    Ok(worst)
+}
+
+/// Compute mean histogram subject similarity across ALL input references in `refs` so multi-ref
+/// items evaluate fidelity to every reference rather than only `refs[0]`. Identical to single-ref
+/// when `refs.len() == 1`.
+fn mean_subject_sim_across_refs(
+    scorer: &ColorHistogramScorer,
+    refs: &[RgbImage],
+    output: &RgbImage,
+) -> Result<Option<f64>> {
+    if refs.is_empty() {
+        return Ok(None);
+    }
+    if refs.len() == 1 {
+        return Ok(Some(scorer.score_subject_pair(&refs[0], output)?));
+    }
+    let mut sum = 0.0_f64;
+    for r_img in refs {
+        sum += scorer.score_subject_pair(r_img, output)?;
+    }
+    Ok(Some(round4(sum / (refs.len() as f64))))
+}
+
+/// Compute mean CLIP-I cosine similarity across ALL input references in `refs` (encoding `output`
+/// once and averaging cosine similarity over all references so every referenced subject counts).
+/// Identical to single-ref when `refs.len() == 1`.
+fn mean_clip_i_across_refs(
+    clip: &NativeClipScorer,
+    refs: &[RgbImage],
+    output: &RgbImage,
+) -> Result<Option<f64>> {
+    if refs.is_empty() {
+        return Ok(None);
+    }
+    if refs.len() == 1 {
+        return Ok(Some(clip.clip_image_similarity(&refs[0], output)?));
+    }
+    let emb_out = clip.encode_image_projected(output)?;
+    let mut sum = 0.0_f64;
+    for r_img in refs {
+        let emb_ref = clip.encode_image_projected(r_img)?;
+        sum += clip_cosine_similarity(&emb_ref, &emb_out)?;
+    }
+    Ok(Some(round4(sum / (refs.len() as f64))))
+}
+
+/// Compute mean DINOv2-I cosine similarity across ALL input references in `refs` (reusing one
+/// `StepCtx` and encoding `output` once). Identical to single-ref when `refs.len() == 1`.
+fn mean_dinov2_i_across_refs(
+    dinov2: &NativeDinov2Scorer,
+    refs: &[RgbImage],
+    output: &RgbImage,
+) -> Result<Option<f64>> {
+    if refs.is_empty() {
+        return Ok(None);
+    }
+    if refs.len() == 1 {
+        return Ok(Some(dinov2.dinov2_i(&refs[0], output)?));
+    }
+    let ctx = dinov2.new_step_ctx()?;
+    let emb_out: Vec<f64> = dinov2
+        .extract_features_with_ctx(&ctx, output)?
+        .into_iter()
+        .map(f64::from)
+        .collect();
+    let mut sum = 0.0_f64;
+    for r_img in refs {
+        let emb_ref: Vec<f64> = dinov2
+            .extract_features_with_ctx(&ctx, r_img)?
+            .into_iter()
+            .map(f64::from)
+            .collect();
+        sum += clip_cosine_similarity(&emb_ref, &emb_out)?;
+    }
+    Ok(Some(round4(sum / (refs.len() as f64))))
 }
 
 enum PendingVlmMedia {
@@ -328,6 +435,7 @@ impl ScoreArgs {
                     face_id: None,
                     vlm: None,
                     vlm_error: None,
+                    protocol_errors: BTreeMap::new(),
                     subject_sim: None,
                     image_text_sim: None,
                     clip_i_sim: None,
@@ -367,28 +475,33 @@ impl ScoreArgs {
                                     && let Some(ref scorer) = face_scorer
                                 {
                                     vmetrics.face_id_consistency =
-                                        compute_video_face_id_consistency(
+                                        compute_video_face_id_consistency_multi_ref(
                                             &keyframes,
-                                            ref_imgs.first(),
+                                            &ref_imgs,
                                             scorer,
                                         );
-                                    if let (Some(r_img), Some(first)) =
-                                        (ref_imgs.first(), keyframes.first())
+                                    if !ref_imgs.is_empty()
+                                        && let Some(first) = keyframes.first()
                                     {
-                                        row.face_id = Some(scorer.score_pair(r_img, first));
+                                        row.face_id =
+                                            Some(scorer.score_multi_ref(&ref_imgs, first));
                                     }
                                 }
-                                if let (Some(r_img), Some(first)) =
-                                    (ref_imgs.first(), keyframes.first())
+                                if !ref_imgs.is_empty()
+                                    && let Some(first) = keyframes.first()
                                 {
-                                    row.subject_sim =
-                                        Some(hist_scorer.score_subject_pair(r_img, first)?);
+                                    row.subject_sim = mean_subject_sim_across_refs(
+                                        &hist_scorer,
+                                        &ref_imgs,
+                                        first,
+                                    )?;
                                     if let Some(ref clip) = clip_scorer {
                                         row.clip_i_sim =
-                                            Some(clip.clip_image_similarity(r_img, first)?);
+                                            mean_clip_i_across_refs(clip, &ref_imgs, first)?;
                                     }
                                     if let Some(ref dinov2) = dinov2_scorer {
-                                        row.dinov2_i = Some(dinov2.dinov2_i(r_img, first)?);
+                                        row.dinov2_i =
+                                            mean_dinov2_i_across_refs(dinov2, &ref_imgs, first)?;
                                     }
                                 }
                                 if let Some(ref dinov2) = dinov2_scorer
@@ -501,22 +614,28 @@ impl ScoreArgs {
                                             }
                                         }
                                     }
-                                } else if let Some(r_img) = ref_imgs.first() {
-                                    row.copy_paste =
-                                        Some(compute_copy_paste_report(r_img, &out_img, &cp_cfg)?);
-                                    row.subject_sim =
-                                        Some(hist_scorer.score_subject_pair(r_img, &out_img)?);
+                                } else if !ref_imgs.is_empty() {
+                                    row.copy_paste = worst_copy_paste_across_refs(
+                                        &ref_imgs, &out_img, &cp_cfg,
+                                    )?;
+                                    row.subject_sim = mean_subject_sim_across_refs(
+                                        &hist_scorer,
+                                        &ref_imgs,
+                                        &out_img,
+                                    )?;
                                     if item.is_human
                                         && let Some(ref scorer) = face_scorer
                                     {
-                                        row.face_id = Some(scorer.score_pair(r_img, &out_img));
+                                        row.face_id =
+                                            Some(scorer.score_multi_ref(&ref_imgs, &out_img));
                                     }
                                     if let Some(ref clip) = clip_scorer {
                                         row.clip_i_sim =
-                                            Some(clip.clip_image_similarity(r_img, &out_img)?);
+                                            mean_clip_i_across_refs(clip, &ref_imgs, &out_img)?;
                                     }
                                     if let Some(ref dinov2) = dinov2_scorer {
-                                        row.dinov2_i = Some(dinov2.dinov2_i(r_img, &out_img)?);
+                                        row.dinov2_i =
+                                            mean_dinov2_i_across_refs(dinov2, &ref_imgs, &out_img)?;
                                     }
                                 }
 
@@ -529,10 +648,14 @@ impl ScoreArgs {
                                             judge.max_side(),
                                         ) {
                                             Ok(res) => row.dpg = res,
-                                            Err(err) => eprintln!(
-                                                "warning: DPG-Bench grading failed for `{}/{}`: {err}",
-                                                model, item.id
-                                            ),
+                                            Err(err) => {
+                                                eprintln!(
+                                                    "error: DPG-Bench grading failed for `{}/{}`: {err}",
+                                                    model, item.id
+                                                );
+                                                row.protocol_errors
+                                                    .insert("dpg".to_owned(), err.to_string());
+                                            }
                                         }
                                     }
                                     let run_ocr = active_protocols.contains(&EvalProtocolMode::Ocr)
@@ -546,10 +669,14 @@ impl ScoreArgs {
                                             judge.max_side(),
                                         ) {
                                             Ok(res) => row.ocr = res,
-                                            Err(err) => eprintln!(
-                                                "warning: OCR grading failed for `{}/{}`: {err}",
-                                                model, item.id
-                                            ),
+                                            Err(err) => {
+                                                eprintln!(
+                                                    "error: OCR grading failed for `{}/{}`: {err}",
+                                                    model, item.id
+                                                );
+                                                row.protocol_errors
+                                                    .insert("ocr".to_owned(), err.to_string());
+                                            }
                                         }
                                     }
                                     if active_protocols.contains(&EvalProtocolMode::GenEval) {
@@ -560,10 +687,14 @@ impl ScoreArgs {
                                             judge.max_side(),
                                         ) {
                                             Ok(res) => row.geneval = res,
-                                            Err(err) => eprintln!(
-                                                "warning: GenEval grading failed for `{}/{}`: {err}",
-                                                model, item.id
-                                            ),
+                                            Err(err) => {
+                                                eprintln!(
+                                                    "error: GenEval grading failed for `{}/{}`: {err}",
+                                                    model, item.id
+                                                );
+                                                row.protocol_errors
+                                                    .insert("geneval".to_owned(), err.to_string());
+                                            }
                                         }
                                     }
                                     vlm_media_for_row =

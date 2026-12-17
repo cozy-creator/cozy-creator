@@ -215,6 +215,12 @@ pub const DEFAULT_COZY_VLM_BATCH_SIZE: usize = 8;
 /// Default max output tokens per VIEScore JSON verdict.
 pub const DEFAULT_VLM_MAX_TOKENS: u32 = 512;
 
+/// Default total attempts (initial call + retries) for transient VLM transport / JSON-parse errors.
+pub const DEFAULT_VLM_MAX_RETRIES: usize = 3;
+
+/// Exponential backoff delays (milliseconds) between VLM retry attempts (500ms, then 1500ms).
+const VLM_RETRY_BACKOFF_MS: [u64; 2] = [500, 1500];
+
 /// Structured VLM judge score (`SC` 0–10 primary adherence score; optional preset `pq`/`overall`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VieScore {
@@ -274,6 +280,62 @@ pub trait VlmJudgeBackend: Send + Sync {
     fn complete_batch(&self, requests: &[VlmRequest]) -> Result<Vec<String>> {
         requests.iter().map(|r| self.complete(r)).collect()
     }
+
+    /// Maximum total attempts (initial attempt + retries) for transient VLM transport or
+    /// JSON-parse failures.
+    ///
+    /// Defaults to `1` so deterministic mock/test backends never sleep or consume extra responses;
+    /// real network/RPC backends such as [`CozyLlamaJudge`] override this to
+    /// [`DEFAULT_VLM_MAX_RETRIES`] (`3`).
+    fn max_retry_attempts(&self) -> usize {
+        1
+    }
+
+    /// Backoff delay before retry `retry_idx` (`0` = first retry at 500ms, `1` = second retry at 1500ms).
+    fn retry_backoff(&self, retry_idx: usize) -> Duration {
+        let ms = VLM_RETRY_BACKOFF_MS
+            .get(retry_idx)
+            .copied()
+            .unwrap_or(1500);
+        Duration::from_millis(ms)
+    }
+}
+
+/// Execute one VLM request and parse its structured output, retrying up to
+/// `backend.max_retry_attempts()` with exponential backoff when the VLM returns unparseable JSON.
+///
+/// Transport errors returned by `backend.complete` are propagated directly (transport backends
+/// handle their own bounded HTTP/RPC retries so attempts never multiply).
+pub(crate) fn complete_and_parse_with_retry<B, T, F>(
+    backend: &B,
+    request: &VlmRequest,
+    mut parse: F,
+) -> Result<T>
+where
+    B: VlmJudgeBackend,
+    F: FnMut(&str) -> Result<T>,
+{
+    let max_attempts = backend.max_retry_attempts().max(1);
+    let mut last_err: Option<EvalError> = None;
+    for attempt in 0..max_attempts {
+        if attempt > 0 {
+            std::thread::sleep(backend.retry_backoff(attempt - 1));
+        }
+        let raw = if attempt == 0 {
+            backend.complete(request)?
+        } else {
+            let mut retry_req = request.clone();
+            retry_req.seed = request.seed.wrapping_add(attempt as u32);
+            backend.complete(&retry_req)?
+        };
+        match parse(&raw) {
+            Ok(parsed) => return Ok(parsed),
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| EvalError::Judge("VLM judge parse failed".into())))
 }
 
 /// Return `true` when `item` is a Reference-Identity item where one of the input reference images
@@ -1398,8 +1460,9 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
         references: &[&RgbImage],
     ) -> Result<VieScore> {
         let request = self.build_image_request(item, output, references)?;
-        let raw = self.backend.complete(&request)?;
-        parse_rubric_response(&raw, self.preset)
+        complete_and_parse_with_retry(&self.backend, &request, |raw| {
+            parse_rubric_response(raw, self.preset)
+        })
     }
 
     /// Judge an item using `output` (and optional single `reference` for Ref-ID / Edit / I2V tracks).
@@ -1422,8 +1485,9 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
     ) -> Result<ScoredWithComponents> {
         let refs: Vec<&RgbImage> = reference.into_iter().collect();
         let request = self.build_image_request(item, output, &refs)?;
-        let raw = self.backend.complete(&request)?;
-        parse_rubric_response_with_components(&raw, self.preset)
+        complete_and_parse_with_retry(&self.backend, &request, |raw| {
+            parse_rubric_response_with_components(raw, self.preset)
+        })
     }
 
     /// Alias for [`VieScoreJudge::judge_item`] for image evaluation.
@@ -1461,8 +1525,9 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
     ) -> Result<VieScore> {
         let refs: Vec<&RgbImage> = reference.into_iter().collect();
         let request = self.build_video_file_request(item, video_path, &refs)?;
-        let raw = self.backend.complete(&request)?;
-        parse_rubric_response(&raw, self.preset)
+        complete_and_parse_with_retry(&self.backend, &request, |raw| {
+            parse_rubric_response(raw, self.preset)
+        })
     }
 
     /// Judge a batch of multimodal items, returning both [`VieScore`] and preset-specific component
@@ -1487,17 +1552,43 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
                 batch.len()
             )));
         }
+        let max_attempts = self.backend.max_retry_attempts().max(1);
         Ok(batch
             .iter()
             .enumerate()
             .zip(raw_responses.iter())
             .map(|((idx, entry), raw)| {
-                parse_rubric_response_with_components(raw, self.preset).map_err(|err| {
-                    EvalError::Judge(format!(
-                        "VLM parse failed for batch[{idx}] item `{}`: {err}",
-                        entry.item.id
-                    ))
-                })
+                let first = parse_rubric_response_with_components(raw, self.preset);
+                if first.is_ok() || max_attempts <= 1 {
+                    return first.map_err(|err| {
+                        EvalError::Judge(format!(
+                            "VLM parse failed for batch[{idx}] item `{}`: {err}",
+                            entry.item.id
+                        ))
+                    });
+                }
+                let mut last_err = first.unwrap_err();
+                for attempt in 1..max_attempts {
+                    std::thread::sleep(self.backend.retry_backoff(attempt - 1));
+                    let mut retry_req = requests[idx].clone();
+                    retry_req.seed = requests[idx].seed.wrapping_add(attempt as u32);
+                    match self.backend.complete(&retry_req) {
+                        Ok(retry_raw) => {
+                            match parse_rubric_response_with_components(&retry_raw, self.preset) {
+                                Ok(ok) => return Ok(ok),
+                                Err(err) => last_err = err,
+                            }
+                        }
+                        Err(err) => {
+                            last_err = err;
+                            break;
+                        }
+                    }
+                }
+                Err(EvalError::Judge(format!(
+                    "VLM parse failed for batch[{idx}] item `{}`: {last_err}",
+                    entry.item.id
+                )))
             })
             .collect())
     }
@@ -1800,6 +1891,7 @@ pub struct CozyLlamaJudge {
     transport: VlmBackend,
     batch_size: usize,
     timeout_secs: u64,
+    max_retries: usize,
 }
 
 impl CozyLlamaJudge {
@@ -1831,6 +1923,7 @@ impl CozyLlamaJudge {
             },
             batch_size: DEFAULT_COZY_VLM_BATCH_SIZE,
             timeout_secs: 300,
+            max_retries: DEFAULT_VLM_MAX_RETRIES,
         }
     }
 
@@ -1853,6 +1946,7 @@ impl CozyLlamaJudge {
             },
             batch_size: 1,
             timeout_secs: 120,
+            max_retries: DEFAULT_VLM_MAX_RETRIES,
         }
     }
 
@@ -1867,7 +1961,14 @@ impl CozyLlamaJudge {
             transport,
             batch_size,
             timeout_secs,
+            max_retries: DEFAULT_VLM_MAX_RETRIES,
         }
+    }
+
+    /// Set the maximum total attempts (initial + retries) for transient VLM failures (clamped to `1..=5`).
+    pub fn with_max_retries(mut self, max_retries: usize) -> Self {
+        self.max_retries = max_retries.clamp(1, 5);
+        self
     }
 
     /// Set the per-call prompt batch size (clamped to `1..=16` for `qwen3.6/ask`).
@@ -2009,35 +2110,62 @@ impl CozyLlamaJudge {
                 .unwrap_or_else(|_| req_path.clone());
 
             let argv = build_cozy_run_vlm_command(&resolved_bin, target, &abs_req_path, machine);
-            let (exit_code, stdout, stderr, timed_out) = run_command_with_timeout(
-                &argv,
-                project_dir,
-                Duration::from_secs(self.timeout_secs.max(1)),
-            )?;
-            if timed_out {
-                return Err(EvalError::Judge(format!(
-                    "`cozy run {target}` on `{machine}` timed out after {}s for batch of {} item(s)",
-                    self.timeout_secs,
-                    chunk.len()
-                )));
-            }
-            if exit_code != Some(0) {
-                // Still inspect stdout for a structured NDJSON refusal message when available.
-                if let Err(parsed_err) = parse_cozy_run_texts(&stdout, chunk.len()) {
+            let max_attempts = self.max_retries.max(1);
+            let mut last_err: Option<EvalError> = None;
+            let mut chunk_texts: Option<Vec<String>> = None;
+            for attempt in 0..max_attempts {
+                if attempt > 0 {
+                    std::thread::sleep(self.retry_backoff(attempt - 1));
+                }
+                let (exit_code, stdout, stderr, timed_out) = run_command_with_timeout(
+                    &argv,
+                    project_dir,
+                    Duration::from_secs(self.timeout_secs.max(1)),
+                )?;
+                if timed_out {
                     return Err(EvalError::Judge(format!(
-                        "`cozy run {target}` on `{machine}` exited with {:?} ({parsed_err}); stderr: {}",
-                        exit_code,
-                        truncate_chars(stderr.trim(), 300)
+                        "`cozy run {target}` on `{machine}` timed out after {}s for batch of {} item(s)",
+                        self.timeout_secs,
+                        chunk.len()
                     )));
                 }
-                return Err(EvalError::Judge(format!(
-                    "`cozy run {target}` on `{machine}` exited with {:?}; stderr: {}",
-                    exit_code,
-                    truncate_chars(stderr.trim(), 300)
-                )));
+                if exit_code != Some(0) {
+                    let err = if let Err(parsed_err) = parse_cozy_run_texts(&stdout, chunk.len()) {
+                        EvalError::Judge(format!(
+                            "`cozy run {target}` on `{machine}` exited with {:?} ({parsed_err}); stderr: {}",
+                            exit_code,
+                            truncate_chars(stderr.trim(), 300)
+                        ))
+                    } else {
+                        EvalError::Judge(format!(
+                            "`cozy run {target}` on `{machine}` exited with {:?}; stderr: {}",
+                            exit_code,
+                            truncate_chars(stderr.trim(), 300)
+                        ))
+                    };
+                    last_err = Some(err);
+                    continue;
+                }
+                match parse_cozy_run_texts(&stdout, chunk.len()) {
+                    Ok(texts) => {
+                        chunk_texts = Some(texts);
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                    }
+                }
             }
-
-            let texts = parse_cozy_run_texts(&stdout, chunk.len())?;
+            let texts = match chunk_texts {
+                Some(t) => t,
+                None => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        EvalError::Judge(format!(
+                            "`cozy run {target}` on `{machine}` failed after {max_attempts} attempt(s)"
+                        ))
+                    }));
+                }
+            };
             all_texts.extend(texts);
         }
 
@@ -2089,6 +2217,7 @@ impl CozyLlamaJudge {
 
         let timeout = Duration::from_secs((*timeout_secs).max(1));
         let api_key_owned = api_key.clone();
+        let max_attempts = self.max_retries.max(1);
         let run_http = move || -> Result<String> {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -2101,40 +2230,81 @@ impl CozyLlamaJudge {
                     .build()
                     .map_err(|e| EvalError::Judge(format!("http client init failed: {e}")))?;
 
-                let mut builder = client.post(&url).json(&body);
-                if let Some(key) = api_key_owned
-                    && !key.is_empty()
-                {
-                    builder = builder.bearer_auth(key);
-                }
+                let mut last_err: Option<EvalError> = None;
+                for attempt in 0..max_attempts {
+                    if attempt > 0 {
+                        let delay_ms = VLM_RETRY_BACKOFF_MS
+                            .get(attempt - 1)
+                            .copied()
+                            .unwrap_or(1500);
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
 
-                let resp = builder.send().await.map_err(|e| {
-                    EvalError::Judge(format!("HTTP VLM request to {url} failed: {e}"))
-                })?;
-                let status = resp.status();
-                let text = resp
-                    .text()
-                    .await
-                    .map_err(|e| EvalError::Judge(format!("failed to read HTTP VLM body: {e}")))?;
-                if !status.is_success() {
-                    return Err(EvalError::Judge(format!(
-                        "HTTP VLM judge returned {status}: {}",
-                        truncate_chars(&text, 300)
+                    let mut builder = client.post(&url).json(&body);
+                    if let Some(ref key) = api_key_owned
+                        && !key.is_empty()
+                    {
+                        builder = builder.bearer_auth(key);
+                    }
+
+                    let resp = match builder.send().await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            last_err = Some(EvalError::Judge(format!(
+                                "HTTP VLM request to {url} failed: {e}"
+                            )));
+                            continue;
+                        }
+                    };
+                    let status = resp.status();
+                    let text = match resp.text().await {
+                        Ok(t) => t,
+                        Err(e) => {
+                            last_err = Some(EvalError::Judge(format!(
+                                "failed to read HTTP VLM body: {e}"
+                            )));
+                            continue;
+                        }
+                    };
+                    if !status.is_success() {
+                        let err = EvalError::Judge(format!(
+                            "HTTP VLM judge returned {status}: {}",
+                            truncate_chars(&text, 300)
+                        ));
+                        let retryable = status.is_server_error()
+                            || status.as_u16() == 408
+                            || status.as_u16() == 429;
+                        if retryable {
+                            last_err = Some(err);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    let parsed: Value = match serde_json::from_str(&text) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            last_err = Some(EvalError::Judge(format!(
+                                "invalid JSON from HTTP VLM endpoint: {e}"
+                            )));
+                            continue;
+                        }
+                    };
+                    if let Some(content_text) = parsed
+                        .pointer("/choices/0/message/content")
+                        .and_then(Value::as_str)
+                    {
+                        return Ok(content_text.to_owned());
+                    }
+                    last_err = Some(EvalError::Judge(format!(
+                        "HTTP VLM response missing /choices/0/message/content: {}",
+                        truncate_chars(&text, 240)
                     )));
                 }
-                let parsed: Value = serde_json::from_str(&text).map_err(|e| {
-                    EvalError::Judge(format!("invalid JSON from HTTP VLM endpoint: {e}"))
-                })?;
-                let content_text = parsed
-                    .pointer("/choices/0/message/content")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        EvalError::Judge(format!(
-                            "HTTP VLM response missing /choices/0/message/content: {}",
-                            truncate_chars(&text, 240)
-                        ))
-                    })?;
-                Ok(content_text.to_owned())
+                Err(last_err.unwrap_or_else(|| {
+                    EvalError::Judge(format!(
+                        "HTTP VLM request to {url} failed after {max_attempts} attempt(s)"
+                    ))
+                }))
             })
         };
 
@@ -2178,6 +2348,10 @@ impl VlmJudgeBackend for CozyLlamaJudge {
             }
         }
     }
+
+    fn max_retry_attempts(&self) -> usize {
+        self.max_retries.max(1)
+    }
 }
 
 impl<B: VlmJudgeBackend + ?Sized> VlmJudgeBackend for &B {
@@ -2195,5 +2369,13 @@ impl<B: VlmJudgeBackend + ?Sized> VlmJudgeBackend for &B {
 
     fn complete_batch(&self, requests: &[VlmRequest]) -> Result<Vec<String>> {
         (**self).complete_batch(requests)
+    }
+
+    fn max_retry_attempts(&self) -> usize {
+        (**self).max_retry_attempts()
+    }
+
+    fn retry_backoff(&self, retry_idx: usize) -> Duration {
+        (**self).retry_backoff(retry_idx)
     }
 }

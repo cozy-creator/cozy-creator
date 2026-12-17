@@ -1068,6 +1068,7 @@ fn make_scored_item(
             raw_response: String::new(),
         }),
         vlm_error: None,
+        protocol_errors: BTreeMap::new(),
         subject_sim: Some(0.82),
         image_text_sim: Some(0.31),
         clip_i_sim: None,
@@ -2296,6 +2297,7 @@ fn filmstrip_rendering_vlm_judge_and_video_contact_sheet() {
         face_id: None,
         vlm: Some(score),
         vlm_error: None,
+        protocol_errors: BTreeMap::new(),
         subject_sim: None,
         image_text_sim: None,
         clip_i_sim: None,
@@ -2579,6 +2581,8 @@ fn video_runner_mp4_validation_resume_and_scorecard_rendering() {
         peak_dbfs: Some(-2.1),
         clipping_ratio: Some(0.0),
         silence_ratio: Some(0.05),
+        max_silence_run_s: Some(0.1),
+        audio_channels: Some(2),
     });
 
     let mut row = ItemEvalScore {
@@ -2607,6 +2611,7 @@ fn video_runner_mp4_validation_resume_and_scorecard_rendering() {
             raw_response: String::new(),
         }),
         vlm_error: None,
+        protocol_errors: BTreeMap::new(),
         subject_sim: None,
         image_text_sim: None,
         clip_i_sim: None,
@@ -2977,6 +2982,7 @@ fn fade_in_video_with_black_first_frame_is_not_flagged_degenerate() {
         face_id: None,
         vlm: None,
         vlm_error: None,
+        protocol_errors: BTreeMap::new(),
         subject_sim: None,
         image_text_sim: None,
         clip_i_sim: None,
@@ -3087,6 +3093,8 @@ fn compare_reports_detects_video_and_audio_regressions_and_face_id_consistency()
                     peak_dbfs: Some(-1.0),
                     clipping_ratio: Some(0.0),
                     silence_ratio: Some(0.0),
+                    max_silence_run_s: Some(0.0),
+                    audio_channels: Some(2),
                 }),
             }),
             copy_paste: None,
@@ -3101,6 +3109,7 @@ fn compare_reports_detects_video_and_audio_regressions_and_face_id_consistency()
                 raw_response: String::new(),
             }),
         vlm_error: None,
+            protocol_errors: BTreeMap::new(),
             subject_sim: None,
             image_text_sim: None,
             clip_i_sim: None,
@@ -3643,6 +3652,7 @@ fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard()
             raw_response: String::new(),
         }),
         vlm_error: None,
+        protocol_errors: BTreeMap::new(),
         subject_sim: Some(0.81),
         image_text_sim: None,
         clip_i_sim: Some(diff_sim),
@@ -3886,6 +3896,7 @@ fn compare_reports_tracks_clip_backend_drift_deltas_and_video_clip_columns() {
                 raw_response: String::new(),
             }),
         vlm_error: None,
+            protocol_errors: BTreeMap::new(),
             subject_sim: Some(0.80),
             image_text_sim: Some(clip_t),
             clip_i_sim: Some(clip_i),
@@ -4498,6 +4509,8 @@ fn geneval_gedit_vbench2_aggregators_and_scorecard_protocol_sections() {
             peak_dbfs: Some(-2.0),
             clipping_ratio: Some(0.0),
             silence_ratio: Some(0.05),
+            max_silence_run_s: Some(0.1),
+            audio_channels: Some(2),
         }),
     });
 
@@ -4517,15 +4530,16 @@ fn geneval_gedit_vbench2_aggregators_and_scorecard_protocol_sections() {
     // official Step1X-Edit per-item G_O mean = (9.0 + 6.0) / 2 = 7.50 (NOT biased Jensen sqrt(58.5) = 7.65)
     let gedit_sum = &protos.gedit["m1"];
     assert_eq!(gedit_sum.items_evaluated, 2);
-    assert_eq!(gedit_sum.categories["background_replace"].g_o, 9.0);
-    assert_eq!(gedit_sum.categories["text_edit"].g_o, 6.0);
+    assert_eq!(gedit_sum.categories["background_replace"].g_o, Some(9.0));
+    assert_eq!(gedit_sum.categories["text_edit"].g_o, Some(6.0));
     assert_eq!(gedit_sum.overall_g_sc, 6.5);
-    assert_eq!(gedit_sum.overall_g_pq, 9.0);
-    assert_eq!(gedit_sum.overall_g_o, 7.5);
+    assert_eq!(gedit_sum.overall_g_pq, Some(9.0));
+    assert_eq!(gedit_sum.overall_g_o, Some(7.5));
 
-    // Verify VBench-2.0 5-pillar rollup
+    // Verify Cozy Video Heuristic Proxy Rollup (not official VBench-2.0)
     let vb = &protos.vbench2["m1"];
     assert_eq!(vb.items_evaluated, 1);
+    assert_eq!(vb.protocol_note, crate::protocols::VBENCH2_PROXY_PROTOCOL_NOTE);
     assert!(vb.human_fidelity.unwrap() > 0.8);
     assert!(vb.controllability.unwrap() > 0.7);
     assert!(vb.creativity.unwrap() > 0.8);
@@ -4560,7 +4574,10 @@ fn geneval_gedit_vbench2_aggregators_and_scorecard_protocol_sections() {
     let md = render_markdown_scorecard(&report);
     assert!(md.contains("## GenEval Structured Constraints"), "missing GenEval section:\n{md}");
     assert!(md.contains("## GEdit-Bench Official Edit Aggregation"), "missing GEdit section:\n{md}");
-    assert!(md.contains("## VBench-2.0 5-Pillar Rollup"), "missing VBench-2.0 section:\n{md}");
+    assert!(
+        md.contains("## Cozy Video Heuristic Proxy Rollup (not official VBench-2.0)"),
+        "missing Cozy Video Heuristic Proxy Rollup section:\n{md}"
+    );
 }
 
 struct NativeVideoMockVlm {
@@ -4679,12 +4696,13 @@ fn v2_adversarial_fixes_dpg_ocr_gedit_arena_and_preset_drift() {
     let gs = &gedit_res["m1"];
     assert_eq!(gs.items_evaluated, 2, "NaN item must be excluded");
     assert_eq!(gs.overall_g_sc, 5.0);
-    assert_eq!(gs.overall_g_pq, 5.0);
+    assert_eq!(gs.overall_g_pq, Some(5.0));
     assert_eq!(
-        gs.overall_g_o, 0.0,
+        gs.overall_g_o,
+        Some(0.0),
         "per-item G_O = mean(sqrt(10*0), sqrt(0*10)) = 0.0, NOT sqrt(5*5) = 5.0"
     );
-    assert_eq!(gs.categories["relighting"].g_o, 0.0);
+    assert_eq!(gs.categories["relighting"].g_o, Some(0.0));
 
     let mut dpg_nan = make_scored_item("m1", EvalTrack::TextToImage, "d1", 8.0, 8.0, None, false);
     dpg_nan.dpg = Some(crate::protocols::DpgItemResult {
@@ -5990,9 +6008,11 @@ fn preservation_and_identity_gating_excludes_noops_copypastes_and_non_humans() {
     assert!(passes_preservation_gate(None, false));
     assert!(!passes_preservation_gate(None, true));
 
-    // Item 1: succeeded human Ref (SC=8.5, !cp, is_human=true) -> INCLUDED in FaceID, DINOv2-I, SSIM
+    // Item 1: succeeded human Ref (SC=8.5, !cp, is_human=true) -> INCLUDED in FaceID, CLIP-I, Subject Sim, DINOv2-I, SSIM, PSNR
     let mut ok_human = make_scored_item("m1", EvalTrack::ReferenceIdentity, "ref_ok", 8.5, 9.0, Some(0.72), false);
     ok_human.is_human = true;
+    ok_human.subject_sim = Some(0.76);
+    ok_human.clip_i_sim = Some(0.74);
     ok_human.dinov2_i = Some(0.80);
     ok_human.copy_paste = Some(crate::metrics::ssim::CopyPasteReport {
         ssim_luma: 0.70,
@@ -6006,8 +6026,10 @@ fn preservation_and_identity_gating_excludes_noops_copypastes_and_non_humans() {
         hist_sim: 0.80,
     });
 
-    // Item 2: ignored no-op Edit (SC=2.0, !cp) with SSIM=0.99, DINOv2=0.99 -> MUST BE EXCLUDED!
+    // Item 2: ignored no-op Edit (SC=2.0, !cp) with SSIM=0.99, PSNR=40.0, CLIP-I=0.99, Subject Sim=0.99, DINOv2=0.99 -> MUST BE EXCLUDED!
     let mut noop_edit = make_scored_item("m1", EvalTrack::ImageEdit, "edit_noop", 2.0, 9.0, None, false);
+    noop_edit.subject_sim = Some(0.99);
+    noop_edit.clip_i_sim = Some(0.99);
     noop_edit.dinov2_i = Some(0.99);
     noop_edit.copy_paste = Some(crate::metrics::ssim::CopyPasteReport {
         ssim_luma: 0.99,
@@ -6021,14 +6043,18 @@ fn preservation_and_identity_gating_excludes_noops_copypastes_and_non_humans() {
         hist_sim: 0.99,
     });
 
-    // Item 3: copy-paste Ref (SC=9.0, cp=true, is_human=true) with FaceID=0.99 -> MUST BE EXCLUDED!
+    // Item 3: copy-paste Ref (SC=9.0, cp=true, is_human=true) with FaceID=0.99, CLIP-I=0.99, Subject Sim=0.99 -> MUST BE EXCLUDED!
     let mut cp_human = make_scored_item("m1", EvalTrack::ReferenceIdentity, "ref_cp", 9.0, 9.0, Some(0.99), true);
     cp_human.is_human = true;
+    cp_human.subject_sim = Some(0.99);
+    cp_human.clip_i_sim = Some(0.99);
     cp_human.dinov2_i = Some(0.99);
 
-    // Item 4: non-human object with accidental face_id populated (is_human=false, SC=9.0) -> FaceID EXCLUDED!
+    // Item 4: non-human object with accidental face_id populated (is_human=false, SC=9.0) -> FaceID EXCLUDED, CLIP-I/Subject Sim/DINOv2 INCLUDED!
     let mut lego_obj = make_scored_item("m1", EvalTrack::ReferenceIdentity, "ref_lego", 9.0, 9.0, Some(0.15), false);
     lego_obj.is_human = false;
+    lego_obj.subject_sim = Some(0.84);
+    lego_obj.clip_i_sim = Some(0.86);
     lego_obj.dinov2_i = Some(0.90);
 
     let models = vec!["m1".to_owned()];
@@ -6039,15 +6065,30 @@ fn preservation_and_identity_gating_excludes_noops_copypastes_and_non_humans() {
     assert_eq!(m1.face_id.as_ref().unwrap().count, 1);
     assert!((m1.face_id.as_ref().unwrap().mean - 0.72).abs() < 1e-6);
 
+    // CLIP-I only includes ok_human (0.74) and lego_obj (0.86) -> mean 0.80 (excludes noop 0.99 & cp 0.99)
+    assert_eq!(m1.clip_i_sim.as_ref().unwrap().count, 2);
+    assert!((m1.clip_i_sim.as_ref().unwrap().mean - 0.80).abs() < 1e-6);
+
+    // Subject Sim only includes ok_human (0.76) and lego_obj (0.84) -> mean 0.80 (excludes noop 0.99 & cp 0.99)
+    assert_eq!(m1.subject_sim.as_ref().unwrap().count, 2);
+    assert!((m1.subject_sim.as_ref().unwrap().mean - 0.80).abs() < 1e-6);
+
     // DINOv2-I only includes ok_human (0.80) and lego_obj (0.90) -> mean 0.85 (excludes noop 0.99 & cp 0.99)
     assert_eq!(m1.dinov2_i.as_ref().unwrap().count, 2);
     assert!((m1.dinov2_i.as_ref().unwrap().mean - 0.85).abs() < 1e-6);
 
-    // Track-level SSIM only includes ok_human (0.70), excluding noop_edit (0.99)
-    let ref_ssim = m1.tracks[&EvalTrack::ReferenceIdentity].ssim_luma.as_ref().unwrap();
+    // Track-level SSIM and non-paired-parity PSNR only include ok_human (0.70 / 17.0 dB), excluding noop_edit (0.99 / 40.0 dB)
+    let ref_track = &m1.tracks[&EvalTrack::ReferenceIdentity];
+    let ref_ssim = ref_track.ssim_luma.as_ref().unwrap();
     assert_eq!(ref_ssim.count, 1);
     assert!((ref_ssim.mean - 0.70).abs() < 1e-6);
+    let ref_psnr = ref_track.psnr_db.as_ref().unwrap();
+    assert_eq!(ref_psnr.count, 1);
+    assert!((ref_psnr.mean - 17.0).abs() < 1e-6);
     assert!(m1.tracks[&EvalTrack::ImageEdit].ssim_luma.is_none());
+    assert!(m1.tracks[&EvalTrack::ImageEdit].psnr_db.is_none());
+    assert!(m1.tracks[&EvalTrack::ImageEdit].clip_i_sim.is_none());
+    assert!(m1.tracks[&EvalTrack::ImageEdit].subject_sim.is_none());
 }
 
 #[test]
@@ -6880,4 +6921,171 @@ fn ev020_compare_flags_vanished_metrics_and_dropped_models_and_score_flags_froze
     vlm_proto.vlm_judge = "cozy-run:qwen3.6/ask@local".to_owned();
     let j_gate = evaluate_gate(&vlm_proto, &j_agg, &GateThresholds::default(), None).unwrap();
     assert_eq!(j_gate.verdict, Verdict::Fail);
+}
+
+#[test]
+fn correctness_p0_p1_fixes_gedit_vbench_ocr_retry_ssim_video_and_audio() {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use crate::metrics::video::compute_audio_metrics_with_channels;
+    use crate::protocols::{
+        VBENCH2_PROXY_PROTOCOL_NOTE, aggregate_gedit_protocol, aggregate_vbench2_protocol,
+        grade_ocr_item, parse_ocr_response,
+    };
+    use crate::validity::MAX_BLANK_FRAME_RATIO;
+
+    // 1. GEdit-Bench leaves g_pq and g_o as None when vlm.pq is None (never collapses to SC).
+    let mut edit_sc_only = make_scored_item("m1", EvalTrack::ImageEdit, "e1", 8.5, 9.0, None, false);
+    edit_sc_only.category = "background_replace".to_owned();
+    edit_sc_only.vlm.as_mut().unwrap().pq = None;
+    let gedit_sc_only = aggregate_gedit_protocol(&[edit_sc_only], &["m1".to_owned()]);
+    let gs = &gedit_sc_only["m1"];
+    assert_eq!(gs.overall_g_sc, 8.5);
+    assert_eq!(gs.overall_g_pq, None);
+    assert_eq!(gs.overall_g_o, None);
+    assert_eq!(gs.categories["background_replace"].g_pq, None);
+    assert_eq!(gs.categories["background_replace"].g_o, None);
+
+    // 2. Cozy Video Heuristic Proxy Rollup leaves PQ-only pillars as None when vlm.pq is None
+    //    and stamps explicit non-official provenance note.
+    let mut vid_sc_only = make_scored_item("m1", EvalTrack::VideoGeneration, "v1", 8.0, 9.0, None, false);
+    vid_sc_only.is_human = true;
+    vid_sc_only.vlm.as_mut().unwrap().pq = None;
+    let vb_map = aggregate_vbench2_protocol(&[vid_sc_only], &["m1".to_owned()]);
+    let vb = &vb_map["m1"];
+    assert_eq!(vb.protocol_note, VBENCH2_PROXY_PROTOCOL_NOTE);
+    assert_eq!(vb.human_fidelity, None, "must not fabricate human_fidelity from SC when PQ is None");
+    assert_eq!(vb.physics, None, "must not fabricate physics from SC when PQ is None");
+
+    // 3. OCR parser fails closed on VLM refusal prose and accepts valid JSON (including empty text).
+    assert!(
+        parse_ocr_response("I'm sorry, I cannot transcribe text from this image.").is_err(),
+        "OCR refusal prose must fail closed"
+    );
+    assert_eq!(
+        parse_ocr_response(r#"{"text": "OPEN 24 HOURS"}"#).unwrap(),
+        "OPEN 24 HOURS"
+    );
+    assert_eq!(parse_ocr_response(r#"{"text": ""}"#).unwrap(), "");
+
+    // 4. Structured protocol_errors raise FailureFlag::JudgeError even when VIEScore succeeded.
+    let mut proto_err_row = make_scored_item("m1", EvalTrack::TextToImage, "t1", 9.0, 9.0, None, false);
+    proto_err_row
+        .protocol_errors
+        .insert("ocr".to_owned(), "OCR response contained no valid JSON".to_owned());
+    proto_err_row.compute_failure_flags(&GateThresholds::default());
+    assert!(proto_err_row.failure_flags.contains(&FailureFlag::JudgeError));
+    assert!(!proto_err_row.passed());
+
+    // 5. Bounded retry recovers from transient malformed JSON on attempt 3.
+    struct RetryingMockVlm {
+        replies: Mutex<VecDeque<String>>,
+        calls: Mutex<usize>,
+    }
+    impl VlmJudgeBackend for RetryingMockVlm {
+        fn name(&self) -> &str {
+            "mock-retrying-vlm"
+        }
+        fn complete(&self, _request: &VlmRequest) -> crate::Result<String> {
+            *self.calls.lock().unwrap() += 1;
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| EvalError::Judge("exhausted".into()))
+        }
+        fn max_retry_attempts(&self) -> usize {
+            3
+        }
+        fn retry_backoff(&self, _retry_idx: usize) -> Duration {
+            Duration::from_millis(1)
+        }
+    }
+    let retry_backend = RetryingMockVlm {
+        replies: Mutex::new(VecDeque::from([
+            "not json".to_owned(),
+            "still truncated {".to_owned(),
+            r#"{"SC": 8.5, "copy_paste_detected": false, "rationale": "recovered"}"#.to_owned(),
+        ])),
+        calls: Mutex::new(0),
+    };
+    let judge = VieScoreJudge::new(retry_backend);
+    let suite = sample_image_suite();
+    let img = gradient_image(32, 32, 0);
+    let score = judge.judge_item(&suite.items[0], &img, None).unwrap();
+    assert_eq!(score.sc, 8.5);
+    assert_eq!(*judge.backend().calls.lock().unwrap(), 3);
+
+    // OCR grader also uses bounded retry.
+    let ocr_retry_backend = RetryingMockVlm {
+        replies: Mutex::new(VecDeque::from([
+            "Sorry I cannot comply".to_owned(),
+            r#"{"text": "CAFE"}"#.to_owned(),
+        ])),
+        calls: Mutex::new(0),
+    };
+    let mut ocr_item = suite.items[0].clone();
+    ocr_item.expected_text = vec!["CAFE".to_owned()];
+    let ocr_res = grade_ocr_item(&ocr_retry_backend, &ocr_item, &img, true, 512)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ocr_res.exact_match_accuracy, 1.0);
+    assert_eq!(*ocr_retry_backend.calls.lock().unwrap(), 2);
+
+    // 6. Wang 2004 11x11 Gaussian SSIM + MS-SSIM scale stop on small images + non-square aspect preservation.
+    let small_a = checkerboard_image(24, 24, 3, [230, 60, 40], [30, 70, 150]);
+    let small_b = gradient_image(24, 24, 15);
+    assert!((compute_ms_ssim_luma(&small_a, &small_a, 11).unwrap() - 1.0).abs() < 1e-6);
+    assert!(compute_ms_ssim_luma(&small_a, &small_b, 11).unwrap() < 0.75);
+    let wide_a = gradient_image(256, 128, 10);
+    let wide_b = gradient_image(256, 128, 10);
+    let cp_wide = compute_copy_paste_report(&wide_a, &wide_b, &CopyPasteConfig::default()).unwrap();
+    assert!((cp_wide.ssim_luma - 1.0).abs() < 1e-6);
+
+    // 7. Tightened video blank gate (>= 0.20 fails; 1/8 = 0.125 fade-in passes).
+    assert!((MAX_BLANK_FRAME_RATIO - 0.20).abs() < 1e-9);
+    let cfg = VideoEvalConfig::default();
+    assert_eq!(cfg.silence_dbfs_threshold, -60.0);
+    let mut two_blank = vec![solid_image(64, 48, [0, 0, 0]); 2];
+    for i in 2..8 {
+        two_blank.push(moving_object_frame(64, 48, i));
+    }
+    let m_two_blank = compute_video_frame_metrics(&two_blank, Some(4.0), None, &cfg).unwrap();
+    assert!((m_two_blank.blank_frame_ratio - 0.25).abs() < 1e-4);
+    let mut blank_row = make_scored_item("h3", EvalTrack::VideoGeneration, "v_blank", 8.5, 8.5, None, false);
+    blank_row.video = Some(m_two_blank);
+    blank_row.compute_failure_flags(&GateThresholds::default());
+    assert!(blank_row.failure_flags.contains(&FailureFlag::DegenerateOutput));
+
+    // 8. Audio max_silence_run_s & stereo out-of-phase channel preservation.
+    let sr = 16_000u32;
+    let mut interleaved_stereo = Vec::with_capacity((sr as usize) * 2 * 2);
+    // 1.0s out-of-phase stereo (L=+0.5, R=-0.5) followed by 0.5s silence then 0.5s signal
+    for i in 0..(sr as usize) {
+        let t = (i as f64) / (sr as f64);
+        let s = (0.5 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as f32;
+        interleaved_stereo.push(s);
+        interleaved_stereo.push(-s);
+    }
+    for _ in 0..((sr as usize) / 2) {
+        interleaved_stereo.push(0.0);
+        interleaved_stereo.push(0.0);
+    }
+    for i in 0..((sr as usize) / 2) {
+        let t = (i as f64) / (sr as f64);
+        let s = (0.5 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as f32;
+        interleaved_stereo.push(s);
+        interleaved_stereo.push(-s);
+    }
+    let m_stereo = compute_audio_metrics_with_channels(&interleaved_stereo, sr, 2, Some(2.0), None, &cfg);
+    assert_eq!(m_stereo.audio_channels, Some(2));
+    assert_eq!(m_stereo.audio_duration_s, Some(2.0));
+    assert!(m_stereo.rms_dbfs.unwrap() > -20.0, "stereo energy must not cancel out-of-phase channels");
+    assert!(
+        (m_stereo.max_silence_run_s.unwrap() - 0.5).abs() < 0.06,
+        "expected max_silence_run_s ~0.5s, got {:?}",
+        m_stereo.max_silence_run_s
+    );
 }

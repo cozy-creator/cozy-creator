@@ -201,7 +201,7 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
         }
         cols.push("FaceID (human, SC>=8)");
         if has_clip_i {
-            cols.push("CLIP-I");
+            cols.push("CLIP-I (SC>=8)");
         }
         if has_dinov2_i {
             cols.push("DINOv2-I (SC>=8)");
@@ -209,7 +209,7 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
         if has_dinov2_cons {
             cols.push("DINOv2 Cons.");
         }
-        cols.push("Subject Sim");
+        cols.push("Subject Sim (SC>=8)");
         if has_video {
             cols.push("Motion");
             cols.push("T-SSIM");
@@ -344,7 +344,7 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                     "Peak (dBFS)",
                     "Clip",
                     "Silence",
-                    "AV Δ (s)",
+                    "AV Dur Δ (s)",
                     "Avg Time (s)",
                 ]);
                 lines.push(format!("| {} |", cols.join(" | ")));
@@ -385,6 +385,11 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                     lines.push(format!("| {} |", cells.join(" | ")));
                 }
             }
+            lines.push(String::new());
+            lines.push(
+                "> Note: `AV Dur Δ (s)` (`av_duration_delta_s`) is Audio-Video Duration Delta (container stream duration delta `|audio_dur - video_dur|`, not A/V onset sync)."
+                    .to_owned(),
+            );
         } else {
             let track_has_dinov2 = report
                 .aggregates
@@ -392,10 +397,10 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                 .filter_map(|a| a.tracks.get(&track))
                 .any(|t| t.dinov2_i.is_some());
             if track_has_dinov2 {
-                lines.push("| Model | Pass | VLM SC | FaceID (human, SC>=8) | CLIP-I | DINOv2-I (SC>=8) | Subject Sim | Gated SSIM | Mean PSNR (dB) | Copy-Paste |".to_owned());
+                lines.push("| Model | Pass | VLM SC | FaceID (human, SC>=8) | CLIP-I (SC>=8) | DINOv2-I (SC>=8) | Subject Sim (SC>=8) | Gated SSIM | Gated PSNR (dB) | Copy-Paste |".to_owned());
                 lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
             } else {
-                lines.push("| Model | Pass | VLM SC | FaceID (human, SC>=8) | CLIP-I | Subject Sim | Gated SSIM | Mean PSNR (dB) | Copy-Paste |".to_owned());
+                lines.push("| Model | Pass | VLM SC | FaceID (human, SC>=8) | CLIP-I (SC>=8) | Subject Sim (SC>=8) | Gated SSIM | Gated PSNR (dB) | Copy-Paste |".to_owned());
                 lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
             }
             for m in &models_sorted {
@@ -613,12 +618,12 @@ fn render_protocol_sections(
         for m in models_sorted {
             if let Some(s) = protos.gedit.get(*m) {
                 lines.push(format!(
-                    "| `{}` | {} | {:.2} | {:.2} | **{:.2}** |",
+                    "| `{}` | {} | {:.2} | {} | **{}** |",
                     md_cell(m),
                     s.items_evaluated,
                     s.overall_g_sc,
-                    s.overall_g_pq,
-                    s.overall_g_o,
+                    fmt_opt(s.overall_g_pq, 2),
+                    fmt_opt(s.overall_g_o, 2),
                 ));
             }
         }
@@ -629,13 +634,13 @@ fn render_protocol_sections(
             if let Some(s) = protos.gedit.get(*m) {
                 for cat in s.categories.values() {
                     lines.push(format!(
-                        "| `{}` | `{}` | {} | {:.2} | {:.2} | **{:.2}** | {} |",
+                        "| `{}` | `{}` | {} | {:.2} | {} | **{}** | {} |",
                         md_cell(m),
                         md_cell(&cat.category),
                         cat.count,
                         cat.g_sc,
-                        cat.g_pq,
-                        cat.g_o,
+                        fmt_opt(cat.g_pq, 2),
+                        fmt_opt(cat.g_o, 2),
                         cat.copy_paste_count,
                     ));
                 }
@@ -645,7 +650,12 @@ fn render_protocol_sections(
 
     if !protos.vbench2.is_empty() {
         lines.push(String::new());
-        lines.push("## VBench-2.0 5-Pillar Rollup".to_owned());
+        lines.push("## Cozy Video Heuristic Proxy Rollup (not official VBench-2.0)".to_owned());
+        lines.push(String::new());
+        lines.push(
+            "> Note: Heuristic proxy rollup combining native temporal/audio/FaceID metrics and VLM scores (`heuristic_proxy_not_official_vbench2`). Not the official VBench-2.0 benchmark."
+                .to_owned(),
+        );
         lines.push(String::new());
         lines.push(
             "| Model | Items | Human Fidelity | Controllability | Creativity | Physics | Commonsense | Total |"
