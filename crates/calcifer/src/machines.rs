@@ -1384,6 +1384,59 @@ impl Machines {
         rows.into_iter().filter(|row| row.state != MachineState::Ended).map(|row| row.name).collect()
     }
 
+    /// Whether any non-local live machine is currently registered.
+    pub(crate) fn has_live_remote_machines(&self) -> bool {
+        self.store()
+            .live_machines()
+            .unwrap_or_default()
+            .into_iter()
+            .any(|row| row.name != "local" && row.state != MachineState::Ended)
+    }
+
+    /// Best-effort concurrent fan-out of `POST /v1/vault-scopes/{scope_id}/lock` across all known
+    /// live remote machines with a short bounded timeout so remote workers immediately flush
+    /// `journal.czvb1`, drop the project's SQLite connection, and zeroize `K_proj_remote` from RAM
+    /// without blocking local locking when a remote machine is offline/unreachable.
+    pub(crate) async fn lock_project_scope(&self, scope_id: &str, timeout: Duration) {
+        let rows = match self.store().live_machines() {
+            Ok(rows) => rows,
+            Err(_) => return,
+        };
+        let targets: Vec<(String, Link)> = rows
+            .into_iter()
+            .filter(|row| row.name != "local" && row.state != MachineState::Ended)
+            .filter_map(|row| {
+                let link = self.calcifer.link(&row.name).ok().flatten()?;
+                Some((row.name, link))
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let scope = scope_id.to_owned();
+        let futs = targets.into_iter().map(|(name, link)| {
+            let scope = scope.clone();
+            async move {
+                match tokio::time::timeout(timeout, link.lock_vault_scope(&scope)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(LinkError::NotFound)) => {}
+                    Ok(Err(LinkError::Refused { ref code, .. }))
+                        if matches!(
+                            code.as_str(),
+                            "vault_scope_not_found" | "vault_not_sealed" | "route_not_found"
+                        ) => {}
+                    Ok(Err(error)) => {
+                        tracing::debug!(machine = %name, scope = %scope, "remote project vault lock skipped: {error}");
+                    }
+                    Err(_) => {
+                        tracing::debug!(machine = %name, scope = %scope, "remote project vault lock timed out");
+                    }
+                }
+            }
+        });
+        let _ = tokio::time::timeout(timeout, futures_util::future::join_all(futs)).await;
+    }
+
     /// The machine whose kept lines `text` reads: as `named`, or by its name the one ended machine that had it when no live
     /// one has (a rental id names it too; an added machine has none).
     fn kept_named(&self, text: &str) -> Result<Option<MachineRow>, Error> {

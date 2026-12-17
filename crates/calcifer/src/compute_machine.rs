@@ -52,6 +52,13 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
     /// Returns a view of this machine scoped to a local private project workspace.
     fn with_private(&self, scope: crate::private_io::Scope) -> Arc<dyn ComputeMachine>;
 
+    /// Returns a view of this machine scoped to an encrypted project's remote worker vault
+    /// (`Cozy-Project-Scope`). No-op on local in-process machines.
+    fn with_project_scope(
+        &self,
+        scope: Option<crate::project::vault::ProjectWorkerScope>,
+    ) -> Arc<dyn ComputeMachine>;
+
     /// Verifies that the machine can protect private project execution storage.
     fn probe_private(&self) -> BoxFuture<'_, Result<(), MachineError>>;
 
@@ -139,6 +146,12 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
         _frame: &'a v1::StatusFrame,
     ) -> BoxFuture<'a, Result<bool, MachineError>> {
         Box::pin(async { Ok(false) })
+    }
+
+    /// Locks a remote worker vault scope (`POST /v1/vault-scopes/{scope}/lock`), flushing
+    /// `journal.czvb1`, dropping its SQLite handle, and zeroizing its key from RAM.
+    fn lock_vault_scope<'a>(&'a self, _scope: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
+        Box::pin(async { Ok(()) })
     }
 
     /// Launches a detached sandboxed `.wasm` workflow (`WORKFLOWS_V1`).
@@ -327,6 +340,16 @@ impl ComputeMachine for RemoteMachine {
         })
     }
 
+    fn with_project_scope(
+        &self,
+        scope: Option<crate::project::vault::ProjectWorkerScope>,
+    ) -> Arc<dyn ComputeMachine> {
+        Arc::new(Self {
+            machine: self.machine.with_project_scope(scope),
+            lanes: Arc::new(Mutex::new(vec![None; LANES])),
+        })
+    }
+
     fn probe_private(&self) -> BoxFuture<'_, Result<(), MachineError>> {
         Box::pin(self.machine.probe_private())
     }
@@ -444,6 +467,10 @@ impl ComputeMachine for RemoteMachine {
         Box::pin(self.machine.unlock_rental_from_frame(frame))
     }
 
+    fn lock_vault_scope<'a>(&'a self, scope: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
+        Box::pin(async move { self.machine.lock_vault_scope(scope).await.map(|_| ()) })
+    }
+
     fn create_workflow<'a>(
         &'a self,
         req: &'a v1::WorkflowRequest,
@@ -508,7 +535,6 @@ impl ComputeMachine for RemoteMachine {
 
     fn write_many(&self, objects: Vec<(Digest, u64, PathBuf)>, background: bool) -> BoxFuture<'_, Result<Vec<v1::Ranges>, LinkError>> {
         Box::pin(async move {
-            let lane = self.lane(0, false).ok_or_else(|| LinkError::Unreachable("no connection to the machine".into()))?;
             let names: Vec<String> = objects.iter().map(|(digest, ..)| digest.to_string()).collect();
             let framed: Vec<(Vec<u8>, u64, PathBuf)> = (objects.into_iter())
                 .map(|(digest, length, path)| {
@@ -518,14 +544,26 @@ impl ComputeMachine for RemoteMachine {
                 })
                 .collect();
             let total: u64 = framed.iter().map(|(line, length, _)| line.len() as u64 + length).sum();
-            let body = futures_util::stream::iter(framed).then(|(line, length, path)| async move {
-                let data = tokio::fs::read(&path).await?;
-                if data.len() as u64 != length {
-                    return Err(std::io::Error::other(format!("{} changed: {} bytes, not {length}", path.display(), data.len())));
+            let mut held = None;
+            for attempt in 0..2 {
+                let lane = self.lane(0, attempt > 0).ok_or_else(|| LinkError::Unreachable("no connection to the machine".into()))?;
+                let body = futures_util::stream::iter(framed.clone()).then(|(line, length, path)| async move {
+                    let data = tokio::fs::read(&path).await?;
+                    if data.len() as u64 != length {
+                        return Err(std::io::Error::other(format!("{} changed: {} bytes, not {length}", path.display(), data.len())));
+                    }
+                    Ok::<_, std::io::Error>(bytes::Bytes::from([line, data].concat()))
+                });
+                match lane.put_objects(total, reqwest::Body::wrap_stream(body), background).await {
+                    Ok(answer) => {
+                        held = Some(answer);
+                        break;
+                    }
+                    Err(MachineError::Transport(_)) if attempt == 0 => continue,
+                    Err(err) => return Err(err.into()),
                 }
-                Ok::<_, std::io::Error>(bytes::Bytes::from([line, data].concat()))
-            });
-            let held = lane.put_objects(total, reqwest::Body::wrap_stream(body), background).await?;
+            }
+            let held = held.ok_or_else(|| LinkError::Unanswered("batched upload produced no answer".into()))?;
             if held.len() != names.len() || held.iter().zip(&names).any(|(h, n)| h.digest != *n) {
                 return Err(LinkError::Unanswered("the machine answered for other objects than sent".into()));
             }
@@ -717,6 +755,13 @@ impl ComputeMachine for InProcessMachine {
         Arc::new(Self {
             inner: self.inner.with_private(scope.storage, token),
         })
+    }
+
+    fn with_project_scope(
+        &self,
+        _scope: Option<crate::project::vault::ProjectWorkerScope>,
+    ) -> Arc<dyn ComputeMachine> {
+        Arc::new(self.clone())
     }
 
     fn probe_private(&self) -> BoxFuture<'_, Result<(), MachineError>> {
@@ -1049,6 +1094,18 @@ mod tests {
             Arc::new(Self {
                 id: format!("{}?project={}", self.id, scope.storage.project_id),
             })
+        }
+
+        fn with_project_scope(
+            &self,
+            scope: Option<crate::project::vault::ProjectWorkerScope>,
+        ) -> Arc<dyn ComputeMachine> {
+            match scope {
+                Some(scope) => Arc::new(Self {
+                    id: format!("{}?scope={}", self.id, scope.scope_id),
+                }),
+                None => Arc::new(Self { id: self.id.clone() }),
+            }
         }
 
         fn probe_private(&self) -> BoxFuture<'_, Result<(), MachineError>> {

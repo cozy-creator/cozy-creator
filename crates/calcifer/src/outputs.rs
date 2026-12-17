@@ -576,9 +576,27 @@ impl Calcifer {
                 return;
             }
         }
+        let owner = self
+            .row_owner(&row)
+            .ok()
+            .flatten()
+            .map(|owner| (owner.project_id().to_owned(), owner.root().to_owned()));
+        let machine_owned = machine_name.to_owned();
         let req = v1::SavedOutputsRequest { outputs: marks };
         self.spawn_task(async move {
-            if let Err(error) = link.mark_outputs_saved(&req).await {
+            let scoped_link = match owner {
+                Some((project_id, root)) => {
+                    match crate::private_io::existing_run_link(&project_id, &root, &machine_owned, &link).await {
+                        Ok(scoped) => scoped,
+                        Err(error) => {
+                            export_warning(&row, format_args!("marking remote outputs saved skipped: {}", error.message));
+                            return;
+                        }
+                    }
+                }
+                None => link,
+            };
+            if let Err(error) = scoped_link.mark_outputs_saved(&req).await {
                 export_warning(&row, format_args!("marking remote outputs saved failed: {error}"));
             }
         });

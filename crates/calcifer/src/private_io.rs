@@ -146,7 +146,17 @@ async fn execution_link_inner(
     let scope = scope_for_project(project_id, project_root)?;
     // Never send this computer's mounted path or proof token to a remote worker.
     // Canonical inputs, history and downloaded results remain in this project.
-    if machine != "local" { return Ok(base.clone()); }
+    // Encrypted projects execute inside their isolated `Cozy-Project-Scope` remote vault derived
+    // from the unlocked `ProjectSecret` in RAM (never falling back to `__rental__`).
+    if machine != "local" {
+        let logical = crate::project::vault::logical(project_root);
+        if crate::project::vault::encrypted(&logical) {
+            let worker_scope = crate::project::vault::worker_scope_for_project(&logical)
+                .ok_or_else(crate::project::vault::reauth_required)?;
+            return Ok(base.with_project_scope(Some(worker_scope)));
+        }
+        return Ok(base.clone());
+    }
     // Proved once for this worker and this proof, not before each call: every protected request is checked there anyway, and an export
     // that waited on two more round trips landed after its take was listed.
     let proved = (project_id.to_owned(), scope.token.clone(), base.worker());
