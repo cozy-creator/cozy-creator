@@ -6,11 +6,12 @@
 
 #![allow(unsafe_code)]
 
+use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_int, c_void};
 #[cfg(not(target_os = "windows"))]
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use libloading::Library;
@@ -288,24 +289,42 @@ impl NcclLib {
 
 /// Owns a single-process multi-GPU NCCL communicator clique created via `ncclCommInitAll`.
 ///
-/// Destroyed cleanly via RAII `Drop` (`ncclCommDestroy` for every initialized rank).
-/// Intended to be shared across `world_size` OS threads (one thread per GPU) via [`Self::rank`].
+/// Destroyed cleanly via RAII `Drop` (`ncclCommDestroy` / `ncclCommAbort` for every initialized
+/// rank). Intended to be shared across `world_size` OS threads (one thread per GPU) via
+/// [`Self::rank`].
+///
+/// Concurrency & cancellation invariants:
+/// - Each rank's `ncclComm_t` handle is guarded by its own [`RwLock`].
+/// - Every NCCL collective / group (`NcclRankComm::group`, `send`, `recv`, `all_reduce`,
+///   `all_gather`, `broadcast`) and asynchronous revoke/poll (`ncclCommRevoke`,
+///   `ncclCommGetAsyncError`) acquires the per-rank read lock and refuses to start once the world
+///   is `revoked` or that rank is `aborted`.
+/// - `ncclCommAbort` acquires the per-rank write lock, atomically marks `aborted[rank] = true`,
+///   and nulls the handle so a freed communicator can never be used or double-freed.
+/// - Off-thread cancellation (`revoke_and_wait` / `revoke_and_wait_for_rank(None, ..)`) NEVER
+///   calls `ncclCommAbort` on peer ranks; each rank thread aborts only its own communicator on
+///   its error/unwind path via [`Self::abort_rank_if_needed`] (with final [`Drop`] cleaning up
+///   any remaining `needs_abort` ranks once all rank threads have exited).
 pub struct NcclWorld {
     lib: NcclLib,
     devices: Vec<c_int>,
-    comms: Vec<NcclComm>,
+    comms: Vec<RwLock<NcclComm>>,
+    revoked: AtomicBool,
+    revoke_completed: AtomicBool,
     aborted: Vec<AtomicBool>,
     needs_abort: Vec<AtomicBool>,
     revoke_lock: Mutex<()>,
     version: i32,
 }
 
-// SAFETY: `NcclWorld` owns disjoint per-rank `ncclComm_t` handles initialized by `ncclCommInitAll`.
-// Each GPU thread accesses only its own rank's communicator via `NcclRankComm`, matching NCCL's
-// documented single-process multi-threaded ("one thread per GPU") concurrency model.
+// SAFETY: `NcclWorld` owns disjoint per-rank `ncclComm_t` handles initialized by `ncclCommInitAll`,
+// each protected by its own `RwLock<NcclComm>` plus atomic revocation/abort state. Each GPU thread
+// accesses only its own rank's communicator via `NcclRankComm`, matching NCCL's documented
+// single-process multi-threaded ("one thread per GPU") concurrency model.
 unsafe impl Send for NcclWorld {}
-// SAFETY: Concurrent access is restricted to distinct rank communicators or thread-local group
-// APIs (`ncclGroupStart`/`ncclGroupEnd`).
+// SAFETY: Concurrent access to distinct rank communicators and off-thread revocation/async-error
+// polling is synchronized via per-rank `RwLock`s, `revoke_lock`, and atomic state flags; group
+// APIs (`ncclGroupStart`/`ncclGroupEnd`) are thread-local.
 unsafe impl Sync for NcclWorld {}
 
 impl NcclWorld {
@@ -348,12 +367,16 @@ impl NcclWorld {
                 lib.error_string(rc)
             )));
         }
-        let aborted = (0..comms.len()).map(|_| AtomicBool::new(false)).collect();
-        let needs_abort = (0..comms.len()).map(|_| AtomicBool::new(false)).collect();
+        let world_size = comms.len();
+        let comms = comms.into_iter().map(RwLock::new).collect();
+        let aborted = (0..world_size).map(|_| AtomicBool::new(false)).collect();
+        let needs_abort = (0..world_size).map(|_| AtomicBool::new(false)).collect();
         Ok(Self {
             lib,
             devices: devices.to_vec(),
             comms,
+            revoked: AtomicBool::new(false),
+            revoke_completed: AtomicBool::new(false),
             aborted,
             needs_abort,
             revoke_lock: Mutex::new(()),
@@ -391,24 +414,105 @@ impl NcclWorld {
         self.lib.has_comm_revoke()
     }
 
+    /// True once revocation has been triggered on this clique.
+    #[inline]
+    pub fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+
+    /// True once `rank`'s communicator has been aborted via `ncclCommAbort`.
+    #[inline]
+    pub fn is_rank_aborted(&self, rank: usize) -> bool {
+        self.aborted
+            .get(rank)
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn ensure_rank_live(&self, rank: usize) -> Result<()> {
+        if rank >= self.comms.len() {
+            return Err(Error::Config(format!(
+                "NCCL rank {rank} out of bounds for world_size {}",
+                self.comms.len()
+            )));
+        }
+        if self.revoked.load(Ordering::Acquire) || self.aborted[rank].load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn read_live_comm(&self, rank: usize) -> Result<RwLockReadGuard<'_, NcclComm>> {
+        self.ensure_rank_live(rank)?;
+        let guard = self.comms[rank]
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.revoked.load(Ordering::Acquire)
+            || self.aborted[rank].load(Ordering::Acquire)
+            || guard.is_null()
+        {
+            return Err(Error::Cancelled);
+        }
+        Ok(guard)
+    }
+
+    /// Abort `rank`'s own NCCL communicator (`ncclCommAbort`) if revocation marked it as needing
+    /// abort.
+    ///
+    /// Must only be called from `rank`'s owning thread on its error or unwind path (after
+    /// returning from any in-flight NCCL collective). Acquires the per-rank write lock so
+    /// `ncclCommAbort` never races an active collective or `ncclCommRevoke`/`ncclCommGetAsyncError`,
+    /// and atomically marks `aborted[rank] = true` and nulls the handle so it can never be reused
+    /// or double-freed.
+    pub fn abort_rank_if_needed(&self, rank: usize) {
+        let Some(slot) = self.comms.get(rank) else {
+            return;
+        };
+        if !self.needs_abort[rank].load(Ordering::Acquire)
+            || self.aborted[rank].load(Ordering::Acquire)
+        {
+            return;
+        }
+        let Some(abort_fn) = self.lib.nccl_comm_abort else {
+            return;
+        };
+        let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
+        if guard.is_null() || self.aborted[rank].swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let comm = *guard;
+        *guard = std::ptr::null_mut();
+        // SAFETY: `guard` holds the exclusive per-rank write lock, so no collective or revoke
+        // poll is using `comm`. `aborted[rank]` is now `true` and `*guard` is null, preventing
+        // any future use or `ncclCommDestroy` in `Drop`.
+        let _ = unsafe { abort_fn(comm) };
+    }
+
     /// Safely revoke all communicators in this clique on cancellation (`ncclCommRevoke` -> poll
     /// `ncclCommGetAsyncError` until `!= NCCL_IN_PROGRESS`), marking any rank that errored,
     /// timed out, or lacks `ncclCommRevoke` for `ncclCommAbort` on its own thread / final `Drop`.
+    ///
+    /// Safe to invoke from any thread (including an off-thread cancel watcher): never calls
+    /// `ncclCommAbort` on any rank.
     pub fn revoke_and_wait(&self, timeout: Duration) -> Result<()> {
         self.revoke_and_wait_for_rank(None, timeout)
     }
 
     /// Serialized, cross-thread-safe communicator revocation for multi-GPU cancellation.
     ///
-    /// - Acquires `self.revoke_lock` so concurrent cancellations across ranks never race.
-    /// - Calls `ncclCommRevoke(comm, 0)` on all non-aborted ranks to unblock stuck peers, then
-    ///   polls `ncclCommGetAsyncError` until `!= NCCL_IN_PROGRESS` or `timeout` elapses.
+    /// - Sets `revoked = true` immediately so live rank threads stop entering new collectives.
+    /// - Acquires `self.revoke_lock` so concurrent cancellations across ranks run revocation at
+    ///   most once.
+    /// - Calls `ncclCommRevoke(comm, 0)` under each rank's read lock on all non-aborted ranks to
+    ///   unblock stuck peers, then polls `ncclCommGetAsyncError` until `!= NCCL_IN_PROGRESS` or
+    ///   `timeout` elapses.
     /// - Marks any rank where `ncclCommRevoke` is absent/failed, `ncclCommGetAsyncError` reports
     ///   an error, or `NCCL_IN_PROGRESS` persists past `timeout` with `needs_abort[idx] = true`.
-    /// - Calls `ncclCommAbort` **only** on `calling_rank` (never on a peer rank whose thread may
-    ///   still be inside an active collective, eliminating cross-thread UAF). Remaining
-    ///   `needs_abort` ranks are aborted on their own thread's unwind or in [`Drop`] once every
-    ///   rank thread has finished and the clique hits refcount 0.
+    /// - After releasing `self.revoke_lock`, calls [`Self::abort_rank_if_needed`] **only** on
+    ///   `calling_rank` (never on a peer rank whose thread may still be inside an active
+    ///   collective, eliminating cross-thread UAF). Off-thread callers MUST pass `None`; remaining
+    ///   `needs_abort` ranks are aborted on their own thread's unwind via
+    ///   [`Self::abort_rank_if_needed`] or in [`Drop`] once every rank thread has finished and the
+    ///   clique hits refcount 0.
     pub fn revoke_and_wait_for_rank(
         &self,
         calling_rank: Option<usize>,
@@ -417,113 +521,133 @@ impl NcclWorld {
         if self.comms.is_empty() {
             return Ok(());
         }
-        let _lock = self.revoke_lock.lock().unwrap_or_else(|e| e.into_inner());
-
-        let mut pending_poll = vec![false; self.comms.len()];
-        if let Some(revoke_fn) = self.lib.nccl_comm_revoke {
-            for (idx, &comm) in self.comms.iter().enumerate() {
-                if comm.is_null() || self.aborted[idx].load(Ordering::Acquire) {
-                    continue;
-                }
-                // SAFETY: `comm` is a live `ncclComm_t` owned by `self` and not yet aborted.
-                // `ncclCommRevoke` is designed to be invoked asynchronously to unblock collectives.
-                let rc = unsafe { revoke_fn(comm, NCCL_REVOKE_DEFAULT) };
-                if rc == NCCL_SUCCESS || rc == NCCL_IN_PROGRESS {
-                    pending_poll[idx] = true;
-                } else {
-                    self.needs_abort[idx].store(true, Ordering::Release);
+        // On older NCCL (< 2.28) without `ncclCommRevoke`, mark all live ranks `needs_abort`
+        // BEFORE setting `revoked` so any rank observing `revoked` and immediately unwinding sees
+        // `needs_abort[rank] == true` without waiting for `revoke_lock`.
+        if self.lib.nccl_comm_revoke.is_none() {
+            for (aborted, needs_abort) in self.aborted.iter().zip(self.needs_abort.iter()) {
+                if !aborted.load(Ordering::Acquire) {
+                    needs_abort.store(true, Ordering::Release);
                 }
             }
+        }
+        self.revoked.store(true, Ordering::Release);
 
-            if let Some(get_async_err) = self.lib.nccl_comm_get_async_error {
-                let deadline = Instant::now() + timeout;
-                loop {
-                    let mut any_in_progress = false;
-                    for (idx, &comm) in self.comms.iter().enumerate() {
-                        if !pending_poll[idx]
-                            || comm.is_null()
-                            || self.aborted[idx].load(Ordering::Acquire)
-                        {
+        {
+            let _lock = self.revoke_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.revoke_completed.load(Ordering::Acquire) {
+                let mut pending_poll = vec![false; self.comms.len()];
+                if let Some(revoke_fn) = self.lib.nccl_comm_revoke {
+                    for (idx, slot) in self.comms.iter().enumerate() {
+                        let guard = slot.read().unwrap_or_else(|e| e.into_inner());
+                        let comm = *guard;
+                        if comm.is_null() || self.aborted[idx].load(Ordering::Acquire) {
                             continue;
                         }
-                        let mut async_err: NcclResult = NCCL_SUCCESS;
-                        // SAFETY: `comm` is live and `async_err` is a valid out-pointer.
-                        let rc = unsafe { get_async_err(comm, &mut async_err) };
-                        if rc == NCCL_SUCCESS && async_err == NCCL_IN_PROGRESS {
-                            any_in_progress = true;
+                        // SAFETY: `guard` holds the per-rank read lock, preventing concurrent
+                        // `ncclCommAbort` free on `comm`. `ncclCommRevoke` is designed to be
+                        // invoked asynchronously to unblock collectives.
+                        let rc = unsafe { revoke_fn(comm, NCCL_REVOKE_DEFAULT) };
+                        drop(guard);
+                        if rc == NCCL_SUCCESS || rc == NCCL_IN_PROGRESS {
+                            pending_poll[idx] = true;
                         } else {
-                            pending_poll[idx] = false;
-                            if rc != NCCL_SUCCESS || async_err != NCCL_SUCCESS {
+                            self.needs_abort[idx].store(true, Ordering::Release);
+                        }
+                    }
+
+                    if let Some(get_async_err) = self.lib.nccl_comm_get_async_error {
+                        let deadline = Instant::now() + timeout;
+                        loop {
+                            let mut any_in_progress = false;
+                            for (idx, slot) in self.comms.iter().enumerate() {
+                                if !pending_poll[idx]
+                                    || self.aborted[idx].load(Ordering::Acquire)
+                                {
+                                    pending_poll[idx] = false;
+                                    continue;
+                                }
+                                let guard = slot.read().unwrap_or_else(|e| e.into_inner());
+                                let comm = *guard;
+                                if comm.is_null() || self.aborted[idx].load(Ordering::Acquire) {
+                                    pending_poll[idx] = false;
+                                    continue;
+                                }
+                                let mut async_err: NcclResult = NCCL_SUCCESS;
+                                // SAFETY: `guard` holds the per-rank read lock so `comm` is live,
+                                // and `async_err` is a valid out-pointer.
+                                let rc = unsafe { get_async_err(comm, &mut async_err) };
+                                drop(guard);
+                                if rc == NCCL_SUCCESS && async_err == NCCL_IN_PROGRESS {
+                                    any_in_progress = true;
+                                } else {
+                                    pending_poll[idx] = false;
+                                    if rc != NCCL_SUCCESS || async_err != NCCL_SUCCESS {
+                                        self.needs_abort[idx].store(true, Ordering::Release);
+                                    }
+                                }
+                            }
+                            if !any_in_progress || Instant::now() >= deadline {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        // Any rank still reporting `NCCL_IN_PROGRESS` past `timeout` requires abort.
+                        for (idx, &still_pending) in pending_poll.iter().enumerate() {
+                            if still_pending {
+                                self.needs_abort[idx].store(true, Ordering::Release);
+                            }
+                        }
+                    } else {
+                        // Without `ncclCommGetAsyncError`, conservatively mark revoked ranks for abort.
+                        for (idx, &was_revoked) in pending_poll.iter().enumerate() {
+                            if was_revoked {
                                 self.needs_abort[idx].store(true, Ordering::Release);
                             }
                         }
                     }
-                    if !any_in_progress || Instant::now() >= deadline {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                // Any rank still reporting `NCCL_IN_PROGRESS` past `timeout` requires abort.
-                for (idx, &still_pending) in pending_poll.iter().enumerate() {
-                    if still_pending {
-                        self.needs_abort[idx].store(true, Ordering::Release);
+                } else {
+                    // Older NCCL (< 2.28) without `ncclCommRevoke`: mark every live rank for abort.
+                    for (aborted, needs_abort) in self.aborted.iter().zip(self.needs_abort.iter()) {
+                        if !aborted.load(Ordering::Acquire) {
+                            needs_abort.store(true, Ordering::Release);
+                        }
                     }
                 }
-            } else {
-                // Without `ncclCommGetAsyncError`, conservatively mark revoked ranks for abort.
-                for (idx, &was_revoked) in pending_poll.iter().enumerate() {
-                    if was_revoked {
-                        self.needs_abort[idx].store(true, Ordering::Release);
-                    }
-                }
-            }
-        } else {
-            // Older NCCL (< 2.28) without `ncclCommRevoke`: mark every live rank for abort.
-            for (idx, &comm) in self.comms.iter().enumerate() {
-                if !comm.is_null() && !self.aborted[idx].load(Ordering::Acquire) {
-                    self.needs_abort[idx].store(true, Ordering::Release);
-                }
+                self.revoke_completed.store(true, Ordering::Release);
             }
         }
 
         // Only abort the calling thread's OWN rank communicator here so we never race a peer
         // thread that may still be executing `ncclSend`/`ncclRecv`/`ncclGroupEnd`.
-        if let Some(my_rank) = calling_rank
-            && let Some(&comm) = self.comms.get(my_rank)
-            && !comm.is_null()
-            && self.needs_abort[my_rank].load(Ordering::Acquire)
-            && let Some(abort_fn) = self.lib.nccl_comm_abort
-            && !self.aborted[my_rank].swap(true, Ordering::AcqRel)
-        {
-            // SAFETY: `comm` belongs to `my_rank` whose thread is winding down, and `aborted`
-            // atomically prevents `Drop` from calling `ncclCommDestroy` on it.
-            let _ = unsafe { abort_fn(comm) };
+        if let Some(my_rank) = calling_rank {
+            self.abort_rank_if_needed(my_rank);
         }
         Ok(())
     }
 
     /// Borrow the safe per-rank communicator handle for `rank` (`0..world_size`).
+    ///
+    /// Returns [`Error::Cancelled`] immediately if this world has been revoked or `rank`'s
+    /// communicator has already been aborted.
     pub fn rank(&self, rank: usize) -> Result<NcclRankComm<'_>> {
-        let comm = *self.comms.get(rank).ok_or_else(|| {
-            Error::Config(format!(
-                "NCCL rank {rank} out of bounds for world_size {}",
-                self.comms.len()
-            ))
-        })?;
+        self.ensure_rank_live(rank)?;
         Ok(NcclRankComm {
             world: self,
             rank,
             device: self.devices[rank],
-            comm,
+            active_group_comm: Cell::new(None),
+            group_depth: Cell::new(0),
         })
     }
 }
 
 impl Drop for NcclWorld {
     fn drop(&mut self) {
-        for (idx, comm) in self.comms.iter_mut().enumerate() {
+        for (idx, slot) in self.comms.iter_mut().enumerate() {
+            let comm = slot.get_mut().unwrap_or_else(|e| e.into_inner());
             if !comm.is_null() {
-                if !self.aborted[idx].load(Ordering::Acquire) {
+                if !self.aborted[idx].swap(true, Ordering::AcqRel) {
                     if self.needs_abort[idx].load(Ordering::Acquire)
                         && let Some(abort_fn) = self.lib.nccl_comm_abort
                     {
@@ -545,17 +669,21 @@ impl Drop for NcclWorld {
 /// Safe borrowed handle to one rank's NCCL communicator inside an [`NcclWorld`].
 ///
 /// Designed to be passed into a dedicated OS thread per GPU (e.g. inside `std::thread::scope`).
-/// Deliberately neither `Clone` nor `Copy` so two threads can never race concurrent collectives
-/// on the same rank's communicator.
+/// Deliberately neither `Sync`, `Clone`, nor `Copy` so two threads can never race concurrent
+/// collectives on the same rank's communicator. Every NCCL call takes the per-rank `RwLock` read
+/// guard (or reuses the enclosing [`Self::group`] guard) and fails with [`Error::Cancelled`] once
+/// the world is revoked or the rank is aborted.
 pub struct NcclRankComm<'a> {
     world: &'a NcclWorld,
     rank: usize,
     device: c_int,
-    comm: NcclComm,
+    active_group_comm: Cell<Option<NcclComm>>,
+    group_depth: Cell<usize>,
 }
 
 // SAFETY: Each `NcclRankComm` references one rank inside `NcclWorld` and is used by its dedicated
-// GPU thread after binding `self.device`'s primary CUDA context.
+// GPU thread after binding `self.device`'s primary CUDA context. Because `NcclRankComm` is `!Sync`,
+// it can only be moved across threads while no `&self` method (`group`) is active.
 unsafe impl Send for NcclRankComm<'_> {}
 
 impl<'a> NcclRankComm<'a> {
@@ -577,13 +705,67 @@ impl<'a> NcclRankComm<'a> {
         self.device
     }
 
+    /// Invoke `f` with this rank's live `ncclComm_t` while holding the per-rank `RwLock` read
+    /// guard (either acquired here for standalone calls or already held by the enclosing
+    /// [`Self::group`] frame).
+    #[inline]
+    fn with_live_comm<F>(&self, f: F) -> Result<NcclResult>
+    where
+        F: FnOnce(NcclComm) -> NcclResult,
+    {
+        if self.group_depth.get() > 0 {
+            self.world.ensure_rank_live(self.rank)?;
+            let comm = self.active_group_comm.get().ok_or(Error::Cancelled)?;
+            if comm.is_null() {
+                return Err(Error::Cancelled);
+            }
+            Ok(f(comm))
+        } else {
+            let guard = self.world.read_live_comm(self.rank)?;
+            Ok(f(*guard))
+        }
+    }
+
     /// Execute `body` inside a balanced `ncclGroupStart()` .. `ncclGroupEnd()` pair on the calling
-    /// thread. Uses an RAII drop guard so `ncclGroupEnd()` always executes even if `body` returns
-    /// an error or unwinds on panic, preventing NCCL thread-local group-depth corruption.
+    /// thread. Holds the per-rank `RwLock` read guard across the entire group so `ncclCommAbort`
+    /// can never free the communicator between enqueuing ops and launching them in `ncclGroupEnd`,
+    /// and uses RAII drop guards so `ncclGroupEnd()` always executes even if `body` returns an
+    /// error or unwinds on panic.
     pub fn group<F>(&self, body: F) -> Result<()>
     where
         F: FnOnce(&Self) -> Result<()>,
     {
+        let outer_guard = if self.group_depth.get() == 0 {
+            let guard = self.world.read_live_comm(self.rank)?;
+            self.active_group_comm.set(Some(*guard));
+            Some(guard)
+        } else {
+            self.world.ensure_rank_live(self.rank)?;
+            None
+        };
+        let reset_active = outer_guard.is_some();
+
+        struct GroupDepthGuard<'g, 'w> {
+            comm: &'g NcclRankComm<'w>,
+            reset_active: bool,
+        }
+        impl Drop for GroupDepthGuard<'_, '_> {
+            fn drop(&mut self) {
+                let prev = self.comm.group_depth.get();
+                self.comm.group_depth.set(prev.saturating_sub(1));
+                if self.reset_active {
+                    self.comm.active_group_comm.set(None);
+                }
+            }
+        }
+
+        let prev_depth = self.group_depth.get();
+        self.group_depth.set(prev_depth + 1);
+        let _depth_guard = GroupDepthGuard {
+            comm: self,
+            reset_active,
+        };
+
         struct GroupEndGuard<'g> {
             lib: &'g NcclLib,
             active: bool,
@@ -612,7 +794,7 @@ impl<'a> NcclRankComm<'a> {
     }
 
     /// Point-to-point send (`ncclSend`) of `count` elements of `dtype` to `peer` on `stream`.
-    /// No-op if `count == 0`.
+    /// No-op if `count == 0` on a live communicator.
     pub fn send(
         &self,
         send_ptr: CuDevicePtr,
@@ -621,6 +803,7 @@ impl<'a> NcclRankComm<'a> {
         peer: usize,
         stream: StreamHandle,
     ) -> Result<()> {
+        self.world.ensure_rank_live(self.rank)?;
         if count == 0 {
             return Ok(());
         }
@@ -633,22 +816,25 @@ impl<'a> NcclRankComm<'a> {
         if send_ptr == 0 {
             return Err(Error::Kernel("null device pointer in ncclSend".to_owned()));
         }
-        // SAFETY: Non-null device buffer, valid peer, live communicator and stream on this rank.
-        let rc = unsafe {
-            (self.world.lib.nccl_send)(
-                send_ptr as *const c_void,
-                count,
-                dtype as c_int,
-                peer as c_int,
-                self.comm,
-                stream.raw(),
-            )
-        };
+        let rc = self.with_live_comm(|comm| {
+            // SAFETY: Non-null device buffer, valid peer, live communicator guarded by the
+            // per-rank `RwLock` read lock, and valid stream on this rank.
+            unsafe {
+                (self.world.lib.nccl_send)(
+                    send_ptr as *const c_void,
+                    count,
+                    dtype as c_int,
+                    peer as c_int,
+                    comm,
+                    stream.raw(),
+                )
+            }
+        })?;
         self.world.lib.check("ncclSend", rc)
     }
 
     /// Point-to-point receive (`ncclRecv`) of `count` elements of `dtype` from `peer` on `stream`.
-    /// No-op if `count == 0`.
+    /// No-op if `count == 0` on a live communicator.
     pub fn recv(
         &self,
         recv_ptr: CuDevicePtr,
@@ -657,6 +843,7 @@ impl<'a> NcclRankComm<'a> {
         peer: usize,
         stream: StreamHandle,
     ) -> Result<()> {
+        self.world.ensure_rank_live(self.rank)?;
         if count == 0 {
             return Ok(());
         }
@@ -669,17 +856,20 @@ impl<'a> NcclRankComm<'a> {
         if recv_ptr == 0 {
             return Err(Error::Kernel("null device pointer in ncclRecv".to_owned()));
         }
-        // SAFETY: Non-null device buffer, valid peer, live communicator and stream on this rank.
-        let rc = unsafe {
-            (self.world.lib.nccl_recv)(
-                recv_ptr as *mut c_void,
-                count,
-                dtype as c_int,
-                peer as c_int,
-                self.comm,
-                stream.raw(),
-            )
-        };
+        let rc = self.with_live_comm(|comm| {
+            // SAFETY: Non-null device buffer, valid peer, live communicator guarded by the
+            // per-rank `RwLock` read lock, and valid stream on this rank.
+            unsafe {
+                (self.world.lib.nccl_recv)(
+                    recv_ptr as *mut c_void,
+                    count,
+                    dtype as c_int,
+                    peer as c_int,
+                    comm,
+                    stream.raw(),
+                )
+            }
+        })?;
         self.world.lib.check("ncclRecv", rc)
     }
 
@@ -693,6 +883,7 @@ impl<'a> NcclRankComm<'a> {
         op: NcclRedOp,
         stream: StreamHandle,
     ) -> Result<()> {
+        self.world.ensure_rank_live(self.rank)?;
         if count == 0 {
             return Ok(());
         }
@@ -701,18 +892,21 @@ impl<'a> NcclRankComm<'a> {
                 "null device pointer in ncclAllReduce".to_owned(),
             ));
         }
-        // SAFETY: Valid device pointers, communicator, and stream on this rank.
-        let rc = unsafe {
-            (self.world.lib.nccl_all_reduce)(
-                send_ptr as *const c_void,
-                recv_ptr as *mut c_void,
-                count,
-                dtype as c_int,
-                op as c_int,
-                self.comm,
-                stream.raw(),
-            )
-        };
+        let rc = self.with_live_comm(|comm| {
+            // SAFETY: Valid device pointers, live communicator guarded by the per-rank `RwLock`
+            // read lock, and valid stream on this rank.
+            unsafe {
+                (self.world.lib.nccl_all_reduce)(
+                    send_ptr as *const c_void,
+                    recv_ptr as *mut c_void,
+                    count,
+                    dtype as c_int,
+                    op as c_int,
+                    comm,
+                    stream.raw(),
+                )
+            }
+        })?;
         self.world.lib.check("ncclAllReduce", rc)
     }
 
@@ -725,6 +919,7 @@ impl<'a> NcclRankComm<'a> {
         dtype: NcclDataType,
         stream: StreamHandle,
     ) -> Result<()> {
+        self.world.ensure_rank_live(self.rank)?;
         if send_count == 0 {
             return Ok(());
         }
@@ -733,17 +928,20 @@ impl<'a> NcclRankComm<'a> {
                 "null device pointer in ncclAllGather".to_owned(),
             ));
         }
-        // SAFETY: Valid device pointers, communicator, and stream on this rank.
-        let rc = unsafe {
-            (self.world.lib.nccl_all_gather)(
-                send_ptr as *const c_void,
-                recv_ptr as *mut c_void,
-                send_count,
-                dtype as c_int,
-                self.comm,
-                stream.raw(),
-            )
-        };
+        let rc = self.with_live_comm(|comm| {
+            // SAFETY: Valid device pointers, live communicator guarded by the per-rank `RwLock`
+            // read lock, and valid stream on this rank.
+            unsafe {
+                (self.world.lib.nccl_all_gather)(
+                    send_ptr as *const c_void,
+                    recv_ptr as *mut c_void,
+                    send_count,
+                    dtype as c_int,
+                    comm,
+                    stream.raw(),
+                )
+            }
+        })?;
         self.world.lib.check("ncclAllGather", rc)
     }
 
@@ -757,6 +955,7 @@ impl<'a> NcclRankComm<'a> {
         root: usize,
         stream: StreamHandle,
     ) -> Result<()> {
+        self.world.ensure_rank_live(self.rank)?;
         if count == 0 {
             return Ok(());
         }
@@ -771,18 +970,21 @@ impl<'a> NcclRankComm<'a> {
                 "null device pointer in ncclBroadcast".to_owned(),
             ));
         }
-        // SAFETY: Valid device pointers, root rank, communicator, and stream on this rank.
-        let rc = unsafe {
-            (self.world.lib.nccl_broadcast)(
-                send_ptr as *const c_void,
-                recv_ptr as *mut c_void,
-                count,
-                dtype as c_int,
-                root as c_int,
-                self.comm,
-                stream.raw(),
-            )
-        };
+        let rc = self.with_live_comm(|comm| {
+            // SAFETY: Valid device pointers, root rank, live communicator guarded by the per-rank
+            // `RwLock` read lock, and valid stream on this rank.
+            unsafe {
+                (self.world.lib.nccl_broadcast)(
+                    send_ptr as *const c_void,
+                    recv_ptr as *mut c_void,
+                    count,
+                    dtype as c_int,
+                    root as c_int,
+                    comm,
+                    stream.raw(),
+                )
+            }
+        })?;
         self.world.lib.check("ncclBroadcast", rc)
     }
 }

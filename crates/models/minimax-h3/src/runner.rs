@@ -4102,6 +4102,7 @@ pub fn run_cuda_benchmark(
                                     let _ = self
                                         .pg
                                         .revoke_on_cancel(std::time::Duration::from_secs(5));
+                                    self.pg.abort_own_rank();
                                 }
                             }
                         }
