@@ -49,7 +49,8 @@ import {
   type HostCandidate,
 } from "./attach"
 import { Field, fit, fitGroup, type Give, GLIDE_MS, pushAside } from "./clear"
-import { type Box, homesFor, readsOf, warningsOf } from "./graph"
+import { type Box, readsOf, warningsOf } from "./graph"
+import { homesFor } from "./homes"
 import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
 import {
   angleOf,
@@ -2731,9 +2732,9 @@ export class CanvasStore {
     )
     const placed = homesFor(
       left.map((item) => item.name),
-      readsOf(this.state!),
       boxes,
       (name) => sizes.get(name)!,
+      (name) => readsOf(this.state!, name),
       boxes.size ? this.onScreen() : undefined,
     )
     return new Map(

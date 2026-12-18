@@ -786,9 +786,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
       const files = [...(event.target.files ?? [])]
       event.target.value = ""
       if (!files.length) return
-      const columns = Math.ceil(Math.sqrt(files.length))
-      const { x, y } = visibleCentre()
-      placer.add(files, { x: x - (columns * CARD_WIDTH) / 2 + CARD_WIDTH / 2, y: y - (Math.ceil(files.length / columns) * CARD_WIDTH) / 2 + 16 })
+      placer.add(files, visibleCentre(), undefined, undefined, true)
     },
     [placer, visibleCentre],
   )
