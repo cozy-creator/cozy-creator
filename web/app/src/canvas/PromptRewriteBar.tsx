@@ -1,4 +1,4 @@
-import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useSyncExternalStore } from "react"
+import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
 import type { ToolRewriter } from "../api/calcifer"
 import { useConnection } from "../app/Connection"
 import { Icon } from "../ui/Icon"
@@ -12,6 +12,7 @@ import {
   getEnhancedEntry,
   hasAnyEnhanced,
   hasEnhancedNegative,
+  hasEnhancedPrompt,
   isRewriteShortcut,
   isStaleEnhanced,
   type PromptViewMode,
@@ -23,13 +24,20 @@ import {
   withoutEnhancedEntry,
 } from "./enhancedPrompts"
 import {
-  activeRewriterOverride,
   DEFAULT_REWRITER_LABEL,
+  type EnhancementChoice,
   enhancedModelKey,
+  formatVlmError,
   inferAspectRatioForRewrite,
   inferModelForRewrite,
+  isEnhancedMatchingChoice,
+  isToolEnhancementEligible,
+  resolveEnhancementChoice,
+  type RewriteBeatInput,
   type RewriteDoneEvent,
   type RewritePromptRequest,
+  rewriterRequestValue,
+  shouldSkipSpeculativeDraft,
 } from "./rewrite"
 import { rewriteStore, type RewriteTargetAdapter } from "./rewriteStore"
 import { isEditMention } from "./ranges"
@@ -145,6 +153,21 @@ function writeFieldDraftByPlace(
   }
 }
 
+function extractBeatsForRewrite(values: Record<string, unknown>): RewriteBeatInput[] {
+  const raw = values.beats
+  if (!Array.isArray(raw)) return []
+  const beats: RewriteBeatInput[] = []
+  for (const row of raw) {
+    if (typeof row !== "object" || row === null || Array.isArray(row)) continue
+    const rec = row as Record<string, unknown>
+    const description = typeof rec.description === "string" ? rec.description.trim() : ""
+    if (!description) continue
+    const duration = typeof rec.duration === "number" && Number.isFinite(rec.duration) ? rec.duration : undefined
+    beats.push(duration !== undefined ? { duration, description } : { description })
+  }
+  return beats
+}
+
 export interface PromptEditorHooks {
   editorKey: string
   value: string
@@ -153,6 +176,7 @@ export interface PromptEditorHooks {
   onUserDraft: (next: string) => void
   onUserSave: () => void
   onUserSubmit: (() => void) | undefined
+  onCompositionChange: (composing: boolean) => void
 }
 
 export interface PromptRewriteFieldProps {
@@ -172,30 +196,76 @@ export interface PromptRewriteFieldProps {
   children: (hooks: PromptEditorHooks) => ReactNode
 }
 
-/** The enhancer a box's Enhance runs: Qwen-4, or its tool's official one (the box's `rewriter`). Shown only when the tool has one. */
-function EnhancerChoice({ name, native, official }: { name: string; native: ToolRewriter; official: boolean }) {
-  const store = useCanvasStore()
+/**
+ * Compact prompt enhancer selector (`cl-1425`, Owner decision 2026-12-18):
+ * - Tools with a native enhancer: `Auto (<Native label>)`, `Qwen-4`, `Off (Raw)`
+ * - Tools without a native enhancer (e.g. MiniMax H3 video, SDXL): `Auto (Qwen-4)`, `Off (Raw)`
+ */
+function EnhancerChoice({
+  native,
+  choice,
+  onSelectAuto,
+  onSelectQwen4,
+  onSelectOff,
+}: {
+  native: ToolRewriter | null
+  choice: EnhancementChoice
+  onSelectAuto: () => void
+  onSelectQwen4: () => void
+  onSelectOff: () => void
+}) {
+  const autoSelected = native
+    ? choice.mode === "auto" || choice.mode === "native"
+    : choice.mode === "auto" || choice.mode === "qwen4"
+  const qwenSelected = Boolean(native) && choice.mode === "qwen4"
+  const offSelected = choice.mode === "off"
+
   return (
     <span className="prompt-enhancer-choice" role="group" aria-label="Prompt enhancer">
       <button
         type="button"
-        className={`prompt-rewrite-btn canvas-control ${official ? "" : "selected"}`}
-        aria-pressed={!official}
-        title="Enhance with Qwen-4"
+        className={`prompt-rewrite-btn canvas-control ${autoSelected ? "selected" : ""}`}
+        aria-pressed={autoSelected}
+        title={
+          native
+            ? `Auto default: enhance with ${native.label}${native.description ? ` (${native.description})` : ""}`
+            : `Auto default: enhance with ${DEFAULT_REWRITER_LABEL}`
+        }
         onMouseDown={(event) => event.preventDefault()}
-        onClick={() => store.putOn(name, { rewriter: null })}
+        onClick={(event) => {
+          event.stopPropagation()
+          onSelectAuto()
+        }}
       >
-        {DEFAULT_REWRITER_LABEL}
+        {native ? `Auto (${native.label})` : `Auto (${DEFAULT_REWRITER_LABEL})`}
       </button>
+      {native && (
+        <button
+          type="button"
+          className={`prompt-rewrite-btn canvas-control ${qwenSelected ? "selected" : ""}`}
+          aria-pressed={qwenSelected}
+          title={`Override with Cozy universal ${DEFAULT_REWRITER_LABEL} enhancer`}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={(event) => {
+            event.stopPropagation()
+            onSelectQwen4()
+          }}
+        >
+          {DEFAULT_REWRITER_LABEL}
+        </button>
+      )}
       <button
         type="button"
-        className={`prompt-rewrite-btn canvas-control ${official ? "selected" : ""}`}
-        aria-pressed={official}
-        title={`Enhance with the model's own enhancer: ${native.description ?? native.label}`}
+        className={`prompt-rewrite-btn canvas-control ${offSelected ? "selected" : ""}`}
+        aria-pressed={offSelected}
+        title="Opt out of automatic enhancement and send your Original prompt verbatim"
         onMouseDown={(event) => event.preventDefault()}
-        onClick={() => store.putOn(name, { rewriter: native.id })}
+        onClick={(event) => {
+          event.stopPropagation()
+          onSelectOff()
+        }}
       >
-        {native.label}
+        Off (Raw)
       </button>
     </span>
   )
@@ -209,13 +279,11 @@ function picturesRead(done: RewriteDoneEvent | null, enhancer: string): string |
 }
 
 /**
- * Wraps a prompt field with the Live Prompt Rewriter:
- * - For the primary prompt field (`isPrimary`), renders a single-box Original <-> Enhanced accordion
- *   backed by `fields.enhanced[modelKey]` (positive + optional negative prompt), never overwriting Original.
- *   What the box shows is what Render sends: the open side is saved (`active`), and a draft written for another Original or
- *   other references is stale, said so, and never sent.
+ * Wraps a prompt field with Automatic Prompt Enhancement & Background Draft Preparation (`cl-1425`, `cl-1426`, `cl-1428`):
+ * - For the primary prompt field (`isPrimary`) on eligible generative tools, prepares an Enhanced draft in the background
+ *   after a ~900ms typing pause without stealing focus/caret from Original, never overwriting manual edits, and offers an
+ *   immediate `Auto / Qwen-4 / Off (Raw)` selector plus inline failure recovery (`Retry` / `Render Original`).
  * - For sub-fields (e.g. MiniMax-H3 `beats.N.description`), keeps the quiet inline Rewrite + Revert bar.
- * Never rewrites on Render.
  */
 export function PromptRewriteField({
   name,
@@ -234,6 +302,7 @@ export function PromptRewriteField({
   const store = useCanvasStore()
   const { client } = useConnection()
   const negativeInputId = useId()
+  const [isComposing, setIsComposing] = useState(false)
 
   const projectId = store.projectId ?? ""
   const nodeId = store.idOf(name) ?? name
@@ -243,8 +312,10 @@ export function PromptRewriteField({
   const tools = useSignal(store.tools)
   const activeTool = view.asset?.tool ? tools.get(view.asset.tool) : undefined
   const nativeRewriter = activeTool?.native_rewriter ?? null
-  const activeRewriter = activeRewriterOverride(store.valueOf(name, "rewriter"), activeTool)
-  const enhancerLabel = activeRewriter?.label ?? DEFAULT_REWRITER_LABEL
+  const rawRewriter = store.valueOf(name, "rewriter")
+  const choice = resolveEnhancementChoice(rawRewriter, activeTool)
+  const eligible = isToolEnhancementEligible(activeTool ?? view.asset?.tool)
+  const enhancerLabel = choice.mode === "off" ? DEFAULT_REWRITER_LABEL : choice.label
   const modelKey = isPrimary ? (enhancedModelKey(view.asset?.tool, modelsField) ?? "") : ""
   const accordionEnabled = Boolean(isPrimary && modelKey)
   const enhancedRaw = accordionEnabled ? store.valueOf(name, "enhanced") : undefined
@@ -265,12 +336,22 @@ export function PromptRewriteField({
       : undefined
   const matchingInline = !accordionEnabled && rewriteState?.mode === "inline" ? rewriteState : undefined
 
-  const streaming = accordionEnabled
-    ? matchingAccordion?.status === "rewriting"
+  const foregroundStreaming = accordionEnabled
+    ? Boolean(matchingAccordion?.status === "rewriting" && !matchingAccordion.speculative)
     : matchingInline?.status === "rewriting"
-  const viewMode: PromptViewMode = accordionEnabled ? promptViewMode(savedEntry, streaming) : "original"
+  const speculativePreparing = Boolean(
+    accordionEnabled &&
+      matchingAccordion &&
+      matchingAccordion.status === "rewriting" &&
+      matchingAccordion.speculative,
+  )
+  const prepStatus = matchingAccordion?.prepStatus ?? "idle"
+  const lastError = matchingAccordion?.lastError ?? null
+
+  // Speculative background prep NEVER flips the editor away from Original while typing!
+  const viewMode: PromptViewMode = accordionEnabled ? promptViewMode(savedEntry, foregroundStreaming) : "original"
   const streamPreview =
-    streaming && matchingAccordion
+    foregroundStreaming && matchingAccordion
       ? { prompt: matchingAccordion.streamPrompt, negative_prompt: matchingAccordion.streamNegative }
       : null
   const receivedNegativeDelta = Boolean(matchingAccordion?.receivedNegativeDelta)
@@ -291,19 +372,25 @@ export function PromptRewriteField({
   const createTargetAdapter = (targetDraftId: string | null = activeDraftId): RewriteTargetAdapter => {
     const isTargetLive = (current: string) =>
       !targetDraftId || (store.activeDraftIdOf(current) === targetDraftId && store.isEditingDraft(current))
+    const readFromTarget = (field: string): unknown => {
+      const current = resolveTargetName(store, nodeId, name)
+      if (!current) return undefined
+      if (targetDraftId && !isTargetLive(current)) {
+        return readFieldValueFromRecord(store.draftTakeById(current, targetDraftId)?.fields, field)
+      }
+      return store.valueOf(current, field)
+    }
     return {
-      readValue: (field) => {
-        const current = resolveTargetName(store, nodeId, name)
-        if (!current) return undefined
-        if (targetDraftId && !isTargetLive(current)) {
-          return readFieldValueFromRecord(store.draftTakeById(current, targetDraftId)?.fields, field)
-        }
-        return store.valueOf(current, field)
-      },
+      readValue: readFromTarget,
       readBasis: () => {
         const current = resolveTargetName(store, nodeId, name)
         return current && isTargetLive(current) ? store.get(current)?.asset?.basis : undefined
       },
+      readPrompt: () => {
+        const raw = readFromTarget(place)
+        return typeof raw === "string" ? raw : undefined
+      },
+      readRewriter: () => readFromTarget("rewriter"),
       commitEnhanced: (nextMap, suggestedAspectRatio) => {
         const current = resolveTargetName(store, nodeId, name)
         if (!current) return
@@ -369,27 +456,138 @@ export function PromptRewriteField({
     }
   }
 
-  const buildRewriteRequest = (inputPrompt: string): RewritePromptRequest => {
-    const tools = store.tools.get()
-    const fields = view.asset ? fieldsOf(view.asset, tools) : []
+  const buildRewriteRequest = (
+    inputPrompt: string,
+    opts?: { speculative?: boolean; force?: boolean },
+  ): RewritePromptRequest => {
+    const latestTools = store.tools.get()
+    const currentView = store.get(name) ?? view
+    const fields = currentView.asset ? fieldsOf(currentView.asset, latestTools) : []
     const shapeField = fields.find((field) => field.type === "shape")?.field
-    const values = valuesOf(view)
-    const model = inferModelForRewrite(store.valueOf(name, "models"), view.asset?.chosen)
+    const values = valuesOf(currentView)
+    const model = inferModelForRewrite(store.valueOf(name, "models"), currentView.asset?.chosen)
     const aspectRatio = inferAspectRatioForRewrite(values, shapeField)
-    const rewriter = activeRewriterOverride(
+    const currentChoice = resolveEnhancementChoice(
       store.valueOf(name, "rewriter"),
-      view.asset?.tool ? tools.get(view.asset.tool) : undefined,
+      currentView.asset?.tool ? latestTools.get(currentView.asset.tool) : undefined,
     )
+    const rewriterWire = rewriterRequestValue(currentChoice)
+    const beats = extractBeatsForRewrite(values)
     return {
       asset: store.servedName(name),
-      ...(view.asset?.tool ? { tool: view.asset.tool } : {}),
+      ...(currentView.asset?.tool ? { tool: currentView.asset.tool } : {}),
       ...(model ? { model } : {}),
       field: place,
       prompt: inputPrompt,
       mode: "auto",
       ...(aspectRatio ? { aspect_ratio: aspectRatio } : {}),
       include_images: true,
-      ...(rewriter ? { rewriter: rewriter.id } : {}),
+      ...(rewriterWire && rewriterWire !== "off" ? { rewriter: rewriterWire } : {}),
+      ...(opts?.speculative ? { speculative: true } : {}),
+      ...(opts?.force ? { force: true } : {}),
+      ...(beats.length > 0 ? { beats } : {}),
+    }
+  }
+
+  // Keep latest helpers in a ref so the speculative effect never churns timers on unrelated re-renders.
+  const specHelpersRef = useRef({ buildRewriteRequest, createTargetAdapter, store, client, name })
+  specHelpersRef.current = { buildRewriteRequest, createTargetAdapter, store, client, name }
+
+  const serverPromptVal = readFieldValueFromRecord(view.serverAsset?.fields, place)
+  const hasUnsavedPromptDelta = typeof serverPromptVal === "string" && serverPromptVal !== value
+  const rewriterKey = `${choice.mode}:${choice.resolved}:${choice.label}`
+  const hasFreshSavedForChoice =
+    hasEnhancedPrompt(savedEntry) &&
+    !stale &&
+    !hasUnsavedPromptDelta &&
+    isEnhancedMatchingChoice(savedEntry, choice)
+
+  // Debounced background draft preparation (`cl-1426`):
+  // Runs only on eligible primary prompt fields when rewriter !== "off", not viewing/editing Enhanced,
+  // not a manual override, not IME composing, and prompt is non-empty without an unclosed `<...` mention.
+  // Never cancels an unrelated draft's preparation on unmount / tab switch.
+  useEffect(() => {
+    if (!accordionEnabled || !projectId) return
+    if (!eligible || choice.mode === "off") {
+      rewriteStore.cancelSpeculativeField(projectId, nodeId, place, activeDraftId)
+      return
+    }
+    if (viewMode === "enhanced" || savedEntry?.manual === true || foregroundStreaming) {
+      rewriteStore.cancelSpeculativeTimer(projectId, nodeId, place, activeDraftId)
+      return
+    }
+    if (isComposing || shouldSkipSpeculativeDraft(value, isComposing)) {
+      if (isComposing) {
+        rewriteStore.cancelSpeculativeTimer(projectId, nodeId, place, activeDraftId)
+      } else {
+        rewriteStore.cancelSpeculativeField(projectId, nodeId, place, activeDraftId)
+      }
+      return
+    }
+    if (hasFreshSavedForChoice) {
+      rewriteStore.cancelSpeculativeTimer(projectId, nodeId, place, activeDraftId)
+      return
+    }
+
+    rewriteStore.scheduleSpeculativeRewrite({
+      projectId,
+      nodeId,
+      draftId: activeDraftId,
+      place,
+      modelKey,
+      rewriterKey,
+      snapshotText: value,
+      snapshotBasis: basis,
+      client: specHelpersRef.current.client,
+      beforeSend: async () => {
+        await specHelpersRef.current.store.save(specHelpersRef.current.name)
+      },
+      buildRequest: () => specHelpersRef.current.buildRewriteRequest(value, { speculative: true }),
+      target: specHelpersRef.current.createTargetAdapter(activeDraftId),
+    })
+  }, [
+    accordionEnabled,
+    eligible,
+    projectId,
+    nodeId,
+    activeDraftId,
+    place,
+    modelKey,
+    rewriterKey,
+    choice.mode,
+    value,
+    basis,
+    viewMode,
+    isComposing,
+    foregroundStreaming,
+    savedEntry?.manual,
+    hasFreshSavedForChoice,
+  ])
+
+  const onCompositionChange = (composing: boolean) => {
+    setIsComposing(composing)
+    if (composing && projectId) {
+      rewriteStore.cancelSpeculativeTimer(projectId, nodeId, place, activeDraftId)
+    }
+  }
+
+  const selectAutoEnhancer = () => {
+    if (projectId) rewriteStore.cancelSpeculativeField(projectId, nodeId, place, activeDraftId)
+    store.putOn(name, { rewriter: null })
+  }
+
+  const selectQwen4Enhancer = () => {
+    if (projectId) rewriteStore.cancelSpeculativeField(projectId, nodeId, place, activeDraftId)
+    store.putOn(name, { rewriter: "qwen4" })
+  }
+
+  const selectOffEnhancer = () => {
+    if (projectId) rewriteStore.optOutDraft(projectId, nodeId, activeDraftId)
+    if (accordionEnabled && savedEntry?.active) {
+      const nextEnhanced = withEnhancedEntry(store.valueOf(name, "enhanced"), modelKey, { active: false })
+      store.putOn(name, { rewriter: "off", enhanced: nextEnhanced })
+    } else {
+      store.putOn(name, { rewriter: "off" })
     }
   }
 
@@ -398,12 +596,12 @@ export function PromptRewriteField({
     rewriteStore.stopRewrite(projectId, nodeId, place, createTargetAdapter(activeDraftId), activeDraftId)
   }
 
-  const startAccordionRewrite = async () => {
-    if (streaming || !accordionEnabled) return
+  const startAccordionRewrite = async (opts?: { force?: boolean }) => {
+    if (foregroundStreaming || !accordionEnabled || !eligible || choice.mode === "off") return
     if (!projectId || !value.trim()) return
 
     const targetDraftId = activeDraftId ?? store.ensureDraftForLive(name)?.id ?? null
-    const request = buildRewriteRequest(value)
+    const request = buildRewriteRequest(value, { force: opts?.force })
     // Save the Original first: the draft is stamped with what Calcifer has saved, and Undo keeps typing apart from Enhance.
     await store.save(name)
 
@@ -416,7 +614,16 @@ export function PromptRewriteField({
       client,
       request,
       target: createTargetAdapter(targetDraftId),
+      rewriterKey,
     })
+  }
+
+  const renderOriginal = () => {
+    if (projectId) rewriteStore.cancelDraft(projectId, nodeId, activeDraftId)
+    if (accordionEnabled && savedEntry?.active) {
+      void store.setField(name, "enhanced", withEnhancedEntry(store.valueOf(name, "enhanced"), modelKey, { active: false }))
+    }
+    store.run(name, { no_enhance: true })
   }
 
   const clearEnhanced = () => {
@@ -431,19 +638,26 @@ export function PromptRewriteField({
     void store.setField(name, "enhanced", withEnhancedEntry(store.valueOf(name, "enhanced"), modelKey, { active }))
   }
 
-  /** Keeps a stale draft as it reads: it's stamped with the box's Original and references now, so it runs again. */
+  /** Keeps a stale draft as it reads: it's stamped with the box's Original and references now, and locked as manual. */
   const keepStale = () => {
     if (!basis) return
-    void store.setField(name, "enhanced", withEnhancedEntry(store.valueOf(name, "enhanced"), modelKey, { basis }))
+    void store.setField(
+      name,
+      "enhanced",
+      withEnhancedEntry(store.valueOf(name, "enhanced"), modelKey, { basis, manual: true }),
+    )
   }
 
   const onEnhancedPromptDraft = (next: string) => {
     let streamedNeg: string | undefined
-    if (streaming && projectId) {
+    if (foregroundStreaming && projectId) {
       streamedNeg = rewriteStore.cancelForManualEdit(projectId, nodeId, place, activeDraftId)?.streamNegative || undefined
+    } else if (projectId) {
+      rewriteStore.cancelSpeculativeField(projectId, nodeId, place, activeDraftId)
     }
     const nextMap = withEnhancedEntry(store.valueOf(name, "enhanced"), modelKey, {
       prompt: next,
+      manual: true,
       ...(streamedNeg !== undefined ? { negative_prompt: streamedNeg } : {}),
     })
     store.setDraft(name, "enhanced", nextMap)
@@ -451,12 +665,15 @@ export function PromptRewriteField({
 
   const onEnhancedNegativeDraft = (next: string) => {
     let streamedPos: string | undefined
-    if (streaming && projectId) {
+    if (foregroundStreaming && projectId) {
       streamedPos = rewriteStore.cancelForManualEdit(projectId, nodeId, place, activeDraftId)?.streamPrompt
+    } else if (projectId) {
+      rewriteStore.cancelSpeculativeField(projectId, nodeId, place, activeDraftId)
     }
     const nextMap = withEnhancedEntry(store.valueOf(name, "enhanced"), modelKey, {
       ...(streamedPos !== undefined ? { prompt: streamedPos } : {}),
       negative_prompt: next,
+      manual: true,
     })
     store.setDraft(name, "enhanced", nextMap)
   }
@@ -474,11 +691,12 @@ export function PromptRewriteField({
 
   const onPromptKeyDownCapture = (event: KeyboardEvent<HTMLDivElement>) => {
     if (!isRewriteShortcut(event)) return
-    if (streaming || !store.projectId || !value.trim()) return
+    if (foregroundStreaming || !store.projectId || !value.trim()) return
+    if (accordionEnabled && (!eligible || choice.mode === "off")) return
     event.preventDefault()
     event.stopPropagation()
     if (accordionEnabled) {
-      void startAccordionRewrite()
+      void startAccordionRewrite({ force: true })
     } else {
       void startInlineRewrite()
     }
@@ -486,7 +704,7 @@ export function PromptRewriteField({
 
   // Legacy inline rewrite for non-primary sub-fields (e.g. MiniMax-H3 `beats.N.description`).
   const startInlineRewrite = async () => {
-    if (streaming) return
+    if (foregroundStreaming) return
     const original = value
     if (!projectId || !original.trim()) return
 
@@ -520,21 +738,22 @@ export function PromptRewriteField({
     : undefined
 
   const empty = !value.trim()
-  const displayedEnhancedPrompt = streaming && streamPreview !== null ? streamPreview.prompt : enhancedPrompt
-  const displayedEnhancedNegative = streaming && streamPreview !== null ? streamPreview.negative_prompt : enhancedNegative
+  const displayedEnhancedPrompt = foregroundStreaming && streamPreview !== null ? streamPreview.prompt : enhancedPrompt
+  const displayedEnhancedNegative = foregroundStreaming && streamPreview !== null ? streamPreview.negative_prompt : enhancedNegative
   const displayedEntry =
-    streaming && streamPreview !== null
+    foregroundStreaming && streamPreview !== null
       ? {
           prompt: streamPreview.prompt,
           ...(streamPreview.negative_prompt ? { negative_prompt: streamPreview.negative_prompt } : {}),
         }
       : savedEntry
+  const readyEnhancerLabel = savedEntry?.rewriter_label?.trim() || done?.rewriter_label?.trim() || enhancerLabel
 
   if (accordionEnabled) {
     // State 2: Viewing Enhanced (positive + optional negative), Original collapsed at top.
     if (viewMode === "enhanced") {
       const originalPreview = truncatePromptPreview(value)
-      const fallbackCue = showEnhancedFallbackCue(viewMode, displayedEntry, streaming)
+      const fallbackCue = showEnhancedFallbackCue(viewMode, displayedEntry, foregroundStreaming)
       const showNegative = shouldShowEnhancedNegative(
         supportsNegative || Boolean(done?.supports_negative),
         displayedEntry,
@@ -542,18 +761,18 @@ export function PromptRewriteField({
       )
       return (
         <div
-          className={`prompt-field prompt-accordion-enhanced ${framed ? "framed" : ""} ${streaming ? "rewriting" : ""}`}
+          className={`prompt-field prompt-accordion-enhanced ${framed ? "framed" : ""} ${foregroundStreaming ? "rewriting" : ""}`}
           onKeyDownCapture={onPromptKeyDownCapture}
         >
           <div className="prompt-accordion-bar prompt-accordion-top canvas-control">
             <button
               type="button"
               className="prompt-accordion-toggle canvas-control"
-              disabled={streaming}
+              disabled={foregroundStreaming}
               aria-expanded={false}
               aria-label={`Show original ${label}`}
               title={
-                streaming
+                foregroundStreaming
                   ? "Wait for enhancement to finish or click Stop"
                   : value.trim()
                     ? `Show original: ${value.trim()}`
@@ -576,17 +795,18 @@ export function PromptRewriteField({
             editorKey: `enhanced:${modelKey}:${draftScope}`,
             value: displayedEnhancedPrompt,
             label: `Enhanced ${label}`,
-            placeholder: streaming ? "Enhancing…" : undefined,
+            placeholder: foregroundStreaming ? "Enhancing…" : undefined,
             onUserDraft: onEnhancedPromptDraft,
             onUserSave: onEnhancedSave,
             onUserSubmit,
+            onCompositionChange,
           })}
           {fallbackCue && (
             <div className="prompt-fallback-cue" role="status">
               Empty — the Original runs on Render
             </div>
           )}
-          {!streaming && !fallbackCue && stale && (
+          {!foregroundStreaming && !fallbackCue && stale && (
             <div className="prompt-stale-cue canvas-control" role="status">
               <Icon name="warning" />
               <span>Written for an earlier Original or other pictures, so the Original runs.</span>
@@ -613,7 +833,7 @@ export function PromptRewriteField({
                 className="prompt-negative-input canvas-control"
                 rows={2}
                 aria-label={`Enhanced negative prompt for ${label}`}
-                placeholder={streaming ? "Generating negative prompt…" : undefined}
+                placeholder={foregroundStreaming ? "Generating negative prompt…" : undefined}
                 value={displayedEnhancedNegative}
                 onChange={(event) => onEnhancedNegativeDraft(event.target.value)}
                 onBlur={onEnhancedSave}
@@ -628,7 +848,7 @@ export function PromptRewriteField({
             </div>
           )}
           <div className="prompt-rewrite-bar canvas-control" role="group" aria-label={`Enhanced ${label} controls`}>
-            {streaming ? (
+            {foregroundStreaming ? (
               <button
                 type="button"
                 className="prompt-rewrite-btn stopping canvas-control"
@@ -642,19 +862,29 @@ export function PromptRewriteField({
               </button>
             ) : (
               <>
-                {nativeRewriter && <EnhancerChoice name={name} native={nativeRewriter} official={Boolean(activeRewriter)} />}
-                <button
-                  type="button"
-                  className="prompt-rewrite-btn canvas-control"
-                  disabled={empty || !store.projectId}
-                  aria-label={`Regenerate enhanced ${label} from original`}
-                  title={empty ? "Write an original prompt first to regenerate" : `Regenerate from the Original with ${enhancerLabel} (Cmd/Ctrl+Shift+E)`}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => void startAccordionRewrite()}
-                >
-                  <Icon name="orbit" />
-                  Regenerate
-                </button>
+                {eligible && (
+                  <EnhancerChoice
+                    native={nativeRewriter}
+                    choice={choice}
+                    onSelectAuto={selectAutoEnhancer}
+                    onSelectQwen4={selectQwen4Enhancer}
+                    onSelectOff={selectOffEnhancer}
+                  />
+                )}
+                {eligible && choice.mode !== "off" && (
+                  <button
+                    type="button"
+                    className="prompt-rewrite-btn canvas-control"
+                    disabled={empty || !store.projectId}
+                    aria-label={`Regenerate enhanced ${label} from original`}
+                    title={empty ? "Write an original prompt first to regenerate" : `Regenerate from the Original with ${enhancerLabel} (Cmd/Ctrl+Shift+E)`}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => void startAccordionRewrite({ force: true })}
+                  >
+                    <Icon name="orbit" />
+                    Regenerate
+                  </button>
+                )}
               </>
             )}
             <button
@@ -668,23 +898,48 @@ export function PromptRewriteField({
               <Icon name="trash" />
               Clear
             </button>
-            {streaming && (
+            {foregroundStreaming && (
               <span className="prompt-rewrite-status" role="status">
                 Enhancing…
               </span>
             )}
-            {!streaming && done && done.warnings.length > 0 && (
+            {!foregroundStreaming && prepStatus === "failed" && lastError && (
+              <span className="prompt-prep-failure canvas-control" role="alert">
+                <span className="prompt-prep-pill failed" title={formatVlmError(lastError)}>
+                  <Icon name="warning" />
+                  {formatVlmError(lastError)}
+                </span>
+                <button
+                  type="button"
+                  className="prompt-rewrite-btn canvas-control"
+                  disabled={empty || !store.projectId}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => void startAccordionRewrite({ force: true })}
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  className="prompt-rewrite-btn canvas-control"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={renderOriginal}
+                >
+                  Render Original
+                </button>
+              </span>
+            )}
+            {!foregroundStreaming && done && done.warnings.length > 0 && (
               <span className="prompt-rewrite-warn" role="status" title={done.warnings.join("\n")}>
                 <Icon name="warning" />
                 {done.warnings.join(" ")}
               </span>
             )}
-            {!streaming && picturesRead(done, done?.rewriter_label ?? enhancerLabel) && (
+            {!foregroundStreaming && picturesRead(done, readyEnhancerLabel) && (
               <span className="prompt-rewrite-status" role="status">
-                {picturesRead(done, done?.rewriter_label ?? enhancerLabel)}
+                {picturesRead(done, readyEnhancerLabel)}
               </span>
             )}
-            {!streaming && displayedEnhancedPrompt.trim() && (
+            {!foregroundStreaming && displayedEnhancedPrompt.trim() && (
               <CopyPromptButton
                 text={displayedEnhancedPrompt}
                 label={`enhanced ${label}`}
@@ -696,109 +951,16 @@ export function PromptRewriteField({
       )
     }
 
-    // State 3: Viewing Original while an Enhanced entry exists for this modelKey.
-    if (anyEnhanced) {
-      const enhancedPreview = truncatePromptPreview(enhancedPrompt)
-      const hasNeg = hasEnhancedNegative(savedEntry)
-      return (
-        <div
-          className={`prompt-field prompt-accordion-original ${framed ? "framed" : ""} ${!empty ? "has-copy-corner" : ""}`}
-          onKeyDownCapture={onPromptKeyDownCapture}
-        >
-          {children({
-            editorKey: `original:${draftScope}`,
-            value,
-            label,
-            onUserDraft: onDraft,
-            onUserSave: onSave,
-            onUserSubmit,
-          })}
-          {!empty && <CopyPromptButton text={value} label={`original ${label}`} className="prompt-copy-corner" />}
-          <div className="prompt-accordion-bar prompt-accordion-bottom canvas-control">
-            <button
-              type="button"
-              className="prompt-accordion-toggle canvas-control"
-              aria-expanded={false}
-              aria-label={`Show enhanced ${label}`}
-              title={`Show the enhanced prompt; Render then sends it${enhancedPrompt.trim() ? `: ${enhancedPrompt.trim()}` : ""}`}
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={openEnhancedView}
-            >
-              <Icon name="forward" />
-              <span className={`prompt-active-badge inactive ${stale ? "stale" : ""}`}>{stale ? "Enhanced · stale" : "Enhanced"}</span>
-              {enhancedPreview && <span className="prompt-accordion-preview">· “{enhancedPreview}”</span>}
-              {hasNeg && (
-                <span className="prompt-neg-tag" title="Includes enhanced negative prompt">
-                  · +neg
-                </span>
-              )}
-            </button>
-            <span className="prompt-accordion-actions">
-              {streaming ? (
-                <>
-                  <button
-                    type="button"
-                    className="prompt-rewrite-btn stopping canvas-control"
-                    aria-label={`Stop enhancing ${label}`}
-                    title="Stop enhancing"
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={(event) => {
-                      event.stopPropagation()
-                      stopRewrite()
-                    }}
-                  >
-                    <Icon name="stop" />
-                    Stop
-                  </button>
-                  <span className="prompt-rewrite-status" role="status">
-                    Enhancing…
-                  </span>
-                </>
-              ) : (
-                <>
-                  {enhancedPrompt.trim() && (
-                    <CopyPromptButton text={enhancedPrompt} label={`enhanced ${label}`} />
-                  )}
-                  {nativeRewriter && <EnhancerChoice name={name} native={nativeRewriter} official={Boolean(activeRewriter)} />}
-                  <button
-                    type="button"
-                    className="prompt-rewrite-btn canvas-control"
-                    disabled={empty || !store.projectId}
-                    aria-label={`Regenerate enhanced ${label}`}
-                    title={empty ? "Write an original prompt first to regenerate" : `Regenerate from the Original with ${enhancerLabel} (Cmd/Ctrl+Shift+E)`}
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={(event) => {
-                      event.stopPropagation()
-                      void startAccordionRewrite()
-                    }}
-                  >
-                    Regenerate
-                  </button>
-                  <button
-                    type="button"
-                    className="prompt-rewrite-btn prompt-clear-btn canvas-control"
-                    aria-label={`Clear enhanced ${label}`}
-                    title="Clear enhanced prompt for this model so original runs"
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={(event) => {
-                      event.stopPropagation()
-                      clearEnhanced()
-                    }}
-                  >
-                    Clear
-                  </button>
-                </>
-              )}
-            </span>
-          </div>
-        </div>
-      )
-    }
-
-    // State 1: No Enhanced entry for this modelKey yet — normal single Original editor + [Rewrite] + subtle cue.
+    // Unified Original view (States 1 & 3): keeping a single JSX tree guarantees `<MentionText>` never
+    // unmounts/remounts or loses caret/undo history when background speculative prep updates status.
+    const enhancedPreview = truncatePromptPreview(enhancedPrompt)
+    const hasNeg = hasEnhancedNegative(savedEntry)
+    const showFailure = eligible && choice.mode !== "off" && !speculativePreparing && prepStatus === "failed" && lastError !== null
+    const showDeferred = eligible && choice.mode !== "off" && !speculativePreparing && prepStatus === "deferred" && !hasFreshSavedForChoice
+    const showReadyPill = eligible && choice.mode !== "off" && anyEnhanced && !speculativePreparing && !showFailure
     return (
       <div
-        className={`prompt-field ${framed ? "framed" : ""} ${streaming ? "rewriting" : ""}`}
+        className={`prompt-field prompt-accordion-original ${framed ? "framed" : ""} ${!empty ? "has-copy-corner" : ""}`}
         onKeyDownCapture={onPromptKeyDownCapture}
       >
         {children({
@@ -808,46 +970,127 @@ export function PromptRewriteField({
           onUserDraft: onDraft,
           onUserSave: onSave,
           onUserSubmit,
+          onCompositionChange,
         })}
-        <div className="prompt-rewrite-bar canvas-control" role="group" aria-label={`${label} enhancer controls`}>
-          {streaming ? (
-            <>
-              <button
-                type="button"
-                className="prompt-rewrite-btn stopping canvas-control"
-                aria-label={`Stop enhancing ${label}`}
-                title="Stop enhancing"
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={stopRewrite}
-              >
-                <Icon name="stop" />
-                Stop
-              </button>
-              <span className="prompt-rewrite-status" role="status">
-                Enhancing…
-              </span>
-            </>
-          ) : (
-            <>
-              {nativeRewriter && <EnhancerChoice name={name} native={nativeRewriter} official={Boolean(activeRewriter)} />}
-              <button
-                type="button"
-                className="prompt-rewrite-btn canvas-control"
-                disabled={streaming || empty || !store.projectId}
-                aria-label={`Expand ${label}`}
-                title={empty ? "Write a draft prompt first to expand it" : `Expand prompt with ${enhancerLabel} (Cmd/Ctrl+Shift+E)`}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => void startAccordionRewrite()}
-              >
-                <Icon name="touch" />
-                Expand prompt
-              </button>
-              {!empty && (
-                <CopyPromptButton text={value} label={label} className="prompt-copy-bar-end" />
+        {!empty && <CopyPromptButton text={value} label={`original ${label}`} className="prompt-copy-corner" />}
+        {eligible && (
+          <div
+            className="prompt-accordion-bar prompt-accordion-bottom prompt-auto-bar canvas-control"
+            role="group"
+            aria-label={`${label} enhancer controls`}
+          >
+            <div className="prompt-auto-status">
+              {choice.mode === "off" ? (
+                <span className="prompt-prep-pill raw" role="status" data-prep-status="off">
+                  Raw (Off)
+                </span>
+              ) : speculativePreparing ? (
+                <span className="prompt-prep-pill preparing" role="status" data-prep-status="preparing">
+                  <span className="prompt-prep-spinner" aria-hidden="true" />
+                  Preparing with {enhancerLabel}…
+                </span>
+              ) : showFailure ? (
+                <span className="prompt-prep-failure" role="alert" data-prep-status="failed">
+                  <span className="prompt-prep-pill failed" title={formatVlmError(lastError)}>
+                    <Icon name="warning" />
+                    {formatVlmError(lastError)}
+                  </span>
+                  <button
+                    type="button"
+                    className="prompt-rewrite-btn canvas-control"
+                    disabled={empty || !store.projectId}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => void startAccordionRewrite({ force: true })}
+                  >
+                    Retry
+                  </button>
+                  <button
+                    type="button"
+                    className="prompt-rewrite-btn canvas-control"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={renderOriginal}
+                  >
+                    Render Original
+                  </button>
+                </span>
+              ) : showDeferred ? (
+                <span className="prompt-prep-pill deferred" role="status" data-prep-status="deferred">
+                  Will enhance on Render · {enhancerLabel}
+                </span>
+              ) : showReadyPill ? (
+                <button
+                  type="button"
+                  className="prompt-accordion-toggle canvas-control"
+                  aria-expanded={false}
+                  aria-label={`Inspect enhanced ${label}`}
+                  data-prep-status={stale ? "stale" : "ready"}
+                  title={`Inspect or edit the enhanced prompt${enhancedPrompt.trim() ? `: ${enhancedPrompt.trim()}` : ""}`}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={openEnhancedView}
+                >
+                  <Icon name="forward" />
+                  <span className={`prompt-active-badge ${stale ? "inactive stale" : "ready"}`}>
+                    {stale ? "Stale" : `Enhanced · ${readyEnhancerLabel}`}
+                  </span>
+                  {enhancedPreview && <span className="prompt-accordion-preview">· “{enhancedPreview}”</span>}
+                  {hasNeg && (
+                    <span className="prompt-neg-tag" title="Includes enhanced negative prompt">
+                      · +neg
+                    </span>
+                  )}
+                </button>
+              ) : null}
+            </div>
+            <span className="prompt-accordion-actions">
+              {showReadyPill && enhancedPrompt.trim() && (
+                <CopyPromptButton text={enhancedPrompt} label={`enhanced ${label}`} />
               )}
-            </>
-          )}
-        </div>
+              <EnhancerChoice
+                native={nativeRewriter}
+                choice={choice}
+                onSelectAuto={selectAutoEnhancer}
+                onSelectQwen4={selectQwen4Enhancer}
+                onSelectOff={selectOffEnhancer}
+              />
+              {choice.mode !== "off" && !speculativePreparing && (
+                <button
+                  type="button"
+                  className="prompt-rewrite-btn canvas-control"
+                  disabled={empty || !store.projectId}
+                  aria-label={anyEnhanced ? `Regenerate enhanced ${label}` : `Expand ${label}`}
+                  title={
+                    empty
+                      ? "Write a prompt first to enhance it"
+                      : `${anyEnhanced ? "Regenerate" : "Expand"} with ${enhancerLabel} (Cmd/Ctrl+Shift+E)`
+                  }
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    void startAccordionRewrite({ force: anyEnhanced })
+                  }}
+                >
+                  <Icon name={anyEnhanced ? "orbit" : "touch"} />
+                  {anyEnhanced ? "Regenerate" : "Expand"}
+                </button>
+              )}
+              {anyEnhanced && choice.mode !== "off" && !speculativePreparing && (
+                <button
+                  type="button"
+                  className="prompt-rewrite-btn prompt-clear-btn canvas-control"
+                  aria-label={`Clear enhanced ${label}`}
+                  title="Clear enhanced prompt for this model"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    clearEnhanced()
+                  }}
+                >
+                  Clear
+                </button>
+              )}
+            </span>
+          </div>
+        )}
       </div>
     )
   }
@@ -855,7 +1098,7 @@ export function PromptRewriteField({
   // Non-primary sub-fields (e.g. beats.N.description): legacy inline Rewrite + Revert behavior.
   return (
     <div
-      className={`prompt-field ${framed ? "framed" : ""} ${streaming ? "rewriting" : ""}`}
+      className={`prompt-field ${framed ? "framed" : ""} ${foregroundStreaming ? "rewriting" : ""}`}
       onKeyDownCapture={onPromptKeyDownCapture}
     >
       {children({
@@ -865,9 +1108,10 @@ export function PromptRewriteField({
         onUserDraft: onInlineUserDraft,
         onUserSave: onSave,
         onUserSubmit,
+        onCompositionChange,
       })}
       <div className="prompt-rewrite-bar canvas-control" role="group" aria-label={`${label} enhancer controls`}>
-        {streaming ? (
+        {foregroundStreaming ? (
           <button
             type="button"
             className="prompt-rewrite-btn stopping canvas-control"
@@ -883,15 +1127,15 @@ export function PromptRewriteField({
           <button
             type="button"
             className="prompt-rewrite-btn canvas-control"
-            disabled={empty || !store.projectId}
+            disabled={empty || !store.projectId || choice.mode === "off"}
             aria-label={`Expand ${label}`}
             title={
-            empty
-              ? "Write a draft prompt first to expand it"
-              : activeRewriter
-                ? `Expand prompt with ${activeRewriter.label}`
-                : "Expand prompt for this tool"
-          }
+              empty
+                ? "Write a draft prompt first to expand it"
+                : choice.mode === "off"
+                  ? "Enhancer is Off (Raw)"
+                  : `Expand prompt with ${enhancerLabel}`
+            }
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => void startInlineRewrite()}
           >
@@ -899,7 +1143,7 @@ export function PromptRewriteField({
             Expand prompt
           </button>
         )}
-        {!streaming && preRewrite !== null && (
+        {!foregroundStreaming && preRewrite !== null && (
           <button
             type="button"
             className="prompt-rewrite-btn prompt-revert canvas-control"
@@ -912,18 +1156,18 @@ export function PromptRewriteField({
             Revert
           </button>
         )}
-        {streaming && (
+        {foregroundStreaming && (
           <span className="prompt-rewrite-status" role="status">
             Enhancing…
           </span>
         )}
-        {!streaming && done && done.warnings.length > 0 && (
+        {!foregroundStreaming && done && done.warnings.length > 0 && (
           <span className="prompt-rewrite-warn" role="status" title={done.warnings.join("\n")}>
             <Icon name="warning" />
             {done.warnings.join(" ")}
           </span>
         )}
-        {!streaming && !empty && (
+        {!foregroundStreaming && !empty && (
           <CopyPromptButton text={value} label={label} className="prompt-copy-bar-end" />
         )}
       </div>

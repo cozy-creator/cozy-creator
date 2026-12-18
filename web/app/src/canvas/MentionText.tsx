@@ -530,6 +530,7 @@ export function MentionText({
   onDraft,
   onSave,
   onSubmit,
+  onCompositionChange,
 }: {
   asset: string
   place: string
@@ -548,6 +549,7 @@ export function MentionText({
   onDraft: (text: string) => void
   onSave: () => void
   onSubmit?: () => void
+  onCompositionChange?: (composing: boolean) => void
 }) {
   const store = useCanvasStore()
   const box = useRef<HTMLDivElement>(null)
@@ -1600,9 +1602,11 @@ export function MentionText({
         spellCheck={false}
         onCompositionStart={() => {
           composingRef.current = true
+          onCompositionChange?.(true)
         }}
         onCompositionEnd={() => {
           composingRef.current = false
+          onCompositionChange?.(false)
           handleInput()
         }}
         onInput={(event) => {

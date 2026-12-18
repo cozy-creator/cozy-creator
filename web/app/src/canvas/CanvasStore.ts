@@ -1546,7 +1546,7 @@ export class CanvasStore {
     if (!rec?.asset) return
     this.notify(rec.localName)
 
-    if (event.outcome !== "completed") {
+    if (event.outcome !== "completed" && event.outcome !== "deferred") {
       this.note(
         event.outcome === "failed"
           ? `Queued render for ${rec.localName} canceled — prompt enhancement failed.`
@@ -1673,6 +1673,8 @@ export class CanvasStore {
             pickup: renderAlso.pickup,
             takes: [take],
             ...(renderAlso.agreed ? { agreed: renderAlso.agreed } : {}),
+            ...(renderAlso.rewriter ? { rewriter: renderAlso.rewriter } : {}),
+            ...(renderAlso.no_enhance ? { no_enhance: renderAlso.no_enhance } : {}),
           },
           write.once,
         )
@@ -3324,10 +3326,15 @@ export class CanvasStore {
     const submittingDraftId = wasEditingDraft ? this.activeDraftIdOf(key) : null
     const submittingSlotNumber = submittingDraftId ? this.draftTakeById(key, submittingDraftId)?.number : undefined
 
-    // Async Render-after-Enhance (cl-1407, Owner decision 2026-12-17):
-    // When Render is pressed while prompt enhancement is still running on this draft,
-    // keep enhancement running and queue Render to fire automatically once enhanced prompt lands.
-    if (this.projectId && rewriteStore.isDraftRewriting(this.projectId, id, submittingDraftId)) {
+    // Async Render-after-Enhance (cl-1407, cl-1426, Owner decision 2026-12-17/18):
+    // When Render is pressed while prompt enhancement (foreground or speculative background prep)
+    // is still running on this draft, promote/join it and queue Render to fire automatically once it lands.
+    // Skip joining when `no_enhance` is explicitly requested (e.g. "Render Original" failure recovery).
+    if (
+      !also.no_enhance &&
+      this.projectId &&
+      rewriteStore.promoteSpeculativeToForeground(this.projectId, id, submittingDraftId)
+    ) {
       const pendingKey = this.pendingRenderKey(id, submittingDraftId)
       this.pendingRendersAfterEnhance.set(pendingKey, { nodeId: id, draftId: submittingDraftId, also })
       this.setDraftPendingRenderFlag(id, submittingDraftId, true)
@@ -3336,8 +3343,14 @@ export class CanvasStore {
     }
 
     const take = also.take ?? newTakeId()
-    if (submittingDraftId) rewriteStore.resetDraft(this.projectId, id, submittingDraftId)
-    else rewriteStore.resetNode(this.projectId, id)
+    if (also.no_enhance) {
+      if (submittingDraftId) rewriteStore.cancelDraft(this.projectId, id, submittingDraftId)
+      else rewriteStore.cancelNode(this.projectId, id)
+    } else if (submittingDraftId) {
+      rewriteStore.resetDraft(this.projectId, id, submittingDraftId)
+    } else {
+      rewriteStore.resetNode(this.projectId, id)
+    }
     if (!also.take) this.aims.set(id, take)
     also = { ...also, take }
 
@@ -3409,7 +3422,13 @@ export class CanvasStore {
               [served],
               local || also.on ? on : [],
               once,
-              { pickup: also.pickup, takes: [take], ...(also.agreed ? { agreed: also.agreed } : {}) },
+              {
+                pickup: also.pickup,
+                takes: [take],
+                ...(also.agreed ? { agreed: also.agreed } : {}),
+                ...(also.rewriter ? { rewriter: also.rewriter } : {}),
+                ...(also.no_enhance ? { no_enhance: also.no_enhance } : {}),
+              },
               write.once,
             )
           : null,
@@ -4201,6 +4220,17 @@ export class CanvasStore {
     const rec = this.get(name)
     if (!rec || isRenderCanceling(rec)) return
     const id = rec.id
+    const prefix = `${id}\0`
+    let hadPendingAfterEnhance = false
+    for (const [pendingKey, pending] of [...this.pendingRendersAfterEnhance.entries()]) {
+      if (!pendingKey.startsWith(prefix)) continue
+      this.pendingRendersAfterEnhance.delete(pendingKey)
+      this.setDraftPendingRenderFlag(id, pending.draftId, false)
+      hadPendingAfterEnhance = true
+    }
+    const hadActiveRewrite = Boolean(this.projectId && rewriteStore.isNodeRewriting(this.projectId, id))
+    if (this.projectId) rewriteStore.cancelNode(this.projectId, id)
+
     const busy = Boolean(
       rec.asset?.making?.length ||
         rec.asset?.takes?.length ||
@@ -4209,6 +4239,10 @@ export class CanvasStore {
         isRenderAsked(rec) ||
         (rec.run && !settled(rec.run)),
     )
+    if ((hadPendingAfterEnhance || hadActiveRewrite) && !busy) {
+      this.notify(rec.localName)
+      return
+    }
     const priorRun = rec.run && !settled(rec.run) && !rec.run.cancel_requested ? rec.run : undefined
     const optimisticRun = priorRun ? { ...priorRun, cancel_requested: true } : undefined
     if (optimisticRun) this.runs.set(optimisticRun.number, optimisticRun)
@@ -4821,7 +4855,13 @@ export class CanvasStore {
           sendFields.models = (addOns.models ?? null) as JsonValue
         }
       }
-      if (currentFields.rewriter != null && (!toTool.native_rewriter || fromTool?.package !== toTool.package)) {
+      const rawRewriter = typeof currentFields.rewriter === "string" ? currentFields.rewriter.trim().toLowerCase() : ""
+      const keepAcrossTools = rawRewriter === "off" || rawRewriter === "qwen4" || rawRewriter === "qwen-4"
+      if (
+        currentFields.rewriter != null &&
+        !keepAcrossTools &&
+        (!toTool.native_rewriter || fromTool?.package !== toTool.package)
+      ) {
         sendFields.rewriter = null
       }
     }

@@ -35,12 +35,14 @@ export interface GlimpseFrame {
   readonly sha256?: string
 }
 
-/** What goes with one render: a pickup, its take's id, and an optional new rental with agreed price. */
+/** What goes with one render: a pickup, its take's id, optional new rental with agreed price, and optional enhancement overrides. */
 export interface Also {
   readonly pickup?: Pickup
   readonly take?: string
   readonly on?: string
   readonly agreed?: Agreed
+  readonly rewriter?: string
+  readonly no_enhance?: boolean
 }
 
 /** One optimistic row-level overlay patch (tool switch, approve/unpin, discardTake, joinVersion, Undo). */
