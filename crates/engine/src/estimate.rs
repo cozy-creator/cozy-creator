@@ -218,6 +218,14 @@ pub(crate) fn roots(service: &Service) -> io::Result<Vec<Root>> {
             widths,
             running,
             width: if running { held_width(record) } else { 0 },
+            gpus: if running {
+                service
+                    .pool()
+                    .map(|pool| pool.gpus_held(record.root_seq()))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            },
             started_at_unix_ms: record.started_at_ms as i64,
             gpu_at_unix_ms: gpu_at as i64,
             gpu_waits: lane && gpu_at == 0,

@@ -12,11 +12,38 @@ import { holdWords } from "./words"
  *  coming up. */
 export type Doing =
   | { kind: "install" | "download"; key: string; operation: Operation }
-  | { kind: "run"; key: string; run: Run; on?: Operation }
-  | { kind: "other"; key: string; state: string; own?: boolean; locked?: boolean }
+  | { kind: "run"; key: string; run: Run; on?: Operation; gpus?: number[] }
+  | { kind: "other"; key: string; state: string; own?: boolean; locked?: boolean; gpus?: number[] }
   | { kind: "client"; key: string; other: ClientRun }
   | { kind: "hold"; key: string; words: string }
   | { kind: "boot"; key: string; words: string }
+
+/** Whether `machine` has more than one GPU (when per-run GPU badges are helpful instead of redundant; cl-1420). */
+export const isMultiGpu = (machine: Machine | undefined): boolean => (machine?.status?.gpus?.length ?? 0) > 1
+
+/** Concise label for the GPU(s) an active load or inference run occupies on a multi-GPU machine (cl-1420):
+ *  `[0]` -> `GPU 0`, `[0, 1]` -> `GPU 0–1`, `[0, 1, 2, 3]` -> `GPU 0–3`, `[0, 2]` -> `GPU 0, 2`.
+ *  Hidden on single-GPU machines (`multiGpu === false`) and when no GPUs are assigned yet. */
+export function gpuLabel(gpus: readonly number[] | null | undefined, multiGpu = true): string | undefined {
+  if (!multiGpu || !gpus?.length) return undefined
+  const sorted = [...new Set(gpus)].filter((index) => Number.isInteger(index) && index >= 0).sort((a, b) => a - b)
+  if (!sorted.length) return undefined
+  if (sorted.length === 1) return `GPU ${sorted[0]}`
+  const ranges: string[] = []
+  let start = sorted[0]
+  let end = sorted[0]
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i] === end + 1) {
+      end = sorted[i]
+    } else {
+      ranges.push(start === end ? `${start}` : `${start}\u2013${end}`)
+      start = sorted[i]
+      end = sorted[i]
+    }
+  }
+  ranges.push(start === end ? `${start}` : `${start}\u2013${end}`)
+  return `GPU ${ranges.join(", ")}`
+}
 
 /** `qwen/qwen-image-2.1-turbo`, or a Hugging Face source of it, as people say it: `Qwen Image 2.1 Turbo`. Anything else is said as it is. */
 export function modelWords(subject: string): string {
@@ -28,7 +55,53 @@ export function modelWords(subject: string): string {
 /** A package as a box says it: this computer's own without its `local/`, the Hub's own without its `_/`. */
 export const packageWords = (pkg: string) => shown(pkg).replace(/^local\//, "")
 
-export const operationName = (operation: Operation) => (operation.kind === "download" ? modelWords(operation.subject) : packageWords(operation.subject))
+const TUNING_NOISE = new Set(["instruct", "ultra", "uncensored", "heretic", "abliterated", "native", "mtp", "preserved"])
+
+function shortenTextEncoderName(name: string): string {
+  const tokens = name.split(/\s+/).filter(Boolean)
+  if (tokens.length <= 3) return name
+  const kept = tokens.filter((token) => !TUNING_NOISE.has(token.toLowerCase()))
+  return kept.length ? kept.join(" ") : name
+}
+
+/** Disambiguate auxiliary model downloads by single-component role (e.g. `vae_encoder`, `text_encoder`, `fl2va_turbo`)
+ *  so two downloads for the same family never show identical ambiguous names (Owner decision 2026-12-18). */
+export function disambiguateModelName(name: string, components?: readonly string[] | null): string {
+  if (!name || !components || components.length !== 1) return name
+  const lower = name.toLowerCase()
+  const component = components[0]
+  if (component === "text_encoder" || component === "text_encoder_2") {
+    if (lower.includes("text encoder")) return name
+    return `${shortenTextEncoderName(name)} (Text Encoder)`
+  }
+  if (component === "vae_encoder" && !lower.includes("vae")) return `${name} (VAE Encoder)`
+  if (component === "vae_decoder" && !lower.includes("vae")) return `${name} (VAE Decoder)`
+  if (component === "vae" && !lower.includes("vae")) return `${name} (VAE)`
+  if (component === "audio_vae" && !lower.includes("vae")) return `${name} (Audio VAE)`
+  if (component === "upscaler" && !lower.includes("upscaler")) return `${name} (Upscaler)`
+  if ((component === "fl2va_turbo" || component === "ref2va_turbo" || component === "fl2va_regenerate") && !lower.includes("lora")) {
+    return `${name} LoRA`
+  }
+  return name
+}
+
+/** Whether `subject` names an auxiliary model (LoRA, PE, VAE, upscaler, text encoder) that a collapsed parent `label` omitted. */
+function preferSubjectLabel(label: string, subject: string): boolean {
+  if (!label || !subject) return false
+  const subj = subject.toLowerCase()
+  const lbl = label.toLowerCase()
+  if (subj.includes("lora") && !lbl.includes("lora")) return true
+  if (/(?:^|[-_/])pe(?:$|[-_/@])/.test(subj) && !lbl.includes("pe") && !lbl.includes("enhancer")) return true
+  if (subj.includes("upscaler") && !lbl.includes("upscaler")) return true
+  if (subj.includes("text-encoder") && !lbl.includes("text encoder")) return true
+  if (subj.includes("vae") && !lbl.includes("vae")) return true
+  return false
+}
+
+export const operationName = (operation: Operation) =>
+  operation.kind === "download"
+    ? disambiguateModelName(modelWords(operation.subject), operation.components)
+    : packageWords(operation.subject)
 
 /** An active speculative preload (`PUT /v1/prepare`): shown in the machine card dropdown
  *  without counting as an active user run or extending the rental's idle timer. */
@@ -44,6 +117,7 @@ export interface SpeculativePreload {
   bytesHere?: number
   reason?: string
   names?: string[]
+  gpus?: number[]
 }
 
 const ACTIVE_SPECULATIVE_STAGES = new Set(["planning", "installing", "downloading", "staging", "loading"])
@@ -88,7 +162,15 @@ export function speculativeOf(machine: Machine | undefined, project: string | nu
     if (op) matchedOps.add(op.id)
     const subject = op?.subject || model || item.label || ""
     const kind: "download" | "install" = op?.kind === "install" || stage === "installing" ? "install" : "download"
-    const label = item.label || op?.label || (subject ? (kind === "download" ? modelWords(subject) : packageWords(subject)) : "Model")
+    const rawLabel = item.label || op?.label || ""
+    const fallbackLabel = op
+      ? operationName(op)
+      : subject
+        ? (kind === "download" ? modelWords(subject) : packageWords(subject))
+        : "Model"
+    const label = rawLabel && !preferSubjectLabel(rawLabel, subject)
+      ? disambiguateModelName(rawLabel, op?.components)
+      : fallbackLabel
     const bytesDone = op ? op.bytes_done : (item.readiness?.done ?? 0)
     const bytesTotal = op ? op.bytes_total : (item.readiness?.total ?? 0)
     out.push({
@@ -103,15 +185,19 @@ export function speculativeOf(machine: Machine | undefined, project: string | nu
       bytesHere: op?.bytes_here,
       reason: item.readiness?.reason || undefined,
       names: op?.names?.length ? op.names : undefined,
+      gpus: item.readiness?.gpus?.length ? item.readiness.gpus : undefined,
     })
   }
 
   for (const op of speculativeOps) {
     if (matchedOps.has(op.id)) continue
     const kind: "download" | "install" = op.kind === "install" ? "install" : "download"
+    const label = op.label && !preferSubjectLabel(op.label, op.subject)
+      ? disambiguateModelName(op.label, op.components)
+      : operationName(op)
     out.push({
       key: op.id,
-      label: op.label || operationName(op),
+      label,
       subject: op.subject,
       stage: kind === "install" ? "installing" : "downloading",
       bytesDone: op.bytes_done,
@@ -166,7 +252,6 @@ export function speculativeWords(item: SpeculativePreload): string {
     parts.push("Preparing")
   }
   if (item.names?.length) parts.push(`for ${item.names.join(", ")}`)
-  parts.push("doesn't extend idle timer")
   return parts.join(" · ")
 }
 
@@ -187,7 +272,7 @@ export function speculativeSummary(item: SpeculativePreload): string {
             ? "preparing in RAM"
             : "loading onto GPU"
           : item.stage
-  return `Speculatively preloading ${item.label} (${detail}) · doesn't extend idle timer`
+  return `Preloading ${item.label} (${detail})`
 }
 
 /** The downloads and installs `run` waits on there, as its progress names them, installs first (cl-1205, cl-1218; Paul, 11-17: "it
@@ -263,11 +348,12 @@ export function doingOf(machine: Machine, project: string | null, locked = false
   const operations: Doing[] = [...activity]
     .sort((a, b) => Number(a.kind === "download") - Number(b.kind === "download"))
     .map((operation) => ({ kind: operation.kind as "install" | "download", key: operation.id, operation }))
-  const runs: Doing[] = (machine.status?.runs ?? []).flatMap(({ id = "", state, run, locked: sealed }, at): Doing[] => {
-    if (sealed) return [{ kind: "other", key: `locked ${at}`, state, locked: true }]
+  const runs: Doing[] = (machine.status?.runs ?? []).flatMap(({ id = "", state, run, locked: sealed, gpus }, at): Doing[] => {
+    const activeGpus = gpus?.length ? gpus : undefined
+    if (sealed) return [{ kind: "other", key: `locked ${at}`, state, locked: true, gpus: activeGpus }]
     if (!run) return []
-    if (run.project_id && (run.project_id !== project || locked)) return [{ kind: "other", key: id, state, own: run.project_id === project }]
-    return [{ kind: "run", key: `run ${run.project_id ?? ""} ${run.number}`, run, on: waitsOnOf(activity, run) }]
+    if (run.project_id && (run.project_id !== project || locked)) return [{ kind: "other", key: id, state, own: run.project_id === project, gpus: activeGpus }]
+    return [{ kind: "run", key: `run ${run.project_id ?? ""} ${run.number}`, run, on: waitsOnOf(activity, run), gpus: activeGpus }]
   })
   const going = (doing: Doing) => Number(doing.kind === "run" ? !working(doing.run, doing.on) : doing.kind === "other" && doing.state !== "running")
   const clients: Doing[] = [...(machine.status?.others ?? [])]

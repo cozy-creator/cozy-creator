@@ -14,9 +14,9 @@ import { Bar, useNow } from "../common"
 import { ordinal } from "../format"
 import { downloadWait, runName as runLabel, settled, waitWords, workWords } from "../runs/words"
 import { Checks, Spec } from "./RenderHere"
-import { activeActivity, anchorOf, byRelation, type CancelTarget, clientFraction, clientFrom, clientFunction, clientWords, type Doing, doingOf, fetchedWords, fetchesWords, fractionOf, isTargetCanceling, namedOf, operationCancelTargets, operationName, runCancelTarget, runName, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeSummary, speculativeWords, waitersWords, waitingWords, waits, working } from "./activity"
+import { activeActivity, anchorOf, byRelation, type CancelTarget, clientFraction, clientFrom, clientFunction, clientWords, type Doing, doingOf, fetchedWords, fetchesWords, fractionOf, gpuLabel, isMultiGpu, isTargetCanceling, namedOf, operationCancelTargets, operationName, runCancelTarget, runName, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeSummary, speculativeWords, waitersWords, waitingWords, waits, working } from "./activity"
 import type { MachinesAsk } from "./Machines"
-import { called, endsWords, gpusWords, slowWords, stableName, stateWords } from "./words"
+import { called, endsWords, gpusWords, isMachineBusy, slowWords, stableName, stateWords } from "./words"
 import "./MachineTabs.css"
 
 type Mark = "broken" | "slow" | "up" | "download" | "install" | "work" | "idle" | "preload"
@@ -79,6 +79,16 @@ function Face({ machine, doing, speculative }: { machine: Machine; doing: Doing[
 
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 
+function GpuTag({ gpus, multiGpu }: { gpus?: readonly number[] | null; multiGpu: boolean }) {
+  const label = gpuLabel(gpus, multiGpu)
+  if (!label) return null
+  return (
+    <span className="gpu-tag" data-gpus={label}>
+      {label}
+    </span>
+  )
+}
+
 function Row({
   doing,
   allDoing,
@@ -86,6 +96,7 @@ function Row({
   to,
   activity,
   now,
+  multiGpu,
   cancelingKeys,
   onCancel,
 }: {
@@ -95,6 +106,7 @@ function Row({
   to: (rest?: string) => string
   activity: Operation[]
   now: number
+  multiGpu: boolean
   cancelingKeys: ReadonlySet<string>
   onCancel: (targets: CancelTarget[]) => void
 }) {
@@ -120,7 +132,10 @@ function Row({
       <li className="doing" data-doing="client">
         <MarkOf mark={other.running ? "work" : other.bytes_left ? "download" : "idle"} />
         <b title={other.function}>{clientFunction(other)}</b>
-        <span className="kind">{clientFrom(other)}</span>
+        <span className="row-end">
+          <GpuTag gpus={other.running ? other.gpus : undefined} multiGpu={multiGpu} />
+          <span className="kind">{clientFrom(other)}</span>
+        </span>
         {fraction !== undefined && <Bar fraction={fraction} />}
         <span className="said">{clientWords(other, now)}</span>
       </li>
@@ -131,7 +146,10 @@ function Row({
       <li className="doing" data-doing="other">
         <MarkOf mark={doing.state === "running" ? "work" : "idle"} />
         <b>{doing.locked ? "A locked project's run" : doing.own ? "This project's run" : "Another project's run"}</b>
-        <span className="kind">{sentence(doing.state)}</span>
+        <span className="row-end">
+          <GpuTag gpus={doing.state === "running" || doing.state === "starting" ? doing.gpus : undefined} multiGpu={multiGpu} />
+          <span className="kind">{sentence(doing.state)}</span>
+        </span>
       </li>
     )
   if (doing.kind !== "run") {
@@ -197,6 +215,7 @@ function Row({
         <b>{runName(run, boxes)}</b>
       </Link>
       <span className="row-end">
+        <GpuTag gpus={!waits(run) && !waited.length && run.status !== "canceled" ? doing.gpus : undefined} multiGpu={multiGpu} />
         <span className="kind">{run.project_id ? `Run ${runLabel(run)}` : "Job"}</span>
         {cancelTarget && !canceling && (
           <button
@@ -226,13 +245,16 @@ function Row({
   )
 }
 
-function SpeculativeRow({ item }: { item: SpeculativePreload }) {
+function SpeculativeRow({ item, multiGpu }: { item: SpeculativePreload; multiGpu: boolean }) {
   const fraction = speculativeFraction(item)
   return (
     <li className="doing speculative" data-doing="speculative" data-preload={item.key}>
       <MarkOf mark="preload" />
       <b title={item.subject || item.label}>{item.label}</b>
-      <span className="kind">Speculative preload</span>
+      <span className="row-end">
+        <GpuTag gpus={item.stage === "loading" ? item.gpus : undefined} multiGpu={multiGpu} />
+        <span className="kind">Preload</span>
+      </span>
       {fraction !== undefined && <Bar fraction={fraction} />}
       <span className="said">{speculativeWords(item)}</span>
     </li>
@@ -271,7 +293,11 @@ function Activity({
 }) {
   const held = useRef<HTMLDivElement>(null)
   const isPresent = useIsPresent()
-  const showIdleCountdown = machine.state === "ready" && machine.kind === "rental" && machine.status?.idle_deadline_ms != null
+  const showIdleCountdown =
+    machine.state === "ready" &&
+    machine.kind === "rental" &&
+    !isMachineBusy(machine) &&
+    machine.status?.idle_deadline_ms != null
   const now = useNow(doing.some((one) => one.kind === "run" || one.kind === "client" || one.kind === "hold") || showIdleCountdown)
   const [at, setAt] = useState<{ top: number; right: number } | null>(null)
   useLayoutEffect(() => {
@@ -299,6 +325,7 @@ function Activity({
       window.removeEventListener("keydown", key)
     }
   }, [chip, close, isPresent])
+  const multiGpu = isMultiGpu(machine)
   const details = (
     <Link className="more" to={to(`machines/${encodeURIComponent(stableName(machine))}`)} onClick={close}>
       Details
@@ -341,6 +368,7 @@ function Activity({
               to={to}
               activity={activeActivity(machine, readable ? projectId : null)}
               now={now}
+              multiGpu={multiGpu}
               cancelingKeys={cancelingKeys}
               onCancel={onCancel}
             />
@@ -350,9 +378,9 @@ function Activity({
         <p className="said">Nothing running.</p>
       )}
       {speculative.length > 0 && (
-        <ul className="speculative-list" aria-label="Speculative preloads">
+        <ul className="speculative-list" aria-label="Preloads">
           {speculative.map((item) => (
-            <SpeculativeRow key={item.key} item={item} />
+            <SpeculativeRow key={item.key} item={item} multiGpu={multiGpu} />
           ))}
         </ul>
       )}

@@ -85,8 +85,20 @@ export function slowWords(machine: Machine): string[] {
 export const kindWords = (machine: Machine) =>
   machine.kind === "local" ? "This computer" : machine.kind === "peer" ? "Peer computer" : "Rental"
 
-/** When an idle machine ends itself; a rental with work names no deadline and ends after it. */
+/** Whether `machine` currently has active user work (running/queued runs, other clients' runs, or non-speculative downloads/installs). */
+export function isMachineBusy(machine: Machine): boolean {
+  if (machine.running > 0 || machine.queued > 0) return true
+  const status = machine.status
+  if (!status) return false
+  if ((status.runs ?? []).some((held) => held.state === "running" || held.state === "starting" || held.state === "preparing" || held.state === "queued")) return true
+  if ((status.others ?? []).length > 0) return true
+  if ((status.activity ?? []).some((operation) => !operation.speculative)) return true
+  return false
+}
+
+/** When an idle machine ends itself; omitted while actively running user jobs (Owner decision 2026-12-18). */
 export function endsWords(machine: Machine, now: number): string {
+  if (machine.state !== "ending" && isMachineBusy(machine)) return ""
   const deadline = machine.status?.idle_deadline_ms
   if (deadline != null) return deadline > now ? `Ends in ${span((deadline - now) / 1000)} if it stays idle` : "Ending now"
   return machine.status && machine.kind === "rental" ? "Ends 15 minutes after its last run" : ""

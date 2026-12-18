@@ -189,6 +189,11 @@
 .qrow .kind {
   color: var(--mute);
 }
+.qrow .row-end {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 .qrow .bar,
 .qrow .said {
   grid-column: 2 / 4;

@@ -18,7 +18,7 @@ import { MachineLogs } from "./MachineLogs"
 import { Queue } from "./Queue"
 import { RenderCheck, Spec, useRenderMachines } from "./RenderHere"
 import { settled, statusWord, target, waitWords, workWords } from "../runs/words"
-import { brokenWords, called, endsWords, holdWords, kindWords, named, spentWords } from "./words"
+import { brokenWords, called, endsWords, holdWords, isMachineBusy, kindWords, named, spentWords } from "./words"
 import "./MachineDrawer.css"
 
 /** Its idle clock renewed (`cozy machine keepalive`), which only a person asks for: a rental ends 15 minutes after its last job. */
@@ -176,7 +176,7 @@ function Doing({ machine, now }: { machine: Machine; now: number }) {
     <p className="doing-now">
       <span>{jobs}</span>
       {spent && <span className="muted">{spent}</span>}
-      {ends && <span className={machine.status?.idle_deadline_ms ? "warn" : "muted"}>{ends}</span>}
+      {ends && <span className={machine.status?.idle_deadline_ms && !isMachineBusy(machine) ? "warn" : "muted"}>{ends}</span>}
     </p>
   )
 }

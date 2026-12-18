@@ -144,6 +144,14 @@ impl Runs {
             .unwrap_or(record.revision)
             .max(record.revision);
         let invocation = &record.invocation;
+        let gpus = match record.state {
+            State::Starting | State::Running => self
+                .service
+                .pool()
+                .map(|pool| pool.gpus_held(record.root_seq()))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
         Ok(v1::RunState {
             id: context.request_id.clone(),
             number: record
@@ -162,6 +170,7 @@ impl Runs {
             accepted_at_ms: record.accepted_at_ms,
             finished_at_ms: record.finished_at_ms,
             liveness: self.service.engine.liveness_of(&record.id),
+            gpus,
             ..Default::default()
         })
     }

@@ -1758,6 +1758,7 @@ impl Machines {
                     waiting: if outside { String::new() } else { run.waiting.clone().unwrap_or_default() },
                     run: Some(if outside { run.outsider() } else { run }),
                     locked: false,
+                    gpus: Vec::new(),
                 });
             }
             status.activity = merged(activity).iter().filter_map(|operation| self.operation(&row.name, operation, projects, &waiters)).collect();
@@ -1864,12 +1865,16 @@ impl Machines {
             return None;
         }
         // A locked project's (cl-1130): its state there, nothing of its project's.
-        if crate::project::vault::hidden(&row.out_dir) { return Some(wire::LiveRun::locked(run.state)); }
+        if crate::project::vault::hidden(&row.out_dir) {
+            let mut locked = wire::LiveRun::locked(run.state);
+            locked.gpus = run.gpus;
+            return Some(locked);
+        }
         if outside(&row, projects) {
-            return Some(wire::LiveRun {run:self.calcifer.record(&row).ok().map(|run| run.outsider()),id:run.id,state:run.state,waiting:String::new(),locked:false});
+            return Some(wire::LiveRun {run:self.calcifer.record(&row).ok().map(|run| run.outsider()),id:run.id,state:run.state,waiting:String::new(),locked:false,gpus:run.gpus});
         }
         let waiting = self.calcifer.runs_named_for(&run.waiting, Some(row.id.as_str()));
-        Some(wire::LiveRun {run:self.calcifer.record(&row).ok(),id:run.id,state:run.state,waiting,locked:false})
+        Some(wire::LiveRun {run:self.calcifer.record(&row).ok(),id:run.id,state:run.state,waiting,locked:false,gpus:run.gpus})
     }
 
     /// `text` with each run it names as people know it (`Calcifer::runs_named`).
@@ -3518,6 +3523,7 @@ fn client_run(root: &v1::Queued) -> wire::ClientRun {
         steps: root.steps,
         models: root.models.clone(),
         bytes_left: root.bytes_left,
+        gpus: root.gpus.clone(),
     }
 }
 
@@ -3884,6 +3890,28 @@ mod tests {
             ..Default::default()
         });
         assert!(should_vouch_frame(&with_update, |_| true));
+    }
+
+    #[test]
+    fn client_run_preserves_gpu_indices() {
+        let root = v1::Queued {
+            function: "cozy/wan-2.2/generate".into(),
+            client: "studio".into(),
+            running: true,
+            width: 2,
+            gpus: vec![0, 1],
+            ..Default::default()
+        };
+        let converted = client_run(&root);
+        assert_eq!(converted.gpus, vec![0, 1]);
+        assert_eq!(converted.width, 2);
+
+        let queued = v1::Queued {
+            function: "cozy/flux/generate".into(),
+            running: false,
+            ..Default::default()
+        };
+        assert!(client_run(&queued).gpus.is_empty());
     }
 }
 

@@ -1103,6 +1103,9 @@ pub struct RunState {
     /// Evidence-based liveness verdict from this machine's meters (`design/liveness.md` §2, xs-254).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub liveness: Option<platform::liveness::Report>,
+    /// Machine GPU indices this run currently holds (empty while queued or on CPU).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<u32>,
 }
 
 /// How ready a machine is for a predicted request (cl-1123): `planning` (its request not planned yet), `installing`, `downloading`,
@@ -1119,6 +1122,9 @@ pub struct Readiness {
     pub total: u64,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub reason: String,
+    /// Machine GPU indices this preload is loading onto or resident on (empty before GPU placement).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<u32>,
 }
 
 /// `GET /v1/runs`: the runs the caller reads, newest first; on a rental its owner reads every
@@ -1844,6 +1850,9 @@ pub struct Queued {
     pub step: u64,
     #[serde(skip_serializing_if = "is_zero")]
     pub steps: u64,
+    /// Machine GPU indices this run currently holds (empty while queued or on CPU).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<u32>,
 }
 
 fn is_zero_i64(n: &i64) -> bool {
@@ -2549,5 +2558,29 @@ mod tests {
         let parsed: RunSpec = serde_json::from_value(wire).unwrap();
         assert_eq!(parsed.priority, RequestPriority::Interactive);
         assert!(parsed.priority > bg.priority);
+    }
+
+    #[test]
+    fn gpu_indices_omit_when_empty_and_roundtrip_when_set() {
+        let state = RunState::default();
+        assert!(serde_json::to_value(&state).unwrap().get("gpus").is_none());
+        let state_with_gpus = RunState { gpus: vec![0, 1], ..Default::default() };
+        let wire = serde_json::to_value(&state_with_gpus).unwrap();
+        assert_eq!(wire["gpus"], serde_json::json!([0, 1]));
+        assert_eq!(serde_json::from_value::<RunState>(wire).unwrap().gpus, vec![0, 1]);
+
+        let readiness = Readiness::default();
+        assert!(serde_json::to_value(&readiness).unwrap().get("gpus").is_none());
+        let loading = Readiness { stage: "loading".into(), gpus: vec![1], ..Default::default() };
+        let wire = serde_json::to_value(&loading).unwrap();
+        assert_eq!(wire["gpus"], serde_json::json!([1]));
+        assert_eq!(serde_json::from_value::<Readiness>(wire).unwrap().gpus, vec![1]);
+
+        let queued = Queued::default();
+        assert!(serde_json::to_value(&queued).unwrap().get("gpus").is_none());
+        let running = Queued { running: true, width: 2, gpus: vec![0, 1], ..Default::default() };
+        let wire = serde_json::to_value(&running).unwrap();
+        assert_eq!(wire["gpus"], serde_json::json!([0, 1]));
+        assert_eq!(serde_json::from_value::<Queued>(wire).unwrap().gpus, vec![0, 1]);
     }
 }

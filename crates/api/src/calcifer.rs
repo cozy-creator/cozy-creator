@@ -1882,6 +1882,9 @@ pub struct LiveRun {
     /// A run of a project locked or locking (cl-1130): its state alone, nothing of its project's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
+    /// Machine GPU indices this run currently holds (empty while queued or on CPU).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<u32>,
 }
 
 impl LiveRun {
@@ -1923,6 +1926,9 @@ pub struct ClientRun {
     pub models: Vec<String>,
     #[serde(default)]
     pub bytes_left: u64,
+    /// Machine GPU indices this run currently holds (empty while queued or on CPU).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<u32>,
 }
 
 /// One of a machine's GPUs: its name, memory, driver and family.
@@ -3252,5 +3258,44 @@ mod tests {
             })
             .collect();
         assert_eq!(remotes, vec!["zodd", "gremmy", "booting-pod"]);
+    }
+
+    #[test]
+    fn live_and_client_run_gpus_backwards_compatible() {
+        let legacy_live: LiveRun = serde_json::from_value(serde_json::json!({
+            "id": "run-1",
+            "state": "running"
+        }))
+        .unwrap();
+        assert!(legacy_live.gpus.is_empty());
+        assert!(serde_json::to_value(&legacy_live).unwrap().get("gpus").is_none());
+
+        let active_live = LiveRun {
+            id: "run-2".into(),
+            state: "running".into(),
+            gpus: vec![0, 1],
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&active_live).unwrap();
+        assert_eq!(wire["gpus"], serde_json::json!([0, 1]));
+        assert_eq!(serde_json::from_value::<LiveRun>(wire).unwrap().gpus, vec![0, 1]);
+
+        let legacy_client: ClientRun = serde_json::from_value(serde_json::json!({
+            "running": true,
+            "width": 1
+        }))
+        .unwrap();
+        assert!(legacy_client.gpus.is_empty());
+        assert!(serde_json::to_value(&legacy_client).unwrap().get("gpus").is_none());
+
+        let active_client = ClientRun {
+            running: true,
+            width: 1,
+            gpus: vec![1],
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&active_client).unwrap();
+        assert_eq!(wire["gpus"], serde_json::json!([1]));
+        assert_eq!(serde_json::from_value::<ClientRun>(wire).unwrap().gpus, vec![1]);
     }
 }

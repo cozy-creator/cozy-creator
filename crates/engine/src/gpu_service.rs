@@ -2822,6 +2822,17 @@ impl Pool {
         self.inventory(&self.devices[device].entry).map_or(device as u32, |g| g.device_index)
     }
 
+    /// Machine GPU indices (`nvidia-smi` numbering) currently held by root request `seq`
+    /// (empty while queued or on CPU).
+    pub(crate) fn gpus_held(&self, seq: u64) -> Vec<u32> {
+        self.allocations
+            .devices_held(seq)
+            .into_iter()
+            .filter(|&device| device < self.devices.len())
+            .map(|device| self.index(device))
+            .collect()
+    }
+
     /// Why each GPU (by envelope index) is out of service, and whether it has been long enough
     /// (a stuck process, or [`platform::contain::STALL`] of a foreign one) for runs waiting on it to fail.
     fn out_of_service(&self) -> BTreeMap<usize, (String, bool)> {
