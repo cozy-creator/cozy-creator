@@ -10,6 +10,7 @@ import type {
   AssetPatched,
   AssetVersions,
   AssetsRead,
+  AutoRouteProvenance,
   ReadAssets,
   Browsed,
   CalciferStatus,
@@ -34,6 +35,7 @@ import type {
   InstallPackageRequest,
   InstalledPackage,
   InstalledPackages,
+  JsonValue,
   Keepalive,
   Machine,
   MachineList,
@@ -109,6 +111,39 @@ export interface CropAssetResponse {
   width: number
   height: number
   sha256: string
+}
+
+/** One take's persisted provenance returned by `GET /v1/projects/{id}/nodes?names=<name>.<version>&full=true`. */
+export interface NodeTakeSnapshot {
+  number?: number
+  state: "done" | "failed" | "running" | "queued" | string
+  origin?: "generated" | "imported" | "composed" | "unknown" | string
+  id?: string
+  run?: number
+  run_id?: string
+  tool?: string
+  routed?: AutoRouteProvenance | null
+  seed?: number
+  fields?: Record<string, JsonValue> | null
+  error?: ErrorBody | null
+  execution_ms?: number
+  warnings?: string[]
+  width?: number
+  height?: number
+  duration_ms?: number
+  fps?: number
+}
+
+export interface NodeSnapshot {
+  kind?: string
+  takes?: NodeTakeSnapshot[]
+  rev?: string
+}
+
+export interface NodesSnapshotResponse {
+  nodes: Record<string, NodeSnapshot>
+  rev: string
+  warnings?: string[]
 }
 
 export const TRIES = 5
@@ -561,6 +596,16 @@ export class Client {
   /** One asset as it is now: what a change of it costs, whatever else the project holds. */
   asset(id: string, name: string, signal?: AbortSignal): Promise<AssetVersions> {
     return this.json(`${project(id)}/assets/${encodeURIComponent(name)}`, { signal })
+  }
+
+  /** One take's full persisted provenance (tool, routed setup, fields, origin) via `GET /v1/projects/{id}/nodes?names=<name>.<version>&full=true`. */
+  async nodeTake(id: string, name: string, version: number, signal?: AbortSignal): Promise<NodeTakeSnapshot | null> {
+    const query = encodeURIComponent(`${name}.${version}`)
+    const reply = await this.json<NodesSnapshotResponse>(`${project(id)}/nodes?names=${query}&full=true`, { signal })
+    const entry = reply.nodes[name] ?? Object.values(reply.nodes)[0]
+    const takes = entry?.takes
+    if (!Array.isArray(takes) || !takes.length) return null
+    return takes.find((take) => take.number === version) ?? takes[0] ?? null
   }
 
   /** These boxes as they stand, at once: those gone said as gone, an answer, never a 404 a browser logs. */

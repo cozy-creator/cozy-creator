@@ -6,6 +6,7 @@ import { useSignal } from "../ui/signal"
 import { isAutoTool } from "./autoRoute"
 import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
+import { CopyPromptButton } from "./CopyPromptButton"
 import { fieldsOf, fullRows, shapeNear } from "./controls"
 import { parseEditFrame } from "./cropMath"
 import {
@@ -533,7 +534,7 @@ export function PromptRewriteField({
 
   if (autoTool) {
     return (
-      <div className={`prompt-field ${framed ? "framed" : ""}`}>
+      <div className={`prompt-field ${framed ? "framed" : ""} ${!empty ? "has-copy-corner" : ""}`}>
         {children({
           editorKey: `original:${draftScope}`,
           value,
@@ -542,6 +543,7 @@ export function PromptRewriteField({
           onUserSave: onSave,
           onUserSubmit,
         })}
+        {!empty && <CopyPromptButton text={value} label={label} className="prompt-copy-corner" />}
       </div>
     )
   }
@@ -586,6 +588,7 @@ export function PromptRewriteField({
                 <span className="prompt-accordion-preview muted">· Empty</span>
               )}
             </button>
+            {!empty && <CopyPromptButton text={value} label={`original ${label}`} />}
           </div>
           {children({
             editorKey: `enhanced:${modelKey}:${draftScope}`,
@@ -699,6 +702,13 @@ export function PromptRewriteField({
                 {picturesRead(done, done?.rewriter_label ?? enhancerLabel)}
               </span>
             )}
+            {!streaming && displayedEnhancedPrompt.trim() && (
+              <CopyPromptButton
+                text={displayedEnhancedPrompt}
+                label={`enhanced ${label}`}
+                className="prompt-copy-bar-end"
+              />
+            )}
           </div>
         </div>
       )
@@ -710,7 +720,7 @@ export function PromptRewriteField({
       const hasNeg = hasEnhancedNegative(savedEntry)
       return (
         <div
-          className={`prompt-field prompt-accordion-original ${framed ? "framed" : ""}`}
+          className={`prompt-field prompt-accordion-original ${framed ? "framed" : ""} ${!empty ? "has-copy-corner" : ""}`}
           onKeyDownCapture={onPromptKeyDownCapture}
         >
           {children({
@@ -721,6 +731,7 @@ export function PromptRewriteField({
             onUserSave: onSave,
             onUserSubmit,
           })}
+          {!empty && <CopyPromptButton text={value} label={`original ${label}`} className="prompt-copy-corner" />}
           <div className="prompt-accordion-bar prompt-accordion-bottom canvas-control">
             <button
               type="button"
@@ -763,6 +774,9 @@ export function PromptRewriteField({
                 </>
               ) : (
                 <>
+                  {enhancedPrompt.trim() && (
+                    <CopyPromptButton text={enhancedPrompt} label={`enhanced ${label}`} />
+                  )}
                   {nativeRewriter && <EnhancerChoice name={name} native={nativeRewriter} official={Boolean(activeRewriter)} />}
                   <button
                     type="button"
@@ -846,6 +860,9 @@ export function PromptRewriteField({
                 <Icon name="touch" />
                 Expand prompt
               </button>
+              {!empty && (
+                <CopyPromptButton text={value} label={label} className="prompt-copy-bar-end" />
+              )}
             </>
           )}
         </div>
@@ -923,6 +940,9 @@ export function PromptRewriteField({
             <Icon name="warning" />
             {done.warnings.join(" ")}
           </span>
+        )}
+        {!streaming && !empty && (
+          <CopyPromptButton text={value} label={label} className="prompt-copy-bar-end" />
         )}
       </div>
     </div>
