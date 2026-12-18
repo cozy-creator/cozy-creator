@@ -255,7 +255,9 @@ fn run_machine(
     let reclaimer = Arc::downgrade(&service);
     store.on_short(move |incoming| reclaimer.upgrade().is_some_and(|service| service.reclaim_for(incoming)));
     // The jobs this root held (a preparation the restart ended counts as ended now): Status
-    // reports the true deadline from the first frame.
+    // reports the true deadline from the first frame. On a sealed_boot restart, encrypted
+    // scopes are still locked so `observe` merges `(false, 0)` with `last_job_ended_ms`
+    // persisted in `idle.json` (cl-1423).
     let (working, ended_ms) = if sealed_boot {
         (false, 0)
     } else {

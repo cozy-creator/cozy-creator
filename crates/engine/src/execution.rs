@@ -3350,5 +3350,40 @@ mod tests {
         assert!(bound.contains("gen-beta"));
         assert_eq!(engine.jobs(500).unwrap(), (false, 500));
         assert!(engine.active(16).unwrap().is_empty());
+
+        // Accept and finish a real non-background job inside an unlocked vault scope, and verify
+        // background `engine.jobs(...)` (with no ambient scope) reports both `working` and
+        // `ended_ms` accurately (cl-1423).
+        let exec_id = crate::sealed_vault::within_scope("project:bg-a".into(), || {
+            let accepting = crate::journal::Accepting {
+                id: "req-bg-job-1",
+                digest: "sha256:bg-job-1",
+                invocation: Invocation {
+                    package: "org/a".into(),
+                    entrypoint: "generate".into(),
+                    ..Invocation::default()
+                },
+                objects: &[],
+                spec: b"{}",
+            };
+            let (record, created) = engine
+                .accept_runs("actor-a", vec![accepting], false)
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap();
+            assert!(created);
+            record.id
+        });
+        assert_eq!(engine.jobs(0).unwrap(), (true, 0));
+
+        crate::sealed_vault::within_scope("project:bg-a".into(), || {
+            engine.fail_unstarted(&exec_id, "done", "done").unwrap();
+        });
+        let (working, ended_ms) = engine.jobs(0).unwrap();
+        assert!(!working);
+        assert!(ended_ms > 0, "terminal sealed-vault job must advance ended_ms");
+        assert_eq!(engine.jobs(ended_ms).unwrap(), (false, ended_ms));
     }
 }

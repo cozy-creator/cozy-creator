@@ -1250,6 +1250,7 @@ impl Updates {
                     tracing::error!("update publication: {error}; rollback: {rollback}");
                     // The links cannot be trusted. Restart while admission remains closed;
                     // startup recovers before selecting software, or refuses this launch.
+                    self.flush_job_activity();
                     if let Some(lifecycle) = &self.lifecycle {
                         lifecycle.update_ended();
                     }
@@ -1262,7 +1263,9 @@ impl Updates {
             "update {}: restarting on cozy {}",
             request.operation, to.cozy
         );
-        // Its end, for the ledger the restarted service opens: a run held for it keeps this machine (cl-1236).
+        // Flush any job that completed during `drain()` into the durable idle ledger before
+        // restarting (cl-1423), and record update end for a run held for it (cl-1236).
+        self.flush_job_activity();
         if let Some(lifecycle) = &self.lifecycle {
             lifecycle.update_ended();
         }
@@ -1271,6 +1274,25 @@ impl Updates {
             exit,
         );
         Ok(())
+    }
+
+    /// Flushes the latest completed job timestamp into `Lifecycle`'s durable ledger before a
+    /// restart so a job finishing right as `drain()` completes cannot race past `rental-lifecycle`
+    /// and be lost across a sealed-vault restart (cl-1423).
+    fn flush_job_activity(&self) {
+        if let Some(lifecycle) = &self.lifecycle {
+            let epoch = lifecycle.epoch();
+            match crate::sealed_vault::within_optional_scope(None, || {
+                self.engine.jobs(lifecycle.ended_ms())
+            }) {
+                Ok((working, ended_ms)) => {
+                    lifecycle.observe(super::lifecycle::Jobs { working, ended_ms }, epoch);
+                }
+                Err(error) => {
+                    tracing::warn!("cannot read jobs before restart: {error}");
+                }
+            }
+        }
     }
 
     /// The binary this update activates, with its release: the launch path's, when it is not this
