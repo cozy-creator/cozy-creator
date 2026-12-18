@@ -142,6 +142,12 @@ jobs:
           if [ -n "$CIVITAI_TOKEN" ]; then
             systemctl --user set-environment CIVITAI_TOKEN="$CIVITAI_TOKEN"; echo "### Civitai: signed in" >> "$GITHUB_STEP_SUMMARY"
           fi
+          # xs-248 / cl-1393: pod sessions push local runner binaries via `cozy machine update --engine "$(command -v cozy)"`,
+          # which requires top-level `dev = true` in the ephemeral runner's config.toml.
+          cfg="${COZY_HOME:-$HOME/.cozy}/config.toml"
+          if ! grep -qxE '[[:space:]]*dev[[:space:]]*=[[:space:]]*true[[:space:]]*' "$cfg" 2>/dev/null; then
+            mkdir -p "${cfg%/*}" && { echo 'dev = true'; [ ! -f "$cfg" ] || grep -vE '^[[:space:]]*dev[[:space:]]*=' "$cfg" || true; } > "$cfg.new" && mv "$cfg.new" "$cfg"
+          fi
           [ "$HUB" = prod ] || exit 0
           [ -n "$KEY" ] || { echo "::error::the release-gate environment has no COZY_CI_DEVICE_KEY"; exit 1; }
           umask 077; printf '%s' "$KEY" > "$RUNNER_TEMP/key.json"

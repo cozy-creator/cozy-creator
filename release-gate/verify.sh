@@ -156,8 +156,10 @@ verify_live_release() {
   fi
   echo "$check_tag: verified live $sums_name ($live_sums_sha) and candidate binary digest" >&2
 
-  # If candidate also names an immutable strassen-v* tag, verify its live STRASSEN-SHA256SUMS and runtime digest too.
-  local ss_tag ss_sha ss_sums_cand ss_dir ss_sums_name ss_live_sha ss_arc ss_exp_tar ss_act_tar ss_bin ss_act_bin
+  # If candidate also names an immutable strassen-v* sidecar tag, verify its live STRASSEN-SHA256SUMS and sidecar archive
+  # digest (cl-1359: standalone cozy-runtime is retired and ships embedded inside cozy; strassen-runtime-*.tar.gz packs
+  # the cozy-llama sidecar bundle and its archive digest is what Engine records as strassen_sha256).
+  local ss_tag ss_sha ss_sums_cand ss_dir ss_sums_name ss_live_sha ss_arc ss_exp_tar ss_act_tar
   ss_tag=$(jq -r '.strassen // empty' <<< "$cand")
   ss_sha=$(jq -r '.strassen_sha256 // empty' <<< "$cand")
   ss_sums_cand=$(jq -r '.strassen_sums_sha256 // empty' <<< "$cand")
@@ -188,15 +190,10 @@ verify_live_release() {
       ss_act_tar=$(sha256sum "$ss_dir/$ss_arc" | awk '{print $1}')
       [ "$ss_act_tar" = "$ss_exp_tar" ] \
         || { echo "$ss_tag: $ss_arc sha256 ($ss_act_tar) does not match live $ss_sums_name ($ss_exp_tar)" >&2; return 1; }
-      mkdir -p "$ss_dir/unpacked"
-      tar -xzf "$ss_dir/$ss_arc" -C "$ss_dir/unpacked"
-      ss_bin=$(find "$ss_dir/unpacked" -type f -name cozy-runtime -print -quit)
-      [ -n "$ss_bin" ] || { echo "$ss_tag: $ss_arc missing cozy-runtime binary" >&2; return 1; }
-      ss_act_bin=$(sha256sum "$ss_bin" | awk '{print $1}')
-      [ "$ss_act_bin" = "$ss_sha" ] \
-        || { echo "$ss_tag: live cozy-runtime sha256 ($ss_act_bin) does not match gated candidate ($ss_sha)" >&2; return 1; }
+      [ "$ss_act_tar" = "$ss_sha" ] \
+        || { echo "$ss_tag: live $ss_arc sha256 ($ss_act_tar) does not match gated candidate ($ss_sha)" >&2; return 1; }
     fi
-    echo "$ss_tag: verified live $ss_sums_name ($ss_live_sha) and candidate Strassen digest" >&2
+    echo "$ss_tag: verified live $ss_sums_name ($ss_live_sha) and candidate Strassen sidecar digest" >&2
   fi
 }
 

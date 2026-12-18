@@ -45,27 +45,28 @@ if [ "$AB_BASE_VER" = "$AB_CAND_VER" ] && [ "$AB_BASE_ES" = "$AB_CAND_ES" ] && [
   expect varena-ab FAIL "base and candidate Engine+Strassen pairs are identical"; return 0
 fi
 ab_on() {
-  local eng=$1 ss=$2 want_v=$3 want_es=$4 cap_arg=$5 want=0 show v eb es lim started before_ms i line
+  local eng=$1 ss=$2 want_v=$3 want_es=$4 cap_arg=$5 want=0 show v eb ss_sha lim started before_ms i line
   [ -n "$(pod_derived "$CLI" "$M" reset)" ] || { log "varena-ab: no derived-state reset on $M (an --ssh rental)"; return 1; }
   [ "$cap_arg" = off ] || want=$((cap_arg << 30))
+  if { [ -e "$eng" ] || [ -e "$ss" ]; } && declare -F ensure_local_dev >/dev/null 2>&1; then ensure_local_dev; fi
   before_ms=$("$CLI" --json machine show "$M" 2> /dev/null | jq -r '.status.started_at_ms // 0')
   "$CLI" --json machine update "$M" --engine "$eng" --strassen "$ss" --gpu-memory-limit "$([ "$cap_arg" = off ] && echo off || echo "${cap_arg}GiB")" -y \
     > ab-update.json 2> ab-update.log || { log "varena-ab: update to $want_v/$ss at $cap_arg: $(tail -c 300 ab-update.log | tr '\n' ' ')"; return 1; }
+  ss_sha=$(jq -sr '[.[] | select((.strassen_sha256? // "") != "") | .strassen_sha256] | last // ""' ab-update.json 2>/dev/null || true)
   for i in $(seq 36); do
     show=$("$CLI" --json machine show "$M" 2> /dev/null)
     v=$(jq -r '.status.version // ""' <<< "$show")
     eb=$(jq -r '.status.executor_backend // ""' <<< "$show")
-    es=$(jq -r '.status.executor_sha256 // ""' <<< "$show")
     started=$(jq -r '.status.started_at_ms // 0' <<< "$show")
     lim=$(jq -r '[.status.gpus[]? | .memory_limit_bytes // 0 | tostring] | unique | join(",")' <<< "$show")
-    if [ "$v" = "$want_v" ] && [ "$eb" = strassen ] && [ "$lim" = "$want" ] && [ "$started" -gt "${before_ms:-0}" ] 2>/dev/null && { [ -z "$want_es" ] || [ "$es" = "$want_es" ]; }; then
+    if [ "$v" = "$want_v" ] && [ "$eb" = strassen ] && [ "$lim" = "$want" ] && [ "$started" -gt "${before_ms:-0}" ] 2>/dev/null && { [ -z "$want_es" ] || [ "$ss_sha" = "$want_es" ]; }; then
       line=$(pod_derived "$CLI" "$M" settle); printf '%s\t%s\n' "$*" "$line" >> ab-derived.tsv
       pod_derived_zero "$line" && return 0
       log "varena-ab: $* starts with derived state it did not make: ${line:-no census}"; return 1
     fi
     sleep 5
   done
-  log "varena-ab: machine show says ${v:-?}/${eb:-?}:${es:-?} at ${lim:-?} bytes, expected $want_v/strassen:${want_es:-any} at $want"
+  log "varena-ab: machine show says ${v:-?}/${eb:-?}:strassen_sha256=${ss_sha:-?} at ${lim:-?} bytes, expected $want_v/strassen:${want_es:-any} at $want"
   return 1
 }
 ab_model() {

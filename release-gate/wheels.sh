@@ -1,16 +1,17 @@
 #!/bin/bash
-# wheels.sh <cozy> [strassen]: resolve release-gate.yml's unified Rust candidates (cozy + strassen sidecar) into gate.sh
-# flags, printed one argument per line on stdout (none when Pod default / empty). Diagnostics go to stderr.
-# Also provides `--pack-strassen <src_dir_or_archive> <out_tar>` for deterministic regular-file Strassen bundles.
+# wheels.sh <cozy> [strassen]: resolve release-gate.yml's unified Rust candidates (single-binary `cozy` with
+# embedded Strassen runtime + optional Strassen sidecar) into gate.sh flags, printed one argument per line on stdout
+# (none when Pod default / empty). Diagnostics go to stderr.
+# Also provides `--pack-strassen <src_dir_or_archive> <out_tar>` for deterministic regular-file Strassen sidecar bundles.
 #
 #   cozy:     released | '' (pod default)
 #             v* | <semver> (GitHub release tag: downloads cozy-x86_64-unknown-linux-gnu.tar.gz -> exact cozy binary for verify.sh/cozy-promote.yaml)
 #             rc-* (rolling RC prerelease: newest cozy-*-linux-x86_64 from SHA256SUMS, digest checked)
 #             dev-build:<run id> | rc-dev:<run id> | <run id> (workflow artifact cozy-linux-x86_64, digest checked)
 #             artifact:[<run id>/]<name> | https://...#sha256=<hex> | <local file>
-#   strassen: '' (pod default)
+#   strassen: '' (pod default; standalone cozy-runtime is retired in cl-1359 and ships embedded inside `cozy`)
 #             strassen-v* | strassen-rc-* (signed release tag passed straight to `cozy machine update --strassen`)
-#             strassen-rc-dev (moving prerelease: downloads manifest binaries, verifies sha256s, packs deterministic .tar.gz)
+#             strassen-rc-dev (moving prerelease: downloads sidecar manifest binaries, verifies sha256s, packs deterministic .tar.gz)
 #             strassen-rc-dev:<run id> | <run id> (downloads strassen-rc-dev-* workflow artifacts, packs deterministic .tar.gz)
 #             artifact:[<run id>/]<name> | https://...#sha256=<hex> | <local file|dir>
 set -euo pipefail
@@ -27,7 +28,9 @@ pack_strassen_source() {
 import gzip, io, os, posixpath, sys, tarfile, zipfile
 
 src, out_tar = sys.argv[1], sys.argv[2]
-allowed = {'cozy-runtime', 'cozy-llama', 'cozy-llm', 'libvarena.so', 'strassen_kernels_apple.metallib'}
+# Standalone `cozy-runtime` is retired (cl-1359): the Strassen runtime ships embedded inside `cozy`, and
+# both CLI and Engine refuse standalone `cozy-runtime` with `standalone_runtime_retired`.
+allowed = {'cozy-llama', 'cozy-llm', 'libvarena.so', 'strassen_kernels_apple.metallib'}
 
 
 def is_rejected(name: str) -> bool:
@@ -101,7 +104,7 @@ else:
     sys.exit(f'{src} does not exist')
 
 if not blobs:
-    sys.exit(f'no allowed Strassen binaries (cozy-runtime, cozy-llama, cozy-llm, libvarena.so) found in {src}')
+    sys.exit(f'no allowed Strassen sidecar binaries (cozy-llama, cozy-llm, libvarena.so, strassen_kernels_apple.metallib) found in {src}')
 
 with open(out_tar, 'wb') as raw:
     with gzip.GzipFile(filename='', fileobj=raw, mode='wb', mtime=0) as gz:
@@ -232,7 +235,7 @@ else
   exit 2
 fi
 
-# --- Resolve strassen (cozy-runtime / libvarena.so / cozy-llama bundle) ---
+# --- Resolve strassen (optional sidecar bundle: cozy-llama / libvarena.so) ---
 if [ -z "$STRASSEN_INPUT" ]; then
   :
 elif [[ $STRASSEN_INPUT == *://* ]]; then
@@ -247,6 +250,9 @@ elif [ "$STRASSEN_INPUT" = strassen-rc-dev ]; then
   commit=$(jq -r '.commit // "unknown"' "$manifest")
   while IFS=$'\t' read -r bname sha asset_url; do
     [ -n "$bname" ] || continue
+    case $bname in
+      cozy-runtime | cozy-runtime.exe) continue ;;
+    esac
     asset_file=$(basename "${asset_url%%\?*}")
     gh release download strassen-rc-dev -R "$REPO" -p "$asset_file" -D wheels-strassen-raw --clobber >&2
     got=$(sha256sum "wheels-strassen-raw/$asset_file" | cut -d' ' -f1)

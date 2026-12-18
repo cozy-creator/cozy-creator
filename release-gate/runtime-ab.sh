@@ -28,6 +28,7 @@ ab_on() {
   local want=0 show backend sha lim i line before_ms
   [ -n "$(pod_derived "$CLI" "$M" reset)" ] || { log "runtime-ab: no derived-state reset on $M (an --ssh rental)"; return 1; }
   [ "$3" = off ] || want=$(($3 << 30))
+  if [ -e "$1" ] && declare -F ensure_local_dev >/dev/null 2>&1; then ensure_local_dev; fi
   before_ms=$("$CLI" --json machine show "$M" 2> /dev/null | jq -r '.status.started_at_ms // 0')
   "$CLI" --json machine update "$M" --engine "$1" --gpu-memory-limit "$([ "$3" = off ] && echo off || echo "${3}GiB")" -y \
     > ab-update.json 2> ab-update.log || { log "runtime-ab: update to $1 at $3: $(tail -c 300 ab-update.log | tr '\n' ' ')"; return 1; }

@@ -3,7 +3,7 @@ name: release-gate
 # held against the SKU's last PASS (release-gate/gate.sh, analyze.py, quality.py, perf_judge.py). Release testing is manual:
 # the release agent dispatches it on unified Rust cozy + strassen candidates, and its passing run id is what cozy-promote.yaml
 # and release-gate/verify.sh require. No workflow calls it automatically except optional workflow_dispatch smoke in rc-nightly.yaml.
-#   gh workflow run release-gate.yml -R cozy-creator/cozy-creator -f hub=prod -f suites=quality,escaped -f cozy=rc-0.29.0 -f strassen=strassen-rc-dev
+#   gh workflow run release-gate.yml -R cozy-creator/cozy-creator -f hub=prod -f suites=quality,escaped -f cozy=rc-0.29.0
 # Every dispatch names its Hub (`hub`): `prod`, where real pods rent (Paul, 11-11: two Hubs, production and the laptop's), signed in
 # with the CI device key (environment release-gate, which only master, rc/*, strassen-v* and release/* may use), or `isolated`,
 # a verified test Hub (vars.COZY_TEST_HUB_URL). Synthetic publication always runs on its own disposable Hub (hub-fixture).
@@ -441,12 +441,21 @@ jobs:
       - name: Prepare local service session
         env:
           KEY: ${{ inputs.hub == 'prod' && secrets.COZY_CI_DEVICE_KEY || '' }}
+          COZY: ${{ inputs.cozy }}
+          STRASSEN: ${{ inputs.strassen }}
+          CELLS: ${{ inputs.cells }}
         run: |
           sudo loginctl enable-linger "$(id -un)"
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           until [ -S "$XDG_RUNTIME_DIR/bus" ]; do sleep 1; done
           echo "DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus" >> "$GITHUB_ENV"
+          # xs-248 / cl-1393: candidate gates stage local `--engine`/`--strassen` binaries/bundles via `machine update`,
+          # which requires top-level `dev = true` in the runner's cozy config.toml without weakening the end-user CLI guard.
+          if [ "$COZY" != released ] || [ -n "$STRASSEN" ] || [[ "$CELLS" == *-ab.sh ]]; then
+            . creator/release-gate/machines.sh
+            ensure_local_dev
+          fi
           [ "$HUB" = prod ] || exit 0
           # Production: the CI account, by its device key (release-gate/README.md, CI sign-in).
           export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus

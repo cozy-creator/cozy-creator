@@ -3,7 +3,7 @@
 AB_BASE_SPEC=${AB_BASE:-}
 AB_BASE_SHA=${AB_BASE_SHA:-}
 AB_CAND_SPEC=${SSF:-}
-AB_CAND_SHA=${WANT_SS_SHA:-${es:-}}
+AB_CAND_SHA=${WANT_SS_SHA:-${ss_reported:-}}
 if [ -z "$AB_CAND_SPEC" ] || [ -z "$AB_BASE_SPEC" ]; then
   expect tensorfs-ab FAIL "needs --strassen candidate (\$SSF) and AB_BASE=<base strassen tag|bundle>"
   return 0
@@ -18,26 +18,27 @@ fi
 ONLY=
 AB_PASS=0
 ab_on() {
-  local want=0 show backend sha lim i line before_ms
+  local want=0 show backend ss_sha lim i line before_ms
   [ -n "$(pod_derived "$CLI" "$M" reset)" ] || { log "tensorfs-ab: no derived-state reset on $M (an --ssh rental)"; return 1; }
   [ "$3" = off ] || want=$(($3 << 30))
+  if [ -e "$1" ] && declare -F ensure_local_dev >/dev/null 2>&1; then ensure_local_dev; fi
   before_ms=$("$CLI" --json machine show "$M" 2> /dev/null | jq -r '.status.started_at_ms // 0')
   "$CLI" --json machine update "$M" --strassen "$1" --gpu-memory-limit "$([ "$3" = off ] && echo off || echo "${3}GiB")" -y \
     > ab-update.json 2> ab-update.log || { log "tensorfs-ab: update to $1 at $3: $(tail -c 300 ab-update.log | tr '\n' ' ')"; return 1; }
+  ss_sha=$(jq -sr '[.[] | select((.strassen_sha256? // "") != "") | .strassen_sha256] | last // ""' ab-update.json 2>/dev/null || true)
   for i in $(seq 36); do
     show=$("$CLI" --json machine show "$M" 2> /dev/null)
     backend=$(jq -r '.status.executor_backend // ""' <<< "$show")
-    sha=$(jq -r '.status.executor_sha256 // ""' <<< "$show")
     started=$(jq -r '.status.started_at_ms // 0' <<< "$show")
     lim=$(jq -r '[.status.gpus[]? | .memory_limit_bytes // 0 | tostring] | unique | join(",")' <<< "$show")
-    if [ "$backend" = strassen ] && [ "$lim" = "$want" ] && [ "$started" -gt "${before_ms:-0}" ] 2>/dev/null && { [ -z "$2" ] || [ "$sha" = "$2" ]; }; then
+    if [ "$backend" = strassen ] && [ "$lim" = "$want" ] && [ "$started" -gt "${before_ms:-0}" ] 2>/dev/null && { [ -z "$2" ] || [ "$ss_sha" = "$2" ]; }; then
       line=$(pod_derived "$CLI" "$M" settle); printf '%s\t%s\n' "$*" "$line" >> ab-derived.tsv
       pod_derived_zero "$line" && return 0
       log "tensorfs-ab: $* starts with derived state it did not make: ${line:-no census}"; return 1
     fi
     sleep 5
   done
-  log "tensorfs-ab: machine show says backend=${backend:-?} sha=${sha:-?} cap=${lim:-?} (expected strassen sha=${2:-any} cap=$want)"
+  log "tensorfs-ab: machine show says backend=${backend:-?} strassen_sha256=${ss_sha:-?} cap=${lim:-?} (expected strassen sha=${2:-any} cap=$want)"
   return 1
 }
 ab_model() {

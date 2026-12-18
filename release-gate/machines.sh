@@ -101,6 +101,17 @@ pod_dev() {
     grep -x 'dev = true'
 }
 
+# ensure_local_dev: idempotently enable top-level `dev = true` in this runner/host's cozy config.toml so
+# `cozy machine update --engine/--strassen <local path>` is admitted under xs-248 without weakening the CLI guard
+# for end users (cl-1393).
+ensure_local_dev() {
+  local cfg="${COZY_HOME:-$HOME/.cozy}/config.toml"
+  grep -qxE '[[:space:]]*dev[[:space:]]*=[[:space:]]*true[[:space:]]*' "$cfg" 2>/dev/null && return 0
+  mkdir -p "${cfg%/*}" &&
+    { echo 'dev = true'; [ ! -f "$cfg" ] || grep -vE '^[[:space:]]*dev[[:space:]]*=' "$cfg" || true; } > "$cfg.new" &&
+    mv "$cfg.new" "$cfg"
+}
+
 # tag_built <cozy|strassen> <version|tag>: a candidate asked by version/tag is verified signed by its publish workflow
 # (crates/platform/src/release.rs). Read here at $0: nothing printed when valid (or when no release exists on GitHub yet);
 # else why, and status 1. Retired Python tags (cozy_runtime, tensorfs) are explicitly refused.

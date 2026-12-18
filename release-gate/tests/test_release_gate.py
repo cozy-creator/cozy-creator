@@ -698,6 +698,13 @@ if args[0] == "release" and args[1] == "view":
         if "-q" in args:
             print("gate-rtx-4090.json\\nref-rtx-4090.png\\nref-rtx-4090.jpg")
         sys.exit(0)
+    tag = args[2]
+    if tag.startswith("strassen-"):
+        if "-q" in args:
+            print("STRASSEN-SHA256SUMS\\nstrassen-runtime-x86_64-unknown-linux-gnu.tar.gz")
+        else:
+            print(json.dumps({{"assets": [{{"name": "STRASSEN-SHA256SUMS"}}]}}))
+        sys.exit(0)
     if "-q" in args:
         print("sha256.sum\\ncozy-x86_64-unknown-linux-gnu.tar.gz")
     else:
@@ -762,6 +769,26 @@ sys.exit(1)
             res = subprocess.run([str(RG / 'verify.sh'), '--tag', 'v0.29.0', '1001'], env=env, capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(json.loads(res.stdout)['cozy_sha256'], cozy_sha)
+
+            # 6b. Sidecar-only strassen-v* archive (without retired cozy-runtime binary) verifies against archive sha256 (cl-1393).
+            ss_tar = fixtures / 'strassen-runtime-x86_64-unknown-linux-gnu.tar.gz'
+            with tarfile.open(ss_tar, 'w:gz') as tf:
+                llama_bytes = b'#!/bin/sh\necho cozy-llama 0.29.0\n'
+                ti = tarfile.TarInfo('strassen-runtime-x86_64-unknown-linux-gnu/cozy-llama')
+                ti.size = len(llama_bytes)
+                ti.mode = 0o755
+                tf.addfile(ti, io.BytesIO(llama_bytes))
+            ss_tar_sha = hashlib.sha256(ss_tar.read_bytes()).hexdigest()
+            ss_sums_text = f'{ss_tar_sha}  strassen-runtime-x86_64-unknown-linux-gnu.tar.gz\n'
+            (fixtures / 'STRASSEN-SHA256SUMS').write_text(ss_sums_text)
+            cand_ss = dict(cand, strassen='strassen-v0.29.15', strassen_sha256=ss_tar_sha)
+            for sku in ('rtx-4090', 'rtx-5090'):
+                (fixtures / f'gate-{sku}-quality' / 'candidate.json').write_text(json.dumps(cand_ss, sort_keys=True))
+            res_ss = subprocess.run([str(RG / 'verify.sh'), '--tag', 'v0.29.0', '1001'], env=env, capture_output=True, text=True)
+            self.assertEqual(res_ss.returncode, 0, res_ss.stderr)
+            self.assertEqual(json.loads(res_ss.stdout)['strassen_sha256'], ss_tar_sha)
+            for sku in ('rtx-4090', 'rtx-5090'):
+                (fixtures / f'gate-{sku}-quality' / 'candidate.json').write_text(json.dumps(cand, sort_keys=True))
 
             # 7. publish.sh with failing upload MUST fail non-zero and NEVER call delete-asset.
             pub_out = t / 'pub-gate'
@@ -890,7 +917,8 @@ exit 1
             with gzip.open(packed, 'rb') as gz, tarfile.open(fileobj=gz, mode='r:') as tf:
                 members = tf.getmembers()
                 names = {m.name for m in members}
-                self.assertEqual(names, {'cozy-runtime', 'cozy-llama', 'cozy-llm', 'libvarena.so'})
+                # Standalone cozy-runtime is retired (cl-1359 / cl-1393) and must be excluded from --strassen bundles.
+                self.assertEqual(names, {'cozy-llama', 'cozy-llm', 'libvarena.so'})
                 self.assertTrue(all(m.isreg() and not m.issym() for m in members))
 
             # 2. Invalid cozy candidate fails loudly (exit 2).
@@ -1025,7 +1053,7 @@ ab_arm base 6 sdxl ab-sdxl-6 -released
 
             fake_strassen_dir = t / 'strassen'
             fake_strassen_dir.mkdir()
-            (fake_strassen_dir / 'cozy-runtime').write_text('#!/bin/sh\nexit 0\n')
+            (fake_strassen_dir / 'cozy-llama').write_text('#!/bin/sh\nexit 0\n')
 
             res = subprocess.run([str(RG / 'wheels.sh'), str(fake_bin), 'strassen-v0.29.15'], capture_output=True, text=True, check=False)
             self.assertEqual(res.returncode, 0, res.stderr)
@@ -1068,11 +1096,37 @@ ab_arm base 6 sdxl ab-sdxl-6 -released
         nightly_txt = (ROOT / '.github' / 'workflows' / 'rc-nightly.yaml').read_text()
         self.assertNotIn('cozy-creator/cozy-runtime', nightly_txt)
         self.assertNotIn('cozy-creator/packages', nightly_txt)
+        self.assertNotIn('strassen=strassen-rc-dev', nightly_txt)
+        self.assertNotIn('cli imports cpu', nightly_txt)
         nightly_wf = cast(dict[object, object], yaml.safe_load(nightly_txt))
         self.assertIn('jobs', nightly_wf)
         nightly_on = cast(dict[str, object], nightly_wf[True] if True in nightly_wf else nightly_wf['on'])
         nightly_inputs = cast(dict[str, dict[str, object]], cast(dict[str, object], nightly_on['workflow_dispatch'])['inputs'])
         self.assertEqual(nightly_inputs['gpu_suites']['default'], 'quality')
+
+        # cl-1393: escaped.tsv no longer requires retired Python Transformers graphs-dynamic-cache.
+        self.assertNotIn('graphs-dynamic-cache', (RG / 'escaped.tsv').read_text())
+
+        # cl-1393: ensure_local_dev idempotently puts top-level `dev = true` at the top of config.toml without duplicates.
+        with tempfile.TemporaryDirectory() as dev_tmp:
+            dev_home = Path(dev_tmp) / 'cozy-home'
+            dev_home.mkdir()
+            cfg = dev_home / 'config.toml'
+            cfg.write_text('dev = false\n[calcifer]\nport = 8181\n')
+            dev_env = dict(os.environ, COZY_HOME=str(dev_home))
+            for _ in range(2):
+                dev_res = subprocess.run(
+                    ['bash', '-c', f'source "{RG / "machines.sh"}" && ensure_local_dev'],
+                    env=dev_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(dev_res.returncode, 0, dev_res.stderr)
+            lines = cfg.read_text().splitlines()
+            self.assertEqual(lines[0], 'dev = true')
+            self.assertEqual(sum(1 for ln in lines if ln.strip().startswith('dev')), 1)
+            self.assertIn('[calcifer]', lines)
 
         promote_txt = (ROOT / '.github' / 'workflows' / 'cozy-promote.yaml').read_text()
         self.assertIn('release-gate/verify.sh --release --tag "$TAG"', promote_txt)

@@ -127,10 +127,13 @@ elif [ -n "$TDF" ]; then
   BIN=$TDF
   why=$(tag_built cozy "$TDF") || { log "$why"; exit 1; }
 fi
-WANT_SS_SHA= SS_NAME=
+WANT_COZY_SHA= WANT_SS_SHA= SS_NAME=
+if [ -n "$TDF" ] && [ -f "$TDF" ]; then
+  WANT_COZY_SHA=$(sha256sum "$TDF" | cut -d' ' -f1)
+fi
 if [ -n "$SSF" ]; then
   if [ -d "$SSF" ]; then
-    # Pack directory deterministically via wheels.sh into candidate/strassen-bundle.tar.gz so digest matches executor_sha256.
+    # Pack directory deterministically via wheels.sh into candidate/strassen-bundle.tar.gz so digest matches update.json's strassen_sha256.
     bundle="$OUT/candidate/strassen-bundle.tar.gz"
     "$HERE/wheels.sh" --pack-strassen "$SSF" "$bundle" || { log "cannot pack Strassen directory $SSF"; exit 1; }
     SSF=$bundle
@@ -184,6 +187,17 @@ IFS=$'\t' read -r NAME CHAR MOTION OBJECT SCENE <<< "${ROWS[$((I % ${#ROWS[@]}))
 [ -z "$SCENARIO" ] || [ "$NAME" = "$SCENARIO" ] || { echo "no scenario $SCENARIO in scenarios.tsv" >&2; exit 2; }
 R=${SEEDS:-$(( $(date +%s%N) / 1000 % 4000000000 ))}
 M= RID= RP= KEEP= AQ= WARMER=
+DEV_CFG_RESTORE= DEV_CFG_BACKUP=
+restore_local_dev_if_set() {
+  [ -n "$DEV_CFG_RESTORE" ] || return 0
+  local cfg="${COZY_HOME:-$HOME/.cozy}/config.toml"
+  if [ -n "$DEV_CFG_BACKUP" ] && [ -f "$DEV_CFG_BACKUP" ]; then
+    cp "$DEV_CFG_BACKUP" "$cfg"
+  else
+    rm -f "$cfg"
+  fi
+  DEV_CFG_RESTORE=
+}
 # The machine's own logs as they stand. A pod that's gone can't answer, so what was last saved stays.
 save_machine_logs() {
   local log
@@ -204,11 +218,12 @@ end_it() {
     # Every run this gate's Calcifer made, by id (its health log names none); its jobs (updates, downloads) are its machine's (cl-1028).
     "$CLI" --json run ls --all --limit 0 >runs.json 2>/dev/null || rm -f runs.json
   fi
-  [ -z "$ON" ] || { M=; return; }
-  [ -n "$RID" ] || return
+  [ -z "$ON" ] || { M=; restore_local_dev_if_set; return; }
+  [ -n "$RID" ] || { restore_local_dev_if_set; return; }
   # `machine end` returns once the Hub affirms the pod gone.
-  "$CLI" machine end "$RID" -y >end.log 2>&1 && ! listed "$RID" "$CLI" && { log "ended $RID${M:+ ($M)}, gone"; M= RID=; return; }
+  "$CLI" machine end "$RID" -y >end.log 2>&1 && ! listed "$RID" "$CLI" && { log "ended $RID${M:+ ($M)}, gone"; M= RID=; restore_local_dev_if_set; return; }
   log "WARNING $RID${M:+ ($M)} still listed: $(tail -c 300 end.log)"
+  restore_local_dev_if_set
 }
 # again: a host found too slow (`hold`, `host-slow`) whose rental is gone: its files go to slow-<machine>/ and the gate starts
 # over on another host, at most HOSTS, as an order under the market is ordered again. Under --on the verdict stands.
@@ -660,6 +675,20 @@ notinstalled() {
   exit 1
 }
 # cozy's `machine update` fails (update_unapplied) unless the machine then runs what it was sent.
+# xs-248 / cl-1393: local `--engine`/`--strassen` candidate paths require top-level `dev = true` in the caller's
+# config.toml; enable it cleanly for the gate run (and restore on exit if this host wasn't already configured with it).
+if { [ -n "$TDF" ] && [ -f "$TDF" ]; } || { [ -n "$SSF" ] && [ -f "$SSF" ]; } || [[ " ${EXTRA[*]:-} " == *-ab.sh* ]]; then
+  _cfg="${COZY_HOME:-$HOME/.cozy}/config.toml"
+  if ! grep -qxE '[[:space:]]*dev[[:space:]]*=[[:space:]]*true[[:space:]]*' "$_cfg" 2>/dev/null; then
+    if [ -f "$_cfg" ]; then
+      DEV_CFG_BACKUP="$OUT/config.toml.before-gate"
+      cp "$_cfg" "$DEV_CFG_BACKUP"
+    fi
+    ensure_local_dev || notinstalled "could not enable dev = true in $_cfg for local candidate update"
+    DEV_CFG_RESTORE=1
+  fi
+fi
+ss_reported=
 if [ ${#CAND[@]} -gt 0 ]; then
   # file_not_held: another gate's update of the same file was still landing it (cl-864); the CLI sends it again.
   for try in 1 2 3; do
@@ -667,22 +696,29 @@ if [ ${#CAND[@]} -gt 0 ]; then
     [ "$code" != 0 ] && grep -q '"file_not_held"' update.json && [ "$try" -lt 3 ] || break
     log "candidate on $M: file_not_held, sending again in 30 s"; sleep 30
   done
-  log "candidate on $M: exit $code $(jq -c '{machine, engine, executor, executor_sha256}' update.json 2>/dev/null)"
+  log "candidate on $M: exit $code $(jq -sc '[.[] | select(.machine?)] | last | {machine, engine, executor, executor_sha256, strassen_sha256}' update.json 2>/dev/null)"
   [ "$code" = 0 ] || notinstalled "cozy machine update exit $code: $(jq -r 'select(.error) | "\(.error.code): \(.error.message)"' update.json 2>/dev/null) $(tail -c 300 update.log | tr '\n' ' ')"
+  ss_reported=$(jq -sr '[.[] | select((.strassen_sha256? // "") != "") | .strassen_sha256] | last // empty' update.json 2>/dev/null || true)
 fi
 "$CLI" machine show "$M" > machine.txt 2>&1
 reported
 [ -n "$v" ] || notinstalled "$M reports no cozy version"
+if [ -n "$WANT_COZY_SHA" ] && [ -n "$es" ] && [ "$es" != "$WANT_COZY_SHA" ]; then
+  notinstalled "$M reports executor_sha256='$es', expected cozy sha256 '$WANT_COZY_SHA'"
+fi
 if [ -n "$SSF" ]; then
   [ "$eb" = strassen ] || notinstalled "$M reports executor_backend='${eb:-none}', expected strassen"
-  [ -z "$WANT_SS_SHA" ] || [ "$es" = "$WANT_SS_SHA" ] || notinstalled "$M reports executor_sha256='${es:-none}', expected '$WANT_SS_SHA'"
+  [ -z "$WANT_SS_SHA" ] || [ "$ss_reported" = "$WANT_SS_SHA" ] || notinstalled "$M reports strassen_sha256='${ss_reported:-none}', expected '$WANT_SS_SHA'"
 fi
-expect candidate-installed PASS "$M runs cozy $v${cm:+ ($cm)}, executor ${eb:-strassen}${es:+ (${es:0:12})}"
+expect candidate-installed PASS "$M runs cozy $v${cm:+ ($cm)}, executor ${eb:-strassen}${es:+ (${es:0:12})}${ss_reported:+, sidecars ${ss_reported:0:12}}"
 # The set the verdict is for (verify.sh, cozy-promote.yaml): each candidate's version/tag and digest.
 LABEL=cozy$v${eb:+-$eb}${es:+-${es:0:8}}${MODELS:+-models$(cksum <<< "$MODELS" | cut -d' ' -f1)}
 echo "$LABEL" > label; log "gate $LABEL"
 digest() { [ ! -f "$1" ] || sha256sum "$1" | cut -d' ' -f1; }  # a release by tag/number has no file here
-SS_SHA=${WANT_SS_SHA:-${es:-}}
+SS_SHA=
+if [ -n "$SSF" ]; then
+  SS_SHA=${WANT_SS_SHA:-${ss_reported:-}}
+fi
 jq -n --arg label "$LABEL" --arg cozy "${TDF:+$v}" --arg cozy_sha256 "$(digest "$TDF")" --arg cozy_commit "${cm:-}" \
   --arg strassen "${SSF:+$SS_NAME}" --arg strassen_sha256 "$SS_SHA" --arg executor_backend "${eb:-}" --arg executor_sha256 "${es:-}" \
   --arg models "${MODELS//,/ }" \
