@@ -1,4 +1,4 @@
-import { keepPreviousData, queryOptions } from "@tanstack/react-query"
+import { keepPreviousData, queryOptions, replaceEqualDeep } from "@tanstack/react-query"
 import type { Asset, Run, RunList, CalciferStatus } from "./calcifer"
 import type { Project } from "../types"
 import type { Client, RunFilter } from "./client"
@@ -6,12 +6,15 @@ import type { EventStream } from "./events"
 import { nextProjectOrder } from "./projectOrder"
 import { rememberProjectView } from "../app/view"
 
+function isProject(value: unknown): value is Project {
+  return typeof value === "object" && value !== null && Array.isArray((value as Project).assets)
+}
+
 /** Keyed by name, so an asset that didn't change keeps its identity whatever moved around it. */
 function keepAssets(old: unknown, next: unknown): unknown {
-  const before = old as Project | undefined
-  const after = next as Project
-  if (!before) return after
-  return { ...after, assets: kept(before.assets, after.assets), entities: kept(before.entities ?? [], after.entities ?? []) }
+  if (!isProject(next)) return replaceEqualDeep(old, next)
+  if (!isProject(old)) return next
+  return { ...next, assets: kept(old.assets, next.assets), entities: kept(old.entities ?? [], next.entities ?? []) }
 }
 
 function kept<T extends { name: string }>(before: T[], after: T[]): T[] {

@@ -5,7 +5,8 @@ import { ApiError, type Client } from "../api/client"
 import type { ProjectAddress } from "../api/calcifer"
 import { noHash } from "../canvas/text"
 import { useConnection } from "./Connection"
-import { privateProject } from "./view"
+import { privateProject, protectProjectView } from "./view"
+import { vaultKey } from "../panels/ProjectVault"
 
 const CurrentProject = createContext<ProjectAddress | null>(null)
 const ProjectReadable = createContext<boolean>(true)
@@ -16,10 +17,18 @@ export function useProjectReadable(): boolean {
   return useContext(ProjectReadable)
 }
 const referenceKey = (reference: string) => ["project-reference", reference]
-const referenceQuery = (client: Client, reference: string) => ({
+const referenceQuery = (queries: QueryClient, client: Client, reference: string) => ({
   queryKey: referenceKey(reference),
   // The first content read retains any one-time upgrade warnings.
-  queryFn: () => client.projectAddress(reference),
+  queryFn: async () => {
+    const address = await client.projectAddress(reference)
+    // Plain project address already carries vault status so Shell skips a serial `/vault` read (cl-1399 WL-5).
+    if (address.vault && !address.vault.encrypted && address.vault.state === "plain" && !privateProject(address.id)) {
+      protectProjectView(address.id, false)
+      queries.setQueryData(vaultKey(address.id), address.vault)
+    }
+    return address
+  },
   staleTime: Infinity,
 })
 
@@ -52,7 +61,8 @@ export function useTo() {
 export function useProjectHref(id: string | null | undefined, rest = ""): string | null {
   const current = useContext(CurrentProject)
   const { client } = useConnection()
-  const { data } = useQuery({ ...referenceQuery(client, id ?? ""), enabled: Boolean(id && id !== current?.id) })
+  const queries = useQueryClient()
+  const { data } = useQuery({ ...referenceQuery(queries, client, id ?? ""), enabled: Boolean(id && id !== current?.id) })
   const project = id === current?.id ? current : data
   return project ? projectPath(project, rest) : null
 }
@@ -67,7 +77,7 @@ export function ProjectRoute({ children }: { children: ReactNode }) {
   const queries = useQueryClient()
   const location = useLocation()
   const navigate = useNavigate()
-  const { data, error, refetch } = useQuery({ ...referenceQuery(client, reference), enabled: Boolean(reference) })
+  const { data, error, refetch } = useQuery({ ...referenceQuery(queries, client, reference), enabled: Boolean(reference) })
   // A read that failed is asked again once Calcifer is back, never left standing until a reload.
   useEffect(() => (error ? stream.subscribe((event) => { if (event.type === "hello") void refetch() }) : undefined), [error, stream, refetch])
   // `/p/` takes a project's code alone: its id or its name there is no address (cl-1171).

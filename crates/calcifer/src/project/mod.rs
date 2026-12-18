@@ -1936,10 +1936,14 @@ async fn list(State(api): State<Arc<Api>>, Query(page): Query<Page>) -> Result<J
 async fn address(State(api): State<Arc<Api>>, Path(reference): Path<String>) -> Result<Json<api::calcifer::project::Address>, Refusal> {
     if api::target::written_as_path(reference.trim()) {
         let project = api.projects.get(&api, &reference)?;
-        return Ok(Json(api::calcifer::project::Address { id: project.id.clone(), code: project.code.clone(), key: project.key(), gone: None }));
+        let _turn = vault::read_gate(&project.root).await;
+        let vault = Some(vault::status_of(&project.root));
+        return Ok(Json(api::calcifer::project::Address { id: project.id.clone(), code: project.code.clone(), key: project.key(), gone: None, vault }));
     }
     let entry = known(&api, &reference).map_err(Refusal)?;
-    Ok(Json(api::calcifer::project::Address { id: entry.id, code: entry.code, key: readable_key(&entry.path, entry.key), gone: None }))
+    let _turn = vault::read_gate(&entry.path).await;
+    let vault = Some(vault::status_of(&entry.path));
+    Ok(Json(api::calcifer::project::Address { id: entry.id, code: entry.code, key: readable_key(&entry.path, entry.key), gone: None, vault }))
 }
 
 /// A project's key (its `KEY-N`) from the index, said only while the project can be read: a locking one's is its project.db's, as a
@@ -3987,7 +3991,11 @@ async fn file(
         return Err(Refusal(Error::new(Kind::Usage, "file_name", said)));
     };
     let mut response = send(&path, &format!("\"{hex}\""), &headers, asked.pieces)?;
-    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(crate::files::IMMUTABLE));
+    let private = vault::encrypted(&project.root);
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if private { "private, no-store" } else { crate::files::IMMUTABLE }),
+    );
     if let Some(name) = asked.download {
         crate::files::save_as(&mut response, &name, ext);
     }

@@ -1,4 +1,4 @@
-import { AnimatePresence, motion } from "framer-motion"
+import { AnimatePresence, m } from "framer-motion"
 import { useEffect, useRef } from "react"
 import { Icon } from "../ui/Icon"
 import { POPOVER_TRANSITION } from "../ui/motion"
@@ -80,7 +80,7 @@ export function SlowNotice({ name, view }: { name: string; view: NodeRecord }) {
   return (
     <AnimatePresence>
       {open && faster && (
-        <motion.div
+        <m.div
           key="slow-notice"
           ref={own}
           className="status slow-notice canvas-control"
@@ -95,7 +95,7 @@ export function SlowNotice({ name, view }: { name: string; view: NodeRecord }) {
           <p>{faster.rent.line}</p>
           <RenderOnNew name={name} sku={faster.rent.sku} onDone={close} />
           <CloseInPlace onClose={close} />
-        </motion.div>
+        </m.div>
       )}
     </AnimatePresence>
   )

@@ -1,11 +1,12 @@
 import { useQuery } from "@tanstack/react-query"
-import { AnimatePresence, motion, useIsPresent } from "framer-motion"
+import { AnimatePresence, m, useIsPresent } from "framer-motion"
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { flushSync } from "react-dom"
 import { Link, useLocation } from "react-router-dom"
 import { machinesQuery, projectQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import type { Machine, Operation } from "../../api/calcifer"
+import type { Project } from "../../types"
 import { Icon } from "../../ui/Icon"
 import { POPOVER_TRANSITION } from "../../ui/motion"
 import { say } from "../../ui/notes"
@@ -304,7 +305,7 @@ function Activity({
     </Link>
   )
   return (
-    <motion.div
+    <m.div
       className="activity"
       data-exiting={isPresent ? undefined : ""}
       ref={held}
@@ -358,9 +359,14 @@ function Activity({
       <footer>
         {readable ? <Checks machine={machine}>{details}</Checks> : <div className="checks">{locked && <span className="said">This project is locked. Unlock it to render here.</span>}{details}</div>}
       </footer>
-    </motion.div>
+    </m.div>
   )
 }
+
+const selectMachineTabsProject = (state: Project) => ({
+  machines: state.machines ?? [],
+  making: state.assets.flatMap((asset) => (asset.making ?? []).map((number) => [number, asset.name] as const)),
+})
 
 /** Each machine, top right, `local` first: what it's doing at a glance, and a click shows each thing with how far it is, and Render here,
  *  which makes it one of the open project's preferred machines, green (Paul 11-12). Kept by the stream. As many as fit the strip's width,
@@ -371,7 +377,11 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
   const { client, stream } = useConnection()
   const location = useLocation()
   const { data, isPending } = useQuery(machinesQuery(client))
-  const { data: read } = useQuery({ ...projectQuery(client, stream, projectId ?? ""), enabled: Boolean(projectId) && readable })
+  const { data: read } = useQuery({
+    ...projectQuery(client, stream, projectId ?? ""),
+    enabled: Boolean(projectId) && readable,
+    select: selectMachineTabsProject,
+  })
   const project = readable ? read : undefined
   const doing = (machine: Machine) => doingOf(machine, projectId, !readable)
   const speculative = (machine: Machine) => speculativeOf(machine, projectId, !readable)
@@ -434,7 +444,7 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
     }
   }, [])
 
-  const boxes = new Map((project?.assets ?? []).flatMap((asset) => (asset.making ?? []).map((number) => [number, asset.name] as const)))
+  const boxes = new Map(project?.making ?? [])
   const shown = open && tabs.find((machine) => machine.name === open.name)
 
   // Drop optimistic cancel keys once SSE confirms (`cancel_requested` or settled/gone), never while a cancel request is still in flight.

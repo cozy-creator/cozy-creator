@@ -4,7 +4,7 @@ import "./ui/app.css"
 import "./ui/paper.css"
 import "./ui/theme"
 import { QueryClientProvider } from "@tanstack/react-query"
-import { MotionConfig } from "framer-motion"
+import { domAnimation, LazyMotion, MotionConfig } from "framer-motion"
 import { StrictMode, useEffect, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { RouterProvider } from "react-router-dom"
@@ -23,6 +23,8 @@ function connectOnce(): Promise<Boot> {
 
 /** Asks Calcifer who it is. Runs once, outside React. */
 const booted: Promise<Boot> = connectOnce()
+/** Warm Pixi and WebGL in parallel once `/v1/status` is already in flight (cl-1399 WL-1, WL-9). */
+void import("./canvas/board/Stage")
 
 /** Calcifer won't answer this page: it isn't Calcifer's own, or not its user's. One state, drawn where the page was, and nothing of a
  *  project in it (cl-980). */
@@ -82,8 +84,10 @@ function App() {
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <MotionConfig reducedMotion="user">
-      <App />
-    </MotionConfig>
+    <LazyMotion features={domAnimation} strict>
+      <MotionConfig reducedMotion="user">
+        <App />
+      </MotionConfig>
+    </LazyMotion>
   </StrictMode>,
 )

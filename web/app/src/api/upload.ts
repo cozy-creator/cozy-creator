@@ -1,4 +1,3 @@
-import { createSHA256 } from "hash-wasm"
 import { uploadRanges, type ByteSource } from "../../../../sdk/ts/src/upload"
 import type { Client } from "./client"
 import type { Outbox } from "./outbox"
@@ -20,6 +19,7 @@ function yieldToPage(): Promise<void> {
 }
 
 export async function hashFile(file: File, signal: AbortSignal, onDone: (done: number) => void): Promise<string> {
+  const { createSHA256 } = await import("hash-wasm")
   const digest = await createSHA256()
   for (let at = 0; at < file.size; at += READ_BYTES) {
     signal.throwIfAborted()

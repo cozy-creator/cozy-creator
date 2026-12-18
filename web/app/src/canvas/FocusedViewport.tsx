@@ -1,4 +1,4 @@
-import { AnimatePresence, motion } from "framer-motion"
+import { AnimatePresence, m } from "framer-motion"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { useCanvasStore, useElement } from "./context"
 import { FocusedCard } from "./Card"
@@ -169,7 +169,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
       {view.asset?.rendering == null && !view.asset?.timeline && (onItsWay || arriving !== undefined ? <RunFace view={view} name={name} number={onItsWay ? makingRun(view) : arriving} full above /> : spoke?.name === name && view.asset?.prefixes?.some((held) => held.run === spoke.run && !held.failure) && <RunDone view={view} number={spoke.run} />)}
       <AnimatePresence initial={false}>
         {view.ui.warned && warnings.length > 0 && (
-          <motion.div
+          <m.div
             key="focus-warnings"
             className="focus-warnings"
             initial={{ height: 0, opacity: 0 }}
@@ -183,7 +183,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
                 <p key={warning}>{noHash(warning)}</p>
               ))}
             </div>
-          </motion.div>
+          </m.div>
         )}
       </AnimatePresence>
       <div className="focus-body"><FocusedCard name={name} actionsSlot={actionsSlot} /></div>

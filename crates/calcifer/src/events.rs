@@ -648,13 +648,18 @@ impl Showing {
         SHOWN.lock().expect("shown lock").get(&self.0).map(|shows| shows.readers.iter().map(|reader| reader.id().to_owned()).collect()).unwrap_or_default()
     }
 
-    /// Whether this stream hears `run`: one of a project it shows, or one of no project's while it shows a machine's view. A project's
-    /// runs are its own, as its other events are (Paul: projects are firewalled).
-    fn hears(&self, run: &Run) -> bool {
-        match &run.project_id {
+    /// Whether this stream hears a run belonging to `project` (or of no project when `None`).
+    fn hears_project(&self, project: Option<&str>) -> bool {
+        match project {
             Some(project) => self.includes(project),
             None => self.machines(),
         }
+    }
+
+    /// Whether this stream hears `run`: one of a project it shows, or one of no project's while it shows a machine's view. A project's
+    /// runs are its own, as its other events are (Paul: projects are firewalled).
+    fn hears(&self, run: &Run) -> bool {
+        self.hears_project(run.project_id.as_deref())
     }
 }
 
@@ -869,6 +874,11 @@ impl Watch {
     }
 
     fn receive_live(&mut self, event: StreamEvent) {
+        if matches!(event, StreamEvent::BoardUpdated { .. } | StreamEvent::JobUpdated { .. })
+            && self.showing.as_ref().is_some_and(Showing::page)
+        {
+            return;
+        }
         if let StreamEvent::ProjectVault { id, state } = &event
             && matches!(state.as_str(), "locked" | "locking")
         {
@@ -1085,10 +1095,17 @@ impl Watch {
             // Out of the index by now, and let go by every stream: told to all (cl-1097).
             StreamEvent::ProjectGone { .. } => return true,
             StreamEvent::ProjectChanged { id, .. } | StreamEvent::Canvas { id, .. } | StreamEvent::History { id, .. } => Some(id),
-            StreamEvent::BoardUpdated { project, .. } | StreamEvent::JobUpdated { project, .. } | StreamEvent::AheadUpdated { project, .. } | StreamEvent::Thumb { project, .. } => Some(project),
+            // Page streams read the board from project head and `ahead.updated`, never `board.updated` or `job.updated` (cl-1399 WL-6).
+            StreamEvent::BoardUpdated { project, .. } | StreamEvent::JobUpdated { project, .. } => {
+                if self.showing.as_ref().is_some_and(Showing::page) {
+                    return false;
+                }
+                Some(project)
+            }
+            StreamEvent::AheadUpdated { project, .. } | StreamEvent::Thumb { project, .. } => Some(project),
             StreamEvent::RunUpdated { run } => {
                 return self.showing.as_ref().is_none_or(|showing| showing.hears(run))
-                    && self.api.calcifer.run_store(run.id.as_str()).and_then(|store| store.run(run.id.as_str())).ok().flatten().is_some_and(|row| project::vault::require_path(&row.out_dir).is_ok());
+                    && run.project_id.as_deref().is_none_or(|id| project::readable(&self.api, id));
             }
             _ => None,
         };
@@ -1167,13 +1184,24 @@ impl Watch {
     /// `id` as it is now; none when it is gone, or can't be read, which says `resync`.
     fn run(&mut self, id: &RunId) -> Option<StreamEvent> {
         let calcifer = &self.api.calcifer;
-        let run = match calcifer.run_store(id.as_str()).and_then(|store| store.run(id.as_str())) {
-            Ok(Some(row)) if project::vault::require_path(&row.out_dir).is_ok() => calcifer.record(&row),
-            Ok(Some(_)) => return None,
+        let row = match calcifer.run_store(id.as_str()).and_then(|store| store.run(id.as_str())) {
+            Ok(Some(row)) => row,
             Ok(None) => return None,
-            Err(e) => Err(crate::Error::Store(e)),
+            Err(e) => {
+                warn!(run = %id, "the events stream cannot read the run: {e}");
+                self.resync();
+                return None;
+            }
         };
-        match run {
+        // Check stream interest and vault readability on the row already read before loading the full run record (cl-1399 WL-6).
+        let project_id = crate::project_of(&row).map(|(id, _)| id);
+        if self.showing.as_ref().is_some_and(|showing| !showing.hears_project(project_id.as_deref())) {
+            return None;
+        }
+        if project::vault::require_path(&row.out_dir).is_err() {
+            return None;
+        }
+        match calcifer.record(&row) {
             Ok(run) if self.showing.as_ref().is_some_and(|showing| !showing.hears(&run)) => None,
             Ok(run) => Some(StreamEvent::RunUpdated { run: Box::new(run) }),
             Err(e) => {

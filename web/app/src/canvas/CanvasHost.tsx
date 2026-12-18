@@ -2,8 +2,7 @@ import { hashKey, type Query, useQuery, useQueryClient } from "@tanstack/react-q
 import { Board } from "./board/Board"
 import { countVisibleBounds, shouldRecoverViewport, type Viewport } from "./board/Camera"
 import { BoardProvider, useBoard, useCameraValue, useNodesValue } from "./board/context"
-import { Stage } from "./board/Stage"
-import { type ChangeEvent, type DragEvent, type MouseEvent as ReactMouseEvent, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
+import { type ChangeEvent, type DragEvent, lazy, memo, type MouseEvent as ReactMouseEvent, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
 import { createPortal } from "react-dom"
 import { useMatch, useNavigate, useSearchParams } from "react-router-dom"
 import { ApiError } from "../api/client"
@@ -14,6 +13,7 @@ import { Unopened, useGone, useTo } from "../app/project"
 import { useConnection } from "../app/Connection"
 import { loadSelection, loadToolsShut, loadViewport, saveSelection, saveToolsShut, saveViewport } from "../app/view"
 import type { Canvas, Opened, ProjectViewPatch } from "../api/calcifer"
+import type { Project } from "../types"
 import { type Ask, asked, giveUp } from "../app/making"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
@@ -22,10 +22,8 @@ import { CARD_WIDTH, CanvasStore, placingOf, type ElementNode } from "./CanvasSt
 import { CanvasStoreProvider, useCanvasStore, useElement } from "./context"
 import { carriedAt, LET_GO, type Load, type LetGo } from "./carry"
 import { boxAt, carriedOver, letGo } from "./checkpoints"
-import { CompareTakes } from "./CompareTakes"
 import { TEXT_TOOL } from "./controls"
 import { copyBoxes, copyOf, middleOf, ownCopy } from "./copy"
-import { FocusedViewport } from "./FocusedViewport"
 import { focusedAssetPath, isFocusedRenameShortcut } from "./focusedRename"
 import { HistoryControls } from "./HistoryControls"
 import type { Box } from "./graph"
@@ -36,6 +34,28 @@ import { aspectOf, bandOf, bodyBox, HEAD, madeHere, shownOf, viewedFailedVersion
 import { isControl, pressBeganOutside } from "../ui/press"
 import { ToolPanel } from "./ToolPanel"
 import { keys, stepZoom, ZOOMS, ZoomControl, type ZoomItem } from "./ZoomControl"
+
+const Stage = lazy(() => import("./board/Stage").then((m) => ({ default: m.Stage })))
+const FocusedViewport = lazy(() => import("./FocusedViewport").then((m) => ({ default: m.FocusedViewport })))
+const CompareTakes = lazy(() => import("./CompareTakes").then((m) => ({ default: m.CompareTakes })))
+
+let prefetchedOverlays = false
+/** Warm Focus and Compare chunks during idle time after the first canvas frame so first open doesn't wait (cl-1399 WL-1). */
+function prefetchOverlays() {
+  if (prefetchedOverlays) return
+  prefetchedOverlays = true
+  const load = () => {
+    void import("./FocusedViewport")
+    void import("./CompareTakes")
+  }
+  const idle = window.requestIdleCallback ?? ((run: () => void) => setTimeout(run, 1))
+  idle(load)
+}
+
+const selectProjectTools = (state: Project) =>
+  [...new Set(state.assets.map(({ tool }) => tool).filter((tool): tool is string => Boolean(tool) && !madeHere(tool!)))].sort()
+const selectCanvasMachines = (state: Project) => ({ machines: state.machines ?? [], assets: null as Project["assets"] | null })
+const selectCanvasCompare = (state: Project) => ({ machines: state.machines ?? [], assets: state.assets as Project["assets"] | null })
 
 /** The room left on the canvas by what floats over it: the tools at the left, the top bar, and the zoom control in the bottom corner. */
 const clearOf = () => ({
@@ -77,7 +97,11 @@ function ProjectSync({ id }: { id: string }) {
   const store = useCanvasStore()
   // Its folder gone, nothing of it is read again (cl-980).
   const gone = useGone(id)
-  const { data: state, error: stateError } = useQuery({ ...projectQuery(client, stream, id), enabled: !gone })
+  const { data: projectTools, error: stateError } = useQuery({
+    ...projectQuery(client, stream, id),
+    enabled: !gone,
+    select: selectProjectTools,
+  })
   const { error: canvasError } = useQuery({ ...canvasQuery(client, stream, id), enabled: !gone })
   const asked = useRef(new Set<string>())
   const queries = useQueryClient()
@@ -94,7 +118,7 @@ function ProjectSync({ id }: { id: string }) {
       if (!data || taken.get(query.queryHash) === data || (query.queryHash !== read && query.queryHash !== placed)) return
       taken.set(query.queryHash, data)
       try {
-        if (query.queryHash === read) store.applyState(data as NonNullable<typeof state>)
+        if (query.queryHash === read) store.applyState(data as Project)
         else { const { cards, began, seq } = data as Canvas & { began: number }; store.applyCanvas(cards, began, seq) }
       } catch (error) { reportError(error) }
     }
@@ -106,11 +130,11 @@ function ProjectSync({ id }: { id: string }) {
     // list once more, for all of them. Before the list has come that would be all of them, and a first read under way can't be asked again.
     // Text is there from the start, so the list has come when there's more.
     if (tools.size < 2) return
-    const lacking = [...new Set((state?.assets ?? []).map(({ tool }) => tool).filter((tool): tool is string => Boolean(tool) && !madeHere(tool!) && !tools.has(tool!)))].sort().join(" ")
+    const lacking = (projectTools ?? []).filter((tool) => !tools.has(tool)).join(" ")
     if (!lacking || asked.current.has(lacking)) return
     asked.current.add(lacking)
     void queries.invalidateQueries({ queryKey: ["tools"] })
-  }, [queries, state, tools])
+  }, [queries, projectTools, tools])
   // Gone (its folder deleted, say): said on the canvas (`Unread`) as anything else that stops it being read is, and the page stays where it is
   // (cl-980: sent to `/`, the tabs sent it back, forever). Its tab goes from the list.
   useEffect(() => {
@@ -272,28 +296,25 @@ function Empty({ choose }: { choose: () => void }) {
   )
 }
 
-function Canvas({
-  projectId,
-  active,
-  history,
-  onAdopt,
-}: {
+type CanvasProps = {
   projectId: string | null
   active: boolean
   history: HTMLElement | null
   onAdopt: (id: string, code: string) => void
-}) {
+}
+
+const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: CanvasProps) {
   const connection = useConnection()
   const flow = useBoard()
   const navigate = useNavigate()
   const to = useTo()
-  const { client, stream, bridge, outbox, canvases } = connection
+  const { client, stream, bridge, outbox, canvases, keepCanvas } = connection
   const [saved] = useState(() => loadViewport(projectId))
-  // One per project for as long as the tab is open: a tab gone to and back finds what it showed, and what's still waiting for Calcifer shows as done.
+  // One per project for as long as the tab is open (bounded by LRU in Connection): a tab gone to and back finds what it showed, and what's still waiting for Calcifer shows as done.
   // One a code reload left is another class's, and is made again.
   const [store] = useState(() => {
     const kept = projectId ? canvases.get(projectId) : undefined
-    if (kept instanceof CanvasStore) return kept
+    if (kept instanceof CanvasStore && kept.active) return kept
     const made: CanvasStore = new CanvasStore(client, outbox.scoped(() => made.projectId, projectId), projectId, loadSelection(projectId))
     return made
   })
@@ -350,10 +371,10 @@ function Canvas({
       void focusChain.current.then(() => client.focus(prev.id, null).catch(() => {}))
     }
   }, [client])
-  // A canvas's first box makes its project: kept from then on.
+  // A canvas's first box makes its project: kept from then on (LRU-bounded in Connection).
   useEffect(() => {
-    if (store.projectId) canvases.set(store.projectId, store)
-  })
+    if (store.projectId) keepCanvas(store.projectId, store)
+  }, [keepCanvas, store, projectId])
   const adopt = useRef(onAdopt)
   adopt.current = onAdopt
   // A first drop asks for its project in place, as the strip's + does (`making`), and waits for it.
@@ -587,12 +608,17 @@ function Canvas({
   const pointer = useRef<{ x: number; y: number } | null>(null)
   // What can't be read says so on the canvas, and everything around it still works. One already read stays while Calcifer's away.
   const gone = useGone(projectId)
-  const { data: read, error } = useQuery({ ...projectQuery(client, stream, projectId ?? ""), enabled: Boolean(projectId) && !gone })
+  const [query] = useSearchParams()
+  const wantsCompare = query.has("compare")
+  const { data: read, error } = useQuery({
+    ...projectQuery(client, stream, projectId ?? ""),
+    enabled: Boolean(projectId) && !gone,
+    select: wantsCompare ? selectCanvasCompare : selectCanvasMachines,
+  })
   useMachines(store, read?.machines ?? [])
   const unread = gone ? { gone } : error && !isProjectRetired(error) && !(read && lost(error)) ? { error } : null
   const readable = unread ? null : projectId
-  const [query] = useSearchParams()
-  const comparing = Boolean(active && readable && read && query.has("compare"))
+  const comparing = Boolean(active && readable && read && wantsCompare)
   const { data: listed } = useQuery(toolsQuery(client, "", readable))
 
   useEffect(() => {
@@ -636,7 +662,12 @@ function Canvas({
         navigate(`${to("machines")}${chosen}`)
       },
     })
-    const stopDrawn = flow.subscribeDrawn(() => { if (flow.hasDrawn) void fitOnce() })
+    const stopDrawn = flow.subscribeDrawn(() => {
+      if (flow.hasDrawn) {
+        prefetchOverlays()
+        void fitOnce()
+      }
+    })
     store.attach(flow)
     return () => { unbindPorts(); stopDrawn(); store.detach() }
   }, [store, flow, saved, openedOn, bridge, navigate, to, keepView, keepViewport])
@@ -1150,47 +1181,57 @@ function Canvas({
       >
         <Sheet />
         <Dots />
-        <Stage
-          store={store}
-          onReady={() => store.ports.onPlaced?.()}
-          active={active}
-          disabled={comparing || Boolean(focusedName) || homing}
-          locked={homing}
-          onMoveStart={moving}
-          onSelectionChange={selectionChanged}
-          onMoveEnd={moved}
-          onNodeClick={nodeClicked}
-          onNodeDoubleClick={nodeDoubleClicked}
-          onPaneClick={paneClicked}
-          onPaneDoubleClick={paneDoubleClicked}
-          onNodeContextMenu={nodeMenu}
-          onDragStart={nodeDragStart}
-          onDrag={nodeDrag}
-          onDragStop={nodeDragStop}
-          onDragCancel={dragCancel}
-        >
-          {unread ? <Unread {...unread} /> : active && <Empty choose={choose} />}
-        </Stage>
+        <Suspense fallback={null}>
+          <Stage
+            store={store}
+            onReady={() => store.ports.onPlaced?.()}
+            active={active}
+            disabled={comparing || Boolean(focusedName) || homing}
+            locked={homing}
+            onMoveStart={moving}
+            onSelectionChange={selectionChanged}
+            onMoveEnd={moved}
+            onNodeClick={nodeClicked}
+            onNodeDoubleClick={nodeDoubleClicked}
+            onPaneClick={paneClicked}
+            onPaneDoubleClick={paneDoubleClicked}
+            onNodeContextMenu={nodeMenu}
+            onDragStart={nodeDragStart}
+            onDrag={nodeDrag}
+            onDragStop={nodeDragStop}
+            onDragCancel={dragCancel}
+          >
+            {unread ? <Unread {...unread} /> : active && <Empty choose={choose} />}
+          </Stage>
+        </Suspense>
         <Zoom zoomBy={zoomBy} items={zoomItems} />
         {active && !focusedName && !comparing && !unread && <BackToContent onFit={fit} />}
         {veil && <div className="dropveil" />}
       </div>
-      {active && focusedName && <FocusedViewport name={focusedName} onClose={leaveHere} onCopyVersion={(file, x, y) => {
-        leaveHere()
-        requestAnimationFrame(() => placer.addFile({ ...file, copy: true }, flow.screenToWorld({ x, y })))
-      }} />}
+      {active && focusedName && (
+        <Suspense fallback={null}>
+          <FocusedViewport name={focusedName} onClose={leaveHere} onCopyVersion={(file, x, y) => {
+            leaveHere()
+            requestAnimationFrame(() => placer.addFile({ ...file, copy: true }, flow.screenToWorld({ x, y })))
+          }} />
+        </Suspense>
+      )}
       {opened && <Addressed name={opened} enter={enterAddressed} leave={leaveHere} pendingRenameTo={pendingRenameTo} />}
       {active && <AssetMenu />}
-      {comparing && readable && read && <CompareTakes project={readable} assets={read.assets} />}
+      {comparing && readable && read?.assets && (
+        <Suspense fallback={null}>
+          <CompareTakes project={readable} assets={read.assets} />
+        </Suspense>
+      )}
       <input ref={picker} className="picker" type="file" multiple accept={ACCEPT} onChange={picked} aria-label="Add a file" />
       {history && createPortal(<HistoryControls onAddFiles={choose} />, history)}
       {projectId && <ProjectSync id={projectId} />}
     </CanvasStoreProvider>
   )
-}
+})
 
 /** Always mounted: everything else is a drawer over it, so opening one loses no viewport, no draft and no import in flight. */
-export function CanvasHost(props: { projectId: string | null; active: boolean; history: HTMLElement | null; onAdopt: (id: string, code: string) => void }) {
+export const CanvasHost = memo(function CanvasHost(props: CanvasProps) {
   const { client, stream } = useConnection()
   // A first drop adopts a newly created project without unmounting its in-flight placer.
   const [openedProject] = useState(props.projectId)
@@ -1200,9 +1241,9 @@ export function CanvasHost(props: { projectId: string | null; active: boolean; h
     return <div className="empty-canvas"><p>{view.error ? "Couldn't load this project's canvas." : "Opening project…"}</p>{view.error && <button className="tb" onClick={() => void view.refetch()}>Retry</button>}</div>
   }
   return <ReadyCanvas {...props} />
-}
+})
 
-function ReadyCanvas(props: Parameters<typeof Canvas>[0]) {
+function ReadyCanvas(props: CanvasProps) {
   const [board] = useState(() => new Board(loadViewport(props.projectId)))
   return <BoardProvider board={board}><Canvas {...props} /></BoardProvider>
 }

@@ -308,6 +308,9 @@ pub struct Address {
     /// Its folder is gone: where it was (cl-980). Nothing of it reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gone: Option<String>,
+    /// Current vault status so opening a plain project skips a separate `/vault` read (cl-1399).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<VaultStatus>,
 }
 
 /// `GET /v1/projects/{id}`: its assets in order, and what reading the project said.
