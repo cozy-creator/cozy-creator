@@ -19,7 +19,6 @@ mod cozy;
 mod eta;
 mod events;
 mod files;
-mod git_code;
 mod hub;
 mod health;
 mod kept;
@@ -27,7 +26,6 @@ mod lanes;
 mod link;
 mod local;
 mod loopback;
-mod local_code;
 mod tools;
 pub use tools::{Say, prefetch};
 mod gpu_use;
@@ -1220,10 +1218,7 @@ impl Calcifer {
         }
         // No project: one of Calcifer's jobs (cl-1028), as a person's run is refused at the door (`runs::submit`). Asked inside a
         // project, or of code no project's admission made the machine's (cl-990), it is that project's, which must be named.
-        let project_code = match submit.spec.source.as_ref() {
-            Some(v1::Source::Local(local)) => !crate::maintenance_source::admitted_object(self.maintenance_store(), &local.manifest),
-            _ => false,
-        };
+        let project_code = matches!(submit.spec.source.as_ref(), Some(v1::Source::Local(_)));
         if private_io::current().is_some() || project_code {
             return Err(Error::Refused(::api::calcifer::project::unnamed()));
         }
@@ -1284,10 +1279,13 @@ impl Calcifer {
         // A LoRA given without a strength runs at its recommended one: here, the one place every run is recorded.
         if let Some(machines) = self.machines() {
             let spec = &mut submit.spec;
-            crate::hub::models::recommended(&machines.hubs, &submit.hub, &mut spec.models).await;
+            let mut groups: Vec<&mut [v1::ModelChoice]> = Vec::new();
+            groups.push(&mut spec.models);
             for item in spec.set.iter_mut().flat_map(|set| set.items.iter_mut()) {
-                crate::hub::models::recommended(&machines.hubs, &submit.hub, &mut item.models).await;
+                groups.push(&mut item.models);
             }
+            let warnings = crate::hub::models::recommended_groups(&machines.hubs, &submit.hub, &mut groups).await;
+            submit.warnings.extend(warnings);
         }
         let recorded = self.submission_store(&submit)?.keyed(key)?.is_some();
         let mut named = None;

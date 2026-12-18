@@ -880,24 +880,37 @@ fn line(message: &str) -> String {
     }
 }
 
-/// Human-readable name for a predicted preload (`Readied::label`), e.g. `"Qwen-4"` for Qwen-4
-/// or `"Flux.1 Dev"` for `black-forest-labs/flux.1-dev`.
+/// Human-readable name for a predicted preload (`Readied::label`), derived from package manifest
+/// metadata when the preload matches a built-in package's default model (or has no model ref),
+/// else title-cased from the checkpoint repo name.
 pub(crate) fn human_preload_label(package: &str, model: &str) -> String {
     let pkg_base = package.trim().split('@').next().unwrap_or("");
     let pkg = pkg_base.strip_prefix("_/").unwrap_or(pkg_base);
-    let pkg_lower = pkg.to_ascii_lowercase();
     let repo_raw = model.trim().strip_prefix("hf://").unwrap_or(model.trim());
     let repo_no_ver = repo_raw.split('@').next().unwrap_or(repo_raw);
     let repo_name = repo_no_ver
         .split_once('/')
         .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
         .unwrap_or(repo_no_ver);
-    let repo_lower = repo_name.to_ascii_lowercase();
-    if matches!(pkg_lower.as_str(), "qwen4" | "qwen-4")
-        || repo_lower.starts_with("qwen4")
-        || repo_lower.starts_with("qwen-4")
-    {
-        return "Qwen-4".to_owned();
+    if !repo_no_ver.is_empty() {
+        let matches_default = |builtin: &api::builtins::BuiltinPackage| {
+            builtin.interface().callables.iter().any(|c| {
+                c.models.iter().any(|m| {
+                    m.default
+                        .as_deref()
+                        .and_then(|d| d.split('@').next())
+                        .is_some_and(|d| d.eq_ignore_ascii_case(repo_no_ver))
+                })
+            })
+        };
+        if let Some(builtin) = api::builtins::find(pkg).filter(|b| matches_default(b)) {
+            return builtin.title();
+        }
+        if pkg.is_empty()
+            && let Some(builtin) = api::builtins::all().iter().find(|b| matches_default(b))
+        {
+            return builtin.title();
+        }
     }
     if !repo_name.is_empty() {
         let words: Vec<String> = repo_name
@@ -914,6 +927,9 @@ pub(crate) fn human_preload_label(package: &str, model: &str) -> String {
         if !words.is_empty() {
             return words.join(" ");
         }
+    }
+    if let Some(builtin) = api::builtins::find(pkg) {
+        return builtin.title();
     }
     pkg.strip_prefix("local/").unwrap_or(pkg).to_owned()
 }
@@ -1542,19 +1558,19 @@ mod demand_tests {
 
     #[test]
     fn describe_resolves_human_label_and_model_for_speculative_qwen4_and_generic_preloads() {
-        assert_eq!(
-            human_preload_label("_/qwen4", "openuncensored/qwen4-35b-a3b-uncensored"),
-            "Qwen-4"
-        );
-        assert_eq!(
-            human_preload_label("", "openuncensored/qwen4-35b-a3b-uncensored"),
-            "Qwen-4"
-        );
+        let qwen4_title = api::builtins::find("qwen4").expect("qwen4 builtin").title();
+        let minimax_title = api::builtins::find("minimax-h3").expect("minimax-h3 builtin").title();
+        let qwen4_model = crate::vlm::default_qwen4_checkpoint()
+            .split('@')
+            .next()
+            .unwrap_or_default();
+        assert_eq!(human_preload_label("_/qwen4", qwen4_model), qwen4_title);
+        assert_eq!(human_preload_label("", qwen4_model), qwen4_title);
         assert_eq!(
             human_preload_label("_/flux-2", "black-forest-labs/flux.1-dev"),
             "Flux.1 Dev"
         );
-        assert_eq!(human_preload_label("_/minimax-h3", ""), "minimax-h3");
+        assert_eq!(human_preload_label("_/minimax-h3", ""), minimax_title);
 
         let lists = Lists::default();
         let mut qwen = default_qwen4_prepare_item().expect("qwen4 prepare item");
@@ -1568,26 +1584,20 @@ mod demand_tests {
             },
         );
         let (label, model) = lists.describe("pod-a", "cozy:prepare:qwen-key", &[]);
-        assert_eq!(label, "Qwen-4");
-        assert_eq!(
-            model,
-            crate::vlm::default_qwen4_checkpoint()
-                .split('@')
-                .next()
-                .unwrap_or_default()
-        );
+        assert_eq!(label, qwen4_title);
+        assert_eq!(model, qwen4_model);
 
         // Falls back cleanly to active download operation when Sent does not hold the key.
         let op = v1::Operation {
-            id: "download openuncensored/qwen4-35b-a3b-uncensored".to_owned(),
+            id: format!("download {qwen4_model}"),
             kind: "download".to_owned(),
-            subject: "openuncensored/qwen4-35b-a3b-uncensored".to_owned(),
+            subject: qwen4_model.to_owned(),
             runs: vec!["cozy:prepare:after-restart".to_owned()],
             ..Default::default()
         };
         let (fallback_label, fallback_model) =
             lists.describe("pod-a", "cozy:prepare:after-restart", &[op]);
-        assert_eq!(fallback_label, "Qwen-4");
-        assert_eq!(fallback_model, "openuncensored/qwen4-35b-a3b-uncensored");
+        assert_eq!(fallback_label, qwen4_title);
+        assert_eq!(fallback_model, qwen4_model);
     }
 }

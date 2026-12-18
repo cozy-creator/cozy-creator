@@ -163,20 +163,11 @@ impl Calcifer {
         // Its release's benchmark (cl-1024): of its card, else another's scaled to it (estimated); at what it asks. Local code names no
         // release: its source's benchmarks, as placement's quotes take them (cl-1161).
         let machines = self.machines()?;
-        let (references, whose) = match parts(&row.target) {
-            Some((package, release, function)) => {
-                let hub = row.hub.as_ref()?.to_string();
-                // The Hub's speeds for it, read as its placement is, so a speed-scaled benchmark has them.
-                let _ = tokio::time::timeout(crate::toolbox::HUB_LATE, fit::speeds(&machines.hubs, &hub, package, release, function)).await;
-                (crate::placement::references(&machines.hubs, std::slice::from_ref(&row.target)), "its release's")
-            }
-            None => {
-                let Some(v1::Source::Local(source)) = &row.spec.source else { return None };
-                let mut references = crate::placement::references(&machines.hubs, &[]);
-                references.add(row.target.rsplit_once('/')?.0, &crate::local_code::benchmarks_of(&source.manifest)?);
-                (references, "its source's")
-            }
-        };
+        let (package, release, function) = parts(&row.target)?;
+        let hub = row.hub.as_ref()?.to_string();
+        // The Hub's speeds for it, read as its placement is, so a speed-scaled benchmark has them.
+        let _ = tokio::time::timeout(crate::toolbox::HUB_LATE, fit::speeds(&machines.hubs, &hub, package, release, function)).await;
+        let (references, whose) = (crate::placement::references(&machines.hubs, std::slice::from_ref(&row.target)), "its release's");
         let size = v1::JobSize::of(&Value::Object(asked.clone()));
         let warm_ms = references.time(&row.target, &gpu, &size, ::api::estimate::Runs { lane: &row.spec.lane, ..Default::default() })?.ms;
         // Timed from its start, load and all: a cold run is held to the cold time where the benchmark has one.

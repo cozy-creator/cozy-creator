@@ -42,12 +42,15 @@ pub(crate) enum Resolved {
         /// heuristics and suppresses `keep_behind` Hub cache writes.
         builtin_card: Option<&'static api::builtins::BuiltinPackage>,
     },
-    Local {
-        local: Box<crate::local_code::Prepared>,
-        /// Its interface once kept; none while `local.install` makes it ready.
-        interface: Option<Interface>,
-        function: Option<String>,
-    },
+}
+
+/// Loud refusal for retired Python `pyproject.toml`/`uv.lock` local-code execution.
+pub(crate) fn retired_python_local_code() -> Error {
+    Error::new(
+        Kind::Validation,
+        "legacy_python_local_code_retired",
+        "legacy Python local-code execution (`pyproject.toml`/`uv.lock`) is retired; use published Strassen packages or installed `.wasm` packages instead",
+    )
 }
 
 /// Validate a tree-relative path strictly (non-empty, portable segments, no leading `/`,
@@ -161,27 +164,20 @@ fn resolve_local_wasm_with(
     }))
 }
 
-/// The local code and function a target names: a client's by content (`code`, `text` its function), a project's (`text` a
-/// path from its folder `cwd`, read into a copy as a client's is), a public repository's (`git_code`), or a first-party package
-/// from the dev home's checkout; none
-/// for a published target. A client's path is refused: Calcifer reads no client's folder.
-fn local(api: &Api, text: &str, code: Option<&LocalCode>, cwd: Option<&Path>) -> Option<Result<(LocalCode, Option<String>), Error>> {
+/// The local `.wasm` code and function a target names: a client's uploaded `.wasm` content tree
+/// (`code`, `text` its function). Non-`.wasm` local paths and legacy Python local code are refused.
+fn local(text: &str, code: Option<&LocalCode>, cwd: Option<&Path>) -> Option<Result<(LocalCode, Option<String>), Error>> {
     if let Some(code) = code {
         let function = Some(text.trim()).filter(|text| !text.is_empty()).map(str::to_owned);
         return Some(Ok((code.clone(), function)));
     }
-    match cwd {
-        Some(cwd) => crate::local_code::target(text, Some(cwd), &api.machines.user_home).map(|found| {
-            let (path, function) = found?;
-            Ok((crate::local_code::own(api, &path)?, function))
-        }),
-        None => match crate::git_code::target(text) {
-            // A public repository's URL, fetched here at its commit (cl-1127).
-            Some(found) => Some(found.and_then(|(path, function)| Ok((crate::local_code::own(api, &path)?, function)))),
-            None if api::target::written_as_path(text) => Some(Err(by_path(text))),
-            None => None,
-        },
+    if api::target::written_as_path(text) {
+        return Some(Err(match cwd {
+            Some(_) => retired_python_local_code(),
+            None => by_path(text),
+        }));
     }
+    None
 }
 
 /// A client's local code named by its path, which Calcifer can't read. API clients upload
@@ -192,92 +188,56 @@ pub(crate) fn by_path(text: &str) -> Error {
         .next("cozy run ./path")
 }
 
-/// `text` resolved for a run `on` its machine: local code made ready there (or its install sent
-/// under `key`), else a published release.
+/// `text` resolved for a run `on` its machine: uploaded `.wasm` local code, else a published release.
 pub(crate) async fn resolve(
     api: &Arc<Api>,
     hub: &str,
     text: &str,
     code: Option<&LocalCode>,
     on: &On,
-    warm: bool,
     given: bool,
-    key: &str,
-    agreed: Option<api::calcifer::Agreed>,
 ) -> Result<Resolved, Error> {
-    if let Some(found) = local(api, text, code, None) {
+    if let Some(found) = local(text, code, None) {
         let (code, function) = found?;
-        if let Some(wasm) = resolve_local_wasm(&code, function.clone())? {
-            return Ok(wasm);
-        }
-        let prepared = crate::local_code::prepare(api, &code, on, hub, warm, key, agreed, &|_| false).await?;
-        let interface = match &prepared.interface {
-            Some(document) => Some(parse(document)?),
-            None => None,
-        };
-        let function = match &interface {
-            Some(interface) => chosen(interface, function),
-            None => function,
-        };
-        return Ok(Resolved::Local { local: Box::new(prepared), interface, function });
+        return resolve_local_wasm(&code, function)?.ok_or_else(retired_python_local_code);
     }
     // A package named without a function, given nothing, is only listed: its machine isn't started to say what it holds.
     let runs = given || Published::parse(text.trim()).is_ok_and(|named| named.function.is_some());
     published(api, hub, text, Some(on), runs).await
 }
 
-/// `text` as a quote or an estimate of a run `on` its machine reads it (cl-1115: a quote never acts): local code described
-/// (`local_code::foreseen`), a published release as that machine last said. Nothing is installed, started, moved or updated.
+/// `text` as a quote or an estimate of a run `on` its machine reads it (cl-1115: a quote never acts):
+/// uploaded `.wasm` local code, or a published release as that machine last said. Nothing is installed,
+/// started, moved or updated.
 pub(crate) async fn foreseen(api: &Arc<Api>, hub: &str, text: &str, code: Option<&LocalCode>, on: &On) -> Result<Resolved, Error> {
-    if let Some(found) = local(api, text, code, None) {
+    if let Some(found) = local(text, code, None) {
         let (code, function) = found?;
-        if let Some(wasm) = resolve_local_wasm(&code, function.clone())? {
-            return Ok(wasm);
-        }
-        let prepared = crate::local_code::foreseen(api, &code, on, hub).await?;
-        let interface = prepared.interface.as_ref().map(parse).transpose()?;
-        let function = match &interface {
-            Some(interface) => chosen(interface, function),
-            None => function,
-        };
-        return Ok(Resolved::Local { local: Box::new(prepared), interface, function });
+        return resolve_local_wasm(&code, function)?.ok_or_else(retired_python_local_code);
     }
     published(api, hub, text, Some(on), false).await
 }
 
 /// `GET /v1/targets`: the package, its release and why for a run `on` its machine, and the function,
-/// checked as a run checks it; local code (a client's `code`, or a project's from its folder `cwd`) as its machine read it, else
-/// from its source, installing and starting nothing.
+/// checked as a run checks it; uploaded `.wasm` local code or a published release, installing and
+/// starting nothing.
 pub(crate) async fn describe(api: &Arc<Api>, hub: &str, text: &str, code: Option<&LocalCode>, cwd: Option<&Path>, on: &On) -> Result<Target, Error> {
     let scope = match cwd { Some(path) => crate::private_io::of_path(path)?, None => crate::private_io::current() };
     crate::private_io::context(scope, describe_scoped(api, hub, text, code, cwd, on)).await
 }
 
 async fn describe_scoped(api: &Arc<Api>, hub: &str, text: &str, code: Option<&LocalCode>, cwd: Option<&Path>, on: &On) -> Result<Target, Error> {
-    if let Some(found) = local(api, text, code, cwd) {
+    if let Some(found) = local(text, code, cwd) {
         let (code, function) = found?;
-        if let Some(Resolved::Release { package, function, card, from, .. }) =
-            resolve_local_wasm(&code, function.clone())?
-        {
-            let function = match function {
-                Some(function) => Some(super::callable(&package, &card.interface, &function)?.name.clone()),
-                None => None,
-            };
-            let (summary, document) = (card.summary().to_owned(), card.interface_document().clone());
-            return Ok(answer(package, function, card.release.clone(), from, summary, document, &card.interface));
-        }
-        let (package, document) = crate::local_code::describe(api, &code, on, hub).await?;
-        let interface = parse(&document)?;
-        let function = match chosen(&interface, function) {
-            Some(function) => Some(super::callable(&package, &interface, &function)?.name.clone()),
+        let Resolved::Release { package, function, card, from, .. } =
+            resolve_local_wasm(&code, function)?.ok_or_else(retired_python_local_code)?;
+        let function = match function {
+            Some(function) => Some(super::callable(&package, &card.interface, &function)?.name.clone()),
             None => None,
         };
-        let (release, from, summary) = ("local".into(), ReleaseFrom::Local, String::new());
-        return Ok(answer(package, function, release, from, summary, document, &interface));
+        let (summary, document) = (card.summary().to_owned(), card.interface_document().clone());
+        return Ok(answer(package, function, card.release.clone(), from, summary, document, &card.interface));
     }
-    let Resolved::Release { package, function, card, from, .. } = published(api, hub, text, Some(on), false).await? else {
-        unreachable!("a published target resolves to a release");
-    };
+    let Resolved::Release { package, function, card, from, .. } = published(api, hub, text, Some(on), false).await?;
     let function = match function {
         Some(function) => {
             let callable = super::callable(&package, &card.interface, &function)?;
@@ -356,12 +316,6 @@ fn chosen(interface: &Interface, function: Option<String>) -> Option<String> {
 pub(crate) fn only_function(interface: &Interface) -> Option<&str> {
     let mut public = interface.public().into_iter();
     public.next().filter(|_| public.next().is_none())
-}
-
-fn parse(document: &serde_json::Value) -> Result<Interface, Error> {
-    Interface::parse(document).map_err(|why| {
-        Error::new(Kind::Unavailable, "package_interface_invalid", format!("Cozy can't read this package's interface: {why}.")).remedy("Update cozy.").next("cozy update")
-    })
 }
 
 /// A published target for a run `on` its machine (none: what this computer knows, for a read that

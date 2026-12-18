@@ -1383,8 +1383,8 @@ pub(crate) fn plain_tool(tool: &str, folder: &Folder) -> String {
             name.strip_suffix(".py").map(str::to_owned).unwrap_or(name)
         };
         let home = platform::paths::login_home().unwrap_or_default();
-        return match crate::local_code::target(with, Some(&folder.dir), &home) {
-            Some(Ok((path, Some(function)))) => format!("{}/{function}", dir_name(&path.to_string_lossy())),
+        return match api::target::local(with, &folder.dir, &home).and_then(|path| api::code::split(&path)) {
+            Some((path, Some(function))) => format!("{}/{function}", dir_name(&path.to_string_lossy())),
             _ => dir_name(with),
         };
     }

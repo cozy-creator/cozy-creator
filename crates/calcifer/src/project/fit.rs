@@ -333,12 +333,8 @@ fn about(seconds: f64) -> String {
 /// says it loads a model on a GPU, or it can't be read.
 async fn need_of(api: &Arc<Api>, hub: &str, dir: &FsPath, target: &str, tool: &str, made: &Map<String, Value>) -> Option<Need> {
     let local = On::Machine("local".into());
-    // Local code is read here, however long its first reading takes; a release, from a Hub that may be late.
     let described = target::describe(api, hub, target, None, Some(dir), &local);
-    let found = match crate::local_code::target(target, Some(dir), &api.machines.user_home) {
-        Some(_) => described.await.ok()?,
-        None => tokio::time::timeout(HUB_LATE, described).await.ok()?.ok()?,
-    };
+    let found = tokio::time::timeout(HUB_LATE, described).await.ok()?.ok()?;
     let function = found.function.clone()?;
     let local_code = found.release_from.local();
     let weights = Weights::of(&found.interface, &function, made)?;
@@ -373,7 +369,7 @@ async fn need_of(api: &Arc<Api>, hub: &str, dir: &FsPath, target: &str, tool: &s
 pub(super) fn poorly_now(api: &Api, hub: &str, package: &super::Package, function: &str, made: &Map<String, Value>) -> bool {
     let Some(gpus) = gpus(api) else { return false };
     let Some(weights) = Weights::of(package.document(), function, made) else { return false };
-    let (bytes, _) = weights.weighed(hub, &package.name, &package.release, function, package.local.is_some());
+    let (bytes, _) = weights.weighed(hub, &package.name, &package.release, function, false);
     let largest = gpus.iter().map(|gpu| gpu.1).max();
     largest.is_none_or(|largest| bytes > 0 && bytes * 4 > largest * 3)
 }
@@ -381,8 +377,7 @@ pub(super) fn poorly_now(api: &Api, hub: &str, package: &super::Package, functio
 /// What a walk's job sent here alone says first, as `here_now`.
 pub(super) fn told_here(api: &Api, hub: &str, package: &super::Package, function: &str, made: &Map<String, Value>) -> Option<String> {
     let interface = Interface::parse(package.document()).ok()?;
-    let release = package.local.is_none().then_some(package.release.as_str());
-    here_now(api, hub, &package.name, release, function, &interface, &package.summary, made)
+    here_now(api, hub, &package.name, Some(package.release.as_str()), function, &interface, &package.summary, made)
 }
 
 /// What a run of `function` of `package@release` here says first when this computer would run it poorly, by what's known here without
@@ -700,10 +695,7 @@ async fn held(api: &Api, hub: &str, package: &super::Package, function: &str, ma
             }
         }
     }
-    let placed = match package.local {
-        None => placed(api, hub, &package.name, &package.release, function).await,
-        Some(_) => None,
-    };
+    let placed = placed(api, hub, &package.name, &package.release, function).await;
     // Every slot of the package, by its path: a function's own, and those of the functions it calls.
     let slots: HashMap<&str, &Slot> = (interface.callables.iter())
         .flat_map(|callable| callable.models.iter().chain(interface.call_slots(callable)))

@@ -540,41 +540,136 @@ mod model_visibility_tests {
 
 /// How long a LoRA's recommended strength, as read from its card, stands: its owner can change it.
 const RECOMMENDED_FOR: Duration = Duration::from_secs(600);
+/// Maximum concurrent Hub `get_model` calls when resolving missing LoRA strengths on run submit.
+const RECOMMENDED_CONCURRENCY: usize = 8;
+/// Per-adapter timeout when resolving missing LoRA strengths from the Hub.
+const RECOMMENDED_TIMEOUT: Duration = Duration::from_secs(5);
 
 static RECOMMENDED: OnceLock<Mutex<HashMap<String, (Instant, Option<f64>)>>> = OnceLock::new();
 
 /// Each LoRA in `models` given without a strength, at its recommended one (its card's on `hub`), else 1: the one
-/// default for `cozy run --lora <ref>`, a box's LoRAs and a warm set. A source, a local alias or an unread card takes 1.
-pub(crate) async fn recommended(hubs: &crate::rentals::Hubs, hub: &str, models: &mut [::api::machine::ModelChoice]) {
+/// default for `cozy run --lora <ref>`, a box's LoRAs and a warm set. A source or local alias takes 1; when a Hub
+/// card cannot be read, defaults to 1 and returns a warning naming the fallback (cl-1401).
+pub(crate) async fn recommended(
+    hubs: &crate::rentals::Hubs,
+    hub: &str,
+    models: &mut [::api::machine::ModelChoice],
+) -> Vec<::api::calcifer::Warning> {
+    recommended_groups(hubs, hub, &mut [models]).await
+}
+
+/// Resolves missing LoRA strengths across multiple model-choice slices in one deduplicated,
+/// bounded-concurrency parallel Hub batch, returning warnings for any Hub cards that could not be read.
+pub(crate) async fn recommended_groups(
+    hubs: &crate::rentals::Hubs,
+    hub: &str,
+    groups: &mut [&mut [::api::machine::ModelChoice]],
+) -> Vec<::api::calcifer::Warning> {
     let hub = if hub.trim().is_empty() { hubs.default_origin() } else { hub.trim().to_owned() };
     let cache = RECOMMENDED.get_or_init(Default::default);
-    for adapter in models.iter_mut().flat_map(|choice| choice.adapters.iter_mut()).filter(|a| a.scale.is_empty()) {
-        let mut strength = None;
-        if let (true, Some((org, name))) = (adapter.source.is_empty(), adapter.model.split_once('/'))
-            && org != "local"
-            && !name.contains('/')
-        {
-            let key = format!("{hub} {org}/{name}");
-            let held = cache.lock().expect("recommended lock").get(&key).filter(|(at, _)| at.elapsed() < RECOMMENDED_FOR).map(|(_, s)| *s);
-            strength = match held {
-                Some(strength) => strength,
-                None => match hubs.reader(&hub) {
-                    Ok(client) => match client.get_model(org, name).await {
-                        Ok(card) => {
-                            cache.lock().expect("recommended lock").insert(key, (Instant::now(), card.model.strength));
-                            card.model.strength
+
+    let mut missing: BTreeSet<(String, String)> = BTreeSet::new();
+    {
+        let guard = cache.lock().expect("recommended lock");
+        for models in groups.iter() {
+            for adapter in models
+                .iter()
+                .flat_map(|choice| choice.adapters.iter())
+                .filter(|a| a.scale.is_empty())
+            {
+                if let (true, Some((org, name))) = (adapter.source.is_empty(), adapter.model.split_once('/'))
+                    && org != "local"
+                    && !name.contains('/')
+                {
+                    let key = format!("{hub} {org}/{name}");
+                    if guard.get(&key).is_none_or(|(at, _)| at.elapsed() >= RECOMMENDED_FOR) {
+                        missing.insert((org.to_owned(), name.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut unread: HashMap<String, String> = HashMap::new();
+    if !missing.is_empty() {
+        match hubs.reader(&hub) {
+            Ok(client) => {
+                let client = &client;
+                let fetched: Vec<(String, String, Result<Option<f64>, String>)> = stream::iter(missing)
+                    .map(|(org, name)| async move {
+                        let res = match tokio::time::timeout(
+                            RECOMMENDED_TIMEOUT,
+                            client.get_model(&org, &name),
+                        )
+                        .await
+                        {
+                            Ok(Ok(card)) => Ok(card.model.strength),
+                            Ok(Err(why)) => Err(why.to_string()),
+                            Err(_) => Err(format!("timed out after {}s", RECOMMENDED_TIMEOUT.as_secs())),
+                        };
+                        (org, name, res)
+                    })
+                    .buffer_unordered(RECOMMENDED_CONCURRENCY)
+                    .collect()
+                    .await;
+                let now = Instant::now();
+                let mut guard = cache.lock().expect("recommended lock");
+                for (org, name, res) in fetched {
+                    match res {
+                        Ok(strength) => {
+                            guard.insert(format!("{hub} {org}/{name}"), (now, strength));
                         }
                         Err(why) => {
-                            tracing::debug!("{org}/{name}: its recommended strength is unread: {why}");
-                            None
+                            tracing::warn!("{org}/{name}: its recommended strength is unread ({why}); defaulting to 1.0");
+                            unread.insert(format!("{org}/{name}"), why);
                         }
-                    },
-                    Err(_) => None,
-                },
-            };
+                    }
+                }
+            }
+            Err(why) => {
+                for (org, name) in missing {
+                    tracing::warn!("{org}/{name}: its recommended strength is unread ({}); defaulting to 1.0", why.message);
+                    unread.insert(format!("{org}/{name}"), why.message.clone());
+                }
+            }
         }
-        adapter.scale = strength.and_then(|s| refs::strength(&s.to_string()).ok()).unwrap_or_else(|| "1".to_owned());
     }
+
+    let mut warnings: Vec<::api::calcifer::Warning> = Vec::new();
+    let mut warned: BTreeSet<String> = BTreeSet::new();
+    let guard = cache.lock().expect("recommended lock");
+    for models in groups.iter_mut() {
+        for adapter in models
+            .iter_mut()
+            .flat_map(|choice| choice.adapters.iter_mut())
+            .filter(|a| a.scale.is_empty())
+        {
+            let mut strength = None;
+            if let (true, Some((org, name))) = (adapter.source.is_empty(), adapter.model.split_once('/'))
+                && org != "local"
+                && !name.contains('/')
+            {
+                let slug = format!("{org}/{name}");
+                let key = format!("{hub} {slug}");
+                if let Some((_, cached)) = guard.get(&key).filter(|(at, _)| at.elapsed() < RECOMMENDED_FOR) {
+                    strength = *cached;
+                } else if let Some(why) = unread.get(&slug)
+                    && warned.insert(slug.clone())
+                {
+                    warnings.push(::api::calcifer::Warning {
+                        code: "lora_strength_defaulted".into(),
+                        message: format!(
+                            "{slug}: couldn't read recommended LoRA strength from {hub} ({why}); defaulting to 1.0."
+                        ),
+                    });
+                }
+            }
+            adapter.scale = strength
+                .and_then(|s| refs::strength(&s.to_string()).ok())
+                .unwrap_or_else(|| "1".to_owned());
+        }
+    }
+    warnings
 }
 
 /// Maximum number of Hub models kept in the local catalog cache (`kept-model-catalog.json`).

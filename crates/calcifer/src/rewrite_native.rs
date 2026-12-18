@@ -19,18 +19,29 @@ use crate::{
     rewrite::{PromptProfile, RewriteMention},
 };
 
+/// Common JSON envelope keys used by native prompt expanders.
+const GENERIC_JSON_PROMPT_KEYS: &[&str] = &[
+    "expanded_caption",
+    "rewritten_prompt",
+    "rewrited_prompt",
+    "caption",
+    "prompt",
+];
+
 /// Post-processing strategy to unwrap structured envelope responses emitted by native prompt
 /// expanders into the clean prompt text shown in the UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NativeOutputUnwrap {
     /// Pass output straight through to `rewrite::parse_split_output_for_profile`.
     None,
-    /// Unwrap `{"expanded_caption": "..."}` JSON emitted by `MiniMax-H3-Image-PE` when present.
-    MiniMaxH3ImagePe,
-    /// Unwrap `{"rewritten_prompt": "..."}` / `{"rewrited_prompt": "..."}` emitted by Qwen-Image 2.1 PE.
-    QwenImage2Pe,
-    /// Strip Gemma-4 `<|channel>...<channel|>` thought tags emitted by LTX-2.5's Gemma-4 upsampler.
-    Ltx25Gemma4,
+    /// Unwrap the first non-empty JSON string field matching any key in `keys`, falling back to
+    /// trimmed raw text when the output is not a JSON object.
+    JsonField(&'static [&'static str]),
+    /// Strip balanced tag-delimited reasoning blocks (`open`..`close`).
+    StripTagPairs {
+        open: &'static str,
+        close: &'static str,
+    },
 }
 
 /// Resolved execution plan for a non-default prompt rewriter override.
@@ -226,7 +237,6 @@ fn resolve_slot_checkpoint(
     asset_models: Option<&Value>,
     resolved_tool: Option<&Tool>,
     builtin_tool: Option<&Tool>,
-    fallback: Option<&str>,
 ) -> Option<String> {
     if let Some(map) = asset_models.and_then(Value::as_object) {
         if let Some(found) = map
@@ -250,7 +260,7 @@ fn resolve_slot_checkpoint(
             return Some(default_ref.to_owned());
         }
     }
-    fallback.map(str::to_owned)
+    None
 }
 
 fn ordered_image_mention_keys(mentions: &[RewriteMention]) -> Vec<String> {
@@ -477,7 +487,6 @@ pub(crate) fn resolve_rewriter_override(
                 asset_models,
                 resolved_tool,
                 builtin_tool.as_ref(),
-                Some("minimaxai/minimax-h3-image-pe@0.1.0"),
             )
             .ok_or_else(|| missing_checkpoint("expander"))?;
             NativeRewriterPlan {
@@ -495,22 +504,20 @@ pub(crate) fn resolve_rewriter_override(
                 max_tokens: 4096,
                 stop: Vec::new(),
                 supports_negative: false,
-                unwrap_kind: NativeOutputUnwrap::MiniMaxH3ImagePe,
+                unwrap_kind: NativeOutputUnwrap::JsonField(&[
+                    "expanded_caption",
+                    "caption",
+                    "prompt",
+                ]),
             }
         }
         "fibo-2" => {
             let slot = if has_images { "edit_upsampler" } else { "upsampler" };
-            let fallback = if has_images {
-                "briaai/fibo-edit-vlm@0.1.0"
-            } else {
-                "briaai/fibo-vlm@0.1.0"
-            };
             let checkpoint = resolve_slot_checkpoint(
                 slot,
                 asset_models,
                 resolved_tool,
                 builtin_tool.as_ref(),
-                Some(fallback),
             )
             .ok_or_else(|| missing_checkpoint(slot))?;
             let clean = replace_cozy_mentions_for_native(
@@ -548,17 +555,11 @@ pub(crate) fn resolve_rewriter_override(
             } else {
                 "expander_t2i"
             };
-            let fallback = if has_images {
-                "darrellbest/qwen-image-2.1-pe-i2i-abliterated@0.1.0"
-            } else {
-                "pottokao/qwen-image-2.1-pe-t2i-abliterated@0.1.0"
-            };
             let checkpoint = resolve_slot_checkpoint(
                 slot,
                 asset_models,
                 resolved_tool,
                 builtin_tool.as_ref(),
-                Some(fallback),
             )
             .ok_or_else(|| missing_checkpoint(slot))?;
             NativeRewriterPlan {
@@ -576,7 +577,11 @@ pub(crate) fn resolve_rewriter_override(
                 max_tokens: if has_images { 24_000 } else { 16_256 },
                 stop: Vec::new(),
                 supports_negative: false,
-                unwrap_kind: NativeOutputUnwrap::QwenImage2Pe,
+                unwrap_kind: NativeOutputUnwrap::JsonField(&[
+                    "rewritten_prompt",
+                    "rewrited_prompt",
+                    "prompt",
+                ]),
             }
         }
         "flux.3-klein" | "flux-3-klein" => {
@@ -585,7 +590,6 @@ pub(crate) fn resolve_rewriter_override(
                 asset_models,
                 resolved_tool,
                 builtin_tool.as_ref(),
-                Some("black-forest-labs/flux-3-klein-upsampler@0.2.0"),
             )
             .ok_or_else(|| missing_checkpoint("expander"))?;
             let clean = replace_cozy_mentions_for_native(
@@ -626,7 +630,6 @@ pub(crate) fn resolve_rewriter_override(
                 asset_models,
                 resolved_tool,
                 builtin_tool.as_ref(),
-                Some("prunaai/p-h3-image@0.2.1"),
             )
             .ok_or_else(|| missing_checkpoint("expander"))?;
             let clean = replace_cozy_mentions_for_native(
@@ -673,7 +676,6 @@ pub(crate) fn resolve_rewriter_override(
                 asset_models,
                 resolved_tool,
                 builtin_tool.as_ref(),
-                Some("qwen/qwen3-vl-8b-instruct@0.1.1"),
             )
             .ok_or_else(|| missing_checkpoint("text_encoder"))?;
             let lora = resolve_slot_checkpoint(
@@ -681,7 +683,6 @@ pub(crate) fn resolve_rewriter_override(
                 asset_models,
                 resolved_tool,
                 builtin_tool.as_ref(),
-                Some("ideogram-ai/ideogram-4-6-magic-prompt-lora@0.1.0"),
             )
             .ok_or_else(|| missing_checkpoint("magic_prompt_lora"))?;
             let clean = replace_cozy_mentions_for_native(
@@ -723,7 +724,6 @@ pub(crate) fn resolve_rewriter_override(
                 asset_models,
                 resolved_tool,
                 builtin_tool.as_ref(),
-                Some("igorls/gemma-4-12b-it-heretic-v1-ltx-2.5@0.1.0"),
             )
             .ok_or_else(|| missing_checkpoint("text_encoder"))?;
             let clean = replace_cozy_mentions_for_native(
@@ -760,7 +760,10 @@ pub(crate) fn resolve_rewriter_override(
                     "<eos>".to_owned(),
                 ],
                 supports_negative: false,
-                unwrap_kind: NativeOutputUnwrap::Ltx25Gemma4,
+                unwrap_kind: NativeOutputUnwrap::StripTagPairs {
+                    open: "<|channel>",
+                    close: "<channel|>",
+                },
             }
         }
         "kandinsky-6" => {
@@ -769,7 +772,6 @@ pub(crate) fn resolve_rewriter_override(
                 asset_models,
                 resolved_tool,
                 builtin_tool.as_ref(),
-                Some("kandinskylab/kandinsky-6.0-pro-distill-5s@0.1.0"),
             )
             .ok_or_else(|| missing_checkpoint("text_encoder"))?;
             let clean = replace_cozy_mentions_for_native(
@@ -813,7 +815,6 @@ pub(crate) fn resolve_rewriter_override(
                 asset_models,
                 resolved_tool,
                 builtin_tool.as_ref(),
-                None,
             )
             .ok_or_else(|| missing_checkpoint(slot))?;
             NativeRewriterPlan {
@@ -831,7 +832,7 @@ pub(crate) fn resolve_rewriter_override(
                 max_tokens: default_max_tokens,
                 stop: Vec::new(),
                 supports_negative: default_supports_negative,
-                unwrap_kind: NativeOutputUnwrap::None,
+                unwrap_kind: NativeOutputUnwrap::JsonField(GENERIC_JSON_PROMPT_KEYS),
             }
         }
     };
@@ -861,23 +862,18 @@ fn extract_json_string_field(raw: &str, keys: &[&str]) -> Option<String> {
     None
 }
 
-/// Unwraps native prompt expander envelope formats (e.g. `expanded_caption`, `rewritten_prompt`,
-/// Gemma-4 `<|channel>...<channel|>` reasoning tags) while leaving clean text untouched.
+/// Unwraps native prompt expander envelope formats (JSON string fields or tag-delimited
+/// reasoning blocks) while leaving clean text untouched.
 pub(crate) fn unwrap_native_output(raw: &str, kind: NativeOutputUnwrap) -> String {
     match kind {
         NativeOutputUnwrap::None => raw.to_owned(),
-        NativeOutputUnwrap::MiniMaxH3ImagePe => {
-            extract_json_string_field(raw, &["expanded_caption", "caption", "prompt"])
-                .unwrap_or_else(|| raw.trim().to_owned())
+        NativeOutputUnwrap::JsonField(keys) => {
+            extract_json_string_field(raw, keys).unwrap_or_else(|| raw.trim().to_owned())
         }
-        NativeOutputUnwrap::QwenImage2Pe => {
-            extract_json_string_field(raw, &["rewritten_prompt", "rewrited_prompt", "prompt"])
-                .unwrap_or_else(|| raw.trim().to_owned())
-        }
-        NativeOutputUnwrap::Ltx25Gemma4 => {
+        NativeOutputUnwrap::StripTagPairs { open, close } => {
             let mut stripped = String::with_capacity(raw.len());
-            for part in raw.split("<channel|>") {
-                if let Some((before, _)) = part.split_once("<|channel>") {
+            for part in raw.split(close) {
+                if let Some((before, _)) = part.split_once(open) {
                     stripped.push_str(before);
                 } else {
                     stripped.push_str(part);
@@ -1068,21 +1064,24 @@ mod tests {
         assert_eq!(
             unwrap_native_output(
                 r#"{"expanded_caption":"A sunlit harbor","aspect_ratio":"16:9"}"#,
-                NativeOutputUnwrap::MiniMaxH3ImagePe,
+                NativeOutputUnwrap::JsonField(GENERIC_JSON_PROMPT_KEYS),
             ),
             "A sunlit harbor"
         );
         assert_eq!(
             unwrap_native_output(
                 "```json\n{\"rewrited_prompt\":\"A misty forest\"}\n```",
-                NativeOutputUnwrap::QwenImage2Pe,
+                NativeOutputUnwrap::JsonField(GENERIC_JSON_PROMPT_KEYS),
             ),
             "A misty forest"
         );
         assert_eq!(
             unwrap_native_output(
                 "<|channel>thought\nplan<channel|>Wide shot of a train moving left.",
-                NativeOutputUnwrap::Ltx25Gemma4,
+                NativeOutputUnwrap::StripTagPairs {
+                    open: "<|channel>",
+                    close: "<channel|>",
+                },
             ),
             "Wide shot of a train moving left."
         );

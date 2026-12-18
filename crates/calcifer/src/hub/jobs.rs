@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use api::{
     calcifer::{
-        Note, NoteLevel, On, Run, RunQuote, RunRequest, SubmitRun, Submitted,
+        Note, NoteLevel, On, RunQuote, RunRequest, SubmitRun, Submitted,
         hub::{CozyUpdate, PackagePublish, job},
     },
     code::LocalCode,
@@ -33,8 +33,6 @@ pub(super) enum Planned {
     Run { submit: Box<SubmitRun>, after: Option<After>, notes: Vec<String>, mirror: Option<weights::Mirror> },
     /// A call of a package's function, bound as any is.
     Request(Box<RunRequest>),
-    /// Local code's install, still going: its client follows it, then asks again under the same key.
-    Preparing(Box<Run>),
     /// cozy updates itself first for the package release asked (cl-978): its run, which the client follows, then asks again.
     Cozy(Box<crate::cozy::Wanted>),
     /// Calcifer's own work, called `target` in the run's record.
@@ -165,7 +163,6 @@ pub(crate) async fn request(api: &Arc<Api>, key: &str, digest: &str, mut ask: Ru
     }
     let hub = origin(api, Some(&ask.hub)).map_err(|Refusal(e)| e)?;
     let submitted = match plan(api, key, &hub, &ask).await.map_err(|Refusal(e)| e)? {
-        Planned::Preparing(run) => Ok(Submitted { run: *run, replay: false, notes: vec![], preparing: true, lock: None }),
         Planned::Cozy(wanted) => {
             let (run, note) = crate::cozy::update(api, &wanted).await?;
             Ok(Submitted { run, replay: false, notes: vec![note], preparing: true, lock: None })
@@ -269,7 +266,6 @@ pub(crate) async fn quote(api: &Arc<Api>, ask: RunRequest) -> Result<Job<Option<
             api.machines.hubs.client(&submit.hub)?;
             Ok(Job::Done(Some(api.machines.run_quote(&submit).await?)))
         }
-        Planned::Preparing(_) => unreachable!("a published package installs nothing first"),
     }
 }
 

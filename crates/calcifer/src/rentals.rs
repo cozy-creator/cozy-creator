@@ -637,7 +637,7 @@ impl Machines {
     /// that does not answer is asked again under the same key, paced, so one ask buys at most one
     /// pod (the Hub answers a key it holds with that rental); `told` hears the first answer, or
     /// that there was none. Until it stops ([`Self::withdraw`]): it buys nothing more once `cozy
-    /// machine end` stopped it, the run it was made for ended, or [`ORDER_OPEN_FOR`] passed.
+    /// machine end` stopped it, the run it was made for ended, or its project was locked.
     async fn ask_hub(
         self: &Arc<Self>,
         ask: &Ask,
@@ -801,7 +801,7 @@ impl Machines {
             self.hubs.seen(&ask.hub, rental);
             self.calcifer.put_machine(&row).map_err(internal)?;
             self.store()
-                .settle_ask(&ask.key, Err(STOPPED))
+                .settle_ask(&ask.key, Err(STOPPED_ENDED_POD))
                 .map_err(internal)?;
             self.ask_end(&end_key(&id), &row.hub, &id, Some(row.name.clone()), EndBody::default())?;
             let run = self.ask_run(ask);
@@ -809,12 +809,12 @@ impl Machines {
             if let Some(run) = &run {
                 let reason = Reason {
                     code: "rental_refused".into(),
-                    message: STOPPED.into(),
+                    message: STOPPED_ENDED_POD.into(),
                     ..Default::default()
                 };
                 self.calcifer.fail(run, reason).map_err(internal)?;
             }
-            let refused = Err(Error::new(Kind::Conflict, "rental_stopped", STOPPED).next("cozy machine rent"));
+            let refused = Err(Error::new(Kind::Conflict, "rental_stopped", STOPPED_ENDED_POD).next("cozy machine rent"));
             tell(&refused);
             return refused;
         }
@@ -890,6 +890,7 @@ impl Machines {
     async fn withdraw(self: &Arc<Self>, ask: &Ask) -> Result<MachineRow, Error> {
         let name = ask.machine.clone().unwrap_or_default();
         let mut pause = Duration::ZERO;
+        let mut ended_pod = false;
         loop {
             let listed = match self.hubs.client(&ask.hub) {
                 Ok(client) => client.list_rentals("live").await.map_err(|e| hub_refusal(&ask.hub, e)),
@@ -900,6 +901,7 @@ impl Machines {
                     for rental in listing.rentals.iter().filter(|rental| rental.name == name) {
                         warn!(ask = ask.key, rental = rental.rental_id, "the stopped order was placed: ending it");
                         self.ask_end(&end_key(&rental.rental_id), &ask.hub, &rental.rental_id, None, EndBody::default())?;
+                        ended_pod = true;
                     }
                     break;
                 }
@@ -913,18 +915,19 @@ impl Machines {
             pause = (pause * 2).clamp(Duration::from_secs(2), Duration::from_secs(60));
             tokio::time::sleep(pause).await;
         }
-        self.store().settle_ask(&ask.key, Err(STOPPED)).map_err(internal)?;
+        let message = if ended_pod { STOPPED_ENDED_POD } else { STOPPED };
+        self.store().settle_ask(&ask.key, Err(message)).map_err(internal)?;
         if let Some(alias) = ask.machine.as_deref() {
             self.cleanup_rental_alias_key(alias);
         }
         let run = self.ask_run(ask);
         self.unclaim_run_order(&ask.key);
         if let Some(run) = &run {
-            let reason = Reason { code: "rental_stopped".into(), message: STOPPED.into(), ..Default::default() };
+            let reason = Reason { code: "rental_stopped".into(), message: message.into(), ..Default::default() };
             self.calcifer.fail(run, reason).map_err(internal)?;
         }
         self.calcifer.machine_changed();
-        Err(Error::new(Kind::Conflict, "rental_stopped", STOPPED))
+        Err(Error::new(Kind::Conflict, "rental_stopped", message))
     }
 
     /// The orders being placed: rent asks no machine records yet, each a booting machine under
@@ -2649,11 +2652,10 @@ fn is_project_order(ask: &Ask) -> bool {
             || RentBody::of(ask).is_ok_and(|body| body.project_owned))
 }
 
-/// How long an order stays open while its Hub doesn't answer. Past it nobody is waiting on the
-/// order, and an outage's end should not buy a pod for it.
-
-/// Why a stopped order ended.
-const STOPPED: &str = "The order was stopped before the Hub answered (you ended it, its run ended, or the Hub didn't answer for an hour). Nothing is billed for it.";
+/// Why a stopped order ended when no pod was placed.
+const STOPPED: &str = "The order was stopped before the Hub answered (you ended it, its run ended, or its project was locked). Nothing is billed for it.";
+/// Why a stopped order ended after the Hub had already placed a pod (which Cozy then ended).
+const STOPPED_ENDED_POD: &str = "The order was stopped after the Hub placed a pod (you ended it, its run ended, or its project was locked); that pod was ended.";
 
 /// One ask in flight: its loop's place, and what was said of it, are gone with it.
 struct Asking<'a>(&'a Machines, &'a str);

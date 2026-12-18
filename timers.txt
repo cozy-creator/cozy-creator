@@ -8,7 +8,6 @@ crates/calcifer/src/access.rs | remember_public | elapsed_cmp | PUBLIC_FOR | n |
 crates/calcifer/src/cozy.rs | run | tokio::timeout | SETTLE | e | post-update restart settle wait before handing back to followers
 crates/calcifer/src/events.rs | save_first | instant_deadline | within | e | caller/shutdown drain bound for flushing pending page saves
 crates/calcifer/src/events.rs | save_first | tokio::sleep_until | until | e | wait up to drain bound for pending page save flush
-crates/calcifer/src/git_code.rs | commit_of | elapsed_cmp | 60s | n | short cache TTL for resolved git ref commits
 crates/calcifer/src/hub/account.rs | Codes::answers | elapsed_cmp | WAITS | n | in-memory sign-in code cache TTL
 crates/calcifer/src/hub/account.rs | Codes::keep | elapsed_cmp | WAITS | n | in-memory sign-in code cache pruning window
 crates/calcifer/src/hub/account.rs | Codes::sent_to | elapsed_cmp | WAITS | n | in-memory sign-in code rate/cache window
@@ -16,7 +15,9 @@ crates/calcifer/src/hub/account.rs | Codes::stepping | elapsed_cmp | WAITS | n |
 crates/calcifer/src/hub/checkpoints.rs | families | elapsed_cmp | NAMED_FOR | n | cache freshness window for checkpoint family list
 crates/calcifer/src/hub/checkpoints.rs | families | tokio::timeout | 60s | a | bounded background Hub metadata fetch with cached fallback
 crates/calcifer/src/hub/models.rs | ModelTags::synced_recently | elapsed_cmp | ttl | n | cache freshness window for Hub model tag sync
-crates/calcifer/src/hub/models.rs | recommended | elapsed_cmp | RECOMMENDED_FOR | n | cache freshness window for recommended model list
+crates/calcifer/src/hub/models.rs | recommended_groups | elapsed_cmp | RECOMMENDED_FOR | n | cache freshness window for recommended adapter strength lookups
+crates/calcifer/src/hub/models.rs | recommended_groups | tokio::timeout | RECOMMENDED_TIMEOUT | a | bounded per-adapter Hub card lookup timeout
+crates/calcifer/src/hub/models.rs | recommended_groups#2 | elapsed_cmp | RECOMMENDED_FOR | n | cache freshness window for recommended adapter strength lookups
 crates/calcifer/src/hub/models.rs | sync_expert_catalog | tokio::timeout | HUB_LATE | a | single-call Hub catalog fetch bound with local fallback
 crates/calcifer/src/lib.rs | Calcifer::card_prior | tokio::timeout | HUB_LATE | a | single-call Hub card metadata bound with local fallback
 crates/calcifer/src/lib.rs | Calcifer::follow | elapsed_cmp | BATCH_MAX_AGE | n | event batch flush latency cap for UI stream
@@ -98,15 +99,7 @@ crates/calcifer/src/serve.rs | serve | instant_deadline | STOP_WITHIN | e | Calc
 crates/calcifer/src/serve.rs | shutdown_after_signal | elapsed_cmp | 5s | e | shutdown progress reporting/grace check after stop signal
 crates/calcifer/src/slow.rs | Calcifer::bar | tokio::timeout | HUB_LATE | a | single-call Hub status check with fallback for UI bar
 crates/calcifer/src/toolbox.rs | download_wasm_bounded | read_timeout | WASM_READ_SILENCE | a | per-call wasm download read silence bound (resets on every byte)
-crates/calcifer/src/toolbox.rs | read_local | instant_deadline | LOCAL_NOW | a | single-call local toolbox metadata read bound
-crates/calcifer/src/toolbox.rs | read_local | tokio::timeout_at | now | a | single-call local toolbox metadata read bound
-crates/calcifer/src/toolbox.rs | reading | elapsed_cmp | LOCAL_NOW | n | local toolbox scan cache freshness window
 crates/calcifer/src/update.rs | Machines::came_back | tokio::timeout | 5s | a | per-probe status check while following machine update restart
-crates/calcifer/src/vlm.rs | stream_calcifer_run | instant_deadline | RUN_POLL_INTERVAL | n | poll cadence slice while streaming VLM run events
-crates/calcifer/src/vlm.rs | stream_calcifer_run | tokio::sleep_until | poll_at | n | sleep until next VLM run status check
-crates/calcifer/src/vlm.rs | stream_calcifer_run#2 | instant_deadline | RUN_POLL_INTERVAL | n | poll cadence slice while streaming VLM run events
-crates/calcifer/src/vlm.rs | stream_calcifer_run#3 | instant_deadline | RUN_POLL_INTERVAL | n | poll cadence slice while streaming VLM run events
-crates/calcifer/src/vlm.rs | stream_calcifer_run#4 | instant_deadline | RUN_POLL_INTERVAL | n | poll cadence slice while streaming VLM run events
 crates/cli/src/calcifer_client.rs | Client::kept | tokio::timeout | REPORT | n | CLI wait-status report cadence while waiting on Calcifer
 crates/cli/src/calcifer_client.rs | Client::start | elapsed_cmp | dyn | n | progress notice cadence while Calcifer starts (never kills startup)
 crates/cli/src/calcifer_client.rs | Client::start#2 | elapsed_cmp | dyn | n | progress notice cadence while Calcifer starts (never kills startup)

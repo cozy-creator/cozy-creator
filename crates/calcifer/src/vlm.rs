@@ -13,7 +13,6 @@ use std::{
     collections::VecDeque,
     fmt,
     sync::{Arc, OnceLock},
-    time::Duration,
 };
 
 use ::api::{
@@ -27,10 +26,7 @@ use futures_util::{
     stream::{self, BoxStream},
 };
 use serde_json::{Map, Value};
-use tokio::{
-    sync::{broadcast, watch},
-    time::Instant,
-};
+use tokio::sync::{broadcast, watch};
 
 use crate::{api::Api, store::RunJournal};
 
@@ -52,12 +48,6 @@ pub(crate) fn default_qwen4_checkpoint() -> &'static str {
         })
         .as_str()
 }
-/// Default timeout field kept for caller compatibility; `qwen4/ask` runs are judged by engine
-/// liveness evidence rather than a Calcifer wall-clock timeout (cl-1375, design/liveness.md §2).
-pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
-/// Fallback run-store poll interval while streaming a Calcifer VLM run so terminal status is
-/// observed promptly even if a broadcast lifecycle event was missed or delayed.
-const RUN_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Maximum number of preparation runs (`Submitted { preparing: true, .. }`, such as a fresh
 /// machine's runtime update or local package install) to wait out before re-submitting `qwen4/ask`.
 const MAX_PREPARE_ATTEMPTS: usize = 3;
@@ -95,7 +85,6 @@ pub(crate) struct ChatRequest {
     pub(crate) presence_penalty: Option<f32>,
     pub(crate) thinking: bool,
     pub(crate) stop: Vec<String>,
-    pub(crate) timeout: Duration,
     /// Optional cancellation signal; when `true`, the request aborts promptly.
     pub(crate) cancel: Option<watch::Receiver<bool>>,
 }
@@ -112,7 +101,6 @@ impl fmt::Debug for ChatRequest {
             .field("presence_penalty", &self.presence_penalty)
             .field("thinking", &self.thinking)
             .field("stop", &self.stop.len())
-            .field("timeout", &self.timeout)
             .field("has_cancel", &self.cancel.is_some())
             .finish()
     }
@@ -441,7 +429,6 @@ struct CalciferRunStreamState {
     tail: broadcast::Receiver<(RunId, Event)>,
     stop: watch::Receiver<bool>,
     cancel: Option<watch::Receiver<bool>>,
-    next_poll: Instant,
     stripper: ThinkStripper,
     emitted_raw: String,
     pending: VecDeque<Result<String, Error>>,
@@ -643,7 +630,7 @@ where
     }
 }
 
-fn reconcile_run_snapshot(st: &mut CalciferRunStreamState, include_live_text: bool) {
+fn reconcile_run_snapshot(st: &mut CalciferRunStreamState) {
     let Ok(Some(row)) = st
         .guard
         .api
@@ -657,8 +644,7 @@ fn reconcile_run_snapshot(st: &mut CalciferRunStreamState, include_live_text: bo
         return;
     };
     let terminal = is_terminal_status(run.status);
-    if (include_live_text || terminal)
-        && let Some(first_text) = run.text.first()
+    if let Some(first_text) = run.text.first()
         && let Some(rest) = first_text.text.strip_prefix(st.emitted_raw.as_str())
         && !rest.is_empty()
     {
@@ -888,7 +874,6 @@ async fn stream_calcifer_run(
         tail,
         stop,
         cancel,
-        next_poll: Instant::now() + RUN_POLL_INTERVAL,
         stripper,
         emitted_raw: String::new(),
         pending,
@@ -906,12 +891,11 @@ async fn stream_calcifer_run(
             if st.done {
                 return None;
             }
-            // Cl-1375: rely on the machine's liveness/hang evidence and user cancel, never a
-            // Calcifer 90 s / 600 s wall-clock kill during cold 35B downloads or slow token streams.
-            let poll_at = st.next_poll;
+            // Cl-1375 / cl-1401: event-driven wakeup on run broadcast events and cancellation
+            // (reconciling from the store only on `RecvError::Lagged` or `Closed`), with no
+            // wall-clock timeout or 1 s poll timer.
             let received = tokio::select! {
-                ev = st.tail.recv() => Some(ev),
-                () = tokio::time::sleep_until(poll_at) => None,
+                ev = st.tail.recv() => ev,
                 () = wait_canceled(Some(&mut st.stop)) => {
                     st.done = true;
                     return Some((Err(Error::new(Kind::Unavailable, "calcifer_stopping", "Calcifer is stopping.")), st));
@@ -922,15 +906,8 @@ async fn stream_calcifer_run(
                 }
             };
 
-            let Some(received) = received else {
-                st.next_poll = Instant::now() + RUN_POLL_INTERVAL;
-                reconcile_run_snapshot(&mut st, false);
-                continue;
-            };
-
             match received {
                 Ok((id, event)) if id == st.guard.id => {
-                    st.next_poll = Instant::now() + RUN_POLL_INTERVAL;
                     match event {
                         Event::OutputTextDelta { delta, .. } => {
                             if !delta.is_empty() {
@@ -978,11 +955,10 @@ async fn stream_calcifer_run(
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     // Recover any missed deltas, progress, or terminal state from the run record.
-                    st.next_poll = Instant::now() + RUN_POLL_INTERVAL;
-                    reconcile_run_snapshot(&mut st, true);
+                    reconcile_run_snapshot(&mut st);
                 }
                 Err(broadcast::error::RecvError::Closed) => {
-                    reconcile_run_snapshot(&mut st, true);
+                    reconcile_run_snapshot(&mut st);
                     st.done = true;
                 }
             }

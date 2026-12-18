@@ -776,6 +776,7 @@ impl Calcifer {
                             Event::OutputAdded { .. }
                                 | Event::OutputDelta { .. }
                                 | Event::OutputDone { .. }
+                                | Event::Queued { .. }
                         )
                 }
                 Err(RecvError::Lagged(_)) => true,

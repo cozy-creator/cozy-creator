@@ -2,7 +2,7 @@
 //! sending and following runs, the machines' load, and ffmpeg. A walk hosted elsewhere (the Hub)
 //! answers these same calls.
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -18,34 +18,25 @@ use api::{
 };
 use serde_json::Value;
 
-use sha2::{Digest as _, Sha256};
-
 use crate::{
     api::{Api, Refusal},
-    local_code,
     rentals::Placing,
     runs::target::{self, Resolved},
-    store::{RunJournal, State},
+    store::RunJournal,
 };
 
-/// A package as the Hub has it (the release its machine holds, else its newest, or the one `@release` names), or local code on this computer (`with: ./dir`,
-/// from the project's folder).
+/// A package as the Hub has it (the release its machine holds, else its newest, or the one `@release` names).
 #[derive(Clone)]
 pub(crate) struct Package {
     pub name: String,
-    /// For local code, its source's digest.
     pub release: String,
-    /// Local code: its package directory or script, made ready on the machine each call goes to.
-    pub local: Option<PathBuf>,
-    /// Local code's manifest, `sha256:<hex>`, as it was made ready.
-    pub manifest: String,
     /// What this walk moved to and from, said once: off a yanked release (a warning), onto a newer one than its machine's.
     pub moved: Option<api::calcifer::Note>,
     /// The function its tool names; none: the package alone.
     pub named: Option<String>,
-    /// A published release's digest, as its card says (xs-196); empty: local code, or a Hub before it.
+    /// A published release's digest, as its card says (xs-196).
     pub digest: String,
-    /// What it does in a line, its pyproject's description as its card or its checkout says: what spells its name (`title`).
+    /// What it does in a line, its pyproject's description as its card says: what spells its name (`title`).
     pub summary: String,
     /// Built-in manifest eligible to override stale Hub slot defaults, when resolved unpinned from Hub.
     pub builtin_override: Option<&'static api::builtins::BuiltinPackage>,
@@ -84,7 +75,7 @@ impl Package {
         let admitted = admit_document(&package, &card.release, &document);
         let (digest, summary) = (card.digest().unwrap_or_default().to_owned(), card.summary().to_owned());
         let builtin_override = crate::runs::builtin_override_for_card(&package, card, explicit_release, is_wasm);
-        Self { name: package, release: card.release.clone(), local: None, manifest: String::new(), moved: None, named: function, digest, summary, builtin_override, builtin_card, document, admitted }
+        Self { name: package, release: card.release.clone(), moved: None, named: function, digest, summary, builtin_override, builtin_card, document, admitted }
     }
 
     /// Its interface, as its card or its source says.
@@ -102,12 +93,9 @@ impl Package {
         tool::title(&self.name, &self.summary)
     }
 
-    /// `function` of it as a machine's estimate names it: `org/pkg/fn@release`, local code by its manifest.
+    /// `function` of it as a machine's estimate names it: `org/pkg/fn@release`.
     pub(crate) fn estimated(&self, function: &str) -> String {
-        match &self.local {
-            None => format!("{}/{function}@{}", self.name, self.release),
-            Some(_) => format!("{}/{function}", self.manifest),
-        }
+        format!("{}/{function}@{}", self.name, self.release)
     }
 
     /// The function its tool names, as a run of it is sent. None: it names none.
@@ -177,7 +165,7 @@ impl Package {
 
     /// `function` of it.
     pub(crate) fn function(&self, function: &str) -> Result<Renderer, Error> {
-        let renderer = Renderer::read(&self.name, function, self.release.clone(), &self.document, self.local.clone())?;
+        let renderer = Renderer::read(&self.name, function, self.release.clone(), &self.document)?;
         Ok(Renderer { digest: self.digest.clone(), builtin_override: self.builtin_override, builtin_card: self.builtin_card, ..renderer })
     }
 }
@@ -187,10 +175,7 @@ impl Package {
 pub(crate) struct Renderer {
     pub package: String,
     pub function: String,
-    /// For local code, its source's digest.
     pub release: String,
-    /// Local code: its package directory or script, made ready on the machine each call goes to.
-    pub local: Option<PathBuf>,
     /// What its request takes, read from its schema.
     pub accepts: BTreeSet<String>,
     /// Its model slots, for a request's `models:` and `lora:`.
@@ -212,7 +197,6 @@ impl Renderer {
         function: &str,
         release: String,
         document: &Value,
-        local: Option<PathBuf>,
     ) -> Result<Self, Error> {
         let unknown = || format!("{package}@{release} has no function called {function}.");
         let entry = (interface::entrypoints(document).find(|entry| interface::name(entry) == Some(function)))
@@ -228,7 +212,6 @@ impl Renderer {
             package: package.into(),
             function: function.into(),
             release,
-            local,
             accepts,
             slots: read(interface::models(entry).iter().collect()),
             calls: Interface::parse(document).ok().and_then(|parsed| parsed.callables.into_iter().find(|callable| callable.name == function)).map(|callable| callable.calls).unwrap_or_default(),
@@ -243,12 +226,9 @@ impl Renderer {
         self.calls.iter().flat_map(|call| &call.models).collect()
     }
 
-    /// Its run's name for people: `org/package/function@release`, or `local/<name>/function`.
+    /// Its run's name for people: `org/package/function@release`.
     pub(crate) fn target(&self) -> String {
-        match self.local {
-            None => format!("{}/{}@{}", self.package, self.function, self.release),
-            Some(_) => format!("{}/{}", self.package, self.function),
-        }
+        format!("{}/{}@{}", self.package, self.function, self.release)
     }
 }
 
@@ -266,24 +246,17 @@ pub(crate) struct Host {
     api: Arc<Api>,
     /// Read once a walk, by Hub, `with` and machine.
     packages: Mutex<HashMap<(String, String, String), Package>>,
-    /// This walk's: the installs its local code asks for are keyed under it, so a failed one is
-    /// asked again by the next walk, never replayed.
-    walk: String,
     project: Option<String>,
-    /// Who waits on those installs.
-    installs: Arc<Installs>,
 }
 
 impl Host {
     pub(crate) fn new(api: &Arc<Api>) -> Self {
-        let mut walk = [0u8; 8];
-        getrandom::fill(&mut walk).expect("the OS has randomness");
-        Self { api: api.clone(), packages: Mutex::default(), walk: hex::encode(walk), project: crate::private_io::current().map(|scope| scope.storage.project_id), installs: Arc::default() }
+        Self { api: api.clone(), packages: Mutex::default(), project: crate::private_io::current().map(|scope| scope.storage.project_id) }
     }
 
-    /// Project `project`'s walk, whose jobs wait on its installs as `installs` keeps.
-    pub(crate) fn for_project(api: &Arc<Api>, project: &str, installs: Arc<Installs>) -> Self {
-        Self { project: Some(project.into()), installs, ..Self::new(api) }
+    /// Project `project`'s walk.
+    pub(crate) fn for_project(api: &Arc<Api>, project: &str) -> Self {
+        Self { project: Some(project.into()), ..Self::new(api) }
     }
     fn journal(&self) -> crate::store::Result<crate::store::RunStore<'_>> {
         match &self.project {
@@ -297,130 +270,53 @@ impl Host {
         self.api.clone()
     }
 
-    /// What local code at `path` going `on` a machine is keyed under (`local_code::prepare`).
-    pub(crate) fn key(&self, path: &Path, on: &On) -> String {
-        let at = Sha256::digest(format!("{}\n{on:?}", path.display()));
-        format!("project-local-{}-{}", self.walk, &hex::encode(at)[..16])
-    }
-
-    /// The project's local code at `path` made ready `on` the machine job `job`'s call goes to, its install waited for until the job is
-    /// canceled (`Installs`), out of the runs its turn sends together (`member`) meanwhile: read into a copy as a client's is sent. Only
-    /// a call, or a job's fetch ahead on the machine its plan placed it on, makes code ready: a quote reads it (`foreseen`, cl-1115).
-    pub(crate) async fn ready(&self, path: &Path, on: &On, hub: &str, job: &str, member: Option<&Member>) -> Result<local_code::Prepared, Error> {
-        let scope = crate::private_io::current().or(crate::private_io::of_path(path)?);
-        crate::private_io::context(scope, async {
-            let code = local_code::own(&self.api, path)?;
-            let key = self.key(path, on);
-            loop {
-                if self.installs.canceled(job) {
-                    return Err(canceled());
-                }
-                // An install ended for want of waiters is sent again only for a job still waiting: one canceled meanwhile (its cancel can
-                // land while this is on its way) asks for nothing, or its new install starts and is canceled at once (account-rent, e2e
-                // 44011938933: two installs of a canceled render, both canceled).
-                let wanted = |run: &RunId| self.installs.ended(run) && !self.installs.canceled(job);
-                let prepared = match local_code::prepare(&self.api, &code, on, hub, false, &key, None, &wanted).await {
-                    Err(_) if self.installs.canceled(job) => return Err(canceled()),
-                    prepared => prepared?,
-                };
-                let Some(run) = &prepared.install else { return Ok(prepared) };
-                let mut told = self.installs.told.subscribe();
-                let Some(_waiting) = self.installs.wait(&self.api, &run.id, job)? else {
-                    // Ended for want of waiters as this came to it: asked again, it installs again.
-                    continue;
-                };
-                // What its turn sends together goes without it: they can start now (owner, cl-973).
-                if let Some(member) = member {
-                    member.leave();
-                }
-                let canceled_meanwhile = async {
-                    while told.changed().await.is_ok() {
-                        if self.installs.canceled(job) {
-                            return;
-                        }
-                    }
-                    std::future::pending().await
-                };
-                let watcher = Host::new(&self.api);
-                tokio::select! {
-                    ended = watcher.wait(&run.id) => drop(ended?),
-                    () = canceled_meanwhile => return Err(canceled()),
-                }
-            }
-        }).await
-    }
-
-    /// The package `with` names for job `job`'s call: local code (`./dir` from the project's `folder`, `~/…`, an absolute path), made
-    /// ready on the first of `on`'s machines (`ready`); else `[org/]package[@release]` as `hub` (empty: the default one) has it for that
+    /// The package `with` names for a call: `[org/]package[@release]` as `hub` (empty: the default one) has it for that
     /// machine, which moves to a Runtime that runs it first. `on` is where the call goes: a quote reads it with `foreseen`.
-    pub(crate) async fn package(&self, hub: &str, with: &str, folder: &Path, on: &[On], job: &str, member: Option<&Member>) -> Result<Package, Error> {
+    pub(crate) async fn package(&self, hub: &str, with: &str, folder: &Path, on: &[On], _job: &str, _member: Option<&Member>) -> Result<Package, Error> {
         let scope = crate::private_io::of_path(folder)?;
-        crate::private_io::context(scope, self.package_scoped(hub, with, folder, on, job, member)).await
+        crate::private_io::context(scope, self.package_scoped(hub, with, on)).await
     }
 
-    async fn package_scoped(&self, hub: &str, with: &str, folder: &Path, on: &[On], job: &str, member: Option<&Member>) -> Result<Package, Error> {
-        let home = self.api.machines.hubs.home().root().parent().map(Path::to_path_buf).unwrap_or_default();
-        if let Some(found) = local_code::target(with, Some(folder), &home) {
-            let (path, named) = found?;
-            let on = on.first().cloned().unwrap_or_else(|| On::Machine("local".into()));
-            let prepared = crate::stages::stage("local code", self.ready(&path, &on, hub, job, member)).await?;
-            let Some(document) = prepared.interface else {
-                let said = format!("{with} isn't installed on {on:?} yet, so its first render installs it.");
-                return Err(Error::new(Kind::Unavailable, "renderer_not_described", said));
-            };
-            let release: String = prepared.source.manifest.trim_start_matches("sha256:").chars().take(12).collect();
-            let summary = String::new();
-            let admitted = admit_document(&prepared.package, &release, &document);
-            return Ok(Package { name: prepared.package, release, local: Some(path), manifest: prepared.source.manifest, moved: None, named, digest: String::new(), summary, builtin_override: None, builtin_card: None, document, admitted });
+    async fn package_scoped(&self, hub: &str, with: &str, on: &[On]) -> Result<Package, Error> {
+        if api::target::written_as_path(with) {
+            return Err(target::retired_python_local_code());
         }
         let first = on.first().cloned().unwrap_or_else(|| On::Machine("local".into()));
         self.published(hub, with, Some(&first)).await
     }
 
     /// The package `with` names as a quote, an estimate, a guess or a read of a box's call reads it: nothing done on any machine for it
-    /// (Paul: a quote never acts; cl-1115). Local code as the static describer reads it for the first of `on`'s machines, with the
-    /// manifest a machine installs; a published one as a run there would bind it, by what that machine last said: none started, its
-    /// Runtime not moved and cozy not updated (`read_published`). Its install is neither asked for nor waited on: a call makes it ready
-    /// where it goes (`ready`).
+    /// (Paul: a quote never acts; cl-1115).
     pub(crate) async fn foreseen(&self, hub: &str, with: &str, folder: &Path, on: &[On]) -> Result<Package, Error> {
         let scope = crate::private_io::of_path(folder)?;
         crate::private_io::context(scope, async {
-            let home = self.api.machines.hubs.home().root().parent().map(Path::to_path_buf).unwrap_or_default();
+            if api::target::written_as_path(with) {
+                return Err(target::retired_python_local_code());
+            }
             let first = on.first().cloned().unwrap_or_else(|| On::Machine("local".into()));
-            let Some(found) = local_code::target(with, Some(folder), &home) else { return self.read_published(hub, with, &first).await };
-            let (path, named) = found?;
-            let code = crate::stages::stage("staged", async { local_code::own(&self.api, &path) }).await?;
-            let read = local_code::foreseen(&self.api, &code, &first, hub).await?;
-            // Its estimate names it by its manifest (`Package::estimated`): without it, no machine quotes it.
-            let manifest = read.source.manifest;
-            let release: String = manifest.trim_start_matches("sha256:").chars().take(12).collect();
-            let summary = String::new();
-            let document = read.interface.unwrap_or_default();
-            let admitted = admit_document(&read.package, &release, &document);
-            Ok(Package { name: read.package, release, local: Some(path), manifest, moved: None, named, digest: String::new(), summary, builtin_override: None, builtin_card: None, document, admitted })
+            self.read_published(hub, with, &first).await
         }).await
     }
 
     /// What a job of `with` is placed by on a new rental (cl-1066), its package as this computer knows it, nothing installed or moved
-    /// for it: a published function's release; local code, which no Hub places, by nothing. None: it names no function, so goes nowhere.
+    /// for it: a published function's release. None: it names no function, so goes nowhere.
     pub(crate) async fn placing(&self, hub: &str, with: &str, folder: &Path) -> Result<Option<Placing>, Error> {
         let scope = crate::private_io::of_path(folder)?;
         crate::private_io::context(scope, async {
-            let home = self.api.machines.hubs.home().root().parent().map(Path::to_path_buf).unwrap_or_default();
-            if local_code::target(with, Some(folder), &home).is_some() {
-                return Ok(Some(Placing::default()));
+            if api::target::written_as_path(with) {
+                return Err(target::retired_python_local_code());
             }
             let Some(renderer) = self.published(hub, with, None).await?.maker()? else { return Ok(None) };
             Ok(Some(Placing { release: Some((renderer.package, renderer.release)), function: renderer.function, ..Placing::default() }))
         }).await
     }
 
-    /// Local code `with`, from `folder`, as described for a read that runs nothing: never made ready on a machine.
+    /// Package `with`, from `folder`, as described for a read that runs nothing: never made ready on a machine.
     pub(crate) async fn described(&self, with: &str, folder: &Path) -> Result<Package, Error> {
         let hub = self.api.machines.hubs.default_origin();
         let found = crate::runs::target::describe(&self.api, &hub, with, None, Some(folder), &crate::runs::default_on(&self.api)).await?;
         let admitted = admit_document(&found.package, &found.release, &found.interface);
-        Ok(Package { name: found.package, release: found.release, local: None, manifest: String::new(), moved: None, named: found.function, digest: String::new(), summary: found.summary, builtin_override: None, builtin_card: None, document: found.interface, admitted })
+        Ok(Package { name: found.package, release: found.release, moved: None, named: found.function, digest: String::new(), summary: found.summary, builtin_override: None, builtin_card: None, document: found.interface, admitted })
     }
 
     /// A published package, by `[org/]package[@release]`, for a call `on` the machine it goes to, which moves to a Runtime that runs it
@@ -432,9 +328,7 @@ impl Host {
         }
         // As `cozy run` resolves it.
         let hub = crate::runs::hub(&self.api, hub);
-        let Resolved::Release { package, function, card, release, moved, cozy, wasm, builtin_card, .. } = crate::stages::stage("release", target::published(&self.api, &hub, with, on, true)).await? else {
-            unreachable!("a published target resolves to a release");
-        };
+        let Resolved::Release { package, function, card, release, moved, cozy, wasm, builtin_card, .. } = crate::stages::stage("release", target::published(&self.api, &hub, with, on, true)).await?;
         // cozy updates itself first for a release only a newer cozy's line runs (cl-978): the render waits behind it, and Calcifer
         // restarts on the new cozy, whose walk takes it up again.
         if let Some(wanted) = &cozy {
@@ -464,9 +358,7 @@ impl Host {
             return Ok(found.clone());
         }
         let hub = crate::runs::hub(&self.api, hub);
-        let Resolved::Release { package, function, card, release, wasm, builtin_card, .. } = crate::stages::stage("release", target::published(&self.api, &hub, with, Some(on), false)).await? else {
-            unreachable!("a published target resolves to a release");
-        };
+        let Resolved::Release { package, function, card, release, wasm, builtin_card, .. } = crate::stages::stage("release", target::published(&self.api, &hub, with, Some(on), false)).await?;
         let found = Package::of_card(package, function, &card, release.as_deref(), wasm.is_some(), builtin_card);
         self.packages.lock().expect("packages lock").insert(at, found.clone());
         Ok(found)
@@ -630,162 +522,6 @@ fn refused(error: crate::Error) -> Error {
 
 /// What a job waiting on its install answers once it was canceled (`Installs`): it sends nothing, and fails nothing.
 pub(crate) const CANCELED: &str = "render_canceled";
-
-fn canceled() -> Error {
-    Error::new(Kind::Conflict, CANCELED, "Canceled while it was waiting for its install.")
-}
-
-/// The installs a project's walk asks for its local code (`Host::ready`), and the jobs waiting on each. An install that only canceled
-/// jobs wanted ends with the last of them, unless a run of its package that hasn't begun goes to its machine too (owner, cl-973): an
-/// install a person asked for is their own run, under their own key, which no job waits on. Its installs are keyed by the walk, so a
-/// walk starts it empty.
-#[derive(Default)]
-pub(crate) struct Installs {
-    waits: Mutex<Waits>,
-    /// Bumped as jobs are canceled: a job waiting looks whether it was one.
-    told: tokio::sync::watch::Sender<u64>,
-}
-
-#[derive(Default)]
-struct Waits {
-    next: u64,
-    /// Each install's waiters, by token, with the job each waits for.
-    waiting: HashMap<RunId, Vec<(u64, String)>>,
-    /// The jobs canceled: none waits again.
-    canceled: HashSet<String>,
-    /// The installs ended for want of waiters: one asked again installs again (`local_code::install_through`).
-    ended: HashSet<RunId>,
-}
-
-impl Waits {
-    /// Whether a job waits on install `run`.
-    fn wanted(&self, run: &RunId) -> bool {
-        self.waiting.contains_key(run)
-    }
-}
-
-/// A job's wait on an install, until it drops.
-struct Waiting<'a> {
-    installs: &'a Installs,
-    run: RunId,
-    token: u64,
-}
-
-impl Drop for Waiting<'_> {
-    fn drop(&mut self) {
-        let mut waits = self.installs.lock();
-        if let Some(waiters) = waits.waiting.get_mut(&self.run) {
-            waiters.retain(|(token, _)| *token != self.token);
-            if waiters.is_empty() {
-                waits.waiting.remove(&self.run);
-            }
-        }
-    }
-}
-
-impl Installs {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Waits> {
-        self.waits.lock().expect("installs lock")
-    }
-
-    /// A walk starting: what the last one's jobs waited on is over with it.
-    pub(crate) fn clear(&self) {
-        *self.lock() = Waits::default();
-    }
-
-    fn canceled(&self, job: &str) -> bool {
-        self.lock().canceled.contains(job)
-    }
-
-    /// Whether install `run` ended for want of waiters.
-    fn ended(&self, run: &RunId) -> bool {
-        self.lock().ended.contains(run)
-    }
-
-    /// Job `job` waiting on install `run`; none: it ended for want of waiters as this came to it. A job canceled meanwhile waits on
-    /// nothing, and the install it asked for ends unless something else waits on it.
-    fn wait(&self, api: &Api, run: &RunId, job: &str) -> Result<Option<Waiting<'_>>, Error> {
-        let mut waits = self.lock();
-        if waits.ended.contains(run) {
-            return Ok(None);
-        }
-        if waits.canceled.contains(job) {
-            let alone = !waits.wanted(run);
-            drop(waits);
-            if alone {
-                self.end(api, run);
-            }
-            return Err(canceled());
-        }
-        waits.next += 1;
-        let token = waits.next;
-        waits.waiting.entry(run.clone()).or_default().push((token, job.to_owned()));
-        Ok(Some(Waiting { installs: self, run: run.clone(), token }))
-    }
-
-    /// Jobs `jobs` canceled (`stop_jobs`): none waits again, and each install only they waited on ends with them.
-    pub(crate) fn cancel(&self, api: &Api, jobs: &[String]) {
-        if jobs.is_empty() {
-            return;
-        }
-        let alone: HashSet<RunId> = {
-            let mut waits = self.lock();
-            waits.canceled.extend(jobs.iter().cloned());
-            let mut theirs = HashSet::new();
-            waits.waiting.retain(|run, waiters| {
-                let before = waiters.len();
-                waiters.retain(|(_, job)| !jobs.contains(job));
-                if waiters.len() < before {
-                    theirs.insert(run.clone());
-                }
-                !waiters.is_empty()
-            });
-            theirs.into_iter().filter(|run| !waits.wanted(run)).collect()
-        };
-        self.told.send_modify(|told| *told += 1);
-        for run in &alone {
-            self.end(api, run);
-        }
-    }
-
-    /// Install `run`, which no job waits on, canceled: unless a run of its package that hasn't begun goes to its machine too, as it
-    /// waits there on this install (Engine installs one package's code in turn), or a job came to wait on it meanwhile.
-    fn end(&self, api: &Api, run: &RunId) {
-        if wanted_elsewhere(api, run) {
-            return;
-        }
-        {
-            let mut waits = self.lock();
-            if waits.wanted(run) {
-                return;
-            }
-            waits.ended.insert(run.clone());
-        }
-        if let Err(error) = api.calcifer.cancel(run) {
-            self.lock().ended.remove(run);
-            tracing::warn!("install {run}, which no render waits on now, goes on: its cancel wasn't recorded: {error}");
-        }
-    }
-}
-
-/// Whether install `id` is wanted by another run: one of its package, not begun, going to its machine or to none chosen yet. Also when
-/// it can't be read, or has ended: nothing of it is ended then.
-fn wanted_elsewhere(api: &Api, id: &RunId) -> bool {
-    let calcifer = &api.calcifer;
-    let Ok(Some(install)) = calcifer.run_store(id.as_str()).and_then(|store| store.run(id.as_str())) else { return true };
-    if install.state == State::Settled {
-        return true;
-    }
-    let package = local_code::package_of(&install.target);
-    let waits = |row: &crate::store::RunRow| {
-        row.id != *id && row.started_at_ms.is_none() && (row.machine.is_none() || row.machine == install.machine) && local_code::package_of(&row.target) == package
-    };
-    let found = calcifer.each_store(|store| {
-        let rows = (store.unsettled()?.into_iter()).map(|other| store.run(other.as_str())).collect::<crate::store::Result<Vec<_>>>()?;
-        Ok(rows.iter().flatten().any(waits))
-    });
-    found.map_or(true, |found| found.contains(&true))
-}
 
 /// The runs one turn of a walk sends to one machine, which go there in one admission (cl-816): it packs them together, as it
 /// quoted them. Each member submits its run or leaves, as it drops; once each has, they go. No clock: every member's send ends.

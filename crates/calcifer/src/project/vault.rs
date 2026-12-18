@@ -1354,7 +1354,6 @@ pub(crate) fn try_read_gate(root: &FsPath) -> Option<Read> {
 /// What holds `root` up, as a refusal names it.
 fn holding(api: &Api, root: &FsPath) -> &'static str {
     if api.projects.active_requests(root) { "a project request" }
-    else if crate::local_code::private_process_active(root) { "a project tool" }
     else { "a project read (an upload, a thumbnail or a measurement)" }
 }
 
@@ -1418,13 +1417,6 @@ pub(crate) async fn admit_project_root(api: &Api, named: &str) -> Result<(PathBu
 
 pub(crate) async fn admit_root(root: &FsPath) -> Result<Read, Error> {
     let read = read_gate(root).await?;
-    view(root)?;
-    Ok(read)
-}
-
-/// [`admit_root`] for code that can't await (a project tool starting, local code staged): it waits its turn off the runtime's workers.
-pub(crate) fn admit_root_blocking(root: &FsPath) -> Result<Read, Error> {
-    let read = read_gate_blocking(root)?;
     view(root)?;
     Ok(read)
 }
@@ -2339,12 +2331,6 @@ fn forget_with(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition, sn
             return Err(Error::new(Kind::Conflict, "project_busy", "the project's work is still stopping; retry after it settles"));
         }
     }
-    // Its tools, ended here: none starts while the transition has the project, as a tool's start is a read of it.
-    crate::local_code::cancel_private_processes(root);
-    if !stirred_until(transition.until, || !crate::local_code::private_process_active(root)) {
-        return Err(Error::new(Kind::Conflict, "project_busy", "a project tool is still finishing; retry after it stops"));
-    }
-    if available { crate::local_code::retire_private_processes(root)?; }
     // An upload keeps its file open in the view past the read it let go of. A closing transition refuses that upload's next read, which
     // ends it: it awaits that end. One that leaves the project open would let it go on into a view it replaced: it refuses.
     if transition.closes {
@@ -2369,7 +2355,6 @@ fn forget_with(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition, sn
         // What streams were told of it, let go of if no one is telling them now; a closed project is read anew either way.
         if let Ok(mut told) = project.told.try_lock() { *told = None; }
         crate::events::release_project_readers(&project.id);
-        crate::local_code::forget_readings(&project.id);
         project.folder.close_connections(available && snapshot, transition.until)?;
         api.projects.open.lock().expect("projects lock").remove(&project.id);
         crate::events::project_closed(&project.id);
@@ -3055,7 +3040,6 @@ fn still_holding(api: &Arc<Api>, root: &FsPath, failure: &Error) -> String {
         }
         _ => {}
     }
-    if crate::local_code::private_process_active(root) { held.push("a project tool".into()); }
     let reads = gates().get(root).map_or(0, |gate| gate.reads.values().map(|(count, _)| count).sum::<usize>());
     if reads > 0 { held.push(format!("{reads} read(s) of it")); }
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
@@ -3495,7 +3479,6 @@ fn at_work(api: &Arc<Api>, root: &FsPath) -> Option<Work> {
     let going = |why, told| Some(Work { why, told, held: Hold::Working, runs: false });
     let running = |why, told| Some(Work { why, told, held: Hold::Working, runs: true });
     let waiting = Some(Work { why: "a run its machine hasn't begun", told: true, held: Hold::Waiting, runs: true });
-    if crate::local_code::private_process_active(root) { return going("a private process", true); }
     let following = FOLLOWING.lock().expect("vault followers").contains_key(root);
     let projects = api.projects.now_open();
     let submitting = api.projects.submitting(root);
@@ -3560,7 +3543,6 @@ fn runs_settled(api: &Arc<Api>, root: &FsPath) -> bool {
 /// Request cancellation in the owning journal before the exclusive close gate,
 /// so existing drivers can still settle their bounded work transactions.
 fn end_work(api: &Arc<Api>, root: &FsPath) -> Result<Vec<u64>, Error> {
-    crate::local_code::cancel_private_processes(root);
     let mut ended = BTreeSet::new();
     let all = [super::format::ALL.to_owned()];
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {

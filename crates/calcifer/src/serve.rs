@@ -381,7 +381,6 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     let mut token = [0; 32];
     getrandom::fill(&mut token).expect("the OS provides randomness");
     let token = hex::encode(token);
-    crate::git_code::start(home);
     let machines = Machines::start_with_resume(calcifer.clone(), home.clone(), &loaded.user_home, &loaded.config, false);
     steps.done("machines");
     let api = Api::new(calcifer.clone(), machines.clone(), &token);

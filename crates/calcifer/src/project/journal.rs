@@ -200,31 +200,43 @@ impl Projects {
         ids
     }
 
-    /// Drops one batch of settled run measurements older than `before_ms` from unlocked known
-    /// projects' `project.db` journals (`cl-1255`). Skips locked encrypted vaults without opening
-    /// them and returns `true` if any project made progress.
+    /// Drops one batch of settled run measurements older than `before_ms` from already-open
+    /// projects' `project.db` journals (`cl-1255`, `cl-1401`). Never opens, attaches, or resumes
+    /// unopened projects and skips projects under a vault transition. Returns `true` if any
+    /// project made progress.
     pub(crate) async fn drop_old_measurements_batch(&self, api: &Arc<Api>, before_ms: i64) -> bool {
         use crate::store::RunJournal as _;
-        let known = match api.calcifer.maintenance_store().known_projects() {
-            Ok(refs) => refs,
-            Err(_) => return false,
+        let open: Vec<Arc<Project>> = {
+            let guard = self.open.lock().expect("projects lock");
+            guard
+                .values()
+                .filter_map(|project| {
+                    let project = project.upgrade()?;
+                    project.require_view().ok()?;
+                    Some(project)
+                })
+                .collect()
         };
-        for entry in known {
-            if vault::encrypted(&entry.path) && !vault::unlocked(&entry.path) {
+        for project in open {
+            let id = project.id.clone();
+            let Ok(view) = vault::try_admit_work(&project) else {
                 continue;
-            }
-            let Ok(store) = self.store(api, &entry.id).await else {
-                continue;
+            };
+            let store = ProjectStore {
+                project,
+                controller: Arc::downgrade(&api.calcifer),
+                _view: view,
+                access: Access::Work,
             };
             let dropped = tokio::task::spawn_blocking(move || store.drop_measurements(before_ms)).await;
             match dropped {
                 Ok(Ok(true)) => return true,
                 Ok(Ok(false)) => {}
                 Ok(Err(e)) => {
-                    tracing::warn!(project = %entry.id, "dropping old project measurements: {e}");
+                    tracing::warn!(project = %id, "dropping old project measurements: {e}");
                 }
                 Err(e) => {
-                    tracing::warn!(project = %entry.id, "dropping old project measurements: {e}");
+                    tracing::warn!(project = %id, "dropping old project measurements: {e}");
                 }
             }
         }
