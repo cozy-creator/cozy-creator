@@ -365,6 +365,14 @@ if [[ -f "${CSRC_DIR}/strassen_moe.cu" ]]; then
     OBJS+=("${BUILD_TMP}/strassen_moe.o")
 fi
 
+if [[ -f "${CSRC_DIR}/strassen_lora_bake.cu" ]]; then
+    echo "[strassen-kernels] compiling strassen_lora_bake.cu for sm_${ARCH} (CUDA C++20 Quantized-Lane LoRA/LoKr Baking, exact IEEE fp32)..."
+    run_nvcc "${COMMON_CXX20_FLAGS[@]}" \
+        -c "${CSRC_DIR}/strassen_lora_bake.cu" \
+        -o "${BUILD_TMP}/strassen_lora_bake.o"
+    OBJS+=("${BUILD_TMP}/strassen_lora_bake.o")
+fi
+
 if [[ -f "${CSRC_DIR}/strassen_fused_blocks.cu" ]]; then
     echo "[strassen-kernels] compiling strassen_fused_blocks.cu for sm_${ARCH} (CUDA C++20 cr-369/cr-370 fused QKV+RoPE & Residual+RMSNorm+AdaLN, exact IEEE fp32 — NO --use_fast_math)..."
     run_nvcc "${COMMON_CXX20_FLAGS[@]}" \

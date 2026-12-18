@@ -199,6 +199,14 @@ try {
         $Objs.Add($ObjFusedBlocks)
     }
 
+    $LoraBakeSrc = Join-Path $CsrcDir "strassen_lora_bake.cu"
+    if (Test-Path -LiteralPath $LoraBakeSrc -PathType Leaf) {
+        Write-Host "[strassen-kernels] compiling strassen_lora_bake.cu for sm_$NormArch (CUDA C++20 Quantized-Lane LoRA/LoKr Baking, exact IEEE fp32)..."
+        $ObjLoraBake = Join-Path $BuildTmp "strassen_lora_bake.obj"
+        Invoke-Nvcc ($CommonCxx20Flags + @("-c", $LoraBakeSrc, "-o", $ObjLoraBake))
+        $Objs.Add($ObjLoraBake)
+    }
+
     $CozyCsrc = ""
     $CozyKernelsRoot = ""
     $CozyRepoRoot = ""

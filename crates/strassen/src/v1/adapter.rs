@@ -1279,10 +1279,129 @@ pub enum LoraExecutionMode {
     EagerBake,
 }
 
+/// Rounding mode for native CUDA quantized-lane LoRA/LoKr baking (`strassen_lora_bake.cu`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum QuantBakeRounding {
+    /// Deterministic round-to-nearest-even.
+    Nearest,
+    /// Deterministic error-feedback rounding (32-column runs for `fp8.rowwise`/`int8.convrot`,
+    /// 16-element blocks for `nvfp4`) — preserves small sub-half-ULP LoRA updates deterministically.
+    #[default]
+    Feedback,
+    /// Counter-based Philox stochastic rounding (deterministic per `(seed, element_index)`).
+    Stochastic,
+}
+
+impl QuantBakeRounding {
+    #[inline]
+    pub const fn to_abi(self) -> i32 {
+        match self {
+            Self::Nearest => 0,
+            Self::Feedback => 1,
+            Self::Stochastic => 2,
+        }
+    }
+}
+
+/// Scale-grid update policy for native CUDA quantized-lane LoRA/LoKr baking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum QuantBakeGrid {
+    /// Recompute exact per-row (`fp8.rowwise`/`int8.convrot`) or per-16-block (`nvfp4`) scales.
+    #[default]
+    Refit,
+    /// Keep existing row scales (`fp8.rowwise`/`int8.convrot`) or grow `nvfp4` block scales only
+    /// where baked values exceed `E2M1_OUTGROWN = 7/6` of the block's max.
+    Keep,
+}
+
+impl QuantBakeGrid {
+    #[inline]
+    pub const fn to_abi(self) -> i32 {
+        match self {
+            Self::Refit => 0,
+            Self::Keep => 1,
+        }
+    }
+}
+
+/// Sidecar kernel & clean-revert capability flags gating quantized-lane [`LoraExecutionMode::EagerBake`].
+///
+/// Quantized lanes (`Fp8Rowwise`, `Int8ConvRot`, `Nvfp4`) ONLY select `EagerBake` when BOTH:
+/// 1. The loaded sidecar exports the lane's native CUDA C++20 bake kernel (`strassen_lora_bake_*`).
+/// 2. `can_clean_revert` is `true` (e.g., copy-on-write baked GPU weight overlay or lossless
+///    host-RAM/checkpoint base reload — NEVER mutating shared read-only `varena` base slabs in place).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct QuantBakeSupport {
+    /// Sidecar exports `strassen_lora_bake_fp8_rowwise`.
+    pub fp8_rowwise: bool,
+    /// Sidecar exports `strassen_lora_bake_int8_convrot`.
+    pub int8_convrot: bool,
+    /// Sidecar exports `strassen_lora_bake_nvfp4`.
+    pub nvfp4: bool,
+    /// Weight storage guarantees lossless clean revert/reload on LoRA change without mutating
+    /// shared read-only base weights.
+    pub can_clean_revert: bool,
+}
+
+impl QuantBakeSupport {
+    /// No quantized bake kernels available (forces [`LoraExecutionMode::LiveLowRank`] on all quantized lanes).
+    pub const fn none() -> Self {
+        Self {
+            fp8_rowwise: false,
+            int8_convrot: false,
+            nvfp4: false,
+            can_clean_revert: false,
+        }
+    }
+
+    /// Construct explicit per-lane kernel and clean-revert support flags.
+    pub const fn new(
+        fp8_rowwise: bool,
+        int8_convrot: bool,
+        nvfp4: bool,
+        can_clean_revert: bool,
+    ) -> Self {
+        Self {
+            fp8_rowwise,
+            int8_convrot,
+            nvfp4,
+            can_clean_revert,
+        }
+    }
+
+    /// All three quantized-lane bake kernels exported with copy-on-write clean revert enabled.
+    pub const fn all_copy_on_write() -> Self {
+        Self::new(true, true, true, true)
+    }
+
+    /// Whether `lane` can safely execute via native quantized `EagerBake`.
+    #[inline]
+    pub const fn supports_lane(self, lane: QuantLane) -> bool {
+        if !self.can_clean_revert {
+            return false;
+        }
+        match lane {
+            QuantLane::Fp8Rowwise => self.fp8_rowwise,
+            QuantLane::Int8ConvRot => self.int8_convrot,
+            QuantLane::Nvfp4 => self.nvfp4,
+            _ => false,
+        }
+    }
+}
+
 /// Select the adaptive [`LoraExecutionMode`] for a layer's execution [`QuantLane`] and workload:
-/// - Quantized lanes (`Int8ConvRot`, `Fp8Rowwise`, `Fp8Tensorwise`, `Nvfp4`, `SvdqNvfp4`,
-///   `W4A8ConvRot`): ALWAYS [`LoraExecutionMode::LiveLowRank`] (avoids dequant + Hadamard
-///   rotation + requantization and keeps quantized base weights immutable).
+/// - Quantized bakeable lanes (`Fp8Rowwise`, `Int8ConvRot`, `Nvfp4`):
+///   [`LoraExecutionMode::EagerBake`] when `quant_bake_support.supports_lane(quant_lane)` is `true`
+///   (both sidecar bake kernel exported AND clean lossless revert/copy-on-write available) AND
+///   (`has_dora || steps >= 4 || queued_same_lora_runs >= 2`); otherwise
+///   [`LoraExecutionMode::LiveLowRank`].
+/// - Other quantized lanes (`Fp8Tensorwise`, `SvdqNvfp4`, `W4A8ConvRot`): ALWAYS
+///   [`LoraExecutionMode::LiveLowRank`].
 /// - BF16/FP16 with DoRA (`has_dora == true`): ALWAYS [`LoraExecutionMode::EagerBake`] (required
 ///   mathematically for per-row weight-norm rescaling).
 /// - BF16/FP16 standard LoRAs: [`LoraExecutionMode::EagerBake`] when `steps >= 20` or
@@ -1292,14 +1411,21 @@ pub const fn choose_lora_execution_mode(
     has_dora: bool,
     steps: usize,
     queued_same_lora_runs: usize,
+    quant_bake_support: QuantBakeSupport,
 ) -> LoraExecutionMode {
     match quant_lane {
-        QuantLane::Int8ConvRot
-        | QuantLane::Fp8Rowwise
-        | QuantLane::Fp8Tensorwise
-        | QuantLane::Nvfp4
-        | QuantLane::SvdqNvfp4
-        | QuantLane::W4A8ConvRot => LoraExecutionMode::LiveLowRank,
+        QuantLane::Fp8Rowwise | QuantLane::Int8ConvRot | QuantLane::Nvfp4 => {
+            if quant_bake_support.supports_lane(quant_lane)
+                && (has_dora || steps >= 4 || queued_same_lora_runs >= 2)
+            {
+                LoraExecutionMode::EagerBake
+            } else {
+                LoraExecutionMode::LiveLowRank
+            }
+        }
+        QuantLane::Fp8Tensorwise | QuantLane::SvdqNvfp4 | QuantLane::W4A8ConvRot => {
+            LoraExecutionMode::LiveLowRank
+        }
         QuantLane::Bf16 | QuantLane::Fp16 => {
             if has_dora || steps >= 20 || queued_same_lora_runs >= 2 {
                 LoraExecutionMode::EagerBake
@@ -1335,6 +1461,10 @@ pub enum LoraRevertStrategy {
     /// drift cap was reached: force a clean selective NVMe reload of **only** the touched
     /// tensors, resetting consecutive unbake drift to `0`.
     SelectiveNvmeReload,
+    /// Quantized-lane copy-on-write baked overlay: original base weights in `varena` were never
+    /// mutated in place, so reverting simply drops the private baked GPU overlay buffers (`0`
+    /// drift, `0` PCIe/NVMe traffic, safe across `content_sha`-deduplicated VMM slabs).
+    DropBakedOverlay,
 }
 
 /// Actionable revert plan returned by [`BakedLoraTracker::plan_revert`].
@@ -1365,6 +1495,9 @@ pub struct BakedLoraStats {
     pub in_place_unbakes: u64,
     /// Reverts that triggered a clean selective NVMe reload (DoRA or drift cap reached).
     pub nvme_clean_refreshes: u64,
+    /// Reverts satisfied in O(1) by dropping a copy-on-write quantized baked weight overlay
+    /// (zero base-weight mutation, zero PCIe/NVMe traffic).
+    pub overlay_drops: u64,
 }
 
 /// Tracks active eagerly baked BF16/FP16 LoRA state and enforces the zero-drift / bounded-unbake
@@ -1413,6 +1546,7 @@ impl BakedLoraTracker {
                 host_ram_restores: 0,
                 in_place_unbakes: 0,
                 nvme_clean_refreshes: 0,
+                overlay_drops: 0,
             },
         }
     }
@@ -1536,6 +1670,50 @@ impl BakedLoraTracker {
         })
     }
 
+    /// Compute the revert plan for eagerly baked quantized-lane weights (`Fp8Rowwise`,
+    /// `Int8ConvRot`, `Nvfp4`), or `None` if no baked LoRA is active.
+    ///
+    /// Unlike BF16/FP16, quantized weights MUST NEVER use algebraic [`LoraRevertStrategy::InPlaceUnbake`]
+    /// because re-quantizing after subtracting a delta compounds quantization noise across LoRA
+    /// switches. Instead, copy-on-write baked overlays revert losslessly via
+    /// [`LoraRevertStrategy::DropBakedOverlay`], falling back to clean host-RAM DMA or selective
+    /// NVMe reload when a private mutable buffer was baked in place.
+    pub fn plan_quantized_revert(
+        &self,
+        has_copy_on_write_overlay: bool,
+        host_base_resident: bool,
+    ) -> Option<LoraRevertPlan> {
+        let _active = self.active_baked.as_ref()?;
+        let (strategy, touched_modules) = if has_copy_on_write_overlay {
+            (LoraRevertStrategy::DropBakedOverlay, self.touched_modules())
+        } else if host_base_resident {
+            let union: BTreeSet<&String> = self
+                .touched_modules
+                .iter()
+                .chain(self.dirty_modules.iter())
+                .collect();
+            (
+                LoraRevertStrategy::SelectiveHostRamDma,
+                union.into_iter().cloned().collect(),
+            )
+        } else {
+            let union: BTreeSet<&String> = self
+                .touched_modules
+                .iter()
+                .chain(self.dirty_modules.iter())
+                .collect();
+            (
+                LoraRevertStrategy::SelectiveNvmeReload,
+                union.into_iter().cloned().collect(),
+            )
+        };
+        Some(LoraRevertPlan {
+            strategy,
+            touched_modules,
+            cycles_after_revert: 0,
+        })
+    }
+
     /// Commit completion of a revert using `strategy`, clearing active baked state and updating
     /// the consecutive in-place unbake counter, dirty-module set, and telemetry.
     ///
@@ -1562,6 +1740,9 @@ impl BakedLoraTracker {
                 self.dirty_modules.clear();
                 self.consecutive_in_place_unbakes = 0;
                 self.stats.nvme_clean_refreshes += 1;
+            }
+            LoraRevertStrategy::DropBakedOverlay => {
+                self.stats.overlay_drops += 1;
             }
         }
     }
@@ -2246,6 +2427,11 @@ impl LoraAdapter {
 #[derive(Debug, Clone, Default)]
 pub struct LoraSet {
     adapters: Vec<LoraAdapter>,
+    /// Canonical module keys whose matching deltas in this `LoraSet` have already been eagerly
+    /// baked into the active weights (BF16/FP16 or quantized copy-on-write overlay).
+    baked_modules: BTreeSet<String>,
+    /// Secondary underscore-flattened index for Kohya key lookup on `baked_modules`.
+    baked_underscore_modules: BTreeSet<String>,
 }
 
 impl LoraSet {
@@ -2264,6 +2450,69 @@ impl LoraSet {
     pub fn with_adapter(mut self, adapter: LoraAdapter) -> Self {
         self.adapters.push(adapter);
         self
+    }
+
+    /// Mark `module_key` as already eagerly baked so runtime `nn::Linear::has_active_loras`
+    /// returns `false` and fused prequantized / EVT GEMM paths stay 100% eligible.
+    pub fn mark_baked(&mut self, module_key: &str) {
+        let canon = canonicalize_module_key(module_key);
+        let flat = canon.replace('.', "_");
+        self.baked_modules.insert(canon);
+        self.baked_underscore_modules.insert(flat);
+    }
+
+    /// Return a clone/builder with the given module keys marked as already eagerly baked.
+    pub fn with_baked_modules<'a>(
+        mut self,
+        keys: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        for key in keys {
+            self.mark_baked(key);
+        }
+        self
+    }
+
+    /// Mark every touched module in this `LoraSet` as already eagerly baked.
+    pub fn with_all_baked(mut self) -> Self {
+        let keys = self.touched_modules();
+        for key in keys {
+            self.mark_baked(&key);
+        }
+        self
+    }
+
+    /// Clear all baked-module markers (e.g. after reverting baked weights back to clean base).
+    pub fn clear_baked_modules(&mut self) {
+        self.baked_modules.clear();
+        self.baked_underscore_modules.clear();
+    }
+
+    /// Returns `true` if `module_key` (canonicalized, with Kohya underscore matching) has already
+    /// been eagerly baked for this `LoraSet`.
+    pub fn is_baked(&self, module_key: &str) -> bool {
+        if self.baked_modules.is_empty() {
+            return false;
+        }
+        let canon = canonicalize_module_key(module_key);
+        if self.baked_modules.contains(&canon) {
+            return true;
+        }
+        let flat = canon.replace('.', "_");
+        self.baked_underscore_modules.contains(&flat)
+    }
+
+    /// Returns `true` if `module_key` has at least one active (non-zero strength) delta that has
+    /// NOT yet been eagerly baked into the weight.
+    pub fn has_unbaked_deltas_for(&self, module_key: &str) -> bool {
+        !self.is_baked(module_key) && !self.deltas_for(module_key).is_empty()
+    }
+
+    /// Return active low-rank deltas for `module_key` that have NOT yet been eagerly baked.
+    pub fn unbaked_deltas_for<'a>(&'a self, module_key: &str) -> Vec<LoraDelta<'a>> {
+        if self.is_baked(module_key) {
+            return Vec::new();
+        }
+        self.deltas_for(module_key)
     }
 
     pub fn len(&self) -> usize {
@@ -2299,6 +2548,20 @@ impl LoraSet {
             }
             for b in (ad.len() as u64).to_le_bytes() {
                 h ^= u64::from(b);
+                h = h.wrapping_mul(PRIME);
+            }
+        }
+        if !self.baked_modules.is_empty() {
+            for b in (self.baked_modules.len() as u64).to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(PRIME);
+            }
+            for k in &self.baked_modules {
+                for &b in k.as_bytes() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(PRIME);
+                }
+                h ^= 0xff;
                 h = h.wrapping_mul(PRIME);
             }
         }
@@ -3528,59 +3791,123 @@ mod tests {
 
     #[test]
     fn adaptive_lora_execution_mode_policy_matrix() {
-        // 1. All quantized lanes ALWAYS use LiveLowRank regardless of step count or batch size.
+        let no_quant_bake = QuantBakeSupport::none();
+        let all_quant_bake = QuantBakeSupport::all_copy_on_write();
+        let no_revert = QuantBakeSupport::new(true, true, true, false);
+
+        // 1. Without sidecar bake support or without clean-revert guarantee, ALL quantized lanes
+        //    stay strictly on LiveLowRank regardless of step count, batch size, or DoRA.
+        for support in [no_quant_bake, no_revert] {
+            for lane in [
+                QuantLane::Int8ConvRot,
+                QuantLane::Fp8Rowwise,
+                QuantLane::Fp8Tensorwise,
+                QuantLane::Nvfp4,
+                QuantLane::SvdqNvfp4,
+                QuantLane::W4A8ConvRot,
+            ] {
+                assert_eq!(
+                    choose_lora_execution_mode(lane, false, 4, 1, support),
+                    LoraExecutionMode::LiveLowRank,
+                    "quantized lane {lane:?} must stay LiveLowRank with {support:?}"
+                );
+                assert_eq!(
+                    choose_lora_execution_mode(lane, true, 50, 8, support),
+                    LoraExecutionMode::LiveLowRank,
+                    "quantized lane {lane:?} must never EagerBake without kernel+revert support"
+                );
+            }
+        }
+
+        // 2. With sidecar bake kernel AND clean-revert support, Fp8Rowwise / Int8ConvRot / Nvfp4
+        //    select EagerBake when has_dora || steps >= 4 || queued_same_lora_runs >= 2, and
+        //    LiveLowRank on trivial 1-step single-shot non-DoRA probes.
         for lane in [
-            QuantLane::Int8ConvRot,
             QuantLane::Fp8Rowwise,
-            QuantLane::Fp8Tensorwise,
+            QuantLane::Int8ConvRot,
             QuantLane::Nvfp4,
+        ] {
+            assert_eq!(
+                choose_lora_execution_mode(lane, false, 1, 1, all_quant_bake),
+                LoraExecutionMode::LiveLowRank
+            );
+            assert_eq!(
+                choose_lora_execution_mode(lane, false, 4, 1, all_quant_bake),
+                LoraExecutionMode::EagerBake
+            );
+            assert_eq!(
+                choose_lora_execution_mode(lane, false, 1, 2, all_quant_bake),
+                LoraExecutionMode::EagerBake
+            );
+            assert_eq!(
+                choose_lora_execution_mode(lane, true, 1, 0, all_quant_bake),
+                LoraExecutionMode::EagerBake
+            );
+            assert_eq!(
+                choose_lora_execution_mode(lane, false, 50, 4, all_quant_bake),
+                LoraExecutionMode::EagerBake
+            );
+        }
+
+        // Per-lane capability isolation: enabling only fp8_rowwise must NOT enable Int8ConvRot or Nvfp4.
+        let fp8_only = QuantBakeSupport::new(true, false, false, true);
+        assert_eq!(
+            choose_lora_execution_mode(QuantLane::Fp8Rowwise, false, 8, 1, fp8_only),
+            LoraExecutionMode::EagerBake
+        );
+        assert_eq!(
+            choose_lora_execution_mode(QuantLane::Int8ConvRot, false, 8, 1, fp8_only),
+            LoraExecutionMode::LiveLowRank
+        );
+        assert_eq!(
+            choose_lora_execution_mode(QuantLane::Nvfp4, false, 8, 1, fp8_only),
+            LoraExecutionMode::LiveLowRank
+        );
+
+        // Non-bakeable quantized lanes ALWAYS stay LiveLowRank even when all 3 bake kernels exist.
+        for lane in [
+            QuantLane::Fp8Tensorwise,
             QuantLane::SvdqNvfp4,
             QuantLane::W4A8ConvRot,
         ] {
             assert_eq!(
-                choose_lora_execution_mode(lane, false, 4, 1),
-                LoraExecutionMode::LiveLowRank,
-                "quantized lane {lane:?} must use LiveLowRank"
-            );
-            assert_eq!(
-                choose_lora_execution_mode(lane, false, 50, 8),
-                LoraExecutionMode::LiveLowRank,
-                "quantized lane {lane:?} must always stay LiveLowRank even on long/batched runs"
+                choose_lora_execution_mode(lane, true, 50, 8, all_quant_bake),
+                LoraExecutionMode::LiveLowRank
             );
         }
 
-        // 2. BF16/FP16 with DoRA ALWAYS uses EagerBake (even for 1-step single-shot runs).
+        // 3. BF16/FP16 with DoRA ALWAYS uses EagerBake (even for 1-step single-shot runs).
         for lane in [QuantLane::Bf16, QuantLane::Fp16] {
             assert_eq!(
-                choose_lora_execution_mode(lane, true, 1, 0),
+                choose_lora_execution_mode(lane, true, 1, 0, no_quant_bake),
                 LoraExecutionMode::EagerBake
             );
             assert_eq!(
-                choose_lora_execution_mode(lane, true, 4, 1),
+                choose_lora_execution_mode(lane, true, 4, 1, no_quant_bake),
                 LoraExecutionMode::EagerBake
             );
 
-            // 3. BF16/FP16 standard LoRA: LiveLowRank for short single-shot runs (< 20 steps & < 2 queued).
+            // 4. BF16/FP16 standard LoRA: LiveLowRank for short single-shot runs (< 20 steps & < 2 queued).
             assert_eq!(
-                choose_lora_execution_mode(lane, false, 4, 0),
+                choose_lora_execution_mode(lane, false, 4, 0, no_quant_bake),
                 LoraExecutionMode::LiveLowRank
             );
             assert_eq!(
-                choose_lora_execution_mode(lane, false, 19, 1),
+                choose_lora_execution_mode(lane, false, 19, 1, no_quant_bake),
                 LoraExecutionMode::LiveLowRank
             );
 
-            // 4. BF16/FP16 standard LoRA: EagerBake when steps >= 20 OR queued_same_lora_runs >= 2.
+            // 5. BF16/FP16 standard LoRA: EagerBake when steps >= 20 OR queued_same_lora_runs >= 2.
             assert_eq!(
-                choose_lora_execution_mode(lane, false, 20, 1),
+                choose_lora_execution_mode(lane, false, 20, 1, no_quant_bake),
                 LoraExecutionMode::EagerBake
             );
             assert_eq!(
-                choose_lora_execution_mode(lane, false, 4, 2),
+                choose_lora_execution_mode(lane, false, 4, 2, no_quant_bake),
                 LoraExecutionMode::EagerBake
             );
             assert_eq!(
-                choose_lora_execution_mode(lane, false, 30, 4),
+                choose_lora_execution_mode(lane, false, 30, 4, no_quant_bake),
                 LoraExecutionMode::EagerBake
             );
         }
@@ -4664,5 +4991,47 @@ mod tests {
         assert_ne!(base.fingerprint(), diff_name.fingerprint());
         assert_ne!(base.fingerprint(), diff_strength.fingerprint());
         assert_ne!(base.fingerprint(), diff_layers.fingerprint());
+
+        let baked = (*base).clone().with_baked_modules(["blk.0.qkv"]);
+        assert_ne!(base.fingerprint(), baked.fingerprint());
+        assert!(baked.is_baked("blk.0.qkv"));
+        assert!(baked.is_baked("transformer.blk.0.qkv.weight"));
+        assert!(baked.is_baked("blk_0_qkv"));
+        assert!(!baked.has_unbaked_deltas_for("blk.0.qkv"));
+        assert!(baked.unbaked_deltas_for("blk.0.qkv").is_empty());
+        // Full `deltas_for` remains available for tracker/unbake accounting.
+        assert_eq!(baked.deltas_for("blk.0.qkv").len(), 1);
+    }
+
+    #[test]
+    fn quantized_baked_lora_tracker_never_uses_in_place_unbake() {
+        let mut tracker = BakedLoraTracker::default();
+        let lora_a = make_test_lora_set("quant_a", &["blk.0.attn.to_q", "blk.0.attn.to_v"], 1.0, false);
+        let lora_b = make_test_lora_set("quant_b", &["blk.1.mlp.down"], 0.8, false);
+
+        // 1. Copy-on-write overlay reverts via DropBakedOverlay (0 drift, 0 PCIe/NVMe traffic).
+        tracker.record_bake(Arc::clone(&lora_a), &[]).unwrap();
+        let plan_cow = tracker.plan_quantized_revert(true, false).unwrap();
+        assert_eq!(plan_cow.strategy, LoraRevertStrategy::DropBakedOverlay);
+        assert_eq!(
+            plan_cow.touched_modules,
+            vec!["blk.0.attn.to_q", "blk.0.attn.to_v"]
+        );
+        assert_eq!(plan_cow.cycles_after_revert, 0);
+        tracker.commit_revert(plan_cow.strategy);
+        assert_eq!(tracker.stats().overlay_drops, 1);
+        assert_eq!(tracker.stats().in_place_unbakes, 0);
+        assert!(tracker.active_baked().is_none());
+
+        // 2. Without copy-on-write overlay, quantized revert uses SelectiveHostRamDma if host base
+        //    is resident or SelectiveNvmeReload otherwise — NEVER InPlaceUnbake.
+        tracker.record_bake(Arc::clone(&lora_b), &[]).unwrap();
+        let plan_host = tracker.plan_quantized_revert(false, true).unwrap();
+        assert_eq!(plan_host.strategy, LoraRevertStrategy::SelectiveHostRamDma);
+        let plan_nvme = tracker.plan_quantized_revert(false, false).unwrap();
+        assert_eq!(plan_nvme.strategy, LoraRevertStrategy::SelectiveNvmeReload);
+        tracker.commit_revert(plan_nvme.strategy);
+        assert_eq!(tracker.stats().nvme_clean_refreshes, 1);
+        assert_eq!(tracker.stats().in_place_unbakes, 0);
     }
 }
