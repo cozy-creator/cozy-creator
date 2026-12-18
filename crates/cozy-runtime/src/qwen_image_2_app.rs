@@ -243,8 +243,7 @@ impl Default for QwenImage2RequestExtras {
 /// Preserve the input image's aspect ratio when `width`, `height`, and `aspect_ratio` were omitted:
 /// - On `qwen-image-2/upscale`, snaps at `megapixels` (default `4.0` MP).
 /// - On `<edit:name>` edits (`has_edit_target == true`) or explicit `edit_frame`, snaps the framed
-///   aspect ratio at `megapixels` (defaulting to the framed target's binary megapixels clamped to
-///   `1.0..=4.0` MP).
+///   aspect ratio at `megapixels` (default `4.0` MP, Owner decision 2026-12-18).
 pub fn resolve_qwen_image_2_upscale_dimensions(
     params_w: u32,
     params_h: u32,
@@ -257,13 +256,9 @@ pub fn resolve_qwen_image_2_upscale_dimensions(
         if extras.upscale { None } else { extras.edit_frame },
         src_dims,
     ) {
-        let target_mp = if extras.upscale {
-            extras.megapixels.unwrap_or(4.0)
-        } else {
-            extras.megapixels.unwrap_or_else(|| {
-                (f64::from(fw) * f64::from(fh) / (1024.0 * 1024.0)).clamp(1.0, 4.0)
-            })
-        };
+        let target_mp = extras
+            .megapixels
+            .unwrap_or(strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS);
         return resolve_qwen_image_2_size(fw, fh, target_mp);
     }
     Ok((params_w, params_h))

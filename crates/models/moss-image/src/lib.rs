@@ -77,8 +77,8 @@ pub const MOSS_CONTROL_NEGATIVE: &str = "worst quality, bad anatomy, watermark, 
 /// (`packages/moss-image/moss_image/model.py::GLIMPSE_PIXELS`, ComfyUI `TextEncodeMOSSImageEdit`).
 pub const MOSS_CONTROL_VISION_MAX_PIXELS: usize = 384 * 384;
 /// Default target area in binary megapixels (`1024²`) when MOSS-Image dimensions are omitted
-/// (owner decision 2026-12-13: `2.0` MP, within MOSS-Image's optimal 1–2 MP range).
-pub const MOSS_EDIT_DEFAULT_MEGAPIXELS: f64 = 2.0;
+/// (Owner decision 2026-12-18: `4.0` MP default across all image generation/edit models).
+pub const MOSS_EDIT_DEFAULT_MEGAPIXELS: f64 = strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 /// Maximum longest-edge dimension (pixels) for MOSS-Image-Edit reference preprocessing.
 pub const MOSS_REFERENCE_EDGE: u32 = 512;
 /// Maximum number of reference conditioning images packed into `MossRefKvCache` (MOSS-Image-Edit).
@@ -168,7 +168,7 @@ pub fn compile_layout_prompt(
     Ok(serde_json::to_string(&layout)?)
 }
 
-/// Fit the first reference image's aspect ratio `(ref0_w, ref0_h)` to `megapixels` (default `2.0`,
+/// Fit the first reference image's aspect ratio `(ref0_w, ref0_h)` to `megapixels` (default `4.0`,
 /// binary megapixel = `1024²`) snapped onto MOSS-Image's `16`-pixel patch grid (`64..=4096`).
 pub fn resolve_moss_edit_dimensions(
     ref0_w: u32,

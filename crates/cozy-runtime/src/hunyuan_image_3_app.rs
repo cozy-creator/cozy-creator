@@ -74,9 +74,12 @@ pub struct HunyuanImage3RequestExtras {
     /// `None` lets the model pick its own size (`image_size="auto"`), unless `has_edit_target`
     /// locks the canvas to the edit image's aspect ratio.
     pub target_size: Option<(usize, usize)>,
-    /// Optional target output area in binary megapixels (`0.25..=4.0`).
-    /// When `None` or `<= 1.25`, runs the native 1 MP single-pass path unchanged.
+    /// Optional target output area in binary megapixels (`0.25..=16.0`, default `4.0`, Owner
+    /// decision 2026-12-18). Explicit `<= 1.25` runs the native 1 MP single-pass path unchanged.
     pub megapixels: Option<f64>,
+    /// Whether explicit `width` or `height` was supplied in the payload (preserving explicit pixel
+    /// requests when `megapixels` is omitted).
+    pub explicit_size: bool,
     /// Maximum tokens generated during the think stage (default `2048`).
     pub max_new_tokens: usize,
     /// Output image encoding format (`png` default).
@@ -94,6 +97,7 @@ impl Default for HunyuanImage3RequestExtras {
             has_edit_target: false,
             target_size: None,
             megapixels: None,
+            explicit_size: false,
             max_new_tokens: HUNYUAN_MAX_NEW_TOKENS,
             output_format: ImageFormat::Webp,
             profile: InferenceProfile::Quality,
@@ -205,6 +209,9 @@ impl HunyuanImage3RequestExtras {
             None
         };
 
+        let explicit_size = obj.get("width").is_some_and(|v| !v.is_null())
+            || obj.get("height").is_some_and(|v| !v.is_null());
+
         let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
             None => None,
             Some(v) => {
@@ -238,6 +245,7 @@ impl HunyuanImage3RequestExtras {
             has_edit_target,
             target_size,
             megapixels,
+            explicit_size,
             max_new_tokens,
             output_format,
             profile,
@@ -290,7 +298,8 @@ fn parse_aspect_ratio_wh(raw: &str) -> std::result::Result<(usize, usize), Strin
 }
 
 /// Resolve the expected output `(width, height)` for `Hunyuan-Image-3` given optional
-/// `aspect_ratio` and `megapixels` (`0.25..=4.0`), matching the pipeline's Pass-1 / Pass-2 sizing.
+/// `aspect_ratio` and `megapixels` (`0.25..=16.0`, default `4.0` MP, Owner decision 2026-12-18),
+/// matching the pipeline's Pass-1 / Pass-2 sizing.
 pub(crate) fn resolve_hunyuan_image_3_size(
     aspect_ratio: Option<&str>,
     megapixels: Option<f64>,
@@ -303,15 +312,14 @@ pub(crate) fn resolve_hunyuan_image_3_size(
         }
         None => (1024, 1024),
     };
-    if let Some(mp) = megapixels {
-        if !mp.is_finite() || mp <= 0.0 {
-            return Err("`megapixels` must be finite and positive".into());
-        }
-        let clamped = mp.clamp(HUNYUAN_MIN_MEGAPIXELS, HUNYUAN_MAX_MEGAPIXELS);
-        if clamped > HUNYUAN_HIRES_THRESHOLD_MP {
-            let (hw, hh) = compute_hires_canvas_size(base_w, base_h, clamped, 16);
-            return Ok((hw as u32, hh as u32));
-        }
+    let mp = megapixels.unwrap_or(strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS);
+    if !mp.is_finite() || mp <= 0.0 {
+        return Err("`megapixels` must be finite and positive".into());
+    }
+    let clamped = mp.clamp(HUNYUAN_MIN_MEGAPIXELS, HUNYUAN_MAX_MEGAPIXELS);
+    if clamped > HUNYUAN_HIRES_THRESHOLD_MP {
+        let (hw, hh) = compute_hires_canvas_size(base_w, base_h, clamped, 16);
+        return Ok((hw as u32, hh as u32));
     }
     Ok((base_w as u32, base_h as u32))
 }
@@ -392,11 +400,16 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send + ?Sized>(
             ctx = ctx.with_loras(Arc::clone(loras));
         }
 
+        // Owner decision (2026-12-18): default Hunyuan-Image-3 to 4.0 MP unless `megapixels` or
+        // explicit pixel `width`/`height` was specified.
+        let effective_megapixels = extras.megapixels.or_else(|| {
+            (!extras.explicit_size).then_some(strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS)
+        });
         let opts = HunyuanGenerateOptions {
             prompt: params.prompt.clone(),
             pictures: pictures.clone(),
             target_size: effective_target_size,
-            target_megapixels: extras.megapixels,
+            target_megapixels: effective_megapixels,
             steps,
             guidance: params.guidance_scale,
             seed: img_seed,
@@ -411,8 +424,7 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send + ?Sized>(
             Instant::now(),
         ));
         let max_toks = opts.max_new_tokens as u64;
-        let extra_hires_steps = if extras
-            .megapixels
+        let extra_hires_steps = if effective_megapixels
             .is_some_and(|mp| mp > HUNYUAN_HIRES_THRESHOLD_MP)
         {
             if pipeline.config.use_meanflow {
@@ -1543,8 +1555,10 @@ mod tests {
             .is_err()
         );
 
-        // Size resolution matches 1 MP native group and 16-px aligned 2 MP / 4 MP canvases.
-        assert_eq!(resolve_hunyuan_image_3_size(None, None).unwrap(), (1024, 1024));
+        // Owner decision (2026-12-18): default (None) resolves to 4 MP (`2048×2048`), while
+        // explicit 1 MP / 2 MP / 4 MP overrides continue matching exact native and hires grids.
+        assert_eq!(resolve_hunyuan_image_3_size(None, None).unwrap(), (2048, 2048));
+        assert_eq!(resolve_hunyuan_image_3_size(Some("16:9"), None).unwrap(), (2736, 1536));
         assert_eq!(resolve_hunyuan_image_3_size(None, Some(1.0)).unwrap(), (1024, 1024));
         assert_eq!(resolve_hunyuan_image_3_size(None, Some(2.0)).unwrap(), (1456, 1456));
         assert_eq!(resolve_hunyuan_image_3_size(None, Some(4.0)).unwrap(), (2048, 2048));

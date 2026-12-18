@@ -86,10 +86,10 @@ const KREA2_VLM_EDIT_MAX_SIDE: u32 = 768;
 const KREA2_VLM_CONTROL_MAX_SIDE: u32 = 384;
 /// Default img2img denoise strength when `image` is supplied without explicit `denoise`.
 pub const KREA2_DEFAULT_IMG2IMG_DENOISE: f64 = 0.7;
-/// Default output megapixels for Krea 2 Raw (Owner decision 2026-12-16: 2 MP default, 4 MP selectable).
-pub const KREA2_RAW_DEFAULT_MEGAPIXELS: f64 = 2.0;
-/// Default output megapixels for Krea 2 Turbo (Owner decision 2026-12-16: 2 MP default, 4 MP selectable).
-pub const KREA2_TURBO_DEFAULT_MEGAPIXELS: f64 = 2.0;
+/// Default output megapixels for Krea 2 Raw (Owner decision 2026-12-18: 4 MP default).
+pub const KREA2_RAW_DEFAULT_MEGAPIXELS: f64 = strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
+/// Default output megapixels for Krea 2 Turbo (Owner decision 2026-12-18: 4 MP default).
+pub const KREA2_TURBO_DEFAULT_MEGAPIXELS: f64 = strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 /// Maximum output megapixels when Krea 2's Identity Edit (`edit`) adapter is armed
 /// (matching the `conradlocke/identity-edit` model card and Python port).
 pub const KREA2_EDIT_MAX_MEGAPIXELS: f64 = 2.0;
@@ -1620,10 +1620,10 @@ fn execute_krea2_with_ctx<W: Write + Send + ?Sized>(
         None,
         edit_target_dims,
     ) {
-        let target_mp = extras.megapixels.map_or_else(
-            || (f64::from(sw) * f64::from(sh) / (1024.0 * 1024.0)).clamp(1.0, max_mp),
-            |mp| mp.min(max_mp),
-        );
+        let target_mp = extras
+            .megapixels
+            .unwrap_or(KREA2_RAW_DEFAULT_MEGAPIXELS)
+            .min(max_mp);
         resolve_krea2_size(sw, sh, target_mp).map_err(Error::Config)?
     } else {
         (params.width, params.height)
@@ -3061,13 +3061,14 @@ mod tests {
     fn krea2_megapixels_size_resolution_matches_python_sizes() {
         assert_eq!(resolve_krea2_size(1, 1, 1.0).unwrap(), (1024, 1024));
         assert_eq!(resolve_krea2_size(1, 1, 2.0).unwrap(), (1456, 1456));
+        // Owner decision (2026-12-18): Krea 2 Raw & Turbo default to 4 MP (2048×2048 at 1:1).
         assert_eq!(
             resolve_krea2_size(1, 1, KREA2_RAW_DEFAULT_MEGAPIXELS).unwrap(),
-            (1456, 1456)
+            (2048, 2048)
         );
         assert_eq!(
             resolve_krea2_size(1, 1, KREA2_TURBO_DEFAULT_MEGAPIXELS).unwrap(),
-            (1456, 1456)
+            (2048, 2048)
         );
         assert_eq!(resolve_krea2_size(1, 1, 4.0).unwrap(), (2048, 2048));
         let (w16, h16) = resolve_krea2_size(16, 9, 4.0).unwrap();

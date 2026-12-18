@@ -105,8 +105,8 @@ pub const BUILTINS: &[BuiltinPackage] = &[
         package: "_/anima",
         aliases: &[],
         release: "0.13.1",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
+        revision: 2,
+        updated_at: "2026-12-18T11:00:00Z",
         application: "anima:app",
         summary: "Anima anime images for Cozy: text, pictures and control maps",
         runtime: BuiltinRuntime::Strassen,
@@ -146,8 +146,8 @@ pub const BUILTINS: &[BuiltinPackage] = &[
         package: "_/fibo-2",
         aliases: &[],
         release: "0.12.2",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
+        revision: 2,
+        updated_at: "2026-12-18T11:00:00Z",
         application: "fibo_2:app",
         summary: "Cozy text-to-image and image editing with Bria Fibo 2.0, Dev and Edit Turbo",
         runtime: BuiltinRuntime::Strassen,
@@ -158,8 +158,8 @@ pub const BUILTINS: &[BuiltinPackage] = &[
         package: "_/flux-2",
         aliases: &["_/flux2", "_/flux-2-klein", "_/flux.2-klein"],
         release: "0.13.2",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
+        revision: 2,
+        updated_at: "2026-12-18T11:00:00Z",
         application: "flux_2:app",
         summary: "Cozy text-to-image and reference editing with FLUX.2 Klein (9B default, 4B selectable)",
         runtime: BuiltinRuntime::Strassen,
@@ -170,8 +170,8 @@ pub const BUILTINS: &[BuiltinPackage] = &[
         package: "_/flux.3-klein",
         aliases: &["_/flux-3-klein", "_/flux3-klein"],
         release: "0.13.2",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
+        revision: 2,
+        updated_at: "2026-12-18T11:00:00Z",
         application: "flux_3_klein:app",
         summary: "Cozy text-to-image and reference editing with FLUX.3 Klein, distilled and base",
         runtime: BuiltinRuntime::Strassen,
@@ -182,8 +182,8 @@ pub const BUILTINS: &[BuiltinPackage] = &[
         package: "_/hidream-o1",
         aliases: &["_/hidream_o1"],
         release: "0.4.0",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
+        revision: 2,
+        updated_at: "2026-12-18T11:00:00Z",
         application: "hidream_o1:app",
         summary: "Cozy text-to-image and reference editing with HiDream-O1-Image, full and Dev",
         runtime: BuiltinRuntime::Strassen,
@@ -194,8 +194,8 @@ pub const BUILTINS: &[BuiltinPackage] = &[
         package: "_/hunyuan-image-3",
         aliases: &["_/hunyuan-image3"],
         release: "0.13.2",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
+        revision: 2,
+        updated_at: "2026-12-18T11:00:00Z",
         application: "hunyuan_image_3:app",
         summary: "Tencent HunyuanImage 3.0 Instruct & Distil: 83B MoE think-and-paint text-to-image and multi-picture editing",
         runtime: BuiltinRuntime::Strassen,
@@ -218,8 +218,8 @@ pub const BUILTINS: &[BuiltinPackage] = &[
         package: "_/ideogram-4-6",
         aliases: &["_/ideogram-4.6", "_/ideogram46"],
         release: "0.1.0",
-        revision: 2,
-        updated_at: "2026-12-18T00:00:00Z",
+        revision: 3,
+        updated_at: "2026-12-18T11:00:00Z",
         application: "ideogram_4_6:app",
         summary: "Cozy text-to-image and multi-reference editing with Ideogram 4.6 dev (12-step CFG-free + Snapback)",
         runtime: BuiltinRuntime::Strassen,
@@ -242,8 +242,8 @@ pub const BUILTINS: &[BuiltinPackage] = &[
         package: "_/krea-2",
         aliases: &["_/krea2"],
         release: "0.12.2",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
+        revision: 2,
+        updated_at: "2026-12-18T11:00:00Z",
         application: "krea_2:app",
         summary: "Cozy Krea 2: Raw and Turbo, text to image, and through its community adapters edits, image-to-image and control maps",
         runtime: BuiltinRuntime::Strassen,
@@ -290,8 +290,8 @@ pub const BUILTINS: &[BuiltinPackage] = &[
         package: "_/moss-image",
         aliases: &[],
         release: "0.14.0",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
+        revision: 2,
+        updated_at: "2026-12-18T11:00:00Z",
         application: "moss_image:app",
         summary: "Cozy text-to-image with MOSS-Image (OpenMOSS): layout boxes for objects and rendered text",
         runtime: BuiltinRuntime::Strassen,
@@ -326,8 +326,8 @@ pub const BUILTINS: &[BuiltinPackage] = &[
         package: "_/qwen-image-2",
         aliases: &["_/qwen-image2"],
         release: "0.17.0",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
+        revision: 2,
+        updated_at: "2026-12-18T11:00:00Z",
         application: "qwen_image_2:app",
         summary: "Cozy image generation and reference editing with Qwen Image 2.1",
         runtime: BuiltinRuntime::Strassen,
@@ -362,8 +362,8 @@ pub const BUILTINS: &[BuiltinPackage] = &[
         package: "_/sdxl",
         aliases: &["_/stable-diffusion-xl"],
         release: "0.16.0",
-        revision: 1,
-        updated_at: "2026-12-17T00:00:00Z",
+        revision: 2,
+        updated_at: "2026-12-18T11:00:00Z",
         application: "sdxl:app",
         summary: "Stable Diffusion XL text-to-image",
         runtime: BuiltinRuntime::Strassen,
@@ -671,34 +671,38 @@ mod tests {
             );
         };
 
-        // Owner decision (2026-12-16): 2 MP default for Qwen-Image 2.1, FLUX.2, FLUX.3 Klein,
-        // Krea 2, Ideogram 4.6, and SDXL (keeping 4 MP selectable where supported, and keeping
-        // `upscale` at 4 MP / SDXL 8 MP); 2 MP default for MOSS-Image (`upscale` stays 4 MP);
-        // P-H3-Image (`generate` null, `upscale` stays 8 MP).
-        check_default("qwen-image-2", "generate", serde_json::json!(2));
-        check_default("qwen-image-2", "generate_turbo", serde_json::json!(2));
-        check_default("qwen-image-2", "image", serde_json::json!(2));
+        // Owner decision (2026-12-18): Default all image generation/edit models to 4 MP
+        // (keeping explicit `megapixels` overrides and dedicated `upscale` defaults at 4 MP / 8 MP).
+        check_default("qwen-image-2", "generate", serde_json::json!(4));
+        check_default("qwen-image-2", "generate_turbo", serde_json::json!(4));
+        check_default("qwen-image-2", "image", serde_json::json!(4));
         check_default("qwen-image-2", "upscale", serde_json::json!(4));
 
-        check_default("flux-2", "image", serde_json::json!(2));
+        check_default("flux-2", "image", serde_json::json!(4));
         check_default("flux-2", "upscale", serde_json::json!(4));
 
-        check_default("flux.3-klein", "image", serde_json::json!(2));
+        check_default("flux.3-klein", "image", serde_json::json!(4));
         check_default("flux.3-klein", "upscale", serde_json::json!(4));
 
-        check_default("krea-2", "image", serde_json::json!(2));
+        check_default("krea-2", "image", serde_json::json!(4));
 
         check_default("ideogram-4-6", "generate", serde_json::Value::Null);
-        check_default("ideogram-4-6", "image", serde_json::json!(2));
+        check_default("ideogram-4-6", "image", serde_json::json!(4));
 
-        check_default("moss-image", "image", serde_json::json!(2));
+        check_default("moss-image", "image", serde_json::json!(4));
         check_default("moss-image", "upscale", serde_json::json!(4));
 
         check_default("p-h3-image", "generate", serde_json::Value::Null);
         check_default("p-h3-image", "upscale", serde_json::json!(8));
 
-        // Fibo 2.0 keeps default 1 MP on canvas until visually verified on GPU in Phase 3 (#4468).
-        check_default("fibo-2", "image", serde_json::json!(1));
+        check_default("minimax-h3-image", "generate", serde_json::Value::Null);
+        check_default("hidream-o1", "generate", serde_json::Value::Null);
+
+        check_default("fibo-2", "image", serde_json::json!(4));
+        check_default("hunyuan-image-3", "image", serde_json::json!(4));
+        check_default("anima", "image", serde_json::json!("4"));
+        check_default("sdxl", "image", serde_json::json!(4));
+        check_default("sdxl", "upscale", serde_json::json!(8));
     }
 
     #[test]
@@ -738,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn sdxl_builtin_defaults_image_to_2mp_keeps_upscale_at_8mp_and_exposes_hidiffusion() {
+    fn sdxl_builtin_defaults_image_to_4mp_keeps_upscale_at_8mp_and_exposes_hidiffusion() {
         let builtin = find("sdxl").expect("sdxl builtin");
         let parsed: serde_json::Value =
             serde_json::from_str(builtin.interface_json).expect("valid sdxl.json");
@@ -769,18 +773,19 @@ mod tests {
         assert_eq!(hi_field["type"], serde_json::json!({ "union": ["bool", "null"] }));
         assert_eq!(hi_field["wire"], "optional");
 
+        // Owner decision (2026-12-18): SDXL image box defaults to 4 MP (upscale stays 8 MP).
         let image = entrypoints
             .iter()
             .find(|e| e["name"] == "image")
             .expect("sdxl/image entrypoint");
-        assert_eq!(image["invocable"]["defaults"]["request/megapixels"], 2);
+        assert_eq!(image["invocable"]["defaults"]["request/megapixels"], 4);
         let img_mp = image["request"]["fields"]
             .as_array()
             .unwrap()
             .iter()
             .find(|f| f["name"] == "megapixels")
             .expect("sdxl/image missing megapixels field");
-        assert_eq!(img_mp["default"], 2);
+        assert_eq!(img_mp["default"], 4);
         assert_eq!(img_mp["type"], serde_json::json!({ "literal": [1, 2, 4, 8, 16] }));
 
         let upscale = entrypoints

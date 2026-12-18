@@ -8,6 +8,10 @@ use crate::{MediaError, Result};
 /// Binary megapixel (`1 << 20 = 1_048_576` pixels).
 pub const BINARY_MEGAPIXEL: f64 = (1u32 << 20) as f64;
 
+/// Default output canvas area in binary megapixels (`4.0 MP`, e.g. `2048×2048` for `1:1`)
+/// across all Cozy image generation and editing models (Owner decision 2026-12-18).
+pub const DEFAULT_IMAGE_MEGAPIXELS: f64 = 4.0;
+
 /// Parse a `W:H` aspect-ratio string into positive finite `(w, h)` components.
 pub fn parse_aspect_pair(raw: &str) -> Result<(f64, f64)> {
     let Some((ws, hs)) = raw.split_once(':') else {
