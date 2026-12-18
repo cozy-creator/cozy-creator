@@ -1352,7 +1352,7 @@ impl Planning<'_> {
         read.spelled(&resolved)
     }
 
-    /// Each `<name>` in `text` that names nothing: said, and its render refused, free.
+    /// Each `<name>` in `text` that names nothing: warned, and Cozy continues without it at render time.
     fn mentions(&mut self, path: &str, text: &str, tags: &[String], prompt: bool) {
         for raw in graph::bracketed(text) {
             match graph::malformed_role(raw) {
@@ -1454,7 +1454,7 @@ impl Planning<'_> {
         let known = self.written.boxes.iter().map(|held| held.name.as_str());
         let fix = node::near(read.name, known)
             .map_or_else(String::new, |near| format!(": did you mean <{}{near}{}>?", read.written_prefix(), read.suffix(mention)));
-        self.told.warn(path, format!("<{mention}> names nothing in the project{fix}; its render is refused, free"));
+        self.told.warn(path, format!("<{mention}> names nothing in the project{fix}; Cozy will warn and continue without it"));
     }
 
     /// A value both sides may have changed: the file's, the rev's and the project's now, merged. Where they conflict, said, the

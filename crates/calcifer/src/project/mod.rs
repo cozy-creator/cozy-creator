@@ -6295,9 +6295,10 @@ impl Walk {
                 self.project.walker.lock().expect("walker lock").again.insert(key.clone());
                 return Ok(());
             }
-            // Before anything that could cost.
-            if let Some(why) = doc.missing_inputs(i, &package.reserved(), lock) {
-                return Err(Error::new(Kind::Validation, "input_missing", why).remedy(format!("Bring it back, or edit {name}'s text.")));
+            // Bare `<self>` (no fixed version) remains refused as a cycle guard; missing/deleted assets
+            // and versions warn in the binder and proceed with inference anyway (Owner decision 2026-12-18).
+            if let Some(why) = doc.bare_self_error(i, &package.reserved()) {
+                return Err(Error::new(Kind::Validation, "input_missing", why).remedy(format!("Write <self.1> to name a fixed version, or edit {name}'s text.")));
             }
             let Some(maker) = package.maker()? else {
                 self.say(Told::Warning { message: no_function(&name, &package.name), name: None });

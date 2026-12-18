@@ -878,30 +878,63 @@ pub(crate) fn replace_cozy_mentions(
         .first()
         .is_some_and(|m| m.role.eq_ignore_ascii_case("edit"));
 
-    let replaced = graph::mentions_replaced(prompt, &mut |inner| {
-        let key = match graph::mention(inner) {
-            Some(parsed) => parsed
-                .spelled(&graph::name_key(parsed.name))
-                .to_ascii_lowercase(),
-            None => {
-                let (_, stripped) = graph::strip_role(inner);
-                let normalized = graph::name_key(stripped).to_ascii_lowercase();
-                if key_to_idx.contains_key(&normalized) {
-                    normalized
-                } else {
-                    return None;
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::with_capacity(prompt.len());
+    let mut has_strip = false;
+    let mut rest = prompt;
+    while let Some(open) = rest.find('<') {
+        let after = &rest[open + 1..];
+        let inner = after
+            .find(['<', '>', '\n'])
+            .filter(|&end| after.as_bytes()[end] == b'>')
+            .map(|end| &after[..end]);
+        current.push_str(&rest[..open]);
+        match inner.and_then(|inner| {
+            let key = match graph::mention(inner) {
+                Some(parsed) => parsed
+                    .spelled(&graph::name_key(parsed.name))
+                    .to_ascii_lowercase(),
+                None => {
+                    let (_, stripped) = graph::strip_role(inner);
+                    let normalized = graph::name_key(stripped).to_ascii_lowercase();
+                    if key_to_idx.contains_key(&normalized) {
+                        normalized
+                    } else {
+                        return None;
+                    }
                 }
+            };
+            if let Some(&i) = key_to_idx.get(&key) {
+                return Some((inner, Some(format!("Image {}", i + 1))));
             }
-        };
-        if let Some(&i) = key_to_idx.get(&key) {
-            return Some(format!("Image {}", i + 1));
+            let m = mentions.iter().find(|m| canonical_media_key(&m.key) == key)?;
+            if m.kind.eq_ignore_ascii_case("unknown") {
+                return Some((inner, None));
+            }
+            Some((inner, Some(m.key.clone())))
+        }) {
+            Some((inner, Some(replacement))) => {
+                current.push_str(&replacement);
+                rest = &after[inner.len() + 1..];
+            }
+            Some((inner, None)) => {
+                has_strip = true;
+                chunks.push(std::mem::take(&mut current));
+                rest = &after[inner.len() + 1..];
+            }
+            None => {
+                current.push('<');
+                rest = after;
+            }
         }
-        let m = mentions.iter().find(|m| canonical_media_key(&m.key) == key)?;
-        if m.kind == "unknown" {
-            return None;
-        }
-        Some(m.key.clone())
-    });
+    }
+    current.push_str(rest);
+    let replaced = if has_strip {
+        chunks.push(current);
+        crate::project::binder::join_stripped_chunks(&chunks)
+    } else {
+        current
+    };
     let trimmed = replaced.trim();
     if !has_edit {
         return trimmed.to_owned();
@@ -1024,6 +1057,26 @@ fn same_subject_multi_ref_rule(image_ref_count: usize, edit_label: Option<&str>)
 
 /// Returns `true` when the request edits an existing target (`<edit:name>` mention or token, or an
 /// edit/retake/upscale tool entrypoint).
+fn unknown_mention_keys(mentions: &[RewriteMention]) -> HashSet<String> {
+    mentions
+        .iter()
+        .filter(|m| m.kind.eq_ignore_ascii_case("unknown"))
+        .map(|m| canonical_media_key(&m.key))
+        .collect()
+}
+
+fn is_unknown_mention_inner(inner: &str, unknown_keys: &HashSet<String>) -> bool {
+    if unknown_keys.is_empty() {
+        return false;
+    }
+    graph::mention(inner).is_some_and(|parsed| {
+        let key = parsed
+            .spelled(&graph::name_key(parsed.name))
+            .to_ascii_lowercase();
+        unknown_keys.contains(&key)
+    })
+}
+
 pub(crate) fn request_has_edit(req: &RewriteRequest, enhanced: bool) -> bool {
     let (_, func) = parse_tool_parts(&req.tool);
     if matches!(func.as_str(), "edit" | "retake" | "upscale") {
@@ -1032,15 +1085,18 @@ pub(crate) fn request_has_edit(req: &RewriteRequest, enhanced: bool) -> bool {
     if req
         .mentions
         .iter()
-        .any(|m| m.role.eq_ignore_ascii_case("edit"))
+        .any(|m| m.role.eq_ignore_ascii_case("edit") && !m.kind.eq_ignore_ascii_case("unknown"))
     {
         return true;
     }
     if !enhanced {
+        let unknown_keys = unknown_mention_keys(&req.mentions);
         return extract_mention_tokens(&req.prompt).iter().any(|tok| {
+            let inner = tok.trim_start_matches('<').trim_end_matches('>');
             tok.as_bytes()
                 .get(1..6)
                 .is_some_and(|head| head.eq_ignore_ascii_case(b"edit:"))
+                && !is_unknown_mention_inner(inner, &unknown_keys)
         });
     }
     false
@@ -1066,27 +1122,38 @@ pub(crate) fn build_messages_for_source(
     enhanced: bool,
 ) -> (String, String, PromptProfile) {
     let original_tokens = if enhanced { vec![] } else { extract_mention_tokens(&req.prompt) };
+    let unknown_keys = unknown_mention_keys(&req.mentions);
     let is_ref_or_edit =
         |role: &str| role.eq_ignore_ascii_case("reference") || role.eq_ignore_ascii_case("edit");
     let has_edit = req
         .mentions
         .iter()
-        .any(|m| m.role.eq_ignore_ascii_case("edit"))
+        .any(|m| m.role.eq_ignore_ascii_case("edit") && !m.kind.eq_ignore_ascii_case("unknown"))
         || original_tokens.iter().any(|tok| {
+            let inner = tok.trim_start_matches('<').trim_end_matches('>');
             tok.as_bytes()
                 .get(1..6)
                 .is_some_and(|head| head.eq_ignore_ascii_case(b"edit:"))
+                && !is_unknown_mention_inner(inner, &unknown_keys)
         });
-    let has_refs = req.mentions.iter().any(|m| is_ref_or_edit(&m.role))
+    let has_refs = req
+        .mentions
+        .iter()
+        .any(|m| is_ref_or_edit(&m.role) && !m.kind.eq_ignore_ascii_case("unknown"))
         || original_tokens.iter().any(|tok| {
             let inner = tok.trim_start_matches('<').trim_end_matches('>');
-            graph::mention(inner).is_none_or(|m| m.role.is_reference() || m.is_edit())
+            !is_unknown_mention_inner(inner, &unknown_keys)
+                && graph::mention(inner).is_none_or(|m| m.role.is_reference() || m.is_edit())
         });
 
     let non_image_keys: HashSet<String> = req
         .mentions
         .iter()
-        .filter(|m| m.kind.eq_ignore_ascii_case("text") || m.kind.eq_ignore_ascii_case("audio"))
+        .filter(|m| {
+            m.kind.eq_ignore_ascii_case("text")
+                || m.kind.eq_ignore_ascii_case("audio")
+                || m.kind.eq_ignore_ascii_case("unknown")
+        })
         .map(|m| {
             let tok = format_mention_token(m);
             canonical_mention_token(tok.trim_start_matches('<').trim_end_matches('>'))
@@ -1097,6 +1164,7 @@ pub(crate) fn build_messages_for_source(
         .filter(|tok| {
             let inner = tok.trim_start_matches('<').trim_end_matches('>');
             !non_image_keys.contains(&canonical_mention_token(inner))
+                && !is_unknown_mention_inner(inner, &unknown_keys)
                 && graph::mention(inner).is_none_or(|m| m.role.is_reference() || m.is_edit())
         })
         .count();
@@ -1105,6 +1173,7 @@ pub(crate) fn build_messages_for_source(
             is_ref_or_edit(&m.role)
                 && !m.kind.eq_ignore_ascii_case("text")
                 && !m.kind.eq_ignore_ascii_case("audio")
+                && !m.kind.eq_ignore_ascii_case("unknown")
         });
 
     let expert_prompting = req.expert.as_ref().and_then(|e| e.prompting.as_ref());
@@ -1257,7 +1326,12 @@ pub(crate) fn build_messages_for_source(
     } else {
         replace_cozy_mentions(&req.prompt, &req.mentions, &req.image_slots)
     };
-    if !req.mentions.is_empty() {
+    let other_mentions: Vec<&RewriteMention> = req
+        .mentions
+        .iter()
+        .filter(|m| !is_positional_image_mention(m) && !m.kind.eq_ignore_ascii_case("unknown"))
+        .collect();
+    if !images.is_empty() || !other_mentions.is_empty() {
         system.push_str("\n\nATTACHED MEDIA IN REQUEST ORDER:\n");
         for (idx, (label, m)) in labels.iter().zip(&images).enumerate() {
             push_mention_line_with_slot(&mut system, label, Some(idx + 1), m);
@@ -1273,7 +1347,7 @@ pub(crate) fn build_messages_for_source(
                 "- Same-subject group: {joined} are views of the SAME {noun} — keep them bound together as one subject and do NOT split them into separate subjects.\n"
             ));
         }
-        for m in req.mentions.iter().filter(|m| !is_positional_image_mention(m) && m.kind != "unknown") {
+        for m in other_mentions {
             push_mention_line(&mut system, &m.kind, m);
         }
     }
@@ -3811,5 +3885,64 @@ mod tests {
                 "{tool} manifest edit_rules must explicitly cover medium conversion and pose-only references"
             );
         }
+    }
+
+    #[test]
+    fn missing_unknown_mentions_stay_in_t2i_mode_and_strip_cleanly_from_draft() {
+        // Owner decision (2026-12-18): a deleted `<style>` or `<edit:deleted>` mention (`kind == "unknown"`)
+        // must not fail prompt enhancement, must not falsely activate edit/reference mode, and must
+        // strip cleanly from the draft sent to the enhancer.
+        let req = RewriteRequest {
+            tool: "qwen-image-2/image".into(),
+            model: None,
+            model_tags: vec![],
+            expert: None,
+            field: "instructions".into(),
+            prompt: "A cinematic portrait in <style> lighting".into(),
+            mentions: vec![RewriteMention {
+                key: "style".into(),
+                role: "reference".into(),
+                kind: "unknown".into(),
+                asset_type: None,
+                description: None,
+            }],
+            image_slots: BTreeMap::new(),
+            mode: RewriteMode::Auto,
+            aspect_ratio: None,
+            supports_negative: false,
+            suggest_aspect_ratio: true,
+        };
+        assert!(!request_has_edit(&req, false));
+        let (system, user, profile) = build_messages(&req);
+        assert!(!profile.edit_mode, "deleted <style> must not flip Qwen into edit mode");
+        assert!(
+            !system.contains("ATTACHED MEDIA IN REQUEST ORDER"),
+            "must not emit empty attached media section for unknown mentions"
+        );
+        assert!(
+            !user.contains("<style>"),
+            "deleted <style> must be stripped from enhancer draft: {user}"
+        );
+        assert!(
+            user.contains("A cinematic portrait in lighting"),
+            "expected clean stripped draft, got: {user}"
+        );
+
+        let edit_req = RewriteRequest {
+            prompt: "<edit:deleted> dramatic sunset over cliffs".into(),
+            mentions: vec![RewriteMention {
+                key: "deleted".into(),
+                role: "edit".into(),
+                kind: "unknown".into(),
+                asset_type: None,
+                description: None,
+            }],
+            ..req
+        };
+        assert!(!request_has_edit(&edit_req, false));
+        let (_, edit_user, edit_profile) = build_messages(&edit_req);
+        assert!(!edit_profile.edit_mode);
+        assert!(!edit_user.contains("<edit:deleted>"));
+        assert!(edit_user.contains("dramatic sunset over cliffs"));
     }
 }

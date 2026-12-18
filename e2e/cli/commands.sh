@@ -620,7 +620,7 @@ fi
 }
 
 # A run's own references: `<Name>` in a direct run's prompt that names one of its `references:=[{name, image}]` sends that
-# picture (H3's form); a name that names nothing is still refused, with the command that makes it a box.
+# picture (H3's form); a name that names nothing warns and proceeds without it (Owner decision 2026-12-18).
 own_references() {
 step "a run's own references: the <name> its request gives"
 local dir=$OUT/own-refs code=0
@@ -630,9 +630,13 @@ if (cd "$dir" && cell own-refs "$here/project/mentions.py/mentions" 'instruction
   grep -qE '"keys": *\[ *"Amy" *\]' "$OUT/own-refs.ndjson" && grep -qE '"widths": *\[ *48 *\]' "$OUT/own-refs.ndjson" \
     || check "own references: <Amy> did not send its picture: $(grep -oE '"(text|keys|widths)": *("[^"]*"|\[[^]]*\])' "$OUT/own-refs.ndjson" | head -3 | paste -sd' ')"
 fi
-(cd "$dir" && in_project "$RUN_PROJECT" --json run "$here/project/mentions.py/mentions" 'instructions=<Nobody> waves' --on local) > "$OUT/own-refs-nothing.json" 2>&1 || code=$?
-[ "$code" != 0 ] && grep -q input_missing "$OUT/own-refs-nothing.json" && grep -q 'cozy open' "$OUT/own-refs-nothing.json" \
-  || check "own references: <Nobody> was not refused with the command that makes it a box (exit $code): $(tail -c 300 "$OUT/own-refs-nothing.json")"
+# Owner decision (2026-12-18): missing mentions warn and proceed with inference instead of failing `input_missing`.
+if (cd "$dir" && cell own-refs-nothing "$here/project/mentions.py/mentions" 'instructions=<Nobody> waves'); then
+  grep -q 'Nobody' "$OUT/own-refs-nothing.ndjson" "$OUT/own-refs-nothing.err" \
+    && grep -qE '"keys": *\[ *\]' "$OUT/own-refs-nothing.ndjson" \
+    && grep -qE '"text": *"waves"' "$OUT/own-refs-nothing.ndjson" \
+    || check "own references: <Nobody> did not warn and strip cleanly: $(tail -c 300 "$OUT/own-refs-nothing.ndjson")"
+fi
 # xs-191: a relative path in an --input file starts at that file's folder, the run's working directory being the project:
 # in/run.yaml names amy.png beside it. One written from elsewhere (se-131's inputs/edit.json named inputs/meadow-ref.jpg)
 # is refused saying where a relative path starts.
