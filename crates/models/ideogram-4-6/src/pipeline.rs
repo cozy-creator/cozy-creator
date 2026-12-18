@@ -369,33 +369,34 @@ const IDEOGRAM46_WARM_GRAPH_LRU_CAPACITY: usize = 4;
 fn ideogram46_cond_fingerprint(cond: &Ideogram46DenoiseConditioning) -> (u64, u64) {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut h1 = FNV_OFFSET ^ (cond.num_text_tokens as u64);
-    let mut h2 = 0x9e37_79b9_7f4a_7c15_u64 ^ (cond.llm_features_dim as u64);
-    let mut mix_bytes = |bytes: &[u8]| {
-        h1 ^= bytes.len() as u64;
-        h1 = h1.wrapping_mul(FNV_PRIME);
-        h2 = h2.wrapping_add(bytes.len() as u64).rotate_left(13);
+    #[inline]
+    fn mix_bytes(h1: &mut u64, h2: &mut u64, bytes: &[u8]) {
+        *h1 ^= bytes.len() as u64;
+        *h1 = h1.wrapping_mul(FNV_PRIME);
+        *h2 = h2.wrapping_add(bytes.len() as u64).rotate_left(13);
         let (chunks, rem) = bytes.as_chunks::<8>();
         for &c in chunks {
             let w = u64::from_le_bytes(c);
-            h1 ^= w;
-            h1 = h1.wrapping_mul(FNV_PRIME);
-            h2 = h2.wrapping_add(w ^ 0x517c_c1b7_2722_0a95).rotate_left(17);
-            h2 = h2.wrapping_mul(0x94d0_49bb_1331_11eb);
+            *h1 ^= w;
+            *h1 = h1.wrapping_mul(FNV_PRIME);
+            *h2 = h2.wrapping_add(w ^ 0x517c_c1b7_2722_0a95).rotate_left(17);
+            *h2 = h2.wrapping_mul(0x94d0_49bb_1331_11eb);
         }
         for &b in rem {
-            h1 ^= u64::from(b);
-            h1 = h1.wrapping_mul(FNV_PRIME);
-            h2 = h2.wrapping_add(u64::from(b)).rotate_left(7);
+            *h1 ^= u64::from(b);
+            *h1 = h1.wrapping_mul(FNV_PRIME);
+            *h2 = h2.wrapping_add(u64::from(b)).rotate_left(7);
         }
-    };
-    mix_bytes(&cond.llm_features_bf16);
+    }
+    let mut h1 = FNV_OFFSET ^ (cond.num_text_tokens as u64);
+    let mut h2 = 0x9e37_79b9_7f4a_7c15_u64 ^ (cond.llm_features_dim as u64);
+    mix_bytes(&mut h1, &mut h2, &cond.llm_features_bf16);
     h1 ^= cond.reference_latents.len() as u64;
     h1 = h1.wrapping_mul(FNV_PRIME);
     for r in &cond.reference_latents {
         h1 ^= ((r.grid_h as u64) << 32) | (r.grid_w as u64);
         h1 = h1.wrapping_mul(FNV_PRIME);
-        mix_bytes(&r.tokens_bf16);
+        mix_bytes(&mut h1, &mut h2, &r.tokens_bf16);
     }
     (h1, h2)
 }
