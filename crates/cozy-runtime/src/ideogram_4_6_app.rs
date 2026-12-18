@@ -7,7 +7,7 @@
 //!   `add_generation_prompt = !has_references`, or precomputed `.safetensors` override.
 //! - [`ideogram_4_6::Ideogram46Pipeline`] (529-tensor Diffusers split or 461-tensor Comfy fused
 //!   34-layer single-stream DiT, 12-step CFG-free `V4_6_TURBO_12` logit-normal Euler loop,
-//!   4×4 reference image encoding, and automatic `<edit:name>` smart pixel preservation).
+//!   4×4 reference image encoding, and raw model output on `<edit:name>` matching xs-261 C1).
 //! - Process-wide [`SharedFlux2VaeCache`] + [`SharedLlmClientCache`] reuse across model swaps.
 
 use std::any::Any;
@@ -188,14 +188,14 @@ impl Ideogram46RequestExtras {
             });
         };
 
-        // Rule 2 & Owner decision (2026-12-13): hard-cut raw `snapback` / `diff_snapback` toggles
-        // with loud refusal pointing users to `<edit:name>`.
+        // Rule 2 & Owner decisions (2026-12-13, 2026-12-18): hard-cut raw `snapback` /
+        // `diff_snapback` toggles with loud refusal pointing users to `<edit:name>`.
         for retired in ["snapback", "diff_snapback"] {
             if obj.contains_key(retired) {
                 return Err(format!(
-                    "The `{retired}` option is no longer needed on Ideogram 4.6. \
-                     Use `<edit:name>` in your prompt to edit an image in place with automatic \
-                     detail preservation, or `<name>` to use it as a reference."
+                    "The `{retired}` option is retired on Ideogram 4.6. \
+                     Use `<edit:name>` in your prompt to edit an image in place, \
+                     or `<name>` to use it as a reference."
                 ));
             }
         }
@@ -1063,9 +1063,9 @@ fn check_ideogram46_retired_fields(payload: &Value) -> std::result::Result<(), S
     for retired in ["snapback", "diff_snapback"] {
         if obj.contains_key(retired) {
             return Err(format!(
-                "The `{retired}` option is no longer needed on Ideogram 4.6. \
-                 Use `<edit:name>` in your prompt to edit an image in place with automatic \
-                 detail preservation, or `<name>` to use it as a reference."
+                "The `{retired}` option is retired on Ideogram 4.6. \
+                 Use `<edit:name>` in your prompt to edit an image in place, \
+                 or `<name>` to use it as a reference."
             ));
         }
     }
@@ -1976,5 +1976,67 @@ mod tests {
         let summary = Ideogram46App::summary_features(&req, &meta);
         assert_eq!(summary.get("width"), Some(&Value::from(eff_w)));
         assert_eq!(summary.get("height"), Some(&Value::from(eff_h)));
+    }
+
+    #[test]
+    fn ideogram46_owner_2026_12_18_raw_output_and_uniform_reference_canvas_rules() {
+        // 1. Plain multi-ref generation (e.g. cm-011 P-short-jog / P-short-kick: two non-square
+        //    references with no `<edit:>` role and no explicit aspect_ratio) keeps the default
+        //    1:1 canvas (1456x1456), preserves reference order, and never synthesizes snapback.
+        let mut staged = StagedInputs::empty();
+        staged.insert("p1_ref", PathBuf::from("/tmp/p1.png"));
+        staged.insert("a4_ref", PathBuf::from("/tmp/a4.png"));
+        let multi_ref_payload = json!({
+            "prompt": {
+                "text": "Put the woman from Image 1 in the pose of Image 2, realistic style.",
+                "references": [
+                    { "type": "image", "key": "p1", "file": "p1_ref", "role": "reference" },
+                    { "type": "image", "key": "a4", "file": "a4_ref", "role": "reference" }
+                ]
+            }
+        });
+        let extras = Ideogram46RequestExtras::from_payload(&multi_ref_payload, &staged).unwrap();
+        assert!(!extras.has_edit_target);
+        assert!(!extras.explicit_dimensions);
+        assert_eq!(extras.reference_keys, vec!["p1".to_owned(), "a4".to_owned()]);
+        assert_eq!(
+            resolve_ideogram46_effective_dimensions(1456, 1456, &extras, Some((768, 1344)))
+                .unwrap(),
+            (1456, 1456)
+        );
+        let mut ref_imgs = vec![
+            RgbImage::new(768, 1344, vec![10u8; 768 * 1344 * 3]).unwrap(),
+            RgbImage::new(1344, 768, vec![20u8; 1344 * 768 * 3]).unwrap(),
+        ];
+        assert!(
+            apply_explicit_ideogram46_edit_frame(&mut ref_imgs, &extras, 1456, 1456)
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Explicit `<edit:name>` (e.g. cm-011 W-short-a1) without `edit_frame` or `mask`
+        //    inherits ref 0's portrait shape and produces no outpaint/snapback paste-back mask.
+        let edit_payload = json!({
+            "prompt": {
+                "text": "Make Image 1 realistic.",
+                "references": [
+                    { "type": "image", "key": "a1", "file": "a4_ref", "role": "edit" }
+                ]
+            }
+        });
+        let edit_extras = Ideogram46RequestExtras::from_payload(&edit_payload, &staged).unwrap();
+        assert!(edit_extras.has_edit_target);
+        assert!(edit_extras.edit_frame.is_none());
+        assert!(edit_extras.mask.is_none());
+        let (ew, eh) =
+            resolve_ideogram46_effective_dimensions(1456, 1456, &edit_extras, Some((768, 1344)))
+                .unwrap();
+        assert!(ew < eh, "explicit <edit:> must inherit portrait shape, got {ew}x{eh}");
+        let mut edit_imgs = vec![RgbImage::new(768, 1344, vec![30u8; 768 * 1344 * 3]).unwrap()];
+        assert!(
+            apply_explicit_ideogram46_edit_frame(&mut edit_imgs, &edit_extras, ew, eh)
+                .unwrap()
+                .is_none()
+        );
     }
 }

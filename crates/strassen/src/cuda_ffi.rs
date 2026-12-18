@@ -11995,7 +11995,13 @@ impl StrassenKernelOps {
         if rc == 0 {
             return Ok(Some(out_bytes));
         }
-        if rc == 801 {
+        let valid_shape = batch > 0
+            && heads > 0
+            && kv_heads > 0
+            && heads % kv_heads == 0
+            && seq_q > 0
+            && seq_k > 0;
+        if crate::cuda_errors::is_int8_attn_unsupported_rc(rc, head_dim, valid_shape) {
             return Ok(None);
         }
         check_cu("ck_attention_int8_workspace_bytes", rc)?;
@@ -12060,7 +12066,18 @@ impl StrassenKernelOps {
             crate::v1::telemetry::inc_attn_int8_dense();
             return Ok(true);
         }
-        if rc == 801 {
+        let valid_shape = q != 0
+            && k != 0
+            && v != 0
+            && out != 0
+            && workspace != 0
+            && batch > 0
+            && heads > 0
+            && kv_heads > 0
+            && heads % kv_heads == 0
+            && seq_q > 0
+            && seq_k > 0;
+        if crate::cuda_errors::is_int8_attn_unsupported_rc(rc, head_dim, valid_shape) {
             return Ok(false);
         }
         check_cu("ck_attention_int8_mma", rc)?;
@@ -12111,9 +12128,14 @@ impl StrassenKernelOps {
         let mut out_bytes: usize = 0;
         // SAFETY: Pure host size calculation writing to stack `out_bytes`.
         let rc = unsafe { func(&desc, &mut out_bytes) };
-        if rc == 801 {
+        let valid_int8_dense = mode == crate::kernels::abi::StrassenAttnDesc::MODE_INT8_DENSE
+            && batch > 0
+            && heads > 0
+            && seq_q > 0
+            && seq_k > 0;
+        if crate::cuda_errors::is_int8_attn_unsupported_rc(rc, head_dim, valid_int8_dense) {
             return Err(Error::Unsupported(format!(
-                "attention_workspace_bytes declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim}, mode={mode})"
+                "attention_workspace_bytes declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim}, mode={mode}, rc={rc})"
             )));
         }
         check_cu("attention_workspace_bytes", rc)?;
@@ -12184,9 +12206,19 @@ impl StrassenKernelOps {
         };
         // SAFETY: Caller supplies valid BF16 Q/K/V/O and workspace buffers matching sizes & strides.
         let rc = unsafe { func(&desc, workspace as *mut c_void, workspace_bytes, stream.raw()) };
-        if rc == 801 {
+        let valid_int8_dense = mode == crate::kernels::abi::StrassenAttnDesc::MODE_INT8_DENSE
+            && q != 0
+            && k != 0
+            && v != 0
+            && out != 0
+            && workspace != 0
+            && batch > 0
+            && heads > 0
+            && seq_q > 0
+            && seq_k > 0;
+        if crate::cuda_errors::is_int8_attn_unsupported_rc(rc, head_dim, valid_int8_dense) {
             return Err(Error::Unsupported(format!(
-                "attention_forward declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim}, mode={mode})"
+                "attention_forward declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim}, mode={mode}, rc={rc})"
             )));
         }
         check_cu("attention_forward", rc)?;
@@ -12247,9 +12279,10 @@ impl StrassenKernelOps {
                 &mut out_bytes,
             )
         };
-        if rc == 801 {
+        let valid_int8_dense = !sparse_mode && batch > 0 && heads > 0 && seq_q > 0 && seq_k > 0;
+        if crate::cuda_errors::is_int8_attn_unsupported_rc(rc, head_dim, valid_int8_dense) {
             return Err(Error::Unsupported(format!(
-                "block_sparse_attention_workspace_bytes declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim}, sparse={sparse_mode})"
+                "block_sparse_attention_workspace_bytes declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim}, sparse={sparse_mode}, rc={rc})"
             )));
         }
         check_cu("block_sparse_attention_workspace_bytes", rc)?;
@@ -12316,9 +12349,18 @@ impl StrassenKernelOps {
                 stream.raw(),
             )
         };
-        if rc == 801 {
+        let valid_shape = q != 0
+            && k != 0
+            && v != 0
+            && out != 0
+            && workspace != 0
+            && batch > 0
+            && heads > 0
+            && seq_q > 0
+            && seq_k > 0;
+        if crate::cuda_errors::is_int8_attn_unsupported_rc(rc, head_dim, valid_shape) {
             return Err(Error::Unsupported(format!(
-                "attention_int8_mma declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
+                "attention_int8_mma declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim}, rc={rc})"
             )));
         }
         check_cu("attention_int8_mma", rc)?;

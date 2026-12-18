@@ -11,6 +11,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 #ifdef STRASSEN_HAVE_COMFY_KITCHEN_GROUP_NORM_PAD3D
 #include "group_norm_config.h"
@@ -576,6 +577,9 @@ inline int run_ck_adaln_bf16(
             n_rows, dim, scale_group, shift_group,
             eps, /*dtype_code=BF16*/ 2, subtract_mean, stream);
         return static_cast<int>(cudaGetLastError());
+    } catch (const std::overflow_error&) {
+        (void)cudaGetLastError();
+        return static_cast<int>(cudaErrorNotSupported);
     } catch (...) {
         const cudaError_t err = cudaGetLastError();
         return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);
@@ -625,6 +629,9 @@ STRASSEN_EXPORT int neighborhood_attention_3d(
             kt, kh, kw, causal_t, causal_h, causal_w,
             scale, dtype_code, stream);
         return static_cast<int>(cudaGetLastError());
+    } catch (const std::overflow_error&) {
+        (void)cudaGetLastError();
+        return static_cast<int>(cudaErrorNotSupported);
     } catch (...) {
         const cudaError_t err = cudaGetLastError();
         return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);
@@ -679,6 +686,9 @@ STRASSEN_EXPORT int window_attention_3d(
             kh, kw, n_windows, temporal_window, clamp,
             scale, dtype_code, stream);
         return static_cast<int>(cudaGetLastError());
+    } catch (const std::overflow_error&) {
+        (void)cudaGetLastError();
+        return static_cast<int>(cudaErrorNotSupported);
     } catch (...) {
         const cudaError_t err = cudaGetLastError();
         return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);
@@ -698,8 +708,11 @@ STRASSEN_EXPORT int ck_block_sparse_attention_workspace_bytes(
     int head_dim,
     size_t* out_bytes) {
     if (out_bytes == nullptr || batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 ||
-        head_dim != 128) {
+        head_dim <= 0) {
         return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (head_dim != 128) {
+        return static_cast<int>(cudaErrorNotSupported);
     }
     if (static_cast<int64_t>(batch) * heads > 65535 ||
         ceil_div_i32(seq_q > seq_k ? seq_q : seq_k, 64) > 65535) {
@@ -743,8 +756,11 @@ STRASSEN_EXPORT int ck_block_sparse_attention_int8_mma(
     float tau,
     cudaStream_t stream) {
     if (q == nullptr || k == nullptr || v == nullptr || out == nullptr || workspace == nullptr ||
-        batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim != 128) {
+        batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0) {
         return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (head_dim != 128) {
+        return static_cast<int>(cudaErrorNotSupported);
     }
     const int eff_q_start = (q_start_row > 0) ? ((q_start_row < seq_q) ? q_start_row : seq_q) : 0;
     if (eff_q_start >= seq_q) {
@@ -800,6 +816,9 @@ STRASSEN_EXPORT int ck_block_sparse_attention_int8_mma(
             /*n_tok=*/0, stream,
             /*order=*/nullptr, /*topk_count=*/-1);
         return static_cast<int>(cudaGetLastError());
+    } catch (const std::overflow_error&) {
+        (void)cudaGetLastError();
+        return static_cast<int>(cudaErrorNotSupported);
     } catch (...) {
         const cudaError_t err = cudaGetLastError();
         return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);
@@ -815,12 +834,16 @@ STRASSEN_EXPORT int ck_attention_int8_workspace_bytes(
     int seq_k,
     int head_dim,
     size_t* out_bytes) {
-    if (out_bytes == nullptr) {
+    if (out_bytes == nullptr || batch <= 0 || heads <= 0 || kv_heads <= 0 ||
+        (heads % kv_heads) != 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0) {
         return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (head_dim != 64 && head_dim != 128 && head_dim != 256) {
+        return static_cast<int>(cudaErrorNotSupported);
     }
     SageWorkspacePlan plan{};
     if (!compute_sage_workspace_plan(batch, heads, kv_heads, seq_q, seq_k, head_dim, &plan)) {
-        return static_cast<int>(cudaErrorInvalidValue);
+        return static_cast<int>(cudaErrorNotSupported);
     }
     if (current_device_max_optin_smem_bytes() < plan.required_smem_bytes) {
         return static_cast<int>(cudaErrorNotSupported);
@@ -853,8 +876,11 @@ STRASSEN_EXPORT int ck_attention_int8_mma(
     cudaStream_t stream) {
     if (q == nullptr || k == nullptr || v == nullptr || out == nullptr || workspace == nullptr ||
         batch <= 0 || heads <= 0 || kv_heads <= 0 || (heads % kv_heads) != 0 ||
-        seq_q <= 0 || seq_k <= 0 || (head_dim != 64 && head_dim != 128 && head_dim != 256)) {
+        seq_q <= 0 || seq_k <= 0 || head_dim <= 0) {
         return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (head_dim != 64 && head_dim != 128 && head_dim != 256) {
+        return static_cast<int>(cudaErrorNotSupported);
     }
     const int eff_q_start = (q_start_row > 0) ? ((q_start_row < seq_q) ? q_start_row : seq_q) : 0;
     if (eff_q_start >= seq_q) {
@@ -951,6 +977,9 @@ STRASSEN_EXPORT int ck_attention_int8_mma(
             /*mask_tile_bias=*/nullptr, /*expanded_output=*/nullptr);
 
         return static_cast<int>(cudaGetLastError());
+    } catch (const std::overflow_error&) {
+        (void)cudaGetLastError();
+        return static_cast<int>(cudaErrorNotSupported);
     } catch (...) {
         const cudaError_t err = cudaGetLastError();
         return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);
@@ -1063,6 +1092,9 @@ STRASSEN_EXPORT int group_norm_stats_3d(
             x, workspace, stats,
             batch, channels, t_in, h_in, w_in, groups, eps, row_stride, dtype_code, stream);
         return static_cast<int>(cudaGetLastError());
+    } catch (const std::overflow_error&) {
+        (void)cudaGetLastError();
+        return static_cast<int>(cudaErrorNotSupported);
     } catch (...) {
         const cudaError_t err = cudaGetLastError();
         return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);
@@ -1130,6 +1162,9 @@ STRASSEN_EXPORT int group_norm_silu_pad3d(
             pad_left, pad_right, pad_top, pad_bottom, pad_front,
             silu != 0, zero_pad != 0, row_stride, dtype_code, stream);
         return static_cast<int>(cudaGetLastError());
+    } catch (const std::overflow_error&) {
+        (void)cudaGetLastError();
+        return static_cast<int>(cudaErrorNotSupported);
     } catch (...) {
         const cudaError_t err = cudaGetLastError();
         return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);
@@ -1196,6 +1231,9 @@ STRASSEN_EXPORT int ck_conv3d_fp16(
             return static_cast<int>(cudaErrorNotSupported);
         }
         return static_cast<int>(cudaGetLastError());
+    } catch (const std::overflow_error&) {
+        (void)cudaGetLastError();
+        return static_cast<int>(cudaErrorNotSupported);
     } catch (...) {
         const cudaError_t err = cudaGetLastError();
         return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);
@@ -1251,6 +1289,9 @@ STRASSEN_EXPORT int ck_gemm_int8_mma(
             return static_cast<int>(cudaErrorNotSupported);
         }
         return static_cast<int>(cudaGetLastError());
+    } catch (const std::overflow_error&) {
+        (void)cudaGetLastError();
+        return static_cast<int>(cudaErrorNotSupported);
     } catch (...) {
         const cudaError_t err = cudaGetLastError();
         return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);

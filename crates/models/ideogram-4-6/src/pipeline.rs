@@ -289,7 +289,9 @@ pub struct Ideogram46GenerateParams {
 }
 
 impl Ideogram46GenerateParams {
-    /// Default `V4_6_TURBO_12` preset (12 CFG-free steps, `mu=1.25, std=2.25, alpha=0.25`, `snapback=true`).
+    /// Default `V4_6_TURBO_12` preset (12 CFG-free steps, `mu=1.25, std=2.25, alpha=0.25`, `snapback=false`).
+    ///
+    /// Owner decision (2026-12-18): keep raw model output (no paste-back) by default, matching xs-261 C1.
     pub fn turbo_12(width: u32, height: u32, seed: u64) -> Self {
         Self {
             width,
@@ -299,7 +301,7 @@ impl Ideogram46GenerateParams {
             std: IDEOGRAM46_DEFAULT_STD,
             alpha: IDEOGRAM46_DEFAULT_ALPHA,
             seed,
-            snapback: true,
+            snapback: false,
             snapback_params: SnapbackParams::default(),
         }
     }

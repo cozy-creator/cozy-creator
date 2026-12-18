@@ -589,6 +589,10 @@ fn pipeline_end_to_end_t2i_and_multi_ref_i2i_with_graph_cache() {
         steps: 3,
         ..Ideogram46GenerateParams::turbo_12(32, 32, 7)
     };
+    assert!(
+        !params.snapback,
+        "Ideogram46GenerateParams::turbo_12 must default snapback=false (keep raw model output)"
+    );
     let init_noise = deterministic_vec(4 * cfg.in_channels, 555, 1.0);
 
     // 1. First T2I invoke -> graph cache miss.
