@@ -220,6 +220,11 @@ starred?: boolean,
  */
 inputs?: string | null,
 /**
+ * What an Enhanced draft written now is written from: its Original prompt and what it references. A draft whose `basis` differs
+ * is stale, and a render sends Original.
+ */
+basis?: string | null,
+/**
  * Its state by output name (`video`, `image`, `latents`).
  */
 files?: { [key in string]: ProjectFile },

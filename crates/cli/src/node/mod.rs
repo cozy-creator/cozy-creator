@@ -66,7 +66,7 @@ pub(crate) struct Get {
     /// Read one saved prompt's rewrite context without inference. --full or --json includes exact messages.
     #[arg(long, value_name = "FIELD", requires = "names", conflicts_with_all = ["takes", "all"])]
     prompt_context: Option<String>,
-    /// Inspect the Original draft or the current model's Enhanced draft. Defaults to Enhanced when nonblank.
+    /// Inspect the Original draft or the current model's Enhanced draft. Defaults to what a render sends: Enhanced only when the box shows it and it isn't stale.
     #[arg(long, value_name = "SOURCE", requires = "prompt_context", value_parser = ["original", "enhanced"])]
     prompt_source: Option<String>,
 }

@@ -1,13 +1,7 @@
 import type { Client } from "../api/client"
 import { ApiError } from "../api/client"
 import { say } from "../ui/notes"
-import {
-  type EnhancedMap,
-  getEnhancedEntry,
-  hasAnyEnhanced,
-  type PromptViewMode,
-  withFinalEnhancedEntry,
-} from "./enhancedPrompts"
+import { type EnhancedMap, withFinalEnhancedEntry } from "./enhancedPrompts"
 import {
   formatVlmError,
   type RewriteDoneEvent,
@@ -24,8 +18,6 @@ export interface RewriteFieldState {
   status: RewriteStatus
   /** Target enhanced modelKey when `mode === "accordion"`, else `""`. */
   modelKey: string
-  /** Remembered accordion view preference for this field + modelKey across Focus navigation. */
-  viewMode?: PromptViewMode
   streamPrompt: string
   streamNegative: string
   receivedDelta: boolean
@@ -36,6 +28,8 @@ export interface RewriteFieldState {
 
 export interface RewriteTargetAdapter {
   readValue: (field: string) => unknown
+  /** The box's `basis` now: what a draft stopped part-way was written from. */
+  readBasis: () => string | null | undefined
   commitEnhanced: (nextMap: EnhancedMap) => void
   commitInlineDraft: (text: string, flush: boolean) => void
 }
@@ -47,7 +41,6 @@ export type RewriteStartOptions =
       nodeId: string
       place: string
       modelKey: string
-      hadPriorEntry: boolean
       client: Pick<Client, "rewritePromptStream">
       request: RewritePromptRequest
       target: RewriteTargetAdapter
@@ -67,7 +60,6 @@ interface InternalEntry {
   state: RewriteFieldState
   requestId: number
   controller: AbortController | null
-  hadPriorEntry: boolean
   target: RewriteTargetAdapter | null
 }
 
@@ -181,9 +173,6 @@ export class RewriteStore {
             streamNegative: "",
             receivedDelta: false,
             receivedNegativeDelta: false,
-            ...(entry.state.mode === "accordion" && !entry.hadPriorEntry
-              ? { viewMode: "original" as const }
-              : {}),
           })
         ) {
           changed = true
@@ -191,45 +180,6 @@ export class RewriteStore {
       }
     }
     if (changed) this.emit()
-  }
-
-  setViewMode(
-    projectId: string,
-    nodeId: string,
-    place: string,
-    modelKey: string,
-    viewMode: PromptViewMode,
-  ) {
-    if (!projectId || !nodeId) return
-    const key = fieldKey(projectId, nodeId, place)
-    const existing = this.entries.get(key)
-    if (!existing) {
-      this.entries.set(key, {
-        state: {
-          projectId,
-          nodeId,
-          place,
-          mode: "accordion",
-          status: "idle",
-          modelKey,
-          viewMode,
-          streamPrompt: "",
-          streamNegative: "",
-          receivedDelta: false,
-          receivedNegativeDelta: false,
-          preRewrite: null,
-          done: null,
-        },
-        requestId: 0,
-        controller: null,
-        hadPriorEntry: false,
-        target: null,
-      })
-      this.emit()
-      return
-    }
-    if (existing.state.modelKey === modelKey && existing.state.viewMode === viewMode) return
-    this.updateState(existing, { modelKey, viewMode })
   }
 
   async startAccordionRewrite(
@@ -248,7 +198,6 @@ export class RewriteStore {
     const { mode, projectId, nodeId, place, client, request, target } = options
     const isAccordion = mode === "accordion"
     const modelKey = isAccordion ? options.modelKey : ""
-    const hadPriorEntry = isAccordion ? options.hadPriorEntry : false
     if (!projectId || !nodeId || (isAccordion ? !modelKey : !options.original.trim())) return
     this.abortOtherActiveOnNode(projectId, nodeId)
 
@@ -271,7 +220,6 @@ export class RewriteStore {
         mode,
         status: "rewriting",
         modelKey,
-        ...(isAccordion ? { viewMode: "enhanced" as const } : {}),
         streamPrompt: "",
         streamNegative: "",
         receivedDelta: false,
@@ -281,7 +229,6 @@ export class RewriteStore {
       },
       requestId: reqId,
       controller,
-      hadPriorEntry,
       target,
     }
     this.entries.set(key, entry)
@@ -296,11 +243,7 @@ export class RewriteStore {
     }
     const failPatch = (): Partial<RewriteFieldState> =>
       isAccordion
-        ? {
-            streamPrompt: "",
-            streamNegative: "",
-            ...(!hadPriorEntry ? { viewMode: "original" as const } : {}),
-          }
+        ? { streamPrompt: "", streamNegative: "" }
         : !entry.state.receivedDelta
           ? { preRewrite: null }
           : {}
@@ -352,6 +295,7 @@ export class RewriteStore {
                 modelKey,
                 finalPrompt,
                 finalNeg,
+                result.basis,
               )
               activeTarget?.commitEnhanced(nextMap)
             }
@@ -364,7 +308,6 @@ export class RewriteStore {
               done: result,
               ...(isAccordion
                 ? {
-                    viewMode: "enhanced" as const,
                     streamNegative: "",
                     ...(finalNeg ? { receivedNegativeDelta: true } : {}),
                   }
@@ -430,18 +373,15 @@ export class RewriteStore {
       receivedNegativeDelta: false,
       ...(mode === "inline" && !receivedDelta ? { preRewrite: null } : {}),
     })
-    if (mode === "accordion" && activeTarget) {
-      if (receivedDelta && (streamPrompt.trim() || streamNegative.trim())) {
-        const nextMap = withFinalEnhancedEntry(
-          activeTarget.readValue("enhanced"),
-          modelKey,
-          streamPrompt.trim(),
-          streamNegative.trim() || null,
-        )
-        activeTarget.commitEnhanced(nextMap)
-      } else if (!hasAnyEnhanced(getEnhancedEntry(activeTarget.readValue("enhanced"), modelKey))) {
-        entry.state = { ...entry.state, viewMode: "original" }
-      }
+    if (mode === "accordion" && activeTarget && receivedDelta && (streamPrompt.trim() || streamNegative.trim())) {
+      const nextMap = withFinalEnhancedEntry(
+        activeTarget.readValue("enhanced"),
+        modelKey,
+        streamPrompt.trim(),
+        streamNegative.trim() || null,
+        activeTarget.readBasis(),
+      )
+      activeTarget.commitEnhanced(nextMap)
     }
     this.emit()
   }
@@ -477,7 +417,6 @@ export class RewriteStore {
     this.abortEntry(entry, {
       status: "idle",
       modelKey,
-      viewMode: "original",
       streamPrompt: "",
       streamNegative: "",
       receivedDelta: false,
@@ -516,7 +455,6 @@ export class RewriteStore {
     if (!projectId || !nodeId) return
     let changed = false
     for (const [, entry] of this.entriesForNode(projectId, nodeId)) {
-      const wasActive = entry.state.status === "rewriting" || entry.controller !== null
       if (
         this.abortEntry(entry, {
           status: "idle",
@@ -526,9 +464,6 @@ export class RewriteStore {
           receivedNegativeDelta: false,
           preRewrite: null,
           done: null,
-          ...(wasActive && entry.state.mode === "accordion" && !entry.hadPriorEntry
-            ? { viewMode: "original" as const }
-            : {}),
         })
       ) {
         changed = true

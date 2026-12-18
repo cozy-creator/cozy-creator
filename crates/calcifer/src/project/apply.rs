@@ -845,7 +845,12 @@ impl Planning<'_> {
                         }
                     }
                 }
-                if !merged_ep.is_empty() {
+                // Which text the box shows, and what its draft was written from: the file's when it changed them, else the project's.
+                let active = |ep: Option<&EnhancedPrompt>| ep.is_some_and(|ep| ep.active);
+                let basis = |ep: Option<&EnhancedPrompt>| ep.and_then(|ep| ep.basis.clone());
+                merged_ep.active = if active(mine_ep) != active(was_ep) { active(mine_ep) } else { active(now_ep) };
+                merged_ep.basis = if basis(mine_ep) != basis(was_ep) { basis(mine_ep) } else { basis(now_ep) };
+                if !merged_ep.is_empty() || merged_ep.active {
                     merged_map.insert(model_key.clone(), merged_ep);
                 }
             }

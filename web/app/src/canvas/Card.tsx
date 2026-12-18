@@ -212,7 +212,7 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
   const fields = asset.tool ? fieldsOf(asset, tools) : []
   const primaryField = mainText(fields)
   const rawMainPrompt = primaryField && typeof values[primaryField.field] === "string" ? (values[primaryField.field] as string) : ""
-  const activePrompt = primaryField ? effectivePromptText(rawMainPrompt, values.enhanced, activeModelKey) : ""
+  const activePrompt = primaryField ? effectivePromptText(rawMainPrompt, values.enhanced, activeModelKey, asset.basis) : ""
   const fallbackBeatPrompt = !activePrompt.trim()
     ? fields
         .filter((field) => field.type === "group" && field.list)

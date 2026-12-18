@@ -400,23 +400,59 @@ fn canonical_mention_token(inner: &str) -> String {
     }
 }
 
-/// Verifies that EVERY `<name>` and `<edit:name>` token present in `original` survives in `rewritten`.
-/// Returns the original mention tokens (with angle brackets) that are missing from `rewritten`.
-#[cfg(test)]
-fn verify_preserved_mentions(original: &str, rewritten: &str) -> Vec<String> {
-    let rewritten_keys: HashSet<String> = graph::mentions(rewritten)
-        .into_iter()
-        .map(canonical_mention_token)
+/// The reference labels a rewrite of `req` is given in its draft (`<Picture 1>`, `<image2>`, `image 3`), in order: each must survive.
+pub(crate) fn reference_labels(iface: Option<&::api::interface::Interface>, req: &RewriteRequest) -> Vec<String> {
+    let images = ordered_image_refs(&req.mentions);
+    image_labels(iface, req, &images)
+}
+
+/// The labels of `labels` that `rewritten` drops, then any label of theirs it numbers past them (`<Picture 6>` of five): a rewrite
+/// with either cites the wrong pictures. Case is ignored; `image 1` doesn't match inside `image 10`.
+pub(crate) fn lost_labels(labels: &[String], rewritten: &str) -> Vec<String> {
+    let text = rewritten.to_lowercase();
+    let at_label_end = |end: usize| !text[end..].starts_with(|c: char| c.is_ascii_digit());
+    let mut lost: Vec<String> = labels
+        .iter()
+        .filter(|label| {
+            let want = label.to_lowercase();
+            !want.is_empty() && !text.match_indices(&want).any(|(at, _)| at_label_end(at + want.len()))
+        })
+        .cloned()
         .collect();
-    let mut seen = HashSet::new();
-    let mut missing = Vec::new();
-    for inner in graph::mentions(original) {
-        let key = canonical_mention_token(inner);
-        if seen.insert(key.clone()) && !rewritten_keys.contains(&key) {
-            missing.push(format!("<{inner}>"));
+    // Each numbered label's shape (text around its last run of digits) and the numbers it was given.
+    let mut shapes: Vec<(String, String, Vec<u64>)> = Vec::new();
+    for label in labels {
+        let lower = label.to_lowercase();
+        let Some(end) = lower.rfind(|c: char| c.is_ascii_digit()).map(|at| at + 1) else { continue };
+        let start = lower[..end].rfind(|c: char| !c.is_ascii_digit()).map_or(0, |at| at + lower[at..].chars().next().map_or(1, char::len_utf8));
+        let Ok(number) = lower[start..end].parse::<u64>() else { continue };
+        let (head, tail) = (lower[..start].to_owned(), lower[end..].to_owned());
+        match shapes.iter_mut().find(|(h, t, _)| *h == head && *t == tail) {
+            Some((_, _, numbers)) => numbers.push(number),
+            None => shapes.push((head, tail, vec![number])),
         }
     }
-    missing
+    for (head, tail, numbers) in &shapes {
+        if head.trim().is_empty() {
+            continue;
+        }
+        for (at, _) in text.match_indices(head.as_str()) {
+            let after = &text[at + head.len()..];
+            let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            if digits == 0 || !after[digits..].starts_with(tail.as_str()) {
+                continue;
+            }
+            if let Ok(number) = after[..digits].parse::<u64>()
+                && !numbers.contains(&number)
+            {
+                let stray = format!("{head}{number}{tail}");
+                if !lost.contains(&stray) {
+                    lost.push(stray);
+                }
+            }
+        }
+    }
+    lost
 }
 
 fn format_mention_token(m: &RewriteMention) -> String {
@@ -2342,27 +2378,6 @@ mod tests {
     }
 
     #[test]
-    fn verify_preserved_mentions_catches_dropped_or_role_mutated_tokens() {
-        let orig = "Repaint <edit:hero> holding <sword.2> on <coast>";
-
-        // Exact preservation (including case-insensitive edit prefix) passes with empty missing list
-        assert!(
-            verify_preserved_mentions(
-                orig,
-                "Keep untouched regions of <EDIT:hero>, replace jacket, holding <sword.2> on <coast>."
-            )
-            .is_empty()
-        );
-
-        // Dropping `<sword.2>` or downgrading `<edit:hero>` to plain `<hero>` is caught!
-        let missing = verify_preserved_mentions(orig, "A wide scene of <hero> on <coast>.");
-        assert_eq!(
-            missing,
-            vec!["<edit:hero>".to_owned(), "<sword.2>".to_owned()]
-        );
-    }
-
-    #[test]
     fn caption_helpers_tailor_by_asset_type_and_strip_think_and_quotes() {
         let (char_sys, char_user) = caption_prompts("mara", Some("character"));
         assert!(char_sys.contains("clothing"));
@@ -2602,7 +2617,7 @@ mod tests {
         let (pos, neg) = parse_split_output(strict, true);
         assert_eq!(pos, "score_9, <hero>, neon alley, sharp focus");
         assert_eq!(neg.as_deref(), Some("score_4, blurry, rain, watermark"));
-        assert!(verify_preserved_mentions("<hero> in alley, no rain", &pos).is_empty());
+        assert!(lost_labels(&["<hero>".to_owned()], &pos).is_empty());
 
         let resilient = "<think>ok</think>\n```markdown\n**Positive Prompt:**\n<edit:hero> wearing crimson coat\n\n**Negative Prompt:** blurry, deformed hands\n```";
         let (pos2, neg2) = parse_split_output(resilient, true);
@@ -2614,10 +2629,7 @@ mod tests {
         let (pos3, neg3) = parse_split_output(bad_split, true);
         assert_eq!(pos3, "A portrait in moonlight");
         assert_eq!(neg3.as_deref(), Some("<hero>, blurry"));
-        assert_eq!(
-            verify_preserved_mentions("<hero> in moonlight", &pos3),
-            vec!["<hero>".to_owned()]
-        );
+        assert_eq!(lost_labels(&["<hero>".to_owned()], &pos3), vec!["<hero>".to_owned()]);
 
         // When supports_negative is false, never split on a negative header.
         let (pos_single, neg_single) = parse_split_output("**Prompt:** A lone lighthouse", false);

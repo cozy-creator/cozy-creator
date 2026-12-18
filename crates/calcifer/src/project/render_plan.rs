@@ -592,6 +592,12 @@ fn preview(
     {
         out.blockers.push(why);
     }
+    if asking.doc.enhanced_stale(i, &asking.stand) {
+        out.warnings.push(
+            "Its Enhanced prompt was written for an earlier Original or other references, so a render sends the Original."
+                .into(),
+        );
+    }
     // A named upstream target may replace today's reference. Don't bind a
     // stale file, claim reuse, or cost the wrong conditional model branch.
     if out
@@ -603,14 +609,7 @@ fn preview(
         return Ok(());
     }
     let bound = asking
-        .with_call(&asset.name, package, &renderer.function, |mut call| {
-            call.prefer_cleaned = super::prefers_cleaned_refs(&package.name, &renderer.function);
-            if call.prefer_cleaned && !binder::cleanable_refs(&call).is_empty() {
-                out.warnings.push(
-                    "A render may clean references first. This plan uses only existing files."
-                        .into(),
-                );
-            }
+        .with_call(&asset.name, package, &renderer.function, |call| {
             let bound = binder::bind(&call)?;
             out.enhanced_fields = call
                 .callable
@@ -1079,7 +1078,7 @@ mod tests {
                         ("summary".into(), json!("Original summary")),
                         (
                             "enhanced".into(),
-                            json!({ "minimax-h3/generate": { "prompt": "Enhanced walk with <hero.1>" } }),
+                            json!({ "minimax-h3/generate": { "prompt": "Enhanced walk with <hero.1>", "active": true } }),
                         ),
                         (
                             "beats".into(),
@@ -1181,13 +1180,14 @@ mod tests {
         assert_eq!(req["aspect_ratio"], json!("16:9"));
         assert_eq!(req["megapixels"], json!(2.0));
 
-        // Explicit-tool node with Enhanced override continues to plan cleanly alongside cozy/auto.
+        // Explicit-tool node showing an Enhanced draft written from nothing known (no basis): it plans cleanly, and Original goes.
         let explicit = plan_target(
             &asking, &folder, &catalog, explicit_i, &selected, None, true,
         );
         assert!(explicit.blockers.is_empty(), "{explicit:?}");
         assert_eq!(explicit.tool, "minimax-h3/generate");
-        assert_eq!(explicit.enhanced_fields, ["summary"]);
+        assert!(explicit.enhanced_fields.is_empty());
+        assert!(explicit.warnings.iter().any(|w| w.contains("earlier Original")), "{:?}", explicit.warnings);
         assert!(explicit.package.is_some());
         assert!(!explicit.models.is_empty());
 

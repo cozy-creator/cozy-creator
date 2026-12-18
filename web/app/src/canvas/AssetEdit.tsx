@@ -969,7 +969,7 @@ export function InFrame({ name, view }: { name: string; view: NodeRecord }) {
   const firstOriginal = first && first.type !== "slot" ? said(values(first)) : ""
   const firstEffective =
     first && first.type !== "slot"
-      ? effectivePromptText(firstOriginal, enhancedRaw, modelKey)
+      ? effectivePromptText(firstOriginal, enhancedRaw, modelKey, view.asset?.basis)
       : values(first)
   if (!list) {
     return (

@@ -17,7 +17,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::{MAX_REWRITE_IMAGES, MAX_REWRITE_PROMPT_BYTES, RewriteHttpRequest, RewriteProject};
+use super::{MAX_REWRITE_PROMPT_BYTES, RewriteHttpRequest, RewriteProject};
 use crate::{
     api::{Api, Refusal},
     project::{
@@ -222,14 +222,19 @@ fn context(
     let fields = schema.map(|tool| tool.fields.as_slice());
     let written = asset.written.as_ref().unwrap_or(&asset.inputs);
     let (original, primary) = saved_field(written, fields, &asked.field)?;
-    let enhanced = asset.active_enhanced().filter(|_| primary);
+    let enhanced = asset.shown_enhanced().filter(|_| primary);
     let positive = enhanced.and_then(|e| e.prompt_non_empty());
+    // What a render sends now: the shown draft only while it was written from this Original and these references.
+    let in_force = inputs
+        .doc
+        .find(&asset.name)
+        .is_some_and(|i| inputs.doc.enhanced_in_force(i, &inputs.doc.stand(inputs.lock)).is_some());
     let negative = enhanced.and_then(|e| e.negative_non_empty());
     let manual = primary
         .then(|| written.get("negative_prompt").and_then(Value::as_str))
         .flatten();
     let use_enhanced = match asked.source {
-        Source::Active => positive.is_some(),
+        Source::Active => in_force && positive.is_some(),
         Source::Original => false,
         Source::Enhanced if positive.is_some() => true,
         Source::Enhanced => {
@@ -298,8 +303,8 @@ fn context(
         "original": { "prompt": original, "negative_prompt": manual },
         "enhanced": { "prompt": positive, "negative_prompt": negative },
         "effective": {
-            "prompt": positive.unwrap_or(original),
-            "negative_prompt": if supports_negative { negative.or(manual).filter(|s| !s.trim().is_empty()) } else { None }
+            "prompt": positive.filter(|_| in_force).unwrap_or(original),
+            "negative_prompt": if supports_negative { negative.filter(|_| in_force).or(manual).filter(|s| !s.trim().is_empty()) } else { None }
         },
         "model_key": (!private_model && !is_auto).then_some(prepared.model_key),
         "model_redacted": private_model,
@@ -311,10 +316,9 @@ fn context(
         "profile_label": prepared.profile.label,
         "edit_mode": prepared.profile.edit_mode,
         "request": prepared.request,
-        // Keep the field for existing clients. Project aliases belong to
-        // Original and are never required in a rewriter's response.
-        "preserve": [],
-        "image_digests": images, "image_limit": MAX_REWRITE_IMAGES,
+        // The reference labels a rewrite must keep, or it is refused.
+        "preserve": prepared.labels,
+        "image_digests": images, "image_limit": crate::vlm::picture_limit(crate::vlm::QWEN4_ASK),
         "messages": { "system": prepared.system, "user": prepared.user },
         "temperature": prepared.profile.temperature, "max_tokens": prepared.max_tokens,
     });
@@ -643,7 +647,8 @@ mod tests {
                             json!({
                                 "sdxl/image@studio/cel-shade-xl": {
                                     "prompt": "masterpiece, <hero>, red fox in snow",
-                                    "negative_prompt": "blurry, rain"
+                                    "negative_prompt": "blurry, rain",
+                                    "active": true
                                 }
                             }),
                         ),
@@ -678,7 +683,7 @@ mod tests {
             hub: hub.into(),
         };
 
-        // Explicit checkpoint override + active enhanced entry + cached ModelExpert.
+        // Explicit checkpoint override + shown enhanced entry + cached ModelExpert.
         let sdxl_schema = ::api::builtins::tool_of("sdxl/image").unwrap();
         let saved = context(
             &project,
@@ -686,7 +691,7 @@ mod tests {
             Some(&sdxl_schema),
             Asked {
                 field: "instructions".into(),
-                source: Source::Active,
+                source: Source::Enhanced,
             },
             "rev",
         )
@@ -703,7 +708,8 @@ mod tests {
             saved["enhanced"],
             json!({"prompt": "masterpiece, <hero>, red fox in snow", "negative_prompt": "blurry, rain"})
         );
-        assert_eq!(saved["effective"], saved["enhanced"]);
+        // Shown, but written from nothing known (no basis): a render sends the Original.
+        assert_eq!(saved["effective"], saved["original"]);
         assert_eq!(saved["profile"], "dialect-illustrious");
         assert_eq!(saved["lineage"], "sdxl:illustrious");
         assert_eq!(saved["guide"]["lineage"], "sdxl:illustrious");
@@ -845,7 +851,7 @@ mod tests {
             json!({"prompt": null, "negative_prompt": null})
         );
         assert_eq!(saved["effective"], saved["original"]);
-        assert_eq!(saved["preserve"], json!([]));
+        assert_eq!(saved["preserve"], json!(["image 1"]));
         assert_eq!(saved["request"]["mentions"][0]["key"], "hero");
         assert_eq!(
             saved["request"]["mentions"][0]["description"],

@@ -30,6 +30,18 @@ use tokio::sync::{broadcast, watch};
 
 use crate::{api::Api, store::RunJournal};
 
+/// Cozy's own VLM callable: chat, captions, routing and the Qwen-4 prompt enhancer.
+pub(crate) const QWEN4_ASK: &str = "qwen4/ask";
+
+/// How many pictures one ask of `target` (`qwen4/ask`, `qwen3.5/ask`) takes, as its built-in card declares (`images.max_length`).
+pub(crate) fn picture_limit(target: &str) -> Option<usize> {
+    let (package, function) = target.split_once('/')?;
+    let card = ::api::builtins::find(package)?.interface();
+    let ask = card.callables.into_iter().find(|callable| callable.name == function)?;
+    let images = ask.request.fields.into_iter().find(|field| field.name == "images")?;
+    images.constraints.max_length.and_then(|max| usize::try_from(max).ok())
+}
+
 /// Default TensorHub checkpoint used when routing through a ready GPU machine's `qwen4/ask` tool,
 /// derived from the built-in `qwen4` package manifest's `ask` model slot default.
 pub(crate) fn default_qwen4_checkpoint() -> &'static str {
@@ -176,7 +188,7 @@ impl VlmBackend {
             on,
             hub,
             agreed,
-            target: "qwen4/ask".to_owned(),
+            target: QWEN4_ASK.to_owned(),
             checkpoint: default_qwen4_checkpoint().to_owned(),
             loras: Vec::new(),
         })

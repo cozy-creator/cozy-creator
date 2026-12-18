@@ -809,6 +809,7 @@ impl Lock {
         self.assets.get(&self.row_of(name))
     }
 
+    #[cfg(test)]
     pub(crate) fn asset_existing_mut(&mut self, name: &str) -> Option<&mut Asset> {
         let key = self.row_of(name);
         self.assets.get_mut(&key)

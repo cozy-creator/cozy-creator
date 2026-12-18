@@ -798,6 +798,10 @@ pub struct Asset {
     /// Its memo key's inputs now; None while something it reads has no state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<String>,
+    /// What an Enhanced draft written now is written from: its Original prompt and what it references. A draft whose `basis` differs
+    /// is stale, and a render sends Original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<String>,
     /// Its state by output name (`video`, `image`, `latents`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<String, File>,
