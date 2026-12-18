@@ -7,7 +7,7 @@
 //! ends it. Unpinned runs are placed here: `any` on a rental of the account that fits,
 //! `new:<sku>` on one rented for the run (`rentals`).
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     convert::Infallible,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -116,6 +116,9 @@ pub(crate) struct Machines {
     /// Live `cozy machine end` output-wait status per machine name (stall notice / cross-client
     /// unsaved outputs, `cl-1374` §5). Cleared once the wait completes.
     pub(crate) end_wait_status: Mutex<HashMap<String, String>>,
+    /// Remote worker vault scopes whose lock RPC timed out or failed while a rental was unreachable;
+    /// retried automatically when the machine's status stream reconnects, cleared once confirmed or ended.
+    owed_scope_locks: Mutex<HashMap<String, BTreeSet<String>>>,
 }
 
 /// How long a rental may say nothing after an update restarted it before this computer calls it broken (cl-977). Its own
@@ -258,6 +261,7 @@ impl Machines {
             securefs: config.machine.securefs.clone(),
             minting_rental_keys: Mutex::default(),
             end_wait_status: Mutex::default(),
+            owed_scope_locks: Mutex::default(),
             calcifer,
         });
         me.calcifer.serve_with(&me);
@@ -893,6 +897,7 @@ impl Machines {
         let mut row = MachineRow {
             name: name.clone(),
             kind: MachineKind::Peer,
+            trust: crate::store::Trust::Peer,
             hub: String::new(),
             rental_id: None,
             endpoint: Some(Endpoint {
@@ -948,6 +953,7 @@ impl Machines {
         let row = MachineRow {
             name: "local".into(),
             kind: MachineKind::Local,
+            trust: crate::store::Trust::Own,
             hub: String::new(),
             rental_id: None,
             endpoint,
@@ -975,6 +981,7 @@ impl Machines {
         let row = MachineRow {
             name: "local".into(),
             kind: MachineKind::Local,
+            trust: crate::store::Trust::Own,
             hub: String::new(),
             rental_id: None,
             endpoint: Some(endpoint),
@@ -1390,59 +1397,108 @@ impl Machines {
         rows.into_iter().filter(|row| row.state != MachineState::Ended).map(|row| row.name).collect()
     }
 
-    /// Returns `(machine_name, worker_spki_id)` for every known live remote machine whose verified
-    /// TLS `SubjectPublicKeyInfo` digest has been observed in memory.
-    pub(crate) fn live_remote_spki_ids(&self) -> Vec<(String, [u8; 32])> {
+    /// Returns `(machine_name, tls_pin)` for every live remote machine owned by this account
+    /// (`Trust::Own`, excluding `local` and joined `Trust::Peer` machines).
+    pub(crate) fn live_own_remote_machines(&self) -> Vec<(String, [u8; 32])> {
         let Ok(rows) = self.store().live_machines() else {
             return Vec::new();
         };
         rows.into_iter()
-            .filter(|row| row.name != "local" && row.state != MachineState::Ended)
-            .filter_map(|row| {
-                let endpoint = row.endpoint?;
-                let spki_id = crate::machine_client::cached_pin_spki(endpoint.pin)?;
-                Some((row.name, spki_id))
-            })
+            .filter(|row| row.name != "local" && row.state != MachineState::Ended && !row.trust.is_peer())
+            .filter_map(|row| Some((row.name, row.endpoint?.pin)))
             .collect()
     }
 
-    /// Best-effort concurrent fan-out of `POST /v1/vault-scopes/{scope_id_W}/lock` across the
-    /// given `(machine_name, scope_id_W)` targets with a short bounded timeout so remote workers
+    /// Concurrent fan-out of `POST /v1/vault-scopes/{scope_id_W}/lock` across the given
+    /// `(machine_name, scope_id_W)` targets with a short bounded timeout so remote workers
     /// immediately flush `journal.czvb1`, drop the project's SQLite connection, and zeroize
     /// `K_proj_worker_W` from RAM without blocking local locking when a remote machine is offline.
+    /// Any live `Trust::Own` target that fails or times out is recorded in `owed_scope_locks` and
+    /// retried automatically when that machine reconnects.
     pub(crate) async fn lock_project_scopes(
         &self,
         targets: Vec<(String, String)>,
         timeout: Duration,
     ) {
-        let resolved: Vec<(String, Link, String)> = targets
-            .into_iter()
-            .filter_map(|(name, scope_id)| {
-                let link = self.calcifer.link(&name).ok().flatten()?;
-                Some((name, link, scope_id))
-            })
-            .collect();
+        let mut resolved: Vec<(String, Link, String)> = Vec::new();
+        for (name, scope_id) in targets {
+            let Ok(Some(row)) = self.store().machine(&name) else {
+                continue;
+            };
+            if row.state == MachineState::Ended || row.trust.is_peer() {
+                continue;
+            }
+            match self.calcifer.link(&name) {
+                Ok(Some(link)) => resolved.push((name, link, scope_id)),
+                _ => {
+                    lock(&self.owed_scope_locks)
+                        .entry(name)
+                        .or_default()
+                        .insert(scope_id);
+                }
+            }
+        }
         if resolved.is_empty() {
             return;
         }
         let futs = resolved.into_iter().map(|(name, link, scope)| async move {
-            match tokio::time::timeout(timeout, link.lock_vault_scope(&scope)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(LinkError::NotFound)) => {}
+            let outcome = match tokio::time::timeout(timeout, link.lock_vault_scope(&scope)).await {
+                Ok(Ok(())) | Ok(Err(LinkError::NotFound)) => Ok(()),
                 Ok(Err(LinkError::Refused { ref code, .. }))
                     if matches!(
                         code.as_str(),
                         "vault_scope_not_found" | "vault_not_sealed" | "route_not_found"
-                    ) => {}
+                    ) =>
+                {
+                    Ok(())
+                }
                 Ok(Err(error)) => {
-                    tracing::debug!(machine = %name, scope = %scope, "remote project vault lock skipped: {error}");
+                    tracing::debug!(machine = %name, scope = %scope, "remote project vault lock owed for retry: {error}");
+                    Err(())
                 }
                 Err(_) => {
-                    tracing::debug!(machine = %name, scope = %scope, "remote project vault lock timed out");
+                    tracing::debug!(machine = %name, scope = %scope, "remote project vault lock timed out; owed for retry");
+                    Err(())
+                }
+            };
+            (name, scope, outcome)
+        });
+        let results = futures_util::future::join_all(futs).await;
+        let mut owed = lock(&self.owed_scope_locks);
+        for (name, scope, outcome) in results {
+            match outcome {
+                Ok(()) => {
+                    if let Some(set) = owed.get_mut(&name) {
+                        set.remove(&scope);
+                        if set.is_empty() {
+                            owed.remove(&name);
+                        }
+                    }
+                }
+                Err(()) => {
+                    owed.entry(name).or_default().insert(scope);
                 }
             }
-        });
-        let _ = tokio::time::timeout(timeout, futures_util::future::join_all(futs)).await;
+        }
+    }
+
+    fn has_owed_scope_locks(&self, name: &str) -> bool {
+        lock(&self.owed_scope_locks)
+            .get(name)
+            .is_some_and(|scopes| !scopes.is_empty())
+    }
+
+    async fn flush_owed_scope_locks(self: Arc<Self>, name: String) {
+        let targets: Vec<(String, String)> = {
+            let owed = lock(&self.owed_scope_locks);
+            let Some(scopes) = owed.get(&name) else {
+                return;
+            };
+            scopes.iter().cloned().map(|scope| (name.clone(), scope)).collect()
+        };
+        if !targets.is_empty() {
+            self.lock_project_scopes(targets, Duration::from_secs(5)).await;
+        }
     }
 
     /// The machine whose kept lines `text` reads: as `named`, or by its name the one ended machine that had it when no live
@@ -1963,6 +2019,7 @@ impl Machines {
             warn!(machine = name, "recording its end: {e}");
         }
         self.cleanup_ended_rental_artifacts(name);
+        lock(&self.owed_scope_locks).remove(name);
         if let Some((_, _, task)) = lock(&self.watching).remove(name) {
             task.abort();
         }
@@ -2052,6 +2109,11 @@ impl Machines {
         let link = (self.calcifer.link(name).map_err(LinkError::Unreachable)?)
             .ok_or_else(|| LinkError::Unreachable("it has no address yet".into()))?;
         let mut frames = link.watch().await?;
+        if self.has_owed_scope_locks(name) {
+            let me = self.clone();
+            let machine_name = name.to_owned();
+            self.spawn(async move { me.flush_owed_scope_locks(machine_name).await });
+        }
         let mut busy = false;
         loop {
             let next = tokio::select! {
@@ -3987,6 +4049,7 @@ mod fitting_tests {
             .put_machine(&crate::store::MachineRow {
                 name: "pod-updating".into(),
                 kind: api::calcifer::MachineKind::Rental,
+                trust: crate::store::Trust::Own,
                 hub: "http://127.0.0.1:9".into(),
                 rental_id: Some("rental-updating-1".into()),
                 endpoint: None,

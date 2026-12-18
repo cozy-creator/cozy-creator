@@ -52,6 +52,17 @@ mod tests;
 const SYNC_PAYLOAD_VERSION: u32 = 2;
 const HELD_BATCH_LIMIT: usize = 10_000;
 const LOG_PAGE_LIMIT: u32 = 256;
+/// Fallback ceiling when an older envelope omits authenticated file lengths (4 GiB).
+const MAX_UNBOUNDED_BLOB_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Exact canonical `CZVB1` ciphertext byte length for a plaintext file of `plain_len` bytes.
+fn sealed_blob_len(plain_len: u64) -> u64 {
+    let chunk = project_vault::blob::BLOB_CHUNK_BYTES as u64;
+    let frames = if plain_len == 0 { 1 } else { plain_len.div_ceil(chunk) };
+    project_vault::blob::HEADER_BYTES
+        .saturating_add(plain_len)
+        .saturating_add(frames.saturating_mul(project_vault::blob::FRAME_OVERHEAD_BYTES))
+}
 
 /// Per-project async serialization gate so concurrent `POST /v1/projects/{id}/vault/sync`
 /// requests never race to emit duplicate envelopes or clobber `vault_sync:v1` cursors.
@@ -163,6 +174,9 @@ struct SyncEnvelopePayload {
     /// Media files present in the project (`bare_64_hex_sha256` -> bare extension).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     media_files: BTreeMap<String, String>,
+    /// Authenticated plaintext lengths for media files (`bare_64_hex_sha256` -> byte length).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    media_lengths: BTreeMap<String, u64>,
     /// Legacy v1 asset version metadata (v2 emits `None`; canonical assets live in Automerge `ROOT["assets"]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lock_assets: Option<BTreeMap<String, folder::Asset>>,
@@ -678,6 +692,7 @@ async fn sync_project_dir_with_gate(
         deltas_applied: pulled_deltas,
         am_chunks: pulled_am_chunks,
         media_files: pulled_media_files,
+        media_lengths: pulled_media_lengths,
         legacy_lock_assets: pulled_legacy_assets,
         lock_files: pulled_lock_files,
         project_code: pulled_project_code,
@@ -691,11 +706,12 @@ async fn sync_project_dir_with_gate(
     // 4. Download and stream-decrypt any missing or corrupt media blobs referenced by pulled envelopes.
     let mut downloaded_blobs = 0u64;
     let mut downloaded_bytes = 0u64;
+    let stage_dir = view_dir.join(folder::FILES);
     for (sha256, ext) in &pulled_media_files {
         if !valid_hex_64(sha256) || !valid_bare_ext(ext) {
             continue;
         }
-        let dest = view_dir.join(folder::FILES).join(format!("{sha256}.{ext}"));
+        let dest = stage_dir.join(format!("{sha256}.{ext}"));
         let already_valid = {
             let _read = admit_opt(gate_root).await?;
             folder::valid_cas_file(&dest)
@@ -703,6 +719,11 @@ async fn sync_project_dir_with_gate(
         if already_valid {
             continue;
         }
+        let expected_sealed_len = pulled_media_lengths
+            .get(sha256)
+            .copied()
+            .or_else(|| pulled_lock_files.get(sha256).filter(|f| f.length > 0).map(|f| f.length))
+            .map(sealed_blob_len);
         let blob_id = keys.opaque_blob_id(sha256);
         let bytes = download_and_decrypt_blob(
             gate_root,
@@ -711,7 +732,9 @@ async fn sync_project_dir_with_gate(
             &vault_id,
             &blob_id,
             sha256,
+            &stage_dir,
             Some(&dest),
+            expected_sealed_len,
             Arc::clone(&keys),
         )
         .await?;
@@ -752,12 +775,16 @@ async fn sync_project_dir_with_gate(
     }
 
     // 7. Scan local `files/`, dedupe against remote `POST /blobs/held`, and stream-upload missing blobs.
-    let local_media = {
+    let (local_media, local_media_lengths) = {
         let _read = admit_opt(gate_root).await?;
         let view_for_rescan = view_dir.to_path_buf();
-        tokio::task::spawn_blocking(move || scan_local_media(&view_for_rescan))
-            .await
-            .map_err(|_| Error::internal("vault_sync_join", "vault media scan stopped"))??
+        tokio::task::spawn_blocking(move || -> Result<_, Error> {
+            let media = scan_local_media(&view_for_rescan)?;
+            let lengths = scan_local_media_lengths(&view_for_rescan, &media);
+            Ok((media, lengths))
+        })
+        .await
+        .map_err(|_| Error::internal("vault_sync_join", "vault media scan stopped"))??
     };
     let local_blobs = local_media.len() as u64;
     if rotating
@@ -820,6 +847,7 @@ async fn sync_project_dir_with_gate(
         if rotating {
             // Authenticate the durable peer copy, including the plaintext CAS hash.
             // No unencrypted copy is written during this verification.
+            let expected_sealed_len = local_media_lengths.get(sha).copied().map(sealed_blob_len);
             download_and_decrypt_blob(
                 None,
                 client,
@@ -827,7 +855,9 @@ async fn sync_project_dir_with_gate(
                 &vault_id,
                 blob_id,
                 sha,
+                &stage_dir,
                 None,
+                expected_sealed_len,
                 Arc::clone(&keys),
             )
             .await?;
@@ -869,6 +899,7 @@ async fn sync_project_dir_with_gate(
             project_key: snapshot.project_key.clone(),
             automerge_b64: STANDARD.encode(&am_bytes),
             media_files: local_media.clone(),
+            media_lengths: local_media_lengths.clone(),
             lock_assets: None,
             lock_files: Some(snapshot.lock.files.clone()),
         };
@@ -1034,6 +1065,7 @@ struct PulledLog {
     deltas_applied: u64,
     am_chunks: Vec<Vec<u8>>,
     media_files: BTreeMap<String, String>,
+    media_lengths: BTreeMap<String, u64>,
     legacy_lock_assets: Vec<BTreeMap<String, folder::Asset>>,
     lock_files: BTreeMap<String, folder::File>,
     project_code: Option<String>,
@@ -1049,10 +1081,15 @@ async fn pull_log(
     cursor: &mut PeerSyncCursor,
 ) -> Result<PulledLog, Error> {
     let vault_id = keys.vault_id();
-    let mut after = cursor.last_synced_seq;
+    let initial_after = cursor.last_synced_seq;
+    let mut after = initial_after;
+    let mut pages: u64 = 0;
+    let mut max_pages: Option<u64> = None;
+    let mut seen_envelopes: HashSet<String> = HashSet::new();
     let mut deltas_applied = 0;
     let mut am_chunks = Vec::new();
     let mut media_files = BTreeMap::new();
+    let mut media_lengths = BTreeMap::new();
     let mut legacy_lock_assets = Vec::new();
     let mut lock_files = BTreeMap::new();
     let mut project_code = None;
@@ -1062,9 +1099,38 @@ async fn pull_log(
             .get_vault_log(&vault_id, after, LOG_PAGE_LIMIT)
             .await
             .map_err(|err| translate_peer_error(machine_name, err))?;
+        if batch.entries.len() > LOG_PAGE_LIMIT as usize {
+            return Err(Error::conflict(
+                "vault_log_page_too_large",
+                format!(
+                    "The peer returned {} log entries, exceeding the requested limit of {LOG_PAGE_LIMIT}.",
+                    batch.entries.len()
+                ),
+            ));
+        }
+        pages = pages.saturating_add(1);
+        let page_cap = *max_pages.get_or_insert_with(|| {
+            batch
+                .latest_seq
+                .saturating_sub(initial_after)
+                .div_ceil(u64::from(LOG_PAGE_LIMIT))
+                .saturating_add(1)
+        });
+        if pages > page_cap {
+            return Err(Error::conflict(
+                "vault_log_too_many_pages",
+                "The peer log exceeded the page bound advertised by its initial sequence.",
+            ));
+        }
         for entry in &batch.entries {
             check_sequence(after, entry, keys.generation())?;
             after = entry.seq;
+            if !seen_envelopes.insert(entry.envelope.envelope_id.clone()) {
+                return Err(Error::conflict(
+                    "vault_log_duplicate",
+                    "The peer repeated an envelope within one sync pull.",
+                ));
+            }
             if cursor.applied_envelopes.remove(&entry.envelope.envelope_id) {
                 continue;
             }
@@ -1103,6 +1169,9 @@ async fn pull_log(
             for (sha, ext) in payload.media_files {
                 media_files.insert(sha, ext);
             }
+            for (sha, len) in payload.media_lengths {
+                media_lengths.insert(sha, len);
+            }
             if payload.version == 1
                 && let Some(assets) = payload.lock_assets
                 && !assets.is_empty()
@@ -1140,6 +1209,7 @@ async fn pull_log(
         deltas_applied,
         am_chunks,
         media_files,
+        media_lengths,
         legacy_lock_assets,
         lock_files,
         project_code,
@@ -1168,6 +1238,7 @@ pub(crate) async fn materialize_cloned_view(
         deltas_applied,
         am_chunks,
         media_files,
+        media_lengths,
         legacy_lock_assets,
         lock_files,
         project_code,
@@ -1184,11 +1255,17 @@ pub(crate) async fn materialize_cloned_view(
     // Download and stream-decrypt every referenced media blob directly into `view_dir/files/`.
     let mut blobs_downloaded = 0u64;
     let mut bytes_downloaded = 0u64;
+    let stage_dir = view_dir.join(folder::FILES);
     for (sha256, ext) in &media_files {
         if !valid_hex_64(sha256) || !valid_bare_ext(ext) {
             continue;
         }
-        let dest = view_dir.join(folder::FILES).join(format!("{sha256}.{ext}"));
+        let dest = stage_dir.join(format!("{sha256}.{ext}"));
+        let expected_sealed_len = media_lengths
+            .get(sha256)
+            .copied()
+            .or_else(|| lock_files.get(sha256).filter(|f| f.length > 0).map(|f| f.length))
+            .map(sealed_blob_len);
         let blob_id = keys.opaque_blob_id(sha256);
         let plain_bytes = download_and_decrypt_blob(
             None,
@@ -1197,7 +1274,9 @@ pub(crate) async fn materialize_cloned_view(
             &vault_id,
             &blob_id,
             sha256,
+            &stage_dir,
             Some(&dest),
+            expected_sealed_len,
             Arc::clone(&keys),
         )
         .await?;
@@ -1306,7 +1385,10 @@ async fn upload_encrypted_blob(
         let src_path = plain_path.to_path_buf();
         let blob_id_owned = blob_id.to_owned();
         tokio::task::spawn_blocking(move || -> Result<(tempfile::NamedTempFile, u64), Error> {
-            let mut tmp = tempfile::NamedTempFile::new()
+            let parent = src_path
+                .parent()
+                .ok_or_else(|| Error::internal("vault_sync_io", "media file has no parent directory"))?;
+            let mut tmp = tempfile::NamedTempFile::new_in(parent)
                 .map_err(|e| Error::unavailable("vault_sync_io", e.to_string()))?;
             let src = folder::open_regular(&src_path)
                 .map_err(|e| Error::unavailable("vault_sync_io", e.to_string()))?;
@@ -1370,7 +1452,9 @@ async fn download_and_decrypt_blob(
     vault_id: &str,
     blob_id: &str,
     expected_sha256: &str,
+    stage_dir: &FsPath,
     dest_path: Option<&FsPath>,
+    expected_sealed_len: Option<u64>,
     keys: Arc<SyncKeys>,
 ) -> Result<u64, Error> {
     let mut stream = client
@@ -1378,19 +1462,42 @@ async fn download_and_decrypt_blob(
         .await
         .map_err(|err| translate_peer_error(machine_name, err))?;
 
-    let tmp_ct = tempfile::NamedTempFile::new()
+    fs::create_dir_all(stage_dir)
+        .map_err(|e| Error::unavailable("vault_sync_io", e.to_string()))?;
+    let tmp_ct = tempfile::NamedTempFile::new_in(stage_dir)
         .map_err(|e| Error::unavailable("vault_sync_io", e.to_string()))?;
     {
         let std_file = tmp_ct
             .reopen()
             .map_err(|e| Error::unavailable("vault_sync_io", e.to_string()))?;
         let mut async_file = tokio::fs::File::from_std(std_file);
+        let max_bytes = expected_sealed_len.unwrap_or(MAX_UNBOUNDED_BLOB_BYTES);
+        let mut received: u64 = 0;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|err| translate_peer_error(machine_name, err))?;
+            received = received.saturating_add(chunk.len() as u64);
+            if received > max_bytes {
+                return Err(Error::conflict(
+                    "vault_blob_size",
+                    format!(
+                        "The peer's ciphertext blob exceeded its expected {max_bytes}-byte bound."
+                    ),
+                ));
+            }
             async_file
                 .write_all(&chunk)
                 .await
                 .map_err(|e| Error::unavailable("vault_sync_io", e.to_string()))?;
+        }
+        if let Some(expected_len) = expected_sealed_len
+            && received != expected_len
+        {
+            return Err(Error::conflict(
+                "vault_blob_size",
+                format!(
+                    "The peer's ciphertext blob length ({received} bytes) did not match the authenticated length ({expected_len} bytes)."
+                ),
+            ));
         }
         async_file
             .flush()
@@ -1459,6 +1566,23 @@ async fn download_and_decrypt_blob(
     .map_err(|_| Error::internal("vault_sync_join", "vault blob decrypt task stopped"))??;
 
     Ok(plain_len)
+}
+
+/// Reads plaintext byte lengths of regular CAS files already validated by [`scan_local_media`].
+fn scan_local_media_lengths(
+    view_dir: &FsPath,
+    media: &BTreeMap<String, String>,
+) -> BTreeMap<String, u64> {
+    let files_dir = view_dir.join(folder::FILES);
+    let mut lengths = BTreeMap::new();
+    for (sha256, ext) in media {
+        if let Ok(meta) = fs::symlink_metadata(files_dir.join(format!("{sha256}.{ext}")))
+            && meta.is_file()
+        {
+            lengths.insert(sha256.clone(), meta.len());
+        }
+    }
+    lengths
 }
 
 /// Scans `view_dir/files/` for valid regular content-addressed media files `<64-hex-sha256>.<ext>`.

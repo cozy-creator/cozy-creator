@@ -316,6 +316,10 @@ struct Session {
     /// One-way `HKDF-SHA256` derived zero-knowledge sync subkeys (`SyncKeys`), re-hydrated from
     /// `<view>/.vault-calcifer/remote-scope.json` (`0o600`) across Calcifer restarts.
     sync_keys: Option<project_vault::sync::SyncKeys>,
+    /// Remote workers that actually unlocked/used this project's scope (`worker_tls_pin -> scope_id_W`),
+    /// persisted in `<view>/.vault-calcifer/remote-scope.json` so lock targets only those machines
+    /// (never leaking scope IDs to unrelated peers) and survives Calcifer restarts.
+    unlocked_remote_scopes: BTreeMap<[u8; 32], String>,
     keybag: Keybag,
     idle: u64,
     maximum: u64,
@@ -346,17 +350,24 @@ struct Session {
 #[derive(Clone, Debug)]
 pub(crate) struct ProjectWorkerScope {
     root: project_vault::wrap::WorkerProjectRoot,
+    /// Logical project root for recording which remote workers actually unlocked/used this scope.
+    project_root: Option<PathBuf>,
 }
 
 impl ProjectWorkerScope {
     /// Derives the one-way intermediate [`WorkerProjectRoot`] from an unlocked [`ProjectSecret`] in RAM.
     pub(crate) fn derive(secret: &ProjectSecret) -> Option<Self> {
         let root = project_vault::wrap::worker_project_root(secret).ok()?;
-        Some(Self { root })
+        Some(Self { root, project_root: None })
     }
 
     fn from_root(root: project_vault::wrap::WorkerProjectRoot) -> Self {
-        Self { root }
+        Self { root, project_root: None }
+    }
+
+    fn with_project_root(mut self, project_root: PathBuf) -> Self {
+        self.project_root = Some(project_root);
+        self
     }
 
     fn root_bytes(&self) -> &[u8; 32] {
@@ -393,6 +404,15 @@ struct RemoteScopeRecord {
     worker_root: Zeroizing<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sync: Option<RemoteSyncKeysRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unlocked_scopes: Vec<UnlockedRemoteScopeRecord>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnlockedRemoteScopeRecord {
+    pin: String,
+    scope_id: String,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -433,6 +453,16 @@ fn persist_remote_scope(
     worker_scope: &ProjectWorkerScope,
     sync_keys: Option<&project_vault::sync::SyncKeys>,
 ) -> Result<(), Error> {
+    persist_remote_scope_full(view, keybag, worker_scope, sync_keys, &BTreeMap::new())
+}
+
+fn persist_remote_scope_full(
+    view: &FsPath,
+    keybag: &Keybag,
+    worker_scope: &ProjectWorkerScope,
+    sync_keys: Option<&project_vault::sync::SyncKeys>,
+    unlocked_remote_scopes: &BTreeMap<[u8; 32], String>,
+) -> Result<(), Error> {
     let canonical_view = platform::durable::canonical(view).map_err(provider)?;
     let dir = canonical_view.join(REMOTE_SCOPE_DIR);
     match fs::symlink_metadata(&dir) {
@@ -466,6 +496,13 @@ fn persist_remote_scope(
             k_id: Zeroizing::new(hex::encode(k_id)),
         }
     });
+    let unlocked_scopes = unlocked_remote_scopes
+        .iter()
+        .map(|(pin, scope_id)| UnlockedRemoteScopeRecord {
+            pin: hex::encode(pin),
+            scope_id: scope_id.clone(),
+        })
+        .collect();
     let record = RemoteScopeRecord {
         version: REMOTE_SCOPE_VERSION,
         project_id: info.project_id,
@@ -473,6 +510,7 @@ fn persist_remote_scope(
         generation: info.generation,
         worker_root: Zeroizing::new(hex::encode(worker_scope.root_bytes())),
         sync,
+        unlocked_scopes,
     };
     let path = dir.join(REMOTE_SCOPE_FILE);
     if let Ok(meta) = fs::symlink_metadata(&path)
@@ -491,10 +529,22 @@ fn persist_remote_scope(
 
 /// Reads and validates `<view>/.vault-calcifer/remote-scope.json` on Calcifer restart adoption.
 /// Returns `None` if absent (e.g., an older mount) or invalid (fail-closed; never blocks adoption).
+#[cfg_attr(not(test), allow(dead_code))]
 fn load_remote_scope(
     view: &FsPath,
     keybag: &Keybag,
 ) -> Option<(ProjectWorkerScope, Option<project_vault::sync::SyncKeys>)> {
+    load_remote_scope_full(view, keybag).map(|(scope, sync, _)| (scope, sync))
+}
+
+fn load_remote_scope_full(
+    view: &FsPath,
+    keybag: &Keybag,
+) -> Option<(
+    ProjectWorkerScope,
+    Option<project_vault::sync::SyncKeys>,
+    BTreeMap<[u8; 32], String>,
+)> {
     let canonical_view = platform::durable::canonical(view).ok()?;
     let dir = canonical_view.join(REMOTE_SCOPE_DIR);
     let dir_meta = match fs::symlink_metadata(&dir) {
@@ -594,7 +644,15 @@ fn load_remote_scope(
         }
         None => None,
     };
-    Some((worker_scope, sync_keys))
+    let mut unlocked = BTreeMap::new();
+    for entry in record.unlocked_scopes {
+        if let Some(pin) = decode_hex_32(&entry.pin)
+            && entry.scope_id.starts_with("project:")
+        {
+            unlocked.insert(*pin, entry.scope_id);
+        }
+    }
+    Some((worker_scope, sync_keys, unlocked))
 }
 
 /// Best-effort deletion of `<view>/.vault-calcifer/remote-scope.json` before unmounting on lock.
@@ -621,33 +679,52 @@ pub(crate) fn worker_scope_for_project(project_root: &FsPath) -> Option<ProjectW
     let session = held(&root)?;
     let session = session.lock().expect("vault session");
     if let Some(scope) = session.worker_scope.as_ref() {
-        return Some(scope.clone());
+        return Some(scope.clone().with_project_root(root));
     }
     let secret = session.secret.as_ref()?;
-    ProjectWorkerScope::derive(secret)
+    ProjectWorkerScope::derive(secret).map(|scope| scope.with_project_root(root))
 }
 
-/// Computes `(machine_name, scope_id_W)` pairs for every live remote machine whose verified TLS
-/// SPKI identity is cached in RAM, right before session keys are dropped on lock.
-/// Works on both freshly unlocked sessions and adopted sessions re-hydrated from `remote-scope.json`.
-fn worker_scope_targets_for_session(api: &Arc<Api>, session: &Session) -> Vec<(String, String)> {
-    let scope = match session.worker_scope.as_ref() {
-        Some(scope) => scope.clone(),
-        None => {
-            let Some(secret) = session.secret.as_ref() else {
-                return Vec::new();
-            };
-            let Some(scope) = ProjectWorkerScope::derive(secret) else {
-                return Vec::new();
-            };
-            scope
-        }
+/// Records that the remote worker identified by TLS pin `pin` unlocked or served requests under
+/// `scope_id` for `scope`'s project, persisting the record into `<view>/.vault-calcifer/remote-scope.json`
+/// so lock targets only machines that actually held the scope (including across Calcifer restarts).
+pub(crate) fn note_remote_scope_used(scope: &ProjectWorkerScope, pin: [u8; 32], scope_id: &str) {
+    let Some(root) = scope.project_root.as_ref() else {
+        return;
     };
+    let Some(session) = held(root) else {
+        return;
+    };
+    let mut session = session.lock().expect("vault session");
+    if session.unlocked_remote_scopes.get(&pin).is_some_and(|existing| existing == scope_id) {
+        return;
+    }
+    session.unlocked_remote_scopes.insert(pin, scope_id.to_owned());
+    if let Some(ref worker_scope) = session.worker_scope
+        && let Ok(canonical_view) = platform::durable::canonical(session.mount.view())
+    {
+        let _ = persist_remote_scope_full(
+            &canonical_view,
+            &session.keybag,
+            worker_scope,
+            session.sync_keys.as_ref(),
+            &session.unlocked_remote_scopes,
+        );
+    }
+}
+
+/// Computes `(machine_name, scope_id_W)` pairs ONLY for live own remote machines (`Trust::Own`)
+/// that actually unlocked/used this project's scope, right before session keys are dropped on lock.
+/// Never sends scope IDs to unrelated peers or machines that never touched the project.
+fn worker_scope_targets_for_session(api: &Arc<Api>, session: &Session) -> Vec<(String, String)> {
+    if session.unlocked_remote_scopes.is_empty() {
+        return Vec::new();
+    }
     api.machines
-        .live_remote_spki_ids()
+        .live_own_remote_machines()
         .into_iter()
-        .filter_map(|(name, spki_id)| {
-            let scope_id = scope.scope_id_for_worker(&spki_id)?;
+        .filter_map(|(name, pin)| {
+            let scope_id = session.unlocked_remote_scopes.get(&pin)?.clone();
             Some((name, scope_id))
         })
         .collect()
@@ -1840,6 +1917,7 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
         secret: Some(secret),
         worker_scope,
         sync_keys,
+        unlocked_remote_scopes: BTreeMap::new(),
         keybag,
         idle,
         maximum,
@@ -2069,9 +2147,9 @@ pub(crate) fn adopt_live(api: &Arc<Api>) {
                 live_nonces.insert(record.mount_nonce.clone());
                 continue;
             };
-            let (worker_scope, sync_keys) = match load_remote_scope(&canonical_view, &keybag) {
-                Some((scope, sync)) => (Some(scope), sync),
-                None => (None, None),
+            let (worker_scope, sync_keys, unlocked_remote_scopes) = match load_remote_scope_full(&canonical_view, &keybag) {
+                Some((scope, sync, unlocked)) => (Some(scope), sync, unlocked),
+                None => (None, None, BTreeMap::new()),
             };
             let effective_active_ms = if record.idle_timeout_s > 0
                 && let Some(idle_dl) = sup_status.idle_deadline_ms
@@ -2129,6 +2207,7 @@ pub(crate) fn adopt_live(api: &Arc<Api>) {
                 secret: None,
                 worker_scope,
                 sync_keys,
+                unlocked_remote_scopes,
                 keybag,
                 idle: record.idle_timeout_s,
                 maximum: record.max_duration_s,
@@ -2614,6 +2693,7 @@ fn end_if_gone(api: &Arc<Api>, root: &FsPath) -> bool {
         session.secret.take();
         session.worker_scope.take();
         session.sync_keys.take();
+        session.unlocked_remote_scopes.clear();
         (session.keybag.project_id().to_owned(), targets)
     };
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
@@ -3307,7 +3387,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
                     let sync_keys = project_vault::sync::SyncKeys::derive(&secret).ok();
                     if let Some(ref scope) = worker_scope {
                         let canonical_view = platform::durable::canonical(session.mount.view()).map_err(provider)?;
-                        persist_remote_scope(&canonical_view, &keybag, scope, sync_keys.as_ref())?;
+                        persist_remote_scope_full(&canonical_view, &keybag, scope, sync_keys.as_ref(), &session.unlocked_remote_scopes)?;
                     }
                     session.secret = Some(secret);
                     session.worker_scope = worker_scope;

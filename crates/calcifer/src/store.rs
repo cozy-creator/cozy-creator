@@ -499,10 +499,33 @@ pub struct Endpoint {
     pub pin: [u8; 32],
 }
 
+/// Ownership trust boundary of a machine row, set at join/order/local creation time:
+/// - `Own`: this computer (`local`) or a rental ordered by this account.
+/// - `Peer`: someone else's computer joined via `cozy machine join`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trust {
+    Own,
+    Peer,
+}
+
+impl Trust {
+    pub const fn for_kind(kind: MachineKind) -> Self {
+        match kind {
+            MachineKind::Local | MachineKind::Rental => Self::Own,
+            MachineKind::Peer => Self::Peer,
+        }
+    }
+
+    pub const fn is_peer(self) -> bool {
+        matches!(self, Self::Peer)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MachineRow {
     pub name: String,
     pub kind: MachineKind,
+    pub trust: Trust,
     pub hub: String,
     pub rental_id: Option<String>,
     pub endpoint: Option<Endpoint>,
@@ -3090,14 +3113,16 @@ fn machine_row(r: &Row) -> rusqlite::Result<Result<MachineRow>> {
         (None, None, None) => None,
         _ => return Ok(Err(StoreError::Corrupt("a machine endpoint".into()))),
     };
+    let kind = match kind.as_str() {
+        "local" => MachineKind::Local,
+        "rental" => MachineKind::Rental,
+        "peer" => MachineKind::Peer,
+        _ => MachineKind::Peer,
+    };
     Ok(Ok(MachineRow {
         name: r.get(0)?,
-        kind: match kind.as_str() {
-            "local" => MachineKind::Local,
-            "rental" => MachineKind::Rental,
-            "peer" => MachineKind::Peer,
-            _ => MachineKind::Peer,
-        },
+        kind,
+        trust: Trust::for_kind(kind),
         hub: r.get(2)?,
         rental_id: r.get(3)?,
         endpoint,

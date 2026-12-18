@@ -72,9 +72,11 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
     fn close_private(&self) -> BoxFuture<'_, Result<(), MachineError>>;
 
     /// Submits a batch of runs (plus inline carried objects), optionally opening the event stream
-    /// for `batch.follow` in the same call.
+    /// for `batch.follow` in the same call. Requires a [`crate::placement::Placed`] proof minted by
+    /// `placement` so no dispatch path can skip the encrypted-project peer trust rule.
     fn submit_batch<'a>(
         &'a self,
+        placed: &'a crate::placement::Placed,
         batch: &'a v1::RunBatch,
     ) -> BoxFuture<'a, Result<(Vec<Result<v1::RunState, MachineError>>, Option<MachineStream<v1::RunEvent>>), MachineError>>;
 
@@ -368,6 +370,7 @@ impl ComputeMachine for RemoteMachine {
 
     fn submit_batch<'a>(
         &'a self,
+        _placed: &'a crate::placement::Placed,
         batch: &'a v1::RunBatch,
     ) -> BoxFuture<'a, Result<(Vec<Result<v1::RunState, MachineError>>, Option<MachineStream<v1::RunEvent>>), MachineError>> {
         Box::pin(async move {
@@ -782,6 +785,7 @@ impl ComputeMachine for InProcessMachine {
 
     fn submit_batch<'a>(
         &'a self,
+        _placed: &'a crate::placement::Placed,
         batch: &'a v1::RunBatch,
     ) -> BoxFuture<'a, Result<(Vec<Result<v1::RunState, MachineError>>, Option<MachineStream<v1::RunEvent>>), MachineError>> {
         let batch = batch.clone();
@@ -1131,6 +1135,7 @@ mod tests {
 
         fn submit_batch<'a>(
             &'a self,
+            _placed: &'a crate::placement::Placed,
             batch: &'a v1::RunBatch,
         ) -> BoxFuture<'a, Result<(Vec<Result<v1::RunState, MachineError>>, Option<MachineStream<v1::RunEvent>>), MachineError>> {
             let states = batch

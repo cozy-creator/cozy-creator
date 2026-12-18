@@ -30,9 +30,14 @@ use crate::{
     store::{RunJournal, RunRow},
 };
 
-/// A capability's life: AuthKit's most. The Hub ends it sooner at each redemption, once its rental
-/// has ended.
+/// A capability's life for this account's own machines (local or rental): AuthKit's most.
+/// The Hub ends it sooner at each redemption once its rental has ended.
 const LIFETIME_S: u64 = 24 * 60 * 60;
+
+/// Maximum capability life for a joined peer (`Trust::Peer`): tightly bounded to <= 1 h,
+/// carrying exact checkpoint reads only (never `tensorhub_write` or model-wide
+/// `tensorhub_model_read`) and tagged with the peer's pinned TLS fingerprint (`peer` claim).
+const PEER_LIFETIME_S: u64 = 60 * 60;
 
 /// How long a model release the Hub said is public is taken as public without asking again (cl-1172): every send asked the Hub,
 /// a round trip to it before each run. An owner who makes it private since is heard at the next ask.
@@ -261,6 +266,13 @@ impl Needs {
     }
 }
 
+/// Trust classification of a machine when minting a Hub capability.
+/// Unknown machines fail closed as `Peer(None)` so they never receive own-machine grants.
+enum CapabilityTarget {
+    Own,
+    Peer(Option<String>),
+}
+
 impl Machines {
     /// The Hub access and provider tokens the send of `run` as `spec` carries.
     pub(crate) async fn access(&self, run: &RunRow, spec: &v1::RunSpec) -> Result<Access, Denied> {
@@ -323,25 +335,7 @@ impl Machines {
         let facts = self.hubs.facts(&origin).await.map_err(denied)?;
         let mut needs = self.needs(&origin, machine, None);
         specs.iter().for_each(|spec| needs.add(spec));
-        needs.models.retain(|model| facts.reads_privately(model));
-        let client = self.hubs.client(&origin).map_err(|e| e.into_message())?;
-        needs.private_releases(&client, &origin).await.map_err(denied)?;
-        let capability = match needs.is_empty() {
-            true => String::new(),
-            false => {
-                let key = self.workload_key(machine).await.map_err(denied)?;
-                let Credential::User(session) = client.credential() else { unreachable!("a signed-in client speaks as its user") };
-                let now = now_s();
-                let mut claims = json!({
-                    "sub": facts.user, "aud": facts.resource, "cnf": {"jkt": key},
-                    "authorization_details": needs.details(), "iat": now, "exp": now + LIFETIME_S,
-                });
-                if let Some(rental) = self.rental_at(&origin, machine) {
-                    claims["rental"] = rental.into();
-                }
-                session.key().capability(&claims)
-            }
-        };
+        let capability = self.sign_capability(&origin, &facts, machine, needs).await.map_err(denied)?;
         Ok(Some(v1::HubAccess { origin: facts.reads, ca_der: facts.ca_der, capability }))
     }
 
@@ -358,7 +352,32 @@ impl Machines {
     ) -> Result<String, Denied> {
         let mut needs = self.needs(origin, machine, Some(run));
         needs.add(spec);
-        needs.models.retain(|model| facts.reads_privately(model));
+        self.sign_capability(origin, facts, machine, needs).await
+    }
+
+    /// Signs a Hub capability for `machine` covering `needs`, enforcing peer trust bounds:
+    /// - `Trust::Peer` machines NEVER receive `tensorhub_write` or model-wide
+    ///   `tensorhub_model_read`; they receive only exact checkpoint reads (`tensorhub_read` and
+    ///   frozen `tensorhub_release_read` lane checkpoints), bounded to `PEER_LIFETIME_S` (<= 1 h),
+    ///   and tagged with `"peer": <sha256:fingerprint>`.
+    /// - `Trust::Own` machines retain own-machine lifetime and rental binding.
+    async fn sign_capability(
+        &self,
+        origin: &Origin,
+        facts: &Facts,
+        machine: &str,
+        mut needs: Needs,
+    ) -> Result<String, Denied> {
+        let target = self.capability_target(machine);
+        match &target {
+            CapabilityTarget::Own => {
+                needs.models.retain(|model| facts.reads_privately(model));
+            }
+            CapabilityTarget::Peer(_) => {
+                needs.writes.clear();
+                needs.models.clear();
+            }
+        }
         let client = self.hubs.client(origin).map_err(refused)?;
         needs.private_releases(&client, origin).await?;
         if needs.is_empty() {
@@ -369,14 +388,40 @@ impl Machines {
             unreachable!("a signed-in client speaks as its user")
         };
         let now = now_s();
+        let lifetime = match &target {
+            CapabilityTarget::Own => LIFETIME_S,
+            CapabilityTarget::Peer(_) => PEER_LIFETIME_S,
+        };
         let mut claims = json!({
             "sub": facts.user, "aud": facts.resource, "cnf": {"jkt": key},
-            "authorization_details": needs.details(), "iat": now, "exp": now + LIFETIME_S,
+            "authorization_details": needs.details(), "iat": now, "exp": now + lifetime,
         });
-        if let Some(rental) = self.rental_at(origin, machine) {
-            claims["rental"] = rental.into();
+        match target {
+            CapabilityTarget::Own => {
+                if let Some(rental) = self.rental_at(origin, machine) {
+                    claims["rental"] = rental.into();
+                }
+            }
+            CapabilityTarget::Peer(Some(peer)) => {
+                claims["peer"] = peer.into();
+            }
+            CapabilityTarget::Peer(None) => {}
         }
         Ok(session.key().capability(&claims))
+    }
+
+    /// Classifies `machine` as `Own` or `Peer` (with its pinned TLS leaf fingerprint).
+    /// Fails closed as `Peer(None)` if the machine row is missing or unreadable.
+    fn capability_target(&self, machine: &str) -> CapabilityTarget {
+        match self.store().machine(machine).ok().flatten() {
+            Some(row) if !row.trust.is_peer() => CapabilityTarget::Own,
+            Some(row) => CapabilityTarget::Peer(
+                row.endpoint
+                    .as_ref()
+                    .map(|endpoint| api::ids::Digest::from_bytes(endpoint.pin).to_string()),
+            ),
+            None => CapabilityTarget::Peer(None),
+        }
     }
 
     /// `machine`'s workload key, as its status last said it, else as it says it now.

@@ -110,6 +110,7 @@ fn cancel_unsent_settles_canceled_sent_run_and_ignores_uncanceled() {
         .put_machine(&MachineRow {
             name: "pod-1".into(),
             kind: MachineKind::Rental,
+            trust: Trust::Own,
             hub: String::new(),
             rental_id: None,
             endpoint: None,
@@ -194,6 +195,7 @@ fn request_cancel_emits_lifecycle_events_and_machine_stop_eligibility() {
         .put_machine(&MachineRow {
             name: "pod-2".into(),
             kind: MachineKind::Rental,
+            trust: Trust::Own,
             hub: String::new(),
             rental_id: None,
             endpoint: None,
@@ -248,6 +250,7 @@ fn peer_addresses_and_tier_persist_cleanly() {
     let peer = MachineRow {
         name: "desktop-5090".into(),
         kind: MachineKind::Peer,
+        trust: Trust::Peer,
         hub: String::new(),
         rental_id: None,
         endpoint: Some(Endpoint {

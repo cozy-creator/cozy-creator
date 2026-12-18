@@ -746,6 +746,7 @@ mod tests {
             .put_machine(&crate::store::MachineRow {
                 name: name.to_owned(),
                 kind: MachineKind::Rental,
+                trust: crate::store::Trust::Own,
                 hub: machines.hubs.default_origin(),
                 rental_id: Some(rental_id.to_owned()),
                 endpoint: None,
