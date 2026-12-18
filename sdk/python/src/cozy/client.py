@@ -385,7 +385,7 @@ def _is_lock_held_windows(lock_path: Path) -> bool | None:
             ok = kernel32.LockFileEx(handle, 0x1, 0, 1, 0, ctypes.byref(overlapped))
             if not ok:
                 # ERROR_LOCK_VIOLATION (33) -> exclusive lock is held by Calcifer.
-                return True if ctypes.get_last_error() == 33 else None
+                return True if ctypes.get_last_error() == 33 else None  # type: ignore[attr-defined]
             kernel32.UnlockFileEx(handle, 0, 1, 0, ctypes.byref(overlapped))
             return False
     except FileNotFoundError:
