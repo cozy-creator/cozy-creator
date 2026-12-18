@@ -22,6 +22,7 @@ on:
     branches: ['rc/*']
     paths:
       - 'crates/strassen-kernels/csrc/**'
+      - 'crates/strassen-kernels/src/abi.rs'
       - 'crates/strassen-kernels/scripts/build_sidecar.sh'
       - 'crates/strassen-kernels/linux-sm.txt'
       - 'crates/varena/**'
@@ -45,9 +46,11 @@ on:
         type: string
         default: ''
 
-# Split job-level concurrency (xs-259): superseded plan/build jobs cancel immediately, per-SM
-# sidecar shards use per-SM groups so they never cancel each other, and `publish` stays strictly
-# serialized (`cancel-in-progress: false`) to protect atomic manifest + Sigstore swaps.
+# Split job-level concurrency (xs-259, cl-1433): superseded plan/build jobs cancel immediately,
+# per-SM sidecar shards use per-SM groups so they never cancel each other, and `publish-sidecars` /
+# `publish-llama` run independently (so 8-min CUDA sidecars publish immediately without waiting on
+# the 40-min `build-llama` job) while sharing one strictly serialized publish concurrency group
+# (`cancel-in-progress: false`) to protect atomic manifest + Sigstore swaps.
 
 permissions:
   contents: read
@@ -70,7 +73,9 @@ jobs:
     outputs:
       llama_action: ${{ steps.plan.outputs.llama_action }}
       sidecars_action: ${{ steps.plan.outputs.sidecars_action }}
-      needs_publish: ${{ steps.plan.outputs.needs_publish }}
+      needs_publish_sidecars: ${{ steps.plan.outputs.needs_publish_sidecars }}
+      needs_publish_llama: ${{ steps.plan.outputs.needs_publish_llama }}
+      sidecar_abi_version: ${{ steps.plan.outputs.sidecar_abi_version }}
       sm_arches: ${{ steps.plan.outputs.sm_arches }}
       sm_arches_slug: ${{ steps.plan.outputs.sm_arches_slug }}
       llama_cuda_arches: ${{ steps.plan.outputs.llama_cuda_arches }}
@@ -95,6 +100,17 @@ jobs:
             rc/*) ;;
             *) echo "::error::$BRANCH is not an rc/* branch"; exit 1 ;;
           esac
+
+          sidecar_abi_version="$(sed -nE 's/^[[:space:]]*pub[[:space:]]+const[[:space:]]+SIDECAR_ABI_VERSION:[[:space:]]*u32[[:space:]]*=[[:space:]]*([0-9]+);.*$/\1/p' crates/strassen-kernels/src/abi.rs | head -1)"
+          if [ -z "$sidecar_abi_version" ]; then
+            echo "::error::failed to extract SIDECAR_ABI_VERSION from crates/strassen-kernels/src/abi.rs"
+            exit 1
+          fi
+          header_abi_version="$(sed -nE 's/^[[:space:]]*#define[[:space:]]+SIDECAR_ABI_VERSION[[:space:]]+([0-9]+)u?.*$/\1/p' crates/strassen-kernels/csrc/include/export.h | head -1)"
+          if [ "$header_abi_version" != "$sidecar_abi_version" ]; then
+            echo "::error::SIDECAR_ABI_VERSION mismatch: abi.rs=${sidecar_abi_version} vs export.h=${header_abi_version}"
+            exit 1
+          fi
 
           sidecar_arches="$(tr -d '[:space:]' < crates/strassen-kernels/linux-sm.txt)"
           for sm in ${sidecar_arches//,/ }; do
@@ -263,10 +279,14 @@ jobs:
             fi
 
             # Reuse from prior strassen-rc-dev manifest only if EVERY target SM exists, its asset
-            # is still present on the release, and neither csrc/scripts/linux-sm.txt nor pinned
-            # external kernel refs changed since the oldest sidecar commit.
+            # is still present on the release, its recorded sidecar_abi_version (if present)
+            # matches HEAD, and neither csrc/abi.rs/scripts/linux-sm.txt nor pinned external
+            # kernel refs changed since the oldest sidecar commit.
             local all_present="true"
             local reuse_ok="true"
+            if [ -n "$prev_sidecar_abi" ] && [ "$prev_sidecar_abi" != "$sidecar_abi_version" ]; then
+              reuse_ok="false"
+            fi
             local sm from old_pins
             for sm in ${sidecar_arches//,/ }; do
               from="$(prev_commit "libstrassen_kernels_sm${sm}.so")"
@@ -276,6 +296,7 @@ jobs:
               fi
               if ! git diff --quiet "$from" HEAD -- \
                 crates/strassen-kernels/csrc/ \
+                crates/strassen-kernels/src/abi.rs \
                 crates/strassen-kernels/scripts/build_sidecar.sh \
                 crates/strassen-kernels/linux-sm.txt; then
                 reuse_ok="false"
@@ -293,7 +314,7 @@ jobs:
             fi
 
             # Otherwise seed directly from latest immutable strassen-v* release if all per-SM
-            # sidecars are present and neither csrc/scripts/linux-sm.txt nor pinned kernel refs drifted.
+            # sidecars are present and neither csrc/abi.rs/scripts/linux-sm.txt nor pinned kernel refs drifted.
             if [ -n "$latest_v_tag" ] && git rev-parse -q --verify "$latest_v_tag^{commit}" >/dev/null 2>&1; then
               local seed_assets seed_ok="true"
               seed_assets=$(gh release view "$latest_v_tag" -R "$REPO" --json assets --jq '.assets[].name' 2>/dev/null || true)
@@ -314,6 +335,7 @@ jobs:
                 if [ "$old_pins" = "$head_pins" ] && \
                    git diff --quiet "$latest_v_tag" HEAD -- \
                      crates/strassen-kernels/csrc/ \
+                     crates/strassen-kernels/src/abi.rs \
                      crates/strassen-kernels/scripts/build_sidecar.sh \
                      crates/strassen-kernels/linux-sm.txt; then
                   echo "seed-release:$latest_v_tag"
@@ -325,19 +347,38 @@ jobs:
             echo "build"
           }
 
+          prev_sidecar_abi=""
+          if [ -n "$prev_manifest" ]; then
+            prev_sidecar_abi="$(python3 -c '
+          import json, sys
+          try:
+              v = json.loads(sys.argv[1]).get("sidecar_abi_version")
+              if isinstance(v, int) and not isinstance(v, bool):
+                  print(v)
+          except Exception:
+              pass
+          ' "$prev_manifest")"
+          fi
+
           llama_action=$(decide "cozy-llama" "cozy-llm" "true")
           sidecars_action=$(decide_sidecars)
           kernel_pins_hash=$(extract_kernel_pins < .github/workflows/strassen-rc-dev.yaml | sha256sum | cut -c1-16)
 
-          needs_publish="false"
-          if [ "$llama_action" != "reuse-rc-dev" ] || [ "$sidecars_action" != "reuse-rc-dev" ]; then
-            needs_publish="true"
+          needs_publish_sidecars="false"
+          if [ "$sidecars_action" != "reuse-rc-dev" ] || [ "$prev_sidecar_abi" != "$sidecar_abi_version" ]; then
+            needs_publish_sidecars="true"
+          fi
+          needs_publish_llama="false"
+          if [ "$llama_action" != "reuse-rc-dev" ]; then
+            needs_publish_llama="true"
           fi
 
           {
             echo "llama_action=$llama_action"
             echo "sidecars_action=$sidecars_action"
-            echo "needs_publish=$needs_publish"
+            echo "needs_publish_sidecars=$needs_publish_sidecars"
+            echo "needs_publish_llama=$needs_publish_llama"
+            echo "sidecar_abi_version=$sidecar_abi_version"
             echo "sm_arches=$arches"
             echo "sm_arches_slug=$sm_arches_slug"
             echo "llama_cuda_arches=$llama_cuda_arches"
@@ -348,12 +389,12 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
           {
-            echo "### strassen-rc-dev plan (\`$BRANCH\` @ \`${SHA:0:8}\`)"
+            echo "### strassen-rc-dev plan (\`$BRANCH\` @ \`${SHA:0:8}\`, sidecar ABI \`v${sidecar_abi_version}\`)"
             echo ""
-            echo "| Binary | Action |"
-            echo "|---|---|"
-            echo "| \`cozy-llama\` | \`$llama_action\` |"
-            echo "| \`libstrassen_kernels_sm*.so\` (\`$sidecar_arches\`) | \`$sidecars_action\` |"
+            echo "| Binary | Action | Publish |"
+            echo "|---|---|---|"
+            echo "| \`cozy-llama\` | \`$llama_action\` | \`$needs_publish_llama\` |"
+            echo "| \`libstrassen_kernels_sm*.so\` (\`$sidecar_arches\`) | \`$sidecars_action\` | \`$needs_publish_sidecars\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   build-llama:
@@ -653,10 +694,14 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  publish:
-    name: publish (strassen-rc-dev)
-    needs: [plan, build-llama, build-sidecars]
-    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.needs_publish == 'true' && (needs.build-llama.result == 'success' || needs.build-llama.result == 'skipped') && (needs.build-sidecars.result == 'success' || needs.build-sidecars.result == 'skipped') }}
+  publish-sidecars:
+    name: publish-sidecars (strassen-rc-dev)
+    # Decoupled from `build-llama` (cl-1433): publish all per-SM CUDA sidecars + `sidecar_abi_version`
+    # immediately once the ~8-min `build-sidecars` matrix finishes without waiting on the 40-min
+    # `build-llama` job. Shares the serialized `strassen-rc-dev-publish` concurrency group with
+    # `publish-llama` so atomic manifest + Sigstore swaps never race and preserve existing entries.
+    needs: [plan, build-sidecars]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.needs_publish_sidecars == 'true' && (needs.build-sidecars.result == 'success' || needs.build-sidecars.result == 'skipped') }}
     concurrency:
       group: strassen-rc-dev-publish
       cancel-in-progress: false
@@ -669,12 +714,6 @@ jobs:
       actions: read
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        if: ${{ needs.build-llama.result == 'success' }}
-        with:
-          name: strassen-rc-dev-llama-${{ github.sha }}
-          path: built
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: ${{ needs.build-sidecars.result == 'success' }}
         with:
           pattern: strassen-rc-dev-sidecar-sm*-${{ github.sha }}
@@ -682,11 +721,11 @@ jobs:
           merge-multiple: true
 
       - id: prepare
-        name: Assemble binaries and emit strassen-rc-dev-manifest.json
+        name: Assemble per-SM CUDA sidecars and merge strassen-rc-dev-manifest.json
         env:
-          LLAMA_ACTION: ${{ needs.plan.outputs.llama_action }}
           SIDECARS_ACTION: ${{ needs.plan.outputs.sidecars_action }}
           SIDECAR_SM_ARCHES: ${{ needs.plan.outputs.sidecar_sm_arches }}
+          SIDECAR_ABI_VERSION: ${{ needs.plan.outputs.sidecar_abi_version }}
         run: |
           set -euo pipefail
           mkdir -p built up seed_cache
@@ -703,27 +742,6 @@ jobs:
           prev_manifest=$(gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json -O - 2>/dev/null \
             || gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json.old -O - 2>/dev/null \
             || echo '{}')
-
-          seed_binary() {
-            local seed_tag="$1"
-            local bin_name="$2"
-            local archive="strassen-runtime-$TARGET.tar.gz"
-            local dir="seed_cache/$seed_tag"
-            if [ ! -d "$dir/extracted" ]; then
-              mkdir -p "$dir/extracted"
-              gh release download "$seed_tag" -R "$REPO" -p "$archive" -p STRASSEN-SHA256SUMS -D "$dir" --clobber
-              local expected
-              expected=$(awk -v f="$archive" '{ gsub(/^\*/, "", $2); if ($2 == f) print $1 }' "$dir/STRASSEN-SHA256SUMS" | head -1)
-              [ -n "$expected" ] || { echo "::error::$seed_tag STRASSEN-SHA256SUMS missing $archive"; exit 1; }
-              local actual
-              actual=$(sha256sum "$dir/$archive" | awk '{print $1}')
-              [ "$actual" = "$expected" ] || { echo "::error::$seed_tag $archive sha256 mismatch: $actual != $expected"; exit 1; }
-              tar -xzf "$dir/$archive" --strip-components=1 -C "$dir/extracted"
-            fi
-            [ -f "$dir/extracted/$bin_name" ] || { echo "::error::$seed_tag archive missing $bin_name"; exit 1; }
-            cp "$dir/extracted/$bin_name" "built/$bin_name"
-            chmod 0755 "built/$bin_name"
-          }
 
           seed_sidecars() {
             local seed_tag="$1"
@@ -751,10 +769,8 @@ jobs:
             done
           }
 
-          case "$LLAMA_ACTION" in seed-release:*) seed_binary "${LLAMA_ACTION#seed-release:}" "cozy-llama" ;; esac
           case "$SIDECARS_ACTION" in seed-release:*) seed_sidecars "${SIDECARS_ACTION#seed-release:}" ;; esac
 
-          # Stage immutable commit-stamped asset names for every binary being uploaded this run.
           stage_upload() {
             local bin_name="$1"
             local action="$2"
@@ -765,23 +781,20 @@ jobs:
             fi
           }
 
-          llama_asset="cozy-llama-${sha8}-linux-x86_64"
-
-          stage_upload "cozy-llama" "$LLAMA_ACTION" "$llama_asset"
           for sm in ${SIDECAR_SM_ARCHES//,/ }; do
             stage_upload "libstrassen_kernels_sm${sm}.so" "$SIDECARS_ACTION" "libstrassen_kernels_sm${sm}-${sha8}-linux-x86_64.so"
           done
 
-          # Upload new immutable binary assets BEFORE swapping the manifest so every URL resolves immediately.
+          # Upload new immutable sidecar assets BEFORE swapping the manifest so every URL resolves immediately.
           shopt -s nullglob
           new_files=(up/*)
           if [ "${#new_files[@]}" -gt 0 ]; then
             gh release upload "$RELEASE_TAG" -R "$REPO" --clobber "${new_files[@]}"
           fi
 
-          # Emit strassen-rc-dev-manifest.json combining newly uploaded binaries and reused entries.
+          # Merge updated per-SM CUDA sidecars + `sidecar_abi_version` into the live manifest
+          # while preserving existing non-sidecar binaries (e.g. `cozy-llama`) untouched.
           PREV_MANIFEST="$prev_manifest" \
-          LLAMA_ASSET="$llama_asset" \
           SHA8="$sha8" \
           BASE_URL="$base_url" \
           python3 - <<'PY' > strassen-rc-dev-manifest.json
@@ -792,22 +805,21 @@ jobs:
           base_url = os.environ["BASE_URL"]
           sha = os.environ["SHA"]
           sha8 = os.environ["SHA8"]
-
-          specs = [
-              ("cozy-llama", os.environ["LLAMA_ACTION"], os.environ["LLAMA_ASSET"], "executable"),
-          ]
           sidecars_action = os.environ["SIDECARS_ACTION"]
-          for sm in [s.strip() for s in os.environ["SIDECAR_SM_ARCHES"].split(",") if s.strip()]:
-              specs.append((
-                  f"libstrassen_kernels_sm{sm}.so",
-                  sidecars_action,
-                  f"libstrassen_kernels_sm{sm}-{sha8}-linux-x86_64.so",
-                  "library",
-              ))
+          abi_version = int(os.environ["SIDECAR_ABI_VERSION"])
 
+          # Preserve every non-sidecar entry (e.g. cozy-llama, libvarena.so) from the live manifest.
           binaries = {}
-          for name, action, asset_name, kind in specs:
-              if action == "reuse-rc-dev":
+          for name, entry in prev_bins.items():
+              if name.startswith("libstrassen_kernels_sm") and name.endswith(".so"):
+                  continue
+              if isinstance(entry, dict) and entry.get("sha256") and entry.get("url"):
+                  binaries[name] = entry
+
+          for sm in [s.strip() for s in os.environ["SIDECAR_SM_ARCHES"].split(",") if s.strip()]:
+              name = f"libstrassen_kernels_sm{sm}.so"
+              asset_name = f"libstrassen_kernels_sm{sm}-{sha8}-linux-x86_64.so"
+              if sidecars_action == "reuse-rc-dev":
                   entry = prev_bins.get(name)
                   if not isinstance(entry, dict) or not entry.get("sha256") or not entry.get("url"):
                       sys.exit(f"missing prior strassen-rc-dev entry to reuse for {name}")
@@ -821,7 +833,7 @@ jobs:
                       "url": f"{base_url}/{asset_name}",
                       "size": len(data),
                       "commit": sha,
-                      "kind": kind,
+                      "kind": "library",
                   }
 
           manifest = {
@@ -830,6 +842,7 @@ jobs:
               "rc_branch": os.environ["BRANCH"],
               "commit": sha,
               "target": os.environ["TARGET"],
+              "sidecar_abi_version": abi_version,
               "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "binaries": binaries,
           }
@@ -838,22 +851,22 @@ jobs:
           cat strassen-rc-dev-manifest.json
 
       - id: attest-manifest
-        name: Attest strassen-rc-dev-manifest.json
+        name: Attest strassen-rc-dev-manifest.json (sidecars)
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
           subject-path: strassen-rc-dev-manifest.json
 
-      - name: Atomically swap manifest attestation and manifest JSON
+      - name: Atomically swap manifest attestation and manifest JSON (sidecars)
         env:
           BUNDLE: ${{ steps.attest-manifest.outputs.bundle-path }}
+          SIDECARS_ACTION: ${{ needs.plan.outputs.sidecars_action }}
+          SIDECAR_ABI_VERSION: ${{ needs.plan.outputs.sidecar_abi_version }}
           KEEP_BUNDLES: 5
           KEEP_PER_BINARY: 10
         run: |
           set -euo pipefail
           [ -n "$BUNDLE" ] && [ -f "$BUNDLE" ] || { echo "::error::missing attestation bundle"; exit 1; }
 
-          # Prepend the new Sigstore bundle to prior bundles (newest first, up to KEEP_BUNDLES)
-          # so any pod reading either the previous or new manifest during swap verifies cleanly.
           prev_bundles=$(gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json.sigstore.jsonl -O - 2>/dev/null \
             || gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json.sigstore.jsonl.old -O - 2>/dev/null \
             || true)
@@ -886,8 +899,6 @@ jobs:
           atomic_swap strassen-rc-dev-manifest.json.sigstore.jsonl
           atomic_swap strassen-rc-dev-manifest.json
 
-          # Prune old binary assets while preserving everything referenced by current & .old manifests
-          # plus the newest KEEP_PER_BINARY assets per prefix.
           cur_m=$(cat strassen-rc-dev-manifest.json)
           old_m=$(gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json.old -O - 2>/dev/null || echo '{}')
           all_assets=$(gh release view "$RELEASE_TAG" -R "$REPO" --json assets)
@@ -932,5 +943,222 @@ jobs:
           done
 
           gh release edit "$RELEASE_TAG" -R "$REPO" \
-            --notes "Moving Strassen RC-dev sidecar builds for $BRANCH at $SHA (cozy-llama: ${{ needs.plan.outputs.llama_action }}, sidecars: ${{ needs.plan.outputs.sidecars_action }})."
-          echo "Published $RELEASE_TAG for $BRANCH @ ${SHA:0:8}" >> "$GITHUB_STEP_SUMMARY"
+            --notes "Moving Strassen RC-dev builds for $BRANCH at $SHA (sidecars: $SIDECARS_ACTION, sidecar_abi_version: v$SIDECAR_ABI_VERSION)."
+          echo "Published $RELEASE_TAG per-SM CUDA sidecars (ABI v$SIDECAR_ABI_VERSION) for $BRANCH @ ${SHA:0:8}" >> "$GITHUB_STEP_SUMMARY"
+
+  publish-llama:
+    name: publish-llama (strassen-rc-dev)
+    # Publishes `cozy-llama` independently when `build-llama` finishes, merging into the live
+    # `strassen-rc-dev-manifest.json` without clobbering already-published sidecars or `sidecar_abi_version`.
+    needs: [plan, build-llama]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.needs_publish_llama == 'true' && (needs.build-llama.result == 'success' || needs.build-llama.result == 'skipped') }}
+    concurrency:
+      group: strassen-rc-dev-publish
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: ${{ needs.build-llama.result == 'success' }}
+        with:
+          name: strassen-rc-dev-llama-${{ github.sha }}
+          path: built
+
+      - id: prepare
+        name: Assemble cozy-llama and merge strassen-rc-dev-manifest.json
+        env:
+          LLAMA_ACTION: ${{ needs.plan.outputs.llama_action }}
+        run: |
+          set -euo pipefail
+          mkdir -p built up seed_cache
+          sha8="${SHA:0:8}"
+          base_url="https://github.com/$REPO/releases/download/$RELEASE_TAG"
+
+          if ! gh release view "$RELEASE_TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" -R "$REPO" --target "$SHA" --prerelease --latest=false \
+              --title "Strassen RC-dev builds" \
+              --notes "Moving Strassen RC-dev sidecars (cozy-llama, per-SM CUDA sidecars) for rented pods."
+          fi
+          gh api -X PATCH "repos/$REPO/git/refs/tags/$RELEASE_TAG" -f sha="$SHA" -F force=true >/dev/null
+
+          prev_manifest=$(gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json -O - 2>/dev/null \
+            || gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json.old -O - 2>/dev/null \
+            || echo '{}')
+
+          seed_binary() {
+            local seed_tag="$1"
+            local bin_name="$2"
+            local archive="strassen-runtime-$TARGET.tar.gz"
+            local dir="seed_cache/$seed_tag"
+            if [ ! -d "$dir/extracted" ]; then
+              mkdir -p "$dir/extracted"
+              gh release download "$seed_tag" -R "$REPO" -p "$archive" -p STRASSEN-SHA256SUMS -D "$dir" --clobber
+              local expected
+              expected=$(awk -v f="$archive" '{ gsub(/^\*/, "", $2); if ($2 == f) print $1 }' "$dir/STRASSEN-SHA256SUMS" | head -1)
+              [ -n "$expected" ] || { echo "::error::$seed_tag STRASSEN-SHA256SUMS missing $archive"; exit 1; }
+              local actual
+              actual=$(sha256sum "$dir/$archive" | awk '{print $1}')
+              [ "$actual" = "$expected" ] || { echo "::error::$seed_tag $archive sha256 mismatch: $actual != $expected"; exit 1; }
+              tar -xzf "$dir/$archive" --strip-components=1 -C "$dir/extracted"
+            fi
+            [ -f "$dir/extracted/$bin_name" ] || { echo "::error::$seed_tag archive missing $bin_name"; exit 1; }
+            cp "$dir/extracted/$bin_name" "built/$bin_name"
+            chmod 0755 "built/$bin_name"
+          }
+
+          case "$LLAMA_ACTION" in seed-release:*) seed_binary "${LLAMA_ACTION#seed-release:}" "cozy-llama" ;; esac
+
+          llama_asset="cozy-llama-${sha8}-linux-x86_64"
+          [ -f "built/cozy-llama" ] || { echo "::error::missing built/cozy-llama for action=$LLAMA_ACTION"; exit 1; }
+          cp "built/cozy-llama" "up/$llama_asset"
+
+          gh release upload "$RELEASE_TAG" -R "$REPO" --clobber "up/$llama_asset"
+
+          # Merge updated `cozy-llama` into the live manifest while preserving all published
+          # sidecar entries and `sidecar_abi_version` untouched.
+          PREV_MANIFEST="$prev_manifest" \
+          LLAMA_ASSET="$llama_asset" \
+          SHA8="$sha8" \
+          BASE_URL="$base_url" \
+          python3 - <<'PY' > strassen-rc-dev-manifest.json
+          import datetime, hashlib, json, os, pathlib
+
+          prev = json.loads(os.environ.get("PREV_MANIFEST") or "{}")
+          prev_bins = prev.get("binaries", {}) if isinstance(prev, dict) else {}
+          base_url = os.environ["BASE_URL"]
+          sha = os.environ["SHA"]
+          llama_asset = os.environ["LLAMA_ASSET"]
+
+          binaries = {}
+          for name, entry in prev_bins.items():
+              if name == "cozy-llama":
+                  continue
+              if isinstance(entry, dict) and entry.get("sha256") and entry.get("url"):
+                  binaries[name] = entry
+
+          p = pathlib.Path("up") / llama_asset
+          data = p.read_bytes()
+          binaries["cozy-llama"] = {
+              "sha256": hashlib.sha256(data).hexdigest(),
+              "url": f"{base_url}/{llama_asset}",
+              "size": len(data),
+              "commit": sha,
+              "kind": "executable",
+          }
+
+          manifest = {
+              "schema_version": 1,
+              "channel": os.environ["RELEASE_TAG"],
+              "rc_branch": os.environ["BRANCH"],
+              "commit": sha,
+              "target": os.environ["TARGET"],
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "binaries": binaries,
+          }
+          prev_abi = prev.get("sidecar_abi_version") if isinstance(prev, dict) else None
+          if isinstance(prev_abi, int) and not isinstance(prev_abi, bool):
+              manifest["sidecar_abi_version"] = prev_abi
+
+          print(json.dumps(manifest, indent=2, sort_keys=True))
+          PY
+          cat strassen-rc-dev-manifest.json
+
+      - id: attest-manifest
+        name: Attest strassen-rc-dev-manifest.json (cozy-llama)
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: strassen-rc-dev-manifest.json
+
+      - name: Atomically swap manifest attestation and manifest JSON (cozy-llama)
+        env:
+          BUNDLE: ${{ steps.attest-manifest.outputs.bundle-path }}
+          LLAMA_ACTION: ${{ needs.plan.outputs.llama_action }}
+          KEEP_BUNDLES: 5
+          KEEP_PER_BINARY: 10
+        run: |
+          set -euo pipefail
+          [ -n "$BUNDLE" ] && [ -f "$BUNDLE" ] || { echo "::error::missing attestation bundle"; exit 1; }
+
+          prev_bundles=$(gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json.sigstore.jsonl -O - 2>/dev/null \
+            || gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json.sigstore.jsonl.old -O - 2>/dev/null \
+            || true)
+          {
+            jq -c . "$BUNDLE"
+            if [ -n "$prev_bundles" ]; then
+              printf '%s\n' "$prev_bundles"
+            fi
+          } | awk -v keep="$KEEP_BUNDLES" 'NF && ++c <= keep' > strassen-rc-dev-manifest.json.sigstore.jsonl
+
+          asset_id() { gh api "repos/$REPO/releases/tags/$RELEASE_TAG" --jq ".assets[] | select(.name == \"$1\") | .id"; }
+          rename_asset() { gh api -X PATCH "repos/$REPO/releases/assets/$1" -f name="$2" >/dev/null; }
+          atomic_swap() {
+            local file="$1"
+            local gone
+            gone=$(asset_id "$file.new"); [ -z "$gone" ] || gh api -X DELETE "repos/$REPO/releases/assets/$gone"
+            cp "$file" "$file.new"
+            gh release upload "$RELEASE_TAG" -R "$REPO" "$file.new"
+            gone=$(asset_id "$file.old"); [ -z "$gone" ] || gh api -X DELETE "repos/$REPO/releases/assets/$gone"
+            local last
+            last=$(asset_id "$file")
+            [ -z "$last" ] || rename_asset "$last" "$file.old"
+            rename_asset "$(asset_id "$file.new")" "$file" || {
+              [ -z "$last" ] || rename_asset "$last" "$file"
+              exit 1
+            }
+          }
+
+          # Swap attestation bundles FIRST (holds both old+new), then manifest JSON SECOND.
+          atomic_swap strassen-rc-dev-manifest.json.sigstore.jsonl
+          atomic_swap strassen-rc-dev-manifest.json
+
+          cur_m=$(cat strassen-rc-dev-manifest.json)
+          old_m=$(gh release download "$RELEASE_TAG" -R "$REPO" -p strassen-rc-dev-manifest.json.old -O - 2>/dev/null || echo '{}')
+          all_assets=$(gh release view "$RELEASE_TAG" -R "$REPO" --json assets)
+          CUR_M="$cur_m" OLD_M="$old_m" ALL_ASSETS="$all_assets" KEEP="$KEEP_PER_BINARY" python3 - <<'PY' | while read -r stale; do
+          import json, os
+          keep_n = int(os.environ["KEEP"])
+          pinned = {
+              "strassen-rc-dev-manifest.json",
+              "strassen-rc-dev-manifest.json.old",
+              "strassen-rc-dev-manifest.json.new",
+              "strassen-rc-dev-manifest.json.sigstore.jsonl",
+              "strassen-rc-dev-manifest.json.sigstore.jsonl.old",
+              "strassen-rc-dev-manifest.json.sigstore.jsonl.new",
+          }
+          for raw in (os.environ["CUR_M"], os.environ["OLD_M"]):
+              try:
+                  m = json.loads(raw)
+              except Exception:
+                  continue
+              for entry in (m.get("binaries") or {}).values():
+                  if isinstance(entry, dict) and entry.get("url"):
+                      pinned.add(entry["url"].rsplit("/", 1)[-1])
+
+          assets = json.loads(os.environ["ALL_ASSETS"]).get("assets", [])
+          assets.sort(key=lambda a: a.get("createdAt", ""), reverse=True)
+          counts = {}
+          for a in assets:
+              name = a["name"]
+              if name in pinned:
+                  continue
+              prefix = name.split("-", 2)[0]
+              if name.startswith("cozy-llama-"):
+                  prefix = "cozy-llama"
+              elif name.startswith("libstrassen_kernels_sm"):
+                  prefix = name.split("-", 1)[0]
+              counts[prefix] = counts.get(prefix, 0) + 1
+              if counts[prefix] > keep_n:
+                  print(name)
+          PY
+            [ -n "$stale" ] || continue
+            gh release delete-asset "$RELEASE_TAG" "$stale" -R "$REPO" -y || true
+          done
+
+          gh release edit "$RELEASE_TAG" -R "$REPO" \
+            --notes "Moving Strassen RC-dev builds for $BRANCH at $SHA (cozy-llama: $LLAMA_ACTION)."
+          echo "Published $RELEASE_TAG cozy-llama for $BRANCH @ ${SHA:0:8}" >> "$GITHUB_STEP_SUMMARY"

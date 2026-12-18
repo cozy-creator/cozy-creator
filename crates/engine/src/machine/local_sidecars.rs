@@ -1043,6 +1043,7 @@ where
                     | "release_not_found"
                     | "sidecar_abi_mismatch"
                     | "binary_incompatible"
+                    | "llama_downgrade_refused"
             )
         };
 
@@ -1743,14 +1744,15 @@ fn validate_staged_item(
     match item.kind {
         StrassenFileKind::Executable => {
             if matches!(item.name.as_str(), "cozy-llama" | "cozy-llama.exe") {
-                super::binary::check_cozy_llama_self_check(
+                super::binary::check_cozy_llama_replacement(
                     &item.staged,
+                    Some(&item.target),
                     lib_dirs,
                     cuda_devices_visible(),
                 )
                 .map(drop)
-                .map_err(|why| {
-                    ProvisionError::new("binary_incompatible", format!("{}: {why}", item.name))
+                .map_err(|err| {
+                    ProvisionError::new(err.code(), format!("{}: {}", item.name, err.message()))
                 })
             } else {
                 super::binary::check_strassen_executable(&item.staged, lib_dirs)
@@ -2303,6 +2305,7 @@ fn provision_error_to_api(err: ProvisionError) -> ::api::error::Error {
         "unattested"
         | "sha256_mismatch"
         | "binary_incompatible"
+        | "llama_downgrade_refused"
         | "sidecar_abi_mismatch"
         | "strassen_sidecar_protected"
         | "strassen_file_refused" => Kind::Validation,
@@ -4519,5 +4522,101 @@ mod tests {
             good_sm90
         );
         assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), baked_llama);
+    }
+
+    #[test]
+    fn local_rc_dev_sync_refuses_cozy_llama_downgrade_and_preserves_modern_binary() {
+        use super::super::binary::{check_cozy_llama_replacement_with, CozyLlamaCheck};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let lib_dir = tmp.path().join("lib");
+        let staging_parent = tmp.path().join("staging");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let modern_llama = b"modern-cozy-llama-with-self-check";
+        let legacy_llama = b"legacy-cozy-llama-no-self-check";
+        fs::write(bin_dir.join("cozy-llama"), modern_llama).unwrap();
+
+        let dirs = SidecarDirs {
+            bin_dir: bin_dir.clone(),
+            lib_dir: lib_dir.clone(),
+            extra_bin_dirs: Vec::new(),
+            extra_lib_dirs: Vec::new(),
+        };
+
+        let rc_base = "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev";
+        let manifest_json = serde_json::json!({
+            "schema_version": 1,
+            "channel": "strassen-rc-dev",
+            "rc_branch": "rc/0.29.0",
+            "commit": "abcdef1234567890",
+            "target": "x86_64-unknown-linux-gnu",
+            "sidecar_abi_version": 2,
+            "binaries": {
+                "cozy-llama": {
+                    "sha256": sha256_bytes(legacy_llama),
+                    "url": format!("{rc_base}/cozy-llama-legacy01-linux-x86_64"),
+                    "kind": "executable"
+                }
+            }
+        })
+        .to_string();
+
+        let transport = MockTransport::new();
+        transport.set_text(format!("{rc_base}/{MANIFEST_ASSET}"), Ok(Some(manifest_json)));
+        transport.set_text(
+            format!("{rc_base}/{MANIFEST_BUNDLES_ASSET}"),
+            Ok(Some("{\"mock\":\"bundle\"}\n".into())),
+        );
+        transport.set_blob(
+            format!("{rc_base}/cozy-llama-legacy01-linux-x86_64"),
+            legacy_llama.to_vec(),
+        );
+
+        let err = sync_rc_dev_local(
+            rc_base,
+            "x86_64-unknown-linux-gnu",
+            &GpuBackend::Cuda(vec!["sm90".to_owned()]),
+            Some("0.29.0"),
+            false,
+            None,
+            false,
+            &dirs,
+            &staging_parent,
+            &transport,
+            &|_, _, _| Ok("verified-rc-dev".into()),
+            &|item, _| {
+                if item.name == "cozy-llama" {
+                    check_cozy_llama_replacement_with(
+                        &item.staged,
+                        Some(&item.target),
+                        |p| {
+                            if fs::read(p).unwrap() == modern_llama {
+                                Ok(CozyLlamaCheck::SelfCheck("ok".into()))
+                            } else {
+                                Ok(CozyLlamaCheck::LegacyVersionOnly("cozy-llama 0.29.0".into()))
+                            }
+                        },
+                        |p| {
+                            if fs::read(p).unwrap() == modern_llama {
+                                Ok(CozyLlamaCheck::SelfCheck("ok".into()))
+                            } else {
+                                Ok(CozyLlamaCheck::LegacyVersionOnly("cozy-llama 0.29.0".into()))
+                            }
+                        },
+                    )
+                    .map(drop)
+                    .map_err(|err| ProvisionError::new(err.code(), err.message()))
+                } else {
+                    Ok(())
+                }
+            },
+            &|_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "llama_downgrade_refused");
+        assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), modern_llama);
     }
 }
