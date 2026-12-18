@@ -204,7 +204,7 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
       {playback.error && <span role="alert">{playback.error}</span>}
       {videoTakes.length > 0 && <div className="compare-bar">
         <button type="button" className="tb primary" disabled={!ready} onClick={() => { setCopiedLink(false); playback.toggle(common) }}>{playing ? "Pause" : "Play"}</button>
-        <CompareScrubber time={time} fps={fps} ready={ready} longest={longest} seek={seek} />
+        <CompareScrubber time={time} fps={fps ?? undefined} ready={ready} longest={longest} seek={seek} />
         <span>Loop {common.toFixed(2)} s</span>
         <label>Audio <select aria-label="Audio" value={audible} onChange={(event) => setAudio(event.target.value)}>
           <option value="">Muted</option>

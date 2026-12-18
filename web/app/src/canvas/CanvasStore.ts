@@ -1832,10 +1832,10 @@ export class CanvasStore {
         (latest.id && takingOf(prev).some((t) => t.id === latest.id)) ||
           (latest.run != null && prevAsset?.making?.includes(latest.run)),
       )
-      if (wasMaking && !this.lookedAt(nextRecord.localName, latest.number)) {
+      if (wasMaking && !this.lookedAt(cur.localName, latest.number)) {
         const pictured =
           latest.main && ["image", "video"].includes(latest.main.field) ? latest.main.sha256 : undefined
-        this.sayLater(id, nextRecord.localName, latest.id || undefined, latest.number, pictured)
+        this.sayLater(id, cur.localName, latest.id || undefined, latest.number, pictured)
       }
     }
   }
