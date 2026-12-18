@@ -257,13 +257,30 @@ pub(crate) fn supports_negative_fallback(tool: &str) -> bool {
     }
 }
 
+/// Generous runaway-safety token ceiling used when Qwen-4 thinking is enabled so `<think>`
+/// reasoning plus full prose or structured JSON output is never truncated mid-thought or mid-JSON
+/// while stopping naturally on `<|im_end|>`.
+pub(crate) const THINKING_MAX_TOKENS_FLOOR: u32 = 4096;
+
+/// Whether Qwen-4 thinking should be enabled for `profile` (defaults to `true` unless a manifest
+/// explicitly opts out with `"thinking": false`).
+pub(crate) fn thinking_enabled_for(profile: &PromptProfile) -> bool {
+    profile.thinking.unwrap_or(true)
+}
+
 /// Recommended maximum output tokens for a rewrite call (adds headroom for the negative prompt
-/// section when splitting plain-text positive + negative).
+/// section when splitting plain-text positive + negative, and enforces a generous runaway-safety
+/// ceiling when thinking is enabled so `<think>` reasoning or JSON is never truncated).
 pub(crate) fn max_tokens_for(profile: &PromptProfile, supports_negative: bool) -> u32 {
-    if supports_negative && !profile.json_output {
+    let base = if supports_negative && !profile.json_output {
         profile.max_tokens.saturating_add(128)
     } else {
         profile.max_tokens
+    };
+    if thinking_enabled_for(profile) {
+        base.max(THINKING_MAX_TOKENS_FLOOR)
+    } else {
+        base
     }
 }
 
@@ -583,6 +600,60 @@ pub(crate) fn ordered_image_refs(mentions: &[RewriteMention]) -> Vec<&RewriteMen
     refs
 }
 
+/// Extracts the canonical base box name from a mention key (stripping `.version`, `.part`, and
+/// `:span` suffixes, folding case and `_`/`-`). Positional image mentions sharing a base name
+/// (e.g. `hero.1`, `hero.2`, `hero.3`, or `hero` + `hero.2`) originate from the same project asset.
+fn mention_base_name(key: &str) -> String {
+    match graph::mention(key) {
+        Some(m) => graph::name_key(m.name),
+        None => graph::name_key(key.split('.').next().unwrap_or(key)),
+    }
+}
+
+fn join_natural_list(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [a, b] => format!("{a} and {b}"),
+        [head @ .., last] => format!("{}, and {last}", head.join(", ")),
+    }
+}
+
+/// Groups positional image labels that share the same base node/asset name (e.g. `hero.1`,
+/// `hero.2`, `hero.3`) in order of first appearance, returning `(labels, is_character)` for each
+/// group with 2+ views so `ATTACHED MEDIA` preserves same-subject identity without leaking raw
+/// project names.
+fn shared_subject_groups<'a>(
+    labels: &'a [String],
+    images: &[&RewriteMention],
+) -> Vec<(Vec<&'a str>, bool)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: std::collections::HashMap<String, (Vec<&'a str>, bool)> =
+        std::collections::HashMap::new();
+    for (label, m) in labels.iter().zip(images) {
+        let base = mention_base_name(&m.key);
+        if base.is_empty() {
+            continue;
+        }
+        let is_char = m
+            .asset_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("character"));
+        if let Some(entry) = groups.get_mut(&base) {
+            entry.0.push(label.as_str());
+            entry.1 |= is_char;
+        } else {
+            order.push(base.clone());
+            groups.insert(base, (vec![label.as_str()], is_char));
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|base| groups.remove(&base))
+        .filter(|(group_labels, _)| group_labels.len() >= 2)
+        .collect()
+}
+
 /// Shared faithfulness rule injected whenever image references are attached so VLMs never
 /// fabricate unrequested clothing/outfits, props, or unsolicited text labels/captions on grounded
 /// prompts while still filling in creative details when the draft explicitly invites design.
@@ -598,7 +669,7 @@ const T2I_FAITHFULNESS_RULE: &str = "- Creative faithfulness: do NOT invent unre
 /// into distinct subjects or bogus attribute transfers.
 fn same_subject_multi_ref_rule(image_ref_count: usize) -> String {
     format!(
-        "- Compare all {image_ref_count} attached photographs. Use the draft to decide whether these are different people or views of the same person. Preserve each subject's identity. When the user specifies clothing or a pose, describe that choice consistently. Do not transfer attributes between different people.\n"
+        "- Multi-reference subject identity (mandatory): Compare all {image_ref_count} attached photographs carefully. When the user's draft refers to a single person or subject (e.g. \"she\", \"her\", \"this woman\", \"he\", \"the character\"), DEFAULT to treating multiple photos of that person as views of ONE single subject — NEVER split out a photo of the same person into a second subject just because it has a wider framing, different lighting/pose, lower facial detail (such as small piercings or makeup being less visible at a distance), or shows the requested outfit/clothing. Only introduce a second distinct subject when the draft explicitly calls for a second person/entity, a standalone garment/object photo (with no person), or a clearly different individual. Preserve each subject's identity, describe requested clothing/pose consistently, and never transfer attributes between different people.\n"
     )
 }
 
@@ -807,6 +878,17 @@ pub(crate) fn build_messages_for_source(
         for (label, m) in labels.iter().zip(&images) {
             push_mention_line(&mut system, label, m);
         }
+        for (group_labels, is_character) in shared_subject_groups(&labels, &images) {
+            let joined = join_natural_list(&group_labels);
+            let noun = if is_character {
+                "character/subject"
+            } else {
+                "subject"
+            };
+            system.push_str(&format!(
+                "- Same-subject group: {joined} are views of the SAME {noun} — keep them bound together as one subject and do NOT split them into separate subjects.\n"
+            ));
+        }
         for m in req.mentions.iter().filter(|m| !is_positional_image_mention(m) && m.kind != "unknown") {
             push_mention_line(&mut system, &m.kind, m);
         }
@@ -815,7 +897,7 @@ pub(crate) fn build_messages_for_source(
     if profile.visual_traits_only {
         system.push_str("- Describe visual traits directly. Omit reference labels.\n");
     } else if has_image_refs {
-        system.push_str("- The images are attached independently. Use only the target model's native reference notation where useful. Do not add project names or role prefixes.\n");
+        system.push_str("- Use only the target model's native reference notation where useful. Do not add project names or role prefixes.\n");
     }
     if profile.id == "kandinsky-6" {
         system.push_str("- Use only official `<S>spoken words<E>` tags for spoken dialogue.\n");
@@ -834,6 +916,11 @@ pub(crate) fn build_messages_for_source(
     if has_edit && !profile.edit_mode {
         system.push_str(
             "- Specify what changes and what stays preserved on the edit target.\n",
+        );
+    }
+    if thinking_enabled_for(&profile) {
+        system.push_str(
+            "- Keep your internal thinking brief and focused (a few short lines to verify subject identity across photos and key constraints) before outputting the final prompt.\n",
         );
     }
 
@@ -2361,8 +2448,119 @@ mod tests {
         assert!(!supports_negative_fallback("minimax-h3/generate"));
 
         let sdxl = profile_for("sdxl/image", None, &[], false);
+        assert!(!thinking_enabled_for(&sdxl));
         assert_eq!(max_tokens_for(&sdxl, false), sdxl.max_tokens);
         assert_eq!(max_tokens_for(&sdxl, true), sdxl.max_tokens + 128);
+
+        // Complex image/video profiles enable Qwen-4 thinking by default with the generous 4096
+        // runaway-safety ceiling so `<think>` or structured JSON is never truncated.
+        let h3_img = profile_for("minimax-h3-image/generate", None, &[], true);
+        assert!(thinking_enabled_for(&h3_img));
+        assert!(max_tokens_for(&h3_img, false) >= THINKING_MAX_TOKENS_FLOOR);
+
+        let mut unset_thinking = sdxl.clone();
+        unset_thinking.thinking = None;
+        assert!(thinking_enabled_for(&unset_thinking));
+        assert_eq!(
+            max_tokens_for(&unset_thinking, false),
+            THINKING_MAX_TOKENS_FLOOR
+        );
+    }
+
+    #[test]
+    fn multi_ref_same_subject_grouping_and_thinking_guidance_avoid_subject_splitting() {
+        let same_person_mentions: Vec<RewriteMention> = (1..=5)
+            .map(|n| RewriteMention {
+                key: format!("hero.{n}"),
+                role: "reference".into(),
+                kind: "image".into(),
+                asset_type: Some("character".into()),
+                description: None,
+            })
+            .collect();
+        let req = RewriteRequest {
+            tool: "minimax-h3-image/generate".into(),
+            model: None,
+            model_tags: vec![],
+            expert: None,
+            field: "instructions".into(),
+            prompt: "Show <hero.1> <hero.2> <hero.3> <hero.4> <hero.5> on a beach wearing the patterned bikini top from <hero.5>.".into(),
+            mentions: same_person_mentions,
+            mode: RewriteMode::Auto,
+            aspect_ratio: Some("3:4".into()),
+            supports_negative: false,
+        };
+        let (sys, user, prof) = build_messages(&req);
+        assert_eq!(prof.id, "minimax-h3-image-edit");
+        assert!(thinking_enabled_for(&prof));
+        assert!(
+            !sys.contains("The images are attached independently"),
+            "must not bias VLM to split one subject across independent images: {sys}"
+        );
+        assert!(
+            !sys.contains("or an explicitly requested outfit/style from a different source picture"),
+            "minimax-h3-image edit rules must not trap same-person outfit photos into <Subject 2>: {sys}"
+        );
+        assert!(
+            sys.contains(
+                "- Same-subject group: <Picture 1>, <Picture 2>, <Picture 3>, <Picture 4>, and <Picture 5> are views of the SAME character/subject"
+            ),
+            "expected shared base-name same-subject annotation: {sys}"
+        );
+        assert!(
+            !sys.contains("hero"),
+            "raw project asset names must not leak into system prompt: {sys}"
+        );
+        assert!(
+            sys.contains("DEFAULT to treating multiple photos of that person as views of ONE single subject"),
+            "expected strengthened multi-ref same-subject rule: {sys}"
+        );
+        assert!(
+            sys.contains("Keep your internal thinking brief and focused"),
+            "expected concise thinking guidance when thinking is enabled: {sys}"
+        );
+        assert!(user.contains("<Picture 5>"));
+
+        // Distinct character boxes must NOT be merged into a Same-subject group.
+        let distinct_req = RewriteRequest {
+            prompt: "<alice> and <bob> talking at a cafe.".into(),
+            mentions: vec![
+                RewriteMention {
+                    key: "alice".into(),
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    asset_type: Some("character".into()),
+                    description: None,
+                },
+                RewriteMention {
+                    key: "bob".into(),
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    asset_type: Some("character".into()),
+                    description: None,
+                },
+            ],
+            ..req
+        };
+        let (sys_distinct, _, _) = build_messages(&distinct_req);
+        assert!(!sys_distinct.contains("Same-subject group:"));
+
+        // Non-thinking booru profiles omit the internal thinking guidance.
+        let sdxl_req = RewriteRequest {
+            tool: "sdxl/image".into(),
+            model: None,
+            model_tags: vec!["dialect-pony".into()],
+            expert: None,
+            field: "instructions".into(),
+            prompt: "A red fox in winter snow.".into(),
+            mentions: vec![],
+            mode: RewriteMode::Auto,
+            aspect_ratio: None,
+            supports_negative: true,
+        };
+        let (sys_sdxl, _, prof_sdxl) = build_messages(&sdxl_req);
+        assert!(!thinking_enabled_for(&prof_sdxl));
+        assert!(!sys_sdxl.contains("Keep your internal thinking brief and focused"));
     }
 
     #[test]

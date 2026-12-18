@@ -409,10 +409,21 @@ pub(crate) fn resolve_rewriter_override(
             )
         })?;
         let lower = base.to_ascii_lowercase();
-        let target = if lower.contains("qwen4") || lower.contains("qwen-4") {
+        let is_qwen4 = lower.contains("qwen4") || lower.contains("qwen-4");
+        let target = if is_qwen4 {
             "qwen4/ask"
         } else {
             "qwen3.5/ask"
+        };
+        let thinking = if is_qwen4 {
+            crate::rewrite::thinking_enabled_for(default_profile)
+        } else {
+            false
+        };
+        let max_tokens = if thinking {
+            default_max_tokens.max(crate::rewrite::THINKING_MAX_TOKENS_FLOOR)
+        } else {
+            default_max_tokens
         };
         return Ok(Some(NativeRewriterPlan {
             rewriter_id: raw.to_owned(),
@@ -422,11 +433,11 @@ pub(crate) fn resolve_rewriter_override(
             loras: Vec::new(),
             system: default_system.to_owned(),
             user: default_user.to_owned(),
-            thinking: false,
+            thinking,
             temperature: default_profile.temperature,
-            top_p: None,
+            top_p: default_profile.top_p,
             presence_penalty: None,
-            max_tokens: default_max_tokens,
+            max_tokens,
             stop: Vec::new(),
             supports_negative: default_supports_negative,
             unwrap_kind: NativeOutputUnwrap::None,
@@ -562,7 +573,7 @@ pub(crate) fn resolve_rewriter_override(
                 temperature: 1.0,
                 top_p: Some(0.95),
                 presence_penalty: Some(if has_images { 0.0 } else { 1.5 }),
-                max_tokens: 8192,
+                max_tokens: if has_images { 24_000 } else { 16_256 },
                 stop: Vec::new(),
                 supports_negative: false,
                 unwrap_kind: NativeOutputUnwrap::QwenImage2Pe,

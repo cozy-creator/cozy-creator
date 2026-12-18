@@ -37,14 +37,14 @@ use crate::{
     vlm::{self, ChatRequest, VlmBackend, VlmImage},
 };
 
-/// Maximum number of referenced image assets attached as vision context to a single rewrite call.
-const MAX_REWRITE_IMAGES: usize = 4;
-/// Maximum raw image file size read into memory for VLM vision input (10 MiB).
-const MAX_VLM_IMAGE_BYTES: u64 = 10 << 20;
+/// Maximum number of referenced image assets attached as vision context to a single rewrite call
+/// (matches `qwen4.json` / `MAX_IMAGES_PER_TURN = 16` and `H3_IMAGE_MAX_PICTURES = 16` so multi-photo
+/// references like 5+ photos of one subject are never silently dropped from Qwen-4's vision input).
+const MAX_REWRITE_IMAGES: usize = 16;
 /// Maximum draft prompt length accepted by `POST /v1/projects/{id}/rewrite` (64 KiB, matching `qwen4.json`).
 const MAX_REWRITE_PROMPT_BYTES: usize = 65_536;
-/// Maximum tokens requested for a single 1–2 sentence asset caption.
-const CAPTION_MAX_TOKENS: u32 = 160;
+/// Maximum tokens requested for a single asset caption (matching `qwen4.json` `caption` default).
+const CAPTION_MAX_TOKENS: u32 = 1024;
 /// Interval between SSE keepalive comments (`: keepalive\n\n`) emitted by
 /// `POST /v1/projects/{id}/rewrite` while waiting for cold weight downloads or model loads.
 const REWRITE_SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -149,19 +149,18 @@ fn resolve_image_path(
     let thumb_dir = folder.dir.join(thumbs::STORE);
     for ext in ["jpg", "jpeg", "png", "webp"] {
         let candidate = thumb_dir.join(format!("{hex}-512-0.{ext}"));
-        if is_bounded_regular_file(&candidate) {
+        if is_regular_non_empty_file(&candidate) {
             return Some(candidate);
         }
     }
     let file = lock.files.get(sha256)?;
     let full = folder.path(&file.path)?;
-    is_bounded_regular_file(&full).then_some(full)
+    is_regular_non_empty_file(&full).then_some(full)
 }
 
-fn is_bounded_regular_file(path: &FsPath) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| {
-        meta.file_type().is_file() && meta.len() > 0 && meta.len() <= MAX_VLM_IMAGE_BYTES
-    })
+fn is_regular_non_empty_file(path: &FsPath) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_file() && meta.len() > 0)
 }
 
 /// Picks the best image file (`(sha256, path)`) for asset index `i`, optionally preferring a
@@ -668,21 +667,29 @@ pub(super) async fn rewrite_prompt(
             plan.rewriter_label,
             plan.unwrap_kind,
         ),
-        None => (
-            backend,
-            system,
-            user,
-            max_tokens,
-            profile.temperature,
-            None,
-            None,
-            false,
-            Vec::new(),
-            request.supports_negative,
-            "default".to_owned(),
-            "Qwen-4".to_owned(),
-            NativeOutputUnwrap::None,
-        ),
+        None => {
+            let thinking = rewrite::thinking_enabled_for(&profile);
+            let max_tokens = if thinking {
+                max_tokens.max(rewrite::THINKING_MAX_TOKENS_FLOOR)
+            } else {
+                max_tokens
+            };
+            (
+                backend,
+                system,
+                user,
+                max_tokens,
+                profile.temperature,
+                profile.top_p,
+                None,
+                thinking,
+                Vec::new(),
+                request.supports_negative,
+                "default".to_owned(),
+                "Qwen-4".to_owned(),
+                NativeOutputUnwrap::None,
+            )
+        }
     };
 
     let images = load_vlm_images(&backend, image_targets).await.map_err(Refusal)?;
@@ -1232,6 +1239,66 @@ mod tests {
         assert_eq!(same_uncleaned_images.len(), 2);
         assert_eq!(same_uncleaned_images[0].0, coast_sha);
         assert_eq!(same_uncleaned_images[1].0, hero_clean_sha);
+    }
+
+    #[test]
+    fn collect_rewrite_context_preserves_more_than_four_reference_images_up_to_sixteen() {
+        let dir = tempfile::tempdir().unwrap();
+        let files_dir = dir.path().join(folder::FILES);
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+
+        let mut lock = Lock::default();
+        let mut expected_shas = Vec::new();
+        for idx in 1u32..=6 {
+            let hex = format!("{idx:064x}");
+            let sha = format!("sha256:{hex}");
+            std::fs::write(files_dir.join(format!("{hex}.png")), png).unwrap();
+            lock.files.insert(
+                sha.clone(),
+                File {
+                    sha256: sha.clone(),
+                    path: format!("files/{hex}.png"),
+                    here: true,
+                    ..Default::default()
+                },
+            );
+            lock.asset_mut("hero", "image").versions.push(Version {
+                number: idx,
+                files: Files::from([("image".to_owned(), sha.clone())]),
+                ..Default::default()
+            });
+            expected_shas.push(sha);
+        }
+
+        let written = Written {
+            head: vec![],
+            boxes: vec![Boxed {
+                id: "hero-id".into(),
+                name: "hero".into(),
+                fields: vec![
+                    ("node_kind".into(), json!("image")),
+                    ("asset_type".into(), json!("character")),
+                ],
+                at: None,
+            }],
+        };
+        let folder = Folder::at(dir.path());
+        let doc = Doc::of(&folder, &written, &lock).unwrap();
+        let stand = doc.stand(&lock);
+
+        let (mentions, images) = collect_rewrite_context(
+            &folder,
+            &doc,
+            &lock,
+            &stand,
+            "Show <hero.1> <hero.2> <hero.3> <hero.4> <hero.5> <hero.6> at the beach.",
+            true,
+        );
+        assert_eq!(mentions.len(), 6);
+        assert_eq!(images.len(), 6, "5th and 6th reference images must not be dropped");
+        let got_shas: Vec<String> = images.into_iter().map(|(sha, _)| sha).collect();
+        assert_eq!(got_shas, expected_shas);
     }
 
     #[test]
