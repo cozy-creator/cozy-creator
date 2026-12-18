@@ -28,6 +28,7 @@ use strassen::scheduler::f32_to_bf16_bits;
 use strassen::graph::{GraphStats, StepGraph, geometry_hash};
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PhasedWeight, PinnedModule, StreamedBlocks, WeightLoader};
+use strassen::yield_gate::StepYieldGate;
 use strassen_components::fixture::{bf16_bytes_to_f32, convert_bytes_to_bf16};
 pub use strassen_components::fixture::deterministic_bf16_vec;
 
@@ -1606,6 +1607,7 @@ pub struct MinimaxH3Pipeline {
     loras: Option<Arc<LoraSet>>,
     pdd8_heads: Option<Arc<PddOutputHeads>>,
     adaln_tables: Option<Arc<AdalnPrunedHostTables>>,
+    yield_gate: Option<Arc<StepYieldGate>>,
     variant_label: String,
     use_graphs: bool,
     chunk_tokens: Option<usize>,
@@ -1631,6 +1633,7 @@ impl MinimaxH3Pipeline {
             loras: None,
             pdd8_heads: None,
             adaln_tables: None,
+            yield_gate: None,
             variant_label,
             use_graphs,
             chunk_tokens: None,
@@ -1889,6 +1892,25 @@ impl MinimaxH3Pipeline {
         self
     }
 
+    /// Attach a cooperative Tier 2 [`StepYieldGate`] (`xs-262`) checked lock-free between denoise
+    /// steps so an interactive request can pause and reclaim DiT VMM weight slabs without losing
+    /// latent progress.
+    pub fn with_yield_gate(mut self, gate: Arc<StepYieldGate>) -> Self {
+        self.yield_gate = Some(gate);
+        self
+    }
+
+    /// Replace or clear the attached [`StepYieldGate`] on this pipeline without touching cached
+    /// `StepCtx` or `StepGraph` state.
+    pub fn set_yield_gate(&mut self, gate: Option<Arc<StepYieldGate>>) {
+        self.yield_gate = gate;
+    }
+
+    /// Return the pipeline-level [`StepYieldGate`], if attached.
+    pub fn yield_gate(&self) -> Option<&Arc<StepYieldGate>> {
+        self.yield_gate.as_ref()
+    }
+
     pub fn engine(&self) -> &Arc<Engine> {
         &self.engine
     }
@@ -2075,6 +2097,9 @@ impl MinimaxH3Pipeline {
 
         let mut step_graphs = H3RegimeStepGraphs::new(self.use_graphs);
         let _plan_guard = self.engine.denoise_plan_guard();
+        let active_yield_gate = cb.yield_gate().or_else(|| self.yield_gate.clone());
+        let _yield_loop_guard = active_yield_gate.as_ref().map(|g| g.enter_loop());
+        let cancel_token = cb.cancel_token();
         let protected_prefix =
             geom.text_tokens + geom.condition_video_tokens + geom.audio_tokens;
         let mut per_step_ms = Vec::with_capacity(num_steps);
@@ -2303,6 +2328,24 @@ impl MinimaxH3Pipeline {
             }
             per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
             cb.on_progress(step_idx + 1, num_steps, f64::from(schedule.video.sigmas[step_idx]));
+            if let Some(ref gate) = active_yield_gate
+                && step_idx + 1 < num_steps
+            {
+                let allow_plan_activate = !self.use_graphs || step_idx >= 1;
+                let engine = Arc::clone(&self.engine);
+                let loras = Arc::clone(ctx.loras());
+                gate.maybe_yield_at_step_boundary_with(
+                    step_idx,
+                    Some(&cancel_token),
+                    &mut self.weights.blocks,
+                    |blocks| {
+                        engine.sync_compute()?;
+                        blocks.deactivate_plan();
+                        Ok(engine.reclaim_own_vmm_weights() as u64)
+                    },
+                    |blocks| blocks.resume_plan(&loras, allow_plan_activate),
+                )?;
+            }
         }
 
         let v_out = match video_lat {
@@ -2617,12 +2660,15 @@ impl MinimaxH3Pipeline {
         )?;
 
         let _plan_guard = self.engine.denoise_plan_guard();
+        let active_yield_gate = cb.yield_gate().or_else(|| self.yield_gate.clone());
+        let cancel_token = cb.cancel_token();
         let mut graph_rebuilds = 0usize;
         let mut per_step_ms = Vec::with_capacity(num_steps);
         let mut seq_len_per_step = Vec::with_capacity(num_steps);
         let mut unique_slots_per_step = Vec::with_capacity(num_steps);
 
         let loop_res: strassen::Result<()> = (|| {
+            let _yield_loop_guard = active_yield_gate.as_ref().map(|g| g.enter_loop());
             for step_idx in 0..num_steps {
                 ctx.check_cancelled()?;
 
@@ -3148,6 +3194,26 @@ impl MinimaxH3Pipeline {
                 }
                 per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
                 cb.on_progress(step_idx + 1, num_steps, f64::from(schedule.video.sigmas[step_idx]));
+                if let Some(ref gate) = active_yield_gate
+                    && step_idx + 1 < num_steps
+                {
+                    let next_is_regime_transition = step_idx + 1 == schedule.sol_dense_steps;
+                    let allow_plan_activate =
+                        !next_is_regime_transition && (!self.use_graphs || step_idx >= 1);
+                    let engine = Arc::clone(&self.engine);
+                    let loras = Arc::clone(ctx.loras());
+                    gate.maybe_yield_at_step_boundary_with(
+                        step_idx,
+                        Some(&cancel_token),
+                        &mut self.weights.blocks,
+                        |blocks| {
+                            engine.sync_compute()?;
+                            blocks.deactivate_plan();
+                            Ok(engine.reclaim_own_vmm_weights() as u64)
+                        },
+                        |blocks| blocks.resume_plan(&loras, allow_plan_activate),
+                    )?;
+                }
             }
             Ok(())
         })();
@@ -5173,5 +5239,159 @@ mod tests {
         assert!(borrowed_ok >= 64 * 1024);
         assert_eq!(pipe.cached_ctx.as_ref().unwrap().quant_policy(), &orig_quant);
         assert_eq!(pipe.cached_ctx.as_ref().unwrap().attn_policy(), &orig_attn);
+    }
+
+    #[test]
+    fn denoise_step_yield_gate_preserves_bit_identical_output_and_cancels_cleanly() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use strassen::model::NoopCallbacks;
+        use strassen::yield_gate::{StepYieldGate, YieldWaitOutcome};
+
+        let cfg = mini_h3_config();
+        let engine = Engine::cpu(SmArch::Sm89);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 99);
+        let weights = MinimaxH3Weights::load(&cfg, &loader).unwrap();
+
+        let geom = H3SequenceGeometry::build(64, 64, 22, 4, Vec::new()).unwrap();
+        let schedule = H3DualSchedule::build(3, false).unwrap();
+        let v_elems = geom.target_video_tokens * cfg.video_patch_dim() as usize;
+        let a_elems = geom.audio_tokens * cfg.audio_in_channels as usize;
+        let p_elems = geom.text_tokens * cfg.text_dim as usize;
+        let v_in = deterministic_bf16_vec(111, v_elems, 0.5);
+        let a_in = deterministic_bf16_vec(222, a_elems, 0.5);
+        let p_in = deterministic_bf16_vec(333, p_elems, 0.25);
+
+        // 1. Baseline unpreempted run.
+        let mut pipe = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, false);
+        let mut noop = NoopCallbacks::new();
+        let (v_base, a_base, _, _, _) = pipe
+            .denoise(
+                &geom,
+                &schedule,
+                &v_in,
+                &a_in,
+                &p_in,
+                None,
+                QuantPolicy::force_bf16(),
+                AttentionPolicy::auto(),
+                &mut noop,
+            )
+            .unwrap();
+        let dl_ctx = StepCtx::with_engine(Arc::clone(&engine), 4096).unwrap();
+        let v_base_bytes = v_base.to_host_bytes(&dl_ctx).unwrap();
+        let a_base_bytes = a_base.to_host_bytes(&dl_ctx).unwrap();
+
+        struct YieldTriggerCallbacks {
+            gate: Arc<StepYieldGate>,
+            cancel: Arc<AtomicBool>,
+            cancel_while_yielded: bool,
+            steps_seen: Arc<AtomicUsize>,
+            waiter: Option<std::thread::JoinHandle<YieldWaitOutcome>>,
+        }
+
+        impl RunCallbacks for YieldTriggerCallbacks {
+            fn on_progress(&mut self, step: usize, _total_steps: usize, _sigma: f64) {
+                self.steps_seen.fetch_add(1, Ordering::Relaxed);
+                if step == 1 {
+                    let handle = self.gate.request_yield();
+                    let gate = Arc::clone(&self.gate);
+                    let cancel = Arc::clone(&self.cancel);
+                    let do_cancel = self.cancel_while_yielded;
+                    self.waiter = Some(std::thread::spawn(move || {
+                        let outcome = handle.wait_until_yielded();
+                        if do_cancel {
+                            cancel.store(true, Ordering::Release);
+                            gate.cancel();
+                        }
+                        handle.release_yield();
+                        outcome
+                    }));
+                }
+            }
+
+            fn cancel_token(&self) -> Arc<AtomicBool> {
+                Arc::clone(&self.cancel)
+            }
+        }
+
+        // 2. Preempted run between step 0 and step 1 must produce bit-identical latents.
+        let gate = StepYieldGate::new_arc();
+        pipe.set_yield_gate(Some(Arc::clone(&gate)));
+        let steps_seen = Arc::new(AtomicUsize::new(0));
+        let mut cb_yield = YieldTriggerCallbacks {
+            gate: Arc::clone(&gate),
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancel_while_yielded: false,
+            steps_seen: Arc::clone(&steps_seen),
+            waiter: None,
+        };
+        let (v_yielded, a_yielded, _, _, _) = pipe
+            .denoise(
+                &geom,
+                &schedule,
+                &v_in,
+                &a_in,
+                &p_in,
+                None,
+                QuantPolicy::force_bf16(),
+                AttentionPolicy::auto(),
+                &mut cb_yield,
+            )
+            .unwrap();
+        let outcome = cb_yield
+            .waiter
+            .take()
+            .expect("step 1 must spawn yield waiter")
+            .join()
+            .unwrap();
+        assert_eq!(
+            outcome,
+            YieldWaitOutcome::Yielded {
+                step_idx: 0,
+                freed_vram_bytes: 0,
+            }
+        );
+        assert_eq!(steps_seen.load(Ordering::Relaxed), 3);
+        assert_eq!(gate.stats().yield_count, 1);
+        assert_eq!(v_yielded.to_host_bytes(&dl_ctx).unwrap(), v_base_bytes);
+        assert_eq!(a_yielded.to_host_bytes(&dl_ctx).unwrap(), a_base_bytes);
+
+        // 3. Cancellation while yielded returns `Error::Cancelled` without running steps 2..3.
+        let cancel_gate = StepYieldGate::new_arc();
+        pipe.set_yield_gate(Some(Arc::clone(&cancel_gate)));
+        let cancel_steps = Arc::new(AtomicUsize::new(0));
+        let mut cb_cancel = YieldTriggerCallbacks {
+            gate: Arc::clone(&cancel_gate),
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancel_while_yielded: true,
+            steps_seen: Arc::clone(&cancel_steps),
+            waiter: None,
+        };
+        let res = pipe.denoise(
+            &geom,
+            &schedule,
+            &v_in,
+            &a_in,
+            &p_in,
+            None,
+            QuantPolicy::force_bf16(),
+            AttentionPolicy::auto(),
+            &mut cb_cancel,
+        );
+        assert!(matches!(res, Err(strassen::Error::Cancelled)));
+        let cancel_outcome = cb_cancel
+            .waiter
+            .take()
+            .expect("step 1 must spawn cancel waiter")
+            .join()
+            .unwrap();
+        assert_eq!(
+            cancel_outcome,
+            YieldWaitOutcome::Yielded {
+                step_idx: 0,
+                freed_vram_bytes: 0,
+            }
+        );
+        assert_eq!(cancel_steps.load(Ordering::Relaxed), 1);
     }
 }
