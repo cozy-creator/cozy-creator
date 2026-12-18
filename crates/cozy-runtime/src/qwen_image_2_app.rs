@@ -1002,6 +1002,8 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
         )
     };
     let steps_per_img = sigmas.len().saturating_sub(1).max(1) as u64;
+    // LoRA execution mode follows the real step count (#4812).
+    pipeline.engine().set_planned_denoise_steps(Some(steps_per_img as usize));
     let num_images = params.num_images.max(1);
     let total_steps_all = steps_per_img * u64::from(num_images);
 

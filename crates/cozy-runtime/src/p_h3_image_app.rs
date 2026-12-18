@@ -926,6 +926,7 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send + ?Sized>(
 
     let num_images = req.num_images.max(1);
     let total_steps_all = (steps_per_img as u64) * u64::from(num_images);
+    engine.set_planned_denoise_steps(Some(steps_per_img));
     let mut images = Vec::with_capacity(num_images as usize);
     let mut peak_vram_bytes = 0u64;
 

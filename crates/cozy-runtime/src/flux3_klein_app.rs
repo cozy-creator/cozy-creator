@@ -774,6 +774,7 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send + ?Sized>(
 
     let num_images = params.num_images.max(1);
     let steps_per_img = params.steps.max(1) as u64;
+    engine.set_planned_denoise_steps(Some(steps_per_img as usize));
     let total_steps_all = steps_per_img * u64::from(num_images);
     let mut images = Vec::with_capacity(num_images as usize);
     let mut peak_vram_bytes = 0u64;

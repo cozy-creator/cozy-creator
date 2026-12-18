@@ -1528,6 +1528,7 @@ fn run_flux2_on_warm_runner<W: Write + ?Sized>(
             runner.dominant_lane(),
         )?;
         runner.set_attn_policy(attn_policy);
+        runner.engine().set_planned_denoise_steps(Some(params.steps.max(1)));
         let ref_grids: &[(u32, u32)] = encoded_refs.map_or(&[], |enc| enc.per_ref_grids.as_slice());
         let rebound = runner
             .ensure_geometry(params.width, params.height, txt_tokens as usize, ref_grids)

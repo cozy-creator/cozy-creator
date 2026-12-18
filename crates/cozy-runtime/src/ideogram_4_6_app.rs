@@ -1394,6 +1394,7 @@ impl ModelApp for Ideogram46App {
                 runner.dit_lane,
             )?;
             runner.pipeline.set_attn_policy(attn_policy);
+            runner.engine.set_planned_denoise_steps(Some(req.params.steps.max(1)));
 
             let request_id = ctx.request_id().to_owned();
             let cancel_flag = ctx.cancel_token();
