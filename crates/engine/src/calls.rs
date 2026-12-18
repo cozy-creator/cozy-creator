@@ -702,6 +702,11 @@ pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str
     if frame.unit == api::calcifer::TOKENS {
         payload["unit"] = api::calcifer::TOKENS.into();
     }
+    if let Some(phase) = frame.phase.filter(|p| *p != executor_api::ProgressPhase::Unknown) {
+        if let Ok(val) = serde_json::to_value(phase) {
+            payload["phase"] = val;
+        }
+    }
     if let Some(overall) = seen.overall(engine, id, frame) {
         payload["overall_fraction"] = overall.into();
     }

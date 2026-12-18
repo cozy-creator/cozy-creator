@@ -43,7 +43,8 @@ pub use crate::weights::{
     PinnedModule, SideFileTable, StreamedBlocks, TensorNeedSet, WeightLoader, WeightManifest,
 };
 pub use crate::yield_gate::{
-    StepYieldGate, StepYieldLoopGuard, StepYieldStats, YieldHandle, YieldWaitOutcome,
+    StepYieldGangGuard, StepYieldGate, StepYieldLoopGuard, StepYieldStats, YieldHandle,
+    YieldWaitOutcome,
 };
 
 /// Convenient prelude of core `strassen` types and traits.
@@ -62,7 +63,8 @@ pub mod prelude {
         PinnedModule, SideFileTable, StreamedBlocks, TensorNeedSet, WeightLoader, WeightManifest,
     };
     pub use crate::yield_gate::{
-        StepYieldGate, StepYieldLoopGuard, StepYieldStats, YieldHandle, YieldWaitOutcome,
+        StepYieldGangGuard, StepYieldGate, StepYieldLoopGuard, StepYieldStats, YieldHandle,
+        YieldWaitOutcome,
     };
     pub use crate::{Error, Result};
 }

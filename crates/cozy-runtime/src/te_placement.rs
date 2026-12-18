@@ -26,29 +26,8 @@ use crate::vram_authority::{
     DEFAULT_DRIVER_OVERHEAD_BYTES, GpuMemoryAuthority, LlmMemorySource, LlmSidecarResidency,
 };
 
-/// Environment variable controlling intra-node multi-GPU opportunistic TE placement.
-///
-/// - Unset / `"auto"` / `"opportunistic"` / `"1"` / `"true"` (default): opportunistically route
-///   heavy TE/PE stages to idle peer GPUs on multi-GPU hosts.
-/// - `"colocated"` / `"co-located"` / `"local"` / `"0"` / `"false"` / `"off"`: always co-locate
-///   TE/PE on `dit_gpu`.
-pub const ENV_COZY_TE_PLACEMENT: &str = "COZY_TE_PLACEMENT";
-
-/// Environment variable configuring dedicated/preferred TE GPUs (Disaggregated Serving Phase 2).
-///
-/// - Unset / `"auto"` (default): on `N >= 4` GPU nodes (when `mode == Opportunistic`), designate
-///   the highest-ordinal GPU `[N-1]` as the preferred TE GPU (`dedicated_te_gpus`) with
-///   VRAM-budgeted multi-TE LRU (`85%` of total VRAM, `--max-loaded 8`). On `< 4` GPU nodes, no
-///   GPU is designated dedicated (preserving Phase 1 opportunistic peer behavior).
-/// - `"none"` / `"off"` / `"false"` / `"disabled"`: disable dedicated TE GPU designation even on
-///   `N >= 4` GPU nodes (still allows Phase 1 opportunistic peer offload).
-/// - Comma-separated GPU ordinals (e.g. `"3"` or `"3,7"` or `"cuda:3,cuda:7"`): explicitly
-///   designate those visible GPU ordinal(s) as preferred multi-TE GPUs (out-of-range ordinals are
-///   ignored cleanly).
-pub const ENV_COZY_TE_GPUS: &str = "COZY_TE_GPUS";
-
-/// Minimum number of visible GPUs required before `COZY_TE_GPUS=auto` automatically designates
-/// GPU `[N-1]` as a dedicated multi-TE GPU.
+/// Minimum number of visible GPUs required before `TeGpuTopologyPolicy::Auto` automatically
+/// designates GPU `[N-1]` as a dedicated multi-TE GPU.
 pub const AUTO_DEDICATED_TE_MIN_GPUS: usize = 4;
 
 /// Default fraction (`85%`) of total GPU VRAM budgeted for multi-TE LRU residency inside
@@ -110,127 +89,21 @@ pub enum TePlacementMode {
     /// (zero-overhead no-op on single-GPU hosts).
     #[default]
     Opportunistic,
-    /// Opt-out (`COZY_TE_PLACEMENT=colocated`): always co-locate TE/PE on `dit_gpu`.
+    /// Always co-locate TE/PE on `dit_gpu`.
     Colocated,
 }
 
-impl TePlacementMode {
-    /// Parse an optional raw environment string into a [`TePlacementMode`].
-    ///
-    /// Returns `Some(Opportunistic)` when `None` or empty, `Some(Colocated)` for explicit opt-out
-    /// spellings, and `None` for unrecognized tokens.
-    pub fn parse(raw: Option<&str>) -> Option<Self> {
-        let Some(s) = raw else {
-            return Some(Self::Opportunistic);
-        };
-        let norm = s.trim().to_ascii_lowercase();
-        match norm.as_str() {
-            "" | "auto" | "opportunistic" | "1" | "true" | "on" | "yes" => {
-                Some(Self::Opportunistic)
-            }
-            "colocated" | "co-located" | "local" | "0" | "false" | "off" | "no" | "disabled" => {
-                Some(Self::Colocated)
-            }
-            _ => None,
-        }
-    }
-
-    /// Resolve a [`TePlacementMode`] from a raw env value, warning and defaulting to
-    /// [`Self::Opportunistic`] if the value is unrecognized.
-    pub fn from_env_str(raw: Option<&str>) -> Self {
-        match Self::parse(raw) {
-            Some(mode) => mode,
-            None => {
-                tracing::warn!(
-                    env = ENV_COZY_TE_PLACEMENT,
-                    value = raw.unwrap_or(""),
-                    "unrecognized COZY_TE_PLACEMENT value; defaulting to opportunistic (valid: opportunistic | colocated)"
-                );
-                Self::Opportunistic
-            }
-        }
-    }
-
-    /// Returns the measured default (`Opportunistic`); `COZY_TE_PLACEMENT` env override is retired (`cr-365`).
-    pub fn from_env() -> Self {
-        Self::Opportunistic
-    }
-}
-
-/// Configuration policy for dedicated/preferred TE GPUs (`COZY_TE_GPUS`).
+/// Configuration policy for dedicated/preferred TE GPUs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum TeGpuTopologyPolicy {
-    /// Default (`COZY_TE_GPUS` unset or `"auto"`): designate `[N-1]` on `N >= 4` GPU nodes when
-    /// `mode == Opportunistic`; keep Phase 1 opportunistic behavior on `< 4` GPU nodes.
+    /// Default: designate `[N-1]` on `N >= 4` GPU nodes when `mode == Opportunistic`;
+    /// keep Phase 1 opportunistic behavior on `< 4` GPU nodes.
     #[default]
     Auto,
-    /// Explicit opt-out (`COZY_TE_GPUS=none` / `off` / `false` / `disabled`).
+    /// Disable dedicated TE GPU designation.
     None,
-    /// Explicit GPU ordinal set (e.g. `COZY_TE_GPUS=3` or `COZY_TE_GPUS=3,7`).
+    /// Explicit GPU ordinal set.
     Explicit(BTreeSet<i32>),
-}
-
-impl TeGpuTopologyPolicy {
-    /// Parse an optional raw `COZY_TE_GPUS` string into a [`TeGpuTopologyPolicy`].
-    pub fn parse(raw: Option<&str>) -> std::result::Result<Self, String> {
-        let Some(s) = raw else {
-            return Ok(Self::Auto);
-        };
-        let trimmed = s.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
-            return Ok(Self::Auto);
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if matches!(lower.as_str(), "none" | "off" | "false" | "disabled") {
-            return Ok(Self::None);
-        }
-        let mut ordinals = BTreeSet::new();
-        for tok in trimmed.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-            let num_str = tok
-                .strip_prefix("cuda:")
-                .or_else(|| tok.strip_prefix("CUDA:"))
-                .unwrap_or(tok);
-            let ord = num_str.parse::<i32>().map_err(|_| {
-                format!(
-                    "invalid GPU ordinal `{tok}` in {ENV_COZY_TE_GPUS} (expected `auto`, `none`, or comma-separated non-negative GPU ordinals)"
-                )
-            })?;
-            if ord < 0 {
-                return Err(format!(
-                    "negative GPU ordinal `{ord}` in {ENV_COZY_TE_GPUS} is not allowed"
-                ));
-            }
-            ordinals.insert(ord);
-        }
-        if ordinals.is_empty() {
-            return Err(format!(
-                "{ENV_COZY_TE_GPUS} list contained no valid GPU ordinals"
-            ));
-        }
-        Ok(Self::Explicit(ordinals))
-    }
-
-    /// Resolve a [`TeGpuTopologyPolicy`] from a raw env string, warning and defaulting to
-    /// [`Self::Auto`] on unrecognized values.
-    pub fn from_env_str(raw: Option<&str>) -> Self {
-        match Self::parse(raw) {
-            Ok(policy) => policy,
-            Err(err) => {
-                tracing::warn!(
-                    env = ENV_COZY_TE_GPUS,
-                    value = raw.unwrap_or(""),
-                    error = %err,
-                    "unrecognized COZY_TE_GPUS value; defaulting to auto"
-                );
-                Self::Auto
-            }
-        }
-    }
-
-    /// Returns the measured default (`Auto`); `COZY_TE_GPUS` env override is retired (`cr-365`).
-    pub fn from_env() -> Self {
-        Self::Auto
-    }
 }
 
 /// Resolve the effective sorted list of dedicated/preferred TE GPU ordinals for `(policy, mode,
@@ -533,6 +406,9 @@ struct RouterState {
     te_gpu_policy: TeGpuTopologyPolicy,
     gpus: BTreeMap<i32, u64>,
     peers: BTreeMap<i32, PeerGpuTracker>,
+    /// Logical GPU ordinals currently held or reserved by Engine for external executors
+    /// (e.g. standalone `cozy-llama`, `cl-1414` SC-8); never eligible for peer TE offload.
+    external_busy_gpus: BTreeSet<i32>,
     unload_hook: Option<TeUnloadHook>,
     pre_encode_cancel_hook: Option<PreEncodeCancelHook>,
     stats: TePlacementStats,
@@ -620,12 +496,81 @@ impl TePlacementRouter {
                 te_gpu_policy,
                 gpus,
                 peers: BTreeMap::new(),
+                external_busy_gpus: BTreeSet::new(),
                 unload_hook: None,
                 pre_encode_cancel_hook: None,
                 stats: TePlacementStats::default(),
             }),
             in_flight_cv: Condvar::new(),
         })
+    }
+
+    /// Update the authoritative set of logical GPU ordinals currently owned by Engine for
+    /// external executors (standalone `cozy-llama`, isolated workers, or other runs outside this
+    /// daemon, `cl-1414` SC-8).
+    ///
+    /// Immediately blocks future peer TE offload onto those GPUs (in both `TePlacementRouter` and
+    /// `GpuLaneScheduler::try_acquire_stage_nonblocking`) and unloads any idle peer TE sidecar
+    /// currently parked on a newly external-busy GPU.
+    pub fn set_external_busy_gpus(&self, busy_gpus: &[i32]) {
+        let next_set: BTreeSet<i32> = busy_gpus.iter().copied().collect();
+        self.scheduler.set_external_busy_gpus(busy_gpus);
+        let (newly_busy, unload_hook, cancel_hook) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let added: Vec<i32> = next_set
+                .difference(&st.external_busy_gpus)
+                .copied()
+                .collect();
+            st.external_busy_gpus = next_set;
+            (
+                added,
+                st.unload_hook.clone(),
+                st.pre_encode_cancel_hook.clone(),
+            )
+        };
+        for gpu in newly_busy {
+            if let Some(ref cancel) = cancel_hook {
+                cancel(gpu);
+            }
+            let can_unload_now = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.peers
+                    .get(&gpu)
+                    .is_some_and(|p| p.in_flight_rpcs == 0 && !p.warm_tes.is_empty())
+            };
+            if can_unload_now {
+                if let Some(ref unload) = unload_hook {
+                    let _ = unload(gpu);
+                } else if let Some(ref lookup) = self.llm_lookup {
+                    let cache = lookup(gpu);
+                    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+                    let _ = cache.reclaim_idle_if_above(gpu, 0, true);
+                    #[cfg(not(all(
+                        feature = "cuda",
+                        any(target_os = "linux", target_os = "windows")
+                    )))]
+                    if let Some(mut client) = cache.take() {
+                        let _ = client.unload_to_ram();
+                    }
+                }
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(peer) = st.peers.get_mut(&gpu) {
+                    peer.warm_tes.clear();
+                    peer.warm_te_vram_bytes = 0;
+                }
+            }
+        }
+    }
+
+    /// Snapshot the current set of GPUs marked busy externally by Engine (`cl-1414` SC-8).
+    pub fn external_busy_gpus(&self) -> Vec<i32> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .external_busy_gpus
+            .iter()
+            .copied()
+            .collect()
     }
 
     /// Current placement mode (`Opportunistic` vs `Colocated`).
@@ -983,7 +928,7 @@ impl TePlacementRouter {
         &self,
         req: &TePlacementRequest,
     ) -> std::result::Result<Vec<(i32, TePlacementReason)>, TePlacementDecision> {
-        let (mode, te_gpu_policy, gpu_totals, peer_snapshots) = {
+        let (mode, te_gpu_policy, gpu_totals, peer_snapshots, external_busy) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let peers_copy: BTreeMap<i32, PeerGpuTracker> = st.peers.clone();
             (
@@ -991,6 +936,7 @@ impl TePlacementRouter {
                 st.te_gpu_policy.clone(),
                 st.gpus.clone(),
                 peers_copy,
+                st.external_busy_gpus.clone(),
             )
         };
 
@@ -1066,6 +1012,9 @@ impl TePlacementRouter {
         // 5. Highest ordinal (`N-1` down to `0`) so GPU 0 stays clean for primary DiTs.
         let mut scored: Vec<((bool, bool, bool, bool, i32), i32, TePlacementReason)> = Vec::new();
         for peer in peer_ordinals {
+            if external_busy.contains(&peer) || self.scheduler.is_external_busy(peer) {
+                continue;
+            }
             if self.scheduler.is_gpu_busy(peer) {
                 continue;
             }
@@ -1355,6 +1304,9 @@ impl TePlacementRouter {
         let te_needed = req.te_estimated_vram_bytes;
         let mut scored: Vec<((bool, bool, bool, i32), i32, TePlacementReason)> = Vec::new();
         for peer in peer_ordinals {
+            if self.scheduler.is_external_busy(peer) {
+                continue;
+            }
             if self.scheduler.is_gpu_busy(peer) {
                 continue;
             }
@@ -2033,32 +1985,9 @@ mod tests {
     }
 
     #[test]
-    fn env_colocated_override_disables_opportunistic_peer_placement() {
-        assert_eq!(
-            TePlacementMode::from_env_str(None),
-            TePlacementMode::Opportunistic
-        );
-        assert_eq!(
-            TePlacementMode::from_env_str(Some("opportunistic")),
-            TePlacementMode::Opportunistic
-        );
-        assert_eq!(
-            TePlacementMode::from_env_str(Some("colocated")),
-            TePlacementMode::Colocated
-        );
-        assert_eq!(
-            TePlacementMode::from_env_str(Some("COLOCATED")),
-            TePlacementMode::Colocated
-        );
-        assert_eq!(
-            TePlacementMode::from_env_str(Some("0")),
-            TePlacementMode::Colocated
-        );
-
-        let (_sched, auth, router) = make_router(
-            &[(0, 24), (1, 24)],
-            TePlacementMode::from_env_str(Some("colocated")),
-        );
+    fn colocated_mode_disables_opportunistic_peer_placement() {
+        let (_sched, auth, router) =
+            make_router(&[(0, 24), (1, 24)], TePlacementMode::Colocated);
         seed_warm_dit(&auth, 0, "ideogram-4-6-dit", 18);
 
         let req = heavy_te_req(0, "qwen3-vl-8b", 16, 18);
@@ -2440,65 +2369,9 @@ mod tests {
     }
 
     #[test]
-    fn cozy_te_gpus_env_parser_handles_auto_none_explicit_lists_and_out_of_range() {
-        // Default / auto spellings.
-        assert_eq!(TeGpuTopologyPolicy::parse(None), Ok(TeGpuTopologyPolicy::Auto));
-        assert_eq!(
-            TeGpuTopologyPolicy::parse(Some("")),
-            Ok(TeGpuTopologyPolicy::Auto)
-        );
-        assert_eq!(
-            TeGpuTopologyPolicy::parse(Some("auto")),
-            Ok(TeGpuTopologyPolicy::Auto)
-        );
-        assert_eq!(
-            TeGpuTopologyPolicy::parse(Some("AUTO")),
-            Ok(TeGpuTopologyPolicy::Auto)
-        );
-
-        // Opt-out spellings.
-        for raw in ["none", "NONE", "off", "false", "disabled"] {
-            assert_eq!(
-                TeGpuTopologyPolicy::parse(Some(raw)),
-                Ok(TeGpuTopologyPolicy::None),
-                "expected `{raw}` to parse as None"
-            );
-        }
-
-        // Single ordinal (including GPU 0, which must NOT be treated as false/none!).
-        assert_eq!(
-            TeGpuTopologyPolicy::parse(Some("0")),
-            Ok(TeGpuTopologyPolicy::Explicit(BTreeSet::from([0])))
-        );
-        assert_eq!(
-            TeGpuTopologyPolicy::parse(Some("3")),
-            Ok(TeGpuTopologyPolicy::Explicit(BTreeSet::from([3])))
-        );
-
-        // Comma-separated lists and `cuda:` prefixes.
-        assert_eq!(
-            TeGpuTopologyPolicy::parse(Some("3,7")),
-            Ok(TeGpuTopologyPolicy::Explicit(BTreeSet::from([3, 7])))
-        );
-        assert_eq!(
-            TeGpuTopologyPolicy::parse(Some(" cuda:3 , CUDA:7 , 3 ")),
-            Ok(TeGpuTopologyPolicy::Explicit(BTreeSet::from([3, 7])))
-        );
-
-        // Invalid / negative / empty lists return Err and fall back to Auto in `from_env_str`.
-        for bad in ["-1", "3,-1", "foo", ",,,", "cuda:abc"] {
-            assert!(
-                TeGpuTopologyPolicy::parse(Some(bad)).is_err(),
-                "expected `{bad}` to fail parsing"
-            );
-            assert_eq!(
-                TeGpuTopologyPolicy::from_env_str(Some(bad)),
-                TeGpuTopologyPolicy::Auto
-            );
-        }
-
+    fn resolve_dedicated_te_gpus_handles_auto_none_explicit_lists_and_out_of_range() {
         // Out-of-range ordinals are filtered cleanly against `known_gpus`.
-        let policy_with_oob = TeGpuTopologyPolicy::parse(Some("3,7,99")).unwrap();
+        let policy_with_oob = TeGpuTopologyPolicy::Explicit(BTreeSet::from([3, 7, 99]));
         assert_eq!(
             resolve_dedicated_te_gpus(
                 &policy_with_oob,
@@ -2515,7 +2388,7 @@ mod tests {
             ),
             Vec::<i32>::new()
         );
-        // Single-GPU host is NEVER marked dedicated even with explicit `COZY_TE_GPUS=0`.
+        // Single-GPU host is NEVER marked dedicated even with explicit `[0]`.
         assert_eq!(
             resolve_dedicated_te_gpus(
                 &TeGpuTopologyPolicy::Explicit(BTreeSet::from([0])),
@@ -2588,7 +2461,7 @@ mod tests {
         );
         assert_eq!(r8.dedicated_te_gpus(), vec![7]);
 
-        r8.set_te_gpu_policy(TeGpuTopologyPolicy::parse(Some("3,7")).unwrap());
+        r8.set_te_gpu_policy(TeGpuTopologyPolicy::Explicit(BTreeSet::from([3, 7])));
         assert_eq!(r8.dedicated_te_gpus(), vec![3, 7]);
         let req_gpu0 = heavy_te_req(0, "qwen3-vl-32b", 32, 30);
         assert_eq!(r8.plan_placement(&req_gpu0).te_gpu, 7);

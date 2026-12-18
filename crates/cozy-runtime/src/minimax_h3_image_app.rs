@@ -488,12 +488,17 @@ pub fn prepare_minimax_h3_image_conditioning_cached_with_stage(
 #[cfg(feature = "cuda")]
 struct H3ImageFollowerCallbacks {
     cancel: Arc<AtomicBool>,
+    yield_gate: Option<Arc<strassen::yield_gate::StepYieldGate>>,
 }
 
 #[cfg(feature = "cuda")]
 impl strassen::model::RunCallbacks for H3ImageFollowerCallbacks {
     fn cancel_token(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancel)
+    }
+
+    fn yield_gate(&self) -> Option<Arc<strassen::yield_gate::StepYieldGate>> {
+        self.yield_gate.clone()
     }
 
     fn on_progress(&mut self, _step: usize, _total_steps: usize, _sigma: f64) {}
@@ -761,11 +766,15 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send + ?Sized>(
                 let follower_quant = mg.quant_policy.clone();
                 let follower_attn = attn_policy.clone();
                 let follower_cancel = Arc::clone(&cancel_flag);
+                let follower_yield_gate = crate::server::active_yield_gate(request_id);
 
-                let rows_res = mg.ulysses_runtime.run_rank0_and_followers(
-                    mg.target_devices,
-                    Arc::clone(&cancel_flag),
-                    |_dev0, pg0| {
+                let rows_res = mg
+                    .ulysses_runtime
+                    .run_rank0_and_followers_with_yield_gate(
+                        mg.target_devices,
+                        Arc::clone(&cancel_flag),
+                        follower_yield_gate.clone(),
+                        |_dev0, pg0| {
                         pipeline.engine().make_current()?;
                         pipeline.set_dist(Some(pg0));
                         let mut cbs = IpcStepCallbacks::new(
@@ -871,6 +880,7 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send + ?Sized>(
                         f_pipeline.set_dist(Some(pg));
                         let mut cb = H3ImageFollowerCallbacks {
                             cancel: Arc::clone(&follower_cancel),
+                            yield_gate: follower_yield_gate.clone(),
                         };
                         let res = f_pipeline
                             .denoise_6step(
@@ -885,7 +895,14 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send + ?Sized>(
                             .map(|_| ());
                         f_pipeline.set_dist(None);
                         f_pipeline.engine().release_ephemeral_buffers();
-                        if res.is_ok() {
+                        let keep_cached = match &res {
+                            Ok(()) => true,
+                            Err(e) => {
+                                !crate::warm_cache::is_sticky_device_fault_error(e)
+                                    && matches!(e, Error::Cancelled | Error::OutOfMemory(_))
+                            }
+                        };
+                        if keep_cached {
                             slot.insert(
                                 follower_key,
                                 FollowerDitRunner::MinimaxH3Image {

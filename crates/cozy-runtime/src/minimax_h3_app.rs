@@ -124,7 +124,7 @@ use crate::orbit_app::{
 };
 #[cfg(feature = "cuda")]
 use crate::orbit_app::{orbit_output_to_app_outputs, require_orbit_orb360_lora_path_from_binding};
-use crate::server::{send_progress_frame, send_stage_frame};
+use crate::server::{send_progress_frame, send_stage_frame, send_stage_frame_with_phase};
 #[cfg(feature = "cuda")]
 use crate::ulysses_runtime::{FollowerDitRunner, UlyssesRuntime};
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey, local_file_fingerprint};
@@ -140,6 +140,7 @@ use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey, local_file_fingerprint};
 struct H3PipelineSessionGuard<'a> {
     pipeline: &'a mut MinimaxH3Pipeline,
     detach_adapters_on_drop: bool,
+    clear_dist_on_drop: bool,
     clear_ctx_on_drop: bool,
     release_ephemeral_on_drop: bool,
 }
@@ -148,21 +149,25 @@ impl<'a> H3PipelineSessionGuard<'a> {
     #[allow(clippy::too_many_arguments)]
     fn attach(
         pipeline: &'a mut MinimaxH3Pipeline,
-        dist: Option<Arc<strassen::engine::ProcessGroup>>,
+        dist: Option<Option<Arc<strassen::engine::ProcessGroup>>>,
         loras: Option<Arc<LoraSet>>,
         pdd8_heads: Option<Arc<PddOutputHeads>>,
         adaln_tables: Option<Arc<AdalnPrunedHostTables>>,
         detach_adapters_on_drop: bool,
+        clear_dist_on_drop: bool,
         clear_ctx_on_drop: bool,
         release_ephemeral_on_drop: bool,
     ) -> Self {
-        pipeline.set_dist(dist);
+        if let Some(dist) = dist {
+            pipeline.set_dist(dist);
+        }
         pipeline.set_loras(loras);
         pipeline.set_pdd8_heads(pdd8_heads);
         pipeline.set_adaln_tables(adaln_tables);
         Self {
             pipeline,
             detach_adapters_on_drop,
+            clear_dist_on_drop,
             clear_ctx_on_drop,
             release_ephemeral_on_drop,
         }
@@ -170,6 +175,13 @@ impl<'a> H3PipelineSessionGuard<'a> {
 
     fn pipeline(&mut self) -> &mut MinimaxH3Pipeline {
         self.pipeline
+    }
+
+    /// Preserve the warm multi-GPU [`ProcessGroup`] and captured `StepGraph`s on drop after a
+    /// clean non-poisoned completion (`cr-396` UL-5).
+    #[cfg(feature = "cuda")]
+    fn preserve_warm_dist_on_drop(&mut self) {
+        self.clear_dist_on_drop = false;
     }
 }
 
@@ -180,7 +192,9 @@ impl Drop for H3PipelineSessionGuard<'_> {
             self.pipeline.set_pdd8_heads(None);
             self.pipeline.set_adaln_tables(None);
         }
-        self.pipeline.set_dist(None);
+        if self.clear_dist_on_drop {
+            self.pipeline.set_dist(None);
+        }
         if self.clear_ctx_on_drop {
             self.pipeline.clear_cached_ctx();
         }
@@ -2710,6 +2724,7 @@ struct DecodedRefMedia {
 #[cfg(feature = "cuda")]
 struct FollowerCancelCallbacks {
     cancel: Arc<AtomicBool>,
+    yield_gate: Option<Arc<strassen::yield_gate::StepYieldGate>>,
 }
 
 #[cfg(feature = "cuda")]
@@ -2718,7 +2733,90 @@ impl RunCallbacks for FollowerCancelCallbacks {
         Arc::clone(&self.cancel)
     }
 
+    fn yield_gate(&self) -> Option<Arc<strassen::yield_gate::StepYieldGate>> {
+        self.yield_gate.clone()
+    }
+
     fn on_progress(&mut self, _step: usize, _total_steps: usize, _sigma: f64) {}
+}
+
+/// Returns `true` when a follower error is recoverable (e.g. `Cancelled` or transient OOM) and
+/// NOT a sticky CUDA/NCCL device fault, so its warm DiT runner stays cached (`cr-396` UL-7).
+#[cfg(feature = "cuda")]
+fn is_recoverable_h3_follower_error(err: &Error) -> bool {
+    !crate::warm_cache::is_sticky_device_fault_error(err)
+        && matches!(err, Error::Cancelled | Error::OutOfMemory(_))
+}
+
+#[cfg(feature = "cuda")]
+fn load_or_take_h3_follower_runner(
+    runtime: &UlyssesRuntime,
+    dev: i32,
+    ck: &Arc<Checkpoint>,
+    trunk_name: &'static str,
+    vram_cap: Option<u64>,
+    sidecar_path: &Path,
+    quant_policy: &QuantPolicy,
+    requested_adapters: &[WarmAdapterKey],
+    turbo: bool,
+) -> Result<(
+    Arc<crate::warm_cache::WarmRunnerCache<FollowerDitRunner>>,
+    WarmRunnerKey,
+    Arc<Engine>,
+    MinimaxH3Pipeline,
+    Vec<WarmAdapterKey>,
+    bool,
+)> {
+    use strassen::engine::EngineConfig;
+    let slot = runtime.follower_warm_cache(dev, ModelFamily::MinimaxH3);
+    let follower_key = WarmRunnerKey::new(
+        ModelFamily::MinimaxH3,
+        dev,
+        &ck.id().sha256,
+        "dit-only-follower",
+        quant_policy.clone(),
+    )
+    .with_flag("trunk", trunk_name);
+    let (cached, evicted_dev) = slot.take_matching_or_evict(&follower_key);
+    if let Some(ev) = evicted_dev {
+        let _ = crate::vram_authority::reclaim_after_eviction(ev);
+    }
+    let (f_engine, f_pipeline, f_adapters, f_turbo) = match cached {
+        Some(FollowerDitRunner::MinimaxH3 {
+            engine,
+            pipeline,
+            active_adapters,
+            active_turbo,
+        }) => (engine, *pipeline, active_adapters, active_turbo),
+        _ => {
+            let f_eng = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(dev)
+                    .with_sidecar_path(sidecar_path)
+                    .with_optional_vram_budget_bytes(vram_cap),
+            )?;
+            let comp = ck
+                .component(trunk_name)
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let mut f_cfg = MinimaxH3Config::from_component(comp)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            if let Some(needs) = h3_trunk_need_set(ck, trunk_name)? {
+                WeightLoader::prefetch_needed(ck, &needs)?;
+                f_cfg.modulation = MinimaxH3Modulation::AdalnPruned;
+            }
+            let loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&f_eng),
+                Arc::clone(ck),
+                trunk_name,
+                quant_policy.clone(),
+            )?
+            .with_vram_budget(f_eng.vram_budget_bytes(), 512 * 1024 * 1024);
+            let (weights, _) = MinimaxH3Weights::load_with_loras(&f_cfg, &loader, None)?;
+            let pipe = MinimaxH3Pipeline::new(Arc::clone(&f_eng), weights, true);
+            (f_eng, pipe, requested_adapters.to_vec(), turbo)
+        }
+    };
+    Ok((slot, follower_key, f_engine, f_pipeline, f_adapters, f_turbo))
 }
 
 /// Multi-GPU Ulysses dispatch parameters passed from `execute_minimax_h3_on_warm_runner` into
@@ -2776,6 +2874,58 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
     }
 
     let engine = Arc::clone(pipeline.engine());
+
+    // Overlap follower DiT engine/weight warmup on GPUs `1..P-1` with rank-0 text encoding and
+    // reference encoding on the persistent per-GPU FIFO `RankPool` threads (`cr-396` UL-7).
+    // Kept in an RAII `FollowerWarmupGuard` so early errors/cancellations cancel and join every
+    // follower warmup task before `on_invoke` exits.
+    #[cfg(feature = "cuda")]
+    let _follower_warmup_guard = if let Some(mg) = multi_gpu
+        && mg.target_devices.len() > 1
+    {
+        let warm_rt = Arc::clone(&mg.ulysses_runtime);
+        let warm_ck = Arc::clone(&mg.primary_ck);
+        let warm_trunk = mg.trunk_name;
+        let warm_cap = mg.vram_cap_bytes;
+        let warm_sidecar = mg.sidecar_path.to_path_buf();
+        let warm_quant = mg.quant_policy.clone();
+        let warm_adapters = mg.requested_adapters.clone();
+        let warm_turbo = mg.turbo;
+        let warm_cancel = Arc::clone(&cancel_flag);
+        Some(mg.ulysses_runtime.kickoff_follower_warmup(
+            mg.target_devices,
+            move |dev, warmup_abort| {
+                if warm_cancel.load(Ordering::Acquire) || warmup_abort.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Ok((slot, key, f_engine, f_pipeline, f_adapters, f_turbo)) =
+                    load_or_take_h3_follower_runner(
+                        &warm_rt,
+                        dev,
+                        &warm_ck,
+                        warm_trunk,
+                        warm_cap,
+                        &warm_sidecar,
+                        &warm_quant,
+                        &warm_adapters,
+                        warm_turbo,
+                    )
+                {
+                    slot.insert(
+                        key,
+                        FollowerDitRunner::MinimaxH3 {
+                            engine: f_engine,
+                            pipeline: Box::new(f_pipeline),
+                            active_adapters: f_adapters,
+                            active_turbo: f_turbo,
+                        },
+                    );
+                }
+            },
+        ))
+    } else {
+        None
+    };
     let cfg = pipeline.config().clone();
     let v_channels = cfg.in_channels as usize;
     let a_channels = cfg.audio_in_channels as usize;
@@ -3915,18 +4065,24 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
         let multi_gpu_active = multi_gpu.filter(|mg| mg.target_devices.len() > 1);
         #[cfg(not(feature = "cuda"))]
         let multi_gpu_active: Option<()> = None;
-        // On the single-GPU warm runner (`has_prebuilt_adapters && multi_gpu_active.is_none()`),
-        // keep `loras`, `pdd8_heads`, and `adaln_tables` attached on `pipeline` across consecutive
-        // invokes so `MinimaxH3Pipeline::set_loras` / `set_adaln_tables` hit pointer equality on
-        // the next request instead of clearing `cached_ctx` and invalidating all 100 warm graphs!
-        let detach_adapters_on_drop = !has_prebuilt_adapters || multi_gpu_active.is_some();
+        // Keep prebuilt `loras`, `pdd8_heads`, and `adaln_tables` attached across consecutive
+        // single-GPU AND multi-GPU invokes (`cr-396` UL-5) so warm `StepGraph`s stay valid!
+        let detach_adapters_on_drop = !has_prebuilt_adapters;
+        let initial_dist = if multi_gpu_active.is_some() {
+            // Preserve any existing warm `ProcessGroup` until `run_rank0_and_followers` calls
+            // `set_dist(Some(pg0))`, avoiding spurious `cached_ctx` invalidation on warm cliques.
+            None
+        } else {
+            Some(None)
+        };
         let mut rank0_guard = H3PipelineSessionGuard::attach(
             pipeline,
-            None,
+            initial_dist,
             active_lora_set.clone(),
             active_pdd8_heads.clone(),
             active_adaln_tables.clone(),
             detach_adapters_on_drop,
+            true,
             false,
             false,
         );
@@ -3949,156 +4105,150 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
             let follower_adapters = mg.requested_adapters.clone();
             let follower_turbo = mg.turbo;
             let follower_cancel = Arc::clone(&cancel_flag);
+            let follower_yield_gate = crate::server::active_yield_gate(request_id);
             let follower_attn_policy = attn_policy.clone();
 
-            let rank0_gather_res = mg.ulysses_runtime.run_rank0_and_followers(
-                mg.target_devices,
-                Arc::clone(&cancel_flag),
-                |_dev0, pg0| {
-                    let p0 = rank0_guard.pipeline();
-                    p0.engine().make_current()?;
-                    p0.set_dist(Some(pg0));
-                    let mut cb = IpcStepCallbacks::new(
-                        request_id,
-                        "denoising",
-                        0,
-                        None,
-                        Arc::clone(&cancel_flag),
-                        writer,
-                    );
-                    let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
-                    let denoise_res = p0.denoise_ref2va(
-                        &mut plan,
-                        clips_opt,
-                        &schedule,
-                        &hs.hidden_states_bf16,
-                        QuantPolicy::auto(),
-                        attn_policy.clone(),
-                        &mut cb,
-                    );
-                    if let Some(io_err) = cb.take_io_error() {
-                        return Err(Error::Io(io_err));
-                    }
-                    if cancel_flag.load(Ordering::Acquire) {
-                        return Ok(None);
-                    }
-                    let denoise = denoise_res?;
-                    let gathered = p0.gather_ref2va_targets_to_rank0(&plan, &denoise)?;
-                    drop(denoise);
-                    Ok(gathered)
-                },
-                move |_rank, dev, pg| {
-                    use strassen::engine::EngineConfig;
-                    let slot = follower_runtime.follower_warm_cache(dev, ModelFamily::MinimaxH3);
-                    let follower_key = WarmRunnerKey::new(
-                        ModelFamily::MinimaxH3,
-                        dev,
-                        &follower_ck.id().sha256,
-                        "dit-only-follower",
-                        follower_quant.clone(),
-                    )
-                    .with_flag("trunk", follower_trunk);
-                    let (cached, evicted_dev) = slot.take_matching_or_evict(&follower_key);
-                    if let Some(ev) = evicted_dev {
-                        let _ = crate::vram_authority::reclaim_after_eviction(ev);
-                    }
-                    let (f_engine, mut f_pipeline, f_adapters, f_turbo) = match cached {
-                        Some(FollowerDitRunner::MinimaxH3 {
-                            engine,
-                            pipeline,
-                            active_adapters,
-                            active_turbo,
-                        }) => (engine, *pipeline, active_adapters, active_turbo),
-                        _ => {
-                            let f_eng = Engine::cuda(
-                                EngineConfig::new()
-                                    .with_device(dev)
-                                    .with_sidecar_path(&follower_sidecar)
-                                    .with_optional_vram_budget_bytes(follower_vram_cap),
-                            )?;
-                            let comp = follower_ck
-                                .component(follower_trunk)
-                                .map_err(|e| Error::Weights(e.to_string()))?;
-                            let mut f_cfg = MinimaxH3Config::from_component(comp)
-                                .map_err(|e| Error::Config(e.to_string()))?;
-                            if let Some(needs) = h3_trunk_need_set(&follower_ck, follower_trunk)? {
-                                WeightLoader::prefetch_needed(&follower_ck, &needs)?;
-                                f_cfg.modulation = MinimaxH3Modulation::AdalnPruned;
-                            }
-                            let loader = WeightLoader::from_checkpoint_live(
-                                Arc::clone(&f_eng),
-                                Arc::clone(&follower_ck),
-                                follower_trunk,
-                                follower_quant.clone(),
-                            )?
-                            .with_vram_budget(f_eng.vram_budget_bytes(), 512 * 1024 * 1024);
-                            let (weights, _) =
-                                MinimaxH3Weights::load_with_loras(&f_cfg, &loader, None)?;
-                            let pipe = MinimaxH3Pipeline::new(Arc::clone(&f_eng), weights, true);
-                            (f_eng, pipe, follower_adapters.clone(), follower_turbo)
-                        }
-                    };
-
-                    f_engine.make_current()?;
-                    // Keep `dist`, cached `StepCtx`, and adapters alive through BOTH video and
-                    // audio gathers; `H3PipelineSessionGuard` cleans up on a single shared exit
-                    // path covering success, cancellation, error, and panic.
-                    let res = {
-                        let mut f_guard = H3PipelineSessionGuard::attach(
-                            &mut f_pipeline,
-                            Some(pg),
-                            shared_loras.clone(),
-                            shared_pdd8.clone(),
-                            shared_adaln.clone(),
-                            true,
-                            true,
-                            true,
+            let mut rank0_pg_clean = false;
+            let rank0_gather_res = mg
+                .ulysses_runtime
+                .run_rank0_and_followers_with_yield_gate(
+                    mg.target_devices,
+                    Arc::clone(&cancel_flag),
+                    follower_yield_gate.clone(),
+                    |_dev0, pg0| {
+                        let pg0_check = Arc::clone(&pg0);
+                        let p0 = rank0_guard.pipeline();
+                        p0.engine().make_current()?;
+                        p0.set_dist(Some(pg0));
+                        let mut cb = IpcStepCallbacks::new(
+                            request_id,
+                            "denoising",
+                            0,
+                            None,
+                            Arc::clone(&cancel_flag),
+                            writer,
                         );
-                        let mut local_plan = (*shared_plan).clone();
-                        let mut local_clips = (*shared_clips).clone();
-                        let clips_opt = local_clips.releases().then_some(&mut local_clips);
-                        let mut cb = FollowerCancelCallbacks {
-                            cancel: Arc::clone(&follower_cancel),
-                        };
-                        let denoise_res = f_guard.pipeline().denoise_ref2va(
-                            &mut local_plan,
+                        let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
+                        let denoise_res = p0.denoise_ref2va(
+                            &mut plan,
                             clips_opt,
-                            &shared_schedule,
-                            &shared_hs_bf16,
+                            &schedule,
+                            &hs.hidden_states_bf16,
                             QuantPolicy::auto(),
-                            follower_attn_policy.clone(),
+                            attn_policy.clone(),
                             &mut cb,
                         );
-                        match denoise_res {
-                            Ok(denoise) => {
-                                let g = if follower_cancel.load(Ordering::Acquire) {
-                                    Ok(())
-                                } else {
-                                    f_guard
-                                        .pipeline()
-                                        .gather_ref2va_targets_to_rank0(&local_plan, &denoise)
-                                        .map(|_| ())
-                                };
-                                drop(denoise);
-                                g
-                            }
-                            Err(e) => Err(e),
+                        if let Some(io_err) = cb.take_io_error() {
+                            return Err(Error::Io(io_err));
                         }
-                    };
-                    if res.is_ok() {
-                        slot.insert(
-                            follower_key,
-                            FollowerDitRunner::MinimaxH3 {
-                                engine: f_engine,
-                                pipeline: Box::new(f_pipeline),
-                                active_adapters: f_adapters,
-                                active_turbo: f_turbo,
-                            },
-                        );
-                    }
-                    res
-                },
-            );
+                        if cancel_flag.load(Ordering::Acquire) {
+                            return Ok(None);
+                        }
+                        let denoise = denoise_res?;
+                        let gathered = p0.gather_ref2va_targets_to_rank0(&plan, &denoise)?;
+                        drop(denoise);
+                        rank0_pg_clean =
+                            !pg0_check.is_poisoned() && !cancel_flag.load(Ordering::Acquire);
+                        Ok(gathered)
+                    },
+                    move |_rank, dev, pg| {
+                        let (slot, follower_key, f_engine, mut f_pipeline, f_adapters, f_turbo) =
+                            load_or_take_h3_follower_runner(
+                                &follower_runtime,
+                                dev,
+                                &follower_ck,
+                                follower_trunk,
+                                follower_vram_cap,
+                                &follower_sidecar,
+                                &follower_quant,
+                                &follower_adapters,
+                                follower_turbo,
+                            )?;
+
+                        f_engine.make_current()?;
+                        let pg_check = Arc::clone(&pg);
+                        // Preserve `dist`, adapters, and warm `StepGraph`s on clean completion
+                        // (`cr-396` UL-5); on error, cancel, or poison `H3PipelineSessionGuard::drop`
+                        // still clears `dist` so poisoned `NcclWorld` handles are never retained.
+                        let res = {
+                            let mut f_guard = H3PipelineSessionGuard::attach(
+                                &mut f_pipeline,
+                                Some(Some(pg)),
+                                shared_loras.clone(),
+                                shared_pdd8.clone(),
+                                shared_adaln.clone(),
+                                false,
+                                true,
+                                false,
+                                true,
+                            );
+                            let mut local_plan = (*shared_plan).clone();
+                            let mut local_clips = (*shared_clips).clone();
+                            let clips_opt = local_clips.releases().then_some(&mut local_clips);
+                            let mut cb = FollowerCancelCallbacks {
+                                cancel: Arc::clone(&follower_cancel),
+                                yield_gate: follower_yield_gate.clone(),
+                            };
+                            let denoise_res = f_guard.pipeline().denoise_ref2va(
+                                &mut local_plan,
+                                clips_opt,
+                                &shared_schedule,
+                                &shared_hs_bf16,
+                                QuantPolicy::auto(),
+                                follower_attn_policy.clone(),
+                                &mut cb,
+                            );
+                            match denoise_res {
+                                Ok(denoise) => {
+                                    let g = if follower_cancel.load(Ordering::Acquire) {
+                                        Ok(())
+                                    } else {
+                                        f_guard
+                                            .pipeline()
+                                            .gather_ref2va_targets_to_rank0(&local_plan, &denoise)
+                                            .map(|_| ())
+                                    };
+                                    drop(denoise);
+                                    if g.is_ok()
+                                        && !pg_check.is_poisoned()
+                                        && !follower_cancel.load(Ordering::Acquire)
+                                    {
+                                        f_guard.preserve_warm_dist_on_drop();
+                                    }
+                                    g
+                                }
+                                Err(e) => Err(e),
+                            }
+                        };
+                        let keep_cached = match &res {
+                            Ok(()) => true,
+                            Err(e) => is_recoverable_h3_follower_error(e),
+                        };
+                        if keep_cached {
+                            slot.insert(
+                                follower_key,
+                                FollowerDitRunner::MinimaxH3 {
+                                    engine: f_engine,
+                                    pipeline: Box::new(f_pipeline),
+                                    active_adapters: f_adapters,
+                                    active_turbo: f_turbo,
+                                },
+                            );
+                        }
+                        res
+                    },
+                );
+            if rank0_gather_res.is_ok() && rank0_pg_clean && !cancel_flag.load(Ordering::Acquire) {
+                // Only preserve warm `dist` + `StepGraph` AFTER every follower has joined cleanly
+                // so a follower error/cancel/panic can never leave a poisoned clique on rank 0
+                // (`cr-396` UL-5).
+                rank0_guard.preserve_warm_dist_on_drop();
+            } else {
+                // Clear any cached `ProcessGroup` handle on follower runners as well so no
+                // poisoned clique stays alive in any follower warm slot.
+                mg.ulysses_runtime
+                    .release_follower_scratch_on_devices(&mg.target_devices[1..]);
+            }
             let gathered = match rank0_gather_res {
                 Ok(Some(gathered)) => gathered,
                 Ok(None) if cancel_flag.load(Ordering::Acquire) => {
@@ -4207,6 +4357,12 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
 
     // 7. Decode 32 kHz stereo audio (`H3AudioVae::decode_stereo` strict FP32 on `audio_ctx`),
     //    rewinding scratch cleanly before and after so guide-encode intermediates never linger.
+    let _ = send_stage_frame_with_phase(
+        writer,
+        request_id,
+        "decoding",
+        executor_api::ProgressPhase::Decode,
+    );
     let decode_t0 = Instant::now();
     let (audio_left, audio_right) = if let Some(avae) = audio_vae {
         let rows = target_audio_rows;
@@ -4830,6 +4986,7 @@ impl Runner for WarmMinimaxH3Runner {
         #[cfg(feature = "cuda")]
         {
             self.video_decoder.clear_graph_state();
+            self.pipeline.set_dist(None);
             self.pipeline.clear_cached_ctx();
             self.engine.release_ephemeral_buffers();
         }

@@ -102,12 +102,20 @@ impl Scaling {
         }
     }
 
-    /// From its times at two widths.
+    /// From its times at two widths. Allows `serial > 1.0` so measured multi-GPU slowdowns
+    /// are represented honestly instead of clamping to a 1.0 tie (`cr-396` UL-9).
     pub fn of((a, at_a): (u32, f64), (b, at_b): (u32, f64)) -> Self {
         let (a, b, r) = (f64::from(a), f64::from(b), at_a / at_b);
         let under = (1.0 - 1.0 / a) - r * (1.0 - 1.0 / b);
         match under.abs() > f64::EPSILON && a != b {
-            true => Scaling { serial: ((r / b - 1.0 / a) / under).clamp(0.0, 1.0) },
+            true => {
+                let s = (r / b - 1.0 / a) / under;
+                if s.is_finite() {
+                    Scaling { serial: s.clamp(0.0, 4.0) }
+                } else {
+                    Self::PRIOR
+                }
+            }
             false => Self::PRIOR,
         }
     }
@@ -255,13 +263,14 @@ fn place(free: &mut [Gpu], job: &Job) -> Placed {
 
 /// The width of `job`'s that ends it soonest on `free` (cl-1187): the widest that fits the GPUs free when it is ready, unless waiting
 /// for more and running wider ends sooner, which only its time and those of the jobs holding them can say; with none free, the one
-/// that ends soonest, else starts soonest. A tie goes wider. None: it holds no GPU, or none of its widths fits the machine.
+/// that ends soonest, else starts soonest. An exact tie goes narrower (`cr-396` UL-9) so ties or slowdowns never waste extra GPUs.
+/// None: it holds no GPU, or none of its widths fits the machine.
 fn choose(free: &mut [Gpu], job: &Job) -> Option<u32> {
     free.sort_by(|a, b| sooner(a.free_ms, b.free_ms));
     let fits: Vec<u32> = job.widths.iter().copied().filter(|width| *width > 0 && *width as usize <= free.len()).collect();
     let start = |width: u32| later(job.ready_ms, free[width as usize - 1].free_ms);
     let end = |width: u32| plus(start(width), job.ms(width));
-    let soonest = |widths: &mut dyn Iterator<Item = u32>| widths.min_by(|a, b| sooner(end(*a), end(*b)).then(sooner(start(*a), start(*b))).then(b.cmp(a)));
+    let soonest = |widths: &mut dyn Iterator<Item = u32>| widths.min_by(|a, b| sooner(end(*a), end(*b)).then(sooner(start(*a), start(*b))).then(a.cmp(b)));
     let idle = free.iter().filter(|gpu| matches!((gpu.free_ms, job.ready_ms), (Some(free), Some(ready)) if free <= ready)).count();
     match fits.iter().copied().filter(|width| *width as usize <= idle).max() {
         Some(now) => soonest(&mut fits.iter().copied().filter(|width| *width == now || *width > now && end(*width).is_some())),
@@ -650,9 +659,10 @@ fn select_auto_width_with_out(input: &AutoWidthInput<'_>, out_of_service: &[bool
             .min_by(|a, b| {
                 sooner(a.1, b.1)
                     .then(sooner(a.2, b.2))
-                    // Prefer keeping dedicated TE GPUs untouched on near-ties, then wider.
+                    // Prefer keeping dedicated TE GPUs untouched on near-ties, then fewer GPUs
+                    // so an exact tie or measured slowdown never wastes an extra GPU (`cr-396` UL-9).
                     .then(a.3.cmp(&b.3))
-                    .then(b.0.cmp(&a.0))
+                    .then(a.0.cmp(&b.0))
             })
             .map(|(w, ..)| w)
             .unwrap_or(1);
@@ -864,15 +874,10 @@ struct Known {
     speedup: f64,
 }
 
-const KNOWN: &[Known] = &[
-    // h3a-099, rc/0.24.0, 15 s Turbo over host memory: one GPU 300.4 s (45660/45667/45686), two 175.4 s (45740/45759/45779).
-    Known { function: "minimax-h3/generate", card: "RTX 4090", nvlink: false, width: 2, speedup: 1.71 },
-    // cr-268, Runtime rc/0.25.0 b6633040, 15 s Turbo, copy-engine exchange: one GPU 168.3 s (46701), two 92.2 s (46708, 46713).
-    Known { function: "minimax-h3/generate", card: "H100", nvlink: true, width: 2, speedup: 1.83 },
-    // cr-268, estimated: the NVLink pair's split work (two GPUs 0.52 of one) plus rabou's exposed exchange over PCIe peers
-    // (14.2 s of a 249 s denoise, 46678): about 1.8x denoise, 1.7x whole. Replace with a measured PCIe pair.
-    Known { function: "minimax-h3/generate", card: "H100", nvlink: false, width: 2, speedup: 1.7 },
-];
+// Native Strassen scaling is learned from measured `TimedRun` history, release benchmarks, and
+// `Scaling::for_interconnect` priors; stale Python-era `rc/0.24.0`–`rc/0.25.0` rows were retired
+// (`cr-396` UL-9).
+const KNOWN: &[Known] = &[];
 
 /// The widths `KNOWN` proves for `function` on `card` (`nvlink`), with their speed-ups.
 fn known(function: &str, card: &str, nvlink: bool) -> Vec<(u32, f64)> {

@@ -686,6 +686,7 @@ struct Leader {
     env: String,
     constructions: std::collections::BTreeSet<String>,
     start: usize,
+    degree: usize,
     lookahead: Option<device_executor::Lookahead>,
     /// Out-of-band command line for sending `Command::Prewarm` hints while active Model A steps
     /// (`hello.prewarms > 0 && degree <= 1`).
@@ -1278,6 +1279,8 @@ struct NodeDaemonControl {
     birth: Birth,
     exact: platform::process::Exact,
     lanes: device_executor::LaneRegistryHandle,
+    external_gpus: u32,
+    line: device_executor::Line,
     executor: Mutex<Option<DeviceExecutor>>,
 }
 
@@ -1286,10 +1289,14 @@ impl NodeDaemonControl {
         let birth = executor.birth.clone();
         let exact = executor.clone_exact()?;
         let lanes = executor.lane_registry();
+        let external_gpus = executor.hello.external_gpus;
+        let line = executor.line();
         Ok(Arc::new(Self {
             birth,
             exact,
             lanes,
+            external_gpus,
+            line,
             executor: Mutex::new(Some(executor)),
         }))
     }
@@ -1441,6 +1448,8 @@ pub(crate) struct Pool {
     /// Each construction a cached executor holds, by `session_key` of the construction and its
     /// lane: its App, residency level, exact owner, and lane width, retained during its call.
     levels: Mutex<BTreeMap<String, ResidentLevel>>,
+    /// Active Tier 2 yieldable background GPU invokes keyed by `request_id` (`xs-262`).
+    active_yieldable: Mutex<BTreeMap<String, Arc<ActiveYieldable>>>,
     /// Each envelope GPU and its measurement book, in envelope order.
     devices: Vec<Device>,
     /// Every pair of its GPUs reaches the other over NVLink (NVML): the link a group crosses.
@@ -1582,8 +1591,11 @@ fn estimate_run_remaining_ms(engine: &Engine, record: &Execution, now_ms: u64) -
     whole.checked_sub(elapsed_ms).filter(|&rem| rem > 0)
 }
 
-/// Returns `true` when `record`'s latest progress stage indicates active VAE decode/encode
-/// (peak temporary VRAM spike), during which Tier 1 shared-GPU VLM co-tenancy defers (`xs-262`).
+/// Returns `true` when `record`'s latest progress indicates a peak-VRAM stage (VAE decode /
+/// encode / upscaling / muxing), during which Tier 1 shared-GPU VLM co-tenancy defers (`cl-1414` SC-7).
+///
+/// Prefers the typed `phase` field emitted by `cozy-runtime` (`"decode"` / `"peak_vram"`), falling
+/// back to `stage` substring matching only when `phase` is absent on older progress JSON.
 fn is_in_peak_vae_stage(record: &Execution) -> bool {
     let Some(progress) = record
         .progress
@@ -1592,11 +1604,14 @@ fn is_in_peak_vae_stage(record: &Execution) -> bool {
     else {
         return false;
     };
+    if let Some(phase) = progress.get("phase").and_then(serde_json::Value::as_str) {
+        return matches!(phase, "decode" | "peak_vram");
+    }
     let Some(stage) = progress.get("stage").and_then(serde_json::Value::as_str) else {
         return false;
     };
     let lower = stage.to_ascii_lowercase();
-    lower.contains("vae") || lower.contains("decod")
+    lower.contains("vae") || lower.contains("decod") || lower.contains("upscal")
 }
 
 /// Whether a conflicting idle standalone `cozy-llama` process should be demoted via
@@ -1819,8 +1834,76 @@ impl Device {
     }
 }
 
+/// Coordination state for a single active Tier 2 yieldable background GPU invoke (`xs-262`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tier2YieldPhase {
+    Running,
+    Pending {
+        for_root: RootKey,
+        requested_at: Instant,
+    },
+    Yielded {
+        for_root: RootKey,
+        freed_bytes: u64,
+        leased: bool,
+    },
+    Declined,
+}
+
+struct ActiveYieldable {
+    request_id: String,
+    lane: std::ops::Range<usize>,
+    priority: api::machine::RequestPriority,
+    line: device_executor::Line,
+    phase: Mutex<Tier2YieldPhase>,
+}
+
+/// RAII registration guard removing an invoke from `Pool::active_yieldable` when `Command::Invoke`
+/// completes, errors, or unwinds (`xs-262`).
+struct ActiveYieldableReg<'a> {
+    pool: &'a Pool,
+    request_id: String,
+    active: Option<Arc<ActiveYieldable>>,
+}
+
+impl Drop for ActiveYieldableReg<'_> {
+    fn drop(&mut self) {
+        if self.active.is_some() {
+            self.pool.active_yieldable.lock().unwrap().remove(&self.request_id);
+        }
+    }
+}
+
+/// RAII drop guard attached to a Tier 2 interactive [`Permit`] (`xs-262`, Owner decision 2026-12-18):
+/// unloads/demotes the interactive `cozy-llama` session on `device` FIRST (so `<44 GiB` GPUs have
+/// full VRAM back before the paused DiT remaps 20+ GiB of VMM slabs), then guarantees
+/// `Command::Resume` is sent to the yielded background invoke whenever the interactive call
+/// finishes, fails, cancels, or unwinds.
+struct Tier2ResumeGuard {
+    pool: Arc<Pool>,
+    device: usize,
+    yieldable: Arc<ActiveYieldable>,
+}
+
+impl Drop for Tier2ResumeGuard {
+    fn drop(&mut self) {
+        self.pool.unload_idle_llm_before_tier2_resume(self.device);
+        {
+            let mut phase = self.yieldable.phase.lock().unwrap();
+            *phase = Tier2YieldPhase::Running;
+        }
+        let _ = self.yieldable.line.send(&Command::Resume(executor_api::Resume {
+            request_id: self.yieldable.request_id.clone(),
+        }));
+    }
+}
+
 pub(crate) struct Permit {
     pool: Arc<Pool>,
+    // Drop `_tier2_resume` BEFORE `token` so `cozy-llama` is unloaded and `Command::Resume` is
+    // sent while `yielded_interactive` still holds `device` (preventing a second interactive job
+    // from racing in before the paused DiT resumes).
+    _tier2_resume: Option<Tier2ResumeGuard>,
     token: crate::gpu_allocation::Permit,
 }
 /// A deviceless root's allocation (Slurm-style), held while its call runs: its children's GPU
@@ -1984,6 +2067,7 @@ impl Pool {
                 members: Mutex::new(BTreeMap::new()),
                 keeping: Mutex::new(()),
                 levels: Mutex::new(BTreeMap::new()),
+                active_yieldable: Mutex::new(BTreeMap::new()),
                 memo,
             private_memos: Mutex::default(),
                 running,
@@ -2440,6 +2524,7 @@ impl Pool {
                         }
                         self.idle_changed();
                         if holds_gpu {
+                            self.sync_external_busy_gpus_to_node_daemons();
                             self.notes.note(serde_json::json!({
                                 "event": "cross_executor_demoted_idle_to_ram",
                                 "pid": pid,
@@ -2880,6 +2965,7 @@ impl Pool {
             !(t.plan == env && t.start == start && gone.contains(t.exact.birth())));
         // Only now is what it held free: an asker waits on this, not on its lock dropping.
         self.ledgers_exited();
+        self.sync_external_busy_gpus_to_node_daemons();
     }
     /// Processes with rows in the ledgers exited: each ledger reaps their rows, and what they held is the driver's again.
     pub(crate) fn ledgers_exited(&self) {
@@ -3045,8 +3131,9 @@ impl Pool {
     /// Machine GPU indices (`nvidia-smi` numbering) currently held by root request `seq`
     /// (empty while queued or on CPU).
     pub(crate) fn gpus_held(&self, seq: u64) -> Vec<u32> {
+        let root = crate::sealed_vault::RootKey::new(crate::sealed_vault::current_scope(), seq);
         self.allocations
-            .devices_held(seq)
+            .devices_held(&root)
             .into_iter()
             .filter(|&device| device < self.devices.len())
             .map(|device| self.index(device))
@@ -3352,13 +3439,13 @@ impl Pool {
                 }
             }
         }
-        let active_runs: Vec<String> = {
+        let active_runs: Vec<RunKey> = {
             let lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
             lanes.keys().cloned().collect()
         };
         if let Some(engine) = self.engine.get().and_then(Weak::upgrade) {
-            for id in active_runs {
-                engine.fault(&id, Failure::machine("gpu_driver_wedged", reason.to_owned()));
+            for key in active_runs {
+                engine.fault_key(&key, Failure::machine("gpu_driver_wedged", reason.to_owned()));
             }
         }
         killed_pids.len()
@@ -3840,6 +3927,7 @@ impl Pool {
             generation: &member.held.record, spool: None, caller: None, calls: None,
             host: self.host.as_deref(),
             reported_busy_without_progress: false,
+            active_yieldable: None,
         };
         let reply = session.executor.command(
             &Command::Map(Map {
@@ -3880,6 +3968,9 @@ impl Pool {
                 self.await_non_daemon_exits(engine, &births);
                 self.retire_lane_session(&plan.executor, start, &birth, lane_attached);
                 return Err(error);
+            }
+            if level != Level::Gpu {
+                self.sync_external_busy_gpus_to_node_daemons();
             }
         } else {
             if cuda_poisoned && session.executor.is_lane_attached() {
@@ -5162,7 +5253,7 @@ impl Pool {
     }
     fn permit(self: &Arc<Self>, root: Option<&RootKey>, family: Option<&RunKey>, devices: std::ops::Range<usize>, claims: &Claims) -> Option<Permit> {
         let token = self.allocations.call(root, family, devices, claims)?;
-        Some(Permit { pool: self.clone(), token })
+        Some(Permit { pool: self.clone(), token, _tier2_resume: None })
     }
     /// Resets transient per-pass interactive waiter state in `Allocations` (`xs-262`).
     pub(crate) fn begin_dispatch_pass(&self) {
@@ -5992,11 +6083,10 @@ impl Pool {
             let offered = next.filter(|_| selected);
             ahead.offer(
                 offered.map(|(key, record, plan)| {
-                    let project_scope = engine
-                        .private_storage(&record.id)
-                        .ok()
-                        .flatten()
-                        .map(|s| s.project_id);
+                    let project_scope = crate::sealed_vault::within_scope_opt(
+                        key.scope.as_deref(),
+                        || engine.private_storage(&record.id).ok().flatten().map(|s| s.project_id),
+                    );
                     (key.scope.clone(), prepare_request(record, plan, project_scope))
                 }),
                 current.as_ref(),
@@ -6103,6 +6193,13 @@ impl Pool {
             .iter()
             .map(|(key, lane)| (key.clone(), lane.clone()))
             .collect();
+        // Owner decision (2026-12-18, `cl-1414` SC-7): Tier 1 co-tenancy is strictly for 1-GPU
+        // renders; NEVER admit a co-tenant onto any GPU participating in a multi-GPU gang!
+        let gang_busy_gpus: std::collections::HashSet<usize> = active_lanes
+            .iter()
+            .filter(|(_, lane)| lane.len() > 1)
+            .flat_map(|(_, lane)| lane.clone())
+            .collect();
         let vae_busy_gpus: std::collections::HashSet<usize> = active_lanes
             .iter()
             .filter(|(run_key, _)| {
@@ -6143,7 +6240,10 @@ impl Pool {
         }
         let mut candidates: Vec<SharedCandidate> = Vec::new();
         for d in 0..self.devices.len() {
-            if vae_busy_gpus.contains(&d) || busy_llama_gpus.contains(&d) {
+            if gang_busy_gpus.contains(&d)
+                || vae_busy_gpus.contains(&d)
+                || busy_llama_gpus.contains(&d)
+            {
                 continue;
             }
             let gpu_total_bytes = self.gpu_total_bytes(d);
@@ -6168,19 +6268,15 @@ impl Pool {
                 });
             }
         }
+        // Prefer highest GPU index on ties (matching `prefer_high_gpu_for_executor` for `cozy-llama`,
+        // `cl-1414` SC-7) so interactive VLM traffic stays separated from GPU 0 primary DiTs.
         candidates.sort_by(|a, b| {
-            (
-                b.vlm_already_warm,
-                b.vlm_ram_warm,
-                b.available,
-                std::cmp::Reverse(b.device),
-            )
-                .cmp(&(
-                    a.vlm_already_warm,
-                    a.vlm_ram_warm,
-                    a.available,
-                    std::cmp::Reverse(a.device),
-                ))
+            (b.vlm_already_warm, b.vlm_ram_warm, b.available, b.device).cmp(&(
+                a.vlm_already_warm,
+                a.vlm_ram_warm,
+                a.available,
+                a.device,
+            ))
         });
         for cand in candidates {
             let (available, device, headroom) = (cand.available, cand.device, cand.headroom);
@@ -6192,7 +6288,7 @@ impl Pool {
                     live_free_mib = headroom.live_free_bytes.unwrap_or(0) >> 20,
                     reclaimable_varena_mib = headroom.reclaimable_varena_bytes >> 20,
                     vlm_footprint_mib = headroom.vlm_footprint_bytes >> 20,
-                    "tier1 shared-gpu interactive VLM admitted alongside busy background render (xs-262)"
+                    "tier1 shared-gpu interactive VLM admitted alongside busy 1-GPU render (xs-262)"
                 );
                 self.notes.note(serde_json::json!({
                     "event": "shared_interactive_admit",
@@ -6205,10 +6301,371 @@ impl Pool {
                     "vlm_footprint_bytes": headroom.vlm_footprint_bytes,
                     "vlm_already_warm": headroom.vlm_already_warm,
                 }));
-                return Some((device, Permit { pool: self.clone(), token }));
+                return Some((device, Permit { pool: self.clone(), token, _tier2_resume: None }));
             }
         }
         None
+    }
+
+    /// Tier 2 cooperative step-boundary pause/resume admission (`xs-262`, Owner decision 2026-12-18):
+    /// when Tier 0 (free GPU) and Tier 1 (`>=44 GiB` 1-GPU co-tenancy) cannot place an `Interactive`
+    /// LLM/VLM call (e.g. `<44 GiB` consumer GPU or active multi-GPU gang), non-blockingly asks a
+    /// yieldable background invoke to pause at its next step boundary (`Command::Yield`), and on
+    /// the immediate wakeup after `Event::Yielded`, grants an interactive lease with an RAII
+    /// [`Tier2ResumeGuard`] that guarantees `Command::Resume` on completion, error, or cancel.
+    fn try_tier2_yield_interactive_place(
+        self: &Arc<Self>,
+        engine: &Engine,
+        plan: &Plan,
+        root: &RootKey,
+        native_executor: Option<&crate::native_executor::NativeExecutor>,
+    ) -> Option<(usize, Permit)> {
+        if plan.degree != 1
+            || !matches!(native_executor, Some(crate::native_executor::NativeExecutor::Llm(_)))
+            || !self.allocations.free_devices().is_empty()
+        {
+            return None;
+        }
+        let candidates: Vec<Arc<ActiveYieldable>> = {
+            let map = self.active_yieldable.lock().unwrap();
+            let mut list: Vec<Arc<ActiveYieldable>> = map
+                .values()
+                .filter(|y| !y.priority.is_interactive() && !y.lane.is_empty())
+                .cloned()
+                .collect();
+            // Prefer highest GPU index in lane (`N-1`) to keep interactive LLM off GPU 0.
+            list.sort_by_key(|y| std::cmp::Reverse(y.lane.end));
+            list
+        };
+        if candidates.is_empty() {
+            return None;
+        }
+
+        // Pass 1: if any background invoke is ALREADY yielded at a step boundary, claim its
+        // highest-index GPU immediately and attach the RAII `Command::Resume` drop guard!
+        for y in &candidates {
+            let device = y.lane.end.saturating_sub(1);
+            let mut phase = y.phase.lock().unwrap();
+            if let Tier2YieldPhase::Yielded {
+                freed_bytes,
+                leased: false,
+                ..
+            } = *phase
+            {
+                if let Some(token) = self.allocations.call_yielded_interactive(root, device) {
+                    *phase = Tier2YieldPhase::Yielded {
+                        for_root: root.clone(),
+                        freed_bytes,
+                        leased: true,
+                    };
+                    drop(phase);
+                    tracing::info!(
+                        root = ?root,
+                        yielded_run = %y.request_id,
+                        gpu = %self.devices[device].entry,
+                        freed_mib = freed_bytes >> 20,
+                        "tier2 step-boundary yielded GPU leased to interactive VLM (xs-262)"
+                    );
+                    self.notes.note(serde_json::json!({
+                        "event": "tier2_yield_interactive_admit",
+                        "root": root.seq,
+                        "scope": root.scope,
+                        "yielded_run": y.request_id,
+                        "plan": plan.construction,
+                        "gpu": self.devices[device].entry,
+                        "freed_bytes": freed_bytes,
+                    }));
+                    return Some((
+                        device,
+                        Permit {
+                            pool: self.clone(),
+                            _tier2_resume: Some(Tier2ResumeGuard {
+                                pool: self.clone(),
+                                device,
+                                yieldable: Arc::clone(y),
+                            }),
+                            token,
+                        },
+                    ));
+                }
+            }
+        }
+
+        // Pass 2: if a yield is already in flight (Pending) for a candidate, wait for its
+        // `Event::Yielded` wakeup without issuing duplicate `Command::Yield` requests.
+        let now = Instant::now();
+        for y in &candidates {
+            let phase = y.phase.lock().unwrap();
+            if matches!(*phase, Tier2YieldPhase::Pending { .. }) {
+                return None;
+            }
+        }
+
+        // Pass 3: non-blockingly send `Command::Yield` to the best eligible background invoke
+        // (skipping runs already in peak VAE decode or declined).
+        for y in &candidates {
+            if engine
+                .get(&y.request_id)
+                .ok()
+                .is_some_and(|rec| is_in_peak_vae_stage(&rec))
+            {
+                continue;
+            }
+            let should_send = {
+                let mut phase = y.phase.lock().unwrap();
+                match *phase {
+                    Tier2YieldPhase::Running => {
+                        *phase = Tier2YieldPhase::Pending {
+                            for_root: root.clone(),
+                            requested_at: now,
+                        };
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if should_send {
+                let sent = y.line.send(&Command::Yield(executor_api::Yield {
+                    request_id: y.request_id.clone(),
+                    reason: "interactive_preempt".into(),
+                }));
+                if sent {
+                    tracing::info!(
+                        root = ?root,
+                        target_run = %y.request_id,
+                        lane = ?y.lane,
+                        "tier2 requested cooperative step-boundary yield for interactive VLM (xs-262)"
+                    );
+                    // Safety watchdog: if the interactive waiter is cancelled before claiming a
+                    // yielded GPU, automatically send `Command::Resume` so no render stays stuck.
+                    let watch_y = Arc::clone(y);
+                    let watch_root = root.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("tier2-yield-watchdog".into())
+                        .spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_secs(15));
+                            let resume_unclaimed = {
+                                let mut phase = watch_y.phase.lock().unwrap();
+                                match &*phase {
+                                    Tier2YieldPhase::Yielded {
+                                        for_root,
+                                        leased: false,
+                                        ..
+                                    } if *for_root == watch_root => {
+                                        *phase = Tier2YieldPhase::Running;
+                                        true
+                                    }
+                                    Tier2YieldPhase::Pending {
+                                        for_root,
+                                        requested_at,
+                                    } if *for_root == watch_root && *requested_at == now => {
+                                        *phase = Tier2YieldPhase::Running;
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            };
+                            if resume_unclaimed {
+                                let _ = watch_y.line.send(&Command::Resume(executor_api::Resume {
+                                    request_id: watch_y.request_id.clone(),
+                                }));
+                            }
+                        });
+                    return None;
+                } else {
+                    *y.phase.lock().unwrap() = Tier2YieldPhase::Declined;
+                }
+            }
+        }
+        None
+    }
+
+    /// Unload or demote any idle standalone `cozy-llama` session occupying `device` BEFORE
+    /// sending `Command::Resume` to a Tier 2 step-boundary yielded background render (`xs-262`).
+    ///
+    /// On `>= 44 GiB` GPUs (e.g. 48–192 GiB multi-GPU gangs), prefers `Command::Map(Level::Ram)`
+    /// so `PinnedGgufHostCache` stays warm in host RAM while freeing 100% of GPU weights & KV
+    /// cache; on `< 44 GiB` consumer GPUs (or if `Map(Level::Ram)` declines/fails), terminates the
+    /// idle `cozy-llama` PID so 0 bytes of residual CUDA context remain before the paused DiT
+    /// remaps 20+ GiB of VMM slabs.
+    fn unload_idle_llm_before_tier2_resume(&self, device: usize) {
+        let large_gpu = self
+            .gpu_total_bytes(device)
+            .is_some_and(|total| total >= crate::gpu_allocation::SHARED_INTERACTIVE_MIN_GPU_BYTES);
+        let mut kept_demoted = std::collections::HashSet::<String>::new();
+        let mut changed = false;
+        loop {
+            let popped = {
+                let mut sessions = self.sessions.lock().unwrap();
+                let key = sessions
+                    .iter()
+                    .find(|(key, session)| {
+                        !kept_demoted.contains(key.as_str())
+                            && session.is_standalone_cozy_llama()
+                            && session.lane().contains(&device)
+                    })
+                    .map(|(key, _)| key.clone());
+                key.and_then(|key| sessions.remove(&key).map(|session| (key, session)))
+            };
+            let Some((key, mut previous)) = popped else { break };
+
+            if large_gpu {
+                let holds_gpu = self.session_holds_gpu_vram(&previous);
+                let keep_alive = if !holds_gpu {
+                    self.session_holds_host_cache(&previous)
+                        && !self.stopped.load(Ordering::Acquire)
+                        && previous.executor.idle()
+                } else {
+                    let demote_reply = previous.executor.command(
+                        &Command::Map(Map {
+                            construction: "*".into(),
+                            level: executor_api::Level::Ram,
+                            request_id: String::new(),
+                            entrypoint: String::new(),
+                            payload: None,
+                            build: Vec::new(),
+                        }),
+                        &mut device_executor::Baseline,
+                    );
+                    match demote_reply {
+                        Ok(ref reply)
+                            if reply.ok
+                                && reply.poisoned.is_empty()
+                                && !is_reply_cuda_poisoned(reply)
+                                && !self.stopped.load(Ordering::Acquire)
+                                && previous.executor.idle() =>
+                        {
+                            match reply.resident_models.as_deref() {
+                                Some(snapshot) => {
+                                    let has_gpu = snapshot
+                                        .iter()
+                                        .any(|m| m.tier == executor_api::ResidencyTier::Gpu);
+                                    let has_ram = snapshot
+                                        .iter()
+                                        .any(|m| m.tier == executor_api::ResidencyTier::Ram);
+                                    if !has_gpu && has_ram {
+                                        self.reconcile_resident_models(&mut previous, snapshot);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                None => false,
+                            }
+                        }
+                        _ => false,
+                    }
+                };
+                if keep_alive {
+                    let leftover = {
+                        let mut sessions = self.sessions.lock().unwrap();
+                        if !self.stopped.load(Ordering::Acquire) && !sessions.contains_key(&key) {
+                            sessions.insert(key.clone(), previous);
+                            None
+                        } else {
+                            Some(previous)
+                        }
+                    };
+                    if let Some(stale) = leftover {
+                        let plan = stale.env.clone();
+                        let start = stale.start;
+                        let lane_attached = stale.executor.is_lane_attached();
+                        let birth = stale.executor.birth.clone();
+                        let _ = stale.executor.terminate();
+                        self.retire_lane_session(&plan, start, &birth, lane_attached);
+                    }
+                    kept_demoted.insert(key);
+                    changed = true;
+                    continue;
+                }
+            }
+
+            let (plan, start) = (previous.env.clone(), previous.start);
+            let lane_attached = previous.executor.is_lane_attached();
+            let birth = previous.executor.birth.clone();
+            let _ = previous.executor.terminate();
+            self.retire_lane_session(&plan, start, &birth, lane_attached);
+            changed = true;
+        }
+        if changed {
+            self.idle_changed();
+            self.sync_external_busy_gpus_to_node_daemons();
+        }
+    }
+
+    /// Notify every live supervised `cozy-runtime` node daemon that advertises
+    /// `Hello::external_gpus > 0` of which logical GPU ordinals are currently held by external
+    /// non-daemon executors (standalone `cozy-llama`, isolated workers) so `TePlacementRouter`
+    /// never grabs a peer GPU owned by Engine (`cl-1414` SC-8).
+    fn sync_external_busy_gpus_to_node_daemons(&self) {
+        let mut daemon_pids = std::collections::BTreeSet::<u32>::new();
+        let mut lines = Vec::<device_executor::Line>::new();
+        {
+            let daemons = self.node_daemons.lock().unwrap();
+            for entry in daemons.values() {
+                if let Some(NodeDaemonState::Active { control, .. }) = &*entry.state.lock().unwrap() {
+                    daemon_pids.insert(control.birth.pid);
+                    // Capability gate (`cl-1414` SC-8): never send `Command::ExternalGpus` to an
+                    // older node daemon that does not advertise `external_gpus > 0`, or its
+                    // control socket would fail to decode the unknown command.
+                    if control.external_gpus > 0 {
+                        lines.push(control.line.clone());
+                    }
+                }
+            }
+        }
+        if lines.is_empty() {
+            return;
+        }
+        // Snapshot idle external sessions whose constructions are completely demoted off GPU VRAM
+        // (e.g. `cozy-llama` in `Level::Host` RAM cache) without nesting locks.
+        let idle_candidates: Vec<(u32, Birth)> = {
+            let sessions = self.sessions.lock().unwrap();
+            sessions
+                .values()
+                .filter(|s| {
+                    !s.executor.is_lane_attached()
+                        && !s.loaded.values().any(|&level| level == Level::Gpu)
+                })
+                .map(|s| (s.executor.birth.pid, s.executor.birth.clone()))
+                .collect()
+        };
+        let demoted_idle_pids: std::collections::BTreeSet<u32> = if idle_candidates.is_empty() {
+            std::collections::BTreeSet::new()
+        } else {
+            let levels = self.levels.lock().unwrap();
+            idle_candidates
+                .into_iter()
+                .filter(|(_, birth)| {
+                    !levels
+                        .values()
+                        .any(|entry| entry.owner == *birth && entry.level == Level::Gpu)
+                })
+                .map(|(pid, _)| pid)
+                .collect()
+        };
+        let mut busy: Vec<i32> = {
+            let leaders = self.leaders.lock().unwrap();
+            leaders
+                .iter()
+                .filter(|(pid, leader)| {
+                    !daemon_pids.contains(pid)
+                        && !demoted_idle_pids.contains(pid)
+                        && !leader.birth.ended().unwrap_or(true)
+                })
+                .flat_map(|(_, leader)| {
+                    let width = leader.degree.max(1);
+                    (leader.start..leader.start.saturating_add(width))
+                        .filter_map(|gpu| i32::try_from(gpu).ok())
+                })
+                .collect()
+        };
+        busy.sort_unstable();
+        busy.dedup();
+        let cmd = Command::ExternalGpus(executor_api::ExternalGpus { busy_devices: busy });
+        for line in lines {
+            let _ = line.send(&cmd);
+        }
     }
 
     /// Dispatch-time placement extending [`Self::place`] with:
@@ -6272,19 +6729,28 @@ impl Pool {
                 self.note_gpus(engine, &holder, "release", ended, root);
             }
             if let Some(token) = token {
-                placed = Some((*start, Permit { pool: self.clone(), token }));
+                placed = Some((*start, Permit { pool: self.clone(), token, _tier2_resume: None }));
                 break;
             }
         }
         if placed.is_none() && !deferred_soonest && lane.is_none() && priority.is_interactive() {
             if let Some(root_key) = root {
-                placed = self.try_shared_interactive_place(
-                    engine,
-                    plan,
-                    root_key,
-                    &affinity,
-                    native_executor,
-                );
+                placed = self
+                    .try_shared_interactive_place(
+                        engine,
+                        plan,
+                        root_key,
+                        &affinity,
+                        native_executor,
+                    )
+                    .or_else(|| {
+                        self.try_tier2_yield_interactive_place(
+                            engine,
+                            plan,
+                            root_key,
+                            native_executor,
+                        )
+                    });
             }
         }
         match (&placed, root) {
@@ -6994,6 +7460,7 @@ impl Pool {
         }
         let mut result = self.run_on(engine, id, held, plan, start, calls, &mut disposition);
         let lane = self.lanes.lock().unwrap().remove(&run_key);
+        self.sync_external_busy_gpus_to_node_daemons();
         self.unstepped(&run_key);
         if let (Ok(Some(post)), Some(lane)) = (&mut result, lane) {
             self.report_faults(lane, post);
@@ -8168,6 +8635,7 @@ impl Pool {
             let leader = Leader {
                 private_project: None,
                 birth: executor.birth.clone(), env: plan.executor.clone(), constructions: Default::default(), start,
+                degree: plan.degree as usize,
                 lookahead: (plan.degree == 1).then(|| executor.lookahead()),
                 prewarm: (executor.hello.prewarms > 0 && plan.degree <= 1).then(|| executor.line()),
             };
@@ -8294,6 +8762,7 @@ impl Pool {
             calls,
             host: self.host.as_deref(),
             reported_busy_without_progress: false,
+            active_yieldable: None,
         };
         if !session.started {
             if !load_only {
@@ -8626,9 +9095,37 @@ impl Pool {
             .executor
             .set_immediate_kill_on_cancel(uses_custom_gpu_kernels);
         let gpu_entries: Vec<String> = gpus.iter().map(|d| d.entry.clone()).collect();
+        self.sync_external_busy_gpus_to_node_daemons();
+        let _yieldable_reg = if degree > 0 && session.executor.hello.step_yield > 0 {
+            let entry = Arc::new(ActiveYieldable {
+                request_id: id.to_owned(),
+                lane: start..start + degree as usize,
+                priority: record.invocation.priority,
+                line: session.executor.line(),
+                phase: Mutex::new(Tier2YieldPhase::Running),
+            });
+            self.active_yieldable
+                .lock()
+                .unwrap()
+                .insert(id.to_owned(), Arc::clone(&entry));
+            callbacks.active_yieldable = Some(Arc::clone(&entry));
+            ActiveYieldableReg {
+                pool: self,
+                request_id: id.to_owned(),
+                active: Some(entry),
+            }
+        } else {
+            ActiveYieldableReg {
+                pool: self,
+                request_id: String::new(),
+                active: None,
+            }
+        };
         let reply = session
             .executor
             .command_observed(&invoke_cmd, &mut callbacks, &gpu_entries);
+        callbacks.active_yieldable = None;
+        drop(_yieldable_reg);
         session.executor.set_immediate_kill_on_cancel(false);
         engine.set_liveness(id, None);
         drop((invoking, stoppable));
@@ -9546,8 +10043,53 @@ struct Callbacks<'a> {
     host: Option<&'a memory::Host>,
     /// Tracks whether `busy_without_progress` was already logged for this invoke (Q19).
     reported_busy_without_progress: bool,
+    /// Optional Tier 2 yield state for this invoke (`xs-262`).
+    active_yieldable: Option<Arc<ActiveYieldable>>,
 }
 impl Services for Callbacks<'_> {
+    fn is_yielded(&self) -> bool {
+        self.active_yieldable.as_ref().is_some_and(|y| {
+            matches!(*y.phase.lock().unwrap(), Tier2YieldPhase::Yielded { .. })
+        })
+    }
+    fn yielded(&mut self, frame: &Frame) {
+        let Some(ref y) = self.active_yieldable else {
+            return;
+        };
+        let woke = {
+            let mut phase = y.phase.lock().unwrap();
+            match frame.yield_status.as_str() {
+                "yielded" => match &*phase {
+                    Tier2YieldPhase::Pending { for_root, .. } => {
+                        let for_root = for_root.clone();
+                        *phase = Tier2YieldPhase::Yielded {
+                            for_root,
+                            freed_bytes: frame.freed_bytes.unwrap_or(0),
+                            leased: false,
+                        };
+                        true
+                    }
+                    // Never overwrite an active Tier 2 lease (`leased: true`), a duplicate
+                    // `"yielded"` frame, or a late frame after `Command::Resume`.
+                    Tier2YieldPhase::Yielded { .. }
+                    | Tier2YieldPhase::Running
+                    | Tier2YieldPhase::Declined => false,
+                },
+                _ => match &*phase {
+                    Tier2YieldPhase::Pending { .. } => {
+                        *phase = Tier2YieldPhase::Declined;
+                        true
+                    }
+                    Tier2YieldPhase::Yielded { .. }
+                    | Tier2YieldPhase::Running
+                    | Tier2YieldPhase::Declined => false,
+                },
+            }
+        };
+        if woke {
+            self.pool.allocations.notify_freed();
+        }
+    }
     fn liveness(&mut self, report: &platform::liveness::Report) {
         self.engine.set_liveness(self.id, Some(report.clone()));
         if report.busy_without_progress && !self.reported_busy_without_progress {
@@ -9897,6 +10439,7 @@ mod gpu_affinity_tests {
                     env: "env-shared".into(),
                     constructions: std::collections::BTreeSet::from(["model-a".to_owned()]),
                     start: 0,
+                    degree: 1,
                     lookahead: None,
                     prewarm: None,
                 },
@@ -10009,6 +10552,7 @@ mod gpu_affinity_tests {
                 env: "env-qwen4".into(),
                 constructions: std::collections::BTreeSet::from(["qwen4-ask".to_owned()]),
                 start: 1,
+                degree: 1,
                 lookahead: None,
                 prewarm: None,
             },
@@ -10038,6 +10582,7 @@ mod gpu_affinity_tests {
                     "sdxl-gen".to_owned(),
                 ]),
                 start: 0,
+                degree: 1,
                 lookahead: None,
                 prewarm: None,
             },
@@ -10166,6 +10711,7 @@ mod gpu_affinity_tests {
                     "model-b".to_owned(),
                 ]),
                 start: 0,
+                degree: 1,
                 lookahead: None,
                 prewarm: None,
             },

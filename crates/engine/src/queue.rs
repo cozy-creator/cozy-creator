@@ -56,6 +56,13 @@ impl QueuedRun {
     }
 }
 
+/// Maximum consecutive interactive overtakes while at least one background job waits before a
+/// waiting background job is guaranteed the next slot (`cl-1414` SC-10, Owner decision 2026-12-18).
+pub(crate) const DEFAULT_MAX_INTERACTIVE_CONSECUTIVE: usize = 4;
+/// Maximum wall-clock wait duration before a waiting background job bypasses incoming interactive
+/// requests (`cl-1414` SC-10, Owner decision 2026-12-18).
+pub(crate) const DEFAULT_INTERACTIVE_STARVE_AGE: Duration = Duration::from_secs(120);
+
 /// Whether `record` waits its turn as a job: a root, or a call on a GPU of its own (an orchestrator's, whose root holds none) in its
 /// root's place, so a later run's call never goes ahead of an earlier run about to start (cl-1077). One sharing its family's GPU, or
 /// on none, goes first.
@@ -83,9 +90,15 @@ pub(crate) struct Queue {
     skips: HashMap<RunKey, usize>,
     /// First instant each currently waiting job was observed in the ready queue.
     waiting_since: HashMap<RunKey, Instant>,
+    /// Waiting job keys tagged `RequestPriority::Interactive` from the most recent `order` pass.
+    interactive_ids: HashSet<RunKey>,
+    /// Consecutive interactive starts that overtook waiting background work (`cl-1414` SC-10).
+    interactive_consecutive: usize,
     max_coalesce_batch: usize,
     max_starve_skips: usize,
     max_starve_age: Duration,
+    max_interactive_consecutive: usize,
+    interactive_starve_age: Duration,
 }
 
 impl Default for Queue {
@@ -97,9 +110,13 @@ impl Default for Queue {
             models: HashMap::new(),
             skips: HashMap::new(),
             waiting_since: HashMap::new(),
+            interactive_ids: HashSet::new(),
+            interactive_consecutive: 0,
             max_coalesce_batch: DEFAULT_MAX_COALESCE_BATCH,
             max_starve_skips: DEFAULT_MAX_STARVE_SKIPS,
             max_starve_age: DEFAULT_MAX_STARVE_AGE,
+            max_interactive_consecutive: DEFAULT_MAX_INTERACTIVE_CONSECUTIVE,
+            interactive_starve_age: DEFAULT_INTERACTIVE_STARVE_AGE,
         }
     }
 }
@@ -350,14 +367,41 @@ impl Queue {
             }
         };
 
-        // 0. Interactive priority (xs-262, Owner decision 2026-12-17): live user-blocked
-        //    interactive requests (e.g. Prompt Enhancer `qwen4/ask`, auto-route, live captioning)
-        //    ALWAYS admit ahead of queued background renders (both when a GPU is free and when all
-        //    GPUs are busy, so Tier 1 shared-GPU admission and high-priority claims run first).
+        // 0. Interactive priority with starvation cap (`cl-1414` SC-10, Owner decision 2026-12-18):
+        //    live user-blocked interactive LLM/VLM calls admit ahead of queued background renders
+        //    UNLESS a waiting background job has hit `max_interactive_consecutive` overtakes or
+        //    `interactive_starve_age`, in which case the oldest starved background job takes the
+        //    next slot ahead of interactive arrivals so background work always advances.
+        let mut interactive_ids = HashSet::new();
+        for (idx, item) in jobs.iter().enumerate() {
+            if is_interactive(&item.record) {
+                interactive_ids.insert(job_keys[idx].clone());
+            }
+        }
+        let is_bg_interactive_starved = |key: &RunKey| -> bool {
+            let waited = self
+                .waiting_since
+                .get(key)
+                .map_or(Duration::ZERO, |since| now.saturating_duration_since(*since));
+            self.interactive_consecutive >= self.max_interactive_consecutive
+                || waited >= self.interactive_starve_age
+        };
+        if let Some(bg_idx) = jobs.iter().enumerate().find_map(|(idx, item)| {
+            (!is_interactive(&item.record) && is_bg_interactive_starved(&job_keys[idx]))
+                .then_some(idx)
+        }) {
+            picked[bg_idx] = true;
+            selected.push(bg_idx);
+            let m = models[&job_keys[bg_idx]].2.clone();
+            picked_models.insert(m.clone());
+            let need = jobs[bg_idx].width.max(1);
+            consume_gpus(&mut avail_gpus, need, &m);
+        }
+
         let mut interactive_indices: Vec<usize> = jobs
             .iter()
             .enumerate()
-            .filter_map(|(idx, item)| is_interactive(&item.record).then_some(idx))
+            .filter_map(|(idx, item)| (!picked[idx] && is_interactive(&item.record)).then_some(idx))
             .collect();
         interactive_indices.sort_by_key(|&idx| {
             let m = &models[&job_keys[idx]].2;
@@ -529,6 +573,7 @@ impl Queue {
             out.push(item);
         }
         self.models = models;
+        self.interactive_ids = interactive_ids;
         out
     }
 
@@ -663,14 +708,37 @@ impl Queue {
             });
         }
 
+        let interactive_ids: HashSet<RunKey> = ready
+            .iter()
+            .filter(|item| job(&item.record) && is_interactive(&item.record))
+            .map(QueuedRun::key)
+            .collect();
+        let starved_bg_key: Option<RunKey> = roots
+            .iter()
+            .find(|(key, _, _)| {
+                let waited = self
+                    .waiting_since
+                    .get(key)
+                    .map_or(Duration::ZERO, |since| now.saturating_duration_since(*since));
+                self.interactive_consecutive >= self.max_interactive_consecutive
+                    || waited >= self.interactive_starve_age
+            })
+            .map(|(key, _, _)| (*key).clone());
         let turn_model = self.turn.as_ref().map(|t| t.model.as_str());
-        ready.sort_by_key(|item| match models.get(&item.key()) {
-            None => (0u8, false),
-            Some((_, _, m)) if is_interactive(&item.record) => (1u8, !warm.contains(m.as_str())),
-            Some((_, _, m)) if Some(m.as_str()) == turn_model => (2u8, false),
-            Some(_) => (3u8, false),
+        ready.sort_by_key(|item| {
+            let key = item.key();
+            match models.get(&key) {
+                None => (0u8, false),
+                Some(_) if starved_bg_key.as_ref() == Some(&key) => (1u8, false),
+                Some((_, _, m)) if is_interactive(&item.record) => {
+                    (2u8, !warm.contains(m.as_str()))
+                }
+                Some((_, _, m)) if Some(m.as_str()) == turn_model => (3u8, false),
+                Some(_) => (4u8, false),
+            }
         });
         self.models = models;
+        self.interactive_ids = interactive_ids;
         ready
     }
 
@@ -679,10 +747,23 @@ impl Queue {
     pub(crate) fn started_scoped(&mut self, run: &QueuedRun) {
         let key = run.key();
         if is_interactive(&run.record) {
+            let bg_waiting = self
+                .models
+                .keys()
+                .any(|other| other != &key && !self.interactive_ids.contains(other));
+            if bg_waiting {
+                self.interactive_consecutive = self.interactive_consecutive.saturating_add(1);
+            } else {
+                self.interactive_consecutive = 0;
+            }
+            self.models.remove(&key);
+            self.interactive_ids.remove(&key);
             self.skips.remove(&key);
             self.waiting_since.remove(&key);
             return;
         }
+        self.interactive_consecutive = 0;
+        self.interactive_ids.remove(&key);
         let Some((started_order, _, started_model)) = self.models.get(&key).cloned() else {
             return;
         };
@@ -728,6 +809,7 @@ impl Queue {
         } else {
             self.per_model_served.clear();
         }
+        self.models.remove(&key);
         self.skips.remove(&key);
         self.waiting_since.remove(&key);
     }
@@ -1194,6 +1276,27 @@ mod tests {
         assert_eq!(
             busy[0].id, "21",
             "interactive request must lead even when all GPUs are busy"
+        );
+    }
+
+    #[test]
+    fn two_interactive_jobs_same_pass_without_bg_do_not_increment_starvation_counter() {
+        let mut q = Queue::default();
+        let warm = HashSet::new();
+        let ordered = q.order(
+            vec![
+                make_interactive_job(1, "qwen4"),
+                make_interactive_job(2, "qwen4"),
+            ],
+            &warm,
+            model_of,
+        );
+        q.started(&ordered[0]);
+        assert_eq!(q.interactive_consecutive, 0);
+        q.started(&ordered[1]);
+        assert_eq!(
+            q.interactive_consecutive, 0,
+            "second interactive job starting in same pass must not treat first as waiting background"
         );
     }
 }

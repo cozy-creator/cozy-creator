@@ -131,11 +131,25 @@ pub enum Command {
     /// project-scoped preparations) associated with an encrypted/private project when that
     /// project locks or closes (`cl-1416` / RB-3).
     ForgetProject(ForgetProject),
+    /// Tier 2 cooperative step-boundary VMM yield request (`xs-262`, Owner decision 2026-12-18):
+    /// asks the active invoke `request_id` to pause at its next denoising step boundary, unmap
+    /// its `varena` VMM weight slabs to pinned host RAM, and emit `Event::Yielded` until
+    /// `Command::Resume` arrives. Consumed out of band, without a command reply.
+    Yield(Yield),
+    /// Resume a previously yielded invoke `request_id` (`xs-262`, Owner decision 2026-12-18),
+    /// remapping its `varena` VMM weights from pinned host RAM and continuing from the paused step.
+    /// Consumed out of band, without a command reply.
+    Resume(Resume),
+    /// Out-of-band update telling a multi-lane `cozy-runtime` daemon which logical GPU ordinals
+    /// are currently held or reserved by Engine for external executors (e.g. standalone
+    /// `cozy-llama` or other runs outside this daemon's lane), so `TePlacementRouter` never
+    /// grabs a peer GPU owned by Engine (`cl-1414` SC-8). Consumed out of band, without a reply.
+    ExternalGpus(ExternalGpus),
 }
 
 impl Command {
     /// Every `cmd` Engine sends.
-    pub const NAMES: [&'static str; 12] = [
+    pub const NAMES: [&'static str; 15] = [
         "hello",
         "start",
         "load",
@@ -148,6 +162,9 @@ impl Command {
         "prewarm",
         "open_lane",
         "forget_project",
+        "yield",
+        "resume",
+        "external_gpus",
     ];
 
     /// One command from its wire bytes. An unknown member is ignored and a missing one takes its
@@ -171,6 +188,9 @@ impl Command {
             "prewarm" => Command::Prewarm(Box::new(one(fields)?)),
             "open_lane" => Command::OpenLane(one(fields)?),
             "forget_project" => Command::ForgetProject(one(fields)?),
+            "yield" => Command::Yield(one(fields)?),
+            "resume" => Command::Resume(one(fields)?),
+            "external_gpus" => Command::ExternalGpus(one(fields)?),
             other => return Err(format!("unknown command `{other}`")),
         })
     }
@@ -190,6 +210,9 @@ impl Command {
             Self::Prewarm(_) => "prewarm",
             Self::OpenLane(_) => "open_lane",
             Self::ForgetProject(_) => "forget_project",
+            Self::Yield(_) => "yield",
+            Self::Resume(_) => "resume",
+            Self::ExternalGpus(_) => "external_gpus",
         }
     }
 }
@@ -358,6 +381,32 @@ pub struct Prewarm {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Cancel {
     pub request_id: String,
+}
+
+/// Request an active invoke `request_id` to pause at its next step boundary and unmap VMM slabs
+/// (`xs-262` Tier 2, Owner decision 2026-12-18).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Yield {
+    pub request_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
+/// Resume a previously yielded invoke `request_id` (`xs-262` Tier 2, Owner decision 2026-12-18).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Resume {
+    pub request_id: String,
+}
+
+/// Authoritative set of logical GPU ordinals currently held or reserved by Engine outside this
+/// `cozy-runtime` daemon (e.g. standalone `cozy-llama` or isolated workers, `cl-1414` SC-8).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExternalGpus {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub busy_devices: Vec<i32>,
 }
 
 /// Run one prepared request in its own spool, with its inputs, checkpoints and output allowances.
@@ -630,7 +679,7 @@ pub struct InputFile {
 
 // --------------------------------------------------------------------------- the executor's frames
 
-/// A frame the executor sends unasked: `progress`, `request`, or `quiesced`; a reply has none.
+/// A frame the executor sends unasked: `progress`, `request`, `quiesced`, or `yielded`; a reply has none.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
@@ -639,8 +688,31 @@ pub enum Event {
     /// Sent by a multi-lane daemon worker thread right before closing a lane stream after its
     /// active execution lease has been released (`cl-1415` / RB-5).
     Quiesced,
+    /// Tier 2 cooperative step-boundary yield status (`xs-262`).
+    Yielded,
     #[serde(other)]
     Unknown,
+}
+
+/// Typed execution phase carried on `Event::Progress` frames so Engine can gate Tier 1 shared-GPU
+/// co-tenancy without fragile substring matching on human-readable `stage` strings (`cl-1414` SC-7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgressPhase {
+    Encode,
+    Denoise,
+    Decode,
+    PeakVram,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ProgressPhase {
+    /// Returns `true` when this phase represents a peak-VRAM spike (VAE decode / upscaling /
+    /// muxing) during which Tier 1 interactive co-tenancy must defer.
+    pub fn is_peak(self) -> bool {
+        matches!(self, Self::Decode | Self::PeakVram)
+    }
 }
 
 /// What a `progress` frame carries: a progress update, a retained `log` observation or a preview.
@@ -723,6 +795,14 @@ pub struct Hello {
     /// preferred/dedicated multi-TE cache GPUs (e.g. `[3]` on 4x nodes, `[7]` on 8x nodes).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dedicated_te_gpus: Vec<i32>,
+    /// Tier 2 cooperative step-boundary VMM yield capability (`xs-262`): `1` when this executor
+    /// handles out-of-band `Command::Yield` / `Command::Resume` and emits `Event::Yielded`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub step_yield: u32,
+    /// Out-of-band external GPU busy-set capability (`cl-1414` SC-8): `1` when this node daemon
+    /// handles `Command::ExternalGpus` without desynchronizing its control socket.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub external_gpus: u32,
 }
 
 /// One preview of a call's latents (`author.preview`): the step it shows, and its picture.
@@ -936,6 +1016,18 @@ pub struct Frame {
     pub residency: Option<Residency>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub stage: String,
+    /// Optional typed execution phase for `Event::Progress` (`cl-1414` SC-7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<ProgressPhase>,
+    /// `Event::Yielded`: VMM bytes reclaimed at the step boundary (`xs-262`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freed_bytes: Option<u64>,
+    /// `Event::Yielded`: 0-based denoising step index completed before pausing (`xs-262`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_idx: Option<u64>,
+    /// `Event::Yielded`: outcome (`"yielded"`, `"completed"`, `"cancelled"`, `"unsupported"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub yield_status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1431,6 +1523,8 @@ mod tests {
                 multi_lane: 1,
                 parallel_capabilities: Vec::new(),
                 dedicated_te_gpus: Vec::new(),
+                step_yield: 1,
+                external_gpus: 1,
             },
             ..Frame::default()
         };

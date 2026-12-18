@@ -2372,6 +2372,12 @@ fn execute_ltx25_retake<W: Write + Send + ?Sized>(
         }
 
         if retake.redo != Ltx25RedoMode::Sound {
+            let _ = crate::server::send_stage_frame_with_phase(
+                writer,
+                request_id,
+                "decoding",
+                executor_api::ProgressPhase::Decode,
+            );
             let dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
             let v_shape = [
                 1,
@@ -2685,6 +2691,12 @@ fn execute_ltx25_pickup<W: Write + Send + ?Sized>(
     };
     let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
 
+    let _ = crate::server::send_stage_frame_with_phase(
+        writer,
+        request_id,
+        "decoding",
+        executor_api::ProgressPhase::Decode,
+    );
     let dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
     let v_shape = [
         1,
@@ -2892,6 +2904,7 @@ fn build_ltx25_follower_warm_key(
 #[cfg(feature = "cuda")]
 struct FollowerCancelCallbacks {
     cancel: Arc<AtomicBool>,
+    yield_gate: Option<Arc<strassen::yield_gate::StepYieldGate>>,
 }
 
 #[cfg(feature = "cuda")]
@@ -2900,6 +2913,23 @@ impl RunCallbacks for FollowerCancelCallbacks {
 
     fn cancel_token(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancel)
+    }
+
+    fn yield_gate(&self) -> Option<Arc<strassen::yield_gate::StepYieldGate>> {
+        self.yield_gate.clone()
+    }
+}
+
+/// Returns `true` when an LTX-2.5 follower error is recoverable (`Cancelled` / transient OOM) and
+/// NOT a sticky CUDA/NCCL device fault, so its warm DiT runner stays cached (`cr-396` UL-7).
+#[cfg(feature = "cuda")]
+fn is_recoverable_ltx25_follower_error(err: &Ltx25Error) -> bool {
+    match err {
+        Ltx25Error::Dit(e) => {
+            !crate::warm_cache::is_sticky_device_fault_error(e)
+                && matches!(e, Error::Cancelled | Error::OutOfMemory(_))
+        }
+        _ => false,
     }
 }
 
@@ -3006,6 +3036,7 @@ impl Ltx25MultiRankDriver for UlyssesLtx25Driver {
         cb: &mut dyn RunCallbacks,
     ) -> ltx_2_5::Result<MaskedDenoiseOutput> {
         let cancel_flag = cb.cancel_token();
+        let yield_gate_f = cb.yield_gate();
         let active_loras = Arc::clone(rank0.loras());
         let mask_f = Arc::new(mask.clone());
         let clean_v_f = Arc::new(clean_video_f32.to_vec());
@@ -3027,9 +3058,10 @@ impl Ltx25MultiRankDriver for UlyssesLtx25Driver {
         let target_devices_f = self.target_devices.clone();
 
         self.ulysses_runtime
-            .run_rank0_and_followers(
+            .run_rank0_and_followers_with_yield_gate(
                 &self.target_devices,
                 cancel_flag,
+                yield_gate_f.clone(),
                 move |_dev0, pg0| {
                     rank0.engine().make_current()?;
                     rank0.set_dist(Some(pg0));
@@ -3069,6 +3101,7 @@ impl Ltx25MultiRankDriver for UlyssesLtx25Driver {
                     pipeline.set_dist(Some(f_pg));
                     let mut f_cb = FollowerCancelCallbacks {
                         cancel: Arc::clone(&cancel_for_f),
+                        yield_gate: yield_gate_f.clone(),
                     };
                     let res = pipeline.denoise_masked_rank(
                         &mask_f,
@@ -3090,7 +3123,11 @@ impl Ltx25MultiRankDriver for UlyssesLtx25Driver {
                     pipeline.set_dist(None);
                     pipeline.deactivate_plan();
                     pipeline.engine().release_ephemeral_buffers();
-                    if res.is_ok() {
+                    let keep_cached = match &res {
+                        Ok(_) => true,
+                        Err(e) => is_recoverable_ltx25_follower_error(e),
+                    };
+                    if keep_cached {
                         f_cache.insert(f_key, FollowerDitRunner::Ltx25 { pipeline });
                     }
                     res.map(|_| ()).map_err(ltx25_err_to_strassen)
@@ -3119,6 +3156,7 @@ impl Ltx25MultiRankDriver for UlyssesLtx25Driver {
         cb: &mut dyn RunCallbacks,
     ) -> ltx_2_5::Result<ConditionedDenoiseOutput> {
         let cancel_flag = cb.cancel_token();
+        let yield_gate_f = cb.yield_gate();
         let active_loras = Arc::clone(rank0.loras());
         let video_state_f = Arc::new(video_state.clone());
         let audio_mask_f = Arc::new(audio_token_mask.to_vec());
@@ -3139,9 +3177,10 @@ impl Ltx25MultiRankDriver for UlyssesLtx25Driver {
         let target_devices_f = self.target_devices.clone();
 
         self.ulysses_runtime
-            .run_rank0_and_followers(
+            .run_rank0_and_followers_with_yield_gate(
                 &self.target_devices,
                 cancel_flag,
+                yield_gate_f.clone(),
                 move |_dev0, pg0| {
                     rank0.engine().make_current()?;
                     rank0.set_dist(Some(pg0));
@@ -3181,6 +3220,7 @@ impl Ltx25MultiRankDriver for UlyssesLtx25Driver {
                     pipeline.set_dist(Some(f_pg));
                     let mut f_cb = FollowerCancelCallbacks {
                         cancel: Arc::clone(&cancel_for_f),
+                        yield_gate: yield_gate_f.clone(),
                     };
                     let res = pipeline.denoise_conditioned_rank(
                         &video_state_f,
@@ -3202,7 +3242,11 @@ impl Ltx25MultiRankDriver for UlyssesLtx25Driver {
                     pipeline.set_dist(None);
                     pipeline.deactivate_plan();
                     pipeline.engine().release_ephemeral_buffers();
-                    if res.is_ok() {
+                    let keep_cached = match &res {
+                        Ok(_) => true,
+                        Err(e) => is_recoverable_ltx25_follower_error(e),
+                    };
+                    if keep_cached {
                         f_cache.insert(f_key, FollowerDitRunner::Ltx25 { pipeline });
                     }
                     res.map(|_| ()).map_err(ltx25_err_to_strassen)
@@ -3732,7 +3776,7 @@ impl ModelApp for Ltx25App {
             let request_id = ctx.request_id().to_owned();
             let cancel_flag = ctx.cancel_token();
 
-            if effective_devices.len() > 1
+            let _follower_warmup_guard = if effective_devices.len() > 1
                 && let Some(ulysses) = ctx.ulysses_runtime()
             {
                 tracing::info!(
@@ -3740,21 +3784,41 @@ impl ModelApp for Ltx25App {
                     world_size = effective_devices.len(),
                     "ltx-2.5 attaching multi-GPU Ulysses Sequence Parallelism driver"
                 );
-                runner
-                    .pipeline
-                    .set_multi_rank_driver(Some(Arc::new(UlyssesLtx25Driver {
-                        target_devices: effective_devices,
-                        ulysses_runtime: ulysses,
-                        primary_checkpoint: Arc::clone(&checkpoints.primary),
-                        vram_budget_bytes: policies.vram_budget_bytes,
-                        vram_cap_bytes: policies.vram_cap_bytes,
-                        sidecar_path: policies.sidecar_path.clone(),
-                        quant_policy: QuantPolicy::auto(),
-                    })));
+                let driver = Arc::new(UlyssesLtx25Driver {
+                    target_devices: effective_devices.clone(),
+                    ulysses_runtime: Arc::clone(&ulysses),
+                    primary_checkpoint: Arc::clone(&checkpoints.primary),
+                    vram_budget_bytes: policies.vram_budget_bytes,
+                    vram_cap_bytes: policies.vram_cap_bytes,
+                    sidecar_path: policies.sidecar_path.clone(),
+                    quant_policy: QuantPolicy::auto(),
+                });
+                // Overlap follower DiT weight warmup with rank-0 text encoding (`cr-396` UL-7).
+                // Kept in an RAII `FollowerWarmupGuard` so early errors/cancellations cancel and
+                // join every follower warmup task before `on_invoke` exits.
+                let warm_driver = Arc::clone(&driver);
+                let warm_loras = Arc::clone(runner.pipeline.loras());
+                let warm_cancel = Arc::clone(&cancel_flag);
+                let warmup_guard =
+                    ulysses.kickoff_follower_warmup(&effective_devices, move |dev, warmup_abort| {
+                        if warm_cancel.load(Ordering::Acquire)
+                            || warmup_abort.load(Ordering::Acquire)
+                        {
+                            return;
+                        }
+                        if let Ok((f_cache, f_key, pipeline)) =
+                            warm_driver.acquire_follower_pipeline(dev, &warm_loras)
+                        {
+                            f_cache.insert(f_key, FollowerDitRunner::Ltx25 { pipeline });
+                        }
+                    });
+                runner.pipeline.set_multi_rank_driver(Some(driver));
+                Some(warmup_guard)
             } else {
                 runner.pipeline.set_multi_rank_driver(None);
                 runner.pipeline.set_dist(None);
-            }
+                None
+            };
 
             let res = execute_ltx25_with_components_extended(
                 &request_id,

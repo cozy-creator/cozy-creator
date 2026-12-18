@@ -24,7 +24,8 @@ pub use executor_api::{
 };
 use executor_api::{
     Answer, CheckpointItem, Command, Event, Frame, Hello, Kind, Level, LoadFacts, Metrics, Outcome,
-    Output, RESULT_DOCUMENT, Residency, ResidencyTier, ResidentModel, ResultRef, SEALED_ENV_NAMES,
+    Output, ProgressPhase, RESULT_DOCUMENT, Residency, ResidencyTier, ResidentModel, ResultRef,
+    SEALED_ENV_NAMES,
 };
 use platform::ipc::{LocalListener, LocalStream};
 use platform::process::{Birth, Exact};
@@ -65,7 +66,9 @@ use crate::model_app::{
     AppBinding, AppOutputs, AppRegistry, LoadCtx, PrepareMeta, ResolvePreparedError, RunCtx,
     RunPolicies,
 };
-use crate::model_need::{AnswerDemux, IpcObjectFetcher, SharedWriter, SwappableObjectFetcher};
+use crate::model_need::{
+    AnswerDemux, FrameSink, IpcObjectFetcher, SharedWriter, SwappableObjectFetcher,
+};
 use crate::moss_image_app::MossImageRequestExtras;
 use crate::node_daemon::{DemotableLaneModel, GpuLaneScheduler, NodeDaemonState};
 #[cfg(test)]
@@ -2209,6 +2212,7 @@ pub struct ExecutorSession {
     child_call_index: AtomicU64,
     preview_deadlines: BTreeMap<String, Instant>,
     cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
+    yield_registry: Arc<ActiveYieldRegistry>,
     prewarm: Arc<BackgroundPrewarmCoordinator>,
     llm_client_cache: SharedLlmClientCache,
     #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -2430,6 +2434,7 @@ impl ExecutorSession {
             child_call_index: AtomicU64::new(0),
             preview_deadlines: BTreeMap::new(),
             cancelled_ids: Arc::new(Mutex::new(BTreeMap::new())),
+            yield_registry: Arc::new(ActiveYieldRegistry::default()),
             prewarm: Arc::new(BackgroundPrewarmCoordinator::new(
                 prewarm_ctx,
                 llm_client_cache.clone(),
@@ -2901,6 +2906,12 @@ impl ExecutorSession {
         }
     }
 
+    /// Shared Tier 2 step-boundary yield registry (`xs-262`) allowing the IPC reader thread to
+    /// handle out-of-band `Command::Yield` / `Command::Resume` without blocking `on_invoke`.
+    pub(crate) fn yield_registry(&self) -> Arc<ActiveYieldRegistry> {
+        Arc::clone(&self.yield_registry)
+    }
+
     /// Returns `true` once any CUDA device bound to this session (or the whole process for an
     /// unattributed/standalone fault) has been poisoned by a sticky fatal driver fault
     /// (`cl-1415` / RB-1). Healthy sibling GPU lanes in the same daemon return `false` so they
@@ -3051,6 +3062,21 @@ impl ExecutorSession {
             }
             Command::OpenLane(open_lane) => Ok(Some(self.on_open_lane(open_lane))),
             Command::ForgetProject(forget) => Ok(Some(self.on_forget_project(&forget.project))),
+            Command::Yield(yield_cmd) => {
+                self.yield_registry
+                    .request_yield(yield_cmd.request_id, None);
+                Ok(None)
+            }
+            Command::Resume(resume_cmd) => {
+                self.yield_registry.resume(&resume_cmd.request_id);
+                Ok(None)
+            }
+            Command::ExternalGpus(ext) => {
+                self.node_state
+                    .te_placement_router()
+                    .set_external_busy_gpus(&ext.busy_devices);
+                Ok(None)
+            }
         }
     }
 
@@ -3218,6 +3244,8 @@ impl ExecutorSession {
                 multi_lane,
                 parallel_capabilities,
                 dedicated_te_gpus,
+                step_yield: 1,
+                external_gpus: 1,
             },
             ..Frame::default()
         }
@@ -4863,32 +4891,32 @@ impl ExecutorSession {
     /// set the live cancel flag, so a Cancel arriving mid-invoke never re-inserts a stale flag
     /// after `on_invoke` has cleared it).
     fn on_cancel_cleanup(&mut self, request_id: &str) {
-        let clear_construction_handover = {
+        let (cancelled_construction, still_prepared) = {
             let mut prep = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
             let mut cancelled_construction = None;
-            if let Some(p) = prep.apps.remove(request_id) {
-                cancelled_construction = Some(p.construction);
+            if let Some(app) = prep.apps.remove(request_id) {
+                cancelled_construction = Some(app.construction);
             }
-            if let Some(p) = prep.quantize.remove(request_id) {
-                cancelled_construction.get_or_insert(p.construction);
+            if let Some(q) = prep.quantize.remove(request_id) {
+                cancelled_construction.get_or_insert(q.construction);
             }
-            if let Some(p) = prep.wasm.remove(request_id) {
-                cancelled_construction.get_or_insert(p.construction);
+            if let Some(w) = prep.wasm.remove(request_id) {
+                cancelled_construction.get_or_insert(w.construction);
             }
             prep.project_scopes.remove(request_id);
-            cancelled_construction.filter(|construction| {
-                !prep.apps.values().any(|p| p.construction == *construction)
-                    && !prep
-                        .quantize
-                        .values()
-                        .any(|p| p.construction == *construction)
-                    && !prep.wasm.values().any(|p| p.construction == *construction)
-            })
+            let still_prepared = cancelled_construction.as_deref().is_some_and(|construction| {
+                prep.apps.values().any(|p| p.construction == construction)
+                    || prep.quantize.values().any(|p| p.construction == construction)
+                    || prep.wasm.values().any(|p| p.construction == construction)
+            });
+            (cancelled_construction, still_prepared)
         };
         self.requested_attention_pins.remove(request_id);
         self.preview_deadlines.remove(request_id);
         self.prewarm.clear_handover_for_request(request_id);
-        if let Some(construction) = clear_construction_handover {
+        if let Some(construction) = cancelled_construction
+            && !still_prepared
+        {
             self.prewarm
                 .clear_handover_for_request(&format!("construction:{construction}"));
         }
@@ -6028,6 +6056,16 @@ impl ExecutorSession {
         } else {
             prepared_pin
         };
+        let active_devices: Vec<i32> = if !invoke.target_devices.is_empty() {
+            let mut devs = invoke.target_devices.clone();
+            devs.sort_unstable();
+            devs.dedup();
+            devs
+        } else {
+            first_device_ordinal(&self.devices).into_iter().collect()
+        };
+        let _yield_guard =
+            ActiveYieldGuard::register(Arc::clone(&self.yield_registry), &request_id);
         let telemetry_scope = strassen::telemetry::enter_scope();
         #[cfg(feature = "cuda")]
         let varena_before = snapshot_varena_device_stats(&self.devices);
@@ -6044,12 +6082,22 @@ impl ExecutorSession {
             let varena_before: Vec<(i32, VarenaStatSnap)> = Vec::new();
             #[cfg(not(feature = "cuda"))]
             let varena_after: Vec<(i32, VarenaStatSnap)> = Vec::new();
-            let primary_gpu = first_device_ordinal(&self.devices);
+            let primary_gpu = active_devices
+                .first()
+                .copied()
+                .or_else(|| first_device_ordinal(&self.devices));
             let family_label = self
                 .constructions
                 .get(&construction)
                 .map(|c| c.family().as_str())
                 .unwrap_or("strassen");
+            let nccl_version = if active_devices.len() > 1 {
+                self.node_state
+                    .ulysses_runtime()
+                    .nccl_version_for(&active_devices)
+            } else {
+                None
+            };
             attach_invoke_telemetry(
                 frame,
                 &request_id,
@@ -6057,6 +6105,8 @@ impl ExecutorSession {
                 &entrypoint,
                 &requested_pin,
                 primary_gpu,
+                &active_devices,
+                nccl_version,
                 self.config.target_arch,
                 &dispatch_delta,
                 &varena_before,
@@ -7782,6 +7832,8 @@ fn attach_invoke_telemetry(
     entrypoint: &str,
     requested_pin: &str,
     primary_gpu: Option<i32>,
+    active_devices: &[i32],
+    nccl_version: Option<i32>,
     arch: SmArch,
     delta: &strassen::telemetry::DispatchSnapshot,
     varena_before: &[(i32, VarenaStatSnap)],
@@ -7948,7 +8000,13 @@ fn attach_invoke_telemetry(
         frame.observations = Value::Array(obs);
     }
 
-    if !attn_counts.is_empty() || !requested_pin.is_empty() {
+    let participating_gpus: Vec<i32> = if !active_devices.is_empty() {
+        active_devices.to_vec()
+    } else {
+        primary_gpu.into_iter().collect()
+    };
+    let degree = participating_gpus.len().max(1);
+    if !attn_counts.is_empty() || !requested_pin.is_empty() || degree > 1 {
         let mut kernels: Vec<Value> = attn_counts
             .iter()
             .map(|&(name, calls)| {
@@ -7968,16 +8026,66 @@ fn attach_invoke_telemetry(
                 "detail": format!("{} calls", delta.attn_cudnn9_fallback_fa2),
             }));
         }
-        frame.execution = json!({
-            "gpus": [{
+        let gpus_json: Vec<Value> = if participating_gpus.is_empty() {
+            vec![json!({
                 "gpu": primary_gpu.unwrap_or(0),
+                "uuid": cached_gpu_uuid(primary_gpu.unwrap_or(0)),
                 "arch": format!("sm_{}", arch.sm_code()),
                 "attention": {
                     "requested": requested_pin,
                     "kernels": kernels,
                 }
-            }]
-        });
+            })]
+        } else {
+            participating_gpus
+                .iter()
+                .enumerate()
+                .map(|(rank, &dev)| {
+                    let mut entry = serde_json::Map::new();
+                    entry.insert("gpu".into(), json!(dev));
+                    entry.insert("rank".into(), json!(rank));
+                    entry.insert("uuid".into(), json!(cached_gpu_uuid(dev)));
+                    entry.insert("arch".into(), json!(format!("sm_{}", arch.sm_code())));
+                    if rank == 0 && (!kernels.is_empty() || !requested_pin.is_empty()) {
+                        entry.insert(
+                            "attention".into(),
+                            json!({
+                                "requested": requested_pin,
+                                "kernels": kernels,
+                            }),
+                        );
+                    }
+                    Value::Object(entry)
+                })
+                .collect()
+        };
+        let mut exec_obj = serde_json::Map::new();
+        exec_obj.insert("degree".into(), json!(degree));
+        exec_obj.insert("gpus".into(), Value::Array(gpus_json));
+        if degree > 1 {
+            let mut transport = serde_json::Map::new();
+            transport.insert("route".into(), json!("nccl"));
+            if let Some(ver) = nccl_version {
+                let major = ver / 10_000;
+                let minor = (ver % 10_000) / 100;
+                let patch = ver % 100;
+                transport.insert(
+                    "nccl_version".into(),
+                    json!(format!("{major}.{minor}.{patch}")),
+                );
+            }
+            exec_obj.insert("transport".into(), Value::Object(transport));
+        }
+        if delta.ulysses_exchanges > 0 {
+            exec_obj.insert(
+                "ulysses".into(),
+                json!({
+                    "exchanges": delta.ulysses_exchanges,
+                    "exchange_ms": (delta.ulysses_exchange_us as f64) / 1000.0,
+                }),
+            );
+        }
+        frame.execution = Value::Object(exec_obj);
     }
 
     if total_graphs > 0 || !residency_notes.is_empty() {
@@ -9081,6 +9189,47 @@ fn require_orbit_orb360_lora_path(
     })
 }
 
+/// Infer a typed [`ProgressPhase`] from a human-readable stage name so Engine can gate Tier 1
+/// interactive co-tenancy without fragile substring heuristics (`cl-1414` SC-7).
+pub fn infer_progress_phase(stage: &str) -> Option<ProgressPhase> {
+    let lower = stage.to_ascii_lowercase();
+    if lower.contains("vae")
+        || lower.contains("decod")
+        || lower.contains("upscal")
+        || lower.contains("mux")
+        || lower.contains("vocod")
+    {
+        Some(ProgressPhase::Decode)
+    } else if lower.contains("denois") || lower.contains("sampl") {
+        Some(ProgressPhase::Denoise)
+    } else if lower.contains("encod") || lower.contains("prompt") || lower.contains("embed") {
+        Some(ProgressPhase::Encode)
+    } else {
+        None
+    }
+}
+
+/// Emit a stage-only `Event::Progress` (`Kind::Progress`) frame with an explicit typed
+/// [`ProgressPhase`] (`cl-1414` SC-7).
+pub fn send_stage_frame_with_phase<W: Write + ?Sized>(
+    writer: &mut W,
+    request_id: &str,
+    stage: &str,
+    phase: ProgressPhase,
+) -> io::Result<()> {
+    let frame = Frame {
+        event: Some(Event::Progress),
+        kind: Kind::Progress,
+        request_id: request_id.to_owned(),
+        stage: stage.to_owned(),
+        phase: Some(phase),
+        step_ms: Some(0.0),
+        advance: 0,
+        ..Frame::default()
+    };
+    write_frame(writer, &frame)
+}
+
 /// Emit a stage-only `Event::Progress` (`Kind::Progress`) frame with no step count or fraction,
 /// used to surface GPU weight loading, prompt encoding, and reference encoding sub-stages cleanly.
 pub fn send_stage_frame<W: Write + ?Sized>(
@@ -9093,6 +9242,7 @@ pub fn send_stage_frame<W: Write + ?Sized>(
         kind: Kind::Progress,
         request_id: request_id.to_owned(),
         stage: stage.to_owned(),
+        phase: infer_progress_phase(stage),
         step_ms: Some(0.0),
         advance: 0,
         ..Frame::default()
@@ -9120,6 +9270,7 @@ pub fn send_progress_frame<W: Write + ?Sized>(
         kind: Kind::Progress,
         request_id: request_id.to_owned(),
         stage: stage.to_owned(),
+        phase: infer_progress_phase(stage),
         position: Some(position),
         total: Some(total),
         stage_fraction: Some(stage_fraction),
@@ -10593,14 +10744,299 @@ pub fn serve_stream<R: Read, W: Write + Send>(
     Ok(())
 }
 
+/// Cached per-GPU UUID lookup (queried lazily via `cuDeviceGetUuid` without touching primary
+/// CUDA contexts; falls back to `gpu-{dev}` on non-CUDA builds, `cr-396` UL-13).
+fn cached_gpu_uuid(dev: i32) -> String {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<BTreeMap<i32, String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Some(existing) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&dev) {
+        return existing.clone();
+    }
+    #[cfg(feature = "cuda")]
+    let uuid = strassen::internal::cuda_ffi::CudaDriver::load()
+        .ok()
+        .and_then(|drv| drv.device_get(dev).ok().and_then(|d| drv.device_uuid(d).ok()))
+        .unwrap_or_else(|| format!("gpu-{dev}"));
+    #[cfg(not(feature = "cuda"))]
+    let uuid = format!("gpu-{dev}");
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(dev, uuid.clone());
+    uuid
+}
+
+struct ActiveYieldEntry {
+    gate: Arc<strassen::yield_gate::StepYieldGate>,
+    /// Monotonic generation bumped on every accepted `request_yield`, `resume`, or `cancel` so a
+    /// `Command::Resume` cleanly cancels an in-flight yield waiter without emitting a stale
+    /// `Event::Yielded` frame (`xs-262`).
+    generation: u64,
+    /// Generation of the currently active `cozy-yield-wait` thread (`Some(entry.generation)` while
+    /// waiting), so a cancelled waiter waking asynchronously after `resume()` can neither clear
+    /// a newer waiter's state nor block an immediate back-to-back `Command::Yield`.
+    waiter_generation: Option<u64>,
+    /// Active yield lease held while waiting for or holding a paused worker (at most one).
+    active_handle: Option<Arc<strassen::yield_gate::YieldHandle>>,
+}
+
+/// Out-of-band Tier 2 step-boundary yield coordinator shared between the IPC reader thread and
+/// active `on_invoke` calls (`xs-262`, Owner decision 2026-12-18).
+#[derive(Default)]
+pub(crate) struct ActiveYieldRegistry {
+    entries: Mutex<BTreeMap<String, ActiveYieldEntry>>,
+}
+
+thread_local! {
+    /// Lane-thread-local active [`StepYieldGate`] bound by [`ActiveYieldGuard`] during `on_invoke`.
+    /// Scoped per lane thread (never a process-global map keyed by bare `request_id`) so concurrent
+    /// lanes serving distinct sealed-vault projects with colliding local run IDs (`"1"`) can never
+    /// overwrite or cancel each other's yield gate (`cl-1413` SC-1 + `xs-262`).
+    static LANE_ACTIVE_YIELD_GATE: std::cell::RefCell<
+        Option<(String, Arc<strassen::yield_gate::StepYieldGate>)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// Look up the active [`strassen::yield_gate::StepYieldGate`] for the current lane's in-flight
+/// `request_id` (shared across rank 0 `IpcStepCallbacks` and multi-GPU Ulysses follower callbacks,
+/// `xs-262`).
+pub(crate) fn active_yield_gate(
+    request_id: &str,
+) -> Option<Arc<strassen::yield_gate::StepYieldGate>> {
+    if request_id.is_empty() {
+        return None;
+    }
+    LANE_ACTIVE_YIELD_GATE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|(id, _)| id == request_id)
+            .map(|(_, gate)| Arc::clone(gate))
+    })
+}
+
+impl ActiveYieldRegistry {
+    fn register(&self, request_id: &str) -> Arc<strassen::yield_gate::StepYieldGate> {
+        let gate = strassen::yield_gate::StepYieldGate::new_arc();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(
+            request_id.to_owned(),
+            ActiveYieldEntry {
+                gate: Arc::clone(&gate),
+                generation: 0,
+                waiter_generation: None,
+                active_handle: None,
+            },
+        );
+        gate
+    }
+
+    fn unregister(&self, request_id: &str) {
+        let removed = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(request_id);
+        if let Some(entry) = removed {
+            entry.gate.cancel();
+            if let Some(handle) = entry.active_handle {
+                handle.release_now();
+            }
+        }
+    }
+
+    fn emit_yielded(
+        sink: Option<&Arc<dyn FrameSink>>,
+        request_id: String,
+        yield_status: &str,
+        step_idx: Option<u64>,
+        freed_bytes: Option<u64>,
+    ) {
+        let Some(sink) = sink else {
+            return;
+        };
+        let frame = Frame {
+            event: Some(Event::Yielded),
+            request_id,
+            yield_status: yield_status.to_owned(),
+            step_idx,
+            freed_bytes,
+            ..Frame::default()
+        };
+        if let Ok(val) = serde_json::to_value(&frame) {
+            let _ = sink.send_frame(&val);
+        }
+    }
+
+    pub(crate) fn request_yield(
+        self: &Arc<Self>,
+        request_id: String,
+        sink: Option<Arc<dyn FrameSink>>,
+    ) {
+        let Some(sink) = sink else {
+            return;
+        };
+        let accepted = {
+            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            match map.get_mut(&request_id) {
+                Some(entry) => {
+                    if entry.waiter_generation == Some(entry.generation)
+                        || entry.active_handle.is_some()
+                    {
+                        return;
+                    }
+                    entry.generation = entry.generation.wrapping_add(1);
+                    let my_gen = entry.generation;
+                    let handle = Arc::new(entry.gate.request_yield());
+                    entry.waiter_generation = Some(my_gen);
+                    entry.active_handle = Some(Arc::clone(&handle));
+                    Some((my_gen, handle))
+                }
+                None => None,
+            }
+        };
+        let Some((my_gen, handle)) = accepted else {
+            Self::emit_yielded(Some(&sink), request_id, "unsupported", None, None);
+            return;
+        };
+        let reg = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("cozy-yield-wait".into())
+            .spawn(move || {
+                let outcome = handle.wait_until_yielded();
+                let emit: Option<(&'static str, Option<u64>, Option<u64>)> = {
+                    let mut map = reg.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = map.get_mut(&request_id) {
+                        if entry.waiter_generation == Some(my_gen) {
+                            entry.waiter_generation = None;
+                        }
+                        if entry.generation != my_gen {
+                            None
+                        } else {
+                            match outcome {
+                                strassen::yield_gate::YieldWaitOutcome::Yielded {
+                                    step_idx,
+                                    freed_vram_bytes,
+                                } => Some((
+                                    "yielded",
+                                    Some(step_idx as u64),
+                                    Some(freed_vram_bytes),
+                                )),
+                                strassen::yield_gate::YieldWaitOutcome::Completed => {
+                                    entry.active_handle = None;
+                                    Some(("completed", None, None))
+                                }
+                                strassen::yield_gate::YieldWaitOutcome::Cancelled => {
+                                    entry.active_handle = None;
+                                    Some(("cancelled", None, None))
+                                }
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((status, step_idx, freed_bytes)) = emit {
+                    Self::emit_yielded(Some(&sink), request_id, status, step_idx, freed_bytes);
+                } else {
+                    handle.release_now();
+                }
+            });
+    }
+
+    pub(crate) fn resume(&self, request_id: &str) {
+        let handle = {
+            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(request_id) {
+                entry.generation = entry.generation.wrapping_add(1);
+                entry.waiter_generation = None;
+                entry.active_handle.take()
+            } else {
+                None
+            }
+        };
+        if let Some(h) = handle {
+            h.release_now();
+        }
+    }
+
+    pub(crate) fn cancel(&self, request_id: &str) {
+        let (gate, handle) = {
+            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(request_id) {
+                entry.generation = entry.generation.wrapping_add(1);
+                entry.waiter_generation = None;
+                (Some(Arc::clone(&entry.gate)), entry.active_handle.take())
+            } else {
+                (None, None)
+            }
+        };
+        if let Some(gate) = gate {
+            gate.cancel();
+        }
+        if let Some(h) = handle {
+            h.release_now();
+        }
+    }
+
+    pub(crate) fn cancel_all(&self) {
+        let drained: Vec<ActiveYieldEntry> = {
+            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *map).into_values().collect()
+        };
+        for entry in drained {
+            entry.gate.cancel();
+            if let Some(h) = entry.active_handle {
+                h.release_now();
+            }
+        }
+    }
+}
+
+struct ActiveYieldGuard {
+    registry: Arc<ActiveYieldRegistry>,
+    request_id: String,
+    previous_tls: Option<(String, Arc<strassen::yield_gate::StepYieldGate>)>,
+}
+
+impl ActiveYieldGuard {
+    fn register(registry: Arc<ActiveYieldRegistry>, request_id: &str) -> Self {
+        let previous_tls = if !request_id.is_empty() {
+            let gate = registry.register(request_id);
+            LANE_ACTIVE_YIELD_GATE.with(|slot| slot.replace(Some((request_id.to_owned(), gate))))
+        } else {
+            None
+        };
+        Self {
+            registry,
+            request_id: request_id.to_owned(),
+            previous_tls,
+        }
+    }
+}
+
+impl Drop for ActiveYieldGuard {
+    fn drop(&mut self) {
+        if !self.request_id.is_empty() {
+            let prev = self.previous_tls.take();
+            LANE_ACTIVE_YIELD_GATE.with(|slot| {
+                slot.replace(prev);
+            });
+            self.registry.unregister(&self.request_id);
+        }
+    }
+}
+
 /// Shared split-stream IPC reader/writer loop powering both [`serve_stream_split`] and
-/// [`serve_stream_split_owned`]. Keeps `Command::Cancel` and `Command::Prewarm` out-of-band
-/// and wakes `lane_scheduler` on cancel/EOF/IO-error so blocked lanes unwind immediately.
+/// [`serve_stream_split_owned`]. Keeps `Command::Cancel`, `Command::Prewarm`, `Command::Yield`,
+/// `Command::Resume`, and `Command::ExternalGpus` out-of-band and wakes `lane_scheduler` on
+/// cancel/EOF/IO-error so blocked lanes unwind immediately.
 fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     mut reader: R,
     writer: &mut W,
     session: &mut ExecutorSession,
     demux: Arc<AnswerDemux>,
+    yield_sink: Option<Arc<dyn FrameSink>>,
 ) -> Result<()> {
     enum ReaderMsg {
         Command(Command),
@@ -10612,6 +11048,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
 
     let (tx, rx) = mpsc::channel::<ReaderMsg>();
     let cancel_reg = session.cancel_registry();
+    let yield_reg = session.yield_registry();
     let prewarm_coord = session.prewarm_coordinator();
     let lane_scheduler = session.lane_scheduler();
     let reader_node_state = session.node_state();
@@ -10623,6 +11060,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                 match read_frame(&mut reader) {
                     Ok(None) => {
                         cancel_all_active(&cancel_reg);
+                        yield_reg.cancel_all();
                         lane_scheduler.notify_all();
                         reader_demux.close();
                         let _ = tx.send(ReaderMsg::Eof);
@@ -10640,6 +11078,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                             Ok(Command::Cancel(cancel)) => {
                                 mark_cancelled(&cancel_reg, &cancel.request_id);
                                 prewarm_coord.clear_handover_for_request(&cancel.request_id);
+                                yield_reg.cancel(&cancel.request_id);
                                 reader_node_state
                                     .pre_encode_cache()
                                     .cancel_request(&cancel.request_id);
@@ -10658,6 +11097,22 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                 if !reader_node_state.is_process_cuda_poisoned() {
                                     prewarm_coord.submit(*prewarm);
                                 }
+                            }
+                            Ok(Command::Yield(yield_cmd)) => {
+                                if yield_sink.is_some() {
+                                    yield_reg.request_yield(
+                                        yield_cmd.request_id,
+                                        yield_sink.clone(),
+                                    );
+                                }
+                            }
+                            Ok(Command::Resume(resume_cmd)) => {
+                                yield_reg.resume(&resume_cmd.request_id);
+                            }
+                            Ok(Command::ExternalGpus(ext)) => {
+                                reader_node_state
+                                    .te_placement_router()
+                                    .set_external_busy_gpus(&ext.busy_devices);
                             }
                             Ok(cmd) => {
                                 match &cmd {
@@ -10686,6 +11141,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                     }
                     Err(err) => {
                         cancel_all_active(&cancel_reg);
+                        yield_reg.cancel_all();
                         lane_scheduler.notify_all();
                         reader_demux.close();
                         let _ = tx.send(ReaderMsg::IoError(err));
@@ -10765,7 +11221,7 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
     let (answer_tx, answer_rx) = mpsc::channel::<Answer>();
     session.set_answer_receiver(answer_rx);
     let demux = Arc::new(AnswerDemux::new(Some(answer_tx)));
-    serve_stream_split_impl(reader, writer, session, demux)
+    serve_stream_split_impl(reader, writer, session, demux, None)
 }
 
 /// Run the `executor-api` frame loop with an owned writer and dedicated IPC reader thread,
@@ -10794,7 +11250,8 @@ pub fn serve_stream_split_owned<R: Read + Send + 'static, W: Write + Send + 'sta
     ));
     session.set_stage_memo_ipc(Some(stage_memo_ipc));
     let _fetcher_guard = session.active_fetcher.scoped(ipc_fetcher);
-    let res = serve_stream_split_impl(reader, &mut shared_writer, session, demux);
+    let yield_sink = shared_writer.frame_sink();
+    let res = serve_stream_split_impl(reader, &mut shared_writer, session, demux, Some(yield_sink));
     session.set_stage_memo_ipc(None);
     res
 }

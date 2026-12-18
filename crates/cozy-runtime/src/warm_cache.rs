@@ -653,6 +653,15 @@ impl<T> WarmRunnerCache<T> {
         }
     }
 
+    /// Mutate the idle cached runner under the slot lock without removing it.
+    pub fn with_runner_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *guard {
+            WarmSlot::Warm(entry) => Some(f(&mut entry.value)),
+            WarmSlot::Empty | WarmSlot::Leased(_) => None,
+        }
+    }
+
     /// Return all `Engine` instances owned by this slot whether idle (`Warm`) or active (`Leased`).
     #[cfg(any(feature = "cuda", feature = "metal"))]
     pub fn resident_engines(&self) -> Vec<Arc<strassen::engine::Engine>>

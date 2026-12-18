@@ -104,6 +104,46 @@ pub(crate) struct Spec {
     pub journaled: Vec<u8>,
 }
 
+/// Server-side `RequestPriority::Interactive` allowlist (`cl-1414` SC-10, Owner decision 2026-12-18):
+/// ONLY built-in interactive LLM/VLM entrypoints (`qwen4/ask`, `qwen4/caption`, `qwen4/route`,
+/// `qwen3.5/ask`, `cozy/route`, `cozy/caption`) may run at `Interactive` priority.
+pub(crate) fn is_interactive_entrypoint_allowlisted(package: &str, entrypoint: &str) -> bool {
+    let ep = entrypoint.trim();
+    if ep.is_empty() {
+        return false;
+    }
+    let pkg = package.trim().split('@').next().unwrap_or_default();
+    if matches!(pkg, "cozy" | "_/cozy") && matches!(ep, "route" | "caption") {
+        return true;
+    }
+    api::builtins::find(pkg).is_some_and(|builtin| {
+        builtin.runtime == api::builtins::BuiltinRuntime::Llm
+            && matches!(ep, "ask" | "caption" | "route")
+    })
+}
+
+/// Enforce the server-side `Interactive` allowlist: downgrades any non-allowlisted entrypoint
+/// requesting `RequestPriority::Interactive` to `RequestPriority::Background` (`cl-1414` SC-10).
+pub(crate) fn effective_priority(
+    requested: api::machine::RequestPriority,
+    package: &str,
+    entrypoint: &str,
+) -> api::machine::RequestPriority {
+    if !requested.is_interactive() {
+        return requested;
+    }
+    if is_interactive_entrypoint_allowlisted(package, entrypoint) {
+        api::machine::RequestPriority::Interactive
+    } else {
+        tracing::warn!(
+            package,
+            entrypoint,
+            "downgrading non-allowlisted interactive priority request to background (cl-1414 SC-10)"
+        );
+        api::machine::RequestPriority::Background
+    }
+}
+
 /// What `Runs::draft` makes of a run sent.
 enum Drafted {
     /// Its id already names this spec's run.
@@ -912,6 +952,7 @@ impl Runs {
             Source::Installation(alias) => alias.clone(),
             Source::Models => "models".into(),
         };
+        let priority = effective_priority(spec.priority, &package, &spec.entrypoint);
         let draft = crate::journal::Invocation {
             local_private: spec.local_private.clone(),
             package,
@@ -931,7 +972,7 @@ impl Runs {
             parent: spec.parent.clone(),
             prepares: spec.warm || spec.remove,
             background: crate::ahead::hidden(id),
-            priority: spec.priority,
+            priority,
             ..Default::default() // root and family: stamped at acceptance
         };
         Ok(Drafted::New(Box::new(draft), references))
@@ -1870,7 +1911,7 @@ impl Runs {
                 attention_capture: spec.attention_capture.clone(),
                 gpus: runtime_gpus,
                 lane: spec.lane.clone(),
-                priority: spec.priority,
+                priority: effective_priority(spec.priority, &installation.package, &spec.entrypoint),
                 models: spec.models.clone(),
                 guessing: ahead.as_ref().filter(|_| plan.is_none()).map(Arc::downgrade),
                 ahead,
@@ -1888,6 +1929,8 @@ impl Runs {
             let run_key = self.service.engine.run_key(id);
             self.contexts.lock().unwrap().insert(run_key, context);
         }
+        let call_priority =
+            effective_priority(spec.priority, &installation.package, &spec.entrypoint);
         let bound = self.service.bind_prepared(
             id,
             &installation.generation,
@@ -1898,7 +1941,7 @@ impl Runs {
                 attention_capture: spec.attention_capture,
                 gpus: runtime_gpus,
                 lane: spec.lane.clone(),
-                priority: spec.priority,
+                priority: call_priority,
                 inputs: spec.inputs,
                 degree,
                 widths,
@@ -2563,7 +2606,7 @@ impl Runs {
             // The asked lane follows the main model into the package's own children (long_form's
             // segments); another package's model (qwen-image-2 for references) takes its default.
             lane: if installed.package == caller { context.lane.clone() } else { String::new() },
-            priority: context.priority,
+            priority: effective_priority(context.priority, &installed.package, entrypoint),
             hub: context.hub,
             providers: context.providers,
             tensorfs: context.tensorfs,

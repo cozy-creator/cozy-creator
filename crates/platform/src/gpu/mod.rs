@@ -242,7 +242,7 @@ pub fn probe_interconnect(entries: &[&str]) -> InterconnectClass {
     }
     let min_pcie_gen = devices
         .iter()
-        .filter_map(|d| d.current_pcie_link_gen().ok())
+        .filter_map(|d| d.max_pcie_link_gen().ok())
         .min()
         .unwrap_or(0);
     if min_pcie_gen >= 4 && all_p2p_read {
