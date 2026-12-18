@@ -152,7 +152,7 @@ async fn execution_link_inner(
         let logical = crate::project::vault::logical(project_root);
         if crate::project::vault::encrypted(&logical) {
             let worker_scope = crate::project::vault::worker_scope_for_project(&logical)
-                .ok_or_else(crate::project::vault::reauth_required)?;
+                .ok_or_else(crate::project::vault::reauth_required_for_remote)?;
             return Ok(base.with_project_scope(Some(worker_scope)));
         }
         return Ok(base.clone());
