@@ -98,6 +98,12 @@ pub(crate) struct ChatRequest {
     pub(crate) presence_penalty: Option<f32>,
     pub(crate) thinking: bool,
     pub(crate) stop: Vec<String>,
+    /// Scheduling priority (`Interactive` for foreground user-blocked calls; `Speculative` for
+    /// background typing preparation strictly below active renders).
+    pub(crate) priority: ::api::machine::RequestPriority,
+    /// Whether this call is allowed to rent a new GPU (`On::New`). Always `false` for speculative
+    /// background drafting (`cl-1426`).
+    pub(crate) allow_rent: bool,
     /// Optional cancellation signal; when `true`, the request aborts promptly.
     pub(crate) cancel: Option<watch::Receiver<bool>>,
 }
@@ -115,6 +121,8 @@ impl fmt::Debug for ChatRequest {
             .field("presence_penalty", &self.presence_penalty)
             .field("thinking", &self.thinking)
             .field("stop", &self.stop.len())
+            .field("priority", &self.priority)
+            .field("allow_rent", &self.allow_rent)
             .field("has_cancel", &self.cancel.is_some())
             .finish()
     }
@@ -836,15 +844,63 @@ async fn stream_calcifer_run(
         );
     }
 
+    let mut effective_on: Vec<On> = if req.allow_rent {
+        on.to_vec()
+    } else {
+        on.iter()
+            .filter(|o| !matches!(o, On::New(_)))
+            .cloned()
+            .collect()
+    };
+    if req.priority.is_speculative() {
+        // Owner decision (2026-12-18, cl-1426): speculative draft preparation must NEVER rent a
+        // new GPU and must NEVER evict or delay an active render on a busy machine. Restrict
+        // placement to already-ready, currently idle machines (running == 0).
+        let idle_ready: Vec<String> = api
+            .machines
+            .list(false)
+            .await
+            .map(|list| {
+                list.machines
+                    .into_iter()
+                    .filter(|m| m.state == ::api::calcifer::MachineState::Ready && m.running == 0)
+                    .map(|m| m.name)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let filtered: Vec<On> = if effective_on.is_empty()
+            || effective_on.iter().any(|o| matches!(o, On::Any))
+        {
+            idle_ready.into_iter().map(On::Machine).collect()
+        } else {
+            effective_on
+                .into_iter()
+                .filter(|o| match o {
+                    On::Machine(name) => idle_ready.iter().any(|r| r == name),
+                    _ => false,
+                })
+                .collect()
+        };
+        if filtered.is_empty() {
+            return Err(Error::new(
+                Kind::Unavailable,
+                "speculative_deferred",
+                "All ready machines are busy; prompt enhancement will run when you press Render.",
+            ));
+        }
+        effective_on = filtered;
+    }
+
     let ask = RunRequest {
         target: target.to_owned(),
-        on: on.to_vec(),
+        on: effective_on,
         hub: hub.to_owned(),
         input: Some(input),
         terms: vec![format!("model.model={checkpoint}")],
         loras: loras.to_vec(),
         project: project_id.map(str::to_owned),
-        agreed: agreed.cloned(),
+        agreed: if req.allow_rent { agreed.cloned() } else { None },
+        no_enhance: true,
         ..Default::default()
     };
 
@@ -872,14 +928,14 @@ async fn stream_calcifer_run(
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).expect("OS provides randomness");
         let key = format!("vlm-{}", hex::encode(nonce));
-        // Owner decision (2026-12-17, xs-262): live user-blocked VLM requests (Prompt Enhancer
-        // `Expand prompt`, auto-route, live captioning) run at `RequestPriority::Interactive`
-        // ahead of queued background generation renders and eligible for Tier 1 shared-GPU lanes.
-        let submitted = crate::runs::request_with_priority(
+        // Owner decision (2026-12-17, xs-262; 2026-12-18, cl-1426): live user-blocked VLM requests
+        // run at `RequestPriority::Interactive`; speculative drafting prep runs at
+        // `RequestPriority::Speculative` strictly below active renders.
+        let submitted = crate::runs::request_vlm(
             api,
             &key,
             ask.clone(),
-            ::api::machine::RequestPriority::Interactive,
+            req.priority,
         )
         .await?;
         match prepare_state.on_submitted(submitted.preparing) {

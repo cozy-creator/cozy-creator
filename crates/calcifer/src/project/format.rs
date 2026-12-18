@@ -53,10 +53,25 @@ const NEGATIVE_PROMPT_FIELD: &str = "negative_prompt";
 pub(crate) struct EnhancedPrompt {
     pub prompt: Option<String>,
     pub negative_prompt: Option<String>,
+    /// Enhanced beat descriptions for multi-beat video tools (`minimax-h3/generate`, `cl-1428`),
+    /// aligned 1-to-1 by index with the node's `beats` list (preserving beat durations/order).
+    pub beats: Option<Vec<String>>,
     /// The box shows this draft instead of Original, so a render sends it while `basis` holds.
     pub active: bool,
     /// The `Doc::basis` of the Original and references it was written from.
     pub basis: Option<String>,
+    /// Resolved enhancer id (`"native"`, `"qwen4"`, or explicit model ref; `cl-1425`).
+    pub rewriter: Option<String>,
+    /// Human-readable enhancer label (`"MiniMax-H3-Image PE"`, `"Qwen-4"`, ...; `cl-1425`).
+    pub rewriter_label: Option<String>,
+    /// Exact enhancer checkpoint ref used for provenance (`cl-1425`).
+    pub checkpoint: Option<String>,
+    /// Whether this enhanced prompt came from a warm/joined speculative preparation (`cl-1426`).
+    pub reused: Option<bool>,
+    /// Preparation latency in milliseconds (`cl-1425` / `cl-1426`).
+    pub timing_ms: Option<u64>,
+    /// True when the user manually edited the Enhanced prompt (authoritative; never overwritten).
+    pub manual: Option<bool>,
 }
 
 impl EnhancedPrompt {
@@ -68,8 +83,16 @@ impl EnhancedPrompt {
         self.negative_prompt.as_deref().filter(|s| !s.trim().is_empty())
     }
 
+    pub(crate) fn beats_non_empty(&self) -> Option<&[String]> {
+        self.beats
+            .as_deref()
+            .filter(|b| b.iter().any(|s| !s.trim().is_empty()))
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.prompt_non_empty().is_none() && self.negative_non_empty().is_none()
+        self.prompt_non_empty().is_none()
+            && self.negative_non_empty().is_none()
+            && self.beats_non_empty().is_none()
     }
 
     pub(crate) fn to_value(&self) -> Value {
@@ -80,11 +103,33 @@ impl EnhancedPrompt {
         if let Some(neg) = self.negative_non_empty() {
             map.insert(NEGATIVE_PROMPT_FIELD.to_owned(), json!(neg.trim_end()));
         }
+        if let Some(beats) = self.beats_non_empty() {
+            let trimmed: Vec<String> = beats.iter().map(|s| s.trim_end().to_owned()).collect();
+            map.insert("beats".to_owned(), json!(trimmed));
+        }
         if self.active {
             map.insert(ACTIVE.to_owned(), json!(true));
         }
         if let Some(basis) = &self.basis {
             map.insert(BASIS.to_owned(), json!(basis));
+        }
+        if let Some(rewriter) = self.rewriter.as_deref().filter(|s| !s.trim().is_empty()) {
+            map.insert("rewriter".to_owned(), json!(rewriter));
+        }
+        if let Some(label) = self.rewriter_label.as_deref().filter(|s| !s.trim().is_empty()) {
+            map.insert("rewriter_label".to_owned(), json!(label));
+        }
+        if let Some(ckpt) = self.checkpoint.as_deref().filter(|s| !s.trim().is_empty()) {
+            map.insert("checkpoint".to_owned(), json!(ckpt));
+        }
+        if let Some(reused) = self.reused {
+            map.insert("reused".to_owned(), json!(reused));
+        }
+        if let Some(ms) = self.timing_ms {
+            map.insert("timing_ms".to_owned(), json!(ms));
+        }
+        if self.manual == Some(true) {
+            map.insert("manual".to_owned(), json!(true));
         }
         Value::Object(map)
     }
@@ -151,6 +196,30 @@ pub(super) fn enhanced_map(value: Option<&Value>) -> Result<BTreeMap<String, Enh
                         ));
                     }
                 },
+                "beats" => match v {
+                    Value::Null => {}
+                    Value::Array(items) => {
+                        let mut parsed = Vec::with_capacity(items.len());
+                        for item in items {
+                            let Some(s) = item.as_str() else {
+                                return Err(invalid(
+                                    ENHANCED,
+                                    format!("enhanced.{model_key}.beats must be an array of strings or null."),
+                                ));
+                            };
+                            parsed.push(s.trim_end().to_owned());
+                        }
+                        if parsed.iter().any(|s| !s.trim().is_empty()) {
+                            ep.beats = Some(parsed);
+                        }
+                    }
+                    _ => {
+                        return Err(invalid(
+                            ENHANCED,
+                            format!("enhanced.{model_key}.beats must be an array of strings or null."),
+                        ));
+                    }
+                },
                 ACTIVE => match v {
                     Value::Null => {}
                     Value::Bool(on) => ep.active = *on,
@@ -161,10 +230,43 @@ pub(super) fn enhanced_map(value: Option<&Value>) -> Result<BTreeMap<String, Enh
                     Value::String(basis) if !basis.trim().is_empty() => ep.basis = Some(basis.trim().to_owned()),
                     _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.basis must be a string or null."))),
                 },
+                "rewriter" => match v {
+                    Value::Null => {}
+                    Value::String(s) if !s.trim().is_empty() => ep.rewriter = Some(s.trim().to_owned()),
+                    Value::String(_) => {}
+                    _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.rewriter must be a string or null."))),
+                },
+                "rewriter_label" => match v {
+                    Value::Null => {}
+                    Value::String(s) if !s.trim().is_empty() => ep.rewriter_label = Some(s.trim().to_owned()),
+                    Value::String(_) => {}
+                    _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.rewriter_label must be a string or null."))),
+                },
+                "checkpoint" => match v {
+                    Value::Null => {}
+                    Value::String(s) if !s.trim().is_empty() => ep.checkpoint = Some(s.trim().to_owned()),
+                    Value::String(_) => {}
+                    _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.checkpoint must be a string or null."))),
+                },
+                "reused" => match v {
+                    Value::Null => {}
+                    Value::Bool(b) => ep.reused = Some(*b),
+                    _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.reused must be a boolean or null."))),
+                },
+                "timing_ms" => match v {
+                    Value::Null => {}
+                    Value::Number(n) if n.as_u64().is_some() => ep.timing_ms = n.as_u64(),
+                    _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.timing_ms must be an integer or null."))),
+                },
+                "manual" => match v {
+                    Value::Null => {}
+                    Value::Bool(b) => ep.manual = Some(*b),
+                    _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.manual must be a boolean or null."))),
+                },
                 other => {
                     return Err(invalid(
                         ENHANCED,
-                        format!("enhanced.{model_key} has unknown field `{other}`; only `prompt`, `negative_prompt`, `active` and `basis` are allowed."),
+                        format!("enhanced.{model_key} has unknown field `{other}`."),
                     ));
                 }
             }
@@ -228,29 +330,13 @@ pub(super) fn rewriter_choice(value: Option<&Value>) -> Result<Option<String>, E
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(raw)) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty()
-                || trimmed.eq_ignore_ascii_case("default")
-                || trimmed.eq_ignore_ascii_case("qwen4")
-                || trimmed.eq_ignore_ascii_case("qwen-4")
-            {
-                return Ok(None);
-            }
-            if trimmed.eq_ignore_ascii_case("native") {
-                return Ok(Some("native".to_owned()));
-            }
-            let (base, _) = api::model_ref::components(trimmed);
-            api::model_ref::ModelRef::parse(base).map_err(|_| {
-                invalid(
-                    REWRITER,
-                    format!("rewriter {trimmed:?} must be \"default\", \"native\", or a valid model reference."),
-                )
-            })?;
-            Ok(Some(trimmed.to_owned()))
+            let choice = crate::rewrite_policy::EnhancementChoice::parse(Some(raw), false)
+                .map_err(|e| invalid(REWRITER, e.message.clone()))?;
+            Ok(choice.persisted_value())
         }
         Some(_) => Err(invalid(
             REWRITER,
-            "rewriter must be \"default\", \"native\", a model reference, or null.".into(),
+            "rewriter must be \"auto\", \"native\", \"qwen4\", \"off\", a model reference, or null.".into(),
         )),
     }
 }
@@ -894,19 +980,67 @@ impl Doc {
         self.assets[i].shown_enhanced().is_some() && !stand.get(i).is_some_and(|now| now.enhanced)
     }
 
-    /// What an Enhanced draft of asset `i` is written from: its Original prompt, each box it mentions numbered as the key numbers it,
-    /// and what each of those sends now (`reads`). A rename changes nothing; a new version of a referenced box or a reorder does.
+    /// What an Enhanced draft of asset `i` is written from: its Original prompt, optional multi-beat
+    /// descriptions, negative prompt, aspect ratio, edit_frame, tool/model/LoRA/rewriter settings,
+    /// each box it mentions numbered as the key numbers it, and what each of those sends now (`reads`).
+    /// A rename of a referenced box changes nothing; changing any prompt/beat/setting/model/rewriter
+    /// or referenced version/order invalidates the basis (`cl-1425` / `cl-1426`).
     pub(crate) fn basis(&self, i: usize, reads: &[ReadNow]) -> Option<String> {
         let asset = &self.assets[i];
         let written = asset.written.as_ref().unwrap_or(&asset.inputs);
         let mut prompt = PRIMARY_PROMPT_FIELDS
             .iter()
-            .find_map(|field| written.get(*field).filter(|value| value.as_str().is_some_and(|text| !text.trim().is_empty())))?
-            .clone();
+            .find_map(|field| written.get(*field).filter(|value| value.as_str().is_some_and(|text| !text.trim().is_empty())))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let mut beats: Option<Value> = written.get("beats").filter(|v| v.is_array()).cloned();
+        let has_prompt = prompt.as_str().is_some_and(|s| !s.trim().is_empty());
+        let has_beats = beats
+            .as_ref()
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|b| {
+                    b.get("description")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                })
+            });
+        if !has_prompt && !has_beats {
+            return None;
+        }
         let mut order = vec![];
-        self.numbered(i, &mut prompt, &mut order);
+        if has_prompt {
+            self.numbered(i, &mut prompt, &mut order);
+        }
+        if let Some(ref mut beats_val) = beats {
+            self.numbered(i, beats_val, &mut order);
+        }
         let parts: Vec<String> = self.parts(i, reads, &mut order).into_iter().map(|(_, part)| part).collect();
-        Some(digest(&json!({"prompt": prompt, "parts": parts}))[..BASIS_PART].to_owned())
+        let mut payload = Map::new();
+        payload.insert("prompt".to_owned(), prompt);
+        payload.insert("parts".to_owned(), json!(parts));
+        if let Some(beats_val) = beats {
+            payload.insert("beats".to_owned(), beats_val);
+        }
+        if let Some(neg) = written.get(NEGATIVE_PROMPT_FIELD).filter(|v| !v.is_null()) {
+            payload.insert(NEGATIVE_PROMPT_FIELD.to_owned(), neg.clone());
+        }
+        if let Some(ar) = written.get("aspect_ratio").filter(|v| !v.is_null()) {
+            payload.insert("aspect_ratio".to_owned(), ar.clone());
+        }
+        if let Some(ef) = written.get("edit_frame").filter(|v| !v.is_null()) {
+            payload.insert("edit_frame".to_owned(), ef.clone());
+        }
+        if let Some(tool) = asset.tool.as_deref().filter(|s| !s.trim().is_empty()) {
+            payload.insert("tool".to_owned(), json!(tool));
+        }
+        if !asset.made.is_empty() {
+            payload.insert("made".to_owned(), json!(asset.made));
+        }
+        if let Some(rewriter) = asset.rewriter.as_deref().filter(|s| !s.trim().is_empty()) {
+            payload.insert("rewriter".to_owned(), json!(rewriter));
+        }
+        Some(digest(&Value::Object(payload))[..BASIS_PART].to_owned())
     }
 
     /// Editable inputs from this frozen document, before binding or text-asset expansion.
@@ -1181,7 +1315,14 @@ impl Doc {
         let asset = &self.assets[i];
         let reads = self.reading(i, lock, done);
         let basis = reads.as_ref().and_then(|reads| self.basis(i, reads));
-        let enhanced = asset.shown_enhanced().is_some_and(|ep| ep.basis.is_some() && ep.basis == basis);
+        let disabled = asset
+            .rewriter
+            .as_deref()
+            .is_some_and(|r| matches!(crate::rewrite_policy::EnhancementChoice::parse(Some(r), false), Ok(crate::rewrite_policy::EnhancementChoice::Off)));
+        let enhanced = !disabled
+            && asset
+                .shown_enhanced()
+                .is_some_and(|ep| ep.basis.is_some() && ep.basis == basis);
         let inputs = reads.as_ref().map(|reads| self.key(i, reads, enhanced));
         let reads = reads.unwrap_or_default();
         let stand = |state, files| Standing { state, files, inputs: inputs.clone(), reads: reads.clone(), basis: basis.clone(), enhanced };

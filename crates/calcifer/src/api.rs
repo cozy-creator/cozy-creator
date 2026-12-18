@@ -79,6 +79,8 @@ pub(crate) struct Api {
     pub(crate) model_tags: crate::hub::ModelTags,
     /// Locally installed `.wasm` packages under `~/.cozy/packages/<sha256>/`.
     pub(crate) packages: Arc<crate::packages_store::PackagesStore>,
+    /// Unified prompt-enhancement cache & in-flight join coordinator (`cl-1425`, `cl-1426`).
+    pub(crate) enhance_prep: Arc<crate::enhance_prep::EnhancePrep>,
     /// In-memory map from detached workflow id to the machine name running it.
     pub(crate) workflow_machines: Mutex<HashMap<String, String>>,
     /// Emailed codes waiting for what arrived (`POST /v1/account/codes`).
@@ -167,6 +169,7 @@ impl Api {
             releases: Default::default(),
             model_tags,
             packages: Arc::new(crate::packages_store::PackagesStore::new(packages_dir)),
+            enhance_prep: Arc::new(crate::enhance_prep::EnhancePrep::new()),
             workflow_machines: Mutex::new(HashMap::new()),
             codes: Default::default(),
             activity: Activity::default(),

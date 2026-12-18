@@ -3293,7 +3293,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
         }
         if doc.tool(i).is_some() {
             said(&name, format!("{name} is made on this computer, for free"));
-            takes.push(Take { key: new_key(), asset: name.clone(), target: target.clone(), approve, pickup: None, seed: None });
+            takes.push(Take { key: new_key(), asset: name.clone(), target: target.clone(), approve, pickup: None, seed: None, rewriter: asked.rewriter.clone(), no_enhance: asked.no_enhance });
             continue;
         }
         if asset.hollow {
@@ -3315,6 +3315,8 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
             approve,
             pickup: pickup.clone(),
             seed: asked.seeds.get(idx as usize).copied(),
+            rewriter: asked.rewriter.clone(),
+            no_enhance: asked.no_enhance,
         };
         takes.extend((0..n).map(take));
     }
@@ -3438,7 +3440,7 @@ async fn retry(
             || held.versions.iter().any(|version| version.is_failed() && version.run == Some(row.number))
     }).map(|held| held.name.clone());
     if let Some(made) = made {
-        let asked = Runs { names: vec![made], n: 1, on: vec![], hub: String::new(), approve: false, pickup: None, seeds: vec![], takes: vec![], agreed: None };
+        let asked = Runs { names: vec![made], n: 1, on: vec![], hub: String::new(), approve: false, pickup: None, seeds: vec![], takes: vec![], agreed: None, rewriter: None, no_enhance: false };
         return Ok((StatusCode::ACCEPTED, Json(render(&api, &id, asked).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -6329,15 +6331,142 @@ impl Walk {
                 ),
                 None => base_fields,
             };
-            // Owner decision (2026-12-18, xs-261 A8): enforce the 12-17 verbatim rule on cozy/auto —
-            // Render sends the exact box text (Original, or Enhanced only if the user explicitly clicked
-            // Enhance and is viewing Enhanced); never silently rewrite prompts at render time.
-            let effective_enhanced = box_enhanced;
+            // Owner decision (2026-12-18, cl-1425, cl-1426, cl-1428, cl-1432): automatic prompt
+            // enhancement runs as the first stage of Render (preferring the tool's official native
+            // enhancer, else Qwen-4 on eligible prompt-bearing tools like MiniMax H3 video & SDXL),
+            // reusing warm/in-flight background preparation when available, honoring explicit opt-out
+            // (`--no-enhance` / `rewriter: "off"`), and never double-expanding an already-valid
+            // Enhanced draft (including manual edits or retries).
+            let take_rewriter = next.take.as_ref().and_then(|t| t.rewriter.as_deref());
+            let take_no_enhance = next.take.as_ref().is_some_and(|t| t.no_enhance);
+            let effective_rewriter_raw = take_rewriter.or(asset.rewriter.as_deref());
+            let enh_choice = crate::rewrite_policy::EnhancementChoice::parse(
+                effective_rewriter_raw,
+                take_no_enhance,
+            )?;
+            let callable_has_prompt = callable.request.fields.iter().any(|f| {
+                f.name != "negative_prompt"
+                    && (matches!(f.ty.plain(), api::interface::Type::Prompt(_))
+                        || matches!(f.name.as_str(), "instructions" | "prompt" | "summary"))
+            });
+            let resolved_tool_meta =
+                crate::toolbox::tool_of(&self.host.api(), &effective_with, &self.folder().dir)
+                    .await
+                    .ok();
+            let is_known_generative = api::builtins::find(&package.name).is_some()
+                || resolved_tool_meta
+                    .as_ref()
+                    .is_some_and(|t| t.native_rewriter.is_some())
+                || api::calcifer::tool::native_rewriter_of(
+                    &package.name,
+                    &package.title(),
+                    &maker.function,
+                    &[],
+                )
+                .is_some();
+            let resolved_enh = if is_known_generative
+                || !matches!(enh_choice, crate::rewrite_policy::EnhancementChoice::Auto)
+            {
+                crate::rewrite_policy::resolve_enhancer(
+                    &enh_choice,
+                    &effective_with,
+                    resolved_tool_meta.as_ref(),
+                    Some(callable_has_prompt),
+                )?
+            } else {
+                crate::rewrite_policy::ResolvedEnhancer::Ineligible
+            };
+
+            let mut prepared_enhanced_owned: Option<(String, format::EnhancedPrompt)> = None;
+            let effective_enhanced: Option<&format::EnhancedPrompt> = match resolved_enh {
+                crate::rewrite_policy::ResolvedEnhancer::Disabled
+                | crate::rewrite_policy::ResolvedEnhancer::Ineligible => {
+                    if matches!(enh_choice, crate::rewrite_policy::EnhancementChoice::Off) {
+                        None
+                    } else {
+                        box_enhanced
+                    }
+                }
+                _ => {
+                    // Reuse an already-valid persisted Enhanced draft (including manual edits and
+                    // retries) when no conflicting per-render rewriter override was passed.
+                    let can_reuse_box = box_enhanced.is_some()
+                        && take_rewriter.is_none()
+                        && !is_auto;
+                    if can_reuse_box {
+                        box_enhanced
+                    } else {
+                        let has_any_prompt = vlm_routes::original_prompt_of(&fields).is_some()
+                            || fields
+                                .get("beats")
+                                .and_then(Value::as_array)
+                                .is_some_and(|arr| {
+                                    arr.iter().any(|b| {
+                                        b.get("description")
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|s| !s.trim().is_empty())
+                                    })
+                                });
+                        if !has_any_prompt {
+                            box_enhanced
+                        } else {
+                            let api = self.host.api();
+                            let prep_on = self.sending(&ask.id, &self.wider(&target));
+                            let (model_key, outcome) = vlm_routes::prepare_asset_enhancement(
+                                &api,
+                                &self.project,
+                                doc,
+                                lock,
+                                stand,
+                                i,
+                                &effective_with,
+                                resolved_tool_meta.as_ref(),
+                                enh_choice.clone(),
+                                &fields,
+                                prep_on,
+                                target.hub.clone(),
+                                None,
+                            )
+                            .await?;
+                            let r = outcome.result;
+                            let how = if outcome.joined {
+                                format!("joined in-flight, {}ms", r.timing_ms)
+                            } else if outcome.reused {
+                                "warm cache, 0ms".to_owned()
+                            } else {
+                                format!("{}ms", r.timing_ms)
+                            };
+                            self.say(Told::Said {
+                                message: format!(
+                                    "{name}: enhanced prompt with {} ({how}).",
+                                    r.rewriter_label
+                                ),
+                                name: Some(name.clone()),
+                            });
+                            let ep = format::EnhancedPrompt {
+                                prompt: Some(r.prompt),
+                                negative_prompt: r.negative_prompt,
+                                beats: r.beats,
+                                active: true,
+                                basis: stand.get(i).and_then(|s| s.basis.clone()),
+                                rewriter: Some(r.rewriter_id),
+                                rewriter_label: Some(r.rewriter_label),
+                                checkpoint: Some(r.checkpoint),
+                                reused: Some(outcome.reused),
+                                timing_ms: Some(r.timing_ms),
+                                manual: None,
+                            };
+                            prepared_enhanced_owned = Some((model_key, ep));
+                            prepared_enhanced_owned.as_ref().map(|(_, ep)| ep)
+                        }
+                    }
+                }
+            };
             let (reserved, title) = (package.reserved(), package.title());
             let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: effective_enhanced };
             let mut bound = binder::bind(&call)?;
             self.cut(&mut bound, lock).await.map_err(|why| cannot(&name, why))?;
-            if doc.enhanced_stale(i, stand) {
+            if prepared_enhanced_owned.is_none() && doc.enhanced_stale(i, stand) {
                 bound.warnings.push(format!("{name}: its Enhanced prompt was written for an earlier Original or other references, so Cozy sent the Original."));
             }
             let (mut input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);
@@ -6430,8 +6559,37 @@ impl Walk {
                 }
                 None => (None, None),
             };
+            // Persist freshly prepared automatic enhancement onto the asset (after the digest
+            // check so it never bounces the walk) so Original + Effective prompt & provenance are
+            // immediately inspectable and editable in Canvas/CLI (cl-1425).
+            let mut version_fields = doc.authoring_fields(i);
+            let mut version_text = doc.text(i, stand.get(i).is_some_and(|now| now.enhanced));
+            if let Some((ref enh_model_key, ref enh_prompt)) = prepared_enhanced_owned {
+                if let Some(p) = enh_prompt.prompt_non_empty() {
+                    version_text = Some(p.to_owned());
+                }
+                let mut enh_map = doc.assets[i].enhanced.clone();
+                for other in enh_map.values_mut() {
+                    other.active = false;
+                }
+                enh_map.insert(enh_model_key.clone(), enh_prompt.clone());
+                let enh_value = format::enhanced_to_value(&enh_map);
+                version_fields.insert("enhanced".to_owned(), enh_value.clone());
+                // Only persist back to the node when this wasn't a one-off per-render override.
+                if take_rewriter.is_none() && !is_auto {
+                    let name_for_save = name.clone();
+                    let _ = self.folder().edit(|written| {
+                        written
+                            .set(
+                                &name_for_save,
+                                &Map::from_iter([("enhanced".to_owned(), enh_value.clone())]),
+                            )
+                            .map(drop)
+                    });
+                }
+            }
             // Its id is its take's, from the render that asked it (cl-945).
-            let mut version = Version { id: key.clone(), inputs: inputs.clone(), warnings, text: doc.text(i, stand.get(i).is_some_and(|now| now.enhanced)), fields: Some(doc.authoring_fields(i)), routed: routed_provenance, ..Default::default() };
+            let mut version = Version { id: key.clone(), inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, ..Default::default() };
             if let Some(seed) = explicit_seed.filter(|_| maker.accepts.contains("seed")) {
                 version.seed = Some(seed);
             } else if seeded {

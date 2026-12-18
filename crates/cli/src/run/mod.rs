@@ -103,6 +103,12 @@ struct RunArgs {
     /// Keep all outputs on the executing machine without downloading them locally.
     #[arg(long, conflicts_with = "output")]
     stays: bool,
+    /// Prompt enhancer (`auto`, `native`, `qwen4`, `off`, or a model ref). Default: `auto` (official native enhancer, else Qwen-4).
+    #[arg(long = "rewriter", value_name = "ENHANCER")]
+    rewriter: Option<String>,
+    /// Skip automatic prompt enhancement and send the prompt verbatim.
+    #[arg(long = "no-enhance", visible_alias = "raw")]
+    no_enhance: bool,
 }
 
 impl RunArgs {
@@ -416,7 +422,15 @@ async fn run(ctx: &Context, args: RunArgs) -> Result<ExitCode, Error> {
             if !ctx.json {
                 anstream::eprintln!("note: {node} is a project node; rendering it (same as `cozy render {node}`)");
             }
-            return crate::render::render_node(ctx, node, args.on, args.detach).await;
+            return crate::render::render_node(
+                ctx,
+                node,
+                args.on,
+                args.detach,
+                args.rewriter,
+                args.no_enhance,
+            )
+            .await;
         }
         return Err(node_instead_of_package_error(&node, format!("cozy render {node}")));
     }
@@ -550,6 +564,8 @@ async fn request(ctx: &Context, args: &RunArgs, target: String, code: Option<Loc
         recipes: false,
         agreed: None,
         stays: args.stays,
+        rewriter: args.rewriter.clone(),
+        no_enhance: args.no_enhance,
     })
 }
 

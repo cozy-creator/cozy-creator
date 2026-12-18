@@ -726,12 +726,14 @@ pub struct WarmSet {
     pub items: Vec<WarmItem>,
 }
 
-/// Scheduling priority class for a run (`xs-262`, Owner decision 2026-12-17):
-/// live user-blocked interactive requests (e.g. Prompt Enhancer `Expand prompt`, auto-route,
-/// live captioning) take priority over long-running background renders.
+/// Scheduling priority class for a run (`xs-262`, Owner decision 2026-12-17; `cl-1426`, Owner decision 2026-12-18):
+/// speculative draft preparation (`Speculative`) stays strictly below standard renders (`Background`),
+/// and live user-blocked interactive requests (`Interactive`) take priority over both.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestPriority {
+    /// Speculative background preparation while the user drafts (`cl-1426`): strictly below active/queued renders.
+    Speculative,
     /// Standard generation / batch render (default for backward compatibility).
     #[default]
     Background,
@@ -748,6 +750,11 @@ impl RequestPriority {
     /// Returns `true` when this request is live user-blocked interactive work.
     pub fn is_interactive(self) -> bool {
         matches!(self, Self::Interactive)
+    }
+
+    /// Returns `true` when this request is speculative background preparation.
+    pub fn is_speculative(self) -> bool {
+        matches!(self, Self::Speculative)
     }
 }
 

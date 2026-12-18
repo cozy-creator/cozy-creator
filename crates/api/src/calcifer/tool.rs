@@ -929,6 +929,96 @@ pub fn native_rewriter_of(
     }
 }
 
+/// Declarative single source of truth for whether a tool callable is eligible for automatic
+/// prompt enhancement (Owner decision 2026-12-18, `cl-1425` / `cl-1428`).
+///
+/// Eligible tools are generative image/video/audio callables that declare a prompt-bearing field
+/// (`Type::Prompt(_)` or primary `instructions`/`prompt`/`summary`). Utility/helper callables
+/// (`quantize`, `upscale`, `think`, `retake`, `cozy/*`, VLM `ask`/`caption`/`write`, background
+/// removers, face extractors) are excluded so they never run through prompt enhancement.
+pub fn callable_enhancement_eligible(
+    package: &str,
+    callable_name: &str,
+    has_prompt_field: bool,
+) -> bool {
+    if !has_prompt_field {
+        return false;
+    }
+    let pkg = canonical_package_name(package).to_ascii_lowercase();
+    let func = callable_name.trim().to_ascii_lowercase();
+    if pkg.is_empty() || pkg == "cozy" || pkg == "auto" {
+        return false;
+    }
+    // Never recursively enhance VLM/LLM packages or utility/non-generative packages.
+    if matches!(
+        pkg.as_str(),
+        "qwen3"
+            | "qwen3.5"
+            | "qwen3.6"
+            | "qwen4"
+            | "gemma"
+            | "gemma-3"
+            | "gemma-4"
+            | "birefnet"
+            | "rmbg"
+            | "rmbg-3"
+            | "face-identity"
+            | "realesrgan"
+            | "seedvr2"
+            | "upscaler"
+            | "upscale-models"
+            | "relayvsr"
+            | "orbit"
+    ) {
+        return false;
+    }
+    // Exclude non-generative or pure utility entrypoints.
+    if matches!(
+        func.as_str(),
+        "quantize"
+            | "think"
+            | "ask"
+            | "caption"
+            | "write"
+            | "upscale"
+            | "retake"
+            | "segment"
+            | "fl2va_segment"
+            | "encode"
+            | "decode"
+            | "detect"
+            | "extract"
+    ) {
+        return false;
+    }
+    true
+}
+
+/// Whether `tool` is eligible for automatic prompt enhancement (native enhancer or Qwen-4 fallback).
+pub fn enhancement_eligible(tool: &Tool) -> bool {
+    if tool.local || is_auto(&tool.id) {
+        return false;
+    }
+    let has_prompt = tool.fields.iter().any(|f| {
+        f.field != "negative_prompt"
+            && (matches!(f.ty, FieldType::Prompt)
+                || matches!(f.field.as_str(), "instructions" | "prompt" | "summary"))
+    });
+    if !has_prompt {
+        return false;
+    }
+    let trimmed = tool.id.trim();
+    let without_ver = trimmed.split('@').next().unwrap_or(trimmed);
+    let without_scope = without_ver
+        .strip_prefix("_/")
+        .or_else(|| without_ver.strip_prefix("local/"))
+        .unwrap_or(without_ver);
+    let (pkg, func) = without_scope
+        .split_once('/')
+        .unwrap_or((without_scope, ""));
+    callable_enhancement_eligible(pkg, func, true)
+}
+
 fn model_slot(key: &str, slot: &crate::interface::Slot) -> ToolModel {
     ToolModel {
         slot: key.to_owned(),

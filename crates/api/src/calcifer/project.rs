@@ -1190,6 +1190,12 @@ pub struct Runs {
     /// With `on` `new[:sku]`, the price its asker agreed to (`POST /v1/projects/{id}/render-quotes`): one rental for all it sends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agreed: Option<crate::calcifer::Agreed>,
+    /// Per-render prompt enhancer override (`"auto"`, `"native"`, `"qwen4"`, `"off"`, or explicit model ref; Owner decision 2026-12-18).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewriter: Option<String>,
+    /// Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_enhance: bool,
 }
 
 fn one() -> u32 {
