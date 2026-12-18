@@ -706,10 +706,10 @@ const FIBO2_BUNDLE_CACHE_CAPACITY: usize = 4;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 struct Fibo2BundleCacheKey {
-    model_snapshot: Option<String>,
+    model_snapshot: Option<PathBuf>,
     model_store: Option<PathBuf>,
     model_component: Option<String>,
-    lora_snapshot: Option<String>,
+    lora_snapshot: Option<PathBuf>,
     lora_component: Option<String>,
     weights_fingerprint: Option<String>,
     precomputed_safetensors: Option<PathBuf>,

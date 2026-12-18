@@ -191,12 +191,9 @@ jobs:
             archive=$(tr -d '\r\n' < "$prep_dir/securefs-archive.txt")
             securefs=(-e "COZY_SECUREFS_ARCHIVE=/target/vault-helper/${archive##*/}" -e COZY_SECUREFS_REQUIRED=1)
           fi
-          # Explicitly lock in bundled `rust-lld` on x86_64 rc-dev/dev builds (xs-259).
-          rustflags_env=()
-          if { [ "$PROFILE" = "rc-dev" ] || [ "$PROFILE" = "dev" ]; } && [ "$arch" = "x86_64" ]; then
-            rustflags_env=(-e "RUSTFLAGS=-C linker-features=+lld")
-          fi
-          docker run --rm -e CARGO_BUILD_JOBS="$(nproc)" --user "$(id -u):$(id -g)" -e HOME=/tmp -e RUSTUP_HOME=/target/rustup -e COZY_COMMIT="$sha" -e FEATURES -e PROFILE -e CARGO_PROFILE_DEV_DEBUG=0 "${rustflags_env[@]}" "${securefs[@]}" \
+          # rustc 1.99.1 already defaults to bundled `rust-lld` on `x86_64-unknown-linux-gnu`;
+          # `-C linker-features=+lld` is rejected on stable without `-Z unstable-options` (xs-259).
+          docker run --rm -e CARGO_BUILD_JOBS="$(nproc)" --user "$(id -u):$(id -g)" -e HOME=/tmp -e RUSTUP_HOME=/target/rustup -e COZY_COMMIT="$sha" -e FEATURES -e PROFILE -e CARGO_PROFILE_DEV_DEBUG=0 "${securefs[@]}" \
             -v "$HOME/.cargo/registry:/cargo/registry" -v "$HOME/.cargo/git:/cargo/git" -v "$PWD:/src:ro" -v "$target:/target" -w /src \
             "$image" \
             sh -c 'curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain 1.99.1 >&2 && PATH=/tmp/.cargo/bin:$PATH CARGO_HOME=/cargo cargo build --profile "$PROFILE" --locked --offline --target-dir /target -p cozy --bin cozy --features "$FEATURES"'

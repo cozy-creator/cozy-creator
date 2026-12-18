@@ -377,7 +377,6 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
-      RUSTFLAGS: -C linker-features=+lld
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -569,7 +568,6 @@ jobs:
           LLAMA_LIB_DIR="$LIB_DIR" \
           cargo rustc --profile rc-dev --locked --target "$TARGET" \
             -p cozy-llm --bin cozy-llama --features cuda,llama -- \
-            -C linker-features=+lld \
             -C 'link-arg=-Wl,--disable-new-dtags' \
             -C 'link-arg=-Wl,-rpath,$ORIGIN' \
             -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/cozy/strassen' \

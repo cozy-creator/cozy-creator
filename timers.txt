@@ -130,6 +130,11 @@ crates/cli/src/top.rs | Toast::error | instant_deadline | TOAST_TTL | n | TUI er
 crates/cli/src/top.rs | Toast::info | instant_deadline | TOAST_TTL | n | TUI info toast display duration
 crates/cli/src/update.rs | after_update | elapsed_cmp | 30s | n | post-update status notice cadence
 crates/cli/src/update.rs | offer | tokio::timeout | 3s | a | best-effort daily CLI update check bound
+crates/cozy-eval/src/bench/runners.rs | FalRunner::run_case | timeout | timeout | b | caller-configured cozy-eval fal.ai HTTP request timeout
+crates/cozy-eval/src/bench/runners.rs | FalRunner::run_case#2 | timeout | dl_timeout | b | caller-configured cozy-eval fal.ai media download timeout
+crates/cozy-eval/src/bench/runners.rs | PromptRewriter::connect | timeout | timeout | b | caller-configured cozy-eval Calcifer scratch project open timeout
+crates/cozy-eval/src/bench/runners.rs | PromptRewriter::rewrite | timeout | timeout | b | caller-configured cozy-eval Calcifer prompt rewrite SSE timeout
+crates/cozy-eval/src/bench/serve.rs | handle_connection | tokio::timeout | 10s | a | per-connection HTTP request read silence bound for local cozy-eval report server
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded | elapsed_cmp | 250ms | n | liveness sampling cadence while running ffprobe/ffmpeg metric helper
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded | recv_timeout | 2s | e | pipe drain grace after ffmpeg/ffprobe exits
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded#2 | recv_timeout | 2s | e | pipe drain grace after ffmpeg/ffprobe exits
@@ -156,12 +161,13 @@ crates/cozy-runtime/src/llm_client.rs | spawn_companion_llama_with | instant_dea
 crates/cozy-runtime/src/llm_client.rs | terminate_shared_daemon_pid | instant_deadline | 2s | e | TERM-to-KILL grace after deciding to stop shared llama daemon
 crates/cozy-runtime/src/llm_client.rs | terminate_shared_daemon_pid#2 | instant_deadline | 500ms | e | post-SIGKILL exit wait grace for shared llama daemon
 crates/cozy-runtime/src/model_need.rs | InFlight::wait | wait_timeout | 15ms | n | condvar wake slice to observe cancellation while awaiting model fetch
-crates/cozy-runtime/src/model_need.rs | IpcObjectFetcher::run_rpc | recv_timeout | 15ms | n | channel wake slice to observe cancellation while awaiting engine object RPC
+crates/cozy-runtime/src/model_need.rs | IpcObjectFetcher::run_rpc_filtered | recv_timeout | 15ms | n | channel wake slice to observe cancellation while awaiting filtered engine object RPC
 crates/cozy-runtime/src/node_daemon.rs | GpuLaneScheduler::acquire_with_cancel | wait_timeout | 20ms | n | condvar wake slice to observe cancellation while awaiting GPU lane
 crates/cozy-runtime/src/pre_encode.rs | PreEncodeCache::take_or_await | wait_timeout | 10ms | n | condvar wake slice to observe cancellation while awaiting in-flight pre-encode
 crates/cozy-runtime/src/quantize.rs | execute | recv_timeout | 250ms | n | sampling cadence slice forwarding quantization progress frames
 crates/cozy-runtime/src/server.rs | ExecutorSession::on_invoke_wasm | instant_deadline | d | b | caller-supplied Invoke.deadline_s bound on wasm execution
 crates/cozy-runtime/src/server.rs | recv_answer_for_seq | recv_timeout | timeout | b | caller/IPC-supplied answer wait slice
+crates/cozy-runtime/src/stage_memo.rs | StageMemoIpcTransport::send_request | recv_timeout | IPC_POLL_INTERVAL | n | channel wake slice to observe cancellation while awaiting stage memo IPC answer
 crates/cozy-runtime/src/ulysses_runtime.rs | RankPool::run_on_ranks | wait_timeout | CANCEL_WATCH_POLL_INTERVAL | n | cancel-watch condvar wake slice across multi-GPU ranks
 crates/cozy-runtime/src/ulysses_runtime.rs | RankPool::run_rank0_and_followers | wait_timeout | CANCEL_WATCH_POLL_INTERVAL | n | cancel-watch condvar wake slice across multi-GPU ranks
 crates/engine/src/activity.rs | listed | elapsed_cmp | UNSEEN | n | prune inactive client activity entries from UI listing
@@ -227,6 +233,7 @@ crates/platform/src/contain/scope.rs | wait_empty#2 | elapsed_cmp | dyn | e | D-
 crates/platform/src/durable/sys/windows.rs | rename_over | elapsed_cmp | 250ms | e | brief Windows AV/indexer sharing-violation retry window on atomic rename
 crates/platform/src/durable/wal.rs | truncate | busy_timeout | ZERO | a | disable SQLite busy_timeout for non-blocking WAL truncate
 crates/platform/src/durable/wal.rs | truncate#2 | busy_timeout | wait | a | restore SQLite busy_timeout after WAL truncate
+crates/platform/src/gpu/faults.rs | watch_faults | elapsed_cmp | dyn | n | fast-timeout detection before backoff sleep in NVML fault watcher loop
 crates/platform/src/gpu/mod.rs | Peak::spawn | recv_timeout | EVERY_MS | n | NVML peak-utilization sampling cadence
 crates/platform/src/ipc/unix.rs | LocalListener::accept_unless_timeout | instant_deadline | timeout | b | caller-supplied accept wait bound on Unix IPC listener
 crates/platform/src/ipc/windows.rs | LocalListener::accept_unless_timeout | instant_deadline | timeout | b | caller-supplied accept wait bound on Windows IPC listener
