@@ -1408,6 +1408,7 @@ fn te_prewarm_headroom_allows(
     true
 }
 
+#[derive(Default)]
 struct PrewarmedConstruction {
     #[allow(dead_code)]
     host: Option<strassen::internal::weights::PrepackedHostWeights>,
@@ -1441,9 +1442,11 @@ struct PrewarmState {
     retained: BTreeMap<String, PrewarmedConstruction>,
     completed_constructions: BTreeSet<String>,
     resolved_constructions: BTreeSet<String>,
-    /// Constructions with an in-flight `PrepareRequest`/`Invoke` handover observed on the IPC
-    /// reader thread, protecting matching retained slabs from racing out-of-band empty cancels.
-    handover_grace: BTreeMap<String, Instant>,
+    /// Requests with an in-flight `PrepareRequest`/`Invoke` handover observed on the IPC reader
+    /// thread (`request_id -> (construction, deadline)`), protecting matching retained slabs from
+    /// racing out-of-band queue-empty cancels without letting a cancelled `PrepareRequest` pin
+    /// retained slabs for the grace window.
+    handover_grace: BTreeMap<String, (String, Instant)>,
     cancel_count: u64,
     worker_spawn_count: u64,
 }
@@ -1490,23 +1493,49 @@ impl BackgroundPrewarmCoordinator {
     }
 
     /// Record that the IPC reader thread observed a `PrepareRequest` or `Invoke` for
-    /// `construction` so an out-of-band queue-empty `Command::Prewarm` cancel racing on the wire
-    /// does not wipe matching retained slabs before `on_invoke` claims them (Codex §8).
-    fn note_handover(&self, construction: &str) {
+    /// `(request_id, construction)` so an out-of-band queue-empty `Command::Prewarm` cancel racing
+    /// on the wire does not wipe matching retained slabs before `on_invoke` claims them (Codex §8).
+    fn note_handover(&self, request_id: &str, construction: &str) {
         if construction.is_empty() {
             return;
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        state.handover_grace.retain(|_, deadline| *deadline > now);
-        state
-            .handover_grace
-            .insert(construction.to_owned(), now + PREWARM_HANDOVER_GRACE);
+        state.handover_grace.retain(|_, (_, deadline)| *deadline > now);
+        let key = if request_id.is_empty() {
+            format!("construction:{construction}")
+        } else {
+            request_id.to_owned()
+        };
+        state.handover_grace.insert(
+            key,
+            (construction.to_owned(), now + PREWARM_HANDOVER_GRACE),
+        );
+    }
+
+    /// Clear any active handover grace associated with `request_id` (e.g. when `Command::Cancel`
+    /// arrives or `on_cancel_cleanup` / failed `PrepareRequest` drops a prepared request).
+    fn clear_handover_for_request(&self, request_id: &str) {
+        if request_id.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.handover_grace.remove(request_id);
     }
 
     /// Cancel any in-flight or pending background prewarm and drop retained prewarm slabs for all
     /// constructions not currently protected by an active IPC invoke handover.
     fn cancel_and_clear_retained(&self) {
+        self.cancel_and_clear_retained_inner(false);
+    }
+
+    /// Explicit VRAM-pressure cancellation: cancel any in-flight or pending background prewarm,
+    /// clear all active handover grace entries, and immediately drop every retained prewarm slab.
+    fn force_cancel_and_clear_retained(&self) {
+        self.cancel_and_clear_retained_inner(true);
+    }
+
+    fn cancel_and_clear_retained_inner(&self, force: bool) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.generation = state.generation.wrapping_add(1);
         state.pending = None;
@@ -1516,17 +1545,27 @@ impl BackgroundPrewarmCoordinator {
         }
         state.active_construction = None;
         state.active_level = None;
-        let now = Instant::now();
-        state.handover_grace.retain(|_, deadline| *deadline > now);
-        if state.handover_grace.is_empty() {
+        if force {
+            state.handover_grace.clear();
             state.retained.clear();
             state.completed_constructions.clear();
         } else {
-            let protected = state.handover_grace.clone();
-            state.retained.retain(|k, _| protected.contains_key(k));
-            state
-                .completed_constructions
-                .retain(|k| protected.contains_key(k));
+            let now = Instant::now();
+            state.handover_grace.retain(|_, (_, deadline)| *deadline > now);
+            if state.handover_grace.is_empty() {
+                state.retained.clear();
+                state.completed_constructions.clear();
+            } else {
+                let protected: BTreeSet<String> = state
+                    .handover_grace
+                    .values()
+                    .map(|(construction, _)| construction.clone())
+                    .collect();
+                state.retained.retain(|k, _| protected.contains(k));
+                state
+                    .completed_constructions
+                    .retain(|k| protected.contains(k));
+            }
         }
         self.cv.notify_all();
     }
@@ -1563,11 +1602,11 @@ impl BackgroundPrewarmCoordinator {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.retained.remove(construction);
         state.completed_constructions.remove(construction);
-        state.handover_grace.remove(construction);
+        state.handover_grace.retain(|_, (c, _)| c != construction);
     }
 
-    /// Drop retained prewarm slabs to relieve host-RAM pressure, optionally preserving slabs
-    /// belonging to `exclude` (e.g. the construction about to be invoked).
+    /// Drop retained prewarm slabs to relieve host-RAM or VRAM pressure, optionally preserving
+    /// slabs belonging to `exclude` (e.g. the construction about to be invoked).
     fn clear_retained_except(&self, exclude: Option<&str>) -> usize {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let before = state.retained.len();
@@ -1575,10 +1614,12 @@ impl BackgroundPrewarmCoordinator {
             Some(keep) => {
                 state.retained.retain(|k, _| k == keep);
                 state.completed_constructions.retain(|k| k == keep);
+                state.handover_grace.retain(|_, (c, _)| c == keep);
             }
             None => {
                 state.retained.clear();
                 state.completed_constructions.clear();
+                state.handover_grace.clear();
             }
         }
         before.saturating_sub(state.retained.len())
@@ -1607,7 +1648,7 @@ impl BackgroundPrewarmCoordinator {
         state.retained.remove(construction);
         state.completed_constructions.remove(construction);
         state.resolved_constructions.remove(construction);
-        state.handover_grace.remove(construction);
+        state.handover_grace.retain(|_, (c, _)| c != construction);
         self.cv.notify_all();
     }
 
@@ -1711,7 +1752,16 @@ impl BackgroundPrewarmCoordinator {
     /// shared `cozy-llama` TE pre-warm when VRAM headroom permits).
     fn submit(self: &Arc<Self>, prewarm: executor_api::Prewarm) {
         if prewarm.construction.is_empty() || prewarm.models.is_empty() {
-            self.cancel_and_clear_retained();
+            // Queue-empty cancel (`Prewarm::default()`) preserves active IPC invoke handover grace
+            // (Codex §8). Targeted construction cancel (`!construction.is_empty()`) or explicit
+            // VRAM-pressure cancel (`vram_margin_bytes > 0`) clears handover grace immediately.
+            if !prewarm.construction.is_empty() {
+                self.release(&prewarm.construction);
+            } else if prewarm.vram_margin_bytes > 0 {
+                self.force_cancel_and_clear_retained();
+            } else {
+                self.cancel_and_clear_retained();
+            }
             return;
         }
 
@@ -2857,6 +2907,9 @@ impl ExecutorSession {
             Command::PrepareRequest(prep) => {
                 let req_id = prep.request_id.clone();
                 let mut frame = self.on_prepare(prep);
+                if !frame.ok {
+                    self.prewarm.clear_handover_for_request(&req_id);
+                }
                 if frame.request_id.is_empty() && !req_id.is_empty() {
                     frame.request_id = req_id;
                 }
@@ -4633,11 +4686,37 @@ impl ExecutorSession {
     /// set the live cancel flag, so a Cancel arriving mid-invoke never re-inserts a stale flag
     /// after `on_invoke` has cleared it).
     fn on_cancel_cleanup(&mut self, request_id: &str) {
-        self.prepared_apps.remove(request_id);
+        let mut cancelled_construction = None;
+        if let Some(prep) = self.prepared_apps.remove(request_id) {
+            cancelled_construction = Some(prep.construction);
+        }
         self.requested_attention_pins.remove(request_id);
-        self.prepared_quantize.remove(request_id);
-        self.wasm_prepared.remove(request_id);
+        if let Some(prep) = self.prepared_quantize.remove(request_id) {
+            cancelled_construction.get_or_insert(prep.construction);
+        }
+        if let Some(prep) = self.wasm_prepared.remove(request_id) {
+            cancelled_construction.get_or_insert(prep.construction);
+        }
         self.preview_deadlines.remove(request_id);
+        self.prewarm.clear_handover_for_request(request_id);
+        if let Some(construction) = cancelled_construction {
+            let still_prepared = self
+                .prepared_apps
+                .values()
+                .any(|p| p.construction == construction)
+                || self
+                    .prepared_quantize
+                    .values()
+                    .any(|p| p.construction == construction)
+                || self
+                    .wasm_prepared
+                    .values()
+                    .any(|p| p.construction == construction);
+            if !still_prepared {
+                self.prewarm
+                    .clear_handover_for_request(&format!("construction:{construction}"));
+            }
+        }
     }
 
     fn on_preview(&mut self, request_id: &str, for_ms: u64) {
@@ -6357,12 +6436,19 @@ impl ExecutorSession {
                 .iter()
                 .copied()
                 .filter(|&d| {
-                    let needed_for_coexistence = full_per_gpu_bytes.max(
-                        floor_reqs
-                            .iter()
-                            .find_map(|&(dev, floor)| (dev == d).then_some(floor))
-                            .unwrap_or(0),
-                    );
+                    let floor_for_dev = floor_reqs
+                        .iter()
+                        .find_map(|&(dev, floor)| (dev == d).then_some(floor))
+                        .unwrap_or(0);
+                    let own_resident_weight_bytes = self
+                        .vram_authority
+                        .device(d)
+                        .and_then(|ctx| ctx.model(&invoke.construction))
+                        .filter(|rec| rec.residency == ModelResidencyTier::Gpu)
+                        .map_or(0, |rec| rec.weight_vram_bytes);
+                    let needed_for_coexistence = full_per_gpu_bytes
+                        .saturating_sub(own_resident_weight_bytes)
+                        .max(floor_for_dev);
                     if needed_for_coexistence == 0 {
                         return false;
                     }
@@ -6404,7 +6490,7 @@ impl ExecutorSession {
                         .is_some_and(|c| c.effective_capacity_bytes() > 0)
                 })
             {
-                match self.vram_authority.reserve_gang_per_gpu(
+                match self.vram_authority.reserve_gang_floor_per_gpu(
                     &floor_reqs,
                     &invoke.request_id,
                     &protected,
@@ -6422,6 +6508,9 @@ impl ExecutorSession {
                             report = %first_err,
                             "GpuMemoryAuthority: Ulysses gang non-evictable floor reservation failed; trimming idle pools, quiescing siblings, and retrying"
                         );
+                        let _ = self
+                            .prewarm
+                            .clear_retained_except(Some(&invoke.construction));
                         for &d in &target_devs {
                             if let Some(ctx) = self.vram_authority.device(d) {
                                 let _ = ctx.trim_all_idle_ephemeral_pools();
@@ -6432,7 +6521,7 @@ impl ExecutorSession {
                         let _ = self
                             .node_state
                             .quiesce_gpus_for_gang(&target_devs, &protected);
-                        match self.vram_authority.reserve_gang_per_gpu(
+                        match self.vram_authority.reserve_gang_floor_per_gpu(
                             &floor_reqs,
                             &invoke.request_id,
                             &protected,
@@ -7032,12 +7121,18 @@ fn sharded_gang_per_gpu_vram_bytes(
         .saturating_add(comm_workspace)
 }
 
+/// Upper bound on rank-0 tiled VAE decode non-evictable floor (`2 GiB`). During Ulysses denoising,
+/// DiT activations shard by `1/P`, and DiT activations + VMM weights are released before tiled VAE
+/// decode runs on rank 0, so rank 0 does NOT need 100% of unsharded single-GPU DiT activations.
+const MAX_PRIMARY_TILED_DECODE_FLOOR_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// Non-evictable minimum VRAM floor required on a participating Ulysses gang rank (`Codex §1`,
 /// `UL-6`) even when replicated DiT weights stream through VMM:
 /// - Follower ranks (`is_primary_rank == false`): sharded sequence activations + Ulysses
 ///   communication workspace.
-/// - Rank 0 (`is_primary_rank == true`): max of follower floor and the unsharded primary-only
-///   decode/runtime floor + NCCL communicator base workspace.
+/// - Rank 0 (`is_primary_rank == true`): max of follower floor (denoise phase) and bounded tiled
+///   VAE decode headroom + NCCL communicator base workspace (decode phase after DiT activations
+///   and VMM weights release).
 fn gang_non_evictable_floor_bytes(
     single_gpu_peak_bytes: u64,
     weight_bytes: u64,
@@ -7051,7 +7146,9 @@ fn gang_non_evictable_floor_bytes(
     let comm_workspace = ulysses_comm_workspace_bytes(sharded_activations, ranks);
     let follower_floor = sharded_activations.saturating_add(comm_workspace);
     if is_primary_rank {
-        let primary_decode_floor = non_weight_bytes.saturating_add(if ranks > 1 {
+        let tiled_decode_floor =
+            (non_weight_bytes / 2).min(MAX_PRIMARY_TILED_DECODE_FLOOR_BYTES);
+        let primary_decode_floor = tiled_decode_floor.saturating_add(if ranks > 1 {
             ULYSSES_COMM_WORKSPACE_BASE_BYTES
         } else {
             0
@@ -10305,6 +10402,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                         match Command::decode(&raw) {
                             Ok(Command::Cancel(cancel)) => {
                                 mark_cancelled(&cancel_reg, &cancel.request_id);
+                                prewarm_coord.clear_handover_for_request(&cancel.request_id);
                                 reader_node_state
                                     .pre_encode_cache()
                                     .cancel_request(&cancel.request_id);
@@ -10328,11 +10426,13 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                 match &cmd {
                                     Command::PrepareRequest(prep) => {
                                         let _ = acquire_cancel_flag(&cancel_reg, &prep.request_id);
-                                        prewarm_coord.note_handover(&prep.construction);
+                                        prewarm_coord
+                                            .note_handover(&prep.request_id, &prep.construction);
                                     }
                                     Command::Invoke(inv) => {
                                         let _ = acquire_cancel_flag(&cancel_reg, &inv.request_id);
-                                        prewarm_coord.note_handover(&inv.construction);
+                                        prewarm_coord
+                                            .note_handover(&inv.request_id, &inv.construction);
                                     }
                                     _ => {}
                                 }
@@ -17577,6 +17677,131 @@ mod tests {
         assert!(
             !state.preview_deadlines.contains_key("req-live"),
             "preview_deadlines must remove request_id on every on_invoke exit"
+        );
+    }
+
+    #[test]
+    fn gang_non_evictable_floor_fits_valid_multi_gpu_cards_and_refuses_impossible_floors() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        // 1. 6 GiB cards (usable 5 GiB each), P=2: 8 GiB VMM weights + 6 GiB non-weight DiT peak.
+        //    Rank 0 must NOT charge 100% of unsharded 6 GiB + 512 MiB (= 6.5 GiB > 5 GiB usable).
+        let r0_6g = gang_non_evictable_floor_bytes(14 * GIB, 8 * GIB, 2, true);
+        let r1_6g = gang_non_evictable_floor_bytes(14 * GIB, 8 * GIB, 2, false);
+        assert_eq!(r1_6g, 3 * GIB + 512 * MIB + (3 * GIB) / 4); // 4.25 GiB
+        assert_eq!(r0_6g, r1_6g);
+        assert!(r0_6g <= 5 * GIB, "valid 6 GiB P=2 run must fit 5 GiB usable: {r0_6g}");
+
+        // 2. 16 GiB cards (usable 15 GiB each), P=2: 24 GiB VMM weights + 18 GiB non-weight peak.
+        //    Old unsharded rank-0 floor was 18.5 GiB (false OOM); sharded floor is 11.75 GiB.
+        let r0_16g = gang_non_evictable_floor_bytes(42 * GIB, 24 * GIB, 2, true);
+        let r1_16g = gang_non_evictable_floor_bytes(42 * GIB, 24 * GIB, 2, false);
+        assert_eq!(r1_16g, 9 * GIB + 512 * MIB + (9 * GIB) / 4); // 11.75 GiB
+        assert_eq!(r0_16g, r1_16g);
+        assert!(r0_16g <= 15 * GIB, "valid 16 GiB P=2 run must fit 15 GiB usable: {r0_16g}");
+
+        // 3. 24 GiB cards (usable 23 GiB each), P=2: 32 GiB VMM weights + 30 GiB non-weight peak.
+        //    Old unsharded rank-0 floor was 30.5 GiB (false OOM); sharded floor is 19.25 GiB.
+        let r0_24g = gang_non_evictable_floor_bytes(62 * GIB, 32 * GIB, 2, true);
+        assert_eq!(r0_24g, 15 * GIB + 512 * MIB + (15 * GIB) / 4); // 19.25 GiB
+        assert!(r0_24g <= 23 * GIB, "valid 24 GiB P=2 run must fit 23 GiB usable: {r0_24g}");
+
+        // 4. 48 GiB cards (usable 47 GiB each), P=2: 70 GiB VMM weights + 50 GiB non-weight peak.
+        let r0_48g = gang_non_evictable_floor_bytes(120 * GIB, 70 * GIB, 2, true);
+        assert_eq!(r0_48g, 25 * GIB + 512 * MIB + (25 * GIB) / 4); // 31.75 GiB
+        assert!(r0_48g <= 47 * GIB, "valid 48 GiB P=2 run must fit 47 GiB usable: {r0_48g}");
+
+        // 5. High-rank P=4/P=8: rank 0 still reserves bounded tiled decode headroom (2 GiB) +
+        //    NCCL communicator base (512 MiB) = 2.5 GiB even when sharded activations shrink below.
+        let r0_p8 = gang_non_evictable_floor_bytes(24 * GIB, 20 * GIB, 8, true);
+        let r1_p8 = gang_non_evictable_floor_bytes(24 * GIB, 20 * GIB, 8, false);
+        assert_eq!(r1_p8, 512 * MIB + 512 * MIB + 128 * MIB); // 1.125 GiB
+        assert_eq!(r0_p8, 2 * GIB + 512 * MIB); // 2.5 GiB bounded tiled decode + NCCL base
+        assert!(r0_p8 > r1_p8);
+
+        // 6. Genuinely impossible 16 GiB card (usable 15 GiB) asked for ~24 GiB floor (P=2 with
+        //    38 GiB non-weight activations -> 24.25 GiB floor > 15 GiB usable) MUST still fail.
+        let impossible = gang_non_evictable_floor_bytes(58 * GIB, 20 * GIB, 2, true);
+        assert_eq!(impossible, 19 * GIB + 512 * MIB + (19 * GIB) / 4); // 24.25 GiB
+        assert!(impossible > 15 * GIB);
+    }
+
+    #[test]
+    fn prewarm_handover_grace_clears_on_cancelled_prepare_and_vram_pressure_cancel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let flux_header = dir.path().join("prewarm-cancel-flux2.cozytensors");
+        fs::write(&flux_header, build_synthetic_flux2_header_cbor()).unwrap();
+
+        let mut session = ExecutorSession::new(ServerConfig::default());
+        assert!(session.handle_command(sample_start_command()).unwrap().ok);
+        assert!(session.handle_command(sample_load_command(&flux_header)).unwrap().ok);
+
+        let coord = session.prewarm_coordinator();
+        // Seed retained prewarm slabs for construction "c1".
+        {
+            let mut st = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.retained
+                .insert("c1".into(), PrewarmedConstruction::default());
+            st.completed_constructions.insert("c1".into());
+        }
+
+        // 1. PrepareRequest arms handover grace; racing queue-empty Prewarm::default() preserves slabs.
+        let prep_cmd = Command::PrepareRequest(PrepareRequest {
+            request_id: "req-prep-cancel".into(),
+            construction: "c1".into(),
+            entrypoint: "generate".into(),
+            payload: Json(json!({
+                "prompt": "a cozy cabin",
+                "width": 64,
+                "height": 64,
+                "num_inference_steps": 1,
+            })),
+            attention_kernel: String::new(),
+            bits: 8,
+            input_metadata: BTreeMap::new(),
+        });
+        coord.note_handover("req-prep-cancel", "c1");
+        assert!(session.handle_command(prep_cmd).unwrap().ok);
+        assert!(session.prepared_apps.contains_key("req-prep-cancel"));
+
+        coord.submit(executor_api::Prewarm::default());
+        assert_eq!(
+            coord.retained_count(),
+            1,
+            "active PrepareRequest handover must protect matching retained slabs from queue-empty cancel"
+        );
+
+        // 2. Cancelling the prepared request via on_cancel_cleanup clears handover grace immediately
+        //    so retained slabs are NOT pinned for 10s.
+        session.on_cancel_cleanup("req-prep-cancel");
+        assert!(!session.prepared_apps.contains_key("req-prep-cancel"));
+        coord.submit(executor_api::Prewarm::default());
+        assert_eq!(
+            coord.retained_count(),
+            0,
+            "cancelled PrepareRequest must not pin retained prewarm slabs for 10s"
+        );
+
+        // 3. Explicit VRAM-pressure cancel (non-zero vram_margin_bytes on empty cancel) clears
+        //    handover grace and drops retained slabs even while a handover is active.
+        {
+            let mut st = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.retained
+                .insert("c1".into(), PrewarmedConstruction::default());
+            st.completed_constructions.insert("c1".into());
+        }
+        coord.note_handover("req-active", "c1");
+        coord.submit(executor_api::Prewarm {
+            construction: String::new(),
+            models: Vec::new(),
+            level: Level::Ram,
+            vram_margin_bytes: 2 * 1024 * 1024 * 1024,
+        });
+        assert_eq!(
+            coord.retained_count(),
+            0,
+            "explicit VRAM-pressure cancellation must clear handover grace and drop retained slabs"
         );
     }
 }

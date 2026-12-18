@@ -634,8 +634,14 @@ impl Pool {
 
     fn cancel_queued_prewarm(&self) {
         if let Some(prev) = self.ahead.queued_prewarm.lock().unwrap().take() {
-            prev.line
-                .send(&Command::Prewarm(Box::new(executor_api::Prewarm::default())));
+            // Non-zero `vram_margin_bytes` on an empty cancel signals an explicit resource/loading
+            // cancellation (rather than a racing queue-empty notice), clearing handover grace.
+            prev.line.send(&Command::Prewarm(Box::new(
+                executor_api::Prewarm {
+                    vram_margin_bytes: PREWARM_VRAM_SAFETY_MARGIN,
+                    ..executor_api::Prewarm::default()
+                },
+            )));
         }
     }
 

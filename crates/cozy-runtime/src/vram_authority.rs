@@ -1061,8 +1061,8 @@ impl GpuDeviceContext {
         let current_free = match observed_free_bytes {
             Some(obs) => obs.saturating_sub(other_reserved_bytes),
             None => snap
-                .accounted_free_vram_bytes
-                .saturating_add(own_reserved_bytes),
+                .usable_capacity_bytes
+                .saturating_sub(snap.accounted_used_vram_bytes.saturating_sub(own_reserved_bytes)),
         };
 
         // Hard capacity check: a single request exceeding usable GPU capacity can never fit.
@@ -1259,10 +1259,56 @@ impl GpuDeviceContext {
         owner: impl Into<String>,
         protected_models: &BTreeSet<String>,
     ) -> std::result::Result<VramReservationGuard, InsufficientVram> {
+        self.try_reserve_inner(bytes, owner, protected_models, false)
+    }
+
+    /// Reserve a non-evictable minimum VRAM floor `bytes` on this GPU for an invoke whose
+    /// `protected_models` have VMM-streamable/evictable resident weights (e.g. Run 2 warm same-model
+    /// multi-GPU Ulysses).
+    ///
+    /// Idle resident weights belonging to `protected_models` (`active_leases == 0`) can stream out
+    /// through VMM on demand and therefore do NOT block non-evictable floor admission. Active
+    /// leases (`active_leases > 0`), other reservations, ephemeral pools, LLM sidecars, and
+    /// unprotected sibling models still count against usable capacity.
+    pub fn try_reserve_floor(
+        self: &Arc<Self>,
+        bytes: u64,
+        owner: impl Into<String>,
+        protected_models: &BTreeSet<String>,
+    ) -> std::result::Result<VramReservationGuard, InsufficientVram> {
+        self.try_reserve_inner(bytes, owner, protected_models, true)
+    }
+
+    fn try_reserve_inner(
+        self: &Arc<Self>,
+        bytes: u64,
+        owner: impl Into<String>,
+        protected_models: &BTreeSet<String>,
+        evictable_protected_weights: bool,
+    ) -> std::result::Result<VramReservationGuard, InsufficientVram> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.prune_dead_pools();
         let snap = st.snapshot(self.gpu_id);
-        if snap.accounted_free_vram_bytes < bytes {
+        let available_bytes = if evictable_protected_weights {
+            let non_evictable_model_weight_bytes = st
+                .models
+                .values()
+                .filter(|m| {
+                    m.residency == ModelResidencyTier::Gpu
+                        && !(protected_models.contains(&m.name) && m.active_leases == 0)
+                })
+                .map(|m| m.weight_vram_bytes)
+                .fold(0u64, u64::saturating_add);
+            let floor_occupied_bytes = non_evictable_model_weight_bytes
+                .saturating_add(snap.ephemeral_pool_vram_bytes)
+                .saturating_add(snap.llm_sidecar_vram_bytes)
+                .saturating_add(snap.reserved_vram_bytes);
+            snap.usable_capacity_bytes
+                .saturating_sub(floor_occupied_bytes)
+        } else {
+            snap.accounted_free_vram_bytes
+        };
+        if available_bytes < bytes {
             let mut protected: Vec<String> = protected_models.iter().cloned().collect();
             for m in st.models.values().filter(|m| m.active_leases > 0) {
                 if !protected.contains(&m.name) {
@@ -1270,14 +1316,15 @@ impl GpuDeviceContext {
                 }
             }
             protected.sort();
+            let reclaimable_bytes = available_bytes.saturating_sub(snap.accounted_free_vram_bytes);
             return Err(InsufficientVram {
                 gpu_id: self.gpu_id,
                 needed_bytes: bytes,
                 total_vram_bytes: snap.total_vram_bytes,
                 usable_capacity_bytes: snap.usable_capacity_bytes,
                 current_free_bytes: snap.accounted_free_vram_bytes,
-                reclaimable_bytes: 0,
-                shortfall_bytes: bytes.saturating_sub(snap.accounted_free_vram_bytes),
+                reclaimable_bytes,
+                shortfall_bytes: bytes.saturating_sub(available_bytes),
                 protected_models: protected,
                 snapshot: snap,
             });
@@ -1574,6 +1621,19 @@ impl GpuMemoryAuthority {
         ctx.try_reserve(bytes, owner, protected_models)
     }
 
+    /// Reserve a non-evictable minimum VRAM floor `bytes` on `gpu_id`, treating idle resident
+    /// weights of `protected_models` as VMM-evictable/streamable headroom.
+    pub fn try_reserve_floor(
+        &self,
+        gpu_id: i32,
+        bytes: u64,
+        owner: impl Into<String>,
+        protected_models: &BTreeSet<String>,
+    ) -> std::result::Result<VramReservationGuard, InsufficientVram> {
+        let ctx = self.get_or_create_device(gpu_id, 0);
+        ctx.try_reserve_floor(bytes, owner, protected_models)
+    }
+
     /// Atomically acquire a multi-GPU gang reservation across `gpu_ids` (e.g. 2/4/8-GPU Ulysses
     /// SP) with uniform per-GPU byte requirements.
     ///
@@ -1605,6 +1665,29 @@ impl GpuMemoryAuthority {
         owner: impl Into<String>,
         protected_models: &BTreeSet<String>,
     ) -> std::result::Result<GangVramReservation, InsufficientVram> {
+        self.reserve_gang_per_gpu_inner(gpu_requirements, owner, protected_models, false)
+    }
+
+    /// Atomically acquire a multi-GPU non-evictable gang floor reservation with per-GPU byte
+    /// requirements, treating idle VMM-streamable resident weights of `protected_models` as
+    /// reclaimable/streamable headroom so warm Run 2 of the same multi-GPU model does not self-OOM
+    /// while active leases, other reservations, and unprotected siblings are still enforced.
+    pub fn reserve_gang_floor_per_gpu(
+        &self,
+        gpu_requirements: &[(i32, u64)],
+        owner: impl Into<String>,
+        protected_models: &BTreeSet<String>,
+    ) -> std::result::Result<GangVramReservation, InsufficientVram> {
+        self.reserve_gang_per_gpu_inner(gpu_requirements, owner, protected_models, true)
+    }
+
+    fn reserve_gang_per_gpu_inner(
+        &self,
+        gpu_requirements: &[(i32, u64)],
+        owner: impl Into<String>,
+        protected_models: &BTreeSet<String>,
+        evictable_protected_weights: bool,
+    ) -> std::result::Result<GangVramReservation, InsufficientVram> {
         let mut by_gpu: BTreeMap<i32, u64> = BTreeMap::new();
         for &(gpu_id, bytes) in gpu_requirements {
             by_gpu
@@ -1615,7 +1698,12 @@ impl GpuMemoryAuthority {
         let owner_str = owner.into();
         let mut guards = Vec::with_capacity(by_gpu.len());
         for (gpu_id, bytes) in by_gpu {
-            match self.try_reserve(gpu_id, bytes, owner_str.clone(), protected_models) {
+            let res = if evictable_protected_weights {
+                self.try_reserve_floor(gpu_id, bytes, owner_str.clone(), protected_models)
+            } else {
+                self.try_reserve(gpu_id, bytes, owner_str.clone(), protected_models)
+            };
+            match res {
                 Ok(guard) => guards.push(guard),
                 Err(err) => {
                     // Explicit rollback: dropping `guards` immediately releases every earlier GPU.
@@ -2479,5 +2567,118 @@ mod tests {
         );
         assert_eq!(swept, 1);
         assert_eq!(freed, 2 * GIB);
+    }
+
+    #[test]
+    fn reserve_gang_floor_allows_warm_same_model_vmm_weights_while_blocking_real_shortfalls() {
+        // 1. Warm Run 2 of same VMM-streamed model on 2x 24 GiB GPUs (usable 23 GiB each):
+        //    20 GiB warm weights + 5 GiB non-evictable floor > 23 GiB usable capacity.
+        //    Strict `reserve_gang_per_gpu` fails, while `reserve_gang_floor_per_gpu` succeeds
+        //    because the idle protected model's VMM weights stream on demand.
+        let authority = GpuMemoryAuthority::with_host_ram_budget_bytes(128 * GIB);
+        let gpu0 = authority.get_or_create_device(0, 24 * GIB);
+        let gpu1 = authority.get_or_create_device(1, 24 * GIB);
+        gpu0.upsert_model(gpu_model("ulysses-vid", 20 * GIB, 28 * GIB, 1));
+        gpu1.upsert_model(gpu_model("ulysses-vid", 20 * GIB, 28 * GIB, 1));
+        let protected = BTreeSet::from(["ulysses-vid".to_owned()]);
+        let floors = [(0, 5 * GIB), (1, 4 * GIB)];
+
+        assert!(
+            authority
+                .reserve_gang_per_gpu(&floors, "strict-check", &protected)
+                .is_err(),
+            "strict reserve_gang_per_gpu counts protected weights as occupied"
+        );
+        let guard = authority
+            .reserve_gang_floor_per_gpu(&floors, "run2-warm", &protected)
+            .expect("warm same-model Run 2 must not self-OOM on VMM-evictable own weights");
+        assert_eq!(guard.gpu_ids(), vec![0, 1]);
+        assert_eq!(guard.total_bytes(), 9 * GIB);
+        drop(guard);
+
+        // 2. Warm 75 GiB model on 2x 80 GiB GPUs (usable 79 GiB) with 6 GiB floor -> succeeds.
+        let big = GpuMemoryAuthority::with_host_ram_budget_bytes(256 * GIB);
+        let b0 = big.get_or_create_device(0, 80 * GIB);
+        let b1 = big.get_or_create_device(1, 80 * GIB);
+        b0.upsert_model(gpu_model("moss-75g", 75 * GIB, 84 * GIB, 1));
+        b1.upsert_model(gpu_model("moss-75g", 75 * GIB, 84 * GIB, 1));
+        let big_prot = BTreeSet::from(["moss-75g".to_owned()]);
+        let big_guard = big
+            .reserve_gang_floor_per_gpu(&[(0, 6 * GIB), (1, 6 * GIB)], "moss-run2", &big_prot)
+            .expect("warm 75 GiB model on 80 GiB cards must admit 6 GiB floor");
+        drop(big_guard);
+
+        // 3. Impossible floor (24 GiB floor on 16 GiB GPU, usable 15 GiB) -> MUST fail loudly
+        //    and atomically roll back earlier ranks (e.g. 48 GiB GPU 0).
+        let mixed = GpuMemoryAuthority::with_host_ram_budget_bytes(128 * GIB);
+        let m0 = mixed.get_or_create_device(0, 48 * GIB);
+        let m1 = mixed.get_or_create_device(1, 16 * GIB);
+        m0.upsert_model(gpu_model("ulysses-vid", 20 * GIB, 60 * GIB, 1));
+        m1.upsert_model(gpu_model("ulysses-vid", 12 * GIB, 60 * GIB, 1));
+        let err = mixed
+            .reserve_gang_floor_per_gpu(&[(0, 24 * GIB), (1, 24 * GIB)], "impossible", &protected)
+            .err()
+            .expect("24 GiB floor on 16 GiB GPU must still return InsufficientVram");
+        assert_eq!(err.gpu_id, 1);
+        assert_eq!(err.shortfall_bytes, 9 * GIB);
+        assert_eq!(
+            m0.snapshot().reserved_vram_bytes,
+            0,
+            "GPU 0 reservation must roll back atomically when GPU 1 rejects the floor"
+        );
+
+        // 4. Active lease on another model holding 12 GiB on 16 GiB GPU (leaving 3 GiB < 4 GiB
+        //    floor) -> MUST fail loudly.
+        let leased_auth = GpuMemoryAuthority::with_host_ram_budget_bytes(128 * GIB);
+        let l0 = leased_auth.get_or_create_device(0, 16 * GIB);
+        let l1 = leased_auth.get_or_create_device(1, 16 * GIB);
+        l0.upsert_model(gpu_model("ulysses-vid", 10 * GIB, 18 * GIB, 1));
+        l1.upsert_model(gpu_model("other-active", 12 * GIB, 14 * GIB, 2));
+        let _active_other = l1.acquire_model_lease("other-active");
+        let err_leased = leased_auth
+            .reserve_gang_floor_per_gpu(&[(0, 4 * GIB), (1, 4 * GIB)], "blocked-lease", &protected)
+            .err()
+            .expect("active sibling lease holding 12 GiB on 16 GiB GPU must block 4 GiB floor");
+        assert_eq!(err_leased.gpu_id, 1);
+        assert_eq!(err_leased.shortfall_bytes, 1 * GIB);
+        assert_eq!(l0.snapshot().reserved_vram_bytes, 0);
+
+        // 5. Active reservation holding 12 GiB on 16 GiB GPU EVEN when protected warm model has
+        //    10 GiB resident (testing no saturating_sub overcount!) -> MUST fail loudly.
+        let res_auth = GpuMemoryAuthority::with_host_ram_budget_bytes(128 * GIB);
+        let r0 = res_auth.get_or_create_device(0, 16 * GIB);
+        r0.upsert_model(gpu_model("ulysses-vid", 10 * GIB, 18 * GIB, 1));
+        let _other_res = r0
+            .try_reserve_floor(12 * GIB, "other-req", &protected)
+            .expect("first 12 GiB reservation fits on 15 GiB usable");
+        let err_res = res_auth
+            .reserve_gang_floor_per_gpu(&[(0, 4 * GIB)], "second-req", &protected)
+            .err()
+            .expect("12 GiB active reservation leaves only 3 GiB < 4 GiB floor");
+        assert_eq!(err_res.shortfall_bytes, 1 * GIB);
+        drop(_other_res);
+
+        // 6. Unprotected idle sibling holding 12 GiB on 16 GiB GPU -> MUST fail before quiesce
+        //    so caller triggers sibling quiescing, then succeed once demoted to HostRam.
+        let sib_auth = GpuMemoryAuthority::with_host_ram_budget_bytes(128 * GIB);
+        let s0 = sib_auth.get_or_create_device(0, 16 * GIB);
+        s0.upsert_model(gpu_model("idle-sibling", 12 * GIB, 14 * GIB, 1));
+        assert!(
+            sib_auth
+                .reserve_gang_floor_per_gpu(&[(0, 4 * GIB)], "needs-quiesce", &protected)
+                .is_err(),
+            "unprotected un-quiesced sibling must count against floor until quiesced"
+        );
+        s0.set_model_residency(
+            "idle-sibling",
+            ModelResidencyTier::HostRam,
+            0,
+            14 * GIB,
+            12 * GIB,
+            1,
+        );
+        sib_auth
+            .reserve_gang_floor_per_gpu(&[(0, 4 * GIB)], "after-quiesce", &protected)
+            .expect("floor succeeds after unprotected sibling is quiesced to HostRam");
     }
 }
