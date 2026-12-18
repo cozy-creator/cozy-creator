@@ -9,8 +9,10 @@ use strassen_components::fixture::{
     DeterministicNormalRng, f32_to_bf16_bytes, noise_start_latent_bf16,
 };
 pub use strassen_components::rope::{
-    moss_4d_positions as moss_joint_positions, moss_image_positions, moss_reference_positions,
-    moss_text_positions,
+    moss_4d_positions as moss_joint_positions,
+    moss_4d_positions_with_offset as moss_joint_positions_with_offset, moss_image_positions,
+    moss_image_positions_with_offset, moss_reference_positions, moss_text_positions,
+    moss_text_positions_with_offset,
 };
 use strassen_components::schedule::{
     SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16, truncate_schedule_for_denoise,
@@ -103,6 +105,57 @@ pub fn prepare_moss_reference_rgb(
     )
     .map_err(|e| strassen::Error::Config(e.to_string()))?;
     Ok((resized, out_w_u32, out_h_u32))
+}
+
+/// Preprocess an RGB8 control map (`pose`/`depth`/`canny`/`lineart`/`sketch`) for MOSS-Image
+/// control LoRAs (thedeoxen's ai-toolkit workflows): size directly to the full output canvas
+/// `(target_w, target_h)` with zero-stretch cover-crop Lanczos-3 (no 512 px cap).
+pub fn prepare_moss_control_rgb(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    target_w: u32,
+    target_h: u32,
+) -> strassen::Result<Vec<u8>> {
+    if width == 0 || height == 0 || target_w == 0 || target_h == 0 {
+        return Err(strassen::Error::Config(format!(
+            "MOSS-Image control map dimensions must be non-zero, got {width}x{height} -> {target_w}x{target_h}"
+        )));
+    }
+    let expected_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| {
+            strassen::Error::Config(format!(
+                "MOSS-Image control map dimensions overflow RGB8 byte count: {width}x{height}"
+            ))
+        })?;
+    if rgb.len() != expected_bytes {
+        return Err(strassen::Error::Config(format!(
+            "MOSS-Image control map RGB8 length {} != expected {expected_bytes} for {width}x{height}",
+            rgb.len()
+        )));
+    }
+    if width == target_w && height == target_h {
+        return Ok(rgb.to_vec());
+    }
+    resize_cover_crop_rgb8(
+        rgb,
+        width as usize,
+        height as usize,
+        target_w as usize,
+        target_h as usize,
+        RoundingMode::HalfAwayFromZero,
+    )
+    .map_err(|e| strassen::Error::Config(e.to_string()))
+}
+
+#[inline]
+fn is_control_role(role: ReferenceRole) -> bool {
+    matches!(
+        role,
+        ReferenceRole::Depth | ReferenceRole::Canny | ReferenceRole::Mask | ReferenceRole::PlateMask
+    )
 }
 
 /// Logical inference endpoint selected by [`MossImagePipeline::resolve_endpoint`].
@@ -1001,6 +1054,19 @@ impl MOSSImageTransformer {
         context: &Tensor,
         out: &mut Tensor,
     ) -> strassen::Result<()> {
+        self.encode_text_into_with_offset(ctx, context, out, 0)
+    }
+
+    /// Project step-invariant Qwen3.5-9B `result_norm` hidden states `[seq_txt, text_dim]`
+    /// through `text_embedder` with 4D split-half text RoPE shifted by `f_offset` on the `f` axis
+    /// (`-(seq_txt as i64)` for `ai-toolkit` control LoRAs, `0` for `Moss-Image-Edit` / T2I).
+    pub fn encode_text_into_with_offset(
+        &self,
+        ctx: &StepCtx,
+        context: &Tensor,
+        out: &mut Tensor,
+        f_offset: i64,
+    ) -> strassen::Result<()> {
         context.validate_live()?;
         out.validate_live()?;
         if context.dtype() != DType::Bf16 {
@@ -1035,7 +1101,7 @@ impl MOSSImageTransformer {
                 self.config.dim
             )));
         }
-        let positions = moss_text_positions(seq_txt);
+        let positions = moss_text_positions_with_offset(seq_txt, f_offset);
         let rope_txt = build_moss_rope_table(ctx, &self.config, &positions)?;
         self.pinned.with_pinned(ctx, |p| {
             ctx.scope(|s| {
@@ -1600,6 +1666,7 @@ struct MossCachedGeometry {
     cond_txt_tokens: usize,
     uncond_txt_tokens: Option<usize>,
     ref_grids: Vec<(usize, usize)>,
+    use_ai_toolkit_rope: bool,
     quant_policy: QuantPolicy,
     attn_policy: AttentionPolicy,
     lora_count: usize,
@@ -1819,15 +1886,7 @@ impl MossImagePipeline {
         if req.task == TaskKind::Upscale {
             return MossEndpoint::Upscale;
         }
-        let has_control = req.references.iter().any(|r| {
-            matches!(
-                r.role,
-                ReferenceRole::Depth
-                    | ReferenceRole::Canny
-                    | ReferenceRole::Mask
-                    | ReferenceRole::PlateMask
-            )
-        });
+        let has_control = req.references.iter().any(|r| is_control_role(r.role));
         if has_control {
             return MossEndpoint::Control;
         }
@@ -1874,6 +1933,8 @@ impl MossImagePipeline {
         &self,
         ctx: &StepCtx,
         media: &ReferenceMedia,
+        target_w: u32,
+        target_h: u32,
         patch_px: u32,
         latent_channels: usize,
     ) -> strassen::Result<(Vec<u8>, usize, usize)> {
@@ -1891,7 +1952,10 @@ impl MossImagePipeline {
                         .into(),
                 )
             })?;
-            let (prep_rgb, pw, ph) = if patch_px == MOSS_PATCH_PX {
+            let (prep_rgb, pw, ph) = if is_control_role(media.role) {
+                let sized = prepare_moss_control_rgb(&media.bytes, w, h, target_w, target_h)?;
+                (sized, target_w, target_h)
+            } else if patch_px == MOSS_PATCH_PX {
                 prepare_moss_reference_rgb(&media.bytes, w, h)?
             } else {
                 (media.bytes.clone(), w, h)
@@ -2140,6 +2204,8 @@ impl MossImagePipeline {
                 let (tok_bytes, rr, rc) = self.encode_reference_media(
                     &vae_ctx,
                     media,
+                    req.width,
+                    req.height,
                     patch_px,
                     cfg.latent_channels,
                 )?;
@@ -2200,12 +2266,19 @@ impl MossImagePipeline {
             noise_bytes
         };
 
+        let use_ai_toolkit_rope = endpoint == MossEndpoint::Control && total_ref_tokens > 0;
+        let cond_f_offset = if use_ai_toolkit_rope {
+            -(cond_txt_tokens as i64)
+        } else {
+            0
+        };
         let target_geom = MossCachedGeometry {
             rows,
             cols,
             cond_txt_tokens,
             uncond_txt_tokens,
             ref_grids: ref_grids.clone(),
+            use_ai_toolkit_rope,
             quant_policy: req.quant_policy.clone(),
             attn_policy: req.attn_policy.clone(),
             lora_count,
@@ -2269,12 +2342,15 @@ impl MossImagePipeline {
             let sctx = self.step_ctx.as_ref().expect("step_ctx initialized");
             sctx.begin_step();
 
-            let cond_pos = moss_joint_positions(rows, cols, cond_txt_tokens);
+            let cond_pos =
+                moss_joint_positions_with_offset(rows, cols, cond_txt_tokens, cond_f_offset);
             let rope_cond = persist_rope(sctx, &build_moss_rope_table(sctx, &cfg, &cond_pos)?)?;
             let rope_uncond = match uncond_txt_tokens {
                 Some(ut) if ut == cond_txt_tokens => Some(rope_cond.clone()),
                 Some(ut) => {
-                    let uncond_pos = moss_joint_positions(rows, cols, ut);
+                    let uncond_f_offset = if use_ai_toolkit_rope { -(ut as i64) } else { 0 };
+                    let uncond_pos =
+                        moss_joint_positions_with_offset(rows, cols, ut, uncond_f_offset);
                     Some(persist_rope(
                         sctx,
                         &build_moss_rope_table(sctx, &cfg, &uncond_pos)?,
@@ -2338,16 +2414,26 @@ impl MossImagePipeline {
         step_ctx.upload_bf16_into(&mut warm.state.latent_x, &init_latent_bytes)?;
 
         step_ctx.begin_step();
-        self.transformer
-            .encode_text_into(step_ctx, pe, &mut warm.state.text_hidden_cond)?;
+        self.transformer.encode_text_into_with_offset(
+            step_ctx,
+            pe,
+            &mut warm.state.text_hidden_cond,
+            cond_f_offset,
+        )?;
         if use_cfg {
             let npe = req.neg_prompt_embeds.as_ref().expect("checked use_cfg");
+            let uncond_f_offset = if use_ai_toolkit_rope {
+                -(uncond_txt_tokens.expect("checked use_cfg") as i64)
+            } else {
+                0
+            };
             let dst = warm
                 .state
                 .text_hidden_uncond
                 .as_mut()
                 .expect("checked has_cfg");
-            self.transformer.encode_text_into(step_ctx, npe, dst)?;
+            self.transformer
+                .encode_text_into_with_offset(step_ctx, npe, dst, uncond_f_offset)?;
         }
 
         let total_steps = sigmas.len().saturating_sub(1);

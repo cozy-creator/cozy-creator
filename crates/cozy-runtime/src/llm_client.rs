@@ -1511,9 +1511,28 @@ impl LlmHiddenStateQuery {
         prompt: impl Into<String>,
         expected_hidden_dim: Option<usize>,
     ) -> Self {
+        Self::moss_image_qwen35_with_pictures(prompt, Vec::new(), expected_hidden_dim)
+    }
+
+    /// Build a `moss-image` Qwen3.5-9B `FinalNorm` (`layers = []`) hidden-state request with
+    /// optional inline control pictures (`Picture {n}: <__media__>` ahead of the prompt inside
+    /// the user turn, which `libmtmd` expands to `<|vision_start|>…<|vision_end|>` for ai-toolkit
+    /// control LoRAs / ComfyUI `TextEncodeMOSSImageEdit`).
+    ///
+    /// When `images` is empty, produces the exact text-only MOSS-Image prompt template
+    /// `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n`.
+    pub fn moss_image_qwen35_with_pictures(
+        prompt: impl Into<String>,
+        images: Vec<LlmRgbImage>,
+        expected_hidden_dim: Option<usize>,
+    ) -> Self {
+        let mut heads = String::new();
+        for idx in 1..=images.len() {
+            heads.push_str(&format!("Picture {idx}: <__media__>"));
+        }
+        let prompt = prompt.into();
         let formatted = format!(
-            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n",
-            prompt.into()
+            "<|im_start|>user\n{heads}{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n"
         );
         Self {
             prompt: formatted,
@@ -1534,7 +1553,7 @@ impl LlmHiddenStateQuery {
             return_image_pad_mask: false,
             dtype: None,
             max_layer: None,
-            images: Vec::new(),
+            images,
             expected_hidden_dim,
         }
     }
