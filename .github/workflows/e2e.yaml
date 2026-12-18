@@ -916,10 +916,15 @@ jobs:
           retention-days: 14
 
       - if: always() && startsWith(matrix.shard, 'containment')
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        run: |
+          rm -rf "$RUNNER_TEMP/containment-receipt" && mkdir -p "$RUNNER_TEMP/containment-receipt"
+          [ ! -f "$RUNNER_TEMP/e2e/containment/receipt.json" ] || cp "$RUNNER_TEMP/e2e/containment/receipt.json" "$RUNNER_TEMP/containment-receipt/"
+      - if: always() && startsWith(matrix.shard, 'containment')
+        uses: ./.creator/e2e/publish
         with:
           name: project-${{ matrix.shard }}-receipt
-          path: ${{ runner.temp }}/e2e/containment/receipt.json
+          path: ${{ runner.temp }}/containment-receipt
+          if-no-files-found: ignore
 
 
   # Each native runner builds or reuses cozy once for the CLI partitions.

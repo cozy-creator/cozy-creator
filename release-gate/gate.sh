@@ -157,7 +157,8 @@ expect() { printf '%s\t%s\t%s\n' "$1" "$2" "$(tr '\n\t\r' '   ' <<< "$3" | cut -
 [ -z "$TDF" ] || CAND+=(--engine "$TDF")
 [ -z "$SSF" ] || CAND+=(--strassen "$SSF")
 BK=$SKU${SUITES:+-${SUITES//,/-}}  # the baseline's name
-echo "$BK" > "$OUT/baseline-key"  # release-gate.yml's baseline job publishes under it
+echo "$BK" > "$OUT/baseline-key"  # release-gate.yml's baseline job publishes gate-<key>.json under it
+echo "$SKU" > "$OUT/baseline-sku" # release-gate.yml's baseline job publishes ref-<sku>.* under it (CI-11)
 gh release download "$TAG" -R "$REPO" -D "$B" -p "gate-$BK.json" -p "ref-$SKU.*" -p "ref-$SKU-clip.mp4" 2>/dev/null
 if [[ ,$SUITES, == *,bench,* ]]; then
   # Suite bench baselines: fetch bench-*.json from release-gate-baselines into $B, or fall back to
@@ -715,12 +716,35 @@ expect candidate-installed PASS "$M runs cozy $v${cm:+ ($cm)}, executor ${eb:-st
 LABEL=cozy$v${eb:+-$eb}${es:+-${es:0:8}}${MODELS:+-models$(cksum <<< "$MODELS" | cut -d' ' -f1)}
 echo "$LABEL" > label; log "gate $LABEL"
 digest() { [ ! -f "$1" ] || sha256sum "$1" | cut -d' ' -f1; }  # a release by tag/number has no file here
+release_sums_sha() {
+  local tag=$1 name dir
+  shift
+  dir=$(mktemp -d)
+  for name in "$@"; do
+    if gh release download "$tag" -R "$REPO" -p "$name" -D "$dir" --clobber >/dev/null 2>&1 && [ -s "$dir/$name" ]; then
+      sha256sum "$dir/$name" | awk '{print $1}'
+      rm -rf "$dir"
+      return 0
+    fi
+  done
+  rm -rf "$dir"
+}
 SS_SHA=
 if [ -n "$SSF" ]; then
   SS_SHA=${WANT_SS_SHA:-${ss_reported:-}}
 fi
-jq -n --arg label "$LABEL" --arg cozy "${TDF:+$v}" --arg cozy_sha256 "$(digest "$TDF")" --arg cozy_commit "${cm:-}" \
-  --arg strassen "${SSF:+$SS_NAME}" --arg strassen_sha256 "$SS_SHA" --arg executor_backend "${eb:-}" --arg executor_sha256 "${es:-}" \
+COZY_SUMS_SHA=
+if [ -n "$TDF" ] && [ -s "$TDF.sums.sha256" ]; then
+  COZY_SUMS_SHA=$(tr -d '[:space:]' < "$TDF.sums.sha256")
+elif [[ "$TD" =~ ^v[0-9A-Za-z._+-]+$ ]] || [[ "$TD" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+.-][0-9A-Za-z.+-]*)?$ ]]; then
+  COZY_SUMS_SHA=$(release_sums_sha "v${TD#v}" SHA256SUMS sha256.sum)
+fi
+STRASSEN_SUMS_SHA=
+if [[ "${SS_NAME:-}" == strassen-v* ]]; then
+  STRASSEN_SUMS_SHA=$(release_sums_sha "$SS_NAME" STRASSEN-SHA256SUMS SHA256SUMS)
+fi
+jq -n --arg label "$LABEL" --arg cozy "${TDF:+$v}" --arg cozy_sha256 "$(digest "$TDF")" --arg cozy_sums_sha256 "$COZY_SUMS_SHA" --arg cozy_commit "${cm:-}" \
+  --arg strassen "${SSF:+$SS_NAME}" --arg strassen_sha256 "$SS_SHA" --arg strassen_sums_sha256 "$STRASSEN_SUMS_SHA" --arg executor_backend "${eb:-}" --arg executor_sha256 "${es:-}" \
   --arg models "${MODELS//,/ }" \
   -S '$ARGS.named | .models |= (split(" ") | map(select(. != "")) | sort)' > candidate.json
 printf '%s\n' ${SUITES//,/ } > suites
@@ -758,7 +782,8 @@ verdict=${PIPESTATUS[0]}
 ledger_cap=off
 for s in ${SUITES//,/ }; do ! grep -qs -- --gpu-memory-limit "$HERE/suites/$s/cells.sh" || ledger_cap=; done
 { python3 -I "$HERE/ledger.py" rows "$OUT" --sku "$SKU" --source "$([ "$SUITES" = bench ] && echo bench || echo gate)" \
-    ${ledger_cap:+--cap "$ledger_cap"} > ledger.jsonl && timeout 600 python3 -I "$HERE/ledger.py" append ledger.jsonl; } > ledger.log 2>&1 ||
+    ${ledger_cap:+--cap "$ledger_cap"} > ledger.jsonl &&
+  { [ -n "${LEDGER_SKIP_APPEND:-}" ] || timeout 600 python3 -I "$HERE/ledger.py" append ledger.jsonl; }; } > ledger.log 2>&1 ||
   log "ledger: rows kept in ledger.jsonl for ledger.py backfill: $(tail -c 300 ledger.log)"
 [ "$verdict" = 0 ] || exit 1
 # A PASS hands the next gate new references of the same shape: this Klein image and 3 s of this H3 video.
@@ -766,4 +791,4 @@ if [ -z "$ONLY" ] && [ -n "$K" ] && [ -n "$CLIP" ]; then
   rm -f "$B/ref-$SKU".* && cp "$K" "$B/ref-$SKU.${K##*.}"
   nice -n 19 ffmpeg -v error -y -i "$CLIP" -t 3 -an -c:v libx264 -pix_fmt yuv420p "$B/ref-$SKU-clip.mp4"
 fi
-[ -z "$PUBLISH" ] || "$HERE/publish.sh" "$OUT" "$BK" | tee -a gate.log
+[ -z "$PUBLISH" ] || "$HERE/publish.sh" "$OUT" "$SKU" "$BK" | tee -a gate.log

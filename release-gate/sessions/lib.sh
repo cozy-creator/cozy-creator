@@ -128,9 +128,10 @@ finish() {
     say "GONE $r: ended, and the machine listing holds no live machine of it; billed $(billed "$r")"
   done
   # The benchmark ledger (release-gate/ledger.py): a row per package run, appended to the tracker's benchmarks/ with the
-  # TRACKER_LEDGER_KEY deploy key; without it, or on a refused push, the rows stay in ledger.jsonl for `ledger.py backfill`.
+  # TRACKER_LEDGER_KEY deploy key; in CI (LEDGER_SKIP_APPEND=1), a separate post-session step appends ledger.jsonl so the
+  # session tree never inherits the deploy key (CI-5).
   { python3 -I "$LEDGER" rows "$OUT" --source "session:$(basename "$0" .sh)" ${PACKAGES:+--packages "$PACKAGES"} > "$OUT/ledger.jsonl" &&
-    timeout 120 python3 -I "$LEDGER" append "$OUT/ledger.jsonl"; } > "$OUT/ledger.log" 2>&1 ||
+    { [ -n "${LEDGER_SKIP_APPEND:-}" ] || timeout 120 python3 -I "$LEDGER" append "$OUT/ledger.jsonl"; }; } > "$OUT/ledger.log" 2>&1 ||
     say "ledger: rows kept in ledger.jsonl ($(tail -c 200 "$OUT/ledger.log"))"
   say "RESULT $([ "$RC" = 0 ] && echo PASSED || echo FAILED)"
   exit "$RC"

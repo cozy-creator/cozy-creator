@@ -131,7 +131,16 @@ jobs:
                   exit 1
                 fi
                 ;;
+              strassen-rc-dev)
+                echo "::error::tag 'strassen-rc-dev' is owned by strassen-rc-dev.yaml, not strassen-publish.yaml"
+                exit 1
+                ;;
               strassen-rc-*)
+                rc_branch="rc/${tag#strassen-rc-}"
+                if [ "$GITHUB_REF" != "refs/heads/$rc_branch" ]; then
+                  echo "::error::rolling RC release '$tag' must run from refs/heads/$rc_branch (got $GITHUB_REF)"
+                  exit 1
+                fi
                 ;;
               *)
                 echo "::error::tag '$tag' must be in the isolated strassen-v* or strassen-rc-* namespace (v* and rc-* belong to cozy-publish.yaml and rc-dev.yaml)"
@@ -204,8 +213,11 @@ jobs:
           llama_cuda_arches="$(IFS=';'; echo "${cuda_arch_list[*]}")"
           llama_cuda_arches_slug="${llama_cuda_arches//;/_}"
 
-          # Hash pinned external kernel refs so all parallel per-SM sidecar shards share one cache key (xs-259).
+          # Hash pinned external kernel refs and CUDA container image so all parallel per-SM sidecar shards share one cache key (xs-259, CI-12).
           kernel_pins_hash="$(awk '
+            /^[[:space:]]*image:[[:space:]]*nvidia\/cuda:/ {
+              img = $2; gsub(/["\047]/, "", img); print "cuda_image=" img; next
+            }
             /^[[:space:]]*repository:[[:space:]]*(cozy-creator\/cozy-runtime|NVIDIA\/cutlass|Comfy-Org\/comfy-kitchen)([[:space:]]*(#.*)?)?$/ {
               repo = $2; next
             }
@@ -285,9 +297,15 @@ jobs:
             crates/strassen/scripts/build_sidecar.ps1)"
 
           # Also detect bumps to pinned external kernel repositories (cozy-runtime, NVIDIA/cutlass,
-          # Comfy-Org/comfy-kitchen) without false-positiving on unrelated workflow edits.
+          # Comfy-Org/comfy-kitchen) or the CUDA container image without false-positiving on unrelated workflow edits (CI-12).
           extract_kernel_pins() {
             awk '
+              /^[[:space:]]*image:[[:space:]]*nvidia\/cuda:/ {
+                img = $2
+                gsub(/["\047]/, "", img)
+                print "cuda_image=" img
+                next
+              }
               /^[[:space:]]*repository:[[:space:]]*(cozy-creator\/cozy-runtime|NVIDIA\/cutlass|Comfy-Org\/comfy-kitchen)([[:space:]]*(#.*)?)?$/ {
                 repo = $2
                 next
@@ -302,10 +320,11 @@ jobs:
           }
           head_pins="$(extract_kernel_pins < .github/workflows/strassen-publish.yaml)"
           old_pins="$(git show "$REUSE_TAG":.github/workflows/strassen-publish.yaml | extract_kernel_pins)"
-          if ! printf '%s\n' "$head_pins" | grep -q '^cozy-creator/cozy-runtime=' || \
+          if ! printf '%s\n' "$head_pins" | grep -q '^cuda_image=' || \
+             ! printf '%s\n' "$head_pins" | grep -q '^cozy-creator/cozy-runtime=' || \
              ! printf '%s\n' "$head_pins" | grep -q '^NVIDIA/cutlass=' || \
              ! printf '%s\n' "$head_pins" | grep -q '^Comfy-Org/comfy-kitchen='; then
-            echo "::error::failed to extract pinned cozy-creator/cozy-runtime, NVIDIA/cutlass, and Comfy-Org/comfy-kitchen refs from .github/workflows/strassen-publish.yaml"
+            echo "::error::failed to extract pinned CUDA image and cozy-creator/cozy-runtime, NVIDIA/cutlass, Comfy-Org/comfy-kitchen refs from .github/workflows/strassen-publish.yaml"
             exit 1
           fi
           if [ "$old_pins" != "$head_pins" ]; then
@@ -334,7 +353,7 @@ jobs:
     needs: [plan]
     runs-on: ${{ matrix.runner }}
     container:
-      image: nvidia/cuda:13.2.0-devel-ubuntu24.04
+      image: nvidia/cuda:13.2.0-devel-ubuntu24.04@sha256:f9492f2eea77fbc3d0c14fa8738f35946b42da72917bf5959d284ca39b4f209a
     timeout-minutes: 180
     strategy:
       fail-fast: false
@@ -1189,7 +1208,7 @@ jobs:
     if: ${{ needs.plan.outputs.reuse_sidecars_from == '' }}
     runs-on: ${{ matrix.runner }}
     container:
-      image: nvidia/cuda:13.2.0-devel-ubuntu24.04
+      image: nvidia/cuda:13.2.0-devel-ubuntu24.04@sha256:f9492f2eea77fbc3d0c14fa8738f35946b42da72917bf5959d284ca39b4f209a
     timeout-minutes: 45
     permissions:
       attestations: write

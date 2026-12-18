@@ -1,18 +1,18 @@
 name: strassen-rc-dev
-# Moving Strassen RC-dev release bundle for rented pods on rc/<x.y.z> branches.
-# Publishes Linux x86_64 binaries (`cozy-runtime`, `cozy-llama`, and per-SM CUDA sidecars
-# `libstrassen_kernels_sm*.so`) and an attested `strassen-rc-dev-manifest.json` (per-binary
-# SHA-256 + immutable asset URLs) on the moving GitHub prerelease `strassen-rc-dev`
-# (`--prerelease --latest=false`).
+# Moving Strassen RC-dev sidecar bundle for rented pods on rc/<x.y.z> branches.
+# Publishes Linux x86_64 sidecars (`cozy-llama` and per-SM CUDA sidecars `libstrassen_kernels_sm*.so`;
+# standalone `cozy-runtime` was retired in cl-1359 and ships embedded inside `cozy`, CI-9) and an attested
+# `strassen-rc-dev-manifest.json` (per-binary SHA-256 + immutable asset URLs) on the moving GitHub
+# prerelease `strassen-rc-dev` (`--prerelease --latest=false`).
 #
 # Incremental speed:
-# - Whenever `crates/varena` or `crates/llm` didn't change, `cozy-llama` is reused directly from
-#   the prior `strassen-rc-dev` manifest (or seeded from the latest immutable `strassen-v*` release).
+# - Whenever `crates/varena`, `crates/llm`, `crates/tensorfs`, `crates/executor-api`, `crates/platform`,
+#   or `vendor/` didn't change, `cozy-llama` is reused directly from the prior `strassen-rc-dev` manifest
+#   (or seeded from the latest immutable `strassen-v*` release).
 # - Whenever `crates/strassen/csrc/`, `crates/strassen/scripts/build_sidecar.sh`,
-#   `crates/strassen/linux-sm.txt`, and pinned kernel repos didn't change, per-SM CUDA sidecars are
-#   reused directly from the prior `strassen-rc-dev` manifest (or seeded from `strassen-v*`).
-# - Routine Rust-only `cozy-runtime` / `crates/strassen` / `crates/models` updates only compile
-#   `cozy-runtime` (~6-7 min with warm rust-cache).
+#   `crates/strassen/linux-sm.txt`, the CUDA container image, and pinned kernel repos didn't change,
+#   per-SM CUDA sidecars are reused directly from the prior `strassen-rc-dev` manifest (or seeded from
+#   `strassen-v*`).
 #
 # By hand:
 #   gh workflow run strassen-rc-dev.yaml -R cozy-creator/cozy-creator --ref rc/0.29.0
@@ -21,17 +21,15 @@ on:
   push:
     branches: ['rc/*']
     paths:
-      - 'crates/strassen/**'
-      - 'crates/strassen-components/**'
-      - 'crates/strassen-media/**'
-      - 'crates/cozy-runtime/**'
-      - 'crates/models/**'
+      - 'crates/strassen/csrc/**'
+      - 'crates/strassen/scripts/build_sidecar.sh'
+      - 'crates/strassen/linux-sm.txt'
       - 'crates/varena/**'
       - 'crates/llm/**'
       - 'crates/tensorfs/**'
       - 'crates/executor-api/**'
-      - 'crates/api/**'
       - 'crates/platform/**'
+      - 'vendor/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
@@ -39,7 +37,7 @@ on:
   workflow_dispatch:
     inputs:
       force_rebuild:
-        description: "Rebuild all binaries (cozy-runtime, cozy-llama, per-SM CUDA sidecars) even if unchanged"
+        description: "Rebuild all sidecar binaries (cozy-llama, per-SM CUDA sidecars) even if unchanged"
         type: boolean
         default: false
       sm_arches:
@@ -70,7 +68,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
-      runtime_action: ${{ steps.plan.outputs.runtime_action }}
       llama_action: ${{ steps.plan.outputs.llama_action }}
       sidecars_action: ${{ steps.plan.outputs.sidecars_action }}
       needs_publish: ${{ steps.plan.outputs.needs_publish }}
@@ -217,7 +214,7 @@ jobs:
             from=$(prev_commit "$bin")
             if [ -n "$from" ] && git rev-parse -q --verify "$from^{commit}" >/dev/null 2>&1; then
               # shellcheck disable=SC2086
-              if git diff --quiet "$from" HEAD -- $paths Cargo.lock Cargo.toml rust-toolchain.toml; then
+              if git diff --quiet "$from" HEAD -- $paths vendor Cargo.lock Cargo.toml rust-toolchain.toml; then
                 echo "reuse-rc-dev"
                 return 0
               fi
@@ -229,7 +226,7 @@ jobs:
               if grep -qxF "strassen-runtime-$TARGET.tar.gz" <<< "$seed_assets" \
                 && grep -qxF "STRASSEN-SHA256SUMS" <<< "$seed_assets"; then
                 # shellcheck disable=SC2086
-                if git diff --quiet "$latest_v_tag" HEAD -- $paths Cargo.lock Cargo.toml rust-toolchain.toml; then
+                if git diff --quiet "$latest_v_tag" HEAD -- $paths vendor Cargo.lock Cargo.toml rust-toolchain.toml; then
                   echo "seed-release:$latest_v_tag"
                   return 0
                 fi
@@ -240,6 +237,12 @@ jobs:
 
           extract_kernel_pins() {
             awk '
+              /^[[:space:]]*image:[[:space:]]*nvidia\/cuda:/ {
+                img = $2
+                gsub(/["\047]/, "", img)
+                print "cuda_image=" img
+                next
+              }
               /^[[:space:]]*repository:[[:space:]]*(cozy-creator\/cozy-runtime|NVIDIA\/cutlass|Comfy-Org\/comfy-kitchen)([[:space:]]*(#.*)?)?$/ {
                 repo = $2
                 next
@@ -260,7 +263,8 @@ jobs:
             fi
             local head_pins
             head_pins="$(extract_kernel_pins < .github/workflows/strassen-rc-dev.yaml)"
-            if ! printf '%s\n' "$head_pins" | grep -q '^cozy-creator/cozy-runtime=' || \
+            if ! printf '%s\n' "$head_pins" | grep -q '^cuda_image=' || \
+               ! printf '%s\n' "$head_pins" | grep -q '^cozy-creator/cozy-runtime=' || \
                ! printf '%s\n' "$head_pins" | grep -q '^NVIDIA/cutlass=' || \
                ! printf '%s\n' "$head_pins" | grep -q '^Comfy-Org/comfy-kitchen='; then
               echo "build"
@@ -330,18 +334,16 @@ jobs:
             echo "build"
           }
 
-          runtime_action=$(decide "cozy-runtime" "cozy-runtime" "false")
           llama_action=$(decide "cozy-llama" "cozy-llm" "true")
           sidecars_action=$(decide_sidecars)
           kernel_pins_hash=$(extract_kernel_pins < .github/workflows/strassen-rc-dev.yaml | sha256sum | cut -c1-16)
 
           needs_publish="false"
-          if [ "$runtime_action" != "reuse-rc-dev" ] || [ "$llama_action" != "reuse-rc-dev" ] || [ "$sidecars_action" != "reuse-rc-dev" ]; then
+          if [ "$llama_action" != "reuse-rc-dev" ] || [ "$sidecars_action" != "reuse-rc-dev" ]; then
             needs_publish="true"
           fi
 
           {
-            echo "runtime_action=$runtime_action"
             echo "llama_action=$llama_action"
             echo "sidecars_action=$sidecars_action"
             echo "needs_publish=$needs_publish"
@@ -359,92 +361,9 @@ jobs:
             echo ""
             echo "| Binary | Action |"
             echo "|---|---|"
-            echo "| \`cozy-runtime\` | \`$runtime_action\` |"
             echo "| \`cozy-llama\` | \`$llama_action\` |"
             echo "| \`libstrassen_kernels_sm*.so\` (\`$sidecar_arches\`) | \`$sidecars_action\` |"
           } >> "$GITHUB_STEP_SUMMARY"
-
-  build-native:
-    name: build-native (linux-x86_64)
-    needs: [plan]
-    if: ${{ needs.plan.outputs.runtime_action == 'build' }}
-    concurrency:
-      group: strassen-rc-dev-build-native
-      cancel-in-progress: true
-    runs-on: ubuntu-24.04
-    container:
-      image: quay.io/pypa/manylinux_2_28_x86_64
-    timeout-minutes: 60
-    env:
-      CARGO_TERM_COLOR: always
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Install Rust toolchain inside manylinux container
-        shell: bash
-        run: |
-          set -euo pipefail
-          toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
-          if ! command -v rustup >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-              | sh -s -- -y --profile minimal --default-toolchain "$toolchain"
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-            export PATH="$HOME/.cargo/bin:$PATH"
-          else
-            rustup toolchain install "$toolchain" --profile minimal
-            rustup default "$toolchain"
-          fi
-          rustc --version
-          cargo --version
-
-      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: strassen-native-rc-dev-x86_64-unknown-linux-gnu
-          save-if: ${{ startsWith(github.ref, 'refs/heads/rc/') }}
-
-      - name: Build changed native Linux CUDA binaries
-        shell: bash
-        env:
-          RUNTIME_ACTION: ${{ needs.plan.outputs.runtime_action }}
-        run: |
-          set -euo pipefail
-          stage="dist/native"
-          rm -rf "$stage"
-          mkdir -p "$stage"
-
-          if [ "$RUNTIME_ACTION" = "build" ]; then
-            CARGO_BUILD_JOBS="$(nproc)" cargo build --profile rc-dev --locked --target "$TARGET" -p cozy-runtime --bin cozy-runtime --features cuda
-            cp "target/$TARGET/rc-dev/cozy-runtime" "$stage/cozy-runtime"
-            chmod 0755 "$stage/cozy-runtime"
-          fi
-
-          for bin in "$stage"/*; do
-            [ -f "$bin" ] || continue
-            echo "=== ldd $bin ==="
-            bin_ldd="$(LD_LIBRARY_PATH="$stage" ldd "$bin")"
-            printf '%s\n' "$bin_ldd"
-            if printf '%s\n' "$bin_ldd" | grep -iE 'libpython|libtorch'; then
-              echo "::error::$bin unexpectedly links Python or PyTorch"
-              exit 1
-            fi
-            if printf '%s\n' "$bin_ldd" | grep -F 'not found'; then
-              echo "::error::$bin has unresolved dynamic libraries"
-              exit 1
-            fi
-            if printf '%s\n' "$bin_ldd" | grep -E 'libstd-[0-9a-f]+\.so'; then
-              echo "::error::$bin unexpectedly links dynamic Rust libstd"
-              exit 1
-            fi
-          done
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: strassen-rc-dev-native-${{ github.sha }}
-          path: dist/native/
-          if-no-files-found: error
-          retention-days: 3
 
   build-llama:
     name: build-llama (linux-x86_64)
@@ -455,7 +374,7 @@ jobs:
       cancel-in-progress: true
     runs-on: ubuntu-24.04
     container:
-      image: nvidia/cuda:13.2.0-devel-ubuntu24.04
+      image: nvidia/cuda:13.2.0-devel-ubuntu24.04@sha256:f9492f2eea77fbc3d0c14fa8738f35946b42da72917bf5959d284ca39b4f209a
     timeout-minutes: 120
     env:
       CARGO_TERM_COLOR: always
@@ -614,7 +533,7 @@ jobs:
       cancel-in-progress: true
     runs-on: ubuntu-24.04
     container:
-      image: nvidia/cuda:13.2.0-devel-ubuntu24.04
+      image: nvidia/cuda:13.2.0-devel-ubuntu24.04@sha256:f9492f2eea77fbc3d0c14fa8738f35946b42da72917bf5959d284ca39b4f209a
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -748,8 +667,8 @@ jobs:
 
   publish:
     name: publish (strassen-rc-dev)
-    needs: [plan, build-native, build-llama, build-sidecars]
-    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.needs_publish == 'true' && (needs.build-native.result == 'success' || needs.build-native.result == 'skipped') && (needs.build-llama.result == 'success' || needs.build-llama.result == 'skipped') && (needs.build-sidecars.result == 'success' || needs.build-sidecars.result == 'skipped') }}
+    needs: [plan, build-llama, build-sidecars]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.needs_publish == 'true' && (needs.build-llama.result == 'success' || needs.build-llama.result == 'skipped') && (needs.build-sidecars.result == 'success' || needs.build-sidecars.result == 'skipped') }}
     concurrency:
       group: strassen-rc-dev-publish
       cancel-in-progress: false
@@ -761,12 +680,6 @@ jobs:
       id-token: write
       actions: read
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        if: ${{ needs.build-native.result == 'success' }}
-        with:
-          name: strassen-rc-dev-native-${{ github.sha }}
-          path: built
-
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: ${{ needs.build-llama.result == 'success' }}
         with:
@@ -783,7 +696,6 @@ jobs:
       - id: prepare
         name: Assemble binaries and emit strassen-rc-dev-manifest.json
         env:
-          RUNTIME_ACTION: ${{ needs.plan.outputs.runtime_action }}
           LLAMA_ACTION: ${{ needs.plan.outputs.llama_action }}
           SIDECARS_ACTION: ${{ needs.plan.outputs.sidecars_action }}
           SIDECAR_SM_ARCHES: ${{ needs.plan.outputs.sidecar_sm_arches }}
@@ -796,7 +708,7 @@ jobs:
           if ! gh release view "$RELEASE_TAG" -R "$REPO" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" -R "$REPO" --target "$SHA" --prerelease --latest=false \
               --title "Strassen RC-dev builds" \
-              --notes "Moving Strassen RC-dev binaries (cozy-runtime, cozy-llama, per-SM CUDA sidecars) for rented pods."
+              --notes "Moving Strassen RC-dev sidecars (cozy-llama, per-SM CUDA sidecars) for rented pods."
           fi
           gh api -X PATCH "repos/$REPO/git/refs/tags/$RELEASE_TAG" -f sha="$SHA" -F force=true >/dev/null
 
@@ -865,10 +777,8 @@ jobs:
             fi
           }
 
-          runtime_asset="cozy-runtime-${sha8}-linux-x86_64"
           llama_asset="cozy-llama-${sha8}-linux-x86_64"
 
-          stage_upload "cozy-runtime" "$RUNTIME_ACTION" "$runtime_asset"
           stage_upload "cozy-llama" "$LLAMA_ACTION" "$llama_asset"
           for sm in ${SIDECAR_SM_ARCHES//,/ }; do
             stage_upload "libstrassen_kernels_sm${sm}.so" "$SIDECARS_ACTION" "libstrassen_kernels_sm${sm}-${sha8}-linux-x86_64.so"
@@ -883,7 +793,6 @@ jobs:
 
           # Emit strassen-rc-dev-manifest.json combining newly uploaded binaries and reused entries.
           PREV_MANIFEST="$prev_manifest" \
-          RUNTIME_ASSET="$runtime_asset" \
           LLAMA_ASSET="$llama_asset" \
           SHA8="$sha8" \
           BASE_URL="$base_url" \
@@ -897,7 +806,6 @@ jobs:
           sha8 = os.environ["SHA8"]
 
           specs = [
-              ("cozy-runtime", os.environ["RUNTIME_ACTION"], os.environ["RUNTIME_ASSET"], "executable"),
               ("cozy-llama", os.environ["LLAMA_ACTION"], os.environ["LLAMA_ASSET"], "executable"),
           ]
           sidecars_action = os.environ["SIDECARS_ACTION"]
@@ -1023,12 +931,8 @@ jobs:
               if name in pinned:
                   continue
               prefix = name.split("-", 2)[0]
-              if name.startswith("cozy-runtime-"):
-                  prefix = "cozy-runtime"
-              elif name.startswith("cozy-llama-"):
+              if name.startswith("cozy-llama-"):
                   prefix = "cozy-llama"
-              elif name.startswith("libvarena-"):
-                  prefix = "libvarena"
               elif name.startswith("libstrassen_kernels_sm"):
                   prefix = name.split("-", 1)[0]
               counts[prefix] = counts.get(prefix, 0) + 1
@@ -1040,5 +944,5 @@ jobs:
           done
 
           gh release edit "$RELEASE_TAG" -R "$REPO" \
-            --notes "Moving Strassen RC-dev builds for $BRANCH at $SHA (cozy-runtime: ${{ needs.plan.outputs.runtime_action }}, cozy-llama: ${{ needs.plan.outputs.llama_action }}, sidecars: ${{ needs.plan.outputs.sidecars_action }})."
+            --notes "Moving Strassen RC-dev sidecar builds for $BRANCH at $SHA (cozy-llama: ${{ needs.plan.outputs.llama_action }}, sidecars: ${{ needs.plan.outputs.sidecars_action }})."
           echo "Published $RELEASE_TAG for $BRANCH @ ${SHA:0:8}" >> "$GITHUB_STEP_SUMMARY"

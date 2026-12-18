@@ -15,7 +15,7 @@ default = ["net"]
 # Fetch, import, model families, export and the Client API: the network and an async runtime. Without it: the
 # format, the store, its writer and the read engine.
 net = ["dep:base64", "dep:reqwest", "dep:rustls", "dep:webpki-roots", "dep:tokio", "dep:bytes", "dep:futures-util", "dep:tracing-subscriber", "dep:aws-lc-rs", "dep:flate2", "dep:jiff", "rustix/net", "rustix/event"]
-# `Writer::quantize`'s encoders and the SVDQ fit: faer and its tree. The wheel's; `cozy` never quantizes.
+# `Writer::quantize`'s encoders and the SVDQ fit: faer and its tree (enabled by embedded `cozy-runtime`).
 quantize = ["dep:faer", "dep:rayon", "dep:pulp", "dep:rand", "dep:rand_chacha", "dep:rand_distr"]
 
 [dependencies]

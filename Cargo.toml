@@ -90,7 +90,6 @@ flate2 = "1.1"
 futures-util = { version = "0.3.34", default-features = false }
 getrandom = "0.4"
 hex = "0.4"
-http = "1"
 http-body-util = "0.1.5"
 hyper = { version = "1.11", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }

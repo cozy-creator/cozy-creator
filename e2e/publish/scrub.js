@@ -60,11 +60,11 @@ function file(path, rel) {
   const stat = lstatSync(path, { throwIfNoEntry: false });
   if (!stat) return;
   const kept = keeps.some((k) => k.test(rel));
-  if (textOnly && SQLITE.test(rel) && !kept) return out(path, rel, stat.size, 'a SQLite file');
+  if (SQLITE.test(rel) && !kept) return out(path, rel, stat.size, 'a SQLite file');
   let bytes;
   try {
     if (stat.size > MOST) {
-      // Too big to read whole: a text file not scrubbed doesn't go up.
+      // Too big to read whole: a file not scrubbed doesn't go up.
       const head = Buffer.alloc(8192);
       const fd = openSync(path, 'r');
       let read;
@@ -73,9 +73,13 @@ function file(path, rel) {
       } finally {
         closeSync(fd);
       }
-      if (binary(head.subarray(0, read))) return textOnly ? out(path, rel, stat.size, `not text, over ${MOST} bytes`) : undefined;
+      if (binary(head.subarray(0, read))) {
+        out(path, rel, stat.size, `not text, over ${MOST} bytes`);
+        if (!textOnly) console.log(`scrub: ${path} (${stat.size} bytes) is binary over ${MOST} bytes: left out of the upload`);
+        return;
+      }
       if (textOnly) return out(path, rel, stat.size, `text over ${MOST} bytes, not scrubbed`);
-      rmSync(path, { force: true });
+      out(path, rel, stat.size, `text over ${MOST} bytes, not scrubbed`);
       console.log(`scrub: ${path} (${stat.size} bytes) is text over ${MOST} bytes: left out of the upload`);
       return;
     }
@@ -92,13 +96,16 @@ function file(path, rel) {
     return;
   }
   if (binary(bytes.subarray(0, 8192)) || (textOnly && !utf8(bytes))) {
-    if (!textOnly) return;
-    if (!kept) return out(path, rel, stat.size, 'not text');
-    // Named as evidence: it goes up as it is, only when nothing in it looks like what the rules take out. A link's one-letter
-    // `a=` key is left to text: three fixed bytes turn up by chance about once in 10 MB of compressed pixels (a P-H3-Image
-    // PNG did), where every other rule needs five or more.
+    if (textOnly && !kept) return out(path, rel, stat.size, 'not text');
+    // Scan binary bytes against BINARY_RULES in every mode (text-only --keep and non-text-only) so a binary
+    // holding a bearer/cap/JWT/token/email is never uploaded unscrubbed (CI-6). A link's one-letter `a=` key
+    // is left to text: three fixed bytes turn up by chance about once in 10 MB of compressed pixels (a
+    // P-H3-Image PNG did), where every other rule needs five or more.
     const hit = BINARY_RULES.find((rule) => text.search(rule) !== -1);
-    if (hit) out(path, rel, stat.size, `kept as evidence, but its bytes match ${hit}`);
+    if (hit) {
+      out(path, rel, stat.size, textOnly ? `kept as evidence, but its bytes match ${hit}` : `binary bytes match ${hit}`);
+      if (!textOnly) console.log(`scrub: ${path} binary bytes match ${hit}: left out of the upload`);
+    }
     return;
   }
   const clean = scrubbed(text);
@@ -135,8 +142,8 @@ if (dirs.length) {
     if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
     left.length = 0;
     walk(dir, dir);
-    if (textOnly) {
-      writeFileSync(join(dir, 'scrub-left-out.tsv'), `# left out of the upload: not scrubbable text (scrub.js --text-only)\n# path\tbytes\twhy\n${left.map((l) => `${l}\n`).join('')}`);
+    if (textOnly || left.length > 0) {
+      writeFileSync(join(dir, 'scrub-left-out.tsv'), `# left out of the upload: not scrubbable text (scrub.js${textOnly ? ' --text-only' : ''})\n# path\tbytes\twhy\n${left.map((l) => `${l}\n`).join('')}`);
       console.log(`scrub: ${left.length} files left out of ${dir} (scrub-left-out.tsv)`);
     }
   }

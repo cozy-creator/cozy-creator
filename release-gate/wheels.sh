@@ -217,7 +217,18 @@ elif [[ $COZY_INPUT =~ ^v[0-9A-Za-z._+-]+$ ]] || [[ $COZY_INPUT =~ ^[0-9]+\.[0-9
   tag=v${COZY_INPUT#v}
   mkdir -p wheels-engine
   gh release download "$tag" -R "$REPO" -p 'cozy-x86_64-unknown-linux-gnu.tar.gz' -D wheels-engine --clobber >&2
-  if gh release download "$tag" -R "$REPO" -p 'cozy-x86_64-unknown-linux-gnu.tar.gz.sha256' -D wheels-engine --clobber >&2 2>/dev/null &&
+  sums_file=
+  if gh release download "$tag" -R "$REPO" -p 'SHA256SUMS' -D wheels-engine --clobber >&2 2>/dev/null && [ -s wheels-engine/SHA256SUMS ]; then
+    sums_file=wheels-engine/SHA256SUMS
+  elif gh release download "$tag" -R "$REPO" -p 'sha256.sum' -D wheels-engine --clobber >&2 2>/dev/null && [ -s wheels-engine/sha256.sum ]; then
+    sums_file=wheels-engine/sha256.sum
+  fi
+  if [ -n "$sums_file" ]; then
+    want=$(awk -v f='cozy-x86_64-unknown-linux-gnu.tar.gz' '{ n=$2; sub(/^\*/, "", n); if (n == f) { print tolower($1); exit } }' "$sums_file")
+    [ -n "$want" ] || { echo "::error::$tag $(basename "$sums_file") has no entry for cozy-x86_64-unknown-linux-gnu.tar.gz" >&2; exit 1; }
+    got=$(sha256sum wheels-engine/cozy-x86_64-unknown-linux-gnu.tar.gz | awk '{print $1}')
+    [ "$got" = "$want" ] || { echo "::error::$tag cozy-x86_64-unknown-linux-gnu.tar.gz sha256 $got != expected $want" >&2; exit 1; }
+  elif gh release download "$tag" -R "$REPO" -p 'cozy-x86_64-unknown-linux-gnu.tar.gz.sha256' -D wheels-engine --clobber >&2 2>/dev/null &&
      [ -f wheels-engine/cozy-x86_64-unknown-linux-gnu.tar.gz.sha256 ]; then
     (cd wheels-engine && sha256sum -c cozy-x86_64-unknown-linux-gnu.tar.gz.sha256) >&2
   fi
@@ -226,6 +237,7 @@ elif [[ $COZY_INPUT =~ ^v[0-9A-Za-z._+-]+$ ]] || [[ $COZY_INPUT =~ ^[0-9]+\.[0-9
   [ -f "$f" ] || f=$(find wheels-engine -type f -name cozy -print -quit)
   [ -n "$f" ] || { echo "::error::cozy release $tag archive contains no cozy binary" >&2; exit 1; }
   chmod 0755 "$f"
+  [ -z "$sums_file" ] || sha256sum "$sums_file" | awk '{print $1}' > "$f.sums.sha256"
   printf '%s\n' --engine "$PWD/$f"
 elif [ -f "$COZY_INPUT" ]; then
   chmod 0755 "$COZY_INPUT"

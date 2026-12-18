@@ -67,7 +67,7 @@ jobs:
           }
           build=
           deps=$(closure cozy)
-          if moved cozy $deps crates/cozy-runtime crates/strassen crates/models crates/calcifer crates/engine web; then build=cozy; fi
+          if moved cozy $deps vendor crates/cozy-runtime crates/strassen crates/models crates/calcifer crates/engine web; then build=cozy; fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
           echo "builds: ${build:-none (nothing in the unified cozy binary changed)}" >> "$GITHUB_STEP_SUMMARY"
 
@@ -114,7 +114,6 @@ jobs:
           case "$BRANCH" in rc/*) ;; *) echo "::error::$BRANCH is no RC branch"; exit 1 ;; esac
           tag="rc-${BRANCH#rc/}"
           mkdir -p up
-          pinned=
           cozy_asset=""
           if [[ $BUILD == *cozy* ]]; then
             bin=artifacts/cozy-$SHA/cozy-linux-x86_64
@@ -137,7 +136,7 @@ jobs:
           files=(*)
           # This push's files, then each earlier one the last SHA256SUMS names (newest first, as it wrote them) and the
           # release holds, then any it holds unnamed (the builds an older rc-dev kept an hour), hashed here: of the newest
-          # KEEP builds of each kind (a build: its kind and +g<sha8>), and each pinned file past them. Every kept file has its sum.
+          # KEEP builds of each kind (a build: its kind and +g<sha8>). Every kept file has its sum.
           named=$(awk '{print $2}' <<< "$old" | tr -d '*')
           {
             sha256sum "${files[@]}"
@@ -157,10 +156,10 @@ jobs:
                 (cd ../unnamed && sha256sum "$name")
               fi
             done
-          } | awk -v keep="$KEEP" -v pinned="$pinned" 'BEGIN { split(pinned, files, " "); for (i in files) pin[files[i]] = 1 } {
+          } | awk -v keep="$KEEP" '{
                 kind = $2; sub(/-.*/, "", kind); match($2, /[+](dev[.])?g[0-9a-f]+/); build = kind substr($2, RSTART, RLENGTH)
                 if (!(build in seen)) { seen[build] = 1; count[kind]++ }
-                if (count[kind] <= keep || ($2 in pin)) print $1 "  " $2
+                if (count[kind] <= keep) print $1 "  " $2
               }' > SHA256SUMS
           cat SHA256SUMS
           {
