@@ -538,9 +538,11 @@ impl Objects {
 
     /// Marks outputs as durably saved on the client (`POST /v1/outputs/saved`) so disk-pressure
     /// reclaim may evict them if space runs low, while unsaved outputs remain permanently protected.
+    /// Non-owner callers may only mark digests produced by runs they own.
     pub(crate) fn mark_outputs_saved(
         &self,
         actor: &str,
+        is_owner: bool,
         marks: &[api::machine::SavedOutputMark],
     ) -> Result<usize, Refused> {
         let key = resource_actor(actor);
@@ -560,6 +562,20 @@ impl Objects {
             };
             normalized.push((digest, mark.run_id.clone(), mark.output.clone()));
         }
+        if !is_owner && !normalized.is_empty() {
+            let allowed = self
+                .engine
+                .read_journal(|j| j.actor_output_digests(actor))?;
+            if normalized
+                .iter()
+                .any(|(digest, _, _)| !allowed.contains(digest))
+            {
+                return Err(refused(
+                    "output_save_forbidden",
+                    "caller may only mark outputs of their own runs as saved",
+                ));
+            }
+        }
         let now_ms = crate::machine::lifecycle::now_ms();
         let count = self
             .engine
@@ -570,10 +586,14 @@ impl Objects {
         Ok(count)
     }
 
-    /// Lists all non-ephemeral completed run outputs across all clients that have not yet been
-    /// marked durably saved via `POST /v1/outputs/saved` (`GET /v1/outputs/unsaved`, `cl-1374`).
-    pub(crate) fn unsaved_outputs(&self) -> io::Result<Vec<api::machine::UnsavedOutput>> {
-        self.engine.read_journal(|j| j.unsaved_outputs())
+    /// Lists non-ephemeral completed run outputs that have not yet been marked durably saved via
+    /// `POST /v1/outputs/saved` (`GET /v1/outputs/unsaved`, `cl-1374`), scoped to `reader` when
+    /// `Some` (non-owner paired peers) or across the scope when `None` (owner).
+    pub(crate) fn unsaved_outputs(
+        &self,
+        reader: Option<&str>,
+    ) -> io::Result<Vec<api::machine::UnsavedOutput>> {
+        self.engine.read_journal(|j| j.unsaved_outputs(reader))
     }
 
     /// Holds what is needed now without any TTL-based deletion of rental/encrypted runs, inputs,
@@ -1430,6 +1450,7 @@ fn hex(digest: &str) -> Option<String> {
 /// A typed refusal of the run layer (`runs`, `objects`) as the error its code names.
 pub(crate) fn refusal(code: &str, message: impl Into<String>) -> api::error::Error {
     match code {
+        "output_save_forbidden" => api::error::Error::forbidden(code, message),
         "run_id_conflict" | "object_in_use" => api::error::Error::conflict(code, message),
         "machine_disk_full" => api::error::Error::capacity(code, message),
         "object_storage_failed" | "machine_released" | "machine_updating" => {

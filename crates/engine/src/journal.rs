@@ -272,8 +272,6 @@ pub(crate) struct Execution {
     pub finished_at_ms: u64,
     #[serde(default)]
     pub acceptance_boot_id: String,
-    #[serde(default)]
-    pub collected: bool,
     /// Reserved observation cursor ceiling. Older stored records default to no reservation.
     #[serde(default)]
     pub revision_ceiling: u64,
@@ -1056,27 +1054,97 @@ impl Journal {
             .map_err(db_error)
     }
 
+    /// Returns all output artifact SHA-256 hex digests produced by completed runs owned by `actor`.
+    pub(crate) fn actor_output_digests(
+        &self,
+        actor: &str,
+    ) -> io::Result<std::collections::HashSet<String>> {
+        let mut digests = std::collections::HashSet::new();
+        let mut stmt = self
+            .connection
+            .prepare("SELECT id, record FROM executions WHERE state='completed'")
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+            .map_err(db_error)?;
+        for row in rows {
+            let (exec_row_id, raw) = row.map_err(db_error)?;
+            let Ok(exec) = decoded_execution(&raw) else {
+                continue;
+            };
+            let run_actor = exec
+                .submission
+                .as_ref()
+                .map(|s| s.actor.as_str())
+                .unwrap_or_default();
+            if run_actor != actor {
+                continue;
+            }
+            if let Some(result) = exec.result {
+                for artifact in result.artifacts {
+                    digests.insert(artifact.sha256);
+                }
+            }
+            let mut prod_stmt = self
+                .connection
+                .prepare("SELECT product FROM run_products WHERE execution=?1 ORDER BY sequence")
+                .map_err(db_error)?;
+            let prod_rows = prod_stmt
+                .query_map([exec_row_id], |r| r.get::<_, Vec<u8>>(0))
+                .map_err(db_error)?;
+            for prod in prod_rows {
+                let blob = prod.map_err(db_error)?;
+                if let Ok(product) = crate::stored::decode::<crate::stored::RunProduct>(&blob) {
+                    if product.checkpoint.is_none() {
+                        if let Some(content) = product.content {
+                            digests.insert(tensorfs::sha256::hex(&content.digest));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(digests)
+    }
+
     /// All non-ephemeral completed run output artifacts in this journal that have NOT yet been
     /// marked durably saved via `POST /v1/outputs/saved` (`GET /v1/outputs/unsaved`, `cl-1374`).
     ///
-    /// Inspects both `result.artifacts` and published `run_products` rows (latest non-checkpoint
-    /// revision per `(output, op, index)`). Excludes internal/ephemeral runs (`qwen4/ask`,
-    /// `qwen4/caption`, `quantize`) so `cozy machine end` never hangs waiting for VLM /
-    /// prompt-rewrite / router outputs.
-    pub(crate) fn unsaved_outputs(&self) -> io::Result<Vec<api::machine::UnsavedOutput>> {
-        let mut saved = std::collections::HashSet::new();
+    /// When `reader` is `Some(actor_id)` (non-owner paired peer), restricts both listed executions
+    /// and saved-mark lookups to `actor_id` so peers cannot observe or clear another actor's
+    /// unsaved outputs. When `reader` is `None` (machine owner or disk-pressure reclaim), inspects
+    /// all runs in the journal.
+    pub(crate) fn unsaved_outputs(
+        &self,
+        reader: Option<&str>,
+    ) -> io::Result<Vec<api::machine::UnsavedOutput>> {
+        let mut saved_by_actor = std::collections::HashSet::new();
+        let mut saved_by_run = std::collections::HashSet::new();
+        let mut saved_unscoped = std::collections::HashSet::new();
         {
             let mut stmt = self
                 .connection
-                .prepare("SELECT sha256 FROM saved_outputs")
+                .prepare("SELECT actor, sha256, run_id FROM saved_outputs")
                 .map_err(db_error)?;
             let rows = stmt
-                .query_map([], |row| row.get::<_, String>(0))
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
                 .map_err(db_error)?;
             for row in rows {
-                saved.insert(row.map_err(db_error)?);
+                let (saved_actor, sha256, run_id) = row.map_err(db_error)?;
+                if run_id.is_empty() {
+                    saved_unscoped.insert(sha256.clone());
+                } else {
+                    saved_by_run.insert((run_id, sha256.clone()));
+                }
+                saved_by_actor.insert((saved_actor, sha256));
             }
         }
+        let reader_key = reader.map(crate::private_io::resource_key);
         let mut unsaved = Vec::new();
         let mut stmt = self
             .connection
@@ -1091,6 +1159,29 @@ impl Journal {
                 if is_ephemeral_execution(&exec) {
                     continue;
                 }
+                let actor = exec
+                    .submission
+                    .as_ref()
+                    .map(|s| s.actor.clone())
+                    .unwrap_or_default();
+                if let Some(wanted_actor) = reader {
+                    if actor != wanted_actor {
+                        continue;
+                    }
+                }
+                let actor_key = crate::private_io::resource_key(&actor);
+                let is_saved = |hex: &str| -> bool {
+                    if let Some(wanted_actor) = reader {
+                        let r_key = reader_key.as_deref().unwrap_or(wanted_actor);
+                        saved_by_actor.contains(&(r_key.to_owned(), hex.to_owned()))
+                            || saved_by_actor.contains(&(wanted_actor.to_owned(), hex.to_owned()))
+                    } else {
+                        saved_by_actor.contains(&(actor_key.clone(), hex.to_owned()))
+                            || saved_by_actor.contains(&(actor.clone(), hex.to_owned()))
+                            || saved_by_run.contains(&(exec.id.clone(), hex.to_owned()))
+                            || saved_unscoped.contains(hex)
+                    }
+                };
                 let target = match (
                     exec.invocation.package.is_empty(),
                     exec.invocation.entrypoint.is_empty(),
@@ -1101,15 +1192,12 @@ impl Journal {
                     (false, true) => exec.invocation.package.clone(),
                     _ => String::new(),
                 };
-                let actor = exec
-                    .submission
-                    .as_ref()
-                    .map(|s| s.actor.clone())
-                    .unwrap_or_default();
                 let mut seen_digests = std::collections::HashSet::new();
                 if let Some(result) = exec.result {
                     for artifact in result.artifacts {
-                        if !saved.contains(&artifact.sha256) && seen_digests.insert(artifact.sha256.clone()) {
+                        if !is_saved(&artifact.sha256)
+                            && seen_digests.insert(artifact.sha256.clone())
+                        {
                             unsaved.push(api::machine::UnsavedOutput {
                                 run_id: exec.id.clone(),
                                 output: artifact.name,
@@ -1147,7 +1235,7 @@ impl Journal {
                     }
                     if let Some(content) = product.content {
                         let hex = tensorfs::sha256::hex(&content.digest);
-                        if !saved.contains(&hex) && seen_digests.insert(hex.clone()) {
+                        if !is_saved(&hex) && seen_digests.insert(hex.clone()) {
                             unsaved.push(api::machine::UnsavedOutput {
                                 run_id: exec.id.clone(),
                                 output: product.output,
@@ -1170,7 +1258,7 @@ impl Journal {
     /// Disk-pressure reclaim MUST NEVER evict any digest returned here.
     pub(crate) fn unsaved_output_digests(&self) -> io::Result<std::collections::HashSet<String>> {
         let mut unsaved = std::collections::HashSet::new();
-        for item in self.unsaved_outputs()? {
+        for item in self.unsaved_outputs(None)? {
             if let Some(hex) = item.digest.strip_prefix("sha256:") {
                 unsaved.insert(hex.to_owned());
             } else {
@@ -1241,7 +1329,7 @@ impl Journal {
     /// Opens a shared in-memory SQLite journal (`file:cozy_engine_journal_<id>?mode=memory&cache=shared`)
     /// with `PRAGMA temp_store=MEMORY` so zero SQLite files (`executions.sqlite3`, `-wal`, `-shm`)
     /// ever touch disk. Used in remote zero-trace mode.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn open_in_memory(uri: &str) -> io::Result<Self> {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
@@ -1264,7 +1352,7 @@ impl Journal {
     }
 
     /// Opens a reader connection attached to the same unique shared in-memory URI as [`Self::open_in_memory`].
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn open_reader_in_memory(uri: &str) -> io::Result<Self> {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_URI
@@ -1744,18 +1832,6 @@ impl Journal {
             &live_runs,
             &actor_terminal_runs,
         )
-    }
-    #[allow(dead_code)]
-    pub(crate) fn has_active_runs_or_leases(&self) -> io::Result<bool> {
-        self.connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM executions WHERE state NOT IN ('completed','failed','canceled')) \
-                   OR EXISTS(SELECT 1 FROM artifact_leases) \
-                   OR EXISTS(SELECT 1 FROM objects)",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(db_error)
     }
 
     /// A child's result becomes its parent's dependency before the parent is handed it.
@@ -3121,7 +3197,6 @@ fn insert(
         accepted_at_ms: timestamp().max(0) as u64,
         finished_at_ms: 0,
         acceptance_boot_id: boot.into(),
-        collected: false,
         revision_ceiling: 1,
         attempt: 0,
         waiting_reason: waiting.map(String::from),

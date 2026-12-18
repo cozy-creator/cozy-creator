@@ -553,6 +553,7 @@ impl InProcessHost {
                 home: grant.home.clone(),
                 pairing: Arc::new(crate::machine::pair::PairingStore::new()),
                 vault_store,
+                remote_pair_listener: None,
             };
             let measured = crate::machine::receipt::Measured {
                 boot_id: &identity.authority.boot_id,
@@ -565,7 +566,6 @@ impl InProcessHost {
             };
             identity.readiness.seal(measured.payload())?;
             let runs = crate::serve::wire_runs(
-                &generations,
                 &origin,
                 &service,
                 None,
@@ -901,9 +901,7 @@ impl InProcessHost {
         if remote.as_ref().is_some_and(|handle| !handle.is_finished()) {
             return Ok(());
         }
-        let host = self
-            .configured_listen_host
-            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        let host = crate::machine::grant::remote_listen_host(self.configured_listen_host);
         let listener = crate::machine::net::kept_listener(
             &self.state_dir.join("api-port"),
             host,
@@ -2225,15 +2223,11 @@ impl SealedVaultWorkerServer {
             home: Home::under(dir),
             pairing: Arc::new(crate::machine::pair::PairingStore::new()),
             vault_store: None,
+            remote_pair_listener: None,
         });
         let runs = Arc::new(Runs {
             service,
-            objects: objects.clone(),
-            local: Arc::new(crate::local_source::LocalSources::new(
-                objects,
-                publisher.clone(),
-                &generations,
-            )),
+            objects,
             publisher,
             own_hub: None,
             contexts: Default::default(),
@@ -2373,11 +2367,11 @@ mod tests {
             home: Home::under(dir),
             pairing: Arc::new(crate::machine::pair::PairingStore::new()),
             vault_store: None,
+            remote_pair_listener: None,
         });
         let runs = Arc::new(Runs {
             service,
-            objects: objects.clone(),
-            local: Arc::new(crate::local_source::LocalSources::new(objects, publisher.clone(), &generations)),
+            objects,
             publisher,
             own_hub: None,
             contexts: Default::default(),
@@ -2873,7 +2867,7 @@ mod tests {
         let lease = machine
             .lease_artifact(v1::ArtifactLeaseRequest {
                 artifact: Some(format!("artifact:{digest}")),
-                ttl_secs: Some(v1::ARTIFACT_LEASE_MAX_TTL_SECS * 10),
+                ttl_secs: Some(36_000),
                 ..Default::default()
             })
             .await

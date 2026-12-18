@@ -525,6 +525,13 @@ fn run_machine(
     } else {
         None
     };
+    let remote_pair_listener = (!rental && reach_addrs.is_empty()).then(|| {
+        Arc::new(crate::api::RemotePairListener {
+            configured_listen_host: grant.configured_listen_host,
+            worker_port: grant.worker_port,
+            handle: std::sync::Mutex::new(None),
+        })
+    });
     let crate::api::Leaf { authority, cert_pem, key_pem, cert_der, readiness, started_at_ms } = identity;
     let identity = crate::api::MachineIdentity {
         authority,
@@ -554,13 +561,13 @@ fn run_machine(
         home: grant.home.clone(),
         pairing,
         vault_store,
+        remote_pair_listener,
     };
     // The boot answer ends before the API takes its listener: one server answers at a time.
     booting.abort();
     let _ = runtime.block_on(booting);
     start_api(
         &engine,
-        &generations,
         identity,
         api,
         &machine,
@@ -580,7 +587,6 @@ fn run_machine(
 /// Wires the publisher, object store, runs table, call broker, warm sets and resumed runs
 /// shared by both standalone `cozy machine serve` and in-process local hosting.
 pub(crate) fn wire_runs(
-    generations: &std::path::Path,
     machine: &Arc<Machine>,
     service: &Arc<crate::service::Service>,
     own_hub: Option<crate::machine::grant::HubGrant>,
@@ -591,8 +597,7 @@ pub(crate) fn wire_runs(
     service.engine.hold_memos(&objects);
     let runs = Arc::new(crate::runs::Runs {
         service: service.clone(),
-        objects: objects.clone(),
-        local: Arc::new(crate::local_source::LocalSources::new(objects, publisher.clone(), generations)),
+        objects,
         publisher,
         own_hub: own_hub
             .map(|hub| crate::hub::Source::new(&hub.origin, hub.ca_der, None))
@@ -622,7 +627,6 @@ pub(crate) fn wire_runs(
 #[allow(clippy::too_many_arguments)]
 fn start_api(
     root: &std::path::Path,
-    generations: &std::path::Path,
     identity: crate::api::MachineIdentity,
     listener: std::net::TcpListener,
     machine: &Arc<Machine>,
@@ -632,7 +636,7 @@ fn start_api(
     reach_addresses: Vec<String>,
 ) -> io::Result<()> {
     use crate::api;
-    let runs = wire_runs(generations, machine, service, own_hub)?;
+    let runs = wire_runs(machine, service, own_hub)?;
     listener.set_nonblocking(true)?;
     #[derive(serde::Serialize)]
     struct Ready<'a> {

@@ -288,12 +288,10 @@ pub struct RemovedModel {
     pub retained_bytes: u64,
 }
 
-/// Hard cap on a remote artifact lease lifetime (1 hour).
-pub const ARTIFACT_LEASE_MAX_TTL_SECS: u64 = 3600;
-/// Default remote artifact lease lifetime when `ttl_secs` is omitted (15 minutes).
-pub const ARTIFACT_LEASE_DEFAULT_TTL_SECS: u64 = 900;
-
-/// `POST /v1/artifacts/lease`: create or extend a lease on a retained artifact (`REMOTE_ARTIFACTS_V1`).
+/// `POST /v1/artifacts/lease`: create or extend a pin/lease on a retained artifact (`REMOTE_ARTIFACTS_V1`).
+///
+/// Leases persist until explicitly released (`DELETE /v1/artifacts/lease/{id}`) or rental teardown;
+/// no TTL expiry timer deletes leased artifacts (`expires_at_ms` is `i64::MAX`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ArtifactLeaseRequest {
@@ -312,7 +310,7 @@ pub struct ArtifactLeaseRequest {
     /// 1-based list output index, or 0 for a single output.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub index: u32,
-    /// Requested lease TTL in seconds; capped to [`ARTIFACT_LEASE_MAX_TTL_SECS`].
+    /// Legacy optional TTL field (must be non-zero if supplied; leases do not expire by TTL).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttl_secs: Option<u64>,
 }
@@ -326,7 +324,7 @@ pub struct ArtifactLease {
     /// Raw content digest (`sha256:<hex>`).
     pub digest: String,
     pub length: u64,
-    /// Unix timestamp (ms) when this lease expires.
+    /// Non-expiring lease sentinel (`i64::MAX`; leases persist until explicit release or teardown).
     pub expires_at_ms: i64,
 }
 

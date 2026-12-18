@@ -32,7 +32,6 @@ mod private_journal;
 mod project_objects;
 mod launch_identity;
 mod line;
-mod local_source;
 mod machine;
 pub use machine::local_sidecars::provision_local as provision_local_sidecars;
 mod memo;

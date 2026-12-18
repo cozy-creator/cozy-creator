@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use api::error::{Error, Kind};
@@ -54,14 +54,8 @@ const MAX_RESULT_JSON_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum single log message length (16 KiB).
 #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
 const MAX_LOG_BYTES: usize = 16 * 1024;
-/// Epoch watchdog poll interval in milliseconds.
-const EPOCH_POLL_INTERVAL_MS: u64 = 10;
 /// Bounded wait for a cancelled child run to settle before purging its artifacts.
 const CHILD_PURGE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Default retention lease TTL for emitted outputs of completed workflows in zero-trace mode (1 hour).
-const WORKFLOW_OUTPUT_LEASE_TTL_MS: i64 = 3_600_000;
-/// Active grace added beyond `timeout_s` when pinning inputs/intermediates in zero-trace mode.
-const WORKFLOW_PIN_GRACE_MS: i64 = 300_000;
 /// Maximum live opaque media handles per workflow store.
 #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
 const MAX_MEDIA_HANDLES: usize = 64;
@@ -162,7 +156,6 @@ pub(crate) struct WorkflowLimits {
     pub(crate) max_tool_calls: u32,
     pub(crate) max_outputs: usize,
     pub(crate) max_retained_workflows: usize,
-    pub(crate) epoch_poll_interval: Duration,
 }
 
 impl Default for WorkflowLimits {
@@ -174,7 +167,6 @@ impl Default for WorkflowLimits {
             max_tool_calls: DEFAULT_MAX_TOOL_CALLS,
             max_outputs: DEFAULT_MAX_OUTPUTS,
             max_retained_workflows: MAX_RETAINED_WORKFLOWS,
-            epoch_poll_interval: Duration::from_millis(EPOCH_POLL_INTERVAL_MS),
         }
     }
 }
@@ -330,11 +322,10 @@ struct EngineRunsDispatcher {
     actor: VerifiedActor,
     workflow_id: String,
     lease_nonce: String,
-    active_lease_ttl_ms: i64,
     output_index: Mutex<WorkflowOutputIndex>,
     /// Active workflow-lifetime leases protecting inputs & intermediates until completion.
     pin_leases: Mutex<HashMap<String, String>>,
-    /// Emitted final output leases retained until workflow TTL or eviction.
+    /// Emitted final output leases retained until explicit release or eviction.
     out_leases: Mutex<HashMap<String, String>>,
 }
 
@@ -343,14 +334,12 @@ impl EngineRunsDispatcher {
         runs: Arc<Runs>,
         actor: VerifiedActor,
         workflow_id: String,
-        active_lease_ttl_ms: i64,
     ) -> Self {
         Self {
             runs,
             actor,
             workflow_id,
             lease_nonce: crate::uuid::simple()[..8].to_owned(),
-            active_lease_ttl_ms: active_lease_ttl_ms.max(WORKFLOW_PIN_GRACE_MS),
             output_index: Mutex::new(WorkflowOutputIndex::default()),
             pin_leases: Mutex::new(HashMap::new()),
             out_leases: Mutex::new(HashMap::new()),
@@ -367,7 +356,6 @@ impl EngineRunsDispatcher {
         kind: &str,
         hex: &str,
         length: u64,
-        ttl_ms: i64,
     ) {
         if !self.runs.service.engine.is_zero_trace() {
             return;
@@ -382,7 +370,6 @@ impl EngineRunsDispatcher {
         let actor_key = self.actor_lease_key();
         let lease_id = format!("wf-{kind}:{}:{}:{hex}", self.workflow_id, self.lease_nonce);
         let now = now_ms();
-        let _ = ttl_ms;
         // Owner decision (2026-12-16): No TTL lease expiry clocks; workflow pins are explicitly
         // released when the workflow settles so settled intermediates become evictable under disk pressure.
         let exp = i64::MAX;
@@ -416,23 +403,11 @@ impl EngineRunsDispatcher {
     }
 
     fn pin_active_object(&self, hex: &str, length: u64) {
-        self.pin_lease_in(
-            &self.pin_leases,
-            "pin",
-            hex,
-            length,
-            self.active_lease_ttl_ms,
-        );
+        self.pin_lease_in(&self.pin_leases, "pin", hex, length);
     }
 
     fn pin_final_object(&self, hex: &str, length: u64) {
-        self.pin_lease_in(
-            &self.out_leases,
-            "out",
-            hex,
-            length,
-            WORKFLOW_OUTPUT_LEASE_TTL_MS,
-        );
+        self.pin_lease_in(&self.out_leases, "out", hex, length);
     }
 
     fn release_lease_map(&self, leases: &Mutex<HashMap<String, String>>) {
@@ -984,6 +959,19 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
     }
 }
 
+#[derive(Default)]
+#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
+struct WatchdogSignal {
+    canceled: bool,
+    done: bool,
+}
+
+type WatchdogWake = Arc<(Mutex<WatchdogSignal>, Condvar)>;
+
+fn new_watchdog_wake() -> WatchdogWake {
+    Arc::new((Mutex::new(WatchdogSignal::default()), Condvar::new()))
+}
+
 /// Internal per-workflow RAM-only state and event ring buffer.
 struct WorkflowRecord {
     owner_actor: String,
@@ -993,6 +981,7 @@ struct WorkflowRecord {
     next_seq: u64,
     active_child_runs: Vec<String>,
     cancel_flag: Arc<AtomicBool>,
+    cancel_wake: WatchdogWake,
     timed_out: Arc<AtomicBool>,
     dispatcher: Arc<dyn WorkflowDispatcher>,
     tx: broadcast::Sender<WorkflowEvent>,
@@ -1124,21 +1113,8 @@ impl WorkflowManager {
     ) -> Result<WorkflowState, Error> {
         let id = resolve_workflow_id(&request.id)?;
         request.id = id.clone();
-        // Only apply a deadline when explicitly requested by the caller (design/liveness.md §4 b, cl-1376).
-        let active_lease_ttl_ms = request
-            .timeout_s
-            .map(|s| {
-                (s.max(1) as i64)
-                    .saturating_mul(1_000)
-                    .saturating_add(WORKFLOW_PIN_GRACE_MS)
-            })
-            .unwrap_or(i64::MAX / 4);
-        let dispatcher: Arc<dyn WorkflowDispatcher> = Arc::new(EngineRunsDispatcher::new(
-            runs,
-            actor,
-            id,
-            active_lease_ttl_ms,
-        ));
+        let dispatcher: Arc<dyn WorkflowDispatcher> =
+            Arc::new(EngineRunsDispatcher::new(runs, actor, id));
         self.launch_with_dispatcher(actor_id(actor), dispatcher, request, admission)
     }
 
@@ -1167,6 +1143,7 @@ impl WorkflowManager {
         let params = stringify_params(&request.params);
         let inputs = request.inputs;
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_wake = new_watchdog_wake();
         let timed_out = Arc::new(AtomicBool::new(false));
         let started_at_ms = now_ms();
 
@@ -1196,6 +1173,7 @@ impl WorkflowManager {
             next_seq: 0,
             active_child_runs: Vec::new(),
             cancel_flag: Arc::clone(&cancel_flag),
+            cancel_wake: Arc::clone(&cancel_wake),
             timed_out: Arc::clone(&timed_out),
             dispatcher: Arc::clone(&dispatcher),
             tx,
@@ -1245,6 +1223,7 @@ impl WorkflowManager {
                     params,
                     inputs,
                     Arc::clone(&cancel_flag),
+                    Arc::clone(&cancel_wake),
                     Arc::clone(&timed_out),
                     deadline,
                     Arc::clone(&record_bg),
@@ -1454,9 +1433,10 @@ impl WorkflowManager {
     /// Cancel workflow `id` and propagate cancellation to every active child run.
     pub(crate) fn cancel(&self, actor: VerifiedActor, id: &str) -> Result<WorkflowState, Error> {
         let rec = self.lookup(actor, id)?;
-        let (state, active_children, dispatcher) = {
+        let (state, active_children, dispatcher, cancel_wake) = {
             let mut guard = rec.lock().unwrap_or_else(|e| e.into_inner());
             guard.cancel_flag.store(true, Ordering::Release);
+            let cancel_wake = Arc::clone(&guard.cancel_wake);
             let active = guard.active_child_runs.clone();
             let dispatcher = Arc::clone(&guard.dispatcher);
             if !guard.state.status.is_terminal() {
@@ -1467,8 +1447,13 @@ impl WorkflowManager {
                 let final_state = guard.state.clone();
                 guard.push_event(WorkflowEventKind::Done { state: final_state });
             }
-            (guard.state.clone(), active, dispatcher)
+            (guard.state.clone(), active, dispatcher, cancel_wake)
         };
+        {
+            let mut sig = cancel_wake.0.lock().unwrap_or_else(|e| e.into_inner());
+            sig.canceled = true;
+            cancel_wake.1.notify_all();
+        }
         for child_id in active_children {
             dispatcher.cancel_child_run(&child_id);
         }
@@ -2608,7 +2593,7 @@ mod runtime {
     }
 
     struct WatchdogGuard {
-        done: Arc<AtomicBool>,
+        wake: WatchdogWake,
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -2616,45 +2601,67 @@ mod runtime {
         fn spawn(
             engine: Engine,
             cancel_flag: Arc<AtomicBool>,
+            wake: WatchdogWake,
             timed_out: Arc<AtomicBool>,
             deadline: Option<Instant>,
             record: Arc<Mutex<WorkflowRecord>>,
             dispatcher: Arc<dyn WorkflowDispatcher>,
-            poll_interval: Duration,
         ) -> Result<Self, WorkflowRunError> {
-            let done = Arc::new(AtomicBool::new(false));
-            let done_bg = Arc::clone(&done);
+            let wake_bg = Arc::clone(&wake);
             let vault_scope = crate::sealed_vault::current_scope();
             let handle = std::thread::Builder::new()
                 .name("cozy-wf-epoch".into())
-                .spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || {
-                    while !done_bg.load(Ordering::Relaxed) {
-                        let expired = deadline.is_some_and(|dl| Instant::now() >= dl);
-                        if expired {
-                            timed_out.store(true, Ordering::Release);
-                            let active = {
-                                let guard = record.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.active_child_runs.clone()
-                            };
-                            for child_id in active {
-                                dispatcher.cancel_child_run(&child_id);
+                .spawn(move || {
+                    crate::sealed_vault::within_optional_scope(vault_scope, || {
+                        let mut sig = wake_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if sig.done {
+                                break;
                             }
-                            engine.increment_epoch();
-                            break;
+                            if sig.canceled || cancel_flag.load(Ordering::Acquire) {
+                                drop(sig);
+                                engine.increment_epoch();
+                                break;
+                            }
+                            match deadline {
+                                Some(dl) => {
+                                    let now = Instant::now();
+                                    if now >= dl {
+                                        drop(sig);
+                                        timed_out.store(true, Ordering::Release);
+                                        let active = {
+                                            let guard =
+                                                record.lock().unwrap_or_else(|e| e.into_inner());
+                                            guard.active_child_runs.clone()
+                                        };
+                                        for child_id in active {
+                                            dispatcher.cancel_child_run(&child_id);
+                                        }
+                                        engine.increment_epoch();
+                                        break;
+                                    }
+                                    let (next, _) = wake_bg
+                                        .1
+                                        .wait_timeout(sig, dl.saturating_duration_since(now))
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    sig = next;
+                                }
+                                None => {
+                                    sig = wake_bg
+                                        .1
+                                        .wait(sig)
+                                        .unwrap_or_else(|e| e.into_inner());
+                                }
+                            }
                         }
-                        if cancel_flag.load(Ordering::Acquire) {
-                            engine.increment_epoch();
-                            break;
-                        }
-                        std::thread::sleep(poll_interval);
-                    }
-                }))
+                    })
+                })
                 .map_err(|e| WorkflowRunError::Failed {
                     code: "wasm_io_error",
                     message: format!("failed to spawn epoch watchdog: {e}"),
                 })?;
             Ok(Self {
-                done,
+                wake,
                 handle: Some(handle),
             })
         }
@@ -2662,7 +2669,11 @@ mod runtime {
 
     impl Drop for WatchdogGuard {
         fn drop(&mut self) {
-            self.done.store(true, Ordering::Relaxed);
+            {
+                let mut sig = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+                sig.done = true;
+                self.wake.1.notify_all();
+            }
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
             }
@@ -2714,6 +2725,7 @@ mod runtime {
             params: BTreeMap<String, String>,
             inputs: BTreeMap<String, String>,
             cancel_flag: Arc<AtomicBool>,
+            cancel_wake: WatchdogWake,
             timed_out: Arc<AtomicBool>,
             deadline: Option<Instant>,
             record: Arc<Mutex<WorkflowRecord>>,
@@ -2771,11 +2783,11 @@ mod runtime {
             let _watchdog = WatchdogGuard::spawn(
                 self.engine.clone(),
                 Arc::clone(&cancel_flag),
+                cancel_wake,
                 Arc::clone(&timed_out),
                 deadline,
                 record,
                 dispatcher,
-                self.limits.epoch_poll_interval,
             )?;
 
             let instance = self.instance_pre.instantiate(&mut store).map_err(|e| {
@@ -2901,6 +2913,7 @@ mod runtime {
             _params: BTreeMap<String, String>,
             _inputs: BTreeMap<String, String>,
             _cancel_flag: Arc<AtomicBool>,
+            _cancel_wake: WatchdogWake,
             _timed_out: Arc<AtomicBool>,
             _deadline: Option<Instant>,
             _record: Arc<Mutex<WorkflowRecord>>,
@@ -3632,15 +3645,11 @@ mod tests {
             home: platform::paths::Home::under(dir),
             pairing: Arc::new(crate::machine::pair::PairingStore::new()),
             vault_store: None,
+            remote_pair_listener: None,
         });
         let runs = Arc::new(Runs {
             service,
-            objects: objects.clone(),
-            local: Arc::new(crate::local_source::LocalSources::new(
-                objects,
-                publisher.clone(),
-                &generations,
-            )),
+            objects,
             publisher,
             own_hub: None,
             contexts: Default::default(),
@@ -3846,7 +3855,7 @@ mod tests {
             .unwrap();
 
         let dispatcher =
-            EngineRunsDispatcher::new(Arc::clone(&runs), actor_a, "wf-a".into(), 600_000);
+            EngineRunsDispatcher::new(Arc::clone(&runs), actor_a, "wf-a".into());
         let child_runs = vec![
             "wf-a-step-1-aaaa1111".to_owned(),
             "wf-a-step-2-bbbb2222".to_owned(),
@@ -3900,7 +3909,7 @@ mod tests {
 
         // 2. Fail closed on cross-workflow `run:...` (even owned by same actor or even by owner!).
         let owner_dispatcher =
-            EngineRunsDispatcher::new(Arc::clone(&runs), owner_actor(), "wf-a".into(), 600_000);
+            EngineRunsDispatcher::new(Arc::clone(&runs), owner_actor(), "wf-a".into());
         let mut cross_wf = serde_json::json!({
             "image": "run:wf-other-step-1-cccc3333/outputs/image"
         });
@@ -3986,7 +3995,7 @@ mod tests {
             .unwrap();
 
         let dispatcher =
-            EngineRunsDispatcher::new(Arc::clone(&runs), actor_a, "wf-norm".into(), 600_000);
+            EngineRunsDispatcher::new(Arc::clone(&runs), actor_a, "wf-norm".into());
         dispatcher.record_child_outputs(
             "wf-norm-step-1-12345678",
             &serde_json::json!({
@@ -4091,7 +4100,6 @@ mod tests {
             Arc::clone(&runs),
             actor_a,
             "wf-download-test".into(),
-            600_000,
         ));
         let wf_id = "wf-download-test";
         let state = WorkflowState {
@@ -4123,6 +4131,7 @@ mod tests {
             next_seq: 0,
             active_child_runs: Vec::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancel_wake: new_watchdog_wake(),
             timed_out: Arc::new(AtomicBool::new(false)),
             dispatcher,
             tx,
@@ -4375,7 +4384,7 @@ mod tests {
 
         let wf_id = "wf-zt-test";
         let dispatcher =
-            EngineRunsDispatcher::new(Arc::clone(&runs), actor_a, wf_id.into(), 600_000);
+            EngineRunsDispatcher::new(Arc::clone(&runs), actor_a, wf_id.into());
 
         // Pin active workflow lease for uploaded `artifact:sha256:...` BEFORE step 1 finishes.
         let mut req_inputs = BTreeMap::new();
@@ -4462,12 +4471,12 @@ mod tests {
             next_seq: 0,
             active_child_runs: Vec::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancel_wake: new_watchdog_wake(),
             timed_out: Arc::new(AtomicBool::new(false)),
             dispatcher: Arc::new(EngineRunsDispatcher::new(
                 Arc::clone(&runs),
                 actor_a,
                 wf_id.into(),
-                600_000,
             )),
             tx,
         };
@@ -4560,7 +4569,7 @@ mod tests {
         );
 
         let dispatcher =
-            EngineRunsDispatcher::new(Arc::clone(&runs), actor_a, "wf-persist".into(), 600_000);
+            EngineRunsDispatcher::new(Arc::clone(&runs), actor_a, "wf-persist".into());
 
         let mut req_inputs = BTreeMap::new();
         req_inputs.insert("hero".into(), format!("artifact:{shared_digest}"));

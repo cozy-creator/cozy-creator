@@ -112,8 +112,6 @@ pub enum Command {
     Invoke(Box<Invoke>),
     /// Warming: the loaded construction's models at `level`, nothing run.
     Map(Map),
-    /// Fork this import-only executor into a new one on its own seam (`fork/1`).
-    Fork(Fork),
     /// A client watches a call's previews (`author.preview`); consumed out of band, without a
     /// reply. Sent only to an executor whose hello says `previews`.
     Preview(Preview),
@@ -133,7 +131,7 @@ pub enum Command {
 
 impl Command {
     /// Every `cmd` Engine sends.
-    pub const NAMES: [&'static str; 12] = [
+    pub const NAMES: [&'static str; 11] = [
         "hello",
         "start",
         "load",
@@ -141,7 +139,6 @@ impl Command {
         "cancel",
         "invoke",
         "map",
-        "fork",
         "preview",
         "release",
         "prewarm",
@@ -164,7 +161,6 @@ impl Command {
             "cancel" => Command::Cancel(one(fields)?),
             "invoke" => Command::Invoke(Box::new(one(fields)?)),
             "map" => Command::Map(one(fields)?),
-            "fork" => Command::Fork(one(fields)?),
             "preview" => Command::Preview(one(fields)?),
             "release" => Command::Release(one(fields)?),
             "prewarm" => Command::Prewarm(Box::new(one(fields)?)),
@@ -183,7 +179,6 @@ impl Command {
             Self::Cancel(_) => "cancel",
             Self::Invoke(_) => "invoke",
             Self::Map(_) => "map",
-            Self::Fork(_) => "fork",
             Self::Preview(_) => "preview",
             Self::Release(_) => "release",
             Self::Prewarm(_) => "prewarm",
@@ -202,9 +197,6 @@ pub struct Start {
     pub application: String,
     #[serde(default)]
     pub package_interface: PathBuf,
-    /// Import torch, the Runtime and the package and stop: no device is touched.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub import_only: bool,
     /// What its attempts may call: the Runtime installs their callers before it imports the
     /// package and brokers each attempt's calls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -251,7 +243,6 @@ impl Default for Start {
             devices: String::new(),
             application: String::new(),
             package_interface: PathBuf::new(),
-            import_only: false,
             call_interfaces: Vec::new(),
             constructions: Vec::new(),
             memo: None,
@@ -492,15 +483,6 @@ pub struct ResidentModel {
     /// still advertising its Host-RAM residency tier.
     #[serde(skip_serializing_if = "is_false")]
     pub needs_load: bool,
-}
-
-/// Where the forked executor runs: its seam's socket, its root directory and its environment.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Fork {
-    pub socket: PathBuf,
-    pub root: PathBuf,
-    /// The child's whole environment, as the machine seals a spawned executor's.
-    pub environment: BTreeMap<String, String>,
 }
 
 /// Open an additional concurrent `executor-api` lane stream on a node-wide `cozy-runtime` daemon

@@ -4971,7 +4971,6 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
                 devices: self.wire_devices.clone(),
                 application: "cozy-llm".into(),
                 package_interface: PathBuf::new(),
-                import_only: false,
                 call_interfaces: vec![],
                 constructions: vec![],
                 memo: None,

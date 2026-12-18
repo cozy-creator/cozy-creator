@@ -23,7 +23,11 @@ use std::{
     future::Future,
     io::{self, Cursor, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, RwLock, Weak,
+    },
+    time::Duration,
 };
 
 use api::machine::{VaultScopeResponse, VaultScopeStatus};
@@ -54,6 +58,9 @@ const SUB_PARTIALS: &str = "partials";
 
 const KEYBAG_FILE: &str = "keybag.json";
 const JOURNAL_FILE: &str = "journal.czvb1";
+/// Coalescing window for routine non-terminal sealed journal writes (progress/logs/products)
+/// before the background flusher seals and fsyncs `journal.czvb1`.
+const JOURNAL_COALESCE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Global registry of the active standalone engine's sealed vault manager so `supervise::leave`
 /// flushes and zeroizes RAM keys without wiping persistent ciphertext on normal restart.
@@ -172,6 +179,7 @@ pub(crate) enum UnlockError {
 pub(crate) enum LockError {
     InvalidScope(&'static str),
     NotFound,
+    Forbidden,
     Busy,
     Io(io::Error),
 }
@@ -213,6 +221,58 @@ fn create_private_file(path: &Path) -> io::Result<File> {
     platform::durable::Mode::mode(OpenOptions::new().write(true).create_new(true), 0o600).open(path)
 }
 
+struct FlushWakeState {
+    dirty: bool,
+    shutdown: bool,
+}
+
+struct FlushWake {
+    pending: AtomicBool,
+    state: Mutex<FlushWakeState>,
+    cvar: Condvar,
+}
+
+impl FlushWake {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pending: AtomicBool::new(false),
+            state: Mutex::new(FlushWakeState {
+                dirty: false,
+                shutdown: false,
+            }),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn notify_dirty(&self) {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.dirty = true;
+            self.cvar.notify_one();
+        }
+    }
+
+    fn shutdown(&self) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.shutdown = true;
+        self.cvar.notify_all();
+    }
+}
+
+struct JournalState {
+    journal: Journal,
+    dirty: bool,
+    closed: bool,
+    flush_gen: u64,
+    flushed_gen: u64,
+}
+
 /// Active unlocked state of a single vault scope.
 ///
 /// Dropping `UnlockedScope` immediately drops the in-memory SQLite `Journal` AND zeroizes `key`
@@ -224,11 +284,20 @@ pub(crate) struct UnlockedScope {
     pub results_dir: PathBuf,
     pub partials_dir: PathBuf,
     key: BlobKey,
-    pub journal: Mutex<Journal>,
+    closing: AtomicBool,
+    /// Serializes disk writes of `journal.czvb1` without holding `journal` across encryption/fsync.
+    flush_lock: Mutex<()>,
+    journal: Mutex<JournalState>,
+    flush_wake: Option<Arc<FlushWake>>,
 }
 
 impl UnlockedScope {
-    fn open_or_create(dir: PathBuf, scope_id: String, key: BlobKey) -> io::Result<Arc<Self>> {
+    fn open_or_create(
+        dir: PathBuf,
+        scope_id: String,
+        key: BlobKey,
+        flush_wake: Option<Arc<FlushWake>>,
+    ) -> io::Result<Arc<Self>> {
         let sealed_dir = dir.join("sealed");
         let results_dir = dir.join("results");
         let partials_dir = dir.join("partials");
@@ -236,7 +305,8 @@ impl UnlockedScope {
             create_private_dir(sub)?;
         }
         let journal_path = dir.join(JOURNAL_FILE);
-        let mut journal = if journal_path.is_file() {
+        let existed = journal_path.is_file();
+        let mut journal = if existed {
             let jkey = derive_subkey(key.as_bytes(), &scope_id, SUB_JOURNAL)?;
             let file = File::open(&journal_path)?;
             let mut plaintext = Zeroizing::new(Vec::new());
@@ -265,13 +335,83 @@ impl UnlockedScope {
             results_dir,
             partials_dir,
             key,
-            journal: Mutex::new(journal),
+            closing: AtomicBool::new(false),
+            flush_lock: Mutex::new(()),
+            journal: Mutex::new(JournalState {
+                journal,
+                dirty: !existed,
+                closed: false,
+                flush_gen: u64::from(!existed),
+                flushed_gen: 0,
+            }),
+            flush_wake,
         });
-        if !journal_path.is_file() {
-            let mut j = scope.journal.lock().unwrap();
-            scope.flush_journal(&mut j)?;
+        if !existed {
+            scope.flush_at_least(1)?;
         }
         Ok(scope)
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
+    fn ensure_open(&self) -> io::Result<()> {
+        if self.is_closing() {
+            return Err(locked_io_error(&self.scope_id));
+        }
+        Ok(())
+    }
+
+    /// Read-only journal query on this unlocked scope; fails closed with `VaultLockedError` once
+    /// locking has begun.
+    pub(crate) fn read_journal<T>(&self, f: impl FnOnce(&Journal) -> io::Result<T>) -> io::Result<T> {
+        let state = self.journal.lock().unwrap();
+        if state.closed {
+            return Err(locked_io_error(&self.scope_id));
+        }
+        f(&state.journal)
+    }
+
+    /// Mutates the in-memory SQLite journal and marks it dirty, returning `(result, flush_gen)`
+    /// without performing disk I/O while holding the journal lock.
+    pub(crate) fn with_journal_unflushed<T>(
+        &self,
+        f: impl FnOnce(&mut Journal) -> io::Result<T>,
+    ) -> io::Result<(T, u64)> {
+        let mut state = self.journal.lock().unwrap();
+        if state.closed {
+            return Err(locked_io_error(&self.scope_id));
+        }
+        let out = f(&mut state.journal)?;
+        state.dirty = true;
+        state.flush_gen = state.flush_gen.saturating_add(1);
+        Ok((out, state.flush_gen))
+    }
+
+    /// Coalesced journal mutation for routine non-terminal progress/log/product writes: updates
+    /// SQLite in RAM immediately and wakes the background flusher so hot paths never stall on
+    /// full-DB serialization, encryption, and `sync_all`.
+    pub(crate) fn with_journal_coalesced<T>(
+        &self,
+        f: impl FnOnce(&mut Journal) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let (out, _) = self.with_journal_unflushed(f)?;
+        if let Some(wake) = &self.flush_wake {
+            wake.notify_dirty();
+        }
+        Ok(out)
+    }
+
+    /// Durable journal mutation: updates SQLite in RAM, releases the journal lock, then seals and
+    /// fsyncs `journal.czvb1` (group-committing concurrent mutations under `flush_lock`).
+    pub(crate) fn with_journal_durable<T>(
+        &self,
+        f: impl FnOnce(&mut Journal) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let (out, target_gen) = self.with_journal_unflushed(f)?;
+        self.flush_at_least(target_gen)?;
+        Ok(out)
     }
 
     pub(crate) fn subkey(&self, subscope: &str) -> io::Result<BlobKey> {
@@ -305,10 +445,9 @@ impl UnlockedScope {
         let _ = fs::remove_file(self.object_path(sha256));
     }
 
-    /// Atomically serializes the in-memory SQLite database via `rusqlite::serialize` and seals it
-    /// to `<scope_dir>/journal.czvb1` (`0o600`) with `sync_all()` + atomic rename.
-    pub(crate) fn flush_journal(&self, journal: &mut Journal) -> io::Result<()> {
-        let serialized = journal.serialize_db()?;
+    /// Atomically seals `serialized` SQLite bytes to `<scope_dir>/journal.czvb1` (`0o600`) with
+    /// `sync_all()` + atomic rename. Caller must hold `self.flush_lock`.
+    fn write_serialized_journal(&self, serialized: Zeroizing<Vec<u8>>) -> io::Result<()> {
         let jkey = self.subkey(SUB_JOURNAL)?;
         let tmp = self
             .dir
@@ -342,11 +481,132 @@ impl UnlockedScope {
         Ok(())
     }
 
+    /// Ensures every journal mutation up to `target_gen` is sealed and fsynced to `journal.czvb1`.
+    /// Snapshots SQLite briefly under `self.journal`, then performs AEAD encryption, `sync_all`,
+    /// and atomic rename under `self.flush_lock` without blocking concurrent readers/writers.
+    pub(crate) fn flush_at_least(&self, target_gen: u64) -> io::Result<()> {
+        let _flush = self.flush_lock.lock().unwrap();
+        let (serialized, snapshot_gen) = {
+            let mut state = self.journal.lock().unwrap();
+            if target_gen > 0 && state.flushed_gen >= target_gen {
+                return Ok(());
+            }
+            if target_gen == 0 && !state.dirty {
+                return Ok(());
+            }
+            if state.closed {
+                return Err(locked_io_error(&self.scope_id));
+            }
+            let data = state.journal.serialize_db()?;
+            (Zeroizing::new(data.to_vec()), state.flush_gen)
+        };
+        self.write_serialized_journal(serialized)?;
+        let mut state = self.journal.lock().unwrap();
+        if snapshot_gen > state.flushed_gen {
+            state.flushed_gen = snapshot_gen;
+        }
+        if state.flushed_gen >= state.flush_gen {
+            state.dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Flushes `journal.czvb1` if any coalesced writes are pending; no-op when clean or closing.
+    pub(crate) fn flush_if_dirty(&self) -> io::Result<()> {
+        let _flush = self.flush_lock.lock().unwrap();
+        let (serialized, snapshot_gen) = {
+            let mut state = self.journal.lock().unwrap();
+            if state.closed || !state.dirty {
+                return Ok(());
+            }
+            let data = state.journal.serialize_db()?;
+            (Zeroizing::new(data.to_vec()), state.flush_gen)
+        };
+        self.write_serialized_journal(serialized)?;
+        let mut state = self.journal.lock().unwrap();
+        if snapshot_gen > state.flushed_gen {
+            state.flushed_gen = snapshot_gen;
+        }
+        if state.flushed_gen >= state.flush_gen {
+            state.dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Coordinates scope shutdown/locking with in-flight writers: waits for any active disk flush
+    /// under `flush_lock`, optionally rejects if non-terminal runs exist, marks the scope closed
+    /// so in-flight holders fail with `VaultLockedError`, and flushes any dirty journal state.
+    fn close_and_flush(&self, check_nonterminal: bool) -> Result<(), LockError> {
+        let _flush = self
+            .flush_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let serialized = {
+            let mut state = self
+                .journal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.closed {
+                return Ok(());
+            }
+            if check_nonterminal
+                && state
+                    .journal
+                    .has_nonterminal_runs()
+                    .map_err(LockError::Io)?
+            {
+                return Err(LockError::Busy);
+            }
+            self.closing.store(true, Ordering::Release);
+            state.closed = true;
+            let need_flush = state.dirty || !self.dir.join(JOURNAL_FILE).is_file();
+            if need_flush {
+                let data = state.journal.serialize_db().map_err(LockError::Io)?;
+                Some((Zeroizing::new(data.to_vec()), state.flush_gen))
+            } else {
+                None
+            }
+        };
+        if let Some((bytes, snapshot_gen)) = serialized {
+            if let Err(err) = self.write_serialized_journal(bytes) {
+                if check_nonterminal {
+                    let mut state = self
+                        .journal
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.closed = false;
+                    self.closing.store(false, Ordering::Release);
+                }
+                return Err(LockError::Io(err));
+            }
+            let mut state = self
+                .journal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if snapshot_gen > state.flushed_gen {
+                state.flushed_gen = snapshot_gen;
+            }
+            state.dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Marks the scope closed immediately without flushing (used by `wipe_all` teardown).
+    fn mark_closed_for_wipe(&self) {
+        self.closing.store(true, Ordering::Release);
+        let mut state = self
+            .journal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.closed = true;
+    }
+
     /// Starts a streaming single-pass `CZVB1` write into `sealed/.tmp-*` (`0o600`).
     pub(crate) fn begin_object_seal(
         self: &Arc<Self>,
         sha256: &str,
     ) -> io::Result<PendingScopeObject> {
+        self.ensure_open()?;
         let key = self.subkey(SUB_OBJECTS)?;
         let tmp_path = self
             .sealed_dir
@@ -378,6 +638,7 @@ impl UnlockedScope {
         sha256: &str,
         expected_len: u64,
     ) -> io::Result<PendingScopeClientSealed> {
+        self.ensure_open()?;
         let tmp_path = self
             .sealed_dir
             .join(format!(".tmp-cs-{}", &crate::uuid::simple()[..16]));
@@ -627,6 +888,10 @@ impl PendingScopeObject {
                 ));
             }
         }
+        if self.scope.is_closing() {
+            let _ = fs::remove_file(&self.tmp_path);
+            return Err(locked_io_error(&self.scope.scope_id));
+        }
         let dest = self.scope.object_path(&actual.sha256);
         if dest.is_file() {
             let _ = fs::remove_file(&self.tmp_path);
@@ -719,6 +984,10 @@ impl PendingScopeClientSealed {
                 "client-sealed object digest mismatch",
             ));
         }
+        if self.scope.is_closing() {
+            let _ = fs::remove_file(&self.tmp_path);
+            return Err(locked_io_error(&self.scope.scope_id));
+        }
         let dest = self.scope.object_path(&self.sha256);
         if dest.is_file() {
             let _ = fs::remove_file(&self.tmp_path);
@@ -763,6 +1032,7 @@ pub(crate) struct ScopeEncryptedPartial {
 
 impl ScopeEncryptedPartial {
     pub(crate) fn new(scope: Arc<UnlockedScope>, object: ObjectRef) -> io::Result<Self> {
+        scope.ensure_open()?;
         let dir = scope
             .partials_dir
             .join(format!(".partial-{}", &crate::uuid::simple()[..16]));
@@ -788,6 +1058,7 @@ impl ScopeEncryptedPartial {
     }
 
     pub(crate) fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<u64> {
+        self.scope.ensure_open()?;
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "range overflow"))?;
@@ -846,6 +1117,7 @@ impl ScopeEncryptedPartial {
     }
 
     pub(crate) fn settle(&self) -> io::Result<ObjectRef> {
+        self.scope.ensure_open()?;
         let key = self.scope.subkey(SUB_PARTIALS)?;
         let mut pending = self.scope.begin_object_seal(&self.object.sha256)?;
 
@@ -947,6 +1219,7 @@ pub(crate) struct SealedVaultManager {
     /// Maps stored public `request_id` -> `(run_actor_id, scope_id)` for currently unlocked
     /// scopes, populated at run acceptance and on `unlock_scope`, and pruned on lock/purge.
     run_scopes: RwLock<HashMap<String, Vec<(String, String)>>>,
+    flush_wake: Arc<FlushWake>,
     register_global: bool,
 }
 
@@ -1016,20 +1289,90 @@ impl SealedVaultManager {
             }
         }
 
+        let flush_wake = FlushWake::new();
         let manager = Arc::new(Self {
             vault_root,
             scratch_root,
             store,
             scopes: RwLock::new(loaded_scopes),
             run_scopes: RwLock::new(HashMap::new()),
+            flush_wake: Arc::clone(&flush_wake),
             register_global,
         });
+        let weak_mgr: Weak<Self> = Arc::downgrade(&manager);
+        let _ = std::thread::Builder::new()
+            .name("vault-journal-flush".into())
+            .spawn(move || loop {
+                let shutdown = {
+                    let mut st = flush_wake
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    while !st.dirty && !st.shutdown {
+                        st = flush_wake
+                            .cvar
+                            .wait(st)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    if st.shutdown {
+                        break;
+                    }
+                    let (next, _) = flush_wake
+                        .cvar
+                        .wait_timeout_while(st, JOURNAL_COALESCE_INTERVAL, |s| !s.shutdown)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st = next;
+                    st.dirty = false;
+                    flush_wake.pending.store(false, Ordering::Release);
+                    st.shutdown
+                };
+                if shutdown {
+                    break;
+                }
+                let Some(mgr) = weak_mgr.upgrade() else {
+                    break;
+                };
+                mgr.flush_dirty_scopes();
+            });
         if register_global {
             *ACTIVE_VAULT
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&manager));
         }
         Ok(manager)
+    }
+
+    fn flush_dirty_scopes(&self) {
+        let unlocked: Vec<Arc<UnlockedScope>> = {
+            let entries: Vec<Arc<ScopeEntry>> = self
+                .scopes
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect();
+            entries
+                .into_iter()
+                .filter_map(|entry| {
+                    entry
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .unlocked
+                        .clone()
+                })
+                .collect()
+        };
+        for scope in unlocked {
+            if let Err(err) = scope.flush_if_dirty() {
+                if downcast_locked(&err).is_none() {
+                    tracing::warn!(
+                        scope = %scope.scope_id,
+                        "background sealed journal flush failed: {err}"
+                    );
+                }
+            }
+        }
     }
 
     pub(crate) fn vault_root(&self) -> &Path {
@@ -1272,83 +1615,96 @@ impl SealedVaultManager {
         if let Err(msg) = validate_scope_id(scope_id) {
             return Err(UnlockError::InvalidScope(msg));
         }
-        let existing = {
+        let entry = {
             let scopes = self.scopes.read().unwrap();
             scopes.get(scope_id).cloned()
         };
-        if let Some(entry) = existing {
-            let mut state = entry.state.lock().unwrap();
-            if !state.keybag.verify_key(&key_bytes) {
-                return Err(UnlockError::InvalidKey);
+        let entry = match entry {
+            Some(entry) => entry,
+            None => {
+                // Serialize first-time scope creation under `scopes.write()` so concurrent
+                // first unlocks cannot double-create separate journals and drop rows.
+                let mut scopes = self.scopes.write().unwrap();
+                if let Some(existing) = scopes.get(scope_id).cloned() {
+                    existing
+                } else {
+                    let dir = self.vault_root.join(scope_dir_hash(scope_id));
+                    create_private_dir(&dir).map_err(UnlockError::Io)?;
+                    let bag_path = dir.join(KEYBAG_FILE);
+                    let keybag = if bag_path.is_file() {
+                        WorkerKeybag::load(&bag_path)
+                            .map_err(|e| UnlockError::Io(vault_io_error(e)))?
+                    } else {
+                        let bag = WorkerKeybag::new(scope_id, &key_bytes);
+                        bag.save(&bag_path)
+                            .map_err(|e| UnlockError::Io(vault_io_error(e)))?;
+                        bag
+                    };
+                    let entry = Arc::new(ScopeEntry {
+                        dir,
+                        state: Mutex::new(ScopeEntryState {
+                            keybag,
+                            unlocked: None,
+                            authorized_actors: HashSet::new(),
+                        }),
+                    });
+                    scopes.insert(scope_id.to_owned(), Arc::clone(&entry));
+                    entry
+                }
             }
-            if state.unlocked.is_none() {
-                let unlocked = UnlockedScope::open_or_create(
-                    entry.dir.clone(),
-                    scope_id.to_owned(),
-                    BlobKey::from_bytes(key_bytes),
-                )
-                .map_err(UnlockError::Io)?;
-                let existing_runs = {
-                    let journal = unlocked.journal.lock().unwrap();
-                    journal.public_run_ids().map_err(UnlockError::Io)?
-                };
-                self.register_runs(scope_id, existing_runs);
-                state.unlocked = Some(unlocked);
-            }
-            if !actor_id.is_empty() {
-                state.authorized_actors.insert(actor_id.to_owned());
-            }
-            return Ok(VaultScopeResponse {
-                scope: scope_id.to_owned(),
-                locked: false,
-            });
-        }
-
-        // First-time creation of a new scope (`project:<opaque_id>` or `scratch:<opaque_id>`).
-        let dir = self.vault_root.join(scope_dir_hash(scope_id));
-        create_private_dir(&dir).map_err(UnlockError::Io)?;
-        let keybag = WorkerKeybag::new(scope_id, &key_bytes);
-        keybag
-            .save(&dir.join(KEYBAG_FILE))
-            .map_err(|e| UnlockError::Io(vault_io_error(e)))?;
-        let unlocked = UnlockedScope::open_or_create(
-            dir.clone(),
-            scope_id.to_owned(),
-            BlobKey::from_bytes(key_bytes),
-        )
-        .map_err(UnlockError::Io)?;
-        let existing_runs = {
-            let journal = unlocked.journal.lock().unwrap();
-            journal.public_run_ids().map_err(UnlockError::Io)?
         };
-        self.register_runs(scope_id, existing_runs);
-        let mut authorized_actors = HashSet::new();
-        if !actor_id.is_empty() {
-            authorized_actors.insert(actor_id.to_owned());
+
+        let mut state = entry.state.lock().unwrap();
+        if !state.keybag.verify_key(&key_bytes) {
+            return Err(UnlockError::InvalidKey);
         }
-        let entry = Arc::new(ScopeEntry {
-            dir,
-            state: Mutex::new(ScopeEntryState {
-                keybag,
-                unlocked: Some(unlocked),
-                authorized_actors,
-            }),
-        });
-        self.scopes
-            .write()
-            .unwrap()
-            .insert(scope_id.to_owned(), entry);
+        if state.unlocked.is_none() {
+            let unlocked = UnlockedScope::open_or_create(
+                entry.dir.clone(),
+                scope_id.to_owned(),
+                BlobKey::from_bytes(key_bytes),
+                Some(Arc::clone(&self.flush_wake)),
+            )
+            .map_err(UnlockError::Io)?;
+            let existing_runs = unlocked
+                .read_journal(|j| j.public_run_ids())
+                .map_err(UnlockError::Io)?;
+            self.register_runs(scope_id, existing_runs);
+            state.unlocked = Some(unlocked);
+        }
+        if !actor_id.is_empty() {
+            state.authorized_actors.insert(actor_id.to_owned());
+        }
         Ok(VaultScopeResponse {
             scope: scope_id.to_owned(),
             locked: false,
         })
     }
 
-    /// Locks `scope_id`: refuses with `LockError::Busy` if any run in that scope is still
-    /// non-terminal; otherwise flushes `journal.czvb1`, drops the in-memory SQLite `Connection`,
-    /// clears `authorized_actors`, and zeroizes `K_scope` from worker RAM while preserving
-    /// ciphertext + `keybag.json` on disk.
+    /// Locks `scope_id` for `actor_id` (requiring `actor_id` to have proven `K_scope` while the
+    /// scope is unlocked): refuses with `LockError::Forbidden` if unauthorized or `LockError::Busy`
+    /// if any run in that scope is still non-terminal; otherwise marks the scope closing so
+    /// in-flight holders fail closed, flushes `journal.czvb1`, drops the in-memory SQLite
+    /// `Connection`, clears `authorized_actors`, and zeroizes `K_scope` from worker RAM.
+    pub(crate) fn lock_scope_for_actor(
+        &self,
+        scope_id: &str,
+        actor_id: &str,
+    ) -> Result<VaultScopeResponse, LockError> {
+        self.lock_scope_inner(scope_id, Some(actor_id))
+    }
+
+    /// Locks `scope_id` without checking actor authorization (internal/test helper).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn lock_scope(&self, scope_id: &str) -> Result<VaultScopeResponse, LockError> {
+        self.lock_scope_inner(scope_id, None)
+    }
+
+    fn lock_scope_inner(
+        &self,
+        scope_id: &str,
+        require_actor: Option<&str>,
+    ) -> Result<VaultScopeResponse, LockError> {
         if let Err(msg) = validate_scope_id(scope_id) {
             return Err(LockError::InvalidScope(msg));
         }
@@ -1361,12 +1717,12 @@ impl SealedVaultManager {
         };
         let mut state = entry.state.lock().unwrap();
         if let Some(unlocked) = state.unlocked.as_ref() {
-            let mut journal = unlocked.journal.lock().unwrap();
-            if journal.has_nonterminal_runs().map_err(LockError::Io)? {
-                return Err(LockError::Busy);
+            if let Some(actor_id) = require_actor {
+                if actor_id.is_empty() || !state.authorized_actors.contains(actor_id) {
+                    return Err(LockError::Forbidden);
+                }
             }
-            unlocked.flush_journal(&mut journal).map_err(LockError::Io)?;
-            drop(journal);
+            unlocked.close_and_flush(true)?;
             state.unlocked = None;
             state.authorized_actors.clear();
             self.unregister_scope_runs(scope_id);
@@ -1381,6 +1737,7 @@ impl SealedVaultManager {
     /// key and SQLite connection while PRESERVING encrypted ciphertext + `keybag.json` on disk
     /// for restart recovery.
     pub(crate) fn flush_and_lock_all(&self) {
+        self.flush_wake.shutdown();
         let entries: Vec<Arc<ScopeEntry>> = {
             self.scopes
                 .read()
@@ -1396,13 +1753,11 @@ impl SealedVaultManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(unlocked) = state.unlocked.take() {
                 state.authorized_actors.clear();
-                if let Ok(mut journal) = unlocked.journal.lock() {
-                    if let Err(err) = unlocked.flush_journal(&mut journal) {
-                        tracing::warn!(
-                            scope = %unlocked.scope_id,
-                            "failed flushing sealed journal on shutdown: {err}"
-                        );
-                    }
+                if let Err(err) = unlocked.close_and_flush(false) {
+                    tracing::warn!(
+                        scope = %unlocked.scope_id,
+                        "failed flushing sealed journal on shutdown: {err:?}"
+                    );
                 }
             }
         }
@@ -1427,6 +1782,7 @@ impl SealedVaultManager {
     /// True rental teardown: immediately drops and zeroizes every key in RAM, THEN deletes
     /// `<engine_root>/vault-scopes/` and `<engine_root>/scratch-ephemeral/` from disk.
     pub(crate) fn wipe_all(&self) {
+        self.flush_wake.shutdown();
         let entries: Vec<Arc<ScopeEntry>> = {
             let mut scopes = self
                 .scopes
@@ -1439,8 +1795,10 @@ impl SealedVaultManager {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Drop unlocked scope BEFORE unlinking files (instant crypto-shredding).
-            state.unlocked = None;
+            // Mark closed and drop unlocked scope BEFORE unlinking files (instant crypto-shredding).
+            if let Some(unlocked) = state.unlocked.take() {
+                unlocked.mark_closed_for_wipe();
+            }
         }
         self.run_scopes
             .write()
@@ -1607,12 +1965,14 @@ mod tests {
                 .unwrap();
             assert_eq!(len, result_canary.len() as u64);
             result_rel = rel;
-            {
-                let mut j = scope.journal.lock().unwrap();
-                j.bind_object("actor-a", &input_obj).unwrap();
-                let spec = format!(r#"{{"prompt":"{}"}}"#, std::str::from_utf8(prompt_canary).unwrap());
-                let accepted = j
-                    .accept_runs(
+            scope
+                .with_journal_durable(|j| {
+                    j.bind_object("actor-a", &input_obj)?;
+                    let spec = format!(
+                        r#"{{"prompt":"{}"}}"#,
+                        std::str::from_utf8(prompt_canary).unwrap()
+                    );
+                    let accepted = j.accept_runs(
                         "actor-a",
                         vec![crate::journal::Accepting {
                             id: "run-persist-1",
@@ -1622,17 +1982,16 @@ mod tests {
                             spec: spec.as_bytes(),
                         }],
                         false,
-                    )
-                    .unwrap();
-                assert_eq!(accepted.len(), 1);
-                j.mark_outputs_saved(
-                    "actor-a",
-                    &[(input_hex.clone(), "run-persist-1".into(), "image".into())],
-                    1_700_000_000_000,
-                )
+                    )?;
+                    assert_eq!(accepted.len(), 1);
+                    j.mark_outputs_saved(
+                        "actor-a",
+                        &[(input_hex.clone(), "run-persist-1".into(), "image".into())],
+                        1_700_000_000_000,
+                    )?;
+                    Ok(())
+                })
                 .unwrap();
-                scope.flush_journal(&mut j).unwrap();
-            }
         } // Drop flushes journal.czvb1 and zeroizes RAM keys while preserving ciphertext on disk!
 
         // Full disk audit: zero plaintext prompt/input/output bytes, zero raw sha256 filenames,
@@ -1681,12 +2040,13 @@ mod tests {
             .read_to_end(&mut result_buf)
             .unwrap();
         assert_eq!(result_buf, result_canary);
-        let (has_run, is_saved) = {
-            let j = scope2.journal.lock().unwrap();
-            let run = j.get_public(Some("actor-a"), "run-persist-1").is_ok();
-            let saved = j.is_output_saved(&input_hex).unwrap();
-            (run, saved)
-        };
+        let (has_run, is_saved) = scope2
+            .read_journal(|j| {
+                let run = j.get_public(Some("actor-a"), "run-persist-1").is_ok();
+                let saved = j.is_output_saved(&input_hex)?;
+                Ok((run, saved))
+            })
+            .unwrap();
         assert!(has_run, "persisted run record must survive restart in journal.czvb1");
         assert!(is_saved, "saved output mark must survive restart in journal.czvb1");
     }

@@ -647,7 +647,7 @@ impl Allocations {
     /// older root holds: its younger holders yield at their next step boundary (those between
     /// steps now: returned with the lanes that ended). Otherwise it waits behind the oldest
     /// blocker, keeping only free GPUs from later requests.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn lane(&self, root: u64, claims: &mut Claims) -> (Lane, Vec<(u64, Range<usize>)>) {
         self.lane_with_affinity(root, claims, &GpuAffinity::default())
     }

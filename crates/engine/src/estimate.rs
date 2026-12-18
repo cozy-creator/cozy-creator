@@ -79,16 +79,13 @@ pub(crate) struct Root {
     pub queued: v1::Queued,
 }
 
-/// `actor`'s installation here (of `installations`, theirs) of code as a run names it: local code by its manifest's digest
-/// (`local:sha256:<hex>`), as the alias its install takes; a release by its package; an installation by its alias.
-fn installation<'i>(service: &Service, installations: &'i [Installation], code: &str) -> Option<&'i Installation> {
-    let find = |held: &dyn Fn(&Installation) -> bool| installations.iter().rev().find(|i| held(i));
-    let digest = code.strip_prefix("local:").unwrap_or(code);
-    if digest.starts_with("sha256:") {
-        let alias = crate::local_source::alias(&*service.publisher()?, digest);
-        return find(&|i| i.alias == alias);
-    }
-    find(&|i| i.alias == code || i.package == code)
+/// `actor`'s installation here (of `installations`, theirs) of code as a run names it: a release
+/// by its package or an installation by its alias.
+fn installation<'i>(installations: &'i [Installation], code: &str) -> Option<&'i Installation> {
+    installations
+        .iter()
+        .rev()
+        .find(|i| i.alias == code || i.package == code)
 }
 
 /// What `entrypoint` of `installation` takes here at `gpus` asked: its widths, and the package its runs are timed under, its
@@ -168,7 +165,7 @@ pub(crate) fn roots(service: &Service) -> io::Result<Vec<Root>> {
                 if !held.contains_key(&actor) {
                     held.insert(actor.clone(), engine.installations(&actor)?);
                 }
-                let (widths, package) = installation(service, &held[&actor], &invocation.package)
+                let (widths, package) = installation(&held[&actor], &invocation.package)
                     .map_or((None, String::new()), |i| installed(service, i, &invocation.entrypoint, invocation.gpus));
                 (widths.unwrap_or_else(|| estimate::unheld_widths(gpus, invocation.gpus)), package)
             }

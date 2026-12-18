@@ -625,14 +625,100 @@ async fn pair_offer(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -
             )
         })?
     };
+    let ttl_secs = crate::machine::pair::validate_offer_request(&req)?;
+    let mut opened_remote = false;
+    if let Some(ctrl) = m.identity.remote_pair_listener.as_ref() {
+        let mut handle = ctrl.handle.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_bind = m.identity.reach_addresses.read().unwrap().is_empty()
+            && handle.as_ref().is_none_or(|h| h.is_finished());
+        if needs_bind
+            && crate::machine::grant::should_bind_remote(
+                m.identity.authority.rental,
+                &m.identity.home,
+                true,
+            )
+        {
+            let host = crate::machine::grant::remote_listen_host(ctrl.configured_listen_host);
+            let std_listener = ctrl
+                .worker_port
+                .and_then(|port| std::net::TcpListener::bind((host, port)).ok())
+                .or_else(|| std::net::TcpListener::bind((host, 0)).ok())
+                .ok_or_else(|| {
+                    Error::unavailable(
+                        "remote_listener_failed",
+                        "could not bind remote listener for pairing",
+                    )
+                })?;
+            let bound_port = std_listener.local_addr().ok().map(|a| a.port());
+            let reach_addrs = crate::serve::reach_addresses(&std_listener, bound_port, None);
+            std_listener.set_nonblocking(true).map_err(|e| {
+                Error::unavailable(
+                    "remote_listener_failed",
+                    format!("could not configure remote pairing listener: {e}"),
+                )
+            })?;
+            let listener = tokio::net::TcpListener::from_std(std_listener).map_err(|e| {
+                Error::unavailable(
+                    "remote_listener_failed",
+                    format!("could not register remote pairing listener: {e}"),
+                )
+            })?;
+            let identity = m.identity.clone();
+            let runs = m.runs.clone();
+            let abort = tokio::spawn(async move {
+                if let Err(error) = super::serve_http(listener, identity, runs).await {
+                    tracing::error!("pairing remote listener stopped: {error}");
+                }
+            })
+            .abort_handle();
+            *handle = Some(abort);
+            *m.identity.reach_addresses.write().unwrap() = reach_addrs;
+            opened_remote = true;
+        }
+    }
     let addresses = m.identity.reach_addresses.read().unwrap().clone();
     let fingerprint = api::ids::Digest::of(&m.identity.cert_der);
-    let offer = m.identity.pairing.create_offer(
+    let offer = match m.identity.pairing.create_offer(
         &req,
         &m.identity.authority.worker_id,
         &fingerprint,
         addresses,
-    )?;
+    ) {
+        Ok(offer) => offer,
+        Err(err) => {
+            if opened_remote {
+                if let Some(ctrl) = m.identity.remote_pair_listener.as_ref() {
+                    let mut handle = ctrl.handle.lock().unwrap_or_else(|e| e.into_inner());
+                    if !m.identity.pairing.has_active()
+                        && !crate::machine::grant::authorized(&m.identity.home)
+                    {
+                        if let Some(h) = handle.take() {
+                            h.abort();
+                        }
+                        m.identity.reach_addresses.write().unwrap().clear();
+                    }
+                }
+            }
+            return Err(err.into());
+        }
+    };
+    if let Some(ctrl) = m.identity.remote_pair_listener.clone() {
+        let home = m.identity.home.clone();
+        let pairing = m.identity.pairing.clone();
+        let reach_addresses = m.identity.reach_addresses.clone();
+        let engine = m.runs.service.engine.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(ttl_secs) + Duration::from_millis(250)).await;
+            let mut handle = ctrl.handle.lock().unwrap_or_else(|e| e.into_inner());
+            if !pairing.has_active() && !crate::machine::grant::authorized(&home) {
+                if let Some(h) = handle.take() {
+                    h.abort();
+                }
+                reach_addresses.write().unwrap().clear();
+                engine.notify_activity();
+            }
+        });
+    }
     m.runs.service.engine.notify_activity();
     Ok(json(StatusCode::OK, &offer))
 }
@@ -987,10 +1073,11 @@ async fn mark_outputs_saved(
         )
     })?;
     let actor = actor_id(caller.actor);
+    let is_owner = caller.actor.owner;
     let marked = m
         .call(move |runs| {
             runs.objects
-                .mark_outputs_saved(&actor, &req.outputs)
+                .mark_outputs_saved(&actor, is_owner, &req.outputs)
                 .map_err(Error::from)
         })
         .await?;
@@ -1008,9 +1095,12 @@ async fn mark_outputs_saved(
 ///   accessible scopes are unlocked while locked scopes exist on disk, returns `423 vault_locked`
 ///   so `cozy machine end` warns rather than silently assuming zero unsaved outputs; if zero
 ///   scopes exist on disk at all (fresh unused worker), returns an empty list (`200 OK`).
+/// - Non-owner callers only see their own runs' unsaved outputs (`reader = Some(actor_id)`).
 async fn list_unsaved_outputs(State(m): State<Machine>, headers: HeaderMap) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    let actor = actor_id(caller.actor);
+    let reader = (!caller.actor.owner).then(|| actor.clone());
     let explicit_scope = headers
         .get(v1::PROJECT_SCOPE)
         .and_then(|v| v.to_str().ok())
@@ -1021,13 +1111,12 @@ async fn list_unsaved_outputs(State(m): State<Machine>, headers: HeaderMap) -> A
         let outputs = m
             .call(move |runs| {
                 runs.objects
-                    .unsaved_outputs()
+                    .unsaved_outputs(reader.as_deref())
                     .map_err(|e| Error::internal("storage", e.to_string()))
             })
             .await?;
         return Ok(json(StatusCode::OK, &v1::UnsavedOutputsResponse { outputs }));
     }
-    let actor = actor_id(caller.actor);
     if let Some(vault) = m.runs.service.engine.sealed_vault() {
         let accessible: Vec<String> = vault
             .unlocked_scopes()
@@ -1047,7 +1136,7 @@ async fn list_unsaved_outputs(State(m): State<Machine>, headers: HeaderMap) -> A
                 let mut merged = Vec::new();
                 for scope in accessible {
                     let scoped = crate::sealed_vault::within_scope(scope, || {
-                        runs.objects.unsaved_outputs()
+                        runs.objects.unsaved_outputs(reader.as_deref())
                     })
                     .map_err(|e| Error::internal("storage", e.to_string()))?;
                     merged.extend(scoped);
@@ -1060,7 +1149,7 @@ async fn list_unsaved_outputs(State(m): State<Machine>, headers: HeaderMap) -> A
     let outputs = m
         .call(move |runs| {
             runs.objects
-                .unsaved_outputs()
+                .unsaved_outputs(reader.as_deref())
                 .map_err(|e| Error::internal("storage", e.to_string()))
         })
         .await?;
@@ -1146,6 +1235,7 @@ async fn lock_vault_scope(
     if let Err(msg) = crate::sealed_vault::validate_scope_id(&scope) {
         return Err(Error::validation("invalid_project_scope", msg).into());
     }
+    let actor = actor_id(caller.actor);
     let resp = m
         .call(move |runs| {
             let Some(vault) = runs.service.engine.sealed_vault() else {
@@ -1154,21 +1244,27 @@ async fn lock_vault_scope(
                     "this machine does not have an encrypted worker vault enabled",
                 ));
             };
-            let resp = vault.lock_scope(&scope).map_err(|err| match err {
-                crate::sealed_vault::LockError::InvalidScope(msg) => {
-                    Error::validation("invalid_project_scope", msg)
-                }
-                crate::sealed_vault::LockError::NotFound => {
-                    Error::not_found("vault_scope_not_found", "no such vault scope exists")
-                }
-                crate::sealed_vault::LockError::Busy => Error::conflict(
-                    "vault_scope_busy",
-                    "cannot lock vault scope while runs are still active",
-                ),
-                crate::sealed_vault::LockError::Io(e) => {
-                    Error::internal("vault_lock_failed", e.to_string())
-                }
-            })?;
+            let resp = vault
+                .lock_scope_for_actor(&scope, &actor)
+                .map_err(|err| match err {
+                    crate::sealed_vault::LockError::InvalidScope(msg) => {
+                        Error::validation("invalid_project_scope", msg)
+                    }
+                    crate::sealed_vault::LockError::NotFound => {
+                        Error::not_found("vault_scope_not_found", "no such vault scope exists")
+                    }
+                    crate::sealed_vault::LockError::Forbidden => Error::forbidden(
+                        "vault_scope_forbidden",
+                        "caller has not unlocked this vault scope",
+                    ),
+                    crate::sealed_vault::LockError::Busy => Error::conflict(
+                        "vault_scope_busy",
+                        "cannot lock vault scope while runs are still active",
+                    ),
+                    crate::sealed_vault::LockError::Io(e) => {
+                        Error::internal("vault_lock_failed", e.to_string())
+                    }
+                })?;
             runs.service.engine.notify_activity();
             crate::activity::status_changed();
             Ok(resp)
@@ -2233,15 +2329,11 @@ mod tests {
             home: platform::paths::Home::under(dir),
             pairing: Arc::new(crate::machine::pair::PairingStore::new()),
             vault_store: None,
+            remote_pair_listener: None,
         });
         let runs = Arc::new(Runs {
             service,
-            objects: objects.clone(),
-            local: Arc::new(crate::local_source::LocalSources::new(
-                objects,
-                publisher.clone(),
-                &generations,
-            )),
+            objects,
             publisher,
             own_hub: None,
             contexts: Default::default(),
@@ -3813,15 +3905,11 @@ mod tests {
             home: home.clone(),
             pairing: Arc::new(crate::machine::pair::PairingStore::new()),
             vault_store: None,
+            remote_pair_listener: None,
         });
         let runs = Arc::new(Runs {
             service,
-            objects: objects.clone(),
-            local: Arc::new(crate::local_source::LocalSources::new(
-                objects,
-                publisher.clone(),
-                &generations,
-            )),
+            objects,
             publisher,
             own_hub: None,
             contexts: Default::default(),

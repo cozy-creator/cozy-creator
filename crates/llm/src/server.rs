@@ -2068,14 +2068,6 @@ impl ExecutorServer {
                 "terminal": "refused",
                 "origin": "runtime",
             }))),
-            Command::Fork(_) => Ok(Some(json!({
-                "reply": "fork",
-                "ok": false,
-                "code": "capability_unavailable",
-                "detail": "cozy-llama is a native Rust executor and does not fork-warm",
-                "terminal": "refused",
-                "origin": "runtime",
-            }))),
         }
     }
 
@@ -2226,7 +2218,7 @@ impl ExecutorServer {
         // a refused conflicting-device `Start` on a shared multi-client daemon never corrupts
         // live server state.
         #[cfg(all(feature = "cuda", feature = "llama"))]
-        if !start.import_only && !next_devices.is_empty() {
+        if !next_devices.is_empty() {
             if let Err(err) = self.ensure_varena_installed(next_main_gpu, budget) {
                 return refusal("start", "cuda_init_failed", err);
             }
@@ -4656,7 +4648,6 @@ mod tests {
             devices: "0".into(),
             application: "llm".into(),
             package_interface: PathBuf::new(),
-            import_only: false,
             call_interfaces: Vec::new(),
             constructions: Vec::new(),
             memo: None,
@@ -6111,7 +6102,6 @@ mod tests {
                 devices: String::new(),
                 application: "cozy-llm".into(),
                 package_interface: PathBuf::new(),
-                import_only: false,
                 call_interfaces: vec![],
                 constructions: vec![],
                 memo: None,
@@ -8525,7 +8515,6 @@ mod tests {
                 devices: String::new(),
                 application: "cozy-llm".into(),
                 package_interface: PathBuf::new(),
-                import_only: false,
                 call_interfaces: vec![],
                 constructions: vec![],
                 memo: None,

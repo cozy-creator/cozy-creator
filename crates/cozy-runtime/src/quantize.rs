@@ -1222,7 +1222,6 @@ mod tests {
                     devices: String::new(),
                     application: "flux_2:app".into(),
                     package_interface: Default::default(),
-                    import_only: false,
                     call_interfaces: vec![],
                     constructions: vec![],
                     memo: None,

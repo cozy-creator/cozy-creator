@@ -178,7 +178,12 @@ fn spec_of(mut spec: v1::RunSpec) -> Result<(crate::runs::Spec, Option<v1::HubAc
     let source = match spec.source {
         Some(v1::Source::Release(release)) => release_source(release),
         Some(v1::Source::Installation(alias)) => crate::runs::Source::Installation(alias),
-        Some(v1::Source::Local(local)) => crate::runs::Source::Local(local.manifest),
+        Some(v1::Source::Local(_)) => {
+            return Err(Error::validation(
+                "legacy_python_local_code_retired",
+                "legacy Python local-code execution (`pyproject.toml`/`uv.lock`) is retired; use published Strassen packages or installed `.wasm` packages instead",
+            ));
+        }
         // A warm run of model choices alone makes them (and uploads to its destination).
         None if warm => crate::runs::Source::Models,
         None => return Err(Error::validation("invalid_source", "a run spec names its source")),

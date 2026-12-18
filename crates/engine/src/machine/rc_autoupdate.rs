@@ -387,15 +387,6 @@ pub(crate) fn validate_safe_filename(name: &str) -> Result<(), AutoUpdateError> 
     Ok(())
 }
 
-/// Parses a boolean environment variable (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`).
-pub(crate) fn parse_bool_env(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" => Some(false),
-        _ => None,
-    }
-}
-
 /// Whether pod boot RC auto-update should run for this process.
 pub(crate) fn should_autoupdate_on_boot(rental: bool, version: &str) -> bool {
     rental && is_rc_version(version)

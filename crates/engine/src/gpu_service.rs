@@ -7255,7 +7255,6 @@ impl Pool {
                     devices: lane.clone(),
                     application: held.record.application.clone(),
                     package_interface: interface_path.clone(),
-                    import_only: false,
                     call_interfaces: crate::calls::call_interfaces(held),
                     constructions: constructions(&plan),
                     memo: session.executor.memo_settings(),
@@ -8368,7 +8367,7 @@ pub(crate) fn record_measurements(engine: &Engine, id: &str, plan: &Plan, reply:
     }
     let recorded = serde_json::to_vec(&measurements)
         .map_err(io::Error::other)
-        .and_then(|bytes| engine.with_journal(|journal| journal.record_measurements(id, &bytes)));
+        .and_then(|bytes| engine.with_journal_coalesced(|journal| journal.record_measurements(id, &bytes)));
     if let Err(error) = recorded {
         tracing::warn!("run {id}: measurements not kept: {error}");
     }
