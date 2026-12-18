@@ -862,21 +862,39 @@ fn say(engine: &Engine, id: &str, stage: &str) {
     let _ = engine.observe_progress(id, units, serde_json::json!({"stage": stage, "step_ms": 0.0}).to_string());
 }
 
-/// Describe the model load ahead of `Command::Load` with concrete context (model count,
-/// total encoded size when known, and target GPU lane) so the UI shows useful progress
-/// instead of a generic `"loading the models"`. Matches `stages.json` non-byte-counted entries.
+/// Extract a concise, human-readable model slug from a binding's `model` or `package` field
+/// (e.g. `"qwen/qwen-4-35b-a3b@0.1.0"` -> `"qwen-4-35b-a3b"`, `"minimax/minimax-h3-image"` ->
+/// `"minimax-h3-image"`). Skips empty values and ephemeral adapter view hashes (`view-<hex>`).
+fn short_model_name(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_ver = trimmed.split('@').next().unwrap_or(trimmed).trim();
+    let without_scheme = without_ver.strip_prefix("hf://").unwrap_or(without_ver);
+    let short = without_scheme.rsplit('/').next().unwrap_or(without_scheme).trim();
+    if short.is_empty() || (short.starts_with("view-") && short.len() > 16) {
+        return None;
+    }
+    Some(short)
+}
+
+/// Describe the model load ahead of `Command::Load` with concrete context (model name(s),
+/// total encoded size when known, and target GPU lane) so the UI always names which model is
+/// being loaded instead of generic `"loading the models"` / `"loading 1 model"` (Owner decision
+/// 2026-12-18, cl-1410). Matches `stages.json` non-byte-counted entries.
 fn loading_models_stage(slots: &[PlanSlot], start: usize, degree: u32) -> String {
     let eager: Vec<&PlanSlot> = slots.iter().filter(|s| !s.on_demand).collect();
-    let count = if eager.is_empty() { slots.len() } else { eager.len() };
+    let active: Vec<&PlanSlot> = if eager.is_empty() {
+        slots.iter().collect()
+    } else {
+        eager
+    };
+    let count = active.len();
     if count == 0 {
         return "loading the models".into();
     }
-    let total_bytes: u64 = if eager.is_empty() {
-        slots.iter().map(|s| s.selected_encoded_bytes).sum()
-    } else {
-        eager.iter().map(|s| s.selected_encoded_bytes).sum()
-    };
-    let noun = if count == 1 { "model" } else { "models" };
+    let total_bytes: u64 = active.iter().map(|s| s.selected_encoded_bytes).sum();
     let size = if total_bytes >= 1_000_000_000 {
         format!(" ({:.1}GB)", total_bytes as f64 / 1e9)
     } else if total_bytes >= 1_000_000 {
@@ -889,7 +907,29 @@ fn loading_models_stage(slots: &[PlanSlot], start: usize, degree: u32) -> String
         1 => format!(" on GPU {start}"),
         n => format!(" on {n} GPUs"),
     };
-    format!("loading {count} {noun}{size}{target}")
+    let mut names: Vec<&str> = Vec::new();
+    for slot in &active {
+        if let Some(name) = short_model_name(&slot.binding.model)
+            .or_else(|| short_model_name(&slot.binding.package))
+        {
+            if !names.iter().any(|existing| existing.eq_ignore_ascii_case(name)) {
+                names.push(name);
+            }
+        }
+    }
+    let what = match names.as_slice() {
+        [] => {
+            let noun = if count == 1 { "model" } else { "models" };
+            format!("{count} {noun}")
+        }
+        [only] => (*only).to_string(),
+        [first, second] => format!("{first}, {second}"),
+        [first, rest @ ..] => {
+            let noun = if rest.len() == 1 { "model" } else { "models" };
+            format!("{first} + {} {noun}", rest.len())
+        }
+    };
+    format!("loading {what}{size}{target}")
 }
 
 /// The `sessions` key of `plan`'s executor whose lane starts at GPU `start`.
@@ -9382,6 +9422,86 @@ mod gpu_affinity_tests {
         assert_eq!(
             loading_models_stage(&[slot(2_500_000_000, true)], 0, 1),
             "loading 1 model (2.5GB) on GPU 0"
+        );
+
+        let named_slot = |model: &str, package: &str, bytes: u64, on_demand: bool| PlanSlot {
+            binding: Binding {
+                model: model.into(),
+                package: package.into(),
+                ..Binding::default()
+            },
+            lane: String::new(),
+            precision: String::new(),
+            selected_encoded_bytes: bytes,
+            on_demand,
+            placeable: vec![],
+            adapted: None,
+            view: None,
+        };
+        assert_eq!(
+            loading_models_stage(
+                &[named_slot("minimax/minimax-h3-image@0.2.0", "_/minimax-h3-image", 24_500_000_000, false)],
+                0,
+                1
+            ),
+            "loading minimax-h3-image (24.5GB) on GPU 0"
+        );
+        // Duplicate slots sharing one checkpoint model deduplicate to a single model name.
+        assert_eq!(
+            loading_models_stage(
+                &[
+                    named_slot("minimax/minimax-h3-image@0.2.0", "", 18_000_000_000, false),
+                    named_slot("minimax/minimax-h3-image@0.2.0", "", 6_500_000_000, false),
+                ],
+                0,
+                1
+            ),
+            "loading minimax-h3-image (24.5GB) on GPU 0"
+        );
+        assert_eq!(
+            loading_models_stage(
+                &[
+                    named_slot("minimax/minimax-h3-image@0.2.0", "", 16_000_000_000, false),
+                    named_slot("qwen/qwen3-vl-8b@0.1.0", "", 8_500_000_000, false),
+                ],
+                1,
+                1
+            ),
+            "loading minimax-h3-image, qwen3-vl-8b (24.5GB) on GPU 1"
+        );
+        assert_eq!(
+            loading_models_stage(
+                &[
+                    named_slot("qwen/qwen-4-35b-a3b@0.1.0", "", 10_000_000_000, false),
+                    named_slot("bfl/flux-2@0.1.0", "", 8_000_000_000, false),
+                    named_slot("ideogram/ideogram-4-6@0.1.0", "", 6_500_000_000, false),
+                ],
+                0,
+                2
+            ),
+            "loading qwen-4-35b-a3b + 2 models (24.5GB) on 2 GPUs"
+        );
+        // Ephemeral adapter view hashes fall back to the binding's package name.
+        assert_eq!(
+            loading_models_stage(
+                &[named_slot(
+                    "view-dcd539990130c96efbc3ad6ec93f849460aa4739@0.1.2",
+                    "_/ideogram-4-6",
+                    12_400_000_000,
+                    false
+                )],
+                0,
+                1
+            ),
+            "loading ideogram-4-6 (12.4GB) on GPU 0"
+        );
+        assert_eq!(
+            loading_models_stage(
+                &[named_slot("qwen/qwen-4-35b-a3b@0.1.0", "", 450_000_000, false)],
+                0,
+                0
+            ),
+            "loading qwen-4-35b-a3b (450MB)"
         );
     }
 
