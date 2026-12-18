@@ -60,6 +60,11 @@ fn query(query: Option<&str>) -> String {
     if result.is_empty() { result } else { format!("?{result}") }
 }
 
+/// Backoff schedule (ms, ~1.5 s total) while waiting for Vite's single-threaded Node.js loop
+/// to call `accept()` on a newly connected loopback socket so Linux `sock_diag` sees `inode != 0`
+/// instead of returning transient `no_socket` under parallel ES module bursts.
+const VITE_PEER_RETRY_MS: &[u64] = &[5, 10, 15, 25, 40, 50, 50, 50, 100, 100, 100, 100, 200, 200, 200, 200];
+
 /// Connects to the configured loopback Vite dev server and verifies via the kernel socket table
 /// (`tcp_peer_user`) that the listening socket belongs to Calcifer's own OS account before any
 /// HTTP request or HMR upgrade is sent (cl-1406 CS-4). Shared by both `http` and `upgrade`.
@@ -69,12 +74,12 @@ async fn connect_vite(address: SocketAddr) -> Result<tokio::net::TcpStream, Refu
     let peer = socket.peer_addr().map_err(|_| unavailable())?;
     let local = socket.local_addr().map_err(|_| unavailable())?;
     let mut last_err = "lookup_failed";
-    for attempt in 0..3 {
+    for attempt in 0..=VITE_PEER_RETRY_MS.len() {
         match crate::loopback::verify_own_socket_peer(peer, local, connected).await {
             Ok(()) => return Ok(socket),
-            Err("no_socket") if attempt < 2 => {
+            Err("no_socket") if attempt < VITE_PEER_RETRY_MS.len() => {
                 last_err = "no_socket";
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(VITE_PEER_RETRY_MS[attempt])).await;
             }
             Err(why) => {
                 last_err = why;
