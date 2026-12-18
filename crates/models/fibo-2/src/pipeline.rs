@@ -438,12 +438,66 @@ struct Fibo2WarmGraphState {
     pred_cond_bf16: Tensor,
     pred_uncond_bf16: Option<Tensor>,
     zero_shift: Tensor,
+    /// Fixed-VA `[2, adaln_embed_dim]` BF16 buffer `[adaln_noisy; adaln_clean]` whose row 1 holds
+    /// `t_embedder(0.0)` and whose row 0 receives each step's precomputed `adaln_noisy` via an
+    /// async 512-byte D2D copy (zero per-step H2D syncs, zero `nn::cat`).
+    step_adaln_noisy_clean: Tensor,
+    cached_sigmas_bits: Vec<u32>,
+    cached_adaln_noisy_all: Option<Tensor>,
     img_rope: RopeTable,
     cond_rope: RopeTable,
     neg_rope: Option<RopeTable>,
     cond_text: Fibo2PrecomputedText,
     neg_text: Option<Fibo2PrecomputedText>,
     ctx_tensors: Vec<Tensor>,
+    cond_fingerprint: Option<(u64, u64)>,
+    neg_fingerprint: Option<(u64, u64)>,
+    ctx_fingerprint: Option<(u64, u64)>,
+}
+
+/// Fast two-lane 128-bit content fingerprint over `bytes` (word-granular so 14 MiB of prompt
+/// bundles hashes in <0.5 ms while distinguishing any single-byte difference).
+fn mix_bytes_128(mut h1: u64, mut h2: u64, bytes: &[u8]) -> (u64, u64) {
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K2: u64 = 0xbf58_476d_1ce4_e5b9;
+    h1 = (h1 ^ (bytes.len() as u64)).wrapping_mul(K1);
+    h2 = (h2 ^ (bytes.len() as u64).rotate_left(17)).wrapping_mul(K2);
+    let chunks = bytes.chunks_exact(8);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        let w = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        h1 = (h1 ^ w).wrapping_mul(K1).rotate_left(27);
+        h2 = (h2 ^ w.wrapping_add(K2)).wrapping_mul(K2).rotate_left(31);
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        let w = u64::from_le_bytes(tail);
+        h1 = (h1 ^ w).wrapping_mul(K1).rotate_left(27);
+        h2 = (h2 ^ w.wrapping_add(K2)).wrapping_mul(K2).rotate_left(31);
+    }
+    (h1, h2)
+}
+
+fn fibo2_text_bundles_fingerprint(raw: &Fibo2TextBundles) -> (u64, u64) {
+    let mut h1 = 0xcbf2_9ce4_8422_2325_u64 ^ (raw.seq_len as u64);
+    let mut h2 = 0x8422_2325_cbf2_9ce4_u64 ^ ((raw.cap_feat_dim as u64) << 16) ^ (raw.bundles_bf16.len() as u64);
+    for b in &raw.bundles_bf16 {
+        (h1, h2) = mix_bytes_128(h1, h2, b);
+    }
+    (h1, h2)
+}
+
+fn fibo2_context_latents_fingerprint(context_latents: &[Fibo2ContextLatent]) -> (u64, u64) {
+    let mut h1 = 0x9e37_79b9_7f4a_7c15_u64 ^ (context_latents.len() as u64);
+    let mut h2 = 0xd1b5_4a32_d192_ed03_u64;
+    for clat in context_latents {
+        h1 = (h1 ^ ((clat.rows as u64) << 32 | (clat.cols as u64))).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (h1, h2) = mix_bytes_128(h1, h2, &clat.tokens_bf16);
+    }
+    (h1, h2)
 }
 
 /// Upload host [`Fibo2TextBundles`] directly into existing fixed-VA `dst` buffers (zero extra
@@ -507,9 +561,16 @@ fn stage_text_bundles_into(
             ctx.upload_bf16_into(dst_b, &padded)?;
         }
     }
-    if expected > 2 && target_len == raw.seq_len && raw.bundles_bf16[0] == raw.bundles_bf16[3] {
-        dst.num_gist_tokens =
-            transformer.precompute_gist_into(ctx, &dst.injection_bundles[2], &mut dst.gist)?;
+    if expected > 2 && raw.bundles_bf16[0] == raw.bundles_bf16[3] {
+        // Because `B == 1`, narrowing `dst.injection_bundles[2]` (`[1, target_len, cap_feat_dim]`)
+        // to `[1, raw.seq_len, cap_feat_dim]` is a zero-copy contiguous prefix view of bundle 0
+        // even when token bucketing padded `injection_bundles` to `target_len > raw.seq_len`.
+        let b0_view = if target_len == raw.seq_len {
+            dst.injection_bundles[2].clone()
+        } else {
+            dst.injection_bundles[2].narrow(1, 0, raw.seq_len)?
+        };
+        dst.num_gist_tokens = transformer.precompute_gist_into(ctx, &b0_view, &mut dst.gist)?;
     } else {
         let b0 = ctx.from_host_bf16(&raw.bundles_bf16[0], [1, raw.seq_len, raw.cap_feat_dim])?;
         dst.num_gist_tokens = transformer.precompute_gist_into(ctx, &b0, &mut dst.gist)?;
@@ -573,8 +634,13 @@ fn stage_text_bundles_new(
         }
     }
     let (gist, num_gist_tokens) =
-        if expected > 2 && target_len == raw.seq_len && raw.bundles_bf16[0] == raw.bundles_bf16[3] {
-            transformer.precompute_gist(ctx, &injection_bundles[2])?
+        if expected > 2 && raw.bundles_bf16[0] == raw.bundles_bf16[3] {
+            let b0_view = if target_len == raw.seq_len {
+                injection_bundles[2].clone()
+            } else {
+                injection_bundles[2].narrow(1, 0, raw.seq_len)?
+            };
+            transformer.precompute_gist(ctx, &b0_view)?
         } else {
             let b0 =
                 ctx.from_host_bf16(&raw.bundles_bf16[0], [1, raw.seq_len, raw.cap_feat_dim])?;
@@ -823,40 +889,58 @@ impl Fibo2Pipeline {
             .scratch()
             .capacity_bytes();
 
+        let ctx_fp = fibo2_context_latents_fingerprint(context_latents);
+        let cond_fp = fibo2_text_bundles_fingerprint(cond_raw);
+        let neg_fp = neg_raw.map(fibo2_text_bundles_fingerprint);
+
         if let Some(pos) = self.warm_states.iter().position(|w| w.geometry == target_geom) {
             let is_valid = self.warm_states[pos].captured_scratch_capacity == cur_cap
                 && self.warm_states[pos].graph.is_enabled() == graphs_active;
             if is_valid {
                 let mut w = self.warm_states.remove(pos);
                 let step_ctx = self.step_ctx.as_ref().expect("step_ctx initialized");
-                step_ctx.begin_step();
-                for (clat, dst) in context_latents.iter().zip(w.ctx_tensors.iter_mut()) {
-                    step_ctx.upload_bf16_into(dst, &clat.tokens_bf16)?;
-                }
-                stage_text_bundles_into(
-                    &self.transformer,
-                    step_ctx,
-                    cond_raw,
-                    cond_bucket,
-                    &mut w.cond_text,
-                )?;
-                if let (Some(src_n), Some(dst_n)) = (neg_raw, w.neg_text.as_mut()) {
-                    stage_text_bundles_into(
-                        &self.transformer,
-                        step_ctx,
-                        src_n,
-                        neg_bucket,
-                        dst_n,
-                    )?;
-                }
-                // Guard against the unlikely case where Perceiver expanded scratch capacity.
-                let post_cap = step_ctx.scratch().capacity_bytes();
-                if post_cap != w.captured_scratch_capacity {
-                    if self.engine.is_cuda() {
-                        self.engine.sync_compute()?;
+                let ctx_changed = w.ctx_fingerprint != Some(ctx_fp);
+                let cond_changed = w.cond_fingerprint != Some(cond_fp);
+                let neg_changed = neg_raw.is_some() && w.neg_fingerprint != neg_fp;
+                if ctx_changed || cond_changed || neg_changed {
+                    step_ctx.begin_step();
+                    if ctx_changed {
+                        for (clat, dst) in context_latents.iter().zip(w.ctx_tensors.iter_mut()) {
+                            step_ctx.upload_bf16_into(dst, &clat.tokens_bf16)?;
+                        }
+                        w.ctx_fingerprint = Some(ctx_fp);
                     }
-                    w.graph.invalidate_all();
-                    w.captured_scratch_capacity = post_cap;
+                    if cond_changed {
+                        stage_text_bundles_into(
+                            &self.transformer,
+                            step_ctx,
+                            cond_raw,
+                            cond_bucket,
+                            &mut w.cond_text,
+                        )?;
+                        w.cond_fingerprint = Some(cond_fp);
+                    }
+                    if neg_changed
+                        && let (Some(src_n), Some(dst_n)) = (neg_raw, w.neg_text.as_mut())
+                    {
+                        stage_text_bundles_into(
+                            &self.transformer,
+                            step_ctx,
+                            src_n,
+                            neg_bucket,
+                            dst_n,
+                        )?;
+                        w.neg_fingerprint = neg_fp;
+                    }
+                    // Guard against the unlikely case where Perceiver expanded scratch capacity.
+                    let post_cap = step_ctx.scratch().capacity_bytes();
+                    if post_cap != w.captured_scratch_capacity {
+                        if self.engine.is_cuda() {
+                            self.engine.sync_compute()?;
+                        }
+                        w.graph.invalidate_all();
+                        w.captured_scratch_capacity = post_cap;
+                    }
                 }
                 self.warm_states.push(w);
                 self.graph_cache_hits += 1;
@@ -896,6 +980,10 @@ impl Fibo2Pipeline {
             [1, self.transformer.config.dim],
         )?;
         let zero_shift = persist_tensor(step_ctx, &zero_shift_tmp)?;
+        let step_adaln_noisy_clean = step_ctx.alloc_persistent(
+            [2, self.transformer.config.adaln_embed_dim],
+            DType::Bf16,
+        )?;
 
         let mut ctx_tensors = Vec::with_capacity(context_latents.len());
         for clat in context_latents {
@@ -966,14 +1054,55 @@ impl Fibo2Pipeline {
             pred_cond_bf16,
             pred_uncond_bf16,
             zero_shift,
+            step_adaln_noisy_clean,
+            cached_sigmas_bits: Vec::new(),
+            cached_adaln_noisy_all: None,
             img_rope,
             cond_rope,
             neg_rope,
             cond_text,
             neg_text,
             ctx_tensors,
+            cond_fingerprint: Some(cond_fp),
+            neg_fingerprint: neg_fp,
+            ctx_fingerprint: Some(ctx_fp),
         });
         Ok(false)
+    }
+
+    /// Ensure the active MRU warm state holds precomputed AdaLN timestep embeddings for
+    /// `sigmas_f32` (plus constant `t_clean = 0.0` in row 1 of `step_adaln_noisy_clean`).
+    fn ensure_warm_adaln_schedule(
+        &mut self,
+        sigmas_f32: &[f32],
+        sigmas_bits: &[u32],
+    ) -> Result<()> {
+        let needs_compute = {
+            let active = self.warm_states.last().expect("active warm state");
+            active.cached_adaln_noisy_all.is_none() || active.cached_sigmas_bits != sigmas_bits
+        };
+        if !needs_compute {
+            return Ok(());
+        }
+        let step_ctx = self.step_ctx.as_mut().expect("step_ctx initialized");
+        step_ctx.begin_step();
+        let (noisy_all, clean_row) =
+            self.transformer
+                .precompute_adaln_schedule(step_ctx, sigmas_f32, DType::Bf16)?;
+        let active = self.warm_states.last_mut().expect("active warm state");
+        let mut clean_slot = active.step_adaln_noisy_clean.narrow(0, 1, 1)?;
+        nn::copy_into(step_ctx, &clean_row, &mut clean_slot)?;
+        active.cached_sigmas_bits = sigmas_bits.to_vec();
+        active.cached_adaln_noisy_all = Some(noisy_all);
+        let post_cap = step_ctx.scratch().capacity_bytes();
+        if post_cap != active.captured_scratch_capacity {
+            if self.engine.is_cuda() {
+                self.engine.sync_compute()?;
+            }
+            active.graph.invalidate_all();
+            active.captured_scratch_capacity = post_cap;
+        }
+        Ok(())
     }
 
     /// [`StepGraph`] statistics from the most recent [`Self::denoise`] call.
@@ -1007,7 +1136,12 @@ impl Fibo2Pipeline {
         let vae_engine = self.vae_engine.as_ref().unwrap_or(&self.engine);
         let mut guard = self.vae_ctx.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            *guard = Some(StepCtx::with_engine(Arc::clone(vae_engine), 64 * 1024 * 1024)?);
+            let vae_scratch = if vae_engine.is_cuda() {
+                256 * 1024 * 1024
+            } else {
+                64 * 1024 * 1024
+            };
+            *guard = Some(StepCtx::with_engine(Arc::clone(vae_engine), vae_scratch)?);
         }
         let ctx = guard.as_ref().expect("Fibo2 vae_ctx initialized");
         let mut out = Vec::with_capacity(crops.len());
@@ -1237,6 +1371,12 @@ impl Fibo2Pipeline {
             neg_bucket,
         )?;
 
+        // Precompute/reuse AdaLN timestep embeddings for the entire schedule once (1 batched
+        // `t_embedder` pass on schedule miss; 0 passes on warm schedule hit!).
+        let sigmas_f32: Vec<f32> = sigmas[..total_steps].iter().map(|&s| s as f32).collect();
+        let sigmas_bits: Vec<u32> = sigmas_f32.iter().map(|s| s.to_bits()).collect();
+        self.ensure_warm_adaln_schedule(&sigmas_f32, &sigmas_bits)?;
+
         // Upload initial FP32 latents into the active warm entry's fixed-VA `latents_f32`.
         {
             let step_ctx = self.step_ctx.as_ref().expect("step_ctx initialized");
@@ -1260,7 +1400,6 @@ impl Fibo2Pipeline {
             let sigma = sigmas[step_idx];
             let next_sigma = sigmas[step_idx + 1];
             let dt = (next_sigma - sigma) as f32;
-            let t_f32 = [sigma as f32];
 
             // T2I text-image noise gate: switch `base` -> `prompt` once `sigma <= max_noise_level`.
             let use_base = cond.base.is_some() && sigma > params.text_images_max_noise_level;
@@ -1283,22 +1422,26 @@ impl Fibo2Pipeline {
                 };
                 if same_text_geom {
                     // Matching text geometry: upload directly into staging buffers with ZERO graph switch!
+                    let next_fp = fibo2_text_bundles_fingerprint(next_raw);
                     let step_ctx = self.step_ctx.as_ref().expect("step_ctx initialized");
                     let active = self.warm_states.last_mut().expect("active warm state");
-                    stage_text_bundles_into(
-                        &self.transformer,
-                        step_ctx,
-                        next_raw,
-                        next_bucket,
-                        &mut active.cond_text,
-                    )?;
-                    let post_cap = step_ctx.scratch().capacity_bytes();
-                    if post_cap != active.captured_scratch_capacity {
-                        if self.engine.is_cuda() {
-                            self.engine.sync_compute()?;
+                    if active.cond_fingerprint != Some(next_fp) {
+                        stage_text_bundles_into(
+                            &self.transformer,
+                            step_ctx,
+                            next_raw,
+                            next_bucket,
+                            &mut active.cond_text,
+                        )?;
+                        active.cond_fingerprint = Some(next_fp);
+                        let post_cap = step_ctx.scratch().capacity_bytes();
+                        if post_cap != active.captured_scratch_capacity {
+                            if self.engine.is_cuda() {
+                                self.engine.sync_compute()?;
+                            }
+                            active.graph.invalidate_all();
+                            active.captured_scratch_capacity = post_cap;
                         }
-                        active.graph.invalidate_all();
-                        active.captured_scratch_capacity = post_cap;
                     }
                 } else {
                     // Text length or gist count changed: switch to (or allocate) the matching LRU
@@ -1339,6 +1482,7 @@ impl Fibo2Pipeline {
                         neg_raw,
                         neg_bucket,
                     )?;
+                    self.ensure_warm_adaln_schedule(&sigmas_f32, &sigmas_bits)?;
                     let step_ctx = self.step_ctx.as_ref().expect("step_ctx initialized");
                     let active = self.warm_states.last_mut().expect("active warm state");
                     nn::copy_into(step_ctx, &prev_latents, &mut active.latents_f32)?;
@@ -1350,13 +1494,20 @@ impl Fibo2Pipeline {
                 let step_ctx = self.step_ctx.as_mut().expect("step_ctx initialized");
                 let warm = self.warm_states.last_mut().expect("active warm state");
                 step_ctx.begin_step();
+                let adaln_row = warm
+                    .cached_adaln_noisy_all
+                    .as_ref()
+                    .expect("precomputed adaln schedule")
+                    .narrow(0, step_idx, 1)?;
+                let mut noisy_slot = warm.step_adaln_noisy_clean.narrow(0, 0, 1)?;
+                nn::copy_into(step_ctx, &adaln_row, &mut noisy_slot)?;
                 let hidden_bf16 = nn::to_dtype(step_ctx, &warm.latents_f32, DType::Bf16)?;
                 let ctx_refs: Vec<&Tensor> = warm.ctx_tensors.iter().collect();
-                self.transformer.forward_tokens_cfg_into(
+                self.transformer.forward_tokens_cfg_with_adaln_into(
                     step_ctx,
                     &hidden_bf16,
                     &ctx_refs,
-                    &t_f32,
+                    &warm.step_adaln_noisy_clean,
                     &warm.cond_text,
                     warm.neg_text.as_ref(),
                     &warm.img_rope,
@@ -1427,9 +1578,6 @@ impl Fibo2Pipeline {
             on_step(steps_executed, total_steps);
         }
 
-        if self.engine.is_cuda() {
-            self.engine.sync_compute()?;
-        }
         let step_ctx = self.step_ctx.as_ref().expect("step_ctx initialized");
         let warm = self.warm_states.last().expect("active warm state");
         self.last_graph_stats = warm.graph.stats();
@@ -1461,7 +1609,12 @@ impl Fibo2Pipeline {
         let vae_engine = self.vae_engine.as_ref().unwrap_or(&self.engine);
         let mut guard = self.vae_ctx.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            *guard = Some(StepCtx::with_engine(Arc::clone(vae_engine), 64 * 1024 * 1024)?);
+            let vae_scratch = if vae_engine.is_cuda() {
+                256 * 1024 * 1024
+            } else {
+                64 * 1024 * 1024
+            };
+            *guard = Some(StepCtx::with_engine(Arc::clone(vae_engine), vae_scratch)?);
         }
         let ctx = guard.as_ref().expect("Fibo2 vae_ctx initialized");
         ctx.begin_step();
@@ -1490,7 +1643,12 @@ impl Fibo2Pipeline {
         let vae_engine = self.vae_engine.as_ref().unwrap_or(&self.engine);
         let mut guard = self.vae_ctx.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            *guard = Some(StepCtx::with_engine(Arc::clone(vae_engine), 64 * 1024 * 1024)?);
+            let vae_scratch = if vae_engine.is_cuda() {
+                256 * 1024 * 1024
+            } else {
+                64 * 1024 * 1024
+            };
+            *guard = Some(StepCtx::with_engine(Arc::clone(vae_engine), vae_scratch)?);
         }
         let ctx = guard.as_ref().expect("Fibo2 vae_ctx initialized");
         ctx.begin_step();
@@ -1515,7 +1673,12 @@ impl Fibo2Pipeline {
         let vae_engine = self.vae_engine.as_ref().unwrap_or(&self.engine);
         let mut guard = self.vae_ctx.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            *guard = Some(StepCtx::with_engine(Arc::clone(vae_engine), 64 * 1024 * 1024)?);
+            let vae_scratch = if vae_engine.is_cuda() {
+                256 * 1024 * 1024
+            } else {
+                64 * 1024 * 1024
+            };
+            *guard = Some(StepCtx::with_engine(Arc::clone(vae_engine), vae_scratch)?);
         }
         let ctx = guard.as_ref().expect("Fibo2 vae_ctx initialized");
         ctx.begin_step();

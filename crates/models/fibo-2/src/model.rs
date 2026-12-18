@@ -1752,6 +1752,45 @@ impl BriaFibo2Transformer2DModel {
         ])
     }
 
+    /// Precompute persistent AdaLN timestep embeddings for an entire denoising schedule in one
+    /// batched `t_embedder` pass (avoiding per-step `from_host_f32_as_bf16` H2D sync stalls and
+    /// repeated `t_clean = 0.0` projections).
+    ///
+    /// Returns `(adaln_noisy_all, adaln_clean)` with shapes
+    /// `[timesteps.len(), adaln_embed_dim]` and `[1, adaln_embed_dim]`.
+    pub fn precompute_adaln_schedule(
+        &mut self,
+        ctx: &mut StepCtx,
+        timesteps: &[f32],
+        dtype: DType,
+    ) -> Result<(Tensor, Tensor)> {
+        if timesteps.is_empty() {
+            return Err(Error::Config(
+                "precompute_adaln_schedule requires non-empty timesteps".into(),
+            ));
+        }
+        let t_scale = self.config.t_scale as f32;
+        let mut t_all = Vec::with_capacity(timesteps.len() + 1);
+        for &t in timesteps {
+            t_all.push(t * t_scale);
+        }
+        t_all.push(0.0_f32);
+        let n = timesteps.len();
+        ctx.scope_mut(|s| {
+            let all = self
+                .pinned
+                .with_pinned(s, |p| p.t_embedder.forward(s, &t_all, dtype))?;
+            let adaln_dim = all.dim(1)?;
+            let noisy_view = all.narrow(0, 0, n)?;
+            let clean_view = all.narrow(0, n, 1)?;
+            let mut noisy_dst = s.alloc_persistent([n, adaln_dim], dtype)?;
+            let mut clean_dst = s.alloc_persistent([1, adaln_dim], dtype)?;
+            nn::copy_into(s, &noisy_view, &mut noisy_dst)?;
+            nn::copy_into(s, &clean_view, &mut clean_dst)?;
+            Ok((noisy_dst, clean_dst))
+        })
+    }
+
     /// Execute conditional (and optional unconditional CFG) token-space forward passes inside
     /// a **single** block-streaming pass with a **single** [`StepGraph`], writing velocities
     /// directly into caller-provided `v_cond_out` (and optional `v_uncond_out`).
@@ -1778,6 +1817,66 @@ impl BriaFibo2Transformer2DModel {
         zero_shift: &Tensor,
         step_idx: usize,
         total_steps: usize,
+        graph: Option<&mut StepGraph>,
+        v_cond_out: &mut Tensor,
+        v_uncond_out: Option<&mut Tensor>,
+    ) -> Result<()> {
+        let b = image_tokens.dim(0)?;
+        let dtype = image_tokens.dtype();
+        if timesteps.len() != b {
+            return Err(Error::Config(format!(
+                "timesteps length ({}) != batch size ({b})",
+                timesteps.len()
+            )));
+        }
+        let t_scale = self.config.t_scale as f32;
+        let mut t_all = Vec::with_capacity(2 * b);
+        for &t in timesteps {
+            t_all.push(t * t_scale);
+        }
+        t_all.resize(2 * b, 0.0_f32);
+        ctx.scope_mut(|s| {
+            let adaln_noisy_clean = self
+                .pinned
+                .with_pinned(s, |p| p.t_embedder.forward(s, &t_all, dtype))?;
+            self.forward_tokens_cfg_with_adaln_into(
+                s,
+                image_tokens,
+                context_tokens,
+                &adaln_noisy_clean,
+                cond_text,
+                neg_text,
+                image_rope,
+                cond_joint_rope,
+                neg_joint_rope,
+                zero_shift,
+                step_idx,
+                total_steps,
+                graph,
+                v_cond_out,
+                v_uncond_out,
+            )
+        })
+    }
+
+    /// Variant of [`Self::forward_tokens_cfg_into`] accepting a precomputed fixed-VA stacked
+    /// `[adaln_noisy; adaln_clean]` tensor (`[2 * B, adaln_embed_dim]`) so warm denoising loops
+    /// avoid per-step host-to-device timestep uploads and `nn::cat` launches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_tokens_cfg_with_adaln_into(
+        &mut self,
+        ctx: &mut StepCtx,
+        image_tokens: &Tensor,
+        context_tokens: &[&Tensor],
+        adaln_noisy_clean: &Tensor,
+        cond_text: &Fibo2PrecomputedText,
+        neg_text: Option<&Fibo2PrecomputedText>,
+        image_rope: &RopeTable,
+        cond_joint_rope: &RopeTable,
+        neg_joint_rope: Option<&RopeTable>,
+        zero_shift: &Tensor,
+        step_idx: usize,
+        total_steps: usize,
         mut graph: Option<&mut StepGraph>,
         v_cond_out: &mut Tensor,
         v_uncond_out: Option<&mut Tensor>,
@@ -1785,10 +1884,12 @@ impl BriaFibo2Transformer2DModel {
         let b = image_tokens.dim(0)?;
         let num_image_tokens = image_tokens.dim(1)?;
         let dtype = image_tokens.dtype();
-        if timesteps.len() != b {
+        let expected_adaln = [2 * b, self.config.adaln_embed_dim];
+        if adaln_noisy_clean.shape() != expected_adaln || adaln_noisy_clean.dtype() != dtype {
             return Err(Error::Config(format!(
-                "timesteps length ({}) != batch size ({b})",
-                timesteps.len()
+                "Fibo2 adaln_noisy_clean shape {:?} ({}) != expected {expected_adaln:?} ({dtype})",
+                adaln_noisy_clean.shape(),
+                adaln_noisy_clean.dtype()
             )));
         }
         if cond_text.injection_bundles.len() != self.config.injection_layer_ids.len() {
@@ -1880,15 +1981,12 @@ impl BriaFibo2Transformer2DModel {
             neg_text.is_some(),
         );
 
-        let t_scale = self.config.t_scale as f32;
-        let t_noisy_scaled: Vec<f32> = timesteps.iter().map(|&t| t * t_scale).collect();
-        let t_clean_scaled = vec![0.0_f32; b];
+        let adaln_noisy = adaln_noisy_clean.narrow(0, 0, b)?;
+        let adaln_clean = adaln_noisy_clean.narrow(0, b, b)?;
 
         ctx.scope_mut(|s| {
-            // 1. Timestep embeddings + x_embedder on `[image, context...]` (shared across CFG!).
-            let (adaln_noisy, adaln_clean, mut img_stream) = self.pinned.with_pinned(s, |p| {
-                let an = p.t_embedder.forward(s, &t_noisy_scaled, dtype)?;
-                let ac = p.t_embedder.forward(s, &t_clean_scaled, dtype)?;
+            // 1. x_embedder on `[image, context...]` (shared across CFG!).
+            let mut img_stream = self.pinned.with_pinned(s, |p| {
                 let packed = if context_tokens.is_empty() {
                     image_tokens.clone()
                 } else {
@@ -1897,14 +1995,8 @@ impl BriaFibo2Transformer2DModel {
                     parts.extend_from_slice(context_tokens);
                     nn::cat(s, &parts, 1)?
                 };
-                let emb = p.x_embedder.forward(s, &packed)?;
-                Ok((an, ac, emb))
+                p.x_embedder.forward(s, &packed)
             })?;
-
-            // Stack `[adaln_noisy; adaln_clean]` once per step so every `SplitSlices` block
-            // evaluates `adaLN_modulation.0` (`[14336, 256]`, 7.34 MB BF16) ONCE per block
-            // instead of 2× (non-CFG) or 4× (CFG)!
-            let adaln_noisy_clean = nn::cat(s, &[&adaln_noisy, &adaln_clean], 0)?;
 
             // 2. Noise refiner on `[image (noisy), context (clean)]` (runs ONCE even under CFG!).
             let refiner_layout = if num_context_tokens == 0 {
@@ -1927,7 +2019,7 @@ impl BriaFibo2Transformer2DModel {
                             bs,
                             &adaln_noisy,
                             Some(&adaln_clean),
-                            Some(&adaln_noisy_clean),
+                            Some(adaln_noisy_clean),
                             refiner_needs_clean,
                         )?;
                         blk.forward_in_place_with_mod(
@@ -1974,7 +2066,7 @@ impl BriaFibo2Transformer2DModel {
                             bs,
                             &adaln_noisy,
                             Some(&adaln_clean),
-                            Some(&adaln_noisy_clean),
+                            Some(adaln_noisy_clean),
                             true,
                         )?;
                         let cond_bundle = cfg

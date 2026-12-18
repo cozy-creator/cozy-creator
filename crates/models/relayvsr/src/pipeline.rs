@@ -1154,22 +1154,24 @@ impl RelayVsrPipeline {
         Ok(())
     }
 
-    /// End-to-end RGB8 streaming video super-resolution (`1080p` / `1440p` / `2160p`), matching
-    /// `relayvsr::__init__::upscale` (including resolution bypass warning when already large enough)
-    /// while finishing each frame inline per window so persistent device memory stays `O(window_size)`.
-    pub fn upscale_rgb_frames(
+    /// Streaming variant of [`Self::upscale_rgb_frames`]: invokes `on_frame` inline for each
+    /// finished `canvas`-sized [`RgbFrame`] as soon as it is decoded so callers can overlap
+    /// H.264/MP4 encoding on CPU with GPU `FlashVSR` decoding of subsequent frames.
+    ///
+    /// Returns `(keyframes_generated, warnings)`.
+    pub fn upscale_rgb_frames_streaming<F>(
         &mut self,
         ctx: &mut StepCtx,
         frames: &[RgbFrame],
         options: &UpscaleOptions,
-    ) -> Result<UpscaleResult> {
+        mut on_frame: F,
+    ) -> Result<(usize, Vec<String>)>
+    where
+        F: FnMut(RgbFrame) -> Result<()>,
+    {
         options.validate()?;
         if frames.is_empty() {
-            return Ok(UpscaleResult {
-                frames: Vec::new(),
-                warnings: Vec::new(),
-                keyframes_generated: 0,
-            });
+            return Ok((0, Vec::new()));
         }
         let src_w = frames[0].width;
         let src_h = frames[0].height;
@@ -1199,17 +1201,18 @@ impl RelayVsrPipeline {
 
         let (fitted, canvas) = output_sizes(src_w, src_h, options.resolution, options.aspect_ratio)?;
         if fitted.0 <= src_w && fitted.1 <= src_h && canvas == fitted {
-            return Ok(UpscaleResult {
-                frames: frames.to_vec(),
-                warnings: vec![format!(
+            for f in frames {
+                on_frame(f.clone())?;
+            }
+            return Ok((
+                0,
+                vec![format!(
                     "this video is {src_w}x{src_h}, already {}: it comes back as it is",
                     options.resolution.as_str()
                 )],
-                keyframes_generated: 0,
-            });
+            ));
         }
 
-        let mut finished: Vec<RgbFrame> = Vec::with_capacity(frames.len());
         let target_dtype = self.dtype;
         let keyframes_generated = self.stream_windows(
             ctx,
@@ -1218,14 +1221,31 @@ impl RelayVsrPipeline {
             |s, idx| frame_rgb8_to_padded_tensor(s, &frames[idx], target_dtype),
             |s, upscaled_4x| {
                 let rgb = finish_frame_to_rgb8(s, upscaled_4x, src_w, src_h, fitted, canvas)?;
-                finished.push(rgb);
-                Ok(())
+                on_frame(rgb)
             },
         )?;
 
+        Ok((keyframes_generated, Vec::new()))
+    }
+
+    /// End-to-end RGB8 streaming video super-resolution (`1080p` / `1440p` / `2160p`), matching
+    /// `relayvsr::__init__::upscale` (including resolution bypass warning when already large enough)
+    /// while finishing each frame inline per window so persistent device memory stays `O(window_size)`.
+    pub fn upscale_rgb_frames(
+        &mut self,
+        ctx: &mut StepCtx,
+        frames: &[RgbFrame],
+        options: &UpscaleOptions,
+    ) -> Result<UpscaleResult> {
+        let mut finished: Vec<RgbFrame> = Vec::with_capacity(frames.len());
+        let (keyframes_generated, warnings) =
+            self.upscale_rgb_frames_streaming(ctx, frames, options, |rgb| {
+                finished.push(rgb);
+                Ok(())
+            })?;
         Ok(UpscaleResult {
             frames: finished,
-            warnings: Vec::new(),
+            warnings,
             keyframes_generated,
         })
     }

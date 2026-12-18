@@ -14,7 +14,7 @@ use strassen::tensor::{DType, Tensor};
 use strassen::{Error, Result};
 use strassen_components::rope::persist_rope;
 use strassen_components::vae::autoencoder_kl::{
-    DecodedFlux2Image, Flux2Vae, VaeTileConfig, flux2_patchify_bn_f32, flux2_unpatchify_bn_f32,
+    DecodedFlux2Image, Flux2Vae, VaeTileConfig, flux2_unpatchify_bn_f32,
 };
 use strassen_media::image::{RgbImage, encode_png_rgba_auto};
 
@@ -159,25 +159,68 @@ pub fn ideogram46_patchify_ref_norm_f32(
 /// Convert Ideogram 4.6 denoised FP32 tokens (`(ph, pw, C)` order, `LATENT_SHIFT`/`LATENT_SCALE`)
 /// into Flux2-packed BF16 tokens (`(C, ph, pw)` order, Flux2 BN) so [`Flux2Vae::decode_tokens_to_rgb8`]
 /// decodes the exact raw Flux2 latent through the shared `SharedFlux2VaeCache`.
+///
+/// Fused single-pass conversion (zero intermediate NCHW/patchified `Vec<f32>` allocations,
+/// bit-exact with `ideogram46_unpatchify_denorm_f32` -> `flux2_patchify_bn_f32` -> BF16).
 pub fn ideogram46_tokens_to_flux2_bf16(
     tokens_f32: &[f32],
     grid_h: usize,
     grid_w: usize,
     bn: &Ideogram46Flux2VaeBnStats,
 ) -> Result<Vec<u8>> {
-    let raw_nchw = ideogram46_unpatchify_denorm_f32(tokens_f32, grid_h, grid_w)?;
-    let flux2_f32 = flux2_patchify_bn_f32(
-        &raw_nchw,
-        bn.bn_mean.as_deref(),
-        bn.bn_var.as_deref(),
-        grid_h,
-        grid_w,
-        IDEOGRAM46_VAE_CHANNELS,
-        bn.bn_eps,
-    );
-    let mut out = Vec::with_capacity(flux2_f32.len() * 2);
-    for v in flux2_f32 {
-        out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+    let p = IDEOGRAM46_PATCH_SIZE;
+    let c_ae = IDEOGRAM46_VAE_CHANNELS;
+    let packed_c = p * p * c_ae; // 128
+    let num_tokens = grid_h * grid_w;
+    let expected = num_tokens * packed_c;
+    if tokens_f32.len() != expected {
+        return Err(Error::Config(format!(
+            "ideogram46_tokens_to_flux2_bf16 length {} != expected {expected} ([{grid_h}x{grid_w}, {packed_c}])",
+            tokens_f32.len()
+        )));
+    }
+    let bn_mean = bn.bn_mean.as_deref();
+    if let Some(m) = bn_mean
+        && m.len() != packed_c
+    {
+        return Err(Error::Config(format!(
+            "ideogram46_tokens_to_flux2_bf16 bn_mean length {} != expected {packed_c}",
+            m.len()
+        )));
+    }
+    let bn_std: Option<[f32; 128]> = match bn.bn_var.as_deref() {
+        Some(v) => {
+            if v.len() != packed_c {
+                return Err(Error::Config(format!(
+                    "ideogram46_tokens_to_flux2_bf16 bn_var length {} != expected {packed_c}",
+                    v.len()
+                )));
+            }
+            Some(std::array::from_fn(|cp| (v[cp] + bn.bn_eps).sqrt()))
+        }
+        None => None,
+    };
+
+    let mut out = Vec::with_capacity(expected * 2);
+    for tok in 0..num_tokens {
+        let tok_base = tok * packed_c;
+        for c in 0..c_ae {
+            for ph in 0..p {
+                for pw in 0..p {
+                    let cp = (c << 2) | (ph << 1) | pw;
+                    let slot = ((ph << 1) | pw) * c_ae + c;
+                    let mut v = tokens_f32[tok_base + slot] * IDEOGRAM46_LATENT_SCALE[slot]
+                        + IDEOGRAM46_LATENT_SHIFT[slot];
+                    if let Some(mean) = bn_mean {
+                        v -= mean[cp];
+                    }
+                    if let Some(ref stds) = bn_std {
+                        v /= stds[cp];
+                    }
+                    out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -316,19 +359,63 @@ pub fn ideogram46_gpu_euler_step_f32(
     })
 }
 
+/// Maximum number of distinct geometry states (`StepGraph` + fixed-VA staging buffers) retained
+/// in [`Ideogram46Pipeline`]'s warm LRU cache.
+const IDEOGRAM46_WARM_GRAPH_LRU_CAPACITY: usize = 4;
+
+/// Fast deterministic 128-bit content fingerprint over `(llm_features_bf16, reference_latents)`
+/// so repeated prompts / seed sweeps reuse already-projected `cond_tokens` with zero H2D upload
+/// and zero 245M-param `llm_cond_proj` execution.
+fn ideogram46_cond_fingerprint(cond: &Ideogram46DenoiseConditioning) -> (u64, u64) {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h1 = FNV_OFFSET ^ (cond.num_text_tokens as u64);
+    let mut h2 = 0x9e37_79b9_7f4a_7c15_u64 ^ (cond.llm_features_dim as u64);
+    let mut mix_bytes = |bytes: &[u8]| {
+        h1 ^= bytes.len() as u64;
+        h1 = h1.wrapping_mul(FNV_PRIME);
+        h2 = h2.wrapping_add(bytes.len() as u64).rotate_left(13);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &c in chunks {
+            let w = u64::from_le_bytes(c);
+            h1 ^= w;
+            h1 = h1.wrapping_mul(FNV_PRIME);
+            h2 = h2.wrapping_add(w ^ 0x517c_c1b7_2722_0a95).rotate_left(17);
+            h2 = h2.wrapping_mul(0x94d0_49bb_1331_11eb);
+        }
+        for &b in rem {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(FNV_PRIME);
+            h2 = h2.wrapping_add(u64::from(b)).rotate_left(7);
+        }
+    };
+    mix_bytes(&cond.llm_features_bf16);
+    h1 ^= cond.reference_latents.len() as u64;
+    h1 = h1.wrapping_mul(FNV_PRIME);
+    for r in &cond.reference_latents {
+        h1 ^= ((r.grid_h as u64) << 32) | (r.grid_w as u64);
+        h1 = h1.wrapping_mul(FNV_PRIME);
+        mix_bytes(&r.tokens_bf16);
+    }
+    (h1, h2)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Ideogram46CachedGeometry {
     grid_h: usize,
     grid_w: usize,
     num_text: usize,
     ref_grids: Vec<(usize, usize)>,
+    attn_policy: AttentionPolicy,
     lora_count: usize,
     lora_fingerprint: usize,
 }
 
-/// Persistent buffers & captured [`StepGraph`] cached across steps and warm requests.
+/// Persistent buffers & captured [`StepGraph`] cached across steps and warm requests
+/// (sharing a single reusable `StepCtx` owned by [`Ideogram46Pipeline`]).
 ///
-/// Safety-critical drop order: `graph` MUST drop BEFORE persistent tensors and `ctx`.
+/// Safety-critical drop order: `graph` MUST drop BEFORE persistent tensors so
+/// `cuGraphExecDestroy` always runs before freeing any device VAs baked into the graph.
 struct Ideogram46WarmGraphState {
     graph: StepGraph,
     geometry: Ideogram46CachedGeometry,
@@ -336,16 +423,23 @@ struct Ideogram46WarmGraphState {
     latents_f32: Tensor,
     v_pred_bf16: Tensor,
     zero_shift: Tensor,
+    img_indicator: Tensor,
+    step_adaln_input: Tensor,
+    cached_timesteps_bits: Vec<u32>,
+    cached_adaln_all: Option<Tensor>,
+    cond_fingerprint: Option<(u64, u64)>,
     rope: RopeTable,
     cond: Ideogram46PrecomputedCond,
-    ctx: StepCtx,
 }
 
 /// End-to-end Ideogram 4.6 dev pipeline (transformer + optional shared `Flux2Vae` + optional
-/// runtime `LoraSet` + cached `StepGraph` & strict-FP32 on-device Euler loop).
+/// runtime `LoraSet` + cached LRU `StepGraph`s & strict-FP32 on-device Euler loop).
 pub struct Ideogram46Pipeline {
-    /// Drops BEFORE `transformer`/`engine`.
-    warm_state: Option<Ideogram46WarmGraphState>,
+    /// LRU cache (oldest at index `0`, MRU at back) of up to
+    /// `IDEOGRAM46_WARM_GRAPH_LRU_CAPACITY` fixed-VA staging + `StepGraph` states.
+    /// Drops BEFORE `step_ctx`, `transformer`, and `engine`.
+    warm_states: Vec<Ideogram46WarmGraphState>,
+    step_ctx: Option<StepCtx>,
     vae_ctx: std::sync::Mutex<Option<StepCtx>>,
     engine: Arc<Engine>,
     transformer: Ideogram46Transformer,
@@ -365,7 +459,8 @@ impl Ideogram46Pipeline {
     pub fn new(engine: Arc<Engine>, transformer: Ideogram46Transformer) -> Self {
         let tile_config = VaeTileConfig::for_vram(engine.vram_budget_bytes());
         Self {
-            warm_state: None,
+            warm_states: Vec::new(),
+            step_ctx: None,
             vae_ctx: std::sync::Mutex::new(None),
             engine,
             transformer,
@@ -482,13 +577,35 @@ impl Ideogram46Pipeline {
     }
 
     pub fn clear_graph_cache(&mut self) {
-        if self.warm_state.is_some() && self.engine.is_cuda() {
+        if (!self.warm_states.is_empty() || self.step_ctx.is_some()) && self.engine.is_cuda() {
             let _ = self.engine.sync_compute();
         }
-        self.warm_state = None;
+        for st in &mut self.warm_states {
+            st.graph.invalidate_all();
+        }
+        self.warm_states.clear();
+        self.step_ctx = None;
         if let Ok(mut guard) = self.vae_ctx.lock() {
             *guard = None;
         }
+    }
+
+    /// Number of warm geometry states currently resident in the LRU graph cache.
+    pub fn cached_graph_count(&self) -> usize {
+        self.warm_states.len()
+    }
+
+    fn next_free_slot_namespace(&self) -> u16 {
+        for ns in 0..(IDEOGRAM46_WARM_GRAPH_LRU_CAPACITY as u16) {
+            if !self
+                .warm_states
+                .iter()
+                .any(|w| w.graph.slot_namespace() == ns)
+            {
+                return ns;
+            }
+        }
+        0
     }
 
     /// Release ephemeral GPU buffers owned by the VAE execution context (`vae_ctx` + non-VMM
@@ -556,7 +673,12 @@ impl Ideogram46Pipeline {
         let vae_engine = self.vae_engine.as_ref().unwrap_or(&self.engine);
         let mut guard = self.vae_ctx.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            *guard = Some(StepCtx::with_engine(Arc::clone(vae_engine), 64 * 1024 * 1024)?);
+            let vae_scratch = if vae_engine.is_cuda() {
+                256 * 1024 * 1024
+            } else {
+                64 * 1024 * 1024
+            };
+            *guard = Some(StepCtx::with_engine(Arc::clone(vae_engine), vae_scratch)?);
         }
         let ctx = guard.as_ref().expect("Ideogram46 vae_ctx initialized");
 
@@ -676,35 +798,81 @@ impl Ideogram46Pipeline {
             grid_w,
             num_text: cond.num_text_tokens,
             ref_grids: ref_grids.clone(),
+            attn_policy: self.attn_policy.clone(),
             lora_count,
             lora_fingerprint: lora_fp,
         };
 
-        let reuse_warm = self
-            .warm_state
-            .as_ref()
-            .is_some_and(|ws| ws.geometry == target_geom);
-
-        if reuse_warm {
-            self.graph_cache_hits += 1;
-        } else {
-            self.graph_cache_misses += 1;
-            if self.warm_state.is_some() && self.engine.is_cuda() {
-                let _ = self.engine.sync_compute();
-            }
-            self.warm_state = None;
-
+        // Ensure the shared reusable StepCtx exists (preserving its scratch slab across LRU warm states).
+        if self.step_ctx.is_none() {
             let total_seq = cond.num_text_tokens + num_ref + num_img;
             let d = self.transformer.config.emb_dim;
             let ff = self.transformer.config.intermediate_size;
-            let scratch_bytes = ((total_seq * (d * 8 + ff * 3) * 2) + 64 * 1024 * 1024)
-                .max(64 * 1024 * 1024);
+            let min_scratch = if self.engine.is_cuda() {
+                256 * 1024 * 1024
+            } else {
+                64 * 1024 * 1024
+            };
+            let scratch_bytes =
+                ((total_seq * (d * 8 + ff * 3) * 2) + 64 * 1024 * 1024).max(min_scratch);
             let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), scratch_bytes)?
                 .with_attn_policy(self.attn_policy.clone());
             if let Some(ref loras) = self.loras {
                 ctx.set_loras(Arc::clone(loras));
             }
-            let captured_scratch_capacity = ctx.scratch().capacity_bytes();
+            self.step_ctx = Some(ctx);
+        }
+
+        let graphs_active = self.graphs_enabled && self.engine.is_cuda();
+        let cur_cap = self
+            .step_ctx
+            .as_ref()
+            .expect("Ideogram46 step_ctx initialized")
+            .scratch()
+            .capacity_bytes();
+
+        let matched_pos = self
+            .warm_states
+            .iter()
+            .position(|ws| ws.geometry == target_geom);
+        let mut cache_hit = false;
+        if let Some(pos) = matched_pos {
+            let is_valid = self.warm_states[pos].captured_scratch_capacity == cur_cap
+                && self.warm_states[pos].graph.is_enabled() == graphs_active;
+            if is_valid {
+                let ws = self.warm_states.remove(pos);
+                self.warm_states.push(ws);
+                self.graph_cache_hits += 1;
+                cache_hit = true;
+            } else {
+                if self.engine.is_cuda() {
+                    self.engine.sync_compute()?;
+                }
+                let mut stale = self.warm_states.remove(pos);
+                stale.graph.invalidate_all();
+                drop(stale);
+            }
+        }
+
+        if !cache_hit {
+            self.graph_cache_misses += 1;
+            while self.warm_states.len() >= IDEOGRAM46_WARM_GRAPH_LRU_CAPACITY {
+                if self.engine.is_cuda() {
+                    self.engine.sync_compute()?;
+                }
+                let mut evicted = self.warm_states.remove(0);
+                evicted.graph.invalidate_all();
+                drop(evicted);
+            }
+
+            let ns = self.next_free_slot_namespace();
+            let ctx = self
+                .step_ctx
+                .as_ref()
+                .expect("Ideogram46 step_ctx initialized");
+            ctx.begin_step();
+            let d = self.transformer.config.emb_dim;
+            let adaln_dim = self.transformer.config.adaln_dim;
 
             let zero_shift = {
                 let zeros = vec![0.0_f32; d];
@@ -713,18 +881,23 @@ impl Ideogram46Pipeline {
                     DType::F32 => ctx.from_host_f32(&zeros, [d])?,
                     other => {
                         let tmp = ctx.from_host_f32(&zeros, [d])?;
-                        nn::to_dtype(&ctx, &tmp, other)?
+                        nn::to_dtype(ctx, &tmp, other)?
                     }
                 };
                 let mut p = ctx.alloc_persistent([d], act_dtype)?;
-                nn::copy_into(&ctx, &z, &mut p)?;
+                nn::copy_into(ctx, &z, &mut p)?;
                 p
             };
 
+            let img_indicator = self
+                .transformer
+                .precompute_output_image_indicator(ctx, act_dtype)?;
+            let step_adaln_input = ctx.alloc_persistent([1, adaln_dim], act_dtype)?;
+
             let positions =
                 ideogram46_sequence_position_ids(cond.num_text_tokens, &ref_grids, grid_h, grid_w);
-            let rope_scratch = build_ideogram46_mrope(&ctx, &self.transformer.config, &positions)?;
-            let rope = persist_rope(&ctx, &rope_scratch)?;
+            let rope_scratch = build_ideogram46_mrope(ctx, &self.transformer.config, &positions)?;
+            let rope = persist_rope(ctx, &rope_scratch)?;
 
             let latents_f32 = ctx.alloc_persistent([1, num_img, in_ch], DType::F32)?;
             let v_pred_bf16 = ctx.alloc_persistent([1, num_img, in_ch], act_dtype)?;
@@ -735,68 +908,103 @@ impl Ideogram46Pipeline {
                 num_ref_tokens: num_ref,
             };
 
-            let graphs_active = self.graphs_enabled && self.engine.is_cuda();
-            let graph = StepGraph::new(graphs_active);
+            let captured_scratch_capacity = ctx.scratch().capacity_bytes();
+            let graph = StepGraph::with_slot_namespace(graphs_active, ns);
 
-            self.warm_state = Some(Ideogram46WarmGraphState {
+            self.warm_states.push(Ideogram46WarmGraphState {
                 graph,
                 geometry: target_geom,
                 captured_scratch_capacity,
                 latents_f32,
                 v_pred_bf16,
                 zero_shift,
+                img_indicator,
+                step_adaln_input,
+                cached_timesteps_bits: Vec::new(),
+                cached_adaln_all: None,
+                cond_fingerprint: None,
                 rope,
                 cond: cond_placeholder,
-                ctx,
             });
         }
 
-        let ws = self
-            .warm_state
+        let step_ctx = self
+            .step_ctx
             .as_mut()
+            .expect("Ideogram46 step_ctx initialized");
+        let ws = self
+            .warm_states
+            .last_mut()
             .expect("Ideogram46WarmGraphState initialized");
 
-        // Stage initial latents and precompute `[text | ref]` conditioning once for all 12 steps.
-        ws.ctx.begin_step();
-        let init_t = ws
-            .ctx
-            .from_host_f32(&initial_latents_f32, [1, num_img, in_ch])?;
-        nn::copy_into(&ws.ctx, &init_t, &mut ws.latents_f32)?;
+        // Stage initial latents once, and precompute `[text | ref]` conditioning & batched timestep
+        // AdaLN embeddings ONLY when their inputs changed (zero 245M `llm_cond_proj` or
+        // `t_embedding` H2D overhead on warm seed-sweep / repeated-prompt runs!).
+        step_ctx.begin_step();
+        let init_t = step_ctx.from_host_f32(&initial_latents_f32, [1, num_img, in_ch])?;
+        nn::copy_into(step_ctx, &init_t, &mut ws.latents_f32)?;
 
-        let llm_t = {
-            let raw = ws.ctx.from_host_bf16(
-                &cond.llm_features_bf16,
-                [1, cond.num_text_tokens, cond.llm_features_dim],
+        let cond_fp = ideogram46_cond_fingerprint(cond);
+        if ws.cond_fingerprint != Some(cond_fp) {
+            let llm_t = {
+                let raw = step_ctx.from_host_bf16(
+                    &cond.llm_features_bf16,
+                    [1, cond.num_text_tokens, cond.llm_features_dim],
+                )?;
+                if act_dtype == DType::Bf16 {
+                    raw
+                } else {
+                    nn::to_dtype(step_ctx, &raw, act_dtype)?
+                }
+            };
+            let ref_t = if num_ref > 0 {
+                let ref_ch = self.transformer.config.ref_in_channels;
+                let mut cat_bf16 = Vec::with_capacity(num_ref * ref_ch * 2);
+                for r in &cond.reference_latents {
+                    cat_bf16.extend_from_slice(&r.tokens_bf16);
+                }
+                let raw = step_ctx.from_host_bf16(&cat_bf16, [1, num_ref, ref_ch])?;
+                Some(if act_dtype == DType::Bf16 {
+                    raw
+                } else {
+                    nn::to_dtype(step_ctx, &raw, act_dtype)?
+                })
+            } else {
+                None
+            };
+
+            let (fresh_cond, _, _) = self.transformer.precompute_conditioning_scratch(
+                step_ctx,
+                &llm_t,
+                ref_t.as_ref(),
+                &ws.zero_shift,
             )?;
-            if act_dtype == DType::Bf16 {
-                raw
-            } else {
-                nn::to_dtype(&ws.ctx, &raw, act_dtype)?
-            }
-        };
-        let ref_t = if num_ref > 0 {
-            let ref_ch = self.transformer.config.ref_in_channels;
-            let mut cat_bf16 = Vec::with_capacity(num_ref * ref_ch * 2);
-            for r in &cond.reference_latents {
-                cat_bf16.extend_from_slice(&r.tokens_bf16);
-            }
-            let raw = ws.ctx.from_host_bf16(&cat_bf16, [1, num_ref, ref_ch])?;
-            Some(if act_dtype == DType::Bf16 {
-                raw
-            } else {
-                nn::to_dtype(&ws.ctx, &raw, act_dtype)?
-            })
-        } else {
-            None
-        };
+            nn::copy_into(step_ctx, &fresh_cond, &mut ws.cond.cond_tokens)?;
+            ws.cond_fingerprint = Some(cond_fp);
+        }
 
-        let (fresh_cond, _, _) = self.transformer.precompute_conditioning_scratch(
-            &ws.ctx,
-            &llm_t,
-            ref_t.as_ref(),
-            &ws.zero_shift,
-        )?;
-        nn::copy_into(&ws.ctx, &fresh_cond, &mut ws.cond.cond_tokens)?;
+        let step_timesteps = &timesteps[..steps];
+        let step_t_bits: Vec<u32> = step_timesteps.iter().map(|t| t.to_bits()).collect();
+        if ws.cached_adaln_all.is_none() || ws.cached_timesteps_bits != step_t_bits {
+            let adaln_all =
+                self.transformer
+                    .precompute_adaln_inputs(step_ctx, step_timesteps, act_dtype)?;
+            ws.cached_adaln_all = Some(adaln_all);
+            ws.cached_timesteps_bits = step_t_bits;
+        }
+        let adaln_all = ws
+            .cached_adaln_all
+            .as_ref()
+            .expect("Ideogram46 precomputed adaln_all present")
+            .clone();
+        let post_prep_cap = step_ctx.scratch().capacity_bytes();
+        if post_prep_cap != ws.captured_scratch_capacity {
+            if self.engine.is_cuda() {
+                self.engine.sync_compute()?;
+            }
+            ws.graph.invalidate_all();
+            ws.captured_scratch_capacity = post_prep_cap;
+        }
 
         let mut steps_executed = 0usize;
         let mut cancelled = false;
@@ -811,23 +1019,26 @@ impl Ideogram46Pipeline {
             let s_val = timesteps[step_idx + 1];
             let delta = s_val - t_val;
 
-            ws.ctx.begin_step();
+            step_ctx.begin_step();
             let x_step = if act_dtype == DType::F32 {
                 ws.latents_f32.clone()
             } else {
-                nn::to_dtype(&ws.ctx, &ws.latents_f32, act_dtype)?
+                nn::to_dtype(step_ctx, &ws.latents_f32, act_dtype)?
             };
+            let step_adaln_slice = adaln_all.narrow(0, step_idx, 1)?;
+            nn::copy_into(step_ctx, &step_adaln_slice, &mut ws.step_adaln_input)?;
 
             let graph_opt = if self.graphs_enabled && self.engine.is_cuda() {
                 Some(&mut ws.graph)
             } else {
                 None
             };
-            self.transformer.forward_with_precomputed_into(
-                &mut ws.ctx,
+            self.transformer.forward_with_precomputed_adaln_into(
+                step_ctx,
                 &x_step,
                 &ws.cond,
-                &[t_val],
+                &ws.step_adaln_input,
+                &ws.img_indicator,
                 &ws.rope,
                 &ws.zero_shift,
                 step_idx,
@@ -836,18 +1047,18 @@ impl Ideogram46Pipeline {
                 &mut ws.v_pred_bf16,
             )?;
 
-            if ws.ctx.scratch().capacity_bytes() != ws.captured_scratch_capacity {
-                ws.captured_scratch_capacity = ws.ctx.scratch().capacity_bytes();
+            if step_ctx.scratch().capacity_bytes() != ws.captured_scratch_capacity {
+                ws.captured_scratch_capacity = step_ctx.scratch().capacity_bytes();
                 ws.graph.invalidate_all();
             }
 
-            ideogram46_gpu_euler_step_f32(&ws.ctx, &mut ws.latents_f32, &ws.v_pred_bf16, delta)?;
+            ideogram46_gpu_euler_step_f32(step_ctx, &mut ws.latents_f32, &ws.v_pred_bf16, delta)?;
             steps_executed += 1;
             on_step(step_idx + 1, steps);
         }
 
         self.last_graph_stats = ws.graph.stats();
-        let final_latents_f32 = ws.ctx.to_host_f32(&ws.latents_f32)?;
+        let final_latents_f32 = step_ctx.to_host_f32(&ws.latents_f32)?;
 
         Ok(Ideogram46DenoiseOutput {
             latents_f32: final_latents_f32,
@@ -876,7 +1087,12 @@ impl Ideogram46Pipeline {
         let vae_engine = self.vae_engine.as_ref().unwrap_or(&self.engine);
         let mut guard = self.vae_ctx.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            *guard = Some(StepCtx::with_engine(Arc::clone(vae_engine), 64 * 1024 * 1024)?);
+            let vae_scratch = if vae_engine.is_cuda() {
+                256 * 1024 * 1024
+            } else {
+                64 * 1024 * 1024
+            };
+            *guard = Some(StepCtx::with_engine(Arc::clone(vae_engine), vae_scratch)?);
         }
         let ctx = guard.as_ref().expect("Ideogram46 vae_ctx initialized");
         ctx.begin_step();

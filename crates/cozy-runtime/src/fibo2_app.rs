@@ -695,6 +695,125 @@ fn resolve_caption(
     }
 }
 
+/// Maximum number of assembled BF16 [`Fibo2TextBundles`] retained in [`Fibo2BundleCache`].
+///
+/// Covers repeated warm prompts, T2I `base` prompts, and constant CFG negative prompts without
+/// re-cloning 15-layer FP32 hidden states from `StageMemo` or re-running host RMSNorm + BF16
+/// packing on every warm invoke.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const FIBO2_BUNDLE_CACHE_CAPACITY: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+struct Fibo2BundleCacheKey {
+    model_snapshot: Option<String>,
+    model_store: Option<PathBuf>,
+    model_component: Option<String>,
+    lora_snapshot: Option<String>,
+    lora_component: Option<String>,
+    weights_fingerprint: Option<String>,
+    precomputed_safetensors: Option<PathBuf>,
+    allow_synthetic_fallback: bool,
+    formatted_prompt: String,
+    images_fingerprint: (u64, u64),
+    layer_dim: usize,
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn mix_fibo2_cache_bytes(mut h1: u64, mut h2: u64, bytes: &[u8]) -> (u64, u64) {
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K2: u64 = 0xbf58_476d_1ce4_e5b9;
+    h1 = (h1 ^ (bytes.len() as u64)).wrapping_mul(K1);
+    h2 = (h2 ^ (bytes.len() as u64).rotate_left(17)).wrapping_mul(K2);
+    let chunks = bytes.chunks_exact(8);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        let w = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        h1 = (h1 ^ w).wrapping_mul(K1).rotate_left(27);
+        h2 = (h2 ^ w.wrapping_add(K2)).wrapping_mul(K2).rotate_left(31);
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        let w = u64::from_le_bytes(tail);
+        h1 = (h1 ^ w).wrapping_mul(K1).rotate_left(27);
+        h2 = (h2 ^ w.wrapping_add(K2)).wrapping_mul(K2).rotate_left(31);
+    }
+    (h1, h2)
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn llm_rgb_images_fingerprint(images: &[LlmRgbImage]) -> (u64, u64) {
+    let mut h1 = 0xcbf2_9ce4_8422_2325_u64 ^ (images.len() as u64);
+    let mut h2 = 0x8422_2325_cbf2_9ce4_u64;
+    for img in images {
+        let dims = (u64::from(img.width) << 32) | u64::from(img.height);
+        h1 = (h1 ^ dims).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        if let Some(ref id) = img.id {
+            (h1, h2) = mix_fibo2_cache_bytes(h1, h2, id.as_bytes());
+        }
+        (h1, h2) = mix_fibo2_cache_bytes(h1, h2, &img.rgb);
+    }
+    (h1, h2)
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+impl Fibo2BundleCacheKey {
+    fn new(
+        llm_cfg: &LlmClientConfig,
+        formatted_prompt: &str,
+        images: &[LlmRgbImage],
+        layer_dim: usize,
+    ) -> Self {
+        Self {
+            model_snapshot: llm_cfg.model_snapshot.clone(),
+            model_store: llm_cfg.model_store.clone(),
+            model_component: llm_cfg.model_component.clone(),
+            lora_snapshot: llm_cfg.lora_snapshot.clone(),
+            lora_component: llm_cfg.lora_component.clone(),
+            weights_fingerprint: llm_cfg.weights_fingerprint.clone(),
+            precomputed_safetensors: llm_cfg.precomputed_safetensors.clone(),
+            allow_synthetic_fallback: llm_cfg.allow_synthetic_fallback,
+            formatted_prompt: formatted_prompt.to_owned(),
+            images_fingerprint: llm_rgb_images_fingerprint(images),
+            layer_dim,
+        }
+    }
+}
+
+/// Small 4-entry LRU cache of assembled BF16 [`Fibo2TextBundles`] stored on [`WarmFibo2Runner`].
+#[derive(Default)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) struct Fibo2BundleCache {
+    entries: Vec<(Fibo2BundleCacheKey, Fibo2TextBundles)>,
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+impl Fibo2BundleCache {
+    fn get(&mut self, key: &Fibo2BundleCacheKey) -> Option<Fibo2TextBundles> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos);
+        let cloned = entry.1.clone();
+        self.entries.push(entry);
+        Some(cloned)
+    }
+
+    fn insert(&mut self, key: Fibo2BundleCacheKey, bundles: Fibo2TextBundles) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= FIBO2_BUNDLE_CACHE_CAPACITY {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, bundles));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 /// Shared Fibo 2.0 execution helper for both live CUDA GPU pipelines and CPU unit tests.
 ///
 /// Returns `(images, rewritten_prompt, cancelled, peak_vram_bytes)`.
@@ -709,6 +828,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
     upsampler_binding: Option<&UpsamplerSlotBinding>,
     edit_upsampler_binding: Option<&UpsamplerSlotBinding>,
     llm_cache: Option<&SharedLlmClientCache>,
+    mut bundle_cache: Option<&mut Fibo2BundleCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
@@ -874,8 +994,16 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
         prompt_llm_images.push(to_llm_rgb(strip)?);
     }
 
-    let prompt_bundles: Fibo2TextBundles =
-        crate::llm_client::resolve_fibo2_bundles_cached_with_stage(
+    let prompt_key =
+        Fibo2BundleCacheKey::new(llm_cfg, &formatted_prompt, &prompt_llm_images, layer_dim);
+    let prompt_bundles: Fibo2TextBundles = if let Some(cached) = bundle_cache
+        .as_deref_mut()
+        .and_then(|c| c.get(&prompt_key))
+    {
+        let _ = send_stage_frame(writer, request_id, "encoding prompt");
+        cached
+    } else {
+        let assembled = crate::llm_client::resolve_fibo2_bundles_cached_with_stage(
             llm_cfg,
             llm_cache,
             None,
@@ -886,17 +1014,35 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
                 let _ = send_stage_frame(writer, request_id, stage);
             },
         )?;
+        if let Some(cache) = bundle_cache.as_deref_mut() {
+            cache.insert(prompt_key, assembled.clone());
+        }
+        assembled
+    };
 
     let base_bundles = if has_text_images && te_edit_images.is_empty() {
         let base_prompt = prepare_t2i_prompt(&caption, Some(""));
-        Some(resolve_fibo2_bundles_cached(
-            llm_cfg,
-            llm_cache,
-            None,
-            &base_prompt,
-            Vec::new(),
-            layer_dim,
-        )?)
+        let base_key = Fibo2BundleCacheKey::new(llm_cfg, &base_prompt, &[], layer_dim);
+        let assembled = if let Some(cached) = bundle_cache
+            .as_deref_mut()
+            .and_then(|c| c.get(&base_key))
+        {
+            cached
+        } else {
+            let b = resolve_fibo2_bundles_cached(
+                llm_cfg,
+                llm_cache,
+                None,
+                &base_prompt,
+                Vec::new(),
+                layer_dim,
+            )?;
+            if let Some(cache) = bundle_cache.as_deref_mut() {
+                cache.insert(base_key, b.clone());
+            }
+            b
+        };
+        Some(assembled)
     } else {
         None
     };
@@ -911,14 +1057,27 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
             FIBO2_DEFAULT_NEGATIVE_PROMPT
         };
         let neg_fmt = prepare_t2i_prompt(neg_raw, None);
-        Some(resolve_fibo2_bundles_cached(
-            llm_cfg,
-            llm_cache,
-            None,
-            &neg_fmt,
-            Vec::new(),
-            layer_dim,
-        )?)
+        let neg_key = Fibo2BundleCacheKey::new(llm_cfg, &neg_fmt, &[], layer_dim);
+        let assembled = if let Some(cached) = bundle_cache
+            .as_deref_mut()
+            .and_then(|c| c.get(&neg_key))
+        {
+            cached
+        } else {
+            let b = resolve_fibo2_bundles_cached(
+                llm_cfg,
+                llm_cache,
+                None,
+                &neg_fmt,
+                Vec::new(),
+                layer_dim,
+            )?;
+            if let Some(cache) = bundle_cache.as_deref_mut() {
+                cache.insert(neg_key, b.clone());
+            }
+            b
+        };
+        Some(assembled)
     } else {
         None
     };
@@ -1160,6 +1319,7 @@ pub struct WarmFibo2Runner {
     pipeline: Fibo2Pipeline,
     dit_lane: strassen::QuantLane,
     active_adapters: Vec<WarmAdapterKey>,
+    bundle_cache: Fibo2BundleCache,
     engine: Arc<Engine>,
 }
 
@@ -1210,6 +1370,7 @@ impl Runner for WarmFibo2Runner {
     fn release_ephemera(&mut self) {
         #[cfg(feature = "cuda")]
         {
+            self.bundle_cache.clear();
             let _ = release_fibo2_gpu_ephemera(&mut self.pipeline, &self.engine);
         }
     }
@@ -1309,6 +1470,12 @@ struct Rmbg3WireRequest {
     output_format: Option<Value>,
     #[serde(default)]
     seed: Option<Value>,
+    #[serde(default)]
+    profile: Option<Value>,
+    #[serde(default)]
+    attention_backend: Option<Value>,
+    #[serde(default)]
+    attention_kernel: Option<Value>,
 }
 
 /// Strongly-typed `fibo-2` (and `rmbg-3`) request parsed and validated by [`Fibo2App`].
@@ -1391,6 +1558,9 @@ const RMBG3_FIELDS: &[&str] = &[
     "mode",
     "output_format",
     "seed",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
 ];
 
 const FIBO2_ENTRYPOINTS: &[EntrypointSchema] = &[
@@ -1443,7 +1613,10 @@ impl ModelApp for Fibo2App {
             payload.clone()
         };
         if is_rmbg3_request(meta.application, entrypoint) {
-            let sanitized = strip_unconsumed_host_fields(&normalized, &[]);
+            let sanitized = strip_unconsumed_host_fields(
+                &normalized,
+                &["profile", "attention_backend", "attention_kernel"],
+            );
             let _wire: Rmbg3WireRequest = serde_json::from_value(sanitized)
                 .map_err(|e| format!("invalid rmbg-3 request: {e}"))?;
         } else {
@@ -1611,6 +1784,7 @@ impl ModelApp for Fibo2App {
                 pipeline,
                 dit_lane,
                 active_adapters: Vec::new(),
+                bundle_cache: Fibo2BundleCache::default(),
                 engine,
             })
         }
@@ -1737,6 +1911,7 @@ impl ModelApp for Fibo2App {
                 active_upsampler,
                 active_edit_upsampler,
                 llm_cache,
+                Some(&mut runner.bundle_cache),
                 cancel,
                 ctx.writer_mut(),
             )?;
