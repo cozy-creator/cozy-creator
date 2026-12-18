@@ -1785,6 +1785,8 @@ mod tests {
         assert_eq!(extract_spec.entrypoint, "extract_faces");
         assert_eq!(extract_spec.models.len(), 1);
         assert_eq!(extract_spec.models[0].parameter, "face_detector");
+        assert_eq!(extract_spec.models[0].model, "opencv/face-detection-yunet");
+        assert_eq!(extract_spec.models[0].release, "0.1.0");
 
         let (swap_spec, ..) = build_face_identity_spec(
             "swap_face",
@@ -1793,8 +1795,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(swap_spec.entrypoint, "swap_face");
-        assert_eq!(swap_spec.models.len(), 3);
-        let params: Vec<&str> = swap_spec.models.iter().map(|m| m.parameter.as_str()).collect();
-        assert_eq!(params, vec!["face_detector", "face_embedder", "face_swapper"]);
+        // `face_swapper` is an optional `on_demand` slot with no default checkpoint (`cr-374`).
+        assert_eq!(swap_spec.models.len(), 2);
+        let params: Vec<(&str, &str, &str)> = swap_spec
+            .models
+            .iter()
+            .map(|m| (m.parameter.as_str(), m.model.as_str(), m.release.as_str()))
+            .collect();
+        assert_eq!(
+            params,
+            vec![
+                ("face_detector", "opencv/face-detection-yunet", "0.1.0"),
+                ("face_embedder", "fal/auraface-v1", "0.1.0"),
+            ]
+        );
     }
 }

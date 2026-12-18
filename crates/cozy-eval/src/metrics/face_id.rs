@@ -663,18 +663,27 @@ impl NativeFaceIdScorer {
 
     /// Load YuNet and ArcFace directly from `.safetensors` files on `engine`, automatically
     /// inferring the matching [`YuNetConfig`] (`yunet_n` vs `yunet_s`) and [`ArcFaceConfig`]
-    /// (`ir_se50`, `ir_50`, `resnet18`, or `tiny`) from the tensor header shapes and keys.
+    /// (`iresnet100`, `ir_se100`, `ir_se50`, `ir_50`, `resnet18`, or `tiny`) from the tensor
+    /// header shapes and keys.
     pub fn from_safetensors_files(
         yunet_path: &Path,
         arcface_path: &Path,
         engine: Arc<Engine>,
     ) -> Result<Self> {
-        let yunet_map = parse_safetensors_file(yunet_path, Some("yunet."))?;
+        let yunet_map = strip_known_prefix(
+            parse_safetensors_file(yunet_path, Some("yunet."))?,
+            "backbone.model0.conv1.weight",
+            &["face_detector.", "model."],
+        );
         let yunet_cfg = infer_yunet_config(&yunet_map);
         let yunet_wl = WeightLoader::from_host_bytes_on_engine(engine.clone(), yunet_map)
             .map_err(|e| EvalError::Metric(format!("failed to load YuNet weights: {e}")))?;
 
-        let arcface_map = parse_safetensors_file(arcface_path, Some("arcface."))?;
+        let arcface_map = strip_known_prefix(
+            parse_safetensors_file(arcface_path, Some("arcface."))?,
+            "conv1.weight",
+            &["face_embedder.", "model."],
+        );
         let arcface_cfg = infer_arcface_config(&arcface_map);
         let arcface_wl = WeightLoader::from_host_bytes_on_engine(engine.clone(), arcface_map)
             .map_err(|e| EvalError::Metric(format!("failed to load ArcFace weights: {e}")))?;
@@ -683,8 +692,8 @@ impl NativeFaceIdScorer {
     }
 }
 
-/// Auto-discover `yunet*.safetensors` and `arcface*.safetensors` inside `dir` (deterministic
-/// sorted filename order, case-insensitive prefix/extension match).
+/// Auto-discover `yunet*.safetensors` and `arcface*.safetensors` / `auraface*.safetensors`
+/// inside `dir` (deterministic sorted filename order, case-insensitive prefix/extension match).
 pub fn discover_face_id_weights(dir: &Path) -> Result<(PathBuf, PathBuf)> {
     if !dir.is_dir() {
         return Err(EvalError::Config(format!(
@@ -711,7 +720,9 @@ pub fn discover_face_id_weights(dir: &Path) -> Result<(PathBuf, PathBuf)> {
         }
         if yunet.is_none() && lower.starts_with("yunet") {
             yunet = Some(path.clone());
-        } else if arcface.is_none() && lower.starts_with("arcface") {
+        } else if arcface.is_none()
+            && (lower.starts_with("arcface") || lower.starts_with("auraface"))
+        {
             arcface = Some(path.clone());
         }
     }
@@ -1001,17 +1012,51 @@ fn parse_safetensors_dtype(key: &str, raw: &str) -> Result<DType> {
     }
 }
 
+fn strip_known_prefix(map: TensorMap, anchor_key: &str, prefixes: &[&str]) -> TensorMap {
+    if map.contains_key(anchor_key) {
+        return map;
+    }
+    let Some(matched) = prefixes
+        .iter()
+        .copied()
+        .find(|p| map.contains_key(&format!("{p}{anchor_key}")))
+    else {
+        return map;
+    };
+    map.into_iter()
+        .map(|(k, v)| {
+            let stripped = k.strip_prefix(matched).unwrap_or(&k).to_owned();
+            (stripped, v)
+        })
+        .collect()
+}
+
 fn infer_yunet_config(map: &TensorMap) -> YuNetConfig {
     let stage1_out = map
-        .get("backbone.model1.conv2.pointwise.weight")
+        .get("backbone.model1.conv2.conv1.weight")
         .or_else(|| map.get("backbone.model1.conv2.conv2.weight"))
+        .or_else(|| map.get("backbone.model1.conv2.pointwise.weight"))
         .and_then(|(_, shape, _)| shape.as_slice().first().copied());
-    let has_shared = map.keys().any(|k| k.starts_with("bbox_head.multi_level_share_convs."));
-    if stage1_out == Some(32) || !has_shared {
+    let mut cfg = if stage1_out == Some(32) {
         YuNetConfig::yunet_s()
     } else {
         YuNetConfig::yunet_n()
+    };
+    let mut shared = 0usize;
+    while map.contains_key(&format!(
+        "bbox_head.multi_level_share_convs.0.{shared}.conv1.weight"
+    )) {
+        shared += 1;
     }
+    if shared == 0
+        && map
+            .keys()
+            .any(|k| k.starts_with("bbox_head.multi_level_share_convs."))
+    {
+        shared = 1;
+    }
+    cfg.shared_stacked_convs = shared;
+    cfg
 }
 
 fn infer_arcface_config(map: &TensorMap) -> ArcFaceConfig {
@@ -1020,15 +1065,140 @@ fn infer_arcface_config(map: &TensorMap) -> ArcFaceConfig {
         .and_then(|(_, shape, _)| shape.as_slice().first().copied())
         .unwrap_or(64);
     let has_se = map.keys().any(|k| k.contains(".se."));
+    let has_layer3_29 = map.keys().any(|k| k.starts_with("layer3.29."));
     let has_layer3_13 = map.keys().any(|k| k.starts_with("layer3.13."));
     let has_layer3_1 = map.keys().any(|k| k.starts_with("layer3.1."));
-    if stem_ch == 8 && !has_layer3_1 {
+    let mut cfg = if stem_ch == 8 && !has_layer3_1 {
         ArcFaceConfig::tiny()
+    } else if has_layer3_29 {
+        if has_se {
+            ArcFaceConfig::ir_se100()
+        } else {
+            ArcFaceConfig::iresnet100()
+        }
     } else if !has_layer3_13 && has_layer3_1 && !has_se {
         ArcFaceConfig::resnet18()
     } else if has_se {
         ArcFaceConfig::ir_se50()
     } else {
         ArcFaceConfig::ir_50()
+    };
+
+    if let Some((_, shape, _)) = map.get("conv1.weight")
+        && shape.as_slice().len() == 4
+    {
+        cfg.stem_channels = shape.as_slice()[0];
+    }
+    for stage in 0..4 {
+        let prefix = format!("layer{}.", stage + 1);
+        let mut max_idx: Option<usize> = None;
+        for key in map.keys() {
+            if let Some(rest) = key.strip_prefix(&prefix)
+                && let Some((idx_str, tail)) = rest.split_once('.')
+                && tail == "conv1.weight"
+                && let Ok(idx) = idx_str.parse::<usize>()
+            {
+                max_idx = Some(max_idx.map_or(idx, |prev| prev.max(idx)));
+            }
+        }
+        if let Some(idx) = max_idx {
+            cfg.stage_blocks[stage] = idx + 1;
+        }
+        if let Some((_, shape, _)) = map.get(&format!("{prefix}0.conv1.weight"))
+            && shape.as_slice().len() == 4
+        {
+            cfg.stage_channels[stage] = shape.as_slice()[0];
+        }
+    }
+    cfg.use_se = has_se;
+    if has_se
+        && let Some((_, shape, _)) = map.get("layer1.0.se.fc1.weight")
+        && shape.as_slice().len() == 4
+        && shape.as_slice()[0] > 0
+    {
+        cfg.se_reduction = (cfg.stage_channels[0] / shape.as_slice()[0]).max(1);
+    }
+    if let Some((_, shape, _)) = map.get("fc.weight")
+        && shape.as_slice().len() == 2
+        && cfg.stage_channels[3] > 0
+    {
+        let dims = shape.as_slice();
+        cfg.embedding_dim = dims[0];
+        let area = dims[1] / cfg.stage_channels[3];
+        let side = area.isqrt();
+        if side > 0 && side * side == area {
+            cfg.input_size = side * 16;
+        }
+    }
+    cfg
+}
+
+#[cfg(test)]
+mod config_inference_tests {
+    use super::*;
+
+    fn map_from_manifest(manifest: &strassen::weights::WeightManifest) -> TensorMap {
+        let mut map = TensorMap::new();
+        for entry in &manifest.weights {
+            map.insert(entry.key.clone(), (Vec::new(), entry.shape.clone(), entry.dtype));
+        }
+        map
+    }
+
+    #[test]
+    fn infer_arcface_config_detects_iresnet100_and_se_variants() {
+        let ir100 = ArcFaceConfig::iresnet100();
+        let ir100_map = map_from_manifest(&ir100.canonical_manifest().unwrap());
+        assert_eq!(infer_arcface_config(&ir100_map), ir100);
+
+        let ir_se100 = ArcFaceConfig::ir_se100();
+        let ir_se100_map = map_from_manifest(&ir_se100.canonical_manifest().unwrap());
+        assert_eq!(infer_arcface_config(&ir_se100_map), ir_se100);
+
+        let ir_se50 = ArcFaceConfig::ir_se50();
+        let ir_se50_map = map_from_manifest(&ir_se50.canonical_manifest().unwrap());
+        assert_eq!(infer_arcface_config(&ir_se50_map), ir_se50);
+
+        let ir50 = ArcFaceConfig::ir_50();
+        let ir50_map = map_from_manifest(&ir50.canonical_manifest().unwrap());
+        assert_eq!(infer_arcface_config(&ir50_map), ir50);
+
+        // Minimal key-only check for `layer3.29.` detection (without full manifest).
+        let mut minimal = TensorMap::new();
+        minimal.insert(
+            "conv1.weight".to_owned(),
+            (Vec::new(), DimVec::from_slice(&[64, 3, 3, 3]).unwrap(), DType::F32),
+        );
+        minimal.insert(
+            "layer3.29.conv1.weight".to_owned(),
+            (
+                Vec::new(),
+                DimVec::from_slice(&[256, 256, 3, 3]).unwrap(),
+                DType::F32,
+            ),
+        );
+        let inferred = infer_arcface_config(&minimal);
+        assert_eq!(inferred.stage_blocks, [3, 13, 30, 3]);
+        assert!(!inferred.use_se);
+
+        minimal.insert(
+            "layer1.0.se.fc1.weight".to_owned(),
+            (Vec::new(), DimVec::from_slice(&[4, 64, 1, 1]).unwrap(), DType::F32),
+        );
+        let inferred_se = infer_arcface_config(&minimal);
+        assert_eq!(inferred_se.stage_blocks, [3, 13, 30, 3]);
+        assert!(inferred_se.use_se);
+        assert_eq!(inferred_se.se_reduction, 16);
+    }
+
+    #[test]
+    fn infer_yunet_config_detects_yunet_s_and_yunet_n() {
+        let ys = YuNetConfig::yunet_s();
+        let ys_map = map_from_manifest(&ys.canonical_manifest().unwrap());
+        assert_eq!(infer_yunet_config(&ys_map), ys);
+
+        let yn = YuNetConfig::yunet_n();
+        let yn_map = map_from_manifest(&yn.canonical_manifest().unwrap());
+        assert_eq!(infer_yunet_config(&yn_map), yn);
     }
 }
