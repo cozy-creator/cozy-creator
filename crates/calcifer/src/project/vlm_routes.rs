@@ -243,7 +243,9 @@ pub(super) fn collect_rewrite_context(
     prompt: &str,
     include_images: bool,
 ) -> (Vec<RewriteMention>, Vec<(String, PathBuf)>) {
-    collect_rewrite_context_from_prompts(folder, doc, lock, stand, &[prompt], include_images)
+    let (mentions, image_targets, _image_slots) =
+        collect_rewrite_context_from_prompts(folder, doc, lock, stand, &[prompt], include_images);
+    (mentions, image_targets)
 }
 
 fn collect_rewrite_context_from_prompts(
@@ -253,12 +255,17 @@ fn collect_rewrite_context_from_prompts(
     stand: &[format::Standing],
     prompts: &[&str],
     include_images: bool,
-) -> (Vec<RewriteMention>, Vec<(String, PathBuf)>) {
+) -> (
+    Vec<RewriteMention>,
+    Vec<(String, PathBuf)>,
+    std::collections::BTreeMap<String, usize>,
+) {
     let mut mentions: Vec<RewriteMention> = Vec::new();
     let mut image_targets: Vec<(String, PathBuf)> = Vec::new();
     let mut edit_image_pos: Option<usize> = None;
     let mut seen_mentions: HashMap<(String, String), usize> = HashMap::new();
-    let mut image_key_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut image_key_to_idx: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
 
     for prompt in prompts {
         for inner in graph::mentions(prompt) {
@@ -341,6 +348,9 @@ fn collect_rewrite_context_from_prompts(
                         if needs_edit_slot {
                             edit_image_pos = Some(existing_pos);
                         }
+                        if parsed.is_edit() || parsed.role.is_reference() {
+                            image_key_to_idx.insert(spelled_key, existing_pos);
+                        }
                     } else {
                         let pos = image_targets.len();
                         if needs_edit_slot {
@@ -363,9 +373,16 @@ fn collect_rewrite_context_from_prompts(
     {
         let edit_img = image_targets.remove(pos);
         image_targets.insert(0, edit_img);
+        for idx in image_key_to_idx.values_mut() {
+            if *idx == pos {
+                *idx = 0;
+            } else if *idx < pos {
+                *idx += 1;
+            }
+        }
     }
 
-    (mentions, image_targets)
+    (mentions, image_targets, image_key_to_idx)
 }
 
 /// One project's inputs to the enhancer, without a backend, account or network client.
@@ -482,7 +499,7 @@ impl<'a> RewriteProject<'a> {
         };
         let expanded = doc.expand_text_mentions(source, tags);
         let prompt_sources = [expanded.as_str()];
-        let (mentions, image_targets) = collect_rewrite_context_from_prompts(
+        let (mentions, image_targets, image_slots) = collect_rewrite_context_from_prompts(
             self.folder,
             doc,
             self.lock,
@@ -528,6 +545,7 @@ impl<'a> RewriteProject<'a> {
             field: asked.field,
             prompt: if source_is_enhanced { asked.prompt } else { expanded },
             mentions,
+            image_slots,
             mode: asked.mode,
             aspect_ratio,
             supports_negative,

@@ -181,27 +181,30 @@ fn parse_flux3_normalized_box(val: &Value, field: &str) -> std::result::Result<[
 /// patch grid while keeping sides in `64..=4096` and total area `<= 4 MiP`.
 /// Returns `(fit_dims, canvas_dims)`.
 pub fn flux3_klein_reference_canvas(width: u32, height: u32) -> ((u32, u32), (u32, u32)) {
-    const MIN_SIDE: u32 = 64;
-    const MAX_SIDE: u32 = 4096;
-    const PATCH: u32 = flux_3_klein::FLUX3_PATCH_PX;
-    const MATCH_MAX_PIXELS: u64 = 4 * 1024 * 1024;
+    flux_3_klein::reference_canvas(width.max(1), height.max(1))
+        .expect("non-zero dimensions always produce a valid FLUX.3 Klein reference canvas")
+}
 
-    let w = width.max(1);
-    let h = height.max(1);
-    let ceil_patch = |v: u32| -> u32 { v.div_ceil(PATCH) * PATCH };
-    let mut scale = 1.0_f64
-        .min((MATCH_MAX_PIXELS as f64 / (f64::from(w) * f64::from(h))).sqrt())
-        .min(f64::from(MAX_SIDE) / f64::from(w.max(h)));
-    loop {
-        let fit_w = ((f64::from(w) * scale).round() as u32).max(1);
-        let fit_h = ((f64::from(h) * scale).round() as u32).max(1);
-        let canvas_w = ceil_patch(fit_w).clamp(MIN_SIDE, MAX_SIDE);
-        let canvas_h = ceil_patch(fit_h).clamp(MIN_SIDE, MAX_SIDE);
-        if u64::from(canvas_w) * u64::from(canvas_h) <= MATCH_MAX_PIXELS {
-            return ((fit_w, fit_h), (canvas_w, canvas_h));
-        }
-        scale *= 0.995;
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn crop_rgba8(
+    rgba: &[u8],
+    src_w: u32,
+    left: u32,
+    top: u32,
+    crop_w: u32,
+    crop_h: u32,
+) -> Vec<u8> {
+    let sw = src_w as usize;
+    let l = left as usize;
+    let t = top as usize;
+    let cw = crop_w as usize;
+    let ch = crop_h as usize;
+    let mut out = Vec::with_capacity(cw * ch * 4);
+    for y in t..(t + ch) {
+        let row_start = (y * sw + l) * 4;
+        out.extend_from_slice(&rgba[row_start..row_start + cw * 4]);
     }
+    out
 }
 
 /// Fit an aspect ratio `(aspect_w, aspect_h)` to `target_megapixels` (in `1024²` binary MiP units)
@@ -728,6 +731,33 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send + ?Sized>(
     )
     .map_err(Error::Config)?;
 
+    // Mirror `prepare_single_reference_rgb`'s reflect-padding crop box so lone non-16-aligned
+    // references edited at native canvas size are cropped back cleanly after VAE decode without
+    // leaving mirrored border strips.
+    let single_ref_crop_box = if extras.references.len() == 1
+        && extras.init_image.is_none()
+        && extras.has_edit_target
+        && !extras.explicit_dimensions
+        && !extras.has_placed_references()
+        && !extras.upscale
+        && extras.megapixels.is_none()
+        && let Some((ref_w, ref_h)) = first_media_dims
+    {
+        let ((fit_w, fit_h), (canvas_w, canvas_h)) = flux3_klein_reference_canvas(ref_w, ref_h);
+        if effective_w == canvas_w
+            && effective_h == canvas_h
+            && (fit_w != canvas_w || fit_h != canvas_h)
+        {
+            let left = (canvas_w - fit_w) / 2;
+            let top = (canvas_h - fit_h) / 2;
+            Some((left, top, fit_w, fit_h))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let base_prompt = resolve_flux3_klein_effective_prompt(&params.prompt, extras);
     if cancel_flag.load(Ordering::Acquire) {
         return Ok((Vec::new(), String::new(), true, 0));
@@ -854,8 +884,22 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send + ?Sized>(
             )));
         }
         let rgba = io_ctx.to_host_bytes(img)?;
-        let out_h = shape[0] as u32;
-        let out_w = shape[1] as u32;
+        let raw_h = shape[0] as u32;
+        let raw_w = shape[1] as u32;
+        let (rgba, out_w, out_h) = if let Some((left, top, crop_w, crop_h)) = single_ref_crop_box
+            && crop_w > 0
+            && crop_h > 0
+            && left.saturating_add(crop_w) <= raw_w
+            && top.saturating_add(crop_h) <= raw_h
+        {
+            (
+                crop_rgba8(&rgba, raw_w, left, top, crop_w, crop_h),
+                crop_w,
+                crop_h,
+            )
+        } else {
+            (rgba, raw_w, raw_h)
+        };
         let encoded = encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?;
         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
         send_progress_frame(

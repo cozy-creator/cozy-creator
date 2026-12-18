@@ -1,6 +1,6 @@
 //! Declarative per-tool & per-checkpoint Prompt Profiles and Universal Live Prompt Rewriter
 //! (`#4406` Phase 1) plus shared asset auto-captioning prompts (`#4408` Phase 3).
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -60,6 +60,10 @@ pub(crate) struct RewriteRequest {
     /// Mentions resolved from `prompt` (with cached descriptions & roles).
     #[serde(default)]
     pub(crate) mentions: Vec<RewriteMention>,
+    /// Final 0-based `image_targets` slot index per canonical positional image mention key (after
+    /// SHA deduplication and `<edit:...>` promotion). Empty when image resolution was skipped.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) image_slots: BTreeMap<String, usize>,
     /// Desired rewrite mode.
     #[serde(default)]
     pub(crate) mode: RewriteMode,
@@ -406,7 +410,7 @@ fn canonical_mention_token(inner: &str) -> String {
 
 /// The reference labels a rewrite of `req` is given in its draft (`<Picture 1>`, `<image2>`, `image 3`), in order: each must survive.
 pub(crate) fn reference_labels(iface: Option<&::api::interface::Interface>, req: &RewriteRequest) -> Vec<String> {
-    let images = ordered_image_refs(&req.mentions);
+    let (images, _) = ordered_image_refs_for(req);
     image_labels(iface, req, &images)
 }
 
@@ -638,6 +642,55 @@ pub(crate) fn ordered_image_refs(mentions: &[RewriteMention]) -> Vec<&RewriteMen
         refs.insert(0, edit_ref);
     }
     refs
+}
+
+/// Orders positional image mentions aligned 1-to-1 with `req.image_slots` when present (so
+/// duplicate-SHA asset aliases share the same image slot index as `image_targets` after edit
+/// promotion), returning `(ordered_refs, canonical_key_to_label_idx)`.
+fn ordered_image_refs_for(req: &RewriteRequest) -> (Vec<&RewriteMention>, BTreeMap<String, usize>) {
+    if req.image_slots.is_empty() {
+        let refs = ordered_image_refs(&req.mentions);
+        let key_to_idx = refs
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (canonical_media_key(&m.key), i))
+            .collect();
+        return (refs, key_to_idx);
+    }
+
+    let mut by_slot: BTreeMap<usize, &RewriteMention> = BTreeMap::new();
+    for m in req.mentions.iter().filter(|m| is_positional_image_mention(m)) {
+        let key = canonical_media_key(&m.key);
+        let Some(&slot) = req.image_slots.get(&key) else {
+            continue;
+        };
+        match by_slot.get_mut(&slot) {
+            Some(existing) => {
+                if m.role.eq_ignore_ascii_case("edit")
+                    && !existing.role.eq_ignore_ascii_case("edit")
+                {
+                    *existing = m;
+                }
+            }
+            None => {
+                by_slot.insert(slot, m);
+            }
+        }
+    }
+
+    let mut refs: Vec<&RewriteMention> = Vec::with_capacity(by_slot.len());
+    let mut slot_to_label_idx: BTreeMap<usize, usize> = BTreeMap::new();
+    for (slot, m) in by_slot {
+        slot_to_label_idx.insert(slot, refs.len());
+        refs.push(m);
+    }
+    let mut key_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    for (key, &slot) in &req.image_slots {
+        if let Some(&label_idx) = slot_to_label_idx.get(&slot) {
+            key_to_idx.insert(key.clone(), label_idx);
+        }
+    }
+    (refs, key_to_idx)
 }
 
 /// Extracts the canonical base box name from a mention key (stripping `.version`, `.part`, and
@@ -930,7 +983,7 @@ pub(crate) fn build_messages_for_source(
         }
     }
 
-    let images = ordered_image_refs(&req.mentions);
+    let (images, key_to_label_idx) = ordered_image_refs_for(req);
     let image_ref_count = if images.is_empty() { token_image_ref_count } else { images.len() };
     let labels = image_labels(iface, req, &images);
     let draft = if enhanced {
@@ -939,7 +992,7 @@ pub(crate) fn build_messages_for_source(
         graph::mentions_replaced(&req.prompt, &mut |inner| {
             let parsed = graph::mention(inner)?;
             let key = parsed.spelled(&graph::name_key(parsed.name)).to_ascii_lowercase();
-            if let Some(i) = images.iter().position(|m| canonical_media_key(&m.key) == key) {
+            if let Some(&i) = key_to_label_idx.get(&key) {
                 return Some(labels[i].clone());
             }
             let m = req.mentions.iter().find(|m| canonical_media_key(&m.key) == key)?;
@@ -2579,6 +2632,7 @@ mod tests {
             field: "instructions".into(),
             prompt: "Show <hero.1> <hero.2> <hero.3> <hero.4> <hero.5> on a beach wearing the patterned bikini top from <hero.5>.".into(),
             mentions: same_person_mentions,
+            image_slots: BTreeMap::new(),
             mode: RewriteMode::Auto,
             aspect_ratio: Some("3:4".into()),
             supports_negative: false,
@@ -2648,6 +2702,7 @@ mod tests {
             field: "instructions".into(),
             prompt: "A red fox in winter snow.".into(),
             mentions: vec![],
+            image_slots: BTreeMap::new(),
             mode: RewriteMode::Auto,
             aspect_ratio: None,
             supports_negative: true,
@@ -2818,6 +2873,7 @@ mod tests {
             field: "summary".into(),
             prompt: "Place <alice> inside <edit:cafe>".into(),
             mentions: base_mentions.clone(),
+            image_slots: BTreeMap::new(),
             mode: RewriteMode::Auto,
             aspect_ratio: Some("16:9".into()),
             supports_negative: false,
@@ -2913,6 +2969,7 @@ mod tests {
                     description: Some("Woman with auburn hair.".into()),
                 },
             ],
+            image_slots: BTreeMap::new(),
             mode: RewriteMode::Auto,
             aspect_ratio: Some("3:4".into()),
             supports_negative: false,
@@ -3274,6 +3331,7 @@ mod tests {
                 asset_type: None,
                 description: None,
             }],
+            image_slots: BTreeMap::new(),
             mode: RewriteMode::Auto,
             aspect_ratio: None,
             supports_negative: false,

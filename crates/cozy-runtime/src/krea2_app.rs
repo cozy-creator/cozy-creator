@@ -54,7 +54,6 @@ use crate::media_io::{
     is_vram_oom_error, parse_reference_role_field, query_engine_free_vram,
     record_edit_reference_index, release_engine_ephemera_only,
 };
-use crate::minimax_h3_app::resize_rgb8;
 use crate::model_app::{
     AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
     Runner, strip_unconsumed_host_fields,
@@ -91,6 +90,29 @@ pub const KREA2_DEFAULT_IMG2IMG_DENOISE: f64 = 0.7;
 pub const KREA2_RAW_DEFAULT_MEGAPIXELS: f64 = 2.0;
 /// Default output megapixels for Krea 2 Turbo (Owner decision 2026-12-16: 2 MP default, 4 MP selectable).
 pub const KREA2_TURBO_DEFAULT_MEGAPIXELS: f64 = 2.0;
+/// Maximum output megapixels when Krea 2's Identity Edit (`edit`) adapter is armed
+/// (matching the `conradlocke/identity-edit` model card and Python port).
+pub const KREA2_EDIT_MAX_MEGAPIXELS: f64 = 2.0;
+
+fn krea2_edit_adapter_armed(extras: &Krea2RequestExtras) -> bool {
+    !extras.reference_images.is_empty()
+        || extras.control_mode == Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit)
+}
+
+/// Clamp `(width, height)` to Krea 2 Identity Edit's 2 MP ceiling (preserving aspect ratio on the
+/// 16 px grid). Returns `Some((capped_w, capped_h))` only when the requested area exceeds the 2 MP
+/// grid area for that aspect ratio.
+fn clamp_krea2_edit_output_size(
+    width: u32,
+    height: u32,
+) -> std::result::Result<Option<(u32, u32)>, String> {
+    let (capped_w, capped_h) = resolve_krea2_size(width, height, KREA2_EDIT_MAX_MEGAPIXELS)?;
+    if u64::from(width) * u64::from(height) > u64::from(capped_w) * u64::from(capped_h) {
+        Ok(Some((capped_w, capped_h)))
+    } else {
+        Ok(None)
+    }
+}
 
 /// Fit an aspect ratio `(aspect_w, aspect_h)` to `target_megapixels` (in `1024²` binary MiP units)
 /// on Krea 2's 16-pixel stride within `256..=4096` px sides and `0.25..=4.0 MiP`
@@ -610,15 +632,24 @@ pub fn truncate_krea2_sigmas(full_sigmas: &[f64], denoise: f64) -> Vec<f64> {
     out
 }
 
-fn resize_for_vlm_max_side(rgb: &[u8], w: u32, h: u32, max_side: u32) -> (u32, u32, Vec<u8>) {
+fn resize_for_vlm_max_side(rgb: &[u8], w: u32, h: u32, max_side: u32) -> Result<(u32, u32, Vec<u8>)> {
     let longest = w.max(h);
     if longest <= max_side {
-        return (w, h, rgb.to_vec());
+        return Ok((w, h, rgb.to_vec()));
     }
     let scale = f64::from(max_side) / f64::from(longest);
     let tw = ((f64::from(w) * scale).round() as u32).max(1);
     let th = ((f64::from(h) * scale).round() as u32).max(1);
-    (tw, th, resize_rgb8(rgb, w, h, tw, th))
+    let resized = strassen_media::resize::resize_lanczos3_rgb8(
+        rgb,
+        w as usize,
+        h as usize,
+        tw as usize,
+        th as usize,
+        strassen_media::resize::RoundingMode::HalfAwayFromZero,
+    )
+    .map_err(|e| Error::Config(e.to_string()))?;
+    Ok((tw, th, resized))
 }
 
 impl Krea2RequestExtras {
@@ -1173,7 +1204,15 @@ pub fn fit_krea2_edit_image(
     let resized = if crop_w == new_w && crop_h == new_h {
         cropped
     } else {
-        resize_rgb8(&cropped, crop_w, crop_h, new_w, new_h)
+        strassen_media::resize::resize_lanczos3_rgb8(
+            &cropped,
+            crop_w as usize,
+            crop_h as usize,
+            new_w as usize,
+            new_h as usize,
+            strassen_media::resize::RoundingMode::HalfAwayFromZero,
+        )
+        .map_err(|e| Error::Config(e.to_string()))?
     };
     let origin_row = ((f64::from(out_h) - f64::from(new_h)) / f64::from(stride) / 2.0).max(0.0) as f32;
     let origin_col = ((f64::from(out_w) - f64::from(new_w)) / f64::from(stride) / 2.0).max(0.0) as f32;
@@ -1408,7 +1447,7 @@ fn encode_krea2_conditioning(
 
     for src in &edit_sources {
         let (rw, rh, rrgb) = src.decode_rgb()?;
-        let (vw, vh, vrgb) = resize_for_vlm_max_side(&rrgb, rw, rh, KREA2_VLM_EDIT_MAX_SIDE);
+        let (vw, vh, vrgb) = resize_for_vlm_max_side(&rrgb, rw, rh, KREA2_VLM_EDIT_MAX_SIDE)?;
         edit_vlm_images.push(LlmRgbImage::new(vw, vh, vrgb)?);
 
         let (tw, th, sized, origin) = fit_krea2_edit_image(&rrgb, rw, rh, width, height, stride)?;
@@ -1435,7 +1474,7 @@ fn encode_krea2_conditioning(
         } else {
             ctrl_src.decode_rgb()?
         };
-        let (vw, vh, vrgb) = resize_for_vlm_max_side(&rrgb, rw, rh, KREA2_VLM_CONTROL_MAX_SIDE);
+        let (vw, vh, vrgb) = resize_for_vlm_max_side(&rrgb, rw, rh, KREA2_VLM_CONTROL_MAX_SIDE)?;
         control_vlm_images.push(LlmRgbImage::new(vw, vh, vrgb)?);
 
         let (tw, th) = cap_krea2_reference_dimensions(rw, rh, stride);
@@ -1558,7 +1597,14 @@ fn execute_krea2_with_ctx<W: Write + Send + ?Sized>(
     let cfg = pipeline.transformer.config.clone();
     let expected_concat_dim = cfg.text_num_layers * cfg.text_dim;
 
-    // Inherit the edit target's aspect ratio when `width`/`height`/`aspect_ratio` were omitted.
+    // Inherit the edit target's aspect ratio when `width`/`height`/`aspect_ratio` were omitted,
+    // and enforce Krea 2 Identity Edit's 2 MP output ceiling whenever the `edit` adapter is armed.
+    let edit_armed = krea2_edit_adapter_armed(extras);
+    let max_mp = if edit_armed {
+        KREA2_EDIT_MAX_MEGAPIXELS
+    } else {
+        4.0
+    };
     let edit_target_dims = if !extras.explicit_dimensions
         && extras.has_edit_target
         && let Some(src) = extras.reference_images.first()
@@ -1568,19 +1614,34 @@ fn execute_krea2_with_ctx<W: Write + Send + ?Sized>(
     } else {
         None
     };
-    let (eff_w, eff_h) = if let Some((sw, sh)) = resolve_inherited_canvas_aspect(
+    let (mut eff_w, mut eff_h) = if let Some((sw, sh)) = resolve_inherited_canvas_aspect(
         extras.explicit_dimensions,
         extras.has_edit_target,
         None,
         edit_target_dims,
     ) {
-        let target_mp = extras.megapixels.unwrap_or_else(|| {
-            (f64::from(sw) * f64::from(sh) / (1024.0 * 1024.0)).clamp(1.0, 4.0)
-        });
+        let target_mp = extras.megapixels.map_or_else(
+            || (f64::from(sw) * f64::from(sh) / (1024.0 * 1024.0)).clamp(1.0, max_mp),
+            |mp| mp.min(max_mp),
+        );
         resolve_krea2_size(sw, sh, target_mp).map_err(Error::Config)?
     } else {
         (params.width, params.height)
     };
+    if edit_armed
+        && let Some((capped_w, capped_h)) =
+            clamp_krea2_edit_output_size(eff_w, eff_h).map_err(Error::Config)?
+    {
+        tracing::warn!(
+            requested_width = eff_w,
+            requested_height = eff_h,
+            applied_width = capped_w,
+            applied_height = capped_h,
+            "Krea 2 Identity Edit caps output resolution at 2 MP; clamped {eff_w}x{eff_h} to {capped_w}x{capped_h}"
+        );
+        eff_w = capped_w;
+        eff_h = capped_h;
+    }
 
     let krea_params = if params.turbo {
         Krea2GenerateParams::turbo(eff_w, eff_h)
@@ -2257,8 +2318,8 @@ impl ModelApp for Krea2App {
         check_krea2_retired_fields(&normalized)?;
         let _wire: Krea2WireRequest = serde_json::from_value(normalized.clone())
             .map_err(|e| format!("invalid krea2 request: {e}"))?;
-        let extras = Krea2RequestExtras::from_payload(&normalized, entrypoint, staged)?;
-        let params = parse_generation_params(
+        let mut extras = Krea2RequestExtras::from_payload(&normalized, entrypoint, staged)?;
+        let mut params = parse_generation_params(
             &normalized,
             entrypoint,
             ModelFamily::Krea2,
@@ -2269,6 +2330,39 @@ impl ModelApp for Krea2App {
                 "entrypoint {:?} declares a single-image output schema and cannot return num_images={}",
                 entrypoint, params.num_images
             ));
+        }
+        let mut adjustments = params.adjustments.clone();
+        if krea2_edit_adapter_armed(&extras) {
+            if let Some(mp) = extras.megapixels
+                && mp > KREA2_EDIT_MAX_MEGAPIXELS
+            {
+                extras.megapixels = Some(KREA2_EDIT_MAX_MEGAPIXELS);
+            }
+            if let Some((capped_w, capped_h)) =
+                clamp_krea2_edit_output_size(params.width, params.height)?
+            {
+                let req_w = params.width;
+                let req_h = params.height;
+                let msg = format!(
+                    "Krea 2 Identity Edit caps output resolution at 2 MP; clamped {req_w}x{req_h} to {capped_w}x{capped_h}"
+                );
+                tracing::warn!(
+                    requested_width = req_w,
+                    requested_height = req_h,
+                    applied_width = capped_w,
+                    applied_height = capped_h,
+                    "{msg}"
+                );
+                adjustments.push(json!({
+                    "field": "size",
+                    "kind": "adjusted",
+                    "requested": format!("{req_w}x{req_h}"),
+                    "applied": format!("{capped_w}x{capped_h}"),
+                    "reason": msg,
+                }));
+                params.width = capped_w;
+                params.height = capped_h;
+            }
         }
         let pre_encode_query = if extras.reference_images.is_empty()
             && extras.control_image.is_none()
@@ -2283,7 +2377,6 @@ impl ModelApp for Krea2App {
         } else {
             None
         };
-        let adjustments = params.adjustments.clone();
         Ok((
             Krea2AppRequest { params, extras },
             adjustments,
