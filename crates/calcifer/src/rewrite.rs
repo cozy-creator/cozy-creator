@@ -270,10 +270,13 @@ pub(crate) fn supports_negative_fallback(tool: &str) -> bool {
 /// while stopping naturally on `<|im_end|>`.
 pub(crate) const THINKING_MAX_TOKENS_FLOOR: u32 = 4096;
 
-/// Whether Qwen-4 thinking should be enabled for `profile` (defaults to `true` unless a manifest
-/// explicitly opts out with `"thinking": false`).
+/// Whether Qwen-4 thinking should be enabled for `profile`.
+///
+/// Owner decision (2026-12-18): Keep `thinking=false` (`max_tokens=1024`) as the default for
+/// Qwen-4 prompt enhancement (~2.6s vs 6.0–8.8s with equal-or-better rendered visual quality).
+/// Manifests may still opt in explicitly with `"thinking": true`.
 pub(crate) fn thinking_enabled_for(profile: &PromptProfile) -> bool {
-    profile.thinking.unwrap_or(true)
+    profile.thinking.unwrap_or(false)
 }
 
 /// Recommended maximum output tokens for a rewrite call (adds headroom for the negative prompt
@@ -2998,17 +3001,23 @@ mod tests {
         assert_eq!(max_tokens_for(&sdxl, false), sdxl.max_tokens);
         assert_eq!(max_tokens_for(&sdxl, true), sdxl.max_tokens + 128);
 
-        // Complex image/video profiles enable Qwen-4 thinking by default with the generous 4096
-        // runaway-safety ceiling so `<think>` or structured JSON is never truncated.
+        // Owner decision (2026-12-18): Qwen-4 prompt enhancement defaults to `thinking=false`
+        // (`max_tokens=1024`) for ~2.6s latency without quality loss. Explicit opt-in
+        // (`thinking: Some(true)`) still engages the 4096 runaway-safety ceiling.
         let h3_img = profile_for("minimax-h3-image/generate", None, &[], true);
-        assert!(thinking_enabled_for(&h3_img));
-        assert!(max_tokens_for(&h3_img, false) >= THINKING_MAX_TOKENS_FLOOR);
+        assert!(!thinking_enabled_for(&h3_img));
+        assert_eq!(max_tokens_for(&h3_img, false), h3_img.max_tokens);
 
         let mut unset_thinking = sdxl.clone();
         unset_thinking.thinking = None;
-        assert!(thinking_enabled_for(&unset_thinking));
+        assert!(!thinking_enabled_for(&unset_thinking));
+        assert_eq!(max_tokens_for(&unset_thinking, false), unset_thinking.max_tokens);
+
+        let mut explicit_thinking = h3_img.clone();
+        explicit_thinking.thinking = Some(true);
+        assert!(thinking_enabled_for(&explicit_thinking));
         assert_eq!(
-            max_tokens_for(&unset_thinking, false),
+            max_tokens_for(&explicit_thinking, false),
             THINKING_MAX_TOKENS_FLOOR
         );
     }
@@ -3040,7 +3049,8 @@ mod tests {
         };
         let (sys, user, prof) = build_messages(&req);
         assert_eq!(prof.id, "minimax-h3-image-edit");
-        assert!(thinking_enabled_for(&prof));
+        // Owner decision (2026-12-18): Qwen-4 prompt enhancement defaults to `thinking=false`.
+        assert!(!thinking_enabled_for(&prof));
         assert!(
             !sys.contains("The images are attached independently"),
             "must not bias VLM to split one subject across independent images: {sys}"
@@ -3064,8 +3074,8 @@ mod tests {
             "expected strengthened multi-ref same-subject rule: {sys}"
         );
         assert!(
-            sys.contains("Keep your internal thinking brief and focused"),
-            "expected concise thinking guidance when thinking is enabled: {sys}"
+            !sys.contains("Keep your internal thinking brief and focused"),
+            "non-thinking default must omit internal thinking guidance: {sys}"
         );
         // Owner decision (2026-12-18, cl-1409): Layer-1 user draft translates mentions uniformly
         // to `Image 1..N`, while the system prompt maps them to the target model's `<Picture N>`.

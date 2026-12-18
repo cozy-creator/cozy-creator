@@ -338,8 +338,10 @@ fn default_temperature() -> f32 {
     0.45
 }
 
+// Owner decision (2026-12-18): Keep `thinking=false` (`max_tokens=1024`) as the default for
+// Qwen-4 prompt enhancement.
 fn default_max_tokens() -> u32 {
-    768
+    1024
 }
 
 impl Default for RewriterSampling {

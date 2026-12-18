@@ -703,7 +703,8 @@ mod tests {
         assert_eq!(profile.id, "flux-2");
         assert_eq!(profile.rewriter.top_p, Some(0.9));
         assert_eq!(profile.rewriter.top_k, Some(40));
-        assert_eq!(profile.rewriter.thinking, Some(true));
+        // Owner decision (2026-12-18): Qwen-4 prompt enhancement defaults to `thinking=false`.
+        assert_eq!(profile.rewriter.thinking, Some(false));
         assert!(profile.edit_rules.is_some());
 
         let pony = resolve_profile_for_tool("sdxl/image", &["dialect:pony".into()]).expect("pony");
