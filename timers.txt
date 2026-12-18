@@ -150,8 +150,6 @@ crates/cozy-runtime/src/llm_client.rs | read_frame_poll_cancel | set_read_timeou
 crates/cozy-runtime/src/llm_client.rs | read_frame_poll_cancel#2 | set_read_timeout | None | n | clear temporary socket read slice after frame arrives
 crates/cozy-runtime/src/llm_client.rs | spawn_companion_llama_with | elapsed_cmp | 25ms | n | sampling cadence checking companion llama startup liveness
 crates/cozy-runtime/src/llm_client.rs | spawn_companion_llama_with | instant_deadline | d | b | optional caller-provided startup wait bound
-crates/cozy-runtime/src/llm_client.rs | terminate_shared_daemon_pid | instant_deadline | 2s | e | TERM-to-KILL grace after deciding to stop shared llama daemon
-crates/cozy-runtime/src/llm_client.rs | terminate_shared_daemon_pid#2 | instant_deadline | 500ms | e | post-SIGKILL exit wait grace for shared llama daemon
 crates/cozy-runtime/src/model_need.rs | InFlight::wait | wait_timeout | 15ms | n | condvar wake slice to observe cancellation while awaiting model fetch
 crates/cozy-runtime/src/model_need.rs | IpcObjectFetcher::run_rpc | recv_timeout | 15ms | n | channel wake slice to observe cancellation while awaiting engine object RPC
 crates/cozy-runtime/src/node_daemon.rs | GpuLaneScheduler::acquire_with_cancel | wait_timeout | 20ms | n | condvar wake slice to observe cancellation while awaiting GPU lane

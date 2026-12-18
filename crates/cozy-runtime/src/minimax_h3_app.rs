@@ -7617,8 +7617,8 @@ fn execute_minimax_h3_upscale_on_warm_runner<W: Write + Send + ?Sized>(
     res
 }
 
-/// Convert a completed [`MinimaxH3Output`] into unified [`AppOutputs::Video`] preserving 100% wire
-/// parity with [`write_minimax_h3_spool_outputs`].
+/// Convert a completed [`MinimaxH3Output`] into unified [`AppOutputs::Video`] matching Engine's
+/// wire contract.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 fn minimax_h3_output_to_app_outputs(
     active_variant_name: String,

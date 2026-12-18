@@ -597,8 +597,8 @@ pub(crate) fn require_orbit_orb360_lora_path_from_binding(
     Ok(out_path)
 }
 
-/// Convert a completed [`OrbitOutput`] into unified [`AppOutputs::Video`] preserving 100% wire
-/// parity with [`write_orbit_spool_outputs`].
+/// Convert a completed [`OrbitOutput`] into unified [`AppOutputs::Video`] matching Engine's wire
+/// contract.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn orbit_output_to_app_outputs(
     active_variant_name: String,
