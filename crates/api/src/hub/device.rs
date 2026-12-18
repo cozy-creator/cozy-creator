@@ -447,23 +447,26 @@ fn random<const N: usize>() -> [u8; N] {
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    let fail = |e: std::io::Error| Error::Credential(format!("{}: {e}", path.display()));
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir).map_err(fail)?;
+    let fail = |e: &dyn std::fmt::Display| Error::Credential(format!("{}: {e}", path.display()));
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    platform::durable::private_dir(dir).map_err(|e| fail(&e))?;
     let staged = dir.join(format!(".{}.tmp", b64(random::<24>())));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let written = options.open(&staged).and_then(|mut file| {
-        std::io::Write::write_all(&mut file, bytes)?;
-        file.sync_all()
-    });
-    let renamed = written.and_then(|()| std::fs::rename(&staged, path));
+    let written = platform::durable::create_private_new(&staged)
+        .map_err(|e| fail(&e))
+        .and_then(|mut file| {
+            std::io::Write::write_all(&mut file, bytes).map_err(|e| fail(&e))?;
+            file.sync_all().map_err(|e| fail(&e))
+        });
+    let renamed = written
+        .and_then(|()| platform::durable::rename_over(&staged, path).map_err(|e| fail(&e)))
+        .and_then(|()| platform::durable::sync_dir(dir).map_err(|e| fail(&e)));
     if renamed.is_err() {
         let _ = std::fs::remove_file(&staged);
     }
-    renamed.map_err(fail)
+    renamed
 }
 
 #[cfg(test)]

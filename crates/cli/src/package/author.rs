@@ -85,7 +85,7 @@ pub(crate) async fn build(
                 ),
             ));
         }
-        if let Some(wasm_file) = discover_built_wasm(&pkg_dir) {
+        if let Some(wasm_file) = discover_built_wasm(&pkg_dir)? {
             let bytes = fs::read(&wasm_file).map_err(|e| {
                 Error::new(
                     Kind::Unavailable,
@@ -186,19 +186,59 @@ pub(crate) async fn build(
     Ok(ExitCode::SUCCESS)
 }
 
-fn discover_built_wasm(pkg_dir: &Path) -> Option<PathBuf> {
+fn discover_built_wasm(pkg_dir: &Path) -> Result<Option<PathBuf>, Error> {
     let release_dir = pkg_dir
         .join("target")
         .join("wasm32-wasip2")
         .join("release");
-    let entries = fs::read_dir(&release_dir).ok()?;
+    if let Ok(raw_cargo) = fs::read_to_string(pkg_dir.join("Cargo.toml"))
+        && let Ok(parsed) = toml::from_str::<toml::Table>(&raw_cargo)
+    {
+        let target_name = parsed
+            .get("lib")
+            .and_then(|v| v.get("name"))
+            .and_then(toml::Value::as_str)
+            .or_else(|| {
+                parsed
+                    .get("package")
+                    .and_then(|v| v.get("name"))
+                    .and_then(toml::Value::as_str)
+            });
+        if let Some(name) = target_name {
+            let expected = release_dir.join(format!("{}.wasm", name.replace('-', "_")));
+            if expected.is_file() {
+                return Ok(Some(expected));
+            }
+        }
+    }
+    let Ok(entries) = fs::read_dir(&release_dir) else {
+        return Ok(None);
+    };
     let mut candidates: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "wasm"))
         .collect();
     candidates.sort();
-    candidates.into_iter().next()
+    match candidates.len() {
+        0 => Ok(None),
+        1 => Ok(candidates.into_iter().next()),
+        _ => {
+            let names: Vec<String> = candidates
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect();
+            Err(Error::new(
+                Kind::Validation,
+                "wasm_ambiguous",
+                format!(
+                    "multiple `.wasm` files found in {} ({}) and none matches `[lib]`/`[package] name` in Cargo.toml",
+                    release_dir.display(),
+                    names.join(", ")
+                ),
+            ))
+        }
+    }
 }
 
 /// Send the package directory by content for publication.

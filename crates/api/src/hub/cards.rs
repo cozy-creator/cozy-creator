@@ -110,15 +110,13 @@ impl Card {
         serde_json::from_value(rows.clone()).unwrap_or_default()
     }
 
-    /// The Wasm artifact descriptor on this release card (`manifest.module`, `wasm`, `release.wasm`,
-    /// or `artifacts.wasm`), if this release ships a `.wasm` package module.
+    /// The Wasm artifact descriptor on this release card (`wasm` or `manifest.module`),
+    /// if this release ships a `.wasm` package module.
     pub fn wasm_artifact(&self) -> Option<&Value> {
         self.document
             .get("wasm")
             .filter(|v| v.is_object())
             .or_else(|| self.interface_document().get("module").filter(|v| v.is_object()))
-            .or_else(|| self.document.get("release").and_then(|r| r.get("wasm")).filter(|v| v.is_object()))
-            .or_else(|| self.document.get("artifacts").and_then(|a| a.get("wasm")).filter(|v| v.is_object()))
     }
 
     /// Whether this release ships a `.wasm` package artifact (as opposed to a legacy Python release).
@@ -590,41 +588,7 @@ mod tests {
         assert!(dir.path().join("cache").join("hub-cards").join("tensorhub.com").is_dir());
         assert!(!dir.path().join("packages").exists());
 
-        // 2. Nested `artifacts.wasm` survives PackageRelease serde + keep/kept.
-        let raw_artifacts = json!({
-            "release": { "release": "1.1.0", "digest": "sha256:def" },
-            "package_interface": sample_interface_doc(),
-            "summary": "Wasm artifacts",
-            "artifacts": {
-                "wasm": {
-                    "url": "https://cdn.tensorhub.com/acme/demo/1.1.0/module.wasm",
-                    "sha256": sha
-                }
-            }
-        });
-        let parsed: PackageRelease = serde_json::from_value(raw_artifacts).unwrap();
-        let card = keep(dir.path(), hub, "acme/demo-art", &serde_json::to_value(&parsed).unwrap()).unwrap();
-        assert!(card.has_wasm_artifact());
-        assert_eq!(
-            card.wasm_artifact().unwrap()["url"],
-            "https://cdn.tensorhub.com/acme/demo/1.1.0/module.wasm"
-        );
-
-        // 3. Nested `release.wasm` survives PackageRelease serde + keep/kept.
-        let raw_nested = json!({
-            "release": {
-                "release": "1.2.0",
-                "digest": "sha256:ghi",
-                "wasm": { "url": "https://cdn.tensorhub.com/acme/demo/1.2.0/module.wasm", "sha256": sha }
-            },
-            "package_interface": sample_interface_doc(),
-            "summary": "Wasm nested"
-        });
-        let parsed: PackageRelease = serde_json::from_value(raw_nested).unwrap();
-        let card = keep(dir.path(), hub, "acme/demo-nested", &serde_json::to_value(&parsed).unwrap()).unwrap();
-        assert!(card.has_wasm_artifact());
-
-        // 4. Legacy release with no wasm metadata reports false / None.
+        // 2. Legacy release with no wasm metadata reports false / None.
         let raw_legacy = json!({
             "release": { "release": "0.1.0", "digest": "sha256:old" },
             "package_interface": sample_interface_doc(),

@@ -83,24 +83,49 @@ pub struct Build {
     pub version: String,
 }
 
+/// Every build of `distribution` for `platform` (`linux/x86_64`) listed in an RC's `SHA256SUMS`,
+/// in index order (newest first).
+pub fn rc_builds(sums: &str, distribution: &str, platform: &str) -> Vec<Build> {
+    let (os, arch) = platform.split_once('/').unwrap_or((platform, ""));
+    match distribution {
+        // Its version may hold a `-` (`0.26.0-dev+g1a2b3c4d`).
+        "cozy" => {
+            let suffix = format!("-{os}-{arch}");
+            listed(sums)
+                .filter_map(|(file, sha256)| {
+                    let version = file.strip_prefix("cozy-")?.strip_suffix(&suffix)?;
+                    (!version.is_empty()).then(|| Build {
+                        file: file.to_owned(),
+                        sha256: sha256.to_owned(),
+                        version: version.to_owned(),
+                    })
+                })
+                .collect()
+        }
+        _ => {
+            let prefix = format!("{}-", distribution.replace('-', "_"));
+            listed(sums)
+                .filter(|(file, _)| {
+                    file.starts_with(&prefix) && file.ends_with(".whl") && native(file, platform)
+                })
+                .filter_map(|(file, sha256)| {
+                    let version = file.split('-').nth(1).filter(|v| !v.is_empty())?;
+                    Some(Build {
+                        file: file.to_owned(),
+                        sha256: sha256.to_owned(),
+                        version: version.to_owned(),
+                    })
+                })
+                .collect()
+        }
+    }
+}
+
 /// The build of `distribution` for `platform` (`linux/x86_64`) on an RC's prerelease: a native
 /// wheel, never the pure one (it carries no kernels), or for `cozy` the machine's binary
 /// (`cozy-<version>-<os>-<arch>`).
 pub fn rc_build(sums: &str, distribution: &str, platform: &str) -> Option<Build> {
-    let (os, arch) = platform.split_once('/').unwrap_or((platform, ""));
-    let (file, sha256, version) = match distribution {
-        // Its version may hold a `-` (`0.26.0-dev+g1a2b3c4d`).
-        "cozy" => listed(sums).find_map(|(file, sha256)| {
-            let version = file.strip_prefix("cozy-")?.strip_suffix(&format!("-{os}-{arch}"))?;
-            Some((file, sha256, version))
-        })?,
-        _ => {
-            let prefix = format!("{}-", distribution.replace('-', "_"));
-            let (file, sha256) = listed(sums).find(|(file, _)| file.starts_with(&prefix) && file.ends_with(".whl") && native(file, platform))?;
-            (file, sha256, file.split('-').nth(1)?)
-        }
-    };
-    (!version.is_empty()).then(|| Build { file: file.to_owned(), sha256: sha256.to_owned(), version: version.to_owned() })
+    rc_builds(sums, distribution, platform).into_iter().next()
 }
 
 /// Each native wheel of `distribution` for `platform` an RC's `SHA256SUMS` names, as it lists them (newest first): the TensorFS
@@ -134,9 +159,116 @@ pub fn dev(version: &str) -> bool {
     version.contains("+dev.g") || version.contains("-dev") || version.parse::<pep440_rs::Version>().is_ok_and(|version| version.is_dev())
 }
 
+/// Rolling RC checksum index asset names published by `rc-dev.yaml`.
+pub const RC_SUMS: &str = "SHA256SUMS";
+pub const RC_SUMS_OLD: &str = "SHA256SUMS.old";
+
 /// Checksum index Sigstore bundle asset names published beside `SHA256SUMS` by `rc-dev.yaml`.
 pub const RC_SUMS_BUNDLES: &str = "SHA256SUMS.sigstore.jsonl";
 pub const RC_SUMS_BUNDLES_OLD: &str = "SHA256SUMS.sigstore.jsonl.old";
+
+/// Verified rolling RC `SHA256SUMS` snapshot resolved from `SHA256SUMS` or `SHA256SUMS.old`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedRcSums {
+    pub index: String,
+    pub sums: String,
+    pub signer: String,
+}
+
+/// Shared rolling-RC index resolver for sync transports (`engine::machine::rc_autoupdate`):
+/// fetches `SHA256SUMS` (falling back to `.old`), fetches `SHA256SUMS.sigstore.jsonl` (falling
+/// back to `.old`), and verifies the bundle via `verify` (CL-9).
+pub fn resolve_rc_sums_with<E, Fetch, Verify>(
+    base: &str,
+    rc_version: &str,
+    mut fetch: Fetch,
+    verify: Verify,
+    missing_sums: impl FnOnce(&str) -> E,
+    missing_bundles: impl FnOnce(&str) -> E,
+) -> Result<ResolvedRcSums, E>
+where
+    Fetch: FnMut(&str) -> Result<Option<String>, E>,
+    Verify: FnOnce(&str, &str, &str, &str) -> Result<String, E>,
+{
+    let base = base.trim_end_matches('/');
+    let mut found_sums = None;
+    for name in [RC_SUMS, RC_SUMS_OLD] {
+        let url = format!("{base}/{name}");
+        if let Some(body) = fetch(&url)? {
+            found_sums = Some((name.to_owned(), body));
+            break;
+        }
+    }
+    let Some((index, sums)) = found_sums else {
+        return Err(missing_sums(base));
+    };
+    let mut found_bundles = None;
+    for name in [RC_SUMS_BUNDLES, RC_SUMS_BUNDLES_OLD] {
+        let url = format!("{base}/{name}");
+        if let Some(body) = fetch(&url)? {
+            found_bundles = Some((url, body));
+            break;
+        }
+    }
+    let Some((bundles_url, bundles_text)) = found_bundles else {
+        return Err(missing_bundles(base));
+    };
+    let signer = verify(rc_version, &sums, &bundles_url, &bundles_text)?;
+    Ok(ResolvedRcSums {
+        index,
+        sums,
+        signer,
+    })
+}
+
+/// Shared rolling-RC index resolver for async transports (`api::update`, `calcifer::rc`):
+/// fetches `SHA256SUMS` (`.old` fallback) and `SHA256SUMS.sigstore.jsonl` (`.old` fallback) via
+/// `fetch`, returning `Ok(None)` when neither checksum index exists yet, and verifying via
+/// [`verify_rc_sums`] (CL-9).
+#[cfg(any(feature = "hub", feature = "update"))]
+pub async fn fetch_verified_rc_sums<F, Fut>(
+    base: &str,
+    rc_version: &str,
+    mut fetch: F,
+) -> Result<Option<ResolvedRcSums>, crate::error::Error>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>, crate::error::Error>>,
+{
+    let base = base.trim_end_matches('/');
+    let mut found_sums = None;
+    for name in [RC_SUMS, RC_SUMS_OLD] {
+        let url = format!("{base}/{name}");
+        if let Some(body) = fetch(url).await? {
+            found_sums = Some((name.to_owned(), body));
+            break;
+        }
+    }
+    let Some((index, sums)) = found_sums else {
+        return Ok(None);
+    };
+    let mut found_bundles = None;
+    for name in [RC_SUMS_BUNDLES, RC_SUMS_BUNDLES_OLD] {
+        let url = format!("{base}/{name}");
+        if let Some(body) = fetch(url.clone()).await? {
+            found_bundles = Some((url, body));
+            break;
+        }
+    }
+    let Some((bundles_url, bundles_text)) = found_bundles else {
+        return Err(crate::error::Error::new(
+            crate::error::Kind::Validation,
+            "unattested",
+            format!("{base}/{RC_SUMS_BUNDLES}: missing Sigstore bundle for RC SHA256SUMS"),
+        ));
+    };
+    let verified = verify_rc_sums(rc_version, &sums, &bundles_url, &bundles_text)?;
+    Ok(Some(ResolvedRcSums {
+        index,
+        sums,
+        signer: verified.signer,
+    }))
+}
 
 /// Per-file Sigstore bundle asset name published beside a rolling RC `cozy` binary by `rc-dev.yaml`.
 pub fn rc_build_bundle_asset(file: &str) -> String {

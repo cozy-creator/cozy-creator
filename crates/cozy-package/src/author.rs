@@ -42,7 +42,7 @@ pub struct CozyToml {
 /// `[package]` section of `cozy.toml`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CozyTomlPackage {
-    /// Canonical `org/name` (or bare `name` when publishing to `_` with `--root`).
+    /// Canonical `org/name` (e.g. `acme/my-tool` or `_/flux-2`).
     pub name: String,
     /// Immutable SemVer version (e.g. `"0.1.0"`).
     pub version: String,
@@ -215,11 +215,7 @@ pub fn compile_cozy_toml(input: BuildInput) -> Result<BuildOutput, BuildError> {
         if let Some(raw_desc) = input.described_json.as_deref() {
             let desc: Value = serde_json::from_str(raw_desc)
                 .map_err(|e| BuildError::InvalidDescribe(e.to_string()))?;
-            if let Some(arr) = desc
-                .get("functions")
-                .or_else(|| desc.get("entrypoints"))
-                .and_then(Value::as_array)
-            {
+            if let Some(arr) = desc.get("functions").and_then(Value::as_array) {
                 functions = arr.clone();
             }
         }
@@ -255,7 +251,20 @@ pub fn compile_cozy_toml(input: BuildInput) -> Result<BuildOutput, BuildError> {
     }
 
     // Resolve and pin cross-package `[[calls]]` using `cozy.lock` or inline release+digest.
-    for call in &cfg.calls {
+    for (idx, call) in cfg.calls.iter().enumerate() {
+        let target_fn = match call.caller.as_deref() {
+            Some(name) => functions
+                .iter_mut()
+                .find(|f| f.get("name").and_then(Value::as_str) == Some(name)),
+            None => functions.first_mut(),
+        };
+        let Some(func) = target_fn.and_then(Value::as_object_mut) else {
+            let reason = match call.caller.as_deref() {
+                Some(name) => format!("calls[{idx}]: caller {name:?} does not match any declared function"),
+                None => format!("calls[{idx}]: cannot attach cross-package call because package declares no functions"),
+            };
+            return Err(BuildError::ValidationFailed(vec![reason]));
+        };
         let locked = lock.find(&call.package, &call.function).cloned();
         let release = call
             .release
@@ -287,19 +296,11 @@ pub fn compile_cozy_toml(input: BuildInput) -> Result<BuildOutput, BuildError> {
         if let Some(needs_expr) = &call.needs {
             call_obj.insert("needs".into(), Value::String(needs_expr.clone()));
         }
-        let target_fn = match call.caller.as_deref() {
-            Some(name) => functions
-                .iter_mut()
-                .find(|f| f.get("name").and_then(Value::as_str) == Some(name)),
-            None => functions.first_mut(),
-        };
-        if let Some(func) = target_fn.and_then(Value::as_object_mut) {
-            let calls_arr = func
-                .entry("calls".to_owned())
-                .or_insert_with(|| Value::Array(Vec::new()));
-            if let Some(arr) = calls_arr.as_array_mut() {
-                arr.push(Value::Object(call_obj));
-            }
+        let calls_arr = func
+            .entry("calls".to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = calls_arr.as_array_mut() {
+            arr.push(Value::Object(call_obj));
         }
     }
 
@@ -334,9 +335,24 @@ pub fn compile_cozy_toml(input: BuildInput) -> Result<BuildOutput, BuildError> {
         None => None,
     };
 
-    // Hash declared kernel bundles.
+    // Hash declared kernel bundles (must live under `kernels/` so publish can stage them).
     let mut kernels = Vec::with_capacity(cfg.kernels.len());
-    for k in &cfg.kernels {
+    for (idx, k) in cfg.kernels.iter().enumerate() {
+        let normalized = k.path.replace('\\', "/");
+        let valid_kernel_path = normalized
+            .strip_prefix("kernels/")
+            .is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest
+                        .split('/')
+                        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+            });
+        if !valid_kernel_path {
+            return Err(BuildError::ValidationFailed(vec![format!(
+                "kernels[{idx}].path ({:?}) must be a relative path under `kernels/`",
+                k.path
+            )]));
+        }
         let bytes = input
             .kernel_bytes
             .get(&k.path)
@@ -395,11 +411,8 @@ pub fn compile_cozy_toml(input: BuildInput) -> Result<BuildOutput, BuildError> {
     }
 
     let doc_value = Value::Object(doc);
-    let manifest: PackageManifest = serde_json::from_value(doc_value.clone())
-        .map_err(|e| BuildError::ValidationFailed(vec![format!("manifest parse: {e}")]))?;
-
     let mut errors = Vec::new();
-    if let Err(errs) = manifest.validate_static() {
+    if let Err(errs) = PackageManifest::validate_for_publish(&doc_value) {
         errors.extend(errs);
     }
     errors.extend(needs::faults(&doc_value));
@@ -408,6 +421,8 @@ pub fn compile_cozy_toml(input: BuildInput) -> Result<BuildOutput, BuildError> {
     if !errors.is_empty() {
         return Err(BuildError::ValidationFailed(errors));
     }
+    let manifest: PackageManifest = serde_json::from_value(doc_value.clone())
+        .map_err(|e| BuildError::ValidationFailed(vec![format!("manifest parse: {e}")]))?;
 
     let manifest_json = canonical_json(&doc_value);
     let manifest_sha256 = hex::encode(Sha256::digest(manifest_json.as_bytes()));

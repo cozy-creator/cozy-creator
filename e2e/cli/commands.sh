@@ -2116,7 +2116,7 @@ step "this computer's machine, pairing and self-join refusal"
 cozy --json machine share > "$OUT/share.json" || check "machine share failed"
 token=$(jq -r '.token // empty' "$OUT/share.json")
 [ -n "$token" ] || check "machine share: no pairing token: $(head -c 300 "$OUT/share.json")"
-code=0; cozy --json machine join "$token" --name e2e-self > "$OUT/added.json" 2> "$OUT/added.err" || code=$?
+code=0; printf '%s\n' "$token" | cozy --json machine join --token-file - --name e2e-self > "$OUT/added.json" 2> "$OUT/added.err" || code=$?
 [ "$code" = 6 ] && J '.error.code == "machine_is_local"' "$OUT/added.json" || check "machine join of this computer's own token: exit $code, not refused: $(head -c 300 "$OUT/added.json")"
 ! cozy --json machine ls | J '.machines | any(.name == "e2e-self")' || check "machine join: this computer's own machine is listed again as e2e-self"
 code=0; cozy --json machine ssh local > "$OUT/ssh-local.json" 2> "$OUT/ssh-local.err" || code=$?

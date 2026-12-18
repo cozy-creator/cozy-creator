@@ -451,7 +451,7 @@ for name in queue-a queue-b; do
     --pair-token-out "$OUT/$name.token" > "$OUT/$name.log" 2>&1 & pid=$!
   pids+=("$pid")
   for _ in $(seq 50); do curl -skf "https://127.0.0.1:$port/v1/status" > /dev/null 2>&1 && [ -s "$OUT/$name.token" ] && break; sleep 0.2; done
-  cozy --json machine join "$(cat "$OUT/$name.token")" --name "$name" > "$OUT/$name-add.json" 2> "$OUT/$name-add.err" \
+  cozy --json machine join --token-file "$OUT/$name.token" --name "$name" > "$OUT/$name-add.json" 2> "$OUT/$name-add.err" \
     || check "plan queue: machine join $name: $(tail -c 300 "$OUT/$name-add.json") $(tail -c 300 "$OUT/$name-add.err")"
 done
 in_project "$P" --json machine use "queue-a,queue-b" > "$OUT/queue-use.json" 2>&1 \
@@ -521,7 +521,7 @@ for name in known-a unknown-b; do
     --pair-token-out "$OUT/$name.token" > "$OUT/$name.log" 2>&1 & pid=$!
   pids+=("$pid")
   for _ in $(seq 50); do curl -skf "https://127.0.0.1:$port/v1/status" > /dev/null 2>&1 && [ -s "$OUT/$name.token" ] && break; sleep 0.2; done
-  cozy --json machine join "$(cat "$OUT/$name.token")" --name "$name" > "$OUT/$name-add.json" 2> "$OUT/$name-add.err" \
+  cozy --json machine join --token-file "$OUT/$name.token" --name "$name" > "$OUT/$name-add.json" 2> "$OUT/$name-add.err" \
     || check "plan unknown: machine join $name: $(tail -c 300 "$OUT/$name-add.json") $(tail -c 300 "$OUT/$name-add.err")"
 done
 in_project "$P" --json machine use "unknown-b,known-a" > "$OUT/unknown-use.json" 2>&1 \

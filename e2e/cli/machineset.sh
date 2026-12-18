@@ -22,7 +22,7 @@ stand_in() {
   stand_as "$name" --json machine share > "$OUT/$name-share.json" \
     || { check "$name: share: $(tail -c 300 "$OUT/$name.err")"; return 1; }
   token=$(jq -r '.token // empty' "$OUT/$name-share.json")
-  cozy --json machine join "$token" --name "$name" > "$OUT/$name-add.json" 2> "$OUT/$name-add.err" \
+  printf '%s\n' "$token" | cozy --json machine join --token-file - --name "$name" > "$OUT/$name-add.json" 2> "$OUT/$name-add.err" \
     || { check "$name: machine join: $(head -c 300 "$OUT/$name-add.json") $(tail -c 300 "$OUT/$name-add.err")"; return 1; }
   # A build no release vouches for only its machine's owner installs, never a controller it authorized (xs-196
   # `update_owner_only`): the stand-in's own cozy moves its machine to the candidates, a wheel from its own copy.

@@ -2650,7 +2650,7 @@ impl Calcifer {
                 // one it accepted ends only with its outcome, and waits saying so.
                 Err(Stop::Unauthorized(message)) => {
                     let said = format!(
-                        "{name} doesn't accept this computer's key ({message}). Pair again: on {name} run `cozy machine share`, here `cozy machine join <token>`."
+                        "{name} doesn't accept this computer's key ({message}). Pair again: on {name} run `cozy machine share`, here `cozy machine join`."
                     );
                     if run.state == State::Accepted {
                         self.waiting(id, said);
@@ -2660,7 +2660,7 @@ impl Calcifer {
                             code: "machine_unauthorized".into(),
                             message: said,
                             origin: "machine".into(),
-                            next: vec!["cozy machine join <token>".into()],
+                            next: vec!["cozy machine join".into()],
                             ..Default::default()
                         };
                         match self.with_run_store(id.as_str(), |store| store.fail(id.as_str(), reason)) {
@@ -2761,7 +2761,7 @@ impl Calcifer {
                         && self.machines().is_some_and(|m| m.peer_needs_pairing(&row))
                     {
                         return Err(format!(
-                            "Pair again: on {} run `cozy machine share`, here `cozy machine join <token>`.",
+                            "Pair again: on {} run `cozy machine share`, here `cozy machine join`.",
                             row.name
                         ));
                     }

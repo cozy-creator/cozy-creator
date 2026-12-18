@@ -1,8 +1,8 @@
-//! `cozy package`: find packages on a Hub, keep them on machines, and publish your own.
+//! `cozy package`: find packages on a Hub, keep them on machines, and build/publish your own.
 //!
-//! Install, update and uninstall are runs on a machine through Calcifer; the machine resolves and
-//! installs releases. Publishing sends the package by content: Calcifer locks and builds
-//! its copy with uv, never running package code, and a lock comes back for the CLI to write.
+//! Install, update and uninstall run on a machine through Calcifer; the machine resolves and
+//! installs releases. Publishing sends a built `cozy.package/1` directory (`manifest.json` +
+//! optional `module.wasm` / `kernels/*`) by content for Calcifer to validate and upload to the Hub.
 use std::{path::PathBuf, process::ExitCode};
 
 use clap::Subcommand;
@@ -44,9 +44,9 @@ enum Command {
         /// `[org/]name[@release]`.
         package: String,
     },
-    /// Install a package, directory, script or public repository on a machine.
+    /// Install a package, directory, `.wasm` module, or public repository on a machine.
     Install {
-        /// Package reference, ./directory, script.py, or a repository's URL[@ref] (https://github.com/<owner>/<repository>).
+        /// Package reference, ./directory, module.wasm, or a repository's URL[@ref] (https://github.com/<owner>/<repository>).
         #[arg(add = clap_complete::ArgValueCompleter::new(crate::completion::local))]
         package: String,
         #[command(flatten)]
@@ -180,7 +180,7 @@ pub(crate) fn local(ctx: &Context, text: &str) -> Result<Option<PathBuf>, Error>
     let cwd = std::env::current_dir().map_err(|e| Error::new(Kind::Internal, "cwd", format!("the working directory: {e}")))?;
     match crate::run::local(ctx, text, &cwd)? {
         Some((package, None)) => Ok(Some(package)),
-        Some((_, Some(function))) => Err(Error::new(Kind::Usage, "package_ref_invalid", format!("{text} selects function {function}; use the package directory or script"))
+        Some((_, Some(function))) => Err(Error::new(Kind::Usage, "package_ref_invalid", format!("{text} selects function {function}; use the package directory or `.wasm` module"))
             .next("cozy package --help")),
         None => Ok(None),
     }

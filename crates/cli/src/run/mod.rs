@@ -413,12 +413,13 @@ pub(crate) fn paste(ctx: &Context, run: &Run) {
     }
 }
 
-/// The package (a folder or a script) and function `raw` names when it is local code here (`./dir[/fn]`, `x.py[/fn]`): it goes
+/// The package (a `cozy.package/1` folder or `.wasm` module) and function `raw` names when it is local code here (`./dir[/fn]`, `./pkg.wasm[/fn]`): it goes
 /// by content, as Calcifer reads no client's folder. A path that names neither is refused.
 pub(crate) fn local(ctx: &Context, raw: &str, cwd: &Path) -> Result<Option<(PathBuf, Option<String>)>, Error> {
     let Some(path) = api::target::local(raw, cwd, &ctx.user_home) else { return Ok(None) };
     let found = api::code::split(&path).ok_or_else(|| {
-        Error::new(Kind::NotFound, "target_not_found", format!("Package directory or script not found: {raw}"))
+        Error::new(Kind::NotFound, "target_not_found", format!("Package directory or `.wasm` module not found: {raw}"))
+            .remedy("Run `cozy package build` to build a `cozy.package/1` package directory.")
     })?;
     Ok(Some(found))
 }

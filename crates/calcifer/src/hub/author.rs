@@ -11,7 +11,7 @@ use std::{
 };
 
 use api::{
-    calcifer::hub::{Locked, PackageLock, PackagePublish, Published},
+    calcifer::hub::{PackagePublish, Published},
     code::LocalCode,
     config::Origin,
     error::{Error, Kind},
@@ -19,7 +19,7 @@ use api::{
     ids::Digest,
     package_manifest::{
         MEDIA_TYPE_ATTESTATION, MEDIA_TYPE_KERNEL_BUNDLE, MEDIA_TYPE_MANIFEST, MEDIA_TYPE_WASM,
-        PackageKind, PackageManifest,
+        PackageKind, PackageManifest, canonical_json,
     },
 };
 use serde_json::Value;
@@ -39,16 +39,6 @@ fn retired() -> Error {
         "legacy_python_local_code_retired",
         "legacy Python package authoring (`pyproject.toml`/`uv.lock`) is retired; run `cozy package build` and publish a `cozy.package/1` manifest instead",
     )
-}
-
-pub(super) async fn lock(
-    _api: &Arc<Api>,
-    _hub: &Origin,
-    _code: &LocalCode,
-    _ask: &PackageLock,
-    _work: &Here,
-) -> Result<Locked, Error> {
-    Err(retired())
 }
 
 pub(super) async fn publish(
@@ -117,24 +107,17 @@ pub(super) async fn publish(
         ));
     }
 
-    let manifest_bytes = read_member("manifest.json")?;
-    let manifest_doc: Value = serde_json::from_slice(&manifest_bytes).map_err(|e| {
+    let mut manifest_bytes = read_member("manifest.json")?;
+    let mut manifest_doc: Value = serde_json::from_slice(&manifest_bytes).map_err(|e| {
         Error::new(
             Kind::Validation,
             "package_manifest_invalid",
             format!("manifest.json is not valid JSON: {e}"),
         )
     })?;
-    let manifest: PackageManifest = serde_json::from_value(manifest_doc.clone()).map_err(|e| {
-        Error::new(
-            Kind::Validation,
-            "package_manifest_invalid",
-            format!("manifest.json does not match cozy.package/1: {e}"),
-        )
-    })?;
 
     let mut static_errors = Vec::new();
-    if let Err(errs) = manifest.validate_static() {
+    if let Err(errs) = PackageManifest::validate_for_publish(&manifest_doc) {
         static_errors.extend(errs);
     }
     static_errors.extend(needs::faults(&manifest_doc));
@@ -151,6 +134,14 @@ pub(super) async fn publish(
         ));
     }
 
+    let manifest: PackageManifest = serde_json::from_value(manifest_doc.clone()).map_err(|e| {
+        Error::new(
+            Kind::Validation,
+            "package_manifest_invalid",
+            format!("manifest.json does not match cozy.package/1: {e}"),
+        )
+    })?;
+
     let (mut org, name) = manifest
         .package
         .split_once('/')
@@ -165,8 +156,12 @@ pub(super) async fn publish(
                 ),
             )
         })?;
-    if ask.root {
+    if ask.root && org != api::names::ROOT {
         org = api::names::ROOT.to_owned();
+        if let Some(obj) = manifest_doc.as_object_mut() {
+            obj.insert("package".into(), Value::String(format!("{org}/{name}")));
+        }
+        manifest_bytes = canonical_json(&manifest_doc).into_bytes();
     }
     let release = manifest.release.clone();
 

@@ -38,15 +38,6 @@ pub(crate) fn project_tool_output(command: &mut Command) -> std::io::Result<std:
 
 pub(crate) use api::target::local;
 
-/// A distribution name as PEP 503 normalizes it (`Qwen_Image.2` is `qwen-image-2`).
-pub(crate) fn distribution(name: &str) -> String {
-    name.split(['-', '_', '.'])
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
-        .to_ascii_lowercase()
-}
-
 pub(crate) fn refuse(code: &str, detail: impl Display) -> Error {
     Error::new(Kind::Validation, code, detail.to_string())
 }
@@ -113,7 +104,7 @@ pub(crate) fn kept_manifest(home: &Home, manifest: &str) -> Option<(Digest, u64)
     Some((manifest.parse().ok()?, length))
 }
 
-/// Local code a project's text names (`./dir[/fn]`, `./script.py[/fn]`, `~/…`, an absolute path, or a git URL).
+/// Local code a project's text names (`./dir[/fn]`, `./pkg.wasm[/fn]`, `~/…`, an absolute path, or a git URL).
 pub(crate) fn target(text: &str, cwd: Option<&Path>, home: &Path) -> Option<Result<(PathBuf, Option<String>), Error>> {
     let raw = text.trim();
     if let Some(found) = crate::git_code::target(raw) {
@@ -129,7 +120,7 @@ pub(crate) fn target(text: &str, cwd: Option<&Path>, home: &Path) -> Option<Resu
         Error::new(
             Kind::NotFound,
             "target_not_found",
-            format!("{raw} isn't a package folder or a script in the project."),
+            format!("{raw} isn't a package folder or `.wasm` module in the project."),
         )
     }))
 }

@@ -199,7 +199,7 @@ pub(super) fn output(command:&mut Command)->io::Result<Output> {
     // Only 0/1/2 cross exec, each backed by the verified project files above.
     // The native helper suppresses requested cores and unrelated inherited FDs;
     // it makes no OS filesystem or arbitrary custom-Python sandbox claim.
-    platform::private_exec::prepare_managed_child(&mut owned,Vec::new()).map_err(error)?;
+    platform::private_exec::prepare_managed_child(&mut owned).map_err(error)?;
     if running.cancelled.load(Ordering::Acquire) {
         if let Some(scope)=&process_scope { scope.end().map_err(error)?; }
         return Err(io::Error::new(io::ErrorKind::Interrupted,"project tool cancelled for lock"));

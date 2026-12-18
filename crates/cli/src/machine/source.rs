@@ -58,95 +58,13 @@ fn safe(name: &str) -> bool {
         })
 }
 
-// Do not send local configuration even if it was accidentally added to the index.
+// Delegate credential filename and content scanning to the shared `api::code` filter (CL-5).
 fn sensitive(name: &str) -> bool {
-    name.split('/').any(|part| {
-        let lower = part.to_ascii_lowercase();
-        let stem = lower
-            .trim_start_matches('.')
-            .split('.')
-            .next()
-            .unwrap_or_default();
-        matches!(
-            stem,
-            "env"
-                | "credentials"
-                | "credential"
-                | "secrets"
-                | "secret"
-                | "password"
-                | "passwd"
-                | "id_rsa"
-                | "id_dsa"
-                | "id_ed25519"
-                | "id_ecdsa"
-                | "netrc"
-                | "npmrc"
-                | "pypirc"
-                | "dockerconfigjson"
-                | "git-credentials"
-                | "kubeconfig"
-                | "service-account"
-                | "service_account"
-        ) || matches!(lower.as_str(), ".ssh" | ".aws")
-            || lower.ends_with(".env")
-            || lower.rsplit_once('.').is_some_and(|(_, ext)| {
-                matches!(ext, "pem" | "key" | "p12" | "pfx" | "jks" | "kdbx")
-            })
-    })
+    api::code::is_sensitive_path(name)
 }
 
-// Catch embedded keys and provider tokens without including their value in the refusal.
 fn contains_key(bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    if text.contains(concat!("PRIVATE ", "KEY-----")) && text.contains("-----BEGIN ") {
-        return true;
-    }
-    if text.lines().any(|line| {
-        let Some((key, value)) = line.split_once(['=', ':']) else {
-            return false;
-        };
-        let key = key
-            .trim()
-            .trim_start_matches("export ")
-            .trim_matches(['\'', '"']);
-        let value = value.trim().trim_start_matches(['\'', '"']);
-        if !matches!(
-            key,
-            "API_KEY"
-                | "AWS_SECRET_ACCESS_KEY"
-                | "GITHUB_TOKEN"
-                | "HF_TOKEN"
-                | "PASSWORD"
-                | "PRIVATE_KEY"
-                | "api_key"
-                | "password"
-                | "secret_key"
-                | "client_secret"
-        ) {
-            return false;
-        }
-        value
-            .bytes()
-            .take_while(|v| v.is_ascii_alphanumeric() || b"_+=-/".contains(v))
-            .count()
-            >= 12
-    }) {
-        return true;
-    }
-    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-        .any(|s| {
-            s.len() >= 20
-                && (s.starts_with("ghp_")
-                    || s.starts_with("github_pat_")
-                    || s.starts_with("sk-")
-                    || s.starts_with("xoxb-")
-                    || s.starts_with("AKIA") && s.len() == 20
-                    || s.strip_prefix("hf_")
-                        .is_some_and(|token| token.bytes().all(|b| b.is_ascii_alphanumeric())))
-        })
+    api::code::contains_key(bytes)
 }
 
 // Open every directory relative to its already-open parent so a directory

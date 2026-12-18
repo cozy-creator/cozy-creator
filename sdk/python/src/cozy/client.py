@@ -110,29 +110,83 @@ def default_holder_path() -> Path:
     Probe order:
     1. `$XDG_RUNTIME_DIR/cozy/calcifer.lock.holder` (on Linux when `COZY_HOME` is unset)
     2. `<home>/run/calcifer.lock.holder`
-    3. Legacy `<home>/calcifer/calcifer.lock.holder`
     """
     cozy_home = os.environ.get("COZY_HOME", "").strip()
     candidates: list[Path] = []
     if cozy_home:
         base = Path(cozy_home).expanduser()
-        candidates.extend([
-            base / "run" / "calcifer.lock.holder",
-            base / "calcifer" / "calcifer.lock.holder",
-        ])
+        candidates.append(base / "run" / "calcifer.lock.holder")
     else:
         xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
         if sys.platform.startswith("linux") and xdg_runtime and Path(xdg_runtime).is_absolute():
             candidates.append(Path(xdg_runtime) / "cozy" / "calcifer.lock.holder")
         base = Path.home() / ".cozy"
-        candidates.extend([
-            base / "run" / "calcifer.lock.holder",
-            base / "calcifer" / "calcifer.lock.holder",
-        ])
+        candidates.append(base / "run" / "calcifer.lock.holder")
     for candidate in candidates:
         if candidate.is_file():
             return candidate
     return candidates[0]
+
+
+def _current_os_user() -> str | None:
+    """Return this process's OS account identity matching Calcifer's `/v1/status` `os_user`
+    (decimal euid on Unix, SID string on Windows), or `None` if unavailable."""
+    if hasattr(os, "geteuid"):
+        return str(os.geteuid())
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined]
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+            advapi32.OpenProcessToken.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.HANDLE),
+            ]
+            advapi32.GetTokenInformation.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_uint,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            advapi32.ConvertSidToStringSidW.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+
+            token = wintypes.HANDLE()
+            # TOKEN_QUERY = 0x0008
+            if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+                return None
+            try:
+                needed = wintypes.DWORD(0)
+                # TokenUser = 1
+                advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+                if needed.value == 0:
+                    return None
+                buf = (ctypes.c_ubyte * needed.value)()
+                if not advapi32.GetTokenInformation(token, 1, buf, needed.value, ctypes.byref(needed)):
+                    return None
+                # TOKEN_USER starts with SID_AND_ATTRIBUTES { PSID Sid; DWORD Attributes; }
+                sid_ptr = ctypes.c_void_p.from_buffer(buf)
+                sid_str_ptr = ctypes.c_void_p()
+                if not advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(sid_str_ptr)):
+                    return None
+                try:
+                    return ctypes.wstring_at(sid_str_ptr.value) if sid_str_ptr.value else None
+                finally:
+                    kernel32.LocalFree(sid_str_ptr)
+            finally:
+                kernel32.CloseHandle(token)
+        except Exception:
+            return None
+    return None
 
 
 def read_holder(path: Path | None = None) -> HolderInfo:
@@ -1182,6 +1236,18 @@ class CozyClient:
                     projects.append(ProjectInfo.from_wire(_as_json_object(entry, "GET /v1/projects")))
         return tuple(projects)
 
+    def _verify_own_account(self) -> None:
+        """Verify `/v1/status` reports this OS account before sending any secret (CL-15)."""
+        status = self._request_json("GET", "/v1/status")
+        server_user = status.get("os_user")
+        own_user = _current_os_user()
+        if own_user is None or not isinstance(server_user, str) or server_user != own_user:
+            raise CozyAuthError(
+                "The Cozy answering here runs as another account on this computer, so nothing secret was sent to it.",
+                kind="forbidden",
+                code="secret_other_account",
+            )
+
     def ensure_project(
         self,
         path: str | Path,
@@ -1193,6 +1259,7 @@ class CozyClient:
         resolved = str(Path(path).expanduser().resolve())
         payload: JsonObject = {"path": resolved, "unencrypted": unencrypted}
         if passphrase is not None:
+            self._verify_own_account()
             payload["passphrase"] = passphrase
         # Calcifer refuses Idempotency-Key on encrypted project creation (`vault_idempotency`).
         extra_headers = {"Idempotency-Key": str(uuid.uuid4())} if unencrypted else None

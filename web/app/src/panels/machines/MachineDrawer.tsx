@@ -232,7 +232,7 @@ export function MachineDrawer() {
         <p className="warn">It's ending ({machine.reason}), so it takes no runs. Its Hub destroys it, and it costs nothing after that.</p>
       )}
       {machine.needs_pairing && !ended && (
-        <p className="warn">Pair again: on {machine.name} run <code>cozy machine share</code>, here <code>cozy machine join &lt;token&gt;</code>.</p>
+        <p className="warn">Pair again: on {machine.name} run <code>cozy machine share</code>, here <code>cozy machine join</code>.</p>
       )}
       {brokenWords(machine) && <p className="warn">{brokenWords(machine)}</p>}
       {machine.unreachable && !ended && <p className="muted">It didn't respond just now ({machine.unreachable}), so this is from its last report.</p>}

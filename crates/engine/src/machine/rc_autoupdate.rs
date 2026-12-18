@@ -931,22 +931,33 @@ where
         return Ok(None);
     }
     let rc_minor = normalize_rc_channel(rc_minor)?;
-    let (_sums_url, sums_text) =
-        fetch_with_fallback(transport, base_url, "SHA256SUMS", "SHA256SUMS.old")?;
-    let (sums_bundles_url, sums_bundles_text) = fetch_with_fallback(
-        transport,
+    let resolved = ::api::prerelease::resolve_rc_sums_with(
         base_url,
-        ::api::prerelease::RC_SUMS_BUNDLES,
-        ::api::prerelease::RC_SUMS_BUNDLES_OLD,
-    )
-    .map_err(|e| {
-        if e.code == "not_found" || e.code == "manifest_missing" {
-            AutoUpdateError::new("unattested", format!("missing Sigstore bundle for RC SHA256SUMS: {}", e.message))
-        } else {
-            e
-        }
-    })?;
-    let _sums_signer = verify_sums(&rc_minor, &sums_text, &sums_bundles_url, &sums_bundles_text)?;
+        &rc_minor,
+        |url| transport.get_text(url),
+        verify_sums,
+        |base| {
+            AutoUpdateError::new(
+                "manifest_missing",
+                format!(
+                    "{base}/{} (and {}) returned 404",
+                    ::api::prerelease::RC_SUMS,
+                    ::api::prerelease::RC_SUMS_OLD
+                ),
+            )
+        },
+        |base| {
+            AutoUpdateError::new(
+                "unattested",
+                format!(
+                    "missing Sigstore bundle for RC SHA256SUMS: {base}/{} (and {}) returned 404",
+                    ::api::prerelease::RC_SUMS_BUNDLES,
+                    ::api::prerelease::RC_SUMS_BUNDLES_OLD
+                ),
+            )
+        },
+    )?;
+    let sums_text = resolved.sums;
     let Some(build) = ::api::prerelease::rc_build(&sums_text, "cozy", platform) else {
         return Ok(None);
     };

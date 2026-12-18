@@ -204,13 +204,8 @@ fn print_log_line(ctx: &Context, machine: &str, log: LogName, line: &str) {
 /// is, its newest `lines` from the last `since`. Followed, each line as it is written, woken by a
 /// watch on its directory (`tail -F`, across a rotation to `health.log.1`).
 async fn calcifer_log(ctx: &Context, q: &LogQuery) -> Result<ExitCode, Error> {
-    let primary = ctx.home.calcifer_health();
-    let legacy = ctx.home.legacy_calcifer_health();
-    let (log_dir, path) = if primary.exists() || !legacy.exists() {
-        (ctx.home.logs_dir(), primary)
-    } else {
-        (ctx.home.calcifer(), legacy)
-    };
+    let log_dir = ctx.home.logs_dir();
+    let path = ctx.home.calcifer_health();
     if !path.exists() {
         return Err(Error::new(
             Kind::NotFound,

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use api::{
     calcifer::{
         Note, NoteLevel, On, Run, RunQuote, RunRequest, SubmitRun, Submitted,
-        hub::{CozyUpdate, PackageLock, PackagePublish, job},
+        hub::{CozyUpdate, PackagePublish, job},
     },
     code::LocalCode,
     config::Origin,
@@ -43,7 +43,6 @@ pub(super) enum Planned {
 
 /// Work Calcifer carries out itself.
 pub(super) enum Work {
-    Lock(LocalCode, PackageLock),
     Publish(LocalCode, PackagePublish),
     Record(Box<weights::Record>),
     Remove(packages::Removal),
@@ -115,7 +114,6 @@ async fn plan_scoped(api: &Arc<Api>, key: &str, hub: &Origin, ask: &RunRequest) 
         job::MODEL_QUANTIZE => quantize::plan(api, key, hub, on, agreed, ask.code.clone(), input(ask)?).await,
         job::PACKAGE_INSTALL => packages::install(api, hub, on, agreed, ask.code.clone(), input(ask)?).await,
         job::PACKAGE_REMOVE => packages::removal(api, hub, &on, input(ask)?).await,
-        job::PACKAGE_LOCK => Ok(Planned::Here { target: ask.target.clone(), work: Work::Lock(code(ask)?, input(ask)?) }),
         job::PACKAGE_PUBLISH => Ok(Planned::Here { target: ask.target.clone(), work: Work::Publish(code(ask)?, input(ask)?) }),
         job::COZY_UPDATE => Ok(Planned::Here { target: ask.target.clone(), work: Work::Cozy(input(ask)?) }),
         other => unreachable!("{other} is no job"),
@@ -279,7 +277,6 @@ impl Work {
     /// Carries it out, as the run `here`: its result.
     async fn run(self, api: &Arc<Api>, hub: &Origin, key: &str, here: &Here) -> Result<serde_json::Value, Error> {
         let result = match self {
-            Work::Lock(code, ask) => serde_json::to_value(author::lock(api, hub, &code, &ask, here).await?),
             Work::Publish(code, ask) => serde_json::to_value(author::publish(api, hub, &code, &ask, here).await?),
             Work::Record(record) => serde_json::to_value(record.run(api, hub).await.map_err(|Refusal(e)| e)?),
             Work::Remove(removal) => serde_json::to_value(removal.run(api, key).await?),

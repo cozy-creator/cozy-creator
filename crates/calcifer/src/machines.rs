@@ -588,7 +588,7 @@ impl Machines {
                     && row.key == self.home.owner_key()
                 {
                     row.reason = Some(format!(
-                        "Pair again: on {} run `cozy machine share`, here `cozy machine join <token>`.",
+                        "Pair again: on {} run `cozy machine share`, here `cozy machine join`.",
                         row.name
                     ));
                     if let Err(e) = self.calcifer.put_machine(&row) {
@@ -1602,11 +1602,11 @@ impl Machines {
                 Kind::Credential,
                 "peer_needs_pairing",
                 format!(
-                    "Pair again: on {} run `cozy machine share --tier vault`, here `cozy machine join <token>`.",
+                    "Pair again: on {} run `cozy machine share --tier vault`, here `cozy machine join`.",
                     row.name
                 ),
             )
-            .next("cozy machine join <token>"));
+            .next("cozy machine join"));
         }
         let endpoint = row.endpoint.as_ref().ok_or_else(|| {
             Error::new(
@@ -1678,7 +1678,7 @@ impl Machines {
             machine.needs_pairing = true;
             if machine.reason.is_none() {
                 machine.reason = Some(format!(
-                    "Pair again: on {} run `cozy machine share`, here `cozy machine join <token>`.",
+                    "Pair again: on {} run `cozy machine share`, here `cozy machine join`.",
                     row.name
                 ));
             }

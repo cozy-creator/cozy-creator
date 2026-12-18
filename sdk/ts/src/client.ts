@@ -11,6 +11,7 @@ import {
   errorFromResponse,
 } from "./errors.ts";
 import {
+  currentOsUser,
   defaultHolderPath,
   getEnv,
   getProcessTag,
@@ -882,6 +883,21 @@ export class CozyClient {
     return Array.isArray(data.projects) ? data.projects : [];
   }
 
+  /** Verifies `/v1/status` reports this OS account before sending any secret (CL-15). */
+  private async verifyOwnAccount(signal?: AbortSignal): Promise<void> {
+    const status = await this.requestJson<{ os_user?: string }>("GET", "/v1/status", { signal });
+    const ownUser = await currentOsUser();
+    if (!ownUser || typeof status.os_user !== "string" || status.os_user !== ownUser) {
+      throw new CozyAuthError(
+        "The Cozy answering here runs as another account on this computer, so nothing secret was sent to it.",
+        {
+          kind: "forbidden",
+          code: "secret_other_account",
+        },
+      );
+    }
+  }
+
   async ensureProject(
     projectPath: string,
     options: { unencrypted?: boolean; passphrase?: string; signal?: AbortSignal } = {},
@@ -892,6 +908,7 @@ export class CozyClient {
       unencrypted,
     };
     if (options.passphrase !== undefined) {
+      await this.verifyOwnAccount(options.signal);
       payload.passphrase = options.passphrase;
     }
     // Calcifer refuses Idempotency-Key on encrypted project creation (`vault_idempotency`).

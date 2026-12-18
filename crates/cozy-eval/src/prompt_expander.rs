@@ -2042,32 +2042,19 @@ fn resolve_eval_cozy_home() -> Option<CozyHome> {
     api::config::load().ok().map(|loaded| loaded.home)
 }
 
-/// Discover a running local Calcifer instance from `<runtime_dir>/calcifer.lock` or legacy
-/// `<home>/calcifer/calcifer.lock`.
+/// Discover a running local Calcifer instance from `<runtime_dir>/calcifer.lock`.
 pub fn discover_calcifer_holder() -> Option<CalciferHolder> {
     let home = resolve_eval_cozy_home()?;
-    let primary = home.calcifer_lock();
-    let legacy = home.legacy_calcifer_lock();
-    let mut paths = vec![primary.clone()];
-    if legacy != primary {
-        paths.push(legacy);
-    }
-    find_live_calcifer_holder_in_paths(&paths)
+    find_live_calcifer_holder_in_paths(&[home.calcifer_lock()])
 }
 
 fn collect_live_calcifer_holders() -> Vec<CalciferHolder> {
     let Some(home) = resolve_eval_cozy_home() else {
         return Vec::new();
     };
-    let primary = home.calcifer_lock();
-    let legacy = home.legacy_calcifer_lock();
-    let mut out = Vec::new();
-    for path in std::iter::once(primary.clone()).chain((legacy != primary).then_some(legacy)) {
-        if let Some(h) = find_live_calcifer_holder_in_paths(&[path]) {
-            out.push(h);
-        }
-    }
-    out
+    find_live_calcifer_holder_in_paths(&[home.calcifer_lock()])
+        .into_iter()
+        .collect()
 }
 
 fn normalized_loopback_authority(raw_url: &str) -> Option<(String, u16)> {
