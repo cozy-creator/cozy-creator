@@ -28,12 +28,17 @@ use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use strassen::adapter::{LoraAdapter, LoraDelta, LoraFormat, LoraLayerDelta, LoraSet};
+use strassen::adapter::{
+    LoraAdapter, LoraDelta, LoraFormat, LoraLayerDelta, LoraSet, f16_bits_to_f32,
+};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::nn::{AdalnTable, Linear, contiguous, to_dtype};
+use strassen::scheduler::bf16_bits_to_f32;
 use strassen::tensor::{DType, DimVec, Tensor};
 use strassen::weights::{PinnedModule, WeightLoader, WeightTensor};
+use tensorfs::format::Dtype as TensorFsDtype;
+use tensorfs::store::Checkpoint;
 
 use crate::plates::{
     H3AdapterKind, H3AdapterStack, H3LoadedAdapter, ParsedSafetensors,
@@ -724,6 +729,191 @@ impl AdalnPrunedHostTables {
                 "norm_out.table shape {norm_shape:?} != expected {expected_norm_shape:?}"
             )));
         }
+        Ok(Self {
+            layout,
+            hidden_size,
+            block_tables,
+            norm_out_table,
+        })
+    }
+
+    /// Load `transformer_blocks.{0..num_layers}.adaln_proj.table` and `norm_out.table` directly
+    /// from a `cozytensors/1` [`Checkpoint`] component in parallel without round-tripping through
+    /// synthetic `.safetensors` serialization buffers.
+    pub fn from_checkpoint_component(
+        checkpoint: &Checkpoint,
+        comp_name: &str,
+        layout: AdalnTableLayout,
+        num_layers: usize,
+        hidden_size: usize,
+    ) -> Result<Self> {
+        let comp = checkpoint.component(comp_name).map_err(|e| {
+            MinimaxH3Error::Config(format!("missing component {comp_name:?}: {e}"))
+        })?;
+        let expected_block_shape = [layout.num_block_rows() as u64, 6, hidden_size as u64];
+        let expected_norm_shape = [layout.num_timesteps() as u64, 2, hidden_size as u64];
+
+        let expected_block_elems = layout.num_block_rows() * 6 * hidden_size;
+        let expected_norm_elems = layout.num_timesteps() * 2 * hidden_size;
+        let mut jobs: Vec<(String, TensorFsDtype, usize)> = Vec::with_capacity(num_layers + 1);
+        for i in 0..num_layers {
+            let key = format!("transformer_blocks.{i}.adaln_proj.table");
+            let meta = comp
+                .tensors
+                .iter()
+                .find(|t| t.key == key)
+                .ok_or_else(|| {
+                    MinimaxH3Error::Config(format!(
+                        "component {comp_name:?} missing required AdaLN table {key:?}"
+                    ))
+                })?;
+            if meta.shape.as_slice() != expected_block_shape {
+                return Err(MinimaxH3Error::Config(format!(
+                    "{key} shape {:?} != expected {expected_block_shape:?}",
+                    meta.shape
+                )));
+            }
+            jobs.push((key, meta.dtype.clone(), expected_block_elems));
+        }
+        let norm_meta = comp
+            .tensors
+            .iter()
+            .find(|t| t.key == "norm_out.table")
+            .ok_or_else(|| {
+                MinimaxH3Error::Config(format!(
+                    "component {comp_name:?} missing required AdaLN table \"norm_out.table\""
+                ))
+            })?;
+        if norm_meta.shape.as_slice() != expected_norm_shape {
+            return Err(MinimaxH3Error::Config(format!(
+                "norm_out.table shape {:?} != expected {expected_norm_shape:?}",
+                norm_meta.shape
+            )));
+        }
+        jobs.push((
+            "norm_out.table".to_owned(),
+            norm_meta.dtype.clone(),
+            expected_norm_elems,
+        ));
+
+        let decode_one =
+            |key: &str, dtype: &TensorFsDtype, expected_elems: usize| -> Result<Vec<f32>> {
+                let raw = checkpoint
+                    .read(comp_name, key)
+                    .map_err(|e| MinimaxH3Error::Config(format!("read {comp_name}.{key}: {e}")))?;
+                let vals: Vec<f32> = match dtype {
+                    TensorFsDtype::F32 => {
+                        if raw.len() != expected_elems * 4 {
+                            return Err(MinimaxH3Error::Config(format!(
+                                "{key} F32 byte length {} != expected {}",
+                                raw.len(),
+                                expected_elems * 4
+                            )));
+                        }
+                        raw.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|&c| f32::from_le_bytes(c))
+                            .collect()
+                    }
+                    TensorFsDtype::BF16 => {
+                        if raw.len() != expected_elems * 2 {
+                            return Err(MinimaxH3Error::Config(format!(
+                                "{key} BF16 byte length {} != expected {}",
+                                raw.len(),
+                                expected_elems * 2
+                            )));
+                        }
+                        raw.as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|&c| bf16_bits_to_f32(u16::from_le_bytes(c)))
+                            .collect()
+                    }
+                    TensorFsDtype::F16 => {
+                        if raw.len() != expected_elems * 2 {
+                            return Err(MinimaxH3Error::Config(format!(
+                                "{key} F16 byte length {} != expected {}",
+                                raw.len(),
+                                expected_elems * 2
+                            )));
+                        }
+                        raw.as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|&c| f16_bits_to_f32(u16::from_le_bytes(c)))
+                            .collect()
+                    }
+                    other => {
+                        return Err(MinimaxH3Error::Config(format!(
+                            "{key} unsupported AdaLN table dtype {other:?}"
+                        )));
+                    }
+                };
+                Ok(vals)
+            };
+
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(8)
+            .min(jobs.len())
+            .max(1);
+        let mut decoded: Vec<Option<Vec<f32>>> = vec![None; jobs.len()];
+        if workers <= 1 {
+            for ((key, dtype, expected_elems), slot) in jobs.iter().zip(decoded.iter_mut()) {
+                *slot = Some(decode_one(key, dtype, *expected_elems)?);
+            }
+        } else {
+            let chunk_size = jobs.len().div_ceil(workers);
+            let first_err: Result<()> = std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for (job_chunk, out_chunk) in
+                    jobs.chunks(chunk_size).zip(decoded.chunks_mut(chunk_size))
+                {
+                    let decode_ref = &decode_one;
+                    handles.push(s.spawn(move || -> Result<()> {
+                        for ((key, dtype, expected_elems), slot) in
+                            job_chunk.iter().zip(out_chunk.iter_mut())
+                        {
+                            *slot = Some(decode_ref(key, dtype, *expected_elems)?);
+                        }
+                        Ok(())
+                    }));
+                }
+                let mut err: Result<()> = Ok(());
+                for h in handles {
+                    match h.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            if err.is_ok() {
+                                err = Err(e);
+                            }
+                        }
+                        Err(_) => {
+                            if err.is_ok() {
+                                err = Err(MinimaxH3Error::Config(format!(
+                                    "worker panicked reading AdaLN tables from {comp_name:?}"
+                                )));
+                            }
+                        }
+                    }
+                }
+                err
+            });
+            first_err?;
+        }
+
+        let norm_out_table = decoded
+            .pop()
+            .flatten()
+            .ok_or_else(|| MinimaxH3Error::Config("missing decoded norm_out.table".into()))?;
+        let mut block_tables = Vec::with_capacity(num_layers);
+        for slot in decoded {
+            block_tables.push(
+                slot.ok_or_else(|| MinimaxH3Error::Config("missing decoded block table".into()))?,
+            );
+        }
+
         Ok(Self {
             layout,
             hidden_size,

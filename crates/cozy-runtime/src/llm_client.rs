@@ -1276,12 +1276,15 @@ impl LlmHiddenStateQuery {
     /// with `hf_hidden_state_index = false`, `concat_layers = true`, and up to
     /// [`minimax_h3::PH3_IMAGE_MAX_PICTURES`] (8) multimodal reference images.
     ///
-    /// Mirrors `packages/p-h3-image/p_h3_image/model.py`: whenever `references` is non-empty,
-    /// prepends `"Edit <Picture 1>. "` unless the prompt (ignoring leading whitespace) already
-    /// begins with `"Edit <Picture 1>."` or `"subject_definitions:"`.
+    /// Only auto-prepends `"Edit <Picture 1>. "` when `is_edit_target` is `true` (an explicit
+    /// `<edit:name>` target or `upscale` run) and `references` is non-empty, unless the prompt
+    /// (ignoring leading whitespace) already begins with `"Edit <Picture 1>."` or
+    /// `"subject_definitions:"`. Plain non-edit `<name>` references (`is_edit_target == false`)
+    /// keep the prompt verbatim.
     pub fn p_h3_image_qwen3_vl(
         prompt: impl Into<String>,
         references: Vec<LlmRefMedia>,
+        is_edit_target: bool,
         expected_hidden_dim: Option<usize>,
     ) -> Self {
         let mode = if references.is_empty() {
@@ -1290,7 +1293,8 @@ impl LlmHiddenStateQuery {
             Qwen3VlMode::Ref2va
         };
         let raw_prompt = prompt.into();
-        let mut formatted_prompt = if !references.is_empty()
+        let mut formatted_prompt = if is_edit_target
+            && !references.is_empty()
             && !raw_prompt.trim_start().starts_with("Edit <Picture 1>.")
             && !raw_prompt.trim_start().starts_with("subject_definitions:")
         {
@@ -6064,7 +6068,33 @@ pub fn resolve_p_h3_image_hidden_states_cached(
     precomputed_override: Option<&Path>,
     prompt: &str,
     references: Vec<LlmRefMedia>,
+    is_edit_target: bool,
     expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    resolve_p_h3_image_hidden_states_cached_with_stage(
+        config,
+        client_cache,
+        precomputed_override,
+        prompt,
+        references,
+        is_edit_target,
+        expected_hidden_dim,
+        |_| {},
+    )
+}
+
+/// Same as [`resolve_p_h3_image_hidden_states_cached`], emitting `"loading text encoder"` before
+/// any cold/switched `cozy-llama` load and `"encoding prompt"` before prompt encoding.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_p_h3_image_hidden_states_cached_with_stage(
+    config: &LlmClientConfig,
+    client_cache: Option<&SharedLlmClientCache>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    references: Vec<LlmRefMedia>,
+    is_edit_target: bool,
+    expected_hidden_dim: usize,
+    emit: impl FnMut(&str),
 ) -> Result<ExtractedHiddenStates> {
     if references.len() > minimax_h3::PH3_IMAGE_MAX_PICTURES {
         return Err(Error::Config(format!(
@@ -6073,14 +6103,19 @@ pub fn resolve_p_h3_image_hidden_states_cached(
             references.len()
         )));
     }
-    let query =
-        LlmHiddenStateQuery::p_h3_image_qwen3_vl(prompt, references, Some(expected_hidden_dim));
-    resolve_hidden_states_cached(
+    let query = LlmHiddenStateQuery::p_h3_image_qwen3_vl(
+        prompt,
+        references,
+        is_edit_target,
+        Some(expected_hidden_dim),
+    );
+    resolve_hidden_states_cached_with_stage(
         config,
         client_cache,
         precomputed_override,
         &query,
         "p-h3-image Qwen3-VL-4B hidden states",
+        emit,
     )
 }
 
@@ -8976,7 +9011,7 @@ mod tests {
     fn tier2_hidden_state_queries_match_exact_layer_and_prompt_contracts() {
         // 1. p-h3-image Qwen3-VL-4B: 0-based decoder outputs l_out-{12,18,24,30} + post-final-norm
         //    layer 35 (`result_norm`), hf_hidden_state_index=false, concat_layers=true, <=8 refs.
-        let ph3 = LlmHiddenStateQuery::p_h3_image_qwen3_vl("lantern", vec![], Some(12_800));
+        let ph3 = LlmHiddenStateQuery::p_h3_image_qwen3_vl("lantern", vec![], false, Some(12_800));
         assert_eq!(ph3.layers, vec![12, 18, 24, 30]);
         assert!(!ph3.hf_hidden_state_index);
         assert!(ph3.include_final_norm);
@@ -8990,16 +9025,34 @@ mod tests {
         assert_eq!(ph3_wire["hf_hidden_state_index"], json!(false));
         assert_eq!(ph3_wire["include_final_norm"], json!(true));
 
-        // Edit / upscale `"Edit <Picture 1>. "` prefixing (and non-double-prepending).
+        // Edit / upscale `"Edit <Picture 1>. "` prefixing (ONLY when `is_edit_target == true`),
+        // non-double-prepending, and verbatim preservation for non-edit `<name>` references.
         let one_ref = || vec![LlmRefMedia::Image(LlmRgbImage::new(2, 2, vec![0u8; 12]).unwrap())];
-        let ph3_edit =
-            LlmHiddenStateQuery::p_h3_image_qwen3_vl("make the sky twilight", one_ref(), Some(12_800));
+        let ph3_edit = LlmHiddenStateQuery::p_h3_image_qwen3_vl(
+            "make the sky twilight",
+            one_ref(),
+            true,
+            Some(12_800),
+        );
         assert_eq!(ph3_edit.qwen3vl_mode, Some(Qwen3VlMode::Ref2va));
         assert_eq!(ph3_edit.prompt, "Edit <Picture 1>. make the sky twilight");
+
+        let ph3_ref_only = LlmHiddenStateQuery::p_h3_image_qwen3_vl(
+            "place <Picture 1> on a sunlit cliff",
+            one_ref(),
+            false,
+            Some(12_800),
+        );
+        assert_eq!(ph3_ref_only.qwen3vl_mode, Some(Qwen3VlMode::Ref2va));
+        assert_eq!(
+            ph3_ref_only.prompt,
+            "place <Picture 1> on a sunlit cliff"
+        );
 
         let ph3_upscale = LlmHiddenStateQuery::p_h3_image_qwen3_vl(
             minimax_h3::PH3_IMAGE_UPSCALE_PROMPT,
             one_ref(),
+            true,
             Some(12_800),
         );
         assert_eq!(
@@ -9010,6 +9063,7 @@ mod tests {
         let ph3_already_prefixed = LlmHiddenStateQuery::p_h3_image_qwen3_vl(
             "  Edit <Picture 1>. keep the lantern bright",
             one_ref(),
+            true,
             Some(12_800),
         );
         assert_eq!(
@@ -9020,6 +9074,7 @@ mod tests {
         let ph3_subject_defs = LlmHiddenStateQuery::p_h3_image_qwen3_vl(
             "subject_definitions: lantern",
             one_ref(),
+            true,
             Some(12_800),
         );
         assert_eq!(ph3_subject_defs.prompt, "subject_definitions: lantern");
@@ -9035,6 +9090,7 @@ mod tests {
                 None,
                 "too many",
                 too_many_refs,
+                false,
                 12_800
             )
             .is_err()
@@ -9132,7 +9188,7 @@ mod tests {
         // 5. Zero silent fallback across all 4 resolvers when no endpoint / precomputed file is set.
         let empty = LlmClientConfig::default();
         assert!(
-            resolve_p_h3_image_hidden_states_cached(&empty, None, None, "p", vec![], 12_800)
+            resolve_p_h3_image_hidden_states_cached(&empty, None, None, "p", vec![], false, 12_800)
                 .is_err()
         );
         assert!(
@@ -9284,7 +9340,7 @@ mod tests {
             Some(Qwen3VlMode::MinimaxH3Image)
         );
 
-        let ph3_empty = LlmHiddenStateQuery::p_h3_image_qwen3_vl("", vec![], Some(2560));
+        let ph3_empty = LlmHiddenStateQuery::p_h3_image_qwen3_vl("", vec![], false, Some(2560));
         assert_eq!(ph3_empty.prompt, " ");
 
         let anima_empty = LlmHiddenStateQuery::anima_qwen3("", Some(1024));

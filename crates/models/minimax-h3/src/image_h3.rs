@@ -1863,16 +1863,11 @@ impl MinimaxH3ImageBlock {
                 )?;
                 let is_dense_layer = blk_idx <= 1;
                 let attn_policy = as_ctx.attn_policy();
-                let active_dense_is_coarser = if attn_policy.backend.is_sparse() {
-                    attn_policy.dense_step_backend.is_coarser_than_int8()
-                } else {
-                    attn_policy.backend.is_coarser_than_int8()
-                };
-                // Keep block 0 exact 16-bit for ImageDiT safety, outlier-key blocks exact 16-bit,
-                // and block 1 exact when dense attention quantizes coarser than INT8.
-                let is_exact_layer = blk_idx == 0
-                    || self.has_outlier_keys
-                    || (blk_idx == 1 && active_dense_is_coarser);
+                // Owner decision (2026-12-17): Follow official upstream exact-layer protection:
+                // keep BOTH block 0 and block 1 exact 16-bit whenever the active dense attention
+                // backend is quantized (including `Int8Dense`), plus all `norm_k` outlier-key blocks.
+                let is_exact_layer =
+                    crate::h3_block_is_exact_layer(blk_idx, self.has_outlier_keys, attn_policy);
                 let attn_flat = if let Some(ub) = ulysses_bufs {
                     let mut q_2d = ub.q.view([s_r, heads * hd])?;
                     let mut k_2d = ub.k.view([s_r, heads * hd])?;
@@ -2101,6 +2096,10 @@ impl MinimaxH3ImageWeights {
         })?;
 
         let has_table = table_layout.is_some();
+        let norm_k_keys: Vec<String> = (0..dit.num_layers)
+            .map(|i| format!("transformer_blocks.{i}.attn.norm_k.weight"))
+            .collect();
+        let preloaded_norm_k = loader.read_checkpoint_weights_f32_batch(&norm_k_keys);
         let blocks = loader.streamed_blocks(
             dit.num_layers,
             |i| format!("h3_image_block_{i}"),
@@ -2116,11 +2115,17 @@ impl MinimaxH3ImageWeights {
                     ))
                 };
                 let norm_k = ba.rms_norm("norm_k", hd, dit.qk_norm_eps)?;
-                let has_outlier_keys = norm_k
-                    .weight
-                    .as_ref()
-                    .and_then(|w| g.read_weight_f32(w))
-                    .is_some_and(|vals| has_outlier_key_gain(&vals));
+                let has_outlier_keys = match preloaded_norm_k.as_ref() {
+                    Some(batch) => batch
+                        .get(i)
+                        .and_then(|v| v.as_deref())
+                        .is_some_and(has_outlier_key_gain),
+                    None => norm_k
+                        .weight
+                        .as_ref()
+                        .and_then(|w| g.read_weight_f32(w))
+                        .is_some_and(|vals| has_outlier_key_gain(&vals)),
+                };
                 Ok(MinimaxH3ImageBlock {
                     adaln,
                     norm1: b.rms_norm("norm1", hidden, dit.norm_eps)?,

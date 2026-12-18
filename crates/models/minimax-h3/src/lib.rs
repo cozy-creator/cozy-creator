@@ -1480,6 +1480,32 @@ pub fn h3_block_attention_requires_exact(block_index: usize) -> bool {
     matches!(block_index, 1 | 45 | 48 | 49)
 }
 
+/// Returns `true` if transformer block `block_index` must execute exact 16-bit attention under
+/// `policy`.
+///
+/// Owner decision (2026-12-17): Follow official upstream exact-layer protection
+/// (`packages/p-h3-image/p_h3_image/model.py`, `packages/minimax-h3-image/minimax_h3_image/model.py`):
+/// - Keep all `norm_k` outlier-key blocks (`has_outlier_keys == true`) exact 16-bit.
+/// - Keep **BOTH Block 0 AND Block 1** (`block_index <= 1`) exact 16-bit whenever the active
+///   dense attention backend is quantized (including `Int8Dense`), because Block 1 has activation
+///   key outliers invisible to `norm_k.weight`.
+#[inline]
+pub fn h3_block_is_exact_layer(
+    block_index: usize,
+    has_outlier_keys: bool,
+    policy: &strassen::adapter::AttentionPolicy,
+) -> bool {
+    if has_outlier_keys {
+        return true;
+    }
+    let active_dense_is_quantized = if policy.backend.is_sparse() {
+        policy.dense_step_backend.is_quantized()
+    } else {
+        policy.backend.is_quantized()
+    };
+    block_index <= 1 && active_dense_is_quantized
+}
+
 // ============================================================================
 // Block Plan & Double-Buffered VMM Streaming Decomposition
 // ============================================================================
@@ -2520,5 +2546,57 @@ mod tests {
             Some(4096),
         );
         assert!(p16_int8.resident_block_slots > p12_int8.resident_block_slots);
+    }
+
+    #[test]
+    fn h3_block_is_exact_layer_protects_blocks_0_and_1_under_int8_and_coarser_quantized_attention()
+    {
+        use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, ModelWorkload};
+        use strassen::SmArch;
+
+        // Consumer quantized ImageDiT (`p-h3-image` / `minimax-h3-image`): Int8Dense must keep
+        // BOTH Block 0 AND Block 1 exact 16-bit, while allowing Block 2+ (without outlier keys)
+        // to run Int8Dense, and always protecting outlier-key blocks (e.g. 45/48/49).
+        let int8_img = AttentionPolicy::from_table_for_lane(
+            ModelWorkload::ImageDit,
+            InferenceProfile::Quality,
+            SmArch::Sm120,
+            QuantLane::Int8ConvRot,
+        );
+        assert_eq!(int8_img.backend, AttentionBackend::Int8Dense);
+        assert!(h3_block_is_exact_layer(0, false, &int8_img));
+        assert!(h3_block_is_exact_layer(1, false, &int8_img));
+        assert!(!h3_block_is_exact_layer(2, false, &int8_img));
+        assert!(h3_block_is_exact_layer(45, true, &int8_img));
+
+        // Consumer H3 Fast SolInt8 + Int8Dense dense warmup: BOTH Block 0 and Block 1 stay exact.
+        let sol_int8 = AttentionPolicy::from_table(
+            ModelWorkload::H3Turbo,
+            InferenceProfile::Fast,
+            SmArch::Sm120,
+        );
+        assert!(h3_block_is_exact_layer(0, false, &sol_int8));
+        assert!(h3_block_is_exact_layer(1, false, &sol_int8));
+        assert!(!h3_block_is_exact_layer(2, false, &sol_int8));
+
+        // Datacenter Blackwell SolFp8 + Fp8Dense: BOTH Block 0 and Block 1 stay exact.
+        let sol_fp8 = AttentionPolicy::from_table(
+            ModelWorkload::H3Turbo,
+            InferenceProfile::Fast,
+            SmArch::Sm100,
+        );
+        assert!(h3_block_is_exact_layer(0, false, &sol_fp8));
+        assert!(h3_block_is_exact_layer(1, false, &sol_fp8));
+        assert!(!h3_block_is_exact_layer(2, false, &sol_fp8));
+
+        // Exact 16-bit Auto backend: non-outlier blocks don't need override; outlier blocks stay exact.
+        let exact = AttentionPolicy::from_table(
+            ModelWorkload::ImageDit,
+            InferenceProfile::Exact,
+            SmArch::Sm120,
+        );
+        assert!(!h3_block_is_exact_layer(0, false, &exact));
+        assert!(!h3_block_is_exact_layer(1, false, &exact));
+        assert!(h3_block_is_exact_layer(48, true, &exact));
     }
 }

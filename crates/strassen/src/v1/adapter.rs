@@ -828,6 +828,22 @@ impl AttentionBackend {
         matches!(self, Self::Attn4)
     }
 
+    /// Whether this backend quantizes attention activations/values (8-bit INT8/FP8 or 4-bit),
+    /// including `Int8Dense` / `SolInt8` as well as coarser FP8 / 4-bit kernels.
+    #[inline]
+    pub const fn is_quantized(self) -> bool {
+        matches!(
+            self,
+            Self::Int8Dense
+                | Self::Sage2Fp8
+                | Self::Fp8Dense
+                | Self::SolInt8
+                | Self::SolWgmma
+                | Self::SolFp8
+                | Self::Attn4
+        )
+    }
+
     /// Whether this backend quantizes attention activations/values coarser than INT8
     /// (`Sage2Fp8` / `Fp8Dense` / `Attn4` and their Sol counterparts), where MiniMax-H3 block 1's
     /// activation key outliers (`official.py:166-170`) require falling back to 16-bit exact.
