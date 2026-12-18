@@ -717,4 +717,129 @@ mod tests {
             ctx.to_host_f32(out_b.video.as_ref().unwrap()).unwrap()
         );
     }
+
+    #[test]
+    fn generate_step_yield_gate_preserves_bit_identical_output_and_cancels_cleanly() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use strassen::yield_gate::{StepYieldGate, YieldWaitOutcome};
+
+        let engine = Engine::cpu(SmArch::Sm90);
+        let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024).unwrap();
+        let cfg = Kandinsky6Config::tiny_for_test(true); // PiFlow
+        let dit = Kandinsky6Dit::load(
+            &cfg,
+            WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 77),
+        )
+        .expect("tiny PiFlow CrossDiT");
+        let mut pipe = Kandinsky6Pipeline::new(dit, None, None, None, None, false);
+
+        let pos_q = ctx
+            .from_host_f32(&vec![0.1f32; 4 * cfg.in_text_dim], [1, 4, cfg.in_text_dim])
+            .unwrap();
+        let pos_c = ctx
+            .from_host_f32(&vec![0.2f32; cfg.in_text_dim2], [1, cfg.in_text_dim2])
+            .unwrap();
+        let text = Kandinsky6TextConditioning {
+            qwen_embeds: pos_q,
+            clip_pooled: pos_c,
+            attention_mask: None,
+            neg_qwen_embeds: None,
+            neg_clip_pooled: None,
+            neg_attention_mask: None,
+        };
+        let params = Kandinsky6GenerateParams {
+            mode: Kandinsky6Mode::T2av,
+            width: 16,
+            height: 16,
+            num_frames: 5,
+            fps: 24.0,
+            steps: 3,
+            guidance_scale: 1.0,
+            shift: 5.0,
+            seed: 19,
+            decode_video: false,
+            decode_audio: false,
+        };
+        let media = Kandinsky6ConditioningMedia::default();
+
+        // 1. Baseline unpreempted run.
+        let base = pipe
+            .generate(&mut ctx, &params, &text, &media, |_, _| {})
+            .unwrap();
+
+        // 2. Preempted run between step 0 and step 1 must produce bit-identical latents.
+        let gate = StepYieldGate::new_arc();
+        pipe.set_yield_gate(Some(Arc::clone(&gate)));
+        let steps_seen = Arc::new(AtomicUsize::new(0));
+        let mut waiter: Option<std::thread::JoinHandle<YieldWaitOutcome>> = None;
+        let yielded = pipe
+            .generate(&mut ctx, &params, &text, &media, |step, _total| {
+                steps_seen.fetch_add(1, Ordering::Relaxed);
+                if step == 1 {
+                    let handle = gate.request_yield();
+                    waiter = Some(std::thread::spawn(move || {
+                        let outcome = handle.wait_until_yielded();
+                        handle.release_yield();
+                        outcome
+                    }));
+                }
+            })
+            .unwrap();
+        let outcome = waiter
+            .take()
+            .expect("step 1 must spawn yield waiter")
+            .join()
+            .unwrap();
+        assert_eq!(
+            outcome,
+            YieldWaitOutcome::Yielded {
+                step_idx: 0,
+                freed_vram_bytes: 0,
+            }
+        );
+        assert_eq!(steps_seen.load(Ordering::Relaxed), 3);
+        assert_eq!(gate.stats().yield_count, 1);
+        assert_eq!(yielded.video_latents, base.video_latents);
+        assert_eq!(yielded.audio_latents, base.audio_latents);
+
+        // 3. Cancellation while yielded returns `Kandinsky6Error::Strassen(Error::Cancelled)` without running steps 2..3.
+        let cancel_gate = StepYieldGate::new_arc();
+        pipe.set_yield_gate(Some(Arc::clone(&cancel_gate)));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        ctx.set_cancel(Arc::clone(&cancel_flag));
+        let cancel_steps = Arc::new(AtomicUsize::new(0));
+        let mut cancel_waiter: Option<std::thread::JoinHandle<YieldWaitOutcome>> = None;
+        let res = pipe.generate(&mut ctx, &params, &text, &media, |step, _total| {
+            cancel_steps.fetch_add(1, Ordering::Relaxed);
+            if step == 1 {
+                let handle = cancel_gate.request_yield();
+                let gate_c = Arc::clone(&cancel_gate);
+                let flag_c = Arc::clone(&cancel_flag);
+                cancel_waiter = Some(std::thread::spawn(move || {
+                    let outcome = handle.wait_until_yielded();
+                    flag_c.store(true, Ordering::Release);
+                    gate_c.cancel();
+                    handle.release_yield();
+                    outcome
+                }));
+            }
+        });
+        assert!(matches!(
+            res,
+            Err(Kandinsky6Error::Strassen(strassen::Error::Cancelled))
+        ));
+        let cancel_outcome = cancel_waiter
+            .take()
+            .expect("step 1 must spawn cancel waiter")
+            .join()
+            .unwrap();
+        assert_eq!(
+            cancel_outcome,
+            YieldWaitOutcome::Yielded {
+                step_idx: 0,
+                freed_vram_bytes: 0,
+            }
+        );
+        assert_eq!(cancel_steps.load(Ordering::Relaxed), 1);
+    }
 }

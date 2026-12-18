@@ -17,6 +17,7 @@ use strassen::adapter::LoraSet;
 use strassen::ctx::StepCtx;
 use strassen::graph::StepGraph;
 use strassen::tensor::Tensor;
+use strassen::yield_gate::StepYieldGate;
 
 use crate::audio::{MelConverter44k, MmaudioBigVganVocoder, MmaudioVae};
 use crate::config::{
@@ -395,6 +396,7 @@ pub struct Kandinsky6Pipeline {
     pub mel_converter: Option<MelConverter44k>,
     pub use_graphs: bool,
     loras: Arc<LoraSet>,
+    yield_gate: Option<Arc<StepYieldGate>>,
 }
 
 impl Kandinsky6Pipeline {
@@ -414,6 +416,7 @@ impl Kandinsky6Pipeline {
             mel_converter,
             use_graphs: enable_step_graph,
             loras: LoraSet::empty_arc(),
+            yield_gate: None,
         }
     }
 
@@ -431,6 +434,24 @@ impl Kandinsky6Pipeline {
     /// Return the active runtime [`LoraSet`].
     pub fn loras(&self) -> &Arc<LoraSet> {
         &self.loras
+    }
+
+    /// Attach a cooperative Tier 2 [`StepYieldGate`] (`xs-262`) checked lock-free between denoise
+    /// steps so an interactive request can pause and reclaim DiT VMM weight slabs without losing
+    /// latent progress.
+    pub fn with_yield_gate(mut self, gate: Arc<StepYieldGate>) -> Self {
+        self.yield_gate = Some(gate);
+        self
+    }
+
+    /// Replace or clear the attached [`StepYieldGate`] on this pipeline.
+    pub fn set_yield_gate(&mut self, gate: Option<Arc<StepYieldGate>>) {
+        self.yield_gate = gate;
+    }
+
+    /// Return the pipeline-level [`StepYieldGate`], if attached.
+    pub fn yield_gate(&self) -> Option<&Arc<StepYieldGate>> {
+        self.yield_gate.as_ref()
     }
 
     /// Run end-to-end Kandinsky 6.0 generation (T2AV / T2V / I2AV / FLF2AV / A2V / V2A) with
@@ -630,6 +651,9 @@ impl Kandinsky6Pipeline {
 
         let steps = params.steps.max(1);
         let _plan_guard = ctx.engine().denoise_plan_guard();
+        let active_yield_gate = self.yield_gate.clone();
+        let _yield_loop_guard = active_yield_gate.as_ref().map(|g| g.enter_loop());
+        let cancel_token = Arc::clone(ctx.cancel_token());
 
         // 5. Denoising loop: PiFlow (10-step CFG-free) vs Base SFT (50-step FlowMatch Euler + CFG).
         if let Some(n_grid) = cfg.piflow_n_grid {
@@ -699,6 +723,24 @@ impl Kandinsky6Pipeline {
                     sched.step_segment(a_lat, &u_a, n_grid, seg)?;
                 }
                 on_step(i + 1, steps);
+                if let Some(ref gate) = active_yield_gate
+                    && i + 1 < steps
+                {
+                    let allow_plan_activate = !self.use_graphs || i >= 1;
+                    let engine = Arc::clone(ctx.engine());
+                    let loras = Arc::clone(ctx.loras());
+                    gate.maybe_yield_at_step_boundary_with(
+                        i,
+                        Some(&cancel_token),
+                        &mut self.dit,
+                        |dit| {
+                            engine.sync_compute()?;
+                            dit.deactivate_plan();
+                            Ok(engine.reclaim_own_vmm_weights() as u64)
+                        },
+                        |dit| dit.resume_plan(&loras, allow_plan_activate),
+                    )?;
+                }
             }
         } else {
             let sched = FlowMatchEulerScheduler {
@@ -805,8 +847,27 @@ impl Kandinsky6Pipeline {
                     FlowMatchEulerScheduler::step_in_place(a_lat, &vel, sigma_cur, sigma_next)?;
                 }
                 on_step(i + 1, steps);
+                if let Some(ref gate) = active_yield_gate
+                    && i + 1 < steps
+                {
+                    let allow_plan_activate = !self.use_graphs || i >= 1;
+                    let engine = Arc::clone(ctx.engine());
+                    let loras = Arc::clone(ctx.loras());
+                    gate.maybe_yield_at_step_boundary_with(
+                        i,
+                        Some(&cancel_token),
+                        &mut self.dit,
+                        |dit| {
+                            engine.sync_compute()?;
+                            dit.deactivate_plan();
+                            Ok(engine.reclaim_own_vmm_weights() as u64)
+                        },
+                        |dit| dit.resume_plan(&loras, allow_plan_activate),
+                    )?;
+                }
             }
         }
+        drop(_yield_loop_guard);
         drop(_plan_guard);
         Ok(())
         })();

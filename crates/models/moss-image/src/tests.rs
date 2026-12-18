@@ -1182,3 +1182,128 @@ fn chinoll_moss_image_edit_model_component_loads_and_matches_all_dit_projections
         "transformer"
     );
 }
+
+#[test]
+fn generate_step_yield_gate_preserves_bit_identical_output_and_cancels_cleanly() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use strassen::model::{NoopCallbacks, RunCallbacks};
+    use strassen::yield_gate::{StepYieldGate, YieldWaitOutcome};
+
+    let cfg = tiny_config(vec![1]);
+    let engine = Engine::cpu(SmArch::Sm89);
+    let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 42);
+    let transformer = MOSSImageTransformer::load(cfg, &loader).unwrap();
+    let mut pipe = MossImagePipeline::new(Arc::clone(&engine), transformer, false);
+    let req = MossImageGenerateRequest::text_to_image(32, 32, 3);
+    let dl_ctx = StepCtx::with_engine(Arc::clone(&engine), 4096).unwrap();
+
+    // 1. Baseline unpreempted run.
+    let mut noop = NoopCallbacks::new();
+    let base_out = pipe.generate(&req, &mut noop).unwrap();
+    let base_latents = base_out
+        .latents
+        .as_ref()
+        .expect("generate returns latents")
+        .to_host_bytes(&dl_ctx)
+        .unwrap();
+
+    struct YieldTriggerCallbacks {
+        gate: Arc<StepYieldGate>,
+        cancel: Arc<AtomicBool>,
+        cancel_while_yielded: bool,
+        steps_seen: Arc<AtomicUsize>,
+        waiter: Option<std::thread::JoinHandle<YieldWaitOutcome>>,
+    }
+
+    impl RunCallbacks for YieldTriggerCallbacks {
+        fn on_progress(&mut self, step: usize, _total_steps: usize, _sigma: f64) {
+            self.steps_seen.fetch_add(1, Ordering::Relaxed);
+            if step == 1 {
+                let handle = self.gate.request_yield();
+                let gate = Arc::clone(&self.gate);
+                let cancel = Arc::clone(&self.cancel);
+                let do_cancel = self.cancel_while_yielded;
+                self.waiter = Some(std::thread::spawn(move || {
+                    let outcome = handle.wait_until_yielded();
+                    if do_cancel {
+                        cancel.store(true, Ordering::Release);
+                        gate.cancel();
+                    }
+                    handle.release_yield();
+                    outcome
+                }));
+            }
+        }
+
+        fn cancel_token(&self) -> Arc<AtomicBool> {
+            Arc::clone(&self.cancel)
+        }
+
+        fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
+            Some(Arc::clone(&self.gate))
+        }
+    }
+
+    // 2. Preempted run between step 0 and step 1 must produce bit-identical latents.
+    let gate = StepYieldGate::new_arc();
+    let steps_seen = Arc::new(AtomicUsize::new(0));
+    let mut cb_yield = YieldTriggerCallbacks {
+        gate: Arc::clone(&gate),
+        cancel: Arc::new(AtomicBool::new(false)),
+        cancel_while_yielded: false,
+        steps_seen: Arc::clone(&steps_seen),
+        waiter: None,
+    };
+    let yield_out = pipe.generate(&req, &mut cb_yield).unwrap();
+    let outcome = cb_yield
+        .waiter
+        .take()
+        .expect("step 1 must spawn yield waiter")
+        .join()
+        .unwrap();
+    assert_eq!(
+        outcome,
+        YieldWaitOutcome::Yielded {
+            step_idx: 0,
+            freed_vram_bytes: 0,
+        }
+    );
+    assert_eq!(steps_seen.load(Ordering::Relaxed), 3);
+    assert_eq!(gate.stats().yield_count, 1);
+    assert_eq!(
+        yield_out
+            .latents
+            .as_ref()
+            .expect("generate returns latents")
+            .to_host_bytes(&dl_ctx)
+            .unwrap(),
+        base_latents
+    );
+
+    // 3. Cancellation while yielded returns `Error::Cancelled` without running steps 2..3.
+    let cancel_gate = StepYieldGate::new_arc();
+    let cancel_steps = Arc::new(AtomicUsize::new(0));
+    let mut cb_cancel = YieldTriggerCallbacks {
+        gate: Arc::clone(&cancel_gate),
+        cancel: Arc::new(AtomicBool::new(false)),
+        cancel_while_yielded: true,
+        steps_seen: Arc::clone(&cancel_steps),
+        waiter: None,
+    };
+    let res = pipe.generate(&req, &mut cb_cancel);
+    assert!(matches!(res, Err(strassen::Error::Cancelled)));
+    let cancel_outcome = cb_cancel
+        .waiter
+        .take()
+        .expect("step 1 must spawn cancel waiter")
+        .join()
+        .unwrap();
+    assert_eq!(
+        cancel_outcome,
+        YieldWaitOutcome::Yielded {
+            step_idx: 0,
+            freed_vram_bytes: 0,
+        }
+    );
+    assert_eq!(cancel_steps.load(Ordering::Relaxed), 1);
+}

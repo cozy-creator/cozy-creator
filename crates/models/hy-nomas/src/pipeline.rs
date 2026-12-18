@@ -7,6 +7,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
@@ -14,6 +15,7 @@ use strassen::engine::Engine;
 use strassen::graph::StepGraph;
 use strassen::nn;
 use strassen::tensor::{DType, Tensor};
+use strassen::yield_gate::StepYieldGate;
 use strassen::{Error, Result};
 use strassen_media::mux::{Mp4StreamWriter, Mp4StreamWriterConfig};
 
@@ -155,6 +157,15 @@ pub trait HyNomasCallback {
     fn is_cancelled(&self) -> bool {
         false
     }
+    /// Optional cancellation token polled while paused inside a Tier 2 [`StepYieldGate`].
+    fn cancel_token(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+    /// Optional Tier 2 step-boundary VMM yield gate (`xs-262`). Returns `None` when preemption
+    /// is not attached for this invocation (0 ns fast path).
+    fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
+        None
+    }
 }
 
 /// Persistent interactive world session carrying multi-turn KV cache & frame counter.
@@ -214,6 +225,7 @@ pub struct HyNomasPipeline {
     pub quant_policy: QuantPolicy,
     pub attention_policy: AttentionPolicy,
     pub loras: Option<Arc<LoraSet>>,
+    pub yield_gate: Option<Arc<StepYieldGate>>,
     pub graph: StepGraph,
 }
 
@@ -245,6 +257,7 @@ impl HyNomasPipeline {
             quant_policy: QuantPolicy::default(),
             attention_policy: AttentionPolicy::default(),
             loras: None,
+            yield_gate: None,
             graph: StepGraph::with_slot_namespace(enable_graphs, HY_NOMAS_GRAPH_SLOT_NAMESPACE),
         }
     }
@@ -279,6 +292,25 @@ impl HyNomasPipeline {
     pub fn set_loras(&mut self, loras: Option<Arc<LoraSet>>) {
         self.graph.invalidate_all();
         self.loras = loras;
+    }
+
+    /// Attach a cooperative Tier 2 [`StepYieldGate`] (`xs-262`) checked lock-free between denoise
+    /// steps so an interactive request can pause and reclaim DiT VMM weight slabs without losing
+    /// latent or KV-cache progress.
+    pub fn with_yield_gate(mut self, gate: Arc<StepYieldGate>) -> Self {
+        self.yield_gate = Some(gate);
+        self
+    }
+
+    /// Replace or clear the attached [`StepYieldGate`] on this pipeline without touching cached
+    /// `StepGraph` or session KV-cache state.
+    pub fn set_yield_gate(&mut self, gate: Option<Arc<StepYieldGate>>) {
+        self.yield_gate = gate;
+    }
+
+    /// Return the pipeline-level [`StepYieldGate`], if attached.
+    pub fn yield_gate(&self) -> Option<&Arc<StepYieldGate>> {
+        self.yield_gate.as_ref()
     }
 
     /// Create a fresh multi-turn interactive session matching this pipeline's DiT & KV settings.
@@ -479,6 +511,12 @@ impl HyNomasPipeline {
         let steps = params.steps.max(1);
         let sigmas = hy_nomas_distilled_sigmas(steps, params.flow_shift);
         let _plan_guard = self.engine.denoise_plan_guard();
+        let active_yield_gate = callback
+            .as_deref()
+            .and_then(|cb| cb.yield_gate())
+            .or_else(|| self.yield_gate.clone());
+        let cancel_token = callback.as_deref().and_then(|cb| cb.cancel_token());
+        let _yield_loop_guard = active_yield_gate.as_ref().map(|g| g.enter_loop());
 
         for step in 0..steps {
             if let Some(cb) = callback.as_deref_mut()
@@ -520,7 +558,26 @@ impl HyNomasPipeline {
             if let Some(cb) = callback.as_deref_mut() {
                 cb.on_step(step + 1, steps);
             }
+            if let Some(ref gate) = active_yield_gate
+                && step + 1 < steps
+            {
+                let allow_plan_activate = !self.graph.is_enabled() || step >= 1;
+                let engine = Arc::clone(&self.engine);
+                let loras = Arc::clone(ctx.loras());
+                gate.maybe_yield_at_step_boundary_with(
+                    step,
+                    cancel_token.as_deref(),
+                    &mut self.dit.layers,
+                    |layers| {
+                        engine.sync_compute()?;
+                        layers.deactivate_plan();
+                        Ok(engine.reclaim_own_vmm_weights() as u64)
+                    },
+                    |layers| layers.resume_plan(&loras, allow_plan_activate),
+                )?;
+            }
         }
+        drop(_yield_loop_guard);
 
         // Single host readback after all denoising steps complete.
         let latents_f32 = ctx.to_host_f32(&latents_dev)?;

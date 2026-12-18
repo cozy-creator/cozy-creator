@@ -1043,3 +1043,167 @@ fn rollback_and_release_gpu_active_bump_generation_and_regenerate_cleanly_with_s
     assert_eq!(session.committed_turns(), 3);
     assert!(session.kv_cache.active_storage_bytes() > 0);
 }
+
+#[test]
+fn generate_turn_step_yield_gate_preserves_bit_identical_output_and_cancels_cleanly() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use strassen::yield_gate::{StepYieldGate, YieldWaitOutcome};
+
+    let dit_cfg = HyNomasConfig::tiny_test();
+    let dcae_cfg = DcaeVConfig::tiny_test();
+    let engine = Engine::cpu(SmArch::Sm80);
+
+    let dit_dry = WeightLoader::manifest();
+    let _ = HyNomasDiT::load(&dit_cfg, &dit_dry).unwrap();
+    let dit_weights = build_synthetic_weights_from_manifest(dit_dry, 555);
+
+    let dcae_dry = WeightLoader::manifest();
+    let _ = DcaeV::load_full(&dcae_cfg, &dcae_dry).unwrap();
+    let dcae_weights = build_synthetic_weights_from_manifest(dcae_dry, 666);
+
+    let dit = HyNomasDiT::load(
+        &dit_cfg,
+        &WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), dit_weights, 0),
+    )
+    .unwrap();
+    let dcae = DcaeV::load_full(
+        &dcae_cfg,
+        &WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), dcae_weights, 0),
+    )
+    .unwrap();
+
+    let mut pipe = HyNomasPipeline::new(
+        Arc::clone(&engine),
+        dit,
+        HyNomasVideoDecoder::DcAeV(dcae.decoder.unwrap()),
+        dcae.encoder,
+    )
+    .with_kv_storage(KvStorageDtype::Float);
+    pipe.graph =
+        StepGraph::with_slot_namespace(true, crate::pipeline::HY_NOMAS_GRAPH_SLOT_NAMESPACE);
+
+    let cond = HyNomasConditioning::new(
+        deterministic_vec(4 * dit_cfg.text_embed_dim, 11, 0.5),
+        4,
+        dit_cfg.text_embed_dim,
+    )
+    .unwrap();
+    let params = HyNomasTurnParams {
+        width: 8,
+        height: 8,
+        num_frames: 4,
+        fps: 24.0,
+        steps: 3,
+        flow_shift: 5.0,
+        seed: 10,
+        camera: CameraTrajectory::None,
+        update_kv_cache: true,
+    };
+
+    // 1. Baseline unpreempted turn.
+    let mut base_session = pipe.new_session().unwrap();
+    let base = pipe
+        .generate_turn(&mut base_session, &params, &cond, None)
+        .unwrap();
+
+    struct YieldTriggerCallback {
+        gate: Arc<StepYieldGate>,
+        cancel: Arc<AtomicBool>,
+        cancel_while_yielded: bool,
+        steps_seen: Arc<AtomicUsize>,
+        waiter: Option<std::thread::JoinHandle<YieldWaitOutcome>>,
+    }
+
+    impl HyNomasCallback for YieldTriggerCallback {
+        fn on_step(&mut self, step: usize, _total_steps: usize) {
+            self.steps_seen.fetch_add(1, Ordering::Relaxed);
+            if step == 1 {
+                let handle = self.gate.request_yield();
+                let gate = Arc::clone(&self.gate);
+                let cancel = Arc::clone(&self.cancel);
+                let do_cancel = self.cancel_while_yielded;
+                self.waiter = Some(std::thread::spawn(move || {
+                    let outcome = handle.wait_until_yielded();
+                    if do_cancel {
+                        cancel.store(true, Ordering::Release);
+                        gate.cancel();
+                    }
+                    handle.release_yield();
+                    outcome
+                }));
+            }
+        }
+
+        fn is_cancelled(&self) -> bool {
+            self.cancel.load(Ordering::Acquire)
+        }
+
+        fn cancel_token(&self) -> Option<Arc<AtomicBool>> {
+            Some(Arc::clone(&self.cancel))
+        }
+
+        fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
+            Some(Arc::clone(&self.gate))
+        }
+    }
+
+    // 2. Preempted run between step 0 and step 1 must produce bit-identical latents & pixels.
+    let gate = StepYieldGate::new_arc();
+    let steps_seen = Arc::new(AtomicUsize::new(0));
+    let mut cb_yield = YieldTriggerCallback {
+        gate: Arc::clone(&gate),
+        cancel: Arc::new(AtomicBool::new(false)),
+        cancel_while_yielded: false,
+        steps_seen: Arc::clone(&steps_seen),
+        waiter: None,
+    };
+    let mut yield_session = pipe.new_session().unwrap();
+    let yielded = pipe
+        .generate_turn(&mut yield_session, &params, &cond, Some(&mut cb_yield))
+        .unwrap();
+    let outcome = cb_yield
+        .waiter
+        .take()
+        .expect("step 1 must spawn yield waiter")
+        .join()
+        .unwrap();
+    assert_eq!(
+        outcome,
+        YieldWaitOutcome::Yielded {
+            step_idx: 0,
+            freed_vram_bytes: 0,
+        }
+    );
+    assert_eq!(steps_seen.load(Ordering::Relaxed), 3);
+    assert_eq!(gate.stats().yield_count, 1);
+    assert_eq!(yielded.latents_f32, base.latents_f32);
+    assert_eq!(yielded.rgb_frames, base.rgb_frames);
+
+    // 3. Cancellation while yielded returns `Error::Cancelled` without running steps 2..3.
+    let cancel_gate = StepYieldGate::new_arc();
+    let cancel_steps = Arc::new(AtomicUsize::new(0));
+    let mut cb_cancel = YieldTriggerCallback {
+        gate: Arc::clone(&cancel_gate),
+        cancel: Arc::new(AtomicBool::new(false)),
+        cancel_while_yielded: true,
+        steps_seen: Arc::clone(&cancel_steps),
+        waiter: None,
+    };
+    let mut cancel_session = pipe.new_session().unwrap();
+    let res = pipe.generate_turn(&mut cancel_session, &params, &cond, Some(&mut cb_cancel));
+    assert!(matches!(res, Err(strassen::Error::Cancelled)));
+    let cancel_outcome = cb_cancel
+        .waiter
+        .take()
+        .expect("step 1 must spawn cancel waiter")
+        .join()
+        .unwrap();
+    assert_eq!(
+        cancel_outcome,
+        YieldWaitOutcome::Yielded {
+            step_idx: 0,
+            freed_vram_bytes: 0,
+        }
+    );
+    assert_eq!(cancel_steps.load(Ordering::Relaxed), 1);
+}
