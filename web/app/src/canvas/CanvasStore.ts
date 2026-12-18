@@ -388,6 +388,8 @@ export class CanvasStore {
   private byLocalName = new Map<string, NodeId>()
   /** Derived O(1) index for active (non-deleting) Calcifer-confirmed server names. */
   private byServerName = new Map<string, NodeId>()
+  /** Active node ids currently showing an inline rename field (`ui.draftName !== undefined`). */
+  private draftNameIds = new Set<NodeId>()
 
   /** Typed ports wired by CanvasHost / Stage / FocusFrame / tests. */
   readonly ports: CanvasPorts
@@ -540,6 +542,11 @@ export class CanvasStore {
     return !this.byLocalName.size && !this.state?.assets.length && !this.state?.entities?.length
   }
 
+  /** Node ids whose inline rename overlay (`ui.draftName`) is active. */
+  get draftIds(): ReadonlySet<NodeId> {
+    return this.draftNameIds
+  }
+
   // ─── Core NodeId Index & Mutation Helpers ─────────────────────────────────
 
   private allocId(): NodeId {
@@ -589,6 +596,10 @@ export class CanvasStore {
       this.byLocalName.set(record.localName, record.id)
       if (record.serverName) this.byServerName.set(record.serverName, record.id)
       this.indexRuns(record)
+      if (record.ui.draftName !== undefined) this.draftNameIds.add(record.id)
+      else this.draftNameIds.delete(record.id)
+    } else {
+      this.draftNameIds.delete(record.id)
     }
     if (prev && prev.serverName !== record.serverName) {
       this.servedRevision.set(this.servedRevision.get() + 1)
@@ -757,6 +768,7 @@ export class CanvasStore {
     this.records.clear()
     this.byLocalName.clear()
     this.byServerName.clear()
+    this.draftNameIds.clear()
     this.shapes.clear()
     this.asked.clear()
     this.unsentSaid.clear()
@@ -826,6 +838,15 @@ export class CanvasStore {
   private notify(name: string) {
     this.sceneRevision.set(this.sceneRevision.get() + 1)
     this.subscribers.get(name)?.forEach((listener) => listener())
+  }
+
+  private notifyMany(names: Iterable<string>) {
+    let any = false
+    for (const name of names) {
+      any = true
+      this.subscribers.get(name)?.forEach((listener) => listener())
+    }
+    if (any) this.sceneRevision.set(this.sceneRevision.get() + 1)
   }
 
   /** Patches purely local UI flags on a node (`here`, `viewed`, `draftName`, `slowOpen`, `newOpen`, `warned`, `scrub`, `seek`, `shape`, etc.). */
@@ -1496,6 +1517,9 @@ export class CanvasStore {
     const state = this.state!
     const rows = this.serverRows!
     const snapshot = this.buildSnapshot(state)
+    const wasSeen = this.seen
+    const namesRevisionBefore = this.names.get()
+    const beforeNames = new Set(this.byLocalName.keys())
     const beforeIds = new Set(this.byLocalName.values())
 
     this.detectExternalRenames(snapshot, rows)
@@ -1517,7 +1541,7 @@ export class CanvasStore {
       if (!result.nextRecords.has(id)) removedIds.push(id)
     }
     for (const nextRec of result.nextRecords.values()) {
-      this.commitRecord(nextRec)
+      if (nextRec !== prevRecords.get(nextRec.id)) this.commitRecord(nextRec)
     }
 
     // Execute pure effects emitted by transitionOverlay().
@@ -1588,7 +1612,18 @@ export class CanvasStore {
         this.runs.delete(number)
       }
     }
-    this.names.set(this.names.get() + 1)
+    let namesChanged = !wasSeen || beforeNames.size !== this.byLocalName.size
+    if (!namesChanged) {
+      for (const name of beforeNames) {
+        if (!this.byLocalName.has(name)) {
+          namesChanged = true
+          break
+        }
+      }
+    }
+    if (namesChanged && this.names.get() === namesRevisionBefore) {
+      this.names.set(this.names.get() + 1)
+    }
     for (const told of [...this.hearing]) told()
   }
 
@@ -1727,33 +1762,69 @@ export class CanvasStore {
     }
 
     const nextMaxVersionSeen = Math.max(cur.ui.maxVersionSeen ?? 0, highestVersionIn(asset))
-    const nextUi: NodeUiState = {
-      ...cur.ui,
-      queued: snapshot.queued.has(asset.name),
-      noRoom: snapshot.noRoom.get(asset.name),
-      noGpu: snapshot.noGpu.get(asset.name),
-      ...(warningsChanged ? { warnings: nextWarnings } : {}),
-      viewed: nextViewed,
-      hereWords: nextHereWords,
-      continuing: nextContinuing,
-      continuingFps: nextContinuingFps,
-      ...(renderRes.slid !== undefined ? { slid: renderRes.slid } : {}),
-      ...(nextMaxVersionSeen > 0 ? { maxVersionSeen: nextMaxVersionSeen } : {}),
-    }
+    const nextQueued = snapshot.queued.has(asset.name)
+    const nextNoRoom = snapshot.noRoom.get(asset.name)
+    const nextNoGpu = snapshot.noGpu.get(asset.name)
+    const nextSlid = renderRes.slid !== undefined ? renderRes.slid : cur.ui.slid
+    const nextMaxVersion = nextMaxVersionSeen > 0 ? nextMaxVersionSeen : cur.ui.maxVersionSeen
+    const uiChanged =
+      Boolean(cur.ui.queued) !== nextQueued ||
+      cur.ui.noRoom !== nextNoRoom ||
+      cur.ui.noGpu !== nextNoGpu ||
+      warningsChanged ||
+      cur.ui.viewed !== nextViewed ||
+      cur.ui.hereWords !== nextHereWords ||
+      cur.ui.continuing !== nextContinuing ||
+      cur.ui.continuingFps !== nextContinuingFps ||
+      cur.ui.slid !== nextSlid ||
+      cur.ui.maxVersionSeen !== nextMaxVersion
+    const nextAsset =
+      asset === cur.serverAsset && nextOverlay === cur.overlay
+        ? cur.asset
+        : deriveEffectiveAsset(asset, nextOverlay, cur.localName)
+    const nextRun = renderRes.updateRun ? renderRes.nextRun : cur.run
+    const recordChanged =
+      uiChanged ||
+      asset !== cur.serverAsset ||
+      nextAsset !== cur.asset ||
+      nextOverlay !== cur.overlay ||
+      renderRes.render !== cur.render ||
+      nextRun !== cur.run
+    if (recordChanged) {
+      const nextUi: NodeUiState = uiChanged
+        ? {
+            ...cur.ui,
+            queued: nextQueued,
+            noRoom: nextNoRoom,
+            noGpu: nextNoGpu,
+            ...(warningsChanged ? { warnings: nextWarnings } : {}),
+            viewed: nextViewed,
+            hereWords: nextHereWords,
+            continuing: nextContinuing,
+            continuingFps: nextContinuingFps,
+            ...(renderRes.slid !== undefined ? { slid: renderRes.slid } : {}),
+            ...(nextMaxVersionSeen > 0 ? { maxVersionSeen: nextMaxVersionSeen } : {}),
+          }
+        : cur.ui
 
-    const nextRecord: NodeRecord = {
-      ...cur,
-      serverAsset: asset,
-      asset: deriveEffectiveAsset(asset, nextOverlay, cur.localName),
-      overlay: nextOverlay,
-      render: renderRes.render,
-      run: renderRes.updateRun ? renderRes.nextRun : cur.run,
-      ui: nextUi,
+      const nextRecord: NodeRecord = {
+        ...cur,
+        serverAsset: asset,
+        asset: nextAsset,
+        overlay: nextOverlay,
+        render: renderRes.render,
+        run: nextRun,
+        ui: nextUi,
+      }
+      this.commitRecord(nextRecord)
+      this.notify(nextRecord.localName)
+      this.followIfShapingChanged(id, prev, nextRecord)
+      this.reshape(nextRecord.localName)
+    } else if (cur !== prev) {
+      this.notify(cur.localName)
+      this.followIfShapingChanged(id, prev, cur)
+      this.reshape(cur.localName)
     }
-    this.commitRecord(nextRecord)
-    this.notify(nextRecord.localName)
-    this.followIfShapingChanged(id, prev, nextRecord)
-    this.reshape(nextRecord.localName)
 
     // Landing notification for newly produced successful take (failed takes notify via `this.failed`).
     if (assetChanged && this.hasRead && latest && newest !== prevLatest?.number) {
@@ -1967,13 +2038,20 @@ export class CanvasStore {
 
     this.viewport?.upsertNodes(nodes)
     this.followAll()
+    const hostsById = new Set<NodeId>()
+    const hostsByKey = new Set<string>()
+    for (const rec of this.activeRecords()) {
+      if (rec.ui.attachedHostId) hostsById.add(rec.ui.attachedHostId)
+      else if (rec.ui.attachedTo) hostsByKey.add(nameKey(rec.ui.attachedTo))
+    }
     const hostsToSync = new Set<string>()
     for (const { item, row } of items) {
-      if (this.attachedTo(item.name).length) hostsToSync.add(item.name)
+      const id = this.byLocalName.get(item.name)
+      if ((id && hostsById.has(id)) || hostsByKey.has(nameKey(item.name))) hostsToSync.add(item.name)
       if (row.attached_to && this.byLocalName.has(row.attached_to)) hostsToSync.add(row.attached_to)
     }
     for (const host of hostsToSync) this.syncAttached(host, { auto: true })
-    for (const { item } of items) this.notify(item.name)
+    this.notifyMany(items.map(({ item }) => item.name))
     this.names.set(this.names.get() + 1)
   }
 
@@ -3351,6 +3429,7 @@ export class CanvasStore {
     if (this.byLocalName.get(rec.localName) === id) this.byLocalName.delete(rec.localName)
     if (rec.serverName && this.byServerName.get(rec.serverName) === id) this.byServerName.delete(rec.serverName)
     this.unindexRuns(rec)
+    this.draftNameIds.delete(id)
     this.records.delete(id)
   }
 

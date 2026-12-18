@@ -230,14 +230,35 @@ export class Preview {
     if (!this.playing.get()) this.letGoSoon()
   }
 
+  private drawStill(still: HTMLCanvasElement, source: HTMLVideoElement | HTMLImageElement, sourceW: number, sourceH: number): boolean {
+    const context = still.getContext("2d")
+    if (!context) return false
+    const dpr = Math.min(2, window.devicePixelRatio || 1)
+    const box = (still.clientWidth > 0 && still.clientHeight > 0 ? still : this.holder)?.getBoundingClientRect()
+    let targetW = sourceW
+    let targetH = sourceH
+    if (box && box.width > 0 && box.height > 0) {
+      const maxW = Math.max(1, Math.round(box.width * dpr))
+      const maxH = Math.max(1, Math.round(box.height * dpr))
+      const scale = Math.min(1, maxW / sourceW, maxH / sourceH)
+      targetW = Math.max(1, Math.round(sourceW * scale))
+      targetH = Math.max(1, Math.round(sourceH * scale))
+    }
+    if (still.width !== targetW || still.height !== targetH) {
+      still.width = targetW
+      still.height = targetH
+    } else {
+      context.clearRect(0, 0, targetW, targetH)
+    }
+    context.drawImage(source, 0, 0, targetW, targetH)
+    return true
+  }
+
   private keep() {
     const { video, still, loaded } = this
-    const context = still?.getContext("2d")
     const place = this.place()
-    if (!this.ready.get() || !place || isStill(place.clip) || place.clip.path !== loaded || !video || !still || !context || !loaded || !video.videoWidth || video.seeking || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return
-    still.width = video.videoWidth
-    still.height = video.videoHeight
-    context.drawImage(video, 0, 0)
+    if (!this.ready.get() || !place || isStill(place.clip) || place.clip.path !== loaded || !video || !still || !loaded || !video.videoWidth || video.seeking || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return
+    if (!this.drawStill(still, video, video.videoWidth, video.videoHeight)) return
     this.kept.set({ path: loaded, at: video.currentTime })
   }
 
@@ -245,11 +266,8 @@ export class Preview {
   picture(index: number, sha256: string, image: HTMLImageElement) {
     const place = this.place()
     const still = this.still
-    const context = still?.getContext("2d")
-    if (!this.holder || !still || !context || place?.index !== index || place.clip.sha256 !== sha256 || !isStill(place.clip) || !image.complete || !image.naturalWidth) return
-    still.width = image.naturalWidth
-    still.height = image.naturalHeight
-    context.drawImage(image, 0, 0)
+    if (!this.holder || !still || place?.index !== index || place.clip.sha256 !== sha256 || !isStill(place.clip) || !image.complete || !image.naturalWidth) return
+    if (!this.drawStill(still, image, image.naturalWidth, image.naturalHeight)) return
     this.kept.set({ path: place.clip.path ?? place.clip.sha256 ?? "", at: 0 })
     this.ready.set(true)
   }
