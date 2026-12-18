@@ -142,7 +142,7 @@ async fn follow_receipt(
     if follow.jobs.iter().all(|job| ended(job.state)) {
         follow.begin(&answer.said);
         began = true;
-        follow.land(project, answer.ask.as_deref()).await?;
+        follow.land(project, answer.ask.as_slice()).await?;
         if follow.done() {
             return follow.end();
         }
@@ -156,7 +156,7 @@ async fn follow_receipt(
     if !began {
         follow.begin(&answer.said);
     }
-    landed(follow, project, watch, answer.ask.as_deref(), deadline).await
+    landed(follow, project, watch, answer.ask.as_slice(), deadline).await
 }
 
 pub(crate) fn timeout(value: &str) -> Result<Duration, String> {
