@@ -925,7 +925,7 @@ fn remote_scope_round_trip_permissions_and_zero_master_secret() {
     let master_secret_str = created
         .secret
         .with_bytes(|b| String::from_utf8(b.to_vec()).unwrap());
-    let master_secret_hex = created.secret.with_bytes(hex::encode);
+    let master_secret_hex = created.secret.with_bytes(|b| hex::encode(b));
     let recovery_str = created.recovery_secret.expose().to_owned();
 
     let scope = ProjectWorkerScope::derive(&created.secret).expect("derive worker scope");
