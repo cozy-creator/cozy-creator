@@ -118,6 +118,8 @@ pub(super) fn bind(
                     && a.approve == b.approve
                     && a.pickup == b.pickup
                     && a.seed == b.seed
+                    && a.rewriter == b.rewriter
+                    && a.no_enhance == b.no_enhance
                     && a.target == b.target
                     && current.iter().any(|j| j.id == a.key)
             })
@@ -166,6 +168,8 @@ mod tests {
                     approve: false,
                     pickup: None,
                     seed: None,
+                    rewriter: None,
+                    no_enhance: false,
                 })
                 .collect(),
             ..Ask::default()

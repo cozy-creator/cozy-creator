@@ -46,8 +46,17 @@ const CAPTION_MAX_TOKENS: u32 = 1024;
 const REWRITE_SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Returns a cancellation signal that fires on Calcifer shutdown OR when an encrypted project's
-/// vault locks while a long-running VLM call is in flight.
+/// vault locks while a long-running VLM call is in flight (also invalidating cached speculative
+/// prompt preparations for `project_id`).
 pub(super) fn project_cancel_signal(api: &Api, root: &FsPath) -> watch::Receiver<bool> {
+    project_cancel_signal_scoped(api, root, None)
+}
+
+pub(super) fn project_cancel_signal_scoped(
+    api: &Api,
+    root: &FsPath,
+    project_id: Option<&str>,
+) -> watch::Receiver<bool> {
     let mut stop = api.stop_signal();
     if !vault::encrypted(root) {
         return stop;
@@ -55,9 +64,13 @@ pub(super) fn project_cancel_signal(api: &Api, root: &FsPath) -> watch::Receiver
     let already = *stop.borrow() || vault::require_path(root).is_err();
     let (tx, rx) = watch::channel(already);
     if already {
+        if let Some(pid) = project_id {
+            api.enhance_prep.invalidate_scope(pid);
+        }
         return rx;
     }
     let root = root.to_owned();
+    let prep = project_id.map(|pid| (Arc::clone(&api.enhance_prep), pid.to_owned()));
     let mut revoked = vault::subscribe_revoked();
     tokio::spawn(async move {
         loop {
@@ -71,6 +84,9 @@ pub(super) fn project_cancel_signal(api: &Api, root: &FsPath) -> watch::Receiver
                 }
                 res = revoked.changed() => {
                     if res.is_err() || vault::require_path(&root).is_err() {
+                        if let Some((ref enhance_prep, ref pid)) = prep {
+                            enhance_prep.invalidate_scope(pid);
+                        }
                         let _ = tx.send(true);
                         break;
                     }
@@ -83,6 +99,14 @@ pub(super) fn project_cancel_signal(api: &Api, root: &FsPath) -> watch::Receiver
 
 fn default_true() -> bool {
     true
+}
+
+#[derive(Deserialize)]
+struct BeatDraftHttp {
+    #[serde(default)]
+    duration: Option<u32>,
+    #[serde(default)]
+    description: String,
 }
 
 #[derive(Deserialize)]
@@ -118,10 +142,20 @@ struct RewriteHttpRequest {
     /// When omitted, Calcifer inspects the tool's declared fields authoritatively.
     #[serde(default)]
     supports_negative: Option<bool>,
-    /// Optional prompt rewriter override (`"default"`, `"native"`, or explicit model ref).
+    /// Optional prompt rewriter override (`"auto"`, `"native"`, `"qwen4"`, `"off"`, or model ref).
     /// When omitted and `asset` is supplied, inherits the asset's saved `rewriter` override.
     #[serde(default)]
     rewriter: Option<String>,
+    /// When true, runs as speculative background draft preparation (`cl-1426`: low priority,
+    /// never rents a GPU, skips busy machines, coalesces & caches for Render to consume/join).
+    #[serde(default)]
+    speculative: bool,
+    /// When true, bypasses any cached prepared result and runs a fresh pass (e.g. Retry / Re-roll).
+    #[serde(default)]
+    force: bool,
+    /// Optional ordered beat drafts for multi-beat video tools (`minimax-h3/generate`, `cl-1428`).
+    #[serde(default)]
+    beats: Vec<BeatDraftHttp>,
 }
 
 #[derive(Default, Deserialize)]
@@ -649,6 +683,215 @@ fn saved_original(doc: &Doc, i: usize) -> Option<&str> {
 
 pub(super) mod context;
 
+/// Extracts multi-beat drafts from a node's inputs (`beats: [{ duration, description }]`).
+pub(super) fn extract_beats_from_inputs(
+    doc: &Doc,
+    inputs: &Map<String, Value>,
+    tags: &[String],
+) -> Vec<crate::enhance_prep::BeatDraft> {
+    let Some(arr) = inputs.get("beats").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .map(|item| {
+            let duration = item
+                .get("duration")
+                .and_then(Value::as_u64)
+                .and_then(|d| u32::try_from(d).ok());
+            let raw_desc = item
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let description = doc.expand_text_mentions(raw_desc, tags);
+            crate::enhance_prep::BeatDraft {
+                duration,
+                description,
+            }
+        })
+        .collect()
+}
+
+/// Extracts non-beat video context (`soundscape`, `music`, `first_frame`, `last_frame`) so
+/// multi-beat video enhancement preserves audio cues and frame anchors.
+pub(super) fn video_context_from_inputs(inputs: &Map<String, Value>) -> Option<String> {
+    let mut lines = Vec::new();
+    if let Some(s) = inputs
+        .get("soundscape")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("Soundscape: {s}"));
+    }
+    if let Some(m) = inputs
+        .get("music")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("Music: {m}"));
+    }
+    if inputs.get("first_frame").is_some_and(|v| !v.is_null()) {
+        lines.push("First frame anchor is attached; open seamlessly from that frame.".to_owned());
+    }
+    if inputs.get("last_frame").is_some_and(|v| !v.is_null()) {
+        lines.push("Last frame anchor is attached; arrive cleanly at that final pose/frame.".to_owned());
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Unified single-shot prompt preparation for a project asset during Render (`cl-1425`, `cl-1426`,
+/// `cl-1428`, `cl-1432`). Consumes warm cache, promotes & joins matching in-flight speculative
+/// preparation, or runs one foreground enhancement pass.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn prepare_asset_enhancement(
+    api: &Arc<Api>,
+    project: &super::Project,
+    doc: &Doc,
+    lock: &folder::Lock,
+    stand: &[format::Standing],
+    asset_idx: usize,
+    effective_tool: &str,
+    resolved_tool: Option<&Tool>,
+    choice: crate::rewrite_policy::EnhancementChoice,
+    effective_fields: &Map<String, Value>,
+    on: Vec<::api::calcifer::On>,
+    hub: String,
+    agreed: Option<::api::calcifer::Agreed>,
+) -> Result<(String, crate::enhance_prep::PreparedOutcome), Error> {
+    let asset = &doc.assets[asset_idx];
+    let tags = doc.tags(asset_idx).map_or(&[][..], Vec::as_slice);
+    let beats = extract_beats_from_inputs(doc, effective_fields, tags);
+    let extra_video_context = video_context_from_inputs(effective_fields);
+    let original_prompt = original_prompt_of(effective_fields).unwrap_or_default();
+    if original_prompt.trim().is_empty() && beats.iter().all(|b| b.description.trim().is_empty()) {
+        return Err(Error::new(
+            Kind::Validation,
+            "rewrite_prompt_empty",
+            format!("{}: write a prompt before enhancing.", asset.name),
+        ));
+    }
+
+    let asked = RewriteHttpRequest {
+        tool: Some(effective_tool.to_owned()),
+        asset: Some(asset.name.clone()),
+        model: infer_asset_model(asset),
+        model_tags: Vec::new(),
+        field: String::new(),
+        prompt: original_prompt.clone(),
+        mode: RewriteMode::Auto,
+        aspect_ratio: effective_fields
+            .get("aspect_ratio")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        include_images: true,
+        supports_negative: None,
+        rewriter: choice.persisted_value(),
+        speculative: false,
+        force: false,
+        beats: Vec::new(),
+    };
+    let prepared = RewriteProject::new(api, &project.folder, doc, lock).prepare(
+        asked,
+        effective_tool.to_owned(),
+        resolved_tool,
+    );
+
+    // Collect any media mentions inside multi-beat descriptions as well as summary.
+    let mut all_sources = vec![prepared.request.prompt.clone()];
+    for b in &beats {
+        if !b.description.trim().is_empty() {
+            all_sources.push(b.description.clone());
+        }
+    }
+    let source_refs: Vec<&str> = all_sources.iter().map(String::as_str).collect();
+    let (all_mentions, image_targets, image_slots) = collect_rewrite_context_from_prompts(
+        &project.folder,
+        doc,
+        lock,
+        stand,
+        Some(asset_idx),
+        &source_refs,
+        true,
+    );
+    let mut request = prepared.request;
+    if !beats.is_empty() {
+        request.mentions = all_mentions;
+        request.image_slots = image_slots;
+    }
+
+    let image_sizes: Vec<Option<(u32, u32)>> = image_targets
+        .iter()
+        .map(|(_, path)| strassen_media::image::probe_file(path).map(|h| (h.width, h.height)))
+        .collect();
+    let image_digests: Vec<String> = image_targets.iter().map(|(sha, _)| sha.clone()).collect();
+    let backend = VlmBackend::resolve_with(api, Some(&project.id), on, hub, agreed)?;
+    let images = load_vlm_images(&backend, image_targets).await?;
+
+    let basis = stand
+        .get(asset_idx)
+        .and_then(|s| s.basis.clone())
+        .unwrap_or_else(|| {
+            crate::enhance_prep::standalone_basis(
+                effective_tool,
+                request.model.as_deref(),
+                choice.basis_key(),
+                &request.prompt,
+                &beats,
+                effective_fields.get("negative_prompt").and_then(Value::as_str),
+                request.aspect_ratio.as_deref(),
+                &image_digests,
+                &request.mentions,
+            )
+        });
+    let key = crate::enhance_prep::PrepKey {
+        scope: project.id.clone(),
+        tool: effective_tool.to_owned(),
+        model_key: prepared.model_key.clone(),
+        rewriter_key: choice.basis_key().to_owned(),
+        basis,
+    };
+    let spec = crate::enhance_prep::PrepSpec {
+        key,
+        backend,
+        choice,
+        request,
+        resolved_tool: resolved_tool.cloned(),
+        asset_models: prepared.asset_models,
+        source_is_enhanced: false,
+        profile: prepared.profile,
+        system: prepared.system,
+        user: prepared.user,
+        max_tokens: prepared.max_tokens,
+        images,
+        image_sizes,
+        labels: prepared.labels,
+        beats,
+        extra_video_context,
+        cancel: Some(project_cancel_signal_scoped(
+            api,
+            &project.root,
+            Some(&project.id),
+        )),
+    };
+    let outcome = api.enhance_prep.prepare_or_join(spec, false).await?;
+    Ok((prepared.model_key, outcome))
+}
+
+fn single_event_sse(event_name: &'static str, data: Value) -> Response {
+    let ev = sse::Event::default()
+        .event(event_name)
+        .data(data.to_string());
+    let sse_stream = stream::once(async move { Ok::<_, Infallible>(ev) });
+    Sse::new(sse_stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(REWRITE_SSE_KEEPALIVE_INTERVAL)
+                .text("keepalive"),
+        )
+        .into_response()
+}
+
 /// `POST /v1/projects/{id}/rewrite`: streams SSE events (`event: delta`, `event: done`, `event: error`)
 /// rewriting a draft prompt using the declarative per-tool/per-checkpoint Prompt Profile.
 pub(super) async fn rewrite_prompt(
@@ -657,7 +900,8 @@ pub(super) async fn rewrite_prompt(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Refusal> {
     let asked: RewriteHttpRequest = parse(&body?)?;
-    if asked.prompt.trim().is_empty() {
+    let has_beats_input = asked.beats.iter().any(|b| !b.description.trim().is_empty());
+    if asked.prompt.trim().is_empty() && !has_beats_input {
         return Err(Refusal(Error::new(
             Kind::Validation,
             "rewrite_prompt_empty",
@@ -674,6 +918,18 @@ pub(super) async fn rewrite_prompt(
         )));
     }
 
+    let speculative = asked.speculative;
+    let force = asked.force;
+    let asset_name_for_beats = asked.asset.clone();
+    let http_beats: Vec<crate::enhance_prep::BeatDraft> = asked
+        .beats
+        .iter()
+        .map(|b| crate::enhance_prep::BeatDraft {
+            duration: b.duration,
+            description: b.description.clone(),
+        })
+        .collect();
+
     let project = api.projects.get(&api, &id)?;
     let backend = VlmBackend::resolve(&api, Some(&project.id)).map_err(Refusal)?;
     let doc = Doc::load(&project.folder).map_err(Refusal)?;
@@ -682,6 +938,29 @@ pub(super) async fn rewrite_prompt(
     let resolved_tool = crate::toolbox::tool_of(&api, &tool, &project.folder.dir)
         .await
         .ok();
+    let asset_idx = asset_name_for_beats
+        .as_deref()
+        .and_then(|name| doc.find(name));
+    let asset_inputs = asset_idx.map(|i| doc.inputs_of(i));
+    let beats = if !http_beats.is_empty() {
+        let tags = asset_idx
+            .and_then(|i| doc.tags(i))
+            .map_or(&[][..], Vec::as_slice);
+        http_beats
+            .into_iter()
+            .map(|b| crate::enhance_prep::BeatDraft {
+                duration: b.duration,
+                description: doc.expand_text_mentions(&b.description, tags),
+            })
+            .collect()
+    } else if let (Some(i), Some(inputs)) = (asset_idx, &asset_inputs) {
+        let tags = doc.tags(i).map_or(&[][..], Vec::as_slice);
+        extract_beats_from_inputs(&doc, inputs, tags)
+    } else {
+        Vec::new()
+    };
+    let extra_video_context = asset_inputs.as_ref().and_then(video_context_from_inputs);
+
     let PreparedRewrite {
         request,
         source_is_enhanced,
@@ -701,11 +980,127 @@ pub(super) async fn rewrite_prompt(
         resolved_tool.as_ref(),
     );
 
+    let choice = crate::rewrite_policy::EnhancementChoice::parse(rewriter.as_deref(), false)
+        .map_err(Refusal)?;
+    if matches!(choice, crate::rewrite_policy::EnhancementChoice::Off) {
+        return Err(Refusal(Error::new(
+            Kind::Validation,
+            "rewriter_disabled",
+            "Prompt enhancement is turned off for this box.",
+        )));
+    }
+    if speculative {
+        let resolved_enh = crate::rewrite_policy::resolve_enhancer(
+            &choice,
+            &request.tool,
+            resolved_tool.as_ref(),
+            None,
+        )
+        .map_err(Refusal)?;
+        if !resolved_enh.is_active() {
+            return Err(Refusal(Error::new(
+                Kind::Validation,
+                "rewriter_ineligible",
+                "This tool does not use automatic prompt enhancement.",
+            )));
+        }
+    }
+
     let image_sizes: Vec<Option<(u32, u32)>> = image_targets
         .iter()
         .map(|(_, path)| strassen_media::image::probe_file(path).map(|h| (h.width, h.height)))
         .collect();
     let empty_slots = BTreeMap::new();
+    let image_digests: Vec<String> = image_targets.iter().map(|(sha, _)| sha.clone()).collect();
+    let pictures = image_targets.len();
+
+    let prep_basis = basis.clone().unwrap_or_else(|| {
+        crate::enhance_prep::standalone_basis(
+            &request.tool,
+            request.model.as_deref(),
+            choice.basis_key(),
+            &request.prompt,
+            &beats,
+            asset_inputs
+                .as_ref()
+                .and_then(|m| m.get("negative_prompt"))
+                .and_then(Value::as_str),
+            request.aspect_ratio.as_deref(),
+            &image_digests,
+            &request.mentions,
+        )
+    });
+    let prep_key = crate::enhance_prep::PrepKey {
+        scope: project.id.clone(),
+        tool: request.tool.clone(),
+        model_key: model_key.clone(),
+        rewriter_key: choice.basis_key().to_owned(),
+        basis: prep_basis,
+    };
+
+    // Speculative background drafting (`cl-1426`) or warm-cache hit on non-forced interactive call:
+    // route through the unified `EnhancePrep` coordinator so typing & Render share exact results.
+    let has_multibeat = beats.iter().any(|b| !b.description.trim().is_empty());
+    if speculative || has_multibeat || (!force && !source_is_enhanced && api.enhance_prep.get_cached(&prep_key).is_some()) {
+        let images = load_vlm_images(&backend, image_targets).await.map_err(Refusal)?;
+        let picture_limit = crate::vlm::picture_limit(crate::vlm::QWEN4_ASK);
+        let spec = crate::enhance_prep::PrepSpec {
+            key: prep_key,
+            backend,
+            choice,
+            request,
+            resolved_tool,
+            asset_models,
+            source_is_enhanced,
+            profile,
+            system,
+            user,
+            max_tokens,
+            images,
+            image_sizes,
+            labels,
+            beats,
+            extra_video_context,
+            cancel: Some(project_cancel_signal_scoped(
+                &api,
+                &project.root,
+                Some(&project.id),
+            )),
+        };
+        return match api.enhance_prep.prepare_or_join(spec, speculative).await {
+            Ok(outcome) => {
+                let r = outcome.result;
+                let mut done = json!({
+                    "text": r.prompt,
+                    "prompt": r.prompt,
+                    "negative_prompt": r.negative_prompt,
+                    "beats": r.beats,
+                    "profile": r.profile_id,
+                    "profile_label": r.profile_label,
+                    "model_key": model_key,
+                    "supports_negative": r.supports_negative,
+                    "rewriter": r.rewriter_id,
+                    "rewriter_label": r.rewriter_label,
+                    "checkpoint": r.checkpoint,
+                    "reused": outcome.reused,
+                    "joined": outcome.joined,
+                    "timing_ms": r.timing_ms,
+                    "basis": basis,
+                    "pictures": pictures,
+                    "picture_limit": picture_limit,
+                    "warnings": [],
+                });
+                if let Some(ratio) = r.aspect_ratio {
+                    done["aspect_ratio"] = Value::String(ratio);
+                }
+                Ok(single_event_sse("done", done))
+            }
+            Err(err) => Ok(single_event_sse(
+                "error",
+                json!({ "code": err.code, "message": err.message }),
+            )),
+        };
+    }
     let native_plan = rewrite_native::resolve_rewriter_override(
         rewriter.as_deref(),
         &request.tool,
@@ -748,7 +1143,6 @@ pub(super) async fn rewrite_prompt(
             .remedy("Mention fewer pictures, or render the Original as you wrote it."),
         ));
     }
-    let pictures = image_targets.len();
 
     let (
         backend,
@@ -764,24 +1158,29 @@ pub(super) async fn rewrite_prompt(
         supports_negative,
         rewriter_id,
         rewriter_label,
+        checkpoint,
         unwrap_kind,
     ) = match native_plan {
-        Some(plan) => (
-            backend.with_override(plan.target, plan.checkpoint, plan.loras),
-            plan.system,
-            plan.user,
-            plan.max_tokens,
-            plan.temperature,
-            plan.top_p,
-            plan.top_k,
-            plan.presence_penalty,
-            plan.thinking,
-            plan.stop,
-            plan.supports_negative,
-            plan.rewriter_id,
-            plan.rewriter_label,
-            plan.unwrap_kind,
-        ),
+        Some(plan) => {
+            let ckpt = plan.checkpoint.clone();
+            (
+                backend.with_override(plan.target, plan.checkpoint, plan.loras),
+                plan.system,
+                plan.user,
+                plan.max_tokens,
+                plan.temperature,
+                plan.top_p,
+                plan.top_k,
+                plan.presence_penalty,
+                plan.thinking,
+                plan.stop,
+                plan.supports_negative,
+                plan.rewriter_id,
+                plan.rewriter_label,
+                ckpt,
+                plan.unwrap_kind,
+            )
+        }
         None => {
             let thinking = rewrite::thinking_enabled_for(&profile);
             let max_tokens = if thinking {
@@ -801,14 +1200,16 @@ pub(super) async fn rewrite_prompt(
                 thinking,
                 Vec::new(),
                 request.supports_negative,
-                "default".to_owned(),
+                "qwen4".to_owned(),
                 "Qwen-4".to_owned(),
+                crate::vlm::default_qwen4_checkpoint().to_owned(),
                 NativeOutputUnwrap::None,
             )
         }
     };
 
     let images = load_vlm_images(&backend, image_targets).await.map_err(Refusal)?;
+    let started = std::time::Instant::now();
 
     let chat_req = ChatRequest {
         system,
@@ -821,7 +1222,13 @@ pub(super) async fn rewrite_prompt(
         presence_penalty,
         thinking,
         stop,
-        cancel: Some(project_cancel_signal(&api, &project.root)),
+        priority: ::api::machine::RequestPriority::Interactive,
+        allow_rent: true,
+        cancel: Some(project_cancel_signal_scoped(
+            &api,
+            &project.root,
+            Some(&project.id),
+        )),
     };
     let vlm_stream = vlm::stream_chat(&backend, chat_req)
         .await
@@ -832,7 +1239,12 @@ pub(super) async fn rewrite_prompt(
         profile,
         model_key,
         supports_negative,
-        Enhancer { id: rewriter_id, label: rewriter_label, unwrap_kind },
+        Enhancer {
+            id: rewriter_id,
+            label: rewriter_label,
+            checkpoint,
+            unwrap_kind,
+        },
         Drafted {
             basis,
             labels,
@@ -840,6 +1252,8 @@ pub(super) async fn rewrite_prompt(
             picture_limit,
             image_sizes,
             suggest_aspect_ratio: request.suggest_aspect_ratio,
+            cache_target: (!source_is_enhanced).then(|| (Arc::clone(&api.enhance_prep), prep_key)),
+            started: Some(started),
         },
         REWRITE_SSE_KEEPALIVE_INTERVAL,
     ))
@@ -849,6 +1263,7 @@ pub(super) async fn rewrite_prompt(
 struct Enhancer {
     id: String,
     label: String,
+    checkpoint: String,
     unwrap_kind: NativeOutputUnwrap,
 }
 
@@ -867,6 +1282,10 @@ struct Drafted {
     /// Whether `rewrite_done` may emit an optional enhancer-suggested `aspect_ratio`
     /// (`aspect_ratio` unset, not an edit target / `edit_frame`, primary prompt field).
     suggest_aspect_ratio: bool,
+    /// Optional cache sink so an interactive rewrite warms `EnhancePrep` for immediate Render.
+    cache_target: Option<(Arc<crate::enhance_prep::EnhancePrep>, crate::enhance_prep::PrepKey)>,
+    /// Start timestamp for elapsed `timing_ms` reporting.
+    started: Option<std::time::Instant>,
 }
 
 fn rewrite_sse_response(
@@ -1019,6 +1438,28 @@ fn rewrite_done(
         .suggest_aspect_ratio
         .then(|| unwrapped.aspect_ratio.or(header_aspect_ratio))
         .flatten();
+    let timing_ms = drafted
+        .started
+        .map(|s| s.elapsed().as_millis() as u64)
+        .unwrap_or(0);
+    if let Some((ref prep, ref key)) = drafted.cache_target {
+        prep.put_cached(
+            key.clone(),
+            crate::enhance_prep::PreparedResult {
+                prompt: pos.clone(),
+                negative_prompt: neg.clone(),
+                beats: None,
+                aspect_ratio: recommended_aspect_ratio.clone(),
+                rewriter_id: enhancer.id.clone(),
+                rewriter_label: enhancer.label.clone(),
+                checkpoint: enhancer.checkpoint.clone(),
+                profile_id: profile_id.to_owned(),
+                profile_label: profile_label.to_owned(),
+                supports_negative,
+                timing_ms,
+            },
+        );
+    }
     let mut done = json!({
         "text": pos,
         "prompt": pos,
@@ -1029,6 +1470,9 @@ fn rewrite_done(
         "supports_negative": supports_negative,
         "rewriter": enhancer.id,
         "rewriter_label": enhancer.label,
+        "checkpoint": enhancer.checkpoint,
+        "reused": false,
+        "timing_ms": timing_ms,
         "basis": drafted.basis,
         "pictures": drafted.pictures,
         "picture_limit": drafted.picture_limit,
@@ -1094,7 +1538,13 @@ pub(super) async fn caption_asset(
         presence_penalty: None,
         thinking: false,
         stop: Vec::new(),
-        cancel: Some(project_cancel_signal(&api, &project.root)),
+        priority: ::api::machine::RequestPriority::Interactive,
+        allow_rent: true,
+        cancel: Some(project_cancel_signal_scoped(
+            &api,
+            &project.root,
+            Some(&project.id),
+        )),
     };
 
     let raw_caption = vlm::complete_chat(&backend, chat_req)
@@ -1622,7 +2072,7 @@ mod tests {
             "SDXL (Pony v6)",
             "sdxl/image@purplesmartai/pony-diffusion-v6-xl",
             true,
-            &Enhancer { id: "default".into(), label: "Qwen-4".into(), unwrap_kind: NativeOutputUnwrap::None },
+            &Enhancer { id: "default".into(), label: "Qwen-4".into(), checkpoint: String::new(), unwrap_kind: NativeOutputUnwrap::None },
             &Drafted::default(),
         )
         .unwrap();
@@ -1641,7 +2091,7 @@ mod tests {
             "Natural Visual",
             "flux.3-klein/image",
             false,
-            &Enhancer { id: "native".into(), label: "FLUX.3 Klein Upsampler".into(), unwrap_kind: NativeOutputUnwrap::None },
+            &Enhancer { id: "native".into(), label: "FLUX.3 Klein Upsampler".into(), checkpoint: String::new(), unwrap_kind: NativeOutputUnwrap::None },
             &Drafted::default(),
         )
         .unwrap();
@@ -1659,7 +2109,7 @@ mod tests {
             "Ideogram 4.6",
             "ideogram-4-6/image",
             false,
-            &Enhancer { id: "default".into(), label: "Qwen-4".into(), unwrap_kind: NativeOutputUnwrap::None },
+            &Enhancer { id: "default".into(), label: "Qwen-4".into(), checkpoint: String::new(), unwrap_kind: NativeOutputUnwrap::None },
             &Drafted::default(),
         )
         .unwrap();
@@ -1689,7 +2139,7 @@ mod tests {
             "Ideogram 4.6 (Edit)",
             "ideogram-4-6/image",
             false,
-            &Enhancer { id: "default".into(), label: "Qwen-4".into(), unwrap_kind: NativeOutputUnwrap::None },
+            &Enhancer { id: "default".into(), label: "Qwen-4".into(), checkpoint: String::new(), unwrap_kind: NativeOutputUnwrap::None },
             &Drafted::default(),
         )
         .unwrap();
@@ -1706,7 +2156,7 @@ mod tests {
             "Ideogram 4.6 (Edit)",
             "ideogram-4-6/image",
             false,
-            &Enhancer { id: "default".into(), label: "Qwen-4".into(), unwrap_kind: NativeOutputUnwrap::None },
+            &Enhancer { id: "default".into(), label: "Qwen-4".into(), checkpoint: String::new(), unwrap_kind: NativeOutputUnwrap::None },
             &Drafted::default(),
         )
         .unwrap();
@@ -1719,7 +2169,7 @@ mod tests {
             "MiniMax-H3 Video",
             "minimax-h3/generate",
             false,
-            &Enhancer { id: "default".into(), label: "Qwen-4".into(), unwrap_kind: NativeOutputUnwrap::None },
+            &Enhancer { id: "default".into(), label: "Qwen-4".into(), checkpoint: String::new(), unwrap_kind: NativeOutputUnwrap::None },
             &Drafted::default(),
         )
         .unwrap();
@@ -1746,6 +2196,7 @@ mod tests {
             &Enhancer {
                 id: "native".into(),
                 label: "MiniMax-H3-Image PE".into(),
+                checkpoint: String::new(),
                 unwrap_kind: NativeOutputUnwrap::JsonField(&["expanded_caption", "caption", "prompt"]),
             },
             &suggest_drafted,
@@ -1763,6 +2214,7 @@ mod tests {
             &Enhancer {
                 id: "native".into(),
                 label: "Qwen-Image 2.1 PE".into(),
+                checkpoint: String::new(),
                 unwrap_kind: NativeOutputUnwrap::QwenImage2Pe,
             },
             &suggest_drafted,
@@ -1788,6 +2240,7 @@ mod tests {
             &Enhancer {
                 id: "native".into(),
                 label: "Qwen-Image 2.1 PE".into(),
+                checkpoint: String::new(),
                 unwrap_kind: NativeOutputUnwrap::QwenImage2Pe,
             },
             &follow_drafted,
@@ -1811,6 +2264,7 @@ mod tests {
             &Enhancer {
                 id: "native".into(),
                 label: "Qwen-Image 2.1 PE".into(),
+                checkpoint: String::new(),
                 unwrap_kind: NativeOutputUnwrap::QwenImage2Pe,
             },
             &follow_suppressed,
@@ -1827,6 +2281,7 @@ mod tests {
             &Enhancer {
                 id: "native".into(),
                 label: "Ideogram Magic Prompt".into(),
+                checkpoint: String::new(),
                 unwrap_kind: NativeOutputUnwrap::None,
             },
             &suggest_drafted,
@@ -1844,6 +2299,7 @@ mod tests {
             &Enhancer {
                 id: "default".into(),
                 label: "Qwen-4".into(),
+                checkpoint: String::new(),
                 unwrap_kind: NativeOutputUnwrap::None,
             },
             &suggest_drafted,
@@ -1862,6 +2318,7 @@ mod tests {
             &Enhancer {
                 id: "default".into(),
                 label: "Qwen-4".into(),
+                checkpoint: String::new(),
                 unwrap_kind: NativeOutputUnwrap::None,
             },
             &Drafted::default(),
@@ -1886,6 +2343,7 @@ mod tests {
             &Enhancer {
                 id: "default".into(),
                 label: "Qwen-4".into(),
+                checkpoint: String::new(),
                 unwrap_kind: NativeOutputUnwrap::None,
             },
             &ideo_edit_drafted,
@@ -1908,6 +2366,7 @@ mod tests {
             &Enhancer {
                 id: "default".into(),
                 label: "Qwen-4".into(),
+                checkpoint: String::new(),
                 unwrap_kind: NativeOutputUnwrap::None,
             },
             &ideo_edit_drafted,
@@ -1931,6 +2390,7 @@ mod tests {
             &Enhancer {
                 id: "default".into(),
                 label: "Qwen-4".into(),
+                checkpoint: String::new(),
                 unwrap_kind: NativeOutputUnwrap::None,
             },
             &Drafted {
@@ -1954,6 +2414,7 @@ mod tests {
             &Enhancer {
                 id: "default".into(),
                 label: "Qwen-4".into(),
+                checkpoint: String::new(),
                 unwrap_kind: NativeOutputUnwrap::None,
             },
             &Drafted::default(),
@@ -2015,7 +2476,7 @@ mod tests {
             profile,
             "flux.3-klein/image".to_owned(),
             false,
-            Enhancer { id: "default".into(), label: "Qwen-4".into(), unwrap_kind: NativeOutputUnwrap::None },
+            Enhancer { id: "default".into(), label: "Qwen-4".into(), checkpoint: String::new(), unwrap_kind: NativeOutputUnwrap::None },
             Drafted::default(),
             Duration::from_millis(15),
         );

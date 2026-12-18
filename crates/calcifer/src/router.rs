@@ -1511,6 +1511,8 @@ pub(crate) async fn route_with_backend(
         presence_penalty: None,
         thinking: false,
         stop: Vec::new(),
+        priority: ::api::machine::RequestPriority::Interactive,
+        allow_rent: true,
         cancel,
     };
     let raw_output = vlm::complete_chat(backend, chat_req).await?;
@@ -1686,6 +1688,8 @@ pub(crate) async fn route_with_api_options(
         presence_penalty: None,
         thinking: false,
         stop: Vec::new(),
+        priority: ::api::machine::RequestPriority::Interactive,
+        allow_rent: true,
         cancel,
     };
     let raw_output = vlm::complete_chat(backend, chat_req).await?;

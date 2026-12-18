@@ -82,6 +82,12 @@ pub(crate) struct Args {
     /// Pick up from here: keep a take up to a frame and render the rest again. One node.
     #[arg(long, value_name = "<NAME.N>@FRAME")]
     pickup: Option<String>,
+    /// Prompt enhancer override for this render (`auto`, `native`, `qwen4`, `off`, or a model ref).
+    #[arg(long = "rewriter", value_name = "ENHANCER")]
+    rewriter: Option<String>,
+    /// Skip automatic prompt enhancement for this render and send Original verbatim.
+    #[arg(long = "no-enhance", visible_alias = "raw")]
+    no_enhance: bool,
 }
 
 /// Render a single project node (used when `cozy run <node>` resolves to a node in the current project).
@@ -90,6 +96,8 @@ pub(crate) async fn render_node(
     name: String,
     on: Option<String>,
     detach: bool,
+    rewriter: Option<String>,
+    no_enhance: bool,
 ) -> Result<ExitCode, Error> {
     exec(
         ctx,
@@ -101,6 +109,8 @@ pub(crate) async fn render_node(
             n: 1,
             seeds: vec![],
             pickup: None,
+            rewriter,
+            no_enhance,
         },
     )
     .await
@@ -156,6 +166,8 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             seeds: args.seeds.clone(),
             takes: vec![],
             agreed: None,
+            rewriter: args.rewriter.clone(),
+            no_enhance: args.no_enhance,
         };
         return action::submit(ctx, &project, &args, runs).await;
     }
@@ -181,6 +193,8 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             seeds: args.seeds.iter().take(batch_n as usize).copied().collect(),
             takes: vec![],
             agreed: None,
+            rewriter: args.rewriter.clone(),
+            no_enhance: args.no_enhance,
         };
         // One rental for all it sends, quoted and agreed first as `cozy run --on new` is (cl-1066). None: it sends nothing to a machine.
         if matches!(runs.on.as_slice(), [On::New(_)]) {

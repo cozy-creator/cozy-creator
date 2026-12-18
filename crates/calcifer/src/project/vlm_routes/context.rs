@@ -273,6 +273,9 @@ fn context(
         include_images: true,
         supports_negative: None,
         rewriter: asset.rewriter.clone(),
+        speculative: false,
+        force: false,
+        beats: Vec::new(),
     };
     let tool = inputs.tool(&request);
     let mut prepared = inputs.prepare(request, tool, schema);
@@ -296,15 +299,49 @@ fn context(
         .flatten();
     let guide = lineage.and_then(::api::guides::find);
     let images: Vec<_> = prepared.image_targets.iter().map(|(sha, _)| sha).collect();
+    let choice = crate::rewrite_policy::EnhancementChoice::parse(prepared.rewriter.as_deref(), false)
+        .unwrap_or(crate::rewrite_policy::EnhancementChoice::Auto);
+    let resolved_enh = crate::rewrite_policy::resolve_enhancer(&choice, &tool_id, schema, None)
+        .unwrap_or(crate::rewrite_policy::ResolvedEnhancer::Ineligible);
+    let (resolved_mode, resolved_id, resolved_label) =
+        crate::enhance_prep::resolved_summary(&resolved_enh);
+    let auto_enh = crate::rewrite_policy::resolve_enhancer(
+        &crate::rewrite_policy::EnhancementChoice::Auto,
+        &tool_id,
+        schema,
+        None,
+    )
+    .unwrap_or(crate::rewrite_policy::ResolvedEnhancer::Ineligible);
+    let (_, auto_id, auto_label) = crate::enhance_prep::resolved_summary(&auto_enh);
     let mut payload = json!({
         "rev": rev, "name": asset.name,
         "tool": tool_id,
         "source": if use_enhanced { "enhanced" } else { "original" },
         "original": { "prompt": original, "negative_prompt": manual },
-        "enhanced": { "prompt": positive, "negative_prompt": negative },
+        "enhanced": {
+            "prompt": positive,
+            "negative_prompt": negative,
+            "beats": enhanced.and_then(|e| e.beats_non_empty()),
+            "rewriter": enhanced.and_then(|e| e.rewriter.as_deref()),
+            "rewriter_label": enhanced.and_then(|e| e.rewriter_label.as_deref()),
+            "checkpoint": enhanced.and_then(|e| e.checkpoint.as_deref()),
+            "reused": enhanced.and_then(|e| e.reused),
+            "timing_ms": enhanced.and_then(|e| e.timing_ms),
+            "manual": enhanced.and_then(|e| e.manual),
+        },
         "effective": {
             "prompt": positive.filter(|_| in_force).unwrap_or(original),
-            "negative_prompt": if supports_negative { negative.filter(|_| in_force).or(manual).filter(|s| !s.trim().is_empty()) } else { None }
+            "negative_prompt": if supports_negative { negative.filter(|_| in_force).or(manual).filter(|s| !s.trim().is_empty()) } else { None },
+            "beats": enhanced.filter(|_| in_force).and_then(|e| e.beats_non_empty()),
+        },
+        "enhancement": {
+            "eligible": !matches!(auto_enh, crate::rewrite_policy::ResolvedEnhancer::Ineligible),
+            "choice": choice.basis_key(),
+            "mode": resolved_mode,
+            "rewriter": resolved_id,
+            "rewriter_label": resolved_label,
+            "auto_rewriter": auto_id,
+            "auto_rewriter_label": auto_label,
         },
         "model_key": (!private_model && !is_auto).then_some(prepared.model_key),
         "model_redacted": private_model,

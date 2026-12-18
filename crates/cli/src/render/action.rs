@@ -368,6 +368,8 @@ mod tests {
             n: 1,
             seeds: vec![],
             pickup: None,
+            rewriter: None,
+            no_enhance: false,
         };
         let runs = Runs {
             names: vec!["shot_1".into()],
@@ -379,6 +381,8 @@ mod tests {
             seeds: vec![],
             takes: vec![],
             agreed: None,
+            rewriter: None,
+            no_enhance: false,
         };
 
         let code = submit(&ctx, &project, &args, runs).await.unwrap();

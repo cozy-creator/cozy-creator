@@ -719,6 +719,59 @@ impl<'a> Binder<'a> {
                 (Type::Prompt(spec), Value::String(text), Some(orig)) => {
                     Some(self.prompt_with_carried(at, &ptr, spec, text, Some(orig)))
                 }
+                (Type::List(item_ty), Value::Array(items), _)
+                    if field.name == "beats"
+                        && self.call.enhanced.and_then(|e| e.beats_non_empty()).is_some() =>
+                {
+                    if let (Type::Struct(beat_struct), Some(enh_beats)) = (
+                        item_ty.plain(),
+                        self.call.enhanced.and_then(|e| e.beats_non_empty()),
+                    ) {
+                        let desc_spec = beat_struct.fields.iter().find_map(|bf| {
+                            if bf.name == "description" {
+                                match bf.ty.plain() {
+                                    Type::Prompt(spec) => Some(spec),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        });
+                        let mut out = Vec::with_capacity(items.len());
+                        for (idx, item) in items.iter().enumerate() {
+                            let mut bound_item = self
+                                .typed(at, &format!("{ptr}/{idx}"), item_ty, item)?
+                                .unwrap_or_else(|| item.clone());
+                            if let (Some(spec), Some(enh_desc), Some(bound_obj), Some(orig_obj)) = (
+                                desc_spec,
+                                enh_beats.get(idx).map(String::as_str).filter(|s| !s.trim().is_empty()),
+                                bound_item.as_object_mut(),
+                                item.as_object(),
+                            ) {
+                                let orig_raw = orig_obj
+                                    .get("description")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                let orig_expanded = self
+                                    .call
+                                    .doc
+                                    .expand_text_mentions(orig_raw, self.call.reserved);
+                                let bound_desc = self.prompt_with_carried(
+                                    at,
+                                    &format!("{ptr}/{idx}/description"),
+                                    spec,
+                                    enh_desc,
+                                    Some(&orig_expanded),
+                                );
+                                bound_obj.insert("description".to_owned(), bound_desc);
+                            }
+                            out.push(bound_item);
+                        }
+                        Some(Value::Array(out))
+                    } else {
+                        self.typed(at, &ptr, &field.ty, &value)?
+                    }
+                }
                 _ => self.typed(at, &ptr, &field.ty, &value)?,
             };
             if let Some(value) = bound {

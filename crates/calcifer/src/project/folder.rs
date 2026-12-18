@@ -789,6 +789,12 @@ pub(crate) struct Take {
     /// Explicit seed override for this take (`cozy render --seed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
+    /// Per-render prompt enhancer override (`cozy render --rewriter ...`; Owner decision 2026-12-18).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewriter: Option<String>,
+    /// Per-render opt-out of automatic prompt enhancement (`cozy render --no-enhance`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_enhance: bool,
 }
 
 impl Lock {

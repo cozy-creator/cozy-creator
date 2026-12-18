@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use ::api::{
     calcifer::tool::Tool,
     error::{Error, Kind},
-    model_ref::{self, ModelRef},
+    model_ref,
 };
 use serde_json::Value;
 
@@ -417,79 +417,63 @@ pub(crate) fn resolve_rewriter_override(
     default_max_tokens: u32,
     default_supports_negative: bool,
 ) -> Result<Option<NativeRewriterPlan>, Error> {
-    let Some(raw) = rewriter.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    if raw.eq_ignore_ascii_case("default")
-        || raw.eq_ignore_ascii_case("qwen4")
-        || raw.eq_ignore_ascii_case("qwen-4")
-    {
-        return Ok(None);
-    }
+    use crate::rewrite_policy::{EnhancementChoice, ResolvedEnhancer};
+
+    let choice = EnhancementChoice::parse(rewriter, false)?;
+    let resolved = crate::rewrite_policy::resolve_enhancer(&choice, tool, resolved_tool, Some(true))?;
 
     let builtin_tool = ::api::builtins::tool_of(tool);
     let pkg = canonical_pkg(tool);
 
-    if !raw.eq_ignore_ascii_case("native") {
-        let (base, _) = model_ref::components(raw);
-        ModelRef::parse(base).map_err(|_| {
-            Error::new(
+    let native_meta = match resolved {
+        ResolvedEnhancer::Disabled => {
+            return Err(Error::new(
                 Kind::Validation,
-                "rewriter_invalid",
-                format!(
-                    "Prompt enhancer {raw:?} must be \"default\", \"native\", or a valid model reference."
-                ),
-            )
-        })?;
-        let lower = base.to_ascii_lowercase();
-        let is_qwen4 = lower.contains("qwen4") || lower.contains("qwen-4");
-        let target = if is_qwen4 {
-            "qwen4/ask"
-        } else {
-            "qwen3.5/ask"
-        };
-        let thinking = if is_qwen4 {
-            crate::rewrite::thinking_enabled_for(default_profile)
-        } else {
-            false
-        };
-        let max_tokens = if thinking {
-            default_max_tokens.max(crate::rewrite::THINKING_MAX_TOKENS_FLOOR)
-        } else {
-            default_max_tokens
-        };
-        return Ok(Some(NativeRewriterPlan {
-            rewriter_id: raw.to_owned(),
-            rewriter_label: raw.to_owned(),
-            target: target.to_owned(),
-            checkpoint: raw.to_owned(),
-            loras: Vec::new(),
-            system: default_system.to_owned(),
-            user: default_user.to_owned(),
-            thinking,
-            temperature: default_profile.temperature,
-            top_p: default_profile.top_p,
-            top_k: None,
-            presence_penalty: None,
-            max_tokens,
-            stop: Vec::new(),
-            supports_negative: default_supports_negative,
-            unwrap_kind: NativeOutputUnwrap::None,
-        }));
-    }
-
-    let native_meta = resolved_tool
-        .and_then(|t| t.native_rewriter.as_ref())
-        .or_else(|| builtin_tool.as_ref().and_then(|t| t.native_rewriter.as_ref()))
-        .ok_or_else(|| {
-            Error::new(
-                Kind::Validation,
-                "rewriter_unsupported",
-                format!(
-                    "Tool `{tool}` does not declare a native prompt enhancer; use the default Qwen-4 enhancer instead."
-                ),
-            )
-        })?;
+                "rewriter_disabled",
+                "Prompt enhancement is turned off for this box.",
+            ));
+        }
+        ResolvedEnhancer::Ineligible | ResolvedEnhancer::Qwen4 => return Ok(None),
+        ResolvedEnhancer::Explicit(raw) => {
+            let (base, _) = model_ref::components(&raw);
+            let lower = base.to_ascii_lowercase();
+            let is_qwen4 = lower.contains("qwen4") || lower.contains("qwen-4");
+            let target = if is_qwen4 {
+                "qwen4/ask"
+            } else {
+                "qwen3.5/ask"
+            };
+            let thinking = if is_qwen4 {
+                crate::rewrite::thinking_enabled_for(default_profile)
+            } else {
+                false
+            };
+            let max_tokens = if thinking {
+                default_max_tokens.max(crate::rewrite::THINKING_MAX_TOKENS_FLOOR)
+            } else {
+                default_max_tokens
+            };
+            return Ok(Some(NativeRewriterPlan {
+                rewriter_id: raw.clone(),
+                rewriter_label: raw.clone(),
+                target: target.to_owned(),
+                checkpoint: raw,
+                loras: Vec::new(),
+                system: default_system.to_owned(),
+                user: default_user.to_owned(),
+                thinking,
+                temperature: default_profile.temperature,
+                top_p: default_profile.top_p,
+                top_k: None,
+                presence_penalty: None,
+                max_tokens,
+                stop: Vec::new(),
+                supports_negative: default_supports_negative,
+                unwrap_kind: NativeOutputUnwrap::None,
+            }));
+        }
+        ResolvedEnhancer::Native(meta) => meta,
+    };
 
     let has_images = image_count > 0;
     let ratio = aspect_ratio
@@ -1163,8 +1147,10 @@ mod tests {
         let profile = rewrite::profile_for("fibo-2/image", None, &[], false);
         let no_slots = BTreeMap::new();
 
-        // Default / omitted returns None (keep Qwen-4 path).
-        assert!(
+        // Owner decision (2026-12-18, cl-1425 / cl-1428): omitted / "auto" / "default" uses the
+        // tool's official native enhancer when declared (e.g. fibo-2), explicit "qwen4" selects
+        // Qwen-4 (returns None), and tools without a native enhancer (e.g. sdxl) fall back to Qwen-4.
+        assert_eq!(
             resolve_rewriter_override(
                 None,
                 "fibo-2/image",
@@ -1183,11 +1169,13 @@ mod tests {
                 false,
             )
             .unwrap()
-            .is_none()
+            .expect("fibo-2 auto resolves to native")
+            .rewriter_id,
+            "native"
         );
         assert!(
             resolve_rewriter_override(
-                Some("default"),
+                Some("qwen4"),
                 "fibo-2/image",
                 None,
                 None,
@@ -1202,6 +1190,27 @@ mod tests {
                 &profile,
                 1024,
                 false,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            resolve_rewriter_override(
+                None,
+                "sdxl/image",
+                None,
+                None,
+                "a fox",
+                &[],
+                &no_slots,
+                0,
+                &[],
+                None,
+                "sys",
+                "usr",
+                &profile,
+                1024,
+                true,
             )
             .unwrap()
             .is_none()
