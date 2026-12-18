@@ -337,12 +337,12 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
                     let function = package.maker()?.map(|maker| maker.function).unwrap_or_default();
                     let callable = package.callable(&function).ok_or_else(|| Error::new(Kind::NotFound, "callable_unknown", format!("{} has no function called {function}.", package.name)))?;
                     let (fields, reserved, stand, title) = (doc.inputs_of(i), package.reserved(), &model.stand, package.title());
-                    // A mention of nothing is said, as a render would refuse it, and the rest of the call stands.
-                    let missing = doc.missing_inputs(i, &reserved, lock);
+                    // Missing/deleted references warn and still bind the call (Owner decision 2026-12-18);
+                    // bare `<self>` remains refused and is reported in `call_warnings`.
                     let call = binder::Call { name: &asset.name, tool: &doc.target(i), package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &Default::default(), pickup: None, inline: &[], enhanced: doc.enhanced_in_force(i, stand) };
                     let bound = binder::bind(&call)?;
                     let unused = bound.unused.iter().map(|unused| unused.line(&asset.name));
-                    Ok::<_, Error>((bound.payload, missing.into_iter().chain(bound.warnings).chain(unused).collect::<Vec<String>>()))
+                    Ok::<_, Error>((bound.payload, bound.warnings.into_iter().chain(unused).collect::<Vec<String>>()))
                 };
                 match bound.await {
                     Ok((payload, said)) => (Some(serde_json::Value::Object(payload)), said),

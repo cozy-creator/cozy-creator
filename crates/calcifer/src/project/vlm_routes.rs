@@ -204,7 +204,7 @@ fn asset_image_file(
 ) -> Option<(String, PathBuf)> {
     let asset = &doc.assets[i];
     let files = match version {
-        Some(number) => doc.version_files(i, number, lock)?,
+        Some(number) => doc.live_version_files(i, number, lock)?,
         None => stand[i]
             .files
             .as_ref()
@@ -284,11 +284,13 @@ pub(super) fn collect_rewrite_context(
         stand,
         None,
         &[prompt],
+        &[],
         include_images,
     );
     (mentions, image_targets)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_rewrite_context_from_prompts(
     folder: &folder::Folder,
     doc: &Doc,
@@ -296,6 +298,7 @@ fn collect_rewrite_context_from_prompts(
     stand: &[format::Standing],
     own_asset: Option<usize>,
     prompts: &[&str],
+    tags: &[String],
     include_images: bool,
 ) -> (
     Vec<RewriteMention>,
@@ -311,6 +314,9 @@ fn collect_rewrite_context_from_prompts(
 
     for prompt in prompts {
         for inner in graph::mentions(prompt) {
+            if doc.literal_tag(tags, inner) || rewrite::native_image_label(inner) {
+                continue;
+            }
             let (role_prefix, stripped) = graph::strip_role(inner);
             let parsed = if doc.dotted_box(stripped).is_some() {
                 graph::Mention {
@@ -339,7 +345,12 @@ fn collect_rewrite_context_from_prompts(
             } else {
                 doc.find(parsed.name)
                     .or_else(|| doc.dotted_box(parsed.name))
-            };
+            }
+            .filter(|&j| {
+                parsed
+                    .version
+                    .is_none_or(|number| doc.live_version_files(j, number, lock).is_some())
+            });
             let spelled_key = parsed
                 .spelled(&graph::name_key(parsed.name))
                 .to_ascii_lowercase();
@@ -574,6 +585,7 @@ impl<'a> RewriteProject<'a> {
             &stand,
             asset_idx,
             &prompt_sources,
+            tags,
             asked.include_images,
         );
 
@@ -2574,6 +2586,7 @@ mod tests {
             &stand,
             None,
             &["Combine <hero> and <hero_copy> beside <cat>"],
+            &[],
             true,
         );
         assert_eq!(mentions.len(), 3);
@@ -2595,6 +2608,7 @@ mod tests {
             &stand,
             None,
             &["Compare <hero> with <hero.1> next to <cat>"],
+            &[],
             true,
         );
         assert_eq!(v_images.len(), 3);
@@ -2610,6 +2624,7 @@ mod tests {
             &stand,
             None,
             &["Show <hero> beside <cat> and zoom on <hero>"],
+            &[],
             true,
         );
         assert_eq!(r_images.len(), 2);
@@ -2625,6 +2640,7 @@ mod tests {
             &stand,
             None,
             &["Put <hero> onto <edit:hero_copy> beside <cat>"],
+            &[],
             true,
         );
         assert_eq!(e_images.len(), 3);

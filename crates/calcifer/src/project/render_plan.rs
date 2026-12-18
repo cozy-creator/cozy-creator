@@ -352,8 +352,10 @@ fn auto_target(
                 .into(),
         );
     }
-    if let Some(why) = asking.doc.missing_inputs(i, &[], &asking.lock) {
+    if let Some(why) = asking.doc.bare_self_error(i, &[]) {
         out.blockers.push(why);
+    } else if let Some(why) = asking.doc.missing_inputs(i, &[], &asking.lock) {
+        out.warnings.push(why);
     }
     let fields = asking.doc.inputs_of(i);
     if super::vlm_routes::original_prompt_of(&fields).is_none() {
@@ -436,6 +438,11 @@ fn describe(asking: &Asking, folder: &Folder, i: usize, selected: &BTreeSet<usiz
             out.warnings.push(format!(
                 "{name} is also named. Its new take and digest are unknown until it finishes."
             ));
+        } else if read.number.is_some() && gone.contains(&read.said) {
+            out.warnings.push(format!(
+                "No available take for <{}>, so Cozy will continue without it. Review cozy get {name} --takes.",
+                read.said
+            ));
         } else if files.is_none() {
             out.blockers.push(format!(
                 "No available take for <{}>. Review cozy get {name} --takes.",
@@ -474,8 +481,10 @@ fn describe(asking: &Asking, folder: &Folder, i: usize, selected: &BTreeSet<usiz
 
 fn local(asking: &Asking, folder: &Folder, i: usize, out: &mut Target, full: bool) {
     let Asking { doc, lock, stand } = asking;
-    if let Some(why) = doc.missing_inputs(i, &[], lock) {
+    if let Some(why) = doc.bare_self_error(i, &[]) {
         out.blockers.push(why);
+    } else if let Some(why) = doc.missing_inputs(i, &[], lock) {
+        out.warnings.push(why);
     }
     let fields = doc.inputs_of(i);
     out.settings = compact(&fields);
@@ -586,10 +595,7 @@ fn preview(
         executor,
         executor_compatible: None,
     });
-    if let Some(why) = asking
-        .doc
-        .missing_inputs(i, &package.reserved(), &asking.lock)
-    {
+    if let Some(why) = asking.doc.bare_self_error(i, &package.reserved()) {
         out.blockers.push(why);
     }
     if asking.doc.enhanced_stale(i, &asking.stand) {
@@ -606,6 +612,13 @@ fn preview(
         .any(|input| input.selection == "pending_target")
         || !out.blockers.is_empty()
     {
+        if out.blockers.is_empty()
+            && let Some(why) = asking
+                .doc
+                .missing_inputs(i, &package.reserved(), &asking.lock)
+        {
+            out.warnings.push(why);
+        }
         return Ok(());
     }
     let bound = asking
@@ -1234,6 +1247,125 @@ mod tests {
                 .any(|b| b.contains("This text box can't use cozy/auto")),
             "{:?}",
             text_auto.blockers
+        );
+    }
+
+    #[test]
+    fn missing_and_deleted_references_warn_without_blocking_render_plan_while_bare_self_blocks() {
+        // Owner decision (2026-12-18): missing/deleted mentions and deleted fixed versions emit
+        // warnings and let render planning & inference proceed; bare `<self>` remains a blocker.
+        let temp = tempfile::tempdir().unwrap();
+        let folder = Folder::at(temp.path());
+        let sha1 = format!("sha256:{}", "a".repeat(64));
+        let sha2 = format!("sha256:{}", "b".repeat(64));
+        let mut lock = Lock::default();
+        for digest in [&sha1, &sha2] {
+            lock.files.insert(
+                digest.clone(),
+                File {
+                    here: true,
+                    sha256: digest.clone(),
+                    path: format!("files/{}.png", &digest[7..]),
+                    ..Default::default()
+                },
+            );
+        }
+        let hero_asset = lock.asset_mut("hero", "image");
+        hero_asset.list(Version {
+            number: 1,
+            files: Files::from([("image".into(), sha1.clone())]),
+            ..Default::default()
+        });
+        hero_asset.discarded.push(Version {
+            number: 2,
+            files: Files::from([("image".into(), sha2.clone())]),
+            ..Default::default()
+        });
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    name: "hero".into(),
+                    fields: vec![("node_kind".into(), json!("image"))],
+                    ..Default::default()
+                },
+                Boxed {
+                    name: "explicit_missing".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        ("tool".into(), json!("qwen-image-2/image")),
+                        ("instructions".into(), json!("Portrait in <style> using <hero.2>")),
+                    ],
+                    ..Default::default()
+                },
+                Boxed {
+                    name: "auto_missing".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        ("tool".into(), json!(api::calcifer::tool::AUTO)),
+                        ("instructions".into(), json!("Portrait in <style> lighting")),
+                    ],
+                    ..Default::default()
+                },
+                Boxed {
+                    name: "self_cycle".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        ("tool".into(), json!("qwen-image-2/image")),
+                        ("instructions".into(), json!("Brighten <self>")),
+                    ],
+                    ..Default::default()
+                },
+            ],
+        };
+        let doc = Doc::of(&folder, &written, &lock).unwrap();
+        let asking = Asking {
+            stand: doc.stand(&lock),
+            doc,
+            lock,
+        };
+        let catalog = Catalog {
+            home: temp.path(),
+            hub: String::new(),
+            offline: true,
+        };
+
+        // Explicit tool with missing `<style>` and deleted `<hero.2>`: zero blockers, warnings attached, binds cleanly.
+        let exp_i = asking.doc.find("explicit_missing").unwrap();
+        let exp_plan = plan_target(&asking, &folder, &catalog, exp_i, &BTreeSet::from([exp_i]), None, true);
+        assert!(exp_plan.blockers.is_empty(), "expected no blockers, got {:?}", exp_plan.blockers);
+        assert!(
+            exp_plan.warnings.iter().any(|w| w.contains("<style>")),
+            "expected <style> warning, got {:?}",
+            exp_plan.warnings
+        );
+        assert!(
+            exp_plan.warnings.iter().any(|w| w.contains("<hero.2>")),
+            "expected <hero.2> warning, got {:?}",
+            exp_plan.warnings
+        );
+        assert_eq!(
+            exp_plan.request.as_ref().unwrap()["instructions"]["text"],
+            json!("Portrait in using")
+        );
+
+        // `cozy/auto` with missing `<style>`: zero blockers, warning attached.
+        let auto_i = asking.doc.find("auto_missing").unwrap();
+        let auto_plan = plan_target(&asking, &folder, &catalog, auto_i, &BTreeSet::from([auto_i]), None, false);
+        assert!(auto_plan.blockers.is_empty(), "expected no blockers, got {:?}", auto_plan.blockers);
+        assert!(
+            auto_plan.warnings.iter().any(|w| w.contains("<style>")),
+            "expected <style> warning, got {:?}",
+            auto_plan.warnings
+        );
+
+        // Bare `<self>` cycle guard still blocks render plan.
+        let self_i = asking.doc.find("self_cycle").unwrap();
+        let self_plan = plan_target(&asking, &folder, &catalog, self_i, &BTreeSet::from([self_i]), None, false);
+        assert!(
+            self_plan.blockers.iter().any(|b| b.contains("<self>") && b.contains("<self.1>")),
+            "expected bare <self> blocker, got {:?}",
+            self_plan.blockers
         );
     }
 }

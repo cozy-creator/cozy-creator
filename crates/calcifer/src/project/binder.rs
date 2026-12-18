@@ -17,8 +17,8 @@ use serde_json::{Map, Value, json};
 
 use super::{
     folder::{self, Files, Lock},
-    format::{Doc, EnhancedPrompt, Standing, TEXT},
-    graph::{self, MentionRole, SELF, Span, mentions, mentions_replaced, name_key},
+    format::{Doc, EnhancedPrompt, Standing, TEXT, is_bare_self},
+    graph::{self, MentionRole, SELF, Span, mentions, name_key},
 };
 use crate::runs::clip::Range;
 
@@ -129,6 +129,7 @@ struct PromptBindState {
     names: HashMap<String, String>,
     said: Vec<String>,
     nothing: Vec<String>,
+    missing_keys: BTreeSet<String>,
 }
 
 struct Binder<'a> {
@@ -373,18 +374,12 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
         return Err(Error::new(Kind::Validation, "multiple_edit_targets", msg)
             .remedy("Keep `<edit:name>` on the single asset you are editing and change the others to `<name>`."));
     }
-    if let Some(first) = binder.nothing.first() {
+    // Bare `<self>` (no fixed version) remains refused as a cycle guard; missing/deleted assets
+    // and versions warn and proceed with inference instead (Owner decision 2026-12-18).
+    if !binder.nothing.is_empty() {
         let said: Vec<String> = binder.nothing.iter().map(|mention| call.doc.not_there(mention, call.reserved, call.lock)).collect();
         let refused = Error::new(Kind::Validation, "input_missing", format!("{}: {}", call.name, said.join("; ")));
-        let deleted = graph::mention(first).is_some_and(|mention| call.lock.was_deleted(mention.name, super::now_ms()));
-        return Err(match call.own {
-            Some(_) => refused.remedy(format!("Bring it back, or edit {}'s text.", call.name)),
-            None if deleted => refused.remedy(format!("Undo the delete, or leave <{first}> out.")).next("cozy open"),
-            // A run's own: a box of its project, or one of its own references.
-            None => refused
-                .remedy(format!("Make <{first}> a box in the run's project, or give it in the run as references:='[{{\"name\": \"{first}\", \"image\": \"<file>\"}}]'."))
-                .next("cozy open"),
-        });
+        return Err(refused.remedy(format!("Write <self.1> to name a fixed version, or edit {}'s text.", call.name)));
     }
     if let Some(first) = binder.unturned.first() {
         let name = graph::mention(first).map_or(first.as_str(), |mention| mention.name);
@@ -582,7 +577,7 @@ impl<'a> Binder<'a> {
                 continue;
             }
             let Some(mention) = self.mention_of(inner) else { continue };
-            if !mention.is_edit() || self.text_box(&mention) {
+            if !mention.is_edit() || self.text_box(&mention) || self.kind_of(&mention).is_none() {
                 continue;
             }
             edited_keys.insert(self.canonical_target_key(&mention));
@@ -912,34 +907,72 @@ impl<'a> Binder<'a> {
         Ok(out)
     }
 
+    fn missing_warning(&self, inner: &str, tail: &str) -> String {
+        let why = self.call.doc.missing_reason(self.call.own, inner, self.call.reserved, self.call.lock);
+        if why.contains(". ") {
+            format!("{}: {why}. Cozy {tail}.", self.call.name)
+        } else {
+            format!("{}: {why}, so Cozy {tail}.", self.call.name)
+        }
+    }
+
+    fn missing_slot_warning(&self, at: &str, inner: &str) -> String {
+        let why = self.call.doc.missing_reason(self.call.own, inner, self.call.reserved, self.call.lock);
+        if why.contains(". ") {
+            format!("{}'s {at}: {why}. Cozy left it empty.", self.call.name)
+        } else {
+            format!("{}'s {at}: {why}, so Cozy left it empty.", self.call.name)
+        }
+    }
+
     /// Words: each text box is in them already, a version of words goes as its words, a tag stays, and any other box goes as its name, left out.
+    /// On a project box, missing or deleted mentions warn and are stripped cleanly (Owner decision 2026-12-18); bare `<self>` stays refused.
     fn words(&mut self, at: &str, text: &str) -> String {
         let mut said = vec![];
+        let mut nothing = vec![];
         // A multimodal ask receives positional image labels in its already
         // formatted prompt and system instructions. It has a separate images
         // argument. Such positions are never reads of same-named media boxes.
         let multimodal = matches!(at, "prompt" | "system")
             && self.call.fields.get("images").and_then(Value::as_array).is_some_and(|files| !files.is_empty());
-        let text = mentions_replaced(text, &mut |inner| {
+        let tokens = tokenize_prompt_mentions(text, &mut |inner| {
             if self.tag(inner) || (multimodal && crate::rewrite::native_image_label(inner)) {
-                return None;
+                return PromptAction::Keep;
             }
-            let mention = self.mention_of(inner)?;
-            let kind = self.kind_of(&mention)?;
+            let Some(mention) = self.mention_of(inner) else {
+                return PromptAction::Keep;
+            };
+            let Some(kind) = self.kind_of(&mention) else {
+                if self.call.own.is_none() {
+                    return PromptAction::Keep;
+                }
+                if is_bare_self(inner) {
+                    if !nothing.iter().any(|held| held == inner) {
+                        nothing.push(inner.to_owned());
+                    }
+                    return PromptAction::Keep;
+                }
+                if !self.foreseen {
+                    said.push(self.missing_warning(inner, "continued without it"));
+                }
+                return PromptAction::Strip;
+            };
             if self.text_box(&mention) {
-                return None;
+                return PromptAction::Keep;
             }
             if let Some(why) = self.unusable(&["text"], &kind) {
                 self.left_out(at, inner, why);
-                return Some(mention.name.to_owned());
+                return PromptAction::Words(mention.name.to_owned());
             }
             let words = self.named(&mention).flatten().filter(|named| named.kind == TEXT).and_then(|named| self.words_of(&named));
             if words.is_none() {
                 said.push(self.no_file(at, inner));
             }
-            Some(words.unwrap_or_else(|| mention.name.to_owned()))
+            PromptAction::Words(words.unwrap_or_else(|| mention.name.to_owned()))
         });
+        let text = render_tokenized_prompt(tokens, &HashMap::new());
         said.into_iter().for_each(|line| self.warn(line));
+        self.nothing.extend(nothing);
         text
     }
 
@@ -1001,10 +1034,17 @@ impl<'a> Binder<'a> {
             let slot_extras = slot.extras;
             let slot_many = slot.many;
             let Some(kind) = self.kind_of(&mention) else {
-                if !state.nothing.iter().any(|held| held == inner) {
-                    state.nothing.push(inner.to_owned());
+                if is_bare_self(inner) {
+                    if !state.nothing.iter().any(|held| held == inner) {
+                        state.nothing.push(inner.to_owned());
+                    }
+                    return PromptAction::Keep;
                 }
-                return PromptAction::Keep;
+                if !self.foreseen {
+                    state.said.push(self.missing_warning(inner, &format!("left {slot_name} empty")));
+                }
+                state.missing_keys.insert(mention.spelled(&name_key(mention.name)).to_ascii_lowercase());
+                return PromptAction::Strip;
             };
             if self.text_box(&mention) || kind == TEXT || (slot_kind != "file" && kind != slot_kind) {
                 if !self.wrong_slot_kinds.iter().any(|(raw, _, _, _)| raw == inner) {
@@ -1096,10 +1136,17 @@ impl<'a> Binder<'a> {
             return PromptAction::Strip;
         }
         let Some(kind) = self.kind_of(&mention) else {
-            if !state.nothing.iter().any(|held| held == inner) {
-                state.nothing.push(inner.to_owned());
+            if is_bare_self(inner) {
+                if !state.nothing.iter().any(|held| held == inner) {
+                    state.nothing.push(inner.to_owned());
+                }
+                return PromptAction::Keep;
             }
-            return PromptAction::Keep;
+            if !self.foreseen {
+                state.said.push(self.missing_warning(inner, "continued without it"));
+            }
+            state.missing_keys.insert(mention.spelled(&name_key(mention.name)).to_ascii_lowercase());
+            return PromptAction::Strip;
         };
         if self.text_box(&mention) {
             if mention.is_edit() && !self.text_edits.iter().any(|held| held == inner) {
@@ -1249,6 +1296,7 @@ impl<'a> Binder<'a> {
             names: HashMap::new(),
             said: vec![],
             nothing: vec![],
+            missing_keys: BTreeSet::new(),
         };
         let segments = if let Some(original) = carried {
             for inner in mentions(original) {
@@ -1257,12 +1305,17 @@ impl<'a> Binder<'a> {
             // Previously saved rewrites can still contain the author's aliases.
             // Resolve only those already bound by Original. A native positional
             // label must survive even if a box happens to have that name.
+            // Strip any missing/deleted mentions recorded from Original cleanly.
+            let missing_keys = &state.missing_keys;
             tokenize_prompt_mentions(text, &mut |inner| {
-                if crate::rewrite::native_image_label(inner) {
+                if crate::rewrite::native_image_label(inner) || self.tag(inner) {
                     return PromptAction::Keep;
                 }
                 let Some(mention) = graph::mention(inner) else { return PromptAction::Keep };
                 let key = mention.spelled(&name_key(mention.name)).to_ascii_lowercase();
+                if missing_keys.contains(&key) {
+                    return PromptAction::Strip;
+                }
                 let Some(found) = state.keys.keys().find(|k| crate::rewrite::canonical_media_key(k) == key) else {
                     return PromptAction::Keep;
                 };
@@ -1456,7 +1509,7 @@ impl<'a> Binder<'a> {
         let Some(j) = self.box_of(mention) else { return self.inline(mention).map(Some) };
         let asset = &doc.assets[j];
         let (files, number) = match mention.version {
-            Some(number) => (doc.version_files(j, number, lock)?, Some(number)),
+            Some(number) => (doc.live_version_files(j, number, lock)?, Some(number)),
             None => match stand[j].files.as_ref().filter(|files| !files.is_empty()) {
                 Some(files) => (files.clone(), stand[j].version()),
                 None => match lock.asset(&asset.name).and_then(folder::Asset::latest_succeeded) {
@@ -1622,7 +1675,12 @@ impl<'a> Binder<'a> {
             for inner in said {
                 let Some(mention) = self.mention_of(inner) else { continue };
                 let Some(held) = self.kind_of(&mention) else {
-                    self.nothing.push(inner.to_owned());
+                    if is_bare_self(inner) {
+                        self.nothing.push(inner.to_owned());
+                    } else if !self.foreseen {
+                        let msg = self.missing_slot_warning(at, inner);
+                        self.warn(msg);
+                    }
                     continue;
                 };
                 if let Some(why) = self.unusable(&[kind], &held) {
@@ -1983,7 +2041,7 @@ fn collapse_inline_spaces(text: &str) -> String {
 
 /// Joins text segments left around stripped `<slot:name>` mentions, collapsing only whitespace directly
 /// orphaned by the removed tags while preserving intentional user newlines elsewhere.
-fn join_stripped_chunks(chunks: &[String]) -> String {
+pub(crate) fn join_stripped_chunks(chunks: &[String]) -> String {
     let mut out = String::new();
     for (idx, chunk) in chunks.iter().enumerate() {
         if idx == 0 {
@@ -4421,5 +4479,294 @@ mod tests {
             "expected warning for missing take file, got {:?}",
             bound_vega.warnings
         );
+    }
+
+    #[test]
+    fn missing_and_deleted_mentions_warn_and_proceed_while_bare_self_is_refused() {
+        // Owner decision (2026-12-18): Instead of erroring out (`input_missing`) when a referenced
+        // asset or version is missing/deleted, emit a warning and run inference anyway; keep bare
+        // `<self>` refused as a cycle guard.
+        let dir = tempfile::tempdir().unwrap();
+        let sha1 = format!("sha256:{}", "1".repeat(64));
+        let sha2 = format!("sha256:{}", "2".repeat(64));
+        let style_sha = format!("sha256:{}", "3".repeat(64));
+
+        let mut lock = Lock::default();
+        for digest in [&sha1, &sha2, &style_sha] {
+            lock.files.insert(
+                digest.clone(),
+                folder::File {
+                    sha256: digest.clone(),
+                    path: format!("files/{}.png", digest.trim_start_matches("sha256:")),
+                    here: true,
+                    ..Default::default()
+                },
+            );
+        }
+        // `foo` has live version 1 and deleted (discarded) version 2.
+        lock.assets.insert(
+            "foo".into(),
+            folder::Asset {
+                id: "foo-id".into(),
+                name: "foo".into(),
+                kind: "image".into(),
+                versions: vec![folder::Version {
+                    number: 1,
+                    files: Files::from([("image".into(), sha1.clone())]),
+                    ..Default::default()
+                }],
+                discarded: vec![folder::Version {
+                    number: 2,
+                    files: Files::from([("image".into(), sha2.clone())]),
+                    ..Default::default()
+                }],
+                numbered: 2,
+                ..Default::default()
+            },
+        );
+        // `style` was deleted (tombstoned in lock).
+        lock.assets.insert(
+            "style#1".into(),
+            folder::Asset {
+                id: "style-id".into(),
+                name: "style".into(),
+                kind: "image".into(),
+                deleted_ms: Some(super::super::now_ms()),
+                held: Some(style_sha),
+                ..Default::default()
+            },
+        );
+
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "foo-id".into(),
+                    name: "foo".into(),
+                    fields: vec![("node_kind".into(), json!("image"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "shot-id".into(),
+                    name: "shot".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        ("tool".into(), json!("qwen-image-2/image")),
+                        ("instructions".into(), json!("A portrait in <style> lighting")),
+                    ],
+                    at: None,
+                },
+            ],
+        };
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let stand = doc.stand(&lock);
+        let gone = BTreeSet::new();
+        let qwen = api::builtins::find("qwen-image-2").unwrap().interface();
+        let image_callable = qwen.callables.iter().find(|c| c.name == "image").unwrap();
+        let h3 = api::builtins::find("minimax-h3").unwrap().interface();
+        let h3_callable = h3.callables.iter().find(|c| c.name == "generate").unwrap();
+
+        // (a) Deleted `<style>` mention warns, strips cleanly without double spaces or `<...>`,
+        //     and does NOT fail `bare_self_error` or `bind`.
+        assert_eq!(doc.bare_self_error(1, &[]), None);
+        let fields_style: Map<String, Value> = serde_json::from_value(json!({
+            "instructions": "A portrait in <style> lighting"
+        }))
+        .unwrap();
+        let bound_style = bind(&Call {
+            name: "shot",
+            tool: "qwen-image-2/image",
+            package: "_/qwen-image-2",
+            title: "Qwen Image 2.1",
+            callable: image_callable,
+            fields: &fields_style,
+            reserved: &[],
+            doc: &doc,
+            own: Some(1),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        })
+        .expect("deleted <style> must warn and bind cleanly");
+        assert_eq!(bound_style.payload["instructions"]["text"], json!("A portrait in lighting"));
+        assert_eq!(bound_style.payload["instructions"]["references"], json!([]));
+        assert!(
+            bound_style
+                .warnings
+                .iter()
+                .any(|w| w.contains("<style> was deleted") && w.contains("continued without it")),
+            "expected deleted <style> warning, got {:?}",
+            bound_style.warnings
+        );
+
+        // Missing (never-existed) `<ghost>` in a direct run (`own: None`) also warns and strips cleanly.
+        let fields_ghost: Map<String, Value> = serde_json::from_value(json!({
+            "instructions": "<ghost> waves cheerfully"
+        }))
+        .unwrap();
+        let bound_ghost = bind(&Call {
+            name: "qwen-image-2/image",
+            tool: "qwen-image-2/image",
+            package: "_/qwen-image-2",
+            title: "Qwen Image 2.1",
+            callable: image_callable,
+            fields: &fields_ghost,
+            reserved: &[],
+            doc: &doc,
+            own: None,
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        })
+        .expect("missing <ghost> must warn and bind cleanly");
+        assert_eq!(bound_ghost.payload["instructions"]["text"], json!("waves cheerfully"));
+        assert!(
+            bound_ghost
+                .warnings
+                .iter()
+                .any(|w| w.contains("<ghost> is no longer in the project") && w.contains("continued without it")),
+            "expected missing <ghost> warning, got {:?}",
+            bound_ghost.warnings
+        );
+
+        // (c) Deleted version `<foo.2>` (in `discarded`) and nonexistent version `<foo.9>` warn,
+        //     omit the missing version, do NOT silently attach the deleted file, and keep live `<foo.1>`.
+        let fields_ver: Map<String, Value> = serde_json::from_value(json!({
+            "instructions": "Blend <foo.1> with <foo.2> and <foo.9>"
+        }))
+        .unwrap();
+        let bound_ver = bind(&Call {
+            name: "shot",
+            tool: "qwen-image-2/image",
+            package: "_/qwen-image-2",
+            title: "Qwen Image 2.1",
+            callable: image_callable,
+            fields: &fields_ver,
+            reserved: &[],
+            doc: &doc,
+            own: Some(1),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        })
+        .expect("deleted/missing <foo.N> must warn and bind cleanly");
+        let ver_refs = bound_ver.payload["instructions"]["references"].as_array().unwrap();
+        assert_eq!(ver_refs.len(), 1, "only live <foo.1> must be attached: {ver_refs:?}");
+        assert_eq!(ver_refs[0]["key"], json!("foo.1"));
+        assert_eq!(ver_refs[0]["file"], json!(sha1));
+        assert!(
+            !bound_ver.payload["instructions"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("<foo.2>"),
+            "deleted <foo.2> must be stripped from prompt text: {:?}",
+            bound_ver.payload["instructions"]["text"]
+        );
+        assert!(
+            bound_ver
+                .warnings
+                .iter()
+                .any(|w| w.contains("<foo.2> was deleted") && w.contains("continued without it")),
+            "expected deleted <foo.2> warning, got {:?}",
+            bound_ver.warnings
+        );
+        assert!(
+            bound_ver
+                .warnings
+                .iter()
+                .any(|w| w.contains("<foo.9>") && w.contains("has no version 9")),
+            "expected missing <foo.9> warning, got {:?}",
+            bound_ver.warnings
+        );
+
+        // (d) Missing `<first-frame:deleted>` slot mention and dedicated slot field `last_frame: "<style>"`
+        //     warn and leave those optional slots empty without failing.
+        let fields_slot: Map<String, Value> = serde_json::from_value(json!({
+            "summary": "<first-frame:deleted> Camera pushes forward through mist.",
+            "last_frame": "<style>",
+            "beats": [{"description": "Slow pan across the valley.", "duration": 5}]
+        }))
+        .unwrap();
+        let bound_slot = bind(&Call {
+            name: "shot",
+            tool: "minimax-h3/generate",
+            package: "_/minimax-h3",
+            title: "MiniMax H3",
+            callable: h3_callable,
+            fields: &fields_slot,
+            reserved: &[],
+            doc: &doc,
+            own: Some(1),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        })
+        .expect("missing optional slot mentions must warn and leave slots empty");
+        assert!(!bound_slot.payload.contains_key("first_frame"));
+        assert!(!bound_slot.payload.contains_key("last_frame"));
+        assert_eq!(
+            bound_slot.payload["summary"]["text"],
+            json!("Camera pushes forward through mist.")
+        );
+        assert!(
+            bound_slot
+                .warnings
+                .iter()
+                .any(|w| w.contains("<first-frame:deleted>") && w.contains("left first_frame empty")),
+            "expected missing slot warning, got {:?}",
+            bound_slot.warnings
+        );
+        assert!(
+            bound_slot
+                .warnings
+                .iter()
+                .any(|w| w.contains("<style> was deleted") && w.contains("left it empty")),
+            "expected dedicated slot warning, got {:?}",
+            bound_slot.warnings
+        );
+
+        // (e) Bare `<self>`, `<edit:self>`, and `<first-frame:self>` cycle guard MUST stay refused with `input_missing`.
+        for (prompt, callable, tool, pkg, title) in [
+            ("Edit <self> brightly", image_callable, "qwen-image-2/image", "_/qwen-image-2", "Qwen Image 2.1"),
+            ("<edit:self> brighten lighting", image_callable, "qwen-image-2/image", "_/qwen-image-2", "Qwen Image 2.1"),
+            ("<first-frame:self> Pan forward", h3_callable, "minimax-h3/generate", "_/minimax-h3", "MiniMax H3"),
+        ] {
+            let field_name = if tool.starts_with("minimax") { "summary" } else { "instructions" };
+            let fields_self: Map<String, Value> =
+                serde_json::from_value(json!({ field_name: prompt })).unwrap();
+            let err = bind(&Call {
+                name: "shot",
+                tool,
+                package: pkg,
+                title,
+                callable,
+                fields: &fields_self,
+                reserved: &[],
+                doc: &doc,
+                own: Some(1),
+                lock: &lock,
+                stand: &stand,
+                gone: &gone,
+                pickup: None,
+                inline: &[],
+                enhanced: None,
+            })
+            .expect_err("bare <self> must still be refused as a cycle guard");
+            assert_eq!(err.kind, Kind::Validation);
+            assert_eq!(err.code, "input_missing");
+            assert!(err.message.contains("self.1"), "unexpected error: {}", err.message);
+        }
     }
 }

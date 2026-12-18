@@ -1163,9 +1163,36 @@ impl Doc {
         self.no_longer(mention, tags, lock)
     }
 
+    /// Why `mention` could not be resolved during binding: bare `<self>`, a deleted/failed/missing
+    /// fixed version, a missing extra output part, a deleted box, or a box no longer in the project
+    /// (with typo suggestion).
+    pub(super) fn missing_reason(&self, own: Option<usize>, mention: &str, tags: &[String], lock: &Lock) -> String {
+        if is_bare_self(mention) {
+            return no_bare_self(mention);
+        }
+        if let Some(read) = graph::mention(mention) {
+            let j = if name_key(read.name) == SELF {
+                own
+            } else {
+                self.find(read.name)
+            };
+            if let Some(j) = j {
+                if let Some(number) = read.version
+                    && self.live_version_files(j, number, lock).is_none()
+                {
+                    return self.version_gone_reason(j, number, mention, lock);
+                }
+                if let Some(part) = read.part {
+                    return format!("<{mention}>: {} has no `{part}` output", self.assets[j].name);
+                }
+            }
+        }
+        self.no_longer(mention, tags, lock)
+    }
+
     fn no_longer(&self, name: &str, tags: &[String], lock: &Lock) -> String {
         let read = graph::mention(name);
-        if read.is_some_and(|read| name_key(read.name) == SELF) || name_key(name) == SELF {
+        if is_bare_self(name) {
             return no_bare_self(name);
         }
         let named = read.map_or(name, |read| read.name);
@@ -1183,8 +1210,22 @@ impl Doc {
         }
     }
 
-    /// Why asset `i` can't run, given its package's `tags`: each `<name>` in its text that names nothing and is no tag. Running it would
-    /// send its words to a model with no picture, and charge for that. None: it can.
+    /// Bare `<self>` cycle guard error, if asset `i` mentions `<self>` without a fixed version.
+    /// Other missing or deleted references warn and let inference proceed (Owner decision 2026-12-18).
+    pub(crate) fn bare_self_error(&self, i: usize, tags: &[String]) -> Option<String> {
+        let mut said: Vec<String> = vec![];
+        for mention in self.mentions_of_nothing(i, tags).filter(|mention| is_bare_self(mention)) {
+            let line = no_bare_self(mention);
+            if !said.contains(&line) {
+                said.push(line);
+            }
+        }
+        (!said.is_empty()).then(|| format!("{}: {}", self.assets[i].name, said.join("; ")))
+    }
+
+    /// What asset `i` mentions that names nothing or a missing version, given its package's `tags`.
+    /// Used for UI warnings and plan notes; bare `<self>` remains a cycle-guard refusal while missing
+    /// or deleted references warn and proceed with inference (Owner decision 2026-12-18).
     pub(crate) fn missing_inputs(&self, i: usize, tags: &[String], lock: &Lock) -> Option<String> {
         let mut said: Vec<String> = vec![];
         let nothing = self.mentions_of_nothing(i, tags).map(|mention| self.no_longer(mention, tags, lock));
@@ -1205,29 +1246,32 @@ impl Doc {
         self.versions_gone(i, lock).into_iter().map(|(mention, _)| mention.to_owned()).collect()
     }
 
-    /// The same, each with why: deleted, or never made.
+    /// The same, each with why: deleted, failed, or never made.
     fn versions_gone(&self, i: usize, lock: &Lock) -> Vec<(&str, String)> {
         let mut gone = vec![];
         for read in &self.assets[i].reads {
             let Some(number) = read.number else { continue };
-            let of = &self.assets[read.asset];
-            let held = self.held(read.asset, lock);
-            let deleted = held.is_some_and(|held| held.discarded.iter().any(|version| version.number == number));
-            let failed = held.is_some_and(|held| held.version(number).is_some_and(folder::Version::is_failed));
-            if !deleted && !failed && self.version_files(read.asset, number, lock).is_some() {
+            if self.live_version_files(read.asset, number, lock).is_some() {
                 continue;
             }
-            let listed: Vec<String> = held.into_iter().flat_map(folder::Asset::succeeded_versions).map(|version| version.number.to_string()).collect();
-            let said = &read.said;
-            let why = match (deleted, failed, listed.as_slice()) {
-                (true, _, _) => format!("<{said}> was deleted. It's in the project's history, and Undo brings back {}'s {number}", of.name),
-                (_, true, _) => format!("<{said}>: {}'s version {number} failed and has no output", of.name),
-                (_, _, []) => format!("<{said}>: {} has no versions yet", of.name),
-                (_, _, listed) => format!("<{said}>: {} has no version {number}, only {}", of.name, listed.join(", ")),
-            };
-            gone.push((said.as_str(), why));
+            let why = self.version_gone_reason(read.asset, number, &read.said, lock);
+            gone.push((read.said.as_str(), why));
         }
         gone
+    }
+
+    fn version_gone_reason(&self, j: usize, number: u32, said: &str, lock: &Lock) -> String {
+        let of = &self.assets[j];
+        let held = self.held(j, lock);
+        let deleted = held.is_some_and(|held| held.discarded.iter().any(|version| version.number == number));
+        let failed = held.is_some_and(|held| held.version(number).is_some_and(folder::Version::is_failed));
+        let listed: Vec<String> = held.into_iter().flat_map(folder::Asset::succeeded_versions).map(|version| version.number.to_string()).collect();
+        match (deleted, failed, listed.as_slice()) {
+            (true, _, _) => format!("<{said}> was deleted. It's in the project's history, and Undo brings back {}'s {number}", of.name),
+            (_, true, _) => format!("<{said}>: {}'s version {number} failed and has no output", of.name),
+            (_, _, []) => format!("<{said}>: {} has no versions yet", of.name),
+            (_, _, listed) => format!("<{said}>: {} has no version {number}, only {}", of.name, listed.join(", ")),
+        }
     }
 
     fn mentions_of_nothing<'a>(&'a self, i: usize, tags: &'a [String]) -> impl Iterator<Item = &'a str> {
@@ -1353,9 +1397,10 @@ impl Doc {
         let mut reads = vec![];
         for read in &self.assets[i].reads {
             let j = read.asset;
-            // A deleted one is still what was read; `versions_gone` stops a render.
+            // A deleted/missing fixed version is skipped here; the binder warns and continues without it
+            // (Owner decision 2026-12-18).
             if let Some(number) = read.number {
-                reads.extend(self.version_files(j, number, lock).map(|files| ReadNow { name: read.said.clone(), asset: j, files, number: Some(number) }));
+                reads.extend(self.live_version_files(j, number, lock).map(|files| ReadNow { name: read.said.clone(), asset: j, files, number: Some(number) }));
                 continue;
             }
             let name = self.assets[j].name.clone();
@@ -1374,6 +1419,18 @@ impl Doc {
     pub(super) fn held<'a>(&self, j: usize, lock: &'a Lock) -> Option<&'a folder::Asset> {
         let asset = &self.assets[j];
         lock.asset(&asset.name).or_else(|| lock.set_aside_of(&asset.name, &asset.id))
+    }
+
+    /// Version `number` of asset `j`, only while it is live (not discarded/deleted and not failed).
+    pub(super) fn live_version_files(&self, j: usize, number: u32, lock: &Lock) -> Option<Files> {
+        let held = self.held(j, lock);
+        if held.is_some_and(|held| {
+            held.discarded.iter().any(|version| version.number == number)
+                || held.version(number).is_some_and(folder::Version::is_failed)
+        }) {
+            return None;
+        }
+        self.version_files(j, number, lock)
     }
 
     pub(super) fn version_files(&self, j: usize, number: u32, lock: &Lock) -> Option<Files> {
@@ -1636,6 +1693,12 @@ pub(crate) fn new_name(name: &str) -> Result<(), Error> {
         true => Ok(()),
         false => Err(invalid("project_name", format!("`{name}` is what a box calls itself in its own text. Use `{name}_2` instead."))),
     }
+}
+
+/// Whether `mention` is a bare `<self>` (no fixed version), which is refused as a cycle guard.
+pub(crate) fn is_bare_self(mention: &str) -> bool {
+    graph::mention(mention).is_some_and(|read| name_key(read.name) == SELF && read.version.is_none())
+        || name_key(mention) == SELF
 }
 
 fn no_bare_self(said: &str) -> String {
