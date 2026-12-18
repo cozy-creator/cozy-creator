@@ -502,13 +502,16 @@ fn select_gpus_for_width(
     }
 }
 
-/// Deterministic automatic Ulysses width selector (#4651 §3.3, Owner decision 2026-12-18).
+/// Deterministic automatic Ulysses width selector (#4651 §3.3, Owner decision 2026-12-18, cl-1435).
 ///
 /// Enforces:
-/// 1. Truthful capability & interconnect-calibrated token-count floor (never slows down small jobs).
-/// 2. Dedicated multi-TE GPU protection (`N-1` default on `4x`/`8x` nodes unless marginal speedup
-///    strictly beats `te_reclaim_penalty_ms` on a solo job, and never reclaiming dedicated TE GPUs
-///    while another job is waiting in the queue).
+/// 1. Truthful capability & interconnect-calibrated token-count floor (never slows down small jobs)
+///    and defense-in-depth rejection of unsupported degree `3` (while keeping degree `7`).
+/// 2. Dedicated multi-TE GPU protection whenever `compute_pool = N - dedicated_te_gpus.len()` is
+///    itself a supported Ulysses degree (e.g. `7` on `8x` nodes with `dedicated_te_gpus = [7]`,
+///    where MiniMax-H3's 56 heads divide cleanly as 8 heads/GPU). On `4x` nodes where
+///    `compute_pool = 3` is unsupported, heavy video jobs use all 4 GPUs (`width = 4`) instead of
+///    collapsing to `width = 2` and wasting half the machine.
 /// 3. Latency-first scheduling (Owner decision 2026-12-18): heavy multi-GPU-capable video shots
 ///    shard across available compute GPUs one shot at a time rather than splitting queued shots
 ///    concurrently 1+1, while single-GPU jobs and small image workloads below the token floor
@@ -523,6 +526,14 @@ pub fn select_auto_width(input: &AutoWidthInput<'_>) -> u32 {
         .total_gpus
         .saturating_sub(input.dedicated_te_gpus.len())
         .max(1) as u32;
+    // Owner decision (2026-12-18, cl-1435): only cap multi-GPU Ulysses to `compute_pool` when
+    // `compute_pool` itself is a supported Ulysses degree (e.g. `7` on 8x nodes). On 4x nodes
+    // (`dedicated_te_gpus = [3]`), `compute_pool = 3` is unsupported, so heavy video runs use all
+    // 4 GPUs (`width = 4`) rather than dropping to `width = 2`.
+    let compute_pool_is_supported = !input.dedicated_te_gpus.is_empty()
+        && compute_pool < max_cap
+        && compute_pool != 3
+        && input.supported_degrees.contains(&compute_pool);
     let queue_depth = input.ready_queue_depth.max(1);
 
     let mut candidates: Vec<u32> = input
@@ -530,17 +541,20 @@ pub fn select_auto_width(input: &AutoWidthInput<'_>) -> u32 {
         .iter()
         .copied()
         .filter(|&w| {
-            if w == 0 || w > max_cap {
+            // Defense-in-depth (Owner decision 2026-12-18, cl-1435): degree 3 is unsupported
+            // (56/32/28 heads do not divide by 3) and must never be selected even against an older
+            // runtime binary that still advertises it.
+            if w == 0 || w == 3 || w > max_cap {
                 return false;
             }
             if w == 1 {
                 return true;
             }
             // Owner decision (2026-12-18): keep full latency-first compute-pool width for heavy
-            // video shots instead of dividing by `queue_depth`; under queue pressure, still cap
-            // to `compute_pool` so dedicated multi-TE GPUs stay warm for queued jobs & interactive
-            // prompt enhancement.
-            if queue_depth >= 2 && w > compute_pool {
+            // video shots instead of dividing by `queue_depth`; under queue pressure, cap to
+            // `compute_pool` only when `compute_pool` is a supported degree (e.g. `7` on 8x nodes)
+            // so dedicated multi-TE GPUs stay warm without wasting half of a 4x machine.
+            if compute_pool_is_supported && queue_depth >= 2 && w > compute_pool {
                 return false;
             }
             let floor = min_tokens_for_width(
@@ -569,7 +583,11 @@ pub fn select_auto_width(input: &AutoWidthInput<'_>) -> u32 {
     } else {
         input.gpu_free_ms.to_vec()
     };
-    let te_penalty_ms = input.te_reclaim_penalty_ms.max(0.0);
+    let te_penalty_ms = if compute_pool_is_supported {
+        input.te_reclaim_penalty_ms.max(0.0)
+    } else {
+        0.0
+    };
 
     // If 1-GPU compute time is known, minimize exact effective finish time (start + run + TE penalty).
     if let Some(one_ms) = input.one_gpu_ms {
@@ -603,28 +621,39 @@ pub fn select_auto_width(input: &AutoWidthInput<'_>) -> u32 {
             .unwrap_or(1);
     }
 
-    // Untimed fallback: if any non-TE compute GPUs are idle now, pick the widest candidate that
-    // fits them without blocking behind untimed work (`cl-1187`). When all non-TE compute GPUs
-    // are busy (`idle_non_te == 0`), pick the widest non-TE compute candidate so queued shots
-    // and lookahead prepare for full latency-first width.
-    let idle_non_te = raw_free
-        .iter()
-        .enumerate()
-        .filter(|&(gpu_idx, free)| {
-            !input.dedicated_te_gpus.contains(&(gpu_idx as i32))
-                && matches!((free, input.ready_ms), (Some(f), Some(r)) if *f <= r)
-        })
-        .count() as u32;
-    let non_te: Vec<u32> = candidates
-        .iter()
-        .copied()
-        .filter(|&w| w <= compute_pool)
-        .collect();
-    let pool = if !non_te.is_empty() { non_te } else { candidates };
-    if idle_non_te > 0 {
+    // Untimed fallback: if GPUs in the active pool are idle now, pick the widest candidate that
+    // fits them without blocking behind untimed work (`cl-1187`). When all pool GPUs are busy,
+    // pick the widest pool candidate so queued shots and lookahead prepare for full latency-first
+    // width (`4` on 4x nodes, `7` on 8x nodes with dedicated TE GPU 7).
+    let idle_pool = if compute_pool_is_supported {
+        raw_free
+            .iter()
+            .enumerate()
+            .filter(|&(gpu_idx, free)| {
+                !input.dedicated_te_gpus.contains(&(gpu_idx as i32))
+                    && matches!((free, input.ready_ms), (Some(f), Some(r)) if *f <= r)
+            })
+            .count() as u32
+    } else {
+        raw_free
+            .iter()
+            .filter(|free| matches!((free, input.ready_ms), (Some(f), Some(r)) if *f <= r))
+            .count() as u32
+    };
+    let pool = if compute_pool_is_supported {
+        let non_te: Vec<u32> = candidates
+            .iter()
+            .copied()
+            .filter(|&w| w <= compute_pool)
+            .collect();
+        if !non_te.is_empty() { non_te } else { candidates }
+    } else {
+        candidates
+    };
+    if idle_pool > 0 {
         pool.iter()
             .copied()
-            .filter(|&w| w <= idle_non_te)
+            .filter(|&w| w <= idle_pool)
             .max()
             .or_else(|| pool.into_iter().max())
             .unwrap_or(1)
@@ -2516,7 +2545,9 @@ mod residency_tests {
 
     #[test]
     fn select_auto_width_enforces_token_floor_te_protection_queue_depth_and_interconnect() {
-        let h3_degrees = [1u32, 2, 3, 4, 7, 8];
+        // Owner decision (2026-12-18, cl-1435): supported Ulysses degrees drop 3 and keep 7.
+        let h3_degrees = [1u32, 2, 4, 7, 8];
+        let legacy_with_3 = [1u32, 2, 3, 4, 7, 8];
         let idle4 = [Some(0.0); 4];
         let idle8 = [Some(0.0); 8];
 
@@ -2560,7 +2591,8 @@ mod residency_tests {
             2
         );
 
-        // 3. Solo 15s H3 Turbo clip on 4x H100 with dedicated TE GPU 3 -> width = 3 (preserves TE).
+        // 3. Owner decision (2026-12-18, cl-1435): Solo 15s (and 5s) H3 Turbo clip on 4x H200/H100
+        //    with dedicated TE GPU 3 uses all 4 GPUs (`width = 4`), NEVER 3 and NEVER dropping to 2.
         assert_eq!(
             select_auto_width(&AutoWidthInput {
                 supported_degrees: &h3_degrees,
@@ -2577,10 +2609,28 @@ mod residency_tests {
                 min_tokens_nvlink: 10_000,
                 min_tokens_pcie: 24_000,
             }),
-            3
+            4
+        );
+        assert_eq!(
+            select_auto_width(&AutoWidthInput {
+                supported_degrees: &h3_degrees,
+                workload_tokens: 31_000,
+                one_gpu_ms: Some(60_000.0),
+                scaling: None,
+                interconnect: v1::InterconnectClass::NvSwitchFull,
+                total_gpus: 4,
+                dedicated_te_gpus: &[3],
+                ready_queue_depth: 1,
+                te_reclaim_penalty_ms: DEFAULT_TE_RECLAIM_PENALTY_MS,
+                gpu_free_ms: &idle4,
+                ready_ms: Some(0.0),
+                min_tokens_nvlink: 10_000,
+                min_tokens_pcie: 24_000,
+            }),
+            4
         );
 
-        // 4. Heavy 30-step non-turbo H3 solo on 4x H100 -> marginal 4th GPU beats TE penalty -> width = 4.
+        // 4. Heavy 30-step non-turbo H3 solo on 4x H100 -> width = 4.
         assert_eq!(
             select_auto_width(&AutoWidthInput {
                 supported_degrees: &h3_degrees,
@@ -2600,29 +2650,32 @@ mod residency_tests {
             4
         );
 
-        // 5. Solo 15s H3 clip on 8x H100 with dedicated TE GPU 7 -> width = 7 (preserves TE).
-        assert_eq!(
-            select_auto_width(&AutoWidthInput {
-                supported_degrees: &h3_degrees,
-                workload_tokens: 50_000,
-                one_gpu_ms: Some(170_000.0),
-                scaling: None,
-                interconnect: v1::InterconnectClass::NvSwitchFull,
-                total_gpus: 8,
-                dedicated_te_gpus: &[7],
-                ready_queue_depth: 1,
-                te_reclaim_penalty_ms: DEFAULT_TE_RECLAIM_PENALTY_MS,
-                gpu_free_ms: &idle8,
-                ready_ms: Some(0.0),
-                min_tokens_nvlink: 10_000,
-                min_tokens_pcie: 24_000,
-            }),
-            7
-        );
+        // 5. Solo AND queued 15s H3 clips on 8x H100 with dedicated TE GPU 7 -> width = 7
+        //    (56 heads / 7 = 8 heads/GPU; preserves warm dedicated TE GPU 7).
+        for depth in [1usize, 4usize] {
+            assert_eq!(
+                select_auto_width(&AutoWidthInput {
+                    supported_degrees: &h3_degrees,
+                    workload_tokens: 50_000,
+                    one_gpu_ms: Some(170_000.0),
+                    scaling: None,
+                    interconnect: v1::InterconnectClass::NvSwitchFull,
+                    total_gpus: 8,
+                    dedicated_te_gpus: &[7],
+                    ready_queue_depth: depth,
+                    te_reclaim_penalty_ms: DEFAULT_TE_RECLAIM_PENALTY_MS,
+                    gpu_free_ms: &idle8,
+                    ready_ms: Some(0.0),
+                    min_tokens_nvlink: 10_000,
+                    min_tokens_pcie: 24_000,
+                }),
+                7,
+                "8x node with dedicated TE GPU 7 must keep 7-GPU Ulysses at depth={depth}"
+            );
+        }
 
-        // 6. Owner decision (2026-12-18): 4x queued heavy video shots on 4x H100 schedule
-        //    latency-first across the 3 compute GPUs (`width = 3`) instead of splitting 1+1+1+1,
-        //    while still keeping dedicated TE GPU 3 protected under queue pressure.
+        // 6. Owner decision (2026-12-18, cl-1435): 4x queued heavy video shots on 4x H100/H200
+        //    schedule latency-first across all 4 GPUs (`width = 4`), NEVER 3 and NEVER 2.
         assert_eq!(
             select_auto_width(&AutoWidthInput {
                 supported_degrees: &h3_degrees,
@@ -2639,7 +2692,7 @@ mod residency_tests {
                 min_tokens_nvlink: 10_000,
                 min_tokens_pcie: 24_000,
             }),
-            3
+            4
         );
 
         // 7. 4x RTX 4090 PcieSlow caps auto width at 2 instead of thrashing PCIe.
@@ -2655,6 +2708,51 @@ mod residency_tests {
                 ready_queue_depth: 1,
                 te_reclaim_penalty_ms: DEFAULT_TE_RECLAIM_PENALTY_MS,
                 gpu_free_ms: &idle4,
+                ready_ms: Some(0.0),
+                min_tokens_nvlink: 10_000,
+                min_tokens_pcie: 24_000,
+            }),
+            2
+        );
+
+        // 8. Cold untimed 4x H200 (before first TimedRun) picks width = 4 (both solo and queued),
+        //    even when a stale runtime advertises degree 3 (defense-in-depth).
+        for (degrees, depth) in [(&h3_degrees[..], 1usize), (&h3_degrees[..], 2usize), (&legacy_with_3[..], 1usize), (&legacy_with_3[..], 3usize)] {
+            assert_eq!(
+                select_auto_width(&AutoWidthInput {
+                    supported_degrees: degrees,
+                    workload_tokens: 50_000,
+                    one_gpu_ms: None,
+                    scaling: None,
+                    interconnect: v1::InterconnectClass::NvSwitchFull,
+                    total_gpus: 4,
+                    dedicated_te_gpus: &[3],
+                    ready_queue_depth: depth,
+                    te_reclaim_penalty_ms: DEFAULT_TE_RECLAIM_PENALTY_MS,
+                    gpu_free_ms: &idle4,
+                    ready_ms: Some(0.0),
+                    min_tokens_nvlink: 10_000,
+                    min_tokens_pcie: 24_000,
+                }),
+                4,
+                "4x node must pick width=4 (never 3 or 2) for degrees={degrees:?}, depth={depth}"
+            );
+        }
+
+        // 9. Defense-in-depth: even on a 3-GPU node with a stale runtime advertising degree 3,
+        //    degree 3 is strictly rejected and falls back to width = 2.
+        assert_eq!(
+            select_auto_width(&AutoWidthInput {
+                supported_degrees: &legacy_with_3,
+                workload_tokens: 50_000,
+                one_gpu_ms: Some(170_000.0),
+                scaling: None,
+                interconnect: v1::InterconnectClass::NvSwitchFull,
+                total_gpus: 3,
+                dedicated_te_gpus: &[],
+                ready_queue_depth: 1,
+                te_reclaim_penalty_ms: DEFAULT_TE_RECLAIM_PENALTY_MS,
+                gpu_free_ms: &[Some(0.0); 3],
                 ready_ms: Some(0.0),
                 min_tokens_nvlink: 10_000,
                 min_tokens_pcie: 24_000,
@@ -2791,15 +2889,15 @@ mod residency_tests {
     }
 
     #[test]
-    fn pack_auto_schedules_queued_video_shots_latency_first_with_te_protection_on_four_gpu_nodes() {
+    fn pack_auto_schedules_queued_video_shots_latency_first_on_four_and_eight_gpu_nodes() {
         let scaling = Scaling::for_interconnect(v1::InterconnectClass::NvSwitchFull);
-        // 3 queued 15s Turbo H3 shots on 4x H100 with dedicated TE GPU 3: all 3 schedule
-        // latency-first at width=3 across compute GPUs 0..3 without physical-GPU index drift,
-        // leaving dedicated TE GPU 3 untouched throughout.
+        // Owner decision (2026-12-18, cl-1435): 3-GPU Ulysses is unsupported (`[1, 2, 4, 7, 8]`),
+        // so queued heavy H3 video shots on 4x H200/H100 (even with `dedicated_te_gpus = [3]`)
+        // run latency-first across all 4 GPUs (`width = 4`), never 3 and never dropping to 2.
         let turbo_jobs = vec![
-            Job { widths: vec![1, 2, 3, 4], one_ms: Some(170_000.0), scaling, ready_ms: Some(0.0), running: None },
-            Job { widths: vec![1, 2, 3, 4], one_ms: Some(170_000.0), scaling, ready_ms: Some(0.0), running: None },
-            Job { widths: vec![1, 2, 3, 4], one_ms: Some(170_000.0), scaling, ready_ms: Some(0.0), running: None },
+            Job { widths: vec![1, 2, 4], one_ms: Some(170_000.0), scaling, ready_ms: Some(0.0), running: None },
+            Job { widths: vec![1, 2, 4], one_ms: Some(170_000.0), scaling, ready_ms: Some(0.0), running: None },
+            Job { widths: vec![1, 2, 4], one_ms: Some(170_000.0), scaling, ready_ms: Some(0.0), running: None },
         ];
         let placed = pack_auto(
             4,
@@ -2808,19 +2906,17 @@ mod residency_tests {
             v1::InterconnectClass::NvSwitchFull,
             &[3],
         );
-        assert_eq!(placed[0].width, 3);
-        assert_eq!(placed[1].width, 3);
-        assert_eq!(placed[2].width, 3);
+        assert_eq!(placed[0].width, 4);
+        assert_eq!(placed[1].width, 4);
+        assert_eq!(placed[2].width, 4);
         assert_eq!(placed[0].start_ms, Some(0.0));
         assert_eq!(placed[1].start_ms, placed[0].finish_ms);
         assert_eq!(placed[2].start_ms, placed[1].finish_ms);
 
-        // Even very heavy 500s non-turbo H3 shots (where a solo shot reclaims GPU 3 at width=4)
-        // stay at compute_pool=3 while another shot waits behind them (`ready_depth >= 2`),
-        // then allow the final solo tail shot (`ready_depth == 1`) to reclaim GPU 3 at width=4.
+        // Heavy 500s non-turbo H3 shots on 4x H100 also run latency-first at width=4 back-to-back.
         let heavy_jobs = vec![
-            Job { widths: vec![1, 2, 3, 4], one_ms: Some(500_000.0), scaling, ready_ms: Some(0.0), running: None },
-            Job { widths: vec![1, 2, 3, 4], one_ms: Some(500_000.0), scaling, ready_ms: Some(0.0), running: None },
+            Job { widths: vec![1, 2, 4], one_ms: Some(500_000.0), scaling, ready_ms: Some(0.0), running: None },
+            Job { widths: vec![1, 2, 4], one_ms: Some(500_000.0), scaling, ready_ms: Some(0.0), running: None },
         ];
         let heavy_placed = pack_auto(
             4,
@@ -2829,30 +2925,35 @@ mod residency_tests {
             v1::InterconnectClass::NvSwitchFull,
             &[3],
         );
-        assert_eq!(heavy_placed[0].width, 3, "queued heavy shot must protect dedicated TE GPU 3");
+        assert_eq!(heavy_placed[0].width, 4);
         assert_eq!(heavy_placed[0].start_ms, Some(0.0));
-        assert_eq!(heavy_placed[1].width, 4, "final solo tail heavy shot may reclaim GPU 3");
+        assert_eq!(heavy_placed[1].width, 4);
         assert_eq!(heavy_placed[1].start_ms, heavy_placed[0].finish_ms);
 
-        // When 2 heavy H3 shots occupy compute GPUs 0..3 and a 1-GPU interactive prompt-enhancer
-        // (`widths = [1]`) arrives alongside them, video shots keep width=3 while the short 1-GPU
-        // job can still run immediately on dedicated TE GPU 3.
-        let mixed = vec![
-            Job { widths: vec![1, 2, 3, 4], one_ms: Some(170_000.0), scaling, ready_ms: Some(0.0), running: None },
-            Job { widths: vec![1, 2, 3, 4], one_ms: Some(170_000.0), scaling, ready_ms: Some(0.0), running: None },
+        // On 8x H100 with dedicated TE GPU 7 (`compute_pool = 7` IS a supported Ulysses degree for
+        // 56-head MiniMax-H3), 2 queued heavy video shots run latency-first at width=7 across GPUs
+        // 0..7 while a 1-GPU interactive prompt-enhancer (`widths = [1]`) starts immediately at
+        // t=0 on dedicated TE GPU 7.
+        let mixed_8x = vec![
+            Job { widths: vec![1, 2, 4, 7, 8], one_ms: Some(170_000.0), scaling, ready_ms: Some(0.0), running: None },
+            Job { widths: vec![1, 2, 4, 7, 8], one_ms: Some(170_000.0), scaling, ready_ms: Some(0.0), running: None },
             Job { widths: vec![1], one_ms: Some(2_000.0), scaling: Scaling::PRIOR, ready_ms: Some(0.0), running: None },
         ];
         let mixed_placed = pack_auto(
-            4,
-            &mixed,
+            8,
+            &mixed_8x,
             &[50_000, 50_000, 512],
             v1::InterconnectClass::NvSwitchFull,
-            &[3],
+            &[7],
         );
-        assert_eq!(mixed_placed[0].width, 3);
-        assert_eq!(mixed_placed[1].width, 3);
+        assert_eq!(mixed_placed[0].width, 7);
+        assert_eq!(mixed_placed[1].width, 7);
         assert_eq!(mixed_placed[2].width, 1);
-        assert_eq!(mixed_placed[2].start_ms, Some(0.0), "1-GPU interactive job must not wait behind 68s video shots when GPU 3 is idle");
+        assert_eq!(
+            mixed_placed[2].start_ms,
+            Some(0.0),
+            "1-GPU interactive job must start immediately on dedicated TE GPU 7 while 7-GPU Ulysses runs on GPUs 0..7"
+        );
     }
 
     #[test]

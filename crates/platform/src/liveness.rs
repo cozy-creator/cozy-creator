@@ -43,6 +43,12 @@ pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 /// Default working-without-progress duration before setting `busy_without_progress` loudly.
 pub const DEFAULT_BUSY_WITHOUT_PROGRESS_AFTER: Duration = Duration::from_secs(30);
 
+/// Default sustained `busy_without_progress` ceiling before automatically killing a stuck run
+/// (`Owner decision (2026-12-18)`, `cl-1435`). Calibrated at 240 s (4 min) so legitimate slow
+/// single steps or heavy VAE decodes on 12–24 GB consumer GPUs (60–120 s) never false-kill while
+/// wedged NCCL collectives or spinning GPU kernels cannot burn rental hours indefinitely.
+pub const DEFAULT_BUSY_WITHOUT_PROGRESS_KILL_AFTER: Duration = Duration::from_secs(240);
+
 /// High-level liveness state shown consistently across Engine, Calcifer, CLI, Web, and SDKs
 /// (`design/liveness.md` §6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +90,9 @@ pub enum Evidence {
     Hung,
     Flat,
     StuckInKernel,
+    /// Sustained active CPU/GPU/I/O with zero progress frames past the configured kill ceiling
+    /// (`Owner decision (2026-12-18)`, `cl-1435`).
+    BusyWithoutProgress,
 }
 
 impl Evidence {
@@ -97,6 +106,7 @@ impl Evidence {
             Self::Hung => "hung",
             Self::Flat => "flat",
             Self::StuckInKernel => "stuck_in_kernel",
+            Self::BusyWithoutProgress => "busy_without_progress",
         }
     }
 }
@@ -270,6 +280,7 @@ pub struct Tracker {
     floor: Duration,
     idle_cpu_ns_per_sec: u64,
     busy_without_progress_after: Duration,
+    busy_without_progress_kill_after: Option<Duration>,
     last_sample_at: Instant,
     prev_progress: u64,
     prev_meters: BTreeMap<u32, (u64, u64)>,
@@ -294,6 +305,7 @@ impl Tracker {
             floor,
             idle_cpu_ns_per_sec: DEFAULT_IDLE_CPU_NS_PER_SEC,
             busy_without_progress_after: DEFAULT_BUSY_WITHOUT_PROGRESS_AFTER,
+            busy_without_progress_kill_after: None,
             last_sample_at: now,
             prev_progress: 0,
             prev_meters: BTreeMap::new(),
@@ -316,6 +328,14 @@ impl Tracker {
     /// Override how long `Working` without progress lasts before `busy_without_progress` is flagged.
     pub fn with_busy_without_progress_after(mut self, after: Duration) -> Self {
         self.busy_without_progress_after = after;
+        self
+    }
+
+    /// Enable automatic kill (`State::Stalled` with [`Evidence::BusyWithoutProgress`]) if active
+    /// CPU/GPU/I/O continues with zero progress frames for at least `after`
+    /// (`Owner decision (2026-12-18)`, `cl-1435`).
+    pub fn with_busy_without_progress_kill_after(mut self, after: Duration) -> Self {
+        self.busy_without_progress_kill_after = Some(after);
         self
     }
 
@@ -475,12 +495,35 @@ impl Tracker {
             return self.transition(State::Moving, None, None, None, false);
         }
 
-        // Meters show CPU, I/O, GPU, or held-memory movement -> Working (never stalled!).
+        // Meters show CPU, I/O, GPU, or held-memory movement -> Working, unless sustained
+        // busy-without-progress crosses the configured auto-kill ceiling (Owner decision 2026-12-18).
         if cpu_or_io_active || gpu_active || held_changed {
             self.record_recovered_quiet(now);
             self.stopped_confirmations = 0;
             let working_since = *self.working_without_progress_since.get_or_insert(now);
             let working_for = now.saturating_duration_since(working_since);
+            if self
+                .busy_without_progress_kill_after
+                .is_some_and(|limit| working_for >= limit)
+            {
+                let detail = match gpu_activity {
+                    GpuActivity::Active { busy_percent, .. } => format!(
+                        "Killed after {}s with no progress (GPU busy {busy_percent}%)",
+                        working_for.as_secs()
+                    ),
+                    _ => format!(
+                        "Killed after {}s with no progress (active CPU/I/O)",
+                        working_for.as_secs()
+                    ),
+                };
+                return self.transition(
+                    State::Stalled,
+                    None,
+                    Some(Evidence::BusyWithoutProgress),
+                    Some(detail),
+                    true,
+                );
+            }
             let busy_without_progress = working_for >= self.busy_without_progress_after;
             let detail = match gpu_activity {
                 GpuActivity::Active { busy_percent, .. } => {
@@ -674,12 +717,18 @@ impl Tracker {
     }
 }
 
+#[cfg(feature = "gpu")]
+enum GpuSampleSource {
+    Cached(String),
+    Direct(crate::gpu::Device, u64),
+}
+
 /// Collects OS-level process tree meters, thread states, and optional NVML GPU utilization for a
 /// process tree rooted at `leader`.
 pub struct ProcessSampler {
     leader: Birth,
     #[cfg(feature = "gpu")]
-    gpu_devices: Vec<(crate::gpu::Device, u64)>,
+    gpu_devices: Vec<GpuSampleSource>,
 }
 
 impl ProcessSampler {
@@ -693,12 +742,21 @@ impl ProcessSampler {
     }
 
     /// Creates a sampler for `leader` with NVML GPU monitoring on the given `CUDA_VISIBLE_DEVICES`
-    /// entries (indices or UUIDs). Unreadable devices are skipped gracefully.
+    /// entries (indices or UUIDs). Uses the non-blocking background NVML monitor whenever tracked
+    /// (`cl-1435`) so a wedged driver never blocks the sampling loop.
     #[cfg(feature = "gpu")]
     pub fn with_gpus(leader: Birth, entries: &[String]) -> Self {
         let gpu_devices = entries
             .iter()
-            .filter_map(|entry| crate::gpu::Device::open(entry).ok().map(|dev| (dev, 0u64)))
+            .filter_map(|entry| {
+                if crate::gpu::is_monitored(entry) {
+                    Some(GpuSampleSource::Cached(entry.clone()))
+                } else {
+                    crate::gpu::Device::open(entry)
+                        .ok()
+                        .map(|dev| GpuSampleSource::Direct(dev, 0u64))
+                }
+            })
             .collect();
         Self {
             leader,
@@ -744,10 +802,23 @@ impl ProcessSampler {
             let mut merged_per_pid: Option<BTreeMap<u32, u32>> = Some(BTreeMap::new());
             let mut max_device_busy: Option<u32> = None;
             let mut driver_fault = false;
+            let mut any_sample = false;
 
-            for (dev, last_ts) in &mut self.gpu_devices {
-                let reading = dev.process_utilization(*last_ts);
-                *last_ts = reading.last_timestamp_us;
+            for source in &mut self.gpu_devices {
+                let reading = match source {
+                    GpuSampleSource::Cached(entry) => {
+                        let Some(util) = crate::gpu::cached_utilization(entry) else {
+                            continue;
+                        };
+                        util
+                    }
+                    GpuSampleSource::Direct(dev, last_ts) => {
+                        let reading = dev.process_utilization(*last_ts);
+                        *last_ts = reading.last_timestamp_us;
+                        reading
+                    }
+                };
+                any_sample = true;
                 driver_fault |= reading.driver_fault;
                 if let Some(busy) = reading.device_busy_percent {
                     max_device_busy = Some(max_device_busy.map_or(busy, |cur| cur.max(busy)));
@@ -767,11 +838,13 @@ impl ProcessSampler {
                 }
             }
 
-            obs.gpu = Some(GpuObservation {
-                per_pid: merged_per_pid,
-                device_busy_percent: max_device_busy,
-                driver_fault,
-            });
+            if any_sample {
+                obs.gpu = Some(GpuObservation {
+                    per_pid: merged_per_pid,
+                    device_busy_percent: max_device_busy,
+                    driver_fault,
+                });
+            }
         }
 
         obs
@@ -1084,5 +1157,64 @@ mod tests {
         let r_dl = dl_tracker.observe(&dl_obs, t0);
         assert_eq!(r_dl.state, State::Stalled);
         assert_eq!(r_dl.evidence, Some(Evidence::Deadlock));
+    }
+
+    #[test]
+    fn sustained_busy_without_progress_auto_kills_after_limit_and_resets_on_progress() {
+        // Owner decision (2026-12-18, cl-1435): warn at 30 s, auto-kill at configured ceiling
+        // (default 240 s), and reset cleanly whenever real progress arrives before the ceiling.
+        let t0 = Instant::now();
+        let mut tracker = Tracker::with_floor(t0, Duration::from_secs(60))
+            .with_busy_without_progress_after(Duration::from_secs(30))
+            .with_busy_without_progress_kill_after(DEFAULT_BUSY_WITHOUT_PROGRESS_KILL_AFTER);
+
+        let mut obs = Observation {
+            meters: BTreeMap::from([(1414, Some((10_000_000, 0)))]),
+            gpu: Some(GpuObservation {
+                per_pid: Some(BTreeMap::from([(1414, 100)])),
+                device_busy_percent: Some(100),
+                driver_fault: false,
+            }),
+            ..Default::default()
+        };
+        let _ = tracker.observe(&obs, t0);
+
+        // Start spinning at t = 1s (simulating wedged NCCL collective on GPU at 100%).
+        let r_start = tracker.observe(&obs, t0 + Duration::from_secs(1));
+        assert_eq!(r_start.state, State::Working);
+        assert!(!r_start.busy_without_progress);
+
+        // At 31s (30s without progress): warning fires, still alive.
+        let r_warn = tracker.observe(&obs, t0 + Duration::from_secs(31));
+        assert_eq!(r_warn.state, State::Working);
+        assert!(r_warn.busy_without_progress);
+        assert!(r_warn.is_live());
+
+        // Legitimate slow step completes at 120s (well below 240s) -> Moving, resets clock!
+        obs.progress = 1;
+        let r_prog = tracker.observe(&obs, t0 + Duration::from_secs(120));
+        assert_eq!(r_prog.state, State::Moving);
+        assert!(!r_prog.busy_without_progress);
+
+        // Now spin with zero progress starting at t = 121s.
+        let r_spin = tracker.observe(&obs, t0 + Duration::from_secs(121));
+        assert_eq!(r_spin.state, State::Working);
+        assert!(!r_spin.busy_without_progress);
+
+        // At 121 + 239 = 360s: still alive (warning active).
+        let r_before_kill = tracker.observe(&obs, t0 + Duration::from_secs(360));
+        assert_eq!(r_before_kill.state, State::Working);
+        assert!(r_before_kill.busy_without_progress);
+
+        // At 121 + 240 = 361s: auto-kill trips with Evidence::BusyWithoutProgress!
+        let r_kill = tracker.observe(&obs, t0 + Duration::from_secs(361));
+        assert_eq!(r_kill.state, State::Stalled);
+        assert_eq!(r_kill.evidence, Some(Evidence::BusyWithoutProgress));
+        assert!(r_kill.busy_without_progress);
+        assert!(
+            r_kill.summary().contains("Killed after 240s with no progress"),
+            "unexpected summary: {}",
+            r_kill.summary()
+        );
     }
 }

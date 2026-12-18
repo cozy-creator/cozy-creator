@@ -32,14 +32,26 @@ impl Gpu {
     }
 
     /// A current driver reading, never a reservation or permission to allocate; under a
-    /// development `gpu_memory_limit`, a card of that size's.
+    /// development `gpu_memory_limit`, a card of that size's. Reads from the non-blocking
+    /// background NVML snapshot cache whenever monitored (`cl-1435`).
     pub(crate) fn free(&self) -> Option<u64> {
-        platform::gpu::Device::open(&self.uuid).and_then(|gpu| gpu.free()).ok().map(|free| free.saturating_sub(self.absent))
+        let free = if platform::gpu::is_monitored(&self.uuid) {
+            platform::gpu::cached_reading(&self.uuid).map(|r| r.free)
+        } else {
+            platform::gpu::Device::open(&self.uuid).and_then(|gpu| gpu.free()).ok()
+        };
+        free.map(|free| free.saturating_sub(self.absent))
     }
 
     /// Driver-attributed process usage. Missing pid accounting is unknown, not zero.
+    /// Reads exclusively from the non-blocking background NVML snapshot cache when monitored so
+    /// `/v1/status` can never block in the NVIDIA kernel driver (`cl-1435`).
     pub(crate) fn status(&self, tenants: &Tenants) -> Option<api::machine::GpuMemory> {
-        let read = platform::gpu::Device::open(&self.uuid).and_then(|gpu| gpu.read()).ok()?;
+        let read = if platform::gpu::is_monitored(&self.uuid) {
+            platform::gpu::cached_reading(&self.uuid)?
+        } else {
+            platform::gpu::Device::open(&self.uuid).and_then(|gpu| gpu.read()).ok()?
+        };
         let processes = read.processes?;
         let book = tenants.lock().unwrap_or_else(|e| e.into_inner());
         if !book.is_empty() && !book.keys().any(|pid| processes.contains_key(pid)) {

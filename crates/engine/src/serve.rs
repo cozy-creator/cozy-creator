@@ -423,10 +423,17 @@ fn run_machine(
             }));
         }
     }
+    if !gpus.is_empty() && gpu_samples.is_none() {
+        let monitored: Vec<(u32, String)> = gpus
+            .iter()
+            .map(|g| (g.device_index, g.device_uuid.clone()))
+            .collect();
+        platform::gpu::start_monitor(&monitored);
+    }
     let pairing = Arc::new(crate::machine::pair::PairingStore::new());
     if !rental {
         let (lifecycle, engine, home) = (lifecycle.clone(), service.engine.clone(), grant.home.clone());
-        let (released, stopped, warm) = (service.clone(), service.clone(), service.clone());
+        let (released, stopped, warm, kill_service) = (service.clone(), service.clone(), service.clone(), service.clone());
         let pairing_for_idle = pairing.clone();
         // A change of its controllers (`cozy machine authorize`, `--remove`) wakes its lifecycle.
         let (mut changes, woken) = (keys.subscribe(), service.engine.clone());
@@ -453,6 +460,11 @@ fn run_machine(
                 },
                 // Beyond loopback exactly while a peer is admitted (`listen_host` picks the address, never opens it).
                 move || open != crate::machine::grant::authorized(&authorizes),
+                move |reason| {
+                    kill_service
+                        .pool()
+                        .map_or(0, |pool| pool.kill_all_gpu_processes_nonblocking(reason))
+                },
             )
         })?;
     }
@@ -507,9 +519,21 @@ fn run_machine(
         std::thread::Builder::new()
             .name("rental-lifecycle".into())
             .spawn(move || {
+                let kill_service = service.clone();
                 runtime.block_on(async {
                     crate::machine::speed::serve(hub.clone(), state);
-                    crate::machine::lifecycle::release_when_idle(lifecycle, hub, provider, service.engine.clone()).await;
+                    crate::machine::lifecycle::release_when_idle(
+                        lifecycle,
+                        hub,
+                        provider,
+                        service.engine.clone(),
+                        move |reason| {
+                            kill_service
+                                .pool()
+                                .map_or(0, |pool| pool.kill_all_gpu_processes_nonblocking(reason))
+                        },
+                    )
+                    .await;
                 });
                 // The Hub accepted the release, or the rental ended itself: wipe ephemeral run data and exit.
                 service.engine.wipe_ephemeral();

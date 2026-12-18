@@ -5,9 +5,8 @@ use super::{auth::VerifiedActor, http::blocking, v1, MachineIdentity};
 use crate::runs::Runs;
 use api::error::Error;
 use std::{
-    collections::HashMap,
-    sync::{Arc, LazyLock, Mutex},
-    time::{Duration, Instant},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 use futures_util::Stream;
 
@@ -421,16 +420,10 @@ fn apply_remote_build_fields(
     }
 }
 
-/// Whether a GPU drives a display, read from the driver at most every 10 s: a monitor is plugged in rarely, and each read opens NVML.
+/// Whether a GPU drives a display, read strictly from the non-blocking background NVML snapshot
+/// cache (`cl-1435`) so a wedged NVIDIA driver can never stall `/v1/status`.
 fn drives_display(uuid: &str) -> bool {
-    static READ: LazyLock<Mutex<HashMap<String, (Instant, bool)>>> = LazyLock::new(Mutex::default);
-    let mut read = READ.lock().unwrap();
-    if let Some((_, display)) = read.get(uuid).filter(|(at, _)| at.elapsed() < Duration::from_secs(10)) {
-        return *display;
-    }
-    let display = platform::gpu::Device::open(uuid).and_then(|device| device.display_active()).unwrap_or(false);
-    read.insert(uuid.to_owned(), (Instant::now(), display));
-    display
+    platform::gpu::cached_display_active(uuid).unwrap_or(false)
 }
 
 /// This host's distribution and kernel major.minor (`Ubuntu 24.04 (6.8)`), never a build string, and its memory: read once.
@@ -552,7 +545,12 @@ fn picture(identity: &MachineIdentity, held: Held, resident: Vec<v1::Resident>) 
             crate::machine::player::endpoint(bound, &identity.player, cert_der)
         }),
         engine_pid: std::process::id(),
-        broken: identity.broken.clone(),
+        broken: identity.broken.clone().or_else(|| {
+            lifecycle.broken_reason().map(|message| v1::Broken {
+                code: "gpu_driver_wedged".into(),
+                message,
+            })
+        }),
         queue: Some(queue),
         times: Some(times),
         link_bytes_per_s: link,

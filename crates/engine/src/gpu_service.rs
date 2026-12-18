@@ -2605,7 +2605,11 @@ impl Pool {
         let pace = self.config.display_pace?;
         let shown = gpus.iter().find(|gpu| {
             let id = gpu.memory.as_ref().map_or(gpu.entry.as_str(), |memory| memory.uuid.as_str());
-            platform::gpu::Device::open(id).and_then(|device| device.display_active()).unwrap_or(false)
+            if platform::gpu::is_monitored(id) {
+                platform::gpu::cached_display_active(id).unwrap_or(false)
+            } else {
+                platform::gpu::Device::open(id).and_then(|device| device.display_active()).unwrap_or(false)
+            }
         })?;
         tracing::info!(
             "GPU {} drives a display: its calls pause {} ms after each {} ms",
@@ -2771,7 +2775,14 @@ impl Pool {
         let pid = stuck.pid;
         let tenant = self.tenants.lock().unwrap().get(&pid).map(|t| (t.start..t.start + t.width.max(1), t.exact.try_clone()));
         let readings: Vec<Option<platform::gpu::Reading>> = self.devices.iter()
-            .map(|d| platform::gpu::Device::open(&d.entry).and_then(|gpu| gpu.read()).ok()).collect();
+            .map(|d| {
+                if platform::gpu::is_monitored(&d.entry) {
+                    platform::gpu::cached_reading(&d.entry)
+                } else {
+                    platform::gpu::Device::open(&d.entry).and_then(|gpu| gpu.read()).ok()
+                }
+            })
+            .collect();
         let charged: Vec<Option<u64>> = readings.iter()
             .map(|r| r.as_ref().and_then(|r| r.processes.as_ref()).and_then(|p| p.get(&pid).copied())).collect();
         let accounted = charged.iter().any(Option::is_some);
@@ -3070,6 +3081,63 @@ impl Pool {
             let gpus = if width == 1 { "a working GPU".to_owned() } else { format!("{width} working GPUs side by side") };
             format!("This machine doesn't have {gpus} for this run ({}).", why.join("; "))
         })
+    }
+
+    /// Immediately `SIGKILL` every active GPU executor and supervised `cozy-runtime` daemon
+    /// without blocking on `wait`/`reap`, and fail all in-flight GPU runs (`cl-1435`).
+    ///
+    /// Invoked by the NVML-wedge watchdog after 60 s of continuous driver unresponsiveness so a
+    /// livelocked CUDA/VMM job releases the NVIDIA kernel driver (`os_acquire_rwlock_read`).
+    pub(crate) fn kill_all_gpu_processes_nonblocking(&self, reason: &str) -> usize {
+        let mut killed_pids = std::collections::BTreeSet::new();
+        let tenant_handles: Vec<(u32, Exact)> = {
+            let tenants = self.tenants.lock().unwrap_or_else(|e| e.into_inner());
+            tenants
+                .iter()
+                .filter_map(|(&pid, tenant)| Some((pid, tenant.exact.try_clone().ok()?)))
+                .collect()
+        };
+        for (pid, exact) in tenant_handles {
+            match exact.kill() {
+                Ok(()) => {
+                    killed_pids.insert(pid);
+                }
+                Err(err) => {
+                    tracing::warn!(pid, "failed to SIGKILL GPU tenant during driver wedge: {err}");
+                }
+            }
+        }
+        let daemon_entries: Vec<Arc<NodeDaemonEntry>> = {
+            let daemons = self.node_daemons.lock().unwrap_or_else(|e| e.into_inner());
+            daemons.values().cloned().collect()
+        };
+        for entry in daemon_entries {
+            if let Ok(guard) = entry.state.try_lock() {
+                if let Some(NodeDaemonState::Active { control, .. }) = guard.as_ref() {
+                    let pid = control.birth.pid;
+                    if !killed_pids.contains(&pid) {
+                        match control.kill() {
+                            Ok(()) => {
+                                killed_pids.insert(pid);
+                            }
+                            Err(err) => {
+                                tracing::warn!(pid, "failed to SIGKILL cozy-runtime daemon during driver wedge: {err}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let active_runs: Vec<String> = {
+            let lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+            lanes.keys().cloned().collect()
+        };
+        if let Some(engine) = self.engine.get().and_then(Weak::upgrade) {
+            for id in active_runs {
+                engine.fault(&id, Failure::machine("gpu_driver_wedged", reason.to_owned()));
+            }
+        }
+        killed_pids.len()
     }
 
     fn faulted(&self, fault: &platform::gpu::Fault) {
@@ -4026,7 +4094,9 @@ impl Pool {
             .supported_degrees
             .iter()
             .copied()
-            .filter(|&d| d >= 1 && d <= avail)
+            // Defense-in-depth (Owner decision 2026-12-18, cl-1435): drop unsupported degree 3
+            // even if an older runtime binary still advertises it; keep degree 7 (`[1, 2, 4, 7, 8]`).
+            .filter(|&d| d >= 1 && d <= avail && d != 3)
             .collect();
         if !degrees.contains(&1) {
             degrees.push(1);
@@ -8061,13 +8131,18 @@ fn ended_with(engine: &Engine, id: &str, error: io::Error, executor: DeviceExecu
     // The executor died mid-command (a signal, a GPU fault ending it): its reason names the signal,
     // and its stderr says why.
     let fault = error.to_string();
-    let code = if error
+    let code = match error
         .get_ref()
-        .is_some_and(|inner| inner.is::<device_executor::ExecutorStalled>())
+        .and_then(|inner| inner.downcast_ref::<device_executor::ExecutorStalled>())
     {
-        "run_stalled"
-    } else {
-        "executor_ended"
+        Some(stalled)
+            if stalled.report.evidence
+                == Some(platform::liveness::Evidence::BusyWithoutProgress) =>
+        {
+            "busy_without_progress_timeout"
+        }
+        Some(_) => "run_stalled",
+        None => "executor_ended",
     };
     keep_lifecycle_triage(engine, id, pid, code, &fault, &stderr_tail, &fault);
     error
@@ -8229,7 +8304,14 @@ fn settle(pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io:
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<device_executor::ExecutorStalled>())
     {
-        Outcome::Failed(Failure::machine("run_stalled", stalled.to_string()))
+        let code = if stalled.report.evidence
+            == Some(platform::liveness::Evidence::BusyWithoutProgress)
+        {
+            "busy_without_progress_timeout"
+        } else {
+            "run_stalled"
+        };
+        Outcome::Failed(Failure::machine(code, stalled.to_string()))
     } else if let Some(refusal) = refused(error) {
         // The executor's own reason, typed: a group's first fault names its GPU. An import's
         // traceback is the run's detail, not its one line.
@@ -8657,8 +8739,9 @@ impl Services for Callbacks<'_> {
         if report.busy_without_progress && !self.reported_busy_without_progress {
             self.reported_busy_without_progress = true;
             let detail = format!(
-                "busy_without_progress: {} (cancel the run if a kernel is spinning)",
-                report.summary()
+                "busy_without_progress: {} (will auto-kill after {}s with no progress)",
+                report.summary(),
+                platform::liveness::DEFAULT_BUSY_WITHOUT_PROGRESS_KILL_AFTER.as_secs()
             );
             if let Err(error) = self.engine.append_log(self.id, "warn", &detail) {
                 tracing::warn!("run {}: liveness log: {error}", self.id);

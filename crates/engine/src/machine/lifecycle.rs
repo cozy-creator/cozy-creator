@@ -34,6 +34,70 @@ const EXECUTORS_PART: i64 = 3;
 const LIFECYCLE_HEARTBEAT_TICK: Duration = Duration::from_secs(15);
 /// Minimum silence window before `rental-check-ins` considers `rental-lifecycle` wedged.
 const LIFECYCLE_HEARTBEAT_MIN_STALE: Duration = Duration::from_secs(60);
+/// Continuous NVML driver-call wedge duration before `SIGKILL`ing active GPU runtimes (`cl-1435`).
+pub(crate) const NVML_WEDGE_KILL_RUNTIME_SECS: u64 = 60;
+/// Continuous NVML driver-call wedge duration before marking the machine broken, stopping
+/// TensorHub check-ins, and forcing rental release (`cl-1435`).
+pub(crate) const NVML_WEDGE_BROKEN_SECS: u64 = 120;
+const NVML_WEDGE_KILL_RUNTIME_MS: i64 = (NVML_WEDGE_KILL_RUNTIME_SECS * 1000) as i64;
+const NVML_WEDGE_BROKEN_MS: i64 = (NVML_WEDGE_BROKEN_SECS * 1000) as i64;
+
+/// Action emitted by [`NvmlWedgeWatchdog::check`] when the background NVML sampler remains stuck
+/// inside a single NVIDIA driver call (`os_acquire_rwlock_read`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NvmlWedgeAction {
+    None,
+    /// Stage 1 (>= 60 s wedged): non-blockingly `SIGKILL` all active GPU runtime/executor children
+    /// so a livelocked CUDA/VMM job releases the NVIDIA kernel driver.
+    KillRuntimes { wedged_secs: u64 },
+    /// Stage 2 (>= 120 s wedged): the host GPU/driver remained wedged even after killing runtimes;
+    /// mark the machine broken, stop TensorHub liveness check-ins, and force rental release.
+    MarkBrokenAndRelease { wedged_secs: u64 },
+}
+
+/// Deterministic two-stage state machine detecting wedged NVIDIA kernel driver calls (`cl-1435`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct NvmlWedgeWatchdog {
+    episode_since_ms: i64,
+    killed: bool,
+    escalated: bool,
+}
+
+impl NvmlWedgeWatchdog {
+    pub(crate) const fn new() -> Self {
+        Self {
+            episode_since_ms: 0,
+            killed: false,
+            escalated: false,
+        }
+    }
+
+    /// Evaluate the current NVML in-flight timestamp (`0` when healthy/idle) at `now_ms`.
+    pub(crate) fn check(&mut self, in_flight_since_ms: i64, now_ms: i64) -> NvmlWedgeAction {
+        if in_flight_since_ms <= 0 {
+            self.episode_since_ms = 0;
+            self.killed = false;
+            self.escalated = false;
+            return NvmlWedgeAction::None;
+        }
+        if in_flight_since_ms != self.episode_since_ms {
+            self.episode_since_ms = in_flight_since_ms;
+            self.killed = false;
+            self.escalated = false;
+        }
+        let age_ms = now_ms.saturating_sub(in_flight_since_ms).max(0);
+        let wedged_secs = (age_ms / 1000) as u64;
+        if !self.killed && age_ms >= NVML_WEDGE_KILL_RUNTIME_MS {
+            self.killed = true;
+            return NvmlWedgeAction::KillRuntimes { wedged_secs };
+        }
+        if self.killed && !self.escalated && age_ms >= NVML_WEDGE_BROKEN_MS {
+            self.escalated = true;
+            return NvmlWedgeAction::MarkBrokenAndRelease { wedged_secs };
+        }
+        NvmlWedgeAction::None
+    }
+}
 
 fn check_in_stale_limit(check_in_interval: Duration) -> Duration {
     check_in_interval
@@ -99,6 +163,10 @@ pub(crate) struct Lifecycle {
     lifecycle_tick_ms: AtomicI64,
     /// Set to true if `rental-lifecycle` exits or panics.
     lifecycle_exited: AtomicBool,
+    /// Set to true once the NVML-wedge watchdog determines the host GPU driver is permanently
+    /// wedged (>120 s unresponsive): stops Hub check-ins and forces rental release even if dead
+    /// child processes remain stuck in kernel `D` state (`cl-1435`).
+    driver_wedged: AtomicBool,
     /// Called when an activation starts or ends without its restart (the runs it holds change),
     /// and when an admission or a follower lets go: the idle clock may start.
     changed: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -208,6 +276,7 @@ impl Lifecycle {
             kept_alive: AtomicI64::new(0),
             lifecycle_tick_ms: AtomicI64::new(now_ms()),
             lifecycle_exited: AtomicBool::new(false),
+            driver_wedged: AtomicBool::new(false),
             changed: Default::default(),
             broken: Default::default(),
         });
@@ -244,6 +313,25 @@ impl Lifecycle {
     pub(crate) fn broken(&self, why: &str) {
         let _ = self.broken.set(why.to_owned());
         self.changed();
+        crate::activity::status_changed();
+    }
+
+    /// Returns the recorded broken reason, if any (exposed on `/v1/status` even when latched at runtime).
+    pub(crate) fn broken_reason(&self) -> Option<String> {
+        self.broken.get().cloned()
+    }
+
+    /// Permanently mark this machine broken due to a wedged GPU driver (`cl-1435`): stops Hub
+    /// liveness check-ins, refuses all new work, and allows forced rental release even if a dead
+    /// runtime process stays stuck in uninterruptible kernel sleep.
+    pub(crate) fn mark_driver_wedged(&self, why: &str) {
+        self.driver_wedged.store(true, Ordering::Release);
+        self.broken(why);
+    }
+
+    /// Whether the host GPU driver has been latched as permanently wedged (`cl-1435`).
+    pub(crate) fn driver_wedged(&self) -> bool {
+        self.driver_wedged.load(Ordering::Acquire)
     }
 
     /// An output read or an object upload moved bytes: the rental is in use, and its idle clock
@@ -532,6 +620,25 @@ impl Lifecycle {
         self.release_at(true, now)
     }
 
+    /// Force-claims rental release once the host GPU driver is latched as permanently wedged
+    /// (`cl-1435`), even when the journal still considers a wedged run `working`.
+    pub(crate) fn claim_for_broken_driver(&self) -> io::Result<bool> {
+        if !self.driver_wedged() {
+            return Ok(false);
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.ledger.released {
+            return Ok(true);
+        }
+        let mut ledger = state.ledger.clone();
+        ledger.released = true;
+        self.save(&ledger)?;
+        state.ledger = ledger;
+        drop(state);
+        crate::activity::status_changed();
+        Ok(true)
+    }
+
     /// Takes the release on a current reading with nothing working, its idle clock or not (`due`).
     fn release(&self, due: bool) -> io::Result<bool> {
         self.release_at(due, now_ms())
@@ -612,6 +719,16 @@ pub(crate) async fn keep_authority(
             );
             return;
         }
+        if lifecycle.driver_wedged()
+            || platform::gpu::nvml_wedge_age_ms(now_ms()) >= NVML_WEDGE_BROKEN_MS as u64
+        {
+            tracing::error!(
+                target: crate::config::MACHINE,
+                "GPU driver wedged (NVML unresponsive >{}s); stopping Hub check-ins so Tensorhub releases this rental",
+                NVML_WEDGE_BROKEN_SECS
+            );
+            return;
+        }
         let max_stale = check_in_stale_limit(check_in_interval);
         if !lifecycle.lifecycle_alive(now_ms(), max_stale.as_millis() as i64) {
             if !std::mem::replace(&mut paused, true) {
@@ -681,9 +798,11 @@ pub(crate) async fn release_when_idle(
     hub: Arc<Hub>,
     provider: Option<super::provider::ProviderSelf>,
     engine: Arc<crate::execution::Engine>,
+    kill_runtimes: impl Fn(&str) -> usize,
 ) {
     let _exit_guard = LifecycleExitGuard(lifecycle.clone());
     let (mut next_ask, mut unanswered, mut unread) = (0, 2_500, false);
+    let mut nvml_watchdog = NvmlWedgeWatchdog::new();
     loop {
         let (seen, epoch) = (engine.activity_epoch(), lifecycle.epoch());
         match engine.jobs(lifecycle.ended_ms()) {
@@ -702,8 +821,40 @@ pub(crate) async fn release_when_idle(
         }
         let now = now_ms();
         lifecycle.record_tick(now);
+        match nvml_watchdog.check(platform::gpu::nvml_in_flight_since_ms(), now) {
+            NvmlWedgeAction::None => {}
+            NvmlWedgeAction::KillRuntimes { wedged_secs } => {
+                let reason = format!(
+                    "NVIDIA driver wedged (NVML unresponsive for {wedged_secs}s); killed active GPU runtime process(es)"
+                );
+                let killed = kill_runtimes(&reason);
+                tracing::error!(
+                    target: crate::config::MACHINE,
+                    wedged_secs,
+                    killed,
+                    "{reason}"
+                );
+            }
+            NvmlWedgeAction::MarkBrokenAndRelease { wedged_secs } => {
+                let reason = format!(
+                    "GPU driver wedged (NVML unresponsive >{NVML_WEDGE_BROKEN_SECS}s)"
+                );
+                tracing::error!(
+                    target: crate::config::MACHINE,
+                    wedged_secs,
+                    "{reason}; marking machine broken, stopping Hub check-ins, and forcing rental release"
+                );
+                lifecycle.mark_driver_wedged(&reason);
+                next_ask = 0;
+            }
+        }
         if now >= next_ask {
-            match lifecycle.claim() {
+            let claimed = if lifecycle.driver_wedged() {
+                lifecycle.claim_for_broken_driver()
+            } else {
+                lifecycle.claim()
+            };
+            match claimed {
                 Ok(true) => match hub.release().await {
                     Ok(()) => {
                         match lifecycle.broken.get() {
@@ -769,8 +920,10 @@ pub(crate) fn exit_when_idle(
     stop: impl Fn() -> io::Result<bool>,
     kept: impl Fn() -> bool,
     rebind: impl Fn() -> bool,
+    kill_runtimes: impl Fn(&str) -> usize,
 ) {
     let mut released = None;
+    let mut nvml_watchdog = NvmlWedgeWatchdog::new();
     loop {
         let (seen, epoch) = (engine.activity_epoch(), lifecycle.epoch());
         match engine.jobs(lifecycle.ended_ms()) {
@@ -780,8 +933,26 @@ pub(crate) fn exit_when_idle(
                 lifecycle.keep_reading(epoch);
             }
         }
+        let now_tick = now_ms();
+        match nvml_watchdog.check(platform::gpu::nvml_in_flight_since_ms(), now_tick) {
+            NvmlWedgeAction::None => {}
+            NvmlWedgeAction::KillRuntimes { wedged_secs } => {
+                let reason = format!(
+                    "NVIDIA driver wedged (NVML unresponsive for {wedged_secs}s); killed active GPU runtime process(es)"
+                );
+                let killed = kill_runtimes(&reason);
+                tracing::error!(wedged_secs, killed, "{reason}");
+            }
+            NvmlWedgeAction::MarkBrokenAndRelease { wedged_secs } => {
+                let reason = format!(
+                    "GPU driver wedged (NVML unresponsive >{NVML_WEDGE_BROKEN_SECS}s)"
+                );
+                tracing::error!(wedged_secs, "{reason}; marking local machine broken");
+                lifecycle.mark_driver_wedged(&reason);
+            }
+        }
         let Some(since) = lifecycle.idle_since() else {
-            engine.wait_activity(seen, None);
+            engine.wait_activity(seen, Some(LIFECYCLE_HEARTBEAT_TICK));
             continue;
         };
         let (now, grace) = (now_ms(), lifecycle.window());
@@ -1101,5 +1272,77 @@ mod tests {
         let persisted: Ledger = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(persisted.last_job_ended_ms, 1_200_000);
         assert_eq!(persisted.keepalive_streak_start_ms, 0);
+    }
+
+    #[test]
+    fn nvml_wedge_watchdog_kills_at_60s_escalates_at_120s_and_resets_on_recovery() {
+        let mut wd = NvmlWedgeWatchdog::new();
+        let t0 = 5_000_000;
+
+        // Healthy / idle (`in_flight_since_ms == 0`) never triggers.
+        assert_eq!(wd.check(0, t0), NvmlWedgeAction::None);
+
+        // Below 60 s: no action yet.
+        assert_eq!(wd.check(t0, t0 + 59_999), NvmlWedgeAction::None);
+
+        // At 60 s: Stage 1 kills active GPU runtime processes (fired exactly once per episode).
+        assert_eq!(
+            wd.check(t0, t0 + 60_000),
+            NvmlWedgeAction::KillRuntimes { wedged_secs: 60 }
+        );
+        assert_eq!(wd.check(t0, t0 + 90_000), NvmlWedgeAction::None);
+        assert_eq!(wd.check(t0, t0 + 119_999), NvmlWedgeAction::None);
+
+        // At 120 s (still wedged 60 s after kill): Stage 2 escalates to broken + rental release.
+        assert_eq!(
+            wd.check(t0, t0 + 120_000),
+            NvmlWedgeAction::MarkBrokenAndRelease { wedged_secs: 120 }
+        );
+        // Subsequent ticks in the same wedged episode do not re-fire.
+        assert_eq!(wd.check(t0, t0 + 180_000), NvmlWedgeAction::None);
+
+        // If the driver recovers (e.g. right after Stage 1 SIGKILL), state resets cleanly so a
+        // later independent wedge episode arms again from scratch.
+        let mut wd_recover = NvmlWedgeWatchdog::new();
+        assert_eq!(
+            wd_recover.check(t0, t0 + 65_000),
+            NvmlWedgeAction::KillRuntimes { wedged_secs: 65 }
+        );
+        // Driver unblocks (`in_flight_since_ms == 0`).
+        assert_eq!(wd_recover.check(0, t0 + 70_000), NvmlWedgeAction::None);
+        // New wedge episode later starts fresh at 60 s again.
+        let t1 = t0 + 500_000;
+        assert_eq!(wd_recover.check(t1, t1 + 30_000), NvmlWedgeAction::None);
+        assert_eq!(
+            wd_recover.check(t1, t1 + 60_000),
+            NvmlWedgeAction::KillRuntimes { wedged_secs: 60 }
+        );
+    }
+
+    #[test]
+    fn driver_wedged_marks_broken_rejects_admissions_and_forces_release_even_while_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("idle.json");
+        let lifecycle = Lifecycle::open(path, true, true, IDLE_GRACE_MS).unwrap();
+
+        // Simulate an active GPU job whose child process is stuck in kernel `D` state (`working == true`).
+        let epoch = lifecycle.epoch();
+        lifecycle.observe(Jobs { working: true, ended_ms: 0 }, epoch);
+        assert!(!lifecycle.claim().unwrap(), "normal idle claim must wait while working");
+        assert!(!lifecycle.claim_for_broken_driver().unwrap(), "forced claim refuses before driver_wedged");
+
+        // Escalate after 120 s NVML wedge.
+        let reason = "GPU driver wedged (NVML unresponsive >120s)";
+        lifecycle.mark_driver_wedged(reason);
+        assert!(lifecycle.driver_wedged());
+        assert_eq!(lifecycle.broken_reason().as_deref(), Some(reason));
+
+        // New work is immediately refused as `machine_broken`.
+        let err = lifecycle.admit().err().expect("broken machine must refuse admission");
+        assert_eq!(err.code, "machine_broken");
+
+        // Forced release succeeds EVEN THOUGH `working == true`, so the rental never bills forever.
+        assert!(lifecycle.claim_for_broken_driver().unwrap());
+        assert!(lifecycle.released());
     }
 }

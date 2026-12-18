@@ -489,6 +489,13 @@ impl InProcessHost {
                     }));
                 }
             }
+            if !gpus.is_empty() && gpu_samples.is_none() {
+                let monitored: Vec<(u32, String)> = gpus
+                    .iter()
+                    .map(|g| (g.device_index, g.device_uuid.clone()))
+                    .collect();
+                platform::gpu::start_monitor(&monitored);
+            }
 
             let webrtc_listener = if enable_webrtc {
                 crate::machine::player::listen(

@@ -163,7 +163,6 @@ crates/engine/src/activity.rs | listed | elapsed_cmp | UNSEEN | n | prune inacti
 crates/engine/src/ahead.rs | make_way | wait_timeout_while | LET_GO | e | post-cancel drain grace for speculative prepare tasks to release holds
 crates/engine/src/ahead.rs | put | elapsed_cmp | ADOPTABLE | n | speculative prepare entry adoptability cache window
 crates/engine/src/api/cozy1.rs | session | tokio::sleep_until | dyn | c | session heartbeat / keepalive wake deadline
-crates/engine/src/api/machine_status.rs | drives_display | elapsed_cmp | 10s | n | drive-space stats display cache TTL
 crates/engine/src/api/server.rs | booting | tokio::timeout | TLS_HANDSHAKE_TIMEOUT | a | single-call TLS handshake bound preventing slowloris connection exhaustion
 crates/engine/src/api/server.rs | serve_http | tokio::timeout | TLS_HANDSHAKE_TIMEOUT | a | single-call TLS handshake bound preventing slowloris connection exhaustion
 crates/engine/src/device_executor.rs | DeviceExecutor::exchange_inner | set_read_timeout | sample_interval | n | IPC read slice to wake and sample executor liveness meters (never kills on slice)
@@ -226,6 +225,8 @@ crates/platform/src/durable/sys/windows.rs | rename_over | elapsed_cmp | 250ms |
 crates/platform/src/durable/wal.rs | truncate | busy_timeout | ZERO | a | disable SQLite busy_timeout for non-blocking WAL truncate
 crates/platform/src/durable/wal.rs | truncate#2 | busy_timeout | wait | a | restore SQLite busy_timeout after WAL truncate
 crates/platform/src/gpu/faults.rs | watch_faults | elapsed_cmp | dyn | n | fast-timeout detection before backoff sleep in NVML fault watcher loop
+crates/platform/src/gpu/mod.rs | Peak::drop | recv_timeout | PEAK_JOIN_TIMEOUT | e | bounded wait for gpu-peak thread exit so a wedged NVML driver cannot deadlock run cleanup (cl-1435)
+crates/platform/src/gpu/mod.rs | Peak::end | recv_timeout | PEAK_JOIN_TIMEOUT | e | bounded wait for gpu-peak thread exit so a wedged NVML driver cannot deadlock run cleanup (cl-1435)
 crates/platform/src/gpu/mod.rs | Peak::spawn | recv_timeout | EVERY_MS | n | NVML peak-utilization sampling cadence
 crates/platform/src/ipc/unix.rs | LocalListener::accept_unless_timeout | instant_deadline | timeout | b | caller-supplied accept wait bound on Unix IPC listener
 crates/platform/src/ipc/windows.rs | LocalListener::accept_unless_timeout | instant_deadline | timeout | b | caller-supplied accept wait bound on Windows IPC listener

@@ -529,7 +529,8 @@ async fn gpus(State(m): State<Machine>, headers: HeaderMap) -> Answer {
     Ok(sse(m.authority(&caller), readings))
 }
 
-/// Opens the GPU gauges for `identity`: recorded test samples when configured, else live NVML devices.
+/// Opens the GPU gauges for `identity`: recorded test samples when configured, else non-blocking
+/// cached NVML snapshots (`cl-1435`) so `/v1/gpus` never blocks on a wedged driver.
 pub(crate) async fn open_gauges(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>) -> Result<Gauges, Error> {
     match identity.gpu_samples.as_deref().and_then(crate::slowed::samples) {
         Some(samples) => {
@@ -541,6 +542,12 @@ pub(crate) async fn open_gauges(identity: &Arc<MachineIdentity>, runs: &Arc<Runs
         }
         None => {
             let gpus: Vec<(u32, String)> = identity.gpus.iter().map(|gpu| (gpu.device_index, gpu.device_uuid.clone())).collect();
+            if !gpus.is_empty() && gpus.iter().all(|(_, uuid)| platform::gpu::is_monitored(uuid)) {
+                if platform::gpu::monitor_has_nvml() {
+                    return Ok(Gauges::Cached(Arc::new(gpus)));
+                }
+                return Ok(Gauges::Cached(Arc::new(Vec::new())));
+            }
             let opened = blocking(runs, move |_| {
                 Ok(gpus.into_iter().filter_map(|(index, uuid)| Some((index, platform::gpu::Device::open(&uuid).ok()?))).collect::<Vec<_>>())
             })
@@ -550,8 +557,9 @@ pub(crate) async fn open_gauges(identity: &Arc<MachineIdentity>, runs: &Arc<Runs
     }
 }
 
-/// Where `GET /v1/gpus` reads: the GPUs through NVML, or recorded readings by GPU, each GPU's in turn.
+/// Where `GET /v1/gpus` reads: cached background NVML snapshots, direct NVML fallback, or recorded readings.
 pub(crate) enum Gauges {
+    Cached(Arc<Vec<(u32, String)>>),
     Live(Arc<Vec<(u32, platform::gpu::Device)>>),
     Recorded(Arc<Vec<(u32, Vec<platform::gpu::Sample>)>>),
 }
@@ -559,6 +567,7 @@ pub(crate) enum Gauges {
 impl Gauges {
     pub(crate) fn is_empty(&self) -> bool {
         match self {
+            Gauges::Cached(gpus) => gpus.is_empty(),
             Gauges::Live(devices) => devices.is_empty(),
             Gauges::Recorded(gpus) => gpus.is_empty(),
         }
@@ -579,6 +588,10 @@ impl Gauges {
             throttles: gauge.throttles.into_iter().map(str::to_owned).collect(),
         };
         match self {
+            Gauges::Cached(gpus) => gpus
+                .iter()
+                .filter_map(|(index, uuid)| Some(reading(*index, platform::gpu::cached_gauge(uuid)?)))
+                .collect(),
             Gauges::Live(devices) => {
                 let devices = devices.clone();
                 tokio::task::spawn_blocking(move || devices.iter().filter_map(|(index, device)| Some(reading(*index, device.gauge().ok()?))).collect())
