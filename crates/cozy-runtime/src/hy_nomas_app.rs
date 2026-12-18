@@ -8,9 +8,9 @@
 //!   (`cache_noise_sigma = 0.206897, t = 206.897`), persistent per-`session_id` multi-turn
 //!   [`hy_nomas::HyNomasSession`] KV cache (with INT8 option, `temporal_context(18, 2.0)` SWA
 //!   eviction, and CPU archive rollback).
-//! - **Default Apache/MIT-clean `DC-AE-V` (`DecoderKind::DcAeV`)** encoder (I2V 120× repeated
-//!   reference seeding) and decoder; **explicit opt-in `PixelUMM` (`DecoderKind::PixelUmm`)**
-//!   36-layer 1-step DMD2 decoder (clearly marked NVIDIA One-Way Noncommercial).
+//! - **Default `PixelUMM` (`DecoderKind::PixelUmm`)** 36-layer 1-step DMD2 decoder (matching
+//!   upstream `tencent/Hy-Nomas`); **optional Apache/MIT-clean `DC-AE-V` (`DecoderKind::DcAeV`)**
+//!   alternative decoder and I2V 120× repeated-frame reference encoder.
 //! - 24 fps H.264 MP4 muxing via `hy_nomas::encode_rgb_frames_to_mp4` (`strassen-media`).
 
 use std::any::Any;
@@ -79,7 +79,7 @@ pub struct HyNomasRequest {
     pub reset_session: bool,
     pub rollback_turn: bool,
     pub camera: CameraTrajectory,
-    /// Video decoder backend (`DcAeV` default Apache/MIT; `PixelUmm` explicit opt-in non-commercial).
+    /// Video decoder backend (`PixelUmm` default matching upstream `tencent/Hy-Nomas`; `DcAeV` optional).
     pub decoder: DecoderKind,
     pub kv_storage: KvStorageDtype,
     pub first_frame: Option<ImageInputSource>,
@@ -265,7 +265,7 @@ impl HyNomasRequest {
             .unwrap_or(false);
 
         let decoder = match obj.get("decoder").and_then(Value::as_str) {
-            None => DecoderKind::DcAeV,
+            None => DecoderKind::PixelUmm,
             Some(raw) => DecoderKind::parse_str(raw).map_err(|e| e.to_string())?,
         };
 
@@ -825,7 +825,7 @@ impl ModelApp for HyNomasApp {
                 .iter()
                 .find(|(k, _)| k == "decoder")
                 .and_then(|(_, v)| DecoderKind::parse_str(v).ok())
-                .unwrap_or(DecoderKind::DcAeV);
+                .unwrap_or_default();
             let kv_storage = key
                 .extra_flags
                 .iter()
@@ -859,7 +859,7 @@ impl ModelApp for HyNomasApp {
                 DecoderKind::DcAeV => {
                     let src = vae_src.clone().ok_or_else(|| {
                         Error::Config(
-                            "Hy-Nomas default Apache/MIT DC-AE-V decoder requires a `vae` component"
+                            "Hy-Nomas `dcae_v` decoder requires a `vae` component"
                                 .into(),
                         )
                     })?;
@@ -892,7 +892,7 @@ impl ModelApp for HyNomasApp {
                         })
                         .ok_or_else(|| {
                             Error::Config(
-                                "Hy-Nomas opt-in PixelUMM decoder requires a `decoder` component"
+                                "Hy-Nomas default PixelUMM decoder requires a `decoder` component (pass `decoder: \"dcae_v\"` to decode with DC-AE-V)"
                                     .into(),
                             )
                         })?;
@@ -949,8 +949,8 @@ impl ModelApp for HyNomasApp {
                     )
                 }
                 DecoderKind::PixelUmm => {
-                    tracing::warn!(
-                        "Hy-Nomas opt-in PixelUMM decoder enabled: upstream PixelUMM weights carry NVIDIA One-Way Noncommercial terms (research/evaluation only)"
+                    tracing::info!(
+                        "Hy-Nomas loading default PixelUMM 36-layer 1-step DMD2 decoder"
                     );
                     let (px_src, px_comp) = px_src_and_comp.expect("validated above");
                     let px_loader = WeightLoader::from_checkpoint_live(
@@ -958,7 +958,8 @@ impl ModelApp for HyNomasApp {
                         px_src,
                         &px_comp,
                         quant_policy.clone(),
-                    )?;
+                    )?
+                    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
                     let px_dec = PixelUmmDecoder::load(&PixelUmmConfig::qwen3_8b(), &px_loader)?;
                     let enc = if let Some(src) = vae_src.filter(|s| {
                         s.header().components().iter().any(|c| {
@@ -1208,7 +1209,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hy_nomas_request_defaults_to_clean_dcae_v_and_parses_camera_and_optin_pixelumm() {
+    fn hy_nomas_request_defaults_to_pixelumm_and_parses_camera_and_dcae_v_option() {
         let req = HyNomasRequest::from_payload(
             &json!({
                 "prompt": "A neon-lit Tokyo alley at midnight",
@@ -1220,8 +1221,8 @@ mod tests {
             &StagedInputs::empty(),
         )
         .unwrap();
-        assert_eq!(req.decoder, DecoderKind::DcAeV);
-        assert!(req.decoder.is_commercial_clean());
+        assert_eq!(req.decoder, DecoderKind::PixelUmm);
+        assert!(!req.decoder.is_commercial_clean());
         assert_eq!(req.kv_storage, KvStorageDtype::Int8);
         assert_eq!(req.session_id, "world-1");
         assert_eq!(req.width, 1280);
@@ -1235,19 +1236,19 @@ mod tests {
             }
         );
 
-        let opt_in = HyNomasRequest::from_payload(
+        let dcae_opt = HyNomasRequest::from_payload(
             &json!({
                 "prompt": "Continue forward",
-                "decoder": "pixelumm",
+                "decoder": "dcae_v",
                 "rollback_turn": true,
             }),
             "generate",
             &StagedInputs::empty(),
         )
         .unwrap();
-        assert_eq!(opt_in.decoder, DecoderKind::PixelUmm);
-        assert!(!opt_in.decoder.is_commercial_clean());
-        assert!(opt_in.rollback_turn);
+        assert_eq!(dcae_opt.decoder, DecoderKind::DcAeV);
+        assert!(dcae_opt.decoder.is_commercial_clean());
+        assert!(dcae_opt.rollback_turn);
     }
 
     #[test]

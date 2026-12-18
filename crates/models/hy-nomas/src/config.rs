@@ -35,8 +35,8 @@ pub const HY_NOMAS_EXPECTED_DCAE_V_DECODER_TENSORS: usize = 171;
 pub const HY_NOMAS_EXPECTED_DCAE_V_TENSORS: usize =
     HY_NOMAS_EXPECTED_DCAE_V_ENCODER_TENSORS + HY_NOMAS_EXPECTED_DCAE_V_DECODER_TENSORS;
 
-/// Canonical tensor count of opt-in `PixelUMMDecoder` (36-layer Qwen3-8B DMD2 decoder;
-/// **NVIDIA One-Way Noncommercial** weights).
+/// Canonical tensor count of the default `PixelUMMDecoder` (36-layer Qwen3-8B 1-step DMD2
+/// decoder; upstream weights carry NVIDIA One-Way Noncommercial terms).
 pub const HY_NOMAS_EXPECTED_PIXELUMM_TENSORS: usize = 476;
 
 /// Canonical tensor count of `Qwen2_5_VLTextModel` (28-layer Qwen2.5-VL-7B text tower).
@@ -105,7 +105,12 @@ pub const HY_NOMAS_ROTATION_SCALE: f64 = 2.5;
 pub const HY_NOMAS_FPS: f64 = 24.0;
 /// Default 720p canvas width (multiple of 32: `1280 = 40 * 32`).
 pub const HY_NOMAS_DEFAULT_WIDTH: u32 = 1280;
-/// Default 720p canvas height rounded to multiple of 32 (`704 = 22 * 32`; `736` also valid).
+/// Default 720p canvas height on the shared 32-pixel latent grid (`704 = 22 * 32`).
+///
+/// Both `PixelUMM` (`TUBELET = (4, 16, 16)`, `2×2` tubelets per latent cell = `32×`) and
+/// `DC-AE-V` (`f32t4c32`, `32×`) share `HY_NOMAS_SPATIAL_COMPRESSION = 32`. Upstream
+/// `hymm/pipeline/causal_ar.py` computes `latent_h = align_to(720, 16) // 32 = 22`, decoding
+/// `22 × 40` latents to exact `704 × 1280` pixels (matching arXiv 2610.36729).
 pub const HY_NOMAS_DEFAULT_HEIGHT: u32 = 704;
 /// Default 5-second segment pixel frames (`120` frames = `30` latent frames at 24 fps).
 pub const HY_NOMAS_DEFAULT_FRAMES: u32 = 120;
@@ -114,9 +119,9 @@ pub const HY_NOMAS_DEFAULT_FRAMES: u32 = 120;
 pub const HY_NOMAS_MAX_FRAMES: u32 = 480;
 /// Maximum supported pixel width or height (`4096`, matching runtime `SizeRule`).
 pub const HY_NOMAS_MAX_SIDE: u32 = 4096;
-/// `DC-AE-V` spatial compression factor (`32`).
+/// Shared `DC-AE-V` / `PixelUMM` latent spatial compression factor (`32`).
 pub const HY_NOMAS_SPATIAL_COMPRESSION: u32 = 32;
-/// `DC-AE-V` temporal compression factor (`4`).
+/// Shared `DC-AE-V` / `PixelUMM` latent temporal compression factor (`4`).
 pub const HY_NOMAS_TEMPORAL_COMPRESSION: u32 = 4;
 
 /// System prompt for Hy-Nomas `PROMPT_TEMPLATE_ENCODE_VIDEO_JSON` (`configs/constants.py`).
@@ -124,33 +129,29 @@ pub const HY_NOMAS_SYSTEM_PROMPT_VIDEO_JSON: &str = "You are a helpful assistant
 
 /// Video decoder backend selection for Hy-Nomas.
 ///
-/// # Licensing Notice
-/// - [`DecoderKind::DcAeV`] (**Default**): Uses NVIDIA/MIT-Apache-clean `DC-AE-V`
-///   (`dc-ae-v-1.0-f32t4c32-bf16.pt`) for both I2V encoding and video decoding. Safe for
-///   commercial hosted inference.
-/// - [`DecoderKind::PixelUmm`] (**Explicit Opt-In — Non-Commercial Only**): Uses the 36-layer
-///   Qwen3-8B 1-step DMD2 `PixelUMM` decoder derived from `nv-tlabs/PixelUMM`. While the decoder
-///   code is Apache 2.0, **upstream PixelUMM weights and derivatives carry NVIDIA One-Way
-///   Noncommercial terms** (non-commercial research and evaluation only).
+/// - [`DecoderKind::PixelUmm`] (**Default**, matching upstream `tencent/Hy-Nomas`): Uses the
+///   authors' fine-tuned 36-layer Qwen3-8B 1-step DMD2 `PixelUMM` decoder
+///   (`tencent/Hy-Nomas-Diffusers/decoder`, derived from `nv-tlabs/PixelUMM`; upstream weights
+///   carry NVIDIA One-Way Noncommercial terms).
+/// - [`DecoderKind::DcAeV`] (**Optional**): Uses NVIDIA/MIT-Apache-clean `DC-AE-V`
+///   (`dc-ae-v-1.0-f32t4c32-bf16.pt`) for video decoding (also used as the I2V reference encoder).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecoderKind {
-    /// Clean Apache/MIT `DC-AE-V` (`f32t4c32`) decoder (default commercial-safe path).
+    /// Authors' default `PixelUMM` 36-layer 1-step DMD2 decoder (NVIDIA One-Way Noncommercial weights).
     #[default]
-    DcAeV,
-    /// Opt-in `PixelUMM` 36-layer 1-step DMD2 decoder (**NVIDIA One-Way Noncommercial weights**).
     PixelUmm,
+    /// Optional Apache/MIT-clean `DC-AE-V` (`f32t4c32`) decoder.
+    DcAeV,
 }
 
 impl DecoderKind {
     pub fn parse_str(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "dcae_v" | "dcae-v" | "dcaev" | "dc_ae_v" | "dc-ae-v" | "vae" | "default" => {
-                Ok(Self::DcAeV)
-            }
-            "pixelumm" | "pixel_umm" | "pixel-umm" => Ok(Self::PixelUmm),
+            "" | "default" | "pixelumm" | "pixel_umm" | "pixel-umm" => Ok(Self::PixelUmm),
+            "dcae_v" | "dcae-v" | "dcaev" | "dc_ae_v" | "dc-ae-v" | "vae" => Ok(Self::DcAeV),
             other => Err(Error::Config(format!(
-                "unsupported Hy-Nomas decoder {other:?} (expected `dcae_v` [default, Apache/MIT] or `pixelumm` [opt-in, NVIDIA One-Way Noncommercial])"
+                "unsupported Hy-Nomas decoder {other:?} (expected `pixelumm` [default] or `dcae_v`)"
             ))),
         }
     }
@@ -228,7 +229,7 @@ impl Default for HyNomasConfig {
 impl HyNomasConfig {
     /// Canonical 8.553B `HY-Nomas-G/2-32324-MMDiT` distilled configuration
     /// (54 `MMDoubleStreamBlock`s + 54 `ActionModule`s, `D=2048`, `16H×128`,
-    /// Apache/MIT-clean `DC-AE-V` decoder default).
+    /// authors' `PixelUMM` decoder default).
     pub fn canonical() -> Self {
         Self {
             variant: HyNomasVariant::Distilled8Step,
@@ -260,7 +261,7 @@ impl HyNomasConfig {
             per_chunk_camera_attn: true,
             use_global_camera_rope_offset: false,
             cross_segment_text_head_only: true,
-            decoder_kind: DecoderKind::DcAeV,
+            decoder_kind: DecoderKind::PixelUmm,
             flat_attn_keys: false,
         }
     }
@@ -297,7 +298,7 @@ impl HyNomasConfig {
             per_chunk_camera_attn: true,
             use_global_camera_rope_offset: false,
             cross_segment_text_head_only: true,
-            decoder_kind: DecoderKind::DcAeV,
+            decoder_kind: DecoderKind::PixelUmm,
             flat_attn_keys: false,
         }
     }

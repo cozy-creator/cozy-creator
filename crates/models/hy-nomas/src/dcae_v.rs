@@ -1,10 +1,11 @@
 //! Apache/MIT-clean **`DC-AE-V` (`dc-ae-v-1.0-f32t4c32`)** 3D video encoder and decoder
 //! (`#![forbid(unsafe_code)]`).
 //!
-//! This is the **default** Hy-Nomas video codec (`DecoderKind::DcAeV`), providing a 100%
-//! commercially clean Apache/MIT encoder (for I2V 120× repeated-frame reference seeding) and
-//! decoder (with temporal chunking, optional spatial tiling, and `ctx.scoped_out` per block so
-//! 720p decodes cleanly inside 24 GB VRAM).
+//! Provides the Hy-Nomas I2V reference encoder (120× repeated-frame reference seeding) and
+//! optional alternative video decoder (`DecoderKind::DcAeV`, with temporal chunking, optional
+//! spatial tiling, and `ctx.scoped_out` per block so 720p decodes cleanly inside 24 GB VRAM).
+//! Hy-Nomas defaults to the authors' fine-tuned [`crate::pixelumm::PixelUmmDecoder`]
+//! (`DecoderKind::PixelUmm`) for video decoding.
 //!
 //! Architecture (`f32t4c32`, compression `32×` spatial, `4×` temporal, `32` latent channels):
 //! - `width_list = [128, 256, 512, 512, 1024, 1024, 1024]`
@@ -931,7 +932,7 @@ impl DcaeV {
         })
     }
 
-    /// Load only `encoder.*` (`169` tensors, e.g. for I2V seeding alongside opt-in PixelUMM).
+    /// Load only `encoder.*` (`169` tensors, e.g. for I2V seeding alongside default PixelUMM).
     pub fn load_encoder_only(config: &DcaeVConfig, loader: &WeightLoader) -> Result<Self> {
         let encoder = DcaeVEncoder::load(config, &loader.pp("encoder"))?;
         Ok(Self {

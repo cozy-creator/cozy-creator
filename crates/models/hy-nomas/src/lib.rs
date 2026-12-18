@@ -13,15 +13,16 @@
 //!   - Persistent 54-layer KV cache with optional INT8 per-`(batch, token, head)` quantization
 //!     for single-4090 24 GB VRAM, `temporal_context(past_frames = 18, gamma = 2.0)` sliding-window
 //!     eviction, CPU archive rollback, and cross-segment action-tail hiding.
-//! - **Default Video Codec — `DC-AE-V` (`dc-ae-v-1.0-f32t4c32`, Apache/MIT-clean):**
-//!   Default encoder (I2V 120× repeated-frame reference seeding) AND decoder (`DecoderKind::DcAeV`)
-//!   with temporal & spatial tiling so default commercial usage is 100% license-clean.
-//! - **Opt-In Video Decoder — `PixelUMM` (`DecoderKind::PixelUmm`):**
-//!   36-layer Qwen3-8B 1-step DMD2 decoder (`TUBELET = (4, 16, 16)`, split FP32 `q/k_norm_t (64)`
-//!   + `q/k_norm_hw (64)`, SenseNova split-half 3D MRoPE `(64, 32, 32)`, `3×3` sliding-tile
-//!   spatial local attention without dense `row_bias`, `10`-latent / `5`-overlap cosine temporal
-//!   windowing). **NOTE:** Upstream `PixelUMM` weights carry **NVIDIA One-Way Noncommercial**
-//!   terms and must be explicitly opted into for non-commercial research/evaluation only.
+//! - **Default Video Decoder — `PixelUMM` (`DecoderKind::PixelUmm`):**
+//!   Authors' official fine-tuned 36-layer Qwen3-8B 1-step DMD2 decoder (`TUBELET = (4, 16, 16)`,
+//!   `2×2` tubelets per `DC-AE-V` latent cell = `32×` spatial / `4×` temporal compression, split
+//!   FP32 `q/k_norm_t (64)` + `q/k_norm_hw (64)`, SenseNova split-half 3D MRoPE `(64, 32, 32)`,
+//!   `3×3` sliding-tile spatial local attention without dense `row_bias`, `10`-latent / `5`-overlap
+//!   cosine temporal windowing). Upstream `PixelUMM` weights carry NVIDIA One-Way Noncommercial
+//!   terms.
+//! - **Optional Video Decoder & I2V Encoder — `DC-AE-V` (`DecoderKind::DcAeV`):**
+//!   Apache/MIT-clean `dc-ae-v-1.0-f32t4c32` encoder (I2V 120× repeated-frame reference seeding)
+//!   and explicit alternative decoder (`decoder = "dcae_v"`) with temporal & spatial tiling.
 
 #![forbid(unsafe_code)]
 

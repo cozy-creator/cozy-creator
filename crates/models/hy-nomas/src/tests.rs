@@ -87,8 +87,8 @@ fn manifest_bijection_2268_dit_340_dcaev_and_476_pixelumm() {
     // 1. DiT 2,268-tensor exact bijection against hy-nomas.json.
     let model = HyNomasModel::canonical();
     assert_eq!(model.family(), "hy-nomas");
-    assert_eq!(model.config.decoder_kind, DecoderKind::DcAeV);
-    assert!(model.config.decoder_kind.is_commercial_clean());
+    assert_eq!(model.config.decoder_kind, DecoderKind::PixelUmm);
+    assert!(DecoderKind::DcAeV.is_commercial_clean());
     assert!(!DecoderKind::PixelUmm.is_commercial_clean());
 
     let dit_expected = model.expected_tensors();
@@ -179,7 +179,7 @@ fn manifest_bijection_2268_dit_340_dcaev_and_476_pixelumm() {
     );
     assert_eq!(our_vae, fam_vae, "DC-AE-V manifest must match hy-nomas.json 340/340");
 
-    // 3. Opt-in PixelUMM 476-tensor exact bijection.
+    // 3. Default PixelUMM 476-tensor exact bijection.
     let px_dry = WeightLoader::manifest();
     let _ = PixelUmmDecoder::load(&PixelUmmConfig::qwen3_8b(), &px_dry).unwrap();
     let our_px: BTreeMap<String, Vec<u64>> = px_dry
@@ -696,7 +696,7 @@ fn e2e_multi_turn_t2v_i2v_continuation_default_dcaev_and_optin_pixelumm() {
     )
     .unwrap();
 
-    // 1. Default Apache/MIT-clean DC-AE-V pipeline with INT8 KV cache.
+    // 1. Optional Apache/MIT-clean DC-AE-V pipeline with INT8 KV cache.
     let mut pipe = HyNomasPipeline::new(
         Arc::clone(&engine),
         dit,
@@ -817,7 +817,7 @@ fn e2e_multi_turn_t2v_i2v_continuation_default_dcaev_and_optin_pixelumm() {
     assert_eq!(i2v_next.global_frame_start, 2);
     assert_eq!(i2v_next.global_frame_end, 4);
 
-    // 3. Opt-in PixelUMM pipeline E2E check.
+    // 3. Default PixelUMM pipeline E2E check.
     let px_dry = WeightLoader::manifest();
     let _ = PixelUmmDecoder::load(&px_cfg, &px_dry).unwrap();
     let px_weights = build_synthetic_weights_from_manifest(px_dry, 303);

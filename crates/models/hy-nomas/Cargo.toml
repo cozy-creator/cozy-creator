@@ -1,6 +1,6 @@
 [package]
 name = "hy-nomas"
-description = "Hy-Nomas (tencent/Hy-Nomas, Apache 2.0 8.55B 54-layer segment-autoregressive interactive persistent-KV world model with SE(3) ActionModules, INT8 KV + temporal_context SWA eviction, clean Apache/MIT DC-AE-V default decoder/encoder, and opt-in non-commercial PixelUMM 36-layer 1-step DMD2 decoder) on strassen v1"
+description = "Hy-Nomas (tencent/Hy-Nomas, Apache 2.0 8.55B 54-layer segment-autoregressive interactive persistent-KV world model with SE(3) ActionModules, INT8 KV + temporal_context SWA eviction, authors' default PixelUMM 36-layer 1-step DMD2 decoder, and optional DC-AE-V decoder/I2V encoder) on strassen v1"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

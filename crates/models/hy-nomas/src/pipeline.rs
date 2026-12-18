@@ -2,8 +2,8 @@
 //! and persistent multi-turn interactive world continuation (`HyNomasSession`), with
 //! 8-step distilled FlowMatch Euler (`shift = 5.0, CFG = 1.0`, FP32 accumulation),
 //! post-segment noised KV write (`cache_noise_sigma = 0.206897`, `t = 206.897`),
-//! Apache/MIT-clean `DC-AE-V` default decoder + opt-in `PixelUMM` decoder, and 24 fps
-//! H.264 MP4 muxing via `strassen-media`.
+//! authors' default `PixelUMM` 1-step DMD2 decoder + optional `DC-AE-V` decoder/I2V encoder,
+//! and 24 fps H.264 MP4 muxing via `strassen-media`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -37,12 +37,12 @@ pub const HY_NOMAS_GRAPH_SLOT_NAMESPACE: u16 = 0x484E;
 
 /// Active video decoder backend held by [`HyNomasPipeline`].
 ///
-/// Defaults to [`Self::DcAeV`] (Apache/MIT-clean); [`Self::PixelUmm`] is explicit opt-in
-/// (**NVIDIA One-Way Noncommercial** weights).
+/// Defaults to [`Self::PixelUmm`] (matching upstream `tencent/Hy-Nomas`); [`Self::DcAeV`]
+/// remains available as an explicit option.
 pub enum HyNomasVideoDecoder {
-    /// Default Apache/MIT-clean `DC-AE-V` (`f32t4c32`) decoder.
+    /// Optional Apache/MIT-clean `DC-AE-V` (`f32t4c32`) decoder.
     DcAeV(DcaeVDecoder),
-    /// Opt-in 36-layer Qwen3-8B 1-step DMD2 `PixelUMM` decoder (non-commercial research/eval only).
+    /// Default 36-layer Qwen3-8B 1-step DMD2 `PixelUMM` decoder.
     PixelUmm(PixelUmmDecoder),
 }
 
@@ -638,7 +638,7 @@ impl HyNomasPipeline {
             )?;
         }
 
-        // 4. Decode clean latents via default Apache/MIT `DC-AE-V` or opt-in `PixelUMM`.
+        // 4. Decode clean latents via default `PixelUMM` or optional `DC-AE-V`.
         drop(_plan_guard);
         ctx.begin_step();
         ctx.scope(|s| {
