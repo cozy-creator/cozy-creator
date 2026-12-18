@@ -87,6 +87,8 @@ pub struct PH3ImageRequest {
     pub width: u32,
     pub height: u32,
     pub explicit_dimensions: bool,
+    /// `megapixels` was given (not the default).
+    pub explicit_megapixels: bool,
     pub megapixels: f64,
     pub aspect_ratio: Option<String>,
     pub references: Vec<ImageInputSource>,
@@ -220,6 +222,7 @@ impl PH3ImageRequest {
             }
         };
 
+        let explicit_megapixels = obj.get("megapixels").is_some_and(|v| !v.is_null());
         let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
             None => {
                 if upscale {
@@ -419,6 +422,7 @@ impl PH3ImageRequest {
             width,
             height,
             explicit_dimensions,
+            explicit_megapixels,
             megapixels,
             aspect_ratio,
             references,
@@ -638,16 +642,20 @@ pub fn prepare_p_h3_image_conditioning_cached(
     )
 }
 
-/// Compute the VAE input `(width, height)` for reference picture `ref_idx`.
-///
-/// Matches `packages/p-h3-image/p_h3_image/__init__.py`:
-/// - For `upscale`, Picture 1 (`ref_idx == 0`) is resized directly to the target canvas
-///   `(target_width, target_height)` (even above 8 MP, up to 16 MP) so it is VAE-encoded once
-///   and reused both as `conditions[0]` and as the `start` latent.
-/// - Otherwise, each reference picture is held to `1..=8` MP on `PH3_IMAGE_GRID` (or snapped
-///   to `vae_grid` for synthetic test VAEs).
+impl PH3ImageRequest {
+    /// Picture 1 is encoded at the canvas: always on `upscale`, and on a render that asked for
+    /// no aspect ratio, size or megapixels (`packages/p-h3-image/p_h3_image/__init__.py`).
+    fn picture1_at_canvas(&self) -> bool {
+        self.upscale
+            || !(self.aspect_ratio.is_some() || self.explicit_dimensions || self.explicit_megapixels)
+    }
+}
+
+/// VAE input `(width, height)` for reference picture `ref_idx`, as Pruna's pipeline sizes it:
+/// Picture 1 at the canvas when `picture1_at_canvas`, every other picture held to `1..=8` MP on
+/// `PH3_IMAGE_GRID` (or snapped to `vae_grid` for synthetic test VAEs).
 fn resolve_ph3_reference_vae_size(
-    upscale: bool,
+    picture1_at_canvas: bool,
     ref_idx: usize,
     src_w: u32,
     src_h: u32,
@@ -655,7 +663,7 @@ fn resolve_ph3_reference_vae_size(
     target_height: u32,
     vae_grid: u32,
 ) -> Result<(u32, u32)> {
-    if upscale && ref_idx == 0 {
+    if picture1_at_canvas && ref_idx == 0 {
         return Ok((target_width, target_height));
     }
     if vae_grid == PH3_IMAGE_GRID {
@@ -973,7 +981,7 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send + ?Sized>(
     let mut ref_vae_resized: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(ref_decoded.len());
     for (ref_idx, (w, h, rgb)) in ref_decoded.iter().enumerate() {
         let (vw, vh) = resolve_ph3_reference_vae_size(
-            req.upscale,
+            req.picture1_at_canvas(),
             ref_idx,
             *w,
             *h,
@@ -2593,6 +2601,7 @@ mod tests {
             width: 2720,
             height: 1536,
             explicit_dimensions: false,
+            explicit_megapixels: false,
             megapixels: 4.0,
             aspect_ratio: Some("16:9".into()),
             references: Vec::new(),
