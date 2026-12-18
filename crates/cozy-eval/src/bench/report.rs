@@ -186,7 +186,8 @@ pub fn score_record_if_needed(
     }
 
     let is_video = rec.media_kind.eq_ignore_ascii_case("video");
-    if is_video && scorers.vlm_judge.is_none() && scorers.face_id.is_none() {
+    let is_human_case = case.is_some_and(|c| c.is_human);
+    if is_video && scorers.vlm_judge.is_none() && !(is_human_case && scorers.face_id.is_some()) {
         return Ok(None);
     }
 

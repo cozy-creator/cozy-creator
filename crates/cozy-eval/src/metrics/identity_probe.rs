@@ -470,7 +470,14 @@ pub fn score_identity_embedding_bundle(
     let held_out_anchor = if bundle.held_out.is_empty() {
         None
     } else {
-        Some(build_identity_anchor("held_out", &bundle.held_out)?)
+        let anchor = build_identity_anchor("held_out", &bundle.held_out)?;
+        if anchor.embedding_dim != primary_anchor.embedding_dim {
+            return Err(EvalError::Config(format!(
+                "`held_out` embedding dim {} does not match `{primary_name}` reference dim {}",
+                anchor.embedding_dim, primary_anchor.embedding_dim
+            )));
+        }
+        Some(anchor)
     };
 
     let adaface_anchor = if bundle.adaface_references.is_empty() {
@@ -484,10 +491,16 @@ pub fn score_identity_embedding_bundle(
     let adaface_held_out_anchor = if bundle.adaface_held_out.is_empty() {
         None
     } else {
-        Some(build_identity_anchor(
-            "adaface_held_out",
-            &bundle.adaface_held_out,
-        )?)
+        let anchor = build_identity_anchor("adaface_held_out", &bundle.adaface_held_out)?;
+        if let Some(ref ada_ref) = adaface_anchor
+            && anchor.embedding_dim != ada_ref.embedding_dim
+        {
+            return Err(EvalError::Config(format!(
+                "`adaface_held_out` embedding dim {} does not match `adaface` reference dim {}",
+                anchor.embedding_dim, ada_ref.embedding_dim
+            )));
+        }
+        Some(anchor)
     };
 
     let mut backbones = vec![primary_name.to_owned()];
@@ -498,7 +511,27 @@ pub fn score_identity_embedding_bundle(
     let mut samples = Vec::with_capacity(bundle.outputs.len());
     for item in &bundle.outputs {
         let primary_emb = item.embedding.as_deref().and_then(l2_normalize);
+        if let Some(ref e) = primary_emb
+            && e.len() != primary_anchor.embedding_dim
+        {
+            return Err(EvalError::Config(format!(
+                "output `{}` `{primary_name}` embedding dim {} does not match reference dim {}",
+                item.id,
+                e.len(),
+                primary_anchor.embedding_dim
+            )));
+        }
         let ada_emb = item.adaface_embedding.as_deref().and_then(l2_normalize);
+        if let (Some(ada_ref), Some(e)) = (&adaface_anchor, &ada_emb)
+            && e.len() != ada_ref.embedding_dim
+        {
+            return Err(EvalError::Config(format!(
+                "output `{}` `adaface` embedding dim {} does not match reference dim {}",
+                item.id,
+                e.len(),
+                ada_ref.embedding_dim
+            )));
+        }
         let detected_faces = item
             .detected_faces
             .unwrap_or_else(|| usize::from(primary_emb.is_some() || ada_emb.is_some()));
@@ -537,16 +570,14 @@ pub fn score_identity_embedding_bundle(
             _ => None,
         };
 
-        let ssim_hit = item
-            .copy_paste_ssim
-            .is_some_and(|s| s >= edit_cfg.copy_paste_ssim_threshold);
-        let de_hit = item
-            .copy_paste_delta_e
-            .is_some_and(|d| d < edit_cfg.copy_paste_delta_e_threshold);
+        let finite_cp_ssim = item.copy_paste_ssim.filter(|s| s.is_finite());
+        let finite_cp_de = item.copy_paste_delta_e.filter(|d| d.is_finite());
+        let ssim_hit = finite_cp_ssim.is_some_and(|s| s >= edit_cfg.copy_paste_ssim_threshold);
+        let de_hit = finite_cp_de.is_some_and(|d| d < edit_cfg.copy_paste_delta_e_threshold);
         let is_copy_paste = ssim_hit || de_hit;
         let copy_paste_reason = if is_copy_paste {
             let mut parts = Vec::new();
-            if let Some(s) = item.copy_paste_ssim
+            if let Some(s) = finite_cp_ssim
                 && s >= edit_cfg.copy_paste_ssim_threshold
             {
                 parts.push(format!(
@@ -554,7 +585,7 @@ pub fn score_identity_embedding_bundle(
                     edit_cfg.copy_paste_ssim_threshold
                 ));
             }
-            if let Some(d) = item.copy_paste_delta_e
+            if let Some(d) = finite_cp_de
                 && d < edit_cfg.copy_paste_delta_e_threshold
             {
                 parts.push(format!(
@@ -568,7 +599,7 @@ pub fn score_identity_embedding_bundle(
         };
 
         let effective = if is_copy_paste {
-            Some(0.0)
+            fused_anchor_sim.map(|_| 0.0)
         } else {
             fused_anchor_sim
         };
@@ -585,15 +616,18 @@ pub fn score_identity_embedding_bundle(
             held_out_similarity: held_out_sim,
             adaface_held_out_similarity: ada_held_out_sim,
             copy_paste_gap,
-            copy_paste_ssim: item.copy_paste_ssim.map(round4),
-            copy_paste_delta_e: item.copy_paste_delta_e.map(round3),
+            copy_paste_ssim: finite_cp_ssim.map(round4),
+            copy_paste_delta_e: finite_cp_de.map(round3),
             is_copy_paste,
             copy_paste_reason,
             effective_anchor_similarity: effective,
         });
     }
 
-    let video_motion = bundle.motion_amplitude.map(|amp| {
+    let video_motion = bundle
+        .motion_amplitude
+        .filter(|amp| amp.is_finite())
+        .map(|amp| {
         let clamped = amp.clamp(0.0, 1.0);
         VideoMotionMetrics {
             sampled_frames: bundle.outputs.len(),
@@ -819,7 +853,7 @@ fn score_identity_frames_internal<D: FaceDetector, E: FaceEmbedder>(
 
         let cp = probe_copy_paste_against_refs(references, out_img, edit_cfg)?;
         let effective = if cp.is_copy_paste {
-            Some(0.0)
+            fused_anchor_sim.map(|_| 0.0)
         } else {
             fused_anchor_sim
         };

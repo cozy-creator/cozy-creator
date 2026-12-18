@@ -602,6 +602,11 @@ pub fn warp_output_to_source_grid(
     alignment: &AlignmentEstimate,
 ) -> Result<RgbImage> {
     output.validate()?;
+    if target_w == 0 || target_h == 0 {
+        return Err(EvalError::Metric(
+            "warp_output_to_source_grid requires non-zero target dimensions".into(),
+        ));
+    }
     let matched = resize_rgb_if_needed(output, target_w, target_h)?;
     if !alignment.applied {
         return Ok(matched);
@@ -665,7 +670,7 @@ pub fn probe_copy_paste_against_refs(
             matched_ref_index: None,
             reason: None,
             max_ref_ssim: 0.0,
-            min_ref_mean_delta_e: f64::INFINITY,
+            min_ref_mean_delta_e: 0.0,
         });
     }
 
@@ -1174,7 +1179,7 @@ fn compute_sharpness_report(
         1.0
     };
 
-    let outside_mask_sharpness_ratio = if let Some(m) = mask {
+    let (outside_mask_sharpness_ratio, outside_mask_blur_detected) = if let Some(m) = mask {
         let w = source.width;
         let h = source.height;
         let out_aligned = warp_output_to_source_grid(&out_matched, w, h, alignment)?;
@@ -1208,17 +1213,22 @@ fn compute_sharpness_report(
         let out_luma = to_luma_plane(&out_aligned);
         let src_bg_var = masked_laplacian_var(&src_luma, &mask_outside, w, h);
         let out_bg_var = masked_laplacian_var(&out_luma, &mask_outside, w, h);
-        src_bg_var
-            .zip(out_bg_var)
-            .filter(|(sv, _)| *sv > 1e-9)
-            .map(|(sv, ov)| round4(ov / sv))
+        match (src_bg_var, out_bg_var) {
+            (Some(sv), Some(ov)) if sv > 1e-9 => {
+                let ratio = ov / sv;
+                let bg_blur =
+                    sv >= MIN_SOURCE_LAPLACIAN_VAR_FOR_BLUR_CHECK && ratio < blur_ratio_threshold;
+                (Some(round4(ratio)), bg_blur)
+            }
+            _ => (None, false),
+        }
     } else {
-        None
+        (None, false)
     };
 
-    let effective_ratio = outside_mask_sharpness_ratio.unwrap_or(sharpness_ratio);
-    let blur_detected = src_stats.laplacian_var >= MIN_SOURCE_LAPLACIAN_VAR_FOR_BLUR_CHECK
-        && (sharpness_ratio < blur_ratio_threshold || effective_ratio < blur_ratio_threshold);
+    let global_blur = src_stats.laplacian_var >= MIN_SOURCE_LAPLACIAN_VAR_FOR_BLUR_CHECK
+        && sharpness_ratio < blur_ratio_threshold;
+    let blur_detected = global_blur || outside_mask_blur_detected;
 
     Ok(SharpnessReport {
         source_laplacian_var: src_stats.laplacian_var,
@@ -1276,13 +1286,13 @@ fn valid_overlap_rect(w: usize, h: usize, alignment: &AlignmentEstimate) -> Crop
     let cx = ((w as f64) - 1.0) * 0.5;
     let cy = ((h as f64) - 1.0) * 0.5;
     let s = alignment.scale.max(0.1);
-    let x_lo_f = (((0.0 - alignment.dx_px) / s) + cx).ceil();
-    let x_hi_f = ((((w - 1) as f64 - alignment.dx_px) / s) + cx).floor();
-    let y_lo_f = (((0.0 - alignment.dy_px) / s) + cy).ceil();
-    let y_hi_f = ((((h - 1) as f64 - alignment.dy_px) / s) + cy).floor();
-
     let max_x = (w - 1) as f64;
     let max_y = (h - 1) as f64;
+    // Invert `sx = cx + (x - cx) * s + dx_px` for `0 <= sx <= w - 1` (and likewise for `sy`).
+    let x_lo_f = (((0.0 - cx - alignment.dx_px) / s) + cx).ceil();
+    let x_hi_f = (((max_x - cx - alignment.dx_px) / s) + cx).floor();
+    let y_lo_f = (((0.0 - cy - alignment.dy_px) / s) + cy).ceil();
+    let y_hi_f = (((max_y - cy - alignment.dy_px) / s) + cy).floor();
     if x_hi_f >= x_lo_f && y_hi_f >= y_lo_f && x_hi_f >= 0.0 && y_hi_f >= 0.0 && x_lo_f <= max_x && y_lo_f <= max_y {
         let x_lo = x_lo_f.clamp(0.0, max_x) as usize;
         let x_hi = x_hi_f.clamp(0.0, max_x) as usize;
@@ -1389,6 +1399,9 @@ fn eval_zncc_transform(
     dy: f64,
     stride: usize,
 ) -> f64 {
+    if w == 0 || h == 0 {
+        return -1.0;
+    }
     let cx = ((w as f64) - 1.0) * 0.5;
     let cy = ((h as f64) - 1.0) * 0.5;
     let max_x = (w - 1) as f64;
