@@ -3768,6 +3768,7 @@ mod tests {
                 ])),
                 inputs: None,
                 reads: vec![],
+                ..Default::default()
             },
             Standing {
                 state: AssetState::Current(1),

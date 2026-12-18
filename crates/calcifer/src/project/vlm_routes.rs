@@ -1199,7 +1199,7 @@ mod tests {
         assert_eq!(images[0].0, hero_sha);
         assert_eq!(images[1].0, coast_sha);
 
-        // Plain reference to character prefers `.cleaned` cutout when available.
+        // A plain reference sends the user's own file, never a cached cutout (xs-261).
         let (_mentions_ref, images_ref) = collect_rewrite_context(
             &folder,
             &doc,
@@ -1208,7 +1208,7 @@ mod tests {
             "<hero> runs along <coast>",
             true,
         );
-        assert_eq!(images_ref[0].0, hero_clean_sha);
+        assert_eq!(images_ref[0].0, hero_sha);
         assert_eq!(images_ref[1].0, coast_sha);
 
         // Distinct spans on the same asset are kept as separate entries in referenced project assets.
@@ -1236,11 +1236,10 @@ mod tests {
         );
         assert_eq!(images_promoted.len(), 2);
         assert_eq!(images_promoted[0].0, coast_sha);
-        assert_eq!(images_promoted[1].0, hero_clean_sha);
+        assert_eq!(images_promoted[1].0, hero_sha);
 
         // Same asset mentioned as BOTH `<hero>` (reference) and `<edit:hero>` (edit) collapses into
-        // ONE `edit` mention AND replaces the earlier `.cleaned` cutout with the un-cleaned original
-        // image promoted to index 0 (matching `binder.rs` and `cozy-runtime`).
+        // ONE `edit` mention, its image promoted to index 0 (matching `binder.rs` and `cozy-runtime`).
         let (same_asset_mentions, same_asset_images) = collect_rewrite_context(
             &folder,
             &doc,
@@ -1258,8 +1257,7 @@ mod tests {
         assert_eq!(same_asset_images[0].0, hero_sha);
         assert_eq!(same_asset_images[1].0, coast_sha);
 
-        // Same asset without a `.cleaned` file (`<coast>` then `<edit:coast>`) also deduplicates
-        // and promotes `<edit:coast>` to index 0 instead of leaving it behind `<hero>`.
+        // `<coast>` then `<edit:coast>` also deduplicates and promotes `<edit:coast>` to index 0 instead of leaving it behind `<hero>`.
         let (same_uncleaned_mentions, same_uncleaned_images) = collect_rewrite_context(
             &folder,
             &doc,
@@ -1273,7 +1271,7 @@ mod tests {
         assert_eq!(same_uncleaned_mentions[1].role, "edit");
         assert_eq!(same_uncleaned_images.len(), 2);
         assert_eq!(same_uncleaned_images[0].0, coast_sha);
-        assert_eq!(same_uncleaned_images[1].0, hero_clean_sha);
+        assert_eq!(same_uncleaned_images[1].0, hero_sha);
     }
 
     #[test]

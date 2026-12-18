@@ -647,7 +647,8 @@ mod tests {
                             json!({
                                 "sdxl/image@studio/cel-shade-xl": {
                                     "prompt": "masterpiece, <hero>, red fox in snow",
-                                    "negative_prompt": "blurry, rain"
+                                    "negative_prompt": "blurry, rain",
+                                    "active": true
                                 }
                             }),
                         ),
@@ -682,7 +683,7 @@ mod tests {
             hub: hub.into(),
         };
 
-        // Explicit checkpoint override + active enhanced entry + cached ModelExpert.
+        // Explicit checkpoint override + shown enhanced entry + cached ModelExpert.
         let sdxl_schema = ::api::builtins::tool_of("sdxl/image").unwrap();
         let saved = context(
             &project,
@@ -690,7 +691,7 @@ mod tests {
             Some(&sdxl_schema),
             Asked {
                 field: "instructions".into(),
-                source: Source::Active,
+                source: Source::Enhanced,
             },
             "rev",
         )
@@ -707,7 +708,8 @@ mod tests {
             saved["enhanced"],
             json!({"prompt": "masterpiece, <hero>, red fox in snow", "negative_prompt": "blurry, rain"})
         );
-        assert_eq!(saved["effective"], saved["enhanced"]);
+        // Shown, but written from nothing known (no basis): a render sends the Original.
+        assert_eq!(saved["effective"], saved["original"]);
         assert_eq!(saved["profile"], "dialect-illustrious");
         assert_eq!(saved["lineage"], "sdxl:illustrious");
         assert_eq!(saved["guide"]["lineage"], "sdxl:illustrious");
@@ -849,7 +851,7 @@ mod tests {
             json!({"prompt": null, "negative_prompt": null})
         );
         assert_eq!(saved["effective"], saved["original"]);
-        assert_eq!(saved["preserve"], json!([]));
+        assert_eq!(saved["preserve"], json!(["image 1"]));
         assert_eq!(saved["request"]["mentions"][0]["key"], "hero");
         assert_eq!(
             saved["request"]["mentions"][0]["description"],
