@@ -1031,7 +1031,7 @@ pub(super) fn original_prompt_of(inputs: &Map<String, Value>) -> Option<String> 
 }
 
 /// Extracts non-prompt user-set node parameters (`aspect_ratio`, `megapixels`, `duration`,
-/// `face_identity`, `seed`, etc.) so the Auto router preserves user intent.
+/// `seed`, etc.) so the Auto router preserves user intent.
 pub(super) fn user_params_of(inputs: &Map<String, Value>) -> Map<String, Value> {
     inputs
         .iter()

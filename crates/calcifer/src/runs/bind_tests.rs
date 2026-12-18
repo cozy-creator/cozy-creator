@@ -59,7 +59,7 @@ fn xs159_shape_union_keeps_json_primitives_and_text_precedence() {
 }
 
 #[tokio::test]
-async fn cozy_run_passes_through_and_validates_edit_frame_and_face_identity() {
+async fn cozy_run_passes_through_and_validates_edit_frame_and_refuses_retired_face_identity() {
     let callable: Callable = serde_json::from_value(json!({
         "name": "image",
         "accelerator": false,
@@ -83,7 +83,7 @@ async fn cozy_run_passes_through_and_validates_edit_frame_and_face_identity() {
         artifacts: ArtifactResolver::None,
     };
 
-    // Valid edit_frame + face_identity pass through without being stripped or warned as ignored.
+    // Valid edit_frame passes through without being stripped or warned as ignored.
     let ok = bind(
         "_/qwen-image-2/image",
         None,
@@ -93,16 +93,14 @@ async fn cozy_run_passes_through_and_validates_edit_frame_and_face_identity() {
         &mk_terms(vec![
             "prompt=extend sky".into(),
             r#"edit_frame:={"x":-0.5,"y":0,"w":2,"h":1}"#.into(),
-            "face_identity=Refine".into(),
         ]),
     )
     .await
     .unwrap();
     assert!(ok.ignored.is_empty(), "universal fields must not be ignored: {:?}", ok.ignored);
     assert_eq!(ok.payload["edit_frame"], json!({"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}));
-    assert_eq!(ok.payload["face_identity"], json!("refine"));
 
-    // Non-overlapping edit_frame and invalid face_identity fail loudly instead of silently dropping.
+    // Non-overlapping edit_frame fails loudly instead of silently dropping.
     let bad_frame = bind(
         "_/qwen-image-2/image",
         None,
@@ -118,7 +116,8 @@ async fn cozy_run_passes_through_and_validates_edit_frame_and_face_identity() {
     .unwrap_err();
     assert_eq!(bad_frame.code, "request_payload_invalid");
 
-    let bad_face = bind(
+    // Retired universal `face_identity` option fails loudly with `option_retired`.
+    let retired_face = bind(
         "_/qwen-image-2/image",
         None,
         "",
@@ -126,12 +125,12 @@ async fn cozy_run_passes_through_and_validates_edit_frame_and_face_identity() {
         &interface.callables[0],
         &mk_terms(vec![
             "prompt=portrait".into(),
-            "face_identity=turbo".into(),
+            "face_identity=refine".into(),
         ]),
     )
     .await
     .unwrap_err();
-    assert_eq!(bad_face.code, "request_payload_invalid");
+    assert_eq!(retired_face.code, "option_retired");
 }
 
 #[tokio::test]

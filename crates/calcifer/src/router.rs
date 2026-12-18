@@ -65,7 +65,7 @@ pub(crate) struct RouteInput {
     /// Resolved mentions referenced by `original_prompt` (roles, media kinds, descriptions).
     pub(crate) mentions: Vec<RewriteMention>,
     /// Parameters explicitly set by the user on the node (e.g. `aspect_ratio`, `megapixels`,
-    /// `duration`, `face_identity`, `seed`) that MUST NOT be silently overridden.
+    /// `duration`, `seed`) that MUST NOT be silently overridden.
     pub(crate) user_params: Map<String, Value>,
     /// Optional reference image thumbnails attached as VLM vision context.
     pub(crate) images: Vec<VlmImage>,
@@ -962,9 +962,6 @@ fn is_whitelisted_param(key: &str, tool: &CatalogTool) -> bool {
     ) {
         return false;
     }
-    if key == "face_identity" {
-        return true;
-    }
     tool.fields.iter().any(|f| {
         f.field == key
             && !matches!(
@@ -975,17 +972,12 @@ fn is_whitelisted_param(key: &str, tool: &CatalogTool) -> bool {
 }
 
 fn sanitize_param_value(
-    key: &str,
     val: &Value,
     catalog_field: Option<&CatalogToolField>,
     full_field: Option<&ToolField>,
 ) -> Option<Value> {
     if val.is_null() {
         return None;
-    }
-    if key == "face_identity" {
-        let s = val.as_str()?.trim().to_ascii_lowercase();
-        return matches!(s.as_str(), "off" | "refine" | "lock").then(|| Value::String(s));
     }
     let ty = full_field
         .map(|f| f.ty)
@@ -1077,9 +1069,9 @@ fn contains_trigger_ci(prompt: &str, trigger: &str) -> bool {
 /// 3. `loras` keeps only available `CatalogLora`s (`role == "lora"`) with matching `family`,
 ///    clamps strength to `-2.0..=2.0` (defaulting to Hub `strength` or `1.0`), and auto-appends
 ///    any missing required `triggers` into `prompt`.
-/// 4. `params` whitelists strictly to declared fields on the chosen tool (+ universal
-///    `face_identity`) while preserving explicit user-set node params (never silently overriding
-///    user `aspect_ratio` / `megapixels` / `face_identity` / `duration` / `seed`).
+/// 4. `params` whitelists strictly to declared fields on the chosen tool while preserving
+///    explicit user-set node params (never silently overriding user `aspect_ratio` /
+///    `megapixels` / `duration` / `seed`).
 /// 5. `negative_prompt` is stripped unless the chosen tool declares `negative_prompt`.
 /// 6. Clean the model prompt independently from the project attachments.
 pub(crate) fn validate_and_finalize_plan(
@@ -1272,8 +1264,8 @@ pub(crate) fn validate_and_finalize_plan(
         None
     };
 
-    // 6. Whitelist `params` to declared fields on `chosen` (+ universal `face_identity`) while
-    //    strictly honoring user-set node params.
+    // 6. Whitelist `params` to declared fields on `chosen` while strictly honoring user-set
+    //    node params.
     let full_tool = full_tools
         .iter()
         .find(|t| canonical_tool_id(&t.id) == canonical_tool_id(&chosen.id));
@@ -1307,7 +1299,6 @@ pub(crate) fn validate_and_finalize_plan(
         };
         if is_whitelisted_param(target_key, chosen)
             && let Some(clean) = sanitize_param_value(
-                target_key,
                 v,
                 catalog_fields_by_name.get(target_key).copied(),
                 full_fields_by_name.get(target_key).copied(),
@@ -1333,7 +1324,6 @@ pub(crate) fn validate_and_finalize_plan(
         }
         if is_whitelisted_param(target_key, chosen)
             && let Some(clean) = sanitize_param_value(
-                target_key,
                 v,
                 catalog_fields_by_name.get(target_key).copied(),
                 full_fields_by_name.get(target_key).copied(),
@@ -2017,7 +2007,6 @@ mod tests {
             user_params: Map::from_iter([
                 ("aspect_ratio".into(), json!("16:9")),
                 ("megapixels".into(), json!(2)),
-                ("face_identity".into(), json!("refine")),
             ]),
             images: vec![],
         };
@@ -2048,10 +2037,9 @@ mod tests {
             plan.negative_prompt.as_deref(),
             Some("worst quality, low quality, blurry")
         );
-        // User-set aspect_ratio, megapixels, face_identity preserved; router's `reference_strength` kept; `bogus_param` dropped.
+        // User-set aspect_ratio and megapixels preserved; router's `reference_strength` kept; `bogus_param` dropped.
         assert_eq!(plan.params.get("aspect_ratio"), Some(&json!("16:9")));
         assert_eq!(plan.params.get("megapixels"), Some(&json!(2)));
-        assert_eq!(plan.params.get("face_identity"), Some(&json!("refine")));
         assert_eq!(plan.params.get("reference_strength"), Some(&json!(0.65)));
         assert!(!plan.params.contains_key("bogus_param"));
         assert!(plan.models_override.is_some());
@@ -2239,15 +2227,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            sanitize_param_value("aspect_ratio", &json!("NaN:1"), Some(&shape_field), None),
+            sanitize_param_value(&json!("NaN:1"), Some(&shape_field), None),
             None
         );
         assert_eq!(
-            sanitize_param_value("aspect_ratio", &json!("inf:2"), Some(&shape_field), None),
+            sanitize_param_value(&json!("inf:2"), Some(&shape_field), None),
             None
         );
         assert_eq!(
-            sanitize_param_value("aspect_ratio", &json!("16:9"), Some(&shape_field), None),
+            sanitize_param_value(&json!("16:9"), Some(&shape_field), None),
             Some(json!("16:9"))
         );
 

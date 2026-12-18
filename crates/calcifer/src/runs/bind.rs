@@ -1765,9 +1765,8 @@ fn validate(
     for name in document.keys() {
         if let Some(reason) = crate::project::binder::retired_option_reason(package, name) {
             return Err(
-                Error::new(Kind::Usage, "option_retired", format!("{target}: {reason}")).remedy(
-                    "Remove this option and use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.",
-                ),
+                Error::new(Kind::Usage, "option_retired", format!("{target}: {reason}"))
+                    .remedy(api::calcifer::tool::retired_option_remedy(name)),
             );
         }
     }
@@ -1787,16 +1786,6 @@ fn validate(
             }
             match crate::project::binder::validate_edit_frame_value(target, value) {
                 Ok(normalized) => *value = normalized,
-                Err(err) => problems.push(err.message.clone()),
-            }
-            return true;
-        }
-        if name == crate::project::binder::FACE_IDENTITY_FIELD {
-            if value.is_null() {
-                return true;
-            }
-            match crate::project::binder::validate_face_identity_value(target, value) {
-                Ok(normalized) => *value = Value::String(normalized.to_owned()),
                 Err(err) => problems.push(err.message.clone()),
             }
             return true;

@@ -584,15 +584,6 @@ pub fn auto_tool(kind: &str) -> Tool {
                 unit: Some("MP".to_owned()),
                 ..ToolField::default()
             });
-            fields.push(ToolField {
-                field: "face_identity".to_owned(),
-                ty: FieldType::Choice,
-                label: "Face identity".to_owned(),
-                auto: true,
-                advanced: true,
-                options: Some(vec![Value::from("off"), Value::from("refine"), Value::from("lock")]),
-                ..ToolField::default()
-            });
         }
         "video" => {
             fields.push(ToolField {
@@ -611,15 +602,6 @@ pub fn auto_tool(kind: &str) -> Tool {
                 max: Some(20.0),
                 step: Some(1.0),
                 unit: Some("s".to_owned()),
-                ..ToolField::default()
-            });
-            fields.push(ToolField {
-                field: "face_identity".to_owned(),
-                ty: FieldType::Choice,
-                label: "Face identity".to_owned(),
-                auto: true,
-                advanced: true,
-                options: Some(vec![Value::from("off"), Value::from("refine"), Value::from("lock")]),
                 ..ToolField::default()
             });
         }
@@ -732,9 +714,18 @@ pub fn supports_instruction_edit(package_or_tool: &str) -> bool {
     !canonical_package_name(package_or_tool).eq_ignore_ascii_case("sdxl")
 }
 
-/// Retired per-model pixel-preservation toggle keys that are no longer exposed or accepted
-/// (smart pixel preservation is driven automatically by `<edit:name>` in the prompt).
+/// Retired request options that are no longer exposed or accepted (pixel-preservation toggles
+/// replaced by `<edit:name>` in the prompt, and the universal `face_identity` option replaced by
+/// explicit `_/face-identity` calls in client workflow scripts).
 pub fn retired_option_reason(package_or_tool: &str, field: &str) -> Option<String> {
+    if field == "face_identity" {
+        return Some(
+            "The universal `face_identity` option has been removed. \
+             Call `_/face-identity` (`extract_faces`, `refine_faces`, or `swap_face`) \
+             explicitly in a client workflow script instead."
+                .to_owned(),
+        );
+    }
     let pkg = canonical_package_name(package_or_tool);
     if matches!(
         pkg.to_ascii_lowercase().as_str(),
@@ -760,6 +751,15 @@ pub fn retired_option_reason(package_or_tool: &str, field: &str) -> Option<Strin
         ));
     }
     None
+}
+
+/// Actionable remedy paired with [`retired_option_reason`] for a retired request field.
+pub fn retired_option_remedy(field: &str) -> &'static str {
+    if field == "face_identity" {
+        "Remove `face_identity` and call `_/face-identity` (`extract_faces`, `refine_faces`, or `swap_face`) explicitly in a client workflow script."
+    } else {
+        "Remove this option and use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference."
+    }
 }
 
 /// Every tool of a package's interface: each public function that declares `@app.tool`. `summary` is what the package does in a line, its
@@ -1258,7 +1258,7 @@ mod tests {
         assert_eq!(mp.max, Some(4.0));
         assert_eq!(mp.step, Some(0.25));
         assert_eq!(mp.unit.as_deref(), Some("MP"));
-        assert!(img.fields.iter().any(|f| f.field == "face_identity"));
+        assert!(!img.fields.iter().any(|f| f.field == "face_identity"));
 
         let vid = auto_tool("video");
         assert_eq!(vid.id, AUTO);

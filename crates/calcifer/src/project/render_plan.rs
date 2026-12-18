@@ -536,7 +536,6 @@ fn compact(fields: &Map<String, Value>) -> Map<String, Value> {
         "resolution",
         "aspect_ratio",
         "megapixels",
-        "face_identity",
         "frames",
         "num_frames",
         "fps",
@@ -1065,7 +1064,6 @@ mod tests {
                         ("instructions".into(), json!("<style> portrait of <hero.1>")),
                         ("aspect_ratio".into(), json!("16:9")),
                         ("megapixels".into(), json!(2.0)),
-                        ("face_identity".into(), json!("lock")),
                         ("seed".into(), json!(42)),
                         (
                             "enhanced".into(),
@@ -1139,7 +1137,6 @@ mod tests {
         assert_eq!(compact_auto.seed_policy.as_deref(), Some("fixed"));
         assert_eq!(compact_auto.settings["aspect_ratio"], json!("16:9"));
         assert_eq!(compact_auto.settings["megapixels"], json!(2.0));
-        assert_eq!(compact_auto.settings["face_identity"], json!("lock"));
         assert_eq!(compact_auto.settings["seed"], json!(42));
         assert!(
             compact_auto
@@ -1183,7 +1180,6 @@ mod tests {
         );
         assert_eq!(req["aspect_ratio"], json!("16:9"));
         assert_eq!(req["megapixels"], json!(2.0));
-        assert_eq!(req["face_identity"], json!("lock"));
 
         // Explicit-tool node with Enhanced override continues to plan cleanly alongside cozy/auto.
         let explicit = plan_target(
