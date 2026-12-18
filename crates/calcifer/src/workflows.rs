@@ -156,24 +156,39 @@ async fn resolve_workflow_machine(
     if let Some(name) = remembered {
         return resolve_target_machine(api, Some(&name)).await;
     }
-    // Wake `local` lazily so cold local workflows resolve without requiring `?on=local`.
-    let _ = api.machines.local_up().await;
-    // Scan live linked machines to locate a workflow started before a Calcifer restart.
+    // Scan already-live linked machines first so remote workflows (e.g. on a rental) resolve
+    // immediately without waiting for `local` to boot after a Calcifer restart.
     let rows = api
         .machines
         .store()
         .live_machines()
         .map_err(|e| Error::internal("store_unreadable", e.to_string()))?;
+    let mut checked_local = false;
     for row in rows {
-        if let Ok(Some(link)) = api.calcifer.link(&row.name)
-            && link.get_workflow(id).await.is_ok()
-        {
-            api.workflow_machines
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(id.to_owned(), row.name.clone());
-            return Ok((row.name, link));
+        if let Ok(Some(link)) = api.calcifer.link(&row.name) {
+            if row.name == "local" {
+                checked_local = true;
+            }
+            if link.get_workflow(id).await.is_ok() {
+                api.workflow_machines
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id.to_owned(), row.name.clone());
+                return Ok((row.name, link));
+            }
         }
+    }
+    // Wake `local` lazily only if no already-live machine held the workflow.
+    if !checked_local
+        && api.machines.local_up().await.is_ok()
+        && let Ok(Some(link)) = api.calcifer.link("local")
+        && link.get_workflow(id).await.is_ok()
+    {
+        api.workflow_machines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_owned(), "local".to_owned());
+        return Ok(("local".to_owned(), link));
     }
     Err(Error::not_found(
         "workflow_not_found",

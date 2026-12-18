@@ -38,7 +38,7 @@ pub(super) async fn patch(
         return Err(Refusal(Error::new(Kind::Validation, "project_view", "The canvas position must be a real number, and the zoom must be above 0.")));
     }
     let store = api.projects.store(&api, &id).await.map_err(Refusal)?;
-    Ok(Json(store.write(|transaction| {
+    Ok(Json(store.write_ephemeral(|transaction| {
         let mut view = stored(transaction)?;
         if let Some(viewport) = patch.viewport { view.viewport = Some(viewport); }
         if let Some(selection) = patch.selection { view.selection = selection; }

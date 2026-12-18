@@ -138,6 +138,17 @@ COZY_SECUREFS_ARCHIVE=$(python3 scripts/prepare-securefs.py \
     --target "$host_target" --out-dir "$CARGO_TARGET_DIR/vault-helper")
 export COZY_SECUREFS_REQUIRED=1
 
+# Run background RC builds at lowest CPU/I/O priority so they never starve interactive Calcifer,
+# encrypted FUSE vault SQLite writes, or Vite responsiveness (gracefully falling back when ionice
+# is absent or unavailable).
+low_prio() {
+    if command -v ionice >/dev/null 2>&1 && ionice -c 3 true 2>/dev/null; then
+        ionice -c 3 nice -n 19 "$@"
+    else
+        nice -n 19 "$@"
+    fi
+}
+
 # Hash names and contents so deletion, rename and checkout also rebuild the page.
 page_stamp="$CARGO_TARGET_DIR/page-built"
 page_inputs=$(git ls-files -z --cached --others --exclude-standard -- web | sort -zu | \
@@ -145,13 +156,13 @@ page_inputs=$(git ls-files -z --cached --others --exclude-standard -- web | sort
         if [[ -f $file ]]; then sha256sum -- "$file"; fi
     done | sha256sum | cut -d ' ' -f 1)
 if [[ ! -f web/app/dist/index.html || ! -f $page_stamp ]] || { [[ $page_inputs != "$(cat "$page_stamp")" ]] && ! vite; }; then
-    web/build.sh
+    low_prio web/build.sh
     printf '%s\n' "$page_inputs" > "$page_stamp"
 fi
 
-cargo build --locked --jobs "${COZY_DEV_JOBS:-4}" --package cozy
+low_prio cargo build --locked --jobs "${COZY_DEV_JOBS:-4}" --package cozy
 binary="$CARGO_TARGET_DIR/cozy"
-strip --strip-all -o "$binary" "$CARGO_TARGET_DIR/debug/cozy"
+low_prio strip --strip-all -o "$binary" "$CARGO_TARGET_DIR/debug/cozy"
 installed="$HOME/.local/bin/cozy"
 if [[ -f "$HOME/.cozy/installed" ]]; then
     recorded=$(tr -d '\r\n' < "$HOME/.cozy/installed")

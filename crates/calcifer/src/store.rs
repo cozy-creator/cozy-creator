@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -605,7 +605,7 @@ static WAL: platform::durable::wal::Wal = platform::durable::wal::Wal::new("stat
 
 /// Runs a blocking operation via `block_in_place` when on a multi-thread Tokio runtime,
 /// or directly when on a current-thread runtime or outside Tokio.
-fn blocking<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn blocking<T>(f: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(f)
@@ -737,41 +737,83 @@ fn checkpoint_beside(writer: &mut Connection, path: &Path) -> rusqlite::Result<(
     }))
 }
 
-struct Durable {
-    /// None: SQLite syncs each commit itself (not in WAL mode).
-    wal: Option<PathBuf>,
+pub(crate) struct Durable {
+    /// Whether WAL group-commit flushing is active; false means SQLite syncs each commit itself.
+    wal_enabled: AtomicBool,
+    /// Write-ahead log path (`<db>-wal`).
+    wal: PathBuf,
     /// Main database path, synced if the WAL was already checkpointed away.
     db: PathBuf,
     committed: AtomicU64,
     /// `(flushed_commit, wal_dir_synced)`: held while flushing, so one flush runs at a time.
     flushed: Mutex<(u64, bool)>,
+    #[cfg(test)]
+    syncs: AtomicU64,
 }
 
 impl Durable {
-    fn sqlite() -> Self {
-        Self { wal: None, db: PathBuf::new(), committed: AtomicU64::new(0), flushed: Mutex::new((0, false)) }
+    #[cfg(test)]
+    pub(crate) fn sqlite() -> Self {
+        Self {
+            wal_enabled: AtomicBool::new(false),
+            wal: PathBuf::new(),
+            db: PathBuf::new(),
+            committed: AtomicU64::new(0),
+            flushed: Mutex::new((0, false)),
+            #[cfg(test)]
+            syncs: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn for_path(db: PathBuf, wal: bool) -> Self {
+        let mut journal = db.as_os_str().to_owned();
+        journal.push("-wal");
+        Self {
+            wal_enabled: AtomicBool::new(wal),
+            wal: journal.into(),
+            db,
+            committed: AtomicU64::new(0),
+            flushed: Mutex::new((0, false)),
+            #[cfg(test)]
+            syncs: AtomicU64::new(0),
+        }
+    }
+
+    /// Updates whether WAL group-commit flushing is enabled and resets parent-directory sync state
+    /// so the next WAL flush syncs the directory after a fresh open or reopen.
+    pub(crate) fn set_wal(&self, enabled: bool) {
+        self.wal_enabled.store(enabled, Ordering::Release);
+        self.reset_dir_sync();
+    }
+
+    /// Marks the parent directory as needing a sync on the next WAL flush (e.g. after closing and
+    /// truncating the WAL).
+    pub(crate) fn reset_dir_sync(&self) {
+        self.flushed.lock().unwrap_or_else(|e| e.into_inner()).1 = false;
     }
 
     /// Numbers a commit just made, under the writer lock.
-    fn committed(&self) -> u64 {
+    pub(crate) fn committed(&self) -> u64 {
         self.committed.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// Returns once `commit` is on disk: covered by a flush already made, or by one made now of
     /// every commit numbered so far.
-    fn wait(&self, commit: u64) -> Result<()> {
-        let Some(wal) = &self.wal else { return Ok(()) };
+    pub(crate) fn wait(&self, commit: u64) -> Result<()> {
+        if !self.wal_enabled.load(Ordering::Acquire) {
+            return Ok(());
+        }
         blocking(|| {
             let mut state = self.flushed.lock().unwrap_or_else(|e| e.into_inner());
             if state.0 >= commit {
                 return Ok(());
             }
             let covers = self.committed.load(Ordering::Acquire);
-            match std::fs::OpenOptions::new().write(true).open(wal) {
+            match std::fs::OpenOptions::new().write(true).open(&self.wal) {
                 Ok(file) => {
                     file.sync_data().map_err(StoreError::Flush)?;
                     if !state.1 {
-                        if let Some(parent) = wal.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        if let Some(parent) = self.wal.parent().filter(|p| !p.as_os_str().is_empty()) {
                             platform::durable::sync_dir(parent).map_err(|e| match e {
                                 platform::Error::Io { source, .. } => StoreError::Flush(source),
                                 other => StoreError::Flush(std::io::Error::other(other.to_string())),
@@ -780,7 +822,7 @@ impl Durable {
                         state.1 = true;
                     }
                 }
-                // No WAL: a checkpoint removed it; sync `state.db` itself and re-sync parent dir on next WAL creation.
+                // No WAL: a checkpoint removed it; sync the database file itself and re-sync parent dir on next WAL creation.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     state.1 = false;
                     let db_file = std::fs::OpenOptions::new().write(true).open(&self.db).map_err(StoreError::Flush)?;
@@ -788,9 +830,21 @@ impl Durable {
                 }
                 Err(e) => return Err(StoreError::Flush(e)),
             }
+            #[cfg(test)]
+            self.syncs.fetch_add(1, Ordering::AcqRel);
             state.0 = covers;
             Ok(())
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_count(&self) -> u64 {
+        self.syncs.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_flushed(&self) -> std::sync::MutexGuard<'_, (u64, bool)> {
+        self.flushed.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -2185,15 +2239,13 @@ impl Store {
         private(path);
         let readers = Readers::open(path)?;
         said("store_readers", rest);
-        let mut journal = path.as_os_str().to_owned();
-        journal.push("-wal");
         if wal { checkpoint_beside(&mut writer, path)?; }
         // What an earlier run owed its WAL (a reader outside Calcifer held a deletion's pages) goes now, before any read here.
         WAL.empty(&writer);
         Ok(Self {
             writer: Mutex::new(writer),
             readers,
-            durable: Durable { wal: wal.then(|| journal.into()), db: path.to_path_buf(), ..Durable::sqlite() },
+            durable: Durable::for_path(path.to_path_buf(), wal),
             path: path.to_path_buf(),
         })
     }
@@ -2298,6 +2350,21 @@ impl Store {
     /// API's among them) move on. The flush runs outside the writer lock: others commit meanwhile.
     pub(crate) fn write<T>(&self, f: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
         self.write_held(None, f)
+    }
+
+    /// One transaction committed to the SQLite WAL without waiting for an `fdatasync` flush
+    /// (`Durable::wait`) or triggering `WAL.retry() -> empty_wal()` on the request path.
+    /// The commit is still ACID and immediately visible to all readers in WAL mode, and will
+    /// be synced by the next durable write or WAL checkpoint. Use ONLY for non-critical,
+    /// reconstructible UI/metadata state.
+    pub(crate) fn write_ephemeral<T>(&self, f: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
+        blocking(|| {
+            let mut conn = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let value = f(&tx)?;
+            tx.commit()?;
+            Ok(value)
+        })
     }
 
     /// `write`, said slow (`crate::took`) when it held the writer `held`'s time or more, its commit included.

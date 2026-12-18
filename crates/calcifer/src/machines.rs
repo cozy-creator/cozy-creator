@@ -461,10 +461,11 @@ impl Machines {
             self.local_row()?;
         }
         let rows = self.store().live_machines().map_err(internal)?;
+        let load = self.calcifer.machine_load().map_err(internal)?;
         let mut machines = Vec::new();
         let listed = |r: &&MachineRow| r.state != MachineState::Ended && (here || r.kind != MachineKind::Local);
         for row in rows.iter().filter(listed) {
-            machines.push(self.picture_for(row, projects)?);
+            machines.push(self.picture_for_with_load(row, projects, &load)?);
         }
         let (hubs, unanswered, signed_out) = self.hubs.listing();
         machines.extend(self.orders()?);
@@ -1648,6 +1649,16 @@ impl Machines {
     /// The machine, its installs and downloads naming those of `projects`' own runs that wait on each: never another project's, nor a
     /// locked one's, which are counted (`operation`).
     pub(crate) fn picture_for(&self, row: &MachineRow, projects: &[String]) -> Result<Machine, Error> {
+        let load = self.calcifer.machine_load().map_err(internal)?;
+        self.picture_for_with_load(row, projects, &load)
+    }
+
+    fn picture_for_with_load(
+        &self,
+        row: &MachineRow,
+        projects: &[String],
+        load: &HashMap<String, (u32, u32)>,
+    ) -> Result<Machine, Error> {
         let store = self.store();
         let ending = self.pending_end(&row.name)?;
         // `row` may have been read before its end settled (a list reads every row, then each one's asks): an end that is no
@@ -1674,7 +1685,6 @@ impl Machines {
             }
         }
         machine.alias = store.alias(&row.name).map_err(internal)?;
-        let load = self.calcifer.machine_load().map_err(internal)?;
         (machine.running, machine.queued) = load.get(&row.name).copied().unwrap_or_default();
         machine.jobs = (store.jobs_on(&row.name, row.kind == MachineKind::Local).map_err(internal)?.iter())
             .filter_map(|job| self.calcifer.record(job).ok())

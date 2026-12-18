@@ -305,3 +305,79 @@ fn peer_addresses_and_tier_persist_cleanly() {
     assert_eq!(wire.tier, Some(PeerTier::VaultPeer));
     assert_eq!(wire.addresses.len(), 3);
 }
+
+#[test]
+fn write_ephemeral_commits_visibly_without_fsync_or_blocking_on_flush_cl1437() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("state.db")).unwrap();
+    let syncs_before = store.durable.sync_count();
+
+    // Hold `durable.flushed` to simulate a stalled disk `fdatasync`.
+    let flush_held = store.durable.lock_flushed();
+
+    store
+        .write_ephemeral(|tx| {
+            tx.execute(
+                "INSERT INTO projects (id, path, code, used_at_ms) VALUES (?1, ?2, ?3, ?4)",
+                params!["proj-ephemeral", "/tmp/proj-ephemeral", "PEPH", 1234i64],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        store.durable.sync_count(),
+        syncs_before,
+        "write_ephemeral must not trigger fdatasync"
+    );
+    let seen: i64 = store
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT used_at_ms FROM projects WHERE id = ?1",
+                ["proj-ephemeral"],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(seen, 1234, "ephemeral WAL commit must be immediately visible to readers");
+
+    // `project_used` uses `write_ephemeral` and must also return without blocking on flush.
+    store.project_used("proj-ephemeral", 5678).unwrap();
+    assert_eq!(store.durable.sync_count(), syncs_before);
+    let updated: i64 = store
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT used_at_ms FROM projects WHERE id = ?1",
+                ["proj-ephemeral"],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(updated, 5678);
+
+    drop(flush_held);
+
+    // Durable `Store::write` must still flush via `Durable::wait`.
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE projects SET code = ?2 WHERE id = ?1",
+                params!["proj-ephemeral", "PDUR"],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        store.durable.sync_count() > syncs_before,
+        "Store::write must preserve full fdatasync durability"
+    );
+    let code: String = store
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT code FROM projects WHERE id = ?1",
+                ["proj-ephemeral"],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(code, "PDUR");
+}

@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -56,10 +56,29 @@ pub(crate) struct Local {
     config: config::Config,
     pub(crate) starting: tokio::sync::Mutex<()>,
     next_generation: AtomicU64,
+    /// True while this Calcifer is executing `InProcessHost::boot_local` (which holds `agent.lock`
+    /// before `self.hosted` is populated), so `external_running()` never misclassifies our own
+    /// in-flight boot as an external `cozy machine serve`.
+    booting: AtomicBool,
     /// Live or shutting-down in-process Engine host. Remains populated until `host.shutdown()`
     /// finishes releasing `agent.lock`, so `external_running()` never misclassifies our own
     /// shutting-down host as an external `cozy machine serve`.
     hosted: Mutex<Option<HostSlot>>,
+}
+
+struct BootingGuard<'a>(&'a AtomicBool);
+
+impl<'a> BootingGuard<'a> {
+    fn enter(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for BootingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Local {
@@ -70,6 +89,7 @@ impl Local {
             config: config.clone(),
             starting: tokio::sync::Mutex::new(()),
             next_generation: AtomicU64::new(1),
+            booting: AtomicBool::new(false),
             hosted: Mutex::default(),
         }
     }
@@ -111,10 +131,12 @@ impl Local {
             .map(|slot| slot.generation)
     }
 
-    /// Whether an external `cozy machine serve` process (not this Calcifer's live or shutting-down
-    /// in-process host) currently holds this computer's machine root.
+    /// Whether an external `cozy machine serve` process (not this Calcifer's booting, live, or
+    /// shutting-down in-process host) currently holds this computer's machine root.
     pub(crate) fn external_running(&self) -> bool {
-        self.hosted.lock().unwrap_or_else(|e| e.into_inner()).is_none() && held(&self.lock())
+        !self.booting.load(Ordering::Acquire)
+            && self.hosted.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+            && held(&self.lock())
     }
 
     /// Whether this computer's machine is currently running (either hosted live in-process inside
@@ -333,6 +355,7 @@ impl Local {
         let actor_public_key = crate::machines::signer(&key)?.verifying_key().actor_bytes();
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let (on_restart, on_idle_stop) = make_hooks(generation);
+        let _booting = BootingGuard::enter(&self.booting);
         let began = Instant::now();
         let host = InProcessHost::boot_local(LocalBootOptions {
             home: self.home.clone(),
@@ -355,6 +378,7 @@ impl Local {
         let endpoint = endpoint_of_host(&host);
         let machine = host.machine();
         *self.hosted.lock().unwrap_or_else(|e| e.into_inner()) = Some(HostSlot { generation, host });
+        drop(_booting);
         Ok(StartedLocal::InProcess { endpoint, machine })
     }
 
@@ -680,5 +704,32 @@ mod tests {
 
         machines.close();
         calcifer.close();
+    }
+
+    #[test]
+    fn external_running_ignores_in_flight_local_boot_cl1437() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let root = dir.path().join("machine-root");
+        let mut cfg = config::Config::default();
+        cfg.machine.root = Some(root);
+        let local = Local::new(&home, dir.path(), &cfg);
+
+        std::fs::create_dir_all(local.lock().parent().unwrap()).unwrap();
+        let _held_lock = LockFile::new(&local.lock())
+            .try_lock(LockKind::Exclusive)
+            .unwrap()
+            .expect("acquired agent.lock");
+
+        assert!(local.external_running(), "held agent.lock with no in-process host indicates external serve");
+        {
+            let _booting = BootingGuard::enter(&local.booting);
+            assert!(
+                !local.external_running(),
+                "in-flight InProcessHost::boot_local must not be misclassified as external serve"
+            );
+        }
+        assert!(local.external_running(), "clearing BootingGuard restores external detection");
     }
 }
