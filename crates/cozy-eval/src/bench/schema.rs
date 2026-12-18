@@ -832,11 +832,17 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
     };
     let t2i_only = || vec!["t2i".to_owned(), "poster".to_owned()];
 
+    let mut fibo_dev_fields = BTreeMap::new();
+    fibo_dev_fields.insert("turbo".to_owned(), Value::Bool(false));
+
     let mut fibo_turbo_fields = BTreeMap::new();
     fibo_turbo_fields.insert("turbo".to_owned(), Value::Bool(true));
 
     let mut flux2_turbo_fields = BTreeMap::new();
     flux2_turbo_fields.insert("turbo".to_owned(), Value::Bool(true));
+
+    let mut minimax_h3_fields = BTreeMap::new();
+    minimax_h3_fields.insert("turbo".to_owned(), Value::Bool(true));
 
     vec![
         ModelBenchSpec {
@@ -874,7 +880,7 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             comfyui_cells: vec!["perf_fibo2_turbo_t2i".to_owned(), "perf_fibo2_turbo_ref_edit".to_owned()],
             supported_cases: all_five(),
             default_steps: Some(50),
-            extra_cozy_fields: BTreeMap::new(),
+            extra_cozy_fields: fibo_dev_fields,
             min_vram_gib: 16,
             target_lane: Some("int8".to_owned()),
             comfy_weight_dtype: Some("int8_convrot".to_owned()),
@@ -909,8 +915,8 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             id: "minimax-h3-image".to_owned(),
             display_name: "MiniMax H3 Image".to_owned(),
             media_kind: "image".to_owned(),
-            cozy_target: "minimax-h3/image".to_owned(),
-            cozy_edit_target: Some("minimax-h3/image".to_owned()),
+            cozy_target: "minimax-h3-image/generate".to_owned(),
+            cozy_edit_target: Some("minimax-h3-image/generate".to_owned()),
             fal_t2i_endpoint: Some("minimax/h3-image/text-to-image".to_owned()),
             fal_edit_endpoint: Some("minimax/h3-image/edit".to_owned()),
             supports_official_pe: false,
@@ -974,8 +980,8 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             id: "flux.3-klein".to_owned(),
             display_name: "FLUX.3 Klein".to_owned(),
             media_kind: "image".to_owned(),
-            cozy_target: "flux-3-klein/image".to_owned(),
-            cozy_edit_target: Some("flux-3-klein/image".to_owned()),
+            cozy_target: "flux.3-klein/image".to_owned(),
+            cozy_edit_target: Some("flux.3-klein/image".to_owned()),
             fal_t2i_endpoint: Some("blackforestlabs/flux-3/klein/text-to-image".to_owned()),
             fal_edit_endpoint: Some("blackforestlabs/flux-3/klein/edit-image".to_owned()),
             supports_official_pe: true,
@@ -1058,8 +1064,8 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             id: "p-h3-image".to_owned(),
             display_name: "P-H3-Image".to_owned(),
             media_kind: "image".to_owned(),
-            cozy_target: "minimax-h3/image".to_owned(),
-            cozy_edit_target: Some("minimax-h3/image".to_owned()),
+            cozy_target: "p-h3-image/generate".to_owned(),
+            cozy_edit_target: Some("p-h3-image/generate".to_owned()),
             fal_t2i_endpoint: None,
             fal_edit_endpoint: None,
             supports_official_pe: false,
@@ -1102,7 +1108,7 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             id: "minimax-h3".to_owned(),
             display_name: "MiniMax H3 Turbo 15s".to_owned(),
             media_kind: "video".to_owned(),
-            cozy_target: "minimax-h3/video".to_owned(),
+            cozy_target: "minimax-h3/generate".to_owned(),
             cozy_edit_target: None,
             fal_t2i_endpoint: Some("fal-ai/minimax/hailuo-02/standard/text-to-video".to_owned()),
             fal_edit_endpoint: None,
@@ -1112,7 +1118,7 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             comfyui_cells: vec!["perf_minimax_h3_turbo_15s".to_owned(), "h3_turbo_15s".to_owned()],
             supported_cases: vec!["h3_turbo_15s".to_owned(), "perf_minimax_h3_turbo_15s".to_owned()],
             default_steps: None,
-            extra_cozy_fields: BTreeMap::new(),
+            extra_cozy_fields: minimax_h3_fields,
             min_vram_gib: 24,
             target_lane: None,
             comfy_weight_dtype: None,

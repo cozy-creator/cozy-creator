@@ -261,10 +261,12 @@ impl PromptRewriter {
     ) -> Result<RewriteOutcome> {
         let proj = percent_encode_path_segment(&self.project_id);
         let url = format!("{}/v1/projects/{proj}/rewrite", self.base_url);
+        let target = model.cozy_target_for_case(case);
+        let field = primary_prompt_field_for_target(target);
         let raw_prompt = case.cozy_prompt.as_deref().unwrap_or(&case.prompt);
         let mut body = json!({
-            "tool": model.cozy_target_for_case(case),
-            "field": "prompt",
+            "tool": target,
+            "field": field,
             "prompt": raw_prompt,
             "mode": "auto",
             "rewriter": rewriter_mode,
@@ -417,7 +419,11 @@ impl CozyRunner {
                 }
             }
         } else if arm == "official"
-            && model.official_pe_mode.as_deref() == Some("native")
+            && model.supports_official_pe
+            && (model.official_pe_mode.as_deref() == Some("native")
+                || api::builtins::tool_of(model.cozy_target_for_case(case))
+                    .and_then(|t| t.native_rewriter)
+                    .is_some())
             && let Some(rw) = rewriter
         {
             match rw.rewrite(model, case, "native", self.cfg.machine.as_deref()) {
@@ -875,54 +881,283 @@ impl CozyRunner {
     }
 }
 
-fn build_cozy_bench_payload(
+fn lookup_builtin_callable(target: &str) -> Option<api::interface::Callable> {
+    let (pkg, fn_name) = target.split_once('/')?;
+    let builtin = api::builtins::find(pkg)?;
+    builtin
+        .interface()
+        .callables
+        .into_iter()
+        .find(|c| c.name == fn_name)
+}
+
+fn callable_has_prompt_type(callable: &api::interface::Callable) -> bool {
+    use api::interface::Type;
+    callable.request.fields.iter().any(|f| match f.ty.plain() {
+        Type::Prompt(_) => true,
+        Type::List(inner) => matches!(
+            inner.plain(),
+            Type::Struct(s)
+                if s.fields
+                    .iter()
+                    .any(|sub| matches!(sub.ty.plain(), Type::Prompt(_)))
+        ),
+        _ => false,
+    })
+}
+
+fn primary_prompt_field_for_target(target: &str) -> &'static str {
+    if let Some(callable) = lookup_builtin_callable(target) {
+        if callable.field("instructions").is_some() {
+            return "instructions";
+        }
+        if callable.field("beats").is_some() && callable.field("summary").is_some() {
+            return "summary";
+        }
+        if callable.field("prompt").is_some() {
+            return "prompt";
+        }
+    }
+    if target.ends_with("/image")
+        || target.starts_with("minimax-h3-image/")
+        || target.starts_with("p-h3-image/")
+    {
+        "instructions"
+    } else {
+        "prompt"
+    }
+}
+
+fn resolve_megapixels_value(
+    target: &str,
+    mp_field: &api::interface::Field,
+    width: u32,
+    height: u32,
+) -> Option<Value> {
+    use api::interface::Type;
+    let raw_mp = (f64::from(width) * f64::from(height)) / 1_000_000.0;
+    if !raw_mp.is_finite() || raw_mp <= 0.0 {
+        return None;
+    }
+    if let Type::Literal(lits) = mp_field.ty.plain() {
+        return lits
+            .iter()
+            .filter_map(|lit| {
+                let num = lit
+                    .as_f64()
+                    .or_else(|| lit.as_str().and_then(|s| s.parse::<f64>().ok()))?;
+                Some((lit, (num - raw_mp).abs()))
+            })
+            .min_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(lit, _)| lit.clone());
+    }
+    let pkg = target.split_once('/').map_or(target, |(p, _)| p);
+    let mut mp = match pkg {
+        "minimax-h3-image" => raw_mp.clamp(4.0, 20.0),
+        "p-h3-image" => raw_mp.clamp(1.0, 16.0),
+        "qwen-image-2" => {
+            let discrete = [1.0_f64, 2.0, 4.0];
+            discrete
+                .into_iter()
+                .min_by(|a, b| (a - raw_mp).abs().total_cmp(&(b - raw_mp).abs()))
+                .unwrap_or(1.0)
+        }
+        _ => raw_mp.max(0.25),
+    };
+    if let Some(ge) = mp_field.constraints.ge {
+        mp = mp.max(ge);
+    }
+    if let Some(gt) = mp_field.constraints.gt
+        && mp <= gt
+    {
+        mp = gt + 0.25;
+    }
+    if let Some(le) = mp_field.constraints.le {
+        mp = mp.min(le);
+    }
+    if let Some(lt) = mp_field.constraints.lt
+        && mp >= lt
+    {
+        mp = (lt - 0.25).max(0.25);
+    }
+    let rounded = (mp * 100.0).round() / 100.0;
+    Some(json!(rounded))
+}
+
+pub(crate) fn build_cozy_bench_payload(
     model: &ModelBenchSpec,
     case: &PromptCase,
     arm: &str,
     prompt_sent: &str,
 ) -> Value {
+    let target = model.cozy_target_for_case(case);
+    let callable = lookup_builtin_callable(target);
+    let has_field = |name: &str| callable.as_ref().is_some_and(|c| c.field(name).is_some());
+    let has_prompt_type = callable.as_ref().is_some_and(callable_has_prompt_type);
+
     let mut map = Map::new();
-    map.insert("prompt".to_owned(), Value::String(prompt_sent.to_owned()));
-    map.insert("seed".to_owned(), json!(case.seed));
-    if let Some(w) = case.width {
+
+    // 1. Primary prompt / structured timeline fields matching the builtin schema.
+    if let Some(ref c) = callable {
+        if c.field("instructions").is_some() {
+            map.insert(
+                "instructions".to_owned(),
+                Value::String(prompt_sent.to_owned()),
+            );
+        } else if c.field("beats").is_some() {
+            if c.field("summary").is_some() {
+                map.insert("summary".to_owned(), Value::String(prompt_sent.to_owned()));
+            }
+            let beat_dur = case
+                .duration_s
+                .map_or(15, |d| d.round().max(1.0) as i64)
+                .clamp(1, 15);
+            map.insert(
+                "beats".to_owned(),
+                json!([{
+                    "duration": beat_dur,
+                    "description": prompt_sent,
+                }]),
+            );
+        } else if c.field("prompt").is_some() {
+            map.insert("prompt".to_owned(), Value::String(prompt_sent.to_owned()));
+        }
+    } else {
+        map.insert("prompt".to_owned(), Value::String(prompt_sent.to_owned()));
+    }
+
+    // 2. Seed (only when declared, or for unknown external targets).
+    if callable.is_none() || has_field("seed") {
+        map.insert("seed".to_owned(), json!(case.seed));
+    }
+
+    // 3. Sizing: emit `aspect_ratio` + `megapixels` when declared; only emit `width`/`height`
+    //    when explicitly declared by the callable (never on `*/image` or `*/generate` builtins
+    //    that size via `aspect_ratio` + `megapixels`).
+    if has_field("width")
+        && let Some(w) = case.width
+    {
         map.insert("width".to_owned(), json!(w));
     }
-    if let Some(h) = case.height {
+    if has_field("height")
+        && let Some(h) = case.height
+    {
         map.insert("height".to_owned(), json!(h));
     }
-    if let Some(ref ar) = case.aspect_ratio {
+    if let Some(ref ar) = case.aspect_ratio
+        && !ar.is_empty()
+        && (callable.is_none() || has_field("aspect_ratio"))
+    {
         map.insert("aspect_ratio".to_owned(), Value::String(ar.clone()));
     }
-    if let Some(steps) = model.default_steps {
+    if let Some(mp_field) = callable.as_ref().and_then(|c| c.field("megapixels"))
+        && let (Some(w), Some(h)) = (case.width, case.height)
+        && let Some(mp_val) = resolve_megapixels_value(target, mp_field, w, h)
+    {
+        map.insert("megapixels".to_owned(), mp_val);
+    }
+
+    // 4. Steps & duration: only emit when declared on the target callable.
+    if let Some(steps) = model.default_steps
+        && (callable.is_none() || has_field("steps"))
+    {
         map.insert("steps".to_owned(), json!(steps));
     }
     if let Some(dur) = case.duration_s {
-        map.insert("duration".to_owned(), json!(dur));
-    }
-    for (k, v) in &model.extra_cozy_fields {
-        map.insert(k.clone(), v.clone());
-    }
-    if !case.ref_paths.is_empty() {
-        let refs: Vec<Value> = case
-            .ref_paths
-            .iter()
-            .map(|p| Value::String(p.clone()))
-            .collect();
-        if refs.len() == 1 {
-            map.insert("image".to_owned(), refs[0].clone());
+        if has_field("duration_s") {
+            map.insert("duration_s".to_owned(), json!(dur.round().max(1.0) as u32));
+        } else if callable.is_none() || has_field("duration") {
+            map.insert("duration".to_owned(), json!(dur));
         }
-        map.insert("images".to_owned(), Value::Array(refs));
     }
-    // Control official PE flags explicitly so Raw & Qwen-4 never double-expand.
+
+    // 5. Extra model-specific fields (e.g. `turbo`), filtered against declared fields when known.
+    for (k, v) in &model.extra_cozy_fields {
+        if callable.is_none() || has_field(k) {
+            map.insert(k.clone(), v.clone());
+        }
+    }
+
+    // 6. Reference media inputs (`video`, `pictures`, `first_frame`, inline `references`, or `image`).
+    if !case.ref_paths.is_empty() {
+        if let Some(ref c) = callable {
+            let has_video_input = c.field("video").is_some_and(|f| {
+                matches!(
+                    f.ty.plain(),
+                    api::interface::Type::Asset(k) | api::interface::Type::Media { kind: k, .. }
+                        if k == "video"
+                )
+            });
+            if has_video_input {
+                map.insert("video".to_owned(), Value::String(case.ref_paths[0].clone()));
+            } else if c.field("pictures").is_some() {
+                let pics: Vec<Value> = case
+                    .ref_paths
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, p)| json!({ "name": format!("ref{}", idx + 1), "image": p }))
+                    .collect();
+                map.insert("pictures".to_owned(), Value::Array(pics));
+            } else if has_prompt_type {
+                let mentions_ref =
+                    prompt_sent.contains("<ref1>") || prompt_sent.contains("<edit:ref1>");
+                if c.field("first_frame").is_some()
+                    && case.media_kind.eq_ignore_ascii_case("video")
+                    && !mentions_ref
+                {
+                    map.insert(
+                        "first_frame".to_owned(),
+                        Value::String(case.ref_paths[0].clone()),
+                    );
+                } else {
+                    let refs: Vec<Value> = case
+                        .ref_paths
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, p)| {
+                            let name = format!("ref{}", idx + 1);
+                            let is_edit = case
+                                .ref_roles
+                                .get(idx)
+                                .is_some_and(|r| r.eq_ignore_ascii_case("edit"))
+                                || (idx == 0 && case.category.eq_ignore_ascii_case("edit"));
+                            if is_edit {
+                                json!({ "name": name, "image": p, "role": "edit" })
+                            } else {
+                                json!({ "name": name, "image": p })
+                            }
+                        })
+                        .collect();
+                    map.insert("references".to_owned(), Value::Array(refs));
+                }
+            } else if c.field("image").is_some() {
+                map.insert("image".to_owned(), Value::String(case.ref_paths[0].clone()));
+            }
+        } else {
+            let refs: Vec<Value> = case
+                .ref_paths
+                .iter()
+                .map(|p| Value::String(p.clone()))
+                .collect();
+            if refs.len() == 1 {
+                map.insert("image".to_owned(), refs[0].clone());
+            }
+            map.insert("images".to_owned(), Value::Array(refs));
+        }
+    }
+
+    // 7. Official PE flags: only emit when declared on the target callable (modern Cozy builtins
+    //    drive Official PE via Calcifer's `native` rewriter instead of removed model-side toggles).
     match model.official_pe_mode.as_deref() {
-        Some("prompt_upsampling") => {
+        Some("prompt_upsampling") if has_field("prompt_upsampling") => {
             map.insert("prompt_upsampling".to_owned(), Value::Bool(arm == "official"));
         }
-        Some("magic_prompt") => {
+        Some("magic_prompt") if has_field("magic_prompt") => {
             map.insert("magic_prompt".to_owned(), Value::Bool(arm == "official"));
         }
         _ => {}
     }
+
     Value::Object(map)
 }
 
@@ -2133,4 +2368,405 @@ fn parse_comfy_timing_stdout(stdout: &str) -> (Option<f64>, Vec<f64>) {
         }
     }
     (cold, warms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bench::schema::{default_model_specs, default_prompt_cases, find_model_spec};
+
+    fn load_builtin_entrypoint(builtins_dir: &Path, target: &str) -> Value {
+        let (pkg, ep_name) = target
+            .split_once('/')
+            .unwrap_or_else(|| panic!("target `{target}` missing `<pkg>/<entrypoint>`"));
+        let builtin_path = builtins_dir.join(format!("{pkg}.json"));
+        let raw = fs::read_to_string(&builtin_path).unwrap_or_else(|e| {
+            panic!(
+                "missing builtin schema {} for target `{target}`: {e}",
+                builtin_path.display()
+            )
+        });
+        let doc: Value = serde_json::from_str(&raw).unwrap_or_else(|e| {
+            panic!("invalid JSON in {}: {e}", builtin_path.display())
+        });
+        assert!(
+            api::builtins::find(pkg).is_some(),
+            "api::builtins::find({pkg:?}) returned None for target `{target}`"
+        );
+        api::interface::entrypoint(&doc, ep_name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "entrypoint `{ep_name}` not found in {} for target `{target}`",
+                    builtin_path.display()
+                )
+            })
+            .clone()
+    }
+
+    #[test]
+    fn default_model_specs_and_payloads_match_api_builtin_schemas() {
+        let builtins_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../api/builtins");
+        assert!(
+            builtins_dir.is_dir(),
+            "expected crates/api/builtins at {}",
+            builtins_dir.display()
+        );
+
+        let cases = default_prompt_cases(Some(Path::new("/tmp/cozy_bench_refs")));
+        let t2i_case = cases.iter().find(|c| c.id == "t2i").unwrap();
+        let poster_case = cases.iter().find(|c| c.id == "poster").unwrap();
+        let edit_case = cases.iter().find(|c| c.id == "edit").unwrap();
+        let multi_case = cases.iter().find(|c| c.id == "multi_char").unwrap();
+        let same_subject_case = cases.iter().find(|c| c.id == "same_subject").unwrap();
+        let h3_case = cases.iter().find(|c| c.id == "h3_turbo_15s").unwrap();
+        let vsr_case = PromptCase {
+            id: "perf_relay_vsr".to_owned(),
+            title: "RelayVSR 4x Video Upscale".to_owned(),
+            category: "video".to_owned(),
+            media_kind: "video".to_owned(),
+            prompt: String::new(),
+            cozy_prompt: None,
+            ref_paths: vec!["/tmp/cozy_bench_refs/input.mp4".to_owned()],
+            ref_roles: vec!["video".to_owned()],
+            seed: 42,
+            width: Some(1920),
+            height: Some(1080),
+            aspect_ratio: Some("16:9".to_owned()),
+            duration_s: Some(5.0),
+            expect_audio: false,
+            is_human: false,
+            expect_scene_change: false,
+            expected_text: Vec::new(),
+        };
+
+        for spec in default_model_specs() {
+            // 1. Every declared target (`cozy_target` and optional `cozy_edit_target`) must map
+            //    to an exact `crates/api/builtins/<pkg>.json` file and entrypoint with matching
+            //    result modality and valid `extra_cozy_fields`.
+            let mut targets = vec![spec.cozy_target.as_str()];
+            if let Some(ref edit) = spec.cozy_edit_target
+                && edit != &spec.cozy_target
+            {
+                targets.push(edit.as_str());
+            }
+
+            for target in targets {
+                let ep = load_builtin_entrypoint(&builtins_dir, target);
+                let res_fields: Vec<&str> = ep["result"]["fields"]
+                    .as_array()
+                    .expect("result.fields")
+                    .iter()
+                    .filter_map(|f| f["name"].as_str())
+                    .collect();
+                match spec.media_kind.as_str() {
+                    "image" => assert!(
+                        res_fields.contains(&"image"),
+                        "image model `{}` target `{target}` missing `image` result field: {res_fields:?}",
+                        spec.id
+                    ),
+                    "video" => assert!(
+                        res_fields.contains(&"video"),
+                        "video model `{}` target `{target}` missing `video` result field: {res_fields:?}",
+                        spec.id
+                    ),
+                    other => panic!("unexpected media_kind `{other}` on model `{}`", spec.id),
+                }
+
+                let allowed_fields: Vec<&str> = ep["request"]["fields"]
+                    .as_array()
+                    .expect("request.fields")
+                    .iter()
+                    .filter_map(|f| f["name"].as_str())
+                    .collect();
+                for extra_key in spec.extra_cozy_fields.keys() {
+                    assert!(
+                        allowed_fields.contains(&extra_key.as_str()),
+                        "model `{}` (`{target}`) extra_cozy_fields key `{extra_key}` not in builtin schema {allowed_fields:?}",
+                        spec.id
+                    );
+                }
+            }
+
+            // 2. Build representative payloads across all 6 canonical cases & arms, validating
+            //    every emitted key, every required field, prompt placement, reference binding,
+            //    and literal/range constraints.
+            let sample_cases: Vec<&PromptCase> = if spec.id == "relay-vsr" {
+                vec![&vsr_case]
+            } else if spec.media_kind == "video" {
+                vec![h3_case]
+            } else if spec.cozy_edit_target.is_some() {
+                vec![t2i_case, poster_case, edit_case, multi_case, same_subject_case]
+            } else {
+                vec![t2i_case, poster_case]
+            };
+
+            for case in &sample_cases {
+                let target = spec.cozy_target_for_case(case);
+                let ep = load_builtin_entrypoint(&builtins_dir, target);
+                let req_fields_json = ep["request"]["fields"].as_array().expect("request.fields");
+                let allowed_fields: Vec<&str> = req_fields_json
+                    .iter()
+                    .filter_map(|f| f["name"].as_str())
+                    .collect();
+                let required_fields: Vec<&str> = req_fields_json
+                    .iter()
+                    .filter(|f| !matches!(f["wire"].as_str(), Some("optional" | "omissible")))
+                    .filter_map(|f| f["name"].as_str())
+                    .collect();
+                let has_prompt_type = req_fields_json.iter().any(|f| {
+                    f["type"].get("prompt").is_some()
+                        || f["type"]
+                            .pointer("/list/fields")
+                            .and_then(Value::as_array)
+                            .is_some_and(|subs| {
+                                subs.iter().any(|s| s["type"].get("prompt").is_some())
+                            })
+                });
+                let mp_literals = req_fields_json
+                    .iter()
+                    .find(|f| f["name"].as_str() == Some("megapixels"))
+                    .and_then(|f| f["type"].get("literal"))
+                    .and_then(Value::as_array);
+
+                let prompt_sent = case.cozy_prompt.as_deref().unwrap_or(&case.prompt);
+                for arm in ["raw", "official", "qwen4"] {
+                    let payload = build_cozy_bench_payload(&spec, case, arm, prompt_sent);
+                    let obj = payload.as_object().expect("payload object");
+
+                    for &req in &required_fields {
+                        assert!(
+                            obj.contains_key(req),
+                            "model `{}` (`{target}`) arm `{arm}` case `{}` missing required field `{req}`: {payload}",
+                            spec.id,
+                            case.id
+                        );
+                    }
+
+                    for key in obj.keys() {
+                        if key == "references" && has_prompt_type {
+                            continue;
+                        }
+                        assert!(
+                            allowed_fields.contains(&key.as_str()),
+                            "model `{}` (`{target}`) arm `{arm}` case `{}` emitted undeclared field `{key}` not in {allowed_fields:?}: {payload}",
+                            spec.id,
+                            case.id
+                        );
+                    }
+
+                    // Verify prompt text is ALWAYS placed into the callable's declared prompt field.
+                    if allowed_fields.contains(&"instructions") {
+                        assert_eq!(
+                            obj.get("instructions").and_then(Value::as_str),
+                            Some(prompt_sent),
+                            "model `{}` (`{target}`) must place prompt into `instructions`",
+                            spec.id
+                        );
+                        assert!(
+                            !obj.contains_key("prompt"),
+                            "model `{}` (`{target}`) must NOT emit undeclared `prompt`",
+                            spec.id
+                        );
+                    } else if allowed_fields.contains(&"beats") {
+                        assert_eq!(
+                            obj.get("summary").and_then(Value::as_str),
+                            Some(prompt_sent),
+                            "model `{}` (`{target}`) must place prompt into `summary`",
+                            spec.id
+                        );
+                        assert_eq!(
+                            obj.get("beats")
+                                .and_then(Value::as_array)
+                                .and_then(|arr| arr.first())
+                                .and_then(|b| b.get("description"))
+                                .and_then(Value::as_str),
+                            Some(prompt_sent),
+                            "model `{}` (`{target}`) must place prompt into `beats[0].description`",
+                            spec.id
+                        );
+                    } else if allowed_fields.contains(&"prompt") {
+                        assert_eq!(
+                            obj.get("prompt").and_then(Value::as_str),
+                            Some(prompt_sent),
+                            "model `{}` (`{target}`) must place prompt into `prompt`",
+                            spec.id
+                        );
+                    }
+
+                    // Verify reference images are bound cleanly for edit / multi_char / same_subject cases.
+                    if !case.ref_paths.is_empty() && has_prompt_type {
+                        let refs = obj
+                            .get("references")
+                            .and_then(Value::as_array)
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "model `{}` (`{target}`) case `{}` missing bound `references`: {payload}",
+                                    spec.id, case.id
+                                )
+                            });
+                        assert_eq!(
+                            refs.len(),
+                            case.ref_paths.len(),
+                            "model `{}` (`{target}`) case `{}` reference count mismatch",
+                            spec.id,
+                            case.id
+                        );
+                        for (idx, expected_path) in case.ref_paths.iter().enumerate() {
+                            assert_eq!(
+                                refs[idx]["name"].as_str(),
+                                Some(format!("ref{}", idx + 1)).as_deref()
+                            );
+                            assert_eq!(refs[idx]["image"].as_str(), Some(expected_path.as_str()));
+                        }
+                    }
+
+                    if let (Some(lits), Some(mp_val)) = (mp_literals, obj.get("megapixels")) {
+                        assert!(
+                            lits.contains(mp_val),
+                            "model `{}` (`{target}`) emitted megapixels={mp_val} not in schema literal {lits:?}",
+                            spec.id
+                        );
+                    }
+                    if spec.id == "minimax-h3-image"
+                        && let Some(mp) = obj.get("megapixels").and_then(Value::as_f64)
+                    {
+                        assert!(
+                            (4.0..=20.0).contains(&mp),
+                            "minimax-h3-image megapixels={mp} must be in [4.0, 20.0]"
+                        );
+                    }
+                    if spec.id == "p-h3-image"
+                        && let Some(mp) = obj.get("megapixels").and_then(Value::as_f64)
+                    {
+                        assert!(
+                            (1.0..=16.0).contains(&mp),
+                            "p-h3-image megapixels={mp} must be in [1.0, 16.0]"
+                        );
+                    }
+                }
+            }
+
+            // Guard against silent empty-prompt collapse across distinct cases (`t2i` vs `poster`).
+            if spec.media_kind == "image" {
+                let p_t2i = build_cozy_bench_payload(&spec, t2i_case, "raw", &t2i_case.prompt);
+                let p_poster =
+                    build_cozy_bench_payload(&spec, poster_case, "raw", &poster_case.prompt);
+                assert_ne!(
+                    p_t2i, p_poster,
+                    "model `{}` must emit distinct payloads for `t2i` vs `poster`",
+                    spec.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn live_benchmark_targets_and_payloads_match_builtins() {
+        let cases = default_prompt_cases(Some(Path::new("/tmp/cozy_bench_refs")));
+        let t2i = cases.iter().find(|c| c.id == "t2i").unwrap();
+        let edit = cases.iter().find(|c| c.id == "edit").unwrap();
+        let h3_case = cases.iter().find(|c| c.id == "h3_turbo_15s").unwrap();
+
+        // 1. minimax-h3-image & p-h3-image resolve to their dedicated packages and use `instructions`.
+        let h3_img = find_model_spec("minimax-h3-image").unwrap();
+        assert_eq!(h3_img.cozy_target, "minimax-h3-image/generate");
+        assert_eq!(
+            h3_img.cozy_edit_target.as_deref(),
+            Some("minimax-h3-image/generate")
+        );
+        let h3_img_payload = build_cozy_bench_payload(&h3_img, t2i, "raw", &t2i.prompt);
+        assert_eq!(h3_img_payload["instructions"], json!(t2i.prompt));
+        assert!(h3_img_payload.get("prompt").is_none());
+        assert!(h3_img_payload.get("width").is_none());
+        assert!(h3_img_payload.get("height").is_none());
+        assert!(h3_img_payload.get("steps").is_none());
+        assert_eq!(h3_img_payload["megapixels"], json!(4.0));
+
+        let ph3 = find_model_spec("p-h3-image").unwrap();
+        assert_eq!(ph3.cozy_target, "p-h3-image/generate");
+        assert_eq!(ph3.cozy_edit_target.as_deref(), Some("p-h3-image/generate"));
+        let ph3_payload = build_cozy_bench_payload(&ph3, t2i, "raw", &t2i.prompt);
+        assert_eq!(ph3_payload["instructions"], json!(t2i.prompt));
+        assert!(ph3_payload.get("prompt").is_none());
+
+        // 2. flux-2 & fibo-2 use `instructions` + `aspect_ratio` + `megapixels` (never `prompt`/`width`/`height`/`steps`).
+        let flux2 = find_model_spec("flux-2").unwrap();
+        let flux2_payload = build_cozy_bench_payload(&flux2, edit, "raw", edit.cozy_prompt.as_deref().unwrap());
+        assert_eq!(flux2_payload["instructions"], json!(edit.cozy_prompt.as_deref().unwrap()));
+        assert_eq!(flux2_payload["turbo"], json!(true));
+        assert_eq!(flux2_payload["aspect_ratio"], json!("3:2"));
+        assert_eq!(flux2_payload["megapixels"], json!(1));
+        assert_eq!(flux2_payload["references"][0]["name"], json!("ref1"));
+        assert_eq!(flux2_payload["references"][0]["role"], json!("edit"));
+        assert!(flux2_payload.get("prompt").is_none());
+        assert!(flux2_payload.get("width").is_none());
+        assert!(flux2_payload.get("height").is_none());
+        assert!(flux2_payload.get("steps").is_none());
+        assert!(flux2_payload.get("prompt_upsampling").is_none());
+        assert!(flux2_payload.get("image").is_none());
+        assert!(flux2_payload.get("images").is_none());
+
+        let fibo2 = find_model_spec("fibo-2").unwrap();
+        let fibo2_payload = build_cozy_bench_payload(&fibo2, t2i, "raw", &t2i.prompt);
+        assert_eq!(fibo2_payload["instructions"], json!(t2i.prompt));
+        assert_eq!(fibo2_payload["turbo"], json!(false));
+        assert!(fibo2_payload.get("prompt").is_none());
+        assert!(fibo2_payload.get("steps").is_none());
+
+        let fibo2_turbo = find_model_spec("fibo-2-turbo").unwrap();
+        let fibo2_turbo_payload = build_cozy_bench_payload(&fibo2_turbo, t2i, "raw", &t2i.prompt);
+        assert_eq!(fibo2_turbo_payload["turbo"], json!(true));
+
+        // 3. minimax-h3 resolves to `minimax-h3/generate` with `summary` + `beats` + `aspect_ratio` + `seed`.
+        let h3_vid = find_model_spec("minimax-h3").unwrap();
+        assert_eq!(h3_vid.cozy_target, "minimax-h3/generate");
+        let h3_vid_payload = build_cozy_bench_payload(&h3_vid, h3_case, "raw", &h3_case.prompt);
+        assert_eq!(h3_vid_payload["summary"], json!(h3_case.prompt));
+        assert_eq!(h3_vid_payload["beats"][0]["duration"], json!(15));
+        assert_eq!(h3_vid_payload["beats"][0]["description"], json!(h3_case.prompt));
+        assert_eq!(h3_vid_payload["aspect_ratio"], json!("16:9"));
+        assert_eq!(h3_vid_payload["seed"], json!(42));
+        assert_eq!(h3_vid_payload["turbo"], json!(true));
+        assert!(h3_vid_payload.get("prompt").is_none());
+        assert!(h3_vid_payload.get("duration").is_none());
+        assert!(h3_vid_payload.get("width").is_none());
+        assert!(h3_vid_payload.get("height").is_none());
+
+        // 4. SDXL 4K snaps `megapixels` to 16.
+        let sdxl = find_model_spec("sdxl").unwrap();
+        let mut sdxl_4k = t2i.clone();
+        sdxl_4k.width = Some(4096);
+        sdxl_4k.height = Some(4096);
+        let sdxl_payload = build_cozy_bench_payload(&sdxl, &sdxl_4k, "raw", &sdxl_4k.prompt);
+        assert_eq!(sdxl_payload["megapixels"], json!(16));
+        assert_eq!(sdxl_payload["instructions"], json!(sdxl_4k.prompt));
+
+        // 5. `anima/image` uses `instructions`, string-literal `megapixels`, and img2img `image`.
+        let mut anima = sdxl.clone();
+        anima.id = "anima".to_owned();
+        anima.cozy_target = "anima/image".to_owned();
+        anima.cozy_edit_target = Some("anima/image".to_owned());
+        let anima_payload = build_cozy_bench_payload(&anima, edit, "raw", &edit.prompt);
+        assert_eq!(anima_payload["instructions"], json!(edit.prompt));
+        assert_eq!(anima_payload["megapixels"], json!("1"));
+        assert_eq!(anima_payload["image"], json!(edit.ref_paths[0]));
+        assert!(anima_payload.get("prompt").is_none());
+        assert!(anima_payload.get("references").is_none());
+
+        // 6. Rewrite target field lookup matches builtin schemas.
+        assert_eq!(primary_prompt_field_for_target("flux-2/image"), "instructions");
+        assert_eq!(primary_prompt_field_for_target("anima/image"), "instructions");
+        assert_eq!(
+            primary_prompt_field_for_target("minimax-h3-image/generate"),
+            "instructions"
+        );
+        assert_eq!(
+            primary_prompt_field_for_target("p-h3-image/generate"),
+            "instructions"
+        );
+        assert_eq!(
+            primary_prompt_field_for_target("minimax-h3/generate"),
+            "summary"
+        );
+    }
 }
