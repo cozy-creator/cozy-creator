@@ -26,7 +26,7 @@ const LOADS = 64
 const MIB = 1024 * 1024
 /** Soft: pinned textures are never evicted, so a view of 5,000 cards may pass it. Unpinned ones go oldest first past either bound. */
 const BUDGET_BYTES = 768 * MIB
-const UNPINNED_BYTES = 64 * MIB
+const UNPINNED_BYTES = 256 * MIB
 
 interface Entry {
   key: string

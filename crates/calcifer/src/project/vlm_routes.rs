@@ -582,7 +582,7 @@ pub(super) async fn rewrite_prompt(
         return Err(Refusal(Error::new(
             Kind::Validation,
             "rewrite_prompt_empty",
-            "Write a draft prompt before asking Cozy to rewrite it.",
+            "Write a draft prompt before asking Cozy to enhance it.",
         )));
     }
     if asked.prompt.len() > MAX_REWRITE_PROMPT_BYTES {
@@ -590,7 +590,7 @@ pub(super) async fn rewrite_prompt(
             Kind::Validation,
             "rewrite_prompt_too_long",
             format!(
-                "Draft prompt exceeds the {MAX_REWRITE_PROMPT_BYTES}-byte limit for live rewriting."
+                "Draft prompt exceeds the {MAX_REWRITE_PROMPT_BYTES}-byte limit for prompt enhancement."
             ),
         )));
     }

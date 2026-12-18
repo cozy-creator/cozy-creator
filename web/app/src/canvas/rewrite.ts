@@ -93,7 +93,7 @@ function dispatchFrame(eventName: string, dataLines: string[]): RewriteSseEvent 
       type: "error",
       error: {
         code: "rewrite_stream_invalid",
-        message: "Couldn't read Cozy's rewrite stream.",
+        message: "Couldn't read Cozy's prompt enhancer stream.",
       },
     }
   }
@@ -102,7 +102,7 @@ function dispatchFrame(eventName: string, dataLines: string[]): RewriteSseEvent 
       type: "error",
       error: {
         code: "rewrite_stream_invalid",
-        message: "Couldn't read Cozy's rewrite stream.",
+        message: "Couldn't read Cozy's prompt enhancer stream.",
       },
     }
   }
@@ -155,7 +155,7 @@ function dispatchFrame(eventName: string, dataLines: string[]): RewriteSseEvent 
 
   if (eventName === "error") {
     const code = typeof obj.code === "string" && obj.code ? obj.code : "rewrite_failed"
-    const message = typeof obj.message === "string" && obj.message ? obj.message : "Prompt rewrite failed."
+    const message = typeof obj.message === "string" && obj.message ? obj.message : "Prompt enhancement failed."
     return { type: "error", error: { code, message } }
   }
 
@@ -279,7 +279,7 @@ export async function consumeRewriteStream(
     if (!doneEvent && !errorSeen && !handlers.signal?.aborted) {
       handlers.onError?.({
         code: "rewrite_stream_incomplete",
-        message: "The rewrite stream ended before finishing.",
+        message: "The prompt enhancer stream ended before finishing.",
       })
     }
     return doneEvent

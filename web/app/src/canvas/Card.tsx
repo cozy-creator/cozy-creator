@@ -247,9 +247,9 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
             className={`take add take-draft ${isDraftSelected ? "on" : ""} ${rewriting ? "rewriting" : ""}`}
             data-take-draft="true"
             data-rewriting={rewriting ? "true" : undefined}
-            aria-label={rewriting ? `${next.label} (rewriting prompt)` : next.label}
+            aria-label={rewriting ? `${next.label} (enhancing prompt)` : next.label}
             aria-pressed={isDraftSelected}
-            title={rewriting ? `${next.title} — Rewriting prompt…` : next.title}
+            title={rewriting ? `${next.title} — Enhancing prompt…` : next.title}
             style={draftTileStyle}
             onClick={next.write}
           >
@@ -260,7 +260,7 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
             {rewriting ? (
               <span className="take-draft-status rewriting" role="status">
                 <span className="take-draft-spinner" aria-hidden="true" />
-                <span>Rewriting…</span>
+                <span>Enhancing…</span>
               </span>
             ) : draftSummary ? (
               <span className="take-draft-summary">{draftSummary}</span>

@@ -3625,12 +3625,18 @@ export class CanvasStore {
     return this.write(rec.localName, { ...drafts }, `save ${rec.localName}`, { typed: true, going })
   }
 
+  private fieldLabels(fields: Record<string, unknown>): string {
+    return Object.keys(fields)
+      .map((field) => (field === "rewriter" ? "prompt enhancer" : field))
+      .join(", ")
+  }
+
   private writeStep(id: NodeId, key: string, fields: Record<string, unknown>, typed?: boolean): string {
     const said = Object.keys(fields).sort().join()
     if (typed && this.typing?.id === id && this.typing.fields === said && this.history.latest()?.edit === this.typing.edit) {
       return this.typing.edit
     }
-    const edit = this.step(`Set ${Object.keys(fields).join(", ")} on ${key}`, [key])
+    const edit = this.step(`Set ${this.fieldLabels(fields)} on ${key}`, [key])
     this.typing = typed ? { id, fields: said, edit } : null
     return edit
   }
@@ -3708,7 +3714,7 @@ export class CanvasStore {
   patchInTurn(name: string, fields: Record<string, unknown>): Promise<AssetPatched> {
     const rec = this.get(name)
     if (!rec) return Promise.reject(new Error(`Unknown box ${name}`))
-    const edit = this.step(`Set ${Object.keys(fields).join(", ")} on ${rec.localName}`, [rec.localName])
+    const edit = this.step(`Set ${this.fieldLabels(fields)} on ${rec.localName}`, [rec.localName])
     return new Promise((done, refused) =>
       this.act(rec.id, {
         send: (served, write) => this.client.patchAsset(this.projectId!, served, { fields }, write),
@@ -3721,7 +3727,7 @@ export class CanvasStore {
   }
 
   setFields(name: string, fields: Record<string, unknown>, edit?: string) {
-    return this.write(name, fields, `set ${name}'s ${Object.keys(fields).join(", ")}`, { edit })
+    return this.write(name, fields, `set ${name}'s ${this.fieldLabels(fields)}`, { edit })
   }
 
   discard(name: string, field: string) {

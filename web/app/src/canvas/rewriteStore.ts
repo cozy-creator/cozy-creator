@@ -341,7 +341,7 @@ export class RewriteStore {
               done: null,
               ...failPatch(),
             })
-            say("Rewriter returned an empty prompt.")
+            say("Prompt Enhancer returned an empty prompt.")
             return
           }
           const activeTarget = entry.target
@@ -394,7 +394,7 @@ export class RewriteStore {
             ? formatVlmError(caught.body)
             : caught instanceof Error
               ? caught.message
-              : "Prompt rewrite failed."
+              : "Prompt enhancement failed."
         this.updateState(entry, { status: "idle", ...failPatch() })
         say(message, caught)
       }

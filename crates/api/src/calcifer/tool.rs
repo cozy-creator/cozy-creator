@@ -911,7 +911,7 @@ pub fn native_rewriter_of(
                 };
                 Some(ToolRewriter {
                     id: "native".to_owned(),
-                    label: format!("{prefix} Native Rewriter"),
+                    label: format!("{prefix} Native Enhancer"),
                     description: Some("Model's native prompt expander".to_owned()),
                     slots: generic_slots,
                 })
