@@ -3227,7 +3227,23 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
         say(warning);
     }
     let said = |name: &str, message: String| lines.borrow_mut().push(Said { level: NoteLevel::Info, message, names: vec![name.to_owned()] });
-    let n = asked.n.max(1);
+    let n = if !asked.seeds.is_empty() {
+        let count = asked.seeds.len() as u32;
+        if asked.n > 1 && asked.n != count {
+            return Err(Refusal(Error::new(
+                Kind::Usage,
+                "seed_count_mismatch",
+                format!("You passed -n {} with {} seed{}. Pass either --seed A,B,C alone or match -n to the seed count.", asked.n, count, if count == 1 { "" } else { "s" }),
+            )));
+        }
+        count
+    } else {
+        asked.n.max(1)
+    };
+    if asked.approve && n > 1 {
+        let said = format!("--approve approves one new version, but this render asks for {n}.");
+        return Err(Refusal(Error::new(Kind::Usage, "approve_one", said).remedy("Leave out --approve, -n, or extra --seed values.")));
+    }
     // Every render makes new versions of what it names, and nothing else: what they read is read as it is (cl-1192, Paul 11-18).
     if asked.pickup.is_some() && asked.names.len() != 1 {
         say("A pickup works only for one box, so Cozy ignored it for several boxes.".into());
@@ -3277,15 +3293,29 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
         }
         if doc.tool(i).is_some() {
             said(&name, format!("{name} is made on this computer, for free"));
-            takes.push(Take { key: new_key(), asset: name.clone(), target: target.clone(), approve, pickup: None });
+            takes.push(Take { key: new_key(), asset: name.clone(), target: target.clone(), approve, pickup: None, seed: None });
             continue;
         }
         if asset.hollow {
             say(doc.nothing_to_make(i));
             continue;
         }
+        if n > 1 && asked.seeds.is_empty()
+            && let Some(fixed_seed) = doc.inputs_of(i).get("seed").and_then(Value::as_u64)
+        {
+            say(format!(
+                "{name} has a fixed seed ({fixed_seed}), so -n {n} cannot produce distinct takes. Set `seed: null` on {name} or pass `--seed A,B,C`."
+            ));
+        }
         let pickup = asked.pickup.clone().filter(|_| one);
-        let take = |_| Take { key: new_key(), asset: name.clone(), target: target.clone(), approve, pickup: pickup.clone() };
+        let take = |idx: u32| Take {
+            key: new_key(),
+            asset: name.clone(),
+            target: target.clone(),
+            approve,
+            pickup: pickup.clone(),
+            seed: asked.seeds.get(idx as usize).copied(),
+        };
         takes.extend((0..n).map(take));
     }
     if let (Some(error), true) = (first, receipt || takes.is_empty()) {
@@ -3408,7 +3438,7 @@ async fn retry(
             || held.versions.iter().any(|version| version.is_failed() && version.run == Some(row.number))
     }).map(|held| held.name.clone());
     if let Some(made) = made {
-        let asked = Runs { names: vec![made], n: 1, on: vec![], hub: String::new(), approve: false, pickup: None, takes: vec![], agreed: None };
+        let asked = Runs { names: vec![made], n: 1, on: vec![], hub: String::new(), approve: false, pickup: None, seeds: vec![], takes: vec![], agreed: None };
         return Ok((StatusCode::ACCEPTED, Json(render(&api, &id, asked).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -4792,11 +4822,12 @@ impl Walk {
     }
 
     /// `name` stands as it is: no new version comes of its render.
-    fn stands(&self, name: &str, noun: &str, number: u32, why: String) {
+    fn stands(&self, key: &str, name: &str, noun: &str, number: u32, why: String) {
         let path = self.folder().lock().ok().and_then(|lock| main_path(&lock, &lock.asset(name)?.version(number)?.files));
         keep_job(
             self.folder(),
             self.project.jobs.ended(Job {
+                id: key.to_owned(),
                 asset: name.to_owned(),
                 state: JobState::Done,
                 noun: noun.to_owned(),
@@ -5776,7 +5807,7 @@ impl Walk {
             Act::Stands { id, ask, key, asset, noun, number } => {
                 self.settled(&ask, &asset, &key)?;
                 match number {
-                    Some(number) => self.stands(&asset, noun, number, jobs::STANDS.into()),
+                    Some(number) => self.stands(&key, &asset, noun, number, jobs::STANDS.into()),
                     None => keep_job(
                         self.folder(),
                         self.project.jobs.ended(Job {
@@ -6273,8 +6304,7 @@ impl Walk {
                 return self.folder().update_walk(|walk| settle(&mut walk.walk));
             };
             let now = self.folder().lock()?;
-            let holds = now.asset(&name).and_then(|held| held.succeeded_versions().rev().find(|version| version.inputs == inputs)).map(|version| version.number);
-            let going = now.pending.values().any(|pending| name_key(&pending.asset) == name_key(&name) && pending.version.inputs == inputs);
+            let explicit_seed = next.take.as_ref().and_then(|take| take.seed);
             let pickup = next.take.as_ref().and_then(|take| take.pickup.clone());
             // What stays on a machine that's gone isn't read: a function does without it.
             let mut gone = BTreeSet::new();
@@ -6310,18 +6340,54 @@ impl Walk {
             if doc.enhanced_stale(i, stand) {
                 bound.warnings.push(format!("{name}: its Enhanced prompt was written for an earlier Original or other references, so Cozy sent the Original."));
             }
-            let (input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);
+            let (mut input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);
+            if let Some(seed) = explicit_seed {
+                if maker.accepts.contains("seed") {
+                    input.insert("seed".into(), json!(seed));
+                } else {
+                    warnings.push(format!("{name}: {} takes no seed, so --seed {seed} was ignored.", package.name));
+                }
+            }
             warnings.dedup();
             // A function with no seed has one result per inputs, as has an asset that names one.
             let fixed = input.contains_key("seed");
             let seeded = !fixed && maker.accepts.contains("seed");
+            let seed_matches = |ver_seed: Option<u64>| match explicit_seed {
+                Some(seed) => ver_seed == Some(seed),
+                None => true,
+            };
+            let holds = now
+                .asset(&name)
+                .and_then(|held| held.succeeded_versions().rev().find(|version| version.inputs == inputs && seed_matches(version.seed)))
+                .map(|version| version.number);
+            let going = now
+                .pending
+                .values()
+                .any(|pending| name_key(&pending.asset) == name_key(&name) && pending.version.inputs == inputs && seed_matches(pending.version.seed));
             if !seeded && pickup.is_none() && (holds.is_some() || going) {
-                let stands = holds.map_or_else(|| "one is already being made".to_owned(), |number| format!("{noun} {number} stays"));
                 // A fixed seed is the box's (or its tool's), never the package's.
                 let why = if fixed { "its seed is fixed".to_owned() } else { format!("{} takes no seed", package.name) };
                 match holds {
-                    Some(number) => self.stands(&name, noun, number, format!("{why}, so the same inputs always give the same result")),
-                    None => self.say(Told::Said { message: format!("{name}: {why}, so the same inputs always give the same result, and {stands}."), name: Some(name.clone()) }),
+                    Some(number) => self.stands(&key, &name, noun, number, format!("{why}, so the same inputs always give the same result")),
+                    None => {
+                        let reason = if fixed {
+                            format!("{why}, so one take is already being made (set `seed: null` or pass `--seed A,B,C` for multiple takes)")
+                        } else {
+                            format!("{why}, so one take is already being made")
+                        };
+                        self.say(Told::Said { message: format!("{name}: {reason}"), name: Some(name.clone()) });
+                        keep_job(
+                            self.folder(),
+                            self.project.jobs.ended(Job {
+                                id: key.clone(),
+                                asset: name.clone(),
+                                state: JobState::Done,
+                                noun: noun.into(),
+                                why: Some(reason),
+                                ..Job::default()
+                            }),
+                        );
+                    }
                 }
                 return self.folder().update_walk(|walk| settle(&mut walk.walk));
             }
@@ -6366,10 +6432,21 @@ impl Walk {
             };
             // Its id is its take's, from the render that asked it (cl-945).
             let mut version = Version { id: key.clone(), inputs: inputs.clone(), warnings, text: doc.text(i, stand.get(i).is_some_and(|now| now.enhanced)), fields: Some(doc.authoring_fields(i)), routed: routed_provenance, ..Default::default() };
-            if seeded {
+            if let Some(seed) = explicit_seed.filter(|_| maker.accepts.contains("seed")) {
+                version.seed = Some(seed);
+            } else if seeded {
                 // A failed run's seed is kept for the next try on these inputs, so finished segments aren't paid twice.
-                // Try again is a render of what failed on these inputs: the same seed, so its finished calls come from the memo.
-                let tried = now.asset(&name).and_then(|held| held.tried.as_ref()).filter(|tried| tried.inputs == inputs).map(|tried| tried.seed);
+                // Consume it once so `-n N` never hands the same failed seed to multiple concurrent takes.
+                let mut tried = None;
+                if now.asset(&name).and_then(|held| held.tried.as_ref()).is_some_and(|held| held.inputs == inputs) {
+                    let _ = self.folder().update_lock(|lock| {
+                        if let Some(held) = lock.assets.get_mut(&name_key(&name))
+                            && held.tried.as_ref().is_some_and(|held| held.inputs == inputs)
+                        {
+                            tried = held.tried.take().map(|held| held.seed);
+                        }
+                    });
+                }
                 // Else the seed its draft was predicted with (cl-1123): the request its machine made ready is the one it is sent, and
                 // that item stays listed for it, whatever the box is guessed as before it is sent.
                 version.seed = Some(tried.unwrap_or_else(|| {

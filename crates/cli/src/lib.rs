@@ -26,6 +26,7 @@ mod node;
 mod open;
 mod output;
 mod package;
+mod place;
 mod plan;
 mod prefetch;
 mod progress;
@@ -98,6 +99,8 @@ enum Command {
     Diff(node::Diff),
     /// Remove nodes; the page's Undo brings them back.
     Delete(node::Delete),
+    /// Read or arrange node positions on the canvas.
+    Place(place::Args),
     /// What a file of nodes can hold: kinds, tools and their fields.
     Explain(node::Explain),
     /// Inspect an existing take locally: exact frames, audio and motion, without a render.
@@ -321,6 +324,7 @@ async fn dispatch(ctx: &Context, command: Command) -> Result<ExitCode, Error> {
         Command::Apply(args) => node::apply(ctx, args).await,
         Command::Diff(args) => node::diff(ctx, args).await,
         Command::Delete(args) => node::delete(ctx, args).await,
+        Command::Place(args) => place::exec(ctx, args).await,
         Command::Machine(args) => machine::exec(ctx, args).await,
         Command::Package(args) => package::exec(ctx, args).await,
         Command::Dataset(args) => dataset::exec(ctx, args).await,

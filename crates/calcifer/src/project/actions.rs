@@ -117,6 +117,7 @@ pub(super) fn bind(
                 a.asset == b.asset
                     && a.approve == b.approve
                     && a.pickup == b.pickup
+                    && a.seed == b.seed
                     && a.target == b.target
                     && current.iter().any(|j| j.id == a.key)
             })
@@ -164,6 +165,7 @@ mod tests {
                     target: Target::default(),
                     approve: false,
                     pickup: None,
+                    seed: None,
                 })
                 .collect(),
             ..Ask::default()

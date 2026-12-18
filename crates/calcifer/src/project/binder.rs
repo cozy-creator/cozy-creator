@@ -1145,7 +1145,10 @@ impl<'a> Binder<'a> {
                     }
                 }
             }
-            state.said.push(self.no_file(at, inner));
+            let should_warn = is_edited || mention.version.is_some() || self.box_has_takes(&mention);
+            if should_warn {
+                state.said.push(self.no_file(at, inner));
+            }
             return PromptAction::Words(mention.name.to_owned());
         };
         // A part that couldn't be cut is sent whole, which may be a kind this can't use.
@@ -1410,6 +1413,20 @@ impl<'a> Binder<'a> {
             }
         }
         Some(Some(named))
+    }
+
+    /// Whether the referenced box has any succeeded take (whose file is missing/unavailable on this computer),
+    /// as opposed to an unrendered/text-only character or placeholder node with zero takes.
+    fn box_has_takes(&self, mention: &graph::Mention) -> bool {
+        let Some(j) = self.box_of(mention) else { return false };
+        let asset = &self.call.doc.assets[j];
+        self.call.stand[j].files.as_ref().is_some_and(|files| !files.is_empty())
+            || self
+                .call
+                .lock
+                .asset(&asset.name)
+                .and_then(folder::Asset::latest_succeeded)
+                .is_some()
     }
 
     /// What `mention` names, before any part of it is cut. None: it names nothing; Some(None): its box has no file.
@@ -4288,5 +4305,100 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "option_retired");
         assert!(err.message.contains("Use `<edit:name>`"));
+    }
+
+    #[test]
+    fn unrendered_character_mention_falls_back_quietly_while_missing_take_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "c1".into(),
+                    name: "mio".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        ("asset_type".into(), json!("character")),
+                        ("description".into(), json!("young woman with platinum bob")),
+                    ],
+                    at: None,
+                },
+                Boxed {
+                    id: "c2".into(),
+                    name: "vega".into(),
+                    fields: vec![("node_kind".into(), json!("image"))],
+                    at: None,
+                },
+            ],
+        };
+        let mut lock = Lock::default();
+        let vega_sha = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned();
+        lock.assets.insert(
+            "vega".into(),
+            folder::Asset {
+                versions: vec![folder::Version {
+                    number: 1,
+                    files: Files::from([("image".into(), vega_sha.clone())]),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let stand = doc.stand(&lock);
+        let gone = BTreeSet::from([vega_sha]);
+        let qwen = api::builtins::find("qwen-image-2").unwrap().interface();
+        let callable = qwen.callables.iter().find(|c| c.name == "image").unwrap();
+
+        // 1. Mentioning unrendered character `<mio>` (0 takes) falls back to its name with no noisy warning.
+        let fields_mio: Map<String, Value> =
+            serde_json::from_value(json!({ "instructions": "Design sheet of <mio>" })).unwrap();
+        let bound_mio = bind(&Call {
+            name: "mio_sheet",
+            tool: "qwen-image-2/image",
+            package: "_/qwen-image-2",
+            title: "Qwen Image 2.1",
+            callable,
+            fields: &fields_mio,
+            reserved: &[],
+            doc: &doc,
+            own: None,
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        })
+        .unwrap();
+        assert_eq!(bound_mio.payload["instructions"]["text"], json!("Design sheet of mio"));
+        assert!(bound_mio.warnings.is_empty(), "expected no warning for zero-take character node, got {:?}", bound_mio.warnings);
+
+        // 2. Mentioning `<vega>` whose take exists but whose file is missing/gone DOES still warn.
+        let fields_vega: Map<String, Value> =
+            serde_json::from_value(json!({ "instructions": "Portrait of <vega>" })).unwrap();
+        let bound_vega = bind(&Call {
+            name: "vega_sheet",
+            tool: "qwen-image-2/image",
+            package: "_/qwen-image-2",
+            title: "Qwen Image 2.1",
+            callable,
+            fields: &fields_vega,
+            reserved: &[],
+            doc: &doc,
+            own: None,
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        })
+        .unwrap();
+        assert!(
+            bound_vega.warnings.iter().any(|w| w.contains("<vega> has no file on this computer")),
+            "expected warning for missing take file, got {:?}",
+            bound_vega.warnings
+        );
     }
 }

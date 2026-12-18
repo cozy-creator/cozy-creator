@@ -1777,6 +1777,70 @@ pub(crate) async fn prefetch_upcoming(
         .into_response())
 }
 
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct CancelPrefetchQuery {
+    #[serde(default)]
+    on: Option<String>,
+}
+
+/// `DELETE /v1/upcoming[?on=<machine|all>]`: clears upcoming and speculative prepare lists on the
+/// target machine(s), cancelling any in-progress prefetch downloads.
+pub(crate) async fn cancel_prefetch(
+    State(api): State<Arc<Api>>,
+    axum::extract::Query(query): axum::extract::Query<CancelPrefetchQuery>,
+) -> Result<axum::response::Response, Refusal> {
+    let target = query
+        .on
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let machine_names: Vec<String> = match target {
+        Some(all) if all.eq_ignore_ascii_case("all") => {
+            let list = api.machines.list(false).await.map_err(Refusal)?;
+            list.machines
+                .into_iter()
+                .filter(|m| m.state == MachineState::Ready)
+                .map(|m| m.name)
+                .collect()
+        }
+        Some(name) => {
+            api::calcifer::local_usable(name).map_err(Refusal)?;
+            vec![name.to_owned()]
+        }
+        None => {
+            let list = api.machines.list(false).await.map_err(Refusal)?;
+            let chosen = list
+                .machines
+                .iter()
+                .find(|m| m.kind != MachineKind::Local && m.state == MachineState::Ready)
+                .or_else(|| list.machines.iter().find(|m| m.state == MachineState::Ready))
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| "local".to_owned());
+            vec![chosen]
+        }
+    };
+    let mut cleared = Vec::with_capacity(machine_names.len());
+    for machine_name in machine_names {
+        api.machines.lists.clear_machine(&machine_name);
+        if let Ok((row, link)) = api.machines.linked(&machine_name) {
+            let _ = link.upcoming(&v1::Upcoming { jobs: vec![] }).await;
+            let _ = link.prepare(&v1::Prepare { items: vec![] }).await;
+            cleared.push(row.name);
+        } else if target.is_some() && !target.is_some_and(|t| t.eq_ignore_ascii_case("all")) {
+            return Err(Refusal(Error::new(
+                Kind::Unavailable,
+                "machine_unavailable",
+                format!("Machine {machine_name} is not currently reachable."),
+            )));
+        }
+    }
+    Ok((
+        StatusCode::OK,
+        Json(api::calcifer::PrefetchCanceled { machines: cleared }),
+    )
+        .into_response())
+}
+
 /// Whether `hub_release <= builtin_release` using PEP 440 version comparison (falls back to exact match).
 fn release_at_most(hub_release: &str, builtin_release: &str) -> bool {
     match (

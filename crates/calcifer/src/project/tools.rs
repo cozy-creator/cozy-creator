@@ -387,41 +387,116 @@ pub(crate) fn retimed_timeline(held: &Map<String, Value>, fields: &Map<String, V
 /// Validate the wire form before translating it. Serde alone would silently
 /// ignore unknown keys and a first-track projection would lose other clips.
 pub(super) fn checked_timeline(value: &Value, path: &str) -> Result<Timeline, Vec<node::Said>> {
+    const SHAPE: &str = "{tracks: [{clips: [{clip: \"<name>\", in?, out?, frames?}]}]}";
     let mut errors = vec![];
-    let mut reject = |path: String, code: &str, message: String| {
+    let push_err = |errors: &mut Vec<node::Said>, path: String, code: &str, message: String| {
         errors.push(node::Said {
             code: code.to_owned(),
-            remedy: "Use one track of video or still clips with supported frame fields.".into(),
-            next: "cozy explain --schema cozy/edit.timeline".into(),
+            remedy: format!("Use {SHAPE} (one track of video or still clips)."),
+            next: "cozy explain cozy/edit".into(),
             ..node::Said::new(path, message)
         });
     };
-    let mut keys = |object: &Value, at: &str, allowed: &[&str]| {
+    let check_keys = |errors: &mut Vec<node::Said>, object: &Value, at: &str, allowed: &[&str]| {
         for key in object.as_object().into_iter().flat_map(|map| map.keys()) {
             if !allowed.contains(&key.as_str()) {
-                reject(format!("{at}.{key}"), "timeline_field_unknown", format!("unsupported timeline field {key}"));
+                push_err(errors, format!("{at}.{key}"), "timeline_field_unknown", format!("unsupported timeline field {key}"));
             }
         }
     };
-    keys(value, path, &["tracks"]);
-    for (i, track) in value["tracks"].as_array().into_iter().flatten().enumerate() {
-        let at = format!("{path}.tracks.{i}");
-        keys(track, &at, &["clips"]);
-        for (j, clip) in track["clips"].as_array().into_iter().flatten().enumerate() {
-            keys(clip, &format!("{at}.clips.{j}"), &["clip", "in", "out", "frames"]);
+    let Some(root) = value.as_object() else {
+        push_err(
+            &mut errors,
+            path.to_owned(),
+            "timeline_invalid",
+            format!("timeline must be a mapping {SHAPE}, not {}", value_kind(value)),
+        );
+        return Err(errors);
+    };
+    check_keys(&mut errors, value, path, &["tracks"]);
+    let mut shape_failed = false;
+    match root.get("tracks") {
+        None => {
+            push_err(&mut errors, path.to_owned(), "timeline_invalid", format!("timeline is missing `tracks`; expected {SHAPE}"));
+            shape_failed = true;
         }
+        Some(tracks) if !tracks.is_array() => {
+            push_err(
+                &mut errors,
+                format!("{path}.tracks"),
+                "timeline_invalid",
+                format!("`tracks` must be a list of tracks; expected {SHAPE}, not {}", value_kind(tracks)),
+            );
+            shape_failed = true;
+        }
+        Some(tracks) => {
+            for (i, track) in tracks.as_array().into_iter().flatten().enumerate() {
+                let at = format!("{path}.tracks.{i}");
+                let Some(track_obj) = track.as_object() else {
+                    push_err(
+                        &mut errors,
+                        at,
+                        "timeline_invalid",
+                        format!("each track must be a mapping `{{clips: [{{clip: \"<name>\"}}]}}`, not {}; expected {SHAPE}", value_kind(track)),
+                    );
+                    shape_failed = true;
+                    continue;
+                };
+                check_keys(&mut errors, track, &at, &["clips"]);
+                match track_obj.get("clips") {
+                    None => {
+                        push_err(&mut errors, at, "timeline_invalid", format!("track is missing `clips`; expected {SHAPE}"));
+                        shape_failed = true;
+                    }
+                    Some(clips) if !clips.is_array() => {
+                        push_err(
+                            &mut errors,
+                            format!("{at}.clips"),
+                            "timeline_invalid",
+                            format!("`clips` must be a list of `{{clip: \"<name>\"}}` objects, not {}", value_kind(clips)),
+                        );
+                        shape_failed = true;
+                    }
+                    Some(clips) => {
+                        for (j, clip) in clips.as_array().into_iter().flatten().enumerate() {
+                            let clip_at = format!("{at}.clips.{j}");
+                            if !clip.is_object() {
+                                push_err(
+                                    &mut errors,
+                                    clip_at,
+                                    "timeline_clip_invalid",
+                                    format!("each clip must be a mapping `{{clip: \"<name>\"}}` (optional `in`, `out`, or `frames`), not {}", value_kind(clip)),
+                                );
+                                shape_failed = true;
+                            } else {
+                                check_keys(&mut errors, clip, &clip_at, &["clip", "in", "out", "frames"]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if shape_failed {
+        return Err(errors);
     }
     let timeline = match serde_json::from_value::<Timeline>(value.clone()) {
         Ok(timeline) => timeline,
         Err(why) => {
-            reject(path.to_owned(), "timeline_invalid", format!("invalid timeline: {why}"));
+            push_err(&mut errors, path.to_owned(), "timeline_invalid", format!("invalid timeline ({why}); expected {SHAPE}"));
             return Err(errors);
         }
     };
     for (i, track) in timeline.tracks.iter().enumerate() {
         let at = format!("{path}.tracks.{i}");
         if i > 0 {
-            reject(at.clone(), "timeline_track_unsupported", "this editor supports only one track".into());
+            push_err(
+                &mut errors,
+                at.clone(),
+                "timeline_track_unsupported",
+                "this editor supports only one track; put all clips inside one track's `clips:` list (`tracks: [{clips: [{clip: \"<a>\"}, {clip: \"<b>\"}]}]`)"
+                    .into(),
+            );
         }
         for (j, clip) in track.clips.iter().enumerate() {
             let at = format!("{at}.clips.{j}");
@@ -432,20 +507,31 @@ pub(super) fn checked_timeline(value: &Value, path: &str) -> Result<Timeline, Ve
                 .and_then(mention)
                 .filter(|m| m.role.is_reference());
             if name.is_none() {
-                reject(format!("{at}.clip"), "timeline_clip_invalid", "a clip must name exactly one <node> or <node.N>".into());
+                push_err(&mut errors, format!("{at}.clip"), "timeline_clip_invalid", "a clip must name exactly one <node> or <node.N>".into());
             }
             if clip.frames.is_some() && (clip.first.is_some() || clip.out.is_some()) {
-                reject(format!("{at}.frames"), "timeline_clip_invalid", "a still's frames cannot be combined with video in or out points".into());
+                push_err(&mut errors, format!("{at}.frames"), "timeline_clip_invalid", "a still's frames cannot be combined with video in or out points".into());
             }
             if clip.frames == Some(0) {
-                reject(format!("{at}.frames"), "timeline_clip_invalid", "a still needs at least one frame".into());
+                push_err(&mut errors, format!("{at}.frames"), "timeline_clip_invalid", "a still needs at least one frame".into());
             }
             if clip.out.is_some_and(|end| end <= clip.first.unwrap_or_default()) {
-                reject(format!("{at}.out"), "timeline_clip_invalid", "a video's out point must be later than its in point".into());
+                push_err(&mut errors, format!("{at}.out"), "timeline_clip_invalid", "a video's out point must be later than its in point".into());
             }
         }
     }
     if errors.is_empty() { Ok(timeline) } else { Err(errors) }
+}
+
+fn value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "a mapping",
+    }
 }
 
 /// `fields` as the file writes them, the wire's `timeline` as `tracks`.
@@ -509,6 +595,25 @@ mod timeline_tests {
         let (fields, warnings) = in_the_file(&Map::from_iter([("timeline".into(), timeline)])).unwrap();
         assert!(warnings.is_empty());
         assert_eq!(fields["tracks"][0]["clips"][0], json!({"video":"<a.3>", "in":4, "out":33}));
+    }
+
+    #[test]
+    fn timeline_shape_errors_point_at_canonical_tracks_clips_form() {
+        for bad in [
+            json!(["<shot_01>", "<shot_02>"]),
+            json!([{"clips": [{"clip": "<shot_01>"}]}]),
+            json!({"tracks": [[{"clip": "<shot_01>"}]]}),
+            json!({"tracks": [{"clips": ["<shot_01>"]}]}),
+        ] {
+            let errors = checked_timeline(&bad, "cut.timeline").unwrap_err();
+            assert!(!errors.is_empty());
+            assert!(
+                errors.iter().any(|e| e.message.contains("tracks") || e.message.contains("{clip:")),
+                "unexpected error for {bad}: {:?}",
+                errors
+            );
+            assert!(errors.iter().all(|e| e.next == "cozy explain cozy/edit"));
+        }
     }
 
     #[test]

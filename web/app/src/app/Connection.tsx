@@ -405,6 +405,7 @@ class Bridge {
         this.runs.clear()
         this.pendingInline.clear()
         this.clearInlineFlush()
+        this.revs.clear()
         for (const [id, epoch] of this.privacyEpoch) this.privacyEpoch.set(id, epoch + 1)
         this.vaultChanged("", "recheck")
         this.refreshGlobals(false)
@@ -413,6 +414,7 @@ class Bridge {
         this.runs.clear()
         this.pendingInline.clear()
         this.clearInlineFlush()
+        this.revs.clear()
         for (const [id, epoch] of this.privacyEpoch) this.privacyEpoch.set(id, epoch + 1)
         this.vaultChanged("", "recheck")
         this.refreshGlobals(true)
@@ -505,8 +507,8 @@ class Bridge {
         }
         const revision = event.cursor ? JSON.stringify([event.cursor.generation, event.cursor.sequence]) : event.rev
         if (this.revs.get(event.id) === revision) break
-        this.revs.set(event.id, revision)
         if (event.whole || (event.rows == null && event.assets == null && event.state == null)) {
+          this.revs.set(event.id, revision)
           this.changed(event.id, { cursor: event.cursor })
           break
         }
@@ -531,6 +533,9 @@ class Bridge {
           const needsAssetFetch = Boolean(event.assets?.length && event.rows == null)
           const needsHeadFetch = Boolean(event.head && event.state == null)
           const inlineCursor = needsAssetFetch || needsHeadFetch ? null : (event.cursor ?? null)
+          if (state || needsAssetFetch || needsHeadFetch) {
+            this.revs.set(event.id, revision)
+          }
           if (state && (filteredRows.length || gone.length || event.state != null || inlineCursor)) {
             let batch = this.pendingInline.get(event.id)
             if (!batch) {
@@ -578,6 +583,7 @@ class Bridge {
           }
           break
         }
+        this.revs.set(event.id, revision)
         this.changed(event.id, event)
         break
       }

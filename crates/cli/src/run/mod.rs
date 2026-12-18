@@ -320,6 +320,35 @@ async fn release(ctx: &Context, reference: &str, on: Option<&str>) -> Result<Exi
     Ok(ExitCode::SUCCESS)
 }
 
+/// If `raw` matches a node in `project_id` (case/hyphen-insensitively, matching Calcifer's `name_key`),
+/// return its canonical node name. Only checks bare identifiers without `/` or `@`.
+async fn project_node(ctx: &Context, project_id: &str, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('@') {
+        return None;
+    }
+    let calcifer = ctx.calcifer().await.ok()?;
+    let state: api::calcifer::project::State = calcifer
+        .get(&crate::calcifer_client::path(&["v1", "projects", project_id]))
+        .await
+        .ok()?;
+    let wanted = trimmed.replace('-', "_").to_ascii_lowercase();
+    state
+        .assets
+        .into_iter()
+        .find(|asset| asset.name.replace('-', "_").to_ascii_lowercase() == wanted)
+        .map(|asset| asset.name)
+}
+
+fn node_instead_of_package_error(node: &str, next: String) -> Error {
+    Error::new(
+        Kind::Usage,
+        "target_is_project_node",
+        format!("{node} is a node in this project, not a Hub package."),
+    )
+    .next(next)
+}
+
 async fn run(ctx: &Context, args: RunArgs) -> Result<ExitCode, Error> {
     let cwd = std::env::current_dir()
         .map_err(|e| Error::new(Kind::Internal, "cwd", format!("the working directory: {e}")))?;
@@ -343,7 +372,17 @@ async fn run(ctx: &Context, args: RunArgs) -> Result<ExitCode, Error> {
             output::warn(&format!("--describe runs nothing, so Cozy ignored what was given to run it with. Leave out --describe to run {written}."));
         }
         return match local(ctx, &written, &cwd)? {
-            None => describe(ctx, &written, None, args.on.as_deref(), None).await,
+            None => match describe(ctx, &written, None, args.on.as_deref(), None).await {
+                Err(e) if e.code == "package_not_found" => {
+                    if let Ok(addr) = crate::project::address(ctx).await
+                        && let Some(node) = project_node(ctx, &addr.id, &written).await
+                    {
+                        return Err(node_instead_of_package_error(&node, format!("cozy get {node}")));
+                    }
+                    Err(e)
+                }
+                other => other,
+            },
             Some((package, function)) => {
                 let (code, project) = Sender::local_code(ctx, &package).await?;
                 describe(ctx, &function.unwrap_or_default(), Some(&code), args.on.as_deref(), project.as_deref()).await
@@ -357,9 +396,42 @@ async fn run(ctx: &Context, args: RunArgs) -> Result<ExitCode, Error> {
         Some((package, function)) => (function.unwrap_or_default(), Some(sender.code(&package).await?), Some(package)),
         None => (written, None, None),
     };
+    // Inside a project, `cozy run <node>` recognizes project nodes first (unless `<node>` is a known built-in package).
+    if code.is_none()
+        && api::builtins::find(&target).is_none()
+        && let Some(node) = project_node(ctx, &within, &target).await
+    {
+        let render_only = !inputs
+            && args.assets.is_empty()
+            && args.loras.is_empty()
+            && args.fidelities.is_empty()
+            && args.gpus.is_none()
+            && args.lane.is_none()
+            && args.attention_kernel.is_none()
+            && args.attention_capture.is_none()
+            && args.output.is_none()
+            && args.previews.is_none()
+            && !args.stays;
+        if render_only {
+            if !ctx.json {
+                anstream::eprintln!("note: {node} is a project node; rendering it (same as `cozy render {node}`)");
+            }
+            return crate::render::render_node(ctx, node, args.on, args.detach).await;
+        }
+        return Err(node_instead_of_package_error(&node, format!("cozy render {node}")));
+    }
     // A named function with default inputs still runs; an unnamed package lists its functions.
     if !inputs && args.assets.is_empty() {
-        let described = self::target(ctx, &target, code.as_ref(), args.on.as_deref(), Some(&within)).await?;
+        let described = match self::target(ctx, &target, code.as_ref(), args.on.as_deref(), Some(&within)).await {
+            Ok(described) => described,
+            Err(e) if e.code == "package_not_found" => {
+                if let Some(node) = project_node(ctx, &within, &target).await {
+                    return Err(node_instead_of_package_error(&node, format!("cozy render {node}")));
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         if described.contract.is_none() {
             print_functions(ctx, &described);
             return Ok(ExitCode::SUCCESS);
@@ -369,6 +441,12 @@ async fn run(ctx: &Context, args: RunArgs) -> Result<ExitCode, Error> {
     match send(ctx, ask, package.as_deref(), args.previews.as_deref(), args.detach).await {
         // A package's functions, when the run names none and gives it nothing.
         Err(e) if e.code == "function_unnamed" && !inputs => functions(ctx, &target, code.as_ref(), args.on.as_deref(), Some(&within)).await,
+        Err(e) if e.code == "package_not_found" => {
+            if let Some(node) = project_node(ctx, &within, &target).await {
+                return Err(node_instead_of_package_error(&node, format!("cozy render {node}")));
+            }
+            Err(e)
+        }
         Err(e) => Err(e),
         Ok(SubmittedRun::Detached(run)) => {
             follow::record(ctx, &run)?;

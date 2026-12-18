@@ -43,17 +43,27 @@ pub(crate) async fn restart_calcifer(ctx: &Context, _args: Restart) -> Result<Ex
 #[derive(clap::Args, Debug)]
 pub(crate) struct Status {}
 
-/// The current project's health and actionable warnings.
+/// The current project's health, active downloads, and actionable warnings.
 pub(crate) async fn status(ctx: &Context, _args: Status) -> Result<ExitCode, Error> {
     let project = crate::project::current(ctx).await?;
+    let downloads = active_downloads(ctx, &project.id).await;
     let attention = project.absent > 0 || !project.missing.is_empty() || !project.warnings.is_empty() || !project.unsent.is_empty();
-    let mut next = Vec::new();
-    next.push("cozy open");
+    let mut next: Vec<String> = Vec::new();
+    next.push("cozy open".to_owned());
     if !attention {
-        next.push("cozy run --help");
+        next.push("cozy run --help".to_owned());
     }
     if !ctx.full && (project.warnings.len() > 10 || project.unsent.len() > 5) {
-        next.push("cozy status --full");
+        next.push("cozy status --full".to_owned());
+    }
+    let mut cancel_machines: Vec<&str> = Vec::new();
+    for dl in &downloads {
+        if let Some(machine) = dl.get("machine").and_then(serde_json::Value::as_str)
+            && !cancel_machines.contains(&machine)
+        {
+            cancel_machines.push(machine);
+            next.push(format!("cozy prefetch --cancel --on {machine}"));
+        }
     }
     let mut document = json!({
         "project": if ctx.full {
@@ -68,10 +78,14 @@ pub(crate) async fn status(ctx: &Context, _args: Status) -> Result<ExitCode, Err
             "unrendered_assets": project.missing.len(),
             "missing_files": project.absent,
             "warnings": project.warnings.len(),
+            "downloads": downloads.len(),
         },
         "warnings": project.warnings.iter().take(if ctx.full { usize::MAX } else { 10 }).collect::<Vec<_>>(),
         "next": next,
     });
+    if !downloads.is_empty() {
+        document["downloads"] = json!(downloads);
+    }
     if !project.unsent.is_empty() {
         document["counts"]["errors"] = json!(project.unsent.len());
         document["errors"] = json!(project.unsent.iter().take(if ctx.full { usize::MAX } else { 5 }).collect::<Vec<_>>());
@@ -80,8 +94,43 @@ pub(crate) async fn status(ctx: &Context, _args: Status) -> Result<ExitCode, Err
     if !project.notes.is_empty() {
         document["notes"] = json!(project.notes.iter().map(|note| &note.message).collect::<Vec<_>>());
     }
-    output::view(ctx, &document, &["project", "health", "counts", "warnings", "errors", "notes", "next"])?;
+    output::view(ctx, &document, &["project", "health", "counts", "downloads", "warnings", "errors", "notes", "next"])?;
     Ok(ExitCode::SUCCESS)
+}
+
+async fn active_downloads(ctx: &Context, project_id: &str) -> Vec<serde_json::Value> {
+    let Ok(calcifer) = ctx.calcifer().await else {
+        return vec![];
+    };
+    let Ok(list) = calcifer
+        .get_query::<_, api::calcifer::MachineList>("/v1/machines", &[("project", project_id)])
+        .await
+    else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for machine in list.machines {
+        let Some(status) = machine.status else { continue };
+        for op in status.activity {
+            if op.kind != "download" {
+                continue;
+            }
+            let target = if op.release.is_empty() {
+                op.subject.clone()
+            } else {
+                format!("{}@{}", op.subject, op.release)
+            };
+            out.push(json!({
+                "machine": machine.name,
+                "subject": target,
+                "stage": op.stage,
+                "bytes_done": op.bytes_done,
+                "bytes_total": op.bytes_total,
+                "speculative": op.speculative,
+            }));
+        }
+    }
+    out
 }
 
 /// Which of a machine's logs, and how much of it.
