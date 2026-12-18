@@ -10,6 +10,7 @@ import { SELF } from "./versions"
 import { mentionsIn, slotDisplayLabel, textsIn } from "./text"
 
 export type ReferenceMediaKind = "image" | "video" | "audio" | "text" | "file"
+export type ReferenceRole = "edit" | "reference" | "slot"
 
 export interface FocusReferenceItem {
   key: string
@@ -18,7 +19,8 @@ export interface FocusReferenceItem {
   displayName: string
   version?: number
   kind: ReferenceMediaKind
-  role: "reference" | "slot"
+  role: ReferenceRole
+  isEditTarget?: boolean
   roleLabel?: string
   kindLabel: string
   sha256?: string
@@ -29,6 +31,37 @@ export interface FocusReferenceItem {
   unused?: string
   clickable: boolean
 }
+
+/** Per-take provenance override used when viewing a landed (rendered or failed) take in Focus mode. */
+export interface TakeReferencesOverride {
+  /** True while the take's persisted snapshot is loading or unavailable (returns `[]` rather than stale draft refs). */
+  pending?: boolean
+  /** Take origin (`"imported"` always yields `[]`). */
+  origin?: string | null
+  /** Tool that generated this take (may differ from the node's current tool). */
+  tool?: string | null
+  /** Persisted authoring fields of this take (`take.fields`). */
+  fields?: Record<string, unknown> | null
+  /** Include `<edit:...>` source targets in the left column (true when viewing a rendered/failed take). */
+  includeEditTargets?: boolean
+}
+
+const NON_REFERENCE_TAKE_KEYS = new Set([
+  "enhanced",
+  "models",
+  "lora",
+  "loras",
+  "seed",
+  "rewriter",
+  "edit_frame",
+  "description",
+  "aspect_ratio",
+  "megapixels",
+  "face_identity",
+  "starred",
+  "node_kind",
+  "asset_type",
+])
 
 const KIND_LABELS: Record<ReferenceMediaKind, string> = {
   image: "Image",
@@ -86,47 +119,88 @@ function mentionDedupKey(
 }
 
 /**
- * Collects all non-edit reference assets (`<name>`, `<name.N>`, `<slot:name>`, `<ref:name>`)
- * referenced by `name`'s active prompt/slot fields in Focus mode.
+ * Collects reference assets (`<name>`, `<name.N>`, `<slot:name>`, `<ref:name>`, and `<edit:...>` when
+ * `takeOverride.includeEditTargets` is true) for Focus mode's left references column.
  *
- * `<edit:...>` mentions are excluded so the edited target image exclusively owns the background
- * canvas while additional references appear simultaneously in the left references column.
+ * - In draft mode (`takeOverride` omitted): reads the active draft's live fields via `store.valueOf`
+ *   and excludes `<edit:...>` mentions (the edit target exclusively owns the draft center backdrop).
+ * - In take-viewing mode (`takeOverride` provided): reads ONLY that take's persisted `fields` + `tool`
+ *   and includes `<edit:...>` sources first with an `Edit` badge so the left rail always matches the
+ *   viewed take rather than a different draft's stale references (cl-1411).
  */
 export function collectFocusReferences(
   store: CanvasStore,
   name: string,
   view: NodeRecord,
   tools: Map<string, Tool>,
+  takeOverride?: TakeReferencesOverride,
 ): FocusReferenceItem[] {
   const asset = view.asset
-  if (!asset?.tool) return []
+  if (!asset) return []
 
-  const fields = fieldsOf(asset, tools)
+  const isTakeScoped = takeOverride !== undefined
+  if (isTakeScoped) {
+    if (takeOverride.pending || takeOverride.origin === "imported" || !takeOverride.fields) {
+      return []
+    }
+  } else if (!asset.tool) {
+    return []
+  }
+
+  const effectiveTool = isTakeScoped ? (takeOverride.tool ?? undefined) : asset.tool
+  const fields = effectiveTool ? fieldsOf({ ...asset, tool: effectiveTool }, tools) : []
   const rawMentions: Array<{ mention: string; slotField?: (typeof fields)[number] }> = []
-  for (const field of fields) {
-    const val = store.valueOf(name, field.field)
-    for (const text of textsIn(val)) {
-      for (const mention of mentionsIn(text)) {
-        rawMentions.push({ mention, slotField: field.type === "slot" ? field : undefined })
+
+  if (isTakeScoped) {
+    const takeFields = takeOverride.fields!
+    const visitedKeys = new Set<string>()
+    for (const field of fields) {
+      visitedKeys.add(field.field)
+      if (NON_REFERENCE_TAKE_KEYS.has(field.field)) continue
+      const val = takeFields[field.field]
+      for (const text of textsIn(val)) {
+        for (const mention of mentionsIn(text)) {
+          rawMentions.push({ mention, slotField: field.type === "slot" ? field : undefined })
+        }
+      }
+    }
+    for (const [key, val] of Object.entries(takeFields)) {
+      if (visitedKeys.has(key) || NON_REFERENCE_TAKE_KEYS.has(key)) continue
+      for (const text of textsIn(val)) {
+        for (const mention of mentionsIn(text)) {
+          rawMentions.push({ mention })
+        }
+      }
+    }
+  } else {
+    for (const field of fields) {
+      const val = store.valueOf(name, field.field)
+      for (const text of textsIn(val)) {
+        for (const mention of mentionsIn(text)) {
+          rawMentions.push({ mention, slotField: field.type === "slot" ? field : undefined })
+        }
       }
     }
   }
 
-  const toolFields = store.toolFieldsOf(name)
-  const missingSet = new Set(asset.missing ?? [])
+  const toolFields = isTakeScoped ? fields : store.toolFieldsOf(name)
+  const missingSet = isTakeScoped ? new Set<string>() : new Set(asset.missing ?? [])
+  const includeEditTargets = Boolean(takeOverride?.includeEditTargets)
   const seen = new Set<string>()
-  const items: FocusReferenceItem[] = []
+  const editItems: FocusReferenceItem[] = []
+  const otherItems: FocusReferenceItem[] = []
 
   for (const { mention, slotField } of rawMentions) {
     const parsedRole = mentionRoleOf(mention)
-    // Reserve the background canvas exclusively for `<edit:...>` targets; never list `<edit:...>` as a reference row.
-    if (parsedRole.kind === "edit") continue
+    const isEdit = parsedRole.kind === "edit"
+    // In draft mode, reserve the center backdrop exclusively for `<edit:...>` targets.
+    if (isEdit && !includeEditTargets) continue
 
     const said = store.mentionOf(mention, name)
     const explicitMissing = missingSet.has(mention)
-    if (!said && !explicitMissing) continue
+    if (!said && !explicitMissing && !isTakeScoped) continue
 
-    const isSlot = parsedRole.kind === "slot" || Boolean(slotField)
+    const isSlot = !isEdit && (parsedRole.kind === "slot" || Boolean(slotField))
     const targetName = said?.name ?? stripRolePrefix(mention)
     const angled = angleOf(mention)
     const ranged = rangeOf(mention)
@@ -136,12 +210,16 @@ export function collectFocusReferences(
 
     const targetView = said ? store.get(said.name) : undefined
     const file = said ? store.fileOf(mention, name) : null
-    const kind = normalizeKind(store.kindOf(mention, name) ?? file?.field ?? targetView?.asset?.kind)
-    const isMissing = Boolean(explicitMissing || said?.gone || (said && !targetView?.asset))
-    const unused = isMissing ? undefined : asset.unused?.find((entry) => entry.mention === mention)?.why
+    const kind = normalizeKind(
+      (said ? store.kindOf(mention, name) : undefined) ?? file?.field ?? targetView?.asset?.kind,
+    )
+    const isMissing = Boolean(!said || explicitMissing || said.gone || !targetView?.asset)
+    const unused = isTakeScoped || isMissing ? undefined : asset.unused?.find((entry) => entry.mention === mention)?.why
 
     let roleLabel: string | undefined
-    if (parsedRole.kind === "slot") {
+    if (isEdit) {
+      roleLabel = "Edit"
+    } else if (parsedRole.kind === "slot") {
       roleLabel = parsedRole.key === "ref" ? "Ref" : slotDisplayLabel(parsedRole.key, toolFields)
     } else if (slotField) {
       roleLabel = slotField.label
@@ -174,14 +252,15 @@ export function collectFocusReferences(
       file?.duration_ms,
     )
 
-    items.push({
+    const item: FocusReferenceItem = {
       key: dedupKey,
       mention,
       targetName,
       displayName,
       version: said?.number,
       kind,
-      role: isSlot ? "slot" : "reference",
+      role: isEdit ? "edit" : isSlot ? "slot" : "reference",
+      ...(isEdit ? { isEditTarget: true } : {}),
       roleLabel,
       kindLabel: KIND_LABELS[kind],
       sha256: file && !file.absent ? file.sha256 : undefined,
@@ -191,10 +270,12 @@ export function collectFocusReferences(
       missing: isMissing,
       unused,
       clickable: Boolean(said && !isMissing && targetView?.asset && !placingOf(targetView) && nameKey(said.name) !== nameKey(name)),
-    })
+    }
+    if (isEdit) editItems.push(item)
+    else otherItems.push(item)
   }
 
-  return items
+  return [...editItems, ...otherItems]
 }
 
 /**

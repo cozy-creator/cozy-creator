@@ -56,7 +56,7 @@ const FocusReferenceRow = memo(function FocusReferenceRow({ item }: { item: Focu
         {hasAnyBadge && (
           <span className="focus-ref-badges">
             {item.roleLabel && (
-              <span className={`focus-ref-badge role ${item.role === "slot" ? "is-slot" : ""}`}>
+              <span className={`focus-ref-badge role ${item.role === "edit" ? "is-edit" : item.role === "slot" ? "is-slot" : ""}`}>
                 {item.roleLabel}
               </span>
             )}

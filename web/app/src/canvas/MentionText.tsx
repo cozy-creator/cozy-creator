@@ -7,6 +7,7 @@ import type { CanvasStore } from "./CanvasStore"
 import { LET_GO, type LetGo } from "./carry"
 import { ClipRange } from "./ClipRange"
 import { useCanvasStore, useElement } from "./context"
+import { clampedSelectionPoint, dragScrollVelocity, findScrollContainer, wheelDeltaPx } from "./dragSelectScroll"
 import { Thumb } from "./Media"
 import { nameKey } from "./names"
 import { angleOf, baseOf, degrees, FPS, framesIn, isEditMention, mentionRoleOf, normalizeAngleMention, rangeOf, ranged, rawBaseOf, retext, stripRolePrefix, timecode } from "./ranges"
@@ -1027,25 +1028,151 @@ export function MentionText({
     if (x !== menu.x || y !== menu.y) setMenu((now) => (now && now.x === menu.x && now.y === menu.y ? { ...now, x, y } : now))
   }, [menu])
 
-  const startDrag = (el: HTMLElement, from: Place) => {
-    const move = (moved: globalThis.MouseEvent) => {
-      if (!(moved.buttons & 1)) return end()
-      // Past the top or the bottom of words that scroll, they scroll on, as a selection dragged there does.
-      const rect = el.getBoundingClientRect()
-      if (moved.clientY > rect.bottom) el.scrollTop += moved.clientY - rect.bottom
-      else if (moved.clientY < rect.top) el.scrollTop -= rect.top - moved.clientY
-      const to = placeIn(el, moved.clientX, moved.clientY)
+  const startDrag = (el: HTMLElement, from: Place, startX: number, startY: number) => {
+    endDrag.current?.()
+    let scrollEl = findScrollContainer(el)
+    let lastX = startX
+    let lastY = startY
+    let hasDragged = false
+    let raf = 0
+    let lastFrame = 0
+    let carry = 0
+    let active = true
+
+    const resolveScrollEl = () => {
+      if (scrollEl.scrollHeight <= scrollEl.clientHeight + 1) {
+        const next = findScrollContainer(el)
+        if (next !== scrollEl) {
+          scrollEl.removeEventListener("scroll", onScroll)
+          scrollEl = next
+          scrollEl.addEventListener("scroll", onScroll)
+        }
+      }
+      return scrollEl
+    }
+
+    const updateSelection = () => {
+      if (!active || !el.isConnected) return
+      const scroller = resolveScrollEl()
+      const elRect = el.getBoundingClientRect()
+      const scrollRect = scroller.getBoundingClientRect()
+      const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+      const point = clampedSelectionPoint(lastX, lastY, elRect, scrollRect, scroller.scrollTop, maxScroll)
+      const to = placeIn(el, point.x, point.y)
       document.getSelection()?.setBaseAndExtent(from.node, from.offset, to.node, to.offset)
     }
-    endDrag.current?.()
+
+    const stopLoop = () => {
+      if (raf) {
+        cancelAnimationFrame(raf)
+        raf = 0
+      }
+      lastFrame = 0
+      carry = 0
+    }
+
+    const tick = (now: number) => {
+      raf = 0
+      if (!active || !el.isConnected) return
+      const scroller = resolveScrollEl()
+      const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+      if (maxScroll <= 0) {
+        stopLoop()
+        return
+      }
+      const rect = scroller.getBoundingClientRect()
+      const velocity = dragScrollVelocity(lastY, rect.top, rect.bottom)
+      if (velocity === 0) {
+        stopLoop()
+        return
+      }
+      const dt = lastFrame ? Math.min(0.05, Math.max(0, (now - lastFrame) / 1000)) : 1 / 60
+      lastFrame = now
+      carry += velocity * dt
+      const step = Math.trunc(carry)
+      if (step !== 0) {
+        carry -= step
+        const prev = scroller.scrollTop
+        scroller.scrollTop = Math.max(0, Math.min(maxScroll, prev + step))
+        if (scroller.scrollTop !== prev) {
+          updateSelection()
+        }
+      }
+      raf = requestAnimationFrame(tick)
+    }
+
+    const syncLoop = () => {
+      const scroller = resolveScrollEl()
+      if (scroller.scrollHeight <= scroller.clientHeight + 1) {
+        stopLoop()
+        return
+      }
+      const rect = scroller.getBoundingClientRect()
+      const outside = lastY < rect.top || lastY > rect.bottom
+      if (!hasDragged && !outside) {
+        stopLoop()
+        return
+      }
+      const velocity = dragScrollVelocity(lastY, rect.top, rect.bottom)
+      if (velocity !== 0) {
+        if (!raf) {
+          lastFrame = 0
+          raf = requestAnimationFrame(tick)
+        }
+      } else {
+        stopLoop()
+      }
+    }
+
+    const move = (moved: globalThis.MouseEvent) => {
+      if (!(moved.buttons & 1)) return end()
+      lastX = moved.clientX
+      lastY = moved.clientY
+      if (!hasDragged && Math.hypot(lastX - startX, lastY - startY) >= 3) {
+        hasDragged = true
+      }
+      updateSelection()
+      syncLoop()
+    }
+
+    const onScroll = () => {
+      if (!active) return
+      updateSelection()
+    }
+
+    const onWheel = (event: globalThis.WheelEvent) => {
+      if (!active) return
+      const scroller = resolveScrollEl()
+      const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+      if (maxScroll <= 0) return
+      const delta = wheelDeltaPx(event, scroller.clientHeight)
+      if (delta === 0) return
+      event.preventDefault()
+      event.stopPropagation()
+      const prev = scroller.scrollTop
+      scroller.scrollTop = Math.max(0, Math.min(maxScroll, prev + delta))
+      if (scroller.scrollTop !== prev) {
+        hasDragged = true
+        updateSelection()
+      }
+    }
+
     const end = () => {
+      active = false
+      stopLoop()
       if (endDrag.current === end) endDrag.current = null
       window.removeEventListener("mousemove", move, true)
       window.removeEventListener("mouseup", end, true)
+      window.removeEventListener("blur", end)
+      window.removeEventListener("wheel", onWheel, true)
+      scrollEl.removeEventListener("scroll", onScroll)
     }
     endDrag.current = end
     window.addEventListener("mousemove", move, true)
     window.addEventListener("mouseup", end, true)
+    window.addEventListener("blur", end)
+    window.addEventListener("wheel", onWheel, { capture: true, passive: false })
+    scrollEl.addEventListener("scroll", onScroll)
   }
 
   const openChipFromPointer = (chipEl: HTMLElement, clientX: number, clientY: number): Place | null => {
@@ -1086,7 +1213,7 @@ export function MentionText({
     if (chipEl && el.contains(chipEl)) {
       event.preventDefault()
       const from = openChipFromPointer(chipEl, event.clientX, event.clientY)
-      if (from) startDrag(el, from)
+      if (from) startDrag(el, from, event.clientX, event.clientY)
       return
     }
     const selection = document.getSelection()
@@ -1106,7 +1233,7 @@ export function MentionText({
     if (selection?.rangeCount) caret.current = selection.getRangeAt(0).cloneRange()
     const pos = offsetIn(el, from.node, from.offset)
     if (pos !== null) lastSelectionRef.current = { anchor: pos, focus: pos }
-    startDrag(el, from)
+    startDrag(el, from, event.clientX, event.clientY)
   }
 
   /** After each keystroke: `<name>` finished by hand is a chip, and a `<` being typed offers names. Returns whether it auto-chipped. */

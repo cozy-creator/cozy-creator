@@ -633,6 +633,10 @@ button.focus-ref-card:focus-visible {
   font: 600 var(--tiny) / 1.15 var(--sans);
   white-space: nowrap;
 }
+.focus-ref-badge.role.is-edit {
+  background: color-mix(in srgb, var(--ember) 18%, var(--well));
+  color: var(--ember);
+}
 .focus-ref-badge.role.is-slot {
   background: color-mix(in srgb, var(--ember) 15%, var(--well));
   color: var(--ink);

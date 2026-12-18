@@ -3359,6 +3359,7 @@ a.tab:hover {
   min-height: 44px;
   max-height: 180px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: var(--line2) transparent;
   padding: 6px 8px;

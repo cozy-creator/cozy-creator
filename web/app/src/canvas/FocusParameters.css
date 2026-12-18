@@ -153,10 +153,27 @@
 
 /* Live Prompt Rewriter (#4406 Phase 2): quiet inline controls under every prompt field. */
 .prompt-field {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 6px;
   min-width: 0;
+}
+.prompt-field.has-copy-corner .mention-text {
+  padding-right: 44px;
+}
+.prompt-copy-corner {
+  position: absolute;
+  top: 8px;
+  right: 12px;
+  z-index: 2;
+}
+.prompt-field.framed .prompt-copy-corner {
+  top: 22px;
+  right: 26px;
+}
+.prompt-copy-bar-end {
+  flex: none;
 }
 .prompt-field.framed {
   flex: 1;

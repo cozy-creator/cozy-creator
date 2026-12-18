@@ -25,6 +25,8 @@ import { aspectOf, bodyWidth, faceOf, madeHere, makes, makingShape, paints, rati
 import { chipWords, noHash, piecesOf, rowsIn, took } from "./text"
 import { VideoEditor } from "./timeline/VideoEditor"
 import { ToolLine } from "./ToolLine"
+import { TakeDetails, useNodeTake } from "./TakeDetails"
+import { canHaveTakeDetails } from "./takeDetails"
 import { FocusFrame, type FocusResizeStage, useFocusResize } from "./FocusFrame"
 import { FocusReferences } from "./FocusReferences"
 import { CropOverlay } from "./CropOverlay"
@@ -981,6 +983,17 @@ const CardBody = memo(function CardBody({ name, width, actionsSlot }: { name: st
     shownNow.height,
   )
   const canCropNow = canCropOwn || Boolean(editTargetImg)
+  const inspectedVersion =
+    here && view && !cropping && !placing && !view.ui.hereWords && !view.asset?.timeline
+      ? (failedTake?.number ?? shownNow?.number)
+      : undefined
+  const inspectedTakeEligible = canHaveTakeDetails(view?.asset, inspectedVersion)
+  const inspectedTake = useNodeTake(
+    store.projectId,
+    store.servedName(name),
+    inspectedVersion,
+    inspectedTakeEligible,
+  )
   useEffect(() => {
     if (showing !== undefined && unseen?.includes(showing)) store.markSeen(name, showing)
   }, [store, name, showing, unseen])
@@ -1070,7 +1083,20 @@ const CardBody = memo(function CardBody({ name, width, actionsSlot }: { name: st
   const warned = view.ui.warnings?.length && !(asset?.pinned && canFlip && face === "media") && !looking
   const { drafts: cardDrafts, activeDraftId } = useDraftTakes(name)
   const hasTakes = shouldShowTakesRail(view, cardDrafts.length)
-  const focusRefs = here && asset && !placing && !cut ? collectFocusReferences(store, name, view, tools) : []
+  const takeRefsOverride =
+    !view.ui.hereWords && !cut && inspectedVersion !== undefined
+      ? !inspectedTakeEligible
+        ? { origin: "imported" as const }
+        : inspectedTake.isLoading || !inspectedTake.data
+          ? { pending: true }
+          : {
+              origin: inspectedTake.data.origin,
+              tool: inspectedTake.data.routed?.tool ?? inspectedTake.data.tool,
+              fields: inspectedTake.data.fields ?? null,
+              includeEditTargets: true,
+            }
+      : undefined
+  const focusRefs = here && asset && !placing && !cut ? collectFocusReferences(store, name, view, tools, takeRefsOverride) : []
   const hasRefs = focusRefs.length > 0
   const savedFrameDims =
     savedEditFrame && !isIdentityCrop(savedEditFrame)
@@ -1171,7 +1197,10 @@ const CardBody = memo(function CardBody({ name, width, actionsSlot }: { name: st
         )}
       </FocusFrame>}
       {plays && <Segments name={name} view={view} />}
-      {here && !cropping && asset?.tool && !placing && <ToolLine name={name} view={view} width={width} />}
+      {here && !cropping && asset?.tool && !placing && (Boolean(view.ui.hereWords) || cut) && <ToolLine name={name} view={view} width={width} />}
+      {here && !cropping && !placing && !view.ui.hereWords && !cut && (
+        <TakeDetails name={name} view={view} versionNumber={failedTake?.number ?? shown?.number} />
+      )}
       {here && !cropping && asset && asset.kind !== "image" && !view.ui.hereWords && !placing && !looking && <ShapeLine name={name} view={view} />}
       {view.ui.refused && <div className="refused-line">{view.ui.refused}</div>}
       {here && asset && (asset.kind !== "text" || asset.tool) && (!asset.timeline || cut) && <Takes view={view} name={name} width={width} />}
