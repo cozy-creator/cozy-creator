@@ -1658,7 +1658,7 @@ impl MossImagePipeline {
         let variant_label = MossImageModel::new(transformer.config.clone())
             .map(|m| strassen::internal::models::DitArchitecture::variant_name(&m))
             .unwrap_or_else(|_| "moss-image-sft".to_owned());
-        let tile_config = VaeTileConfig::for_vram(engine.vram_budget_bytes());
+        let tile_config = VaeTileConfig::full();
         Self {
             warm_states: Vec::new(),
             step_ctx: None,

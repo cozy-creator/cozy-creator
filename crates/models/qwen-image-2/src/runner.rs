@@ -14,8 +14,8 @@ use strassen::QuantLane;
 use strassen::model::RunCallbacks;
 use strassen::nn::{
     AttnSpec, Attention, GateMode, KvCacheOp, LayerNorm, Linear, LinearPrologue, RMSNorm,
-    RopeLayout, RopeTable, cat, copy_into, euler_step_in_place, gate_residual_in_place_with_mode,
-    gelu_tanh, silu, to_dtype,
+    RopeLayout, RopeTable, cat, copy_into, gate_residual_in_place_with_mode, gelu_tanh, silu,
+    to_dtype,
 };
 use strassen::scheduler::f32_to_bf16_bits;
 use strassen::internal::tensor::{LatentStats, summarize_bf16_latent};
@@ -1025,19 +1025,16 @@ impl QwenImage2Pipeline {
             .with_loras(active_loras)
             .with_cancel(cb.cancel_token());
 
-        // Under PDD, authoritative latent state is FP32 (`native_time_fp32_state`).
+        // Keep authoritative latent state in FP32 across all schedules (both PDD and standard) to
+        // prevent BF16 Euler drift; cast to BF16 only at `img_in` for the DiT trunk.
         let mut latents = {
             let init_bf16 = ctx.from_host_bf16(&init_latents_bf16, [img_tokens, in_c])?;
-            if bound_pdd.is_some() {
-                let mut f32_buf = ctx.alloc_persistent([img_tokens, in_c], DType::F32)?;
-                ctx.scope(|s| {
-                    let cast = to_dtype(s, &init_bf16, DType::F32)?;
-                    copy_into(s, &cast, &mut f32_buf)
-                })?;
-                f32_buf
-            } else {
-                init_bf16
-            }
+            let mut f32_buf = ctx.alloc_persistent([img_tokens, in_c], DType::F32)?;
+            ctx.scope(|s| {
+                let cast = to_dtype(s, &init_bf16, DType::F32)?;
+                copy_into(s, &cast, &mut f32_buf)
+            })?;
+            f32_buf
         };
 
         let rope_full = RopeTable::from_cos_sin(
@@ -1201,7 +1198,7 @@ impl QwenImage2Pipeline {
                         .norm_out_linear
                         .forward_into(s, &t2, &mut norm_out_all)?;
 
-                    // Under PDD, `latents` is FP32; cast to BF16 for the DiT trunk!
+                    // Authoritative `latents` is FP32; cast to BF16 for the DiT trunk.
                     let lat_bf16 = to_dtype(s, &latents, DType::Bf16)?;
                     self.weights
                         .pinned
@@ -1343,16 +1340,15 @@ impl QwenImage2Pipeline {
                     let ln_out = LayerNorm::no_affine(d, cfg.eps);
                     let normed =
                         ln_out.forward_adaln_opt(s, &h_target, None, &step_mod.norm_out_scale)?;
-                    if let Some(ref pdd) = bound_pdd {
-                        let pred_f32 = pdd
-                            .project_step_f32(s, head_step, &normed)
-                            .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                        pdd_euler_step_f32_in_place(s, &mut latents, &pred_f32, dt)
-                            .map_err(|e| strassen::Error::Config(e.to_string()))
+                    let pred_f32 = if let Some(ref pdd) = bound_pdd {
+                        pdd.project_step_f32(s, head_step, &normed)
+                            .map_err(|e| strassen::Error::Config(e.to_string()))?
                     } else {
-                        let pred = self.weights.pinned.proj_out.forward(s, &normed)?;
-                        euler_step_in_place(s, &mut latents, &pred, dt)
-                    }
+                        let pred_bf16 = self.weights.pinned.proj_out.forward(s, &normed)?;
+                        to_dtype(s, &pred_bf16, DType::F32)?
+                    };
+                    pdd_euler_step_f32_in_place(s, &mut latents, &pred_f32, dt)
+                        .map_err(|e| strassen::Error::Config(e.to_string()))
                 })?;
             }
 
@@ -2051,7 +2047,7 @@ mod tests {
                 &mut cb,
             )
             .unwrap();
-        assert_eq!(base_lat.dtype(), DType::Bf16);
+        assert_eq!(base_lat.dtype(), DType::F32);
 
         let ctx_read = StepCtx::with_engine(Arc::clone(&engine), 4096).unwrap();
         let v_pdd = pdd_lat.to_host_f32(&ctx_read).unwrap();

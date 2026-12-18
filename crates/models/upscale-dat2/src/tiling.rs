@@ -44,7 +44,9 @@ pub fn picture_size(width: usize, height: usize, resolution: Resolution) -> Resu
 
 /// Number of network passes required before final Lanczos-3 resize (`upscale_models.passes`).
 ///
-/// Always at least 1 pass, then one additional pass while `2 * current_short <= target_short`.
+/// Returns `0` when the source already meets or exceeds `target` on both axes (passthrough,
+/// avoiding a wasteful upscale + downscale that shrinks the image); otherwise at least 1 pass,
+/// plus one additional pass while `2 * current_short <= target_short`.
 pub fn passes(
     width: usize,
     height: usize,
@@ -59,6 +61,9 @@ pub fn passes(
     }
     if net_scale == 0 {
         return Err(Error::Config("passes requires net_scale >= 1".into()));
+    }
+    if width >= target.0 && height >= target.1 {
+        return Ok(0);
     }
     if net_scale == 1 {
         return Ok(1);
@@ -289,6 +294,10 @@ pub fn resize_lanczos3_rgb8(
 
 /// Full `upscale_image` orchestration over any RGB pass closure: multi-pass upscale + Lanczos-3
 /// resize to `picture_size(resolution)` + alpha pass-through when `extrema != (255, 255)`.
+///
+/// When the input image already meets or exceeds `picture_size(resolution)` on both axes (e.g.,
+/// `>= 8.3 MP` inputs targeting `2160p`), returns the input unchanged with `passes = 0` instead of
+/// running a wasteful `net_scale` pass and shrinking it below source resolution.
 pub fn upscale_rgba_with_fn(
     input: &RgbaImage,
     resolution: Resolution,
@@ -298,6 +307,19 @@ pub fn upscale_rgba_with_fn(
     let (target_w, target_h) = picture_size(input.width, input.height, resolution)?;
     let num_passes = passes(input.width, input.height, (target_w, target_h), net_scale)?;
     let (mut made, alpha) = input.split_rgb_alpha();
+    if num_passes == 0 {
+        let passthrough_alpha = match plane_extrema_u8(&alpha) {
+            Some((255, 255)) | None => None,
+            Some(_) => Some(alpha),
+        };
+        return Ok(UpscaleOutput {
+            width: input.width,
+            height: input.height,
+            passes: 0,
+            rgb: made.0.data,
+            alpha: passthrough_alpha,
+        });
+    }
     for _ in 0..num_passes {
         made = run_rgb_pass(&made)?;
     }
