@@ -538,9 +538,9 @@ impl Conv2d {
     ) -> Result<Tensor> {
         let cfg = self.config;
         let dtype = x.dtype();
-        if dtype != DType::Bf16 && dtype != DType::F32 {
+        if dtype != DType::Bf16 && dtype != DType::Fp16 && dtype != DType::F32 {
             return Err(Error::Unsupported(format!(
-                "CUDA Conv2d requires BF16 or F32 (got {dtype})"
+                "CUDA Conv2d requires BF16, FP16, or F32 (got {dtype})"
             )));
         }
         let is_depthwise = cfg.groups > 1 && cfg.groups == c_in && cfg.groups == cfg.out_channels;
@@ -551,6 +551,13 @@ impl Conv2d {
             )));
         }
         let cuda = ctx.engine().cuda_inner()?;
+
+        if dtype == DType::Fp16 {
+            return self.forward_cuda_fp16(
+                ctx, x, out, is_nhwc, is_depthwise, n, c_in, h_in, w_in, h_out, w_out,
+            );
+        }
+
         let x_va = cuda.resolve_va(x)?;
         let w_va = cuda.resolve_va(self.weight.as_tensor())?;
         let out_va = cuda.resolve_va(out)?;
@@ -910,6 +917,379 @@ impl Conv2d {
                 cuda.compute_stream(),
             )?;
         }
+        Ok(out.clone())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_cuda_fp16(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        out: &Tensor,
+        is_nhwc: bool,
+        is_depthwise: bool,
+        n: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        h_out: usize,
+        w_out: usize,
+    ) -> Result<Tensor> {
+        let cfg = self.config;
+        if out.dtype() != DType::Fp16 {
+            return Err(Error::Config(format!(
+                "CUDA FP16 Conv2d dtype mismatch: x=F16, out={}",
+                out.dtype()
+            )));
+        }
+        let cuda = ctx.engine().cuda_inner()?;
+        ctx.engine().bind_current_thread_context()?;
+
+        if is_depthwise {
+            if is_nhwc {
+                return Err(Error::Unsupported(
+                    "CUDA depthwise Conv2d currently requires NCHW layout".into(),
+                ));
+            }
+            let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                Error::Kernel(
+                    "CUDA depthwise Conv2d requires strassen_conv_vae bundle".into(),
+                )
+            })?;
+            ctx.scope(|s| {
+                let w_f16 = if self.weight.dtype == DType::Fp16 {
+                    self.weight.as_tensor().clone()
+                } else {
+                    to_dtype(s, self.weight.as_tensor(), DType::Fp16)?
+                };
+                let b_f16 = match &self.bias {
+                    Some(b) if b.dtype == DType::Fp16 => Some(b.as_tensor().clone()),
+                    Some(b) => Some(to_dtype(s, b.as_tensor(), DType::Fp16)?),
+                    None => None,
+                };
+                // Resolve all VAs strictly AFTER any scratch allocation from `to_dtype`.
+                let x_va = cuda.resolve_va(x)?;
+                let w_va = cuda.resolve_va(&w_f16)?;
+                let bias_va = match &b_f16 {
+                    Some(b) => Some(cuda.resolve_va(b)?),
+                    None => None,
+                };
+                let out_va = cuda.resolve_va(out)?;
+                conv_ops.depthwise_conv2d(
+                    DType::Fp16,
+                    x_va,
+                    w_va,
+                    bias_va,
+                    out_va,
+                    n,
+                    c_in,
+                    h_in,
+                    w_in,
+                    cfg.kernel.0,
+                    cfg.kernel.1,
+                    cfg.padding.0,
+                    cfg.padding.1,
+                    cfg.stride.0,
+                    cfg.stride.1,
+                    cfg.dilation.0,
+                    cfg.dilation.1,
+                    cuda.compute_stream(),
+                )
+            })?;
+            return Ok(out.clone());
+        }
+
+        if is_nhwc {
+            let weight_is_ohwi =
+                self.weight.as_tensor().layout() == Layout::Nhwc || cfg.kernel == (1, 1);
+            let mut cudnn_ok = false;
+            if cuda.ops().cudnn_conv2d_available() {
+                let cudnn_res = if weight_is_ohwi && self.weight.dtype == DType::Fp16 {
+                    let x_cur_va = cuda.resolve_va(x)?;
+                    let w_cur_va = cuda.resolve_va(self.weight.as_tensor())?;
+                    let out_cur_va = cuda.resolve_va(out)?;
+                    let x_view = TensorView::new(x_cur_va, DType::Fp16, vec![n, h_in, w_in, c_in])?;
+                    let w_view = TensorView::new(
+                        w_cur_va,
+                        DType::Fp16,
+                        vec![cfg.out_channels, cfg.kernel.0, cfg.kernel.1, c_in],
+                    )?;
+                    let y_view = TensorView::new(
+                        out_cur_va,
+                        DType::Fp16,
+                        vec![n, h_out, w_out, cfg.out_channels],
+                    )?;
+                    gpu_ops::conv2d_cudnn_nhwc_f16(
+                        cuda.ops(),
+                        &x_view,
+                        &w_view,
+                        &y_view,
+                        (cfg.stride.0 as i32, cfg.stride.1 as i32),
+                        (cfg.padding.0 as i32, cfg.padding.1 as i32),
+                        (cfg.dilation.0 as i32, cfg.dilation.1 as i32),
+                        cuda.cublas_workspace(),
+                        cuda.compute_stream(),
+                    )
+                } else if !weight_is_ohwi
+                    && self.weight.dtype == DType::Fp16
+                    && let Some(cached_ohwi) = cuda.get_or_transpose_conv2d_ohwi_bf16(
+                        cuda.resolve_va(self.weight.as_tensor())?,
+                        cfg.out_channels,
+                        c_in,
+                        cfg.kernel.0,
+                        cfg.kernel.1,
+                        ctx.is_capturing(),
+                    )?
+                {
+                    let x_cur_va = cuda.resolve_va(x)?;
+                    let out_cur_va = cuda.resolve_va(out)?;
+                    let x_view = TensorView::new(x_cur_va, DType::Fp16, vec![n, h_in, w_in, c_in])?;
+                    let w_view = TensorView::new(
+                        cached_ohwi.ptr(),
+                        DType::Fp16,
+                        vec![cfg.out_channels, cfg.kernel.0, cfg.kernel.1, c_in],
+                    )?;
+                    let y_view = TensorView::new(
+                        out_cur_va,
+                        DType::Fp16,
+                        vec![n, h_out, w_out, cfg.out_channels],
+                    )?;
+                    gpu_ops::conv2d_cudnn_nhwc_f16(
+                        cuda.ops(),
+                        &x_view,
+                        &w_view,
+                        &y_view,
+                        (cfg.stride.0 as i32, cfg.stride.1 as i32),
+                        (cfg.padding.0 as i32, cfg.padding.1 as i32),
+                        (cfg.dilation.0 as i32, cfg.dilation.1 as i32),
+                        cuda.cublas_workspace(),
+                        cuda.compute_stream(),
+                    )
+                } else if weight_is_ohwi || cuda.conv_vae_ops().is_some() {
+                    ctx.scope(|s| {
+                        let w_f16 = if self.weight.dtype == DType::Fp16 {
+                            self.weight.as_tensor().clone()
+                        } else {
+                            to_dtype(s, self.weight.as_tensor(), DType::Fp16)?
+                        };
+                        let w_ohwi = if weight_is_ohwi {
+                            w_f16
+                        } else {
+                            let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                                Error::Kernel(
+                                    "CUDA Conv2d FP16 NHWC requires strassen_conv_vae nchw_to_nhwc_bf16"
+                                        .into(),
+                                )
+                            })?;
+                            let buf = s
+                                .alloc(
+                                    [cfg.out_channels, cfg.kernel.0, cfg.kernel.1, c_in],
+                                    DType::Fp16,
+                                )?
+                                .with_layout(Layout::Nhwc);
+                            // Pure 2-byte layout transpose (identical bit movement for BF16/FP16).
+                            conv_ops.nchw_to_nhwc_bf16(
+                                cuda.resolve_va(&w_f16)?,
+                                cuda.resolve_va(&buf)?,
+                                cfg.out_channels,
+                                c_in,
+                                cfg.kernel.0 * cfg.kernel.1,
+                                cuda.compute_stream(),
+                            )?;
+                            buf
+                        };
+                        let x_cur_va = cuda.resolve_va(x)?;
+                        let w_ohwi_va = cuda.resolve_va(&w_ohwi)?;
+                        let out_cur_va = cuda.resolve_va(out)?;
+                        let x_view =
+                            TensorView::new(x_cur_va, DType::Fp16, vec![n, h_in, w_in, c_in])?;
+                        let w_view = TensorView::new(
+                            w_ohwi_va,
+                            DType::Fp16,
+                            vec![cfg.out_channels, cfg.kernel.0, cfg.kernel.1, c_in],
+                        )?;
+                        let y_view = TensorView::new(
+                            out_cur_va,
+                            DType::Fp16,
+                            vec![n, h_out, w_out, cfg.out_channels],
+                        )?;
+                        gpu_ops::conv2d_cudnn_nhwc_f16(
+                            cuda.ops(),
+                            &x_view,
+                            &w_view,
+                            &y_view,
+                            (cfg.stride.0 as i32, cfg.stride.1 as i32),
+                            (cfg.padding.0 as i32, cfg.padding.1 as i32),
+                            (cfg.dilation.0 as i32, cfg.dilation.1 as i32),
+                            cuda.cublas_workspace(),
+                            cuda.compute_stream(),
+                        )
+                    })
+                } else {
+                    Err(Error::Unsupported(
+                        "CUDA Conv2d FP16 NHWC with OIHW weights requires strassen_conv_vae".into(),
+                    ))
+                };
+                match cudnn_res {
+                    Ok(()) => cudnn_ok = true,
+                    Err(_) if cuda.conv_vae_ops().is_some() => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            if cudnn_ok {
+                if let Some(ref b) = self.bias {
+                    ctx.scope(|s| {
+                        let b_f16 = if b.dtype == DType::Fp16 {
+                            b.as_tensor().clone()
+                        } else {
+                            to_dtype(s, b.as_tensor(), DType::Fp16)?
+                        };
+                        let out_cur_va = cuda.resolve_va(out)?;
+                        let b_cur_va = cuda.resolve_va(&b_f16)?;
+                        cuda.ops().add_bias_f16(
+                            out_cur_va,
+                            b_cur_va,
+                            (n * h_out * w_out) as i64,
+                            cfg.out_channels as i32,
+                            cuda.compute_stream(),
+                        )
+                    })?;
+                }
+                return Ok(out.clone());
+            }
+
+            // Fallback when cuDNN FP16 NHWC is unavailable or declines shape: run NCHW FP16 path.
+            let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                Error::Kernel(
+                    "CUDA Conv2d FP16 NHWC fallback requires strassen_conv_vae bundle".into(),
+                )
+            })?;
+            ctx.scope(|s| {
+                let x_nchw = s
+                    .alloc([n, c_in, h_in, w_in], DType::Fp16)?
+                    .with_layout(Layout::Nchw);
+                conv_ops.nhwc_to_nchw_bf16(
+                    cuda.resolve_va(x)?,
+                    cuda.resolve_va(&x_nchw)?,
+                    n,
+                    c_in,
+                    h_in * w_in,
+                    cuda.compute_stream(),
+                )?;
+                let y_nchw = self.forward(s, &x_nchw)?;
+                conv_ops.nchw_to_nhwc_bf16(
+                    cuda.resolve_va(&y_nchw)?,
+                    cuda.resolve_va(out)?,
+                    n,
+                    cfg.out_channels,
+                    h_out * w_out,
+                    cuda.compute_stream(),
+                )
+            })?;
+            return Ok(out.clone());
+        }
+
+        // NCHW FP16 path.
+        ctx.scope(|s| {
+            let w_f16 = if self.weight.dtype == DType::Fp16 {
+                self.weight.as_tensor().clone()
+            } else {
+                to_dtype(s, self.weight.as_tensor(), DType::Fp16)?
+            };
+            let b_f16 = match &self.bias {
+                Some(b) if b.dtype == DType::Fp16 => Some(b.as_tensor().clone()),
+                Some(b) => Some(to_dtype(s, b.as_tensor(), DType::Fp16)?),
+                None => None,
+            };
+            // Resolve all VAs strictly AFTER any `to_dtype` scratch allocation.
+            let x_va = cuda.resolve_va(x)?;
+            let w_va = cuda.resolve_va(&w_f16)?;
+            let bias_va = match &b_f16 {
+                Some(b) => Some(cuda.resolve_va(b)?),
+                None => None,
+            };
+            let out_va = cuda.resolve_va(out)?;
+
+            if let Some(conv_ops) = cuda.conv_vae_ops()
+                && cfg.stride.0 == cfg.stride.1
+                && cfg.padding.0 == cfg.padding.1
+                && cfg.dilation == (1, 1)
+            {
+                let (min_col, min_out) = crate::cuda_ffi::conv2d_im2col_min_scratch_bytes(
+                    n,
+                    c_in,
+                    cfg.out_channels,
+                    cfg.kernel.0,
+                    cfg.kernel.1,
+                    w_out,
+                )?;
+                return cuda.with_conv2d_scratch(
+                    min_col,
+                    min_out,
+                    s.is_capturing(),
+                    |im2col, conv_out| {
+                        conv_ops.conv2d_f16(
+                            cuda.cublas(),
+                            x_va,
+                            w_va,
+                            bias_va,
+                            out_va,
+                            n,
+                            c_in,
+                            h_in,
+                            w_in,
+                            cfg.out_channels,
+                            cfg.kernel.0,
+                            cfg.kernel.1,
+                            cfg.padding.0,
+                            cfg.stride.0,
+                            im2col,
+                            conv_out,
+                            cuda.cublas_workspace(),
+                            cuda.compute_stream(),
+                        )
+                    },
+                );
+            }
+
+            let x_view = TensorView::new(x_va, DType::Fp16, vec![n, c_in, h_in, w_in])?;
+            let w_view = TensorView::new(
+                w_va,
+                DType::Fp16,
+                vec![cfg.out_channels, c_in, cfg.kernel.0, cfg.kernel.1],
+            )?;
+            let y_view =
+                TensorView::new(out_va, DType::Fp16, vec![n, cfg.out_channels, h_out, w_out])?;
+            gpu_ops::conv2d_cudnn_f16(
+                cuda.ops(),
+                &x_view,
+                &w_view,
+                &y_view,
+                (cfg.stride.0 as i32, cfg.stride.1 as i32),
+                (cfg.padding.0 as i32, cfg.padding.1 as i32),
+                (cfg.dilation.0 as i32, cfg.dilation.1 as i32),
+                cuda.cublas_workspace(),
+                cuda.compute_stream(),
+            )?;
+            if let Some(b_va) = bias_va {
+                let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                    Error::Kernel(
+                        "CUDA Conv2d FP16 NCHW bias requires strassen_conv_vae add_nchw_bias_f16"
+                            .into(),
+                    )
+                })?;
+                conv_ops.add_nchw_bias_f16(
+                    out_va,
+                    b_va,
+                    n,
+                    cfg.out_channels,
+                    h_out * w_out,
+                    cuda.compute_stream(),
+                )?;
+            }
+            Ok(())
+        })?;
         Ok(out.clone())
     }
 }
@@ -1323,7 +1703,7 @@ impl Conv3d {
                         cuda.compute_stream(),
                     )?;
                     if !is_ndhwc {
-                        if out.dtype() == DType::Bf16
+                        if matches!(out.dtype(), DType::Bf16 | DType::Fp16)
                             && let Some(conv_ops) = cuda.conv_vae_ops()
                         {
                             conv_ops.nhwc_to_nchw_bf16(
@@ -1354,16 +1734,19 @@ impl Conv3d {
                 let (kt, kh, kw) = cfg.kernel;
 
                 ctx.engine().bind_current_thread_context()?;
-                // Primary path: native cuDNN 9 Graph 5D NDHWC Conv3d (BF16 or FP32) with native
+                // Primary path: native cuDNN 9 Graph 5D NDHWC Conv3d (BF16, FP16, or FP32) with native
                 // asymmetric pre/post causal temporal padding `(pt_l, pt_r)` and `varena`-backed
                 // workspace — zero temporal padding copies, zero activation permutes.
                 let is_f32 = x_c.dtype() == DType::F32;
+                let is_f16 = x_c.dtype() == DType::Fp16;
                 let dtype_ok = if is_f32 {
                     self.weight.dtype == DType::F32
                         && self
                             .bias
                             .as_ref()
                             .is_none_or(|b| b.dtype == DType::F32 && cuda.ops().has_add_bias_f32())
+                } else if is_f16 {
+                    cuda.ops().cudnn_conv3d_f16_available()
                 } else {
                     x_c.dtype() == DType::Bf16
                         && self.weight.dtype == DType::Bf16
@@ -1372,7 +1755,7 @@ impl Conv3d {
                 if dtype_ok
                     && self.weight.as_tensor().ndim() == 5
                     && self.weight.as_tensor().is_contiguous()
-                    && cuda.ops().cudnn_conv3d_available()
+                    && (is_f16 || cuda.ops().cudnn_conv3d_available())
                     && let (
                         Ok(n_i),
                         Ok(cin_i),
@@ -1410,16 +1793,22 @@ impl Conv3d {
                     )
                 {
                     let cudnn5d_res = ctx.scope(|s| {
-                        let w_ndhwc = if kt == 1 && kh == 1 && kw == 1 {
+                        let w_src = if is_f16 && self.weight.dtype != DType::Fp16 {
+                            to_dtype(s, self.weight.as_tensor(), DType::Fp16)?
+                        } else {
                             self.weight.as_tensor().clone()
+                        };
+                        let w_ndhwc = if kt == 1 && kh == 1 && kw == 1 {
+                            w_src
                         } else if !is_f32
                             && let Some(conv_ops) = cuda.conv_vae_ops()
                         {
                             let buf = s
-                                .alloc([c_out, kt, kh, kw, c_in], DType::Bf16)?
+                                .alloc([c_out, kt, kh, kw, c_in], x_c.dtype())?
                                 .with_layout(Layout::Nhwc);
+                            // Pure 2-byte layout transpose (identical bit movement for BF16/FP16).
                             conv_ops.nchw_to_nhwc_bf16(
-                                cuda.resolve_va(self.weight.as_tensor())?,
+                                cuda.resolve_va(&w_src)?,
                                 cuda.resolve_va(&buf)?,
                                 c_out,
                                 c_in,
@@ -1428,36 +1817,65 @@ impl Conv3d {
                             )?;
                             buf
                         } else {
-                            contiguous(s, &self.weight.as_tensor().permute(&[0, 2, 3, 4, 1])?)?
+                            contiguous(s, &w_src.permute(&[0, 2, 3, 4, 1])?)?
                         };
-                        // Resolve all scratch VAs strictly AFTER all `s.alloc` calls!
-                        cuda.ops().cudnn_conv3d_ndhwc(
-                            is_f32,
-                            cuda.resolve_va(&x_c)?,
-                            cuda.resolve_va(&w_ndhwc)?,
-                            cuda.resolve_va(&out)?,
-                            n_i,
-                            cin_i,
-                            tin_i,
-                            hin_i,
-                            win_i,
-                            cout_i,
-                            kt_i,
-                            kh_i,
-                            kw_i,
-                            st_i,
-                            sh_i,
-                            sw_i,
-                            ptl_i,
-                            ptr_i,
-                            ph_i,
-                            pw_i,
-                            1,
-                            1,
-                            1,
-                            cuda.cublas_workspace(),
-                            cuda.compute_stream(),
-                        )
+                        // Resolve all scratch VAs strictly AFTER all `s.alloc` / `to_dtype` calls!
+                        if is_f16 {
+                            cuda.ops().cudnn_conv3d_ndhwc_f16(
+                                cuda.resolve_va(&x_c)?,
+                                cuda.resolve_va(&w_ndhwc)?,
+                                cuda.resolve_va(&out)?,
+                                n_i,
+                                cin_i,
+                                tin_i,
+                                hin_i,
+                                win_i,
+                                cout_i,
+                                kt_i,
+                                kh_i,
+                                kw_i,
+                                st_i,
+                                sh_i,
+                                sw_i,
+                                ptl_i,
+                                ptr_i,
+                                ph_i,
+                                pw_i,
+                                1,
+                                1,
+                                1,
+                                cuda.cublas_workspace(),
+                                cuda.compute_stream(),
+                            )
+                        } else {
+                            cuda.ops().cudnn_conv3d_ndhwc(
+                                is_f32,
+                                cuda.resolve_va(&x_c)?,
+                                cuda.resolve_va(&w_ndhwc)?,
+                                cuda.resolve_va(&out)?,
+                                n_i,
+                                cin_i,
+                                tin_i,
+                                hin_i,
+                                win_i,
+                                cout_i,
+                                kt_i,
+                                kh_i,
+                                kw_i,
+                                st_i,
+                                sh_i,
+                                sw_i,
+                                ptl_i,
+                                ptr_i,
+                                ph_i,
+                                pw_i,
+                                1,
+                                1,
+                                1,
+                                cuda.cublas_workspace(),
+                                cuda.compute_stream(),
+                            )
+                        }
                     });
                     match cudnn5d_res {
                         Ok(()) => {
@@ -1471,6 +1889,21 @@ impl Conv3d {
                                         cout_i,
                                         cuda.compute_stream(),
                                     )?;
+                                } else if is_f16 {
+                                    ctx.scope(|s| {
+                                        let b_f16 = if b.dtype == DType::Fp16 {
+                                            b.as_tensor().clone()
+                                        } else {
+                                            to_dtype(s, b.as_tensor(), DType::Fp16)?
+                                        };
+                                        cuda.ops().add_bias_f16(
+                                            cuda.resolve_va(&out)?,
+                                            cuda.resolve_va(&b_f16)?,
+                                            rows,
+                                            cout_i,
+                                            cuda.compute_stream(),
+                                        )
+                                    })?;
                                 } else {
                                     cuda.ops().add_bias_bf16(
                                         cuda.resolve_va(&out)?,
@@ -1488,12 +1921,14 @@ impl Conv3d {
                     }
                 }
 
-                // Secondary fast path: lone-frame single-tap BF16 (`T_in == 1 && T_out == 1`)
+                // Secondary fast path: lone-frame single-tap BF16 or FP16 (`T_in == 1 && T_out == 1`)
                 // via cuDNN 9 NHWC 2D conv when 5D cuDNN is absent/declined.
                 let taps = plan_temporal_unroll_taps(t_in, t_out, kt, cfg.stride.0, pt_l);
-                if x_c.dtype() == DType::Bf16
+                let lone_frame_dtype_ok = (x_c.dtype() == DType::Bf16
                     && self.weight.dtype == DType::Bf16
-                    && self.bias.as_ref().is_none_or(|b| b.dtype == DType::Bf16)
+                    && self.bias.as_ref().is_none_or(|b| b.dtype == DType::Bf16))
+                    || x_c.dtype() == DType::Fp16;
+                if lone_frame_dtype_ok
                     && t_in == 1
                     && t_out == 1
                     && taps.len() == 1
@@ -1506,11 +1941,17 @@ impl Conv3d {
                     && (kh == 1 && kw == 1 || cuda.conv_vae_ops().is_some())
                 {
                     let dt = taps[0].dt;
+                    let act_dt = x_c.dtype();
                     let cudnn_res = ctx.scope(|s| {
-                        let w_2d = if kt == 1 {
-                            self.weight.as_tensor().view([c_out, c_in, kh, kw])?
+                        let w_src = if act_dt == DType::Fp16 && self.weight.dtype != DType::Fp16 {
+                            to_dtype(s, self.weight.as_tensor(), DType::Fp16)?
                         } else {
-                            contiguous(s, &self.weight.as_tensor().narrow(2, dt, 1)?)?
+                            self.weight.as_tensor().clone()
+                        };
+                        let w_2d = if kt == 1 {
+                            w_src.view([c_out, c_in, kh, kw])?
+                        } else {
+                            contiguous(s, &w_src.narrow(2, dt, 1)?)?
                                 .view([c_out, c_in, kh, kw])?
                         };
                         let w_ohwi = if kh == 1 && kw == 1 {
@@ -1524,7 +1965,7 @@ impl Conv3d {
                                 )
                             })?;
                             let buf = s
-                                .alloc([c_out, kh, kw, c_in], DType::Bf16)?
+                                .alloc([c_out, kh, kw, c_in], act_dt)?
                                 .with_layout(Layout::Nhwc);
                             conv_ops.nchw_to_nhwc_bf16(
                                 cuda.resolve_va(&w_2d)?,
@@ -1539,40 +1980,71 @@ impl Conv3d {
                         // Resolve all scratch VAs strictly AFTER all `s.alloc` calls!
                         let x_view = TensorView::new(
                             cuda.resolve_va(&x_c)?,
-                            DType::Bf16,
+                            act_dt,
                             vec![n, h_in, w_in, c_in],
                         )?;
                         let w_view = TensorView::new(
                             cuda.resolve_va(&w_ohwi)?,
-                            DType::Bf16,
+                            act_dt,
                             vec![c_out, kh, kw, c_in],
                         )?;
                         let y_view = TensorView::new(
                             cuda.resolve_va(&out)?,
-                            DType::Bf16,
+                            act_dt,
                             vec![n, h_out, w_out, c_out],
                         )?;
-                        gpu_ops::conv2d_cudnn_nhwc_bf16(
-                            cuda.ops(),
-                            &x_view,
-                            &w_view,
-                            &y_view,
-                            (cfg.stride.1 as i32, cfg.stride.2 as i32),
-                            (ph as i32, pw as i32),
-                            (1, 1),
-                            cuda.cublas_workspace(),
-                            cuda.compute_stream(),
-                        )
+                        if act_dt == DType::Fp16 {
+                            gpu_ops::conv2d_cudnn_nhwc_f16(
+                                cuda.ops(),
+                                &x_view,
+                                &w_view,
+                                &y_view,
+                                (cfg.stride.1 as i32, cfg.stride.2 as i32),
+                                (ph as i32, pw as i32),
+                                (1, 1),
+                                cuda.cublas_workspace(),
+                                cuda.compute_stream(),
+                            )
+                        } else {
+                            gpu_ops::conv2d_cudnn_nhwc_bf16(
+                                cuda.ops(),
+                                &x_view,
+                                &w_view,
+                                &y_view,
+                                (cfg.stride.1 as i32, cfg.stride.2 as i32),
+                                (ph as i32, pw as i32),
+                                (1, 1),
+                                cuda.cublas_workspace(),
+                                cuda.compute_stream(),
+                            )
+                        }
                     });
                     if cudnn_res.is_ok() {
                         if let Some(ref b) = self.bias {
-                            cuda.ops().add_bias_bf16(
-                                cuda.resolve_va(&out)?,
-                                cuda.resolve_va(b.as_tensor())?,
-                                (n * h_out * w_out) as i64,
-                                c_out as i32,
-                                cuda.compute_stream(),
-                            )?;
+                            if act_dt == DType::Fp16 {
+                                ctx.scope(|s| {
+                                    let b_f16 = if b.dtype == DType::Fp16 {
+                                        b.as_tensor().clone()
+                                    } else {
+                                        to_dtype(s, b.as_tensor(), DType::Fp16)?
+                                    };
+                                    cuda.ops().add_bias_f16(
+                                        cuda.resolve_va(&out)?,
+                                        cuda.resolve_va(&b_f16)?,
+                                        (n * h_out * w_out) as i64,
+                                        c_out as i32,
+                                        cuda.compute_stream(),
+                                    )
+                                })?;
+                            } else {
+                                cuda.ops().add_bias_bf16(
+                                    cuda.resolve_va(&out)?,
+                                    cuda.resolve_va(b.as_tensor())?,
+                                    (n * h_out * w_out) as i64,
+                                    c_out as i32,
+                                    cuda.compute_stream(),
+                                )?;
+                            }
                         }
                         return Ok(out);
                     }
@@ -1851,9 +2323,113 @@ impl Conv3d {
                     )?;
                     return Ok(out);
                 }
+                DType::Fp16 => {
+                    if out.numel() == 0 {
+                        return Ok(out);
+                    }
+                    ctx.engine().bind_current_thread_context()?;
+                    ctx.scope(|s| {
+                        let w_f16 = if self.weight.dtype == DType::Fp16 {
+                            self.weight.as_tensor().clone()
+                        } else {
+                            to_dtype(s, self.weight.as_tensor(), DType::Fp16)?
+                        };
+                        let b_f16 = match &self.bias {
+                            Some(b) if b.dtype == DType::Fp16 => Some(b.as_tensor().clone()),
+                            Some(b) => Some(to_dtype(s, b.as_tensor(), DType::Fp16)?),
+                            None => None,
+                        };
+                        // Resolve all VAs strictly AFTER any `to_dtype` scratch allocation.
+                        let x_va = cuda.resolve_va(&x_c)?;
+                        let w_cur_va = cuda.resolve_va(&w_f16)?;
+                        let b_cur_va = match &b_f16 {
+                            Some(b) => Some(cuda.resolve_va(b)?),
+                            None => None,
+                        };
+                        let out_va = cuda.resolve_va(&out)?;
+                        if w_f16.ndim() == 5
+                            && w_f16.is_contiguous()
+                            && cuda.ops().cudnn_conv3d_f16_available()
+                            && (b_cur_va.is_none() || cuda.conv_vae_ops().is_some())
+                        {
+                            match cuda.ops().cudnn_conv3d_ncdhw_f16(
+                                x_va,
+                                w_cur_va,
+                                out_va,
+                                n_i,
+                                c_in_i,
+                                t_in_i,
+                                h_in_i,
+                                w_in_i,
+                                c_out_i,
+                                kt_i,
+                                kh_i,
+                                kw_i,
+                                st_i,
+                                sh_i,
+                                sw_i,
+                                ptl_i,
+                                ptr_i,
+                                ph_i,
+                                pw_i,
+                                1,
+                                1,
+                                1,
+                                cuda.cublas_workspace(),
+                                cuda.compute_stream(),
+                            ) {
+                                Ok(()) => {
+                                    if let Some(b_va) = b_cur_va {
+                                        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                                            Error::Kernel(
+                                                "CUDA cuDNN 5D FP16 Conv3d bias requires strassen_conv_vae add_nchw_bias_f16"
+                                                    .into(),
+                                            )
+                                        })?;
+                                        conv_ops.add_nchw_bias_f16(
+                                            out_va,
+                                            b_va,
+                                            n,
+                                            c_out,
+                                            t_out * h_out * w_out,
+                                            cuda.compute_stream(),
+                                        )?;
+                                    }
+                                    return Ok(());
+                                }
+                                Err(Error::Unsupported(_)) => {}
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        cuda.ops().conv3d_f16(
+                            x_va,
+                            w_cur_va,
+                            b_cur_va,
+                            out_va,
+                            n_i,
+                            c_in_i,
+                            t_in_i,
+                            h_in_i,
+                            w_in_i,
+                            c_out_i,
+                            kt_i,
+                            kh_i,
+                            kw_i,
+                            st_i,
+                            sh_i,
+                            sw_i,
+                            ptl_i,
+                            ptr_i,
+                            ph_i,
+                            pw_i,
+                            cuda.compute_stream(),
+                        )
+                    })?;
+                    return Ok(out);
+                }
                 dt => {
                     return Err(Error::Unsupported(format!(
-                        "CUDA dense Conv3d for {:?} requires F32 or BF16 (got {dt})",
+                        "CUDA dense Conv3d for {:?} requires F32, BF16, or FP16 (got {dt})",
                         self.weight.key
                     )));
                 }

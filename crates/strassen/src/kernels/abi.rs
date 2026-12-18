@@ -1319,6 +1319,15 @@ pub type FnStrassenLayerScaleResidualBf16F32 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
+pub type FnStrassenLayerScaleResidualF16F32 = unsafe extern "C" fn(
+    x: *mut c_void,
+    y: *const c_void,
+    scale: *const f32,
+    rows: i64,
+    dim: c_int,
+    stream: CuStream,
+) -> CuResult;
+
 pub type FnStrassenVitRopeNdF32Bf16 = unsafe extern "C" fn(
     q: *mut c_void,
     k: *mut c_void,
@@ -2479,6 +2488,25 @@ pub(crate) struct StrassenConvVaeBundle {
     pub(crate) l2_normalize_rows_f32: Option<FnStrassenL2NormalizeRowsF32>,
     pub(crate) scale_softmax_rows_f32: Option<FnStrassenScaleSoftmaxRowsF32>,
     pub(crate) aim_gate_fuse_f32: Option<FnStrassenAimGateFuseF32>,
+    // Optional native FP16 VAE & Conv2d ops (graceful degradation on older sidecars).
+    pub(crate) group_norm_f16: Option<FnStrassenGroupNormBf16>,
+    pub(crate) im2col_nchw_strip_f16: Option<FnStrassenIm2ColNchwStripBf16>,
+    pub(crate) bias_nhwc_to_nchw_strip_f16: Option<FnStrassenBiasNhwcToNchwStripBf16>,
+    pub(crate) add_bias_f16: Option<FnStrassenAddBiasBf16>,
+    pub(crate) add_nchw_bias_f16: Option<FnStrassenAddNchwBiasBf16>,
+    pub(crate) layer_norm_affine_f16: Option<FnStrassenLayerNormAffineBf16>,
+    pub(crate) add_residual_f16: Option<FnStrassenAddResidualBf16>,
+    pub(crate) scale_f16: Option<FnStrassenScaleBf16>,
+    pub(crate) flash_sdpa_hd512_f16: Option<FnStrassenFlashSdpaHd512Bf16>,
+    pub(crate) depthwise_conv2d_f16: Option<FnStrassenDepthwiseConv2d>,
+    pub(crate) unary_f16: Option<FnStrassenUnary>,
+    pub(crate) batch_norm_eval_nchw_f16: Option<FnStrassenBatchNormEvalNchw>,
+    pub(crate) bilinear_interpolate_nchw_f16: Option<FnStrassenBilinearInterpolateNchw>,
+    pub(crate) bicubic_interpolate_nchw_f16: Option<FnStrassenBilinearInterpolateNchw>,
+    pub(crate) nchw_to_rgb8_f16: Option<FnStrassenNchwToRgb8>,
+    pub(crate) mul_spatial_gate_nchw_f16: Option<FnStrassenMulSpatialGateNchw>,
+    pub(crate) adaptive_avg_pool2d_1x1_f16: Option<FnStrassenAdaptiveAvgPool2d1x1>,
+    pub(crate) mul_f16: Option<FnStrassenMul>,
 }
 
 #[cfg(feature = "cuda")]
@@ -2684,6 +2712,86 @@ impl StrassenConvVaeBundle {
                     .get::<FnStrassenAimGateFuseF32>(b"strassen_aim_gate_fuse_f32\0")
                     .ok()
                     .map(|s| *s),
+                group_norm_f16: lib
+                    .get::<FnStrassenGroupNormBf16>(b"strassen_group_norm_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                im2col_nchw_strip_f16: lib
+                    .get::<FnStrassenIm2ColNchwStripBf16>(b"strassen_im2col_nchw_strip_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                bias_nhwc_to_nchw_strip_f16: lib
+                    .get::<FnStrassenBiasNhwcToNchwStripBf16>(
+                        b"strassen_bias_nhwc_to_nchw_strip_f16\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                add_bias_f16: lib
+                    .get::<FnStrassenAddBiasBf16>(b"strassen_add_bias_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                add_nchw_bias_f16: lib
+                    .get::<FnStrassenAddNchwBiasBf16>(b"strassen_add_nchw_bias_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                layer_norm_affine_f16: lib
+                    .get::<FnStrassenLayerNormAffineBf16>(b"strassen_layer_norm_affine_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                add_residual_f16: lib
+                    .get::<FnStrassenAddResidualBf16>(b"strassen_add_residual_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                scale_f16: lib
+                    .get::<FnStrassenScaleBf16>(b"strassen_scale_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                flash_sdpa_hd512_f16: lib
+                    .get::<FnStrassenFlashSdpaHd512Bf16>(b"strassen_flash_sdpa_hd512_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                depthwise_conv2d_f16: lib
+                    .get::<FnStrassenDepthwiseConv2d>(b"strassen_depthwise_conv2d_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                unary_f16: lib
+                    .get::<FnStrassenUnary>(b"strassen_unary_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                batch_norm_eval_nchw_f16: lib
+                    .get::<FnStrassenBatchNormEvalNchw>(b"strassen_batch_norm_eval_nchw_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                bilinear_interpolate_nchw_f16: lib
+                    .get::<FnStrassenBilinearInterpolateNchw>(
+                        b"strassen_bilinear_interpolate_nchw_f16\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                bicubic_interpolate_nchw_f16: lib
+                    .get::<FnStrassenBilinearInterpolateNchw>(
+                        b"strassen_bicubic_interpolate_nchw_f16\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                nchw_to_rgb8_f16: lib
+                    .get::<FnStrassenNchwToRgb8>(b"strassen_nchw_to_rgb8_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                mul_spatial_gate_nchw_f16: lib
+                    .get::<FnStrassenMulSpatialGateNchw>(b"strassen_mul_spatial_gate_nchw_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                adaptive_avg_pool2d_1x1_f16: lib
+                    .get::<FnStrassenAdaptiveAvgPool2d1x1>(
+                        b"strassen_adaptive_avg_pool2d_1x1_f16\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                mul_f16: lib
+                    .get::<FnStrassenMul>(b"strassen_mul_f16\0")
+                    .ok()
+                    .map(|s| *s),
             })
         }
     }
@@ -2739,6 +2847,21 @@ pub(crate) struct StrassenElementwiseBundle {
     pub(crate) fused_qkv_norm_rope_quant_int8: Option<FnStrassenFusedQkvNormRopeQuantInt8>,
     pub(crate) fused_residual_rmsnorm_adaln_bf16: Option<FnStrassenFusedResidualRmsNormAdalnBf16>,
     pub(crate) fused_residual_rmsnorm_adaln_fp8: Option<FnStrassenFusedResidualRmsNormAdalnFp8>,
+    // Optional native FP16 elementwise / norm / SDPA ops (graceful fallback on older sidecars).
+    pub(crate) rms_norm_f16: Option<FnStrassenRmsNormBf16>,
+    pub(crate) gated_residual_f16: Option<FnStrassenGatedResidualBf16>,
+    pub(crate) silu_f16: Option<FnStrassenSiluBf16>,
+    pub(crate) flash_sdpa_f16_scalar: Option<FnStrassenFlashSdpaBf16>,
+    pub(crate) add_bias_f16: Option<FnStrassenAddBiasBf16>,
+    pub(crate) affine_modulate_f16: Option<FnStrassenAffineModulateBf16>,
+    pub(crate) attn_head_gate_f16: Option<FnStrassenAttnHeadGateBf16>,
+    pub(crate) fused_adaln_rmsnorm_f16: Option<FnStrassenFusedAdalnRmsNormBf16>,
+    pub(crate) fused_adaln_layernorm_f16: Option<FnStrassenFusedAdalnLayerNormBf16>,
+    pub(crate) fused_gate_residual_f16: Option<FnStrassenFusedGateResidualBf16>,
+    pub(crate) fused_tanh_gate_residual_f16: Option<FnStrassenFusedTanhGateResidualBf16>,
+    pub(crate) clamp_f16_inplace: Option<FnStrassenClampBf16Inplace>,
+    pub(crate) zero_center_rms_norm_f16: Option<FnStrassenZeroCenterRmsNormBf16>,
+    pub(crate) row_softmax_f16: Option<FnStrassenRowSoftmaxBf16>,
 }
 
 #[cfg(feature = "cuda")]
@@ -2892,6 +3015,66 @@ impl StrassenElementwiseBundle {
                     )
                     .ok()
                     .map(|s| *s),
+                rms_norm_f16: lib
+                    .get::<FnStrassenRmsNormBf16>(b"strassen_rms_norm_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                gated_residual_f16: lib
+                    .get::<FnStrassenGatedResidualBf16>(b"strassen_gated_residual_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                silu_f16: lib
+                    .get::<FnStrassenSiluBf16>(b"strassen_silu_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                flash_sdpa_f16_scalar: lib
+                    .get::<FnStrassenFlashSdpaBf16>(b"strassen_flash_sdpa_f16_scalar\0")
+                    .ok()
+                    .map(|s| *s),
+                add_bias_f16: lib
+                    .get::<FnStrassenAddBiasBf16>(b"strassen_add_bias_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                affine_modulate_f16: lib
+                    .get::<FnStrassenAffineModulateBf16>(b"strassen_affine_modulate_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                attn_head_gate_f16: lib
+                    .get::<FnStrassenAttnHeadGateBf16>(b"strassen_attn_head_gate_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                fused_adaln_rmsnorm_f16: lib
+                    .get::<FnStrassenFusedAdalnRmsNormBf16>(b"strassen_fused_adaln_rmsnorm_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                fused_adaln_layernorm_f16: lib
+                    .get::<FnStrassenFusedAdalnLayerNormBf16>(
+                        b"strassen_fused_adaln_layernorm_f16\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                fused_gate_residual_f16: lib
+                    .get::<FnStrassenFusedGateResidualBf16>(b"strassen_fused_gate_residual_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                fused_tanh_gate_residual_f16: lib
+                    .get::<FnStrassenFusedTanhGateResidualBf16>(
+                        b"strassen_fused_tanh_gate_residual_f16\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                clamp_f16_inplace: lib
+                    .get::<FnStrassenClampBf16Inplace>(b"strassen_clamp_f16_inplace\0")
+                    .ok()
+                    .map(|s| *s),
+                zero_center_rms_norm_f16: lib
+                    .get::<FnStrassenZeroCenterRmsNormBf16>(b"strassen_zero_center_rms_norm_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                row_softmax_f16: lib
+                    .get::<FnStrassenRowSoftmaxBf16>(b"strassen_row_softmax_f16\0")
+                    .ok()
+                    .map(|s| *s),
             })
         }
     }
@@ -2926,6 +3109,17 @@ pub(crate) struct StrassenCudnnBundle {
     pub(crate) conv3d_ndhwc_f32: Option<FnStrassenCudnnConv3dNdhwc>,
     pub(crate) conv3d_bf16_ex: Option<FnStrassenCudnnConv3dEx>,
     pub(crate) conv3d_f32_ex: Option<FnStrassenCudnnConv3dEx>,
+    // Optional native FP16 cuDNN 9 SDPA, Conv2d, and Conv3d entrypoints.
+    pub(crate) sdpa_f16: Option<FnStrassenFlashSdpaBf16>,
+    pub(crate) sdpa_causal_f16: Option<FnStrassenFlashSdpaBf16>,
+    pub(crate) sdpa_f16_ex: Option<FnStrassenCudnnSdpaBf16Ex>,
+    pub(crate) sdpa_f16_workspace_bytes: Option<FnStrassenCudnnSdpaWorkspaceBytes>,
+    pub(crate) conv2d_f16_workspace_bytes: Option<FnStrassenCudnnConv2dWorkspaceBytes>,
+    pub(crate) conv2d_f16: Option<FnStrassenCudnnConv2dBf16>,
+    pub(crate) conv2d_f16_ex: Option<FnStrassenCudnnConv2dBf16Ex>,
+    pub(crate) conv2d_nhwc_f16: Option<FnStrassenCudnnConv2dBf16>,
+    pub(crate) conv3d_ndhwc_f16: Option<FnStrassenCudnnConv3dNdhwc>,
+    pub(crate) conv3d_f16_ex: Option<FnStrassenCudnnConv3dEx>,
 }
 
 #[cfg(feature = "cuda")]
@@ -3025,6 +3219,50 @@ impl StrassenCudnnBundle {
                     .map(|s| *s),
                 conv3d_f32_ex: lib
                     .get::<FnStrassenCudnnConv3dEx>(b"strassen_cudnn_conv3d_f32_ex\0")
+                    .ok()
+                    .map(|s| *s),
+                sdpa_f16: lib
+                    .get::<FnStrassenFlashSdpaBf16>(b"strassen_cudnn_sdpa_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                sdpa_causal_f16: lib
+                    .get::<FnStrassenFlashSdpaBf16>(b"strassen_cudnn_sdpa_causal_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                sdpa_f16_ex: lib
+                    .get::<FnStrassenCudnnSdpaBf16Ex>(b"strassen_cudnn_sdpa_f16_ex\0")
+                    .ok()
+                    .map(|s| *s),
+                sdpa_f16_workspace_bytes: lib
+                    .get::<FnStrassenCudnnSdpaWorkspaceBytes>(
+                        b"strassen_cudnn_sdpa_f16_workspace_bytes\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                conv2d_f16_workspace_bytes: lib
+                    .get::<FnStrassenCudnnConv2dWorkspaceBytes>(
+                        b"strassen_cudnn_conv2d_f16_workspace_bytes\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                conv2d_f16: lib
+                    .get::<FnStrassenCudnnConv2dBf16>(b"strassen_cudnn_conv2d_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                conv2d_f16_ex: lib
+                    .get::<FnStrassenCudnnConv2dBf16Ex>(b"strassen_cudnn_conv2d_f16_ex\0")
+                    .ok()
+                    .map(|s| *s),
+                conv2d_nhwc_f16: lib
+                    .get::<FnStrassenCudnnConv2dBf16>(b"strassen_cudnn_conv2d_nhwc_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                conv3d_ndhwc_f16: lib
+                    .get::<FnStrassenCudnnConv3dNdhwc>(b"strassen_cudnn_conv3d_ndhwc_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                conv3d_f16_ex: lib
+                    .get::<FnStrassenCudnnConv3dEx>(b"strassen_cudnn_conv3d_f16_ex\0")
                     .ok()
                     .map(|s| *s),
             })
@@ -3346,6 +3584,8 @@ pub(crate) struct StrassenVae3dBundle {
     pub(crate) copy_strided: Option<FnStrassenCopyStrided>,
     pub(crate) conv3d_f32: Option<FnStrassenConv3dF32>,
     pub(crate) conv3d_bf16: Option<FnStrassenConv3dBf16>,
+    pub(crate) conv3d_f16: Option<FnStrassenConv3dBf16>,
+    pub(crate) layerscale_residual_f16_f32: Option<FnStrassenLayerScaleResidualF16F32>,
     pub(crate) zero_center_rms_norm_f32: Option<FnStrassenZeroCenterRmsNormF32>,
 }
 
@@ -3383,6 +3623,16 @@ impl StrassenVae3dBundle {
                     .map(|s| *s),
                 conv3d_bf16: lib
                     .get::<FnStrassenConv3dBf16>(b"strassen_conv3d_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                conv3d_f16: lib
+                    .get::<FnStrassenConv3dBf16>(b"strassen_conv3d_f16\0")
+                    .ok()
+                    .map(|s| *s),
+                layerscale_residual_f16_f32: lib
+                    .get::<FnStrassenLayerScaleResidualF16F32>(
+                        b"strassen_layerscale_residual_f16_f32\0",
+                    )
                     .ok()
                     .map(|s| *s),
                 zero_center_rms_norm_f32: lib
@@ -3889,6 +4139,14 @@ impl KernelSidecarBundle {
             .is_some_and(|c| c.conv2d_nhwc_bf16.is_some() && c.conv2d_prepare.is_some())
     }
 
+    /// Whether the loaded sidecar exports native FP16 cuDNN 9 NHWC Graph Conv2d (`strassen_cudnn_conv2d_nhwc_f16`).
+    #[inline]
+    pub fn has_cudnn_conv2d_nhwc_f16(&self) -> bool {
+        self.cudnn
+            .as_ref()
+            .is_some_and(|c| c.conv2d_nhwc_f16.is_some())
+    }
+
     /// Whether the loaded sidecar exports native cuDNN 9 5D Conv3d (`strassen_cudnn_conv3d_*`).
     #[inline]
     pub fn has_cudnn_conv3d(&self) -> bool {
@@ -3898,6 +4156,16 @@ impl KernelSidecarBundle {
                 && c.conv3d_ndhwc_f32.is_some()
                 && c.conv3d_bf16_ex.is_some()
                 && c.conv3d_f32_ex.is_some()
+        })
+    }
+
+    /// Whether the loaded sidecar exports native FP16 cuDNN 9 5D Conv3d (`strassen_cudnn_conv3d_*_f16*`).
+    #[inline]
+    pub fn has_cudnn_conv3d_f16(&self) -> bool {
+        self.cudnn.as_ref().is_some_and(|c| {
+            c.conv3d_workspace_bytes.is_some()
+                && c.conv3d_ndhwc_f16.is_some()
+                && c.conv3d_f16_ex.is_some()
         })
     }
 
@@ -3931,6 +4199,14 @@ impl KernelSidecarBundle {
         self.elementwise
             .as_ref()
             .is_some_and(|e| e.row_softmax_bf16.is_some())
+    }
+
+    /// Whether the loaded sidecar exports `strassen_row_softmax_f16`.
+    #[inline]
+    pub fn has_row_softmax_f16(&self) -> bool {
+        self.elementwise
+            .as_ref()
+            .is_some_and(|e| e.row_softmax_f16.is_some())
     }
 
     /// Whether the loaded sidecar exports `strassen_gather_rows_bf16` and `strassen_moe_combine_bf16`.
@@ -4225,6 +4501,20 @@ mod tests {
             "STRASSEN_EXPORT int strassen_situ_bf16(",
             "STRASSEN_EXPORT int strassen_sigmoid_mul_bf16(",
             "STRASSEN_EXPORT int strassen_row_softmax_bf16(",
+            "STRASSEN_EXPORT int strassen_rms_norm_f16(",
+            "STRASSEN_EXPORT int strassen_gated_residual_f16(",
+            "STRASSEN_EXPORT int strassen_silu_f16(",
+            "STRASSEN_EXPORT int strassen_flash_sdpa_f16_scalar(",
+            "STRASSEN_EXPORT int strassen_add_bias_f16(",
+            "STRASSEN_EXPORT int strassen_affine_modulate_f16(",
+            "STRASSEN_EXPORT int strassen_attn_head_gate_f16(",
+            "STRASSEN_EXPORT int strassen_fused_adaln_rmsnorm_f16(",
+            "STRASSEN_EXPORT int strassen_fused_adaln_layernorm_f16(",
+            "STRASSEN_EXPORT int strassen_fused_gate_residual_f16(",
+            "STRASSEN_EXPORT int strassen_fused_tanh_gate_residual_f16(",
+            "STRASSEN_EXPORT int strassen_clamp_f16_inplace(",
+            "STRASSEN_EXPORT int strassen_zero_center_rms_norm_f16(",
+            "STRASSEN_EXPORT int strassen_row_softmax_f16(",
             "STRASSEN_EXPORT int strassen_gather_rows_bf16(",
             "STRASSEN_EXPORT int strassen_moe_combine_bf16(",
             "STRASSEN_EXPORT uint32_t cozy_kernels_abi_version(",
@@ -4240,11 +4530,13 @@ mod tests {
             "STRASSEN_EXPORT int strassen_causal_pad3d_bf16_f32(",
             "STRASSEN_EXPORT int strassen_rmsnorm_fp32(",
             "STRASSEN_EXPORT int strassen_layerscale_residual_bf16_f32(",
+            "STRASSEN_EXPORT int strassen_layerscale_residual_f16_f32(",
             "STRASSEN_EXPORT int strassen_vit_rope_nd_f32_bf16(",
             "STRASSEN_EXPORT int strassen_cast_dtype(",
             "STRASSEN_EXPORT int strassen_copy_strided(",
             "STRASSEN_EXPORT int strassen_conv3d_f32(",
             "STRASSEN_EXPORT int strassen_conv3d_bf16(",
+            "STRASSEN_EXPORT int strassen_conv3d_f16(",
             "STRASSEN_EXPORT int strassen_zero_center_rms_norm_f32(",
         ] {
             assert!(
@@ -4284,20 +4576,30 @@ mod tests {
             "int strassen_cudnn_set_external_workspace(",
             "int strassen_cudnn_release_scratch(",
             "int64_t strassen_cudnn_sdpa_workspace_bytes(",
+            "int64_t strassen_cudnn_sdpa_f16_workspace_bytes(",
             "int strassen_cudnn_sdpa_causal_prepare(",
             "int strassen_cudnn_sdpa_causal_bf16(",
+            "int strassen_cudnn_sdpa_f16(",
+            "int strassen_cudnn_sdpa_causal_f16(",
             "int strassen_cudnn_sdpa_bf16_ex(",
+            "int strassen_cudnn_sdpa_f16_ex(",
             "int strassen_cudnn_conv2d_available(",
             "int64_t strassen_cudnn_conv2d_workspace_bytes(",
+            "int64_t strassen_cudnn_conv2d_f16_workspace_bytes(",
             "int strassen_cudnn_conv2d_prepare(",
             "int strassen_cudnn_conv2d_nhwc_prepare(",
             "int strassen_cudnn_conv2d_nhwc_bf16(",
+            "int strassen_cudnn_conv2d_nhwc_f16(",
             "int strassen_cudnn_conv2d_bf16_ex(",
+            "int strassen_cudnn_conv2d_f16_ex(",
             "int strassen_cudnn_conv2d_bf16(",
+            "int strassen_cudnn_conv2d_f16(",
             "int64_t strassen_cudnn_conv3d_workspace_bytes(",
             "int strassen_cudnn_conv3d_ndhwc_bf16(",
+            "int strassen_cudnn_conv3d_ndhwc_f16(",
             "int strassen_cudnn_conv3d_ndhwc_f32(",
             "int strassen_cudnn_conv3d_bf16_ex(",
+            "int strassen_cudnn_conv3d_f16_ex(",
             "int strassen_cudnn_conv3d_f32_ex(",
         ] {
             assert!(
@@ -4744,6 +5046,23 @@ mod tests {
             "STRASSEN_EXPORT int strassen_l2_normalize_rows_f32(",
             "STRASSEN_EXPORT int strassen_scale_softmax_rows_f32(",
             "STRASSEN_EXPORT int strassen_aim_gate_fuse_f32(",
+            "STRASSEN_EXPORT int strassen_group_norm_f16(",
+            "STRASSEN_EXPORT int strassen_im2col_nchw_strip_f16(",
+            "STRASSEN_EXPORT int strassen_bias_nhwc_to_nchw_strip_f16(",
+            "STRASSEN_EXPORT int strassen_add_nchw_bias_f16(",
+            "STRASSEN_EXPORT int strassen_layer_norm_affine_f16(",
+            "STRASSEN_EXPORT int strassen_add_residual_f16(",
+            "STRASSEN_EXPORT int strassen_scale_f16(",
+            "STRASSEN_EXPORT int strassen_flash_sdpa_hd512_f16(",
+            "STRASSEN_EXPORT int strassen_depthwise_conv2d_f16(",
+            "STRASSEN_EXPORT int strassen_unary_f16(",
+            "STRASSEN_EXPORT int strassen_batch_norm_eval_nchw_f16(",
+            "STRASSEN_EXPORT int strassen_bilinear_interpolate_nchw_f16(",
+            "STRASSEN_EXPORT int strassen_bicubic_interpolate_nchw_f16(",
+            "STRASSEN_EXPORT int strassen_nchw_to_rgb8_f16(",
+            "STRASSEN_EXPORT int strassen_mul_spatial_gate_nchw_f16(",
+            "STRASSEN_EXPORT int strassen_adaptive_avg_pool2d_1x1_f16(",
+            "STRASSEN_EXPORT int strassen_mul_f16(",
         ] {
             assert!(
                 conv_vae_src.contains(sym),

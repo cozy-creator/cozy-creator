@@ -669,9 +669,12 @@ impl Attention {
         scale: f32,
         out: &mut Tensor,
     ) -> Result<()> {
+        if q.dtype() == DType::Fp16 {
+            return self.forward_cuda_fp16_into(ctx, q, k, v, spec, scale, out);
+        }
         if q.dtype() != DType::Bf16 {
             return Err(Error::Unsupported(format!(
-                "CUDA Attention currently requires BF16 (got {})",
+                "CUDA Attention currently requires BF16 or FP16 (got {})",
                 q.dtype()
             )));
         }
@@ -2401,6 +2404,302 @@ impl Attention {
         if let Some(gate) = spec.head_gate {
             let g_c = contiguous(ctx, gate)?;
             cuda.ops().attn_head_gate_bf16(
+                cuda.resolve_va(&out_target)?,
+                cuda.resolve_va(&g_c)?,
+                (b * s_q) as i64,
+                h_q as i32,
+                d as i32,
+                cuda.compute_stream(),
+            )?;
+        }
+
+        if needs_copy_back {
+            copy_tensor_into(ctx, &out_target, out)?;
+        }
+
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_cuda_fp16_into(
+        &self,
+        ctx: &StepCtx,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        spec: &AttnSpec<'_>,
+        scale: f32,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        let cuda = ctx.engine().cuda_inner()?;
+        let (b, s_q, h_q, d) = (q.dim(0)?, q.dim(1)?, q.dim(2)?, q.dim(3)?);
+        let (s_k, h_kv) = (k.dim(1)?, k.dim(2)?);
+        if h_kv == 0 || !h_q.is_multiple_of(h_kv) {
+            return Err(Error::Config(format!(
+                "CUDA FP16 GQA requires heads ({h_q}) to be a positive multiple of kv_heads ({h_kv})"
+            )));
+        }
+        ctx.engine().bind_current_thread_context()?;
+
+        if let Some(bias) = spec.row_bias {
+            let (bb, hb, qb, kb) = resolve_row_bias_dims(bias.shape(), b, h_q, s_q, s_k)?;
+            let need_contiguous_out = spec.head_gate.is_some();
+            let (out_target, needs_copy_back) = if !need_contiguous_out || out.is_contiguous() {
+                (out.clone(), false)
+            } else {
+                (ctx.alloc([b, s_q, h_q, d], out.dtype())?, true)
+            };
+            let mut bias_c = contiguous(ctx, bias)?;
+            let bias_dims = [
+                i32::try_from(bb)
+                    .map_err(|_| Error::Config("row_bias batch dim overflows i32".into()))?,
+                i32::try_from(hb)
+                    .map_err(|_| Error::Config("row_bias head dim overflows i32".into()))?,
+                i32::try_from(qb)
+                    .map_err(|_| Error::Config("row_bias seq_q dim overflows i32".into()))?,
+                i32::try_from(kb)
+                    .map_err(|_| Error::Config("row_bias seq_k dim overflows i32".into()))?,
+            ];
+            let bias_is_f32 = bias_c.dtype() == DType::F32;
+            if !bias_is_f32 && bias_c.dtype() != DType::Fp16 {
+                bias_c = to_dtype(ctx, &bias_c, DType::Fp16)?;
+            }
+            let req_align =
+                crate::cuda_ffi::cudnn_sdpa_bias_required_alignment(bias_dims[3], bias_is_f32);
+            if !cuda.resolve_va(&bias_c)?.is_multiple_of(req_align) {
+                let mut aligned = ctx.alloc(bias_c.shape().to_vec(), bias_c.dtype())?;
+                copy_tensor_into(ctx, &bias_c, &mut aligned)?;
+                bias_c = aligned;
+            }
+            let bias_key = crate::cuda_ffi::CudnnSdpaBiasKey {
+                dims: bias_dims,
+                is_f32: bias_is_f32,
+            };
+            let mut executed = cuda.ops().try_cudnn_sdpa_f16_ex(
+                cuda.device(),
+                cuda.resolve_va(q)?,
+                cuda.resolve_va(k)?,
+                cuda.resolve_va(v)?,
+                cuda.resolve_va(&out_target)?,
+                b as i32,
+                h_q as i32,
+                h_kv as i32,
+                s_q as i32,
+                s_k as i32,
+                d as i32,
+                q.strides()[0] as i64,
+                q.strides()[1] as i64,
+                k.strides()[0] as i64,
+                k.strides()[1] as i64,
+                v.strides()[0] as i64,
+                v.strides()[1] as i64,
+                out_target.strides()[0] as i64,
+                out_target.strides()[1] as i64,
+                scale,
+                spec.causal,
+                Some((cuda.resolve_va(&bias_c)?, bias_key)),
+                ctx.is_capturing(),
+                cuda.cublas_workspace(),
+                cuda.compute_stream(),
+            )?;
+            if !executed && bias_is_f32 {
+                let bias_f16 = to_dtype(ctx, &bias_c, DType::Fp16)?;
+                let f16_key = crate::cuda_ffi::CudnnSdpaBiasKey {
+                    dims: bias_dims,
+                    is_f32: false,
+                };
+                executed = cuda.ops().try_cudnn_sdpa_f16_ex(
+                    cuda.device(),
+                    cuda.resolve_va(q)?,
+                    cuda.resolve_va(k)?,
+                    cuda.resolve_va(v)?,
+                    cuda.resolve_va(&out_target)?,
+                    b as i32,
+                    h_q as i32,
+                    h_kv as i32,
+                    s_q as i32,
+                    s_k as i32,
+                    d as i32,
+                    q.strides()[0] as i64,
+                    q.strides()[1] as i64,
+                    k.strides()[0] as i64,
+                    k.strides()[1] as i64,
+                    v.strides()[0] as i64,
+                    v.strides()[1] as i64,
+                    out_target.strides()[0] as i64,
+                    out_target.strides()[1] as i64,
+                    scale,
+                    spec.causal,
+                    Some((cuda.resolve_va(&bias_f16)?, f16_key)),
+                    ctx.is_capturing(),
+                    cuda.cublas_workspace(),
+                    cuda.compute_stream(),
+                )?;
+            }
+            if !executed {
+                return Err(Error::Unsupported(format!(
+                    "CUDA FP16 Attention with AttnSpec::row_bias {:?} requires cuDNN 9 Composite Flash SDPA support (B={b}, H_q={h_q}, H_kv={h_kv}, S_q={s_q}, S_k={s_k}, D={d}, causal={})",
+                    bias.shape(),
+                    spec.causal
+                )));
+            }
+            if let Some(gate) = spec.head_gate {
+                let g_c = contiguous(ctx, gate)?;
+                cuda.ops().attn_head_gate_f16(
+                    cuda.resolve_va(&out_target)?,
+                    cuda.resolve_va(&g_c)?,
+                    (b * s_q) as i64,
+                    h_q as i32,
+                    d as i32,
+                    cuda.compute_stream(),
+                )?;
+            }
+            if needs_copy_back {
+                copy_tensor_into(ctx, &out_target, out)?;
+            }
+            return Ok(());
+        }
+
+        if spec.causal && d > 256 {
+            return Err(Error::Unsupported(
+                "CUDA FP16 causal SDPA requires cuDNN 9 bottom-right causal SDPA support (head_dim <= 256)"
+                    .into(),
+            ));
+        }
+
+        let need_contiguous_out = d > 256 || spec.head_gate.is_some();
+        let (mut out_target, needs_copy_back) = if !need_contiguous_out || out.is_contiguous() {
+            (out.clone(), false)
+        } else {
+            (ctx.alloc([b, s_q, h_q, d], out.dtype())?, true)
+        };
+
+        let mut ran_native_gqa = false;
+        if h_q != h_kv && d <= 256 && cuda.ops().cudnn_sdpa_available() {
+            ran_native_gqa = cuda.ops().try_cudnn_gqa_sdpa_f16(
+                cuda.device(),
+                cuda.resolve_va(q)?,
+                cuda.resolve_va(k)?,
+                cuda.resolve_va(v)?,
+                cuda.resolve_va(&out_target)?,
+                b as i32,
+                h_q as i32,
+                h_kv as i32,
+                s_q as i32,
+                s_k as i32,
+                d as i32,
+                q.strides()[0] as i64,
+                q.strides()[1] as i64,
+                k.strides()[0] as i64,
+                k.strides()[1] as i64,
+                v.strides()[0] as i64,
+                v.strides()[1] as i64,
+                out_target.strides()[0] as i64,
+                out_target.strides()[1] as i64,
+                scale,
+                spec.causal,
+                ctx.is_capturing(),
+                cuda.cublas_workspace(),
+                cuda.compute_stream(),
+            )?;
+        }
+
+        if !ran_native_gqa {
+            let (k_mha, v_mha): (Tensor, Tensor) = if h_kv != h_q {
+                (
+                    expand_gqa_kv_tensor(ctx, k, h_q)?,
+                    expand_gqa_kv_tensor(ctx, v, h_q)?,
+                )
+            } else {
+                (k.clone(), v.clone())
+            };
+            let o_stride = out_target.strides()[1] as i64;
+
+            if spec.causal {
+                cuda.ops().cudnn_sdpa_causal_f16(
+                    cuda.resolve_va(q)?,
+                    cuda.resolve_va(&k_mha)?,
+                    cuda.resolve_va(&v_mha)?,
+                    cuda.resolve_va(&out_target)?,
+                    b as i32,
+                    h_q as i32,
+                    s_q as i32,
+                    s_k as i32,
+                    d as i32,
+                    q.strides()[1] as i64,
+                    k_mha.strides()[1] as i64,
+                    v_mha.strides()[1] as i64,
+                    o_stride,
+                    scale,
+                    cuda.compute_stream(),
+                )?;
+            } else if d > 256 {
+                if should_use_tiled_single_head_sdpa(
+                    h_q,
+                    h_kv,
+                    d,
+                    spec.causal,
+                    cuda.ops().has_row_softmax_f16(),
+                ) {
+                    tiled_single_head_sdpa_bf16_scaled(
+                        ctx,
+                        q,
+                        &k_mha,
+                        &v_mha,
+                        &mut out_target,
+                        2048,
+                        scale,
+                    )?;
+                    crate::v1::telemetry::inc_attn_tiled_single_head();
+                } else {
+                    let q_c = contiguous(ctx, q)?;
+                    let k_c = contiguous(ctx, &k_mha)?;
+                    let v_c = contiguous(ctx, &v_mha)?;
+                    let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                        Error::Kernel(format!(
+                            "CUDA FP16 Attention head_dim={d} (>256) requires strassen_conv_vae bundle"
+                        ))
+                    })?;
+                    conv_ops.flash_sdpa_f16(
+                        cuda.resolve_va(&q_c)?,
+                        cuda.resolve_va(&k_c)?,
+                        cuda.resolve_va(&v_c)?,
+                        cuda.resolve_va(&out_target)?,
+                        b,
+                        h_q,
+                        s_q,
+                        s_k,
+                        d,
+                        scale,
+                        cuda.compute_stream(),
+                    )?;
+                    crate::v1::telemetry::inc_attn_conv_vae_sdpa();
+                }
+            } else {
+                cuda.ops().cudnn_sdpa_f16(
+                    cuda.resolve_va(q)?,
+                    cuda.resolve_va(&k_mha)?,
+                    cuda.resolve_va(&v_mha)?,
+                    cuda.resolve_va(&out_target)?,
+                    b as i32,
+                    h_q as i32,
+                    s_q as i32,
+                    s_k as i32,
+                    d as i32,
+                    q.strides()[1] as i64,
+                    k_mha.strides()[1] as i64,
+                    v_mha.strides()[1] as i64,
+                    o_stride,
+                    scale,
+                    cuda.compute_stream(),
+                )?;
+            }
+        }
+
+        if let Some(gate) = spec.head_gate {
+            let g_c = contiguous(ctx, gate)?;
+            cuda.ops().attn_head_gate_f16(
                 cuda.resolve_va(&out_target)?,
                 cuda.resolve_va(&g_c)?,
                 (b * s_q) as i64,

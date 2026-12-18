@@ -861,6 +861,34 @@ STRASSEN_EXPORT int strassen_layerscale_residual_bf16_f32(
     return static_cast<int>(cudaGetLastError());
 }
 
+STRASSEN_EXPORT int strassen_layerscale_residual_f16_f32(
+    void* x,
+    const void* y,
+    const float* scale,
+    int64_t rows,
+    int dim,
+    cudaStream_t stream) {
+    if (rows < 0 || dim <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (rows == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (x == nullptr || y == nullptr || scale == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t total = rows * static_cast<int64_t>(dim);
+    constexpr int kThreads = 256;
+    const unsigned int blocks = strassen_vae3d::grid_1d(total, kThreads);
+    strassen_vae3d::layerscale_residual_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<__half*>(x),
+        static_cast<const __half*>(y),
+        scale,
+        rows,
+        dim);
+    return static_cast<int>(cudaGetLastError());
+}
+
 STRASSEN_EXPORT int strassen_vit_rope_nd_f32_bf16(
     void* q,
     void* k,
@@ -1140,6 +1168,40 @@ STRASSEN_EXPORT int strassen_conv3d_bf16(
         static_cast<const __nv_bfloat16*>(weight),
         static_cast<const __nv_bfloat16*>(bias),
         static_cast<__nv_bfloat16*>(out),
+        n, c_in, t_in, h_in, w_in, c_out,
+        kt, kh, kw,
+        stride_t, stride_h, stride_w,
+        pad_t_left, pad_t_right, pad_h, pad_w,
+        stream);
+}
+
+STRASSEN_EXPORT int strassen_conv3d_f16(
+    const void* x,
+    const void* weight,
+    const void* bias,
+    void* out,
+    int n,
+    int c_in,
+    int t_in,
+    int h_in,
+    int w_in,
+    int c_out,
+    int kt,
+    int kh,
+    int kw,
+    int stride_t,
+    int stride_h,
+    int stride_w,
+    int pad_t_left,
+    int pad_t_right,
+    int pad_h,
+    int pad_w,
+    cudaStream_t stream) {
+    return strassen_vae3d::launch_conv3d<__half>(
+        static_cast<const __half*>(x),
+        static_cast<const __half*>(weight),
+        static_cast<const __half*>(bias),
+        static_cast<__half*>(out),
         n, c_in, t_in, h_in, w_in, c_out,
         kt, kh, kw,
         stride_t, stride_h, stride_w,

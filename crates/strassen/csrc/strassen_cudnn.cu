@@ -64,6 +64,7 @@ constexpr int kCudnnStatusSuccess = 0;
 
 // cudnnDataType_t
 constexpr int kCudnnDataFloat = 0;
+constexpr int kCudnnDataHalf = 2;
 constexpr int kCudnnDataInt32 = 4;
 constexpr int kCudnnDataBfloat16 = 9;
 constexpr int kCudnnDataBoolean = 11;
@@ -492,6 +493,7 @@ struct CudnnApi {
 
 struct SdpaPlanKey {
     int device;
+    int data_type;
     int batch;
     int h_q;
     int h_kv;
@@ -515,7 +517,8 @@ struct SdpaPlanKey {
     bool bias_is_f32;
 
     bool operator==(const SdpaPlanKey& o) const {
-        return device == o.device && batch == o.batch && h_q == o.h_q && h_kv == o.h_kv &&
+        return device == o.device && data_type == o.data_type && batch == o.batch &&
+               h_q == o.h_q && h_kv == o.h_kv &&
                seq_q == o.seq_q && seq_k == o.seq_k && head_dim == o.head_dim &&
                q_batch_stride == o.q_batch_stride && q_stride == o.q_stride &&
                k_batch_stride == o.k_batch_stride && k_stride == o.k_stride &&
@@ -536,6 +539,7 @@ struct SdpaPlanKeyHash {
             h *= 0x100000001b3ULL;
         };
         mix(static_cast<uint64_t>(k.device));
+        mix(static_cast<uint64_t>(k.data_type));
         mix(static_cast<uint64_t>(k.batch));
         mix(static_cast<uint64_t>(k.h_q));
         mix(static_cast<uint64_t>(k.h_kv));
@@ -592,6 +596,7 @@ struct CachedSdpaPlan {
 
 struct ConvPlanKey {
     int device;
+    int data_type;
     int n;
     int c_in;
     int h_in;
@@ -610,8 +615,8 @@ struct ConvPlanKey {
     int y_align;
 
     bool operator==(const ConvPlanKey& o) const {
-        return device == o.device && n == o.n && c_in == o.c_in && h_in == o.h_in &&
-               w_in == o.w_in && c_out == o.c_out && kh == o.kh && kw == o.kw &&
+        return device == o.device && data_type == o.data_type && n == o.n && c_in == o.c_in &&
+               h_in == o.h_in && w_in == o.w_in && c_out == o.c_out && kh == o.kh && kw == o.kw &&
                stride_h == o.stride_h && stride_w == o.stride_w && pad_h == o.pad_h &&
                pad_w == o.pad_w && dilation_h == o.dilation_h && dilation_w == o.dilation_w &&
                x_align == o.x_align && w_align == o.w_align && y_align == o.y_align;
@@ -626,6 +631,7 @@ struct ConvPlanKeyHash {
             h *= 0x100000001b3ULL;
         };
         mix(static_cast<uint64_t>(k.device));
+        mix(static_cast<uint64_t>(k.data_type));
         mix(static_cast<uint64_t>(k.n));
         mix(static_cast<uint64_t>(k.c_in));
         mix(static_cast<uint64_t>(k.h_in));
@@ -1220,11 +1226,11 @@ CachedSdpaPlan build_sdpa_plan_locked(
     const int64_t r_dims[4] = {b, h_q, sq, 1};
     const int64_t r_strides[4] = {h_q * sq, sq, 1, 1};
 
-    auto t_q = make_tensor_desc(scope, kUidQ, kCudnnDataBfloat16, q_dims, q_strides, 16, false, false);
-    auto t_kt = make_tensor_desc(scope, kUidK, kCudnnDataBfloat16, kt_dims, kt_strides, 16, false, false);
-    auto t_v = make_tensor_desc(scope, kUidV, kCudnnDataBfloat16, v_dims, v_strides, 16, false, false);
+    auto t_q = make_tensor_desc(scope, kUidQ, key.data_type, q_dims, q_strides, 16, false, false);
+    auto t_kt = make_tensor_desc(scope, kUidK, key.data_type, kt_dims, kt_strides, 16, false, false);
+    auto t_v = make_tensor_desc(scope, kUidV, key.data_type, v_dims, v_strides, 16, false, false);
     auto t_scale = make_tensor_desc(scope, kUidScale, kCudnnDataFloat, scalar_dims, scalar_strides, 4, false, true);
-    auto t_o = make_tensor_desc(scope, kUidO, kCudnnDataBfloat16, o_dims, o_strides, 16, false, false);
+    auto t_o = make_tensor_desc(scope, kUidO, key.data_type, o_dims, o_strides, 16, false, false);
 
     auto t_bmm1 = make_tensor_desc(scope, kUidBmm1Out, kCudnnDataFloat, s_dims, s_strides, 16, true, false);
     auto t_scaled = make_tensor_desc(scope, kUidScaledOut, kCudnnDataFloat, s_dims, s_strides, 16, true, false);
@@ -1234,8 +1240,8 @@ CachedSdpaPlan build_sdpa_plan_locked(
     auto t_sum = make_tensor_desc(scope, kUidSumOut, kCudnnDataFloat, r_dims, r_strides, 16, true, false);
     auto t_log = make_tensor_desc(scope, kUidLogOut, kCudnnDataFloat, r_dims, r_strides, 16, true, false);
     auto t_stats = make_tensor_desc(scope, kUidStatsOut, kCudnnDataFloat, r_dims, r_strides, 16, true, false);
-    // cuDNN 9 requires BMM2 input A to match Q's BF16 I/O datatype.
-    auto t_prob = make_tensor_desc(scope, kUidProbOut, kCudnnDataBfloat16, s_dims, s_strides, 16, true, false);
+    // cuDNN 9 requires BMM2 input A to match Q's 16-bit I/O datatype (BF16 or FP16).
+    auto t_prob = make_tensor_desc(scope, kUidProbOut, key.data_type, s_dims, s_strides, 16, true, false);
 
     if (!t_q || !t_kt || !t_v || !t_scale || !t_o ||
         !t_bmm1 || !t_scaled || !t_max || !t_sub || !t_exp ||
@@ -1259,7 +1265,7 @@ CachedSdpaPlan build_sdpa_plan_locked(
         }
         const int64_t bias_dims[4] = {bb, hb, qb, kb};
         const int64_t bias_strides[4] = {hb * qb * kb, qb * kb, kb, 1};
-        const int bias_dt = key.bias_is_f32 ? kCudnnDataFloat : kCudnnDataBfloat16;
+        const int bias_dt = key.bias_is_f32 ? kCudnnDataFloat : key.data_type;
         const int64_t elem_bytes = key.bias_is_f32 ? 4 : 2;
         const int64_t bias_align = ((kb * elem_bytes) % 16 == 0) ? 16 : elem_bytes;
         auto t_bias = make_tensor_desc(
@@ -1449,11 +1455,11 @@ CachedConvPlan build_conv2d_nhwc_plan_locked(
     const int64_t y_strides[4] = {h_out * w_out * c_out, 1, w_out * c_out, c_out};
 
     auto t_x = make_tensor_desc(
-        scope, kUidConvX, kCudnnDataBfloat16, x_dims, x_strides, key.x_align, false, false);
+        scope, kUidConvX, key.data_type, x_dims, x_strides, key.x_align, false, false);
     auto t_w = make_tensor_desc(
-        scope, kUidConvW, kCudnnDataBfloat16, w_dims, w_strides, key.w_align, false, false);
+        scope, kUidConvW, key.data_type, w_dims, w_strides, key.w_align, false, false);
     auto t_y = make_tensor_desc(
-        scope, kUidConvY, kCudnnDataBfloat16, y_dims, y_strides, key.y_align, false, false);
+        scope, kUidConvY, key.data_type, y_dims, y_strides, key.y_align, false, false);
     if (!t_x || !t_w || !t_y) {
         return result;
     }
@@ -1676,6 +1682,7 @@ int execute_conv2d_classic_locked(
     GlobalState& g,
     DeviceCudnnState& ds,
     int tensor_format,
+    int data_type,
     const void* x,
     const void* w,
     void* y,
@@ -1729,11 +1736,11 @@ int execute_conv2d_classic_locked(
         return static_cast<int>(cudaErrorUnknown);
     }
 
-    if (api.set_tensor_4d_desc(x_desc, tensor_format, kCudnnDataBfloat16, n, c_in, h_in, w_in) !=
+    if (api.set_tensor_4d_desc(x_desc, tensor_format, data_type, n, c_in, h_in, w_in) !=
             kCudnnStatusSuccess ||
-        api.set_tensor_4d_desc(y_desc, tensor_format, kCudnnDataBfloat16, n, c_out, h_out, w_out) !=
+        api.set_tensor_4d_desc(y_desc, tensor_format, data_type, n, c_out, h_out, w_out) !=
             kCudnnStatusSuccess ||
-        api.set_filter_4d_desc(w_desc, kCudnnDataBfloat16, tensor_format, c_out, c_in, kh, kw) !=
+        api.set_filter_4d_desc(w_desc, data_type, tensor_format, c_out, c_in, kh, kw) !=
             kCudnnStatusSuccess ||
         api.set_conv_2d_desc(
             c_desc,
@@ -1798,6 +1805,7 @@ int execute_conv2d_classic_locked(
 }
 
 int64_t sdpa_workspace_bytes_impl(
+    int data_type,
     int batch,
     int heads,
     int seq_q,
@@ -1832,6 +1840,7 @@ int64_t sdpa_workspace_bytes_impl(
     const int64_t eff_o = o_seq_stride > 0 ? o_seq_stride : default_stride;
     const SdpaPlanKey key{
         dev,
+        data_type,
         batch,
         heads,
         heads,
@@ -1883,12 +1892,14 @@ int prepare_sdpa_impl(
         return static_cast<int>(cudaErrorNotSupported);
     }
     const int64_t ws = sdpa_workspace_bytes_impl(
+        kCudnnDataBfloat16,
         batch, heads, seq_q, seq_k, head_dim,
         q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride, causal);
     return ws >= 0 ? static_cast<int>(cudaSuccess) : static_cast<int>(cudaErrorNotSupported);
 }
 
-int execute_sdpa_bf16_ex_impl(
+int execute_sdpa_ex_impl(
+    int data_type,
     const void* q,
     const void* k,
     const void* v,
@@ -1975,6 +1986,7 @@ int execute_sdpa_bf16_ex_impl(
     }
     const SdpaPlanKey key{
         dev,
+        data_type,
         batch,
         h_q,
         h_kv,
@@ -2025,7 +2037,9 @@ int execute_sdpa_bf16_ex_impl(
     const size_t ws_cap =
         (caller_ws != nullptr && ws_ptr == caller_ws) ? caller_ws_bytes : ds->workspace_cap;
     const auto& api = g.api;
-    const char* op_name = causal ? "sdpa_causal_bf16" : "sdpa_bf16_ex";
+    const char* op_name = (data_type == kCudnnDataHalf)
+        ? (causal ? "sdpa_causal_f16" : "sdpa_f16_ex")
+        : (causal ? "sdpa_causal_bf16" : "sdpa_bf16_ex");
     int st = api.set_stream(ds->handle, stream);
     if (st != kCudnnStatusSuccess) {
         char detail[192];
@@ -2118,7 +2132,8 @@ int execute_sdpa_bf16_ex_impl(
     return static_cast<int>(cudaSuccess);
 }
 
-int execute_sdpa_bf16_impl(
+int execute_sdpa_impl(
+    int data_type,
     const void* q,
     const void* k,
     const void* v,
@@ -2135,13 +2150,81 @@ int execute_sdpa_bf16_impl(
     float scale,
     bool causal,
     cudaStream_t stream) {
-    return execute_sdpa_bf16_ex_impl(
-        q, k, v, out, batch, heads, heads, seq_q, seq_k, head_dim,
+    return execute_sdpa_ex_impl(
+        data_type, q, k, v, out, batch, heads, heads, seq_q, seq_k, head_dim,
         -1, q_seq_stride, -1, k_seq_stride, -1, v_seq_stride, -1, o_seq_stride,
         scale, causal, nullptr, 0, 0, 0, 0, false, nullptr, 0, stream);
 }
 
+int execute_conv2d_nhwc_impl(
+    int data_type,
+    const void* x_nhwc,
+    const void* w_nhwc,
+    void* y_nhwc,
+    int n,
+    int c_in,
+    int h_in,
+    int w_in,
+    int c_out,
+    int kh,
+    int kw,
+    int stride_h,
+    int stride_w,
+    int pad_h,
+    int pad_w,
+    int dilation_h,
+    int dilation_w,
+    void* workspace,
+    size_t workspace_bytes,
+    cudaStream_t stream) {
+    if (n <= 0 || c_in <= 0 || h_in <= 0 || w_in <= 0 || c_out <= 0 || kh <= 0 || kw <= 0 ||
+        stride_h <= 0 || stride_w <= 0 || dilation_h <= 0 || dilation_w <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int eff_kh = (kh - 1) * dilation_h + 1;
+    const int eff_kw = (kw - 1) * dilation_w + 1;
+    const int h_out = (h_in + 2 * pad_h - eff_kh) / stride_h + 1;
+    const int w_out = (w_in + 2 * pad_w - eff_kw) / stride_w + 1;
+    if (h_out <= 0 || w_out <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+
+    const bool capturing = stream_is_capturing(stream);
+    auto& g = state();
+    std::lock_guard<std::mutex> lock(g.mu);
+    g.api.ensure_loaded();
+    const int dev = current_cuda_device();
+    auto* ds = ensure_device_handle_locked(g, dev, !capturing);
+    if (ds == nullptr) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+
+    if (g.api.graph_ready) {
+        const ConvPlanKey key{
+            dev, data_type, n, c_in, h_in, w_in, c_out, kh, kw,
+            stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w,
+            align_for_nhwc(c_in, reinterpret_cast<uintptr_t>(x_nhwc)),
+            align_for_nhwc(c_in, reinterpret_cast<uintptr_t>(w_nhwc)),
+            align_for_nhwc(c_out, reinterpret_cast<uintptr_t>(y_nhwc)),
+        };
+        const int rc = execute_conv2d_nhwc_graph_locked(
+            g, *ds, key, x_nhwc, w_nhwc, y_nhwc, workspace, workspace_bytes, capturing, stream);
+        if (rc == static_cast<int>(cudaSuccess) ||
+            rc == static_cast<int>(cudaErrorMemoryAllocation)) {
+            return rc;
+        }
+    }
+
+    return execute_conv2d_classic_locked(
+        g, *ds, kCudnnTensorNhwc, data_type,
+        x_nhwc, w_nhwc, y_nhwc,
+        n, c_in, h_in, w_in, c_out, h_out, w_out, kh, kw,
+        stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w,
+        workspace, workspace_bytes, capturing, stream);
+}
+
 int execute_conv2d_nchw_impl(
+    int data_type,
     const void* x,
     const void* w,
     void* y,
@@ -2195,7 +2278,7 @@ int execute_conv2d_nchw_impl(
         const int x_align = align_for_nhwc(c_in, 0);
         const int y_align = align_for_nhwc(c_out, 0);
         const ConvPlanKey key{
-            dev, n, c_in, h_in, w_in, c_out, kh, kw,
+            dev, data_type, n, c_in, h_in, w_in, c_out, kh, kw,
             stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w,
             x_align, x_align, y_align,
         };
@@ -2260,7 +2343,7 @@ int execute_conv2d_nchw_impl(
 
     // Fallback: classic cuDNN CNN NCHW Tensor Core Conv2d.
     return execute_conv2d_classic_locked(
-        g, *ds, kCudnnTensorNchw,
+        g, *ds, kCudnnTensorNchw, data_type,
         x, w, y,
         n, c_in, h_in, w_in, c_out, h_out, w_out, kh, kw,
         stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w,
@@ -2838,6 +2921,24 @@ STRASSEN_EXPORT int64_t strassen_cudnn_sdpa_workspace_bytes(
     int64_t o_seq_stride,
     int causal) {
     return strassen_cudnn::sdpa_workspace_bytes_impl(
+        strassen_cudnn::kCudnnDataBfloat16,
+        batch, heads, seq_q, seq_k, head_dim,
+        q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride, causal != 0);
+}
+
+STRASSEN_EXPORT int64_t strassen_cudnn_sdpa_f16_workspace_bytes(
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    int64_t q_seq_stride,
+    int64_t k_seq_stride,
+    int64_t v_seq_stride,
+    int64_t o_seq_stride,
+    int causal) {
+    return strassen_cudnn::sdpa_workspace_bytes_impl(
+        strassen_cudnn::kCudnnDataHalf,
         batch, heads, seq_q, seq_k, head_dim,
         q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride, causal != 0);
 }
@@ -2888,7 +2989,30 @@ STRASSEN_EXPORT int strassen_cudnn_sdpa_bf16(
     int64_t o_seq_stride,
     float scale,
     cudaStream_t stream) {
-    return strassen_cudnn::execute_sdpa_bf16_impl(
+    return strassen_cudnn::execute_sdpa_impl(
+        strassen_cudnn::kCudnnDataBfloat16,
+        q, k, v, out, batch, heads, seq_q, seq_k, head_dim,
+        q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride, scale, false, stream);
+}
+
+STRASSEN_EXPORT int strassen_cudnn_sdpa_f16(
+    const void* q,
+    const void* k,
+    const void* v,
+    void* out,
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    int64_t q_seq_stride,
+    int64_t k_seq_stride,
+    int64_t v_seq_stride,
+    int64_t o_seq_stride,
+    float scale,
+    cudaStream_t stream) {
+    return strassen_cudnn::execute_sdpa_impl(
+        strassen_cudnn::kCudnnDataHalf,
         q, k, v, out, batch, heads, seq_q, seq_k, head_dim,
         q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride, scale, false, stream);
 }
@@ -2909,7 +3033,30 @@ STRASSEN_EXPORT int strassen_cudnn_sdpa_causal_bf16(
     int64_t o_seq_stride,
     float scale,
     cudaStream_t stream) {
-    return strassen_cudnn::execute_sdpa_bf16_impl(
+    return strassen_cudnn::execute_sdpa_impl(
+        strassen_cudnn::kCudnnDataBfloat16,
+        q, k, v, out, batch, heads, seq_q, seq_k, head_dim,
+        q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride, scale, true, stream);
+}
+
+STRASSEN_EXPORT int strassen_cudnn_sdpa_causal_f16(
+    const void* q,
+    const void* k,
+    const void* v,
+    void* out,
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    int64_t q_seq_stride,
+    int64_t k_seq_stride,
+    int64_t v_seq_stride,
+    int64_t o_seq_stride,
+    float scale,
+    cudaStream_t stream) {
+    return strassen_cudnn::execute_sdpa_impl(
+        strassen_cudnn::kCudnnDataHalf,
         q, k, v, out, batch, heads, seq_q, seq_k, head_dim,
         q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride, scale, true, stream);
 }
@@ -2944,7 +3091,47 @@ STRASSEN_EXPORT int strassen_cudnn_sdpa_bf16_ex(
     void* workspace,
     size_t workspace_bytes,
     cudaStream_t stream) {
-    return strassen_cudnn::execute_sdpa_bf16_ex_impl(
+    return strassen_cudnn::execute_sdpa_ex_impl(
+        strassen_cudnn::kCudnnDataBfloat16,
+        q, k, v, out, batch, h_q, h_kv, seq_q, seq_k, head_dim,
+        q_batch_stride, q_seq_stride, k_batch_stride, k_seq_stride,
+        v_batch_stride, v_seq_stride, o_batch_stride, o_seq_stride,
+        scale, causal != 0, bias, bias_b, bias_h, bias_q, bias_k, bias_is_f32 != 0,
+        workspace, workspace_bytes, stream);
+}
+
+STRASSEN_EXPORT int strassen_cudnn_sdpa_f16_ex(
+    const void* q,
+    const void* k,
+    const void* v,
+    void* out,
+    int batch,
+    int h_q,
+    int h_kv,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    int64_t q_batch_stride,
+    int64_t q_seq_stride,
+    int64_t k_batch_stride,
+    int64_t k_seq_stride,
+    int64_t v_batch_stride,
+    int64_t v_seq_stride,
+    int64_t o_batch_stride,
+    int64_t o_seq_stride,
+    float scale,
+    int causal,
+    const void* bias,
+    int bias_b,
+    int bias_h,
+    int bias_q,
+    int bias_k,
+    int bias_is_f32,
+    void* workspace,
+    size_t workspace_bytes,
+    cudaStream_t stream) {
+    return strassen_cudnn::execute_sdpa_ex_impl(
+        strassen_cudnn::kCudnnDataHalf,
         q, k, v, out, batch, h_q, h_kv, seq_q, seq_k, head_dim,
         q_batch_stride, q_seq_stride, k_batch_stride, k_seq_stride,
         v_batch_stride, v_seq_stride, o_batch_stride, o_seq_stride,
@@ -2963,7 +3150,8 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_available() {
     return strassen_cudnn::ensure_device_handle_locked(g, dev, true) != nullptr ? 1 : 0;
 }
 
-STRASSEN_EXPORT int64_t strassen_cudnn_conv2d_workspace_bytes(
+static int64_t conv2d_workspace_bytes_impl(
+    int data_type,
     int n,
     int c_in,
     int h_in,
@@ -3008,7 +3196,7 @@ STRASSEN_EXPORT int64_t strassen_cudnn_conv2d_workspace_bytes(
     const int x_align = strassen_cudnn::align_for_nhwc(c_in, 0);
     const int y_align = strassen_cudnn::align_for_nhwc(c_out, 0);
     const strassen_cudnn::ConvPlanKey key{
-        dev, n, c_in, h_in, w_in, c_out, kh, kw,
+        dev, data_type, n, c_in, h_in, w_in, c_out, kh, kw,
         stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w,
         x_align, x_align, y_align,
     };
@@ -3030,6 +3218,52 @@ STRASSEN_EXPORT int64_t strassen_cudnn_conv2d_workspace_bytes(
         *out_nhwc_scratch_bytes = x_bytes + w_bytes + y_bytes;
     }
     return it->second.workspace_bytes > 0 ? it->second.workspace_bytes : 0;
+}
+
+STRASSEN_EXPORT int64_t strassen_cudnn_conv2d_workspace_bytes(
+    int n,
+    int c_in,
+    int h_in,
+    int w_in,
+    int c_out,
+    int kh,
+    int kw,
+    int stride_h,
+    int stride_w,
+    int pad_h,
+    int pad_w,
+    int dilation_h,
+    int dilation_w,
+    int is_nhwc,
+    size_t* out_nhwc_scratch_bytes) {
+    return conv2d_workspace_bytes_impl(
+        strassen_cudnn::kCudnnDataBfloat16,
+        n, c_in, h_in, w_in, c_out, kh, kw,
+        stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w,
+        is_nhwc, out_nhwc_scratch_bytes);
+}
+
+STRASSEN_EXPORT int64_t strassen_cudnn_conv2d_f16_workspace_bytes(
+    int n,
+    int c_in,
+    int h_in,
+    int w_in,
+    int c_out,
+    int kh,
+    int kw,
+    int stride_h,
+    int stride_w,
+    int pad_h,
+    int pad_w,
+    int dilation_h,
+    int dilation_w,
+    int is_nhwc,
+    size_t* out_nhwc_scratch_bytes) {
+    return conv2d_workspace_bytes_impl(
+        strassen_cudnn::kCudnnDataHalf,
+        n, c_in, h_in, w_in, c_out, kh, kw,
+        stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w,
+        is_nhwc, out_nhwc_scratch_bytes);
 }
 
 STRASSEN_EXPORT int strassen_cudnn_conv2d_nhwc_prepare(
@@ -3095,50 +3329,38 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_nhwc_bf16(
     void* workspace,
     size_t workspace_bytes,
     cudaStream_t stream) {
-    if (n <= 0 || c_in <= 0 || h_in <= 0 || w_in <= 0 || c_out <= 0 || kh <= 0 || kw <= 0 ||
-        stride_h <= 0 || stride_w <= 0 || dilation_h <= 0 || dilation_w <= 0) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    const int eff_kh = (kh - 1) * dilation_h + 1;
-    const int eff_kw = (kw - 1) * dilation_w + 1;
-    const int h_out = (h_in + 2 * pad_h - eff_kh) / stride_h + 1;
-    const int w_out = (w_in + 2 * pad_w - eff_kw) / stride_w + 1;
-    if (h_out <= 0 || w_out <= 0) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-
-    const bool capturing = strassen_cudnn::stream_is_capturing(stream);
-    auto& g = strassen_cudnn::state();
-    std::lock_guard<std::mutex> lock(g.mu);
-    g.api.ensure_loaded();
-    const int dev = strassen_cudnn::current_cuda_device();
-    auto* ds = strassen_cudnn::ensure_device_handle_locked(g, dev, !capturing);
-    if (ds == nullptr) {
-        return static_cast<int>(cudaErrorNotSupported);
-    }
-
-    if (g.api.graph_ready) {
-        const strassen_cudnn::ConvPlanKey key{
-            dev, n, c_in, h_in, w_in, c_out, kh, kw,
-            stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w,
-            strassen_cudnn::align_for_nhwc(c_in, reinterpret_cast<uintptr_t>(x_nhwc)),
-            strassen_cudnn::align_for_nhwc(c_in, reinterpret_cast<uintptr_t>(w_nhwc)),
-            strassen_cudnn::align_for_nhwc(c_out, reinterpret_cast<uintptr_t>(y_nhwc)),
-        };
-        const int rc = strassen_cudnn::execute_conv2d_nhwc_graph_locked(
-            g, *ds, key, x_nhwc, w_nhwc, y_nhwc, workspace, workspace_bytes, capturing, stream);
-        if (rc == static_cast<int>(cudaSuccess) ||
-            rc == static_cast<int>(cudaErrorMemoryAllocation)) {
-            return rc;
-        }
-    }
-
-    return strassen_cudnn::execute_conv2d_classic_locked(
-        g, *ds, strassen_cudnn::kCudnnTensorNhwc,
-        x_nhwc, w_nhwc, y_nhwc,
-        n, c_in, h_in, w_in, c_out, h_out, w_out, kh, kw,
+    return strassen_cudnn::execute_conv2d_nhwc_impl(
+        strassen_cudnn::kCudnnDataBfloat16,
+        x_nhwc, w_nhwc, y_nhwc, n, c_in, h_in, w_in, c_out, kh, kw,
         stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w,
-        workspace, workspace_bytes, capturing, stream);
+        workspace, workspace_bytes, stream);
+}
+
+STRASSEN_EXPORT int strassen_cudnn_conv2d_nhwc_f16(
+    const void* x_nhwc,
+    const void* w_nhwc,
+    void* y_nhwc,
+    int n,
+    int c_in,
+    int h_in,
+    int w_in,
+    int c_out,
+    int kh,
+    int kw,
+    int stride_h,
+    int stride_w,
+    int pad_h,
+    int pad_w,
+    int dilation_h,
+    int dilation_w,
+    void* workspace,
+    size_t workspace_bytes,
+    cudaStream_t stream) {
+    return strassen_cudnn::execute_conv2d_nhwc_impl(
+        strassen_cudnn::kCudnnDataHalf,
+        x_nhwc, w_nhwc, y_nhwc, n, c_in, h_in, w_in, c_out, kh, kw,
+        stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w,
+        workspace, workspace_bytes, stream);
 }
 
 STRASSEN_EXPORT int strassen_cudnn_conv2d_bf16_ex(
@@ -3164,6 +3386,36 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_bf16_ex(
     size_t workspace_bytes,
     cudaStream_t stream) {
     return strassen_cudnn::execute_conv2d_nchw_impl(
+        strassen_cudnn::kCudnnDataBfloat16,
+        x, w, y, n, c_in, h_in, w_in, c_out, kh, kw,
+        stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w,
+        nhwc_scratch, nhwc_scratch_bytes, workspace, workspace_bytes, stream);
+}
+
+STRASSEN_EXPORT int strassen_cudnn_conv2d_f16_ex(
+    const void* x,
+    const void* w,
+    void* y,
+    int n,
+    int c_in,
+    int h_in,
+    int w_in,
+    int c_out,
+    int kh,
+    int kw,
+    int stride_h,
+    int stride_w,
+    int pad_h,
+    int pad_w,
+    int dilation_h,
+    int dilation_w,
+    void* nhwc_scratch,
+    size_t nhwc_scratch_bytes,
+    void* workspace,
+    size_t workspace_bytes,
+    cudaStream_t stream) {
+    return strassen_cudnn::execute_conv2d_nchw_impl(
+        strassen_cudnn::kCudnnDataHalf,
         x, w, y, n, c_in, h_in, w_in, c_out, kh, kw,
         stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w,
         nhwc_scratch, nhwc_scratch_bytes, workspace, workspace_bytes, stream);
@@ -3190,6 +3442,34 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_bf16(
     size_t workspace_bytes,
     cudaStream_t stream) {
     return strassen_cudnn::execute_conv2d_nchw_impl(
+        strassen_cudnn::kCudnnDataBfloat16,
+        x, w, y, n, c_in, h_in, w_in, c_out, kh, kw,
+        stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w,
+        nullptr, 0u, workspace, workspace_bytes, stream);
+}
+
+STRASSEN_EXPORT int strassen_cudnn_conv2d_f16(
+    const void* x,
+    const void* w,
+    void* y,
+    int n,
+    int c_in,
+    int h_in,
+    int w_in,
+    int c_out,
+    int kh,
+    int kw,
+    int stride_h,
+    int stride_w,
+    int pad_h,
+    int pad_w,
+    int dilation_h,
+    int dilation_w,
+    void* workspace,
+    size_t workspace_bytes,
+    cudaStream_t stream) {
+    return strassen_cudnn::execute_conv2d_nchw_impl(
+        strassen_cudnn::kCudnnDataHalf,
         x, w, y, n, c_in, h_in, w_in, c_out, kh, kw,
         stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w,
         nullptr, 0u, workspace, workspace_bytes, stream);
@@ -3249,8 +3529,10 @@ STRASSEN_EXPORT int64_t strassen_cudnn_conv3d_workspace_bytes(
     if (ds == nullptr) {
         return -1;
     }
-    const int data_type = (is_f32 != 0) ? strassen_cudnn::kCudnnDataFloat : strassen_cudnn::kCudnnDataBfloat16;
-    const size_t elem_bytes = (is_f32 != 0) ? 4u : 2u;
+    const int data_type = (is_f32 == 1)
+        ? strassen_cudnn::kCudnnDataFloat
+        : ((is_f32 == 2) ? strassen_cudnn::kCudnnDataHalf : strassen_cudnn::kCudnnDataBfloat16);
+    const size_t elem_bytes = (is_f32 == 1) ? 4u : 2u;
     const int x_align = strassen_cudnn::align_for_ndhwc(c_in, elem_bytes, 0);
     const int y_align = strassen_cudnn::align_for_ndhwc(c_out, elem_bytes, 0);
     const strassen_cudnn::Conv3dPlanKey key{
@@ -3308,6 +3590,39 @@ STRASSEN_EXPORT int strassen_cudnn_conv3d_ndhwc_bf16(
     cudaStream_t stream) {
     return strassen_cudnn::execute_conv3d_ndhwc_impl(
         x_ndhwc, w_ndhwc, y_ndhwc, strassen_cudnn::kCudnnDataBfloat16, 2u,
+        n, c_in, d_in, h_in, w_in, c_out, kt, kh, kw,
+        stride_t, stride_h, stride_w, pad_t_left, pad_t_right, pad_h, pad_w,
+        dilation_t, dilation_h, dilation_w, workspace, workspace_bytes, stream);
+}
+
+STRASSEN_EXPORT int strassen_cudnn_conv3d_ndhwc_f16(
+    const void* x_ndhwc,
+    const void* w_ndhwc,
+    void* y_ndhwc,
+    int n,
+    int c_in,
+    int d_in,
+    int h_in,
+    int w_in,
+    int c_out,
+    int kt,
+    int kh,
+    int kw,
+    int stride_t,
+    int stride_h,
+    int stride_w,
+    int pad_t_left,
+    int pad_t_right,
+    int pad_h,
+    int pad_w,
+    int dilation_t,
+    int dilation_h,
+    int dilation_w,
+    void* workspace,
+    size_t workspace_bytes,
+    cudaStream_t stream) {
+    return strassen_cudnn::execute_conv3d_ndhwc_impl(
+        x_ndhwc, w_ndhwc, y_ndhwc, strassen_cudnn::kCudnnDataHalf, 2u,
         n, c_in, d_in, h_in, w_in, c_out, kt, kh, kw,
         stride_t, stride_h, stride_w, pad_t_left, pad_t_right, pad_h, pad_w,
         dilation_t, dilation_h, dilation_w, workspace, workspace_bytes, stream);
@@ -3376,6 +3691,42 @@ STRASSEN_EXPORT int strassen_cudnn_conv3d_bf16_ex(
     cudaStream_t stream) {
     return strassen_cudnn::execute_conv3d_ncdhw_impl(
         x, w, y, strassen_cudnn::kCudnnDataBfloat16, 2u,
+        n, c_in, d_in, h_in, w_in, c_out, kt, kh, kw,
+        stride_t, stride_h, stride_w, pad_t_left, pad_t_right, pad_h, pad_w,
+        dilation_t, dilation_h, dilation_w,
+        ndhwc_scratch, ndhwc_scratch_bytes, workspace, workspace_bytes, stream);
+}
+
+STRASSEN_EXPORT int strassen_cudnn_conv3d_f16_ex(
+    const void* x,
+    const void* w,
+    void* y,
+    int n,
+    int c_in,
+    int d_in,
+    int h_in,
+    int w_in,
+    int c_out,
+    int kt,
+    int kh,
+    int kw,
+    int stride_t,
+    int stride_h,
+    int stride_w,
+    int pad_t_left,
+    int pad_t_right,
+    int pad_h,
+    int pad_w,
+    int dilation_t,
+    int dilation_h,
+    int dilation_w,
+    void* ndhwc_scratch,
+    size_t ndhwc_scratch_bytes,
+    void* workspace,
+    size_t workspace_bytes,
+    cudaStream_t stream) {
+    return strassen_cudnn::execute_conv3d_ncdhw_impl(
+        x, w, y, strassen_cudnn::kCudnnDataHalf, 2u,
         n, c_in, d_in, h_in, w_in, c_out, kt, kh, kw,
         stride_t, stride_h, stride_w, pad_t_left, pad_t_right, pad_h, pad_w,
         dilation_t, dilation_h, dilation_w,

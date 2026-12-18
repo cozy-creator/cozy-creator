@@ -25,7 +25,9 @@
 mod v1;
 
 pub mod scheduler;
-pub use v1::{adapter, ctx, custom_kernel, engine, graph, model, nn, telemetry, tensor, weights};
+pub use v1::{
+    adapter, ctx, custom_kernel, engine, graph, model, nn, stepcache, telemetry, tensor, weights,
+};
 
 pub use crate::ctx::StepCtx;
 pub use crate::custom_kernel::{
@@ -33,6 +35,7 @@ pub use crate::custom_kernel::{
 };
 pub use crate::engine::{Engine, EngineConfig};
 pub use crate::graph::StepGraph;
+pub use crate::stepcache::{StepCache, StepCacheConfig, StepCacheDecision, StepCacheMode};
 pub use crate::internal::kernels::{QuantLane, SmArch};
 pub use crate::internal::models::{DenoiseGeometry, DitArchitecture};
 pub use crate::tensor::{DType, Layout, Tensor};
@@ -49,6 +52,7 @@ pub mod prelude {
     };
     pub use crate::engine::{Engine, EngineConfig};
     pub use crate::graph::StepGraph;
+    pub use crate::stepcache::{StepCache, StepCacheConfig, StepCacheDecision, StepCacheMode};
     pub use crate::internal::kernels::{QuantLane, SmArch};
     pub use crate::model::{GenerateOutput, RunCallbacks, TaskKind};
     pub use crate::tensor::{DType, Layout, Tensor};
