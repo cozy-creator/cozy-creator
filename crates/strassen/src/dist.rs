@@ -1266,16 +1266,33 @@ pub mod gpu {
         k_heads: DeviceBuf,
         v_heads: DeviceBuf,
         o_heads: DeviceBuf,
-        /// Dedicated non-blocking CUDA stream for overlapping QKV/O All-to-All + 2D pack/unpack
-        /// with local SDPA compute on `compute_stream` (allocated when `pipeline.is_pipelined()`).
+        /// Dedicated normal-priority non-blocking CUDA stream owned by this workspace when no
+        /// clique-wide shared `comm_stream` is supplied.
         comm_stream: Option<OwnedStream>,
+        /// Optional clique-wide shared normal-priority non-blocking CUDA stream owned by
+        /// `ProcessGroup`'s `NcclCliqueState` (strictly outlives all workspaces). When set, EVERY
+        /// NCCL collective across all workspaces and gather calls on this rank's `ncclComm_t`
+        /// executes in FIFO order on this single stream (avoiding NCCL multi-stream deadlocks and
+        /// high-priority SM starvation against `compute_stream`).
+        shared_comm_stream: Option<StreamHandle>,
         inputs_ready: Option<SyncEvent>,
         all_done: Option<SyncEvent>,
         qkv_ready: Vec<SyncEvent>,
         attn_done: Vec<SyncEvent>,
+        /// Synchronizes `all_done` on the host ONCE on the first execution of this workspace so
+        /// subsequent first-time cuDNN plan builds on Block 0 (which may acquire a sidecar lock
+        /// and synchronize the CUDA device) never deadlock against an in-flight NCCL collective
+        /// waiting on a peer rank. Zero host syncs occur in steady state.
+        synced_first_call: std::sync::atomic::AtomicBool,
     }
 
     impl UlyssesRankWorkspace {
+        #[inline]
+        fn active_comm_stream(&self) -> Option<StreamHandle> {
+            self.shared_comm_stream
+                .or_else(|| self.comm_stream.as_ref().map(|s| s.handle()))
+        }
+
         /// Allocate all Ulysses scratch and head-sharded buffers for equal-length self-attention
         /// (`seq_q == seq_kv`) on `runtime`'s GPU.
         pub fn new(
@@ -1297,7 +1314,30 @@ pub mod gpu {
             elem_bytes: usize,
         ) -> Result<Self> {
             let pipeline = UlyssesPipelinePlan::auto(&cross_plan, elem_bytes);
-            Self::new_cross_with_pipeline(runtime, cross_plan, pipeline, rank, elem_bytes)
+            Self::new_cross_with_pipeline_and_stream(
+                runtime, cross_plan, pipeline, rank, elem_bytes, None,
+            )
+        }
+
+        /// Like [`Self::new_cross`], but binds all NCCL collectives on this workspace (both
+        /// single-stage and pipelined) to a caller-owned clique-wide `shared_comm_stream` that
+        /// outlives this workspace.
+        pub fn new_cross_with_comm_stream(
+            runtime: &CudaBlockGraphRuntime,
+            cross_plan: UlyssesCrossPlan,
+            rank: usize,
+            elem_bytes: usize,
+            shared_comm_stream: Option<StreamHandle>,
+        ) -> Result<Self> {
+            let pipeline = UlyssesPipelinePlan::auto(&cross_plan, elem_bytes);
+            Self::new_cross_with_pipeline_and_stream(
+                runtime,
+                cross_plan,
+                pipeline,
+                rank,
+                elem_bytes,
+                shared_comm_stream,
+            )
         }
 
         /// Allocate a workspace with an explicit [`UlyssesPipelinePlan`] (used for deterministic
@@ -1308,6 +1348,19 @@ pub mod gpu {
             pipeline: UlyssesPipelinePlan,
             rank: usize,
             elem_bytes: usize,
+        ) -> Result<Self> {
+            Self::new_cross_with_pipeline_and_stream(
+                runtime, cross_plan, pipeline, rank, elem_bytes, None,
+            )
+        }
+
+        fn new_cross_with_pipeline_and_stream(
+            runtime: &CudaBlockGraphRuntime,
+            cross_plan: UlyssesCrossPlan,
+            pipeline: UlyssesPipelinePlan,
+            rank: usize,
+            elem_bytes: usize,
+            shared_comm_stream: Option<StreamHandle>,
         ) -> Result<Self> {
             if rank >= cross_plan.world_size() {
                 return Err(Error::Config(format!(
@@ -1401,21 +1454,34 @@ pub mod gpu {
             let o_heads = runtime.alloc_buf(q_head_bytes)?;
             let arch = runtime.sm_code().ok().and_then(SmArch::from_sm_code);
 
-            let (comm_stream, inputs_ready, all_done, qkv_ready, attn_done) =
-                if p > 1 && pipeline.is_pipelined() {
-                    let cs = runtime.create_high_priority_non_blocking_stream()?;
+            let (comm_stream, shared_comm_stream, inputs_ready, all_done, qkv_ready, attn_done) =
+                if p > 1 && (pipeline.is_pipelined() || shared_comm_stream.is_some()) {
+                    // Use normal-priority non-blocking stream (high-priority NCCL spin-wait kernels
+                    // can starve normal-priority `compute_stream` SMs that produce `attn_done`).
+                    let (owned_cs, cs_handle) = match shared_comm_stream {
+                        Some(h) => (None, h),
+                        None => {
+                            let cs = runtime.create_non_blocking_stream()?;
+                            let h = cs.handle();
+                            (Some(cs), h)
+                        }
+                    };
                     let ir = runtime.create_sync_event()?;
                     let ad = runtime.create_sync_event()?;
-                    let mut qr = Vec::with_capacity(pipeline.num_stages());
-                    let mut at = Vec::with_capacity(pipeline.num_stages());
-                    for _ in 0..pipeline.num_stages() {
-                        qr.push(runtime.create_sync_event()?);
-                        at.push(runtime.create_sync_event()?);
-                    }
+                    let (qr, at) = if pipeline.is_pipelined() {
+                        let mut qr = Vec::with_capacity(pipeline.num_stages());
+                        let mut at = Vec::with_capacity(pipeline.num_stages());
+                        for _ in 0..pipeline.num_stages() {
+                            qr.push(runtime.create_sync_event()?);
+                            at.push(runtime.create_sync_event()?);
+                        }
+                        (qr, at)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
                     // Register `comm_stream` as a consumer on every workspace buffer that pack/
                     // unpack kernels or NCCL touch on `comm_stream` so varena fences both
                     // `compute_stream` and `comm_stream` before reusing their pages.
-                    let cs_handle = cs.handle();
                     for buf in [
                         &send_qkv_buf,
                         &recv_o_buf,
@@ -1426,9 +1492,9 @@ pub mod gpu {
                     ] {
                         buf.record_stream(cs_handle)?;
                     }
-                    (Some(cs), Some(ir), Some(ad), qr, at)
+                    (owned_cs, shared_comm_stream, Some(ir), Some(ad), qr, at)
                 } else {
-                    (None, None, None, Vec::new(), Vec::new())
+                    (None, None, None, None, Vec::new(), Vec::new())
                 };
 
             Ok(Self {
@@ -1451,10 +1517,12 @@ pub mod gpu {
                 v_heads,
                 o_heads,
                 comm_stream,
+                shared_comm_stream,
                 inputs_ready,
                 all_done,
                 qkv_ready,
                 attn_done,
+                synced_first_call: std::sync::atomic::AtomicBool::new(false),
             })
         }
 
@@ -1638,6 +1706,26 @@ pub mod gpu {
             k_seq: CuDevicePtr,
             v_seq: CuDevicePtr,
         ) -> Result<()> {
+            self.all_to_all_qkv_seq_to_heads_on_stream(
+                runtime,
+                comm,
+                runtime.compute_stream_handle(),
+                q_seq,
+                k_seq,
+                v_seq,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn all_to_all_qkv_seq_to_heads_on_stream(
+            &self,
+            runtime: &CudaBlockGraphRuntime,
+            comm: Option<&NcclRankComm<'_>>,
+            stream: StreamHandle,
+            q_seq: CuDevicePtr,
+            k_seq: CuDevicePtr,
+            v_seq: CuDevicePtr,
+        ) -> Result<()> {
             let q_plan = self.cross_plan.q_plan();
             let kv_plan = self.cross_plan.kv_plan();
             if q_plan.world_size() == 1 {
@@ -1670,7 +1758,6 @@ pub mod gpu {
                 &self.send_kv_slab_offsets,
             ];
 
-            let stream = runtime.compute_stream_handle();
             for idx in 0..3 {
                 self.pack_seq_to_heads_tensor_on_stream(
                     runtime,
@@ -1730,6 +1817,23 @@ pub mod gpu {
             in_heads: CuDevicePtr,
             out_seq: CuDevicePtr,
         ) -> Result<()> {
+            self.all_to_all_heads_to_seq_on_stream(
+                runtime,
+                comm,
+                runtime.compute_stream_handle(),
+                in_heads,
+                out_seq,
+            )
+        }
+
+        fn all_to_all_heads_to_seq_on_stream(
+            &self,
+            runtime: &CudaBlockGraphRuntime,
+            comm: Option<&NcclRankComm<'_>>,
+            stream: StreamHandle,
+            in_heads: CuDevicePtr,
+            out_seq: CuDevicePtr,
+        ) -> Result<()> {
             let q_plan = self.cross_plan.q_plan();
             if q_plan.world_size() == 1 {
                 let bytes = q_plan.seq_shard_elems(0) * self.elem_bytes;
@@ -1745,7 +1849,6 @@ pub mod gpu {
                 )
             })?;
 
-            let stream = runtime.compute_stream_handle();
             let h_r = q_plan.head_count(self.rank);
             let d = q_plan.head_dim();
             let recv_base = self.recv_o_buf.ptr();
@@ -1798,7 +1901,8 @@ pub mod gpu {
                 } else {
                     recv_base + self.recv_o_slab_offsets[src] as u64
                 };
-                runtime.memcpy_2d_dtod_on_compute(
+                runtime.memcpy_2d_dtod_on_stream(
+                    stream,
                     out_seq,
                     dst_pitch,
                     dst_x_bytes,
@@ -2142,15 +2246,14 @@ pub mod gpu {
                 return local_sdpa(q_seq, k_seq, v_seq, o_seq, self.cross_plan.num_heads());
             }
             if self.pipeline.is_pipelined()
-                && let (Some(comm), Some(cs), Some(inputs_ready), Some(all_done)) = (
+                && let (Some(comm), Some(comm_stream), Some(inputs_ready), Some(all_done)) = (
                     comm,
-                    self.comm_stream.as_ref(),
+                    self.active_comm_stream(),
                     self.inputs_ready.as_ref(),
                     self.all_done.as_ref(),
                 )
             {
                 let compute_stream = runtime.compute_stream_handle();
-                let comm_stream = cs.handle();
                 let num_stages = self.pipeline.num_stages();
 
                 // Ensure Q/K/V produced on `compute_stream` are visible before `comm_stream` packs.
@@ -2236,6 +2339,62 @@ pub mod gpu {
                 all_done.record(comm_stream)?;
                 all_done.wait_on(compute_stream)?;
                 fence_guard.disarmed = true;
+                if !self
+                    .synced_first_call
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    all_done.synchronize()?;
+                }
+                return Ok(());
+            }
+
+            if let (Some(comm_stream), Some(inputs_ready), Some(all_done)) = (
+                self.active_comm_stream(),
+                self.inputs_ready.as_ref(),
+                self.all_done.as_ref(),
+            ) {
+                let compute_stream = runtime.compute_stream_handle();
+                inputs_ready.record(compute_stream)?;
+                inputs_ready.wait_on(comm_stream)?;
+                let qkv_res = self.all_to_all_qkv_seq_to_heads_on_stream(
+                    runtime,
+                    comm,
+                    comm_stream,
+                    q_seq,
+                    k_seq,
+                    v_seq,
+                );
+                let _ = all_done.record(comm_stream);
+                let _ = all_done.wait_on(compute_stream);
+                qkv_res?;
+                let h_r = self.cross_plan.head_count(self.rank);
+                if h_r > 0 {
+                    local_sdpa(
+                        self.q_heads.ptr(),
+                        self.k_heads.ptr(),
+                        self.v_heads.ptr(),
+                        self.o_heads.ptr(),
+                        h_r,
+                    )?;
+                }
+                inputs_ready.record(compute_stream)?;
+                inputs_ready.wait_on(comm_stream)?;
+                let o_res = self.all_to_all_heads_to_seq_on_stream(
+                    runtime,
+                    comm,
+                    comm_stream,
+                    self.o_heads.ptr(),
+                    o_seq,
+                );
+                let _ = all_done.record(comm_stream);
+                let _ = all_done.wait_on(compute_stream);
+                o_res?;
+                if !self
+                    .synced_first_call
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    all_done.synchronize()?;
+                }
                 return Ok(());
             }
 

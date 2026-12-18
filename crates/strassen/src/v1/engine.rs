@@ -46,8 +46,9 @@ use crate::cuda_ffi::varena_bridge::{
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::{
     ContextHandle, CuDevice, CuDevicePtr, CublasLt, CudaBlockGraphRuntime, CudaDriver,
-    CudaScratchSlab, DeviceBuf, LoraBakeDeltaArgs, PinnedDtoHBatch, PinnedHostBuf,
-    StagedF32Upload, StrassenConvVaeOps, StrassenKernelOps, StreamHandle, VmmScratchSlab,
+    CudaScratchSlab, DeviceBuf, LoraBakeDeltaArgs, OwnedStream, PinnedDtoHBatch, PinnedHostBuf,
+    StagedF32Upload, StrassenConvVaeOps, StrassenKernelOps, StreamHandle, SyncEvent,
+    VmmScratchSlab,
 };
 #[cfg(feature = "cuda")]
 use crate::v1::adapter::{QuantBakeGrid, QuantBakeRounding};
@@ -6007,9 +6008,23 @@ const MAX_CACHED_ULYSSES_WORKSPACES: usize = 8;
 /// 3. `engines` drops LAST — releasing every rank's retained CUDA primary context only after all
 ///    communicators and workspace device buffers have been freed.
 #[cfg(feature = "cuda")]
+struct RankCommStream {
+    stream: OwnedStream,
+    inputs_ready: SyncEvent,
+    all_done: SyncEvent,
+}
+
+#[cfg(feature = "cuda")]
 struct NcclCliqueState {
     world: Option<CliqueWorldHandle>,
     workspaces: Vec<Mutex<RankWorkspaceCache>>,
+    /// One dedicated normal-priority CUDA stream per rank shared across ALL `UlyssesRankWorkspace`
+    /// instances and collective gather calls on this clique's `ncclComm_t`, so NCCL never sees
+    /// unsynchronized cross-stream collectives on the same communicator.
+    ///
+    /// Declared AFTER `workspaces` (and dropped after `workspaces` in `Drop`) so every workspace
+    /// `DeviceBuf` frees while the shared `comm_stream` is still alive.
+    comm_streams: Vec<Mutex<Option<RankCommStream>>>,
     engines: Vec<Mutex<Option<Arc<Engine>>>>,
     poisoned: AtomicBool,
 }
@@ -6019,16 +6034,23 @@ impl Drop for NcclCliqueState {
     fn drop(&mut self) {
         // 1. Close every rank's NCCL communicator FIRST while all workspace buffers & contexts live.
         drop(self.world.take());
-        // 2. Drop each rank's workspace (`DeviceBuf`, `OwnedStream`, `SyncEvent`) with that rank's
-        //    retained CUDA primary context pushed onto the calling thread so `varena::working::free`
-        //    / `seal_stream`, `cuStreamDestroy_v2`, and `cuEventDestroy_v2` target the owning GPU.
-        for (ws_lock, eng_lock) in self.workspaces.iter().zip(self.engines.iter()) {
+        // 2. Drop each rank's workspace (`DeviceBuf`, `OwnedStream`, `SyncEvent`) BEFORE destroying
+        //    its shared `comm_stream`, with that rank's retained CUDA primary context pushed onto
+        //    the calling thread so `varena::working::free` / `seal_stream`, `cuStreamDestroy_v2`,
+        //    and `cuEventDestroy_v2` target the owning GPU.
+        for ((ws_lock, cs_lock), eng_lock) in self
+            .workspaces
+            .iter()
+            .zip(self.comm_streams.iter())
+            .zip(self.engines.iter())
+        {
             let eng_guard = eng_lock.lock().unwrap_or_else(|e| e.into_inner());
             let _ctx = eng_guard
                 .as_ref()
                 .and_then(|e| e.cuda_inner().ok())
                 .and_then(|cuda| cuda.driver.push_context(cuda.context).ok());
             ws_lock.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            *cs_lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         // 3. `self.engines` drops LAST, releasing each rank's retained CUDA primary context.
     }
@@ -6124,6 +6146,7 @@ impl ProcessGroup {
             let clique = Arc::new(NcclCliqueState {
                 world: Some(CliqueWorldHandle::Owned(Box::new(world))),
                 workspaces: (0..world_size).map(|_| Mutex::new(Vec::new())).collect(),
+                comm_streams: (0..world_size).map(|_| Mutex::new(None)).collect(),
                 engines: (0..world_size).map(|_| Mutex::new(None)).collect(),
                 poisoned: AtomicBool::new(false),
             });
@@ -6159,6 +6182,7 @@ impl ProcessGroup {
         let clique = Arc::new(NcclCliqueState {
             world: Some(CliqueWorldHandle::Shared(world)),
             workspaces: (0..world_size).map(|_| Mutex::new(Vec::new())).collect(),
+            comm_streams: (0..world_size).map(|_| Mutex::new(None)).collect(),
             engines: (0..world_size).map(|_| Mutex::new(None)).collect(),
             poisoned: AtomicBool::new(false),
         });
@@ -6189,6 +6213,9 @@ impl ProcessGroup {
                     ws.clear();
                     non_empty
                 };
+                *clique.comm_streams[self.rank]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 if had_ws {
                     cuda_opt.map(|cuda| cuda.device)
                 } else {
@@ -6355,6 +6382,19 @@ impl ProcessGroup {
                     .into(),
             )
         })?;
+        let comm_stream_handle = {
+            let mut cs_slot = clique.comm_streams[self.rank]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cs_slot.is_none() {
+                *cs_slot = Some(RankCommStream {
+                    stream: rt.create_non_blocking_stream()?,
+                    inputs_ready: rt.create_sync_event()?,
+                    all_done: rt.create_sync_event()?,
+                });
+            }
+            cs_slot.as_ref().expect("initialized above").stream.handle()
+        };
         let mut ws_cache = clique.workspaces[self.rank]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -6386,7 +6426,17 @@ impl ProcessGroup {
                 num_heads,
                 head_dim,
             )?;
-            let ws = UlyssesRankWorkspace::new_cross(&rt, cross_plan, self.rank, 2)?;
+            let ws = UlyssesRankWorkspace::new_cross_with_comm_stream(
+                &rt,
+                cross_plan,
+                self.rank,
+                2,
+                Some(comm_stream_handle),
+            )?;
+            // Drain any in-flight NCCL work on `comm_stream` before building new cuDNN SDPA plans
+            // so sidecar plan-finalization locks can never deadlock against a peer rank still
+            // executing an earlier pipelined exchange.
+            cuda.driver.synchronize_stream(comm_stream_handle)?;
             ws.prepare_cudnn_sdpa_bf16(cuda.ops());
             ws_cache.push((key, ws));
             ws_cache.len() - 1
@@ -6403,6 +6453,45 @@ impl ProcessGroup {
         )
     }
 
+    /// Run `f(comm_stream)` on this rank's single clique-wide NCCL stream, strictly ordered with
+    /// `compute_stream` via `inputs_ready` / `all_done` sync events.
+    #[cfg(feature = "cuda")]
+    fn run_on_rank_comm_stream<F>(
+        &self,
+        clique: &NcclCliqueState,
+        cuda: &CudaEngineInner,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(StreamHandle) -> Result<()>,
+    {
+        let mut cs_slot = clique.comm_streams[self.rank]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cs_slot.is_none() {
+            let rt = cuda.runtime.try_lock().map_err(|_| {
+                Error::Schedule(
+                    "cannot initialize NCCL comm_stream while CUDA graph capture holds runtime lock"
+                        .into(),
+                )
+            })?;
+            *cs_slot = Some(RankCommStream {
+                stream: rt.create_non_blocking_stream()?,
+                inputs_ready: rt.create_sync_event()?,
+                all_done: rt.create_sync_event()?,
+            });
+        }
+        let rcs = cs_slot.as_ref().expect("initialized above");
+        let compute_stream = cuda.compute_stream();
+        let comm_stream = rcs.stream.handle();
+        rcs.inputs_ready.record(compute_stream)?;
+        rcs.inputs_ready.wait_on(comm_stream)?;
+        let res = f(comm_stream);
+        let _ = rcs.all_done.record(comm_stream);
+        let _ = rcs.all_done.wait_on(compute_stream);
+        res
+    }
+
     /// Gather equal-sized per-rank sequence shards on CUDA via `ncclAllGather`.
     #[cfg(feature = "cuda")]
     pub(crate) fn all_gather_bytes(
@@ -6414,14 +6503,10 @@ impl ProcessGroup {
     ) -> Result<()> {
         let cuda = engine.cuda_inner()?;
         let _ctx_guard = cuda.driver.push_context(cuda.context)?;
-        let (_clique, comm) = self.live_clique_and_comm()?;
-        comm.all_gather(
-            send_va,
-            recv_va,
-            send_bytes,
-            NcclDataType::Uint8,
-            cuda.compute_stream(),
-        )
+        let (clique, comm) = self.live_clique_and_comm()?;
+        self.run_on_rank_comm_stream(&clique, cuda, |stream| {
+            comm.all_gather(send_va, recv_va, send_bytes, NcclDataType::Uint8, stream)
+        })
     }
 
     /// Gather arbitrary uneven (including zero-byte) per-rank sequence shards onto `dst_rank`
@@ -6459,8 +6544,7 @@ impl ProcessGroup {
         }
         let cuda = engine.cuda_inner()?;
         let _ctx_guard = cuda.driver.push_context(cuda.context)?;
-        let (_clique, comm) = self.live_clique_and_comm()?;
-        let stream = cuda.compute_stream();
+        let (clique, comm) = self.live_clique_and_comm()?;
 
         if self.rank == dst_rank {
             let mut offsets = Vec::with_capacity(self.world_size);
@@ -6488,27 +6572,31 @@ impl ProcessGroup {
                 .enumerate()
                 .any(|(peer, &b)| peer != dst_rank && b > 0);
             if any_peer_recv {
-                comm.group(|c| {
-                    for (peer, &bytes) in rank_byte_counts.iter().enumerate() {
-                        if peer == dst_rank || bytes == 0 {
-                            continue;
+                self.run_on_rank_comm_stream(&clique, cuda, |stream| {
+                    comm.group(|c| {
+                        for (peer, &bytes) in rank_byte_counts.iter().enumerate() {
+                            if peer == dst_rank || bytes == 0 {
+                                continue;
+                            }
+                            c.recv(
+                                dst_base + offsets[peer] as u64,
+                                bytes,
+                                NcclDataType::Uint8,
+                                peer,
+                                stream,
+                            )?;
                         }
-                        c.recv(
-                            dst_base + offsets[peer] as u64,
-                            bytes,
-                            NcclDataType::Uint8,
-                            peer,
-                            stream,
-                        )?;
-                    }
-                    Ok(())
+                        Ok(())
+                    })
                 })?;
             }
         } else if send_bytes > 0 {
             let src_base = send_va.ok_or_else(|| {
                 Error::Config("gather_bytes_ragged sender rank missing send buffer".into())
             })?;
-            comm.group(|c| c.send(src_base, send_bytes, NcclDataType::Uint8, dst_rank, stream))?;
+            self.run_on_rank_comm_stream(&clique, cuda, |stream| {
+                comm.group(|c| c.send(src_base, send_bytes, NcclDataType::Uint8, dst_rank, stream))
+            })?;
         }
         Ok(())
     }
@@ -6550,8 +6638,7 @@ impl ProcessGroup {
         }
         let cuda = engine.cuda_inner()?;
         let _ctx_guard = cuda.driver.push_context(cuda.context)?;
-        let (_clique, comm) = self.live_clique_and_comm()?;
-        let stream = cuda.compute_stream();
+        let (clique, comm) = self.live_clique_and_comm()?;
 
         if send_bytes > 0 {
             let src_base = send_va.ok_or_else(|| {
@@ -6565,28 +6652,30 @@ impl ProcessGroup {
                 .enumerate()
                 .any(|(peer, &b)| peer != self.rank && b > 0);
         if any_p2p {
-            comm.group(|c| {
-                for (peer, &peer_bytes) in rank_byte_counts.iter().enumerate() {
-                    if peer == self.rank {
-                        continue;
+            self.run_on_rank_comm_stream(&clique, cuda, |stream| {
+                comm.group(|c| {
+                    for (peer, &peer_bytes) in rank_byte_counts.iter().enumerate() {
+                        if peer == self.rank {
+                            continue;
+                        }
+                        if send_bytes > 0 {
+                            let src_base = send_va.ok_or_else(|| {
+                                Error::Config("all_gather_bytes_ragged missing send buffer".into())
+                            })?;
+                            c.send(src_base, send_bytes, NcclDataType::Uint8, peer, stream)?;
+                        }
+                        if peer_bytes > 0 {
+                            c.recv(
+                                recv_va + offsets[peer] as u64,
+                                peer_bytes,
+                                NcclDataType::Uint8,
+                                peer,
+                                stream,
+                            )?;
+                        }
                     }
-                    if send_bytes > 0 {
-                        let src_base = send_va.ok_or_else(|| {
-                            Error::Config("all_gather_bytes_ragged missing send buffer".into())
-                        })?;
-                        c.send(src_base, send_bytes, NcclDataType::Uint8, peer, stream)?;
-                    }
-                    if peer_bytes > 0 {
-                        c.recv(
-                            recv_va + offsets[peer] as u64,
-                            peer_bytes,
-                            NcclDataType::Uint8,
-                            peer,
-                            stream,
-                        )?;
-                    }
-                }
-                Ok(())
+                    Ok(())
+                })
             })?;
         }
         Ok(())

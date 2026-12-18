@@ -2736,6 +2736,12 @@ impl SyncEvent {
         // SAFETY: `self.event` is owned by `self` and `stream` belongs to the active context.
         unsafe { self.driver.stream_wait_event(stream.raw(), self.event) }
     }
+
+    /// Block the calling host thread until the most recent `record` of this event completes.
+    pub fn synchronize(&self) -> Result<()> {
+        // SAFETY: `self.event` is owned by `self` and valid until `Drop`.
+        unsafe { self.driver.event_synchronize(self.event) }
+    }
 }
 
 impl Drop for SyncEvent {
