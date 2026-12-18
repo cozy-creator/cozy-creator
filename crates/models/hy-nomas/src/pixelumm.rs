@@ -1,12 +1,12 @@
-//! Opt-in **`PixelUMM`** 36-layer Qwen3-8B 1-step DMD2 pixel decoder
+//! Default **`PixelUMM`** 36-layer Qwen3-8B 1-step DMD2 pixel decoder
 //! (`DecoderKind::PixelUmm`, `#![forbid(unsafe_code)]`).
 //!
-//! # IMPORTANT LICENSING NOTICE
-//! Upstream `nv-tlabs/PixelUMM` decoder **code** is Apache 2.0, while **PixelUMM model weights
-//! and fine-tuned derivatives (`tencent/Hy-Nomas/VAE/PixelUMM_FT*`, `tencent/Hy-Nomas-Diffusers/decoder`)
-//! carry NVIDIA One-Way Noncommercial terms** (non-commercial research and evaluation only).
-//! Hy-Nomas therefore defaults to the Apache/MIT-clean [`crate::dcae_v::DcaeVDecoder`] and
-//! requires explicit opt-in (`DecoderKind::PixelUmm`) to run this decoder.
+//! # Upstream Provenance & Licensing
+//! Upstream `nv-tlabs/PixelUMM` decoder **code** is Apache 2.0, while fine-tuned PixelUMM
+//! weights (`tencent/Hy-Nomas/VAE/PixelUMM_FT*`, `tencent/Hy-Nomas-Diffusers/decoder`) carry
+//! NVIDIA One-Way Noncommercial terms. Matching upstream `tencent/Hy-Nomas`, Hy-Nomas defaults
+//! to `PixelUMM` (`DecoderKind::PixelUmm`) and keeps Apache/MIT [`crate::dcae_v::DcaeVDecoder`]
+//! available as an explicit option (`DecoderKind::DcAeV`).
 //!
 //! ## Exact Architecture (`476` tensors canonical)
 //! - Tubelet patchify: `TUBELET = (4, 16, 16)`, `TUBE_DIM = 4 * 16 * 16 * 3 = 3072`.
@@ -44,7 +44,7 @@ pub const PIXELUMM_TUBE_DIM: usize = 4 * 16 * 16 * 3;
 /// Canonical DMD2 denoising schedule (`num_steps = 1` uses pure `N(0, I)` at `t = 0.999` -> direct `x_0`).
 pub const PIXELUMM_DENOISING_STEPS: [f32; 4] = [0.999, 0.866, 0.634, 0.342];
 
-/// Configuration for the opt-in non-commercial [`PixelUmmDecoder`].
+/// Configuration for the default [`PixelUmmDecoder`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PixelUmmConfig {
     pub hidden_size: usize,
@@ -780,8 +780,8 @@ impl PixelUmmLayer {
     }
 }
 
-/// Opt-in 36-layer Qwen3-8B `PixelUMM` 1-step DMD2 decoder (`476` tensors;
-/// **NVIDIA One-Way Noncommercial** weights).
+/// Default 36-layer Qwen3-8B `PixelUMM` 1-step DMD2 decoder (`476` tensors;
+/// upstream weights carry NVIDIA One-Way Noncommercial terms).
 pub struct PixelUmmDecoder {
     pub config: PixelUmmConfig,
     pub pinned: PinnedModule<PixelUmmPinned>,
@@ -918,13 +918,21 @@ impl PixelUmmDecoder {
             return self.decode_dmd2_window(ctx, latents, 0);
         }
 
+        // Mirror upstream `streaming.py::_window_starts(total_t, win, stride)`:
+        // every window has exact full length `win` (`[tail, total_t)` for the final window)
+        // so non-stride-multiple durations never invoke out-of-distribution short windows.
+        let mut starts: Vec<usize> = (0..=total_t - win).step_by(stride).collect();
+        let tail = total_t - win;
+        if starts.last().copied() != Some(tail) {
+            starts.push(tail);
+        }
+
         let frame_elems = out_h * out_w;
         let mut out_buf = vec![0.0_f32; b * 3 * out_t * frame_elems];
         let mut written_frames = 0usize;
-        let mut start = 0usize;
 
-        while start < total_t {
-            let end = (start + win).min(total_t);
+        for start in starts {
+            let end = start + win;
             let win_vals = ctx.scope_mut(|s| {
                 let sub_lat = latents.narrow(2, start, end - start)?.contiguous(s)?;
                 let win_vid = self.decode_dmd2_window(s, &sub_lat, start)?;
@@ -955,10 +963,6 @@ impl PixelUmmDecoder {
                 }
             }
             written_frames = written_frames.max(dst_frame_start + win_frames);
-            if end >= total_t {
-                break;
-            }
-            start += stride;
         }
 
         match dtype {
