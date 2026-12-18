@@ -64,6 +64,18 @@ pub const EPOCH_POLL_INTERVAL_MS: u64 = 10;
 pub const WIT_CONTRACT_VERSION: &str = "cozy:package/host@0.1.0";
 /// Maximum byte length of a single guest preview frame emitted via `report-preview` (8 MiB).
 pub const MAX_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
+/// Default maximum number of `report-preview` frames emitted per invocation.
+pub const DEFAULT_MAX_PREVIEW_COUNT: usize = 64;
+/// Default aggregate byte cap across all `report-preview` frames per invocation (32 MiB).
+pub const DEFAULT_MAX_TOTAL_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
+/// Default maximum number of `report-progress` events emitted per invocation.
+pub const DEFAULT_MAX_PROGRESS_EVENTS: usize = 512;
+/// Default aggregate byte cap across all `report-progress` strings per invocation (512 KiB).
+pub const DEFAULT_MAX_TOTAL_PROGRESS_BYTES: u64 = 512 * 1024;
+/// Default maximum number of `log` events emitted per invocation (plugin and workflow worlds).
+pub const DEFAULT_MAX_LOG_EVENTS: usize = 1_024;
+/// Default aggregate byte cap across all `log` messages per invocation (2 MiB).
+pub const DEFAULT_MAX_TOTAL_LOG_BYTES: u64 = 2 * 1024 * 1024;
 /// Canonical WIT workflow world version implemented by this host (`WORKFLOWS_V1`).
 pub const WIT_WORKFLOW_CONTRACT_VERSION: &str = "cozy:workflow/runtime@0.1.0";
 /// Canonical WIT media interface version implemented by this host.
@@ -90,6 +102,12 @@ pub struct WasmSandboxConfig {
     pub max_output_count: usize,
     pub max_result_json_bytes: usize,
     pub max_builtin_calls: u32,
+    pub max_preview_count: usize,
+    pub max_total_preview_bytes: u64,
+    pub max_progress_events: usize,
+    pub max_total_progress_bytes: u64,
+    pub max_log_events: usize,
+    pub max_total_log_bytes: u64,
     pub epoch_poll_interval: Duration,
 }
 
@@ -104,6 +122,12 @@ impl Default for WasmSandboxConfig {
             max_output_count: DEFAULT_MAX_OUTPUT_COUNT,
             max_result_json_bytes: MAX_RESULT_JSON_BYTES,
             max_builtin_calls: DEFAULT_MAX_BUILTIN_CALLS,
+            max_preview_count: DEFAULT_MAX_PREVIEW_COUNT,
+            max_total_preview_bytes: DEFAULT_MAX_TOTAL_PREVIEW_BYTES,
+            max_progress_events: DEFAULT_MAX_PROGRESS_EVENTS,
+            max_total_progress_bytes: DEFAULT_MAX_TOTAL_PROGRESS_BYTES,
+            max_log_events: DEFAULT_MAX_LOG_EVENTS,
+            max_total_log_bytes: DEFAULT_MAX_TOTAL_LOG_BYTES,
             epoch_poll_interval: Duration::from_millis(EPOCH_POLL_INTERVAL_MS),
         }
     }
@@ -245,6 +269,9 @@ pub struct WasmInvokeContext {
     pub allowed_inputs: StagedInputs,
     pub cancel_flag: Arc<AtomicBool>,
     pub deadline: Option<Instant>,
+    /// Whether live previews were explicitly enabled/requested for this invocation.
+    /// When `false`, `report-preview` drops frames at the host boundary without queuing.
+    pub previews_enabled: bool,
 }
 
 /// Successful outcome of a single Wasm plugin invocation.
@@ -876,15 +903,15 @@ fn normalize_log_level(level: &str) -> &'static str {
 }
 
 #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+fn truncate_utf8_slice(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
-        return s.to_owned();
+        return s;
     }
     let mut end = max_bytes;
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    s[..end].to_owned()
+    &s[..end]
 }
 
 #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
@@ -1053,6 +1080,142 @@ mod runtime {
         }
     }
 
+    /// Per-invocation count and byte budget enforced on guest-emitted events across
+    /// both the plugin (`cozy:package/host`) and workflow (`cozy:workflow/host`) worlds.
+    struct EventBudget {
+        max_preview_count: usize,
+        max_total_preview_bytes: u64,
+        preview_count: usize,
+        total_preview_bytes: u64,
+        max_progress_events: usize,
+        max_total_progress_bytes: u64,
+        progress_events: usize,
+        total_progress_bytes: u64,
+        progress_warned: bool,
+        max_log_events: usize,
+        max_total_log_bytes: u64,
+        log_events: usize,
+        total_log_bytes: u64,
+        log_warned: bool,
+    }
+
+    impl EventBudget {
+        fn from_config(cfg: &WasmSandboxConfig) -> Self {
+            Self {
+                max_preview_count: cfg.max_preview_count,
+                max_total_preview_bytes: cfg.max_total_preview_bytes,
+                preview_count: 0,
+                total_preview_bytes: 0,
+                max_progress_events: cfg.max_progress_events,
+                max_total_progress_bytes: cfg.max_total_progress_bytes,
+                progress_events: 0,
+                total_progress_bytes: 0,
+                progress_warned: false,
+                max_log_events: cfg.max_log_events,
+                max_total_log_bytes: cfg.max_total_log_bytes,
+                log_events: 0,
+                total_log_bytes: 0,
+                log_warned: false,
+            }
+        }
+
+        fn disabled() -> Self {
+            Self {
+                max_preview_count: 0,
+                max_total_preview_bytes: 0,
+                preview_count: 0,
+                total_preview_bytes: 0,
+                max_progress_events: 0,
+                max_total_progress_bytes: 0,
+                progress_events: 0,
+                total_progress_bytes: 0,
+                progress_warned: true,
+                max_log_events: 0,
+                max_total_log_bytes: 0,
+                log_events: 0,
+                total_log_bytes: 0,
+                log_warned: true,
+            }
+        }
+
+        fn consume_preview(&mut self, bytes: usize) -> Result<(), String> {
+            if self.preview_count >= self.max_preview_count {
+                return Err(format!(
+                    "preview_count_limit_exceeded: invocation exceeded max {} preview frames",
+                    self.max_preview_count
+                ));
+            }
+            let next_bytes = self.total_preview_bytes.saturating_add(bytes as u64);
+            if next_bytes > self.max_total_preview_bytes {
+                return Err(format!(
+                    "preview_budget_exceeded: total preview bytes ({next_bytes}) exceeds {} byte limit",
+                    self.max_total_preview_bytes
+                ));
+            }
+            self.preview_count += 1;
+            self.total_preview_bytes = next_bytes;
+            Ok(())
+        }
+
+        fn consume_progress(&mut self, bytes: usize, scope_id: &str) -> bool {
+            if self.progress_events >= self.max_progress_events {
+                if !self.progress_warned {
+                    self.progress_warned = true;
+                    tracing::warn!(
+                        scope_id,
+                        max_progress_events = self.max_progress_events,
+                        "wasm guest exceeded per-invocation progress event count cap; dropping further progress events"
+                    );
+                }
+                return false;
+            }
+            let next_bytes = self.total_progress_bytes.saturating_add(bytes as u64);
+            if next_bytes > self.max_total_progress_bytes {
+                if !self.progress_warned {
+                    self.progress_warned = true;
+                    tracing::warn!(
+                        scope_id,
+                        max_total_progress_bytes = self.max_total_progress_bytes,
+                        "wasm guest exceeded per-invocation progress byte budget; dropping further progress events"
+                    );
+                }
+                return false;
+            }
+            self.progress_events += 1;
+            self.total_progress_bytes = next_bytes;
+            true
+        }
+
+        fn consume_log(&mut self, bytes: usize, scope_id: &str) -> bool {
+            if self.log_events >= self.max_log_events {
+                if !self.log_warned {
+                    self.log_warned = true;
+                    tracing::warn!(
+                        scope_id,
+                        max_log_events = self.max_log_events,
+                        "wasm guest exceeded per-invocation log event count cap; dropping further log events"
+                    );
+                }
+                return false;
+            }
+            let next_bytes = self.total_log_bytes.saturating_add(bytes as u64);
+            if next_bytes > self.max_total_log_bytes {
+                if !self.log_warned {
+                    self.log_warned = true;
+                    tracing::warn!(
+                        scope_id,
+                        max_total_log_bytes = self.max_total_log_bytes,
+                        "wasm guest exceeded per-invocation log byte budget; dropping further log events"
+                    );
+                }
+                return false;
+            }
+            self.log_events += 1;
+            self.total_log_bytes = next_bytes;
+            true
+        }
+    }
+
     struct HostState {
         limits: TrackingLimits,
         request_id: String,
@@ -1063,6 +1226,8 @@ mod runtime {
         max_builtin_calls: u32,
         builtin_calls: u32,
         total_output_bytes: u64,
+        previews_enabled: bool,
+        event_budget: EventBudget,
         allowed_inputs: StagedInputs,
         outputs: Vec<Output>,
         sink: Box<dyn EventSink>,
@@ -1077,22 +1242,42 @@ mod runtime {
             fraction: Option<f32>,
             detail: Option<String>,
         ) {
-            let stage = truncate_utf8(&stage, MAX_PROGRESS_STR_BYTES);
+            let stage_slice = truncate_utf8_slice(&stage, MAX_PROGRESS_STR_BYTES);
+            let detail_slice = detail
+                .as_deref()
+                .map(|d| truncate_utf8_slice(d, MAX_PROGRESS_STR_BYTES));
+            let event_bytes = stage_slice
+                .len()
+                .saturating_add(detail_slice.map_or(0, str::len));
+            if !self
+                .event_budget
+                .consume_progress(event_bytes, &self.request_id)
+            {
+                return;
+            }
             let fraction = fraction
                 .filter(|f| f.is_finite())
                 .map(|f| f.clamp(0.0, 1.0));
-            let detail = detail.map(|d| truncate_utf8(&d, MAX_PROGRESS_STR_BYTES));
             self.sink.on_event(WasmHostEvent::Progress {
-                stage,
+                stage: stage_slice.to_owned(),
                 fraction,
-                detail,
+                detail: detail_slice.map(|d| d.to_owned()),
             });
         }
 
         fn log(&mut self, level: String, msg: String) {
+            let msg_slice = truncate_utf8_slice(&msg, MAX_LOG_BYTES);
+            if !self
+                .event_budget
+                .consume_log(msg_slice.len(), &self.request_id)
+            {
+                return;
+            }
             let level = normalize_log_level(&level);
-            let msg = truncate_utf8(&msg, MAX_LOG_BYTES);
-            self.sink.on_event(WasmHostEvent::Log { level, msg });
+            self.sink.on_event(WasmHostEvent::Log {
+                level,
+                msg: msg_slice.to_owned(),
+            });
         }
 
         fn call(&mut self, function: String, request_json: String) -> Result<String, String> {
@@ -1110,6 +1295,9 @@ mod runtime {
         }
 
         fn report_preview(&mut self, mime: String, bytes: Vec<u8>) -> Result<(), String> {
+            if !self.previews_enabled {
+                return Ok(());
+            }
             let _ = validate_mime(&mime)?;
             if bytes.is_empty() {
                 return Err("report-preview bytes must not be empty".into());
@@ -1121,6 +1309,7 @@ mod runtime {
                     MAX_PREVIEW_BYTES
                 ));
             }
+            self.event_budget.consume_preview(bytes.len())?;
             self.sink.on_event(WasmHostEvent::Preview {
                 mime: mime.trim().to_owned(),
                 bytes,
@@ -1260,12 +1449,14 @@ mod runtime {
 
     struct WorkflowHostState {
         limits: TrackingLimits,
+        workflow_id: String,
         params: BTreeMap<String, String>,
         inputs: BTreeMap<String, String>,
         max_tool_calls: u32,
         tool_calls: u32,
         max_outputs: usize,
         emitted_outputs: usize,
+        event_budget: EventBudget,
         cancel_flag: Arc<AtomicBool>,
         timed_out: Arc<AtomicBool>,
         host: Box<dyn WorkflowHost>,
@@ -1332,9 +1523,15 @@ mod runtime {
         }
 
         fn log(&mut self, level: String, msg: String) {
+            let msg_slice = truncate_utf8_slice(&msg, MAX_LOG_BYTES);
+            if !self
+                .event_budget
+                .consume_log(msg_slice.len(), &self.workflow_id)
+            {
+                return;
+            }
             let level = normalize_log_level(&level);
-            let msg = truncate_utf8(&msg, MAX_LOG_BYTES);
-            self.host.log(level, msg);
+            self.host.log(level, msg_slice.to_owned());
         }
 
         fn get_param(&mut self, name: String) -> Option<String> {
@@ -1574,6 +1771,8 @@ mod runtime {
                 max_builtin_calls: 0,
                 builtin_calls: 0,
                 total_output_bytes: 0,
+                previews_enabled: false,
+                event_budget: EventBudget::disabled(),
                 allowed_inputs: StagedInputs::empty(),
                 outputs: Vec::new(),
                 sink: Box::new(NullEventSink),
@@ -1634,6 +1833,8 @@ mod runtime {
                 max_builtin_calls: self.config.max_builtin_calls,
                 builtin_calls: 0,
                 total_output_bytes: 0,
+                previews_enabled: ctx.previews_enabled,
+                event_budget: EventBudget::from_config(&self.config),
                 allowed_inputs: ctx.allowed_inputs,
                 outputs: Vec::new(),
                 sink,
@@ -1776,7 +1977,6 @@ mod runtime {
             ctx: WasmWorkflowContext,
             host: Box<dyn WorkflowHost>,
         ) -> Result<WasmWorkflowResult, WasmError> {
-            let _ = &ctx.workflow_id;
             if ctx.cancel_flag.load(Ordering::Acquire) {
                 return Err(WasmError::Cancelled);
             }
@@ -1789,12 +1989,14 @@ mod runtime {
                     self.config.max_memory_bytes,
                     self.config.max_table_elements,
                 ),
+                workflow_id: ctx.workflow_id,
                 params: ctx.params,
                 inputs: ctx.inputs,
                 max_tool_calls: self.config.max_builtin_calls,
                 tool_calls: 0,
                 max_outputs: self.config.max_output_count,
                 emitted_outputs: 0,
+                event_budget: EventBudget::from_config(&self.config),
                 cancel_flag: Arc::clone(&ctx.cancel_flag),
                 timed_out: Arc::clone(&timed_out),
                 host,

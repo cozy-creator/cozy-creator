@@ -4165,6 +4165,8 @@ impl ExecutorSession {
             .filter(|d| d.is_finite() && *d > 0.0)
             .map(|d| Instant::now() + Duration::from_secs_f64(d));
 
+        const WASM_HOST_BRIDGE_CAPACITY: usize = 16;
+
         enum HostBridgeMsg {
             Event(WasmHostEvent),
             CallBuiltin {
@@ -4174,22 +4176,34 @@ impl ExecutorSession {
             },
         }
 
-        struct BridgeSink(mpsc::Sender<HostBridgeMsg>);
+        struct BridgeSink {
+            tx: mpsc::SyncSender<HostBridgeMsg>,
+            cancel_flag: Arc<AtomicBool>,
+        }
         impl EventSink for BridgeSink {
             fn on_event(&mut self, event: WasmHostEvent) {
-                let _ = self.0.send(HostBridgeMsg::Event(event));
+                if self.cancel_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                let _ = self.tx.send(HostBridgeMsg::Event(event));
             }
         }
 
-        struct BridgeBuiltins(mpsc::Sender<HostBridgeMsg>);
+        struct BridgeBuiltins {
+            tx: mpsc::SyncSender<HostBridgeMsg>,
+            cancel_flag: Arc<AtomicBool>,
+        }
         impl BuiltinCaller for BridgeBuiltins {
             fn call_builtin(
                 &mut self,
                 target: &str,
                 request_json: &str,
             ) -> std::result::Result<String, String> {
+                if self.cancel_flag.load(Ordering::Acquire) {
+                    return Err("cancelled".to_owned());
+                }
                 let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                self.0
+                self.tx
                     .send(HostBridgeMsg::CallBuiltin {
                         target: target.to_owned(),
                         request_json: request_json.to_owned(),
@@ -4202,6 +4216,13 @@ impl ExecutorSession {
             }
         }
 
+        let now = Instant::now();
+        let previews_enabled = self.supports_live_previews()
+            && self
+                .preview_deadlines
+                .get(&invoke.request_id)
+                .is_some_and(|dl| *dl > now);
+
         let ctx = WasmInvokeContext {
             request_id: invoke.request_id.clone(),
             entrypoint,
@@ -4211,6 +4232,7 @@ impl ExecutorSession {
             allowed_inputs,
             cancel_flag: Arc::clone(&cancel_flag),
             deadline,
+            previews_enabled,
         };
 
         let request_id = invoke.request_id.clone();
@@ -4218,12 +4240,24 @@ impl ExecutorSession {
         let mut io_err: Option<io::Error> = None;
 
         let exec_res = std::thread::scope(|scope| {
-            let (tx, rx) = mpsc::channel::<HostBridgeMsg>();
-            let sink = Box::new(BridgeSink(tx.clone()));
-            let builtins = Box::new(BridgeBuiltins(tx));
+            let (tx, rx) = mpsc::sync_channel::<HostBridgeMsg>(WASM_HOST_BRIDGE_CAPACITY);
+            let sink = Box::new(BridgeSink {
+                tx: tx.clone(),
+                cancel_flag: Arc::clone(&cancel_flag),
+            });
+            let builtins = Box::new(BridgeBuiltins {
+                tx,
+                cancel_flag: Arc::clone(&cancel_flag),
+            });
             let worker = scope.spawn(move || plugin.invoke(ctx, sink, builtins));
 
             while let Ok(msg) = rx.recv() {
+                if cancel_flag.load(Ordering::Acquire) {
+                    if let HostBridgeMsg::CallBuiltin { reply_tx, .. } = msg {
+                        let _ = reply_tx.send(Err("cancelled".into()));
+                    }
+                    break;
+                }
                 match msg {
                     HostBridgeMsg::Event(WasmHostEvent::Progress {
                         stage,
@@ -4261,6 +4295,9 @@ impl ExecutorSession {
                         }
                     }
                     HostBridgeMsg::Event(WasmHostEvent::Preview { mime, bytes }) => {
+                        if !previews_enabled {
+                            continue;
+                        }
                         let frame = Frame {
                             event: Some(Event::Progress),
                             request_id: request_id.clone(),
@@ -4315,6 +4352,11 @@ impl ExecutorSession {
                     }
                 }
             }
+
+            // Drop the receiver before joining `worker` so a guest blocked in
+            // `SyncSender::send` after an early break (I/O error or cancel) wakes
+            // immediately with `SendError` instead of deadlocking `worker.join()`.
+            drop(rx);
 
             worker.join().unwrap_or_else(|_| {
                 Err(WasmError::Trap("wasm worker thread panicked".into()))
