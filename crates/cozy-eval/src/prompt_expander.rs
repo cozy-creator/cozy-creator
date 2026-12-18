@@ -3057,6 +3057,7 @@ impl CalciferRewriteHttpClient {
                 hub: String::new(),
                 approve: false,
                 pickup: None,
+                seeds: Vec::new(),
                 takes: Vec::new(),
                 agreed: None,
             };
