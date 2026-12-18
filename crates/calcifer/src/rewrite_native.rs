@@ -374,9 +374,9 @@ fn format_qwen2_pe_user_prompt(
                     .to_ascii_lowercase(),
                 None => {
                     let (_, stripped) = graph::strip_role(inner);
-                    let lower = stripped.to_ascii_lowercase();
-                    if key_to_idx.contains_key(&lower) {
-                        lower
+                    let normalized = graph::name_key(stripped).to_ascii_lowercase();
+                    if key_to_idx.contains_key(&normalized) {
+                        normalized
                     } else {
                         return None;
                     }
@@ -1547,6 +1547,36 @@ mod tests {
         assert_eq!(qwen_i2i.presence_penalty, Some(0.0));
         assert_eq!(qwen_i2i.max_tokens, 24_000);
         assert_eq!(qwen_i2i.unwrap_kind, NativeOutputUnwrap::QwenImage2Pe);
+
+        // Dotted box names with underscores/hyphens normalize identically to `vlm_routes.rs`.
+        let dotted_slots = BTreeMap::from([
+            ("canvas 1.bg".to_owned(), 0usize),
+            ("hero 1.v1".to_owned(), 1usize),
+        ]);
+        let dotted_user = format_qwen2_pe_user_prompt(
+            "Place <hero_1.v1> onto <edit:canvas_1.bg>",
+            &[
+                RewriteMention {
+                    key: "hero_1.v1".into(),
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+                RewriteMention {
+                    key: "canvas_1.bg".into(),
+                    role: "edit".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+            ],
+            &dotted_slots,
+        );
+        assert_eq!(
+            dotted_user,
+            format!("Place <image2> onto <image1>\n\n{QWEN2_PE_TRANSPARENCY_INSTRUCTION}")
+        );
 
         // LTX-2.5 selects Gemma-4 `:text_encoder` component (avoiding empty stub `model`) with
         // Gemma-4 stop tokens.

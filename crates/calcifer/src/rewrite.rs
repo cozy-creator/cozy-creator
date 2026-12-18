@@ -879,10 +879,20 @@ pub(crate) fn replace_cozy_mentions(
         .is_some_and(|m| m.role.eq_ignore_ascii_case("edit"));
 
     let replaced = graph::mentions_replaced(prompt, &mut |inner| {
-        let parsed = graph::mention(inner)?;
-        let key = parsed
-            .spelled(&graph::name_key(parsed.name))
-            .to_ascii_lowercase();
+        let key = match graph::mention(inner) {
+            Some(parsed) => parsed
+                .spelled(&graph::name_key(parsed.name))
+                .to_ascii_lowercase(),
+            None => {
+                let (_, stripped) = graph::strip_role(inner);
+                let normalized = graph::name_key(stripped).to_ascii_lowercase();
+                if key_to_idx.contains_key(&normalized) {
+                    normalized
+                } else {
+                    return None;
+                }
+            }
+        };
         if let Some(&i) = key_to_idx.get(&key) {
             return Some(format!("Image {}", i + 1));
         }
