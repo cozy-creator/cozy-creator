@@ -703,11 +703,12 @@ mod tests {
         assert_eq!(profile.id, "flux-2");
         assert_eq!(profile.rewriter.top_p, Some(0.9));
         assert_eq!(profile.rewriter.top_k, Some(40));
-        assert_eq!(profile.rewriter.thinking, Some(false));
+        assert_eq!(profile.rewriter.thinking, Some(true));
         assert!(profile.edit_rules.is_some());
 
         let pony = resolve_profile_for_tool("sdxl/image", &["dialect:pony".into()]).expect("pony");
         assert_eq!(pony.id, "dialect-pony");
+        assert_eq!(pony.rewriter.thinking, Some(false));
         assert!(pony.rules.contains("score_9"));
     }
 
