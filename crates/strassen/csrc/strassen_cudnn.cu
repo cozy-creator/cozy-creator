@@ -235,6 +235,8 @@ extern cudaError_t strassen_launch_batched_transpose_f32(
     int64_t cols,
     cudaStream_t stream);
 
+extern "C" STRASSEN_EXPORT int strassen_cudnn_sdpa_available();
+
 namespace strassen_cudnn {
 
 inline cudaError_t launch_batched_transpose_bf16(
@@ -375,18 +377,56 @@ struct CudnnApi {
         }
     }
 
+#ifdef _WIN32
+    void try_dlopen_abs(const char* path) {
+        if (num_libs >= 4) {
+            return;
+        }
+        HMODULE h = LoadLibraryExA(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (h != nullptr) {
+            libs[num_libs++] = h;
+        }
+    }
+#endif
+
     void ensure_loaded() {
         if (init_attempted) {
             return;
         }
         init_attempted = true;
 
-        // Load cuDNN 9 umbrella + split libraries (works with both system packages and wheels).
+        // Load cuDNN 9 umbrella + split libraries: probe the sidecar's own directory first so
+        // driver-only consumer hosts use Cozy's bundled cuDNN 9 without requiring a system install.
 #ifdef _WIN32
-        try_dlopen("cudnn64_9.dll");
-        try_dlopen("cudnn_graph64_9.dll");
-        try_dlopen("cudnn_ops64_9.dll");
-        try_dlopen("cudnn_cnn64_9.dll");
+        HMODULE self_mod = nullptr;
+        if (GetModuleHandleExA(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCSTR>(&::strassen_cudnn_sdpa_available),
+                &self_mod) &&
+            self_mod != nullptr) {
+            char mod_path[MAX_PATH] = {};
+            const DWORD len = GetModuleFileNameA(self_mod, mod_path, MAX_PATH);
+            if (len > 0 && len < MAX_PATH) {
+                std::string self_path(mod_path, len);
+                const std::size_t slash = self_path.find_last_of("\\/");
+                if (slash != std::string::npos) {
+                    std::string dir = self_path.substr(0, slash);
+                    try_dlopen_abs((dir + "\\cudnn64_9.dll").c_str());
+                    if (num_libs > 0) {
+                        try_dlopen_abs((dir + "\\cudnn_graph64_9.dll").c_str());
+                        try_dlopen_abs((dir + "\\cudnn_ops64_9.dll").c_str());
+                        try_dlopen_abs((dir + "\\cudnn_cnn64_9.dll").c_str());
+                    }
+                }
+            }
+        }
+        if (num_libs == 0) {
+            try_dlopen("cudnn64_9.dll");
+            try_dlopen("cudnn_graph64_9.dll");
+            try_dlopen("cudnn_ops64_9.dll");
+            try_dlopen("cudnn_cnn64_9.dll");
+        }
 #else
         auto try_dir = [&](const char* dir) {
             if (dir == nullptr || dir[0] == '\0' || num_libs > 0) {
@@ -407,12 +447,25 @@ struct CudnnApi {
             }
         };
 
-        try_dlopen("libcudnn.so.9");
-        if (num_libs > 0) {
-            try_dlopen("libcudnn_ops.so.9");
-            try_dlopen("libcudnn_graph.so.9");
-            try_dlopen("libcudnn_cnn.so.9");
-        } else {
+        Dl_info dl_info{};
+        if (dladdr(reinterpret_cast<const void*>(&::strassen_cudnn_sdpa_available), &dl_info) != 0 &&
+            dl_info.dli_fname != nullptr && dl_info.dli_fname[0] != '\0') {
+            std::string self_path(dl_info.dli_fname);
+            const std::size_t slash = self_path.find_last_of('/');
+            if (slash != std::string::npos) {
+                std::string sidecar_dir = (slash == 0) ? "/" : self_path.substr(0, slash);
+                try_dir(sidecar_dir.c_str());
+            }
+        }
+        if (num_libs == 0) {
+            try_dlopen("libcudnn.so.9");
+            if (num_libs > 0) {
+                try_dlopen("libcudnn_ops.so.9");
+                try_dlopen("libcudnn_graph.so.9");
+                try_dlopen("libcudnn_cnn.so.9");
+            }
+        }
+        if (num_libs == 0) {
             static const char* kFallbackDirs[] = {
                 "/usr/lib/x86_64-linux-gnu",
                 "/usr/lib/aarch64-linux-gnu",
@@ -438,8 +491,8 @@ struct CudnnApi {
         if (num_libs == 0) {
             std::fprintf(
                 stderr,
-                "[strassen_cudnn] WARNING: cuDNN 9 (libcudnn.so.9) not found on standard loader "
-                "or system library paths; falling back to strip-tiled im2col + cuBLASLt\n");
+                "[strassen_cudnn] WARNING: cuDNN 9 (libcudnn.so.9) not found in sidecar directory, "
+                "standard loader, or system library paths; falling back to strip-tiled im2col + cuBLASLt\n");
             return;
         }
 

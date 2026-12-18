@@ -64,7 +64,7 @@ const MAX_DOWNLOAD_BYTES: u64 = 2 << 30;
 pub(crate) use ::api::sidecars::{CompletenessReport, GpuBackend, SidecarDirs};
 use ::api::sidecars::{
     ProvisionOptions, ProvisionOutcome, ProvisionStatus, classify_gpu_capabilities,
-    sidecar_asset_and_local_name,
+    has_versioned_so_major, sidecar_asset_and_local_name, system_cuda_lib_dirs,
 };
 #[cfg(test)]
 use ::api::sidecars::parse_sm_arch;
@@ -423,6 +423,18 @@ where
 {
     let bin_dirs = dirs.all_bin_dirs();
     let lib_dirs = dirs.all_lib_dirs();
+    let sys_cuda_dirs = if cfg!(test) {
+        Vec::new()
+    } else {
+        system_cuda_lib_dirs(target)
+    };
+    let mut cuda_lib_dirs = lib_dirs.clone();
+    for dir in &sys_cuda_dirs {
+        let p = dir.as_path();
+        if !cuda_lib_dirs.contains(&p) {
+            cuda_lib_dirs.push(p);
+        }
+    }
     let mut missing_runtime = Vec::new();
     let mut missing_sm = Vec::new();
 
@@ -434,6 +446,16 @@ where
             for lib in ["libllama", "libggml", "libggml-cuda"] {
                 if !has_shared_lib_prefix(&lib_dirs, lib, ".so") {
                     missing_runtime.push(format!("{lib}.so"));
+                }
+            }
+            for soname in [
+                "libcudart.so.13",
+                "libcublas.so.13",
+                "libcublasLt.so.13",
+                "libcudnn.so.9",
+            ] {
+                if !has_versioned_so_major(&cuda_lib_dirs, soname) {
+                    missing_runtime.push(soname.to_owned());
                 }
             }
             Some("cozy-llama")
@@ -453,6 +475,9 @@ where
                 if !has_any_file(&lib_dirs, &[dll]) {
                     missing_runtime.push(dll.to_owned());
                 }
+            }
+            if !has_any_file(&cuda_lib_dirs, &["cudnn64_9.dll"]) {
+                missing_runtime.push("cudnn64_9.dll".to_owned());
             }
             Some("cozy-llama.exe")
         }
@@ -2769,6 +2794,10 @@ mod tests {
         fs::write(bin_dir.join("cozy-llama"), b"bin").unwrap();
         fs::write(lib_dir.join("libggml.so.0"), b"lib").unwrap();
         fs::write(lib_dir.join("libggml-cuda.so.0"), b"lib").unwrap();
+        fs::write(lib_dir.join("libcudart.so.13"), b"lib").unwrap();
+        fs::write(lib_dir.join("libcublas.so.13"), b"lib").unwrap();
+        fs::write(lib_dir.join("libcublasLt.so.13"), b"lib").unwrap();
+        fs::write(lib_dir.join("libcudnn.so.9"), b"lib").unwrap();
         fs::write(lib_dir.join("libstrassen_kernels_sm89.so"), b"sm89").unwrap();
         let r1 = check_completeness_with(&dirs, "x86_64-unknown-linux-gnu", &backend);
         assert!(!r1.is_complete());
@@ -2904,6 +2933,10 @@ mod tests {
             ("strassen-runtime/libllama.so", b"new-libllama"),
             ("strassen-runtime/libggml.so", b"new-libggml"),
             ("strassen-runtime/libggml-cuda.so", b"new-libggml-cuda"),
+            ("strassen-runtime/libcudart.so.13", b"new-libcudart"),
+            ("strassen-runtime/libcublas.so.13", b"new-libcublas"),
+            ("strassen-runtime/libcublasLt.so.13", b"new-libcublasLt"),
+            ("strassen-runtime/libcudnn.so.9", b"new-libcudnn"),
         ]);
         let sm89_bytes = b"verified-sm89-sidecar-bytes".to_vec();
         let archive_sha = sha256_bytes(&archive_bytes);
@@ -3142,6 +3175,7 @@ mod tests {
             "cublasLt64_13.dll",
             "cublas64_13.dll",
             "cudart64_13.dll",
+            "cudnn64_9.dll",
             "strassen_kernels_sm120.dll",
         ] {
             fs::write(tmp.path().join(file), b"MZ").unwrap();
@@ -3190,6 +3224,10 @@ mod tests {
         fs::write(lib_dir.join("libllama.so"), b"llama").unwrap();
         fs::write(lib_dir.join("libggml.so"), b"ggml").unwrap();
         fs::write(lib_dir.join("libggml-cuda.so"), b"ggml-cuda").unwrap();
+        fs::write(lib_dir.join("libcudart.so.13"), b"cudart").unwrap();
+        fs::write(lib_dir.join("libcublas.so.13"), b"cublas").unwrap();
+        fs::write(lib_dir.join("libcublasLt.so.13"), b"cublasLt").unwrap();
+        fs::write(lib_dir.join("libcudnn.so.9"), b"cudnn").unwrap();
         fs::write(lib_dir.join("libstrassen_kernels_sm89.so"), b"sm89").unwrap();
 
         let dirs = SidecarDirs {
@@ -3328,6 +3366,10 @@ mod tests {
         fs::write(lib_dir.join("libllama.so"), b"llama").unwrap();
         fs::write(lib_dir.join("libggml.so"), b"ggml").unwrap();
         fs::write(lib_dir.join("libggml-cuda.so"), b"ggml-cuda").unwrap();
+        fs::write(lib_dir.join("libcudart.so.13"), b"cudart").unwrap();
+        fs::write(lib_dir.join("libcublas.so.13"), b"cublas").unwrap();
+        fs::write(lib_dir.join("libcublasLt.so.13"), b"cublasLt").unwrap();
+        fs::write(lib_dir.join("libcudnn.so.9"), b"cudnn").unwrap();
 
         let transport = MockTransport::new();
         transport.set_text(
@@ -3400,6 +3442,10 @@ mod tests {
         fs::write(linux_lib.join("libllama.so.0"), b"llama").unwrap();
         fs::write(linux_lib.join("libggml.so.0"), b"ggml").unwrap();
         fs::write(linux_lib.join("libggml-cuda.so.0"), b"ggml-cuda").unwrap();
+        fs::write(linux_lib.join("libcudart.so.13"), b"cudart").unwrap();
+        fs::write(linux_lib.join("libcublas.so.13"), b"cublas").unwrap();
+        fs::write(linux_lib.join("libcublasLt.so.13"), b"cublasLt").unwrap();
+        fs::write(linux_lib.join("libcudnn.so.9"), b"cudnn").unwrap();
         fs::write(linux_lib.join("libstrassen_kernels_sm89.so"), b"sm89").unwrap();
 
         let mc_linux = check_completeness_with(&linux_dirs, "x86_64-unknown-linux-gnu", &sm89);
@@ -3428,6 +3474,7 @@ mod tests {
             "cublasLt64_13.dll",
             "cublas64_13.dll",
             "cudart64_13.dll",
+            "cudnn64_9.dll",
             "strassen_kernels_sm120.dll",
         ] {
             fs::write(win_tmp.path().join(file), b"MZ").unwrap();
@@ -3479,6 +3526,10 @@ mod tests {
             ("strassen-runtime/libllama.so", b"sidecar-libllama"),
             ("strassen-runtime/libggml.so", b"sidecar-libggml"),
             ("strassen-runtime/libggml-cuda.so", b"sidecar-libggml-cuda"),
+            ("strassen-runtime/libcudart.so.13", b"sidecar-libcudart"),
+            ("strassen-runtime/libcublas.so.13", b"sidecar-libcublas"),
+            ("strassen-runtime/libcublasLt.so.13", b"sidecar-libcublasLt"),
+            ("strassen-runtime/libcudnn.so.9", b"sidecar-libcudnn"),
         ]);
         let sm89_bytes = b"verified-sm89".to_vec();
         let newer_varena = b"newer-rc-dev-varena".to_vec();
@@ -3620,6 +3671,10 @@ mod tests {
         fs::write(lib_dir.join("libllama.so.0"), b"llama").unwrap();
         fs::write(lib_dir.join("libggml.so.0"), b"ggml").unwrap();
         fs::write(lib_dir.join("libggml-cuda.so.0"), b"ggml-cuda").unwrap();
+        fs::write(lib_dir.join("libcudart.so.13"), b"cudart").unwrap();
+        fs::write(lib_dir.join("libcublas.so.13"), b"cublas").unwrap();
+        fs::write(lib_dir.join("libcublasLt.so.13"), b"cublasLt").unwrap();
+        fs::write(lib_dir.join("libcudnn.so.9"), b"cudnn").unwrap();
 
         let dirs = SidecarDirs {
             bin_dir,
@@ -3803,6 +3858,10 @@ mod tests {
         fs::write(lib_dir.join("libllama.so.0"), b"llama").unwrap();
         fs::write(lib_dir.join("libggml.so.0"), b"ggml").unwrap();
         fs::write(lib_dir.join("libggml-cuda.so.0"), b"ggml-cuda").unwrap();
+        fs::write(lib_dir.join("libcudart.so.13"), b"cudart").unwrap();
+        fs::write(lib_dir.join("libcublas.so.13"), b"cublas").unwrap();
+        fs::write(lib_dir.join("libcublasLt.so.13"), b"cublasLt").unwrap();
+        fs::write(lib_dir.join("libcudnn.so.9"), b"cudnn").unwrap();
         fs::write(lib_dir.join("libstrassen_kernels_sm90.so"), &old_sm90).unwrap();
 
         let dirs = SidecarDirs {
@@ -3899,6 +3958,10 @@ mod tests {
         fs::write(lib_dir.join("libllama.so.0"), b"llama").unwrap();
         fs::write(lib_dir.join("libggml.so.0"), b"ggml").unwrap();
         fs::write(lib_dir.join("libggml-cuda.so.0"), b"ggml-cuda").unwrap();
+        fs::write(lib_dir.join("libcudart.so.13"), b"cudart").unwrap();
+        fs::write(lib_dir.join("libcublas.so.13"), b"cublas").unwrap();
+        fs::write(lib_dir.join("libcublasLt.so.13"), b"cublasLt").unwrap();
+        fs::write(lib_dir.join("libcudnn.so.9"), b"cudnn").unwrap();
         fs::write(lib_dir.join("libstrassen_kernels_sm90.so"), &old_sm90).unwrap();
 
         let dirs = SidecarDirs {
@@ -4084,6 +4147,10 @@ mod tests {
         fs::write(lib_dir.join("libllama.so.0"), b"llama").unwrap();
         fs::write(lib_dir.join("libggml.so.0"), b"ggml").unwrap();
         fs::write(lib_dir.join("libggml-cuda.so.0"), b"cuda").unwrap();
+        fs::write(lib_dir.join("libcudart.so.13"), b"cudart").unwrap();
+        fs::write(lib_dir.join("libcublas.so.13"), b"cublas").unwrap();
+        fs::write(lib_dir.join("libcublasLt.so.13"), b"cublasLt").unwrap();
+        fs::write(lib_dir.join("libcudnn.so.9"), b"cudnn").unwrap();
         fs::write(lib_dir.join("libstrassen_kernels_sm90.so"), b"sm90").unwrap();
 
         let bad_llama = check_completeness_with_probes(
@@ -4127,6 +4194,10 @@ mod tests {
         fs::write(lib_dir.join("libllama.so"), b"old-libllama").unwrap();
         fs::write(lib_dir.join("libggml.so"), b"old-libggml").unwrap();
         fs::write(lib_dir.join("libggml-cuda.so"), b"old-libggml-cuda").unwrap();
+        fs::write(lib_dir.join("libcudart.so.13"), b"old-libcudart").unwrap();
+        fs::write(lib_dir.join("libcublas.so.13"), b"old-libcublas").unwrap();
+        fs::write(lib_dir.join("libcublasLt.so.13"), b"old-libcublasLt").unwrap();
+        fs::write(lib_dir.join("libcudnn.so.9"), b"old-libcudnn").unwrap();
         fs::write(lib_dir.join("libstrassen_kernels_sm89.so"), b"old-sm89").unwrap();
 
         let new_archive = make_zip(&[
@@ -4134,6 +4205,10 @@ mod tests {
             ("strassen-runtime/libllama.so", b"new-libllama"),
             ("strassen-runtime/libggml.so", b"new-libggml"),
             ("strassen-runtime/libggml-cuda.so", b"new-libggml-cuda"),
+            ("strassen-runtime/libcudart.so.13", b"new-libcudart"),
+            ("strassen-runtime/libcublas.so.13", b"new-libcublas"),
+            ("strassen-runtime/libcublasLt.so.13", b"new-libcublasLt"),
+            ("strassen-runtime/libcudnn.so.9", b"new-libcudnn"),
         ]);
         let new_sm89 = b"new-sm89".to_vec();
         let tag = "strassen-v0.29.20";
@@ -4240,6 +4315,10 @@ mod tests {
         fs::write(lib_dir.join("libllama.so.0"), b"llama").unwrap();
         fs::write(lib_dir.join("libggml.so.0"), b"ggml").unwrap();
         fs::write(lib_dir.join("libggml-cuda.so.0"), b"ggml-cuda").unwrap();
+        fs::write(lib_dir.join("libcudart.so.13"), b"cudart").unwrap();
+        fs::write(lib_dir.join("libcublas.so.13"), b"cublas").unwrap();
+        fs::write(lib_dir.join("libcublasLt.so.13"), b"cublasLt").unwrap();
+        fs::write(lib_dir.join("libcudnn.so.9"), b"cudnn").unwrap();
 
         let dirs = SidecarDirs {
             bin_dir,
@@ -4358,6 +4437,10 @@ mod tests {
         fs::write(lib_dir.join("libllama.so.0"), b"llama").unwrap();
         fs::write(lib_dir.join("libggml.so.0"), b"ggml").unwrap();
         fs::write(lib_dir.join("libggml-cuda.so.0"), b"ggml-cuda").unwrap();
+        fs::write(lib_dir.join("libcudart.so.13"), b"cudart").unwrap();
+        fs::write(lib_dir.join("libcublas.so.13"), b"cublas").unwrap();
+        fs::write(lib_dir.join("libcublasLt.so.13"), b"cublasLt").unwrap();
+        fs::write(lib_dir.join("libcudnn.so.9"), b"cudnn").unwrap();
         fs::write(lib_dir.join("libstrassen_kernels_sm90.so"), old_sm90).unwrap();
 
         let dirs = SidecarDirs {

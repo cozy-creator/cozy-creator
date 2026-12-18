@@ -408,8 +408,7 @@ pub enum StrassenFileKind {
     /// Native executor binary (`cozy-runtime[.exe]`, `cozy-llama[.exe]`, `cozy-llm[.exe]`).
     Executable,
     /// Native shared library (`libvarena.so`/`libvarena.dylib`/`varena.dll`, or verified release
-    /// `libllama*`/`libmtmd*`/`libggml*` and Windows CUDA redistrib runtime DLLs `cublasLt64_*.dll`/
-    /// `cublas64_*.dll`/`cudart64_*.dll`).
+    /// `libllama*`/`libmtmd*`/`libggml*` and bundled NVIDIA CUDA/cuDNN runtime libraries).
     Library,
 }
 
@@ -469,7 +468,7 @@ pub fn classify_strassen_file(name: &str, allow_llama_libs: bool) -> Result<Stra
             Ok(StrassenFileKind::Executable)
         }
         "libvarena.so" | "libvarena.dylib" | "varena.dll" => Ok(StrassenFileKind::Library),
-        _ if allow_llama_libs && (is_llama_shared_lib(name) || is_windows_cuda_runtime_dll(name)) => {
+        _ if allow_llama_libs && (is_llama_shared_lib(name) || is_cuda_runtime_shared_lib(name)) => {
             Ok(StrassenFileKind::Library)
         }
         _ => Err(refused(
@@ -495,18 +494,50 @@ fn is_llama_shared_lib(name: &str) -> bool {
     unix_so || macos_dylib || win_dll
 }
 
-/// Verified-release Windows NVIDIA CUDA redistrib runtime DLLs bundled alongside `cozy-runtime.exe`
-/// and `cozy-llama.exe` so consumer hosts with only the display driver (`nvcuda.dll`) run without
-/// installing the CUDA Toolkit.
-fn is_windows_cuda_runtime_dll(name: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".dll") else {
-        return false;
-    };
-    let rest = stem
-        .strip_prefix("cublasLt64_")
-        .or_else(|| stem.strip_prefix("cublas64_"))
-        .or_else(|| stem.strip_prefix("cudart64_"));
-    rest.is_some_and(|ver| !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit()))
+/// Verified-release NVIDIA CUDA and cuDNN 9 redistrib runtime shared libraries bundled alongside
+/// `cozy-llama` so consumer Linux and Windows hosts with only the display driver (`libcuda.so.1` /
+/// `nvcuda.dll`) run without installing the CUDA Toolkit or cuDNN separately.
+fn is_cuda_runtime_shared_lib(name: &str) -> bool {
+    if let Some(stem) = name.strip_suffix(".dll") {
+        let rest = [
+            "cublasLt64_",
+            "cublas64_",
+            "cudart64_",
+            "cudnn64_",
+            "cudnn_ops64_",
+            "cudnn_graph64_",
+            "cudnn_cnn64_",
+            "cudnn_engines_precompiled64_",
+            "cudnn_engines_runtime_compiled64_",
+            "cudnn_heuristic64_",
+        ]
+        .iter()
+        .find_map(|prefix| stem.strip_prefix(prefix));
+        return rest.is_some_and(|ver| !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit()));
+    }
+    const LINUX_CUDA_PREFIXES: &[&str] = &[
+        "libcudart",
+        "libcublas",
+        "libcublasLt",
+        "libcudnn",
+        "libcudnn_ops",
+        "libcudnn_graph",
+        "libcudnn_cnn",
+        "libcudnn_engines_precompiled",
+        "libcudnn_engines_runtime_compiled",
+        "libcudnn_heuristic",
+    ];
+    for prefix in LINUX_CUDA_PREFIXES {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            if rest == ".so" {
+                return true;
+            }
+            if let Some(ver) = rest.strip_prefix(".so.") {
+                return !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+            }
+        }
+    }
+    false
 }
 
 /// One validated entry extracted from a Strassen runtime archive.
@@ -520,8 +551,8 @@ pub struct ExtractedStrassenEntry {
     pub symlink_target: Option<String>,
 }
 
-/// Maximum cumulative decompressed bytes across all members of a Strassen bundle (2 GiB).
-const MAX_STRASSEN_BYTES: u64 = 2 << 30;
+/// Maximum cumulative decompressed bytes across all members of a Strassen bundle (3 GiB).
+const MAX_STRASSEN_BYTES: u64 = 3 << 30;
 /// Maximum total entries (including directories) in a Strassen bundle.
 const MAX_STRASSEN_ENTRIES: usize = 128;
 /// Slack added to the gzip decompressor cap for tar headers and 512-byte padding blocks.

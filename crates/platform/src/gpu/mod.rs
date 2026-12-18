@@ -6,7 +6,7 @@ mod apple;
 mod cuda;
 mod faults;
 
-pub use cuda::open as open_cuda;
+pub use cuda::{open as open_cuda, probe_cudnn_version};
 pub use faults::{Fault, watch_faults};
 
 use crate::{Error, Result};
