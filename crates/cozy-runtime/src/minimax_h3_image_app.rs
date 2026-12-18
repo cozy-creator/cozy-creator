@@ -34,7 +34,9 @@ use strassen::engine::Engine;
 use crate::dispatch::ModelFamily;
 use strassen::{DenoiseGeometry, Error, Result};
 
-use crate::edit_frame::{EditFrame, aspect_ratio_mismatches, prepare_edit_frame};
+use crate::edit_frame::{
+    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
+};
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia, LlmRgbImage,
     SharedLlmClientCache,
@@ -571,6 +573,13 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send + ?Sized>(
     let picture1_dims = ref_decoded.first().map(|(w, h, _)| (*w, *h));
     let (pre_resolved_edit_canvas, outpaint_mask) =
         apply_explicit_h3_image_edit_frame(req, &mut ref_decoded, vae_grid)?;
+    // The original goes back only inside an explicit outpaint's own region at native scale.
+    let paste_allowed = match (req.edit_frame, picture1_dims, pre_resolved_edit_canvas) {
+        (Some(frame), Some((w, h)), Some((tw, th))) => {
+            outpaint_paste_allowed(outpaint_mask.as_deref(), &frame, w, h, tw, th)
+        }
+        _ => false,
+    };
 
     let mut ref_vae_resized: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(ref_decoded.len());
     let mut ref_raw_grids: Vec<(u32, u32)> = Vec::with_capacity(ref_decoded.len());
@@ -602,7 +611,7 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send + ?Sized>(
         return Ok((Vec::new(), String::new(), true, 0));
     }
 
-    let raw_edit_source = if req.edit_frame.is_some() && outpaint_mask.is_some() {
+    let raw_edit_source = if paste_allowed {
         ref_decoded
             .first()
             .map(|(w, h, rgb)| {

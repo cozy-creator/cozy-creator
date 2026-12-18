@@ -43,7 +43,8 @@ use strassen_media::image::RgbImage;
 use tensorfs::store::Checkpoint;
 
 use crate::edit_frame::{
-    EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
+    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
+    resolve_effective_edit_frame,
 };
 use crate::llm_client::{
     LlmClientConfig, LlmHiddenStateQuery, LlmRgbImage, SharedLlmClientCache,
@@ -766,6 +767,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
         (params.width, params.height)
     };
     let mut outpaint_mask: Option<Vec<u8>> = None;
+    let mut paste_allowed = false;
     if (extras.has_edit_target || extras.edit_frame.is_some())
         && let Some(edit0) = edit_images.first_mut()
     {
@@ -786,6 +788,15 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
             )
             .map_err(Error::Config)?;
             outpaint_mask = prepared.mask_gray;
+            paste_allowed = extras.edit_frame.is_some()
+                && outpaint_paste_allowed(
+                    outpaint_mask.as_deref(),
+                    &effective_frame,
+                    rw,
+                    rh,
+                    effective_w,
+                    effective_h,
+                );
             *edit0 = RgbImage::new(
                 prepared.width as usize,
                 prepared.height as usize,
@@ -794,7 +805,8 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
             .map_err(|e| Error::Media(format!("edit image: {e}")))?;
         }
     }
-    let raw_edit_source = if extras.has_edit_target {
+    // The original goes back only inside an explicit outpaint's own region at native scale.
+    let raw_edit_source = if extras.has_edit_target && paste_allowed {
         edit_images
             .first()
             .map(|img| {

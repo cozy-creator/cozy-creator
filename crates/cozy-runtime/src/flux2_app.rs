@@ -32,7 +32,8 @@ use serde_json::{Value, json};
 use tensorfs::store::Checkpoint;
 
 use crate::edit_frame::{
-    EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
+    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
+    resolve_effective_edit_frame,
 };
 use crate::llm_client::{
     ExtractedHiddenStates, Flux2EncoderProfile, LlmClientConfig, LlmHiddenStateQuery,
@@ -1280,7 +1281,8 @@ pub(crate) fn flux2_allows_coresident_vae(vram_budget_bytes: u64) -> bool {
 /// Decode `extras.references` to RGB8, resolve the effective FLUX.2 canvas dimensions, and apply
 /// `prepare_edit_frame` crop/outpaint to the primary edit target once up front so both
 /// `coresident_vae` (>= 20 GiB) and constrained-VRAM (`!coresident_vae`, < 20 GiB) execution paths
-/// share the exact same prepared `decoded_refs` and `outpaint_mask`.
+/// share the exact same prepared `decoded_refs`. The mask returned is the explicit outpaint's,
+/// only when the original may go back inside its region ([`outpaint_paste_allowed`]).
 #[cfg_attr(not(any(test, feature = "cuda", feature = "metal")), allow(dead_code))]
 pub(crate) fn prepare_flux2_decoded_references(
     params_w: u32,
@@ -1309,7 +1311,18 @@ pub(crate) fn prepare_flux2_decoded_references(
         if !effective_frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, eff_w, eff_h) {
             let prepared = prepare_edit_frame(rgb0, *w0, *h0, &effective_frame, eff_w, eff_h)
                 .map_err(Error::Config)?;
-            outpaint_mask = prepared.mask_gray;
+            if extras.edit_frame.is_some()
+                && outpaint_paste_allowed(
+                    prepared.mask_gray.as_deref(),
+                    &effective_frame,
+                    *w0,
+                    *h0,
+                    eff_w,
+                    eff_h,
+                )
+            {
+                outpaint_mask = prepared.mask_gray;
+            }
             *w0 = prepared.width;
             *h0 = prepared.height;
             *rgb0 = prepared.rgb;
@@ -1377,7 +1390,7 @@ fn run_flux2_on_warm_runner<W: Write + ?Sized>(
     effective_params.steps = eff_steps;
     effective_params.guidance_scale = eff_guidance;
     let params = &effective_params;
-    let raw_edit_source = if extras.has_edit_target && !extras.upscale {
+    let raw_edit_source = if extras.has_edit_target && !extras.upscale && outpaint_mask.is_some() {
         decoded_refs
             .first()
             .map(|(w, h, rgb)| {
@@ -2512,10 +2525,8 @@ mod tests {
             (64, 32),
             "decoded_refs[0] must carry the prepared 64x32 outpaint frame, not raw 16x16"
         );
-        let mask = outpaint_mask.expect("outpaint edit_frame must produce outpaint mask");
-        assert_eq!(mask.len(), 64 * 32);
-        assert!(mask.contains(&0), "source interior must be preserved (mask == 0)");
-        assert!(mask.contains(&255), "outpainted wings must be marked editable (mask == 255)");
+        // The 16 px picture sits 2x enlarged in the canvas: nothing is pasted back (ED-1).
+        assert!(outpaint_mask.is_none());
     }
 
     #[test]

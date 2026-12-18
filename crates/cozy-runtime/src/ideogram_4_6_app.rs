@@ -44,7 +44,7 @@ use crate::llm_client::{
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, StagedInputError, StagedInputs, encode_rgba_with_format,
-    maybe_preserve_edit_rgba8, parse_reference_role_field, record_edit_reference_index,
+    parse_reference_role_field, record_edit_reference_index,
 };
 use crate::model_app::{
     AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
@@ -472,7 +472,6 @@ fn read_flux2_vae_bn_stats(vae_checkpoint: &Checkpoint) -> Result<Ideogram46Flux
 /// blocking behind cold DiT weight loading.
 pub(crate) struct PreparedIdeogram46Inputs {
     ref_images: Vec<RgbImage>,
-    raw_edit_source: Option<qwen_image_2::SourceImage>,
     effective_width: u32,
     effective_height: u32,
     mask_gray: Option<(Vec<u8>, usize, usize)>,
@@ -584,18 +583,6 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send + ?Sized>(
         }
     }
 
-    let raw_edit_source = if extras.has_edit_target {
-        ref_images
-            .first()
-            .map(|img| {
-                qwen_image_2::SourceImage::from_rgb8(img.width, img.height, img.data.clone())
-            })
-            .transpose()
-            .map_err(|e| Error::Config(e.to_string()))?
-    } else {
-        None
-    };
-
     let mask_gray: Option<(Vec<u8>, usize, usize)> = match (extras.mask.as_ref(), outpaint_mask) {
         (Some(m), Some(om)) => {
             let (w, h, rgb) = m.decode_rgb()?;
@@ -651,7 +638,6 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send + ?Sized>(
     Ok((
         Some(PreparedIdeogram46Inputs {
             ref_images,
-            raw_edit_source,
             effective_width,
             effective_height,
             mask_gray,
@@ -679,7 +665,6 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send + ?Sized>
 
     let PreparedIdeogram46Inputs {
         ref_images,
-        raw_edit_source,
         effective_width,
         effective_height,
         mask_gray,
@@ -701,7 +686,6 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send + ?Sized>
     let grid_w = (effective_width / IDEOGRAM46_PIXEL_STRIDE) as usize;
     let latent_elems = grid_h * grid_w * IDEOGRAM46_IN_CHANNELS;
 
-    let use_shared_edit_preserve = mask_gray.is_none() && raw_edit_source.is_some();
     let num_images = params.num_images.max(1);
     let mut images = Vec::with_capacity(num_images as usize);
     for img_idx in 0..num_images {
@@ -766,17 +750,7 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send + ?Sized>
 
         let out_w = out.image.width;
         let out_h = out.image.height;
-        let rgba = if use_shared_edit_preserve {
-            maybe_preserve_edit_rgba8(
-                raw_edit_source.as_ref(),
-                out.image.rgba8,
-                out_w,
-                out_h,
-                "ideogram-4-6",
-            )?
-        } else {
-            out.image.rgba8
-        };
+        let rgba = out.image.rgba8;
         let encoded = encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?;
         images.push(GeneratedImage {
             png_bytes: encoded,
@@ -792,7 +766,6 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send + ?Sized>
         height = effective_height,
         steps = params.steps,
         refs = ref_images.len(),
-        edit_preserve = use_shared_edit_preserve,
         elapsed_ms = t_start.elapsed().as_millis() as u64,
         "ideogram-4-6 generation complete"
     );

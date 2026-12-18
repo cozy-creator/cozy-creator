@@ -39,7 +39,7 @@ use crate::llm_client::{
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, StagedInputError, StagedInputs,
-    encode_rgba_with_format, maybe_preserve_edit_rgba8, parse_reference_role_field,
+    encode_rgba_with_format, parse_reference_role_field,
     record_edit_reference_index,
 };
 use crate::model_app::{
@@ -696,9 +696,6 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send + ?Sized>(
         extras.references.len() + usize::from(extras.init_image.is_some()),
     );
     let mut first_media_dims: Option<(u32, u32)> = None;
-    let mut raw_edit_source: Option<qwen_image_2::SourceImage> = None;
-    let mut pup_ref_images: Vec<(u32, u32, Vec<u8>)> =
-        Vec::with_capacity(extras.references.len() + usize::from(extras.init_image.is_some()));
     if let Some(ref init_src) = extras.init_image {
         let (w, h, rgb) = init_src.decode_rgb()?;
         if first_media_dims.is_none() {
@@ -708,19 +705,10 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send + ?Sized>(
         media.weight = extras.denoise as f32;
         ref_media.push(media);
     }
-    for (idx, src) in extras.references.iter().enumerate() {
+    for src in &extras.references {
         let (w, h, rgb) = src.decode_rgb()?;
         if first_media_dims.is_none() {
             first_media_dims = Some((w, h));
-        }
-        if idx == 0 && extras.has_edit_target && !extras.upscale {
-            raw_edit_source = Some(
-                qwen_image_2::SourceImage::from_rgb8(w as usize, h as usize, rgb.clone())
-                    .map_err(|e| Error::Config(e.to_string()))?,
-            );
-        }
-        if extras.prompt_upsampling && !extras.upscale && expander_slot.is_some() {
-            pup_ref_images.push((w, h, rgb.clone()));
         }
         ref_media.push(ReferenceMedia::image(ReferenceRole::Subject, rgb, w, h));
     }
@@ -861,13 +849,6 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send + ?Sized>(
         let rgba = io_ctx.to_host_bytes(img)?;
         let out_h = shape[0] as u32;
         let out_w = shape[1] as u32;
-        let rgba = maybe_preserve_edit_rgba8(
-            raw_edit_source.as_ref(),
-            rgba,
-            out_w,
-            out_h,
-            "flux-3-klein",
-        )?;
         let encoded = encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?;
         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
         send_progress_frame(

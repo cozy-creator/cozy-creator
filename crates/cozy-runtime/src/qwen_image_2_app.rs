@@ -36,7 +36,8 @@ use strassen::{DenoiseGeometry, Error, Result};
 use tensorfs::store::Checkpoint;
 
 use crate::edit_frame::{
-    EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
+    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
+    resolve_effective_edit_frame,
 };
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia, LlmRgbImage,
@@ -893,7 +894,16 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
                 )
                 .map_err(Error::Config)?;
                 outpaint_mask = prepared_full.mask_gray;
-                if extras.has_edit_target {
+                if extras.has_edit_target
+                    && outpaint_paste_allowed(
+                        outpaint_mask.as_deref(),
+                        &effective_frame,
+                        w,
+                        h,
+                        params.width,
+                        params.height,
+                    )
+                {
                     raw_edit_source = Some(
                         SourceImage::from_rgb8(
                             params.width as usize,
@@ -921,14 +931,6 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
                         .map_err(|e| Error::Config(e.to_string()))?,
                 );
                 continue;
-            }
-            // Retain full-resolution edit target BEFORE 1 MP VAE downscale so 2 MP / 4 MP `<edit:name>`
-            // runs benefit from smart pixel preservation without triggering the >1.25x upscale bypass!
-            if extras.has_edit_target {
-                raw_edit_source = Some(
-                    SourceImage::from_rgba8(w as usize, h as usize, rgba.clone())
-                        .map_err(|e| Error::Config(e.to_string()))?,
-                );
             }
         }
         let (target_w, target_h) = calculate_qwen2_reference_dimensions(w, h)?;
@@ -959,6 +961,19 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
                 .map_err(Error::Config)?;
                 if extras.edit_from_init_image && !extras.upscale {
                     outpaint_mask = prepared.mask_gray;
+                }
+                if extras.edit_from_init_image
+                    && !extras.upscale
+                    && extras.edit_frame.is_some()
+                    && outpaint_paste_allowed(
+                        outpaint_mask.as_deref(),
+                        &effective_frame,
+                        w,
+                        h,
+                        params.width,
+                        params.height,
+                    )
+                {
                     raw_edit_source = Some(
                         SourceImage::from_rgb8(
                             params.width as usize,
@@ -974,12 +989,6 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
                         .map_err(|e| Error::Config(e.to_string()))?,
                 )
             } else {
-                if extras.edit_from_init_image && !extras.upscale {
-                    raw_edit_source = Some(
-                        SourceImage::from_rgba8(w as usize, h as usize, rgba.clone())
-                            .map_err(|e| Error::Config(e.to_string()))?,
-                    );
-                }
                 let final_rgba = if (w, h) != (params.width, params.height) {
                     resize_rgba8_and_rgb8(&rgba, w, h, params.width, params.height)?.0
                 } else {
@@ -1117,15 +1126,12 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
         }
 
         let decode_t0 = Instant::now();
+        // The original goes back only inside an explicit outpaint's own region (`raw_edit_source`
+        // is set only then); every other edit keeps the decoded pixels.
         let keep_src = if extras.has_edit_target && !extras.upscale {
-            raw_edit_source.as_ref().or(init_source.as_ref())
+            raw_edit_source.as_ref()
         } else {
             None
-        };
-        let keep_arg = if outpaint_mask.is_some() {
-            None
-        } else {
-            keep_src
         };
         let engine_for_decode = Arc::clone(pipeline.engine());
         let needed_decode_bytes = estimate_qwen2_vae_decode_bytes(params.width, params.height);
@@ -1148,7 +1154,7 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
                         &denoised_latents,
                         params.width,
                         params.height,
-                        keep_arg,
+                        None,
                         None,
                         strip_cfg.as_ref(),
                     )

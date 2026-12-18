@@ -45,7 +45,9 @@ use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::{DenoiseGeometry, Error, Result};
 use tensorfs::store::Checkpoint;
 
-use crate::edit_frame::{EditFrame, aspect_ratio_mismatches, prepare_edit_frame};
+use crate::edit_frame::{
+    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
+};
 use crate::llm_client::{
     LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia, LlmRgbImage, SharedLlmClientCache,
     ph3_encoded_prompt, resolve_p_h3_image_hidden_states_cached_with_stage,
@@ -767,8 +769,20 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send + ?Sized>(
     let picture1_dims = ref_decoded.first().map(|(w, h, _)| (*w, *h));
     let outpaint_mask =
         apply_explicit_ph3_image_edit_frame(req, &mut ref_decoded, target_width, target_height)?;
+    // The original goes back only inside an explicit outpaint's own region at native scale.
+    let paste_allowed = match (req.edit_frame, picture1_dims) {
+        (Some(frame), Some((w, h))) if !req.upscale => outpaint_paste_allowed(
+            outpaint_mask.as_deref(),
+            &frame,
+            w,
+            h,
+            target_width,
+            target_height,
+        ),
+        _ => false,
+    };
 
-    let raw_edit_source = if !req.upscale && req.edit_frame.is_some() && outpaint_mask.is_some() {
+    let raw_edit_source = if paste_allowed {
         ref_decoded
             .first()
             .map(|(w, h, rgb)| {
