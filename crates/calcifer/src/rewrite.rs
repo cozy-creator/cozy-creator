@@ -481,6 +481,7 @@ fn equivalent_image_slot_numbers(text: &str) -> HashSet<u64> {
     for prefix in [
         "<picture ",
         "picture ",
+        "image ",
         "image_",
         "image-",
         "@image",
@@ -523,6 +524,26 @@ fn equivalent_image_slot_numbers(text: &str) -> HashSet<u64> {
 /// Plural natural-positional groups (`images 1, 2, and 3`) satisfy `image 1`, `image 2`, `image 3`
 /// while still rejecting missing numbers (e.g. `images 2 and 3` drops `image 1`) and out-of-range
 /// numbers (e.g. `images 1, 2, and 9` when only 2 images exist).
+/// Extracts the 1-based slot number from canonical positional image labels (`image N`, `<picture N>`,
+/// `picture N`) so native enhancers emitting equivalent slot syntax (e.g., MiniMax-H3-Image PE
+/// writing `Picture 1`, `Picture 2` when the expected label shape is `<Picture 1>`, `<Picture 2>`)
+/// are accepted while missing or out-of-range numbers are still caught.
+fn canonical_image_slot_number(lower_label: &str) -> Option<u64> {
+    let digits = lower_label
+        .strip_prefix("image ")
+        .or_else(|| lower_label.strip_prefix("picture "))
+        .or_else(|| {
+            lower_label
+                .strip_prefix("<picture ")
+                .and_then(|s| s.strip_suffix('>'))
+        })?;
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        digits.parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
 pub(crate) fn lost_labels(labels: &[String], rewritten: &str) -> Vec<String> {
     let text = rewritten.to_lowercase();
     let at_label_end = |end: usize| !text[end..].starts_with(|c: char| c.is_ascii_digit());
@@ -541,10 +562,7 @@ pub(crate) fn lost_labels(labels: &[String], rewritten: &str) -> Vec<String> {
             {
                 return false;
             }
-            if let Some(num_str) = want.strip_prefix("image ")
-                && !num_str.is_empty()
-                && num_str.bytes().all(|b| b.is_ascii_digit())
-                && let Ok(n) = num_str.parse::<u64>()
+            if let Some(n) = canonical_image_slot_number(&want)
                 && (plural_image_nums.contains(&n) || equiv_image_nums.contains(&n))
             {
                 return false;
@@ -585,10 +603,13 @@ pub(crate) fn lost_labels(labels: &[String], rewritten: &str) -> Vec<String> {
                 }
             }
         }
-        if head == "image " && tail.is_empty() {
+        let is_canonical_image_shape = (head == "image " && tail.is_empty())
+            || (head == "picture " && tail.is_empty())
+            || (head == "<picture " && tail == ">");
+        if is_canonical_image_shape {
             for &number in plural_image_nums.iter().chain(equiv_image_nums.iter()) {
                 if !numbers.contains(&number) {
-                    let stray = format!("image {number}");
+                    let stray = format!("{head}{number}{tail}");
                     if !lost.contains(&stray) {
                         lost.push(stray);
                     }
@@ -3944,5 +3965,23 @@ mod tests {
         assert!(!edit_profile.edit_mode);
         assert!(!edit_user.contains("<edit:deleted>"));
         assert!(edit_user.contains("dramatic sunset over cliffs"));
+    }
+
+    #[test]
+    fn lost_labels_accepts_bare_picture_for_angle_bracket_picture_and_catches_stray() {
+        let labels = vec!["<Picture 1>".to_owned(), "<Picture 2>".to_owned()];
+        // Exact MiniMax-H3-Image PE output shape observed on 2-image pose transfer (GEP-9):
+        let ok = "In Picture 1, a real adult man is shown. In Picture 2, an illustrated fighter leaps. The man from Picture 1 is <Subject 1>, in the pose from Picture 2.";
+        assert!(
+            lost_labels(&labels, ok).is_empty(),
+            "bare Picture 1/2 must satisfy <Picture 1>/<Picture 2>: {:?}",
+            lost_labels(&labels, ok)
+        );
+        // Dropping Picture 2 is still caught:
+        let dropped = "In Picture 1, a real adult man stands in a gym.";
+        assert_eq!(lost_labels(&labels, dropped), vec!["<Picture 2>".to_owned()]);
+        // Out-of-range Picture 3 is still caught:
+        let stray = "The man from Picture 1 copies Picture 2 in the room from Picture 3.";
+        assert_eq!(lost_labels(&labels, stray), vec!["<picture 3>".to_owned()]);
     }
 }

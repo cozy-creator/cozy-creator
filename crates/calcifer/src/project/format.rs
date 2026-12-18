@@ -1446,6 +1446,22 @@ impl Doc {
     /// Its key, blind to names: eight hex digits of what makes it and its written fields, each box they mention numbered by first mention,
     /// then twelve for each of those boxes in that order (`parts`). So a rename changes no key.
     fn key(&self, i: usize, reads: &[ReadNow], enhanced: bool) -> String {
+        let active_enh = (self.tool(i).is_none() && enhanced)
+            .then(|| self.assets[i].shown_enhanced_effective())
+            .flatten();
+        self.key_with_enhanced(i, reads, active_enh)
+    }
+
+    /// Like [`Self::key`], parameterized on the exact [`EnhancedPrompt`] active for this render
+    /// (`None` for `--no-enhance` / raw, `Some(ep)` for auto-prepared or explicit `--rewriter`
+    /// drafts). Ensures fixed-seed memoization distinguishes `--no-enhance`, `native`, and `qwen4`,
+    /// while matching exact replays before and after persisting `enhanced` onto the asset.
+    pub(crate) fn key_with_enhanced(
+        &self,
+        i: usize,
+        reads: &[ReadNow],
+        active_enh: Option<&EnhancedPrompt>,
+    ) -> String {
         let asset = &self.assets[i];
         let mut own = asset.made.clone();
         if let Some(tool) = &asset.tool {
@@ -1453,9 +1469,10 @@ impl Doc {
         }
         // A tool's key holds what it reads of its inputs.
         let tool = self.tool(i).is_some();
-        let active_enh = (!tool && enhanced).then(|| asset.shown_enhanced_effective()).flatten();
+        let active_enh = (!tool).then_some(active_enh).flatten();
         let override_pos = active_enh.is_some_and(|ep| ep.prompt_non_empty().is_some());
         let override_neg = active_enh.is_some_and(|ep| ep.negative_non_empty().is_some());
+        let override_beats = active_enh.is_some_and(|ep| ep.beats.as_ref().is_some_and(|b| !b.is_empty()));
         let mut inputs: Value = Value::Object(
             (asset.written.as_ref().unwrap_or(&asset.inputs).iter())
                 .filter(|(field, _)| !tool || TOOL_INPUTS.contains(&field.as_str()))
@@ -1467,7 +1484,7 @@ impl Doc {
         let mut order = vec![];
         self.numbered(i, &mut inputs, &mut order);
         own.insert("inputs".into(), inputs);
-        if override_pos {
+        if override_pos || override_beats {
             let tags = self.tags(i).cloned().unwrap_or_default();
             let mut carried_refs: Vec<Value> = Vec::new();
             for (field, value) in &asset.inputs {
@@ -1494,7 +1511,12 @@ impl Doc {
         }
         if let Some(ep) = active_enh {
             // Preserve model-native labels literally. Number only Original bindings above. Its words alone: `basis` is in the parts.
-            let words = EnhancedPrompt { prompt: ep.prompt.clone(), negative_prompt: ep.negative_prompt.clone(), ..Default::default() };
+            let words = EnhancedPrompt {
+                prompt: ep.prompt.clone(),
+                negative_prompt: ep.negative_prompt.clone(),
+                beats: ep.beats.clone(),
+                ..Default::default()
+            };
             own.insert(ENHANCED.into(), words.to_value());
         }
         let parts: String = self.parts(i, reads, &mut order).into_iter().map(|(_, part)| part).collect();

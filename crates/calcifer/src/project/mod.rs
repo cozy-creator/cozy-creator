@@ -6463,6 +6463,7 @@ impl Walk {
                     }
                 }
             };
+            let inputs = doc.key_with_enhanced(i, &standing.reads, effective_enhanced);
             let (reserved, title) = (package.reserved(), package.title());
             let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: effective_enhanced };
             let mut bound = binder::bind(&call)?;
