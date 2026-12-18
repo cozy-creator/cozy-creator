@@ -15,6 +15,7 @@
 //   and `strassen::scheduler::euler_step_flux2_bf16` bit-for-bit.
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -37,6 +38,71 @@ __device__ __forceinline__ float bf16_to_f32(__nv_bfloat16 v) {
 
 __device__ __forceinline__ __nv_bfloat16 f32_to_bf16(float v) {
     return __float2bfloat16_rn(v);
+}
+
+template <typename T>
+__device__ __forceinline__ float load_f32(T v);
+
+template <>
+__device__ __forceinline__ float load_f32<__nv_bfloat16>(__nv_bfloat16 v) {
+    return __bfloat162float(v);
+}
+
+template <>
+__device__ __forceinline__ float load_f32<__half>(__half v) {
+    return __half2float(v);
+}
+
+template <typename T>
+__device__ __forceinline__ T store_f32(float v);
+
+template <>
+__device__ __forceinline__ __nv_bfloat16 store_f32<__nv_bfloat16>(float v) {
+    return __float2bfloat16_rn(v);
+}
+
+template <>
+__device__ __forceinline__ __half store_f32<__half>(float v) {
+    return __float2half_rn(v);
+}
+
+template <typename T2>
+__device__ __forceinline__ float low_to_f32(T2 v);
+
+template <>
+__device__ __forceinline__ float low_to_f32<__nv_bfloat162>(__nv_bfloat162 v) {
+    return __low2float(v);
+}
+
+template <>
+__device__ __forceinline__ float low_to_f32<__half2>(__half2 v) {
+    return __low2float(v);
+}
+
+template <typename T2>
+__device__ __forceinline__ float high_to_f32(T2 v);
+
+template <>
+__device__ __forceinline__ float high_to_f32<__nv_bfloat162>(__nv_bfloat162 v) {
+    return __high2float(v);
+}
+
+template <>
+__device__ __forceinline__ float high_to_f32<__half2>(__half2 v) {
+    return __high2float(v);
+}
+
+template <typename T2>
+__device__ __forceinline__ T2 pack_f32_pair(float a, float b);
+
+template <>
+__device__ __forceinline__ __nv_bfloat162 pack_f32_pair<__nv_bfloat162>(float a, float b) {
+    return __floats2bfloat162_rn(a, b);
+}
+
+template <>
+__device__ __forceinline__ __half2 pack_f32_pair<__half2>(float a, float b) {
+    return __floats2half2_rn(a, b);
 }
 
 __device__ __forceinline__ float warp_reduce_sum(float val) {
@@ -104,11 +170,11 @@ __device__ __forceinline__ float block_reduce_max(float val, float* smem) {
 // ============================================================================
 
 // Fast 1-warp-per-row RMSNorm for small dims (e.g. FLUX.2 Q/K head_dim = 128).
-template <int kWarpsPerBlock>
-__global__ void rms_norm_warp_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ weight,
-    __nv_bfloat16* __restrict__ out,
+template <typename T, int kWarpsPerBlock>
+__global__ void __launch_bounds__(kWarpsPerBlock * kWarpSize) rms_norm_warp_kernel(
+    const T* __restrict__ x,
+    const T* __restrict__ weight,
+    T* __restrict__ out,
     int64_t rows,
     int dim,
     int heads,
@@ -123,29 +189,30 @@ __global__ void rms_norm_warp_kernel(
     const int64_t tok = row / heads;
     const int head = static_cast<int>(row % heads);
     const int64_t base = tok * token_stride + static_cast<int64_t>(head) * dim;
-    const __nv_bfloat16* row_in = x + base;
-    __nv_bfloat16* row_out = out + base;
+    const T* row_in = x + base;
+    T* row_out = out + base;
 
     float sum_sq = 0.0f;
     for (int c = lane; c < dim; c += kWarpSize) {
-        const float v = bf16_to_f32(row_in[c]);
+        const float v = load_f32<T>(row_in[c]);
         sum_sq = fmaf(v, v, sum_sq);
     }
     sum_sq = warp_reduce_sum(sum_sq);
     const float inv_rms = rsqrtf(sum_sq / static_cast<float>(dim) + eps);
 
     for (int c = lane; c < dim; c += kWarpSize) {
-        const float v = bf16_to_f32(row_in[c]);
-        const float w = weight != nullptr ? bf16_to_f32(weight[c]) : 1.0f;
-        row_out[c] = f32_to_bf16(v * inv_rms * w);
+        const float v = load_f32<T>(row_in[c]);
+        const float w = weight != nullptr ? load_f32<T>(weight[c]) : 1.0f;
+        row_out[c] = store_f32<T>(v * inv_rms * w);
     }
 }
 
 // General 1-block-per-row RMSNorm for arbitrary hidden dims (e.g. 3072, 4096, 6144).
-__global__ void rms_norm_block_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ weight,
-    __nv_bfloat16* __restrict__ out,
+template <typename T>
+__global__ void __launch_bounds__(256) rms_norm_block_kernel(
+    const T* __restrict__ x,
+    const T* __restrict__ weight,
+    T* __restrict__ out,
     int64_t rows,
     int dim,
     float eps) {
@@ -154,21 +221,21 @@ __global__ void rms_norm_block_kernel(
     if (row >= rows) {
         return;
     }
-    const __nv_bfloat16* row_in = x + row * dim;
-    __nv_bfloat16* row_out = out + row * dim;
+    const T* row_in = x + row * dim;
+    T* row_out = out + row * dim;
 
     float sum_sq = 0.0f;
     for (int c = threadIdx.x; c < dim; c += blockDim.x) {
-        const float v = bf16_to_f32(row_in[c]);
+        const float v = load_f32<T>(row_in[c]);
         sum_sq = fmaf(v, v, sum_sq);
     }
     sum_sq = block_reduce_sum(sum_sq, smem);
     const float inv_rms = rsqrtf(sum_sq / static_cast<float>(dim) + eps);
 
     for (int c = threadIdx.x; c < dim; c += blockDim.x) {
-        const float v = bf16_to_f32(row_in[c]);
-        const float w = weight != nullptr ? bf16_to_f32(weight[c]) : 1.0f;
-        row_out[c] = f32_to_bf16(v * inv_rms * w);
+        const float v = load_f32<T>(row_in[c]);
+        const float w = weight != nullptr ? load_f32<T>(weight[c]) : 1.0f;
+        row_out[c] = store_f32<T>(v * inv_rms * w);
     }
 }
 
@@ -224,10 +291,11 @@ __global__ void adaln_modulate_kernel(
 // 3. Gated Residual: x += gate * sub  (if gate == nullptr, x += sub)
 // ============================================================================
 
-__global__ void gated_residual_kernel(
-    __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ sub,
-    const __nv_bfloat16* __restrict__ gate,
+template <typename T>
+__global__ void __launch_bounds__(256) gated_residual_kernel(
+    T* __restrict__ x,
+    const T* __restrict__ sub,
+    const T* __restrict__ gate,
     int64_t rows,
     int dim,
     int64_t rows_per_batch) {
@@ -238,31 +306,32 @@ __global__ void gated_residual_kernel(
     }
     const int64_t row = idx / dim;
     const int col = static_cast<int>(idx % dim);
-    const float xv = bf16_to_f32(x[idx]);
-    const float sv = bf16_to_f32(sub[idx]);
+    const float xv = load_f32<T>(x[idx]);
+    const float sv = load_f32<T>(sub[idx]);
     float gv = 1.0f;
     if (gate != nullptr) {
         const int64_t g_row = rows_per_batch > 0 ? (row / rows_per_batch) : 0;
-        gv = bf16_to_f32(gate[g_row * dim + col]);
+        gv = load_f32<T>(gate[g_row * dim + col]);
     }
-    x[idx] = f32_to_bf16(fmaf(gv, sv, xv));
+    x[idx] = store_f32<T>(fmaf(gv, sv, xv));
 }
 
 // ============================================================================
 // 4. SiLU and SwiGLU (`silu(gate) * up`) with optional arbitrary row strides
 // ============================================================================
 
-__global__ void silu_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    __nv_bfloat16* __restrict__ out,
+template <typename T>
+__global__ void __launch_bounds__(256) silu_kernel(
+    const T* __restrict__ x,
+    T* __restrict__ out,
     int64_t count) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= count) {
         return;
     }
-    const float v = bf16_to_f32(x[idx]);
+    const float v = load_f32<T>(x[idx]);
     const float s = __fdiv_rn(v, 1.0f + expf(-v));
-    out[idx] = f32_to_bf16(s);
+    out[idx] = store_f32<T>(s);
 }
 
 __global__ void silu_mul_kernel(
@@ -378,11 +447,12 @@ constexpr int kFlashMaxPerLane = kFlashMaxHeadDim / kWarpSize;
 // Block: (kFlashWarps * 32, 1, 1)
 // Shared memory: 2 * kFlashBc * head_dim * sizeof(__nv_bfloat16)
 // (16 KiB for head_dim=128 -> high occupancy on SM89/RTX 4090).
-__global__ void __launch_bounds__(kFlashWarps * kWarpSize) flash_sdpa_bf16_kernel(
-    const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v,
-    __nv_bfloat16* __restrict__ out,
+template <typename T>
+__global__ void __launch_bounds__(kFlashWarps * kWarpSize) flash_sdpa_scalar_kernel(
+    const T* __restrict__ q,
+    const T* __restrict__ k,
+    const T* __restrict__ v,
+    T* __restrict__ out,
     int heads,
     int seq_q,
     int seq_k,
@@ -392,9 +462,9 @@ __global__ void __launch_bounds__(kFlashWarps * kWarpSize) flash_sdpa_bf16_kerne
     int64_t v_seq_stride,
     int64_t o_seq_stride,
     float scale) {
-    extern __shared__ __nv_bfloat16 smem_kv[];
-    __nv_bfloat16* k_tile = smem_kv;
-    __nv_bfloat16* v_tile = smem_kv + kFlashBc * head_dim;
+    extern __shared__ uint16_t smem_kv_raw[];
+    T* k_tile = reinterpret_cast<T*>(smem_kv_raw);
+    T* v_tile = k_tile + kFlashBc * head_dim;
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -415,13 +485,13 @@ __global__ void __launch_bounds__(kFlashWarps * kWarpSize) flash_sdpa_bf16_kerne
 
     const bool q_valid = q_idx < seq_q;
     if (q_valid) {
-        const __nv_bfloat16* q_row =
+        const T* q_row =
             q + (static_cast<int64_t>(b) * seq_q + q_idx) * q_seq_stride
               + static_cast<int64_t>(head) * head_dim;
         for (int r = 0; r < elems_per_lane; ++r) {
             const int d = lane + r * kWarpSize;
             if (d < head_dim) {
-                q_reg[r] = bf16_to_f32(q_row[d]) * scale;
+                q_reg[r] = load_f32<T>(q_row[d]) * scale;
             }
         }
     }
@@ -448,8 +518,8 @@ __global__ void __launch_bounds__(kFlashWarps * kWarpSize) flash_sdpa_bf16_kerne
                 k_tile[idx] = k[kv_batch_k + tok * k_seq_stride + d];
                 v_tile[idx] = v[kv_batch_v + tok * v_seq_stride + d];
             } else {
-                k_tile[idx] = f32_to_bf16(0.0f);
-                v_tile[idx] = f32_to_bf16(0.0f);
+                k_tile[idx] = store_f32<T>(0.0f);
+                v_tile[idx] = store_f32<T>(0.0f);
             }
         }
         __syncthreads();
@@ -458,12 +528,12 @@ __global__ void __launch_bounds__(kFlashWarps * kWarpSize) flash_sdpa_bf16_kerne
             // Compute Q_i . K_j for j = 0..tile_len-1; lane j retains score s_j in `my_score`.
             float my_score = -INFINITY;
             for (int j = 0; j < tile_len; ++j) {
-                const __nv_bfloat16* k_row = k_tile + j * head_dim;
+                const T* k_row = k_tile + j * head_dim;
                 float dot = 0.0f;
                 for (int r = 0; r < elems_per_lane; ++r) {
                     const int d = lane + r * kWarpSize;
                     if (d < head_dim) {
-                        dot = fmaf(q_reg[r], bf16_to_f32(k_row[d]), dot);
+                        dot = fmaf(q_reg[r], load_f32<T>(k_row[d]), dot);
                     }
                 }
                 dot = warp_reduce_sum(dot);
@@ -485,11 +555,11 @@ __global__ void __launch_bounds__(kFlashWarps * kWarpSize) flash_sdpa_bf16_kerne
             }
             for (int j = 0; j < tile_len; ++j) {
                 const float pj = __shfl_sync(0xffffffffu, p_lane, j);
-                const __nv_bfloat16* v_row = v_tile + j * head_dim;
+                const T* v_row = v_tile + j * head_dim;
                 for (int r = 0; r < elems_per_lane; ++r) {
                     const int d = lane + r * kWarpSize;
                     if (d < head_dim) {
-                        acc[r] = fmaf(pj, bf16_to_f32(v_row[d]), acc[r]);
+                        acc[r] = fmaf(pj, load_f32<T>(v_row[d]), acc[r]);
                     }
                 }
             }
@@ -502,13 +572,13 @@ __global__ void __launch_bounds__(kFlashWarps * kWarpSize) flash_sdpa_bf16_kerne
 
     if (q_valid) {
         const float inv_l = (l_i > 0.0f) ? __fdiv_rn(1.0f, l_i) : 0.0f;
-        __nv_bfloat16* o_row =
+        T* o_row =
             out + (static_cast<int64_t>(b) * seq_q + q_idx) * o_seq_stride
                 + static_cast<int64_t>(head) * head_dim;
         for (int r = 0; r < elems_per_lane; ++r) {
             const int d = lane + r * kWarpSize;
             if (d < head_dim) {
-                o_row[d] = f32_to_bf16(acc[r] * inv_l);
+                o_row[d] = store_f32<T>(acc[r] * inv_l);
             }
         }
     }
@@ -930,9 +1000,10 @@ __global__ void euler_step_bf16_kernel(
 //    - gelu_tanh_bf16: Diffusers `gelu-approximate` (tanh approximation)
 // ============================================================================
 
-__global__ void add_bias_bf16_kernel(
-    __nv_bfloat16* __restrict__ y,
-    const __nv_bfloat16* __restrict__ bias,
+template <typename T>
+__global__ void __launch_bounds__(256) add_bias_kernel(
+    T* __restrict__ y,
+    const T* __restrict__ bias,
     int64_t rows,
     int dim) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -941,8 +1012,8 @@ __global__ void add_bias_bf16_kernel(
         return;
     }
     const int col = static_cast<int>(idx % dim);
-    const float v = bf16_to_f32(y[idx]) + bf16_to_f32(bias[col]);
-    y[idx] = f32_to_bf16(v);
+    const float v = load_f32<T>(y[idx]) + load_f32<T>(bias[col]);
+    y[idx] = store_f32<T>(v);
 }
 
 __global__ void add_table_mod_bf16_kernel(
@@ -1013,11 +1084,12 @@ __global__ void rms_adaln_modulate_kernel(
     }
 }
 
-__global__ void affine_modulate_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ shift,
-    const __nv_bfloat16* __restrict__ scale,
-    __nv_bfloat16* __restrict__ out,
+template <typename T>
+__global__ void __launch_bounds__(256) affine_modulate_kernel(
+    const T* __restrict__ x,
+    const T* __restrict__ shift,
+    const T* __restrict__ scale,
+    T* __restrict__ out,
     int64_t rows,
     int dim,
     int64_t rows_per_frame,
@@ -1030,10 +1102,10 @@ __global__ void affine_modulate_kernel(
     const int64_t row = idx / dim;
     const int col = static_cast<int>(idx % dim);
     const int64_t mod_row = rows_per_frame > 0 ? (row / rows_per_frame) : 0;
-    const float xv = bf16_to_f32(x[idx]);
-    const float sc = scale != nullptr ? (1.0f + bf16_to_f32(scale[mod_row * mod_stride + col])) : 1.0f;
-    const float sh = shift != nullptr ? bf16_to_f32(shift[mod_row * mod_stride + col]) : 0.0f;
-    out[idx] = f32_to_bf16(fmaf(xv, sc, sh));
+    const float xv = load_f32<T>(x[idx]);
+    const float sc = scale != nullptr ? (1.0f + load_f32<T>(scale[mod_row * mod_stride + col])) : 1.0f;
+    const float sh = shift != nullptr ? load_f32<T>(shift[mod_row * mod_stride + col]) : 0.0f;
+    out[idx] = store_f32<T>(fmaf(xv, sc, sh));
 }
 
 __global__ void rope_split_per_head_kernel(
@@ -1077,9 +1149,10 @@ __global__ void rope_split_per_head_kernel(
     }
 }
 
-__global__ void attn_head_gate_bf16_kernel(
-    __nv_bfloat16* __restrict__ attn_out,
-    const __nv_bfloat16* __restrict__ gate_logits,
+template <typename T>
+__global__ void __launch_bounds__(256) attn_head_gate_kernel(
+    T* __restrict__ attn_out,
+    const T* __restrict__ gate_logits,
     int64_t tokens,
     int heads,
     int head_dim) {
@@ -1091,9 +1164,9 @@ __global__ void attn_head_gate_bf16_kernel(
     }
     const int64_t tok = idx / inner;
     const int head = static_cast<int>((idx % inner) / head_dim);
-    const float logit = bf16_to_f32(gate_logits[tok * heads + head]);
+    const float logit = load_f32<T>(gate_logits[tok * heads + head]);
     const float gate = __fdiv_rn(2.0f, 1.0f + expf(-logit));
-    attn_out[idx] = f32_to_bf16(bf16_to_f32(attn_out[idx]) * gate);
+    attn_out[idx] = store_f32<T>(load_f32<T>(attn_out[idx]) * gate);
 }
 
 __global__ void gelu_tanh_bf16_kernel(
@@ -1124,12 +1197,13 @@ __global__ void gelu_tanh_bf16_kernel(
 constexpr int kFusedNormThreads = 256;
 constexpr int kFusedNormMaxReg = 24;  // Single DRAM read up to cols = 6144 (covers all 5 models).
 
-__global__ void fused_adaln_rmsnorm_bf16_kernel(
-    __nv_bfloat16* out,
-    const __nv_bfloat16* x,
-    const __nv_bfloat16* __restrict__ weight,
-    const __nv_bfloat16* __restrict__ shift,
-    const __nv_bfloat16* __restrict__ scale,
+template <typename T>
+__global__ void __launch_bounds__(kFusedNormThreads) fused_adaln_rmsnorm_kernel(
+    T* out,
+    const T* x,
+    const T* __restrict__ weight,
+    const T* __restrict__ shift,
+    const T* __restrict__ scale,
     int64_t rows,
     int cols,
     int64_t rows_per_mod,
@@ -1139,12 +1213,12 @@ __global__ void fused_adaln_rmsnorm_bf16_kernel(
     if (row >= rows) {
         return;
     }
-    const __nv_bfloat16* row_in = x + row * static_cast<int64_t>(cols);
-    __nv_bfloat16* row_out = out + row * static_cast<int64_t>(cols);
+    const T* row_in = x + row * static_cast<int64_t>(cols);
+    T* row_out = out + row * static_cast<int64_t>(cols);
     const int64_t mod_row = rows_per_mod > 0 ? (row / rows_per_mod) : 0;
-    const __nv_bfloat16* shift_row =
+    const T* shift_row =
         shift != nullptr ? (shift + mod_row * static_cast<int64_t>(cols)) : nullptr;
-    const __nv_bfloat16* scale_row =
+    const T* scale_row =
         scale != nullptr ? (scale + mod_row * static_cast<int64_t>(cols)) : nullptr;
 
     if (cols <= kFusedNormThreads * kFusedNormMaxReg) {
@@ -1152,7 +1226,7 @@ __global__ void fused_adaln_rmsnorm_bf16_kernel(
         float sum_sq = 0.0f;
         int n_local = 0;
         for (int c = threadIdx.x; c < cols; c += kFusedNormThreads) {
-            const float v = bf16_to_f32(row_in[c]);
+            const float v = load_f32<T>(row_in[c]);
             reg[n_local++] = v;
             sum_sq = fmaf(v, v, sum_sq);
         }
@@ -1160,37 +1234,38 @@ __global__ void fused_adaln_rmsnorm_bf16_kernel(
             rsqrtf(block_reduce_sum(sum_sq, smem) / static_cast<float>(cols) + eps);
         int i = 0;
         for (int c = threadIdx.x; c < cols; c += kFusedNormThreads, ++i) {
-            const float w = weight != nullptr ? bf16_to_f32(weight[c]) : 1.0f;
+            const float w = weight != nullptr ? load_f32<T>(weight[c]) : 1.0f;
             const float norm = reg[i] * inv_rms * w;
-            const float sc = scale_row != nullptr ? (1.0f + bf16_to_f32(scale_row[c])) : 1.0f;
-            const float sh = shift_row != nullptr ? bf16_to_f32(shift_row[c]) : 0.0f;
-            row_out[c] = f32_to_bf16(fmaf(norm, sc, sh));
+            const float sc = scale_row != nullptr ? (1.0f + load_f32<T>(scale_row[c])) : 1.0f;
+            const float sh = shift_row != nullptr ? load_f32<T>(shift_row[c]) : 0.0f;
+            row_out[c] = store_f32<T>(fmaf(norm, sc, sh));
         }
     } else {
         float sum_sq = 0.0f;
         for (int c = threadIdx.x; c < cols; c += blockDim.x) {
-            const float v = bf16_to_f32(row_in[c]);
+            const float v = load_f32<T>(row_in[c]);
             sum_sq = fmaf(v, v, sum_sq);
         }
         const float inv_rms =
             rsqrtf(block_reduce_sum(sum_sq, smem) / static_cast<float>(cols) + eps);
         for (int c = threadIdx.x; c < cols; c += blockDim.x) {
-            const float w = weight != nullptr ? bf16_to_f32(weight[c]) : 1.0f;
-            const float norm = bf16_to_f32(row_in[c]) * inv_rms * w;
-            const float sc = scale_row != nullptr ? (1.0f + bf16_to_f32(scale_row[c])) : 1.0f;
-            const float sh = shift_row != nullptr ? bf16_to_f32(shift_row[c]) : 0.0f;
-            row_out[c] = f32_to_bf16(fmaf(norm, sc, sh));
+            const float w = weight != nullptr ? load_f32<T>(weight[c]) : 1.0f;
+            const float norm = load_f32<T>(row_in[c]) * inv_rms * w;
+            const float sc = scale_row != nullptr ? (1.0f + load_f32<T>(scale_row[c])) : 1.0f;
+            const float sh = shift_row != nullptr ? load_f32<T>(shift_row[c]) : 0.0f;
+            row_out[c] = store_f32<T>(fmaf(norm, sc, sh));
         }
     }
 }
 
-__global__ void fused_adaln_layernorm_bf16_kernel(
-    __nv_bfloat16* out,
-    const __nv_bfloat16* x,
-    const __nv_bfloat16* __restrict__ weight,
-    const __nv_bfloat16* __restrict__ bias,
-    const __nv_bfloat16* __restrict__ shift,
-    const __nv_bfloat16* __restrict__ scale,
+template <typename T>
+__global__ void __launch_bounds__(kFusedNormThreads) fused_adaln_layernorm_kernel(
+    T* out,
+    const T* x,
+    const T* __restrict__ weight,
+    const T* __restrict__ bias,
+    const T* __restrict__ shift,
+    const T* __restrict__ scale,
     int64_t rows,
     int cols,
     int64_t rows_per_mod,
@@ -1200,12 +1275,12 @@ __global__ void fused_adaln_layernorm_bf16_kernel(
     if (row >= rows) {
         return;
     }
-    const __nv_bfloat16* row_in = x + row * static_cast<int64_t>(cols);
-    __nv_bfloat16* row_out = out + row * static_cast<int64_t>(cols);
+    const T* row_in = x + row * static_cast<int64_t>(cols);
+    T* row_out = out + row * static_cast<int64_t>(cols);
     const int64_t mod_row = rows_per_mod > 0 ? (row / rows_per_mod) : 0;
-    const __nv_bfloat16* shift_row =
+    const T* shift_row =
         shift != nullptr ? (shift + mod_row * static_cast<int64_t>(cols)) : nullptr;
-    const __nv_bfloat16* scale_row =
+    const T* scale_row =
         scale != nullptr ? (scale + mod_row * static_cast<int64_t>(cols)) : nullptr;
 
     if (cols <= kFusedNormThreads * kFusedNormMaxReg) {
@@ -1213,7 +1288,7 @@ __global__ void fused_adaln_layernorm_bf16_kernel(
         float sum = 0.0f;
         int n_local = 0;
         for (int c = threadIdx.x; c < cols; c += kFusedNormThreads) {
-            const float v = bf16_to_f32(row_in[c]);
+            const float v = load_f32<T>(row_in[c]);
             reg[n_local++] = v;
             sum += v;
         }
@@ -1231,48 +1306,49 @@ __global__ void fused_adaln_layernorm_bf16_kernel(
         for (int c = threadIdx.x; c < cols; c += kFusedNormThreads, ++i) {
             float norm = (reg[i] - mean) * inv_std;
             if (weight != nullptr || bias != nullptr) {
-                const float w = weight != nullptr ? bf16_to_f32(weight[c]) : 1.0f;
-                const float b = bias != nullptr ? bf16_to_f32(bias[c]) : 0.0f;
+                const float w = weight != nullptr ? load_f32<T>(weight[c]) : 1.0f;
+                const float b = bias != nullptr ? load_f32<T>(bias[c]) : 0.0f;
                 norm = fmaf(norm, w, b);
             }
-            const float sc = scale_row != nullptr ? (1.0f + bf16_to_f32(scale_row[c])) : 1.0f;
-            const float sh = shift_row != nullptr ? bf16_to_f32(shift_row[c]) : 0.0f;
-            row_out[c] = f32_to_bf16(fmaf(norm, sc, sh));
+            const float sc = scale_row != nullptr ? (1.0f + load_f32<T>(scale_row[c])) : 1.0f;
+            const float sh = shift_row != nullptr ? load_f32<T>(shift_row[c]) : 0.0f;
+            row_out[c] = store_f32<T>(fmaf(norm, sc, sh));
         }
     } else {
         float sum = 0.0f;
         for (int c = threadIdx.x; c < cols; c += blockDim.x) {
-            sum += bf16_to_f32(row_in[c]);
+            sum += load_f32<T>(row_in[c]);
         }
         const float mean = block_reduce_sum(sum, smem) / static_cast<float>(cols);
 
         float var_sum = 0.0f;
         for (int c = threadIdx.x; c < cols; c += blockDim.x) {
-            const float d = bf16_to_f32(row_in[c]) - mean;
+            const float d = load_f32<T>(row_in[c]) - mean;
             var_sum = fmaf(d, d, var_sum);
         }
         const float inv_std =
             rsqrtf(block_reduce_sum(var_sum, smem) / static_cast<float>(cols) + eps);
 
         for (int c = threadIdx.x; c < cols; c += blockDim.x) {
-            float norm = (bf16_to_f32(row_in[c]) - mean) * inv_std;
+            float norm = (load_f32<T>(row_in[c]) - mean) * inv_std;
             if (weight != nullptr || bias != nullptr) {
-                const float w = weight != nullptr ? bf16_to_f32(weight[c]) : 1.0f;
-                const float b = bias != nullptr ? bf16_to_f32(bias[c]) : 0.0f;
+                const float w = weight != nullptr ? load_f32<T>(weight[c]) : 1.0f;
+                const float b = bias != nullptr ? load_f32<T>(bias[c]) : 0.0f;
                 norm = fmaf(norm, w, b);
             }
-            const float sc = scale_row != nullptr ? (1.0f + bf16_to_f32(scale_row[c])) : 1.0f;
-            const float sh = shift_row != nullptr ? bf16_to_f32(shift_row[c]) : 0.0f;
-            row_out[c] = f32_to_bf16(fmaf(norm, sc, sh));
+            const float sc = scale_row != nullptr ? (1.0f + load_f32<T>(scale_row[c])) : 1.0f;
+            const float sh = shift_row != nullptr ? load_f32<T>(shift_row[c]) : 0.0f;
+            row_out[c] = store_f32<T>(fmaf(norm, sc, sh));
         }
     }
 }
 
-__global__ void fused_gate_residual_bf16_kernel(
-    __nv_bfloat16* out,
-    const __nv_bfloat16* residual,
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ gate,
+template <typename T>
+__global__ void __launch_bounds__(256) fused_gate_residual_kernel(
+    T* out,
+    const T* residual,
+    const T* __restrict__ x,
+    const T* __restrict__ gate,
     int64_t rows,
     int cols,
     int64_t rows_per_gate) {
@@ -1283,21 +1359,22 @@ __global__ void fused_gate_residual_bf16_kernel(
     }
     const int64_t row = idx / cols;
     const int col = static_cast<int>(idx % cols);
-    const float rv = bf16_to_f32(residual[idx]);
-    const float xv = bf16_to_f32(x[idx]);
+    const float rv = load_f32<T>(residual[idx]);
+    const float xv = load_f32<T>(x[idx]);
     float gv = 1.0f;
     if (gate != nullptr) {
         const int64_t g_row = rows_per_gate > 0 ? (row / rows_per_gate) : 0;
-        gv = bf16_to_f32(gate[g_row * static_cast<int64_t>(cols) + col]);
+        gv = load_f32<T>(gate[g_row * static_cast<int64_t>(cols) + col]);
     }
-    out[idx] = f32_to_bf16(fmaf(gv, xv, rv));
+    out[idx] = store_f32<T>(fmaf(gv, xv, rv));
 }
 
-__global__ void fused_gate_residual_bf16x2_kernel(
-    __nv_bfloat162* out,
-    const __nv_bfloat162* residual,
-    const __nv_bfloat162* __restrict__ x,
-    const __nv_bfloat162* __restrict__ gate,
+template <typename T2>
+__global__ void __launch_bounds__(256) fused_gate_residual_vec2_kernel(
+    T2* out,
+    const T2* residual,
+    const T2* __restrict__ x,
+    const T2* __restrict__ gate,
     int64_t rows,
     int cols2,
     int64_t rows_per_gate) {
@@ -1308,28 +1385,29 @@ __global__ void fused_gate_residual_bf16x2_kernel(
     }
     const int64_t row = idx / cols2;
     const int col2 = static_cast<int>(idx % cols2);
-    const __nv_bfloat162 r2 = residual[idx];
-    const __nv_bfloat162 x2 = x[idx];
-    const float r0 = __low2float(r2);
-    const float r1 = __high2float(r2);
-    const float x0 = __low2float(x2);
-    const float x1 = __high2float(x2);
+    const T2 r2 = residual[idx];
+    const T2 x2 = x[idx];
+    const float r0 = low_to_f32<T2>(r2);
+    const float r1 = high_to_f32<T2>(r2);
+    const float x0 = low_to_f32<T2>(x2);
+    const float x1 = high_to_f32<T2>(x2);
     float g0 = 1.0f;
     float g1 = 1.0f;
     if (gate != nullptr) {
         const int64_t g_row = rows_per_gate > 0 ? (row / rows_per_gate) : 0;
-        const __nv_bfloat162 g2 = gate[g_row * static_cast<int64_t>(cols2) + col2];
-        g0 = __low2float(g2);
-        g1 = __high2float(g2);
+        const T2 g2 = gate[g_row * static_cast<int64_t>(cols2) + col2];
+        g0 = low_to_f32<T2>(g2);
+        g1 = high_to_f32<T2>(g2);
     }
-    out[idx] = __floats2bfloat162_rn(fmaf(g0, x0, r0), fmaf(g1, x1, r1));
+    out[idx] = pack_f32_pair<T2>(fmaf(g0, x0, r0), fmaf(g1, x1, r1));
 }
 
-__global__ void fused_tanh_gate_residual_bf16_kernel(
-    __nv_bfloat16* out,
-    const __nv_bfloat16* residual,
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ gate,
+template <typename T>
+__global__ void __launch_bounds__(256) fused_tanh_gate_residual_kernel(
+    T* out,
+    const T* residual,
+    const T* __restrict__ x,
+    const T* __restrict__ gate,
     int64_t rows,
     int cols,
     int64_t rows_per_gate) {
@@ -1340,22 +1418,23 @@ __global__ void fused_tanh_gate_residual_bf16_kernel(
          idx += stride) {
         const int64_t row = idx / cols;
         const int col = static_cast<int>(idx % cols);
-        const float rv = bf16_to_f32(residual[idx]);
-        const float xv = bf16_to_f32(x[idx]);
+        const float rv = load_f32<T>(residual[idx]);
+        const float xv = load_f32<T>(x[idx]);
         float gv = 1.0f;
         if (gate != nullptr) {
             const int64_t g_row = rows_per_gate > 0 ? (row / rows_per_gate) : 0;
-            gv = tanhf(bf16_to_f32(gate[g_row * static_cast<int64_t>(cols) + col]));
+            gv = tanhf(load_f32<T>(gate[g_row * static_cast<int64_t>(cols) + col]));
         }
-        out[idx] = f32_to_bf16(fmaf(gv, xv, rv));
+        out[idx] = store_f32<T>(fmaf(gv, xv, rv));
     }
 }
 
-__global__ void fused_tanh_gate_residual_bf16x2_kernel(
-    __nv_bfloat162* out,
-    const __nv_bfloat162* residual,
-    const __nv_bfloat162* __restrict__ x,
-    const __nv_bfloat162* __restrict__ gate,
+template <typename T2>
+__global__ void __launch_bounds__(256) fused_tanh_gate_residual_vec2_kernel(
+    T2* out,
+    const T2* residual,
+    const T2* __restrict__ x,
+    const T2* __restrict__ gate,
     int64_t rows,
     int cols2,
     int64_t rows_per_gate) {
@@ -1366,21 +1445,21 @@ __global__ void fused_tanh_gate_residual_bf16x2_kernel(
          idx += stride) {
         const int64_t row = idx / cols2;
         const int col2 = static_cast<int>(idx % cols2);
-        const __nv_bfloat162 r2 = residual[idx];
-        const __nv_bfloat162 x2 = x[idx];
-        const float r0 = __low2float(r2);
-        const float r1 = __high2float(r2);
-        const float x0 = __low2float(x2);
-        const float x1 = __high2float(x2);
+        const T2 r2 = residual[idx];
+        const T2 x2 = x[idx];
+        const float r0 = low_to_f32<T2>(r2);
+        const float r1 = high_to_f32<T2>(r2);
+        const float x0 = low_to_f32<T2>(x2);
+        const float x1 = high_to_f32<T2>(x2);
         float g0 = 1.0f;
         float g1 = 1.0f;
         if (gate != nullptr) {
             const int64_t g_row = rows_per_gate > 0 ? (row / rows_per_gate) : 0;
-            const __nv_bfloat162 g2 = gate[g_row * static_cast<int64_t>(cols2) + col2];
-            g0 = tanhf(__low2float(g2));
-            g1 = tanhf(__high2float(g2));
+            const T2 g2 = gate[g_row * static_cast<int64_t>(cols2) + col2];
+            g0 = tanhf(low_to_f32<T2>(g2));
+            g1 = tanhf(high_to_f32<T2>(g2));
         }
-        out[idx] = __floats2bfloat162_rn(fmaf(g0, x0, r0), fmaf(g1, x1, r1));
+        out[idx] = pack_f32_pair<T2>(fmaf(g0, x0, r0), fmaf(g1, x1, r1));
     }
 }
 
@@ -1604,8 +1683,9 @@ inline unsigned int grid_1d_ew(int64_t total, int threads) {
     return static_cast<unsigned int>(blocks < kMaxBlocks1dEw ? blocks : kMaxBlocks1dEw);
 }
 
-__global__ void clamp_bf16_inplace_kernel(
-    __nv_bfloat16* __restrict__ x,
+template <typename T>
+__global__ void __launch_bounds__(256) clamp_inplace_kernel(
+    T* __restrict__ x,
     float min_val,
     float max_val,
     int64_t count) {
@@ -1613,16 +1693,16 @@ __global__ void clamp_bf16_inplace_kernel(
     for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          idx < count;
          idx += stride) {
-        const float v = bf16_to_f32(x[idx]);
-        x[idx] = f32_to_bf16(fminf(fmaxf(v, min_val), max_val));
+        const float v = load_f32<T>(x[idx]);
+        x[idx] = store_f32<T>(fminf(fmaxf(v, min_val), max_val));
     }
 }
 
-template <int kWarpsPerBlock>
-__global__ void zero_center_rms_norm_bf16_warp_kernel(
-    const __nv_bfloat16* x,
-    const __nv_bfloat16* __restrict__ weight,
-    __nv_bfloat16* out,
+template <typename T, int kWarpsPerBlock>
+__global__ void __launch_bounds__(kWarpsPerBlock * kWarpSize) zero_center_rms_norm_warp_kernel(
+    const T* x,
+    const T* __restrict__ weight,
+    T* out,
     int64_t rows,
     int dim,
     float eps) {
@@ -1632,29 +1712,30 @@ __global__ void zero_center_rms_norm_bf16_warp_kernel(
     for (int64_t row = static_cast<int64_t>(blockIdx.x) * kWarpsPerBlock + warp;
          row < rows;
          row += row_stride) {
-        const __nv_bfloat16* row_in = x + row * static_cast<int64_t>(dim);
-        __nv_bfloat16* row_out = out + row * static_cast<int64_t>(dim);
+        const T* row_in = x + row * static_cast<int64_t>(dim);
+        T* row_out = out + row * static_cast<int64_t>(dim);
 
         float sum_sq = 0.0f;
         for (int c = lane; c < dim; c += kWarpSize) {
-            const float v = bf16_to_f32(row_in[c]);
+            const float v = load_f32<T>(row_in[c]);
             sum_sq = fmaf(v, v, sum_sq);
         }
         sum_sq = warp_reduce_sum(sum_sq);
         const float inv_rms = rsqrtf(sum_sq / static_cast<float>(dim) + eps);
 
         for (int c = lane; c < dim; c += kWarpSize) {
-            const float v = bf16_to_f32(row_in[c]);
-            const float w = weight != nullptr ? (1.0f + bf16_to_f32(weight[c])) : 1.0f;
-            row_out[c] = f32_to_bf16(v * inv_rms * w);
+            const float v = load_f32<T>(row_in[c]);
+            const float w = weight != nullptr ? (1.0f + load_f32<T>(weight[c])) : 1.0f;
+            row_out[c] = store_f32<T>(v * inv_rms * w);
         }
     }
 }
 
-__global__ void zero_center_rms_norm_bf16_block_kernel(
-    const __nv_bfloat16* x,
-    const __nv_bfloat16* __restrict__ weight,
-    __nv_bfloat16* out,
+template <typename T>
+__global__ void __launch_bounds__(256) zero_center_rms_norm_block_kernel(
+    const T* x,
+    const T* __restrict__ weight,
+    T* out,
     int64_t rows,
     int dim,
     float eps) {
@@ -1662,21 +1743,21 @@ __global__ void zero_center_rms_norm_bf16_block_kernel(
     for (int64_t row = static_cast<int64_t>(blockIdx.x);
          row < rows;
          row += static_cast<int64_t>(gridDim.x)) {
-        const __nv_bfloat16* row_in = x + row * static_cast<int64_t>(dim);
-        __nv_bfloat16* row_out = out + row * static_cast<int64_t>(dim);
+        const T* row_in = x + row * static_cast<int64_t>(dim);
+        T* row_out = out + row * static_cast<int64_t>(dim);
 
         float sum_sq = 0.0f;
         for (int c = threadIdx.x; c < dim; c += blockDim.x) {
-            const float v = bf16_to_f32(row_in[c]);
+            const float v = load_f32<T>(row_in[c]);
             sum_sq = fmaf(v, v, sum_sq);
         }
         sum_sq = block_reduce_sum(sum_sq, smem);
         const float inv_rms = rsqrtf(sum_sq / static_cast<float>(dim) + eps);
 
         for (int c = threadIdx.x; c < dim; c += blockDim.x) {
-            const float v = bf16_to_f32(row_in[c]);
-            const float w = weight != nullptr ? (1.0f + bf16_to_f32(weight[c])) : 1.0f;
-            row_out[c] = f32_to_bf16(v * inv_rms * w);
+            const float v = load_f32<T>(row_in[c]);
+            const float w = weight != nullptr ? (1.0f + load_f32<T>(weight[c])) : 1.0f;
+            row_out[c] = store_f32<T>(v * inv_rms * w);
         }
     }
 }
@@ -1739,32 +1820,33 @@ __global__ void sigmoid_mul_bf16_kernel(
     }
 }
 
-// In-place exact FP32 row-wise softmax over contiguous BF16 `[rows, cols]`.
-__global__ void row_softmax_bf16_kernel(
-    __nv_bfloat16* __restrict__ data,
+// In-place exact FP32 row-wise softmax over contiguous 16-bit `[rows, cols]`.
+template <typename T>
+__global__ void __launch_bounds__(256) row_softmax_kernel(
+    T* __restrict__ data,
     int64_t rows,
     int cols) {
     __shared__ float smem[32];
     for (int64_t row = static_cast<int64_t>(blockIdx.x); row < rows; row += gridDim.x) {
-        __nv_bfloat16* row_ptr = data + row * static_cast<int64_t>(cols);
+        T* row_ptr = data + row * static_cast<int64_t>(cols);
         float local_max = -INFINITY;
         for (int c = threadIdx.x; c < cols; c += blockDim.x) {
-            local_max = fmaxf(local_max, bf16_to_f32(row_ptr[c]));
+            local_max = fmaxf(local_max, load_f32<T>(row_ptr[c]));
         }
         const float row_max = block_reduce_max(local_max, smem);
 
         float local_sum = 0.0f;
         if (isfinite(row_max)) {
             for (int c = threadIdx.x; c < cols; c += blockDim.x) {
-                local_sum += expf(bf16_to_f32(row_ptr[c]) - row_max);
+                local_sum += expf(load_f32<T>(row_ptr[c]) - row_max);
             }
         }
         const float row_sum = block_reduce_sum(local_sum, smem);
         const float inv_sum = (isfinite(row_max) && row_sum > 0.0f) ? (1.0f / row_sum) : 0.0f;
 
         for (int c = threadIdx.x; c < cols; c += blockDim.x) {
-            const float p = isfinite(row_max) ? (expf(bf16_to_f32(row_ptr[c]) - row_max) * inv_sum) : 0.0f;
-            row_ptr[c] = f32_to_bf16(p);
+            const float p = isfinite(row_max) ? (expf(load_f32<T>(row_ptr[c]) - row_max) * inv_sum) : 0.0f;
+            row_ptr[c] = store_f32<T>(p);
         }
     }
 }
@@ -1883,12 +1965,40 @@ STRASSEN_EXPORT int strassen_rms_norm_bf16(
     if (dim <= 256) {
         constexpr int kWarps = 4;
         const int blocks = static_cast<int>((rows + kWarps - 1) / kWarps);
-        strassen::rms_norm_warp_kernel<kWarps><<<blocks, kWarps * 32, 0, stream>>>(
+        strassen::rms_norm_warp_kernel<__nv_bfloat16, kWarps><<<blocks, kWarps * 32, 0, stream>>>(
             x_bf, w_bf, o_bf, rows, dim, 1, dim, eps);
     } else {
         constexpr int kThreads = 256;
-        strassen::rms_norm_block_kernel<<<static_cast<unsigned int>(rows), kThreads, 0, stream>>>(
+        strassen::rms_norm_block_kernel<__nv_bfloat16><<<static_cast<unsigned int>(rows), kThreads, 0, stream>>>(
             x_bf, w_bf, o_bf, rows, dim, eps);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_rms_norm_f16(
+    const void* x,
+    const void* weight,
+    void* out,
+    int64_t rows,
+    int dim,
+    float eps,
+    cudaStream_t stream) {
+    if (rows <= 0 || dim <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    const auto* x_h = static_cast<const __half*>(x);
+    const auto* w_h = static_cast<const __half*>(weight);
+    auto* o_h = static_cast<__half*>(out);
+
+    if (dim <= 256) {
+        constexpr int kWarps = 4;
+        const int blocks = static_cast<int>((rows + kWarps - 1) / kWarps);
+        strassen::rms_norm_warp_kernel<__half, kWarps><<<blocks, kWarps * 32, 0, stream>>>(
+            x_h, w_h, o_h, rows, dim, 1, dim, eps);
+    } else {
+        constexpr int kThreads = 256;
+        strassen::rms_norm_block_kernel<__half><<<static_cast<unsigned int>(rows), kThreads, 0, stream>>>(
+            x_h, w_h, o_h, rows, dim, eps);
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -1911,7 +2021,7 @@ STRASSEN_EXPORT int strassen_qk_rms_norm_bf16(
     const int64_t rows = tokens * heads;
     constexpr int kWarps = 4;
     const int blocks = static_cast<int>((rows + kWarps - 1) / kWarps);
-    strassen::rms_norm_warp_kernel<kWarps><<<blocks, kWarps * 32, 0, stream>>>(
+    strassen::rms_norm_warp_kernel<__nv_bfloat16, kWarps><<<blocks, kWarps * 32, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x),
         static_cast<const __nv_bfloat16*>(weight),
         static_cast<__nv_bfloat16*>(out),
@@ -1963,10 +2073,34 @@ STRASSEN_EXPORT int strassen_gated_residual_bf16(
     const int64_t total = rows * dim;
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    strassen::gated_residual_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen::gated_residual_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
         static_cast<__nv_bfloat16*>(x),
         static_cast<const __nv_bfloat16*>(sub),
         static_cast<const __nv_bfloat16*>(gate),
+        rows,
+        dim,
+        rows_per_batch);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_gated_residual_f16(
+    void* x,
+    const void* sub,
+    const void* gate,
+    int64_t rows,
+    int dim,
+    int64_t rows_per_batch,
+    cudaStream_t stream) {
+    if (rows <= 0 || dim <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    const int64_t total = rows * dim;
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
+    strassen::gated_residual_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<__half*>(x),
+        static_cast<const __half*>(sub),
+        static_cast<const __half*>(gate),
         rows,
         dim,
         rows_per_batch);
@@ -1983,9 +2117,26 @@ STRASSEN_EXPORT int strassen_silu_bf16(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
-    strassen::silu_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen::silu_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x),
         static_cast<__nv_bfloat16*>(out),
+        count);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_silu_f16(
+    const void* x,
+    void* out,
+    int64_t count,
+    cudaStream_t stream) {
+    if (count <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
+    strassen::silu_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<const __half*>(x),
+        static_cast<__half*>(out),
         count);
     return static_cast<int>(cudaGetLastError());
 }
@@ -2094,11 +2245,64 @@ STRASSEN_EXPORT int strassen_flash_sdpa_bf16_scalar(
         2 * static_cast<size_t>(strassen::kFlashBc) * static_cast<size_t>(head_dim)
         * sizeof(__nv_bfloat16);
 
-    strassen::flash_sdpa_bf16_kernel<<<grid, block, smem_bytes, stream>>>(
+    strassen::flash_sdpa_scalar_kernel<__nv_bfloat16><<<grid, block, smem_bytes, stream>>>(
         static_cast<const __nv_bfloat16*>(q),
         static_cast<const __nv_bfloat16*>(k),
         static_cast<const __nv_bfloat16*>(v),
         static_cast<__nv_bfloat16*>(out),
+        heads,
+        seq_q,
+        seq_k,
+        head_dim,
+        eff_q,
+        eff_k,
+        eff_v,
+        eff_o,
+        eff_scale);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_flash_sdpa_f16_scalar(
+    const void* q,
+    const void* k,
+    const void* v,
+    void* out,
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    int64_t q_seq_stride,
+    int64_t k_seq_stride,
+    int64_t v_seq_stride,
+    int64_t o_seq_stride,
+    float scale,
+    cudaStream_t stream) {
+    if (batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0
+        || head_dim > strassen::kFlashMaxHeadDim) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t default_stride = static_cast<int64_t>(heads) * head_dim;
+    const int64_t eff_q = q_seq_stride > 0 ? q_seq_stride : default_stride;
+    const int64_t eff_k = k_seq_stride > 0 ? k_seq_stride : default_stride;
+    const int64_t eff_v = v_seq_stride > 0 ? v_seq_stride : default_stride;
+    const int64_t eff_o = o_seq_stride > 0 ? o_seq_stride : default_stride;
+    const float eff_scale = scale > 0.0f ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+
+    const dim3 grid(
+        static_cast<unsigned int>((seq_q + strassen::kFlashWarps - 1) / strassen::kFlashWarps),
+        static_cast<unsigned int>(heads),
+        static_cast<unsigned int>(batch));
+    const dim3 block(strassen::kFlashWarps * strassen::kWarpSize, 1, 1);
+    const size_t smem_bytes =
+        2 * static_cast<size_t>(strassen::kFlashBc) * static_cast<size_t>(head_dim)
+        * sizeof(__half);
+
+    strassen::flash_sdpa_scalar_kernel<__half><<<grid, block, smem_bytes, stream>>>(
+        static_cast<const __half*>(q),
+        static_cast<const __half*>(k),
+        static_cast<const __half*>(v),
+        static_cast<__half*>(out),
         heads,
         seq_q,
         seq_k,
@@ -2221,9 +2425,29 @@ STRASSEN_EXPORT int strassen_add_bias_bf16(
     const int64_t total = rows * static_cast<int64_t>(dim);
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    strassen::add_bias_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen::add_bias_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
         static_cast<__nv_bfloat16*>(y),
         static_cast<const __nv_bfloat16*>(bias),
+        rows,
+        dim);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_add_bias_f16(
+    void* y,
+    const void* bias,
+    int64_t rows,
+    int dim,
+    cudaStream_t stream) {
+    if (rows <= 0 || dim <= 0 || bias == nullptr) {
+        return static_cast<int>(cudaSuccess);
+    }
+    const int64_t total = rows * static_cast<int64_t>(dim);
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
+    strassen::add_bias_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<__half*>(y),
+        static_cast<const __half*>(bias),
         rows,
         dim);
     return static_cast<int>(cudaGetLastError());
@@ -2297,11 +2521,38 @@ STRASSEN_EXPORT int strassen_affine_modulate_bf16(
     const int64_t total = rows * dim;
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    strassen::affine_modulate_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen::affine_modulate_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x),
         static_cast<const __nv_bfloat16*>(shift),
         static_cast<const __nv_bfloat16*>(scale),
         static_cast<__nv_bfloat16*>(out),
+        rows,
+        dim,
+        rows_per_frame,
+        static_cast<int64_t>(dim));
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_affine_modulate_f16(
+    const void* x,
+    const void* shift,
+    const void* scale,
+    void* out,
+    int64_t rows,
+    int dim,
+    int64_t rows_per_frame,
+    cudaStream_t stream) {
+    if (rows <= 0 || dim <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    const int64_t total = rows * dim;
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
+    strassen::affine_modulate_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<const __half*>(x),
+        static_cast<const __half*>(shift),
+        static_cast<const __half*>(scale),
+        static_cast<__half*>(out),
         rows,
         dim,
         rows_per_frame,
@@ -2357,9 +2608,31 @@ STRASSEN_EXPORT int strassen_attn_head_gate_bf16(
     const int64_t total = tokens * static_cast<int64_t>(heads) * head_dim;
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    strassen::attn_head_gate_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen::attn_head_gate_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
         static_cast<__nv_bfloat16*>(attn_out),
         static_cast<const __nv_bfloat16*>(gate_logits),
+        tokens,
+        heads,
+        head_dim);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_attn_head_gate_f16(
+    void* attn_out,
+    const void* gate_logits,
+    int64_t tokens,
+    int heads,
+    int head_dim,
+    cudaStream_t stream) {
+    if (tokens <= 0 || heads <= 0 || head_dim <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    const int64_t total = tokens * static_cast<int64_t>(heads) * head_dim;
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
+    strassen::attn_head_gate_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<__half*>(attn_out),
+        static_cast<const __half*>(gate_logits),
         tokens,
         heads,
         head_dim);
@@ -2397,7 +2670,7 @@ STRASSEN_EXPORT int strassen_fused_adaln_rmsnorm_bf16(
     if (rows <= 0 || cols <= 0) {
         return static_cast<int>(cudaSuccess);
     }
-    strassen::fused_adaln_rmsnorm_bf16_kernel<<<
+    strassen::fused_adaln_rmsnorm_kernel<__nv_bfloat16><<<
         static_cast<unsigned int>(rows),
         strassen::kFusedNormThreads,
         0,
@@ -2407,6 +2680,37 @@ STRASSEN_EXPORT int strassen_fused_adaln_rmsnorm_bf16(
         static_cast<const __nv_bfloat16*>(weight_opt),
         static_cast<const __nv_bfloat16*>(shift),
         static_cast<const __nv_bfloat16*>(scale),
+        rows,
+        cols,
+        rows_per_mod,
+        eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_fused_adaln_rmsnorm_f16(
+    void* out,
+    const void* x,
+    const void* weight_opt,
+    const void* shift,
+    const void* scale,
+    int64_t rows,
+    int cols,
+    int64_t rows_per_mod,
+    float eps,
+    cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    strassen::fused_adaln_rmsnorm_kernel<__half><<<
+        static_cast<unsigned int>(rows),
+        strassen::kFusedNormThreads,
+        0,
+        stream>>>(
+        static_cast<__half*>(out),
+        static_cast<const __half*>(x),
+        static_cast<const __half*>(weight_opt),
+        static_cast<const __half*>(shift),
+        static_cast<const __half*>(scale),
         rows,
         cols,
         rows_per_mod,
@@ -2429,7 +2733,7 @@ STRASSEN_EXPORT int strassen_fused_adaln_layernorm_bf16(
     if (rows <= 0 || cols <= 0) {
         return static_cast<int>(cudaSuccess);
     }
-    strassen::fused_adaln_layernorm_bf16_kernel<<<
+    strassen::fused_adaln_layernorm_kernel<__nv_bfloat16><<<
         static_cast<unsigned int>(rows),
         strassen::kFusedNormThreads,
         0,
@@ -2440,6 +2744,39 @@ STRASSEN_EXPORT int strassen_fused_adaln_layernorm_bf16(
         static_cast<const __nv_bfloat16*>(bias_opt),
         static_cast<const __nv_bfloat16*>(shift),
         static_cast<const __nv_bfloat16*>(scale),
+        rows,
+        cols,
+        rows_per_mod,
+        eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_fused_adaln_layernorm_f16(
+    void* out,
+    const void* x,
+    const void* weight_opt,
+    const void* bias_opt,
+    const void* shift,
+    const void* scale,
+    int64_t rows,
+    int cols,
+    int64_t rows_per_mod,
+    float eps,
+    cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    strassen::fused_adaln_layernorm_kernel<__half><<<
+        static_cast<unsigned int>(rows),
+        strassen::kFusedNormThreads,
+        0,
+        stream>>>(
+        static_cast<__half*>(out),
+        static_cast<const __half*>(x),
+        static_cast<const __half*>(weight_opt),
+        static_cast<const __half*>(bias_opt),
+        static_cast<const __half*>(shift),
+        static_cast<const __half*>(scale),
         rows,
         cols,
         rows_per_mod,
@@ -2469,7 +2806,7 @@ STRASSEN_EXPORT int strassen_fused_gate_residual_bf16(
         const int cols2 = cols >> 1;
         const int64_t total2 = rows * static_cast<int64_t>(cols2);
         const unsigned int blocks = static_cast<unsigned int>((total2 + kThreads - 1) / kThreads);
-        strassen::fused_gate_residual_bf16x2_kernel<<<blocks, kThreads, 0, stream>>>(
+        strassen::fused_gate_residual_vec2_kernel<__nv_bfloat162><<<blocks, kThreads, 0, stream>>>(
             static_cast<__nv_bfloat162*>(out),
             static_cast<const __nv_bfloat162*>(residual),
             static_cast<const __nv_bfloat162*>(x),
@@ -2480,11 +2817,56 @@ STRASSEN_EXPORT int strassen_fused_gate_residual_bf16(
     } else {
         const int64_t total = rows * static_cast<int64_t>(cols);
         const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-        strassen::fused_gate_residual_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+        strassen::fused_gate_residual_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
             static_cast<__nv_bfloat16*>(out),
             static_cast<const __nv_bfloat16*>(residual),
             static_cast<const __nv_bfloat16*>(x),
             static_cast<const __nv_bfloat16*>(gate),
+            rows,
+            cols,
+            rows_per_gate);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_fused_gate_residual_f16(
+    void* out,
+    const void* residual,
+    const void* x,
+    const void* gate,
+    int64_t rows,
+    int cols,
+    int64_t rows_per_gate,
+    cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    constexpr int kThreads = 256;
+    const uintptr_t align_mask =
+        reinterpret_cast<uintptr_t>(out)
+        | reinterpret_cast<uintptr_t>(residual)
+        | reinterpret_cast<uintptr_t>(x)
+        | reinterpret_cast<uintptr_t>(gate);
+    if ((cols & 1) == 0 && (align_mask & 3u) == 0u) {
+        const int cols2 = cols >> 1;
+        const int64_t total2 = rows * static_cast<int64_t>(cols2);
+        const unsigned int blocks = static_cast<unsigned int>((total2 + kThreads - 1) / kThreads);
+        strassen::fused_gate_residual_vec2_kernel<__half2><<<blocks, kThreads, 0, stream>>>(
+            static_cast<__half2*>(out),
+            static_cast<const __half2*>(residual),
+            static_cast<const __half2*>(x),
+            static_cast<const __half2*>(gate),
+            rows,
+            cols2,
+            rows_per_gate);
+    } else {
+        const int64_t total = rows * static_cast<int64_t>(cols);
+        const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
+        strassen::fused_gate_residual_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+            static_cast<__half*>(out),
+            static_cast<const __half*>(residual),
+            static_cast<const __half*>(x),
+            static_cast<const __half*>(gate),
             rows,
             cols,
             rows_per_gate);
@@ -2523,7 +2905,7 @@ STRASSEN_EXPORT int strassen_fused_tanh_gate_residual_bf16(
         const int64_t raw_blocks = (total2 + kThreads - 1) / kThreads;
         const unsigned int blocks =
             static_cast<unsigned int>(raw_blocks < kMaxBlocks ? raw_blocks : kMaxBlocks);
-        strassen::fused_tanh_gate_residual_bf16x2_kernel<<<blocks, kThreads, 0, stream>>>(
+        strassen::fused_tanh_gate_residual_vec2_kernel<__nv_bfloat162><<<blocks, kThreads, 0, stream>>>(
             static_cast<__nv_bfloat162*>(out),
             static_cast<const __nv_bfloat162*>(residual),
             static_cast<const __nv_bfloat162*>(x),
@@ -2536,11 +2918,67 @@ STRASSEN_EXPORT int strassen_fused_tanh_gate_residual_bf16(
         const int64_t raw_blocks = (total + kThreads - 1) / kThreads;
         const unsigned int blocks =
             static_cast<unsigned int>(raw_blocks < kMaxBlocks ? raw_blocks : kMaxBlocks);
-        strassen::fused_tanh_gate_residual_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+        strassen::fused_tanh_gate_residual_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
             static_cast<__nv_bfloat16*>(out),
             static_cast<const __nv_bfloat16*>(residual),
             static_cast<const __nv_bfloat16*>(x),
             static_cast<const __nv_bfloat16*>(gate),
+            rows,
+            cols,
+            rows_per_gate);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_fused_tanh_gate_residual_f16(
+    void* out,
+    const void* residual,
+    const void* x,
+    const void* gate,
+    int64_t rows,
+    int cols,
+    int64_t rows_per_gate,
+    cudaStream_t stream) {
+    if (rows < 0 || cols < 0 || rows_per_gate < 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (rows == 0 || cols == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (out == nullptr || residual == nullptr || x == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    constexpr int kThreads = 256;
+    constexpr int64_t kMaxBlocks = 1048576;
+    const uintptr_t align_mask =
+        reinterpret_cast<uintptr_t>(out)
+        | reinterpret_cast<uintptr_t>(residual)
+        | reinterpret_cast<uintptr_t>(x)
+        | reinterpret_cast<uintptr_t>(gate);
+    if ((cols & 1) == 0 && (align_mask & 3u) == 0u) {
+        const int cols2 = cols >> 1;
+        const int64_t total2 = rows * static_cast<int64_t>(cols2);
+        const int64_t raw_blocks = (total2 + kThreads - 1) / kThreads;
+        const unsigned int blocks =
+            static_cast<unsigned int>(raw_blocks < kMaxBlocks ? raw_blocks : kMaxBlocks);
+        strassen::fused_tanh_gate_residual_vec2_kernel<__half2><<<blocks, kThreads, 0, stream>>>(
+            static_cast<__half2*>(out),
+            static_cast<const __half2*>(residual),
+            static_cast<const __half2*>(x),
+            static_cast<const __half2*>(gate),
+            rows,
+            cols2,
+            rows_per_gate);
+    } else {
+        const int64_t total = rows * static_cast<int64_t>(cols);
+        const int64_t raw_blocks = (total + kThreads - 1) / kThreads;
+        const unsigned int blocks =
+            static_cast<unsigned int>(raw_blocks < kMaxBlocks ? raw_blocks : kMaxBlocks);
+        strassen::fused_tanh_gate_residual_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+            static_cast<__half*>(out),
+            static_cast<const __half*>(residual),
+            static_cast<const __half*>(x),
+            static_cast<const __half*>(gate),
             rows,
             cols,
             rows_per_gate);
@@ -2667,8 +3105,30 @@ STRASSEN_EXPORT int strassen_clamp_bf16_inplace(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = strassen::grid_1d_ew(count, kThreads);
-    strassen::clamp_bf16_inplace_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen::clamp_inplace_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
         static_cast<__nv_bfloat16*>(x), min_val, max_val, count);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_clamp_f16_inplace(
+    void* x,
+    float min_val,
+    float max_val,
+    int64_t count,
+    cudaStream_t stream) {
+    if (count < 0 || !(min_val <= max_val)) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (count == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (x == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    constexpr int kThreads = 256;
+    const unsigned int blocks = strassen::grid_1d_ew(count, kThreads);
+    strassen::clamp_inplace_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<__half*>(x), min_val, max_val, count);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -2692,7 +3152,7 @@ STRASSEN_EXPORT int strassen_zero_center_rms_norm_bf16(
     if (dim <= 256) {
         constexpr int kWarps = 4;
         const unsigned int blocks = strassen::grid_1d_ew(rows, kWarps);
-        strassen::zero_center_rms_norm_bf16_warp_kernel<kWarps>
+        strassen::zero_center_rms_norm_warp_kernel<__nv_bfloat16, kWarps>
             <<<blocks, kWarps * 32, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(x),
                 static_cast<const __nv_bfloat16*>(weight),
@@ -2703,10 +3163,52 @@ STRASSEN_EXPORT int strassen_zero_center_rms_norm_bf16(
     } else {
         constexpr int kThreads = 256;
         const unsigned int blocks = strassen::grid_1d_ew(rows, 1);
-        strassen::zero_center_rms_norm_bf16_block_kernel<<<blocks, kThreads, 0, stream>>>(
+        strassen::zero_center_rms_norm_block_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(x),
             static_cast<const __nv_bfloat16*>(weight),
             static_cast<__nv_bfloat16*>(out),
+            rows,
+            dim,
+            eps);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_zero_center_rms_norm_f16(
+    const void* x,
+    const void* weight,
+    void* out,
+    int64_t rows,
+    int dim,
+    float eps,
+    cudaStream_t stream) {
+    if (rows < 0 || dim <= 0 || !(eps >= 0.0f)) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (rows == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (x == nullptr || out == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (dim <= 256) {
+        constexpr int kWarps = 4;
+        const unsigned int blocks = strassen::grid_1d_ew(rows, kWarps);
+        strassen::zero_center_rms_norm_warp_kernel<__half, kWarps>
+            <<<blocks, kWarps * 32, 0, stream>>>(
+                static_cast<const __half*>(x),
+                static_cast<const __half*>(weight),
+                static_cast<__half*>(out),
+                rows,
+                dim,
+                eps);
+    } else {
+        constexpr int kThreads = 256;
+        const unsigned int blocks = strassen::grid_1d_ew(rows, 1);
+        strassen::zero_center_rms_norm_block_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+            static_cast<const __half*>(x),
+            static_cast<const __half*>(weight),
+            static_cast<__half*>(out),
             rows,
             dim,
             eps);
@@ -2792,8 +3294,31 @@ STRASSEN_EXPORT int strassen_row_softmax_bf16(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = strassen::grid_1d_ew(rows, 1);
-    strassen::row_softmax_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen::row_softmax_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
         static_cast<__nv_bfloat16*>(data),
+        rows,
+        cols);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_row_softmax_f16(
+    void* data,
+    int64_t rows,
+    int cols,
+    cudaStream_t stream) {
+    if (rows < 0 || cols < 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (rows == 0 || cols == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (data == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    constexpr int kThreads = 256;
+    const unsigned int blocks = strassen::grid_1d_ew(rows, 1);
+    strassen::row_softmax_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<__half*>(data),
         rows,
         cols);
     return static_cast<int>(cudaGetLastError());

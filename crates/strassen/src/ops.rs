@@ -1387,6 +1387,123 @@ pub mod gpu {
         )
     }
 
+    /// Execute cuDNN 9 Tensor Core FP16 NCHW Conv2d over validated 4D [`TensorView`]s.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_cudnn_f16(
+        ops: &StrassenKernelOps,
+        x: &TensorView,
+        w: &TensorView,
+        y: &TensorView,
+        stride: (i32, i32),
+        pad: (i32, i32),
+        dilation: (i32, i32),
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if x.dims().len() != 4 || w.dims().len() != 4 || y.dims().len() != 4 {
+            return Err(Error::Config(format!(
+                "conv2d_cudnn_f16 expects 4D NCHW views (got x={:?}, w={:?}, y={:?})",
+                x.dims(),
+                w.dims(),
+                y.dims()
+            )));
+        }
+        let (n, c_in, h_in, w_in) = (x.dims()[0], x.dims()[1], x.dims()[2], x.dims()[3]);
+        let (c_out, w_cin, kh, kw) = (w.dims()[0], w.dims()[1], w.dims()[2], w.dims()[3]);
+        if w_cin != c_in || y.dims()[0] != n || y.dims()[1] != c_out {
+            return Err(Error::Config(format!(
+                "conv2d_cudnn_f16 channel/batch mismatch: x={:?}, w={:?}, y={:?}",
+                x.dims(),
+                w.dims(),
+                y.dims()
+            )));
+        }
+        ops.cudnn_conv2d_f16(
+            x.ptr(),
+            w.ptr(),
+            y.ptr(),
+            n as i32,
+            c_in as i32,
+            h_in as i32,
+            w_in as i32,
+            c_out as i32,
+            kh as i32,
+            kw as i32,
+            stride.0,
+            stride.1,
+            pad.0,
+            pad.1,
+            dilation.0,
+            dilation.1,
+            workspace,
+            stream,
+        )
+    }
+
+    /// Execute cuDNN 9 NHWC Graph Tensor Core FP16 Conv2d over validated 4D NHWC [`TensorView`]s:
+    /// `x_nhwc: [N, H_in, W_in, C_in]`, `w_nhwc: [C_out, kH, kW, C_in]`, `y_nhwc: [N, H_out, W_out, C_out]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_cudnn_nhwc_f16(
+        ops: &StrassenKernelOps,
+        x_nhwc: &TensorView,
+        w_nhwc: &TensorView,
+        y_nhwc: &TensorView,
+        stride: (i32, i32),
+        pad: (i32, i32),
+        dilation: (i32, i32),
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if x_nhwc.dims().len() != 4 || w_nhwc.dims().len() != 4 || y_nhwc.dims().len() != 4 {
+            return Err(Error::Config(format!(
+                "conv2d_cudnn_nhwc_f16 expects 4D NHWC/KRSC views (got x={:?}, w={:?}, y={:?})",
+                x_nhwc.dims(),
+                w_nhwc.dims(),
+                y_nhwc.dims()
+            )));
+        }
+        let (n, h_in, w_in, c_in) = (
+            x_nhwc.dims()[0],
+            x_nhwc.dims()[1],
+            x_nhwc.dims()[2],
+            x_nhwc.dims()[3],
+        );
+        let (c_out, kh, kw, w_cin) = (
+            w_nhwc.dims()[0],
+            w_nhwc.dims()[1],
+            w_nhwc.dims()[2],
+            w_nhwc.dims()[3],
+        );
+        if w_cin != c_in || y_nhwc.dims()[0] != n || y_nhwc.dims()[3] != c_out {
+            return Err(Error::Config(format!(
+                "conv2d_cudnn_nhwc_f16 channel/batch mismatch: x={:?}, w={:?}, y={:?}",
+                x_nhwc.dims(),
+                w_nhwc.dims(),
+                y_nhwc.dims()
+            )));
+        }
+        ops.cudnn_conv2d_nhwc_f16(
+            x_nhwc.ptr(),
+            w_nhwc.ptr(),
+            y_nhwc.ptr(),
+            n as i32,
+            c_in as i32,
+            h_in as i32,
+            w_in as i32,
+            c_out as i32,
+            kh as i32,
+            kw as i32,
+            stride.0,
+            stride.1,
+            pad.0,
+            pad.1,
+            dilation.0,
+            dilation.1,
+            workspace,
+            stream,
+        )
+    }
+
     fn is_half_dtype(dtype: DType) -> Result<bool> {
         match dtype {
             DType::Bf16 => Ok(false),

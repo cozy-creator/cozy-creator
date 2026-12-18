@@ -7,6 +7,7 @@
 // `libstrassen_kernels_sm{arch}.so` without `--use_fast_math` (exact IEEE-754 fp32 reductions).
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -40,6 +41,11 @@ __device__ __forceinline__ float load_f32<__nv_bfloat16>(__nv_bfloat16 v) {
 }
 
 template <>
+__device__ __forceinline__ float load_f32<__half>(__half v) {
+    return __half2float(v);
+}
+
+template <>
 __device__ __forceinline__ float load_f32<float>(float v) {
     return v;
 }
@@ -50,6 +56,11 @@ __device__ __forceinline__ T store_f32(float v);
 template <>
 __device__ __forceinline__ __nv_bfloat16 store_f32<__nv_bfloat16>(float v) {
     return __float2bfloat16_rn(v);
+}
+
+template <>
+__device__ __forceinline__ __half store_f32<__half>(float v) {
+    return __float2half_rn(v);
 }
 
 template <>
@@ -139,11 +150,12 @@ __device__ __forceinline__ float block_reduce_max(float val, float* smem) {
 // 1. GroupNorm (+ optional fused SiLU) on NCHW [B, C, HW]
 // ============================================================================
 
-__global__ void group_norm_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ weight,
-    const __nv_bfloat16* __restrict__ bias,
-    __nv_bfloat16* __restrict__ out,
+template <typename T>
+__global__ void __launch_bounds__(256) group_norm_kernel(
+    const T* __restrict__ x,
+    const T* __restrict__ weight,
+    const T* __restrict__ bias,
+    T* __restrict__ out,
     int channels,
     int64_t hw,
     int groups,
@@ -161,14 +173,14 @@ __global__ void group_norm_bf16_kernel(
     // Pass 1: exact FP32 mean over (cpg * hw).
     float sum = 0.0f;
     for (int64_t i = threadIdx.x; i < group_elems; i += blockDim.x) {
-        sum += bf16_to_f32(x[base + i]);
+        sum += load_f32<T>(x[base + i]);
     }
     const float mean = block_reduce_sum(sum, smem) / static_cast<float>(group_elems);
 
     // Pass 2: exact FP32 centered variance.
     float var_sum = 0.0f;
     for (int64_t i = threadIdx.x; i < group_elems; i += blockDim.x) {
-        const float d = bf16_to_f32(x[base + i]) - mean;
+        const float d = load_f32<T>(x[base + i]) - mean;
         var_sum = fmaf(d, d, var_sum);
     }
     const float inv_std =
@@ -177,14 +189,14 @@ __global__ void group_norm_bf16_kernel(
     // Pass 3: affine transform + optional SiLU.
     for (int64_t i = threadIdx.x; i < group_elems; i += blockDim.x) {
         const int c = c_start + static_cast<int>(i / hw);
-        const float norm = (bf16_to_f32(x[base + i]) - mean) * inv_std;
-        const float w = weight != nullptr ? bf16_to_f32(weight[c]) : 1.0f;
-        const float bv = bias != nullptr ? bf16_to_f32(bias[c]) : 0.0f;
+        const float norm = (load_f32<T>(x[base + i]) - mean) * inv_std;
+        const float w = weight != nullptr ? load_f32<T>(weight[c]) : 1.0f;
+        const float bv = bias != nullptr ? load_f32<T>(bias[c]) : 0.0f;
         float y = fmaf(norm, w, bv);
         if (apply_silu != 0) {
             y = __fdiv_rn(y, 1.0f + expf(-y));
         }
-        out[base + i] = f32_to_bf16(y);
+        out[base + i] = store_f32<T>(y);
     }
 }
 
@@ -192,9 +204,10 @@ __global__ void group_norm_bf16_kernel(
 // 2. Strip-tiled im2col NCHW -> row-major [B * strip_h * W_out, C_in * kH * kW]
 // ============================================================================
 
-__global__ void im2col_nchw_strip_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    __nv_bfloat16* __restrict__ col,
+template <typename T>
+__global__ void __launch_bounds__(256) im2col_nchw_strip_kernel(
+    const T* __restrict__ x,
+    T* __restrict__ col,
     int batch,
     int c_in,
     int h_in,
@@ -238,7 +251,7 @@ __global__ void im2col_nchw_strip_bf16_kernel(
             ((static_cast<int64_t>(b) * c_in + c) * h_in + ih) * w_in + iw;
         col[idx] = x[x_idx];
     } else {
-        col[idx] = f32_to_bf16(0.0f);
+        col[idx] = store_f32<T>(0.0f);
     }
 }
 
@@ -246,10 +259,11 @@ __global__ void im2col_nchw_strip_bf16_kernel(
 // 3. Fused bias add + NHWC strip -> NCHW scatter
 // ============================================================================
 
-__global__ void bias_nhwc_to_nchw_strip_bf16_kernel(
-    const __nv_bfloat16* __restrict__ src_nhwc,
-    const __nv_bfloat16* __restrict__ bias,
-    __nv_bfloat16* __restrict__ dst_nchw,
+template <typename T>
+__global__ void __launch_bounds__(256) bias_nhwc_to_nchw_strip_kernel(
+    const T* __restrict__ src_nhwc,
+    const T* __restrict__ bias,
+    T* __restrict__ dst_nchw,
     int batch,
     int c_out,
     int h_out,
@@ -270,13 +284,13 @@ __global__ void bias_nhwc_to_nchw_strip_bf16_kernel(
     const int b = static_cast<int>(tmp / strip_h);
 
     const int oh = h_out_start + sh;
-    float v = bf16_to_f32(src_nhwc[idx]);
+    float v = load_f32<T>(src_nhwc[idx]);
     if (bias != nullptr) {
-        v += bf16_to_f32(bias[c]);
+        v += load_f32<T>(bias[c]);
     }
     const int64_t dst_idx =
         ((static_cast<int64_t>(b) * c_out + c) * h_out + oh) * w_out + ow;
-    dst_nchw[dst_idx] = f32_to_bf16(v);
+    dst_nchw[dst_idx] = store_f32<T>(v);
 }
 
 // ============================================================================
@@ -387,9 +401,10 @@ namespace {
 //    (Row-major `strassen_add_bias_bf16` is defined once in `strassen_elementwise.cu`.)
 // ============================================================================
 
-__global__ void add_nchw_bias_bf16_kernel(
-    __nv_bfloat16* __restrict__ y,
-    const __nv_bfloat16* __restrict__ bias,
+template <typename T>
+__global__ void __launch_bounds__(256) add_nchw_bias_kernel(
+    T* __restrict__ y,
+    const T* __restrict__ bias,
     int batch,
     int channels,
     int64_t hw) {
@@ -399,14 +414,15 @@ __global__ void add_nchw_bias_bf16_kernel(
         return;
     }
     const int c = static_cast<int>((idx / hw) % channels);
-    y[idx] = f32_to_bf16(bf16_to_f32(y[idx]) + bf16_to_f32(bias[c]));
+    y[idx] = store_f32<T>(load_f32<T>(y[idx]) + load_f32<T>(bias[c]));
 }
 
-__global__ void layer_norm_affine_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ weight,
-    const __nv_bfloat16* __restrict__ bias,
-    __nv_bfloat16* __restrict__ out,
+template <typename T>
+__global__ void __launch_bounds__(256) layer_norm_affine_kernel(
+    const T* __restrict__ x,
+    const T* __restrict__ weight,
+    const T* __restrict__ bias,
+    T* __restrict__ out,
     int64_t rows,
     int dim,
     float eps) {
@@ -415,27 +431,27 @@ __global__ void layer_norm_affine_bf16_kernel(
     if (row >= rows) {
         return;
     }
-    const __nv_bfloat16* row_in = x + row * dim;
-    __nv_bfloat16* row_out = out + row * dim;
+    const T* row_in = x + row * dim;
+    T* row_out = out + row * dim;
 
     float sum = 0.0f;
     for (int c = threadIdx.x; c < dim; c += blockDim.x) {
-        sum += bf16_to_f32(row_in[c]);
+        sum += load_f32<T>(row_in[c]);
     }
     const float mean = block_reduce_sum(sum, smem) / static_cast<float>(dim);
 
     float var_sum = 0.0f;
     for (int c = threadIdx.x; c < dim; c += blockDim.x) {
-        const float d = bf16_to_f32(row_in[c]) - mean;
+        const float d = load_f32<T>(row_in[c]) - mean;
         var_sum = fmaf(d, d, var_sum);
     }
     const float inv_std = rsqrtf(block_reduce_sum(var_sum, smem) / static_cast<float>(dim) + eps);
 
     for (int c = threadIdx.x; c < dim; c += blockDim.x) {
-        const float norm = (bf16_to_f32(row_in[c]) - mean) * inv_std;
-        const float w = weight != nullptr ? bf16_to_f32(weight[c]) : 1.0f;
-        const float b = bias != nullptr ? bf16_to_f32(bias[c]) : 0.0f;
-        row_out[c] = f32_to_bf16(fmaf(norm, w, b));
+        const float norm = (load_f32<T>(row_in[c]) - mean) * inv_std;
+        const float w = weight != nullptr ? load_f32<T>(weight[c]) : 1.0f;
+        const float b = bias != nullptr ? load_f32<T>(bias[c]) : 0.0f;
+        row_out[c] = store_f32<T>(fmaf(norm, w, b));
     }
 }
 
@@ -526,28 +542,30 @@ __global__ void channel_concat_bf16_kernel(
     }
 }
 
-__global__ void add_residual_bf16_kernel(
-    __nv_bfloat16* __restrict__ dst,
-    const __nv_bfloat16* __restrict__ a,
-    const __nv_bfloat16* __restrict__ b,
+template <typename T>
+__global__ void __launch_bounds__(256) add_residual_kernel(
+    T* __restrict__ dst,
+    const T* __restrict__ a,
+    const T* __restrict__ b,
     int64_t count) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= count) {
         return;
     }
-    dst[idx] = f32_to_bf16(bf16_to_f32(a[idx]) + bf16_to_f32(b[idx]));
+    dst[idx] = store_f32<T>(load_f32<T>(a[idx]) + load_f32<T>(b[idx]));
 }
 
-__global__ void scale_bf16_kernel(
-    const __nv_bfloat16* __restrict__ src,
-    __nv_bfloat16* __restrict__ dst,
+template <typename T>
+__global__ void __launch_bounds__(256) scale_kernel(
+    const T* __restrict__ src,
+    T* __restrict__ dst,
     float scale,
     int64_t count) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= count) {
         return;
     }
-    dst[idx] = f32_to_bf16(bf16_to_f32(src[idx]) * scale);
+    dst[idx] = store_f32<T>(load_f32<T>(src[idx]) * scale);
 }
 
 __global__ void cfg_blend_bf16_kernel(
@@ -575,19 +593,20 @@ constexpr int kSdpa512Bc = 16;
 constexpr int kSdpa512MaxHeadDim = 512;
 constexpr int kSdpa512MaxPerLane = kSdpa512MaxHeadDim / kWarpSize;  // 16
 
-__global__ void __launch_bounds__(kSdpa512Warps * kWarpSize) flash_sdpa_hd512_bf16_kernel(
-    const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v,
-    __nv_bfloat16* __restrict__ out,
+template <typename T>
+__global__ void __launch_bounds__(kSdpa512Warps * kWarpSize) flash_sdpa_hd512_kernel(
+    const T* __restrict__ q,
+    const T* __restrict__ k,
+    const T* __restrict__ v,
+    T* __restrict__ out,
     int heads,
     int seq_q,
     int seq_k,
     int head_dim,
     float scale) {
-    extern __shared__ __nv_bfloat16 smem_kv[];
-    __nv_bfloat16* k_tile = smem_kv;
-    __nv_bfloat16* v_tile = smem_kv + kSdpa512Bc * head_dim;
+    extern __shared__ uint16_t smem_kv_raw[];
+    T* k_tile = reinterpret_cast<T*>(smem_kv_raw);
+    T* v_tile = k_tile + kSdpa512Bc * head_dim;
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -609,13 +628,13 @@ __global__ void __launch_bounds__(kSdpa512Warps * kWarpSize) flash_sdpa_hd512_bf
 
     const bool q_valid = q_idx < seq_q;
     if (q_valid) {
-        const __nv_bfloat16* q_row =
+        const T* q_row =
             q + (static_cast<int64_t>(b) * seq_q + q_idx) * stride
               + static_cast<int64_t>(head) * head_dim;
         for (int r = 0; r < elems_per_lane; ++r) {
             const int d = lane + r * kWarpSize;
             if (d < head_dim) {
-                q_reg[r] = bf16_to_f32(q_row[d]) * scale;
+                q_reg[r] = load_f32<T>(q_row[d]) * scale;
             }
         }
     }
@@ -639,8 +658,8 @@ __global__ void __launch_bounds__(kSdpa512Warps * kWarpSize) flash_sdpa_hd512_bf
                 k_tile[idx] = k[kv_base + tok * stride + d];
                 v_tile[idx] = v[kv_base + tok * stride + d];
             } else {
-                k_tile[idx] = f32_to_bf16(0.0f);
-                v_tile[idx] = f32_to_bf16(0.0f);
+                k_tile[idx] = store_f32<T>(0.0f);
+                v_tile[idx] = store_f32<T>(0.0f);
             }
         }
         __syncthreads();
@@ -648,12 +667,12 @@ __global__ void __launch_bounds__(kSdpa512Warps * kWarpSize) flash_sdpa_hd512_bf
         if (q_valid) {
             float my_score = -INFINITY;
             for (int j = 0; j < tile_len; ++j) {
-                const __nv_bfloat16* k_row = k_tile + j * head_dim;
+                const T* k_row = k_tile + j * head_dim;
                 float dot = 0.0f;
                 for (int r = 0; r < elems_per_lane; ++r) {
                     const int d = lane + r * kWarpSize;
                     if (d < head_dim) {
-                        dot = fmaf(q_reg[r], bf16_to_f32(k_row[d]), dot);
+                        dot = fmaf(q_reg[r], load_f32<T>(k_row[d]), dot);
                     }
                 }
                 dot = warp_reduce_sum(dot);
@@ -675,11 +694,11 @@ __global__ void __launch_bounds__(kSdpa512Warps * kWarpSize) flash_sdpa_hd512_bf
             }
             for (int j = 0; j < tile_len; ++j) {
                 const float pj = __shfl_sync(0xffffffffu, p_lane, j);
-                const __nv_bfloat16* v_row = v_tile + j * head_dim;
+                const T* v_row = v_tile + j * head_dim;
                 for (int r = 0; r < elems_per_lane; ++r) {
                     const int d = lane + r * kWarpSize;
                     if (d < head_dim) {
-                        acc[r] = fmaf(pj, bf16_to_f32(v_row[d]), acc[r]);
+                        acc[r] = fmaf(pj, load_f32<T>(v_row[d]), acc[r]);
                     }
                 }
             }
@@ -692,13 +711,13 @@ __global__ void __launch_bounds__(kSdpa512Warps * kWarpSize) flash_sdpa_hd512_bf
 
     if (q_valid) {
         const float inv_l = (l_i > 0.0f) ? __fdiv_rn(1.0f, l_i) : 0.0f;
-        __nv_bfloat16* o_row =
+        T* o_row =
             out + (static_cast<int64_t>(b) * seq_q + q_idx) * stride
                 + static_cast<int64_t>(head) * head_dim;
         for (int r = 0; r < elems_per_lane; ++r) {
             const int d = lane + r * kWarpSize;
             if (d < head_dim) {
-                o_row[d] = f32_to_bf16(acc[r] * inv_l);
+                o_row[d] = store_f32<T>(acc[r] * inv_l);
             }
         }
     }
@@ -1772,11 +1791,41 @@ STRASSEN_EXPORT int strassen_group_norm_bf16(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>(batch * groups);
-    strassen_conv::group_norm_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen_conv::group_norm_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x),
         static_cast<const __nv_bfloat16*>(weight),
         static_cast<const __nv_bfloat16*>(bias),
         static_cast<__nv_bfloat16*>(out),
+        channels,
+        hw,
+        groups,
+        eps,
+        apply_silu);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_group_norm_f16(
+    const void* x,
+    const void* weight,
+    const void* bias,
+    void* out,
+    int batch,
+    int channels,
+    int64_t hw,
+    int groups,
+    float eps,
+    int apply_silu,
+    cudaStream_t stream) {
+    if (batch <= 0 || channels <= 0 || hw <= 0 || groups <= 0 || (channels % groups) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>(batch * groups);
+    strassen_conv::group_norm_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<const __half*>(x),
+        static_cast<const __half*>(weight),
+        static_cast<const __half*>(bias),
+        static_cast<__half*>(out),
         channels,
         hw,
         groups,
@@ -1813,9 +1862,56 @@ STRASSEN_EXPORT int strassen_im2col_nchw_strip_bf16(
         static_cast<int64_t>(batch) * strip_h * w_out * c_in * k_h * k_w;
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    strassen_conv::im2col_nchw_strip_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen_conv::im2col_nchw_strip_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x),
         static_cast<__nv_bfloat16*>(col),
+        batch,
+        c_in,
+        h_in,
+        w_in,
+        k_h,
+        k_w,
+        pad_h,
+        pad_w,
+        stride_h,
+        stride_w,
+        w_out,
+        h_out_start,
+        strip_h);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_im2col_nchw_strip_f16(
+    const void* x,
+    void* col,
+    int batch,
+    int c_in,
+    int h_in,
+    int w_in,
+    int k_h,
+    int k_w,
+    int pad_h,
+    int pad_w,
+    int stride_h,
+    int stride_w,
+    int h_out_start,
+    int strip_h,
+    cudaStream_t stream) {
+    if (batch <= 0 || c_in <= 0 || h_in <= 0 || w_in <= 0 || k_h <= 0 || k_w <= 0
+        || stride_h <= 0 || stride_w <= 0 || strip_h <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int w_out = (w_in + 2 * pad_w - k_w) / stride_w + 1;
+    if (w_out <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t total =
+        static_cast<int64_t>(batch) * strip_h * w_out * c_in * k_h * k_w;
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
+    strassen_conv::im2col_nchw_strip_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<const __half*>(x),
+        static_cast<__half*>(col),
         batch,
         c_in,
         h_in,
@@ -1850,10 +1946,41 @@ STRASSEN_EXPORT int strassen_bias_nhwc_to_nchw_strip_bf16(
     const int64_t total = static_cast<int64_t>(batch) * strip_h * w_out * c_out;
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    strassen_conv::bias_nhwc_to_nchw_strip_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen_conv::bias_nhwc_to_nchw_strip_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(src_nhwc),
         static_cast<const __nv_bfloat16*>(bias),
         static_cast<__nv_bfloat16*>(dst_nchw),
+        batch,
+        c_out,
+        h_out,
+        w_out,
+        h_out_start,
+        strip_h);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_bias_nhwc_to_nchw_strip_f16(
+    const void* src_nhwc,
+    const void* bias,
+    void* dst_nchw,
+    int batch,
+    int c_out,
+    int h_out,
+    int w_out,
+    int h_out_start,
+    int strip_h,
+    cudaStream_t stream) {
+    if (batch <= 0 || c_out <= 0 || h_out <= 0 || w_out <= 0 || strip_h <= 0
+        || h_out_start < 0 || h_out_start + strip_h > h_out) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t total = static_cast<int64_t>(batch) * strip_h * w_out * c_out;
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
+    strassen_conv::bias_nhwc_to_nchw_strip_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<const __half*>(src_nhwc),
+        static_cast<const __half*>(bias),
+        static_cast<__half*>(dst_nchw),
         batch,
         c_out,
         h_out,
@@ -1904,9 +2031,31 @@ STRASSEN_EXPORT int strassen_add_nchw_bias_bf16(
     const int64_t total = static_cast<int64_t>(batch) * channels * hw;
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    strassen_conv::add_nchw_bias_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen_conv::add_nchw_bias_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
         static_cast<__nv_bfloat16*>(y),
         static_cast<const __nv_bfloat16*>(bias),
+        batch,
+        channels,
+        hw);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_add_nchw_bias_f16(
+    void* y,
+    const void* bias,
+    int batch,
+    int channels,
+    int64_t hw,
+    cudaStream_t stream) {
+    if (batch <= 0 || channels <= 0 || hw <= 0 || bias == nullptr) {
+        return static_cast<int>(cudaSuccess);
+    }
+    const int64_t total = static_cast<int64_t>(batch) * channels * hw;
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
+    strassen_conv::add_nchw_bias_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<__half*>(y),
+        static_cast<const __half*>(bias),
         batch,
         channels,
         hw);
@@ -1926,11 +2075,35 @@ STRASSEN_EXPORT int strassen_layer_norm_affine_bf16(
         return static_cast<int>(cudaSuccess);
     }
     constexpr int kThreads = 256;
-    strassen_conv::layer_norm_affine_bf16_kernel<<<static_cast<unsigned int>(rows), kThreads, 0, stream>>>(
+    strassen_conv::layer_norm_affine_kernel<__nv_bfloat16><<<static_cast<unsigned int>(rows), kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x),
         static_cast<const __nv_bfloat16*>(weight),
         static_cast<const __nv_bfloat16*>(bias),
         static_cast<__nv_bfloat16*>(out),
+        rows,
+        dim,
+        eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_layer_norm_affine_f16(
+    const void* x,
+    const void* weight,
+    const void* bias,
+    void* out,
+    int64_t rows,
+    int dim,
+    float eps,
+    cudaStream_t stream) {
+    if (rows <= 0 || dim <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    constexpr int kThreads = 256;
+    strassen_conv::layer_norm_affine_kernel<__half><<<static_cast<unsigned int>(rows), kThreads, 0, stream>>>(
+        static_cast<const __half*>(x),
+        static_cast<const __half*>(weight),
+        static_cast<const __half*>(bias),
+        static_cast<__half*>(out),
         rows,
         dim,
         eps);
@@ -2040,10 +2213,29 @@ STRASSEN_EXPORT int strassen_add_residual_bf16(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
-    strassen_conv::add_residual_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen_conv::add_residual_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
         static_cast<__nv_bfloat16*>(dst),
         static_cast<const __nv_bfloat16*>(a),
         static_cast<const __nv_bfloat16*>(b),
+        count);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_add_residual_f16(
+    void* dst,
+    const void* a,
+    const void* b,
+    int64_t count,
+    cudaStream_t stream) {
+    if (count <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
+    strassen_conv::add_residual_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<__half*>(dst),
+        static_cast<const __half*>(a),
+        static_cast<const __half*>(b),
         count);
     return static_cast<int>(cudaGetLastError());
 }
@@ -2059,9 +2251,28 @@ STRASSEN_EXPORT int strassen_scale_bf16(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
-    strassen_conv::scale_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen_conv::scale_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(src),
         static_cast<__nv_bfloat16*>(dst),
+        scale,
+        count);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_scale_f16(
+    const void* src,
+    void* dst,
+    float scale,
+    int64_t count,
+    cudaStream_t stream) {
+    if (count <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
+    strassen_conv::scale_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<const __half*>(src),
+        static_cast<__half*>(dst),
         scale,
         count);
     return static_cast<int>(cudaGetLastError());
@@ -2113,11 +2324,49 @@ STRASSEN_EXPORT int strassen_flash_sdpa_hd512_bf16(
     const size_t smem_bytes =
         2 * static_cast<size_t>(strassen_conv::kSdpa512Bc) * static_cast<size_t>(head_dim)
         * sizeof(__nv_bfloat16);
-    strassen_conv::flash_sdpa_hd512_bf16_kernel<<<grid, block, smem_bytes, stream>>>(
+    strassen_conv::flash_sdpa_hd512_kernel<__nv_bfloat16><<<grid, block, smem_bytes, stream>>>(
         static_cast<const __nv_bfloat16*>(q),
         static_cast<const __nv_bfloat16*>(k),
         static_cast<const __nv_bfloat16*>(v),
         static_cast<__nv_bfloat16*>(out),
+        heads,
+        seq_q,
+        seq_k,
+        head_dim,
+        eff_scale);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_flash_sdpa_hd512_f16(
+    const void* q,
+    const void* k,
+    const void* v,
+    void* out,
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    float scale,
+    cudaStream_t stream) {
+    if (batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0
+        || head_dim > strassen_conv::kSdpa512MaxHeadDim) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const float eff_scale = scale > 0.0f ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+    const dim3 grid(
+        static_cast<unsigned int>((seq_q + strassen_conv::kSdpa512Warps - 1) / strassen_conv::kSdpa512Warps),
+        static_cast<unsigned int>(heads),
+        static_cast<unsigned int>(batch));
+    const dim3 block(strassen_conv::kSdpa512Warps * strassen_conv::kWarpSize, 1, 1);
+    const size_t smem_bytes =
+        2 * static_cast<size_t>(strassen_conv::kSdpa512Bc) * static_cast<size_t>(head_dim)
+        * sizeof(__half);
+    strassen_conv::flash_sdpa_hd512_kernel<__half><<<grid, block, smem_bytes, stream>>>(
+        static_cast<const __half*>(q),
+        static_cast<const __half*>(k),
+        static_cast<const __half*>(v),
+        static_cast<__half*>(out),
         heads,
         seq_q,
         seq_k,
@@ -2322,6 +2571,47 @@ STRASSEN_EXPORT int strassen_depthwise_conv2d_bf16(
         static_cast<const __nv_bfloat16*>(weight),
         static_cast<const __nv_bfloat16*>(bias),
         static_cast<__nv_bfloat16*>(out),
+        batch, channels, h_in, w_in, k_h, k_w, pad_h, pad_w, stride_h, stride_w, dil_h, dil_w, h_out, w_out);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_depthwise_conv2d_f16(
+    const void* x,
+    const void* weight,
+    const void* bias,
+    void* out,
+    int batch,
+    int channels,
+    int h_in,
+    int w_in,
+    int k_h,
+    int k_w,
+    int pad_h,
+    int pad_w,
+    int stride_h,
+    int stride_w,
+    int dil_h,
+    int dil_w,
+    cudaStream_t stream) {
+    if (batch <= 0 || channels <= 0 || h_in <= 0 || w_in <= 0 || k_h <= 0 || k_w <= 0
+        || stride_h <= 0 || stride_w <= 0 || dil_h <= 0 || dil_w <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int eff_kh = dil_h * (k_h - 1) + 1;
+    const int eff_kw = dil_w * (k_w - 1) + 1;
+    const int h_out = (h_in + 2 * pad_h - eff_kh) / stride_h + 1;
+    const int w_out = (w_in + 2 * pad_w - eff_kw) / stride_w + 1;
+    if (h_out <= 0 || w_out <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t total = static_cast<int64_t>(batch) * channels * h_out * w_out;
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
+    strassen_conv::depthwise_conv2d_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<const __half*>(x),
+        static_cast<const __half*>(weight),
+        static_cast<const __half*>(bias),
+        static_cast<__half*>(out),
         batch, channels, h_in, w_in, k_h, k_w, pad_h, pad_w, stride_h, stride_w, dil_h, dil_w, h_out, w_out);
     return static_cast<int>(cudaGetLastError());
 }
@@ -2667,6 +2957,28 @@ STRASSEN_EXPORT int strassen_unary_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
+STRASSEN_EXPORT int strassen_unary_f16(
+    const void* src,
+    void* dst,
+    int op,
+    float param,
+    int64_t count,
+    cudaStream_t stream) {
+    if (op < 0 || op > 4) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (count <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
+    strassen_conv::unary_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<const __half*>(src),
+        static_cast<__half*>(dst),
+        op, param, count);
+    return static_cast<int>(cudaGetLastError());
+}
+
 STRASSEN_EXPORT int strassen_unary_f32(
     const void* src,
     void* dst,
@@ -2712,6 +3024,33 @@ STRASSEN_EXPORT int strassen_batch_norm_eval_nchw_bf16(
         static_cast<const __nv_bfloat16*>(x),
         weight, bias, running_mean, running_var,
         static_cast<__nv_bfloat16*>(out),
+        batch, channels, hw, eps, abs_var);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_batch_norm_eval_nchw_f16(
+    const void* x,
+    const float* weight,
+    const float* bias,
+    const float* running_mean,
+    const float* running_var,
+    void* out,
+    int batch,
+    int channels,
+    int64_t hw,
+    float eps,
+    int abs_var,
+    cudaStream_t stream) {
+    if (batch <= 0 || channels <= 0 || hw <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t total = static_cast<int64_t>(batch) * channels * hw;
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
+    strassen_conv::batch_norm_eval_nchw_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<const __half*>(x),
+        weight, bias, running_mean, running_var,
+        static_cast<__half*>(out),
         batch, channels, hw, eps, abs_var);
     return static_cast<int>(cudaGetLastError());
 }
@@ -2767,6 +3106,30 @@ STRASSEN_EXPORT int strassen_bilinear_interpolate_nchw_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
+STRASSEN_EXPORT int strassen_bilinear_interpolate_nchw_f16(
+    const void* src,
+    void* dst,
+    int batch,
+    int channels,
+    int in_h,
+    int in_w,
+    int out_h,
+    int out_w,
+    int align_corners,
+    cudaStream_t stream) {
+    if (batch <= 0 || channels <= 0 || in_h <= 0 || in_w <= 0 || out_h <= 0 || out_w <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t total = static_cast<int64_t>(batch) * channels * out_h * out_w;
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
+    strassen_conv::bilinear_interpolate_nchw_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<const __half*>(src),
+        static_cast<__half*>(dst),
+        batch, channels, in_h, in_w, out_h, out_w, align_corners);
+    return static_cast<int>(cudaGetLastError());
+}
+
 STRASSEN_EXPORT int strassen_bilinear_interpolate_nchw_f32(
     const void* src,
     void* dst,
@@ -2818,6 +3181,37 @@ STRASSEN_EXPORT int strassen_bicubic_interpolate_nchw_bf16(
     strassen_conv::bicubic_interpolate_nchw_kernel<__nv_bfloat16><<<grid, block, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(src),
         static_cast<__nv_bfloat16*>(dst),
+        batch, channels, in_h, in_w, out_h, out_w, align_corners);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_bicubic_interpolate_nchw_f16(
+    const void* src,
+    void* dst,
+    int batch,
+    int channels,
+    int in_h,
+    int in_w,
+    int out_h,
+    int out_w,
+    int align_corners,
+    cudaStream_t stream) {
+    if (batch <= 0 || channels <= 0 || in_h <= 0 || in_w <= 0 || out_h <= 0 || out_w <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (src == nullptr || dst == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const dim3 block(32u, 8u, 1u);
+    const int64_t planes = static_cast<int64_t>(batch) * channels;
+    const unsigned int gz = static_cast<unsigned int>(planes > 65535 ? 65535 : planes);
+    const dim3 grid(
+        static_cast<unsigned int>((out_w + 31) / 32),
+        static_cast<unsigned int>((out_h + 7) / 8),
+        gz);
+    strassen_conv::bicubic_interpolate_nchw_kernel<__half><<<grid, block, 0, stream>>>(
+        static_cast<const __half*>(src),
+        static_cast<__half*>(dst),
         batch, channels, in_h, in_w, out_h, out_w, align_corners);
     return static_cast<int>(cudaGetLastError());
 }
@@ -2879,6 +3273,32 @@ STRASSEN_EXPORT int strassen_nchw_to_rgb8_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
+STRASSEN_EXPORT int strassen_nchw_to_rgb8_f16(
+    const void* src,
+    void* dst,
+    int batch,
+    int64_t hw,
+    cudaStream_t stream) {
+    if (batch < 0 || hw < 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (batch == 0 || hw == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (src == nullptr || dst == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    constexpr int kThreads = 256;
+    const int64_t total_px = static_cast<int64_t>(batch) * hw;
+    const int64_t raw_blocks = (total_px + kThreads - 1) / kThreads;
+    const unsigned int blocks = static_cast<unsigned int>(raw_blocks > 65535 ? 65535 : raw_blocks);
+    strassen_conv::nchw_to_rgb8_neg1_pos1_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<const __half*>(src),
+        static_cast<uint8_t*>(dst),
+        batch, hw);
+    return static_cast<int>(cudaGetLastError());
+}
+
 STRASSEN_EXPORT int strassen_nchw_to_rgb8_f32(
     const void* src,
     void* dst,
@@ -2927,6 +3347,28 @@ STRASSEN_EXPORT int strassen_mul_spatial_gate_nchw_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
+STRASSEN_EXPORT int strassen_mul_spatial_gate_nchw_f16(
+    const void* x,
+    const void* gate,
+    void* out,
+    int batch,
+    int channels,
+    int64_t hw,
+    cudaStream_t stream) {
+    if (batch <= 0 || channels <= 0 || hw <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t total = static_cast<int64_t>(batch) * channels * hw;
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
+    strassen_conv::mul_spatial_gate_nchw_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<const __half*>(x),
+        static_cast<const __half*>(gate),
+        static_cast<__half*>(out),
+        batch, channels, hw);
+    return static_cast<int>(cudaGetLastError());
+}
+
 STRASSEN_EXPORT int strassen_mul_spatial_gate_nchw_f32(
     const void* x,
     const void* gate,
@@ -2968,6 +3410,25 @@ STRASSEN_EXPORT int strassen_adaptive_avg_pool2d_1x1_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
+STRASSEN_EXPORT int strassen_adaptive_avg_pool2d_1x1_f16(
+    const void* x,
+    void* out,
+    int batch,
+    int channels,
+    int64_t hw,
+    cudaStream_t stream) {
+    if (batch <= 0 || channels <= 0 || hw <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>(batch * channels);
+    strassen_conv::adaptive_avg_pool2d_1x1_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<const __half*>(x),
+        static_cast<__half*>(out),
+        batch, channels, hw);
+    return static_cast<int>(cudaGetLastError());
+}
+
 STRASSEN_EXPORT int strassen_adaptive_avg_pool2d_1x1_f32(
     const void* x,
     void* out,
@@ -3002,6 +3463,25 @@ STRASSEN_EXPORT int strassen_mul_bf16(
         static_cast<const __nv_bfloat16*>(a),
         static_cast<const __nv_bfloat16*>(b),
         static_cast<__nv_bfloat16*>(out),
+        count);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_mul_f16(
+    const void* a,
+    const void* b,
+    void* out,
+    int64_t count,
+    cudaStream_t stream) {
+    if (count <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
+    strassen_conv::mul_elementwise_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+        static_cast<const __half*>(a),
+        static_cast<const __half*>(b),
+        static_cast<__half*>(out),
         count);
     return static_cast<int>(cudaGetLastError());
 }

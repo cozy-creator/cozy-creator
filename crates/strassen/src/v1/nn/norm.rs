@@ -735,9 +735,128 @@ impl RMSNorm {
                     }
                     return Ok(());
                 }
+                if x_c.dtype() == DType::Fp16 {
+                    let w_f16 = match &self.weight {
+                        Some(w) if w.dtype == DType::Fp16 => Some(w.as_tensor().clone()),
+                        Some(w) => Some(to_dtype(s, w.as_tensor(), DType::Fp16)?),
+                        None => None,
+                    };
+                    let sh_c = match shift {
+                        Some(sh) => {
+                            let c = contiguous(s, sh)?;
+                            if c.dtype() == DType::Fp16 {
+                                Some(c)
+                            } else {
+                                Some(to_dtype(s, &c, DType::Fp16)?)
+                            }
+                        }
+                        None => None,
+                    };
+                    let sc_c = match scale {
+                        Some(sc) => {
+                            let c = contiguous(s, sc)?;
+                            if c.dtype() == DType::Fp16 {
+                                Some(c)
+                            } else {
+                                Some(to_dtype(s, &c, DType::Fp16)?)
+                            }
+                        }
+                        None => None,
+                    };
+                    // Resolve all VAs strictly AFTER `w_f16`/`sh_c`/`sc_c` allocations!
+                    let x_va = cuda.resolve_va(&x_c)?;
+                    let out_va = cuda.resolve_va(out)?;
+                    let w_va = match &w_f16 {
+                        Some(w) => Some(cuda.resolve_va(w)?),
+                        None => None,
+                    };
+                    let sh_va = match &sh_c {
+                        Some(sh) => Some(cuda.resolve_va(sh)?),
+                        None => None,
+                    };
+                    let sc_va = match &sc_c {
+                        Some(sc) => Some(cuda.resolve_va(sc)?),
+                        None => None,
+                    };
+                    if self.zero_center && w_va.is_some() {
+                        if cuda.ops().has_zero_center_rms_norm_f16() {
+                            cuda.ops().zero_center_rms_norm_f16(
+                                x_va,
+                                w_va,
+                                out_va,
+                                rows as i64,
+                                cols as i32,
+                                self.eps,
+                                cuda.compute_stream(),
+                            )?;
+                        } else {
+                            s.scope(|inner| {
+                                let unit = inner.alloc_like(&x_c)?;
+                                let x_va = cuda.resolve_va(&x_c)?;
+                                let out_va = cuda.resolve_va(out)?;
+                                let unit_va = cuda.resolve_va(&unit)?;
+                                let w_cur_va = match &w_f16 {
+                                    Some(w) => Some(cuda.resolve_va(w)?),
+                                    None => None,
+                                };
+                                cuda.ops().rms_norm_f16(
+                                    x_va,
+                                    None,
+                                    unit_va,
+                                    rows as i64,
+                                    cols as i32,
+                                    self.eps,
+                                    cuda.compute_stream(),
+                                )?;
+                                cuda.ops().rms_norm_f16(
+                                    x_va,
+                                    w_cur_va,
+                                    out_va,
+                                    rows as i64,
+                                    cols as i32,
+                                    self.eps,
+                                    cuda.compute_stream(),
+                                )?;
+                                add_in_place(inner, out, &unit)
+                            })?;
+                        }
+                        if let (Some(sh), Some(sc)) = (sh_c.as_ref(), sc_c.as_ref()) {
+                            return s.scope(|inner| {
+                                let modulated = affine_modulate(inner, out, sh, sc)?;
+                                copy_into(inner, &modulated, out)
+                            });
+                        }
+                        return Ok(());
+                    }
+                    if sh_va.is_none() && sc_va.is_none() {
+                        cuda.ops().rms_norm_f16(
+                            x_va,
+                            w_va,
+                            out_va,
+                            rows as i64,
+                            cols as i32,
+                            self.eps,
+                            cuda.compute_stream(),
+                        )?;
+                    } else {
+                        cuda.ops().fused_adaln_rmsnorm_f16(
+                            out_va,
+                            x_va,
+                            w_va,
+                            sh_va,
+                            sc_va,
+                            rows as i64,
+                            cols as i32,
+                            rows_per_mod,
+                            self.eps,
+                            cuda.compute_stream(),
+                        )?;
+                    }
+                    return Ok(());
+                }
                 if x_c.dtype() != DType::Bf16 {
                     return Err(Error::Unsupported(format!(
-                        "CUDA RMSNorm requires BF16 or F32 (got {})",
+                        "CUDA RMSNorm requires BF16, FP16, or F32 (got {})",
                         x_c.dtype()
                     )));
                 }
@@ -1069,9 +1188,10 @@ impl RMSNorm2d {
                         )));
                     }
                 }
+                DType::Fp16 => {}
                 dt => {
                     return Err(Error::Unsupported(format!(
-                        "CUDA RMSNorm2d requires BF16 or F32 (got {dt})"
+                        "CUDA RMSNorm2d requires BF16, FP16, or F32 (got {dt})"
                     )));
                 }
             }
@@ -1136,6 +1256,63 @@ impl RMSNorm2d {
                                 cuda.compute_stream(),
                             )
                         }
+                        DType::Fp16 => {
+                            let x_nchw = x_c.with_layout(Layout::Nchw);
+                            let nhwc = to_layout(s, &x_nchw, Layout::Nhwc)?;
+                            let normed = rms.forward(s, &nhwc)?;
+                            if let Some(ref b) = self.bias {
+                                let b_f16 = if b.dtype == DType::Fp16 {
+                                    b.as_tensor().clone()
+                                } else {
+                                    to_dtype(s, b.as_tensor(), DType::Fp16)?
+                                };
+                                let cuda = s.engine().cuda_inner()?;
+                                let dst_va = cuda.resolve_va(&normed)?;
+                                let bias_va = cuda.resolve_va(&b_f16)?;
+                                let rows = batch * h * w;
+                                if cuda
+                                    .ops()
+                                    .add_bias_f16(
+                                        dst_va,
+                                        bias_va,
+                                        rows as i64,
+                                        channels as i32,
+                                        cuda.compute_stream(),
+                                    )
+                                    .is_err()
+                                {
+                                    let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                                        Error::Kernel(
+                                            "CUDA sidecar missing strassen_add_bias_f16 for RMSNorm2d"
+                                                .into(),
+                                        )
+                                    })?;
+                                    conv_ops.add_bias_f16(
+                                        dst_va,
+                                        bias_va,
+                                        rows,
+                                        channels,
+                                        cuda.compute_stream(),
+                                    )?;
+                                }
+                            }
+                            let cuda = s.engine().cuda_inner()?;
+                            let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                                Error::Kernel(
+                                    "CUDA sidecar missing strassen_conv_vae bundle for RMSNorm2d"
+                                        .into(),
+                                )
+                            })?;
+                            // Pure 2-byte layout transpose (identical bit movement for BF16/FP16).
+                            conv_ops.nhwc_to_nchw_bf16(
+                                cuda.resolve_va(&normed)?,
+                                cuda.resolve_va(out)?,
+                                batch,
+                                channels,
+                                h * w,
+                                cuda.compute_stream(),
+                            )
+                        }
                         DType::F32 => {
                             let nhwc = contiguous(s, &x_c.permute(&[0, 2, 3, 1])?)?;
                             let normed = rms.forward(s, &nhwc)?;
@@ -1143,7 +1320,7 @@ impl RMSNorm2d {
                             copy_into(s, &nchw, out)
                         }
                         dt => Err(Error::Unsupported(format!(
-                            "CUDA RMSNorm2d requires BF16 or F32 (got {dt})"
+                            "CUDA RMSNorm2d requires BF16, FP16, or F32 (got {dt})"
                         ))),
                     }
                 })
@@ -1480,9 +1657,94 @@ impl LayerNorm {
                     )?;
                     return Ok(());
                 }
+                if x_c.dtype() == DType::Fp16 {
+                    let cuda = s.engine().cuda_inner()?;
+                    let w_f16 = match &self.weight {
+                        Some(w) if w.dtype == DType::Fp16 => Some(w.as_tensor().clone()),
+                        Some(w) => Some(to_dtype(s, w.as_tensor(), DType::Fp16)?),
+                        None => None,
+                    };
+                    let b_f16 = match &self.bias {
+                        Some(b) if b.dtype == DType::Fp16 => Some(b.as_tensor().clone()),
+                        Some(b) => Some(to_dtype(s, b.as_tensor(), DType::Fp16)?),
+                        None => None,
+                    };
+                    let sh_c = match shift {
+                        Some(sh) => {
+                            let c = contiguous(s, sh)?;
+                            if c.dtype() == DType::Fp16 {
+                                Some(c)
+                            } else {
+                                Some(to_dtype(s, &c, DType::Fp16)?)
+                            }
+                        }
+                        None => None,
+                    };
+                    let sc_c = match scale {
+                        Some(sc) => {
+                            let c = contiguous(s, sc)?;
+                            if c.dtype() == DType::Fp16 {
+                                Some(c)
+                            } else {
+                                Some(to_dtype(s, &c, DType::Fp16)?)
+                            }
+                        }
+                        None => None,
+                    };
+                    // Resolve all VAs strictly AFTER `w_f16`/`b_f16`/`sh_c`/`sc_c` allocations!
+                    let x_va = cuda.resolve_va(&x_c)?;
+                    let out_va = cuda.resolve_va(out)?;
+                    let w_va = match &w_f16 {
+                        Some(w) => Some(cuda.resolve_va(w)?),
+                        None => None,
+                    };
+                    let b_va = match &b_f16 {
+                        Some(b) => Some(cuda.resolve_va(b)?),
+                        None => None,
+                    };
+                    let sh_va = match &sh_c {
+                        Some(sh) => Some(cuda.resolve_va(sh)?),
+                        None => None,
+                    };
+                    let sc_va = match &sc_c {
+                        Some(sc) => Some(cuda.resolve_va(sc)?),
+                        None => None,
+                    };
+                    if sh_va.is_none()
+                        && sc_va.is_none()
+                        && !cuda.ops().has_fused_adaln_layernorm_f16()
+                        && let Some(conv_ops) = cuda.conv_vae_ops()
+                    {
+                        conv_ops.layer_norm_affine_f16(
+                            x_va,
+                            w_va,
+                            b_va,
+                            out_va,
+                            rows,
+                            cols,
+                            self.eps,
+                            cuda.compute_stream(),
+                        )?;
+                        return Ok(());
+                    }
+                    cuda.ops().fused_adaln_layernorm_f16(
+                        out_va,
+                        x_va,
+                        w_va,
+                        b_va,
+                        sh_va,
+                        sc_va,
+                        rows as i64,
+                        cols as i32,
+                        rows_per_mod,
+                        self.eps,
+                        cuda.compute_stream(),
+                    )?;
+                    return Ok(());
+                }
                 if x_c.dtype() != DType::Bf16 {
                     return Err(Error::Unsupported(format!(
-                        "CUDA LayerNorm currently requires BF16 or F32 (got {})",
+                        "CUDA LayerNorm currently requires BF16, FP16, or F32 (got {})",
                         x_c.dtype()
                     )));
                 }
@@ -2087,17 +2349,27 @@ impl GroupNorm {
             #[cfg(feature = "cuda")]
             if ctx.engine().is_cuda() {
                 let (h, w) = (x.dim(1)?, x.dim(2)?);
-                if x.dtype() != DType::Bf16 {
+                let dt = x.dtype();
+                if dt != DType::Bf16 && dt != DType::Fp16 {
                     return Err(Error::Unsupported(format!(
-                        "CUDA GroupNorm currently requires BF16 (got {})",
-                        x.dtype()
+                        "CUDA GroupNorm currently requires BF16 or FP16 (got {dt})"
                     )));
                 }
                 return ctx
-                    .scoped_out([batch, h, w, channels], DType::Bf16, |s, out| {
+                    .scoped_out([batch, h, w, channels], dt, |s, out| {
                         let x_c = contiguous(s, x)?;
-                        let tmp_nchw = s.alloc([batch, channels, h, w], DType::Bf16)?;
-                        let tmp_norm = s.alloc([batch, channels, h, w], DType::Bf16)?;
+                        let tmp_nchw = s.alloc([batch, channels, h, w], dt)?;
+                        let tmp_norm = s.alloc([batch, channels, h, w], dt)?;
+                        let w_t = if self.weight.dtype == dt {
+                            self.weight.as_tensor().clone()
+                        } else {
+                            to_dtype(s, self.weight.as_tensor(), dt)?
+                        };
+                        let b_t = if self.bias.dtype == dt {
+                            self.bias.as_tensor().clone()
+                        } else {
+                            to_dtype(s, self.bias.as_tensor(), dt)?
+                        };
                         let cuda = s.engine().cuda_inner()?;
                         let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
                             Error::Kernel(
@@ -2109,24 +2381,41 @@ impl GroupNorm {
                         let x_va = cuda.resolve_va(&x_c)?;
                         let nchw_va = cuda.resolve_va(&tmp_nchw)?;
                         let norm_va = cuda.resolve_va(&tmp_norm)?;
-                        let w_va = cuda.resolve_va(self.weight.as_tensor())?;
-                        let b_va = cuda.resolve_va(self.bias.as_tensor())?;
+                        let w_va = cuda.resolve_va(&w_t)?;
+                        let b_va = cuda.resolve_va(&b_t)?;
                         let out_va = cuda.resolve_va(out)?;
                         let stream = cuda.compute_stream();
+                        // Pure 2-byte layout transpose (identical bit movement for BF16/FP16).
                         conv_ops.nhwc_to_nchw_bf16(x_va, nchw_va, batch, channels, hw, stream)?;
-                        conv_ops.group_norm_bf16(
-                            nchw_va,
-                            Some(w_va),
-                            Some(b_va),
-                            norm_va,
-                            batch,
-                            channels,
-                            hw,
-                            self.groups,
-                            self.eps,
-                            apply_silu,
-                            stream,
-                        )?;
+                        if dt == DType::Fp16 {
+                            conv_ops.group_norm_f16(
+                                nchw_va,
+                                Some(w_va),
+                                Some(b_va),
+                                norm_va,
+                                batch,
+                                channels,
+                                hw,
+                                self.groups,
+                                self.eps,
+                                apply_silu,
+                                stream,
+                            )?;
+                        } else {
+                            conv_ops.group_norm_bf16(
+                                nchw_va,
+                                Some(w_va),
+                                Some(b_va),
+                                norm_va,
+                                batch,
+                                channels,
+                                hw,
+                                self.groups,
+                                self.eps,
+                                apply_silu,
+                                stream,
+                            )?;
+                        }
                         conv_ops.nchw_to_nhwc_bf16(norm_va, out_va, batch, channels, hw, stream)
                     })
                     .map(|t| t.with_layout(Layout::Nhwc));
@@ -2209,16 +2498,48 @@ impl GroupNorm {
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
-            if x_c.dtype() != DType::Bf16 {
+            let dt = x_c.dtype();
+            if dt != DType::Bf16 && dt != DType::Fp16 {
                 return Err(Error::Unsupported(format!(
-                    "CUDA GroupNorm currently requires BF16 (got {})",
-                    x_c.dtype()
+                    "CUDA GroupNorm currently requires BF16 or FP16 (got {dt})"
                 )));
             }
             let cuda = ctx.engine().cuda_inner()?;
             let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
                 Error::Kernel("CUDA sidecar missing strassen_conv_vae bundle for GroupNorm".into())
             })?;
+            if dt == DType::Fp16 {
+                ctx.scope(|s| {
+                    let w_f16 = if self.weight.dtype == DType::Fp16 {
+                        self.weight.as_tensor().clone()
+                    } else {
+                        to_dtype(s, self.weight.as_tensor(), DType::Fp16)?
+                    };
+                    let b_f16 = if self.bias.dtype == DType::Fp16 {
+                        self.bias.as_tensor().clone()
+                    } else {
+                        to_dtype(s, self.bias.as_tensor(), DType::Fp16)?
+                    };
+                    let x_va = cuda.resolve_va(&x_c)?;
+                    let w_va = cuda.resolve_va(&w_f16)?;
+                    let b_va = cuda.resolve_va(&b_f16)?;
+                    let out_va = cuda.resolve_va(&out)?;
+                    conv_ops.group_norm_f16(
+                        x_va,
+                        Some(w_va),
+                        Some(b_va),
+                        out_va,
+                        batch,
+                        channels,
+                        hw,
+                        self.groups,
+                        self.eps,
+                        apply_silu,
+                        cuda.compute_stream(),
+                    )
+                })?;
+                return Ok(out);
+            }
             let x_va = cuda.resolve_va(&x_c)?;
             let w_va = cuda.resolve_va(self.weight.as_tensor())?;
             let b_va = cuda.resolve_va(self.bias.as_tensor())?;
@@ -2349,6 +2670,30 @@ impl LayerScale {
                 )?;
                 return Ok(());
             }
+            if x.dtype() == DType::Fp16 && self.scale.dtype == DType::F32 {
+                cuda.ops().layerscale_residual_f16_f32(
+                    x_va,
+                    y_va,
+                    s_va,
+                    rows as i64,
+                    cols as i32,
+                    cuda.compute_stream(),
+                )?;
+                return Ok(());
+            }
+            if x.dtype() == DType::Fp16 && self.scale.dtype == DType::Fp16 {
+                cuda.ops().fused_gate_residual_f16(
+                    x_va,
+                    x_va,
+                    y_va,
+                    Some(s_va),
+                    rows as i64,
+                    cols as i32,
+                    rows.max(1) as i64,
+                    cuda.compute_stream(),
+                )?;
+                return Ok(());
+            }
             if x.dtype() == DType::Bf16 && self.scale.dtype == DType::Bf16 {
                 cuda.ops().fused_gate_residual_bf16(
                     x_va,
@@ -2363,7 +2708,7 @@ impl LayerScale {
                 return Ok(());
             }
             return Err(Error::Unsupported(format!(
-                "CUDA LayerScale requires BF16/F32 activations with F32 scale (or BF16 activations with BF16 scale); got act={}, scale={}",
+                "CUDA LayerScale requires BF16/FP16/F32 activations with F32 scale (or matching BF16/FP16 scale); got act={}, scale={}",
                 x.dtype(),
                 self.scale.dtype
             )));

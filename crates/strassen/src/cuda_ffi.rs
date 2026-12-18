@@ -4098,6 +4098,125 @@ impl CublasLt {
         )
     }
 
+    /// Row-major FP16 scaled linear projection `Y[M, N] = alpha * (X[M, K] @ W[N, K]^T)` using
+    /// FP32 accumulation (`CUDA_R_16F`, `CUBLAS_COMPUTE_32F`, `CUDA_R_32F` scale).
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_fp16_scaled(
+        &self,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        y: CuDevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        self.linear_row_major_ex(
+            CublasDataType::F16,
+            CublasDataType::F16,
+            CublasDataType::F16,
+            CublasComputeType::F32,
+            CublasDataType::F32,
+            true,
+            alpha,
+            0.0,
+            x,
+            k,
+            w,
+            k,
+            y,
+            n,
+            m,
+            n,
+            k,
+            None,
+            None,
+            workspace,
+            stream,
+        )
+    }
+
+    /// Row-major FP16 accumulating linear projection `Y[M, N] += alpha * (X[M, K] @ W[N, K]^T)`
+    /// (`beta = 1.0`) using FP32 accumulation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_fp16_accum(
+        &self,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        y: CuDevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        self.linear_row_major_ex(
+            CublasDataType::F16,
+            CublasDataType::F16,
+            CublasDataType::F16,
+            CublasComputeType::F32,
+            CublasDataType::F32,
+            true,
+            alpha,
+            1.0,
+            x,
+            k,
+            w,
+            k,
+            y,
+            n,
+            m,
+            n,
+            k,
+            None,
+            None,
+            workspace,
+            stream,
+        )
+    }
+
+    /// Row-major FP16 matrix multiplication `Y[M, N] = X[M, K] @ B[K, N]` (non-transposed B)
+    /// using FP32 accumulation (`CUDA_R_16F`, `CUBLAS_COMPUTE_32F`, `CUDA_R_32F` scale).
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_nn_fp16(
+        &self,
+        x: CuDevicePtr,
+        b: CuDevicePtr,
+        y: CuDevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        self.linear_row_major_ex(
+            CublasDataType::F16,
+            CublasDataType::F16,
+            CublasDataType::F16,
+            CublasComputeType::F32,
+            CublasDataType::F32,
+            false,
+            1.0,
+            0.0,
+            x,
+            k,
+            b,
+            n,
+            y,
+            n,
+            m,
+            n,
+            k,
+            None,
+            None,
+            workspace,
+            stream,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn linear_row_major(
         &self,
@@ -5083,6 +5202,99 @@ fn prepare_cudnn_sdpa_with_varena(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn prepare_cudnn_sdpa_f16_with_varena(
+    sidecar: &KernelSidecarBundle,
+    batch: i32,
+    heads: i32,
+    seq_q: i32,
+    seq_k: i32,
+    head_dim: i32,
+    q_seq_stride: i64,
+    k_seq_stride: i64,
+    v_seq_stride: i64,
+    o_seq_stride: i64,
+    causal: bool,
+    stream: u64,
+) -> Result<bool> {
+    let Some(ws_fn) = sidecar.cudnn().and_then(|c| c.sdpa_f16_workspace_bytes) else {
+        return Ok(false);
+    };
+    // SAFETY: Queries/caches the cuDNN 9 FP16 SDPA execution plan with zero GPU allocation.
+    let ws_bytes = unsafe {
+        ws_fn(
+            batch,
+            heads,
+            seq_q,
+            seq_k,
+            head_dim,
+            q_seq_stride,
+            k_seq_stride,
+            v_seq_stride,
+            o_seq_stride,
+            c_int::from(causal),
+        )
+    };
+    if ws_bytes < 0 {
+        return Ok(false);
+    }
+    if ws_bytes > 0 {
+        let _ = ensure_cudnn_varena_buffers(sidecar, ws_bytes as usize, 0, stream)?;
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_cudnn_conv2d_f16_with_varena(
+    sidecar: &KernelSidecarBundle,
+    n: i32,
+    c_in: i32,
+    h_in: i32,
+    w_in: i32,
+    c_out: i32,
+    kh: i32,
+    kw: i32,
+    stride_h: i32,
+    stride_w: i32,
+    pad_h: i32,
+    pad_w: i32,
+    dilation_h: i32,
+    dilation_w: i32,
+    is_nhwc: bool,
+    stream: u64,
+) -> Result<Option<(usize, usize)>> {
+    let Some(ws_fn) = sidecar.cudnn().and_then(|c| c.conv2d_f16_workspace_bytes) else {
+        return Ok(None);
+    };
+    let mut nhwc_scratch_bytes: usize = 0;
+    // SAFETY: Queries/caches the cuDNN 9 FP16 NHWC Graph Conv2d plan with zero GPU allocation.
+    let ws_bytes = unsafe {
+        ws_fn(
+            n,
+            c_in,
+            h_in,
+            w_in,
+            c_out,
+            kh,
+            kw,
+            stride_h,
+            stride_w,
+            pad_h,
+            pad_w,
+            dilation_h,
+            dilation_w,
+            c_int::from(is_nhwc),
+            &mut nhwc_scratch_bytes,
+        )
+    };
+    if ws_bytes < 0 {
+        return Ok(None);
+    }
+    let ws_needed = ws_bytes as usize;
+    let _ = ensure_cudnn_varena_buffers(sidecar, ws_needed, nhwc_scratch_bytes, stream)?;
+    Ok(Some((ws_needed, nhwc_scratch_bytes)))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prepare_cudnn_conv2d_with_varena(
     sidecar: &KernelSidecarBundle,
     n: i32,
@@ -5134,7 +5346,7 @@ fn prepare_cudnn_conv2d_with_varena(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_cudnn_conv3d_with_varena(
+fn prepare_cudnn_conv3d_dtype_with_varena(
     sidecar: &KernelSidecarBundle,
     n: i32,
     c_in: i32,
@@ -5155,7 +5367,7 @@ fn prepare_cudnn_conv3d_with_varena(
     dilation_t: i32,
     dilation_h: i32,
     dilation_w: i32,
-    is_f32: bool,
+    dtype_code: c_int,
     is_ndhwc: bool,
     stream: u64,
 ) -> Result<Option<(usize, usize)>> {
@@ -5185,7 +5397,7 @@ fn prepare_cudnn_conv3d_with_varena(
             dilation_t,
             dilation_h,
             dilation_w,
-            c_int::from(is_f32),
+            dtype_code,
             c_int::from(is_ndhwc),
             &mut ndhwc_scratch_bytes,
         )
@@ -5196,6 +5408,59 @@ fn prepare_cudnn_conv3d_with_varena(
     let ws_needed = ws_bytes as usize;
     let _ = ensure_cudnn_varena_buffers(sidecar, ws_needed, ndhwc_scratch_bytes, stream)?;
     Ok(Some((ws_needed, ndhwc_scratch_bytes)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_cudnn_conv3d_with_varena(
+    sidecar: &KernelSidecarBundle,
+    n: i32,
+    c_in: i32,
+    d_in: i32,
+    h_in: i32,
+    w_in: i32,
+    c_out: i32,
+    kt: i32,
+    kh: i32,
+    kw: i32,
+    stride_t: i32,
+    stride_h: i32,
+    stride_w: i32,
+    pad_t_left: i32,
+    pad_t_right: i32,
+    pad_h: i32,
+    pad_w: i32,
+    dilation_t: i32,
+    dilation_h: i32,
+    dilation_w: i32,
+    is_f32: bool,
+    is_ndhwc: bool,
+    stream: u64,
+) -> Result<Option<(usize, usize)>> {
+    prepare_cudnn_conv3d_dtype_with_varena(
+        sidecar,
+        n,
+        c_in,
+        d_in,
+        h_in,
+        w_in,
+        c_out,
+        kt,
+        kh,
+        kw,
+        stride_t,
+        stride_h,
+        stride_w,
+        pad_t_left,
+        pad_t_right,
+        pad_h,
+        pad_w,
+        dilation_t,
+        dilation_h,
+        dilation_w,
+        c_int::from(is_f32),
+        is_ndhwc,
+        stream,
+    )
 }
 
 /// Release persistent cuDNN workspace and NHWC scratch across any live loaded sidecars for
@@ -5556,6 +5821,321 @@ impl StrassenKernelOps {
     /// Whether runtime-loaded native cuDNN 9 5D Conv3d is available on the current CUDA device.
     pub fn cudnn_conv3d_available(&self) -> bool {
         self.sidecar.has_cudnn_conv3d() && self.cudnn_conv2d_available()
+    }
+
+    /// Whether runtime-loaded native FP16 cuDNN 9 5D Conv3d is available on the current CUDA device.
+    pub fn cudnn_conv3d_f16_available(&self) -> bool {
+        self.sidecar.has_cudnn_conv3d_f16() && self.cudnn_conv2d_available()
+    }
+
+    /// Execute native FP16 cuDNN 9 5D NDHWC Graph Conv3d with asymmetric causal temporal padding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cudnn_conv3d_ndhwc_f16(
+        &self,
+        x_ndhwc: CuDevicePtr,
+        w_ndhwc: CuDevicePtr,
+        y_ndhwc: CuDevicePtr,
+        n: i32,
+        c_in: i32,
+        d_in: i32,
+        h_in: i32,
+        w_in: i32,
+        c_out: i32,
+        kt: i32,
+        kh: i32,
+        kw: i32,
+        stride_t: i32,
+        stride_h: i32,
+        stride_w: i32,
+        pad_t_left: i32,
+        pad_t_right: i32,
+        pad_h: i32,
+        pad_w: i32,
+        dilation_t: i32,
+        dilation_h: i32,
+        dilation_w: i32,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let cudnn = self.sidecar.cudnn().ok_or_else(|| {
+            Error::Unsupported("loaded sidecar does not export cuDNN symbols".into())
+        })?;
+        let func = cudnn.conv3d_ndhwc_f16.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_cudnn_conv3d_ndhwc_f16".into(),
+            )
+        })?;
+        // SAFETY: Caller provides valid 5D NDHWC FP16 device buffers and scratch workspace on `stream`.
+        let mut rc = unsafe {
+            func(
+                x_ndhwc as *const c_void,
+                w_ndhwc as *const c_void,
+                y_ndhwc as *mut c_void,
+                n,
+                c_in,
+                d_in,
+                h_in,
+                w_in,
+                c_out,
+                kt,
+                kh,
+                kw,
+                stride_t,
+                stride_h,
+                stride_w,
+                pad_t_left,
+                pad_t_right,
+                pad_h,
+                pad_w,
+                dilation_t,
+                dilation_h,
+                dilation_w,
+                workspace.ptr() as *mut c_void,
+                workspace.bytes(),
+                stream.raw(),
+            )
+        };
+        if rc == CUDA_ERROR_MEMORY_ALLOCATION
+            && prepare_cudnn_conv3d_dtype_with_varena(
+                &self.sidecar,
+                n,
+                c_in,
+                d_in,
+                h_in,
+                w_in,
+                c_out,
+                kt,
+                kh,
+                kw,
+                stride_t,
+                stride_h,
+                stride_w,
+                pad_t_left,
+                pad_t_right,
+                pad_h,
+                pad_w,
+                dilation_t,
+                dilation_h,
+                dilation_w,
+                2,
+                true,
+                stream.raw() as u64,
+            )?
+            .is_some()
+        {
+            // SAFETY: `varena`-backed workspace was just bound for this 5D NDHWC FP16 Conv3d plan.
+            rc = unsafe {
+                func(
+                    x_ndhwc as *const c_void,
+                    w_ndhwc as *const c_void,
+                    y_ndhwc as *mut c_void,
+                    n,
+                    c_in,
+                    d_in,
+                    h_in,
+                    w_in,
+                    c_out,
+                    kt,
+                    kh,
+                    kw,
+                    stride_t,
+                    stride_h,
+                    stride_w,
+                    pad_t_left,
+                    pad_t_right,
+                    pad_h,
+                    pad_w,
+                    dilation_t,
+                    dilation_h,
+                    dilation_w,
+                    workspace.ptr() as *mut c_void,
+                    workspace.bytes(),
+                    stream.raw(),
+                )
+            };
+        }
+        if rc == 801 {
+            return Err(Error::Unsupported(
+                "strassen_cudnn_conv3d_ndhwc_f16 declined shape".into(),
+            ));
+        }
+        check_cu("strassen_cudnn_conv3d_ndhwc_f16", rc)
+    }
+
+    /// Execute native FP16 cuDNN 9 5D NCDHW Graph Conv3d with `varena`-backed workspace & scratch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cudnn_conv3d_ncdhw_f16(
+        &self,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        y: CuDevicePtr,
+        n: i32,
+        c_in: i32,
+        d_in: i32,
+        h_in: i32,
+        w_in: i32,
+        c_out: i32,
+        kt: i32,
+        kh: i32,
+        kw: i32,
+        stride_t: i32,
+        stride_h: i32,
+        stride_w: i32,
+        pad_t_left: i32,
+        pad_t_right: i32,
+        pad_h: i32,
+        pad_w: i32,
+        dilation_t: i32,
+        dilation_h: i32,
+        dilation_w: i32,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let cudnn = self.sidecar.cudnn().ok_or_else(|| {
+            Error::Unsupported("loaded sidecar does not export cuDNN symbols".into())
+        })?;
+        let func = cudnn.conv3d_f16_ex.ok_or_else(|| {
+            Error::Unsupported("loaded sidecar does not export strassen_cudnn_conv3d_f16_ex".into())
+        })?;
+        // SAFETY: Caller supplies valid 5D NCDHW FP16 device buffers and workspace on `stream`.
+        let mut rc = unsafe {
+            func(
+                x as *const c_void,
+                w as *const c_void,
+                y as *mut c_void,
+                n,
+                c_in,
+                d_in,
+                h_in,
+                w_in,
+                c_out,
+                kt,
+                kh,
+                kw,
+                stride_t,
+                stride_h,
+                stride_w,
+                pad_t_left,
+                pad_t_right,
+                pad_h,
+                pad_w,
+                dilation_t,
+                dilation_h,
+                dilation_w,
+                std::ptr::null_mut(),
+                0,
+                workspace.ptr() as *mut c_void,
+                workspace.bytes(),
+                stream.raw(),
+            )
+        };
+        if rc == CUDA_ERROR_MEMORY_ALLOCATION
+            && let Some((_ws_needed, ndhwc_scratch_needed)) =
+                prepare_cudnn_conv3d_dtype_with_varena(
+                    &self.sidecar,
+                    n,
+                    c_in,
+                    d_in,
+                    h_in,
+                    w_in,
+                    c_out,
+                    kt,
+                    kh,
+                    kw,
+                    stride_t,
+                    stride_h,
+                    stride_w,
+                    pad_t_left,
+                    pad_t_right,
+                    pad_h,
+                    pad_w,
+                    dilation_t,
+                    dilation_h,
+                    dilation_w,
+                    2,
+                    false,
+                    stream.raw() as u64,
+                )?
+        {
+            if ndhwc_scratch_needed > MAX_PERSISTENT_CUDNN_CONV_SCRATCH_BYTES {
+                let transient = TransientCudnnScratch::alloc(
+                    cudnn_current_device(),
+                    ndhwc_scratch_needed,
+                    stream.raw() as u64,
+                )?;
+                // SAFETY: `transient` is a live `varena::working` buffer valid on `stream`.
+                rc = unsafe {
+                    func(
+                        x as *const c_void,
+                        w as *const c_void,
+                        y as *mut c_void,
+                        n,
+                        c_in,
+                        d_in,
+                        h_in,
+                        w_in,
+                        c_out,
+                        kt,
+                        kh,
+                        kw,
+                        stride_t,
+                        stride_h,
+                        stride_w,
+                        pad_t_left,
+                        pad_t_right,
+                        pad_h,
+                        pad_w,
+                        dilation_t,
+                        dilation_h,
+                        dilation_w,
+                        transient.ptr as *mut c_void,
+                        transient.bytes,
+                        workspace.ptr() as *mut c_void,
+                        workspace.bytes(),
+                        stream.raw(),
+                    )
+                };
+            } else {
+                // SAFETY: Persistent `varena`-backed workspace & NDHWC scratch were just bound.
+                rc = unsafe {
+                    func(
+                        x as *const c_void,
+                        w as *const c_void,
+                        y as *mut c_void,
+                        n,
+                        c_in,
+                        d_in,
+                        h_in,
+                        w_in,
+                        c_out,
+                        kt,
+                        kh,
+                        kw,
+                        stride_t,
+                        stride_h,
+                        stride_w,
+                        pad_t_left,
+                        pad_t_right,
+                        pad_h,
+                        pad_w,
+                        dilation_t,
+                        dilation_h,
+                        dilation_w,
+                        std::ptr::null_mut(),
+                        0,
+                        workspace.ptr() as *mut c_void,
+                        workspace.bytes(),
+                        stream.raw(),
+                    )
+                };
+            }
+        }
+        if rc == 801 {
+            return Err(Error::Unsupported(
+                "strassen_cudnn_conv3d_ncdhw_f16 declined shape".into(),
+            ));
+        }
+        check_cu("strassen_cudnn_conv3d_ncdhw_f16", rc)
     }
 
     /// Execute native cuDNN 9 5D NDHWC Graph Conv3d (BF16 or FP32) with native asymmetric
@@ -6048,6 +6628,210 @@ impl StrassenKernelOps {
             scale,
             stream,
         )
+    }
+
+    /// Run cuDNN 9 FP16 Flash SDPA, falling back cleanly to `strassen_flash_sdpa_f16_scalar`
+    /// whenever cuDNN 9 is unavailable or declines the shape.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cudnn_sdpa_f16(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        v_seq_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if let Some(cudnn) = self.sidecar.cudnn()
+            && let Some(func) = cudnn.sdpa_f16
+        {
+            // SAFETY: Caller supplies valid FP16 Q/K/V/O device buffers matching sequence lengths & strides.
+            let mut rc = unsafe {
+                func(
+                    q as *const c_void,
+                    k as *const c_void,
+                    v as *const c_void,
+                    out as *mut c_void,
+                    batch,
+                    heads,
+                    seq_q,
+                    seq_k,
+                    head_dim,
+                    q_seq_stride,
+                    k_seq_stride,
+                    v_seq_stride,
+                    o_seq_stride,
+                    scale,
+                    stream.raw(),
+                )
+            };
+            if rc == CUDA_ERROR_MEMORY_ALLOCATION
+                && prepare_cudnn_sdpa_f16_with_varena(
+                    &self.sidecar,
+                    batch,
+                    heads,
+                    seq_q,
+                    seq_k,
+                    head_dim,
+                    q_seq_stride,
+                    k_seq_stride,
+                    v_seq_stride,
+                    o_seq_stride,
+                    false,
+                    stream.raw() as u64,
+                )?
+            {
+                // SAFETY: `varena`-backed workspace was just bound for this FP16 SDPA plan.
+                rc = unsafe {
+                    func(
+                        q as *const c_void,
+                        k as *const c_void,
+                        v as *const c_void,
+                        out as *mut c_void,
+                        batch,
+                        heads,
+                        seq_q,
+                        seq_k,
+                        head_dim,
+                        q_seq_stride,
+                        k_seq_stride,
+                        v_seq_stride,
+                        o_seq_stride,
+                        scale,
+                        stream.raw(),
+                    )
+                };
+            }
+            if rc == 0 {
+                crate::v1::telemetry::inc_attn_cudnn9();
+                return Ok(());
+            }
+            crate::v1::telemetry::inc_attn_cudnn9_fallback_fa2();
+        }
+        self.flash_sdpa_f16_scalar(
+            q,
+            k,
+            v,
+            out,
+            batch,
+            heads,
+            seq_q,
+            seq_k,
+            head_dim,
+            q_seq_stride,
+            k_seq_stride,
+            v_seq_stride,
+            o_seq_stride,
+            scale,
+            stream,
+        )
+    }
+
+    /// Run cuDNN 9 bottom-right causal FP16 Flash SDPA (`row + (S_k - S_q) >= col`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn cudnn_sdpa_causal_f16(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        v_seq_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self
+            .sidecar
+            .cudnn()
+            .and_then(|c| c.sdpa_causal_f16)
+            .ok_or_else(|| {
+                Error::Unsupported(
+                    "loaded sidecar does not export strassen_cudnn_sdpa_causal_f16".into(),
+                )
+            })?;
+        // SAFETY: Caller supplies valid FP16 Q/K/V/O device buffers matching sequence lengths & strides.
+        let mut rc = unsafe {
+            func(
+                q as *const c_void,
+                k as *const c_void,
+                v as *const c_void,
+                out as *mut c_void,
+                batch,
+                heads,
+                seq_q,
+                seq_k,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+                scale,
+                stream.raw(),
+            )
+        };
+        if rc == CUDA_ERROR_MEMORY_ALLOCATION
+            && prepare_cudnn_sdpa_f16_with_varena(
+                &self.sidecar,
+                batch,
+                heads,
+                seq_q,
+                seq_k,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+                true,
+                stream.raw() as u64,
+            )?
+        {
+            // SAFETY: `varena`-backed workspace was just bound for this causal FP16 SDPA plan.
+            rc = unsafe {
+                func(
+                    q as *const c_void,
+                    k as *const c_void,
+                    v as *const c_void,
+                    out as *mut c_void,
+                    batch,
+                    heads,
+                    seq_q,
+                    seq_k,
+                    head_dim,
+                    q_seq_stride,
+                    k_seq_stride,
+                    v_seq_stride,
+                    o_seq_stride,
+                    scale,
+                    stream.raw(),
+                )
+            };
+        }
+        if rc == 0 {
+            crate::v1::telemetry::inc_attn_cudnn9_causal();
+            return Ok(());
+        }
+        if rc == 801 {
+            return Err(Error::Unsupported(format!(
+                "strassen_cudnn_sdpa_causal_f16 declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
+            )));
+        }
+        check_cu("strassen_cudnn_sdpa_causal_f16", rc)
     }
 
     /// Pre-build and cache a cuDNN 9 bottom-right causal SDPA execution plan OUTSIDE CUDA Graph capture.
@@ -6587,6 +7371,270 @@ impl StrassenKernelOps {
         check_cu("strassen_cudnn_conv2d_bf16", rc)
     }
 
+    /// Run cuDNN 9 NHWC Graph Tensor Core FP16 Conv2d directly on channels-last `[N, H, W, C]`
+    /// activations and `[C_out, kH, kW, C_in]` weights.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cudnn_conv2d_nhwc_f16(
+        &self,
+        x_nhwc: CuDevicePtr,
+        w_nhwc: CuDevicePtr,
+        y_nhwc: CuDevicePtr,
+        n: i32,
+        c_in: i32,
+        h_in: i32,
+        w_in: i32,
+        c_out: i32,
+        kh: i32,
+        kw: i32,
+        stride_h: i32,
+        stride_w: i32,
+        pad_h: i32,
+        pad_w: i32,
+        dilation_h: i32,
+        dilation_w: i32,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self
+            .sidecar
+            .cudnn()
+            .and_then(|c| c.conv2d_nhwc_f16)
+            .ok_or_else(|| {
+                Error::Unsupported(
+                    "loaded sidecar does not export strassen_cudnn_conv2d_nhwc_f16".into(),
+                )
+            })?;
+        // SAFETY: Caller supplies valid NHWC FP16 `x_nhwc`, `w_nhwc`, `y_nhwc` and scratch `workspace` on `stream`.
+        let mut rc = unsafe {
+            func(
+                x_nhwc as *const c_void,
+                w_nhwc as *const c_void,
+                y_nhwc as *mut c_void,
+                n,
+                c_in,
+                h_in,
+                w_in,
+                c_out,
+                kh,
+                kw,
+                stride_h,
+                stride_w,
+                pad_h,
+                pad_w,
+                dilation_h,
+                dilation_w,
+                workspace.ptr() as *mut c_void,
+                workspace.bytes(),
+                stream.raw(),
+            )
+        };
+        if rc == CUDA_ERROR_MEMORY_ALLOCATION
+            && prepare_cudnn_conv2d_f16_with_varena(
+                &self.sidecar,
+                n,
+                c_in,
+                h_in,
+                w_in,
+                c_out,
+                kh,
+                kw,
+                stride_h,
+                stride_w,
+                pad_h,
+                pad_w,
+                dilation_h,
+                dilation_w,
+                true,
+                stream.raw() as u64,
+            )?
+            .is_some()
+        {
+            // SAFETY: `varena`-backed workspace was just bound for this FP16 NHWC Conv2d plan.
+            rc = unsafe {
+                func(
+                    x_nhwc as *const c_void,
+                    w_nhwc as *const c_void,
+                    y_nhwc as *mut c_void,
+                    n,
+                    c_in,
+                    h_in,
+                    w_in,
+                    c_out,
+                    kh,
+                    kw,
+                    stride_h,
+                    stride_w,
+                    pad_h,
+                    pad_w,
+                    dilation_h,
+                    dilation_w,
+                    workspace.ptr() as *mut c_void,
+                    workspace.bytes(),
+                    stream.raw(),
+                )
+            };
+        }
+        check_cu("strassen_cudnn_conv2d_nhwc_f16", rc)
+    }
+
+    /// Run cuDNN 9 Tensor Core FP16 NCHW Conv2d (NHWC Graph fast path + tiled transpose, falling
+    /// back cleanly to classic cuDNN CNN NCHW Conv2d).
+    #[allow(clippy::too_many_arguments)]
+    pub fn cudnn_conv2d_f16(
+        &self,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        y: CuDevicePtr,
+        n: i32,
+        c_in: i32,
+        h_in: i32,
+        w_in: i32,
+        c_out: i32,
+        kh: i32,
+        kw: i32,
+        stride_h: i32,
+        stride_w: i32,
+        pad_h: i32,
+        pad_w: i32,
+        dilation_h: i32,
+        dilation_w: i32,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let cudnn = self.sidecar.cudnn().ok_or_else(|| {
+            Error::Unsupported("loaded sidecar does not export strassen_cudnn_conv2d_f16".into())
+        })?;
+        let func = cudnn.conv2d_f16.ok_or_else(|| {
+            Error::Unsupported("loaded sidecar does not export strassen_cudnn_conv2d_f16".into())
+        })?;
+        // SAFETY: Caller supplies valid NCHW FP16 `x`, `w`, `y` and scratch `workspace` on `stream`.
+        let mut rc = unsafe {
+            func(
+                x as *const c_void,
+                w as *const c_void,
+                y as *mut c_void,
+                n,
+                c_in,
+                h_in,
+                w_in,
+                c_out,
+                kh,
+                kw,
+                stride_h,
+                stride_w,
+                pad_h,
+                pad_w,
+                dilation_h,
+                dilation_w,
+                workspace.ptr() as *mut c_void,
+                workspace.bytes(),
+                stream.raw(),
+            )
+        };
+        if rc == CUDA_ERROR_MEMORY_ALLOCATION
+            && let Some((_ws_needed, nhwc_scratch_needed)) = prepare_cudnn_conv2d_f16_with_varena(
+                &self.sidecar,
+                n,
+                c_in,
+                h_in,
+                w_in,
+                c_out,
+                kh,
+                kw,
+                stride_h,
+                stride_w,
+                pad_h,
+                pad_w,
+                dilation_h,
+                dilation_w,
+                false,
+                stream.raw() as u64,
+            )?
+        {
+            if nhwc_scratch_needed > MAX_PERSISTENT_CUDNN_CONV_SCRATCH_BYTES
+                && let Some(func_ex) = cudnn.conv2d_f16_ex
+            {
+                let transient = TransientCudnnScratch::alloc(
+                    cudnn_current_device(),
+                    nhwc_scratch_needed,
+                    stream.raw() as u64,
+                )?;
+                // SAFETY: `transient` is a live `varena::working` buffer valid on `stream`.
+                rc = unsafe {
+                    func_ex(
+                        x as *const c_void,
+                        w as *const c_void,
+                        y as *mut c_void,
+                        n,
+                        c_in,
+                        h_in,
+                        w_in,
+                        c_out,
+                        kh,
+                        kw,
+                        stride_h,
+                        stride_w,
+                        pad_h,
+                        pad_w,
+                        dilation_h,
+                        dilation_w,
+                        transient.ptr as *mut c_void,
+                        transient.bytes,
+                        workspace.ptr() as *mut c_void,
+                        workspace.bytes(),
+                        stream.raw(),
+                    )
+                };
+            } else {
+                // SAFETY: Persistent `varena`-backed workspace & NHWC scratch were just bound.
+                rc = unsafe {
+                    func(
+                        x as *const c_void,
+                        w as *const c_void,
+                        y as *mut c_void,
+                        n,
+                        c_in,
+                        h_in,
+                        w_in,
+                        c_out,
+                        kh,
+                        kw,
+                        stride_h,
+                        stride_w,
+                        pad_h,
+                        pad_w,
+                        dilation_h,
+                        dilation_w,
+                        workspace.ptr() as *mut c_void,
+                        workspace.bytes(),
+                        stream.raw(),
+                    )
+                };
+            }
+        }
+        check_cu("strassen_cudnn_conv2d_f16", rc)
+    }
+
+    /// In-place row-broadcast FP16 bias add: `y[r, c] += bias[c]`.
+    pub fn add_bias_f16(
+        &self,
+        y: CuDevicePtr,
+        bias: CuDevicePtr,
+        rows: i64,
+        dim: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().add_bias_f16.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_add_bias_f16; rebuild sidecar".into(),
+            )
+        })?;
+        // SAFETY: Caller supplies valid FP16 device buffers `y[rows, dim]` and `bias[dim]`.
+        check_cu("strassen_add_bias_f16", unsafe {
+            func(y as *mut c_void, bias as *const c_void, rows, dim, stream.raw())
+        })
+    }
+
     /// In-place row-broadcast BF16 bias add: `y[r, c] += bias[c]`.
     pub fn add_bias_bf16(
         &self,
@@ -6623,6 +7671,35 @@ impl StrassenKernelOps {
         // SAFETY: Caller supplies valid device pointers matching `(rows, dim)` on `stream`.
         check_cu("strassen_rms_norm_bf16", unsafe {
             (self.ew().rms_norm_bf16)(
+                x as *const c_void,
+                w_ptr,
+                out as *mut c_void,
+                rows,
+                dim,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_f16(
+        &self,
+        x: CuDevicePtr,
+        weight: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        rows: i64,
+        dim: i32,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().rms_norm_f16.ok_or_else(|| {
+            Error::Unsupported("loaded sidecar does not export strassen_rms_norm_f16".into())
+        })?;
+        let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid FP16 device pointers matching `(rows, dim)` on `stream`.
+        check_cu("strassen_rms_norm_f16", unsafe {
+            func(
                 x as *const c_void,
                 w_ptr,
                 out as *mut c_void,
@@ -6728,6 +7805,53 @@ impl StrassenKernelOps {
         // SAFETY: Caller supplies valid BF16 device buffers of `count` elements.
         check_cu("strassen_silu_bf16", unsafe {
             (self.ew().silu_bf16)(x as *const c_void, out as *mut c_void, count, stream.raw())
+        })
+    }
+
+    pub fn silu_f16(
+        &self,
+        x: CuDevicePtr,
+        out: CuDevicePtr,
+        count: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().silu_f16.ok_or_else(|| {
+            Error::Unsupported("loaded sidecar does not export strassen_silu_f16".into())
+        })?;
+        // SAFETY: Caller supplies valid FP16 device buffers of `count` elements.
+        check_cu("strassen_silu_f16", unsafe {
+            func(x as *const c_void, out as *mut c_void, count, stream.raw())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_residual_f16(
+        &self,
+        x: CuDevicePtr,
+        sub: CuDevicePtr,
+        gate: Option<CuDevicePtr>,
+        rows: i64,
+        dim: i32,
+        rows_per_batch: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().gated_residual_f16.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_gated_residual_f16".into(),
+            )
+        })?;
+        let gate_ptr = gate.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid FP16 device buffers for `x`, `sub`, and optional `gate`.
+        check_cu("strassen_gated_residual_f16", unsafe {
+            func(
+                x as *mut c_void,
+                sub as *const c_void,
+                gate_ptr,
+                rows,
+                dim,
+                rows_per_batch,
+                stream.raw(),
+            )
         })
     }
 
@@ -6865,6 +7989,54 @@ impl StrassenKernelOps {
             .unwrap_or(self.ew().flash_sdpa_bf16);
         // SAFETY: Caller supplies valid Q/K/V/O device buffers matching sequence lengths & strides.
         check_cu("strassen_flash_sdpa_bf16_scalar", unsafe {
+            func(
+                q as *const c_void,
+                k as *const c_void,
+                v as *const c_void,
+                out as *mut c_void,
+                batch,
+                heads,
+                seq_q,
+                seq_k,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+                scale,
+                stream.raw(),
+            )
+        })?;
+        crate::v1::telemetry::inc_attn_fa2_scalar();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_sdpa_f16_scalar(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        v_seq_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().flash_sdpa_f16_scalar.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_flash_sdpa_f16_scalar".into(),
+            )
+        })?;
+        // SAFETY: Caller supplies valid FP16 Q/K/V/O device buffers matching sequence lengths & strides.
+        check_cu("strassen_flash_sdpa_f16_scalar", unsafe {
             func(
                 q as *const c_void,
                 k as *const c_void,
@@ -8285,6 +9457,261 @@ impl StrassenKernelOps {
         self.ew().row_softmax_bf16.is_some()
     }
 
+    /// Whether the loaded sidecar exports `strassen_row_softmax_f16`.
+    #[inline]
+    pub fn has_row_softmax_f16(&self) -> bool {
+        self.ew().row_softmax_f16.is_some()
+    }
+
+    /// Whether the loaded sidecar exports `strassen_zero_center_rms_norm_f16`.
+    #[inline]
+    pub fn has_zero_center_rms_norm_f16(&self) -> bool {
+        self.ew().zero_center_rms_norm_f16.is_some()
+    }
+
+    /// Whether the loaded sidecar exports `strassen_fused_adaln_layernorm_f16`.
+    #[inline]
+    pub fn has_fused_adaln_layernorm_f16(&self) -> bool {
+        self.ew().fused_adaln_layernorm_f16.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn affine_modulate_f16(
+        &self,
+        x: CuDevicePtr,
+        shift: Option<CuDevicePtr>,
+        scale: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        rows: i64,
+        dim: i32,
+        rows_per_frame: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().affine_modulate_f16.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_affine_modulate_f16".into(),
+            )
+        })?;
+        let shift_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
+        let scale_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid FP16 device buffers for `x`, optional `shift`/`scale`, and `out`.
+        check_cu("strassen_affine_modulate_f16", unsafe {
+            func(
+                x as *const c_void,
+                shift_ptr,
+                scale_ptr,
+                out as *mut c_void,
+                rows,
+                dim,
+                rows_per_frame,
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn attn_head_gate_f16(
+        &self,
+        attn_out: CuDevicePtr,
+        gate_logits: CuDevicePtr,
+        tokens: i64,
+        heads: i32,
+        head_dim: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().attn_head_gate_f16.ok_or_else(|| {
+            Error::Unsupported("loaded sidecar does not export strassen_attn_head_gate_f16".into())
+        })?;
+        // SAFETY: Caller supplies valid FP16 device buffers for `attn_out` and `gate_logits`.
+        check_cu("strassen_attn_head_gate_f16", unsafe {
+            func(
+                attn_out as *mut c_void,
+                gate_logits as *const c_void,
+                tokens,
+                heads,
+                head_dim,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// In-place exact FP32 row-wise softmax over contiguous FP16 `[rows, cols]`.
+    pub fn row_softmax_f16(
+        &self,
+        data: CuDevicePtr,
+        rows: i64,
+        cols: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        let func = self.ew().row_softmax_f16.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_row_softmax_f16; rebuild sidecar".into(),
+            )
+        })?;
+        // SAFETY: Caller supplies a valid contiguous FP16 `[rows, cols]` device buffer on `stream`.
+        check_cu("strassen_row_softmax_f16", unsafe {
+            func(data as *mut c_void, rows, cols, stream.raw())
+        })
+    }
+
+    /// Single-pass fused FP16 RMSNorm (+ optional weight) + AdaLN modulation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_adaln_rmsnorm_f16(
+        &self,
+        out: CuDevicePtr,
+        x: CuDevicePtr,
+        weight: Option<CuDevicePtr>,
+        shift: Option<CuDevicePtr>,
+        scale: Option<CuDevicePtr>,
+        rows: i64,
+        cols: i32,
+        rows_per_mod: i64,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if let Some(func) = self.ew().fused_adaln_rmsnorm_f16 {
+            let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
+            let sh_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
+            let sc_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
+            // SAFETY: Caller supplies valid FP16 device buffers matching `(rows, cols)` and `rows_per_mod`.
+            return check_cu("strassen_fused_adaln_rmsnorm_f16", unsafe {
+                func(
+                    out as *mut c_void,
+                    x as *const c_void,
+                    w_ptr,
+                    sh_ptr,
+                    sc_ptr,
+                    rows,
+                    cols,
+                    rows_per_mod,
+                    eps,
+                    stream.raw(),
+                )
+            });
+        }
+        self.rms_norm_f16(x, weight, out, rows, cols, eps, stream)?;
+        if shift.is_some() || scale.is_some() {
+            self.affine_modulate_f16(out, shift, scale, out, rows, cols, rows_per_mod, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Single-pass fused FP16 LayerNorm (+ optional weight/bias) + AdaLN modulation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_adaln_layernorm_f16(
+        &self,
+        out: CuDevicePtr,
+        x: CuDevicePtr,
+        weight: Option<CuDevicePtr>,
+        bias: Option<CuDevicePtr>,
+        shift: Option<CuDevicePtr>,
+        scale: Option<CuDevicePtr>,
+        rows: i64,
+        cols: i32,
+        rows_per_mod: i64,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().fused_adaln_layernorm_f16.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_fused_adaln_layernorm_f16".into(),
+            )
+        })?;
+        let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
+        let b_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+        let sh_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
+        let sc_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid FP16 device buffers matching `(rows, cols)` and `rows_per_mod`.
+        check_cu("strassen_fused_adaln_layernorm_f16", unsafe {
+            func(
+                out as *mut c_void,
+                x as *const c_void,
+                w_ptr,
+                b_ptr,
+                sh_ptr,
+                sc_ptr,
+                rows,
+                cols,
+                rows_per_mod,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Single-pass fused FP16 gated residual (`half2` vectorized when aligned).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_gate_residual_f16(
+        &self,
+        out: CuDevicePtr,
+        residual: CuDevicePtr,
+        x: CuDevicePtr,
+        gate: Option<CuDevicePtr>,
+        rows: i64,
+        cols: i32,
+        rows_per_gate: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if let Some(func) = self.ew().fused_gate_residual_f16 {
+            let gate_ptr = gate.map_or(std::ptr::null(), |p| p as *const c_void);
+            // SAFETY: Caller supplies valid FP16 device buffers matching `(rows, cols)` and `rows_per_gate`.
+            return check_cu("strassen_fused_gate_residual_f16", unsafe {
+                func(
+                    out as *mut c_void,
+                    residual as *const c_void,
+                    x as *const c_void,
+                    gate_ptr,
+                    rows,
+                    cols,
+                    rows_per_gate,
+                    stream.raw(),
+                )
+            });
+        }
+        if out == residual {
+            return self.gated_residual_f16(residual, x, gate, rows, cols, rows_per_gate, stream);
+        }
+        Err(Error::Unsupported(
+            "loaded sidecar does not export strassen_fused_gate_residual_f16".into(),
+        ))
+    }
+
+    /// Single-pass fused FP16 `GateMode::Tanh` gated residual (`out = residual + tanh(gate) * x`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_tanh_gate_residual_f16(
+        &self,
+        out: CuDevicePtr,
+        residual: CuDevicePtr,
+        x: CuDevicePtr,
+        gate: Option<CuDevicePtr>,
+        rows: i64,
+        cols: i32,
+        rows_per_gate: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().fused_tanh_gate_residual_f16.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_fused_tanh_gate_residual_f16".into(),
+            )
+        })?;
+        let gate_ptr = gate.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid FP16 device buffers matching `(rows, cols)` and `rows_per_gate`.
+        check_cu("strassen_fused_tanh_gate_residual_f16", unsafe {
+            func(
+                out as *mut c_void,
+                residual as *const c_void,
+                x as *const c_void,
+                gate_ptr,
+                rows,
+                cols,
+                rows_per_gate,
+                stream.raw(),
+            )
+        })
+    }
+
     /// Whether the loaded sidecar exports single-launch MoE gather/combine kernels
     /// (`strassen_gather_rows_bf16` and `strassen_moe_combine_bf16`).
     #[inline]
@@ -9344,6 +10771,36 @@ impl StrassenKernelOps {
         })
     }
 
+    /// In-place LayerScale residual update (`x += y * scale`) with FP32 scale over FP16 activations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layerscale_residual_f16_f32(
+        &self,
+        x: CuDevicePtr,
+        y: CuDevicePtr,
+        scale: CuDevicePtr,
+        rows: i64,
+        dim: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let vae = self.sidecar.require_vae_3d()?;
+        let func = vae.layerscale_residual_f16_f32.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_layerscale_residual_f16_f32".into(),
+            )
+        })?;
+        // SAFETY: Caller supplies valid FP16 `x`/`y` and FP32 `scale` buffers matching `(rows, dim)`.
+        check_cu("strassen_layerscale_residual_f16_f32", unsafe {
+            func(
+                x as *mut c_void,
+                y as *const c_void,
+                scale as *const f32,
+                rows,
+                dim,
+                stream.raw(),
+            )
+        })
+    }
+
     /// In-place 2D/3D ViT partial RoPE (`rot_dim <= head_dim`, leaving `num_suffix_tokens` unrotated)
     /// over FP32 or BF16 `[B, S, H, D]` Q (and optional K) tensors.
     #[allow(clippy::too_many_arguments)]
@@ -10030,6 +11487,67 @@ impl StrassenKernelOps {
         })
     }
 
+    /// Dense NCDHW FP16 3D convolution with FP32 accumulation, optional bias, and asymmetric temporal padding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv3d_f16(
+        &self,
+        x: CuDevicePtr,
+        weight: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        n: i32,
+        c_in: i32,
+        t_in: i32,
+        h_in: i32,
+        w_in: i32,
+        c_out: i32,
+        kt: i32,
+        kh: i32,
+        kw: i32,
+        stride_t: i32,
+        stride_h: i32,
+        stride_w: i32,
+        pad_t_left: i32,
+        pad_t_right: i32,
+        pad_h: i32,
+        pad_w: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let vae = self.sidecar.require_vae_3d()?;
+        let func = vae.conv3d_f16.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_conv3d_f16; rebuild sidecar".into(),
+            )
+        })?;
+        let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid FP16 device buffers matching the validated NCDHW Conv3d geometry.
+        check_cu("strassen_conv3d_f16", unsafe {
+            func(
+                x as *const c_void,
+                weight as *const c_void,
+                bias_ptr,
+                out as *mut c_void,
+                n,
+                c_in,
+                t_in,
+                h_in,
+                w_in,
+                c_out,
+                kt,
+                kh,
+                kw,
+                stride_t,
+                stride_h,
+                stride_w,
+                pad_t_left,
+                pad_t_right,
+                pad_h,
+                pad_w,
+                stream.raw(),
+            )
+        })
+    }
+
     /// Single-pass zero-center FP32 RMSNorm: `(1 + weight) * rms_norm(x)`.
     #[allow(clippy::too_many_arguments)]
     pub fn zero_center_rms_norm_f32(
@@ -10085,6 +11603,38 @@ impl StrassenKernelOps {
         let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid BF16 device buffers matching `(rows, dim)`.
         check_cu("strassen_zero_center_rms_norm_bf16", unsafe {
+            func(
+                x as *const c_void,
+                w_ptr,
+                out as *mut c_void,
+                rows,
+                dim,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Single-pass zero-center FP16 RMSNorm: `(1 + weight) * rms_norm(x)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn zero_center_rms_norm_f16(
+        &self,
+        x: CuDevicePtr,
+        weight: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        rows: i64,
+        dim: i32,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().zero_center_rms_norm_f16.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_zero_center_rms_norm_f16".into(),
+            )
+        })?;
+        let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid FP16 device buffers matching `(rows, dim)`.
+        check_cu("strassen_zero_center_rms_norm_f16", unsafe {
             func(
                 x as *const c_void,
                 w_ptr,
@@ -10178,6 +11728,26 @@ impl StrassenKernelOps {
         };
         // SAFETY: Caller supplies a valid BF16 device buffer of `count` elements.
         check_cu("strassen_clamp_bf16_inplace", unsafe {
+            func(x as *mut c_void, min_val, max_val, count, stream.raw())
+        })
+    }
+
+    /// FP16 in-place clamp: `x = clamp(x, min_val, max_val)`.
+    pub fn clamp_f16_inplace(
+        &self,
+        x: CuDevicePtr,
+        min_val: f32,
+        max_val: f32,
+        count: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().clamp_f16_inplace.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_clamp_f16_inplace".into(),
+            )
+        })?;
+        // SAFETY: Caller supplies a valid FP16 device buffer of `count` elements.
+        check_cu("strassen_clamp_f16_inplace", unsafe {
             func(x as *mut c_void, min_val, max_val, count, stream.raw())
         })
     }
@@ -12873,6 +14443,334 @@ impl StrassenConvVaeOps {
         })
     }
 
+    /// FP16 GroupNorm (`[B, C, HW]`, NCHW) with exact FP32 stats and optional fused SiLU activation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn group_norm_f16(
+        &self,
+        x: CuDevicePtr,
+        weight: Option<CuDevicePtr>,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        batch: usize,
+        channels: usize,
+        hw: usize,
+        groups: usize,
+        eps: f32,
+        apply_silu: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let f = self
+            .cv()
+            .group_norm_f16
+            .ok_or_else(|| Self::missing_sym("strassen_group_norm_f16"))?;
+        let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
+        let b_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller provides valid FP16 device buffers sized for `(batch, channels, hw)`.
+        check_cu("strassen_group_norm_f16", unsafe {
+            f(
+                x as *const c_void,
+                w_ptr,
+                b_ptr,
+                out as *mut c_void,
+                batch as c_int,
+                channels as c_int,
+                hw as i64,
+                groups as c_int,
+                eps,
+                c_int::from(apply_silu),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// FP16 2D convolution on NCHW tensors: uses cuDNN 9 Tensor Core FP16 Conv2d whenever available,
+    /// falling back seamlessly to strip-tiled `im2col_f16` + `cuBLASLt::linear_fp16` (FP32 accum).
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_f16(
+        &self,
+        cublas: &CublasLt,
+        x: CuDevicePtr,
+        weight: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        batch: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        k_h: usize,
+        k_w: usize,
+        pad: usize,
+        stride: usize,
+        im2col_buf: &impl DeviceMemView,
+        conv_out_buf: &impl DeviceMemView,
+        cublas_ws: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let h_out = (h_in + 2 * pad - k_h) / stride + 1;
+        let w_out = (w_in + 2 * pad - k_w) / stride + 1;
+
+        if self.cudnn_conv2d_ready
+            && (bias.is_none() || self.cv().add_nchw_bias_f16.is_some())
+            && let Some(cudnn) = self.sidecar.cudnn()
+            && let Some(cudnn_conv2d) = cudnn.conv2d_f16
+        {
+            // SAFETY: Caller supplies valid NCHW FP16 device buffers for `x`, `weight`, `out`,
+            // and a valid workspace buffer (`cublas_ws`).
+            let mut rc = unsafe {
+                cudnn_conv2d(
+                    x as *const c_void,
+                    weight as *const c_void,
+                    out as *mut c_void,
+                    batch as c_int,
+                    c_in as c_int,
+                    h_in as c_int,
+                    w_in as c_int,
+                    c_out as c_int,
+                    k_h as c_int,
+                    k_w as c_int,
+                    stride as c_int,
+                    stride as c_int,
+                    pad as c_int,
+                    pad as c_int,
+                    1,
+                    1,
+                    cublas_ws.ptr() as *mut c_void,
+                    cublas_ws.bytes(),
+                    stream.raw(),
+                )
+            };
+            if rc == CUDA_ERROR_MEMORY_ALLOCATION
+                && let Ok(Some((_ws_needed, nhwc_scratch_needed))) =
+                    prepare_cudnn_conv2d_f16_with_varena(
+                        &self.sidecar,
+                        batch as c_int,
+                        c_in as c_int,
+                        h_in as c_int,
+                        w_in as c_int,
+                        c_out as c_int,
+                        k_h as c_int,
+                        k_w as c_int,
+                        stride as c_int,
+                        stride as c_int,
+                        pad as c_int,
+                        pad as c_int,
+                        1,
+                        1,
+                        false,
+                        stream.raw() as u64,
+                    )
+            {
+                if nhwc_scratch_needed > MAX_PERSISTENT_CUDNN_CONV_SCRATCH_BYTES
+                    && let Some(func_ex) = cudnn.conv2d_f16_ex
+                {
+                    if let Ok(transient) = TransientCudnnScratch::alloc(
+                        cudnn_current_device(),
+                        nhwc_scratch_needed,
+                        stream.raw() as u64,
+                    ) {
+                        // SAFETY: `transient` is a live `varena::working` buffer valid on `stream`.
+                        rc = unsafe {
+                            func_ex(
+                                x as *const c_void,
+                                weight as *const c_void,
+                                out as *mut c_void,
+                                batch as c_int,
+                                c_in as c_int,
+                                h_in as c_int,
+                                w_in as c_int,
+                                c_out as c_int,
+                                k_h as c_int,
+                                k_w as c_int,
+                                stride as c_int,
+                                stride as c_int,
+                                pad as c_int,
+                                pad as c_int,
+                                1,
+                                1,
+                                transient.ptr as *mut c_void,
+                                transient.bytes,
+                                cublas_ws.ptr() as *mut c_void,
+                                cublas_ws.bytes(),
+                                stream.raw(),
+                            )
+                        };
+                    }
+                } else {
+                    // SAFETY: Persistent `varena`-backed workspace & NHWC scratch were just bound.
+                    rc = unsafe {
+                        cudnn_conv2d(
+                            x as *const c_void,
+                            weight as *const c_void,
+                            out as *mut c_void,
+                            batch as c_int,
+                            c_in as c_int,
+                            h_in as c_int,
+                            w_in as c_int,
+                            c_out as c_int,
+                            k_h as c_int,
+                            k_w as c_int,
+                            stride as c_int,
+                            stride as c_int,
+                            pad as c_int,
+                            pad as c_int,
+                            1,
+                            1,
+                            cublas_ws.ptr() as *mut c_void,
+                            cublas_ws.bytes(),
+                            stream.raw(),
+                        )
+                    };
+                }
+            }
+            if rc == 0 {
+                if let Some(b) = bias {
+                    self.add_nchw_bias_f16(out, b, batch, c_out, h_out * w_out, stream)?;
+                }
+                return Ok(());
+            }
+        }
+
+        let im2col_fn = self
+            .cv()
+            .im2col_nchw_strip_f16
+            .ok_or_else(|| Self::missing_sym("strassen_im2col_nchw_strip_f16"))?;
+        let scatter_fn = self
+            .cv()
+            .bias_nhwc_to_nchw_strip_f16
+            .ok_or_else(|| Self::missing_sym("strassen_bias_nhwc_to_nchw_strip_f16"))?;
+
+        let plan = plan_conv2d_im2col_fallback(
+            batch,
+            c_in,
+            c_out,
+            k_h,
+            k_w,
+            h_out,
+            w_out,
+            im2col_buf.bytes(),
+            conv_out_buf.bytes(),
+        )?;
+        let driver = cublas_ws.driver();
+        let needs_weight_pad = plan.k_pad != plan.k_dim || plan.n_pad != c_out;
+        let w_in_ptr = if needs_weight_pad {
+            let w_pad_ptr = im2col_buf.ptr();
+            driver.memset_d8_on_stream(w_pad_ptr, 0, plan.w_pad_bytes, stream)?;
+            driver.memcpy_2d_dtod_on_stream(
+                w_pad_ptr,
+                plan.k_pad * 2,
+                0,
+                weight,
+                plan.k_dim * 2,
+                0,
+                plan.k_dim * 2,
+                c_out,
+                stream,
+            )?;
+            w_pad_ptr
+        } else {
+            weight
+        };
+
+        let raw_col_ptr = im2col_buf.ptr() + plan.raw_col_offset as u64;
+        let pad_col_ptr = im2col_buf.ptr() + plan.pad_col_offset as u64;
+        let matmul_out_ptr = conv_out_buf.ptr();
+        let packed_out_ptr = conv_out_buf.ptr() + plan.packed_out_offset as u64;
+
+        let b_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+        let mut h_start = 0usize;
+        while h_start < h_out {
+            let strip_h = (h_out - h_start).min(plan.strip_cap);
+            let m_rows = batch * strip_h * w_out;
+
+            // SAFETY: Strip bounds verified against `im2col_buf.bytes()` in `plan_conv2d_im2col_fallback`.
+            check_cu("strassen_im2col_nchw_strip_f16", unsafe {
+                im2col_fn(
+                    x as *const c_void,
+                    raw_col_ptr as *mut c_void,
+                    batch as c_int,
+                    c_in as c_int,
+                    h_in as c_int,
+                    w_in as c_int,
+                    k_h as c_int,
+                    k_w as c_int,
+                    pad as c_int,
+                    pad as c_int,
+                    stride as c_int,
+                    stride as c_int,
+                    h_start as c_int,
+                    strip_h as c_int,
+                    stream.raw(),
+                )
+            })?;
+
+            let col_in_ptr = if plan.k_pad != plan.k_dim {
+                driver.memset_d8_on_stream(pad_col_ptr, 0, m_rows * plan.k_pad * 2, stream)?;
+                driver.memcpy_2d_dtod_on_stream(
+                    pad_col_ptr,
+                    plan.k_pad * 2,
+                    0,
+                    raw_col_ptr,
+                    plan.k_dim * 2,
+                    0,
+                    plan.k_dim * 2,
+                    m_rows,
+                    stream,
+                )?;
+                pad_col_ptr
+            } else {
+                raw_col_ptr
+            };
+
+            cublas.linear_fp16(
+                col_in_ptr,
+                w_in_ptr,
+                matmul_out_ptr,
+                m_rows,
+                plan.n_pad,
+                plan.k_pad,
+                cublas_ws,
+                stream,
+            )?;
+
+            let bias_src_ptr = if plan.n_pad != c_out {
+                driver.memcpy_2d_dtod_on_stream(
+                    packed_out_ptr,
+                    c_out * 2,
+                    0,
+                    matmul_out_ptr,
+                    plan.n_pad * 2,
+                    0,
+                    c_out * 2,
+                    m_rows,
+                    stream,
+                )?;
+                packed_out_ptr
+            } else {
+                matmul_out_ptr
+            };
+
+            // SAFETY: Strip bounds verified against `conv_out_buf.bytes()` and `out` above.
+            check_cu("strassen_bias_nhwc_to_nchw_strip_f16", unsafe {
+                scatter_fn(
+                    bias_src_ptr as *const c_void,
+                    b_ptr,
+                    out as *mut c_void,
+                    batch as c_int,
+                    c_out as c_int,
+                    h_out as c_int,
+                    w_out as c_int,
+                    h_start as c_int,
+                    strip_h as c_int,
+                    stream.raw(),
+                )
+            })?;
+
+            h_start += strip_h;
+        }
+        Ok(())
+    }
+
     /// BF16 2D convolution on NCHW tensors: uses cuDNN 9 Tensor Core Conv2d whenever available,
     /// falling back seamlessly to strip-tiled `im2col` + `cuBLASLt`.
     #[allow(clippy::too_many_arguments)]
@@ -13221,6 +15119,56 @@ impl StrassenConvVaeOps {
         })
     }
 
+    pub fn add_bias_f16(
+        &self,
+        x: CuDevicePtr,
+        bias: CuDevicePtr,
+        rows: usize,
+        cols: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let f = self
+            .cv()
+            .add_bias_f16
+            .ok_or_else(|| Self::missing_sym("strassen_add_bias_f16"))?;
+        // SAFETY: Caller provides valid FP16 device buffers for `x[rows, cols]` and `bias[cols]`.
+        check_cu("strassen_add_bias_f16", unsafe {
+            f(
+                x as *mut c_void,
+                bias as *const c_void,
+                rows as i64,
+                cols as c_int,
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn add_nchw_bias_f16(
+        &self,
+        y: CuDevicePtr,
+        bias: CuDevicePtr,
+        batch: usize,
+        channels: usize,
+        hw: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let f = self
+            .cv()
+            .add_nchw_bias_f16
+            .ok_or_else(|| Self::missing_sym("strassen_add_nchw_bias_f16"))?;
+        // SAFETY: Caller provides valid FP16 device buffers for `y[batch, channels, hw]` and `bias[channels]`.
+        check_cu("strassen_add_nchw_bias_f16", unsafe {
+            f(
+                y as *mut c_void,
+                bias as *const c_void,
+                batch as c_int,
+                channels as c_int,
+                hw as i64,
+                stream.raw(),
+            )
+        })
+    }
+
     pub fn nchw_to_nhwc_bf16(
         &self,
         src: CuDevicePtr,
@@ -13282,6 +15230,39 @@ impl StrassenConvVaeOps {
         // SAFETY: Caller provides valid BF16 device buffers sized `[rows, dim]` and `[dim]`.
         check_cu("strassen_layer_norm_affine_bf16", unsafe {
             (self.cv().layer_norm_affine_bf16)(
+                x as *const c_void,
+                w_ptr,
+                b_ptr,
+                out as *mut c_void,
+                rows as i64,
+                dim as c_int,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layer_norm_affine_f16(
+        &self,
+        x: CuDevicePtr,
+        weight: Option<CuDevicePtr>,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let f = self
+            .cv()
+            .layer_norm_affine_f16
+            .ok_or_else(|| Self::missing_sym("strassen_layer_norm_affine_f16"))?;
+        let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
+        let b_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller provides valid FP16 device buffers sized `[rows, dim]` and `[dim]`.
+        check_cu("strassen_layer_norm_affine_f16", unsafe {
+            f(
                 x as *const c_void,
                 w_ptr,
                 b_ptr,
@@ -13426,6 +15407,30 @@ impl StrassenConvVaeOps {
         })
     }
 
+    pub fn add_residual_f16(
+        &self,
+        dst: CuDevicePtr,
+        a: CuDevicePtr,
+        b: CuDevicePtr,
+        count: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let f = self
+            .cv()
+            .add_residual_f16
+            .ok_or_else(|| Self::missing_sym("strassen_add_residual_f16"))?;
+        // SAFETY: Caller supplies valid FP16 buffers of `count` elements.
+        check_cu("strassen_add_residual_f16", unsafe {
+            f(
+                dst as *mut c_void,
+                a as *const c_void,
+                b as *const c_void,
+                count as i64,
+                stream.raw(),
+            )
+        })
+    }
+
     pub fn scale_bf16(
         &self,
         src: CuDevicePtr,
@@ -13437,6 +15442,30 @@ impl StrassenConvVaeOps {
         // SAFETY: Caller supplies valid BF16 buffers of `count` elements.
         check_cu("strassen_scale_bf16", unsafe {
             (self.cv().scale_bf16)(
+                src as *const c_void,
+                dst as *mut c_void,
+                scale,
+                count as i64,
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn scale_f16(
+        &self,
+        src: CuDevicePtr,
+        dst: CuDevicePtr,
+        scale: f32,
+        count: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let f = self
+            .cv()
+            .scale_f16
+            .ok_or_else(|| Self::missing_sym("strassen_scale_f16"))?;
+        // SAFETY: Caller supplies valid FP16 buffers of `count` elements.
+        check_cu("strassen_scale_f16", unsafe {
+            f(
                 src as *const c_void,
                 dst as *mut c_void,
                 scale,
@@ -13652,6 +15681,138 @@ impl StrassenConvVaeOps {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_sdpa_f16(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: usize,
+        heads: usize,
+        seq_q: usize,
+        seq_k: usize,
+        head_dim: usize,
+        scale: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if head_dim <= 256 {
+            let stride = (heads * head_dim) as i64;
+            if self.cudnn_sdpa_ready
+                && let Some(cudnn) = self.sidecar.cudnn()
+                && let Some(func) = cudnn.sdpa_f16
+            {
+                // SAFETY: Caller supplies valid 16-byte-aligned `[batch, seq, heads * head_dim]`
+                // FP16 device buffers; falls back cleanly to `strassen_flash_sdpa_f16_scalar` if unsupported.
+                let mut rc = unsafe {
+                    func(
+                        q as *const c_void,
+                        k as *const c_void,
+                        v as *const c_void,
+                        out as *mut c_void,
+                        batch as c_int,
+                        heads as c_int,
+                        seq_q as c_int,
+                        seq_k as c_int,
+                        head_dim as c_int,
+                        stride,
+                        stride,
+                        stride,
+                        stride,
+                        scale,
+                        stream.raw(),
+                    )
+                };
+                if rc == CUDA_ERROR_MEMORY_ALLOCATION
+                    && prepare_cudnn_sdpa_f16_with_varena(
+                        &self.sidecar,
+                        batch as c_int,
+                        heads as c_int,
+                        seq_q as c_int,
+                        seq_k as c_int,
+                        head_dim as c_int,
+                        stride,
+                        stride,
+                        stride,
+                        stride,
+                        false,
+                        stream.raw() as u64,
+                    )
+                    .unwrap_or(false)
+                {
+                    // SAFETY: `varena`-backed workspace was just bound for this FP16 SDPA plan.
+                    rc = unsafe {
+                        func(
+                            q as *const c_void,
+                            k as *const c_void,
+                            v as *const c_void,
+                            out as *mut c_void,
+                            batch as c_int,
+                            heads as c_int,
+                            seq_q as c_int,
+                            seq_k as c_int,
+                            head_dim as c_int,
+                            stride,
+                            stride,
+                            stride,
+                            stride,
+                            scale,
+                            stream.raw(),
+                        )
+                    };
+                }
+                if rc == 0 {
+                    return Ok(());
+                }
+            }
+            let scalar_fn = self
+                .ew()
+                .flash_sdpa_f16_scalar
+                .ok_or_else(|| Self::missing_sym("strassen_flash_sdpa_f16_scalar"))?;
+            // SAFETY: Caller supplies valid `[batch, seq, heads * head_dim]` FP16 buffers.
+            check_cu("strassen_flash_sdpa_f16_scalar", unsafe {
+                scalar_fn(
+                    q as *const c_void,
+                    k as *const c_void,
+                    v as *const c_void,
+                    out as *mut c_void,
+                    batch as c_int,
+                    heads as c_int,
+                    seq_q as c_int,
+                    seq_k as c_int,
+                    head_dim as c_int,
+                    stride,
+                    stride,
+                    stride,
+                    stride,
+                    scale,
+                    stream.raw(),
+                )
+            })
+        } else {
+            let hd512_fn = self
+                .cv()
+                .flash_sdpa_hd512_f16
+                .ok_or_else(|| Self::missing_sym("strassen_flash_sdpa_hd512_f16"))?;
+            // SAFETY: Caller supplies valid `[batch, seq, heads * head_dim]` FP16 buffers (hd <= 512).
+            check_cu("strassen_flash_sdpa_hd512_f16", unsafe {
+                hd512_fn(
+                    q as *const c_void,
+                    k as *const c_void,
+                    v as *const c_void,
+                    out as *mut c_void,
+                    batch as c_int,
+                    heads as c_int,
+                    seq_q as c_int,
+                    seq_k as c_int,
+                    head_dim as c_int,
+                    scale,
+                    stream.raw(),
+                )
+            })
+        }
+    }
+
     pub fn has_deform_im2col_bf16(&self) -> bool {
         self.cv().deform_im2col_bf16.is_some()
     }
@@ -13677,6 +15838,7 @@ impl StrassenConvVaeOps {
     pub fn has_bicubic_interpolate(&self, dtype: crate::tensor::DType) -> bool {
         match dtype {
             crate::tensor::DType::Bf16 => self.cv().bicubic_interpolate_nchw_bf16.is_some(),
+            crate::tensor::DType::Fp16 => self.cv().bicubic_interpolate_nchw_f16.is_some(),
             crate::tensor::DType::F32 => self.cv().bicubic_interpolate_nchw_f32.is_some(),
             _ => false,
         }
@@ -13685,6 +15847,7 @@ impl StrassenConvVaeOps {
     pub fn has_nchw_to_rgb8(&self, dtype: crate::tensor::DType) -> bool {
         match dtype {
             crate::tensor::DType::Bf16 => self.cv().nchw_to_rgb8_bf16.is_some(),
+            crate::tensor::DType::Fp16 => self.cv().nchw_to_rgb8_f16.is_some(),
             crate::tensor::DType::F32 => self.cv().nchw_to_rgb8_f32.is_some(),
             _ => false,
         }
@@ -13891,6 +16054,12 @@ impl StrassenConvVaeOps {
                     .depthwise_conv2d_bf16
                     .ok_or_else(|| Self::missing_sym("strassen_depthwise_conv2d_bf16"))?,
             ),
+            crate::tensor::DType::Fp16 => (
+                "strassen_depthwise_conv2d_f16",
+                self.cv()
+                    .depthwise_conv2d_f16
+                    .ok_or_else(|| Self::missing_sym("strassen_depthwise_conv2d_f16"))?,
+            ),
             crate::tensor::DType::F32 => (
                 "strassen_depthwise_conv2d_f32",
                 self.cv()
@@ -13899,7 +16068,7 @@ impl StrassenConvVaeOps {
             ),
             other => {
                 return Err(Error::Unsupported(format!(
-                    "CUDA depthwise Conv2d requires BF16 or F32 (got {other})"
+                    "CUDA depthwise Conv2d requires BF16, FP16, or F32 (got {other})"
                 )));
             }
         };
@@ -14381,6 +16550,12 @@ impl StrassenConvVaeOps {
                     .unary_bf16
                     .ok_or_else(|| Self::missing_sym("strassen_unary_bf16"))?,
             ),
+            crate::tensor::DType::Fp16 => (
+                "strassen_unary_f16",
+                self.cv()
+                    .unary_f16
+                    .ok_or_else(|| Self::missing_sym("strassen_unary_f16"))?,
+            ),
             crate::tensor::DType::F32 => (
                 "strassen_unary_f32",
                 self.cv()
@@ -14389,7 +16564,7 @@ impl StrassenConvVaeOps {
             ),
             other => {
                 return Err(Error::Unsupported(format!(
-                    "CUDA unary requires BF16 or F32 (got {other})"
+                    "CUDA unary requires BF16, FP16, or F32 (got {other})"
                 )));
             }
         };
@@ -14423,6 +16598,12 @@ impl StrassenConvVaeOps {
                     .batch_norm_eval_nchw_bf16
                     .ok_or_else(|| Self::missing_sym("strassen_batch_norm_eval_nchw_bf16"))?,
             ),
+            crate::tensor::DType::Fp16 => (
+                "strassen_batch_norm_eval_nchw_f16",
+                self.cv()
+                    .batch_norm_eval_nchw_f16
+                    .ok_or_else(|| Self::missing_sym("strassen_batch_norm_eval_nchw_f16"))?,
+            ),
             crate::tensor::DType::F32 => (
                 "strassen_batch_norm_eval_nchw_f32",
                 self.cv()
@@ -14431,7 +16612,7 @@ impl StrassenConvVaeOps {
             ),
             other => {
                 return Err(Error::Unsupported(format!(
-                    "CUDA batch_norm_eval_nchw requires BF16 or F32 (got {other})"
+                    "CUDA batch_norm_eval_nchw requires BF16, FP16, or F32 (got {other})"
                 )));
             }
         };
@@ -14476,6 +16657,12 @@ impl StrassenConvVaeOps {
                     .bilinear_interpolate_nchw_bf16
                     .ok_or_else(|| Self::missing_sym("strassen_bilinear_interpolate_nchw_bf16"))?,
             ),
+            crate::tensor::DType::Fp16 => (
+                "strassen_bilinear_interpolate_nchw_f16",
+                self.cv()
+                    .bilinear_interpolate_nchw_f16
+                    .ok_or_else(|| Self::missing_sym("strassen_bilinear_interpolate_nchw_f16"))?,
+            ),
             crate::tensor::DType::F32 => (
                 "strassen_bilinear_interpolate_nchw_f32",
                 self.cv()
@@ -14484,7 +16671,7 @@ impl StrassenConvVaeOps {
             ),
             other => {
                 return Err(Error::Unsupported(format!(
-                    "CUDA bilinear_interpolate_nchw requires BF16 or F32 (got {other})"
+                    "CUDA bilinear_interpolate_nchw requires BF16, FP16, or F32 (got {other})"
                 )));
             }
         };
@@ -14527,6 +16714,12 @@ impl StrassenConvVaeOps {
                     .bicubic_interpolate_nchw_bf16
                     .ok_or_else(|| Self::missing_sym("strassen_bicubic_interpolate_nchw_bf16"))?,
             ),
+            crate::tensor::DType::Fp16 => (
+                "strassen_bicubic_interpolate_nchw_f16",
+                self.cv()
+                    .bicubic_interpolate_nchw_f16
+                    .ok_or_else(|| Self::missing_sym("strassen_bicubic_interpolate_nchw_f16"))?,
+            ),
             crate::tensor::DType::F32 => (
                 "strassen_bicubic_interpolate_nchw_f32",
                 self.cv()
@@ -14535,7 +16728,7 @@ impl StrassenConvVaeOps {
             ),
             other => {
                 return Err(Error::Unsupported(format!(
-                    "CUDA bicubic_interpolate_nchw requires BF16 or F32 (got {other})"
+                    "CUDA bicubic_interpolate_nchw requires BF16, FP16, or F32 (got {other})"
                 )));
             }
         };
@@ -14572,6 +16765,12 @@ impl StrassenConvVaeOps {
                     .nchw_to_rgb8_bf16
                     .ok_or_else(|| Self::missing_sym("strassen_nchw_to_rgb8_bf16"))?,
             ),
+            crate::tensor::DType::Fp16 => (
+                "strassen_nchw_to_rgb8_f16",
+                self.cv()
+                    .nchw_to_rgb8_f16
+                    .ok_or_else(|| Self::missing_sym("strassen_nchw_to_rgb8_f16"))?,
+            ),
             crate::tensor::DType::F32 => (
                 "strassen_nchw_to_rgb8_f32",
                 self.cv()
@@ -14580,7 +16779,7 @@ impl StrassenConvVaeOps {
             ),
             other => {
                 return Err(Error::Unsupported(format!(
-                    "CUDA nchw_to_rgb8 requires BF16 or F32 (got {other})"
+                    "CUDA nchw_to_rgb8 requires BF16, FP16, or F32 (got {other})"
                 )));
             }
         };
@@ -14615,6 +16814,12 @@ impl StrassenConvVaeOps {
                     .mul_spatial_gate_nchw_bf16
                     .ok_or_else(|| Self::missing_sym("strassen_mul_spatial_gate_nchw_bf16"))?,
             ),
+            crate::tensor::DType::Fp16 => (
+                "strassen_mul_spatial_gate_nchw_f16",
+                self.cv()
+                    .mul_spatial_gate_nchw_f16
+                    .ok_or_else(|| Self::missing_sym("strassen_mul_spatial_gate_nchw_f16"))?,
+            ),
             crate::tensor::DType::F32 => (
                 "strassen_mul_spatial_gate_nchw_f32",
                 self.cv()
@@ -14623,7 +16828,7 @@ impl StrassenConvVaeOps {
             ),
             other => {
                 return Err(Error::Unsupported(format!(
-                    "CUDA mul_spatial_gate_nchw requires BF16 or F32 (got {other})"
+                    "CUDA mul_spatial_gate_nchw requires BF16, FP16, or F32 (got {other})"
                 )));
             }
         };
@@ -14659,6 +16864,12 @@ impl StrassenConvVaeOps {
                     .adaptive_avg_pool2d_1x1_bf16
                     .ok_or_else(|| Self::missing_sym("strassen_adaptive_avg_pool2d_1x1_bf16"))?,
             ),
+            crate::tensor::DType::Fp16 => (
+                "strassen_adaptive_avg_pool2d_1x1_f16",
+                self.cv()
+                    .adaptive_avg_pool2d_1x1_f16
+                    .ok_or_else(|| Self::missing_sym("strassen_adaptive_avg_pool2d_1x1_f16"))?,
+            ),
             crate::tensor::DType::F32 => (
                 "strassen_adaptive_avg_pool2d_1x1_f32",
                 self.cv()
@@ -14667,7 +16878,7 @@ impl StrassenConvVaeOps {
             ),
             other => {
                 return Err(Error::Unsupported(format!(
-                    "CUDA adaptive_avg_pool2d_1x1 requires BF16 or F32 (got {other})"
+                    "CUDA adaptive_avg_pool2d_1x1 requires BF16, FP16, or F32 (got {other})"
                 )));
             }
         };
@@ -14700,6 +16911,12 @@ impl StrassenConvVaeOps {
                     .mul_bf16
                     .ok_or_else(|| Self::missing_sym("strassen_mul_bf16"))?,
             ),
+            crate::tensor::DType::Fp16 => (
+                "strassen_mul_f16",
+                self.cv()
+                    .mul_f16
+                    .ok_or_else(|| Self::missing_sym("strassen_mul_f16"))?,
+            ),
             crate::tensor::DType::F32 => (
                 "strassen_mul_f32",
                 self.cv()
@@ -14708,7 +16925,7 @@ impl StrassenConvVaeOps {
             ),
             other => {
                 return Err(Error::Unsupported(format!(
-                    "CUDA mul requires BF16 or F32 (got {other})"
+                    "CUDA mul requires BF16, FP16, or F32 (got {other})"
                 )));
             }
         };
@@ -15064,6 +17281,7 @@ pub(crate) struct CudnnSdpaBiasKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct CudnnGqaSdpaPlanKey {
     pub device: CuDevice,
+    pub is_f16: bool,
     pub batch: i32,
     pub h_q: i32,
     pub h_kv: i32,
@@ -15208,12 +17426,192 @@ impl StrassenKernelOps {
         )
     }
 
+    /// Execute native cuDNN 9 GQA FP16 Flash SDPA (`H_q != H_kv`, `H_q % H_kv == 0`) through the
+    /// sidecar's single cuDNN handle (`strassen_cudnn_sdpa_f16_ex`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_cudnn_gqa_sdpa_f16(
+        &self,
+        device: CuDevice,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        h_q: i32,
+        h_kv: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_batch_stride: i64,
+        q_seq_stride: i64,
+        k_batch_stride: i64,
+        k_seq_stride: i64,
+        v_batch_stride: i64,
+        v_seq_stride: i64,
+        o_batch_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        causal: bool,
+        capturing: bool,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<bool> {
+        self.try_cudnn_sdpa_f16_ex(
+            device,
+            q,
+            k,
+            v,
+            out,
+            batch,
+            h_q,
+            h_kv,
+            seq_q,
+            seq_k,
+            head_dim,
+            q_batch_stride,
+            q_seq_stride,
+            k_batch_stride,
+            k_seq_stride,
+            v_batch_stride,
+            v_seq_stride,
+            o_batch_stride,
+            o_seq_stride,
+            scale,
+            causal,
+            None,
+            capturing,
+            workspace,
+            stream,
+        )
+    }
+
+    /// Execute native cuDNN 9 Composite Flash SDPA (`H_q == H_kv` MHA or `H_q % H_kv == 0` GQA)
+    /// in FP16 with optional additive logit `row_bias` (`[bb, hb, qb, sk]` in `F32` or `FP16`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_cudnn_sdpa_f16_ex(
+        &self,
+        device: CuDevice,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        h_q: i32,
+        h_kv: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_batch_stride: i64,
+        q_seq_stride: i64,
+        k_batch_stride: i64,
+        k_seq_stride: i64,
+        v_batch_stride: i64,
+        v_seq_stride: i64,
+        o_batch_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        causal: bool,
+        bias: Option<(CuDevicePtr, CudnnSdpaBiasKey)>,
+        capturing: bool,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<bool> {
+        self.try_cudnn_sdpa_ex_impl(
+            true,
+            device,
+            q,
+            k,
+            v,
+            out,
+            batch,
+            h_q,
+            h_kv,
+            seq_q,
+            seq_k,
+            head_dim,
+            q_batch_stride,
+            q_seq_stride,
+            k_batch_stride,
+            k_seq_stride,
+            v_batch_stride,
+            v_seq_stride,
+            o_batch_stride,
+            o_seq_stride,
+            scale,
+            causal,
+            bias,
+            capturing,
+            workspace,
+            stream,
+        )
+    }
+
     /// Execute native cuDNN 9 Composite Flash SDPA (`H_q == H_kv` MHA or `H_q % H_kv == 0` GQA)
     /// with optional additive logit `row_bias` (`[bb, hb, qb, sk]` in `F32` or `BF16`) and
     /// optional causal masking via the sidecar's single cuDNN loader & handle (`cr-360`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_cudnn_sdpa_bf16_ex(
         &self,
+        device: CuDevice,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        h_q: i32,
+        h_kv: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_batch_stride: i64,
+        q_seq_stride: i64,
+        k_batch_stride: i64,
+        k_seq_stride: i64,
+        v_batch_stride: i64,
+        v_seq_stride: i64,
+        o_batch_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        causal: bool,
+        bias: Option<(CuDevicePtr, CudnnSdpaBiasKey)>,
+        capturing: bool,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<bool> {
+        self.try_cudnn_sdpa_ex_impl(
+            false,
+            device,
+            q,
+            k,
+            v,
+            out,
+            batch,
+            h_q,
+            h_kv,
+            seq_q,
+            seq_k,
+            head_dim,
+            q_batch_stride,
+            q_seq_stride,
+            k_batch_stride,
+            k_seq_stride,
+            v_batch_stride,
+            v_seq_stride,
+            o_batch_stride,
+            o_seq_stride,
+            scale,
+            causal,
+            bias,
+            capturing,
+            workspace,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_cudnn_sdpa_ex_impl(
+        &self,
+        is_f16: bool,
         device: CuDevice,
         q: CuDevicePtr,
         k: CuDevicePtr,
@@ -15273,12 +17671,17 @@ impl StrassenKernelOps {
         ) {
             return Ok(false);
         }
-        let Some(sdpa_ex_fn) = self.sidecar.cudnn().and_then(|c| c.sdpa_bf16_ex) else {
+        let Some(sdpa_ex_fn) = self
+            .sidecar
+            .cudnn()
+            .and_then(|c| if is_f16 { c.sdpa_f16_ex } else { c.sdpa_bf16_ex })
+        else {
             return Ok(false);
         };
 
         let key = CudnnGqaSdpaPlanKey {
             device,
+            is_f16,
             batch,
             h_q,
             h_kv,
@@ -15499,6 +17902,7 @@ mod perf_fuse_ffi_tests {
     fn cudnn_sdpa_plan_key_distinguishes_row_bias_shapes_and_dtypes() {
         let base = CudnnGqaSdpaPlanKey {
             device: 0,
+            is_f16: false,
             batch: 1,
             h_q: 48,
             h_kv: 12,
@@ -15516,6 +17920,11 @@ mod perf_fuse_ffi_tests {
             causal: false,
             bias: None,
         };
+        let base_f16 = CudnnGqaSdpaPlanKey {
+            is_f16: true,
+            ..base
+        };
+        assert_ne!(base, base_f16);
         let bias_f32 = CudnnGqaSdpaPlanKey {
             bias: Some(CudnnSdpaBiasKey {
                 dims: [1, 1, 4096, 4096],

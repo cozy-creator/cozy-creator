@@ -61,6 +61,9 @@ pub struct DispatchSnapshot {
     pub graph_eager_runs: u64,
     pub graph_invalidations: u64,
     pub graph_capture_fallbacks: u64,
+    // StepCache (FirstBlockCache / EasyCache) hit/miss counters
+    pub stepcache_hits: u64,
+    pub stepcache_misses: u64,
 }
 
 /// Subset of `DispatchSnapshot` representing GPU kernels inside a captured `StepGraph`
@@ -230,6 +233,8 @@ struct AtomicCounters {
     graph_eager_runs: AtomicU64,
     graph_invalidations: AtomicU64,
     graph_capture_fallbacks: AtomicU64,
+    stepcache_hits: AtomicU64,
+    stepcache_misses: AtomicU64,
 }
 
 impl AtomicCounters {
@@ -275,6 +280,8 @@ impl AtomicCounters {
             graph_eager_runs: AtomicU64::new(0),
             graph_invalidations: AtomicU64::new(0),
             graph_capture_fallbacks: AtomicU64::new(0),
+            stepcache_hits: AtomicU64::new(0),
+            stepcache_misses: AtomicU64::new(0),
         }
     }
 }
@@ -324,6 +331,8 @@ pub fn snapshot() -> DispatchSnapshot {
         graph_eager_runs: GLOBAL.graph_eager_runs.load(Ordering::Relaxed),
         graph_invalidations: GLOBAL.graph_invalidations.load(Ordering::Relaxed),
         graph_capture_fallbacks: GLOBAL.graph_capture_fallbacks.load(Ordering::Relaxed),
+        stepcache_hits: GLOBAL.stepcache_hits.load(Ordering::Relaxed),
+        stepcache_misses: GLOBAL.stepcache_misses.load(Ordering::Relaxed),
     }
 }
 
@@ -397,6 +406,8 @@ impl DispatchSnapshot {
             graph_capture_fallbacks: self
                 .graph_capture_fallbacks
                 .saturating_sub(before.graph_capture_fallbacks),
+            stepcache_hits: self.stepcache_hits.saturating_sub(before.stepcache_hits),
+            stepcache_misses: self.stepcache_misses.saturating_sub(before.stepcache_misses),
         }
     }
 
@@ -732,4 +743,12 @@ pub(crate) fn inc_graph_invalidation(n: u64) {
 #[inline]
 pub(crate) fn inc_graph_capture_fallback() {
     GLOBAL.graph_capture_fallbacks.fetch_add(1, Ordering::Relaxed);
+}
+#[inline]
+pub(crate) fn inc_stepcache_hit() {
+    GLOBAL.stepcache_hits.fetch_add(1, Ordering::Relaxed);
+}
+#[inline]
+pub(crate) fn inc_stepcache_miss() {
+    GLOBAL.stepcache_misses.fetch_add(1, Ordering::Relaxed);
 }

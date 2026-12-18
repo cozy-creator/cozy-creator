@@ -64,6 +64,12 @@ pub fn silu(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
                 x_c.numel() as i64,
                 cuda.compute_stream(),
             )?,
+            DType::Fp16 => cuda.ops().silu_f16(
+                x_va,
+                out_va,
+                x_c.numel() as i64,
+                cuda.compute_stream(),
+            )?,
             DType::F32 => cuda.ops().silu_f32(
                 x_va,
                 out_va,
@@ -72,7 +78,7 @@ pub fn silu(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
             )?,
             dt => {
                 return Err(Error::Unsupported(format!(
-                    "CUDA nn::silu requires BF16 or F32 (got {dt})"
+                    "CUDA nn::silu requires BF16, FP16, or F32 (got {dt})"
                 )));
             }
         }
@@ -655,10 +661,10 @@ pub fn affine_modulate(
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
-        if x_c.dtype() != DType::Bf16 {
+        let dt = x_c.dtype();
+        if dt != DType::Bf16 && dt != DType::Fp16 {
             return Err(Error::Unsupported(format!(
-                "CUDA nn::affine_modulate currently requires BF16 (got {})",
-                x_c.dtype()
+                "CUDA nn::affine_modulate currently requires BF16 or FP16 (got {dt})"
             )));
         }
         let dim_i32 = i32::try_from(cols)
@@ -675,16 +681,29 @@ pub fn affine_modulate(
             let sh_va = cuda.resolve_va(&sh_c)?;
             let sc_va = cuda.resolve_va(&sc_c)?;
             let out_va = cuda.resolve_va(&out)?;
-            cuda.ops().affine_modulate_bf16(
-                x_va,
-                Some(sh_va),
-                Some(sc_va),
-                out_va,
-                rows as i64,
-                dim_i32,
-                rpf_sh,
-                cuda.compute_stream(),
-            )?;
+            if dt == DType::Fp16 {
+                cuda.ops().affine_modulate_f16(
+                    x_va,
+                    Some(sh_va),
+                    Some(sc_va),
+                    out_va,
+                    rows as i64,
+                    dim_i32,
+                    rpf_sh,
+                    cuda.compute_stream(),
+                )?;
+            } else {
+                cuda.ops().affine_modulate_bf16(
+                    x_va,
+                    Some(sh_va),
+                    Some(sc_va),
+                    out_va,
+                    rows as i64,
+                    dim_i32,
+                    rpf_sh,
+                    cuda.compute_stream(),
+                )?;
+            }
         } else {
             // Use a non-aliasing temporary buffer so `affine_modulate_kernel`'s `__restrict__`
             // `x` and `out` pointers never alias across the two passes.
@@ -697,26 +716,49 @@ pub fn affine_modulate(
                 let tmp_va = cuda.resolve_va(&tmp)?;
                 let out_va = cuda.resolve_va(&out)?;
                 let stream = cuda.compute_stream();
-                cuda.ops().affine_modulate_bf16(
-                    x_va,
-                    None,
-                    Some(sc_va),
-                    tmp_va,
-                    rows as i64,
-                    dim_i32,
-                    rpf_sc,
-                    stream,
-                )?;
-                cuda.ops().affine_modulate_bf16(
-                    tmp_va,
-                    Some(sh_va),
-                    None,
-                    out_va,
-                    rows as i64,
-                    dim_i32,
-                    rpf_sh,
-                    stream,
-                )
+                if dt == DType::Fp16 {
+                    cuda.ops().affine_modulate_f16(
+                        x_va,
+                        None,
+                        Some(sc_va),
+                        tmp_va,
+                        rows as i64,
+                        dim_i32,
+                        rpf_sc,
+                        stream,
+                    )?;
+                    cuda.ops().affine_modulate_f16(
+                        tmp_va,
+                        Some(sh_va),
+                        None,
+                        out_va,
+                        rows as i64,
+                        dim_i32,
+                        rpf_sh,
+                        stream,
+                    )
+                } else {
+                    cuda.ops().affine_modulate_bf16(
+                        x_va,
+                        None,
+                        Some(sc_va),
+                        tmp_va,
+                        rows as i64,
+                        dim_i32,
+                        rpf_sc,
+                        stream,
+                    )?;
+                    cuda.ops().affine_modulate_bf16(
+                        tmp_va,
+                        Some(sh_va),
+                        None,
+                        out_va,
+                        rows as i64,
+                        dim_i32,
+                        rpf_sh,
+                        stream,
+                    )
+                }
             })?;
         }
         return Ok(out);
@@ -1141,11 +1183,13 @@ pub fn causal_pad3d(
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let is_fp32 = match x_c.dtype() {
-            DType::Bf16 => false,
+            // `causal_pad3d_bf16_f32(is_fp32=false)` is a pure 16-bit reflect copy + `0x0000`
+            // zero-fill (`+0.0` in both BF16 and FP16).
+            DType::Bf16 | DType::Fp16 => false,
             DType::F32 => true,
             dt => {
                 return Err(Error::Unsupported(format!(
-                    "CUDA nn::causal_pad3d requires BF16 or F32 (got {dt})"
+                    "CUDA nn::causal_pad3d requires BF16, FP16, or F32 (got {dt})"
                 )));
             }
         };
@@ -1332,18 +1376,18 @@ pub fn gate_residual_in_place_with_mode(
                 "CUDA gate_residual_in_place requires contiguous x and y".into(),
             ));
         }
-        if x.dtype() != DType::Bf16 {
+        let dt = x.dtype();
+        if dt != DType::Bf16 && dt != DType::Fp16 {
             return Err(Error::Unsupported(format!(
-                "CUDA gate_residual_in_place currently requires BF16 (got {})",
-                x.dtype()
+                "CUDA gate_residual_in_place currently requires BF16 or FP16 (got {dt})"
             )));
         }
         let cuda = ctx.engine().cuda_inner()?;
         let g_c = match gate {
             Some(g) => {
-                if g.dtype() != DType::Bf16 {
+                if g.dtype() != dt {
                     return Err(Error::Unsupported(format!(
-                        "CUDA gate_residual_in_place requires BF16 gate (got {})",
+                        "CUDA gate_residual_in_place requires matching {dt} gate (got {})",
                         g.dtype()
                     )));
                 }
@@ -1358,8 +1402,8 @@ pub fn gate_residual_in_place_with_mode(
             Some(g) => Some(cuda.resolve_va(g)?),
             None => None,
         };
-        match mode {
-            GateMode::Linear => cuda.ops().fused_gate_residual_bf16(
+        match (dt, mode) {
+            (DType::Fp16, GateMode::Linear) => cuda.ops().fused_gate_residual_f16(
                 x_va,
                 x_va,
                 y_va,
@@ -1369,7 +1413,42 @@ pub fn gate_residual_in_place_with_mode(
                 rows_per_gate,
                 cuda.compute_stream(),
             )?,
-            GateMode::Tanh => {
+            (DType::Fp16, GateMode::Tanh) => {
+                if g_va.is_some() {
+                    cuda.ops().fused_tanh_gate_residual_f16(
+                        x_va,
+                        x_va,
+                        y_va,
+                        g_va,
+                        rows as i64,
+                        cols as i32,
+                        rows_per_gate,
+                        cuda.compute_stream(),
+                    )?;
+                } else {
+                    cuda.ops().fused_gate_residual_f16(
+                        x_va,
+                        x_va,
+                        y_va,
+                        None,
+                        rows as i64,
+                        cols as i32,
+                        rows_per_gate,
+                        cuda.compute_stream(),
+                    )?;
+                }
+            }
+            (_, GateMode::Linear) => cuda.ops().fused_gate_residual_bf16(
+                x_va,
+                x_va,
+                y_va,
+                g_va,
+                rows as i64,
+                cols as i32,
+                rows_per_gate,
+                cuda.compute_stream(),
+            )?,
+            (_, GateMode::Tanh) => {
                 if g_va.is_some() {
                     cuda.ops().fused_tanh_gate_residual_bf16(
                         x_va,
@@ -1504,9 +1583,34 @@ pub fn add_in_place(ctx: &StepCtx, x: &mut Tensor, y: &Tensor) -> Result<()> {
                 )?;
                 return Ok(());
             }
+            DType::Fp16 => {
+                if let Some(conv_ops) = cuda.conv_vae_ops() {
+                    conv_ops.add_residual_f16(
+                        x_va,
+                        x_va,
+                        y_va,
+                        x.numel(),
+                        cuda.compute_stream(),
+                    )?;
+                    return Ok(());
+                }
+                let cols = x.dim(-1)?;
+                let rows = x.numel() / cols.max(1);
+                cuda.ops().fused_gate_residual_f16(
+                    x_va,
+                    x_va,
+                    y_va,
+                    None,
+                    rows as i64,
+                    cols as i32,
+                    rows.max(1) as i64,
+                    cuda.compute_stream(),
+                )?;
+                return Ok(());
+            }
             dt => {
                 return Err(Error::Unsupported(format!(
-                    "CUDA add_in_place requires BF16 or F32 (got {dt})"
+                    "CUDA add_in_place requires BF16, FP16, or F32 (got {dt})"
                 )));
             }
         }
@@ -1565,9 +1669,18 @@ pub fn scale_in_place(ctx: &StepCtx, x: &mut Tensor, scale: f32) -> Result<()> {
                 conv_ops.scale_bf16(x_va, x_va, scale, x.numel(), cuda.compute_stream())?;
                 return Ok(());
             }
+            DType::Fp16 => {
+                let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                    Error::Kernel(
+                        "CUDA sidecar missing strassen_conv_vae bundle for scale_in_place".into(),
+                    )
+                })?;
+                conv_ops.scale_f16(x_va, x_va, scale, x.numel(), cuda.compute_stream())?;
+                return Ok(());
+            }
             dt => {
                 return Err(Error::Unsupported(format!(
-                    "CUDA scale_in_place requires BF16 or F32 (got {dt})"
+                    "CUDA scale_in_place requires BF16, FP16, or F32 (got {dt})"
                 )));
             }
         }
@@ -1619,9 +1732,19 @@ pub fn clamp_in_place(ctx: &StepCtx, x: &mut Tensor, min: f32, max: f32) -> Resu
                 )?;
                 return Ok(());
             }
+            DType::Fp16 => {
+                cuda.ops().clamp_f16_inplace(
+                    x_va,
+                    min,
+                    max,
+                    x.numel() as i64,
+                    cuda.compute_stream(),
+                )?;
+                return Ok(());
+            }
             dt => {
                 return Err(Error::Unsupported(format!(
-                    "CUDA clamp_in_place requires F32 or BF16 (got {dt})"
+                    "CUDA clamp_in_place requires F32, BF16, or FP16 (got {dt})"
                 )));
             }
         }
@@ -1780,12 +1903,13 @@ pub fn upsample_nearest_2d_hw(
         // Resolve VAs strictly AFTER `ctx.alloc`.
         let src_va = cuda.resolve_va(&x_c)?;
         let dst_va = cuda.resolve_va(&out)?;
-        if scale_h == 2 && scale_w == 2 && x_c.dtype() == DType::Bf16 {
+        if scale_h == 2 && scale_w == 2 && matches!(x_c.dtype(), DType::Bf16 | DType::Fp16) {
             let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
                 Error::Kernel(
                     "CUDA sidecar missing strassen_conv_vae bundle for upsample_nearest_2d".into(),
                 )
             })?;
+            // Pure 2-byte nearest-neighbor copy (identical bit movement for BF16/FP16).
             conv_ops.upsample_nearest_2x_bf16(src_va, dst_va, n, c, h, w, cuda.compute_stream())?;
             return Ok(out);
         }
@@ -1914,9 +2038,29 @@ pub fn euler_step_in_place(ctx: &StepCtx, x: &mut Tensor, pred: &Tensor, dt: f32
                 })?;
                 return Ok(());
             }
+            DType::Fp16 => {
+                ctx.scope(|s| {
+                    let mut scaled = s.alloc(pred.shape(), DType::Fp16)?;
+                    copy_into(s, pred, &mut scaled)?;
+                    let cuda = s.engine().cuda_inner()?;
+                    let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                        Error::Kernel(
+                            "CUDA FP16 euler_step_in_place requires strassen_conv_vae bundle"
+                                .into(),
+                        )
+                    })?;
+                    let scaled_va = cuda.resolve_va(&scaled)?;
+                    let x_va = cuda.resolve_va(x)?;
+                    let stream = cuda.compute_stream();
+                    let n = x.numel();
+                    conv_ops.scale_f16(scaled_va, scaled_va, dt, n, stream)?;
+                    conv_ops.add_residual_f16(x_va, x_va, scaled_va, n, stream)
+                })?;
+                return Ok(());
+            }
             other => {
                 return Err(Error::Unsupported(format!(
-                    "CUDA euler_step_in_place requires contiguous BF16 or F32 tensors (got {other})"
+                    "CUDA euler_step_in_place requires contiguous BF16, FP16, or F32 tensors (got {other})"
                 )));
             }
         }
@@ -1990,11 +2134,11 @@ pub fn cat(ctx: &StepCtx, tensors: &[&Tensor], dim: isize) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
-        // Fast path 1: 2-tensor NCHW channel concat on dim 1 using fused `channel_concat_bf16`.
+        // Fast path 1: 2-tensor NCHW channel concat on dim 1 using fused 2-byte `channel_concat_bf16`.
         if tensors.len() == 2
             && ndim == 4
             && axis == 1
-            && dtype == DType::Bf16
+            && matches!(dtype, DType::Bf16 | DType::Fp16)
             && let Some(conv_ops) = cuda.conv_vae_ops()
         {
             let a_c = contiguous(ctx, tensors[0])?;
@@ -2184,7 +2328,7 @@ pub fn to_layout(ctx: &StepCtx, x: &Tensor, target: Layout) -> Result<Tensor> {
         (Layout::Nchw | Layout::Contiguous, Layout::Nhwc) if x.ndim() == 4 => {
             let x_c = contiguous(ctx, x)?;
             #[cfg(feature = "cuda")]
-            if ctx.engine().is_cuda() && x_c.dtype() != DType::Bf16 {
+            if ctx.engine().is_cuda() && !matches!(x_c.dtype(), DType::Bf16 | DType::Fp16) {
                 return Ok(contiguous(ctx, &x_c.permute(&[0, 2, 3, 1])?)?.with_layout(Layout::Nhwc));
             }
             let (n, c, h, w) = (x_c.dim(0)?, x_c.dim(1)?, x_c.dim(2)?, x_c.dim(3)?);
@@ -2237,7 +2381,7 @@ pub fn to_layout(ctx: &StepCtx, x: &Tensor, target: Layout) -> Result<Tensor> {
         (Layout::Nhwc | Layout::Contiguous, Layout::Nchw) if x.ndim() == 4 => {
             let x_c = contiguous(ctx, x)?;
             #[cfg(feature = "cuda")]
-            if ctx.engine().is_cuda() && x_c.dtype() != DType::Bf16 {
+            if ctx.engine().is_cuda() && !matches!(x_c.dtype(), DType::Bf16 | DType::Fp16) {
                 return Ok(contiguous(ctx, &x_c.permute(&[0, 3, 1, 2])?)?.with_layout(Layout::Nchw));
             }
             let (n, h, w, c) = (x_c.dim(0)?, x_c.dim(1)?, x_c.dim(2)?, x_c.dim(3)?);
@@ -2293,7 +2437,7 @@ pub fn to_layout(ctx: &StepCtx, x: &Tensor, target: Layout) -> Result<Tensor> {
             #[cfg(feature = "cuda")]
             if ctx.engine().is_cuda() {
                 let cuda = ctx.engine().cuda_inner()?;
-                if x_c.dtype() == DType::Bf16
+                if matches!(x_c.dtype(), DType::Bf16 | DType::Fp16)
                     && let Some(conv_ops) = cuda.conv_vae_ops()
                 {
                     let out = ctx
@@ -2331,7 +2475,7 @@ pub fn to_layout(ctx: &StepCtx, x: &Tensor, target: Layout) -> Result<Tensor> {
             #[cfg(feature = "cuda")]
             if ctx.engine().is_cuda() {
                 let cuda = ctx.engine().cuda_inner()?;
-                if x_c.dtype() == DType::Bf16
+                if matches!(x_c.dtype(), DType::Bf16 | DType::Fp16)
                     && let Some(conv_ops) = cuda.conv_vae_ops()
                 {
                     let out = ctx
@@ -2773,14 +2917,50 @@ pub fn broadcast_channel_add_in_place(ctx: &StepCtx, x: &mut Tensor, bias: &Tens
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
-        if !x.is_contiguous() || !matches!(x.dtype(), DType::Bf16 | DType::F32) {
+        if !x.is_contiguous() || !matches!(x.dtype(), DType::Bf16 | DType::Fp16 | DType::F32) {
             return Err(Error::Unsupported(format!(
-                "CUDA broadcast_channel_add_in_place requires contiguous BF16 or F32 tensors (got {})",
+                "CUDA broadcast_channel_add_in_place requires contiguous BF16, FP16, or F32 tensors (got {})",
                 x.dtype()
             )));
         }
         let bias_c = contiguous(ctx, bias)?;
         let cuda = ctx.engine().cuda_inner()?;
+        if x.dtype() == DType::Fp16 {
+            let hw = h * w;
+            let batch_x_bytes = (hw * channels * 2) as u64;
+            let batch_b_bytes = (channels * 2) as u64;
+            let x_va = cuda.resolve_va(x)?;
+            let bias_va = cuda.resolve_va(&bias_c)?;
+            if is_nhwc {
+                for bi in 0..batch {
+                    cuda.ops().add_bias_f16(
+                        x_va + (bi as u64) * batch_x_bytes,
+                        bias_va + (bi as u64) * batch_b_bytes,
+                        hw as i64,
+                        channels as i32,
+                        cuda.compute_stream(),
+                    )?;
+                }
+                return Ok(());
+            }
+            let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                Error::Kernel(
+                    "CUDA sidecar missing strassen_conv_vae bundle for FP16 broadcast_channel_add_in_place"
+                        .into(),
+                )
+            })?;
+            for bi in 0..batch {
+                conv_ops.add_nchw_bias_f16(
+                    x_va + (bi as u64) * batch_x_bytes,
+                    bias_va + (bi as u64) * batch_b_bytes,
+                    1,
+                    channels,
+                    hw,
+                    cuda.compute_stream(),
+                )?;
+            }
+            return Ok(());
+        }
         if x.dtype() == DType::F32 {
             let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
                 Error::Kernel(
@@ -3281,7 +3461,7 @@ pub fn has_cuda_compact_bicubic(ctx: &StepCtx, dtype: DType) -> bool {
     #[cfg(feature = "cuda")]
     {
         if ctx.engine().is_cuda()
-            && matches!(dtype, DType::Bf16 | DType::F32)
+            && matches!(dtype, DType::Bf16 | DType::Fp16 | DType::F32)
             && let Ok(cuda) = ctx.engine().cuda_inner()
         {
             return cuda
@@ -3310,7 +3490,7 @@ pub fn nchw_to_rgb8_neg1_pos1_cuda_if_supported(
         )));
     }
     #[cfg(feature = "cuda")]
-    if ctx.engine().is_cuda() && matches!(x.dtype(), DType::Bf16 | DType::F32) {
+    if ctx.engine().is_cuda() && matches!(x.dtype(), DType::Bf16 | DType::Fp16 | DType::F32) {
         let cuda = ctx.engine().cuda_inner()?;
         if let Some(conv_ops) = cuda.conv_vae_ops()
             && conv_ops.has_nchw_to_rgb8(x.dtype())
@@ -3378,7 +3558,7 @@ pub fn interpolate_2d_bicubic(
     if ctx.engine().is_cuda()
         && b > 0
         && c > 0
-        && matches!(x.dtype(), DType::Bf16 | DType::F32)
+        && matches!(x.dtype(), DType::Bf16 | DType::Fp16 | DType::F32)
     {
         let cuda = ctx.engine().cuda_inner()?;
         if let Some(conv_ops) = cuda.conv_vae_ops()
@@ -3413,7 +3593,7 @@ pub fn interpolate_2d_bicubic(
     if ctx.engine().is_cuda()
         && b > 0
         && c > 0
-        && matches!(x.dtype(), DType::Bf16 | DType::F32)
+        && matches!(x.dtype(), DType::Bf16 | DType::Fp16 | DType::F32)
         && in_w.saturating_mul(out_w) <= 16_000_000
         && in_h.saturating_mul(out_h) <= 16_000_000
     {
@@ -3666,16 +3846,21 @@ pub fn row_softmax_in_place(ctx: &StepCtx, x: &mut Tensor) -> Result<()> {
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
-        if x.dtype() != DType::Bf16 {
+        let dt = x.dtype();
+        if dt != DType::Bf16 && dt != DType::Fp16 {
             return Err(Error::Unsupported(format!(
-                "CUDA nn::row_softmax_in_place currently requires BF16 (got {})",
-                x.dtype()
+                "CUDA nn::row_softmax_in_place currently requires BF16 or FP16 (got {dt})"
             )));
         }
         let cols_i32 = i32::try_from(cols)
             .map_err(|_| Error::Config(format!("row_softmax cols {cols} overflows i32")))?;
         let cuda = ctx.engine().cuda_inner()?;
         let x_va = cuda.resolve_va(x)?;
+        if dt == DType::Fp16 {
+            return cuda
+                .ops()
+                .row_softmax_f16(x_va, rows as i64, cols_i32, cuda.compute_stream());
+        }
         return cuda
             .ops()
             .row_softmax_bf16(x_va, rows as i64, cols_i32, cuda.compute_stream());
@@ -3806,10 +3991,10 @@ pub(crate) fn tiled_single_head_sdpa_bf16_scaled(
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
-        if q.dtype() != DType::Bf16 {
+        let dt = q.dtype();
+        if dt != DType::Bf16 && dt != DType::Fp16 {
             return Err(Error::Unsupported(format!(
-                "CUDA tiled_single_head_sdpa_bf16 requires BF16 (got {})",
-                q.dtype()
+                "CUDA tiled_single_head_sdpa_bf16 requires BF16 or FP16 (got {dt})"
             )));
         }
         let seq_kv_i32 = i32::try_from(seq_kv).map_err(|_| {
@@ -3824,9 +4009,9 @@ pub(crate) fn tiled_single_head_sdpa_bf16_scaled(
             let (out_target, needs_copy_back) = if out.is_contiguous() {
                 (out.clone(), false)
             } else {
-                (s.alloc([n, seq_q, 1, d], DType::Bf16)?, true)
+                (s.alloc([n, seq_q, 1, d], dt)?, true)
             };
-            let scores = s.alloc([bq, seq_kv], DType::Bf16)?;
+            let scores = s.alloc([bq, seq_kv], dt)?;
 
             let cuda = s.engine().cuda_inner()?;
             let q_va = cuda.resolve_va(&q_c)?;
@@ -3854,13 +4039,23 @@ pub(crate) fn tiled_single_head_sdpa_bf16_scaled(
                     let q_chunk = q_b + chunk_off;
                     let o_chunk = o_b + chunk_off;
 
-                    cuda.cublas().linear_bf16_scaled(
-                        q_chunk, k_b, scores_va, chunk, seq_kv, d, scale, ws, stream,
-                    )?;
-                    cuda.ops()
-                        .row_softmax_bf16(scores_va, chunk as i64, seq_kv_i32, stream)?;
-                    cuda.cublas()
-                        .matmul_nn_bf16(scores_va, v_b, o_chunk, chunk, d, seq_kv, ws, stream)?;
+                    if dt == DType::Fp16 {
+                        cuda.cublas().linear_fp16_scaled(
+                            q_chunk, k_b, scores_va, chunk, seq_kv, d, scale, ws, stream,
+                        )?;
+                        cuda.ops()
+                            .row_softmax_f16(scores_va, chunk as i64, seq_kv_i32, stream)?;
+                        cuda.cublas()
+                            .matmul_nn_fp16(scores_va, v_b, o_chunk, chunk, d, seq_kv, ws, stream)?;
+                    } else {
+                        cuda.cublas().linear_bf16_scaled(
+                            q_chunk, k_b, scores_va, chunk, seq_kv, d, scale, ws, stream,
+                        )?;
+                        cuda.ops()
+                            .row_softmax_bf16(scores_va, chunk as i64, seq_kv_i32, stream)?;
+                        cuda.cublas()
+                            .matmul_nn_bf16(scores_va, v_b, o_chunk, chunk, d, seq_kv, ws, stream)?;
+                    }
 
                     q_start += chunk;
                 }
