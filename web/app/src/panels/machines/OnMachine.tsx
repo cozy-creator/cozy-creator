@@ -5,10 +5,11 @@ import { machinesQuery, rentalSkusQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useReloadHold } from "../../app/reload"
 import { useTo } from "../../app/Shell"
+import { ApiError } from "../../api/client"
 import type { Agreed, RunQuote } from "../../api/calcifer"
 import { Failure, useAsk, useSignedIn } from "../common"
 import { usd } from "../format"
-import { lost } from "./order"
+import { isHubUnavailable, lost } from "./order"
 import { NewOptions, offered, QuoteNotes } from "./quote"
 import { called, gpusWords } from "./words"
 
@@ -126,7 +127,7 @@ export function OnMachine<Body extends object, Answer>({
         {children}
         {needsPrice ? (
           <button type="button" className="tb" disabled={disabled || busy} onClick={price}>
-            Get the price
+            {pricing.error && isHubUnavailable(pricing.error) ? "Retry" : "Get the price"}
           </button>
         ) : (
           <button type="button" className="tb primary" disabled={blocked} onClick={send}>
@@ -151,8 +152,21 @@ export function OnMachine<Body extends object, Answer>({
           }}
         />
       )}
-      <Failure error={pricing.error} lead="Couldn't get a price" />
-      <Failure error={sending.error} lead={isNew(on) && lost(sending.error) ? "No answer came back, so it may have gone through. Trying again won't send it twice" : undefined} />
+      {pricing.error && isHubUnavailable(pricing.error) ? (
+        <div className="failure" role="alert">
+          <span>TensorHub is temporarily unavailable — please try again in a moment.</span>
+        </div>
+      ) : (
+        <Failure error={pricing.error} lead="Couldn't get a price" />
+      )}
+      {isNew(on) && lost(sending.error) && isHubUnavailable(sending.error) ? (
+        <div className="failure" role="alert">
+          <span>TensorHub is temporarily unavailable, so it may have gone through. Retrying won't send it twice.</span>
+          {sending.error instanceof ApiError && sending.error.body.remedy && <span className="remedy">{sending.error.body.remedy}</span>}
+        </div>
+      ) : (
+        <Failure error={sending.error} lead={isNew(on) && lost(sending.error) ? "No answer came back, so it may have gone through. Trying again won't send it twice" : undefined} />
+      )}
     </div>
   )
 }

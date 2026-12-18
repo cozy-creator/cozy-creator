@@ -5,13 +5,26 @@ import { rentalSkusQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useReloadHold } from "../../app/reload"
 import { useTo } from "../../app/Shell"
+import { ApiError } from "../../api/client"
 import type { RentalSku } from "../../api/calcifer"
 import { say } from "../../ui/notes"
 import { useSignal } from "../../ui/signal"
 import { Failure, Section } from "../common"
 import { usd } from "../format"
-import { dismiss, order, place, quote } from "./order"
+import { dismiss, isHubUnavailable, order, place, quote, type RefusalKind } from "./order"
 import { stableName } from "./words"
+
+function refusalActionLabel(reason: RefusalKind): string {
+  switch (reason) {
+    case "price_rose":
+      return "See the new price"
+    case "stale_quote":
+      return "Get a new price"
+    case "hub_unavailable":
+    case "other":
+      return "Retry"
+  }
+}
 
 const fieldKey = "cozy.ssh-key"
 
@@ -115,11 +128,18 @@ function Order() {
       {now.state === "placing" && <p>Renting {line(now.order, now.quote.usd_micros_per_hour)}…</p>}
       {now.state === "uncertain" && (
         <>
-          <Failure error={now.error} lead="No answer came back, so the order may have gone through" />
-          <p>If it did, it's in the list above. Trying again won't rent a second one.</p>
+          {isHubUnavailable(now.error) ? (
+            <div className="failure" role="alert">
+              <span>TensorHub is temporarily unavailable, so the order may have gone through.</span>
+              {now.error instanceof ApiError && now.error.body.remedy && <span className="remedy">{now.error.body.remedy}</span>}
+            </div>
+          ) : (
+            <Failure error={now.error} lead="No answer came back, so the order may have gone through" />
+          )}
+          <p>If it did, it's in the list above. Retrying won't rent a second one.</p>
           <div className="row">
             <button type="button" className="tb" onClick={() => void go()}>
-              Try again
+              Retry
             </button>
             <button type="button" className="tb" onClick={dismiss}>
               Not now
@@ -129,10 +149,16 @@ function Order() {
       )}
       {now.state === "refused" && (
         <>
-          <Failure error={now.error} lead={now.rose ? "The price went up, so nothing was rented" : "Nothing was rented"} />
+          {now.reason === "hub_unavailable" ? (
+            <div className="failure" role="alert">
+              <span>TensorHub is temporarily unavailable. Nothing was rented — please try again in a moment.</span>
+            </div>
+          ) : (
+            <Failure error={now.error} lead={now.reason === "price_rose" ? "The price went up, so nothing was rented" : "Nothing was rented"} />
+          )}
           <div className="row">
             <button type="button" className="tb" onClick={() => void quote(client, now.order)}>
-              {now.rose ? "See the new price" : "Get a new price"}
+              {refusalActionLabel(now.reason)}
             </button>
             <button type="button" className="tb" onClick={dismiss}>
               Not now
@@ -151,7 +177,7 @@ export function Rent({ signedIn }: { signedIn: boolean }) {
   const now = useSignal(order)
   useReloadHold(now.state !== "idle")
   const [sshKey, setSshKey] = useState(readKey)
-  const { data: skus, error } = useQuery({ ...rentalSkusQuery(client), staleTime: 0, refetchOnMount: "always" })
+  const { data: skus, error, refetch, isFetching } = useQuery({ ...rentalSkusQuery(client), enabled: signedIn, staleTime: 0, refetchOnMount: "always" })
   const asking = now.state === "placing" || now.state === "uncertain" || now.state === "quoting"
   const key = sshKey.trim()
   const badKey = key.includes("PRIVATE KEY") || /[\r\n]/.test(key)
@@ -171,21 +197,37 @@ export function Rent({ signedIn }: { signedIn: boolean }) {
     if (chosen && signedIn && !asking) pick(chosen, wantedGpus)
   }, [chosen?.name, wantedGpus, signedIn])
 
+  if (!signedIn) {
+    return (
+      <Section title="Rent a machine">
+        <p className="muted">Sign in to rent a GPU.</p>
+        <div className="row">
+          <Link className="tb primary" to={to("account")}>
+            Sign in
+          </Link>
+        </div>
+      </Section>
+    )
+  }
+
   return (
     <Section title="Rent a machine">
-      {!signedIn && (
-        <p className="muted">
-          <Link className="more" to={to("account")}>
-            Sign in
-          </Link>{" "}
-          to rent.
-        </p>
+      {error && isHubUnavailable(error) ? (
+        <div className="failure" role="alert">
+          <span>TensorHub is temporarily unavailable. Couldn't load machines for rent — please try again in a moment.</span>
+          <div className="row">
+            <button type="button" className="tb" disabled={isFetching} onClick={() => void refetch()}>
+              Retry
+            </button>
+          </div>
+        </div>
+      ) : (
+        <Failure error={error} lead="Couldn't get the machines for rent from the Hub" />
       )}
-      <Failure error={error} lead="Couldn't get the machines for rent from the Hub" />
       <ul className="rows">
         {skus?.map((sku) => (
           <Fragment key={sku.name}>
-            <Sku sku={sku} disabled={asking || !signedIn} chosen={sku === chosen ? wantedGpus : undefined} onPick={pick} />
+            <Sku sku={sku} disabled={asking} chosen={sku === chosen ? wantedGpus : undefined} onPick={pick} />
             {now.state !== "idle" && now.order.sku === sku.name && (
               <li className="order-row">
                 <Order />
