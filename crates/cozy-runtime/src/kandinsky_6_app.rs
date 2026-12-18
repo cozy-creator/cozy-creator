@@ -410,6 +410,14 @@ impl Kandinsky6Request {
             .map(|v| StagedFileRef::from_json(v, staged, "video_input"))
             .transpose()?;
 
+        if last_frame.is_some() && first_frame.is_none() {
+            return Err(
+                "Kandinsky 6.0 `last_frame` requires `first_frame` (first+last keyframe mode); \
+                 conditioning on `last_frame` alone is not supported"
+                    .into(),
+            );
+        }
+
         if upscale && video_input.is_none() {
             return Err(
                 "Kandinsky 6.0 VSR `upscale` requires a `video` (or `video_input`) staged input"
@@ -2245,6 +2253,14 @@ fn execute_kandinsky6_with_runner<W: Write + Send + ?Sized>(
         encode_t0.elapsed().as_secs_f64() * 1000.0,
         0,
     )?;
+
+    if req.last_frame.is_some() && req.first_frame.is_none() {
+        return Err(Error::Config(
+            "Kandinsky 6.0 `last_frame` requires `first_frame` (first+last keyframe mode); \
+             conditioning on `last_frame` alone is not supported"
+                .into(),
+        ));
+    }
 
     let mut media = Kandinsky6ConditioningMedia::default();
     if let Some(ref ff) = req.first_frame {

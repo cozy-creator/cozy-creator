@@ -665,6 +665,14 @@ impl Ltx25Request {
             None
         };
 
+        if pickup.is_some() && last_frame.is_some() {
+            return Err(
+                "LTX-2.5 `pickup` continuation does not support `last_frame` conditioning; \
+                 remove `last_frame` or run standard `generate` without `pickup`"
+                    .into(),
+            );
+        }
+
         let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
         Ok(Self {
@@ -1054,6 +1062,163 @@ fn rgb8_to_5d_tensor(
     rgb8_frames_to_5d_tensor(ctx, rgb, 1, width, height)
 }
 
+/// Default H.264 CRF applied to LTX-2.5 conditioning stills (`first_frame`, `last_frame`,
+/// `keyframes`), matching Diffusers `ltx2/utils.py:269-311` (`apply_image_conditioning_crf`).
+const LTX25_IMAGE_CONDITIONING_CRF: u32 = 18;
+
+fn ffmpeg_safe_file_arg(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if s.starts_with('-') {
+        format!("file:{s}")
+    } else {
+        s.into_owned()
+    }
+}
+
+/// Round-trip a single RGB8 conditioning still through `libx264 -preset veryfast -crf 18 -pix_fmt yuv420p`
+/// (matching Diffusers `ltx2/utils.py:269-311` `apply_image_conditioning_crf`) so I2V / keyframe
+/// conditioning matches the H.264 compression distribution LTX-2.5 was trained on.
+/// Local helper that can be unified with `strassen-media`'s shared helper once available.
+fn apply_ltx25_image_conditioning_crf(
+    work_dir: &Path,
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>> {
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| Error::Media("LTX-2.5 conditioning still dimensions overflow".into()))?;
+    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err(Error::Media(format!(
+            "LTX-2.5 CRF-18 conditioning still requires positive even dimensions, got {width}x{height}"
+        )));
+    }
+    if rgb.len() != expected_len {
+        return Err(Error::Media(format!(
+            "LTX-2.5 CRF-18 conditioning still byte len {} != expected {expected_len} ({width}x{height}x3)",
+            rgb.len()
+        )));
+    }
+
+    fs::create_dir_all(work_dir)?;
+    let tmp_mp4 = work_dir.join(format!("ltx25_cond_crf_{width}x{height}.mp4"));
+    let tmp_arg = ffmpeg_safe_file_arg(&tmp_mp4);
+
+    let mut enc = Command::new("ffmpeg");
+    enc.args([
+        "-y",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s:v",
+        &format!("{width}x{height}"),
+        "-r",
+        "24",
+        "-i",
+        "pipe:0",
+        "-frames:v",
+        "1",
+        "-an",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        &LTX25_IMAGE_CONDITIONING_CRF.to_string(),
+        "-pix_fmt",
+        "yuv420p",
+    ])
+    .arg(&tmp_arg)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+
+    let mut child = enc.spawn().map_err(|e| {
+        Error::Media(format!(
+            "failed to spawn ffmpeg for LTX-2.5 CRF-18 conditioning encode: {e}"
+        ))
+    })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(rgb).map_err(|e| {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&tmp_mp4);
+            Error::Media(format!(
+                "failed to write RGB frame to ffmpeg for LTX-2.5 CRF-18 conditioning encode: {e}"
+            ))
+        })?;
+    }
+    let enc_out = child.wait_with_output().map_err(|e| {
+        let _ = fs::remove_file(&tmp_mp4);
+        Error::Media(format!(
+            "failed waiting on ffmpeg for LTX-2.5 CRF-18 conditioning encode: {e}"
+        ))
+    })?;
+    if !enc_out.status.success() {
+        let _ = fs::remove_file(&tmp_mp4);
+        let stderr = String::from_utf8_lossy(&enc_out.stderr);
+        return Err(Error::Media(format!(
+            "ffmpeg CRF-18 conditioning encode failed ({}): {}",
+            enc_out.status,
+            stderr.trim()
+        )));
+    }
+
+    let dec_out = Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-protocol_whitelist", "file,pipe", "-i"])
+        .arg(&tmp_arg)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+    let _ = fs::remove_file(&tmp_mp4);
+
+    let dec_out = dec_out.map_err(|e| {
+        Error::Media(format!(
+            "failed to invoke ffmpeg for LTX-2.5 CRF-18 conditioning decode: {e}"
+        ))
+    })?;
+    if !dec_out.status.success() {
+        let stderr = String::from_utf8_lossy(&dec_out.stderr);
+        return Err(Error::Media(format!(
+            "ffmpeg CRF-18 conditioning decode failed ({}): {}",
+            dec_out.status,
+            stderr.trim()
+        )));
+    }
+    if dec_out.stdout.len() != expected_len {
+        return Err(Error::Media(format!(
+            "ffmpeg CRF-18 conditioning decode returned {} bytes != expected {expected_len}",
+            dec_out.stdout.len()
+        )));
+    }
+    Ok(dec_out.stdout)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_ltx25_conditioning_still_tensor(
+    ctx: &StepCtx,
+    work_dir: &Path,
+    irgb: &[u8],
+    iw: u32,
+    ih: u32,
+    dst_w: u32,
+    dst_h: u32,
+    label: &str,
+) -> Result<Tensor> {
+    let covered = strassen_media::fit::cover(irgb, iw, ih, dst_w, dst_h)
+        .map_err(|e| Error::Media(format!("LTX-2.5 {label} cover-crop failed: {e}")))?;
+    let crf_rgb = apply_ltx25_image_conditioning_crf(work_dir, &covered, dst_w, dst_h)?;
+    rgb8_to_5d_tensor(ctx, &crf_rgb, dst_w, dst_h)
+}
+
 fn rgb8_frames_to_5d_tensor(
     ctx: &StepCtx,
     rgb: &[u8],
@@ -1345,6 +1510,91 @@ fn mux_ltx25_mp4(
     Ok(bytes)
 }
 
+/// Mux a newly generated stereo audio track onto the original source video via `-c:v copy` so
+/// sound-only retakes never crop or re-encode the source video stream (e.g. preserving 1920x1080).
+fn mux_ltx25_sound_retake_mp4(
+    work_dir: &Path,
+    source_video: &Path,
+    audio_stereo: Option<(&[f32], &[f32], u32)>,
+) -> Result<Vec<u8>> {
+    let Some((left, right, sample_rate)) = audio_stereo else {
+        return Ok(fs::read(source_video)?);
+    };
+    fs::create_dir_all(work_dir)?;
+    let n = left.len().min(right.len());
+    let tmp_audio = work_dir.join("ltx25_sound_retake.f32le");
+    let mut raw_pcm = Vec::with_capacity(n * 8);
+    for i in 0..n {
+        let l = if left[i].is_finite() { left[i] } else { 0.0 };
+        let r = if right[i].is_finite() { right[i] } else { 0.0 };
+        raw_pcm.extend_from_slice(&l.to_le_bytes());
+        raw_pcm.extend_from_slice(&r.to_le_bytes());
+    }
+    fs::write(&tmp_audio, &raw_pcm)?;
+
+    let out_mp4 = work_dir.join("ltx25_out.mp4");
+    let v_arg = ffmpeg_safe_file_arg(source_video);
+    let a_arg = ffmpeg_safe_file_arg(&tmp_audio);
+    let out_arg = ffmpeg_safe_file_arg(&out_mp4);
+    let sr_str = sample_rate.to_string();
+    let af = format!(
+        "aformat=sample_fmts=fltp:sample_rates={sample_rate}:channel_layouts=stereo"
+    );
+
+    let out = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-protocol_whitelist", "file", "-i"])
+        .arg(&v_arg)
+        .args([
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "f32le",
+            "-ar",
+            &sr_str,
+            "-ac",
+            "2",
+            "-i",
+        ])
+        .arg(&a_arg)
+        .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-af",
+            &af,
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&out_arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output();
+    let _ = fs::remove_file(&tmp_audio);
+
+    let out = out.map_err(|e| {
+        Error::Media(format!(
+            "failed to invoke ffmpeg for LTX-2.5 sound-only retake stream-copy mux: {e}"
+        ))
+    })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(Error::Media(format!(
+            "ffmpeg sound-only retake stream-copy mux failed ({}): {}",
+            out.status,
+            stderr.trim()
+        )));
+    }
+    Ok(fs::read(&out_mp4)?)
+}
+
 struct OwnedKeyframeTensors {
     frame_idx: i32,
     strength: f32,
@@ -1546,22 +1796,41 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
     }
 
     let (first_low, first_s2, first_epi) = if let Some((iw, ih, ref irgb)) = decoded_first_frame {
-        let low_rgb = strassen_media::fit::cover(irgb, iw, ih, s1_w, s1_h)
-            .map_err(|e| Error::Media(format!("LTX-2.5 first_frame cover-crop failed: {e}")))?;
-        let s2_rgb = strassen_media::fit::cover(irgb, iw, ih, s2_w, s2_h)
-            .map_err(|e| Error::Media(format!("LTX-2.5 first_frame cover-crop failed: {e}")))?;
+        let low_t = prepare_ltx25_conditioning_still_tensor(
+            &ctx,
+            work_dir,
+            irgb,
+            iw,
+            ih,
+            s1_w,
+            s1_h,
+            "first_frame",
+        )?;
+        let s2_t = prepare_ltx25_conditioning_still_tensor(
+            &ctx,
+            work_dir,
+            irgb,
+            iw,
+            ih,
+            s2_w,
+            s2_h,
+            "first_frame",
+        )?;
         let epi_t = if let Some((ew, eh)) = epi_dims {
-            let epi_rgb = strassen_media::fit::cover(irgb, iw, ih, ew, eh)
-                .map_err(|e| Error::Media(format!("LTX-2.5 first_frame cover-crop failed: {e}")))?;
-            Some(rgb8_to_5d_tensor(&ctx, &epi_rgb, ew, eh)?)
+            Some(prepare_ltx25_conditioning_still_tensor(
+                &ctx,
+                work_dir,
+                irgb,
+                iw,
+                ih,
+                ew,
+                eh,
+                "first_frame",
+            )?)
         } else {
             None
         };
-        (
-            Some(rgb8_to_5d_tensor(&ctx, &low_rgb, s1_w, s1_h)?),
-            Some(rgb8_to_5d_tensor(&ctx, &s2_rgb, s2_w, s2_h)?),
-            epi_t,
-        )
+        (Some(low_t), Some(s2_t), epi_t)
     } else {
         (None, None, None)
     };
@@ -1582,14 +1851,37 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
             )));
         }
         let (iw, ih, irgb) = kf.image.decode_rgb()?;
-        let s1_rgb = strassen_media::fit::cover(&irgb, iw, ih, s1_w, s1_h)
-            .map_err(|e| Error::Media(format!("LTX-2.5 keyframe cover-crop failed: {e}")))?;
-        let s2_rgb = strassen_media::fit::cover(&irgb, iw, ih, s2_w, s2_h)
-            .map_err(|e| Error::Media(format!("LTX-2.5 keyframe cover-crop failed: {e}")))?;
+        let s1_t = prepare_ltx25_conditioning_still_tensor(
+            &ctx,
+            work_dir,
+            &irgb,
+            iw,
+            ih,
+            s1_w,
+            s1_h,
+            "keyframe",
+        )?;
+        let s2_t = prepare_ltx25_conditioning_still_tensor(
+            &ctx,
+            work_dir,
+            &irgb,
+            iw,
+            ih,
+            s2_w,
+            s2_h,
+            "keyframe",
+        )?;
         let epi_t = if let Some((ew, eh)) = epi_dims {
-            let epi_rgb = strassen_media::fit::cover(&irgb, iw, ih, ew, eh)
-                .map_err(|e| Error::Media(format!("LTX-2.5 keyframe cover-crop failed: {e}")))?;
-            Some(rgb8_to_5d_tensor(&ctx, &epi_rgb, ew, eh)?)
+            Some(prepare_ltx25_conditioning_still_tensor(
+                &ctx,
+                work_dir,
+                &irgb,
+                iw,
+                ih,
+                ew,
+                eh,
+                "keyframe",
+            )?)
         } else {
             None
         };
@@ -1597,21 +1889,44 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
             frame_idx: resolved_idx,
             strength: kf.strength,
             replace_in_place: kf.replace_in_place,
-            pixels_stage1: rgb8_to_5d_tensor(&ctx, &s1_rgb, s1_w, s1_h)?,
-            pixels_stage2: Some(rgb8_to_5d_tensor(&ctx, &s2_rgb, s2_w, s2_h)?),
+            pixels_stage1: s1_t,
+            pixels_stage2: Some(s2_t),
             pixels_epilogue: epi_t,
         });
     }
     if let Some(ref last_src) = req.last_frame {
         let (iw, ih, irgb) = last_src.decode_rgb()?;
-        let s1_rgb = strassen_media::fit::cover(&irgb, iw, ih, s1_w, s1_h)
-            .map_err(|e| Error::Media(format!("LTX-2.5 last_frame cover-crop failed: {e}")))?;
-        let s2_rgb = strassen_media::fit::cover(&irgb, iw, ih, s2_w, s2_h)
-            .map_err(|e| Error::Media(format!("LTX-2.5 last_frame cover-crop failed: {e}")))?;
+        let s1_t = prepare_ltx25_conditioning_still_tensor(
+            &ctx,
+            work_dir,
+            &irgb,
+            iw,
+            ih,
+            s1_w,
+            s1_h,
+            "last_frame",
+        )?;
+        let s2_t = prepare_ltx25_conditioning_still_tensor(
+            &ctx,
+            work_dir,
+            &irgb,
+            iw,
+            ih,
+            s2_w,
+            s2_h,
+            "last_frame",
+        )?;
         let epi_t = if let Some((ew, eh)) = epi_dims {
-            let epi_rgb = strassen_media::fit::cover(&irgb, iw, ih, ew, eh)
-                .map_err(|e| Error::Media(format!("LTX-2.5 last_frame cover-crop failed: {e}")))?;
-            Some(rgb8_to_5d_tensor(&ctx, &epi_rgb, ew, eh)?)
+            Some(prepare_ltx25_conditioning_still_tensor(
+                &ctx,
+                work_dir,
+                &irgb,
+                iw,
+                ih,
+                ew,
+                eh,
+                "last_frame",
+            )?)
         } else {
             None
         };
@@ -1619,8 +1934,8 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
             frame_idx: (effective_num_frames as i32) - 1,
             strength: 1.0,
             replace_in_place: false,
-            pixels_stage1: rgb8_to_5d_tensor(&ctx, &s1_rgb, s1_w, s1_h)?,
-            pixels_stage2: Some(rgb8_to_5d_tensor(&ctx, &s2_rgb, s2_w, s2_h)?),
+            pixels_stage1: s1_t,
+            pixels_stage2: Some(s2_t),
             pixels_epilogue: epi_t,
         });
     }
@@ -2237,43 +2552,53 @@ fn execute_ltx25_retake<W: Write + Send + ?Sized>(
         }
     }
 
-    let mut final_rgb = Vec::with_capacity(total_frames * dst_frame_bytes);
-    for (idx, own) in aligned_frames.iter().enumerate() {
-        let blended = compositor
-            .at(idx, own)
-            .map_err(|e| Error::Media(format!("LTX-2.5 retake frame blend failed: {e}")))?;
-        final_rgb.extend_from_slice(&blended);
-    }
-
-    let planar_audio_buf: Option<(Vec<f32>, [usize; 3], u32)> = spliced_audio.map(|[l, r]| {
-        let n = l.len().min(r.len());
-        let mut flat = Vec::with_capacity(2 * n);
-        flat.extend_from_slice(&l[..n]);
-        flat.extend_from_slice(&r[..n]);
-        (flat, [1, 2, n], out_sr)
-    });
-    let audio_tuple = planar_audio_buf
-        .as_ref()
-        .map(|(w, s, sr)| (w.as_slice(), *s, *sr));
-    let has_audio = audio_tuple.is_some();
-
     let mux_t0 = Instant::now();
-    let mp4_bytes = mux_ltx25_mp4(
-        work_dir,
-        canvas_w,
-        canvas_h,
-        fps.round() as u32,
-        total_frames as u32,
-        &final_rgb,
-        audio_tuple,
-    )?;
+    let (mp4_bytes, out_w, out_h, has_audio) = if retake.redo == Ltx25RedoMode::Sound {
+        // Sound-only retake: stream-copy the original video track untouched (`-c:v copy`) so
+        // non-32-aligned sources (e.g. 1920x1080) are never cropped or re-encoded.
+        let audio_ref = spliced_audio
+            .as_ref()
+            .map(|[l, r]| (l.as_slice(), r.as_slice(), out_sr));
+        let bytes = mux_ltx25_sound_retake_mp4(work_dir, video_path, audio_ref)?;
+        (bytes, decoded.width, decoded.height, audio_ref.is_some())
+    } else {
+        let mut final_rgb = Vec::with_capacity(total_frames * dst_frame_bytes);
+        for (idx, own) in aligned_frames.iter().enumerate() {
+            let blended = compositor
+                .at(idx, own)
+                .map_err(|e| Error::Media(format!("LTX-2.5 retake frame blend failed: {e}")))?;
+            final_rgb.extend_from_slice(&blended);
+        }
+
+        let planar_audio_buf: Option<(Vec<f32>, [usize; 3], u32)> = spliced_audio.map(|[l, r]| {
+            let n = l.len().min(r.len());
+            let mut flat = Vec::with_capacity(2 * n);
+            flat.extend_from_slice(&l[..n]);
+            flat.extend_from_slice(&r[..n]);
+            (flat, [1, 2, n], out_sr)
+        });
+        let audio_tuple = planar_audio_buf
+            .as_ref()
+            .map(|(w, s, sr)| (w.as_slice(), *s, *sr));
+        let has_audio = audio_tuple.is_some();
+        let bytes = mux_ltx25_mp4(
+            work_dir,
+            canvas_w,
+            canvas_h,
+            fps.round() as u32,
+            total_frames as u32,
+            &final_rgb,
+            audio_tuple,
+        )?;
+        (bytes, canvas_w, canvas_h, has_audio)
+    };
     let mux_ms = mux_t0.elapsed().as_secs_f64() * 1000.0;
     send_progress_frame(writer, request_id, "muxing", 1, 1, mux_ms, total_steps + 1)?;
 
     Ok(Ltx25Output {
         mp4_bytes,
-        width: canvas_w,
-        height: canvas_h,
+        width: out_w,
+        height: out_h,
         num_frames: total_frames as u32,
         fps,
         has_audio,
@@ -2307,6 +2632,13 @@ fn execute_ltx25_pickup<W: Write + Send + ?Sized>(
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<Ltx25Output> {
+    if req.last_frame.is_some() {
+        return Err(Error::Config(
+            "LTX-2.5 `pickup` continuation does not support `last_frame` conditioning; \
+             remove `last_frame` or run standard `generate` without `pickup`"
+                .into(),
+        ));
+    }
     let take_path = pickup.take.staged_path()?;
     let probe = probe_mp4(take_path)
         .map_err(|e| Error::Media(format!("failed to probe LTX-2.5 pickup take: {e}")))?;
