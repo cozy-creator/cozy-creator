@@ -179,10 +179,11 @@ async fn private_request(State(m): State<Machine>, Path((project, rest)): Path<(
         if fresh {
             let runs = m.runs.clone();
             let scope = descriptor.clone();
-            tokio::task::spawn_blocking(move || crate::private_io::within(Some(scope.clone()), || {
+            let vault_scope = crate::sealed_vault::current_scope();
+            tokio::task::spawn_blocking(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::private_io::within(Some(scope.clone()), || {
                 runs.service.engine.reconcile()?;
                 crate::runs::resume_private(&runs, &scope.project_id)
-            })).await.map_err(|_| Error::internal("private_storage_stopped", "private workspace recovery stopped"))?
+            }))).await.map_err(|_| Error::internal("private_storage_stopped", "private workspace recovery stopped"))?
                 .map_err(|_| Error::conflict("private_storage_recovery", "private execution recovery requires the unlocked project"))?;
         }
         Ok::<_, Error>(descriptor)

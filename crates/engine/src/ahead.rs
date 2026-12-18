@@ -54,6 +54,8 @@ struct Handed {
     dropped: Vec<String>,
     /// The items new with the list that dropped them, not yet in line.
     waiting: Vec<String>,
+    vault_scope: Option<String>,
+    private: Option<v1::LocalPrivateStorage>,
 }
 
 /// The listed items whose runs have what they read in the download line (`lined`): a dropped one that isn't holds nothing a
@@ -326,9 +328,17 @@ pub(crate) fn put(
         *put
     };
     let runs = runs.clone();
+    let vault_scope = crate::sealed_vault::current_scope();
+    let private = crate::private_io::current();
     std::thread::Builder::new()
         .name(format!("list-{}", prefix.trim_end_matches(':').rsplit(':').next().unwrap_or(prefix)))
-        .spawn(move || admit(&runs, actor, list, put, requests, ids, moved, admission))
+        .spawn(move || {
+            crate::sealed_vault::within_optional_scope(vault_scope, || {
+                crate::private_io::within(private, || {
+                    admit(&runs, actor, list, put, requests, ids, moved, admission)
+                })
+            })
+        })
         .map_err(|error| Error::internal("list_unadmitted", error.to_string()))?;
     Ok(())
 }
@@ -367,7 +377,14 @@ fn admit(runs: &Arc<Runs>, actor: VerifiedActor, list: List, put: u64, requests:
     // Noted before any is admitted: one in line at once is heard.
     static HANDOVERS: AtomicU64 = AtomicU64::new(0);
     let handover = HANDOVERS.fetch_add(1, Ordering::Relaxed);
-    lock(&HANDED).push(Handed { put: handover, actor, dropped, waiting: ids.clone() });
+    lock(&HANDED).push(Handed {
+        put: handover,
+        actor,
+        dropped,
+        waiting: ids.clone(),
+        vault_scope: crate::sealed_vault::current_scope(),
+        private: crate::private_io::current(),
+    });
     let specs: Vec<v1::RunSpec> = requests.iter().map(|request| request.spec.clone()).collect();
     let admitted = runs.accept(actor, requests);
     drop(admission);
@@ -455,20 +472,24 @@ fn settle(runs: &Runs, change: impl FnOnce(&mut Vec<Handed>)) {
         *handed = waiting;
         done
     };
-    for Handed { actor, dropped, .. } in done.into_iter().filter(|handed| !handed.dropped.is_empty()) {
-        // One that ended meanwhile is left as it ended.
-        let live = runs.live_ids(actor).unwrap_or_default();
-        for id in &dropped {
-            lock(&LINED).remove(id);
-            if !live.contains(id) {
-                tracing::info!("list item {id} dropped: its run had ended");
-                continue;
-            }
-            match runs.cancel(actor, id) {
-                Ok(_) => tracing::info!("list item {id} dropped: its run ends, and what only it wanted stops downloading"),
-                Err(error) => tracing::warn!("a list's dropped item {id} wasn't canceled: {}", error.message),
-            }
-        }
+    for Handed { actor, dropped, vault_scope, private, .. } in done.into_iter().filter(|handed| !handed.dropped.is_empty()) {
+        crate::sealed_vault::within_optional_scope(vault_scope, || {
+            crate::private_io::within(private, || {
+                // One that ended meanwhile is left as it ended.
+                let live = runs.live_ids(actor).unwrap_or_default();
+                for id in &dropped {
+                    lock(&LINED).remove(id);
+                    if !live.contains(id) {
+                        tracing::info!("list item {id} dropped: its run had ended");
+                        continue;
+                    }
+                    match runs.cancel(actor, id) {
+                        Ok(_) => tracing::info!("list item {id} dropped: its run ends, and what only it wanted stops downloading"),
+                        Err(error) => tracing::warn!("a list's dropped item {id} wasn't canceled: {}", error.message),
+                    }
+                }
+            })
+        });
     }
 }
 

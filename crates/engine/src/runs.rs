@@ -210,11 +210,15 @@ impl NeedFetchCoordinator {
             let bg_key = key.clone();
             let bg_shared = Arc::clone(&shared);
             let bg_stop = shared.fetch_stop.clone();
+            let vault_scope = crate::sealed_vault::current_scope();
+            let private = crate::private_io::current();
             let spawn_res = std::thread::Builder::new()
                 .name("model-need-fetch".into())
                 .spawn(move || {
-                    let outcome = start_fetch(bg_stop)
-                        .map_err(|r| (r.code, r.to_string()));
+                    let outcome = crate::sealed_vault::within_optional_scope(vault_scope, || {
+                        crate::private_io::within(private, || start_fetch(bg_stop))
+                    })
+                    .map_err(|r| (r.code, r.to_string()));
                     {
                         let mut map = table.lock().unwrap();
                         if map.get(&bg_key).is_some_and(|e| Arc::ptr_eq(e, &bg_shared)) {
@@ -726,10 +730,13 @@ impl Runs {
         };
         let functions = wants.functions();
         let private = crate::private_io::current();
+        let vault_scope = crate::sealed_vault::current_scope();
         let each: Vec<_> = std::thread::scope(|scope| {
             let each: Vec<_> = functions.iter().map(|function| scope.spawn(|| match own.filter(|_| *function == entrypoint) {
                 Some(plan) => Ok(Some(plan.clone())),
-                None => crate::private_io::within(private.clone(), || predicted(function)),
+                None => crate::sealed_vault::within_optional_scope(vault_scope.clone(), || {
+                    crate::private_io::within(private.clone(), || predicted(function))
+                }),
             })).collect();
             each.into_iter().map(|read| read.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
         });
@@ -981,12 +988,16 @@ impl Runs {
 
     /// Prepare accepted run `run` on a thread of its own, which ends the run unless it binds.
     pub(crate) fn prepare_later(self: &Arc<Self>, actor: &str, run: &str, mut spec: Spec) -> io::Result<()> {
+        let vault_scope = crate::sealed_vault::current_scope()
+            .or_else(|| self.service.engine.vault_scope_for_run(run));
         // The accepted record is authoritative, including inherited internal child scope.
         // A closed/unavailable private view is an error, never ordinary preparation.
-        spec.local_private = self.service.engine.private_storage(run)?;
+        spec.local_private = crate::sealed_vault::within_optional_scope(vault_scope.clone(), || {
+            self.service.engine.private_storage(run)
+        })?;
         let (this, actor, run) = (self.clone(), actor.to_string(), run.to_string());
         let thread = std::thread::Builder::new().name(format!("prepare-{run}"));
-        thread.spawn(move || crate::private_io::within(spec.local_private.clone(), || {
+        thread.spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::private_io::within(spec.local_private.clone(), || {
             let stoppable = this.service.engine.stoppable(&run);
             // A panic (a thread the container's task cap refused) ends the run FAILED: no
             // preparation outlives the thread that would end it.
@@ -1018,7 +1029,7 @@ impl Runs {
             if let Err(error) = ended {
                 crate::private_io::warning(&this.service.engine, &run, format_args!("preparation: {error}"));
             }
-        }))?;
+        })))?;
         Ok(())
     }
 
@@ -1540,8 +1551,8 @@ impl Runs {
                 let read = (early.is_none() && !install_only && crate::ahead::hidden(&caller)).then(|| crate::ahead::interface(&caller)).flatten();
                 let (installed, ahead) = std::thread::scope(|scope| {
                     // In the run's project, as this thread is.
-                    let (private, spec, stop, hub) = (crate::private_io::current(), &spec, &stoppable.stop, hub.clone());
-                    let ahead = read.map(|interface| scope.spawn(move || crate::private_io::within(private, || self.early_local(actor, id, spec, hub, digest, interface, stop))));
+                    let (private, vault_scope, spec, stop, hub) = (crate::private_io::current(), crate::sealed_vault::current_scope(), &spec, &stoppable.stop, hub.clone());
+                    let ahead = read.map(|interface| scope.spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::private_io::within(private, || self.early_local(actor, id, spec, hub, digest, interface, stop)))));
                     let installed = local.install(&self.service, actor, digest, Some(&stoppable.stop), id, self.order(id, &spec, 0), observer);
                     (installed, ahead.and_then(|ahead| ahead.join().ok()).flatten())
                 });
@@ -2116,13 +2127,14 @@ impl Runs {
         let (installation, models, lane, entrypoint) = (installation.clone(), spec.models.clone(), spec.lane.clone(), spec.entrypoint.clone());
         let interface: Value = serde_json::from_slice(&installation.interface).unwrap_or_default();
         let (private, wants, callees, own) = (spec.local_private.clone(), wants_of(&interface, callees, spec), callees.to_vec(), own.cloned());
-        let started = std::thread::Builder::new().name("internal-prefetch".into()).spawn(move || crate::private_io::within(private, || {
+        let vault_scope = crate::sealed_vault::current_scope();
+        let started = std::thread::Builder::new().name("internal-prefetch".into()).spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::private_io::within(private, || {
             let wanted = runs.needs(&id, &installation, &callees, hub, &asker, &entrypoint, &wants, (&models, &lane), own.as_ref(), None, None)
                 .and_then(|reads| runs.want_reads(&id, false, &held, &reads, true));
             if let Err(refusal) = wanted {
                 crate::private_io::warning(&runs.service.engine, &id, format_args!("its functions' weights aren't fetched ahead: {}", refusal.message));
             }
-        }));
+        })));
         if let Err(error) = started {
             tracing::warn!("its functions' weights aren't fetched ahead: {error}");
         }
@@ -2693,7 +2705,8 @@ impl Runs {
         let owner = parent.id.clone();
         let (runs, entrypoint) = (self.clone(), entrypoint.to_string());
         let application = application.to_string();
-        let started = std::thread::Builder::new().name("child-prefetch".into()).spawn(move || crate::private_io::within(spec.local_private.clone(), || {
+        let vault_scope = crate::sealed_vault::current_scope();
+        let started = std::thread::Builder::new().name("child-prefetch".into()).spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::private_io::within(spec.local_private.clone(), || {
             let prepared = (|| {
                     let Source::Installation(alias) = &spec.source else { unreachable!() };
                     let held = match runs.service.engine.installation(&actor, alias)? {
@@ -2737,7 +2750,7 @@ impl Runs {
                     else { tracing::warn!("private run {owner}: model prefetch is unavailable"); }
                 }
             }
-        }));
+        })));
         if let Err(error) = started {
             tracing::warn!("prefetch of a child: {error}");
         }

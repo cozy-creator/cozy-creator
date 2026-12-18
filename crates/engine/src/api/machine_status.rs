@@ -41,6 +41,7 @@ struct Watching {
     runs: Arc<Runs>,
     actor: VerifiedActor,
     private: Option<api::machine::LocalPrivateStorage>,
+    vault_scope: Option<String>,
     read: Arc<Mutex<Option<(u64, Held)>>>,
     changes: tokio::sync::watch::Receiver<u64>,
     last: Option<v1::StatusFrame>,
@@ -65,6 +66,7 @@ pub(crate) fn watch(
         runs,
         actor,
         private: crate::private_io::current(),
+        vault_scope: crate::sealed_vault::current_scope(),
         read: Arc::default(),
         changes: crate::activity::status_changes(),
         last: None,
@@ -149,26 +151,29 @@ async fn look(watching: &Watching) -> Result<v1::StatusFrame, Error> {
         watching.read.clone(),
         watching.actor,
     );
-    crate::private_io::request_optional(watching.private.clone(), async move {
-        if let Some(scope) = crate::private_io::current() {
-            tokio::task::spawn_blocking(move || crate::private_io::resolve(&scope)).await
-                .map_err(|_| Error::unavailable("private_storage_stopped", "private workspace verification stopped"))?
-                .map_err(|_| Error::forbidden("private_storage_locked", "the private project is locked"))?;
-        }
-        // Read before the records: activity meanwhile is read again at the next look. Observations count: a queued root's
-        // `bytes_left` is its weights' progress (cl-1185).
-        let epoch = runs.service.engine.observed_epoch();
-        let kept = read.lock().unwrap().clone();
-        let held = match kept.filter(|(at, _)| *at == epoch) {
-            Some((_, held)) => held,
-            None => {
-                let held = held_now(&identity, &runs, actor).await?;
-                *read.lock().unwrap() = Some((epoch, held.clone()));
-                held
+    crate::sealed_vault::in_optional_scope(
+        watching.vault_scope.clone(),
+        crate::private_io::request_optional(watching.private.clone(), async move {
+            if let Some(scope) = crate::private_io::current() {
+                tokio::task::spawn_blocking(move || crate::private_io::resolve(&scope)).await
+                    .map_err(|_| Error::unavailable("private_storage_stopped", "private workspace verification stopped"))?
+                    .map_err(|_| Error::forbidden("private_storage_locked", "the private project is locked"))?;
             }
-        };
-        pictured(identity, &runs, held, actor).await
-    }).await
+            // Read before the records: activity meanwhile is read again at the next look. Observations count: a queued root's
+            // `bytes_left` is its weights' progress (cl-1185).
+            let epoch = runs.service.engine.observed_epoch();
+            let kept = read.lock().unwrap().clone();
+            let held = match kept.filter(|(at, _)| *at == epoch) {
+                Some((_, held)) => held,
+                None => {
+                    let held = held_now(&identity, &runs, actor).await?;
+                    *read.lock().unwrap() = Some((epoch, held.clone()));
+                    held
+                }
+            };
+            pictured(identity, &runs, held, actor).await
+        }),
+    ).await
 }
 
 /// Disk use moves all the time; it alone is news once it moved by a hundredth of the disk.

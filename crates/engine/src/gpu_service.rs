@@ -2586,10 +2586,20 @@ impl Pool {
         self.notes.note(serde_json::json!({"event": "disk_stalled", "device": stall.device,
             "seconds": stall.seconds, "in_flight": stall.in_flight, "runs": runs}));
         let Some(engine) = self.engine.get().and_then(Weak::upgrade) else { return };
-        let roots: std::collections::BTreeSet<String> = runs.iter().filter_map(|id| engine.get(id).ok())
-            .map(|run| if run.invocation.root.is_empty() { run.id } else { run.invocation.root }).collect();
-        for root in roots {
-            if let Err(error) = engine.append_log(&root, "warning", &stall.warning()) {
+        let mut roots: std::collections::BTreeSet<(Option<String>, String)> = std::collections::BTreeSet::new();
+        for id in &runs {
+            let scope = crate::sealed_vault::current_scope()
+                .or_else(|| engine.vault_scope_for_run(id));
+            if let Ok(run) = crate::sealed_vault::within_optional_scope(scope.clone(), || engine.get(id)) {
+                let root = if run.invocation.root.is_empty() { run.id } else { run.invocation.root };
+                roots.insert((scope, root));
+            }
+        }
+        for (scope, root) in roots {
+            let res = crate::sealed_vault::within_optional_scope(scope, || {
+                engine.append_log(&root, "warning", &stall.warning())
+            });
+            if let Err(error) = res {
                 tracing::warn!("disk stall unnamed on {root}: {error}");
             }
         }

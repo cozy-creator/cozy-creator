@@ -97,6 +97,14 @@ pub(crate) async fn in_scope<F: Future>(scope: String, fut: F) -> F::Output {
     TASK_VAULT_SCOPE.scope(scope, fut).await
 }
 
+/// Runs an async future with an explicit optional vault scope (leaving `None` as unset).
+pub(crate) async fn in_optional_scope<F: Future>(scope: Option<String>, fut: F) -> F::Output {
+    match scope {
+        Some(scope) => in_scope(scope, fut).await,
+        None => fut.await,
+    }
+}
+
 /// Runs synchronous closure `f` with `scope` bound as the thread-local vault scope.
 pub(crate) fn within_scope<R>(scope: String, f: impl FnOnce() -> R) -> R {
     within_optional_scope(Some(scope), f)
