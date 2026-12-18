@@ -367,6 +367,7 @@ impl WeightManifest {
                 name: g.name.clone(),
                 kind: g.kind,
                 tensor_keys: g.weights.clone(),
+                stage_only: g.stage_only,
             })
             .collect()
     }

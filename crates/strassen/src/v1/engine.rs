@@ -6047,6 +6047,7 @@ impl Drop for NcclCliqueState {
         //    context pushed onto the calling thread.
         for rank_lock in &self.ranks {
             let mut rank = rank_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let rank = &mut *rank;
             {
                 let _ctx = rank
                     .engine
@@ -6203,6 +6204,7 @@ impl ProcessGroup {
             let mut rank = clique.ranks[self.rank]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let rank = &mut *rank;
             let trim_dev = {
                 let cuda_opt = rank.engine.as_ref().and_then(|e| e.cuda_inner().ok());
                 let _ctx = cuda_opt.and_then(|cuda| cuda.driver.push_context(cuda.context).ok());

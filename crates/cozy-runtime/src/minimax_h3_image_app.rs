@@ -1857,7 +1857,7 @@ mod tests {
             &json!({
                 "prompt": {
                     "text": "extend <portrait> into cinema wide shot",
-                    "references": [{"key": "portrait", "type": "image", "file": "p1", "role": "edit"}]
+                    "references": [{"key": "portrait", "type": "image", "file": "in0", "role": "edit"}]
                 },
                 "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
             }),

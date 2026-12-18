@@ -2798,10 +2798,21 @@ mod tests {
         .expect("valid V2A request");
         assert_eq!(v2a.inferred_mode(), Kandinsky6Mode::V2a);
 
-        // Reject non-16-aligned dimensions.
+        // Non-16-aligned dimensions snap to the 16 px grid with a warning; zero width is refused.
+        let snapped = Kandinsky6Request::from_payload(
+            &json!({ "prompt": "snap", "width": 500, "height": 480 }),
+            "generate",
+            &empty,
+        )
+        .expect("non-16-aligned dimensions should snap onto the 16px grid");
+        assert_eq!((snapped.width, snapped.height), (496, 480));
+        assert!(
+            !snapped.warnings.is_empty(),
+            "snapping explicit 500x480 must record a warning"
+        );
         assert!(
             Kandinsky6Request::from_payload(
-                &json!({ "prompt": "bad", "width": 500, "height": 480 }),
+                &json!({ "prompt": "bad", "width": 0, "height": 480 }),
                 "generate",
                 &empty,
             )

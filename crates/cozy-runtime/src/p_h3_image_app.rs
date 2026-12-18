@@ -1843,7 +1843,7 @@ mod tests {
     #[test]
     fn ph3_image_rewrites_mentions_enforces_max_pictures_and_inherits_aspect_ratio() {
         let mut inputs = StagedInputs::empty();
-        for i in 0..9 {
+        for i in 0..=PH3_IMAGE_MAX_PICTURES {
             inputs.insert(format!("in{i}"), PathBuf::from(format!("/tmp/ref_{i}.png")));
         }
 
@@ -1916,7 +1916,7 @@ mod tests {
 
         // 4. `> PH3_IMAGE_MAX_PICTURES` (9) via `prompt.references` fails loudly!
         let too_many_refs: Vec<Value> = (0..=PH3_IMAGE_MAX_PICTURES)
-            .map(|i| json!({"key": format!("k{i}"), "type": "image", "input": format!("in{i}")}))
+            .map(|i| json!({"key": format!("k{i}"), "type": "image", "file": format!("in{i}")}))
             .collect();
         let err = PH3ImageRequest::from_payload(
             &json!({

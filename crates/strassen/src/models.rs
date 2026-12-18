@@ -144,6 +144,11 @@ pub struct BlockGroupSpec {
     pub name: String,
     pub kind: BlockGroupKind,
     pub tensor_keys: Vec<String>,
+    /// Stage-scoped group (`WeightLoader::stage_group`) mapped only during a transient stage
+    /// (e.g. hoisted `adaln_proj`, vision encoder, VAE) and evicted immediately afterward — NOT
+    /// permanently pinned during the denoise loop.
+    #[serde(default)]
+    pub stage_only: bool,
 }
 
 /// Architecture contract implemented by each flagship model crate under `crates/models/*`.

@@ -2836,6 +2836,10 @@ mod tests {
         assert_eq!(up.reference_images.len(), 2);
         assert!(!up.has_edit_target);
 
+        let mut inputs_11 = inputs.clone();
+        for i in 0..10 {
+            inputs_11.insert(format!("r{i}.png"), PathBuf::from(format!("/tmp/r{i}.png")));
+        }
         let ten_extra: Vec<Value> = (0..10)
             .map(|i| serde_json::json!({"key": format!("r{i}"), "type": "image", "file": format!("r{i}.png")}))
             .collect();
@@ -2845,7 +2849,7 @@ mod tests {
                 "prompt": { "text": "restore", "references": ten_extra }
             }),
             "upscale",
-            &inputs,
+            &inputs_11,
         )
         .unwrap_err();
         assert!(err_upscale_11.contains("at most 9"), "{err_upscale_11}");

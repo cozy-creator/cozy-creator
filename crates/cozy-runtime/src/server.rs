@@ -2235,6 +2235,10 @@ pub struct ExecutorSession {
     active_fetcher: Arc<SwappableObjectFetcher>,
     stage_memo_settings: Option<executor_api::MemoSettings>,
     stage_memo_ipc: Option<Arc<crate::stage_memo::StageMemoIpcTransport>>,
+    /// Test-only physical device VRAM override so unit tests stay deterministic across CI runners
+    /// regardless of the host GPU's live CUDA/Metal memory (e.g. ~4.67 GiB on macOS-15 VMs).
+    #[cfg(test)]
+    test_device_total_mem: Option<Option<u64>>,
 }
 
 impl Drop for ExecutorSession {
@@ -2452,6 +2456,8 @@ impl ExecutorSession {
             active_fetcher,
             stage_memo_settings: None,
             stage_memo_ipc: None,
+            #[cfg(test)]
+            test_device_total_mem: Some(None),
         }
     }
 
@@ -7338,7 +7344,18 @@ impl ExecutorSession {
         }
     }
 
+    #[cfg(test)]
+    fn with_simulated_device_total_mem(mut self, total_bytes: Option<u64>) -> Self {
+        self.test_device_total_mem = Some(total_bytes);
+        self
+    }
+
     fn query_device_physical_total_mem(&self, device_ordinal: i32) -> Option<u64> {
+        #[cfg(test)]
+        if let Some(override_mem) = self.test_device_total_mem {
+            let _ = device_ordinal;
+            return override_mem;
+        }
         #[cfg(feature = "cuda")]
         {
             if let Ok(total) =
@@ -7366,6 +7383,10 @@ impl ExecutorSession {
     }
 
     fn query_live_device_total_mem(&self) -> Option<u64> {
+        #[cfg(test)]
+        if let Some(override_mem) = self.test_device_total_mem {
+            return override_mem;
+        }
         #[cfg(feature = "cuda")]
         if !self.devices.trim().is_empty() {
             let device_ordinal = parse_first_cuda_device(&self.devices);
@@ -13545,7 +13566,7 @@ mod tests {
             minimax_h3::regenerate::RegenerateResolution::R1080p
         );
         assert_eq!(up_req.strength, 0.7);
-        assert_eq!(up_req.prompt, "Hero in neon rain");
+        assert_eq!(up_req.prompt, "<Hero> in neon rain");
         assert_eq!(
             minimax_h3::regenerate::regenerate_sigmas(up_req.strength)
                 .unwrap()
@@ -14072,8 +14093,21 @@ mod tests {
         assert_eq!(qp.prompt, "Japanese pottery studio");
 
         // Video & H3-Image families also accept Calcifer structured prompts.
+        // LTX-2.5 uses fixed distilled schedules and explicitly refuses `steps` (#4845).
         let empty = crate::media_io::StagedInputs::empty();
-        let ltx = Ltx25Request::from_payload(&calcifer_payload, "generate", &empty)
+        assert!(
+            Ltx25Request::from_payload(&calcifer_payload, "generate", &empty).is_err(),
+            "LTX-2.5 must refuse explicit `steps`"
+        );
+        let ltx_payload = json!({
+            "prompt": {
+                "references": [],
+                "text": "A red fox standing in fresh powder snow"
+            },
+            "aspect_ratio": "1:1",
+            "seed": 42
+        });
+        let ltx = Ltx25Request::from_payload(&ltx_payload, "generate", &empty)
             .expect("LTX-2.5 must accept Calcifer structured prompt");
         assert_eq!(ltx.prompt, "A red fox standing in fresh powder snow");
 
@@ -14323,6 +14357,32 @@ mod tests {
         assert!(reply2.ok);
         assert_eq!(cli_capped.vram_cap_bytes(), Some(8 * gib));
         assert_eq!(cli_capped.vram_budget_bytes(), 8 * gib);
+
+        // (e) When live physical device VRAM is smaller than the requested Start cap (e.g. a
+        //     small Metal unified-memory VM), budget clamps to the live physical capacity while
+        //     preserving the requested software cap.
+        let mut small_device = ExecutorSession::new(ServerConfig::default())
+            .with_simulated_device_total_mem(Some(5 * gib));
+        let reply3 = small_device
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "0".into(),
+                application: "qwen_image_2:app".into(),
+                package_interface: PathBuf::new(),
+                call_interfaces: Vec::new(),
+                constructions: Vec::new(),
+                memo: None,
+                gpu_memory_limit: Some(16 * gib),
+                shared: false,
+                display_limit: Vec::new(),
+                display_pace: None,
+                dev: false,
+                wasm_module: None,
+                wasm_sha256: None,
+            }))
+            .expect("start reply");
+        assert!(reply3.ok);
+        assert_eq!(small_device.vram_cap_bytes(), Some(16 * gib));
+        assert_eq!(small_device.vram_budget_bytes(), 5 * gib);
     }
 
     #[test]
@@ -18484,10 +18544,18 @@ mod tests {
             attention_kernel: String::new(),
             bits: 8,
             input_metadata: BTreeMap::new(),
+            project_scope: None,
         });
         coord.note_handover("req-prep-cancel", "c1");
         assert!(session.handle_command(prep_cmd).unwrap().ok);
-        assert!(session.prepared_apps.contains_key("req-prep-cancel"));
+        assert!(
+            session
+                .prepared
+                .lock()
+                .unwrap()
+                .apps
+                .contains_key("req-prep-cancel")
+        );
 
         coord.submit(executor_api::Prewarm::default());
         assert_eq!(
@@ -18499,7 +18567,14 @@ mod tests {
         // 2. Cancelling the prepared request via on_cancel_cleanup clears handover grace immediately
         //    so retained slabs are NOT pinned for 10s.
         session.on_cancel_cleanup("req-prep-cancel");
-        assert!(!session.prepared_apps.contains_key("req-prep-cancel"));
+        assert!(
+            !session
+                .prepared
+                .lock()
+                .unwrap()
+                .apps
+                .contains_key("req-prep-cancel")
+        );
         coord.submit(executor_api::Prewarm::default());
         assert_eq!(
             coord.retained_count(),
