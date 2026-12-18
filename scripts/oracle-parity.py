@@ -97,22 +97,13 @@ PROMPTS: dict[str, tuple[list[str], bool, str]] = {
 
 
 def load_fal_key() -> str:
-    if key := os.environ.get("FAL_API_KEY", "").strip():
-        return key
-    env_path = Path.home() / "cozy_v2" / "tensorhub" / ".env"
-    if env_path.is_file():
-        for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if line.strip().startswith("FAL_API_KEY="):
-                return line.split("=", 1)[1].strip().strip("\"'")
-    return ""
+    return os.environ.get("FAL_API_KEY", "").strip()
 
 
 def default_refs_dir() -> Path:
-    rel = Path("reports/sota-hard-benchmark-v01-assets/refs")
-    for base in (Path(__file__).resolve().parent.parent, Path.home() / "cozy_v2"):
-        if (base / rel).is_dir():
-            return base / rel
-    return Path(__file__).resolve().parent.parent / rel
+    if env_dir := os.environ.get("COZY_ORACLE_REFS_DIR", "").strip():
+        return Path(env_dir)
+    return Path(__file__).resolve().parent.parent / "reports/sota-hard-benchmark-v01-assets/refs"
 
 
 def fal_ref_tags(n: int, style: str) -> list[str]:

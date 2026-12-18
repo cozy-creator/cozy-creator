@@ -31,6 +31,8 @@ jobs:
   verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      cozy_sums_sha256: ${{ steps.verify.outputs.cozy_sums_sha256 }}
     permissions:
       contents: read
       actions: read
@@ -43,7 +45,8 @@ jobs:
         with:
           persist-credentials: false
           path: creator
-      - name: Verify release gate runs and candidate digests
+      - id: verify
+        name: Verify release gate runs, candidate digests, and Homebrew formula
         run: |
           set -euo pipefail
           [ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isPrerelease -q .isPrerelease)" = true ] \
@@ -56,15 +59,76 @@ jobs:
             [[ "$id" =~ ^[0-9]+$ ]] || { echo "::error::gate must be numeric release-gate.yml run ID(s), not '$id' (bare URLs are not accepted)"; exit 1; }
           done
           set_=$(creator/release-gate/verify.sh --release --tag "$TAG" "${run_ids[@]}")
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p cozy-x86_64-unknown-linux-gnu.tar.gz -D c
+          sums_sha=$(jq -er '.cozy_sums_sha256' <<< "$set_") || { echo "::error::verified candidate.json is missing cozy_sums_sha256"; exit 1; }
+          mkdir -p c
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p cozy-x86_64-unknown-linux-gnu.tar.gz -p cozy.rb -D c --clobber
+          if gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -D c --clobber 2>/dev/null && [ -s c/SHA256SUMS ]; then
+            sums_file=c/SHA256SUMS
+          else
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p sha256.sum -D c --clobber
+            sums_file=c/sha256.sum
+          fi
+          live_sums_sha=$(sha256sum "$sums_file" | awk '{print $1}')
+          [ "$live_sums_sha" = "$sums_sha" ] || { echo "::error::$TAG $(basename "$sums_file") ($live_sums_sha) != gated cozy_sums_sha256 ($sums_sha)"; exit 1; }
           tar -xzf c/cozy-x86_64-unknown-linux-gnu.tar.gz -C c
           sha=$(sha256sum c/cozy-x86_64-unknown-linux-gnu/cozy | cut -d' ' -f1)
           [ "$(jq -r .cozy_sha256 <<< "$set_")" = "$sha" ] || { echo "::error::gate ${run_ids[*]} ran another cozy than $TAG"; exit 1; }
+          python3 -I - "$TAG" "$GITHUB_REPOSITORY" "$sums_file" c/cozy.rb <<'PY'
+          import pathlib, re, sys
+
+          tag, repo, sums_path, rb_path = sys.argv[1:5]
+          expected_ver = tag.removeprefix('v')
+          prefix = f'https://github.com/{repo}/releases/download/{tag}/'
+
+          sums: dict[str, str] = {}
+          for line in pathlib.Path(sums_path).read_text(encoding='utf-8').splitlines():
+              parts = line.strip().split()
+              if len(parts) >= 2:
+                  sums[parts[1].lstrip('*')] = parts[0].lower()
+
+          rb_lines = pathlib.Path(rb_path).read_text(encoding='utf-8').splitlines()
+          ver_m = [re.match(r'^\s*version\s+"([^"]+)"\s*$', l) for l in rb_lines]
+          vers = [m.group(1) for m in ver_m if m]
+          if vers != [expected_ver]:
+              sys.exit(f'cozy.rb version {vers!r} != expected [{expected_ver!r}]')
+
+          pairs: dict[str, str] = {}
+          pending_asset: str | None = None
+          for lineno, line in enumerate(rb_lines, 1):
+              if m := re.match(r'^\s*url\s+"([^"]+)"\s*$', line):
+                  if pending_asset is not None:
+                      sys.exit(f'cozy.rb:{lineno}: url without preceding sha256 for {pending_asset}')
+                  url = m.group(1)
+                  if not url.startswith(prefix):
+                      sys.exit(f'cozy.rb:{lineno}: unexpected url {url!r} (must start with {prefix!r})')
+                  pending_asset = url.removeprefix(prefix)
+                  if '/' in pending_asset or not pending_asset:
+                      sys.exit(f'cozy.rb:{lineno}: invalid asset name in url {url!r}')
+              elif m := re.match(r'^\s*sha256\s+"([0-9a-fA-F]{64})"\s*$', line):
+                  if pending_asset is None:
+                      sys.exit(f'cozy.rb:{lineno}: sha256 without preceding url')
+                  digest = m.group(1).lower()
+                  if pending_asset not in sums:
+                      sys.exit(f'cozy.rb:{lineno}: asset {pending_asset!r} not in {sums_path}')
+                  if sums[pending_asset] != digest:
+                      sys.exit(f'cozy.rb:{lineno}: sha256 for {pending_asset!r} ({digest}) != {sums_path} ({sums[pending_asset]})')
+                  pairs[pending_asset] = digest
+                  pending_asset = None
+          if pending_asset is not None:
+              sys.exit(f'cozy.rb: trailing url without sha256 for {pending_asset}')
+          expected_tarballs = {k for k in sums if k.startswith('cozy-') and k.endswith('.tar.gz')}
+          if not pairs or set(pairs) != expected_tarballs:
+              sys.exit(f'cozy.rb verified assets {sorted(pairs)} != expected tarballs {sorted(expected_tarballs)}')
+          print(f'Verified cozy.rb ({len(pairs)} platform tarballs match {sums_path})')
+          PY
+          echo "cozy_sums_sha256=$sums_sha" >> "$GITHUB_OUTPUT"
           {
             echo "### Promotion verification passed for \`$TAG\`"
             echo ""
             echo "- Gate runs: \`${run_ids[*]}\`"
             echo "- Verified \`cozy_sha256\`: \`$sha\`"
+            echo "- Verified \`cozy_sums_sha256\`: \`$sums_sha\`"
+            echo "- Verified \`cozy.rb\` URLs and SHA-256 digests against \`$(basename "$sums_file")\`"
             echo "- Dry run: \`${{ inputs.dry_run }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -79,7 +143,66 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ inputs.tag }}
+      EXPECTED_SUMS_SHA: ${{ needs.verify.outputs.cozy_sums_sha256 }}
     steps:
+      - name: Re-verify release SUMS and cozy.rb before promotion
+        run: |
+          set -euo pipefail
+          mkdir -p verify-promote
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p cozy.rb -D verify-promote --clobber
+          if gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -D verify-promote --clobber 2>/dev/null && [ -s verify-promote/SHA256SUMS ]; then
+            sums_file=verify-promote/SHA256SUMS
+          else
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p sha256.sum -D verify-promote --clobber
+            sums_file=verify-promote/sha256.sum
+          fi
+          live_sums_sha=$(sha256sum "$sums_file" | awk '{print $1}')
+          [ "$live_sums_sha" = "$EXPECTED_SUMS_SHA" ] \
+            || { echo "::error::$TAG $(basename "$sums_file") changed after verify ($live_sums_sha != $EXPECTED_SUMS_SHA)"; exit 1; }
+          python3 -I - "$TAG" "$GITHUB_REPOSITORY" "$sums_file" verify-promote/cozy.rb <<'PY'
+          import pathlib, re, sys
+
+          tag, repo, sums_path, rb_path = sys.argv[1:5]
+          expected_ver = tag.removeprefix('v')
+          prefix = f'https://github.com/{repo}/releases/download/{tag}/'
+
+          sums: dict[str, str] = {}
+          for line in pathlib.Path(sums_path).read_text(encoding='utf-8').splitlines():
+              parts = line.strip().split()
+              if len(parts) >= 2:
+                  sums[parts[1].lstrip('*')] = parts[0].lower()
+
+          rb_lines = pathlib.Path(rb_path).read_text(encoding='utf-8').splitlines()
+          vers = [m.group(1) for l in rb_lines if (m := re.match(r'^\s*version\s+"([^"]+)"\s*$', l))]
+          if vers != [expected_ver]:
+              sys.exit(f'cozy.rb version {vers!r} != expected [{expected_ver!r}]')
+
+          pairs: dict[str, str] = {}
+          pending_asset: str | None = None
+          for lineno, line in enumerate(rb_lines, 1):
+              if m := re.match(r'^\s*url\s+"([^"]+)"\s*$', line):
+                  if pending_asset is not None:
+                      sys.exit(f'cozy.rb:{lineno}: url without preceding sha256 for {pending_asset}')
+                  url = m.group(1)
+                  if not url.startswith(prefix):
+                      sys.exit(f'cozy.rb:{lineno}: unexpected url {url!r}')
+                  pending_asset = url.removeprefix(prefix)
+                  if '/' in pending_asset or not pending_asset:
+                      sys.exit(f'cozy.rb:{lineno}: invalid asset name in url {url!r}')
+              elif m := re.match(r'^\s*sha256\s+"([0-9a-fA-F]{64})"\s*$', line):
+                  if pending_asset is None:
+                      sys.exit(f'cozy.rb:{lineno}: sha256 without preceding url')
+                  digest = m.group(1).lower()
+                  if sums.get(pending_asset) != digest:
+                      sys.exit(f'cozy.rb:{lineno}: sha256 mismatch for {pending_asset!r}')
+                  pairs[pending_asset] = digest
+                  pending_asset = None
+          if pending_asset is not None:
+              sys.exit(f'cozy.rb: trailing url without sha256 for {pending_asset}')
+          expected_tarballs = {k for k in sums if k.startswith('cozy-') and k.endswith('.tar.gz')}
+          if not pairs or set(pairs) != expected_tarballs:
+              sys.exit(f'cozy.rb verified assets {sorted(pairs)} != expected tarballs {sorted(expected_tarballs)}')
+          PY
       - name: Latest, for `cozy update` and the installer
         run: gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --prerelease=false --latest
       # dist's homebrew job, moved here: the formula the release carries, pushed over SSH with the tap's deploy key.
@@ -91,7 +214,7 @@ jobs:
           path: tap
       - name: Homebrew
         run: |
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p cozy.rb -D tap/Formula --clobber
+          cp verify-promote/cozy.rb tap/Formula/cozy.rb
           cd tap
           git config user.name "Paul Fidika"; git config user.email paul@fidika.com
           git add Formula/cozy.rb

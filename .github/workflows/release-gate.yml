@@ -494,6 +494,14 @@ jobs:
           ssh-key: ${{ secrets.BENCHMARKS_READ_KEY }}
           sparse-checkout: edit/originals
           path: benchmarks-edit
+      # Read-only snapshot of tracker/benchmarks/ taken before Gate so gate.sh never inherits TRACKER_LEDGER_KEY (CI-5).
+      - name: Snapshot benchmark ledger (read-only)
+        env:
+          TRACKER_LEDGER_KEY: ${{ secrets.TRACKER_LEDGER_KEY }}
+        run: |
+          [ -n "${TRACKER_LEDGER_KEY:-}" ] || exit 0
+          timeout 120 python3 -I creator/release-gate/ledger.py snapshot "$RUNNER_TEMP/ledger-snapshot" ||
+            echo "::warning::benchmark ledger snapshot failed; gate cells will proceed without cached ledger rows"
       - name: Gate ${{ matrix.sku }} (${{ matrix.suite }})
         env:
           ARGS: ${{ steps.candidate.outputs.args }}
@@ -511,7 +519,8 @@ jobs:
           SEEDS: ${{ inputs.seeds }}
           SCENARIO: ${{ inputs.scenario }}
           CAP: ${{ inputs.cap_minutes || matrix.cap }}
-          TRACKER_LEDGER_KEY: ${{ secrets.TRACKER_LEDGER_KEY }}  # gate.sh's ledger rows into the tracker's benchmarks/
+          LEDGER_SNAPSHOT: ${{ runner.temp }}/ledger-snapshot
+          LEDGER_SKIP_APPEND: '1'  # appended in its own final step so the gate process tree never sees TRACKER_LEDGER_KEY (CI-5)
         run: |
           read -ra args <<< "$ARGS"
           [ -z "$ONLY" ] || args+=(--only "$ONLY")
@@ -561,6 +570,15 @@ jobs:
             echo "::error::$r is still listed, or no machine listing answered: end it by hand (cozy machine end $r)"; left=1
           done
           exit $left
+      # Commit gate.sh's ledger.jsonl rows in an isolated step so TRACKER_LEDGER_KEY never enters the gate tree (CI-5).
+      - if: always()
+        name: Append benchmark ledger rows
+        env:
+          TRACKER_LEDGER_KEY: ${{ secrets.TRACKER_LEDGER_KEY }}
+        run: |
+          [ -s "$OUT/ledger.jsonl" ] && [ -n "${TRACKER_LEDGER_KEY:-}" ] || exit 0
+          timeout 600 python3 -I creator/release-gate/ledger.py append "$OUT/ledger.jsonl" > "$OUT/ledger-append.log" 2>&1 ||
+            echo "ledger: rows kept in ledger.jsonl for ledger.py backfill: $(tail -c 300 "$OUT/ledger-append.log")"
       # The upload zips a hard-linked copy, with project.db's WAL folded in and SQLite's -shm/-wal left out: after a cap,
       # this runner's Calcifer and the cancelled cell still write $OUT, and one file they deleted mid-zip lost every record
       # (44006524441: ENOENT on project/project.db-shm).
@@ -603,11 +621,13 @@ jobs:
           # Skip SKUs that did not pass, but NEVER swallow publish.sh errors on a passed SKU (xs-249).
           for v in $(find gates -name verdict.txt); do
             d=$(dirname "$v")
-            sku=$(cat "$d/baseline-key" 2>/dev/null || true)
-            [ -n "$sku" ] || { echo "::error::$d: no baseline-key"; exit 1; }
+            key=$(cat "$d/baseline-key" 2>/dev/null || true)
+            sku=$(cat "$d/baseline-sku" 2>/dev/null || true)
+            [ -n "$key" ] || { echo "::error::$d: no baseline-key"; exit 1; }
+            [ -n "$sku" ] || sku=$key
             if ! grep -qE '^VERDICT (PASS|FAIL .*accepted by the lead)' "$v"; then
-              echo "$sku: skipping baseline publish ($(grep -s '^VERDICT' "$v" || echo 'no verdict'))"
+              echo "$key: skipping baseline publish ($(grep -s '^VERDICT' "$v" || echo 'no verdict'))"
               continue
             fi
-            release-gate/publish.sh "$d" "$sku"
+            release-gate/publish.sh "$d" "$sku" "$key"
           done

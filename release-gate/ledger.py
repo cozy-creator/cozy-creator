@@ -4,6 +4,7 @@ tracker as `benchmarks/<sku>/<YYYY-MM>.jsonl`, so a new version is compared with
 
     ledger.py rows <dir> [--source gate|bench|session:<script>] [--sku SKU] [--packages DIR] [--cap CAP] [--flaw CELL=FLAW]   to stdout
     ledger.py append <rows.jsonl>            one commit to the tracker; a push race fetches the new tip and appends again
+    ledger.py snapshot <dir>                 copy `benchmarks/` to a read-only local directory (no credentials kept)
     ledger.py backfill <artifact id>         a run's ledger.jsonl that could not be pushed (no key, or the push kept racing)
     ledger.py query --sku SKU [--target PKG/FN]
     ledger.py compare <rows.jsonl> [--against runtime=0.46.0]   each row against the newest comparable recorded row
@@ -17,7 +18,7 @@ tracker as `benchmarks/<sku>/<YYYY-MM>.jsonl`, so a new version is compared with
 field has a reader: `compare` (workload, state, phases, host), `skip` (versions, request) or the report (memory, outcome)."""
 from __future__ import annotations
 
-import argparse, datetime, fcntl, fnmatch, hashlib, io, json, os, re, statistics, subprocess, sys, tempfile, time, urllib.error, urllib.request, zipfile
+import argparse, atexit, datetime, fcntl, fnmatch, hashlib, io, json, os, re, shutil, statistics, subprocess, sys, tempfile, time, urllib.error, urllib.request, zipfile
 from collections.abc import Iterator, Mapping
 from typing import TypeAlias, cast
 
@@ -343,6 +344,13 @@ def rows(d: str, source: str, run: str | None, packages: str | None, cap: str | 
             'flaws': list[JSON](flaws.get(name, []) + flaws.get('*', []) + (['host_throttled'] if throttled(rec) else []))}
 
 
+def _unlink_quietly(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
 # The tracker side: a shallow, sparse clone of `benchmarks/` in a cache of its own (never a shared checkout), one writer at a
 # time. CI pushes with the TRACKER_LEDGER_KEY deploy key; a person's own machine with their git credentials.
 def git(cwd: str, *args: str) -> subprocess.CompletedProcess[str]:
@@ -354,6 +362,7 @@ def git(cwd: str, *args: str) -> subprocess.CompletedProcess[str]:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             os.write(fd, (key.strip() + '\n').encode())
             os.close(fd)
+            atexit.register(_unlink_quietly, path)
         env['GIT_SSH_COMMAND'] = f'ssh -i {path} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new'
     return subprocess.run(['git', '-C', cwd, *args], capture_output=True, text=True, env=env)
 
@@ -422,11 +431,32 @@ def append(path: str, repo: str, message: str | None = None) -> None:
     sys.exit('ledger: no push after 6 tries; the rows stay in ' + path)
 
 
+def snapshot(repo: str, dest: str) -> None:
+    """Copy `benchmarks/` from the tracker checkout into `dest/benchmarks` so subsequent steps read without credentials."""
+    lock = locked(repo)
+    try:
+        cache = checkout(repo)
+        src = os.path.join(cache, 'benchmarks')
+        dst = os.path.join(dest, 'benchmarks')
+        if os.path.isdir(src):
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        else:
+            os.makedirs(dst, exist_ok=True)
+    finally:
+        os.close(lock)
+
+
 def recorded(repo: str, sku: str) -> list[Row]:
+    if (snap := os.environ.get('LEDGER_SNAPSHOT')) and os.path.isdir(os.path.join(snap, 'benchmarks')):
+        d = os.path.join(snap, 'benchmarks', sku)
+        out: list[Row] = []
+        for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+            out += [json.loads(l) for l in open(os.path.join(d, f)) if l.strip()]
+        return out
     lock = locked(repo)
     cache = checkout(repo)
     d = os.path.join(cache, 'benchmarks', sku)
-    out: list[Row] = []
+    out = []
     for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
         out += [json.loads(l) for l in open(os.path.join(d, f)) if l.strip()]
     os.close(lock)
@@ -780,6 +810,9 @@ def main() -> None:
         a.add_argument('rows' if name == 'append' else 'artifact')
         a.add_argument('--repo')
         a.add_argument('-m', '--message', help="the commit's message (a seed's sources)")
+    sn = sub.add_parser('snapshot')
+    sn.add_argument('dir')
+    sn.add_argument('--repo')
     q = sub.add_parser('query')
     q.add_argument('--sku', required=True)
     q.add_argument('--target', help='package/function')
@@ -819,6 +852,8 @@ def main() -> None:
             print(json.dumps(row, sort_keys=True, separators=(',', ':')))
     elif args.cmd == 'append':
         append(args.rows, repo_url(args.repo), args.message)
+    elif args.cmd == 'snapshot':
+        snapshot(repo_url(args.repo), args.dir)
     elif args.cmd == 'backfill':
         with tempfile.TemporaryDirectory() as d:
             fetch(args.artifact, d, ['ledger.jsonl'])

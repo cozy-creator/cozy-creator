@@ -186,7 +186,7 @@ jobs:
           PARAMS: ${{ inputs.params }}
           RENT: ${{ inputs.rent }}
           SESSION_UNTIL: ${{ steps.deadline.outputs.until }}
-          TRACKER_LEDGER_KEY: ${{ secrets.TRACKER_LEDGER_KEY }}  # lib.sh's ledger rows into the tracker's benchmarks/
+          LEDGER_SKIP_APPEND: '1'  # appended in its own post-session step so the session tree never sees TRACKER_LEDGER_KEY (CI-5)
         run: |
           s=creator/release-gate/sessions
           [[ $SCRIPT =~ ^[a-z0-9-]+$ && $SCRIPT != lib && -f $s/$SCRIPT.sh ]] ||
@@ -213,6 +213,14 @@ jobs:
             echo "::error::$rid is still listed, or no machine listing answered: end it by hand (cozy machine end $rid)"; left=1
           done
           exit $left
+      - if: always()
+        name: Append benchmark ledger rows
+        env:
+          TRACKER_LEDGER_KEY: ${{ secrets.TRACKER_LEDGER_KEY }}
+        run: |
+          [ -s "$OUT/ledger.jsonl" ] && [ -n "${TRACKER_LEDGER_KEY:-}" ] || exit 0
+          timeout 120 python3 -I creator/release-gate/ledger.py append "$OUT/ledger.jsonl" > "$OUT/ledger-append.log" 2>&1 ||
+            echo "ledger: rows kept in ledger.jsonl ($(tail -c 200 "$OUT/ledger-append.log"))"
       - if: always()
         uses: ./creator/e2e/publish
         with:

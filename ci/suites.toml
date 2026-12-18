@@ -4,11 +4,7 @@
 # `unmapped` (everything). `also` rules add their tokens to whatever else a path takes. Globs: `*` stays
 # inside one directory, `**` spans directories.
 # Tokens:
-#   cli, imports, gpu, gpu-datacenter        suites
-#   cpu                                     every package run as a person runs it on the CPU (cozy run --on local, real
-#                                           Engine), tiny random weights mirrored on the owned Hub, and uploaded and
-#                                           locked through the candidate cozy (e2e/cpu): what the Runtime, TensorFS,
-#                                           varena, Engine, Calcifer's describe, lock and binder, or a package decide
+#   cli, gpu, gpu-datacenter                suites
 #   skew-candidate                          the candidate cozy against a Hub of tensorhub master, production's line (the
 #                                           Hub suite's cells, e2e/skew/run.sh), while the suites' Hub is tensorhub's RC
 #   cli-release                             cozy's signed-in commands (e2e/release/run.sh): a release only, with the CI key

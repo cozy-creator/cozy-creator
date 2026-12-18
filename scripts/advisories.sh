@@ -7,8 +7,11 @@ cd "$(dirname "$0")/.."
 export LC_ALL=C
 
 version=0.20.2
+sha256=9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
-curl -sSfL "https://github.com/EmbarkStudios/cargo-deny/releases/download/$version/cargo-deny-$version-x86_64-unknown-linux-musl.tar.gz" \
-  | tar -xz -C "$dir" --strip-components=1
+archive="$dir/cargo-deny.tar.gz"
+curl -sSfL "https://github.com/EmbarkStudios/cargo-deny/releases/download/$version/cargo-deny-$version-x86_64-unknown-linux-musl.tar.gz" -o "$archive"
+printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c -
+tar -xzf "$archive" -C "$dir" --strip-components=1
 "$dir/cargo-deny" --locked check advisories

@@ -135,6 +135,10 @@ verify_live_release() {
   gh release download "$check_tag" -R cozy-creator/cozy-creator -p "$sums_name" -D "$rel_dir" --clobber >&2
   live_sums_sha=$(sha256sum "$rel_dir/$sums_name" | awk '{print $1}')
   cand_sums_sha=$(jq -r '.cozy_sums_sha256 // empty' <<< "$cand")
+  if [[ "$check_tag" == v* ]] && [ -z "$cand_sums_sha" ]; then
+    echo "$check_tag: gated candidate.json is missing cozy_sums_sha256 (required for v* promotion)" >&2
+    return 1
+  fi
   if [ -n "$cand_sums_sha" ] && [ "$cand_sums_sha" != "$live_sums_sha" ]; then
     echo "$check_tag: live $sums_name sha256 ($live_sums_sha) does not match gated candidate ($cand_sums_sha)" >&2
     return 1

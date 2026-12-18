@@ -14,8 +14,8 @@ inputs:
     description: As upload-artifact takes it
     default: warn
   text-only:
-    description: "true: only text the scrub cleaned goes up; any other file only when `keep` names it and no scrub rule matches its bytes (scrub.js --text-only). What is left out is listed in scrub-left-out.tsv"
-    default: 'false'
+    description: "true (default, fail closed): only text the scrub cleaned goes up; any other file only when `keep` names it and no scrub rule matches its bytes (scrub.js --text-only). What is left out is listed in scrub-left-out.tsv"
+    default: 'true'
   keep:
     description: With text-only, space-separated globs (relative to path) of binaries a cell needs as evidence
     default: ''

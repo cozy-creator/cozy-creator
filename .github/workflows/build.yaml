@@ -50,8 +50,8 @@ jobs:
           else
             files=
           fi
-          # A picture under web/app is in the page.
-          if [ -n "$files" ] && ! grep -qvE '\.(md|txt|png|jpe?g|svg)$|^docs/|(^|/)LICENSE$' <<< "$files" && ! grep -q '^web/app/' <<< "$files"; then
+          # Only explicit doc paths skip the build; guard inputs (*.txt) and embedded crate/web/e2e assets always build.
+          if [ -n "$files" ] && ! grep -qvE '^docs/|\.md$|\.(png|jpe?g|svg)$|(^|/)LICENSE([.-][^/]+)?$' <<< "$files" && ! grep -qE '^(crates|web/app|release-gate|e2e)/' <<< "$files"; then
             echo "docs only"; echo run=false >> "$GITHUB_OUTPUT"
           else
             echo run=true >> "$GITHUB_OUTPUT"
@@ -174,7 +174,8 @@ jobs:
           else
             files=
           fi
-          if [ -n "$files" ] && ! grep -qvE '\.(md|txt|png|jpe?g|svg)$|^docs/|(^|/)LICENSE$' <<< "$files" && ! grep -q '^web/app/' <<< "$files"; then
+          # Only explicit doc paths skip unit tests; guard inputs (*.txt) and embedded crate/web/e2e assets always run.
+          if [ -n "$files" ] && ! grep -qvE '^docs/|\.md$|\.(png|jpe?g|svg)$|(^|/)LICENSE([.-][^/]+)?$' <<< "$files" && ! grep -qE '^(crates|web/app|release-gate|e2e)/' <<< "$files"; then
             echo "docs only"; echo run=false >> "$GITHUB_OUTPUT"
           else
             echo run=true >> "$GITHUB_OUTPUT"
