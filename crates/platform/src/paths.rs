@@ -183,6 +183,11 @@ impl Home {
         self.keys().join("owner.pem")
     }
 
+    /// Public verifying half of [`Self::owner_key`] (unpadded base64url of the raw 1952-byte ML-DSA-65 public key).
+    pub fn owner_public_key(&self) -> PathBuf {
+        self.keys().join("owner.pub")
+    }
+
     /// Directory of per-peer link signing keys (`~/.cozy/keys/links`).
     pub fn links_dir(&self) -> PathBuf {
         self.keys().join("links")

@@ -2858,8 +2858,18 @@ mod tests {
             .await
             .expect("put_objects");
 
-        // Create lease with excessive TTL: must be clamped to ARTIFACT_LEASE_MAX_TTL_SECS.
-        let before = crate::machine::lifecycle::now_ms();
+        // Zero TTL must still be rejected.
+        assert!(machine
+            .lease_artifact(v1::ArtifactLeaseRequest {
+                artifact: Some(format!("artifact:{digest}")),
+                ttl_secs: Some(0),
+                ..Default::default()
+            })
+            .await
+            .is_err());
+
+        // Owner decision (2026-12-16): Leases do not expire by TTL timers (`i64::MAX`); they
+        // persist until explicitly released (`DELETE /v1/artifacts/lease/{id}`) or rental teardown.
         let lease = machine
             .lease_artifact(v1::ArtifactLeaseRequest {
                 artifact: Some(format!("artifact:{digest}")),
@@ -2868,11 +2878,10 @@ mod tests {
             })
             .await
             .expect("create lease");
-        let max_allowed = before + (v1::ARTIFACT_LEASE_MAX_TTL_SECS as i64) * 1000 + 5_000;
         assert_eq!(lease.artifact, format!("artifact:{digest}"));
         assert_eq!(lease.digest, digest);
         assert_eq!(lease.length, payload.len() as u64);
-        assert!(lease.expires_at_ms <= max_allowed);
+        assert_eq!(lease.expires_at_ms, i64::MAX);
 
         // Extend lease by ID.
         let extended = machine
@@ -2885,6 +2894,7 @@ mod tests {
             .expect("extend lease");
         assert_eq!(extended.id, lease.id);
         assert_eq!(extended.artifact, lease.artifact);
+        assert_eq!(extended.expires_at_ms, i64::MAX);
 
         // Release lease early (and verify idempotent second delete).
         machine

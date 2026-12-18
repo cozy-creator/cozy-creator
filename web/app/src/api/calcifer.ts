@@ -707,6 +707,16 @@ retry_after_s?: number | null, };
 export type Component = { "version": string } | { "file": DevBuild } | { "source": DevBuild };
 
 /**
+ * One configuration key known to this build, with its effective value and source (`cl-1380`).
+ */
+export type ConfigEntry = { key: string, value: string, source: ConfigSource, secret: boolean, dev_only: boolean, applies_live: boolean, };
+
+/**
+ * Where one effective configuration value came from (`cozy config`).
+ */
+export type ConfigSource = "default" | "config_toml" | "rental_contract";
+
+/**
  * What `POST /v1/projects/{id}/copies` made: each copy, in the order asked.
  */
 export type Copied = { made: Array<AssetMade>,
@@ -3363,16 +3373,6 @@ export type Said = { level: NoteLevel, message: string, names?: Array<string>, }
  * tree document's (`api::tree`), sent after each file it names.
  */
 export type Sent = { "file": Digest } | { "tree": Digest };
-
-export type ConfigSource = "default" | "config_toml" | "rental_contract";
-
-export type ConfigEntry = {
-key: string,
-value: string,
-source: ConfigSource,
-secret?: boolean,
-dev_only?: boolean,
-applies_live?: boolean, };
 
 /**
  * `GET` and `PUT /v1/settings`: this computer's settings Calcifer holds, in `config.toml`.

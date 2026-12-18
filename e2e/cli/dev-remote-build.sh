@@ -124,21 +124,21 @@ def start_controller():
     return child
 
 
-def controller_key():
-    # Read local's owner public key directly from keys/owner.pem without triggering `local_up()`.
-    der = sp.check_output(
-        ["openssl", "pkey", "-in", str(control / ".cozy/keys/owner.pem"), "-pubout", "-outform", "DER"],
-        stderr=sp.DEVNULL,
-    )
-    import base64
-    return base64.urlsafe_b64encode(der[-32:]).rstrip(b"=").decode()
+def controller_key(control_process):
+    # Read local's FIPS 204 ML-DSA-65 owner public key directly from keys/owner.pub without
+    # triggering `local_up()` (OpenSSL 3.0 on Ubuntu 24.04 cannot parse ML-DSA-65 PEM keys).
+    pub_path = control / ".cozy/keys/owner.pub"
+    wait_for(pub_path.is_file, control_process, label="owner public key")
+    key = pub_path.read_text().strip()
+    assert key, f"empty owner public key at {pub_path}"
+    return key
 
 
 def register():
     # As in holdwins.sh, add by fingerprint, then record this computer's
     # rental in the disposable controller database while Calcifer is stopped.
     control_process = start_controller()
-    key = controller_key()
+    key = controller_key(control_process)
     (worker / "keys").write_text(key + "\n")
     hub_server = launch(
         [sys.executable, repo / "e2e/cli/rentalself/standin.py", "serve", worker, "held"],
@@ -171,11 +171,19 @@ def register():
     engine = launch([worker / "bin/cozy", "machine", "serve", "--rental"], environment, "engine.log")
     (worker / "machine.pid").write_text(str(engine.pid))
 
+    cert_path = worker / "root/run/cozy/bootstrap/tls.crt"
     fingerprint_box = []
 
     def connect():
+        # Engine serves pure PQ TLS 1.3 (ML-KEM-1024 + ML-DSA-65); OpenSSL 3.0's
+        # `ssl.get_server_certificate` cannot negotiate PQ TLS, so wait for both the
+        # minted leaf certificate on disk and the TCP listener accepting connections.
+        if not cert_path.is_file():
+            return False
         try:
-            pem = ssl.get_server_certificate(("127.0.0.1", port))
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                pass
+            pem = cert_path.read_text()
             fingerprint_box.append(hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest())
             return True
         except OSError:
