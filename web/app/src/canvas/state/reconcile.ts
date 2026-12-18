@@ -140,6 +140,13 @@ function isClaimedByOverlay(records: ReadonlyMap<NodeId, NodeRecord>, serverName
   return false
 }
 
+function sameStringList(a?: readonly string[], b?: readonly string[]): boolean {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
+  return true
+}
+
 export function createIdleRecord(id: NodeId, asset: Asset, card: Card): NodeRecord {
   return {
     id,
@@ -179,13 +186,27 @@ export function reconcileSnapshot(
         matchedServerNames.add(entity.name)
         const linked = snapshot.entityLinked.get(entity.name)
         const warnings = snapshot.warnings.get(entity.name)
-        nextRecords.set(id, {
-          ...record,
-          serverName: entity.name,
-          serverEntity: entity,
-          entity: deriveEffectiveEntity(entity, record.localName),
-          ui: { ...record.ui, linked, warnings },
-        })
+        const nextEntity =
+          record.serverEntity === entity && record.serverName === entity.name
+            ? record.entity
+            : deriveEffectiveEntity(entity, record.localName)
+        const sameUi = record.ui.linked === linked && sameStringList(record.ui.warnings, warnings)
+        if (
+          record.serverName === entity.name &&
+          record.serverEntity === entity &&
+          record.entity === nextEntity &&
+          sameUi
+        ) {
+          nextRecords.set(id, record)
+        } else {
+          nextRecords.set(id, {
+            ...record,
+            serverName: entity.name,
+            serverEntity: entity,
+            entity: nextEntity,
+            ui: sameUi ? record.ui : { ...record.ui, linked, warnings },
+          })
+        }
       } else if (record.overlay.kind === "idle") {
         effects.push({ type: "remove_node", id })
       } else {
@@ -231,13 +252,25 @@ export function reconcileSnapshot(
 
     const updatedServerAsset =
       result.effects.some((e) => e.type === "reconcile_asset") && incoming ? incoming : record.serverAsset
-    const nextRecord: NodeRecord = {
-      ...record,
-      serverAsset: updatedServerAsset,
-      asset: deriveEffectiveAsset(updatedServerAsset, result.overlay, record.localName),
-      overlay: result.overlay,
+    const nextAsset =
+      updatedServerAsset === record.serverAsset && result.overlay === record.overlay
+        ? record.asset
+        : deriveEffectiveAsset(updatedServerAsset, result.overlay, record.localName)
+    if (
+      updatedServerAsset === record.serverAsset &&
+      nextAsset === record.asset &&
+      result.overlay === record.overlay
+    ) {
+      nextRecords.set(id, record)
+    } else {
+      const nextRecord: NodeRecord = {
+        ...record,
+        serverAsset: updatedServerAsset,
+        asset: nextAsset,
+        overlay: result.overlay,
+      }
+      nextRecords.set(id, nextRecord)
     }
-    nextRecords.set(id, nextRecord)
   }
 
   // 2. Collect genuinely fresh server assets/entities not claimed by any active record or overlay.

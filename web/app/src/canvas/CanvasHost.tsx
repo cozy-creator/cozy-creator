@@ -1,6 +1,6 @@
 import { hashKey, type Query, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Board } from "./board/Board"
-import { countVisibleBounds, shouldRecoverViewport, type Viewport } from "./board/Camera"
+import { shouldRecoverViewport, type Viewport } from "./board/Camera"
 import { BoardProvider, useBoard, useCameraValue, useNodesValue } from "./board/context"
 import { type ChangeEvent, type DragEvent, lazy, memo, type MouseEvent as ReactMouseEvent, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
 import { createPortal } from "react-dom"
@@ -268,7 +268,17 @@ function BackToContent({ onFit }: { onFit: () => void }) {
     if (!nodes.length) return false
     const rect = board.camera.getRect()
     if (!rect || rect.width <= 0 || rect.height <= 0) return false
-    return countVisibleBounds(board.camera.getViewport(), nodes.map((node) => node.bounds), rect.width, rect.height, fitOver().padding) === 0
+    const view = board.camera.getViewport()
+    if (!Number.isFinite(view.x) || !Number.isFinite(view.y) || !(view.zoom > 0)) return false
+    const padding = fitOver().padding
+    const room = (value = 0) => Math.max(0, Number.isFinite(value) ? value : 0)
+    const left = room(padding.left)
+    const top = room(padding.top)
+    const right = Math.max(left + 1, rect.width - room(padding.right))
+    const bottom = Math.max(top + 1, rect.height - room(padding.bottom))
+    const x = (left - view.x) / view.zoom
+    const y = (top - view.y) / view.zoom
+    return !board.hasNodeIn({ x, y, w: (right - left) / view.zoom, h: (bottom - top) / view.zoom })
   })
   if (!offscreen) return null
   return (

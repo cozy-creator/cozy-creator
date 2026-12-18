@@ -1,9 +1,10 @@
 // Pixi's optional math methods, which its typings declare whether or not they're installed.
 import "pixi.js/math-extras"
-import { Container, Rectangle, type Renderer } from "pixi.js"
+import { Container, Rectangle, type Renderer, TexturePool } from "pixi.js"
 import { Viewport as PixiViewport } from "pixi-viewport"
-import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
+import { memo, type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
 import { useQueryClient } from "@tanstack/react-query"
+import type { MachineList, Run } from "../../api/calcifer"
 import { useConnection } from "../../app/Connection"
 import { machinesQuery, runFullQuery } from "../../api/queries"
 import { installingOf, ownActivity, waitsOnOf } from "../../panels/machines/activity"
@@ -58,10 +59,26 @@ export interface StageProps {
 
 /** A frame slower than this on average, from frame to frame, is a slow machine's: decorative animation stands still. */
 const SLOW_FRAME_MS = 40
+/** Pulse-only animation frames (loading shimmer, render wave, indeterminate bar) are capped to ~30 fps. */
+const ANIM_INTERVAL_MS = 30
 /** A wheel event this soon after the last is the same gesture: a trackpad's stream, its glide after the hand has gone. */
 const WHEEL_GAP_MS = 200
 /** And this many frames: a stalled page draws none, so its stall is no pause. */
 const WHEEL_GAP_FRAMES = 3
+
+interface CardSummary { id: string; name: string; label: string; selected: boolean; cancel: boolean }
+
+const CardOption = memo(function CardOption({ card }: { card: CardSummary }) {
+  return <li role="option" data-asset={card.name} aria-selected={card.selected}>{card.label}</li>
+})
+
+const CardCancelAction = memo(function CardCancelAction({ name, store }: { name: string; store: CanvasStore }) {
+  return <button type="button" className="canvas-control" aria-label={`Cancel ${name}'s render`} onClick={() => {
+    const view = store.get(name), take = view && watched(view)
+    if (take) store.cancelTake(name, { id: take.id, run: take.run })
+    else store.cancelRender(name)
+  }}>Cancel</button>
+})
 
 /** The canvas: one renderer, frames drawn on demand, the scene, the camera, input, and DOM only where text is typed. */
 export function Stage(props: StageProps) {
@@ -84,7 +101,7 @@ export function Stage(props: StageProps) {
   const [generation, setGeneration] = useState(0)
   const [said, setSaid] = useState("")
   const [overlays, setOverlays] = useState<{ id: string; name: string; draft?: string; box: { x: number; y: number; w: number; under: number } }[]>([])
-  const [cards, setCards] = useState<{ name: string; label: string; selected: boolean; cancel: boolean }[]>([])
+  const [cards, setCards] = useState<CardSummary[]>([])
   const focused = useSignal(store.focusedName)
   const entering = useSignal(store.focusEntering)
   useLayoutEffect(() => { live.current.enable(); live.current.invalidate() }, [active, disabled, focused, entering])
@@ -96,7 +113,7 @@ export function Stage(props: StageProps) {
     let renderer: Renderer | null = null, viewport: PixiViewport | null = null, scene: Scene | null = null
     let interaction: ReturnType<typeof createInteraction> | null = null
     let wakeTimer: ReturnType<typeof setTimeout> | undefined
-    let dirty = true, animating = false, frames = 0, width = element.clientWidth, height = element.clientHeight
+    let dirty = true, paintOnly = false, animating = false, pulseOnly = false, frames = 0, width = element.clientWidth, height = element.clientHeight
     // The open, counted (cl-1018): frames rendered from the first tick that has the project read to the first with every box in view built
     // (cards); how many frames drew pictures until every one in view is drawn (previews); and each of those frames' start, scene and render ms.
     const open = { read: -1, cards: -1, previews: -1, log: [] as number[][] }
@@ -105,25 +122,37 @@ export function Stage(props: StageProps) {
     const stage = new Container({ eventMode: "static" })
     // Frames on demand: asked for, the next animation frame draws. Not Pixi's Ticker: started on demand it skips a frame stamped before its start,
     // and a box let go between a frame's vsync and its callbacks showed a frame late.
-    let frame = 0, running = false, last = 0
+    let frame = 0, running = false, last = 0, lastAnim = 0
     // How long a frame takes here, from frame to frame while the canvas draws on: slow (a software renderer, a weak or saving machine), the
     // render wave and loading pulse stand still, as they do with reduced motion, so a shimmer never takes the CPU from the machine's own work.
     let pace = 16, paced = 0, slow = false
     const loop = (time: number) => {
       frame = 0
+      const animOnly = !dirty && !paintOnly && animating && pulseOnly && !board.camera.isMoving && !board.fade.moving
+      if (animOnly && time - lastAnim < ANIM_INTERVAL_MS) {
+        last = time
+        if (running && !stopped) frame = requestAnimationFrame(loop)
+        return
+      }
       const took = time - last
-      if (paced++ > 0) {
+      if (!animOnly && paced++ > 0) {
         pace += (Math.min(took, 500) - pace) * 0.1
         slow = slow ? pace > SLOW_FRAME_MS / 2 : pace > SLOW_FRAME_MS
       }
       const delta = Math.min(100, Math.max(0, took))
       last = time
+      lastAnim = time
       tick(delta, Math.min(1000, Math.max(0, took)))
       if (running && !stopped) frame = requestAnimationFrame(loop)
     }
-    const start = () => { if (running) return; running = true; last = performance.now(); paced = 0; frame = requestAnimationFrame(loop) }
+    const start = () => { if (running) return; running = true; last = performance.now(); lastAnim = 0; paced = 0; frame = requestAnimationFrame(loop) }
     const stop = () => { running = false; cancelAnimationFrame(frame); frame = 0 }
-    const media = new Media({ client, project: store.projectId ?? "", changed: () => invalidate() })
+    const requestPaint = () => {
+      paintOnly = true
+      if (stopped || !renderer || !visible()) return
+      start()
+    }
+    const media = new Media({ client, project: store.projectId ?? "", changed: () => invalidate(), paintOnly: requestPaint })
     const visible = () => latest.current.active && tabShown.get() && !lost
     // A project's first frame is drawn as its read lands, not at the next animation frame after the tasks that read queued (cl-1018): the
     // next frame paints it, as it would the page's own boxes.
@@ -172,24 +201,39 @@ export function Stage(props: StageProps) {
     // that failed left the card without its request for the whole run, and its references never drawn (references, e2e 44012485586).
     const asked = new Map<number, string>()
     const merged = new WeakMap<object, { full: object; run: NonNullable<ReturnType<CanvasStore["get"]>>["run"] }>()
+    const machinesKey = machinesQuery(client).queryKey
+    let cachedMachines = queries.getQueryData(machinesKey)
+    const cachedRuns = new Map<number, Run | undefined>()
+    if (store.projectId) {
+      for (const query of queries.getQueryCache().findAll({ queryKey: ["project-run", store.projectId] })) {
+        const key = query.queryKey
+        if (key[3] === "full" && key[4] === 0 && typeof key[2] === "number") {
+          cachedRuns.set(key[2], query.state.data as Run | undefined)
+        }
+      }
+    }
     // Memoized by its inputs' identities: a frame recomputes no card's context unless its view, the machines or its run's read changed.
     const contexts = new WeakMap<object, { machines: unknown; full: unknown; tools: unknown; value: RunContext | undefined }>()
     const contextOf = (view: NonNullable<ReturnType<CanvasStore["get"]>>): RunContext | undefined => {
-      const machinesData = queries.getQueryData(machinesQuery(client).queryKey)
-      const fullData = view.run && store.projectId ? queries.getQueryData(runFullQuery(client, store.projectId, view.run.number, 0).queryKey) : undefined
+      const machinesData = cachedMachines
+      const fullData = view.run && store.projectId ? cachedRuns.get(view.run.number) : undefined
+      const toolsData = store.tools.get()
       const held = contexts.get(view)
-      if (held && held.machines === machinesData && held.full === fullData && held.tools === store.tools.get()) return held.value
-      const value = contextFresh(view)
-      contexts.set(view, { machines: machinesData, full: fullData, tools: store.tools.get(), value })
+      if (held && held.machines === machinesData && held.full === fullData && held.tools === toolsData) return held.value
+      const value = contextFresh(view, machinesData, fullData, toolsData)
+      contexts.set(view, { machines: machinesData, full: fullData, tools: toolsData, value })
       return value
     }
-    const contextFresh = (view: NonNullable<ReturnType<CanvasStore["get"]>>): RunContext | undefined => {
-      const machines = queries.getQueryData(machinesQuery(client).queryKey)?.machines ?? []
+    const contextFresh = (
+      view: NonNullable<ReturnType<CanvasStore["get"]>>,
+      machinesData: MachineList | undefined,
+      full: Run | undefined,
+      toolsData: ReturnType<CanvasStore["tools"]["get"]>,
+    ): RunContext | undefined => {
+      const machines = machinesData?.machines ?? []
       let run = view.run
       const rendering = view.asset?.standing === "making" || view.ui.queued || isRenderAsked(view) || Boolean(glimpseOf(view))
       if (run && store.projectId && rendering) {
-        const query = runFullQuery(client, store.projectId, run.number, 0)
-        const full = queries.getQueryData(query.queryKey)
         // Only what the live run lacks: its request. The live run's own fields (queue position, stage) always win.
         if (full) {
           const held = merged.get(run)
@@ -199,12 +243,13 @@ export function Stage(props: StageProps) {
         else if (asked.get(run.number) !== run.status) {
           asked.set(run.number, run.status)
           const number = run.number
-          void queries.ensureQueryData(query).then(invalidate, () => { asked.delete(number); setTimeout(invalidate, 1000) })
+          const query = runFullQuery(client, store.projectId, number, 0)
+          void queries.ensureQueryData(query).then((data) => { cachedRuns.set(number, data); invalidate() }, () => { asked.delete(number); setTimeout(invalidate, 1000) })
         }
       }
       const machine = run?.machine ? machines.find((m) => m.name === run.machine) : undefined
       const on = run ? waitsOnOf(ownActivity(machine, store.projectId), run) : undefined
-      const tool = view.asset?.tool ? store.tools.get().get(view.asset.tool) : undefined
+      const tool = view.asset?.tool ? toolsData.get(view.asset.tool) : undefined
       const installing = run ? undefined : installingOf(machines, tool?.installs ?? tool?.package, store.projectId)
       return run || installing ? { run, machine, on, installing: installing?.operation, installingOn: installing?.machine } : undefined
     }
@@ -243,17 +288,22 @@ export function Stage(props: StageProps) {
       let updatedScene = false
       if (dirty || moving || animating || fading || board.fade.moving) {
         dirty = false
+        paintOnly = false
         try {
+          cachedMachines = queries.getQueryData(machinesKey)
           const hidden = new Set<string>()
           const focus = store.focusedName.get()
           if (focus && !store.focusEntering.get()) hidden.add(focus)
           const result = scene.update({ moving: board.camera.isMoving, camera: board.camera.getViewport(), width, height, dpr: devicePixelRatio || 1, settled: !board.camera.isMoving, slow, theme: theme.get() === "dark" ? "dark" : "paper", now: performance.now(), hidden, offering: element.closest(".stage")?.hasAttribute("data-offering") ?? false })
           updatedScene = true
           animating = result.animating
+          pulseOnly = result.pulseOnly
           fadeWorld()
           clearTimeout(wakeTimer)
           if (result.wake !== null) wakeTimer = setTimeout(invalidate, result.wake)
         } catch (error) { console.error("Scene:", error) }
+      } else if (paintOnly) {
+        paintOnly = false
       }
       // A frame always presents, whatever a card did: the canvas never freezes. One with nothing to draw over a canvas already blank (a project
       // on its way) isn't drawn: a software compositor copies the whole canvas each frame, and the project's read waited behind it (cl-1018).
@@ -273,7 +323,7 @@ export function Stage(props: StageProps) {
         if (open.cards >= 0 && held.pictured >= held.wanting) open.previews = drewMore
       }
       if (!board.camera.hasDrawn && (readDrawn || [...scene.views()].length > 0)) board.camera.markDrawn()
-      if (!dirty && !moving && !animating && !board.camera.isMoving && !board.fade.moving) stop()
+      if (!dirty && !paintOnly && !moving && !animating && !board.camera.isMoving && !board.fade.moving) stop()
     }
 
     const ready = async () => {
@@ -282,6 +332,14 @@ export function Stage(props: StageProps) {
       if (stopped) { made.destroy({ removeView: true }); return }
       renderer = made
       chosen = taken
+      if (taken.backend === "webgl") {
+        const gl = "gl" in made ? (made as unknown as { gl: WebGLRenderingContext }).gl : null
+        media.setUploader((source) => {
+          if (stopped || lost || gl?.isContextLost()) return false
+          made.texture.initSource(source)
+          return true
+        })
+      }
       // No global move walks every card on every pointer move: Interaction listens to the window while it holds a press.
       made.events.features.globalMove = false
       made.canvas.className = "canvas-pixels canvas-pane"
@@ -308,7 +366,7 @@ export function Stage(props: StageProps) {
       stage.addChild(viewport, overlay)
       const layer = new Container({ eventMode: "passive" })
       viewport.addChild(layer)
-      scene = new Scene({ world: layer, overlay, board, store, client, media, software: taken.backend === "canvas", invalidate, contextOf })
+      scene = new Scene({ world: layer, overlay, board, store, client, media, software: taken.backend === "canvas", invalidate, paintOnly: requestPaint, contextOf })
       board.camera.wake = board.fade.wake = invalidate
       stops.push(board.camera.bind(element, viewport), () => { board.camera.wake = board.fade.wake = () => {} })
       // The held stream's events stop here; the page's own (Focus's zoom) go on.
@@ -363,10 +421,11 @@ export function Stage(props: StageProps) {
     void ready().catch((error) => { refused = error instanceof Error ? error.message : String(error); if (!stopped) setFailed(refused) })
 
     // What the page shows outside the GPU: the name field over its box, and the accessible list of every card.
-    type CardSummary = { id: string; name: string; label: string; selected: boolean; cancel: boolean }
     let prevCards: CardSummary[] = []
     const prevCardsById = new Map<string, CardSummary>()
     let cardsFrame = 0
+    let overlaysFrame = 0
+    let prevOverlaysEmpty = true
     const sameOverlays = (a: typeof overlays, b: typeof overlays) =>
       a.length === b.length && a.every((one, i) => {
         const other = b[i]
@@ -374,21 +433,37 @@ export function Stage(props: StageProps) {
           && one.box.x === other.box.x && one.box.y === other.box.y && one.box.w === other.box.w && one.box.under === other.box.under
       })
     const sameCards = (a: CardSummary[], b: CardSummary[]) =>
-      a.length === b.length && a.every((one, i) => {
-        const other = b[i]
-        return one.id === other.id && one.name === other.name && one.label === other.label && one.selected === other.selected && one.cancel === other.cancel
-      })
+      a.length === b.length && a.every((one, i) => one === b[i])
     const publishOverlays = () => {
+      const drafts = store.draftIds
+      if (!drafts.size) {
+        if (!prevOverlaysEmpty) {
+          prevOverlaysEmpty = true
+          setOverlays((previous) => (previous.length ? [] : previous))
+        }
+        return
+      }
       const next: typeof overlays = []
       // The box open in Focus has its fields there; the canvas draws none over it.
-      const focus = store.focusedName.get(), focused = focus
-      for (const node of board.getNodes()) {
+      const focused = store.focusedName.get()
+      for (const id of drafts) {
+        const node = board.getNode(id)
+        if (!node) continue
         const view = store.get(node.data.name)
         if (!view || view.ui.draftName === undefined || node.data.name === focused) continue
         const body = pictureBox({ id: node.id, name: node.data.name, box: node.bounds, view, selected: Boolean(node.selected) })
         next.push({ id: node.id, name: node.data.name, draft: view.ui.draftName, box: { x: node.bounds.x, y: node.bounds.y, w: node.bounds.w, under: body.y + body.h - node.bounds.y } })
       }
+      prevOverlaysEmpty = next.length === 0
       setOverlays((previous) => (sameOverlays(previous, next) ? previous : next))
+    }
+    const scheduleOverlays = () => {
+      if (!store.draftIds.size && prevOverlaysEmpty) return
+      if (overlaysFrame) return
+      overlaysFrame = requestAnimationFrame(() => {
+        overlaysFrame = 0
+        if (!stopped) publishOverlays()
+      })
     }
     const publishCards = (changed?: ReadonlySet<string>) => {
       const nodes = board.getNodes()
@@ -410,7 +485,11 @@ export function Stage(props: StageProps) {
         const view = store.get(node.data.name)
         const state = view ? viewState(view) : null
         const going = Boolean(view?.asset && !placingOf(view) && (view.asset.standing === "making" || view.ui.queued || isRenderAsked(view)))
-        return { id: node.id, name: node.data.name, label: `${view?.localName ?? node.data.name}${state ? `, ${state}` : ""}`, selected: Boolean(node.selected), cancel: going }
+        const label = `${view?.localName ?? node.data.name}${state ? `, ${state}` : ""}`
+        const selected = Boolean(node.selected)
+        const was = prevCardsById.get(node.id)
+        if (was && was.name === node.data.name && was.label === label && was.selected === selected && was.cancel === going) return was
+        return { id: node.id, name: node.data.name, label, selected, cancel: going }
       })
       if (!sameCards(prevCards, list)) {
         prevCards = list
@@ -431,11 +510,25 @@ export function Stage(props: StageProps) {
       publishCards()
     }
     let announced = ""
-    const announce = () => {
+    const announcedSelected = new Set<string>()
+    const announce = (changed?: ReadonlySet<string>) => {
+      if (changed && changed.size > 0) {
+        let selectionChanged = false
+        for (const id of changed) {
+          const node = board.getNode(id)
+          if (Boolean(node?.selected) !== announcedSelected.has(id)) {
+            selectionChanged = true
+            break
+          }
+        }
+        if (!selectionChanged) return
+      }
       const nodes = board.getNodes().filter((node) => node.selected)
       const key = nodes.map((node) => node.id).join(" ")
       if (key !== announced) {
         announced = key
+        announcedSelected.clear()
+        for (const node of nodes) announcedSelected.add(node.id)
         latest.current.onSelectionChange({ nodes })
         // The selected box, said by name to a screen reader as the arrows walk the boxes.
         const first = nodes[0]
@@ -444,7 +537,8 @@ export function Stage(props: StageProps) {
     }
     stops.push(
       () => { if (cardsFrame) { cancelAnimationFrame(cardsFrame); cardsFrame = 0 } },
-      board.subscribeNodes((changed) => { announce(); publishOverlays(); publishCards(changed); invalidate() }),
+      () => { if (overlaysFrame) { cancelAnimationFrame(overlaysFrame); overlaysFrame = 0 } },
+      board.subscribeNodes((changed) => { announce(changed); scheduleOverlays(); publishCards(changed); invalidate() }),
       // A move of the camera ends a hover: what was under the pointer has moved; a new one comes with the pointer's next move.
       board.camera.subscribeCamera(() => { placeWorld(); if (scene?.hovered) scene.setHover(null); latest.current.onMoveStart?.() }),
       // ...and the pointer's next move over a still canvas brings back what it rests on.
@@ -453,15 +547,32 @@ export function Stage(props: StageProps) {
         element.addEventListener("pointermove", rehover, { passive: true })
         return () => element.removeEventListener("pointermove", rehover)
       })(),
-      board.camera.subscribeCameraEnd((view) => { latest.current.onMoveEnd(null, view); invalidate() }),
-      store.sceneRevision.subscribe(() => { publishOverlays(); scheduleCards(); invalidate() }),
+      board.camera.subscribeCameraEnd((view) => { TexturePool.clear(true); latest.current.onMoveEnd(null, view); invalidate() }),
+      store.sceneRevision.subscribe(() => { scheduleOverlays(); scheduleCards(); invalidate() }),
       store.tools.subscribe(invalidate), store.names.subscribe(invalidate), store.snapPreview.subscribe(invalidate), store.focusedName.subscribe(() => publishOverlays()), theme.subscribe(invalidate), carried.subscribe(invalidate),
       tabShown.subscribe(() => { enable(); invalidate() }),
       onFontsLoaded(() => { scene?.redrawAll(); invalidate() }),
       queries.getQueryCache().subscribe((event) => {
-        if (event.type !== "updated" || event.action.type !== "success") return
         const key = event.query.queryKey
-        if ((key[0] === "project-run" && key[1] === store.projectId) || key[0] === "machines") invalidate()
+        if (key[0] === "machines") {
+          if (event.type === "updated" || event.type === "removed") {
+            cachedMachines = queries.getQueryData(machinesKey)
+            if (event.type === "updated" && event.action.type === "success") invalidate()
+          }
+          return
+        }
+        if (key[0] === "project-run" && key[1] === store.projectId && key[3] === "full" && key[4] === 0 && typeof key[2] === "number") {
+          if (event.type === "removed") {
+            cachedRuns.delete(key[2])
+          } else if (event.type === "updated") {
+            cachedRuns.set(key[2], event.query.state.data as Run | undefined)
+            if (event.action.type === "success") invalidate()
+          }
+          return
+        }
+        if (event.type === "updated" && event.action.type === "success" && key[0] === "project-run" && key[1] === store.projectId) {
+          invalidate()
+        }
       }),
     )
     publishDom()
@@ -497,6 +608,7 @@ export function Stage(props: StageProps) {
       scene?.destroy()
       media.destroy()
       stage.destroy({ children: true })
+      TexturePool.clear(true)
       // A project switch keeps the page's one renderer and context (its textures are already gone with the scene and media); a lock or a
       // sign-out loses the context whole, so nothing of a private project's pictures stays on the card.
       const locked = signedOut.get() || store.projectId === null || (project !== null && bridge.projectEpoch(project) !== projectEpoch)
@@ -523,15 +635,11 @@ export function Stage(props: StageProps) {
       </div>)}
     </div>
     <ul className="canvas-cards sr-only" role="listbox" aria-label="Boxes on the canvas" aria-multiselectable="true">
-      {cards.map((card) => <li key={card.name} role="option" data-asset={card.name} aria-selected={card.selected}>{card.label}</li>)}
+      {cards.map((card) => <CardOption key={card.name} card={card} />)}
     </ul>
     {/* What the drawn Cancel does, for a keyboard or a screen reader. */}
     <div className="canvas-actions sr-only" role="group" aria-label="Renders on the canvas">
-      {cards.filter((card) => card.cancel).map((card) => <button key={card.name} type="button" className="canvas-control" aria-label={`Cancel ${card.name}'s render`} onClick={() => {
-        const view = store.get(card.name), take = view && watched(view)
-        if (take) store.cancelTake(card.name, { id: take.id, run: take.run })
-        else store.cancelRender(card.name)
-      }}>Cancel</button>)}
+      {cards.filter((card) => card.cancel).map((card) => <CardCancelAction key={card.name} name={card.name} store={store} />)}
     </div>
     <span id={helpId} className="sr-only">Use the arrow keys to pick a box, Enter to open it and Escape to go back. Drag empty space to move around, or Shift-drag to select several boxes.</span>
     <span className="sr-only" aria-live="polite">{said}</span>

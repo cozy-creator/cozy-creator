@@ -35,6 +35,7 @@ export class Board {
   readonly fade = new Fade()
   private nodes: CanvasNode[] = []
   private byId = new Map<string, CanvasNode>()
+  private order = new Map<string, number>()
   private names = new Map<string, string>()
   private grid = new Map<string, Set<string>>()
   private cells = new Map<string, string[]>()
@@ -57,10 +58,70 @@ export class Board {
 
   /** The cards whose envelope meets `box`, in board order. */
   query(box: Box): CanvasNode[] {
-    const ids = new Set<string>()
-    for (const key of cellsOf(box)) for (const id of this.grid.get(key) ?? []) ids.add(id)
-    return this.nodes.filter((node) => ids.has(node.id) && node.bounds.x <= box.x + box.w && node.bounds.x + node.bounds.w >= box.x
-      && node.bounds.y <= box.y + box.h && node.bounds.y + node.bounds.h >= box.y)
+    const right = box.x + box.w, bottom = box.y + box.h
+    const minX = Math.floor(box.x / CELL), maxX = Math.floor(right / CELL)
+    const minY = Math.floor(box.y / CELL), maxY = Math.floor(bottom / CELL)
+    const cellCount = (maxX - minX + 1) * (maxY - minY + 1)
+    if (cellCount > this.nodes.length) {
+      const found: CanvasNode[] = []
+      for (const node of this.nodes) {
+        if (node.bounds.x <= right && node.bounds.x + node.bounds.w >= box.x
+          && node.bounds.y <= bottom && node.bounds.y + node.bounds.h >= box.y) {
+          found.push(node)
+        }
+      }
+      return found
+    }
+    const seen = new Set<string>()
+    const found: CanvasNode[] = []
+    for (let cx = minX; cx <= maxX; cx++) {
+      for (let cy = minY; cy <= maxY; cy++) {
+        const cell = this.grid.get(`${cx},${cy}`)
+        if (!cell) continue
+        for (const id of cell) {
+          if (seen.has(id)) continue
+          seen.add(id)
+          const node = this.byId.get(id)
+          if (node && node.bounds.x <= right && node.bounds.x + node.bounds.w >= box.x
+            && node.bounds.y <= bottom && node.bounds.y + node.bounds.h >= box.y) {
+            found.push(node)
+          }
+        }
+      }
+    }
+    if (found.length > 1) found.sort((a, b) => (this.order.get(a.id) ?? 0) - (this.order.get(b.id) ?? 0))
+    return found
+  }
+
+  /** Whether any card's envelope strictly overlaps `box` (used by BackToContent without allocating an array of all bounds). */
+  hasNodeIn(box: Box): boolean {
+    if (!this.nodes.length) return false
+    const right = box.x + box.w, bottom = box.y + box.h
+    const minX = Math.floor(box.x / CELL), maxX = Math.floor(right / CELL)
+    const minY = Math.floor(box.y / CELL), maxY = Math.floor(bottom / CELL)
+    const cellCount = (maxX - minX + 1) * (maxY - minY + 1)
+    if (cellCount > this.nodes.length) {
+      for (const node of this.nodes) {
+        if (node.bounds.x + node.bounds.w > box.x && node.bounds.x < right
+          && node.bounds.y + node.bounds.h > box.y && node.bounds.y < bottom) return true
+      }
+      return false
+    }
+    const seen = new Set<string>()
+    for (let cx = minX; cx <= maxX; cx++) {
+      for (let cy = minY; cy <= maxY; cy++) {
+        const cell = this.grid.get(`${cx},${cy}`)
+        if (!cell) continue
+        for (const id of cell) {
+          if (seen.has(id)) continue
+          seen.add(id)
+          const node = this.byId.get(id)
+          if (node && node.bounds.x + node.bounds.w > box.x && node.bounds.x < right
+            && node.bounds.y + node.bounds.h > box.y && node.bounds.y < bottom) return true
+        }
+      }
+    }
+    return false
   }
 
   replaceNodes(nodes: readonly CanvasNode[]) {
@@ -77,39 +138,67 @@ export class Board {
     if (!changed.size && ordered.length === this.nodes.length && ordered.every((node, i) => node === this.nodes[i])) return
     this.byId = next
     this.nodes = ordered
+    this.order = new Map()
     this.names = new Map()
-    for (const node of ordered) if (!this.names.has(node.data.name)) this.names.set(node.data.name, node.id)
+    for (let i = 0; i < ordered.length; i++) {
+      const node = ordered[i]
+      this.order.set(node.id, i)
+      if (!this.names.has(node.data.name)) this.names.set(node.data.name, node.id)
+    }
     for (const id of changed) this.index(id)
     for (const listener of this.listeners) listener(changed)
   }
 
   upsertNodes(nodes: CanvasNode | readonly CanvasNode[]) {
     const list = "id" in nodes ? [nodes] : nodes
+    if (!list.length) return
+    const replacements = new Map<string, CanvasNode>()
+    const appended: CanvasNode[] = []
+    const appendedById = new Map<string, number>()
     const changed = new Set<string>()
+    let renamed = false
     for (const node of list) {
-      const previous = this.byId.get(node.id)
+      const existing = this.byId.get(node.id)
+      const previous = replacements.get(node.id) ?? (existing ?? (appendedById.has(node.id) ? appended[appendedById.get(node.id)!] : undefined))
       if (previous && same(previous, node)) continue
-      if (!previous) this.nodes = [...this.nodes, node]
-      else this.nodes = this.nodes.map((held) => (held.id === node.id ? node : held))
-      // A rename frees its old name only if that name still points here: another card may already hold it.
-      if (previous && previous.data.name !== node.data.name && this.names.get(previous.data.name) === node.id) {
-        const replacement = this.nodes.find((held) => held.id !== node.id && held.data.name === previous.data.name)
-        if (replacement) this.names.set(previous.data.name, replacement.id)
-        else this.names.delete(previous.data.name)
+      if (existing) {
+        if (previous && previous.data.name !== node.data.name) renamed = true
+        replacements.set(node.id, node)
+      } else {
+        const idx = appendedById.get(node.id)
+        if (idx !== undefined) {
+          if (appended[idx].data.name !== node.data.name) renamed = true
+          appended[idx] = node
+        } else {
+          appendedById.set(node.id, appended.length)
+          appended.push(node)
+        }
       }
-      this.byId.set(node.id, node)
-      const currentOwner = this.names.get(node.data.name)
-      if (!currentOwner) {
-        this.names.set(node.data.name, node.id)
-      } else if (previous && currentOwner !== node.id) {
-        // An existing node renamed to a duplicate name may appear earlier in board order than the previous owner.
-        const first = this.nodes.find((held) => held.data.name === node.data.name)
-        if (first) this.names.set(node.data.name, first.id)
-      }
-      this.index(node.id)
       changed.add(node.id)
     }
-    if (changed.size) for (const listener of this.listeners) listener(changed)
+    if (!changed.size) return
+    const nextNodes = replacements.size
+      ? this.nodes.map((held) => replacements.get(held.id) ?? held)
+      : [...this.nodes]
+    if (appended.length) {
+      const base = nextNodes.length
+      for (let i = 0; i < appended.length; i++) {
+        nextNodes.push(appended[i])
+        this.order.set(appended[i].id, base + i)
+      }
+    }
+    this.nodes = nextNodes
+    for (const [id, node] of replacements) this.byId.set(id, node)
+    for (const node of appended) this.byId.set(node.id, node)
+    if (renamed) {
+      // Preserve the first-in-board-order owner invariant across renames and transient duplicate names in one O(N) pass.
+      this.names = new Map()
+      for (const node of this.nodes) if (!this.names.has(node.data.name)) this.names.set(node.data.name, node.id)
+    } else {
+      for (const node of appended) if (!this.names.has(node.data.name)) this.names.set(node.data.name, node.id)
+    }
+    for (const id of changed) this.index(id)
+    for (const listener of this.listeners) listener(changed)
   }
 
   /** A position alone moves the envelope with it; explicit bounds replace it. */

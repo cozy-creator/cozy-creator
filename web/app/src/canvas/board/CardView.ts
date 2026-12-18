@@ -21,13 +21,15 @@ export interface Palette {
 }
 export interface CardState { hover: Part | null; dragging: boolean; offering: boolean; resizing: string | null; dropTarget: boolean; broken: boolean }
 export interface CardEnv {
-  palette: Palette; theme: string; zoom: number; band: 0 | 1 | 2; titleSize: number; resolution: number; epoch: number; moving: boolean
+  palette: Palette; theme: string; zoom: number; band: 0 | 1 | 2; titleSize: number; settledTitleSize: number; resolution: number; epoch: number; moving: boolean
   media: Media; reduced: boolean
   /** A software renderer, or frames measured slow: decorative animation stands still. */
-  software: boolean; invalidate(): void
+  software: boolean; invalidate(): void; paintOnly(): void
   request(picture: ScenePicture, width: number): { source: MediaSource; width: number; local: boolean; standIn?: { source: MediaSource; width: number } } | null
   onRevealed(name: string, aspect: number | undefined, local: boolean): void
 }
+
+const VIDEO_PREVIEW_DELAY_MS = 250
 
 const hits = new WeakMap<Container, Hit>()
 /** One-line labels in small type share a glyph atlas (BitmapText) instead of a canvas and texture each: a card's open costs its title and words. */
@@ -46,18 +48,22 @@ export class CardView {
   private ground = new Graphics()
   private pixels = new Container()
   private ink = new Graphics()
-  private meterAnim = new Graphics()
-  private pulse = new Graphics()
+  private meterLayer = new Container({ eventMode: "none" })
+  private pulseLayer = new Container({ eventMode: "none" })
+  private anim?: { load: Graphics; ring0: Graphics; ring1: Graphics; ringKey: string }
+  private meter?: { track: Graphics; bar: Graphics }
   private labels = new Container()
   private parts = new Map<Part, Container>()
   /** The X beside a box's tool that takes it off (Paul, 11-16: "You are not deleting anything; you are closing it"): drawn in screen
    *  pixels, an 8 px glyph in an 18 px hit area at every zoom, where it sits after the tool's name. */
   private untool = { glyph: new Graphics(), at: null as { x: number; y: number } | null, limit: 0, color: -1, inked: -1 }
+  private titlePin: { baseSize: number; left: number } | null = null
   private texts = new Map<string, Label>()
   private pictures = new Map<string, Picture>()
   private checker?: TilingSprite
   private latent?: { run: number; handle: LatentHandle; sprite: Sprite }
   private video?: { sha: string; handle: VideoHandle; sprite: Sprite }
+  private videoPending?: { sha: string; timer: ReturnType<typeof setTimeout> }
   private signature = ""
   private inputs: unknown[] = []
   private name = ""
@@ -68,9 +74,9 @@ export class CardView {
   readonly drawn = { full: new Map<string, string>(), chips: [] as { text: string; struck: boolean; box: Box }[], controls: [] as { part: Part; box: Box }[], parts: new Map<Part, Box>(), meter: null as Box | null, dot: null as Box | null, unseen: null as Box | null, orbit: null as Box | null }
 
   constructor() {
-    this.pulse.eventMode = this.ground.eventMode = this.ink.eventMode = this.meterAnim.eventMode = "none"
+    this.ground.eventMode = this.ink.eventMode = "none"
     this.pixels.eventMode = this.labels.eventMode = "none"
-    this.root.addChild(this.pulse, this.ground, this.pixels, this.ink, this.meterAnim, this.labels)
+    this.root.addChild(this.pulseLayer, this.ground, this.pixels, this.ink, this.meterLayer, this.labels)
     for (const part of ["body", "title", "delete", "cancel", "corner", "untool", "dot", "waits", "collapse", "detach"] as Part[]) {
       const area = new Container({ eventMode: "static" })
       area.hitArea = new Rectangle(0, 0, 0, 0)
@@ -93,31 +99,39 @@ export class CardView {
   get previewing() { return this.video ? { active: true, ready: Boolean(this.video.handle.texture), muted: true, loop: true } : null }
 
   update(node: SceneNode, show: Presentation, state: CardState, env: CardEnv) {
-    this.input = { node, show, state, env }
+    if (this.input) {
+      this.input.node = node; this.input.show = show; this.input.state = state; this.input.env = env
+    } else {
+      this.input = { node, show, state, env }
+    }
     if (node.name !== this.name) { this.name = node.name; for (const [part, area] of this.parts) hits.set(area, { name: node.name, part }) }
-    // Compared in place, not joined into a string: a frame of a pan allocates nothing per card.
+    // Compared in place without tuple allocation: a frame of a pan allocates nothing per card.
     const inputs = this.inputs
-    const next = [node.box.w, node.box.h, node.selected, node.view.ui.draftName !== undefined, state.hover, state.resizing, state.dropTarget, state.broken,
-      env.theme, env.band, env.titleSize, env.resolution, env.epoch] as const
-    let same = this.shown === show && this.signature !== "" && inputs.length === next.length
-    for (let i = 0; i < next.length; i++) if (inputs[i] !== next[i]) { inputs[i] = next[i]; same = false }
+    const naming = node.view.ui.draftName !== undefined
+    let same = this.shown === show && this.signature !== "" && inputs.length === 13
+    if (same) {
+      same = inputs[0] === node.box.w && inputs[1] === node.box.h && inputs[2] === node.selected && inputs[3] === naming
+        && inputs[4] === state.hover && inputs[5] === state.resizing && inputs[6] === state.dropTarget && inputs[7] === state.broken
+        && inputs[8] === env.theme && inputs[9] === env.band && inputs[10] === env.settledTitleSize && inputs[11] === env.resolution && inputs[12] === env.epoch
+    }
     if (same) return
+    inputs[0] = node.box.w; inputs[1] = node.box.h; inputs[2] = node.selected; inputs[3] = naming
+    inputs[4] = state.hover; inputs[5] = state.resizing; inputs[6] = state.dropTarget; inputs[7] = state.broken
+    inputs[8] = env.theme; inputs[9] = env.band; inputs[10] = env.settledTitleSize; inputs[11] = env.resolution; inputs[12] = env.epoch
     this.signature = "drawn"
     this.shown = show
     this.draw()
   }
   private shown?: Presentation
 
-  /** Draw again from scratch on the next update (context restored, fonts loaded). */
+  /** Draw again from scratch on the next update (fonts loaded). */
   refresh() {
     this.signature = ""; this.shown = undefined
-    // After a lost context, every texture this card shows uploads again from its kept source.
-    for (const picture of this.pictures.values()) { picture.handle?.texture?.source.update(); picture.crop?.source.update() }
   }
 
   /** A card whose drawing threw: a plain tile, still selectable and openable. */
   fault(node: SceneNode, env: CardEnv) {
-    this.ground.clear(); this.ink.clear(); this.meterAnim.clear(); this.pulse.clear()
+    this.ground.clear(); this.ink.clear(); this.stopAnimate()
     for (const label of this.texts.values()) label.view.visible = false
     for (const picture of this.pictures.values()) picture.sprite.visible = false
     this.ground.rect(0, HEAD, node.box.w, Math.max(1, node.box.h - HEAD)).fill(env.palette.well)
@@ -140,6 +154,7 @@ export class CardView {
     for (const area of this.parts.values()) area.visible = false
     const label = (key: string, text: string, x: number, y: number, room: number, style: LabelStyle, lines = 1) => { used.add(key); return this.label(key, text, x, y, room, style, env, lines) }
     this.untool.at = null
+    this.titlePin = null
 
     if (show.entity) {
       this.ground.roundRect(0, 0, w, node.box.h, 8).fill(colors.card).stroke({ width: 1, color: colors.line })
@@ -212,7 +227,7 @@ export class CardView {
     }
     this.hot(node, body, colors)
     this.untool.color = colors.mute
-    this.pin(env.zoom)
+    this.pin(env.zoom, env.titleSize)
     if (state.dropTarget) this.dashed(this.ink, { x: body.x - 4, y: body.y - 4, w: body.w + 8, h: body.h + 8 }, colors.ember, 2 / Math.min(1, env.zoom))
     this.area("body", body)
     const canResize = Boolean(node.view.asset) && !placingOf(node.view) && !far && !show.entity && !show.collapsed
@@ -234,7 +249,7 @@ export class CardView {
   }
 
   private header(show: Presentation, node: SceneNode, state: CardState, w: number, far: boolean, colors: Palette, label: LabelFn, env: CardEnv) {
-    const size = env.titleSize
+    const size = env.settledTitleSize
     const y = nameTopOf(size)
     let left = 2
     const naming = node.view.ui.draftName !== undefined
@@ -266,6 +281,10 @@ export class CardView {
     const whole = spills
     if (whole && !naming) this.ink.roundRect(left - 4, y - 2, width(show.title, size, true, true) + 8, size * 1.25 + 4, 4).fill({ color: colors.card, alpha: 0.96 })
     const title = naming ? null : label("title", whole ? show.title : ellipsis(show.title, room, size, true, true), left, y, whole ? Infinity : room, { size, color: colors.ink, mono: true, bold: true })
+    if (title) {
+      title.scale.set(1)
+      this.titlePin = { baseSize: size, left }
+    }
     this.drawn.full.set("title", show.title)
     this.area("title", title ? { x: left, y, w: Math.max(16, width(this.texts.get("title")!.value, size, true, true)), h: size * 1.25 } : null)
     if (version) label("version", show.version!, w - (control ? controlsWidth : 0) - version, HEAD - 10 - SMALL * 1.25, version, { size: SMALL, color: colors.mute })
@@ -425,7 +444,8 @@ export class CardView {
   private entity(show: Presentation, w: number, colors: Palette, label: LabelFn, pictures: Set<string>, env: CardEnv) {
     const entity = show.entity!
     const kind = Math.min(90, width(entity.kind, SMALL))
-    label("title", ellipsis(show.title, w - 36 - kind, TITLE, true, true), 12, 6, w - 36 - kind, { size: TITLE, color: colors.ink, mono: true, bold: true })
+    const title = label("title", ellipsis(show.title, w - 36 - kind, TITLE, true, true), 12, 6, w - 36 - kind, { size: TITLE, color: colors.ink, mono: true, bold: true })
+    title?.scale.set(1)
     this.drawn.full.set("title", show.title)
     this.area("title", { x: 12, y: 6, w: Math.max(16, width(this.texts.get("title")!.value, TITLE, true, true)), h: TITLE * 1.25 })
     label("kind", entity.kind, w - kind - 18, 12, kind, { size: SMALL, color: colors.mute })
@@ -629,18 +649,32 @@ export class CardView {
     }
   }
 
-  /** A video's preview plays over its poster on hover; the poster stays until its first frame. */
+  /** A video's preview plays over its poster on hover after a brief pause; the poster stays until its first frame. */
   private syncVideo(state: CardState, env: CardEnv) {
     const { node, show } = this.input!
     // A preview plays only while the canvas holds still under the pointer: a pan stops it, its poster drawn.
-    const sha = state.hover === "body" && !env.moving && show.picture?.kind === "video" && show.picture.sha256 && env.band === 0 ? hexOf(show.picture.sha256) : undefined
+    const sha = state.hover === "body" && !env.moving && !node.dragging && show.picture?.kind === "video" && show.picture.sha256 && env.band === 0 ? hexOf(show.picture.sha256) : undefined
     if (this.video && this.video.sha !== sha) { this.video.handle.release(); this.video.sprite.destroy(); this.video = undefined }
-    if (sha && !this.video && !node.dragging) {
-      const sprite = new Sprite({ texture: Texture.EMPTY, eventMode: "none" })
-      this.pixels.addChild(sprite)
-      const video = { sha, sprite, handle: undefined as unknown as VideoHandle }
-      video.handle = env.media.video(sha, () => { this.fitOver(video.sprite, video.handle.texture, this.input?.show.picture?.shape); env.invalidate() })
-      this.video = video
+    if (this.videoPending && this.videoPending.sha !== sha) { clearTimeout(this.videoPending.timer); this.videoPending = undefined }
+    if (sha && !this.video && !this.videoPending) {
+      const timer = setTimeout(() => {
+        if (this.videoPending?.timer !== timer) return
+        this.videoPending = undefined
+        const cur = this.input
+        if (!cur || !this.root.visible) return
+        if (cur.state.hover !== "body" || cur.env.moving || cur.env.band !== 0 || cur.node.dragging) return
+        const curSha = cur.show.picture?.kind === "video" && cur.show.picture.sha256 ? hexOf(cur.show.picture.sha256) : undefined
+        if (curSha !== sha || this.video) return
+        const sprite = new Sprite({ texture: Texture.EMPTY, eventMode: "none" })
+        this.pixels.addChild(sprite)
+        const video = { sha, sprite, handle: undefined as unknown as VideoHandle }
+        video.handle = cur.env.media.video(sha, () => {
+          this.fitOver(video.sprite, video.handle.texture, this.input?.show.picture?.shape)
+          cur.env.paintOnly()
+        })
+        this.video = video
+      }, VIDEO_PREVIEW_DELAY_MS)
+      this.videoPending = { sha, timer }
     }
     if (this.video) this.fitOver(this.video.sprite, this.video.handle.texture, show.picture?.shape)
   }
@@ -658,8 +692,17 @@ export class CardView {
     sprite.position.set(body.x + (body.w - sprite.width) / 2, body.y + (body.h - sprite.height) / 2)
   }
 
-  /** The X beside the tool, kept its size on screen as the canvas zooms: a scale and a place, no redraw of the card. */
-  pin(zoom: number) {
+  /** The X beside the tool and the zoom-gesture title scale, updated in place with no redraw or re-rasterization. */
+  pin(zoom: number, liveTitleSize?: number) {
+    if (liveTitleSize !== undefined && this.titlePin) {
+      const titleLabel = this.texts.get("title")
+      if (titleLabel && titleLabel.view.visible) {
+        const ratio = liveTitleSize / this.titlePin.baseSize
+        if (titleLabel.view.scale.x !== ratio) titleLabel.view.scale.set(ratio)
+        const ty = nameTopOf(liveTitleSize)
+        if (titleLabel.view.y !== ty) titleLabel.view.position.set(this.titlePin.left, ty)
+      }
+    }
     const area = this.parts.get("untool")!, at = this.untool.at
     if (!at || !this.root.visible || !this.input?.node.view.asset?.tool) {
       area.visible = false
@@ -693,56 +736,159 @@ export class CardView {
     this.ink.rect(body.x - 3, body.y - 3, body.w + 6, body.h + 6).stroke({ width: 2, color: edge, alignment: 0.5 })
   }
 
+  /** Hide active pulse and indeterminate meter once when offscreen or hidden. */
+  stopAnimate() {
+    if (!this.pulsing) return
+    this.pulsing = false
+    if (this.anim) {
+      this.anim.load.visible = false
+      this.anim.ring0.visible = false
+      this.anim.ring1.visible = false
+    }
+    if (this.meter) {
+      this.meter.track.visible = false
+      this.meter.bar.visible = false
+    }
+  }
+
+  private ensureAnim() {
+    if (this.anim) return this.anim
+    this.pulseLayer.enableRenderGroup()
+    const load = new Graphics()
+    load.eventMode = "none"
+    load.rect(0, 0, 1, 1).fill(0xffffff)
+    load.visible = false
+    const ring0 = new Graphics()
+    ring0.eventMode = "none"
+    ring0.visible = false
+    const ring1 = new Graphics()
+    ring1.eventMode = "none"
+    ring1.visible = false
+    this.pulseLayer.addChild(load, ring0, ring1)
+    return (this.anim = { load, ring0, ring1, ringKey: "" })
+  }
+
+  private ensureMeter() {
+    if (this.meter) return this.meter
+    this.meterLayer.enableRenderGroup()
+    const track = new Graphics()
+    track.eventMode = "none"
+    track.rect(0, 0, 1, 1).fill(0xffffff)
+    track.visible = false
+    const bar = new Graphics()
+    bar.eventMode = "none"
+    bar.rect(0, 0, 1, 1).fill(0xffffff)
+    bar.visible = false
+    this.meterLayer.addChild(track, bar)
+    return (this.meter = { track, bar })
+  }
+
   /** Animations a card runs while in view; returns whether it needs another frame. */
   animate(now: number, env: CardEnv): boolean {
     const input = this.input
-    if (this.pulsing) { this.pulse.clear(); this.meterAnim.clear(); this.pulsing = false }
-    if (!input) return false
+    if (!input) { this.stopAnimate(); return false }
     const { node, show } = input
     const view = node.view
-    const body = pictureBox(node)
-    body.x -= node.box.x; body.y -= node.box.y
     const rendering = !view.ui.here && Boolean(view.asset?.standing === "making" || view.ui.queued || isRenderAsked(view))
     const main = this.pictures.get("main")
-    const loading = Boolean(main && !main.handle?.texture && main.next && !main.next.failed && !main.local)
+    const loading = !view.ui.here && Boolean(main && !main.handle?.texture && main.next && !main.next.failed && !main.local)
     const indeterminate = Boolean(
       !view.ui.here && show.progress && show.progress.fraction === undefined && !isRenderCanceling(view)
       && !["canceling", "canceled", "failed", "local"].includes(show.progress.phase),
     )
+    if (!loading && !rendering && !indeterminate) { this.stopAnimate(); return false }
+    const body = pictureBox(node)
+    body.x -= node.box.x; body.y -= node.box.y
     const still = env.reduced || env.software
-    this.pulsing = loading || rendering || indeterminate
-    if (loading) this.pulse.rect(body.x, body.y, body.w, body.h).fill({ color: env.palette.ink, alpha: still ? 0.04 : 0.08 * (0.5 - 0.5 * Math.cos(((now - this.began) % 2800) / 2800 * Math.PI * 2)) })
-    if (rendering) {
-      const color = show.state === "queued" ? env.palette.queued : env.palette.running
-      const pulse = (spread: number, alpha: number) => {
-        const out = spread / env.zoom
-        this.pulse.roundRect(body.x - out / 2, body.y - out / 2, body.w + out, body.h + out, 2 + out / 2).stroke({ width: out, color, alpha, alignment: 0.5 })
+    this.pulsing = true
+    if (loading || rendering) {
+      const anim = this.ensureAnim()
+      if (loading) {
+        anim.load.visible = true
+        anim.load.tint = env.palette.ink
+        anim.load.alpha = still ? 0.04 : 0.08 * (0.5 - 0.5 * Math.cos(((now - this.began) % 2800) / 2800 * Math.PI * 2))
+        anim.load.position.set(body.x, body.y)
+        anim.load.scale.set(body.w, body.h)
+      } else {
+        anim.load.visible = false
       }
-      if (still) pulse(4, 0.6)
-      else for (const delay of [0, 1200]) {
-        const elapsed = now - this.began - delay
-        if (elapsed < 0) continue
-        const phase = (elapsed % 2400) / 2400
-        pulse(24 * phase, 0.75 * (1 - phase))
+      if (rendering) {
+        const color = show.state === "queued" ? env.palette.queued : env.palette.running
+        const zoomBand = Math.round(Math.max(0.05, env.zoom) * 16)
+        const ringKey = `${body.w}:${body.h}:${color}:${still ? 1 : 0}:${zoomBand}`
+        if (anim.ringKey !== ringKey) {
+          anim.ringKey = ringKey
+          const stroke = still ? 4 / env.zoom : Math.max(2, 10 / env.zoom)
+          const halfW = body.w / 2, halfH = body.h / 2
+          const rx = -halfW - stroke / 2, ry = -halfH - stroke / 2, rw = body.w + stroke, rh = body.h + stroke, rr = 2 + stroke / 2
+          anim.ring0.clear().roundRect(rx, ry, rw, rh, rr).stroke({ width: stroke, color, alpha: 1, alignment: 0.5 })
+          if (!still) anim.ring1.clear().roundRect(rx, ry, rw, rh, rr).stroke({ width: stroke, color, alpha: 1, alignment: 0.5 })
+          else anim.ring1.clear()
+        }
+        const cx = body.x + body.w / 2, cy = body.y + body.h / 2
+        if (still) {
+          anim.ring0.visible = true
+          anim.ring0.position.set(cx, cy)
+          anim.ring0.scale.set(1)
+          anim.ring0.alpha = 0.6
+          anim.ring1.visible = false
+        } else {
+          const rings = [anim.ring0, anim.ring1] as const
+          const delays = [0, 1200] as const
+          for (let i = 0; i < 2; i++) {
+            const elapsed = now - this.began - delays[i]
+            const ring = rings[i]
+            if (elapsed < 0) { ring.visible = false; continue }
+            const phase = (elapsed % 2400) / 2400
+            const spread = (24 * phase) / env.zoom
+            ring.visible = true
+            ring.position.set(cx, cy)
+            ring.scale.set((body.w + spread) / Math.max(1, body.w), (body.h + spread) / Math.max(1, body.h))
+            ring.alpha = 0.75 * (1 - phase)
+          }
+        }
+      } else {
+        anim.ring0.visible = false
+        anim.ring1.visible = false
       }
+    } else if (this.anim) {
+      this.anim.load.visible = false
+      this.anim.ring0.visible = false
+      this.anim.ring1.visible = false
     }
     if (indeterminate) {
+      const meter = this.ensureMeter()
       const color = show.progress?.phase === "queued" ? env.palette.queued : env.palette.running
       const h = Math.min(body.h, 3 / env.zoom)
+      meter.track.visible = true
+      meter.track.tint = color
+      meter.track.alpha = still ? 0.45 : 0.2
+      meter.track.position.set(body.x, body.y)
+      meter.track.scale.set(body.w, h)
       if (still) {
-        this.meterAnim.rect(body.x, body.y, body.w, h).fill({ color, alpha: 0.45 })
+        meter.bar.visible = false
       } else {
-        this.meterAnim.rect(body.x, body.y, body.w, h).fill({ color, alpha: 0.2 })
         const segW = Math.min(body.w, Math.max(body.w * 0.28, 24 / env.zoom))
         const cycle = ((((now - this.began) % 1800) + 1800) % 1800) / 1800
         const travel = body.w + segW
         const rawX = body.x - segW + cycle * travel
         const left = Math.max(body.x, rawX)
         const right = Math.min(body.x + body.w, rawX + segW)
-        if (right > left) this.meterAnim.rect(left, body.y, right - left, h).fill({ color, alpha: 0.85 })
+        if (right > left) {
+          meter.bar.visible = true
+          meter.bar.tint = color
+          meter.bar.alpha = 0.85
+          meter.bar.position.set(left, body.y)
+          meter.bar.scale.set(right - left, h)
+        } else {
+          meter.bar.visible = false
+        }
       }
+    } else if (this.meter) {
+      this.meter.track.visible = false
+      this.meter.bar.visible = false
     }
-    return !still && (loading || rendering || indeterminate)
+    return !still
   }
 
   private label(key: string, text: string, x: number, y: number, room: number, style: LabelStyle, env: CardEnv, lines = 1): Container | null {
@@ -798,8 +944,49 @@ export class CardView {
     return new Map([...this.texts].filter(([, label]) => label.view.visible).map(([key, label]) => [key, label.view]))
   }
 
+  /** Prepare a released CardView for pooling in Scene.spare (preserves display hierarchy & hit containers). */
+  reset() {
+    for (const [key, picture] of [...this.pictures]) this.dropPicture(key, picture)
+    if (this.videoPending) { clearTimeout(this.videoPending.timer); this.videoPending = undefined }
+    if (this.latent) { this.latent.handle.release(); this.latent.sprite.destroy(); this.latent = undefined }
+    if (this.video) { this.video.handle.release(); this.video.sprite.destroy(); this.video = undefined }
+    if (this.checker) { this.checker.destroy(); this.checker = undefined }
+    this.stopAnimate()
+    this.ground.clear()
+    this.ink.clear()
+    for (const [key, label] of [...this.texts]) {
+      if (label.bitmap) {
+        label.view.visible = false
+      } else {
+        label.view.destroy()
+        this.texts.delete(key)
+      }
+    }
+    for (const area of this.parts.values()) area.visible = false
+    this.drawn.full.clear()
+    this.drawn.chips = []
+    this.drawn.controls = []
+    this.drawn.parts.clear()
+    this.drawn.meter = this.drawn.dot = this.drawn.unseen = this.drawn.orbit = null
+    this.untool.at = null
+    this.titlePin = null
+    this.signature = ""
+    this.shown = undefined
+    this.inputs.length = 0
+    this.name = ""
+    this.input = undefined
+    this.began = performance.now()
+    this.root.scale.set(1)
+    this.root.position.set(0, 0)
+    this.root.alpha = 1
+    this.root.zIndex = 0
+    this.root.visible = false
+    this.root.eventMode = "passive"
+  }
+
   destroy() {
     for (const [key, picture] of [...this.pictures]) this.dropPicture(key, picture)
+    if (this.videoPending) { clearTimeout(this.videoPending.timer); this.videoPending = undefined }
     this.latent?.handle.release(); this.video?.handle.release()
     this.latent = undefined; this.video = undefined
     this.root.destroy({ children: true })

@@ -1,15 +1,15 @@
-import { Texture, VideoSource } from "pixi.js"
+import { Texture, type TextureSource, VideoSource } from "pixi.js"
 import type { Client } from "../../api/client"
 import { type Latent as Picture, type LatentWatch, watchLatent } from "../../api/latents"
 import { type Asking, asking, heldPreview } from "../../api/thumbs"
 import type { HeldMedia } from "../../api/transport"
 
 export type MediaSource =
-  | { kind: "thumb"; sha256: string }
+  | { kind: "thumb"; sha256: string; width?: number }
   | { kind: "file"; sha256: string; path: string }
   | { kind: "output"; run: number | string; output: string; index: number; rev?: number }
   | { kind: "local"; url: string }
-/** `width`: the texture width wanted (a power of two, at least 256; a thumbnail's source is at most 512). */
+/** `width`: the texture width wanted (a power of two, at least 256; thumbnails support up to 2048 via `?w=`). */
 export interface MediaRequest { source: MediaSource; width: number }
 export interface MediaHandle { readonly texture?: Texture; readonly failed: boolean; readonly aspect?: number; release(): void }
 export interface LatentHandle {
@@ -93,12 +93,45 @@ export class Media {
   private visible = true
   private stopped = false
   private framed = false
-  private owed = false
+  private owedFull = false
+  private owedPaint = false
+  private upload: ((source: TextureSource) => boolean) | null = null
   /** Pictures landed while others were still on their way: told together, one frame for all of them (cl-1018). */
   private landed = new Set<Entry>()
   private soon?: ReturnType<typeof setTimeout>
 
-  constructor(private o: { client: Client; project: string; changed(): void }) {}
+  constructor(private o: { client: Client; project: string; changed(): void; paintOnly?(): void }) {}
+
+  /** On WebGL, upload decoded ImageBitmaps immediately and close the CPU copy (the 2D backend keeps bitmaps). */
+  setUploader(upload: ((source: TextureSource) => boolean) | null) {
+    this.upload = upload
+    if (!upload || this.stopped) return
+    for (const entry of this.entries.values()) this.releaseBitmap(entry.texture)
+    for (const latent of this.latents.values()) this.releaseBitmap(latent.texture)
+  }
+
+  private releaseBitmap(texture: Texture | undefined) {
+    if (!texture || !this.upload) return
+    const pixels = texture.source.resource
+    if (!(pixels instanceof ImageBitmap)) return
+    try {
+      if (this.upload(texture.source)) {
+        // Media owns GPU texture lifetime via evict()/destroy(); prevent Pixi's GCSystem from
+        // unloading a texture after its CPU ImageBitmap has been closed.
+        texture.source.autoGarbageCollect = false
+        texture.source.resource = null as unknown as ImageBitmap
+        pixels.close()
+      }
+    } catch {
+      // Context lost or upload refused: keep the bitmap intact.
+    }
+  }
+
+  private makeTexture(bitmap: ImageBitmap): Texture {
+    const texture = Texture.from(bitmap, true)
+    this.releaseBitmap(texture)
+    return texture
+  }
 
   acquire(request: MediaRequest, onChange: () => void): MediaHandle {
     const key = JSON.stringify([request.source, request.width])
@@ -184,7 +217,7 @@ export class Media {
         source.autoUpdate = false
         texture = new Texture({ source })
       } else texture.source.update()
-      this.tell(onChange)
+      this.tell(onChange, true)
       next()
     }
     const asking = heldPreview(this.o.client.transport, this.o.project, sha256, this.o.client.preview(this.o.project, sha256), (held) => {
@@ -261,14 +294,24 @@ export class Media {
   }
 
   /** `onChange` now, and the canvas told once this frame: a texture's arrival is drawn in the frame it lands in, every other arrival with it. */
-  private tell(onChange: () => void) {
+  private tell(onChange: () => void, paintOnly = false) {
     try { onChange() } catch { /* one card's failure is its own */ }
-    if (this.framed) { this.owed = true; return }
+    if (this.framed) {
+      if (paintOnly) this.owedPaint = true
+      else this.owedFull = true
+      return
+    }
     this.framed = true
-    this.o.changed()
+    if (paintOnly && this.o.paintOnly) this.o.paintOnly()
+    else this.o.changed()
     requestAnimationFrame(() => {
       this.framed = false
-      if (this.owed && !this.stopped) { this.owed = false; this.tell(() => {}) }
+      if (!this.stopped && (this.owedFull || this.owedPaint)) {
+        const full = this.owedFull
+        this.owedFull = false
+        this.owedPaint = false
+        this.tell(() => {}, !full)
+      }
     })
   }
 
@@ -375,8 +418,9 @@ export class Media {
         }
       }
       if (!live()) return
-      entry.texture = Texture.from(bitmap, true)
-      entry.bytes = bitmap.width * bitmap.height * 4
+      const bytes = bitmap.width * bitmap.height * 4
+      entry.texture = this.makeTexture(bitmap)
+      entry.bytes = bytes
       this.bytes += entry.bytes
       bitmap = undefined
       entry.failed = false
@@ -404,7 +448,7 @@ export class Media {
 
   private path(source: Exclude<MediaSource, { kind: "local" }>): string {
     const { client, project } = this.o
-    if (source.kind === "thumb") return client.thumb(project, source.sha256)
+    if (source.kind === "thumb") return client.thumb(project, source.sha256, source.width)
     if (source.kind === "file") return client.file(project, source.path)
     return client.output({ project, run: source.run }, source.output, source.index, source.rev)
   }
@@ -436,7 +480,7 @@ export class Media {
       bitmap = await createImageBitmap(picture.blob)
       if (this.stopped || this.latents.get(latent.run) !== latent || latent.decoding !== turn) return
       drop(latent.texture)
-      latent.texture = Texture.from(bitmap, true)
+      latent.texture = this.makeTexture(bitmap)
       bitmap = undefined
       for (const listener of [...latent.listeners]) this.tell(listener)
     } catch {
