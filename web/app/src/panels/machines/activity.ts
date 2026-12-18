@@ -3,7 +3,7 @@ import { machinesQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import type { ClientRun, Machine, Operation, Readied, Run } from "../../api/calcifer"
 import { incompleteFraction, leftWords, shown, span } from "../format"
-import { byteProgress, rateWords, runName as runLabel, settled, size, stageLine, target } from "../runs/words"
+import { byteProgress, formatModelSlug, rateWords, runName as runLabel, settled, size, stageLine, target, targetModelName } from "../runs/words"
 import { holdWords } from "./words"
 
 /** One thing a machine is doing: a package installing, weights arriving, a run, a run of another project or of the open one while it's
@@ -22,11 +22,7 @@ export type Doing =
 export function modelWords(subject: string): string {
   const repository = subject.replace(/^hf:\/\//, "").match(/^[\w.-]+\/([\w.-]+)(@|\/|$)/)?.[1]
   if (!repository) return subject
-  return repository
-    .split(/[-_]/)
-    .filter(Boolean)
-    .map((word) => word[0].toUpperCase() + word.slice(1))
-    .join(" ")
+  return formatModelSlug(repository)
 }
 
 /** A package as a box says it: this computer's own without its `local/`, the Hub's own without its `_/`. */
@@ -156,7 +152,12 @@ export function speculativeWords(item: SpeculativePreload): string {
     parts.push(pct !== undefined ? `Staging in RAM (${pct}%)` : "Staging in RAM")
     if (item.bytesTotal > 0) parts.push(byteProgress(item.bytesDone, item.bytesTotal))
   } else if (item.stage === "loading") {
-    parts.push(item.reason && /ram/i.test(item.reason) ? "Preparing in RAM" : "Loading onto GPU")
+    const named = item.label && item.label !== "Model" ? item.label : ""
+    parts.push(
+      item.reason && /ram/i.test(item.reason)
+        ? (named ? `Preparing ${named} in RAM` : "Preparing in RAM")
+        : (named ? `Loading ${named} onto GPU` : "Loading onto GPU"),
+    )
   } else if (item.stage === "installing") {
     parts.push("Installing")
   } else if (item.stage === "planning") {
@@ -305,7 +306,8 @@ export function clientWords(other: ClientRun, now: number): string {
     const models = (other.models ?? []).map(modelWords).join(", ")
     return `Waiting for ${size(other.bytes_left)}${models ? ` of ${models}` : ""} to download`
   }
-  const said = other.stage || other.steps ? stageLine({ stage: other.stage ?? "", completed: other.step, total: other.steps, bytes_done: 0, bytes_total: 0, step_ms: 0, step_steady_ms: 0, at_ms: 0 }) : "Running"
+  const model = targetModelName(other.function) ?? (other.models?.length ? other.models.map(modelWords).join(", ") : undefined)
+  const said = other.stage || other.steps ? stageLine({ stage: other.stage ?? "", completed: other.step, total: other.steps, bytes_done: 0, bytes_total: 0, step_ms: 0, step_steady_ms: 0, at_ms: 0 }, model) : "Running"
   return other.started_at_ms ? `${said} · ${span((now - other.started_at_ms) / 1000)}` : said
 }
 

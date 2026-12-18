@@ -297,6 +297,7 @@ struct LoadedConstruction {
     vocoder_checkpoint: Option<Arc<Checkpoint>>,
     text_encoder_binding: Option<(PathBuf, Option<PathBuf>, String)>,
     text_encoder_weights_fingerprint: Option<String>,
+    text_encoder_model_name: Option<String>,
     tokenizer: Option<Arc<Tokenizer>>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     tokenizer_2: Option<Arc<Tokenizer>>,
@@ -3324,6 +3325,7 @@ impl ExecutorSession {
         let mut vocoder_explicit = false;
         let mut text_encoder_binding: Option<(PathBuf, Option<PathBuf>, String)> = None;
         let mut text_encoder_weights_fingerprint: Option<String> = None;
+        let mut text_encoder_model_name: Option<String> = None;
         let mut text_encoder_explicit = false;
         let mut tokenizer: Option<Arc<Tokenizer>> = None;
         let mut tokenizer_2: Option<Arc<Tokenizer>> = None;
@@ -3511,6 +3513,13 @@ impl ExecutorSession {
                             store_path.clone().or_else(|| self.config.root.clone()),
                             comp_name,
                         ));
+                        text_encoder_model_name = if !binding.model.trim().is_empty() {
+                            Some(binding.model.clone())
+                        } else if !binding.package.trim().is_empty() {
+                            Some(binding.package.clone())
+                        } else {
+                            None
+                        };
                         if is_explicit_text_encoder_slot {
                             text_encoder_explicit = true;
                         }
@@ -3721,6 +3730,7 @@ impl ExecutorSession {
                 vocoder_checkpoint,
                 text_encoder_binding,
                 text_encoder_weights_fingerprint,
+                text_encoder_model_name,
                 tokenizer,
                 tokenizer_2,
                 slots,
@@ -6031,6 +6041,12 @@ impl ExecutorSession {
                         pre_llm_cfg.estimated_weight_bytes =
                             loaded.text_encoder_estimated_weight_bytes();
                     }
+                    if pre_llm_cfg.model_name.is_none()
+                        && pre_llm_cfg.model_snapshot.as_ref()
+                            == loaded.text_encoder_binding.as_ref().map(|(s, _, _)| s)
+                    {
+                        pre_llm_cfg.model_name = loaded.text_encoder_model_name.clone();
+                    }
                     let dit_required_vram = loaded
                         .effective_verified_peak_vram_for_geometry(prepared_app.geometry.as_ref());
                     let dit_warm_vram =
@@ -6401,6 +6417,12 @@ impl ExecutorSession {
                 == loaded.text_encoder_binding.as_ref().map(|(s, _, _)| s)
         {
             llm_client_cfg.estimated_weight_bytes = loaded.text_encoder_estimated_weight_bytes();
+        }
+        if llm_client_cfg.model_name.is_none()
+            && llm_client_cfg.model_snapshot.as_ref()
+                == loaded.text_encoder_binding.as_ref().map(|(s, _, _)| s)
+        {
+            llm_client_cfg.model_name = loaded.text_encoder_model_name.clone();
         }
         llm_client_cfg.cancel_flag = CancelFlag(Some(Arc::clone(&cancel_flag)));
         let stage_memo_numerics = crate::stage_memo::llm_numerics_tag(
@@ -13283,6 +13305,7 @@ mod tests {
             vocoder_checkpoint: None,
             text_encoder_binding: None,
             text_encoder_weights_fingerprint: None,
+            text_encoder_model_name: None,
             tokenizer: None,
             tokenizer_2: None,
             slots,
@@ -14726,6 +14749,7 @@ mod tests {
             vocoder_checkpoint: None,
             text_encoder_binding: None,
             text_encoder_weights_fingerprint: None,
+            text_encoder_model_name: None,
             tokenizer: None,
             tokenizer_2: None,
             slots,
@@ -15247,6 +15271,7 @@ mod tests {
             vocoder_checkpoint: None,
             text_encoder_binding: None,
             text_encoder_weights_fingerprint: None,
+            text_encoder_model_name: None,
             tokenizer: None,
             tokenizer_2: None,
             slots,
@@ -15351,6 +15376,7 @@ mod tests {
             vocoder_checkpoint: None,
             text_encoder_binding: None,
             text_encoder_weights_fingerprint: None,
+            text_encoder_model_name: None,
             tokenizer: None,
             tokenizer_2: None,
             slots: BTreeMap::new(),

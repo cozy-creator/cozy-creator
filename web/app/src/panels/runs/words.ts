@@ -55,6 +55,177 @@ export function eta(run: Run): string | null {
 
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 
+const BRAND_WORDS: Record<string, string> = {
+  minimax: "MiniMax",
+  qwen4: "Qwen 4",
+  "qwen3.5": "Qwen 3.5",
+  qwen3: "Qwen3",
+  ltx: "LTX",
+  vl: "VL",
+  vae: "VAE",
+  llm: "LLM",
+  sdxl: "SDXL",
+  rmbg: "RMBG",
+  vsr: "VSR",
+  seedvr2: "SeedVR2",
+  birefnet: "BiRefNet",
+}
+
+const CALL_VERBS = new Set([
+  "image",
+  "video",
+  "audio",
+  "ask",
+  "generate",
+  "edit",
+  "upscale",
+  "render",
+  "cut",
+  "remove_background",
+  "segment",
+  "encode",
+  "decode",
+  "run",
+  "call",
+])
+
+const GENERIC_COMPONENTS = new Set([
+  "transformer",
+  "vae",
+  "unet",
+  "decoder",
+  "encoder",
+  "weights",
+  "text encoder",
+  "vision encoder",
+  "prompt upsampler",
+])
+
+/** Format a model or package slug (`minimax-h3-image`, `qwen/qwen-4-35b-a3b@0.1.0`, `ideogram-4-6`) into human-readable words. */
+export function formatModelSlug(slug: string): string {
+  const cleaned = slug.trim().replace(/^hf:\/\//, "").split("@")[0].trim()
+  if (!cleaned) return ""
+  const base = cleaned.includes("/") ? (cleaned.split("/").filter(Boolean).at(-1) ?? cleaned) : cleaned
+  const normalized = base.replace(/(?<=^|[-_])(\d)-(\d)(?=$|[-_])/g, "$1.$2")
+  return normalized
+    .split(/[-_]/)
+    .filter(Boolean)
+    .map((token) => {
+      const lower = token.toLowerCase()
+      const known = BRAND_WORDS[lower]
+      if (known) return known
+      if (/^\d+b$/i.test(token) || /^[a-z]\d+[a-z]?$/i.test(token)) return token.toUpperCase()
+      return token[0].toUpperCase() + token.slice(1)
+    })
+    .join(" ")
+}
+
+/** Extract a human-readable model name from a run target or client function (`_/minimax-h3-image/image` -> `MiniMax H3 Image`,
+ *  `qwen4/ask` -> `Qwen 4`, `ideogram-4.6` -> `Ideogram 4.6`). Returns `undefined` for non-call targets (`install …`, `file → model`). */
+export function targetModelName(raw: string | null | undefined): string | undefined {
+  const trimmed = raw?.trim()
+  if (!trimmed || /\s|→/.test(trimmed)) return undefined
+  const firstPartyOrLocal = /^(?:_|local)\//.test(trimmed)
+  const stripped = shown(trimmed).replace(/^local\//, "").split("@")[0].trim()
+  if (!stripped) return undefined
+  const parts = stripped.split("/").filter(Boolean)
+  if (!parts.length) return undefined
+  let slug: string
+  if (parts.length === 1) {
+    slug = parts[0]
+  } else if (firstPartyOrLocal) {
+    slug = parts[0]
+  } else if (parts.length >= 3) {
+    slug = parts[1]
+  } else {
+    slug = CALL_VERBS.has(parts[1].toLowerCase()) ? parts[0] : parts[1]
+  }
+  const formatted = formatModelSlug(slug)
+  return formatted || undefined
+}
+
+function looksLikeModelSlug(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed || /\s/.test(trimmed)) return false
+  if (/[/_@-]/.test(trimmed)) return true
+  if (BRAND_WORDS[trimmed.toLowerCase()]) return true
+  return /^[a-z][a-z0-9.]*\d[a-z0-9.]*$/.test(trimmed)
+}
+
+function prettifyModelTarget(text: string): string {
+  const trimmed = text.trim()
+  if (!trimmed) return trimmed
+  const plusMatch = trimmed.match(/^(.+?)(\s+\+\s+\d+\s+models?)$/i)
+  if (plusMatch) {
+    const first = plusMatch[1].trim()
+    return `${looksLikeModelSlug(first) ? formatModelSlug(first) : first}${plusMatch[2]}`
+  }
+  if (trimmed.includes(",")) {
+    return trimmed
+      .split(",")
+      .map((item) => {
+        const piece = item.trim()
+        return looksLikeModelSlug(piece) ? formatModelSlug(piece) : piece
+      })
+      .join(", ")
+  }
+  return looksLikeModelSlug(trimmed) ? formatModelSlug(trimmed) : trimmed
+}
+
+/** Enrich and prettify a loading-phase stage so machine activity cards and run progress always name which model is being loaded
+ *  (Owner decision 2026-12-18, cl-1410) without duplicating model names when already present. */
+function formatLoadingStage(matched: { says: string; phase?: string }, model?: string): string {
+  if (matched.phase !== "loading") return matched.says
+  const says = matched.says
+
+  if (/^GPU \d+ is loading the model$/i.test(says)) {
+    return model ? says.replace(/the model$/i, model) : says
+  }
+
+  const teWithModel = says.match(/^Loading text encoder \((.+)\)$/i)
+  if (teWithModel) {
+    return `Loading text encoder (${prettifyModelTarget(teWithModel[1])})`
+  }
+
+  if (/^Loading text encoder$/i.test(says)) {
+    return model ? `Loading ${model} text encoder` : says
+  }
+
+  if (/^Loading the models$/i.test(says)) {
+    return model ? `Loading ${model}` : says
+  }
+
+  if (!/^Loading /i.test(says)) return says
+
+  const rest = says.slice("Loading ".length)
+  const locMatch = rest.match(/^(.*?)(\s+(?:on|onto)\s+.+)$/i)
+  const body = locMatch ? locMatch[1] : rest
+  const loc = locMatch ? locMatch[2] : ""
+  const sizeMatch = body.match(/^(.*?)(\s+\(\d+(?:\.\d+)?\s*[KMGT]?B\))$/i)
+  const rawSubject = (sizeMatch ? sizeMatch[1] : body).trim()
+  const sizePart = sizeMatch ? sizeMatch[2] : ""
+
+  let subject: string
+  if (/^(?:the\s+)?models?$/i.test(rawSubject) || /^\d+\s+models?$/i.test(rawSubject)) {
+    if (model) {
+      subject = model
+    } else if (/^model$/i.test(rawSubject)) {
+      subject = "the model"
+    } else {
+      subject = rawSubject
+    }
+  } else {
+    const normalizedComponent = rawSubject.replace(/_/g, " ").toLowerCase()
+    if (GENERIC_COMPONENTS.has(normalizedComponent)) {
+      subject = model ? `${model} ${normalizedComponent}` : normalizedComponent
+    } else {
+      subject = prettifyModelTarget(rawSubject)
+    }
+  }
+
+  return `Loading ${subject}${sizePart}${loc}`
+}
+
 /** What a count counts, as `stages.json` names it: steps only where a stage denoises. */
 export type Counts = "step" | "frame" | "token" | "bytes" | "item"
 
@@ -97,11 +268,16 @@ export function stageOf(part: string): { says: string; phase?: string; counts?: 
 
 /** A stage's path as people read it: each part (a `tel.scope`) after a dot, each named as `stages.json` says: `Turn / Segment 1 of 1 /
  *  decode_video` is `Turn · Segment 1 of 1 · Decoding video`. A part the map doesn't know reads as named. A count under no stage is
- *  `Working`. */
-export function stageName(stage: string): string {
+ *  `Working`. When `model` is given, generic loading stages name that model instead of saying "Loading the model". */
+export function stageName(stage: string, model?: string): string {
   const parts = stage.trim().split(/\s+\/\s+/).filter(Boolean)
   if (!parts.length) return "Working"
-  return parts.map((part) => stageOf(part)?.says ?? sentence(part.trim().replace(/_/g, " "))).join(" · ")
+  return parts
+    .map((part) => {
+      const matched = stageOf(part)
+      return matched ? formatLoadingStage(matched, model) : sentence(part.trim().replace(/_/g, " "))
+    })
+    .join(" · ")
 }
 
 /** The phase of the job a stage is (`installing`, `downloading`, `loading`, `working`, …), by its path's last part; none: unknown. */
@@ -127,12 +303,12 @@ export function bytesKind(progress: Progress): "download" | "load" | undefined {
  *  transformer into the GPU`. */
 function saysBytes(progress: Progress, words: string): string {
   const kind = bytesKind(progress)
-  if (kind === "load") return `${words} into the GPU`
+  if (kind === "load") return /\b(?:on|onto|into)\s+(?:the\s+)?(?:\d+\s+)?GPUs?\b/i.test(words) ? words : `${words} into the GPU`
   return kind === "download" && phaseOf(progress.stage) !== "downloading" ? `Downloading weights · ${words}` : words
 }
 
 /** A stage's name, and what its bytes are. */
-export const stageWords = (progress: Progress) => saysBytes(progress, stageName(progress.stage))
+export const stageWords = (progress: Progress, model?: string) => saysBytes(progress, stageName(progress.stage, model))
 
 /** A rate, in bytes a second (Paul, 11-16: never `MBps`, which reads as megabits): `117MB/s`, `1.2GB/s`. */
 export const rateWords = (rate: number) => `${size(rate)}/s`
@@ -170,16 +346,16 @@ export function countWords(progress: Progress): string {
 
 /** A stage with its count (cl-1084): `Rendering, step 7 of 8`, `Rewriting the prompt, 65 tokens`, `Segment 2 of 3: Decoding the video,
  *  frame 173 of 350`. */
-export function stageLine(progress: Progress): string {
-  const { words, count } = stageParts(progress)
+export function stageLine(progress: Progress, model?: string): string {
+  const { words, count } = stageParts(progress, model)
   return count ? `${words} ${count}` : words
 }
 
 /** `stageLine`'s two halves: its words, `Segment 2 of 2: Decoding the video,`, which give way to a narrow box, and how far within it,
  *  `frame 3 of 12`, which never does (cl-953). A scope of one (`Segment 1 of 1`) says nothing. */
-export function stageParts(progress: Progress): { words: string; count?: string } {
+export function stageParts(progress: Progress, model?: string): { words: string; count?: string } {
   const parts = progress.stage.trim().split(/\s+\/\s+/).filter(Boolean)
-  const own = parts.length ? stageName(parts.at(-1)!) : "Working"
+  const own = parts.length ? stageName(parts.at(-1)!, model) : "Working"
   const scope = parts.slice(0, -1).filter((part) => !/\b1 of 1$/i.test(part.trim())).map((part) => stageName(part)).join(", ")
   const words = saysBytes(progress, scope ? `${scope}: ${own}` : own)
   const count = countWords(progress)
@@ -233,7 +409,7 @@ export function workWords(run: Run, now?: number): string {
     }
     return ""
   }
-  const line = stageLine(progress)
+  const line = stageLine(progress, targetModelName(run.target))
   const left = secondsLeft(run)
   const rate = progress.bytes_per_s ? rateWords(progress.bytes_per_s) : ""
   if (left !== undefined) {
@@ -265,7 +441,7 @@ export function progressWords(run: Run, options?: { includeEta?: boolean; now?: 
     const base = wait || sentence(run.machine_state ?? "")
     return [base, elapsed].filter(Boolean).join(" · ")
   }
-  const parts = [stageWords(progress)]
+  const parts = [stageWords(progress, targetModelName(run.target))]
   parts.push(countWords(progress))
   if (progress.bytes_per_s) parts.push(rateWords(progress.bytes_per_s))
   if (includeEta) {

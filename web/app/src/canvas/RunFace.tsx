@@ -8,7 +8,7 @@ import { useTo } from "../app/project"
 import { useNow } from "../panels/common"
 import { anchorOf, boxWaitWords, useInstalling, useWaitsOn } from "../panels/machines/activity"
 import { ordinal } from "../panels/format"
-import { attemptWords, byteProgress, bytesKind, phaseOf, rateWords, settled, size, stageParts, waitFor, waitReason, waitWords } from "../panels/runs/words"
+import { attemptWords, byteProgress, bytesKind, phaseOf, rateWords, settled, size, stageParts, targetModelName, waitFor, waitReason, waitWords } from "../panels/runs/words"
 import { useSignal } from "../ui/signal"
 import { isRenderAsked, isRenderCanceling, type NodeRecord } from "./CanvasStore"
 import { useCanvasStore, useElement } from "./context"
@@ -200,7 +200,7 @@ function faceNow(seen: Seen): Face {
   // and its drawer say.
   if (waiting) return face("queued", waitFor(run.waiting))
   if (progress?.stage || progress?.total) {
-    const { words, count } = stageParts(progress)
+    const { words, count } = stageParts(progress, targetModelName(run.target))
     const phase = bytesKind(progress) === "download" ? "download" : /install/i.test(progress.stage) ? "install" : "work"
     const numbers = [count, progress.bytes_per_s ? rateWords(progress.bytes_per_s) : ""].filter(Boolean).join(" · ")
     return face(phase, count || !numbers ? words : `${words},`, where, numbers || undefined)

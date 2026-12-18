@@ -192,6 +192,9 @@ pub struct LlmClientConfig {
     /// Optional component name inside `model_snapshot` (e.g. `"text_encoder"`) sent in
     /// `Binding.components` during `Command::Load`.
     pub model_component: Option<String>,
+    /// Optional human-readable model ref (`Binding.model`, e.g. `"qwen/qwen3-vl-8b-instruct@0.1.0"`)
+    /// used to name the text encoder in progress stages (`"loading text encoder (<short_model>)"`).
+    pub model_name: Option<String>,
     /// Optional PEFT LoRA adapter checkpoint (`sha256:...` or path) baked onto `model_snapshot`
     /// inside `cozy-llama` (e.g. Ideogram 4.6 `magic_prompt_lora`).
     pub lora_snapshot: Option<PathBuf>,
@@ -267,6 +270,7 @@ impl Default for LlmClientConfig {
             model_snapshot: None,
             model_store: None,
             model_component: None,
+            model_name: None,
             lora_snapshot: None,
             lora_store: None,
             lora_component: None,
@@ -312,6 +316,7 @@ impl LlmClientConfig {
             model_snapshot: self.model_snapshot.clone().or(env_cfg.model_snapshot),
             model_store: self.model_store.clone().or(env_cfg.model_store),
             model_component: self.model_component.clone().or(env_cfg.model_component),
+            model_name: self.model_name.clone().or(env_cfg.model_name),
             lora_snapshot: self.lora_snapshot.clone(),
             lora_store: self.lora_store.clone(),
             lora_component: self.lora_component.clone(),
@@ -349,6 +354,59 @@ impl LlmClientConfig {
         }
         matches!(self.shared_daemon_max_vram_bytes, Some(b) if b > 0)
             || matches!(self.shared_daemon_max_loaded, Some(n) if n > 1)
+    }
+}
+
+/// Extract a concise, human-readable model slug from a model ref or path
+/// (e.g. `"qwen/qwen3-vl-8b-instruct@0.1.0"` -> `"qwen3-vl-8b-instruct"`).
+/// Skips content-addressed hashes, adapter view hashes, and generic names.
+fn short_llm_model_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_ver = trimmed.split('@').next().unwrap_or(trimmed).trim();
+    let without_scheme = without_ver.strip_prefix("hf://").unwrap_or(without_ver);
+    let short = without_scheme
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(without_scheme)
+        .trim();
+    let short = short
+        .strip_suffix(".gguf")
+        .or_else(|| short.strip_suffix(".safetensors"))
+        .or_else(|| short.strip_suffix(".json"))
+        .unwrap_or(short)
+        .trim();
+    if short.is_empty()
+        || short.eq_ignore_ascii_case("default")
+        || short.eq_ignore_ascii_case("model")
+        || short.starts_with("sha256:")
+        || (short.starts_with("view-") && short.len() > 16)
+        || (short.len() >= 32 && short.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    Some(short.to_owned())
+}
+
+/// Format the stage emitted before a cold/switched text-encoder load so the UI always names which
+/// text-encoder model is being loaded when known (`"loading text encoder (<short_model>)"`).
+fn loading_text_encoder_stage(config: &LlmClientConfig) -> String {
+    let model = config
+        .model_name
+        .as_deref()
+        .and_then(short_llm_model_name)
+        .or_else(|| {
+            config
+                .model_snapshot
+                .as_deref()
+                .and_then(|p| p.to_str())
+                .and_then(short_llm_model_name)
+        });
+    match model {
+        Some(name) => format!("loading text encoder ({name})"),
+        None => "loading text encoder".into(),
     }
 }
 
@@ -4092,7 +4150,8 @@ impl SharedLlmClientCache {
         };
         let hs = self.with_checked_out_routed(config, |c, cfg| {
             if client_needs_gpu_load(c.as_ref(), cfg).0 {
-                emit("loading text encoder");
+                let stage = loading_text_encoder_stage(cfg);
+                emit(&stage);
                 CozyLlamaClient::ensure_loaded_cached(c, cfg)?;
             }
             emit("encoding prompt");
@@ -5501,7 +5560,8 @@ pub fn resolve_hidden_states_cached_with_stage(
                     None
                 };
                 if client_needs_gpu_load(None, &eff).0 {
-                    emit("loading text encoder");
+                    let stage = loading_text_encoder_stage(&eff);
+                    emit(&stage);
                 }
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 emit("encoding prompt");
@@ -6140,7 +6200,8 @@ pub fn resolve_fibo2_bundles_cached_with_stage(
         let raw = match client_cache {
             Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
                 if client_needs_gpu_load(c.as_ref(), cfg).0 {
-                    emit("loading text encoder");
+                    let stage = loading_text_encoder_stage(cfg);
+                    emit(&stage);
                     CozyLlamaClient::ensure_loaded_cached(c, cfg)?;
                 }
                 emit("encoding prompt");
@@ -6148,7 +6209,8 @@ pub fn resolve_fibo2_bundles_cached_with_stage(
             })?,
             None => {
                 if client_needs_gpu_load(None, &eff).0 {
-                    emit("loading text encoder");
+                    let stage = loading_text_encoder_stage(&eff);
+                    emit(&stage);
                 }
                 let mut client = CozyLlamaClient::connect(&eff)?;
                 emit("encoding prompt");
@@ -9687,5 +9749,34 @@ mod tests {
             &LlmHiddenStateQuery::ideogram_4_6("add snow", true, Some(53_248)),
             36,
         );
+    }
+
+    #[test]
+    fn loading_text_encoder_stage_names_model_when_known() {
+        let named = LlmClientConfig {
+            model_name: Some("qwen/qwen3-vl-32b@0.1.0".into()),
+            ..LlmClientConfig::default()
+        };
+        assert_eq!(
+            loading_text_encoder_stage(&named),
+            "loading text encoder (qwen3-vl-32b)"
+        );
+
+        let path_fallback = LlmClientConfig {
+            model_snapshot: Some(PathBuf::from("/models/qwen3-vl-8b-instruct.gguf")),
+            ..LlmClientConfig::default()
+        };
+        assert_eq!(
+            loading_text_encoder_stage(&path_fallback),
+            "loading text encoder (qwen3-vl-8b-instruct)"
+        );
+
+        let hash_only = LlmClientConfig {
+            model_snapshot: Some(PathBuf::from(
+                "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            )),
+            ..LlmClientConfig::default()
+        };
+        assert_eq!(loading_text_encoder_stage(&hash_only), "loading text encoder");
     }
 }

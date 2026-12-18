@@ -70,6 +70,7 @@
     { "match": "nvfp4-{component}", "says": "Quantizing {component} to NVFP4", "phase": "working" },
 
     { "match": "loading the models", "says": "Loading the models", "phase": "loading" },
+    { "match": "loading text encoder ({what})", "says": "Loading text encoder ({what})", "phase": "loading" },
     { "match": "loading text encoder", "says": "Loading text encoder", "phase": "loading" },
     { "match": "loading {what} on {where}", "says": "Loading {what} on {where}", "phase": "loading" },
     { "match": "loading {what} onto {where}", "says": "Loading {what} onto {where}", "phase": "loading" },
@@ -77,7 +78,8 @@
     { "match": "loading {#n} models ({size})", "says": "Loading {n} models ({size})", "phase": "loading" },
     { "match": "loading {#n} model", "says": "Loading {n} model", "phase": "loading" },
     { "match": "loading {#n} models", "says": "Loading {n} models", "phase": "loading" },
-    { "match": "loading {what}", "says": "Loading the model", "phase": "loading", "counts": "bytes" },
+    { "match": "loading {what} ({size})", "says": "Loading {what} ({size})", "phase": "loading" },
+    { "match": "loading {what}", "says": "Loading {what}", "phase": "loading", "counts": "bytes" },
     { "match": "compiling {what}", "says": "Compiling {what}", "phase": "compiling", "counts": "item" },
     { "match": "copying {set} kernels", "says": "Loading {set} kernels", "phase": "compiling" },
     { "match": "capturing graphs", "says": "Capturing CUDA graphs", "phase": "compiling", "counts": "item" },
