@@ -399,82 +399,6 @@ impl Drop for Building<'_> {
     }
 }
 
-/// Client-side selective download filter applied after pulling tiny `Tree` + `Header` metadata
-/// (`Owner decision 2026-12-17`). Filters granted `rest_refs` down to ONLY needed tensor chunks,
-/// companion assets, and explicitly requested repository side-files with zero Hub server changes.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct PullFilter<'a> {
-    pub include_tensors: &'a [String],
-    pub exclude_tensors: &'a [String],
-    pub repo_files: &'a [String],
-}
-
-impl PullFilter<'_> {
-    fn is_empty(&self) -> bool {
-        self.include_tensors.is_empty()
-            && self.exclude_tensors.is_empty()
-            && self.repo_files.is_empty()
-    }
-}
-
-fn selections_for_pull_filter(
-    header: &tensorfs::format::Header,
-    components: Option<&[String]>,
-    filter: PullFilter<'_>,
-) -> Vec<tensorfs::Selection> {
-    let mut selections = Vec::new();
-    match components {
-        Some(names) if !names.is_empty() => {
-            let include = (!filter.include_tensors.is_empty()).then(|| filter.include_tensors.to_vec());
-            let mut declared = HashSet::new();
-            for name in names {
-                if header.component(name).is_some() && declared.insert(name.as_str()) {
-                    selections.push(tensorfs::Selection::ComponentFilter {
-                        component: name.clone(),
-                        include: include.clone(),
-                        exclude: filter.exclude_tensors.to_vec(),
-                        include_assets: true,
-                    });
-                }
-            }
-            for companion in tensorfs::store::wanted_components(header, names) {
-                if !declared.contains(companion.as_str()) {
-                    selections.push(tensorfs::Selection::Assets {
-                        component: companion,
-                        names: None,
-                    });
-                }
-            }
-        }
-        None if !filter.include_tensors.is_empty() || !filter.exclude_tensors.is_empty() => {
-            let include = (!filter.include_tensors.is_empty()).then(|| filter.include_tensors.to_vec());
-            for comp in header.components() {
-                selections.push(tensorfs::Selection::ComponentFilter {
-                    component: comp.name.clone(),
-                    include: include.clone(),
-                    exclude: filter.exclude_tensors.to_vec(),
-                    include_assets: true,
-                });
-            }
-        }
-        _ => {}
-    }
-    if !filter.repo_files.is_empty() {
-        selections.push(tensorfs::Selection::RepoFiles {
-            paths: filter.repo_files.to_vec(),
-        });
-    }
-    selections
-}
-
-fn filter_granted_objects(rest_refs: Vec<ObjectRef>, needed: &[ObjectRef]) -> Vec<ObjectRef> {
-    let allowed: HashSet<&str> = needed.iter().map(|o| o.sha256.as_str()).collect();
-    rest_refs
-        .into_iter()
-        .filter(|o| allowed.contains(o.sha256.as_str()))
-        .collect()
-}
-
 impl Publisher {
     pub(crate) fn new(machine: Arc<Machine>) -> Arc<Self> {
         Arc::new(Self {
@@ -554,6 +478,10 @@ impl Publisher {
         })?;
         drop(import);
         job.stage(format!("{} for {path}", made.format));
+        let tree = storage::local(&self.store, &made.model)
+            .ok()
+            .flatten()
+            .map(|local| local.tree.id());
         Ok(ModelGrant {
             package: installation.package.clone(),
             slot: path.to_string(),
@@ -561,6 +489,7 @@ impl Publisher {
             release: String::new(),
             lane: String::new(),
             manifest: made.header.id(),
+            tree,
             components: self.components(&made.header.id())?,
             adapted: None,
         })
@@ -577,6 +506,10 @@ impl Publisher {
         let named = format!("sha256:{}", sha256::hex(&reference.digest));
         let absent = |_| ("checkpoint_absent", format!("{path} names checkpoint {named}, which this machine does not hold: run what made it on this machine, or name a model of the Hub's"));
         let checkpoint = storage::checkpoint(&self.store, &named).map_err(absent)?;
+        let tree = storage::held(&self.store, &named)
+            .ok()
+            .filter(|obj| self.store.tree(obj).is_ok())
+            .map(|obj| obj.id());
         Ok(ModelGrant {
             package: installation.package.clone(),
             slot: path.to_string(),
@@ -585,6 +518,7 @@ impl Publisher {
             lane: String::new(),
             components: checkpoint.header().components().iter().map(|c| c.name.clone()).collect(),
             manifest: checkpoint.id().id(),
+            tree,
             adapted: None,
         })
     }
@@ -666,19 +600,12 @@ impl Publisher {
     #[allow(clippy::too_many_arguments)]
     fn pull(&self, source: &hub::Source, named: &Named, granted: Option<origin::Remote>, components: Option<&[String]>, order: u64, stop: Option<&Stop>,
         room: Option<&dyn Fn(u64) -> Result<(), String>>, bytes: &(dyn Fn(u64, u64) + Sync)) -> Result<(Landed, tensorfs::store::Checkpoint), Failure> {
-        self.pull_filtered(source, named, granted, components, PullFilter::default(), order, stop, room, bytes)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn pull_filtered(&self, source: &hub::Source, named: &Named, granted: Option<origin::Remote>, components: Option<&[String]>,
-        filter: PullFilter<'_>, order: u64, stop: Option<&Stop>,
-        room: Option<&dyn Fn(u64) -> Result<(), String>>, bytes: &(dyn Fn(u64, u64) + Sync)) -> Result<(Landed, tensorfs::store::Checkpoint), Failure> {
         let _inventory = crate::held_models::ModelChange;
         let header = named.header()?;
         let remote = match granted {
             Some(remote) => remote,
             None => {
-                let structure = components == Some(&[]) && filter.repo_files.is_empty();
+                let structure = components == Some(&[]);
                 let grant_components = match components {
                     Some(names) if !names.is_empty() => storage::grant_components(&self.store, header, names),
                     _ => Vec::new(),
@@ -698,7 +625,7 @@ impl Publisher {
             failed(e)
         };
         // The grant's list, unless all it would bring is here (nothing asked); none from a Hub without grants.
-        let listing = match self.pulled_whole_filtered(named, components, filter) {
+        let listing = match self.pulled_whole(named, components) {
             true => None,
             false => self.machine.listing(&remote, &stop).map_err(failed)?,
         };
@@ -720,7 +647,7 @@ impl Publisher {
                     header.id(), tree.id(), listing.objects.len(), source.origin);
                 storage::transport(&self.store, "pull", &subject, &detail);
             };
-            if components == Some(&[]) && filter.is_empty() {
+            if components == Some(&[]) {
                 let mut structure = structure;
                 if let Some(index_obj) = held.repo_files().get(tensorfs::TABLE_INDEX_PATH).cloned() {
                     if !self.store.holds(&index_obj) {
@@ -760,29 +687,12 @@ impl Publisher {
             let mut rest_refs: Vec<ObjectRef> = rest.into_iter().map(|listed| listed.object.clone()).collect();
             let mut active_remote = remote;
             let mut active_listing = listing;
-            let filtered_needed = if !filter.is_empty() {
-                let tree_doc = self.store.tree(tree).map_err(|e| io_failure(storage::io_error(e)))?;
-                let selections = selections_for_pull_filter(held.header(), components, filter);
-                Some(
-                    tensorfs::store::checkpoint::wanted_filtered(
-                        held.header(),
-                        Some(&tree_doc.files),
-                        &selections,
-                    )
-                    .map_err(|e| ("model_download_failed", e.to_string()))?,
-                )
-            } else {
-                None
-            };
             let check_unlisted = |objects: &[tensorfs::fetch::Listed]| {
                 let listed: std::collections::HashSet<&str> =
                     objects.iter().map(|listed| listed.object.sha256.as_str()).collect();
-                match &filtered_needed {
-                    Some(needed) => needed.iter().find(|o| !listed.contains(o.sha256.as_str())).cloned(),
-                    None => storage::chunks(&held, components.unwrap_or(&[]))
-                        .into_iter()
-                        .find(|o| !listed.contains(o.sha256.as_str())),
-                }
+                storage::chunks(&held, components.unwrap_or(&[]))
+                    .into_iter()
+                    .find(|o| !listed.contains(o.sha256.as_str()))
             };
             if check_unlisted(&active_listing.objects).is_some() {
                 let expanded = components
@@ -803,28 +713,9 @@ impl Publisher {
                             .collect();
                     }
                 }
-                // If a requested repo side-file was omitted from a component-scoped grant, request
-                // a commit-level grant and still filter `rest_refs` client-side to ONLY `needed`.
-                if check_unlisted(&active_listing.objects).is_some() && !filter.repo_files.is_empty() {
-                    let want = Wanted::Commit { tree: tree.clone(), components: Vec::new(), structure: false };
-                    active_remote = origin::remote(&self.machine, source, Some(want))
-                        .map_err(|e| unsigned(source, refused("model_download_failed", e.clone()), &e))?;
-                    if let Some(rel) = self.machine.listing(&active_remote, &stop).map_err(failed)? {
-                        active_listing = rel;
-                        rest_refs = active_listing
-                            .objects
-                            .iter()
-                            .filter(|listed| !matches!(listed.kind.as_str(), "tree" | "header"))
-                            .map(|listed| listed.object.clone())
-                            .collect();
-                    }
-                }
                 if let Some(still_unlisted) = check_unlisted(&active_listing.objects) {
                     return Err(refuse(format!("{} is not in the Hub's grant for {}", still_unlisted.id(), tree.id())));
                 }
-            }
-            if let Some(ref needed) = filtered_needed {
-                rest_refs = filter_granted_objects(rest_refs, needed);
             }
             let absent: u64 = rest_refs.iter().filter(|o| !self.store.holds(o)).map(|o| o.length).sum();
             if let Some(room) = room {
@@ -867,7 +758,7 @@ impl Publisher {
         pulled.record(&self.store).map_err(io_failure)?;
         // Held open while it lands: the store never evicts a checkpoint a pull is fetching.
         let held = self.store.at_checkpoint(&tree).map_err(|e| io_failure(storage::io_error(e)))?;
-        if components == Some(&[]) && filter.is_empty() {
+        if components == Some(&[]) {
             if let Some(index_obj) = held.repo_files().get(tensorfs::TABLE_INDEX_PATH).cloned() {
                 if !self.store.holds(&index_obj) {
                     match self.machine.objects(&remote, std::slice::from_ref(&index_obj), origin::priority::metadata(order), &stop) {
@@ -891,32 +782,6 @@ impl Publisher {
             logged(&structure);
             return Ok((structure.landed, held));
         }
-        if !filter.is_empty() {
-            let tree_doc = self.store.tree(&tree).map_err(|e| io_failure(storage::io_error(e)))?;
-            let selections = selections_for_pull_filter(held.header(), components, filter);
-            let needed = tensorfs::store::checkpoint::wanted_filtered(
-                held.header(),
-                Some(&tree_doc.files),
-                &selections,
-            )
-            .map_err(|e| ("model_download_failed", e.to_string()))?;
-            let absent: u64 = needed.iter().filter(|o| !self.store.holds(o)).map(|o| o.length).sum();
-            if let Some(room) = room {
-                room(absent).map_err(|why| ("machine_disk_full", why.trim_start_matches("machine_disk_full: ").to_owned()))?;
-            }
-            let order = origin::priority::with_absent(order, absent);
-            let progress = Arc::new(Counted::default());
-            let obj_count = needed.len();
-            let landed = origin::watched(&progress, bytes, || {
-                self.machine.all(vec![(remote.clone(), needed, order)], progress.clone(), &|| {}, &stop)
-            })
-            .map_err(failed)?;
-            let (fetched, reused, seconds) = (landed.origin + landed.volume, landed.local, started.elapsed().as_secs_f64());
-            let detail = format!("header={} tree={} objects={obj_count} fetched={fetched} reused={reused} seconds={seconds:.1} origin={} filtered",
-                header.id(), tree.id(), source.origin);
-            storage::transport(&self.store, "pull", &subject, &detail);
-            return Ok((Landed { origin: structure.landed.origin + landed.origin, volume: structure.landed.volume + landed.volume, local: landed.local }, held));
-        }
         // Room for all it lacks first, the machine's own way: one object's at a time freed only a bake or a LoRA, never an
         // idle executor's models, and parallel admissions took it before the next (derived-disk 43857521603).
         let absent: u64 = storage::chunks(&held, components.unwrap_or(&[])).iter().filter(|o| !self.store.holds(o)).map(|o| o.length).sum();
@@ -934,29 +799,6 @@ impl Publisher {
         logged(&pulled);
         let landed = pulled.landed;
         Ok((Landed { origin: structure.landed.origin + landed.origin, volume: structure.landed.volume + landed.volume, local: landed.local }, held))
-    }
-
-    /// Whether all a filtered pull of `named` would bring is already local.
-    fn pulled_whole_filtered(&self, named: &Named, components: Option<&[String]>, filter: PullFilter<'_>) -> bool {
-        if filter.is_empty() {
-            return self.pulled_whole(named, components);
-        }
-        let Ok(header) = named.header() else { return false };
-        let Some(tree) = named.tree.as_ref() else { return false };
-        if !self.store.holds(header) || !self.store.holds(tree) {
-            return false;
-        }
-        let Ok(tree_doc) = self.store.tree(tree) else { return false };
-        let Ok(ck) = self.store.at_checkpoint(tree) else { return false };
-        let selections = selections_for_pull_filter(ck.header(), components, filter);
-        let Ok(needed) = tensorfs::store::checkpoint::wanted_filtered(
-            ck.header(),
-            Some(&tree_doc.files),
-            &selections,
-        ) else {
-            return false;
-        };
-        needed.iter().all(|o| self.store.holds(o))
     }
 
     /// Whether all a pull of `named` would bring is here: its header and tree, and the chunks of `components` (all when
@@ -2178,7 +2020,8 @@ impl Publisher {
                 return Ok((ModelGrant {
                     package: installation.package.clone(), slot: path, model: choice.model.clone(),
                     release: String::new(), lane: local.lane,
-                    components: self.components(&header)?, manifest: header, adapted: None,
+                    components: self.components(&header)?, manifest: header,
+                    tree: Some(local.tree.id()), adapted: None,
                 }, None, vec![], None));
             }
             let mut named = choose(choice, &path)?;
@@ -2216,6 +2059,7 @@ impl Publisher {
                 release: named.release.clone(),
                 lane: named.lane.clone(),
                 manifest: named.header()?.id(),
+                tree: named.tree.as_ref().map(ObjectRef::id),
                 components: vec![],
                 adapted: None,
             };
@@ -4939,76 +4783,5 @@ mod tests {
             "",
         );
         assert!(tampered.is_err(), "mismatched declared release_digest must be rejected");
-    }
-
-    #[test]
-    fn pull_filter_client_side_prunes_excluded_chunks_and_unrequested_repo_files() {
-        use tensorfs::format::{Body, ClassRef, Component, Dtype, Header, Location, Tensor};
-
-        let c_core = ObjectRef::of(&[1u8; 128]);
-        let c_adaln = ObjectRef::of(&[2u8; 128]);
-        let f_index = ObjectRef::of(b"index");
-        let f_table = ObjectRef::of(b"table");
-        let f_readme = ObjectRef::of(b"readme-unused");
-
-        let header = Header::new(
-            vec![c_core.clone(), c_adaln.clone()],
-            None,
-            vec![Component {
-                name: "transformer".into(),
-                class: ClassRef::new("diffusers", "0", "MiniMaxH3"),
-                tensors: vec![
-                    Tensor {
-                        key: "transformer_blocks.0.attn.to_q.weight".into(),
-                        dtype: Dtype::U8,
-                        shape: vec![128],
-                        body: Body::Data(Location { chunk: 0, offset: 0, length: 128 }),
-                    },
-                    Tensor {
-                        key: "transformer_blocks.0.adaln_proj.linear.weight".into(),
-                        dtype: Dtype::U8,
-                        shape: vec![128],
-                        body: Body::Data(Location { chunk: 1, offset: 0, length: 128 }),
-                    },
-                ],
-                ..Default::default()
-            }],
-            BTreeMap::new(),
-        )
-        .unwrap();
-
-        let mut tree_files = BTreeMap::new();
-        tree_files.insert("tables/index.json".into(), f_index.clone());
-        tree_files.insert("tables/adaln_fl2va.safetensors".into(), f_table.clone());
-        tree_files.insert("README.md".into(), f_readme.clone());
-
-        let exclude = vec!["transformer_blocks.*.adaln_proj.*".to_owned()];
-        let repo = vec![
-            "tables/index.json".to_owned(),
-            "tables/adaln_fl2va.safetensors".to_owned(),
-        ];
-        let filter = PullFilter {
-            include_tensors: &[],
-            exclude_tensors: &exclude,
-            repo_files: &repo,
-        };
-        let comp = vec!["transformer".to_owned()];
-        let selections = selections_for_pull_filter(&header, Some(&comp), filter);
-        let needed = tensorfs::store::checkpoint::wanted_filtered(
-            &header,
-            Some(&tree_files),
-            &selections,
-        )
-        .unwrap();
-
-        let granted_rest = vec![
-            c_core.clone(),
-            c_adaln.clone(),
-            f_index.clone(),
-            f_table.clone(),
-            f_readme.clone(),
-        ];
-        let filtered = filter_granted_objects(granted_rest, &needed);
-        assert_eq!(filtered, vec![c_core, f_index, f_table]);
     }
 }

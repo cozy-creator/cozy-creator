@@ -5696,26 +5696,8 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
         let Some(fetcher) = &self.model_need_fetcher else {
             return Answer::unavailable(seq);
         };
-        let res = if !need.include_tensors.is_empty()
-            || !need.exclude_tensors.is_empty()
-            || !need.repo_files.is_empty()
-        {
-            let mut selections = Vec::new();
-            let include = (!need.include_tensors.is_empty()).then(|| need.include_tensors.clone());
-            for comp in &need.components {
-                selections.push(tensorfs::Selection::ComponentFilter {
-                    component: comp.clone(),
-                    include: include.clone(),
-                    exclude: need.exclude_tensors.clone(),
-                    include_assets: true,
-                });
-            }
-            if !need.repo_files.is_empty() {
-                selections.push(tensorfs::Selection::RepoFiles {
-                    paths: need.repo_files.clone(),
-                });
-            }
-            fetcher.ensure_selection(&need.manifest, &selections)
+        let res = if !need.objects.is_empty() {
+            fetcher.ensure_objects(&need.manifest, &need.objects)
         } else if need.components.is_empty() {
             fetcher.ensure_component(&need.manifest, None, &need.object)
         } else {

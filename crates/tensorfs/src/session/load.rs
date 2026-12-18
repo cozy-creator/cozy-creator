@@ -451,7 +451,13 @@ mod tests {
                 .filter(|e| e.file_name().to_str() != Some("gc.lock"))
                 .count()
         };
-        assert!(f.client.store.is_held(&ObjectRef::of(&f.tokenizer).sha256));
+        assert!(
+            f.client
+                .store
+                .holders_except(None, false)
+                .unwrap()
+                .contains_key(&ObjectRef::of(&f.tokenizer).sha256)
+        );
         assert!(live_holds() >= 1, "Ready must hold a live store Hold");
         drop(ready);
         assert_eq!(live_holds(), 0, "dropping Ready must release its store Hold");
@@ -667,7 +673,13 @@ mod tests {
             panic!("expected Ready for valid blob")
         };
         assert!(f.client.store.holds(&x));
-        assert!(f.client.store.is_held(&x.sha256));
+        assert!(
+            f.client
+                .store
+                .holders_except(None, false)
+                .unwrap()
+                .contains_key(&x.sha256)
+        );
 
         // Caller B presents a bad header citing (X.sha256, L + 1) in offline mode.
         let (mut bad_header, _, _) = crate::store::file::tests::fixture();

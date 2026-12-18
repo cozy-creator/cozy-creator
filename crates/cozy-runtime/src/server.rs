@@ -10656,14 +10656,15 @@ fn open_binding_checkpoint(
                 store_path.display()
             ))
         })?;
-        let digest = binding
-            .snapshot
-            .strip_prefix("sha256:")
+        let raw_id = binding
+            .tree
+            .as_deref()
+            .filter(|t| !t.is_empty())
             .unwrap_or(&binding.snapshot);
+        let digest = raw_id.strip_prefix("sha256:").unwrap_or(raw_id);
         if !tensorfs::format::is_digest(digest) {
             return Err(Error::Weights(format!(
-                "{slot_ctx}: invalid snapshot sha256 digest {:?}",
-                binding.snapshot
+                "{slot_ctx}: invalid snapshot sha256 digest {raw_id:?}"
             )));
         }
         return store.checkpoint_by_digest(digest).map_err(|e| match e {
@@ -15996,6 +15997,14 @@ mod tests {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
+            fn ensure_objects(
+                &self,
+                _checkpoint_id: &str,
+                _objects: &[String],
+            ) -> tensorfs::store::Result<()> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -16087,6 +16096,20 @@ mod tests {
                 if let Some(bytes) = self.blobs.get(object) {
                     let store = Store::open(self.store_path.as_path())?;
                     let _ = store.put_bytes(bytes)?;
+                }
+                Ok(())
+            }
+            fn ensure_objects(
+                &self,
+                _checkpoint_id: &str,
+                objects: &[String],
+            ) -> tensorfs::store::Result<()> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let store = Store::open(self.store_path.as_path())?;
+                for object in objects {
+                    if let Some(bytes) = self.blobs.get(object) {
+                        let _ = store.put_bytes(bytes)?;
+                    }
                 }
                 Ok(())
             }
@@ -16651,6 +16674,7 @@ mod tests {
                 components: vec![],
                 store: String::new(),
                 snapshot: String::new(),
+                tree: None,
                 release: String::new(),
                 package: "acme/custom".into(),
                 model: String::new(),

@@ -73,26 +73,46 @@ pub fn check_physical_fit_against(
     Ok(())
 }
 
+/// Minimum VRAM headroom gain above the headroom recorded at a stepped-down `AdaptiveOp` level
+/// that triggers automatic step-up recovery (`tfs-313` / TV-7).
+const ADAPTIVE_HEADROOM_RECOVERY_BYTES: usize = 128 << 20;
+
 /// Per-device proven [`AdaptiveOp::Level`] cache keyed by `(site_key, TypeId)` and invalidated
-/// automatically whenever [`Device::room_epoch`] advances.
+/// automatically whenever [`Device::room_epoch`] advances OR available VRAM headroom grows by at
+/// least [`ADAPTIVE_HEADROOM_RECOVERY_BYTES`] (`tfs-313` / TV-7).
 #[derive(Default)]
 pub(crate) struct AdaptiveCache {
-    entries: HashMap<(String, TypeId), (u64, Box<dyn Any + Send + Sync>)>,
+    entries: HashMap<(String, TypeId), (u64, usize, Box<dyn Any + Send + Sync>)>,
 }
 
 impl AdaptiveCache {
-    fn get<L: Copy + Send + Sync + 'static>(&self, key: &str, epoch: u64) -> Option<L> {
-        let (stored_epoch, boxed) = self.entries.get(&(key.to_owned(), TypeId::of::<L>()))?;
+    fn get<L: Copy + Send + Sync + 'static>(
+        &self,
+        key: &str,
+        epoch: u64,
+        headroom_bytes: usize,
+    ) -> Option<L> {
+        let (stored_epoch, stored_headroom, boxed) =
+            self.entries.get(&(key.to_owned(), TypeId::of::<L>()))?;
         if *stored_epoch != epoch {
+            return None;
+        }
+        if headroom_bytes >= stored_headroom.saturating_add(ADAPTIVE_HEADROOM_RECOVERY_BYTES) {
             return None;
         }
         boxed.downcast_ref::<L>().copied()
     }
 
-    fn set<L: Copy + Send + Sync + 'static>(&mut self, key: &str, epoch: u64, level: L) {
+    fn set<L: Copy + Send + Sync + 'static>(
+        &mut self,
+        key: &str,
+        epoch: u64,
+        headroom_bytes: usize,
+        level: L,
+    ) {
         self.entries.insert(
             (key.to_owned(), TypeId::of::<L>()),
-            (epoch, Box::new(level)),
+            (epoch, headroom_bytes, Box::new(level)),
         );
     }
 }
@@ -453,8 +473,16 @@ impl StableScratch {
     /// Unmap and release all physical VRAM chunks while preserving the exact VA reservation and
     /// [`Self::high_water_mapped_bytes`]. Returns the physical bytes freed.
     ///
-    /// Callers must synchronize all GPU streams that may touch this slab before calling.
+    /// Acquires `varena`'s capture gate, refuses while CUDA graph capture is active, and fences
+    /// in-flight GPU work before unmapping (`tfs-313` / TV-6).
     pub fn unmap_physical(&mut self) -> Result<usize> {
+        self.unmap_physical_on_stream(None)
+    }
+
+    /// Unmap and release all physical VRAM chunks after fencing `stream` (or synchronizing the
+    /// device context when `stream` is `None`), guarded by `varena`'s gate and capture rule
+    /// (`tfs-313` / TV-6).
+    pub fn unmap_physical_on_stream(&mut self, stream: Option<u64>) -> Result<usize> {
         if self.mapped_bytes == 0 && self.chunks.is_empty() {
             return Ok(0);
         }
@@ -462,8 +490,14 @@ impl StableScratch {
         if self.pid != std::process::id() {
             return Err(Error::Invalid("StableScratch used after fork"));
         }
+        let _gate = super::gate(self.device.ordinal())?;
+        _gate.not_capturing()?;
         let driver = self.device.driver();
         let _ctx = driver.enter()?;
+        match stream {
+            Some(stream) => driver.stream_synchronize(stream)?,
+            None => driver.synchronize()?,
+        }
         let freed = self.mapped_bytes;
         let unmap_res = if freed > 0 {
             driver.unmap(self.base, freed)
@@ -537,8 +571,25 @@ impl Drop for StableScratch {
         if self.pid != std::process::id() {
             return;
         }
-        let _ = self.unmap_physical();
+        // Destructors must never run `cuMemUnmap` / `cuMemAddressFree` during CUDA graph capture
+        // (matching `Region::drop`; TV-6).
+        let Ok(gate) = super::gate(self.device.ordinal()) else {
+            return;
+        };
+        if gate.not_capturing().is_err() {
+            return;
+        }
+        drop(gate);
+        if self.unmap_physical_on_stream(None).is_err() {
+            return;
+        }
         if self.base != 0 {
+            let Ok(_gate) = super::gate(self.device.ordinal()) else {
+                return;
+            };
+            if _gate.not_capturing().is_err() {
+                return;
+            }
             let driver = self.device.driver();
             if let Ok(_ctx) = driver.enter() {
                 let _ = driver.free_address(self.base, self.reserved_bytes);
@@ -769,9 +820,10 @@ fn run_adaptive_on_device<Op: AdaptiveOp>(
     op: &mut Op,
 ) -> Result<Op::Output> {
     let key = op.site_key();
+    let initial_headroom = device.adaptive_headroom_bytes();
     let initial_epoch = device.room_epoch();
     let mut level = device
-        .cached_adaptive_level::<Op::Level>(&key, initial_epoch)
+        .cached_adaptive_level::<Op::Level>(&key, initial_epoch, initial_headroom)
         .unwrap_or_else(|| op.max_level());
 
     loop {
@@ -785,7 +837,8 @@ fn run_adaptive_on_device<Op: AdaptiveOp>(
         match outcome {
             Ok(out) => {
                 let proven_epoch = device.room_epoch();
-                device.record_adaptive_level(&key, proven_epoch, level);
+                let proven_headroom = device.headroom();
+                device.record_adaptive_level(&key, proven_epoch, proven_headroom, level);
                 return Ok(out);
             }
             Err(Error::OutOfMemory { .. } | Error::Exhausted { .. }) if can_step_down => {
@@ -796,7 +849,8 @@ fn run_adaptive_on_device<Op: AdaptiveOp>(
                     ));
                 }
                 let refusal_epoch = device.room_epoch();
-                device.record_adaptive_level(&key, refusal_epoch, next);
+                let refusal_headroom = device.headroom();
+                device.record_adaptive_level(&key, refusal_epoch, refusal_headroom, next);
                 level = next;
             }
             Err(err) => return Err(err),
@@ -890,23 +944,25 @@ impl Device {
         &self,
         key: &str,
         epoch: u64,
+        headroom_bytes: usize,
     ) -> Option<L> {
         self.adaptive_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(key, epoch)
+            .get(key, epoch, headroom_bytes)
     }
 
     pub(crate) fn record_adaptive_level<L: Copy + Send + Sync + 'static>(
         &self,
         key: &str,
         epoch: u64,
+        headroom_bytes: usize,
         level: L,
     ) {
         self.adaptive_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .set(key, epoch, level);
+            .set(key, epoch, headroom_bytes, level);
     }
 }
 

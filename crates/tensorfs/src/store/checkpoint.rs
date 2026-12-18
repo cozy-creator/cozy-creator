@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 use platform::durable;
 
 use super::retention::{self, Hold};
-use super::{fail, invalid, BorrowedObjects, Error, Result, Store};
+use super::{fail, invalid, Error, Result, Store};
 use crate::format::{
     self, decode, is_header, tensor_key_matches_pattern, Body, Component, Header, Location,
     ObjectRef, PartBytes, Pipeline, TableEntry, TableIndex, Tensor, Tree, Value as FormatValue,
@@ -91,25 +91,17 @@ pub trait ObjectFetcher: Send + Sync {
         Ok(())
     }
 
-    /// Ensure the objects covered by `selections` (filtered component tensors, assets, and/or
-    /// repository side-files) of `checkpoint_id` are downloaded locally into the store.
-    fn ensure_selection(
+    /// Ensure the exact object digests (`sha256` hex) belonging to `checkpoint_id`
+    /// (chunks, companion assets, and/or commit repository side-files) are downloaded locally
+    /// into the store (single-flight, GC-pinned, progress-reported).
+    ///
+    /// Required on every implementor so selective/side-file fetches never silently no-op
+    /// (`tfs-313` / TV-3).
+    fn ensure_objects(
         &self,
-        _checkpoint_id: &str,
-        _selections: &[Selection],
-    ) -> Result<()> {
-        Ok(())
-    }
-
-    /// Ensure the named repository side-files (`paths`) of `checkpoint_id` are downloaded
-    /// locally into the store.
-    fn ensure_repo_files(
-        &self,
-        _checkpoint_id: &str,
-        _paths: &[String],
-    ) -> Result<()> {
-        Ok(())
-    }
+        checkpoint_id: &str,
+        objects: &[String],
+    ) -> Result<()>;
 }
 
 /// Controls how [`Checkpoint`] reacts when a local object read encounters [`Error::Absent`].
@@ -169,56 +161,22 @@ enum Objects {
     /// A header that lives only in memory ([`Store::view`]): its own small objects, by digest,
     /// here; everything else from the store.
     Memory { store: Store, own: Arc<BTreeMap<String, Arc<[u8]>>> },
-    /// Private metadata/own bytes live in `store`; authorized public bytes are borrowed read-only.
-    Borrowed { store: Store, source: BorrowedObjects },
 }
 
 impl Store {
-    /// Best-effort lookup of commit-level repository side-files (`Tree::repo_files`) for a
-    /// header already recorded under any local or cached Hub ref in this store.
-    fn repo_files_for_header(&self, header: &ObjectRef) -> BTreeMap<String, ObjectRef> {
-        let Ok(models) = self.refs_best_effort() else {
-            return BTreeMap::new();
-        };
-        let mut fallback: Option<BTreeMap<String, ObjectRef>> = None;
-        for model in models {
-            let releases = format::newest_first(model.releases.iter(), |r| r.version.as_str());
-            let candidates = releases
-                .into_iter()
-                .flat_map(|r| r.lanes.values())
-                .chain(model.checkpoints.iter().rev());
-            for tree_ref in candidates {
-                let Ok(parsed) = self.tree(tree_ref) else {
-                    continue;
-                };
-                if parsed.header().is_ok_and(|(_, h)| h == header) {
-                    let files: BTreeMap<String, ObjectRef> = parsed
-                        .repo_files()
-                        .map(|(p, r)| (p.to_owned(), r.clone()))
-                        .collect();
-                    if files.contains_key(TABLE_INDEX_PATH) {
-                        return files;
-                    }
-                    if !files.is_empty() && fallback.is_none() {
-                        fallback = Some(files);
-                    }
-                }
-            }
-        }
-        fallback.unwrap_or_default()
-    }
-
     /// The cozytensors whose header is `header`.
+    ///
+    /// Header-only opens never guess commit-level repository side-files across refs (`tfs-313` /
+    /// TV-2): callers that need side-file tables (`tables/index.json`) must open by commit tree
+    /// via [`Store::at_checkpoint`] (or pass a tree digest to [`Store::checkpoint_by_digest`]).
     pub fn checkpoint(&self, header: &ObjectRef) -> Result<Checkpoint> {
         let fence = retention::acquire(self)?;
         let parsed = Header::from_cbor(&self.read(header)?)?;
-        let repo_files = self.repo_files_for_header(header);
-        let ck = Checkpoint::opened_with_repo_files(
+        let ck = Checkpoint::opened(
             Objects::Store(self.clone()),
             header.clone(),
             parsed,
             None,
-            repo_files,
         )?;
         drop(fence);
         self.used(&header.sha256, ck.closure())?;
@@ -253,13 +211,11 @@ impl Store {
         }
         let header = ObjectRef { sha256: sha256.to_owned(), length: bytes.len() as u64 };
         let parsed = Header::from_cbor(&bytes)?;
-        let repo_files = self.repo_files_for_header(&header);
-        let ck = Checkpoint::opened_with_repo_files(
+        let ck = Checkpoint::opened(
             Objects::Store(self.clone()),
             header.clone(),
             parsed,
             None,
-            repo_files,
         )?;
         drop(fence);
         self.used(&header.sha256, ck.closure())?;
@@ -276,21 +232,6 @@ impl Store {
         let objects = Objects::Memory { store: self.clone(), own: Arc::new(own) };
         let _fence = retention::acquire(self)?;
         Checkpoint::opened(objects, ObjectRef::of(header), parsed, None)
-    }
-
-    /// A derived view owned by this store, with only explicitly borrowed public source bytes.
-    /// Header, own objects and retention metadata are written here, never in the source store.
-    pub fn view_from(&self, header: &[u8], own: &[Vec<u8>], borrowed: BorrowedObjects) -> Result<Checkpoint> {
-        let parsed = Header::from_cbor(header)?;
-        let _fence = retention::acquire(self)?;
-        for bytes in own { self.put(bytes.as_slice(), None)?; }
-        for object in parsed.objects() {
-            if !self.holds(object) && !borrowed.holds(object) {
-                return Err(Error::Absent(object.sha256.clone()));
-            }
-        }
-        let id = self.put(header, None)?;
-        Checkpoint::opened(Objects::Borrowed { store: self.clone(), source: borrowed }, id, parsed, None)
     }
 
     /// The tree document `tree`.
@@ -339,8 +280,7 @@ impl Checkpoint {
         repo_files: BTreeMap<String, ObjectRef>,
     ) -> Result<Self> {
         let hold = match &objects {
-            Objects::Store(store) | Objects::Folder { cache: Some(store), .. } | Objects::Memory { store, .. }
-                | Objects::Borrowed { store, .. } => {
+            Objects::Store(store) | Objects::Folder { cache: Some(store), .. } | Objects::Memory { store, .. } => {
                 let mut held: Vec<String> = std::iter::once(&id)
                     .chain(header.objects())
                     .chain(repo_files.values())
@@ -367,66 +307,61 @@ impl Checkpoint {
         })
     }
 
-    /// Attach or override the commit repository side-file map on this handle.
-    pub fn with_repo_files(mut self, repo_files: BTreeMap<String, ObjectRef>) -> Self {
-        if let Some(hold) = &self._hold {
-            let _ = hold.extend(repo_files.values().map(|o| o.sha256.clone()));
-        }
-        self.repo_files = Arc::new(repo_files);
-        self
-    }
-
     /// Repository side-files attached to this checkpoint's commit [`Tree`] (empty for standalone
     /// `.cozytensors` headers with no commit tree).
     pub fn repo_files(&self) -> &BTreeMap<String, ObjectRef> {
         &self.repo_files
     }
 
-    /// Read a repository side-file (`path`, e.g. `"tables/index.json"`) from the CAS store,
-    /// triggering [`ObjectFetcher::ensure_repo_files`] once on miss in `ReadThrough` mode.
-    pub fn read_repo_file(&self, path: &str) -> Result<Vec<u8>> {
-        let Some(object) = self.repo_files.get(path) else {
-            return Err(Error::Absent(format!("repo file {path:?}")));
-        };
+    fn read_repo_file_local(&self, path: &str, object: &ObjectRef) -> Result<Vec<u8>> {
         if let Objects::Memory { own, .. } = &self.objects {
             if let Some(bytes) = own.get(&object.sha256) {
                 return Ok(bytes.to_vec());
             }
         }
-        let open_local = || -> Result<File> {
-            match self.open_object_local(object) {
-                Ok(file) => Ok(file),
-                Err(Error::Absent(sha)) => {
-                    if let Objects::Folder { dir, .. } = &self.objects {
-                        let direct = dir.join(path);
-                        if let Ok(file) = File::open(&direct) {
-                            let len = file.metadata().map_err(fail("stat", &direct))?.len();
-                            if len == object.length {
-                                return Ok(file);
-                            }
-                        }
-                    }
-                    Err(Error::Absent(sha))
-                }
-                Err(other) => Err(other),
-            }
-        };
-        let mut file = match open_local() {
+        let mut file = match self.open_object_local(object) {
             Ok(file) => file,
             Err(Error::Absent(sha)) => {
-                let Some(fetcher) = &self.fetcher else {
-                    return Err(Error::Absent(sha));
-                };
-                fetcher
-                    .0
-                    .ensure_repo_files(&self.id.sha256, &[path.to_owned()])?;
-                open_local()?
+                if let Objects::Folder { dir, .. } = &self.objects {
+                    let direct = dir.join(path);
+                    if let Ok(file) = File::open(&direct) {
+                        let len = file.metadata().map_err(fail("stat", &direct))?.len();
+                        if len == object.length {
+                            let mut bytes = Vec::with_capacity(object.length as usize);
+                            let mut file = file;
+                            file.read_to_end(&mut bytes).map_err(fail("read", path))?;
+                            return Ok(bytes);
+                        }
+                    }
+                }
+                return Err(Error::Absent(sha));
             }
             Err(other) => return Err(other),
         };
         let mut bytes = Vec::with_capacity(object.length as usize);
         file.read_to_end(&mut bytes).map_err(fail("read", path))?;
         Ok(bytes)
+    }
+
+    /// Read a repository side-file (`path`, e.g. `"tables/index.json"`) from the CAS store,
+    /// triggering [`ObjectFetcher::ensure_objects`] once on miss in `ReadThrough` mode.
+    pub fn read_repo_file(&self, path: &str) -> Result<Vec<u8>> {
+        let Some(object) = self.repo_files.get(path) else {
+            return Err(Error::Absent(format!("repo file {path:?}")));
+        };
+        match self.read_repo_file_local(path, object) {
+            Ok(bytes) => Ok(bytes),
+            Err(Error::Absent(sha)) => {
+                let Some(fetcher) = &self.fetcher else {
+                    return Err(Error::Absent(sha));
+                };
+                fetcher
+                    .0
+                    .ensure_objects(&self.id.sha256, std::slice::from_ref(&object.sha256))?;
+                self.read_repo_file_local(path, object)
+            }
+            Err(other) => Err(other),
+        }
     }
 
     /// Parse this checkpoint's side-file table index (`tables/index.json`, `cozy.tables/1`), or
@@ -453,29 +388,37 @@ impl Checkpoint {
         let Some(entry) = index.find(table_id).cloned() else {
             return Err(Error::Absent(format!("table {table_id:?}")));
         };
-        let mut missing_paths = Vec::new();
-        if let Some(obj) = self.repo_files.get(&entry.file) {
-            if !self.holds(obj)? {
-                missing_paths.push(entry.file.clone());
+        let Some(table_obj) = self.repo_files.get(&entry.file) else {
+            return Err(Error::Absent(format!("repo file {:?}", entry.file)));
+        };
+        let meta_obj = match &entry.meta {
+            Some(meta_path) => {
+                let Some(obj) = self.repo_files.get(meta_path) else {
+                    return Err(Error::Absent(format!("repo file {meta_path:?}")));
+                };
+                Some((meta_path.as_str(), obj))
+            }
+            None => None,
+        };
+        let mut missing_digests = Vec::new();
+        if !self.holds(table_obj)? {
+            missing_digests.push(table_obj.sha256.clone());
+        }
+        if let Some((_, obj)) = meta_obj {
+            if !self.holds(obj)? && !missing_digests.contains(&obj.sha256) {
+                missing_digests.push(obj.sha256.clone());
             }
         }
-        if let Some(ref meta_path) = entry.meta {
-            if let Some(obj) = self.repo_files.get(meta_path) {
-                if !self.holds(obj)? {
-                    missing_paths.push(meta_path.clone());
-                }
-            }
-        }
-        if !missing_paths.is_empty() {
+        if !missing_digests.is_empty() {
             if let Some(fetcher) = &self.fetcher {
                 fetcher
                     .0
-                    .ensure_repo_files(&self.id.sha256, &missing_paths)?;
+                    .ensure_objects(&self.id.sha256, &missing_digests)?;
             }
         }
-        let table_bytes = self.read_repo_file(&entry.file)?;
-        let meta_bytes = match &entry.meta {
-            Some(meta_path) => Some(self.read_repo_file(meta_path)?),
+        let table_bytes = self.read_repo_file_local(&entry.file, table_obj)?;
+        let meta_bytes = match meta_obj {
+            Some((meta_path, obj)) => Some(self.read_repo_file_local(meta_path, obj)?),
             None => None,
         };
         Ok((entry, table_bytes, meta_bytes))
@@ -485,25 +428,25 @@ impl Checkpoint {
     /// repository side-files) is held locally.
     ///
     /// Returns `Ok(())` immediately if every required object is already resident; otherwise
-    /// invokes [`ObjectFetcher::ensure_selection`] once in `ReadThrough` mode and verifies every
-    /// required object is now local.
+    /// computes the exact missing object set once and invokes [`ObjectFetcher::ensure_objects`]
+    /// once in `ReadThrough` mode, then verifies every required object is now local.
     pub fn ensure_selection(&self, selections: &[Selection]) -> Result<()> {
         let required = wanted_filtered(&self.header, Some(&self.repo_files), selections)?;
-        let mut first_absent: Option<&ObjectRef> = None;
+        let mut missing = Vec::new();
         for object in &required {
             if !self.holds(object)? {
-                first_absent = Some(object);
-                break;
+                missing.push(object);
             }
         }
-        let Some(missing) = first_absent else {
+        if missing.is_empty() {
             return Ok(());
-        };
+        }
         let Some(fetcher) = &self.fetcher else {
-            return Err(Error::Absent(missing.sha256.clone()));
+            return Err(Error::Absent(missing[0].sha256.clone()));
         };
-        fetcher.0.ensure_selection(&self.id.sha256, selections)?;
-        for object in &required {
+        let digests: Vec<String> = missing.iter().map(|o| o.sha256.clone()).collect();
+        fetcher.0.ensure_objects(&self.id.sha256, &digests)?;
+        for object in &missing {
             if !self.holds(object)? {
                 return Err(Error::Absent(object.sha256.clone()));
             }
@@ -682,7 +625,6 @@ impl Checkpoint {
                 Some(bytes) => return frozen(store, bytes),
                 None => Some(store),
             },
-            Objects::Borrowed { .. } => return self.object(object),
         };
         if let Some(store) = store {
             let path = store.path(object)?;
@@ -805,11 +747,6 @@ impl Checkpoint {
         let sha256 = &self.header.chunks[i].sha256;
         match &self.objects {
             Objects::Store(store) | Objects::Memory { store, .. } => store.object_path(sha256),
-            Objects::Borrowed { store, source } => {
-                let object = &self.header.chunks[i];
-                if store.holds(object) { store.object_path(sha256) }
-                else { source.path(object).unwrap_or_else(|| store.object_path(sha256)) }
-            },
             Objects::Folder { dir, cache } => {
                 let own = dir.join(CHUNKS_DIR).join(sha256);
                 match (own.exists(), cache) {
@@ -846,9 +783,6 @@ impl Checkpoint {
     fn open_object_local(&self, object: &ObjectRef) -> Result<File> {
         match &self.objects {
             Objects::Store(store) => store.file(object),
-            Objects::Borrowed { store, source } => {
-                if store.holds(object) { store.file(object) } else { source.file(object) }
-            }
             Objects::Memory { store, own } => match own.get(&object.sha256) {
                 Some(bytes) => frozen(store, bytes),
                 None => store.file(object),
@@ -894,7 +828,6 @@ impl Checkpoint {
     pub fn holds(&self, object: &ObjectRef) -> Result<bool> {
         match &self.objects {
             Objects::Store(store) => store.reuse(object),
-            Objects::Borrowed { store, source } => Ok(store.holds(object) || source.holds(object)),
             Objects::Memory { store, own } => Ok(own.contains_key(&object.sha256) || store.reuse(object)?),
             Objects::Folder { dir, cache } => Ok(folder_file(dir, object)?.is_some()
                 || cache.as_ref().map(|c| c.reuse(object)).transpose()?.unwrap_or(false)),
@@ -2118,6 +2051,9 @@ mod tests {
                 }
                 Ok(())
             }
+            fn ensure_objects(&self, _: &str, _: &[String]) -> Result<()> {
+                panic!("ensure_objects should not be called in RecordingFetcher test")
+            }
         }
 
         let fetcher = Arc::new(RecordingFetcher {
@@ -2208,6 +2144,14 @@ mod tests {
                     source: io::Error::other("simulated network outage"),
                 })
             }
+            fn ensure_objects(&self, checkpoint_id: &str, _: &[String]) -> Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(Error::Io {
+                    op: "fetch",
+                    path: PathBuf::from(checkpoint_id),
+                    source: io::Error::other("simulated network outage"),
+                })
+            }
         }
         let failing = Arc::new(FailingFetcher(AtomicUsize::new(0)));
         let ck_fail = store
@@ -2226,6 +2170,10 @@ mod tests {
         struct NoopFetcher(AtomicUsize);
         impl ObjectFetcher for NoopFetcher {
             fn ensure_component(&self, _: &str, _: Option<&str>, _: &str) -> Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn ensure_objects(&self, _: &str, _: &[String]) -> Result<()> {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
@@ -2326,9 +2274,12 @@ mod tests {
             })
             .unwrap();
 
-        // Opening by header digest automatically recovers `repo_files` from the recorded commit Tree!
+        // Opening by bare header digest attaches NO guessed commit repo_files (TV-2);
+        // opening by commit tree digest attaches that exact commit's repo_files.
         let ck_from_header = store.checkpoint_by_digest(&header_ref.sha256).unwrap();
-        assert_eq!(ck_from_header.repo_files().len(), 3);
+        assert!(ck_from_header.repo_files().is_empty());
+        let ck_from_tree = store.checkpoint_by_digest(&tree_ref.sha256).unwrap();
+        assert_eq!(ck_from_tree.repo_files().len(), 3);
 
         // `wanted_filtered` excluding adaln_proj + requesting table side-files skips 100% of c_adaln!
         let selections = vec![
@@ -2347,8 +2298,8 @@ mod tests {
             },
         ];
         let wanted = wanted_filtered(
-            ck_from_header.header(),
-            Some(ck_from_header.repo_files()),
+            ck_from_tree.header(),
+            Some(ck_from_tree.repo_files()),
             &selections,
         )
         .unwrap();
@@ -2360,60 +2311,49 @@ mod tests {
 
         struct SideFileFetcher {
             store: Store,
-            core_bytes: Vec<u8>,
-            idx_bytes: Vec<u8>,
-            table_bytes: Vec<u8>,
-            meta_bytes: Vec<u8>,
-            repo_calls: Mutex<Vec<Vec<String>>>,
-            selection_calls: Mutex<Vec<Vec<Selection>>>,
+            blobs: BTreeMap<String, Vec<u8>>,
+            object_calls: Mutex<Vec<Vec<String>>>,
         }
         impl ObjectFetcher for SideFileFetcher {
             fn ensure_component(&self, _: &str, _: Option<&str>, _: &str) -> Result<()> {
                 panic!("ensure_component should not be called during selective prefetch")
             }
-            fn ensure_repo_files(&self, _: &str, paths: &[String]) -> Result<()> {
-                self.repo_calls.lock().unwrap().push(paths.to_vec());
-                for p in paths {
-                    match p.as_str() {
-                        TABLE_INDEX_PATH => { self.store.put_bytes(&self.idx_bytes)?; }
-                        "tables/adaln_fl2va.safetensors" => { self.store.put_bytes(&self.table_bytes)?; }
-                        "tables/adaln_fl2va.json" => { self.store.put_bytes(&self.meta_bytes)?; }
-                        other => panic!("unexpected repo file: {other}"),
-                    }
+            fn ensure_objects(&self, _: &str, objects: &[String]) -> Result<()> {
+                self.object_calls.lock().unwrap().push(objects.to_vec());
+                for sha in objects {
+                    let bytes = self
+                        .blobs
+                        .get(sha)
+                        .unwrap_or_else(|| panic!("unexpected object digest: {sha}"));
+                    self.store.put_bytes(bytes)?;
                 }
-                Ok(())
-            }
-            fn ensure_selection(&self, _: &str, sels: &[Selection]) -> Result<()> {
-                self.selection_calls.lock().unwrap().push(sels.to_vec());
-                self.store.put_bytes(&self.core_bytes)?;
-                self.store.put_bytes(&self.idx_bytes)?;
-                self.store.put_bytes(&self.table_bytes)?;
-                self.store.put_bytes(&self.meta_bytes)?;
                 Ok(())
             }
         }
 
+        let mut blobs = BTreeMap::new();
+        blobs.insert(c_core.sha256.clone(), core_bytes.clone());
+        blobs.insert(o_idx.sha256.clone(), idx_bytes.clone());
+        blobs.insert(o_table.sha256.clone(), table_bytes.clone());
+        blobs.insert(o_meta.sha256.clone(), meta_bytes.clone());
         let fetcher = Arc::new(SideFileFetcher {
             store: store.clone(),
-            core_bytes: core_bytes.clone(),
-            idx_bytes: idx_bytes.clone(),
-            table_bytes: table_bytes.clone(),
-            meta_bytes: meta_bytes.clone(),
-            repo_calls: Mutex::new(Vec::new()),
-            selection_calls: Mutex::new(Vec::new()),
+            blobs,
+            object_calls: Mutex::new(Vec::new()),
         });
-        let ck = ck_from_header.with_fetcher(Arc::clone(&fetcher) as Arc<dyn ObjectFetcher>);
+        let ck = ck_from_tree.with_fetcher(Arc::clone(&fetcher) as Arc<dyn ObjectFetcher>);
 
-        // Read-through on `read_table_side_file` fetches tables/index.json + table + meta on miss!
+        // Read-through on `read_table_side_file` fetches tables/index.json, then table + meta in one batch!
         let (entry, got_table, got_meta) = ck.read_table_side_file("adaln/transformer/default").unwrap();
         assert_eq!(entry.component, "transformer");
         assert_eq!(got_table, table_bytes);
         assert_eq!(got_meta.as_deref(), Some(meta_bytes.as_slice()));
-        assert_eq!(fetcher.repo_calls.lock().unwrap().len(), 2);
+        assert_eq!(fetcher.object_calls.lock().unwrap().len(), 2);
 
         // `ensure_selection` fetches only core chunk (side-files already resident) and NEVER fetches adaln!
         ck.ensure_selection(&selections).unwrap();
-        assert_eq!(fetcher.selection_calls.lock().unwrap().len(), 1);
+        assert_eq!(fetcher.object_calls.lock().unwrap().len(), 3);
+        assert_eq!(fetcher.object_calls.lock().unwrap()[2], vec![c_core.sha256.clone()]);
         assert!(store.holds(&c_core));
         assert!(!store.holds(&c_adaln), "excluded adaln chunk must remain un-downloaded");
         assert_eq!(ck.read("transformer", "transformer_blocks.0.attn.to_q.weight").unwrap(), core_bytes);

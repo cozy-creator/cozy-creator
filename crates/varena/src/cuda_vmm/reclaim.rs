@@ -277,6 +277,7 @@ struct Sequence<'a> {
     evicted: usize,
     recovery: Recovery,
     ahead_stopped: bool,
+    failed_captures: BTreeSet<u64>,
 }
 
 pub(crate) struct EventLease {
@@ -344,6 +345,7 @@ impl<'a> Sequence<'a> {
             evicted: 0,
             recovery: Recovery::default(),
             ahead_stopped: false,
+            failed_captures: BTreeSet::new(),
         })
     }
 
@@ -464,7 +466,10 @@ impl<'a> Sequence<'a> {
         }
         if has_captures {
             for pin in first.capture_pins.drain(..) {
-                let _ = pin.run_evict_capture();
+                let id = pin.region_id();
+                if pin.run_evict_capture().is_err() {
+                    self.failed_captures.insert(id);
+                }
             }
         }
         // Release wait leases before re-polling so completed events can return to the idle pool.
@@ -474,13 +479,16 @@ impl<'a> Sequence<'a> {
         if self.released == released && wait && !second.capture_pins.is_empty() {
             let hold = crate::enter_producer(self.device)?;
             for pin in second.capture_pins.drain(..) {
-                let _ = pin.run_evict_capture();
+                let id = pin.region_id();
+                if pin.run_evict_capture().is_err() {
+                    self.failed_captures.insert(id);
+                }
             }
             drop(second);
             drop(hold);
             self.weight_pass(want, &classes, false)?;
         }
-        Ok(true)
+        Ok(self.released > released)
     }
 
     fn weight_pass(
@@ -521,7 +529,11 @@ impl<'a> Sequence<'a> {
         }
         let prefix = state.prefix(&order);
         let mut candidates: Vec<_> = state.entries.iter()
-            .filter(|(id, entry)| entry.idle() && !self.protect.regions.is_some_and(|ids| ids.contains(id)))
+            .filter(|(id, entry)| {
+                entry.idle()
+                    && !self.protect.regions.is_some_and(|ids| ids.contains(id))
+                    && !self.failed_captures.contains(id)
+            })
             .map(|(id, entry)| (state.rank(*id, entry, &order, prefix), *id, entry.bytes))
             .filter(|(rank, ..)| classes.contains(&rank.0))
             .collect();
@@ -932,7 +944,8 @@ pub(crate) fn reclaim_regions(device: i32, region_ids: &[u64], wait_retired: boo
     }
 
     let mut total_released = 0usize;
-    let evict_pass = |total_released: &mut usize, collect_captures: bool| -> Result<Pass> {
+    let mut failed_captures: BTreeSet<u64> = BTreeSet::new();
+    let evict_pass = |total_released: &mut usize, collect_captures: bool, skip_captures: &BTreeSet<u64>| -> Result<Pass> {
         let gate = crate::gate(device)?;
         gate.not_capturing()?;
         // Declared strictly BEFORE `state` so upgraded `Arc<Region>`s drop AFTER `state` unlocks.
@@ -948,6 +961,9 @@ pub(crate) fn reclaim_regions(device: i32, region_ids: &[u64], wait_retired: boo
                 continue;
             };
             if entry.idle() && entry.needs_evict_capture_ready() {
+                if skip_captures.contains(&id) {
+                    continue;
+                }
                 match gpu.completion(&state, id) {
                     Completion::Done => capture_ids.push(id),
                     Completion::Pending => capture_pending.push(id),
@@ -990,26 +1006,32 @@ pub(crate) fn reclaim_regions(device: i32, region_ids: &[u64], wait_retired: boo
         Ok(pass)
     };
 
-    let mut first = evict_pass(&mut total_released, wait_retired)?;
+    let mut first = evict_pass(&mut total_released, wait_retired, &failed_captures)?;
     if wait_retired && (!first.events.is_empty() || first.unjoined || !first.capture_pins.is_empty()) {
         let hold = crate::enter_producer(device)?;
         if !first.events.is_empty() || first.unjoined {
             wait_outside(gpu, first.events.as_slice(), first.unjoined)?;
         }
         for pin in first.capture_pins.drain(..) {
-            let _ = pin.run_evict_capture();
+            let id = pin.region_id();
+            if pin.run_evict_capture().is_err() {
+                failed_captures.insert(id);
+            }
         }
         drop(first);
         drop(hold);
-        let mut second = evict_pass(&mut total_released, wait_retired)?;
+        let mut second = evict_pass(&mut total_released, wait_retired, &failed_captures)?;
         if !second.capture_pins.is_empty() {
             let hold = crate::enter_producer(device)?;
             for pin in second.capture_pins.drain(..) {
-                let _ = pin.run_evict_capture();
+                let id = pin.region_id();
+                if pin.run_evict_capture().is_err() {
+                    failed_captures.insert(id);
+                }
             }
             drop(second);
             drop(hold);
-            let _ = evict_pass(&mut total_released, false)?;
+            let _ = evict_pass(&mut total_released, false, &failed_captures)?;
         }
     }
     Ok(total_released)

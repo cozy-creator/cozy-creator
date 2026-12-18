@@ -2826,10 +2826,10 @@ impl Runs {
         if run_stop.is_cancelled() {
             return Err(refused("cancelled", format!("{model}: cancelled")));
         }
-        // If the request asks for commit repository side-files alongside a component-scoped grant,
-        // verify the component grant covers every absent object; if not, request a commit-level
-        // grant while still downloading ONLY `absent` (zero Hub server changes required).
-        if !need.repo_files.is_empty() && !components.is_empty() {
+        // If a component-scoped grant omits any requested object (e.g. a commit repository
+        // side-file or exact object outside `components`), upgrade to a commit-level grant while
+        // still downloading ONLY `absent` (zero Hub server changes required).
+        if !need.objects.is_empty() && !components.is_empty() {
             if let Ok(Some(listing)) = machine.listing(&remote, &run_stop) {
                 let listed: std::collections::HashSet<&str> = listing
                     .objects
@@ -3000,78 +3000,39 @@ impl Runs {
     }
 }
 
-/// Resolve the exact set of objects to fetch for a `Request::ModelNeed`, honoring optional
-/// `include_tensors`, `exclude_tensors`, and `repo_files` via `wanted_filtered` while preserving
-/// exact legacy behavior when all selective fields are empty.
+/// Resolve the exact set of objects to fetch for a `Request::ModelNeed`, validating explicit
+/// `need.objects` digests against the checkpoint's authoritative closure (header objects +
+/// commit `repo_files`) so selective/side-file fetches never round-trip lossy `Selection` specs
+/// (`tfs-313` / TV-3), while preserving exact legacy behavior when `need.objects` is empty.
 fn need_wanted_objects_filtered(
     checkpoint: &tensorfs::store::Checkpoint,
     tree_files: Option<&std::collections::BTreeMap<String, ObjectRef>>,
     need: &crate::device_executor::ModelNeed,
 ) -> Result<Vec<ObjectRef>, Refused> {
-    if need.include_tensors.is_empty()
-        && need.exclude_tensors.is_empty()
-        && need.repo_files.is_empty()
-    {
+    if need.objects.is_empty() {
         return Ok(need_wanted_objects(checkpoint, &need.components, &need.object));
     }
     let header = checkpoint.header();
-    let mut selections = Vec::new();
-    if !need.components.is_empty() {
-        let include = (!need.include_tensors.is_empty()).then(|| need.include_tensors.clone());
-        let mut declared = BTreeSet::new();
-        for comp in &need.components {
-            if header.component(comp).is_some() && declared.insert(comp.as_str()) {
-                selections.push(tensorfs::Selection::ComponentFilter {
-                    component: comp.clone(),
-                    include: include.clone(),
-                    exclude: need.exclude_tensors.clone(),
-                    include_assets: true,
-                });
-            }
-        }
-        for companion in tensorfs::store::wanted_components(header, &need.components) {
-            if !declared.contains(companion.as_str()) {
-                selections.push(tensorfs::Selection::Assets {
-                    component: companion,
-                    names: None,
-                });
-            }
-        }
-    } else if !need.include_tensors.is_empty() || !need.exclude_tensors.is_empty() {
-        let include = (!need.include_tensors.is_empty()).then(|| need.include_tensors.clone());
-        for comp in header.components() {
-            selections.push(tensorfs::Selection::ComponentFilter {
-                component: comp.name.clone(),
-                include: include.clone(),
-                exclude: need.exclude_tensors.clone(),
-                include_assets: true,
-            });
-        }
-    }
-    if !need.repo_files.is_empty() {
-        selections.push(tensorfs::Selection::RepoFiles {
-            paths: need.repo_files.clone(),
-        });
-    }
     let repo_map = tree_files.unwrap_or_else(|| checkpoint.repo_files());
-    let mut wanted = tensorfs::store::checkpoint::wanted_filtered(
-        header,
-        Some(repo_map),
-        &selections,
-    )
-    .map_err(|e| refused("model_fetch_failed", e.to_string()))?;
-    let want_sha = need
-        .object
-        .trim()
-        .strip_prefix("sha256:")
-        .unwrap_or(need.object.trim());
-    if !want_sha.is_empty() && !wanted.iter().any(|o| o.sha256 == want_sha) {
-        if let Some(found) = header
-            .objects()
-            .chain(repo_map.values())
-            .find(|o| o.sha256 == want_sha)
-        {
-            wanted.push(found.clone());
+    let mut closure: HashMap<&str, &ObjectRef> = HashMap::new();
+    for obj in header.objects().chain(repo_map.values()) {
+        closure.entry(obj.sha256.as_str()).or_insert(obj);
+    }
+    let mut wanted = Vec::with_capacity(need.objects.len());
+    let mut seen = BTreeSet::new();
+    for raw in &need.objects {
+        let sha = raw.trim().strip_prefix("sha256:").unwrap_or(raw.trim());
+        let Some(&obj) = closure.get(sha) else {
+            return Err(refused(
+                "model_fetch_failed",
+                format!(
+                    "requested object {sha:?} is not in checkpoint {}'s closure",
+                    checkpoint.id().id()
+                ),
+            ));
+        };
+        if seen.insert(obj.sha256.as_str()) {
+            wanted.push(obj.clone());
         }
     }
     Ok(wanted)
@@ -3165,6 +3126,7 @@ mod model_need_tests {
                 release: release.into(),
                 lane: "bf16".into(),
                 manifest: id.id(),
+                tree: None,
                 components,
                 adapted: None,
             });
@@ -3542,13 +3504,12 @@ mod model_need_tests {
 
         let req = crate::device_executor::ModelNeed {
             manifest: header_ref.id(),
-            components: vec!["transformer".into()],
+            components: Vec::new(),
             object: String::new(),
-            include_tensors: Vec::new(),
-            exclude_tensors: vec!["transformer_blocks.*.adaln_proj.*".into()],
-            repo_files: vec![
-                "tables/index.json".into(),
-                "tables/adaln_fl2va.safetensors".into(),
+            objects: vec![
+                core_chunk.sha256.clone(),
+                table_idx.sha256.clone(),
+                table_bin.sha256.clone(),
             ],
         };
         let wanted = need_wanted_objects_filtered(&ck, None, &req).unwrap();
@@ -3563,9 +3524,7 @@ mod model_need_tests {
             manifest: header_ref.id(),
             components: Vec::new(),
             object: String::new(),
-            include_tensors: Vec::new(),
-            exclude_tensors: Vec::new(),
-            repo_files: vec!["tables/index.json".into()],
+            objects: vec![table_idx.sha256.clone()],
         };
         assert_eq!(
             need_wanted_objects_filtered(&ck, None, &repo_only).unwrap(),

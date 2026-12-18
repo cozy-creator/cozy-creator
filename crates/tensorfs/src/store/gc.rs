@@ -143,8 +143,8 @@ impl Store {
         if !self.cache {
             return Err(invalid(self.root(), "local removal requires a cache store"));
         }
-        let mut collections = self.collections.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _fence = super::retention::exclusive(self)?;
+        let mut collections = self.collections.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _refs = self.lock("refs")?;
         self.restore_trash()?;
         let Some(model) = self.get_ref(name)? else { return Ok(RemovedModel::default()) };
@@ -221,11 +221,11 @@ impl Store {
                 "custody retirement requires a cache store",
             ));
         }
+        let _fence = super::retention::exclusive(self)?;
         let mut collections = self
             .collections
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _fence = super::retention::exclusive(self)?;
         let _refs = self.lock("refs")?;
         let _uses = self.lock("uses")?;
         self.restore_trash()?;
