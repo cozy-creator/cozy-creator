@@ -1790,20 +1790,20 @@ mod tests {
     #[test]
     fn devices_held_reports_root_lane_standalone_call_and_shared_interactive() {
         let allocs = Allocations::new(4);
-        assert!(allocs.devices_held(1).is_empty());
+        assert!(allocs.devices_held(&rk(1)).is_empty());
 
         // Registered multi-GPU root lane on GPUs 0..2.
-        let _hold_root = allocs.register(1, 2);
+        let _hold_root = allocs.register(rk(1), 2);
         let mut claims = vec![None; 4];
-        let (lane, _) = allocs.lane(1, &mut claims);
+        let (lane, _) = allocs.lane(&rk(1), &mut claims);
         assert_eq!(lane, Lane::Held { lane: 0..2, new: true });
-        assert_eq!(allocs.devices_held(1), vec![0, 1]);
+        assert_eq!(allocs.devices_held(&rk(1)), vec![0, 1]);
 
         // Standalone single-GPU call on GPU 2.
         let (permit_standalone, _) =
-            allocs.call_with_priority(Some(2), None, 2..3, RequestPriority::Background, &claims);
+            allocs.call_with_priority(Some(&rk(2)), None, 2..3, RequestPriority::Background, &claims);
         assert!(permit_standalone.is_some());
-        assert_eq!(allocs.devices_held(2), vec![2]);
+        assert_eq!(allocs.devices_held(&rk(2)), vec![2]);
 
         // Tier 1 shared interactive co-tenant on busy 1-GPU render (GPU 2) is admitted, while
         // multi-GPU gang GPU 0 rejects Tier 1 (SC-7, Owner decision 2026-12-18) and accepts Tier 2
@@ -1815,26 +1815,26 @@ mod tests {
             vlm_footprint_bytes: 20 * GIB,
             vlm_already_warm: false,
         };
-        assert!(allocs.call_shared_interactive(3, 0, spacious).is_none());
-        let permit_shared = allocs.call_shared_interactive(3, 2, spacious);
+        assert!(allocs.call_shared_interactive(&rk(3), 0, spacious).is_none());
+        let permit_shared = allocs.call_shared_interactive(&rk(3), 2, spacious);
         assert!(permit_shared.is_some());
-        assert_eq!(allocs.devices_held(3), vec![2]);
+        assert_eq!(allocs.devices_held(&rk(3)), vec![2]);
 
-        let permit_yielded = allocs.call_yielded_interactive(4, 0);
+        let permit_yielded = allocs.call_yielded_interactive(&rk(4), 0);
         assert!(permit_yielded.is_some());
-        assert_eq!(allocs.devices_held(4), vec![0]);
+        assert_eq!(allocs.devices_held(&rk(4)), vec![0]);
 
         // Unassigned queued request holds no GPUs.
-        assert!(allocs.devices_held(99).is_empty());
+        assert!(allocs.devices_held(&rk(99)).is_empty());
 
         // Dropping permits and releasing the root clears held devices.
         drop(permit_yielded);
-        assert!(allocs.devices_held(4).is_empty());
+        assert!(allocs.devices_held(&rk(4)).is_empty());
         drop(permit_shared);
-        assert!(allocs.devices_held(3).is_empty());
+        assert!(allocs.devices_held(&rk(3)).is_empty());
         drop(permit_standalone);
-        assert!(allocs.devices_held(2).is_empty());
-        allocs.release(1);
-        assert!(allocs.devices_held(1).is_empty());
+        assert!(allocs.devices_held(&rk(2)).is_empty());
+        allocs.release(&rk(1));
+        assert!(allocs.devices_held(&rk(1)).is_empty());
     }
 }

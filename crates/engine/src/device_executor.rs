@@ -3195,7 +3195,7 @@ mod tests {
     fn lookahead_offer_records_private_project_scope() {
         let (executor, mut peer_stream) = lane_executor_for_exchange_test("req-public-active");
         let lookahead = executor.lookahead();
-        let active_key = crate::sealed_vault::RunKey::public("req-public-active");
+        let active_key = crate::sealed_vault::RunKey::unscoped("req-public-active");
         let _invoking = lookahead.invoking(active_key.clone());
         let prep = PrepareRequest {
             request_id: "req-private-lookahead".into(),

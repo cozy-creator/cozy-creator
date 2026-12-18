@@ -91,7 +91,7 @@ struct QueuedStage {
 const PREWARM_VRAM_SAFETY_MARGIN: u64 = 2 << 30;
 
 struct QueuedPrewarm {
-    run_id: String,
+    run_key: RunKey,
     pid: u32,
     start: usize,
     construction: String,
@@ -655,13 +655,13 @@ impl Pool {
         let Some(prev) = self.ahead.queued_prewarm.lock().unwrap().take() else {
             return;
         };
-        let handed_over = self.lanes.lock().unwrap().contains_key(&prev.run_id)
+        let handed_over = self.lanes.lock().unwrap().contains_key(&prev.run_key)
             || engine
-                .get(&prev.run_id)
+                .get_in_scope(&prev.run_key)
                 .is_ok_and(|now| now.state == State::Running && now.cancel_actor.is_none());
         if handed_over {
             tracing::debug!(
-                run = %prev.run_id,
+                run = %prev.run_key.id,
                 construction = %prev.construction,
                 pid = prev.pid,
                 start = prev.start,
@@ -757,7 +757,7 @@ impl Pool {
             QueuedPrewarmDecision::Keep => {
                 if let Some(prev) = self.ahead.queued_prewarm.lock().unwrap().as_mut() {
                     if prev.pid == pid && prev.start == start && prev.construction == plan.construction {
-                        prev.run_id = record.id.clone();
+                        prev.run_key = next_key.clone();
                     }
                 }
             }
@@ -813,7 +813,7 @@ impl Pool {
                         "prewarm queued next: dispatched out-of-band background pre-pack/H2D hint to unified cozy-runtime"
                     );
                     *self.ahead.queued_prewarm.lock().unwrap() = Some(QueuedPrewarm {
-                        run_id: record.id.clone(),
+                        run_key: next_key.clone(),
                         pid,
                         start,
                         construction: plan.construction.clone(),
