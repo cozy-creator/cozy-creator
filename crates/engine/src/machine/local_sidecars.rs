@@ -1792,7 +1792,7 @@ fn validate_staged_item(
 /// (`~/.local/bin/cozy`, legacy `~/.cozy/bin/cozy`, or read-only system directories such as
 /// `/usr/local/bin`, `/opt/homebrew/bin`, `Program Files`). Dedicated writable pod/custom prefixes
 /// keep `paths.strassen_bin_dir()` / `paths.strassen_lib_dir()`.
-fn resolve_dirs(paths: &Paths, home: &Home) -> io::Result<SidecarDirs> {
+pub(super) fn resolve_dirs(paths: &Paths, home: &Home) -> io::Result<SidecarDirs> {
     let sidecars_dir = home.sidecars_versioned(env!("CARGO_PKG_VERSION"));
     let legacy_user_bin = home.root().join("bin");
     let canonical_user_bin = home.binary().parent().map(Path::to_path_buf);

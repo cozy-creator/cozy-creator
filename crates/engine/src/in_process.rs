@@ -411,6 +411,11 @@ impl InProcessHost {
             if let Some(broken) = &broken {
                 lifecycle.broken(&broken.message);
             }
+            updates.set_sidecar_context(
+                grant.home.clone(),
+                gpus.clone(),
+                runtime_for_sidecars.clone(),
+            );
             let sidecar_env = if !gpus.is_empty() && broken.is_none() {
                 crate::machine::local_sidecars::ensure_on_boot(
                     &paths,
