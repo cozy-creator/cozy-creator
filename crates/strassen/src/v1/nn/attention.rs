@@ -891,25 +891,34 @@ impl Attention {
             }
 
             let mut local_plan = UlyssesLocalPlan::Dense;
-            if d == 128 && max_h_local > 0 && global_seq_q > 0 && global_seq_kv > 0 {
+            let ulysses_cat_b_dim_ok = match resolved_backend {
+                AttentionBackend::Int8Dense => matches!(d, 64 | 128 | 256),
+                _ => d == 128,
+            };
+            if ulysses_cat_b_dim_ok && max_h_local > 0 && global_seq_q > 0 && global_seq_kv > 0 {
                 use crate::kernels::abi::StrassenAttnDesc;
                 match resolved_backend {
                     AttentionBackend::Int8Dense => {
                         if cuda.ops().has_attn_fwd() {
-                            let ws_bytes = cuda.ops().attn_workspace_bytes(
+                            match cuda.ops().attn_workspace_bytes(
                                 1,
                                 max_h_local as i32,
                                 global_seq_q as i32,
                                 global_seq_kv as i32,
                                 d as i32,
                                 StrassenAttnDesc::MODE_INT8_DENSE,
-                            )?;
-                            local_plan = UlyssesLocalPlan::AttnFwd {
-                                mode: StrassenAttnDesc::MODE_INT8_DENSE,
-                                ws_bytes,
-                            };
+                            ) {
+                                Ok(ws_bytes) => {
+                                    local_plan = UlyssesLocalPlan::AttnFwd {
+                                        mode: StrassenAttnDesc::MODE_INT8_DENSE,
+                                        ws_bytes,
+                                    };
+                                }
+                                Err(Error::Unsupported(_)) => {}
+                                Err(e) => return Err(e),
+                            }
                         } else if cuda.ops().has_int8_attn() {
-                            let ws_bytes = cuda.ops().attn_sol_workspace_bytes(
+                            match cuda.ops().attn_sol_workspace_bytes(
                                 1,
                                 max_h_local as i32,
                                 global_seq_q as i32,
@@ -917,8 +926,13 @@ impl Attention {
                                 d as i32,
                                 false,
                                 false,
-                            )?;
-                            local_plan = UlyssesLocalPlan::LegacyInt8Dense { ws_bytes };
+                            ) {
+                                Ok(ws_bytes) => {
+                                    local_plan = UlyssesLocalPlan::LegacyInt8Dense { ws_bytes };
+                                }
+                                Err(Error::Unsupported(_)) => {}
+                                Err(e) => return Err(e),
+                            }
                         } else {
                             static WARN_MISSING_INT8_ULYSSES: Once = Once::new();
                             handle_missing_attn_sidecar_symbol(
@@ -1218,10 +1232,85 @@ impl Attention {
                     d,
                     |q_va, k_va, v_va, out_va, h_local| {
                         let stride = (h_local * d) as i64;
+                        let run_dense = || {
+                            if use_fp16acc_dense {
+                                cuda.ops().flash_sdpa_bf16_fp16acc(
+                                    q_va,
+                                    k_va,
+                                    v_va,
+                                    out_va,
+                                    1,
+                                    h_local as i32,
+                                    global_seq_q as i32,
+                                    global_seq_kv as i32,
+                                    d as i32,
+                                    stride,
+                                    stride,
+                                    stride,
+                                    stride,
+                                    scale,
+                                    stream,
+                                )
+                            } else if use_cudnn_dense {
+                                cuda.ops().cudnn_sdpa_bf16(
+                                    q_va,
+                                    k_va,
+                                    v_va,
+                                    out_va,
+                                    1,
+                                    h_local as i32,
+                                    global_seq_q as i32,
+                                    global_seq_kv as i32,
+                                    d as i32,
+                                    stride,
+                                    stride,
+                                    stride,
+                                    stride,
+                                    scale,
+                                    stream,
+                                )
+                            } else if use_scalar_fallback {
+                                cuda.ops().flash_sdpa_bf16_scalar(
+                                    q_va,
+                                    k_va,
+                                    v_va,
+                                    out_va,
+                                    1,
+                                    h_local as i32,
+                                    global_seq_q as i32,
+                                    global_seq_kv as i32,
+                                    d as i32,
+                                    stride,
+                                    stride,
+                                    stride,
+                                    stride,
+                                    scale,
+                                    stream,
+                                )
+                            } else {
+                                cuda.ops().flash_sdpa_bf16(
+                                    q_va,
+                                    k_va,
+                                    v_va,
+                                    out_va,
+                                    1,
+                                    h_local as i32,
+                                    global_seq_q as i32,
+                                    global_seq_kv as i32,
+                                    d as i32,
+                                    stride,
+                                    stride,
+                                    stride,
+                                    stride,
+                                    scale,
+                                    stream,
+                                )
+                            }
+                        };
                         match local_plan {
                             UlyssesLocalPlan::AttnFwd { mode, .. } => {
                                 let (w_va, w_bytes) = ws_va.expect("preallocated attn_fwd ws");
-                                cuda.ops().attn_fwd(
+                                match cuda.ops().attn_fwd(
                                     q_va,
                                     k_va,
                                     v_va,
@@ -1247,11 +1336,19 @@ impl Attention {
                                     scale,
                                     0.0,
                                     stream,
-                                )
+                                ) {
+                                    Err(Error::Unsupported(_))
+                                        if mode
+                                            == crate::kernels::abi::StrassenAttnDesc::MODE_INT8_DENSE =>
+                                    {
+                                        run_dense()
+                                    }
+                                    other => other,
+                                }
                             }
                             UlyssesLocalPlan::LegacyInt8Dense { .. } => {
                                 let (w_va, w_bytes) = ws_va.expect("preallocated int8 ws");
-                                cuda.ops().attn_int8_dense_bf16(
+                                match cuda.ops().attn_int8_dense_bf16(
                                     q_va,
                                     k_va,
                                     v_va,
@@ -1272,7 +1369,10 @@ impl Attention {
                                     None,
                                     None,
                                     stream,
-                                )
+                                ) {
+                                    Err(Error::Unsupported(_)) => run_dense(),
+                                    other => other,
+                                }
                             }
                             UlyssesLocalPlan::SolAttnFwd {
                                 mode,
@@ -1494,81 +1594,7 @@ impl Attention {
                                     stream,
                                 )
                             }
-                            UlyssesLocalPlan::Dense => {
-                                if use_fp16acc_dense {
-                                    cuda.ops().flash_sdpa_bf16_fp16acc(
-                                        q_va,
-                                        k_va,
-                                        v_va,
-                                        out_va,
-                                        1,
-                                        h_local as i32,
-                                        global_seq_q as i32,
-                                        global_seq_kv as i32,
-                                        d as i32,
-                                        stride,
-                                        stride,
-                                        stride,
-                                        stride,
-                                        scale,
-                                        stream,
-                                    )
-                                } else if use_cudnn_dense {
-                                    cuda.ops().cudnn_sdpa_bf16(
-                                        q_va,
-                                        k_va,
-                                        v_va,
-                                        out_va,
-                                        1,
-                                        h_local as i32,
-                                        global_seq_q as i32,
-                                        global_seq_kv as i32,
-                                        d as i32,
-                                        stride,
-                                        stride,
-                                        stride,
-                                        stride,
-                                        scale,
-                                        stream,
-                                    )
-                                } else if use_scalar_fallback {
-                                    cuda.ops().flash_sdpa_bf16_scalar(
-                                        q_va,
-                                        k_va,
-                                        v_va,
-                                        out_va,
-                                        1,
-                                        h_local as i32,
-                                        global_seq_q as i32,
-                                        global_seq_kv as i32,
-                                        d as i32,
-                                        stride,
-                                        stride,
-                                        stride,
-                                        stride,
-                                        scale,
-                                        stream,
-                                    )
-                                } else {
-                                    cuda.ops().flash_sdpa_bf16(
-                                        q_va,
-                                        k_va,
-                                        v_va,
-                                        out_va,
-                                        1,
-                                        h_local as i32,
-                                        global_seq_q as i32,
-                                        global_seq_kv as i32,
-                                        d as i32,
-                                        stride,
-                                        stride,
-                                        stride,
-                                        stride,
-                                        scale,
-                                        stream,
-                                    )
-                                }
-                            }
+                            UlyssesLocalPlan::Dense => run_dense(),
                         }
                     },
                 )
@@ -1681,14 +1707,14 @@ impl Attention {
             )?;
         }
 
-        // Compact GQA INT8 dense attention (`cr-390`): dispatch `h_q : h_kv` directly to
-        // `comfy-kitchen` SageAttention INT8 before allocating and repeating K/V to `h_q` heads.
+        // Compact GQA INT8 dense attention (`cr-390` + `cr-383`): dispatch `h_q : h_kv` directly to
+        // `comfy-kitchen` SageAttention INT8 (`D ∈ {64, 128, 256}`) before allocating and repeating K/V.
         if !ran_native_gqa
             && cuda.ops().has_ck_sage_int8_attn()
             && ctx.engine().arch().spec().has_int8_tc
             && resolved_backend == AttentionBackend::Int8Dense
             && !spec.causal
-            && d == 128
+            && matches!(d, 64 | 128 | 256)
             && b > 0
             && s_q > 0
             && s_k > 0
@@ -1844,53 +1870,66 @@ impl Attention {
                 let v_stride = v_mha.strides()[1] as i64;
 
                 let mut dispatched_cat_b = false;
-                if d == 128 && b > 0 && s_q > 0 && s_k > 0 {
+                let cat_b_dim_ok = match resolved_backend {
+                    AttentionBackend::Int8Dense => matches!(d, 64 | 128 | 256),
+                    _ => d == 128,
+                };
+                if cat_b_dim_ok && b > 0 && s_q > 0 && s_k > 0 {
                     use crate::kernels::abi::StrassenAttnDesc;
                     let arch = ctx.engine().arch();
                     match resolved_backend {
                         AttentionBackend::Int8Dense => {
                             if cuda.ops().has_attn_fwd() {
-                                let ws_bytes = cuda.ops().attn_workspace_bytes(
+                                match cuda.ops().attn_workspace_bytes(
                                     b as i32,
                                     h_q as i32,
                                     s_q as i32,
                                     s_k as i32,
                                     d as i32,
                                     StrassenAttnDesc::MODE_INT8_DENSE,
-                                )?;
-                                ctx.scope(|ws_ctx| {
-                                    let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
-                                    cuda.ops().attn_fwd(
-                                        cuda.resolve_va(q)?,
-                                        cuda.resolve_va(&k_mha)?,
-                                        cuda.resolve_va(&v_mha)?,
-                                        cuda.resolve_va(&out_target)?,
-                                        None,
-                                        None,
-                                        None,
-                                        cuda.resolve_va(&ws)?,
-                                        ws_bytes,
-                                        b as i32,
-                                        h_q as i32,
-                                        s_q as i32,
-                                        s_k as i32,
-                                        d as i32,
-                                        StrassenAttnDesc::MODE_INT8_DENSE,
-                                        0,
-                                        0,
-                                        0,
-                                        q_stride,
-                                        k_stride,
-                                        v_stride,
-                                        o_stride,
-                                        scale,
-                                        0.0,
-                                        cuda.compute_stream(),
-                                    )
-                                })?;
-                                dispatched_cat_b = true;
+                                ) {
+                                    Ok(ws_bytes) => {
+                                        dispatched_cat_b = ctx.scope(|ws_ctx| {
+                                            let ws =
+                                                ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
+                                            match cuda.ops().attn_fwd(
+                                                cuda.resolve_va(q)?,
+                                                cuda.resolve_va(&k_mha)?,
+                                                cuda.resolve_va(&v_mha)?,
+                                                cuda.resolve_va(&out_target)?,
+                                                None,
+                                                None,
+                                                None,
+                                                cuda.resolve_va(&ws)?,
+                                                ws_bytes,
+                                                b as i32,
+                                                h_q as i32,
+                                                s_q as i32,
+                                                s_k as i32,
+                                                d as i32,
+                                                StrassenAttnDesc::MODE_INT8_DENSE,
+                                                0,
+                                                0,
+                                                0,
+                                                q_stride,
+                                                k_stride,
+                                                v_stride,
+                                                o_stride,
+                                                scale,
+                                                0.0,
+                                                cuda.compute_stream(),
+                                            ) {
+                                                Ok(()) => Ok(true),
+                                                Err(Error::Unsupported(_)) => Ok(false),
+                                                Err(e) => Err(e),
+                                            }
+                                        })?;
+                                    }
+                                    Err(Error::Unsupported(_)) => {}
+                                    Err(e) => return Err(e),
+                                }
                             } else if cuda.ops().has_int8_attn() {
-                                let ws_bytes = cuda.ops().attn_sol_workspace_bytes(
+                                match cuda.ops().attn_sol_workspace_bytes(
                                     b as i32,
                                     h_q as i32,
                                     s_q as i32,
@@ -1898,33 +1937,42 @@ impl Attention {
                                     d as i32,
                                     false,
                                     false,
-                                )?;
-                                ctx.scope(|ws_ctx| {
-                                    let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
-                                    cuda.ops().attn_int8_dense_bf16(
-                                        cuda.resolve_va(q)?,
-                                        cuda.resolve_va(&k_mha)?,
-                                        cuda.resolve_va(&v_mha)?,
-                                        cuda.resolve_va(&out_target)?,
-                                        None,
-                                        cuda.resolve_va(&ws)?,
-                                        ws_bytes,
-                                        b as i32,
-                                        h_q as i32,
-                                        s_q as i32,
-                                        s_k as i32,
-                                        d as i32,
-                                        q_stride,
-                                        k_stride,
-                                        v_stride,
-                                        o_stride,
-                                        scale,
-                                        None,
-                                        None,
-                                        cuda.compute_stream(),
-                                    )
-                                })?;
-                                dispatched_cat_b = true;
+                                ) {
+                                    Ok(ws_bytes) => {
+                                        dispatched_cat_b = ctx.scope(|ws_ctx| {
+                                            let ws =
+                                                ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
+                                            match cuda.ops().attn_int8_dense_bf16(
+                                                cuda.resolve_va(q)?,
+                                                cuda.resolve_va(&k_mha)?,
+                                                cuda.resolve_va(&v_mha)?,
+                                                cuda.resolve_va(&out_target)?,
+                                                None,
+                                                cuda.resolve_va(&ws)?,
+                                                ws_bytes,
+                                                b as i32,
+                                                h_q as i32,
+                                                s_q as i32,
+                                                s_k as i32,
+                                                d as i32,
+                                                q_stride,
+                                                k_stride,
+                                                v_stride,
+                                                o_stride,
+                                                scale,
+                                                None,
+                                                None,
+                                                cuda.compute_stream(),
+                                            ) {
+                                                Ok(()) => Ok(true),
+                                                Err(Error::Unsupported(_)) => Ok(false),
+                                                Err(e) => Err(e),
+                                            }
+                                        })?;
+                                    }
+                                    Err(Error::Unsupported(_)) => {}
+                                    Err(e) => return Err(e),
+                                }
                             } else {
                                 static WARN_MISSING_INT8_ATTN: Once = Once::new();
                                 handle_missing_attn_sidecar_symbol(

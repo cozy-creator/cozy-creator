@@ -226,7 +226,7 @@ impl IndividualTokenRefinerBlock {
             .view([b, s, self.num_heads, self.head_dim])?;
         let attn = Attention::new(self.num_heads, self.head_dim);
         let attn_out = attn
-            .forward(ctx, &q, &k, &v, AttnSpec::new())?
+            .forward(ctx, &q, &k, &v, AttnSpec::new().with_exact_layer(true))?
             .view([b, s, d])?;
         let proj = self.self_attn_proj.forward(ctx, &attn_out)?;
         apply_batch_gate_residual(ctx, x, &proj, &gates, 0, d)?;
@@ -642,11 +642,18 @@ impl ActionModule {
                 let k_t = kb_k.narrow(1, t, 1)?.contiguous(ctx)?;
                 let v_t = kb_v.narrow(1, t, 1)?.contiguous(ctx)?;
                 let mut o_t = out.narrow(1, t * hw, hw)?;
-                attn.forward_into(ctx, &q_t, &k_t, &v_t, AttnSpec::new(), &mut o_t)?;
+                attn.forward_into(
+                    ctx,
+                    &q_t,
+                    &k_t,
+                    &v_t,
+                    AttnSpec::new().with_exact_layer(true),
+                    &mut o_t,
+                )?;
             }
             out.view([b, l_img, cam_d])?
         } else {
-            attn.forward(ctx, &img_q, &kb_k, &kb_v, AttnSpec::new())?
+            attn.forward(ctx, &img_q, &kb_k, &kb_v, AttnSpec::new().with_exact_layer(true))?
                 .view([b, l_img, cam_d])?
         };
 

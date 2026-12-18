@@ -27,7 +27,8 @@ use hunyuan_image_3::COMPONENT_NAME;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use strassen::adapter::{
-    LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole, QuantPolicy, parse_lora_key,
+    AttentionBackend, InferenceProfile, LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet,
+    LoraTensorRole, QuantPolicy, parse_lora_key,
 };
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
@@ -80,6 +81,10 @@ pub struct HunyuanImage3RequestExtras {
     pub max_new_tokens: usize,
     /// Output image encoding format (`png` default).
     pub output_format: ImageFormat,
+    /// Inference profile (`exact | quality [default] | fast | aggressive`).
+    pub profile: InferenceProfile,
+    /// Optional explicit attention backend override.
+    pub attention_backend: Option<AttentionBackend>,
 }
 
 impl Default for HunyuanImage3RequestExtras {
@@ -91,6 +96,8 @@ impl Default for HunyuanImage3RequestExtras {
             megapixels: None,
             max_new_tokens: HUNYUAN_MAX_NEW_TOKENS,
             output_format: ImageFormat::Webp,
+            profile: InferenceProfile::Quality,
+            attention_backend: None,
         }
     }
 }
@@ -222,6 +229,8 @@ impl HunyuanImage3RequestExtras {
             None => ImageFormat::Webp,
         };
 
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
+
         Ok(Self {
             pictures,
             has_edit_target,
@@ -229,6 +238,8 @@ impl HunyuanImage3RequestExtras {
             megapixels,
             max_new_tokens,
             output_format,
+            profile,
+            attention_backend,
         })
     }
 
@@ -332,6 +343,7 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send + ?Sized>(
     request_id: &str,
     engine: Arc<Engine>,
     pipeline: &mut HunyuanImage3Pipeline,
+    dit_lane: strassen::QuantLane,
     params: &GenerationParams,
     extras: &HunyuanImage3RequestExtras,
     cancel_flag: Arc<AtomicBool>,
@@ -359,12 +371,20 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send + ?Sized>(
     let mut rewritten_prompt: Option<String> = None;
     let mut peak_vram_bytes = 0u64;
 
+    let attn_policy = crate::resolve_image_attention_policy_for_lane(
+        extras.profile,
+        extras.attention_backend,
+        engine.arch(),
+        dit_lane,
+    )?;
+
     for img_idx in 0..num_images {
         if cancel_flag.load(Ordering::Acquire) {
             return Ok((Vec::new(), None, true, peak_vram_bytes));
         }
         let img_seed = params.seed.wrapping_add(u64::from(img_idx));
         let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 1024 * 1024 * 1024)?
+            .with_attn_policy(attn_policy.clone())
             .with_cancel(Arc::clone(&cancel_flag));
         if let Some(loras) = pipeline.loras() {
             ctx = ctx.with_loras(Arc::clone(loras));
@@ -714,6 +734,7 @@ pub(crate) fn build_hunyuan_image_3_warm_key(
 #[cfg(feature = "cuda")]
 pub struct WarmHunyuanImage3Runner {
     pipeline: HunyuanImage3Pipeline,
+    dit_lane: strassen::QuantLane,
     active_adapters: Vec<WarmAdapterKey>,
     engine: Arc<Engine>,
 }
@@ -848,6 +869,12 @@ struct HunyuanImage3WireRequest {
     max_new_tokens: Option<Value>,
     #[serde(default)]
     output_format: Option<Value>,
+    #[serde(default)]
+    profile: Option<Value>,
+    #[serde(default)]
+    attention_backend: Option<Value>,
+    #[serde(default)]
+    attention_kernel: Option<Value>,
 }
 
 /// Strongly-typed `hunyuan-image-3` request parsed and validated by [`HunyuanImage3App`].
@@ -877,7 +904,10 @@ impl<'de> Deserialize<'de> for HunyuanImage3AppRequest {
     {
         let raw = Value::deserialize(deserializer)?;
         let normalized = if raw.is_null() { json!({}) } else { raw };
-        let sanitized = strip_unconsumed_host_fields(&normalized, &[]);
+        let sanitized = strip_unconsumed_host_fields(
+            &normalized,
+            &["profile", "attention_backend", "attention_kernel"],
+        );
         check_hunyuan_retired_fields(&sanitized).map_err(serde::de::Error::custom)?;
         let _wire: HunyuanImage3WireRequest = serde_json::from_value(sanitized.clone())
             .map_err(serde::de::Error::custom)?;
@@ -918,6 +948,9 @@ const HUNYUAN_IMAGE_3_COMMON_FIELDS: &[&str] = &[
     "batch_size",
     "max_new_tokens",
     "output_format",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
 ];
 
 const HUNYUAN_IMAGE_3_ENTRYPOINTS: &[EntrypointSchema] = &[
@@ -1075,8 +1108,10 @@ impl ModelApp for HunyuanImage3App {
             let pipeline = HunyuanImage3Pipeline::load(&loader, &cfg)?
                 .with_tokenizer(tokenizer)?
                 .with_engine(Arc::clone(&engine));
+            let dit_lane = loader.dominant_lane();
             Ok(WarmHunyuanImage3Runner {
                 pipeline,
+                dit_lane,
                 active_adapters: Vec::new(),
                 engine,
             })
@@ -1128,6 +1163,7 @@ impl ModelApp for HunyuanImage3App {
                     &request_id,
                     Arc::clone(&runner.engine),
                     &mut runner.pipeline,
+                    runner.dit_lane,
                     &req.params,
                     &req.extras,
                     cancel_flag,

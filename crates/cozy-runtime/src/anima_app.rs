@@ -33,7 +33,8 @@ use anima::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use strassen::adapter::{
-    LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole, QuantPolicy, parse_lora_key,
+    AttentionBackend, InferenceProfile, LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet,
+    LoraTensorRole, QuantPolicy, parse_lora_key,
 };
 use strassen::engine::Engine;
 use crate::dispatch::ModelFamily;
@@ -122,6 +123,10 @@ pub struct AnimaRequestExtras {
     pub output_format: ImageFormat,
     /// Optional caller LoRA overrides targeting `transformer` and/or `text_conditioner`.
     pub loras: Vec<AnimaLoraSpec>,
+    /// Inference profile (`exact | quality [default] | fast | aggressive`).
+    pub profile: InferenceProfile,
+    /// Optional explicit attention backend override.
+    pub attention_backend: Option<AttentionBackend>,
 }
 
 impl Default for AnimaRequestExtras {
@@ -140,6 +145,8 @@ impl Default for AnimaRequestExtras {
             explicit_size: false,
             output_format: ImageFormat::Webp,
             loras: Vec::new(),
+            profile: InferenceProfile::Quality,
+            attention_backend: None,
         }
     }
 }
@@ -411,6 +418,7 @@ impl AnimaRequestExtras {
                 );
             }
         }
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
         Ok(Self {
             prompt_override,
             negative_prompt_explicit,
@@ -425,6 +433,8 @@ impl AnimaRequestExtras {
             explicit_size,
             output_format,
             loras,
+            profile,
+            attention_backend,
         })
     }
 
@@ -1040,6 +1050,7 @@ pub(crate) fn build_anima_warm_key(
 pub struct WarmAnimaRunner {
     engine: Arc<Engine>,
     pipeline: AnimaPipeline,
+    dit_lane: strassen::QuantLane,
     active_adapters: Vec<WarmAdapterKey>,
     t5_tokenizer: Arc<Tokenizer>,
 }
@@ -1192,7 +1203,10 @@ impl<'de> Deserialize<'de> for AnimaAppRequest {
     {
         let raw = Value::deserialize(deserializer)?;
         let normalized = if raw.is_null() { json!({}) } else { raw };
-        let sanitized = strip_unconsumed_host_fields(&normalized, &[]);
+        let sanitized = strip_unconsumed_host_fields(
+            &normalized,
+            &["profile", "attention_backend", "attention_kernel"],
+        );
         let _wire: AnimaWireRequest = serde_json::from_value(sanitized.clone())
             .map_err(serde::de::Error::custom)?;
         let extras =
@@ -1459,6 +1473,7 @@ impl ModelApp for AnimaApp {
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let transformer = CosmosTransformer3DModel::load(&dit_cfg, &dit_loader)?;
+            let dit_lane = dit_loader.dominant_lane();
 
             let cond_comp = cond_source
                 .component(ANIMA_CONDITIONER_COMPONENT)
@@ -1495,11 +1510,19 @@ impl ModelApp for AnimaApp {
 
             let t5_tokenizer =
                 load_anima_t5_tokenizer(&bind.primary_checkpoint, bind.tokenizer_2.as_ref())?;
+            let init_attn_policy = crate::resolve_image_attention_policy_for_lane(
+                InferenceProfile::Quality,
+                None,
+                engine.arch(),
+                dit_lane,
+            )?;
             let pipeline = AnimaPipeline::new(transformer, conditioner, Some(vae))
+                .with_attn_policy(init_attn_policy)
                 .with_loras(LoraSet::empty_arc());
             Ok(WarmAnimaRunner {
                 engine,
                 pipeline,
+                dit_lane,
                 active_adapters: Vec::new(),
                 t5_tokenizer,
             })
@@ -1547,6 +1570,14 @@ impl ModelApp for AnimaApp {
             // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
             let _incoming_engine_guard = llm_cache
                 .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&runner.engine)));
+
+            let attn_policy = crate::resolve_image_attention_policy_for_lane(
+                req.extras.profile,
+                req.extras.attention_backend,
+                runner.engine.arch(),
+                runner.dit_lane,
+            )?;
+            runner.pipeline.set_attn_policy(attn_policy);
 
             let request_id = ctx.request_id().to_owned();
             let cancel = ctx.cancel_token();

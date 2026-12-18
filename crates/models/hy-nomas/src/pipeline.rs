@@ -283,6 +283,15 @@ impl HyNomasPipeline {
         self
     }
 
+    /// Update the active [`AttentionPolicy`] on a warm [`HyNomasPipeline`], invalidating captured
+    /// `StepGraph`s only when the policy actually changes.
+    pub fn set_attention_policy(&mut self, policy: AttentionPolicy) {
+        if self.attention_policy != policy {
+            self.graph.invalidate_all();
+            self.attention_policy = policy;
+        }
+    }
+
     pub fn with_loras(mut self, loras: Option<Arc<LoraSet>>) -> Self {
         self.loras = loras;
         self

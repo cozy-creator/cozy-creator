@@ -567,7 +567,8 @@ impl HunyuanDecoderLayerDense {
                         AttnSpec::new()
                             .with_layer(self.layer_idx)
                             .with_causal(false)
-                            .with_ulysses(UlyssesMode::Disabled),
+                            .with_ulysses(UlyssesMode::Disabled)
+                            .with_exact_layer(true),
                     )?
                 } else {
                     let total_k = write_offset + s_q;

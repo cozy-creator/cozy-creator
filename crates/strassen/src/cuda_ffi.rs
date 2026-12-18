@@ -12092,9 +12092,13 @@ impl StrassenKernelOps {
         };
         let mut out_bytes: usize = 0;
         // SAFETY: Pure host size calculation writing to stack `out_bytes`.
-        check_cu("strassen_attn_workspace_bytes", unsafe {
-            func(&desc, &mut out_bytes)
-        })?;
+        let rc = unsafe { func(&desc, &mut out_bytes) };
+        if rc == 801 {
+            return Err(Error::Unsupported(format!(
+                "strassen_attn_workspace_bytes declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim}, mode={mode})"
+            )));
+        }
+        check_cu("strassen_attn_workspace_bytes", rc)?;
         Ok(out_bytes)
     }
 
@@ -12161,9 +12165,13 @@ impl StrassenKernelOps {
             tau,
         };
         // SAFETY: Caller supplies valid BF16 Q/K/V/O and workspace buffers matching sizes & strides.
-        check_cu("strassen_attn_fwd", unsafe {
-            func(&desc, workspace as *mut c_void, workspace_bytes, stream.raw())
-        })?;
+        let rc = unsafe { func(&desc, workspace as *mut c_void, workspace_bytes, stream.raw()) };
+        if rc == 801 {
+            return Err(Error::Unsupported(format!(
+                "strassen_attn_fwd declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim}, mode={mode})"
+            )));
+        }
+        check_cu("strassen_attn_fwd", rc)?;
         match mode {
             crate::kernels::abi::StrassenAttnDesc::MODE_INT8_DENSE => {
                 crate::v1::telemetry::inc_attn_int8_dense();
@@ -12208,7 +12216,7 @@ impl StrassenKernelOps {
         };
         let mut out_bytes: usize = 0;
         // SAFETY: Pure host size calculation writing to stack `out_bytes`.
-        check_cu("strassen_attn_sol_workspace_bytes", unsafe {
+        let rc = unsafe {
             func(
                 batch,
                 heads,
@@ -12220,7 +12228,13 @@ impl StrassenKernelOps {
                 i32::from(return_lse),
                 &mut out_bytes,
             )
-        })?;
+        };
+        if rc == 801 {
+            return Err(Error::Unsupported(format!(
+                "strassen_attn_sol_workspace_bytes declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim}, sparse={sparse_mode})"
+            )));
+        }
+        check_cu("strassen_attn_sol_workspace_bytes", rc)?;
         Ok(out_bytes)
     }
 
@@ -12259,7 +12273,7 @@ impl StrassenKernelOps {
         let prev_ptr = prev_k_mean.map_or(std::ptr::null(), |p| p as *const f32);
         let next_ptr = next_k_mean.map_or(std::ptr::null_mut(), |p| p as *mut f32);
         // SAFETY: Caller supplies valid BF16 Q/K/V/O and workspace buffers matching sizes & strides.
-        check_cu("strassen_attn_int8_dense_bf16", unsafe {
+        let rc = unsafe {
             func(
                 q as *const c_void,
                 k as *const c_void,
@@ -12283,7 +12297,13 @@ impl StrassenKernelOps {
                 next_ptr,
                 stream.raw(),
             )
-        })?;
+        };
+        if rc == 801 {
+            return Err(Error::Unsupported(format!(
+                "strassen_attn_int8_dense_bf16 declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
+            )));
+        }
+        check_cu("strassen_attn_int8_dense_bf16", rc)?;
         crate::v1::telemetry::inc_attn_int8_dense();
         Ok(())
     }

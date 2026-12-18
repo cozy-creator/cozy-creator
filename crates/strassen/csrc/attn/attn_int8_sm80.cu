@@ -1005,6 +1005,49 @@ cudaError_t launch_int8_sol_impl(
     return cudaGetLastError();
 }
 
+inline int int8_attn_workspace_bytes_impl(
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    bool is_sparse,
+    size_t* out_bytes) {
+    WorkspaceLayout layout{};
+    const bool native_ok = compute_workspace_layout(
+        batch, heads, seq_q, seq_k, head_dim, is_sparse ? 1 : 0, &layout);
+    size_t total = native_ok ? layout.total_bytes : 0;
+    bool any_ok = native_ok;
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
+    size_t ck_bytes = 0;
+    const int ck_rc = is_sparse
+                          ? strassen_comfy_kitchen_sol_workspace_bytes(
+                                batch, heads, seq_q, seq_k, head_dim, &ck_bytes)
+                          : strassen_comfy_kitchen_sage_workspace_bytes(
+                                batch, heads, heads, seq_q, seq_k, head_dim, &ck_bytes);
+    if (ck_rc == static_cast<int>(cudaSuccess)) {
+        if (ck_bytes > total) {
+            total = ck_bytes;
+        }
+        any_ok = true;
+    } else if (!any_ok) {
+        return (ck_rc == static_cast<int>(cudaErrorNotSupported))
+                   ? static_cast<int>(cudaErrorNotSupported)
+                   : static_cast<int>(cudaErrorInvalidValue);
+    }
+#else
+    if (!is_sparse && (head_dim == 64 || head_dim == 256) &&
+        batch > 0 && heads > 0 && seq_q > 0 && seq_k > 0) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+#endif
+    if (!any_ok) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    *out_bytes = total;
+    return static_cast<int>(cudaSuccess);
+}
+
 }  // namespace
 }  // namespace strassen_attn
 
@@ -1018,31 +1061,10 @@ STRASSEN_EXPORT int strassen_attn_workspace_bytes(
     }
     switch (desc->mode) {
         case STRASSEN_ATTN_INT8_DENSE:
-        case STRASSEN_ATTN_SOL_INT8: {
-            const bool is_sparse = (desc->mode == STRASSEN_ATTN_SOL_INT8);
-            strassen_attn::WorkspaceLayout layout{};
-            if (!strassen_attn::compute_workspace_layout(
-                    desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
-                    is_sparse ? 1 : 0, &layout)) {
-                return static_cast<int>(cudaErrorInvalidValue);
-            }
-            size_t total = layout.total_bytes;
-#ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
-            size_t ck_bytes = 0;
-            const int ck_rc = is_sparse
-                                  ? strassen_comfy_kitchen_sol_workspace_bytes(
-                                        desc->batch, desc->heads, desc->seq_q, desc->seq_k,
-                                        desc->head_dim, &ck_bytes)
-                                  : strassen_comfy_kitchen_sage_workspace_bytes(
-                                        desc->batch, desc->heads, desc->heads, desc->seq_q,
-                                        desc->seq_k, desc->head_dim, &ck_bytes);
-            if (ck_rc == static_cast<int>(cudaSuccess) && ck_bytes > total) {
-                total = ck_bytes;
-            }
-#endif
-            *out_bytes = total;
-            return static_cast<int>(cudaSuccess);
-        }
+        case STRASSEN_ATTN_SOL_INT8:
+            return strassen_attn::int8_attn_workspace_bytes_impl(
+                desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
+                desc->mode == STRASSEN_ATTN_SOL_INT8, out_bytes);
         case STRASSEN_ATTN_SAGE2_FP8:
         case STRASSEN_ATTN_SOL_WGMMA: {
             strassen_attn::HopperWorkspaceLayout layout{};
@@ -1101,6 +1123,13 @@ STRASSEN_EXPORT int strassen_attn_fwd(
                 }
             }
 #endif
+            if (desc->head_dim != strassen_attn::kHeadDim) {
+                // Native SM80 INT8 fallback only supports D=128; return NotSupported for D=64/256
+                // whenever comfy-kitchen declines or is absent so Rust falls through cleanly to cuDNN.
+                return (desc->head_dim == 64 || desc->head_dim == 256)
+                           ? static_cast<int>(cudaErrorNotSupported)
+                           : static_cast<int>(cudaErrorInvalidValue);
+            }
             err = ret_lse
                       ? strassen_attn::launch_int8_sol_impl<false, true>(
                             qp, kp, vp, op, desc->lse_out, workspace, workspace_bytes,
@@ -1182,25 +1211,8 @@ STRASSEN_EXPORT int strassen_attn_sol_workspace_bytes(
     if (out_bytes == nullptr) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    strassen_attn::WorkspaceLayout layout{};
-    if (!strassen_attn::compute_workspace_layout(
-            batch, heads, seq_q, seq_k, head_dim, sparse_mode, &layout)) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    size_t total = layout.total_bytes;
-#ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
-    size_t ck_bytes = 0;
-    const int ck_rc = (sparse_mode != 0)
-                          ? strassen_comfy_kitchen_sol_workspace_bytes(
-                                batch, heads, seq_q, seq_k, head_dim, &ck_bytes)
-                          : strassen_comfy_kitchen_sage_workspace_bytes(
-                                batch, heads, heads, seq_q, seq_k, head_dim, &ck_bytes);
-    if (ck_rc == static_cast<int>(cudaSuccess) && ck_bytes > total) {
-        total = ck_bytes;
-    }
-#endif
-    *out_bytes = total;
-    return static_cast<int>(cudaSuccess);
+    return strassen_attn::int8_attn_workspace_bytes_impl(
+        batch, heads, seq_q, seq_k, head_dim, sparse_mode != 0, out_bytes);
 }
 
 STRASSEN_EXPORT int strassen_attn_int8_dense_bf16(
@@ -1239,6 +1251,11 @@ STRASSEN_EXPORT int strassen_attn_int8_dense_bf16(
         }
     }
 #endif
+    if (head_dim != strassen_attn::kHeadDim) {
+        return (head_dim == 64 || head_dim == 256)
+                   ? static_cast<int>(cudaErrorNotSupported)
+                   : static_cast<int>(cudaErrorInvalidValue);
+    }
     const auto* qp = static_cast<const __nv_bfloat16*>(q);
     const auto* kp = static_cast<const __nv_bfloat16*>(k);
     const auto* vp = static_cast<const __nv_bfloat16*>(v);

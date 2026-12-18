@@ -438,7 +438,9 @@ inline int ceil_div_i32(int a, int b) {
 #ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
 struct SageWorkspacePlan {
     int cta_k;
+    int warp_q;
     int padded_k;
+    size_t required_smem_bytes;
     size_t q_i8_off;
     size_t k_i8_off;
     size_t v_i8_off;
@@ -449,9 +451,51 @@ struct SageWorkspacePlan {
     size_t total_bytes;
 };
 
+inline size_t sage_required_dynamic_smem_bytes(int head_dim, int cta_k) {
+    // Matches `comfy_kitchen/.../sage_attn_launcher.cu::launch_impl` (`CTA_Q = 128`).
+    const size_t qkv_bytes =
+        static_cast<size_t>(128 + 2 * cta_k) * static_cast<size_t>(head_dim);
+    const size_t out_bytes =
+        static_cast<size_t>(128) * static_cast<size_t>(head_dim) * sizeof(uint16_t);
+    return qkv_bytes > out_bytes ? qkv_bytes : out_bytes;
+}
+
+inline size_t current_device_max_optin_smem_bytes() {
+    static int cached[64] = {};
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        return 0;
+    }
+    const bool cacheable = (device >= 0 && device < 64);
+    if (cacheable && cached[device] > 0) {
+        return static_cast<size_t>(cached[device]);
+    }
+    int max_optin = 0;
+    if (cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) !=
+            cudaSuccess ||
+        max_optin <= 0) {
+        if (cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlock, device) !=
+                cudaSuccess ||
+            max_optin <= 0) {
+            return 0;
+        }
+    }
+    if (cacheable) {
+        cached[device] = max_optin;
+    }
+    return static_cast<size_t>(max_optin);
+}
+
 inline int select_sage_cta_k(int head_dim, int seq_k) {
-    // Matches `comfy_kitchen/sage_attention.py::_select_cta_k` for unmasked D=64/128.
-    return (head_dim >= 128 && seq_k > 1024) ? 128 : 64;
+    // Matches `comfy_kitchen/sage_attention.py::_select_cta_k` for unmasked D=64/128/256.
+    // A 128-key tile at D=256 requires 96 KiB of dynamic shared memory for Q, K, and V.
+    if (head_dim >= 128 && seq_k > 1024) {
+        if (head_dim == 256 && current_device_max_optin_smem_bytes() < 96u * 1024u) {
+            return 64;
+        }
+        return 128;
+    }
+    return 64;
 }
 
 inline bool compute_sage_workspace_plan(
@@ -464,10 +508,12 @@ inline bool compute_sage_workspace_plan(
     SageWorkspacePlan* plan) {
     if (plan == nullptr || batch <= 0 || heads <= 0 || kv_heads <= 0 ||
         (heads % kv_heads) != 0 || seq_q <= 0 || seq_k <= 0 ||
-        (head_dim != 64 && head_dim != 128)) {
+        (head_dim != 64 && head_dim != 128 && head_dim != 256)) {
         return false;
     }
     const int cta_k = select_sage_cta_k(head_dim, seq_k);
+    const int warp_q = (head_dim == 256) ? 16 : 32;
+    const size_t q_scales_per_block = (head_dim == 256) ? 64u : 32u;
     const int padded_k = ceil_div_i32(seq_k, cta_k) * cta_k;
     const size_t q_blocks = static_cast<size_t>(ceil_div_i32(seq_q, 128));
     const size_t k_blocks = static_cast<size_t>(padded_k / cta_k);
@@ -482,12 +528,14 @@ inline bool compute_sage_workspace_plan(
     };
 
     plan->cta_k = cta_k;
+    plan->warp_q = warp_q;
     plan->padded_k = padded_k;
+    plan->required_smem_bytes = sage_required_dynamic_smem_bytes(head_dim, cta_k);
     plan->q_i8_off = take(bh_q * static_cast<size_t>(seq_q) * static_cast<size_t>(head_dim));
     plan->k_i8_off = take(bh_kv * static_cast<size_t>(seq_k) * static_cast<size_t>(head_dim));
     plan->v_i8_off = take(bh_kv * static_cast<size_t>(head_dim) * static_cast<size_t>(padded_k));
-    // WARPQ = 32 for D=64/128 => 4 warp-groups per 128-row CTA x 8 scales = 32 scales per CTA.
-    plan->q_scale_off = take(bh_q * q_blocks * 32u * sizeof(float));
+    // WARPQ = 16 for D=256 (8 warp-groups x 8 = 64 scales/CTA); WARPQ = 32 for D=64/128 (32 scales/CTA).
+    plan->q_scale_off = take(bh_q * q_blocks * q_scales_per_block * sizeof(float));
     plan->k_scale_off = take(bh_kv * k_blocks * 4u * sizeof(float));
     plan->v_scale_off = take(bh_kv * static_cast<size_t>(head_dim) * sizeof(float));
     plan->anchor_off = take(bh_kv * sizeof(int32_t));
@@ -778,6 +826,9 @@ STRASSEN_EXPORT int strassen_comfy_kitchen_sage_workspace_bytes(
     if (!compute_sage_workspace_plan(batch, heads, kv_heads, seq_q, seq_k, head_dim, &plan)) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
+    if (current_device_max_optin_smem_bytes() < plan.required_smem_bytes) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
     *out_bytes = plan.total_bytes;
     return static_cast<int>(cudaSuccess);
 }
@@ -806,7 +857,7 @@ STRASSEN_EXPORT int strassen_comfy_kitchen_sage_int8_bf16(
     cudaStream_t stream) {
     if (q == nullptr || k == nullptr || v == nullptr || out == nullptr || workspace == nullptr ||
         batch <= 0 || heads <= 0 || kv_heads <= 0 || (heads % kv_heads) != 0 ||
-        seq_q <= 0 || seq_k <= 0 || (head_dim != 64 && head_dim != 128)) {
+        seq_q <= 0 || seq_k <= 0 || (head_dim != 64 && head_dim != 128 && head_dim != 256)) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
     const int eff_q_start = (q_start_row > 0) ? ((q_start_row < seq_q) ? q_start_row : seq_q) : 0;
@@ -821,6 +872,9 @@ STRASSEN_EXPORT int strassen_comfy_kitchen_sage_int8_bf16(
     SageWorkspacePlan plan{};
     if (!compute_sage_workspace_plan(batch, heads, kv_heads, eff_seq_q, seq_k, head_dim, &plan)) {
         return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (current_device_max_optin_smem_bytes() < plan.required_smem_bytes) {
+        return static_cast<int>(cudaErrorNotSupported);
     }
     if (workspace_bytes < plan.total_bytes) {
         return static_cast<int>(cudaErrorInvalidValue);
@@ -867,7 +921,7 @@ STRASSEN_EXPORT int strassen_comfy_kitchen_sage_int8_bf16(
             q_ptr, q_i8, q_scale,
             k, k_i8, k_scale,
             batch, heads, eff_seq_q, kv_heads, seq_k, head_dim,
-            /*BLKQ=*/128, /*WARPQ=*/32, /*BLKK=*/plan.cta_k, /*WARPK=*/plan.cta_k,
+            /*BLKQ=*/128, /*WARPQ=*/plan.warp_q, /*BLKK=*/plan.cta_k, /*WARPK=*/plan.cta_k,
             q_stride_b, head_dim, q_seq_stride,
             k_stride_b, head_dim, k_seq_stride,
             /*input_dtype_code=BF16*/ 2, anchor_indices, stream);

@@ -115,7 +115,7 @@ impl ConditionerAttention {
         }
 
         let attn = Attention::new(h, d);
-        let spec = AttnSpec::new().with_layer(layer_idx);
+        let spec = AttnSpec::new().with_layer(layer_idx).with_exact_layer(true);
         let out = attn.forward(ctx, &q, &k, &v, spec)?;
         let flat = out.view([b, sq, h * d])?;
         self.o_proj.forward(ctx, &flat)

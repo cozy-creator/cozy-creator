@@ -325,7 +325,9 @@ impl Qwen3VlVisionBlock {
                     &q,
                     &k,
                     &v,
-                    AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+                    AttnSpec::new()
+                        .with_ulysses(UlyssesMode::Disabled)
+                        .with_exact_layer(true),
                 )?
             } else {
                 let mut outs = Vec::with_capacity(img_spans.len());
@@ -338,7 +340,9 @@ impl Qwen3VlVisionBlock {
                         &qs,
                         &ks,
                         &vs,
-                        AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+                        AttnSpec::new()
+                            .with_ulysses(UlyssesMode::Disabled)
+                            .with_exact_layer(true),
                     )?);
                 }
                 let refs: Vec<&Tensor> = outs.iter().collect();
