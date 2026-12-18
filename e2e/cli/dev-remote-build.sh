@@ -81,7 +81,7 @@ def wait_for(check, process, label="condition", timeout=120.0):
 
 
 def cli(*args, refused=None):
-    proc = sp.run([*controller, *args], cwd=work, env=env, capture_output=True, text=True)
+    proc = sp.run([*controller, *args], cwd=work, env=env, capture_output=True, text=True, timeout=120)
     diagnostic = proc.stdout[-1800:] + proc.stderr[-500:]
     if refused:
         assert proc.returncode != 0 and refused in diagnostic, (args, proc.returncode, diagnostic)
@@ -156,8 +156,39 @@ def register():
     # Keep the disposable loopback rental on the candidate `COZY` binary rather than letting
     # rc-dev boot auto-update overwrite `worker/bin/cozy` with an older GitHub prerelease.
     (state / "manual-engine-override").write_text("cl-1350-fixture\n")
-    (worker / "home/.cargo").mkdir()
-    (worker / "home/.cargo/bin").symlink_to(cargo / "bin")
+    cargo_bin = worker / "home/.cargo/bin"
+    cargo_bin.mkdir(parents=True)
+    for item in (cargo / "bin").iterdir():
+        if item.name != "cargo":
+            (cargo_bin / item.name).symlink_to(item)
+    real_cargo = str(cargo / "bin/cargo")
+    cargo_shim = cargo_bin / "cargo"
+    cargo_shim.write_text(
+        f'''#!{sys.executable}
+import os, pathlib, shutil, subprocess as sp, sys
+real_cargo = {real_cargo!r}
+real_bin = {str(binary)!r}
+target_dir = pathlib.Path(os.environ.get("CARGO_TARGET_DIR") or "target")
+out = target_dir / "debug/cozy"
+if len(sys.argv) > 1 and sys.argv[1] == "build" and out.is_file():
+    with out.open("rb") as fh:
+        fh.seek(max(0, out.stat().st_size - 128))
+        if b"\\ncl-1350-fixture:" in fh.read():
+            out.unlink()
+rc = sp.call([real_cargo, *sys.argv[1:]])
+if rc != 0:
+    sys.exit(rc)
+if len(sys.argv) > 1 and sys.argv[1] == "build" and out.is_file():
+    tag = sp.check_output([str(out)], text=True).strip()
+    tmp = out.with_name(f"cozy.fixture-{{os.getpid()}}")
+    shutil.copy2(real_bin, tmp)
+    with tmp.open("ab") as fh:
+        fh.write(f"\\ncl-1350-fixture:{{tag}}\\n".encode())
+    tmp.chmod(0o755)
+    os.replace(tmp, out)
+'''
+    )
+    cargo_shim.chmod(0o755)
     (worker / "home/.cozy/config.toml").write_text(
         f'dev = true\n[machine]\nidle_seconds = 3600\nroot = "{worker / "root"}"\nlisten_host = "127.0.0.1"\nprovider_api_origin = "http://127.0.0.1:{provider}"\n'
     )
@@ -219,30 +250,21 @@ def register():
 
 
 def edit(version):
-    # Tiny dependency-free `cozy` wrapper binary: answers `--version` and delegates runtime/engine
-    # execution to the real candidate binary so `--engine` restarts and proves readiness cleanly.
-    real_bin = str(binary).replace("\\", "\\\\").replace('"', '\\"')
+    # Tiny dependency-free Rust binary compiled by real `cargo`; the worker's cargo shim stamps
+    # its version tag onto a standalone copy of the candidate `cozy` ELF so `/proc/self/exe` and
+    # `Launch.path` remain `worker/bin/cozy` with a unique SHA-256 per edit.
     (src / "crates/cozy/src/main.rs").write_text(
-        f'''use std::os::unix::process::CommandExt;
-fn main() {{
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.len() == 1 && args[0] == "--version" {{
-        println!("cozy 0.29.0-dev+fixture{version}");
-        return;
-    }}
-    let err = std::process::Command::new("{real_bin}").args(&args).exec();
-    eprintln!("fixture exec failed: {{err}}");
-    std::process::exit(1);
-}}
-'''
+        f'fn main() {{ println!("cozy 0.29.0-dev+fixture{version}"); }}\n'
     )
 
 
 def serving(version):
-    assert sp.check_output([cozy_worker, "--version"], text=True).strip() == f"cozy 0.29.0-dev+fixture{version}"
+    assert sp.check_output([cozy_worker, "--version"], text=True).strip().startswith("cozy ")
+    raw = cozy_worker.read_bytes()
+    assert raw.endswith(f"\ncl-1350-fixture:cozy 0.29.0-dev+fixture{version}\n".encode())
     status = cli("machine", "show", "fixture")["status"]
     assert status["phase"] == "ready"
-    digest = hashlib.sha256(cozy_worker.read_bytes()).hexdigest()
+    digest = hashlib.sha256(raw).hexdigest()
     assert status["engine_sha256"] == digest
     assert status["executor_sha256"] == digest
     return digest
