@@ -163,6 +163,34 @@ impl EditFrame {
     }
 }
 
+/// Central edit-vs-reference canvas aspect-ratio inheritance policy (`xs-261`, Owner decision
+/// 2026-12-17):
+/// - If the caller explicitly supplied `width`, `height`, or `aspect_ratio` (`explicit_dimensions`),
+///   never inherit — return `None` so the requested canvas stands (explicit `aspect_ratio` +
+///   `edit_frame` enables outpaint).
+/// - If the request has an edit target (`<edit:name>`), explicit `edit_frame`, or an inherent
+///   single-image transform (`upscale`, `rmbg-3`, inpaint mask, structural control), return
+///   `Some((fw, fh))` giving the framed source dimensions whose aspect ratio the output canvas
+///   should inherit.
+/// - On plain reference-only generations (`inherits_target == false` and `edit_frame.is_none()`),
+///   NEVER silently inherit reference 1's aspect ratio — return `None` so the neutral `1:1`
+///   default canvas (or an enhancer-suggested `aspect_ratio`) stands.
+pub fn resolve_inherited_canvas_aspect(
+    explicit_dimensions: bool,
+    inherits_target: bool,
+    edit_frame: Option<EditFrame>,
+    target_dims: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    if explicit_dimensions || (!inherits_target && edit_frame.is_none()) {
+        return None;
+    }
+    let (rw, rh) = target_dims?;
+    if rw == 0 || rh == 0 {
+        return None;
+    }
+    Some(edit_frame.map_or((rw, rh), |frame| frame.framed_dimensions(rw, rh)))
+}
+
 /// Whether an explicit outpaint may paste the original back inside its region: only with an
 /// outpaint mask, and only when the canvas holds the picture at no more than
 /// [`qwen_image_2::KEEP_MAX_UPSCALE`] its own size. An enlarged copy is softer than the model's
@@ -950,5 +978,44 @@ mod tests {
         );
         let empty = serde_json::Map::new();
         assert_eq!(EditFrame::parse_field(&empty).unwrap(), None);
+    }
+
+    #[test]
+    fn resolve_inherited_canvas_aspect_gates_edit_vs_plain_reference() {
+        let outpaint = EditFrame {
+            x: -0.5,
+            y: 0.0,
+            w: 2.0,
+            h: 1.0,
+        };
+        // Plain reference-only (no edit target, no edit_frame) NEVER inherits ref aspect ratio.
+        assert_eq!(
+            resolve_inherited_canvas_aspect(false, false, None, Some((1920, 1080))),
+            None
+        );
+        // Explicit dimensions/aspect_ratio always take precedence over inheritance.
+        assert_eq!(
+            resolve_inherited_canvas_aspect(true, true, Some(outpaint), Some((1920, 1080))),
+            None
+        );
+        // Edit target without explicit dimensions inherits source aspect ratio verbatim.
+        assert_eq!(
+            resolve_inherited_canvas_aspect(false, true, None, Some((1920, 1080))),
+            Some((1920, 1080))
+        );
+        // Explicit edit_frame inherits framed aspect ratio even without `has_edit_target`.
+        assert_eq!(
+            resolve_inherited_canvas_aspect(false, false, Some(outpaint), Some((768, 1024))),
+            Some((1536, 1024))
+        );
+        // Zero or missing dimensions return None cleanly.
+        assert_eq!(
+            resolve_inherited_canvas_aspect(false, true, None, Some((0, 1080))),
+            None
+        );
+        assert_eq!(
+            resolve_inherited_canvas_aspect(false, true, None, None),
+            None
+        );
     }
 }

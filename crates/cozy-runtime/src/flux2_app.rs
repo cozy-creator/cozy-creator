@@ -33,7 +33,7 @@ use tensorfs::store::Checkpoint;
 
 use crate::edit_frame::{
     EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
-    resolve_effective_edit_frame,
+    resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
 };
 use crate::llm_client::{
     ExtractedHiddenStates, Flux2EncoderProfile, LlmClientConfig, LlmHiddenStateQuery,
@@ -232,25 +232,22 @@ pub fn resolve_flux2_upscale_dimensions(
     extras: &Flux2RequestExtras,
     src_dims: Option<(u32, u32)>,
 ) -> std::result::Result<(u32, u32), String> {
-    if !extras.explicit_dimensions
-        && let Some((sw, sh)) = src_dims
-    {
-        if extras.upscale {
-            let (w, h, _warns) = flux_2::fit_canvas_size(sw, sh, extras.megapixels.unwrap_or(4.0))
-                .map_err(|e| e.to_string())?;
-            return Ok((w, h));
-        }
-        if extras.has_edit_target || extras.edit_frame.is_some() {
-            let (fw, fh) = extras
-                .edit_frame
-                .map_or((sw, sh), |f| f.framed_dimensions(sw, sh));
-            let target_mp = extras.megapixels.unwrap_or_else(|| {
+    if let Some((fw, fh)) = resolve_inherited_canvas_aspect(
+        extras.explicit_dimensions,
+        extras.upscale || extras.has_edit_target,
+        if extras.upscale { None } else { extras.edit_frame },
+        src_dims,
+    ) {
+        let target_mp = if extras.upscale {
+            extras.megapixels.unwrap_or(4.0)
+        } else {
+            extras.megapixels.unwrap_or_else(|| {
                 (f64::from(fw) * f64::from(fh) / (1024.0 * 1024.0)).clamp(1.0, 4.0)
-            });
-            let (w, h, _warns) =
-                flux_2::fit_canvas_size(fw, fh, target_mp).map_err(|e| e.to_string())?;
-            return Ok((w, h));
-        }
+            })
+        };
+        let (w, h, _warns) =
+            flux_2::fit_canvas_size(fw, fh, target_mp).map_err(|e| e.to_string())?;
+        return Ok((w, h));
     }
     Ok((params_w, params_h))
 }

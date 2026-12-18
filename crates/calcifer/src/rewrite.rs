@@ -69,6 +69,10 @@ pub(crate) struct RewriteRequest {
     /// Whether the target tool declares a separate `negative_prompt` input (CFG models).
     #[serde(default)]
     pub(crate) supports_negative: bool,
+    /// Whether the enhancer may suggest an optional `"W:H"` aspect ratio (true only when
+    /// `aspect_ratio` is unset, the box is not editing, and the tool accepts an aspect ratio).
+    #[serde(default)]
+    pub(crate) suggest_aspect_ratio: bool,
 }
 
 /// A declarative tool/checkpoint prompt engineering profile loaded directly from a package's
@@ -709,6 +713,30 @@ fn same_subject_multi_ref_rule(image_ref_count: usize) -> String {
     )
 }
 
+/// Returns `true` when the request edits an existing target (`<edit:name>` mention or token, or an
+/// edit/retake/upscale tool entrypoint).
+pub(crate) fn request_has_edit(req: &RewriteRequest, enhanced: bool) -> bool {
+    let (_, func) = parse_tool_parts(&req.tool);
+    if matches!(func.as_str(), "edit" | "retake" | "upscale") {
+        return true;
+    }
+    if req
+        .mentions
+        .iter()
+        .any(|m| m.role.eq_ignore_ascii_case("edit"))
+    {
+        return true;
+    }
+    if !enhanced {
+        return extract_mention_tokens(&req.prompt).iter().any(|tok| {
+            tok.as_bytes()
+                .get(1..6)
+                .is_some_and(|head| head.eq_ignore_ascii_case(b"edit:"))
+        });
+    }
+    false
+}
+
 /// Assembles the `(system_prompt, user_prompt, profile)` tuple for a [`RewriteRequest`].
 pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, PromptProfile) {
     build_messages_for_manifest(None, req)
@@ -888,6 +916,18 @@ pub(crate) fn build_messages_for_source(
         .filter(|s| !s.is_empty())
     {
         system.push_str(&format!("\nASPECT RATIO: {ratio}."));
+    } else if req.suggest_aspect_ratio && !request_has_edit(req, enhanced) {
+        if profile.json_output
+            && matches!(profile.id.as_str(), "ideogram-4-6" | "ideogram-4-6-edit")
+        {
+            system.push_str(
+                "\nASPECT RATIO: auto (unset). Include a top-level \"aspect_ratio\": \"W:H\" field in your JSON choosing the best frame for this scene (e.g. 16:9, 3:2, 4:3, 1:1, 3:4, 2:3, 9:16; default 1:1 when nothing argues for a specific frame).",
+            );
+        } else if !profile.json_output {
+            system.push_str(
+                "\nASPECT RATIO: auto (unset). If the scene clearly calls for a specific framing (e.g. 16:9 for widescreen/landscape, 3:4 or 2:3 for portrait, 9:16 for vertical poster/phone, 1:1 for square), you MAY start your response with a single first line `ASPECT_RATIO: W:H` before the prompt (omit it if neutral 1:1 is fine).",
+            );
+        }
     }
 
     let images = ordered_image_refs(&req.mentions);
@@ -1056,6 +1096,28 @@ const POSITIVE_HEADERS: &[&str] = &[
 ];
 
 const NEGATIVE_HEADERS: &[&str] = &["negative prompt", "negative"];
+
+const ASPECT_RATIO_HEADERS: &[&str] = &["aspect_ratio", "aspect ratio"];
+
+/// Extracts an optional leading `ASPECT_RATIO: W:H` metadata line emitted by Qwen-4 when
+/// `aspect_ratio` is unset, returning `(normalized_ratio, remaining_text)`.
+/// Even when the value is invalid (e.g. `"auto"`), the header line itself is stripped so it never
+/// pollutes the rewritten prompt.
+pub(crate) fn strip_leading_aspect_ratio(raw: &str) -> (Option<String>, String) {
+    let no_think = crate::vlm::strip_think_blocks(raw);
+    let trimmed = no_think.trim();
+    let body = strip_surrounding_fences(trimmed);
+    let (first_line, rest) = match body.find('\n') {
+        Some(nl) => (body[..nl].trim_end_matches('\r'), &body[nl + 1..]),
+        None => (body.trim_end_matches('\r'), ""),
+    };
+    if let Some(rem) = match_header_prefix(first_line, ASPECT_RATIO_HEADERS) {
+        let token = rem.split_whitespace().next().unwrap_or("");
+        let ratio = crate::rewrite_native::normalize_recommended_aspect_ratio(token);
+        return (ratio, rest.trim_start_matches(['\r', '\n']).to_owned());
+    }
+    (None, raw.to_owned())
+}
 
 /// Matches an accidental or protocol section header at the start of `line` (case-insensitive),
 /// returning the remaining text after the header on the same line.
@@ -1716,6 +1778,10 @@ impl SplitStreamParser {
                                 self.pending = rest;
                                 continue;
                             }
+                            if match_header_prefix(&line, ASPECT_RATIO_HEADERS).is_some() {
+                                self.pending = rest;
+                                continue;
+                            }
                             if let Some(rem) = match_header_prefix(&line, POSITIVE_HEADERS) {
                                 let rem = rem.to_owned();
                                 self.pending.clear();
@@ -1739,8 +1805,15 @@ impl SplitStreamParser {
                             break;
                         }
 
-                        // No newline yet: check for complete inline header (e.g. `POSITIVE:` or `**Prompt:** `)
+                        // No newline yet: hold an in-progress `ASPECT_RATIO: ...` line until `\n`
+                        // so the ratio token never flickers into the prompt textarea while streaming.
                         let trimmed = self.pending.trim_start();
+                        if match_header_prefix(trimmed, ASPECT_RATIO_HEADERS).is_some()
+                            && trimmed.len() <= 48
+                        {
+                            break;
+                        }
+                        // Check for complete inline header (e.g. `POSITIVE:` or `**Prompt:** `)
                         if let Some(rem) = match_header_prefix(trimmed, POSITIVE_HEADERS) {
                             let trimmed_end = trimmed.trim_end();
                             let complete_inline = !rem.is_empty()
@@ -1757,7 +1830,9 @@ impl SplitStreamParser {
                             }
                         }
 
-                        if !could_be_header_prefix(&self.pending, POSITIVE_HEADERS, true) {
+                        if !could_be_header_prefix(&self.pending, POSITIVE_HEADERS, true)
+                            && !could_be_header_prefix(&self.pending, ASPECT_RATIO_HEADERS, false)
+                        {
                             let flushed = std::mem::take(&mut self.pending);
                             self.phase = SplitPhase::Positive;
                             self.at_line_start = true;
@@ -1869,7 +1944,10 @@ impl SplitStreamParser {
             SplitPhase::LeadingHeader => {
                 let pending = std::mem::take(&mut self.pending);
                 let trimmed = pending.trim();
-                if trimmed.is_empty() || trimmed.starts_with("```") {
+                if trimmed.is_empty()
+                    || trimmed.starts_with("```")
+                    || match_header_prefix(trimmed, ASPECT_RATIO_HEADERS).is_some()
+                {
                     return out;
                 }
                 if let Some(rem) = match_header_prefix(trimmed, POSITIVE_HEADERS) {
@@ -2504,6 +2582,7 @@ mod tests {
             mode: RewriteMode::Auto,
             aspect_ratio: Some("3:4".into()),
             supports_negative: false,
+            suggest_aspect_ratio: false,
         };
         let (sys, user, prof) = build_messages(&req);
         assert_eq!(prof.id, "minimax-h3-image-edit");
@@ -2572,6 +2651,7 @@ mod tests {
             mode: RewriteMode::Auto,
             aspect_ratio: None,
             supports_negative: true,
+            suggest_aspect_ratio: false,
         };
         let (sys_sdxl, _, prof_sdxl) = build_messages(&sdxl_req);
         assert!(!thinking_enabled_for(&prof_sdxl));
@@ -2741,6 +2821,7 @@ mod tests {
             mode: RewriteMode::Auto,
             aspect_ratio: Some("16:9".into()),
             supports_negative: false,
+            suggest_aspect_ratio: false,
         };
         let (sys_h3, h3_draft, _) = build_messages(&h3_req);
         assert!(h3_draft.contains("Place <alice> inside <cafe>"));
@@ -2835,6 +2916,7 @@ mod tests {
             mode: RewriteMode::Auto,
             aspect_ratio: Some("3:4".into()),
             supports_negative: false,
+            suggest_aspect_ratio: false,
         };
         let (sys_mixed_kinds, _, _) = build_messages(&mixed_kinds_req);
         let alice_pos = sys_mixed_kinds
@@ -3121,6 +3203,98 @@ mod tests {
             parse_split_output_for_profile(prose, false, Some("qwen-image-2"));
         assert_eq!(clean_prose, prose);
         assert_eq!(neg_prose, None);
+    }
+
+    #[test]
+    fn leading_aspect_ratio_header_is_extracted_and_stripped_in_stream_and_final_parse() {
+        // 1. Plain-text Qwen-4 output with optional `ASPECT_RATIO: 16:9` header.
+        let raw = "ASPECT_RATIO: 16:9\nA sweeping alpine vista at sunrise.";
+        let (ratio, body) = strip_leading_aspect_ratio(raw);
+        assert_eq!(ratio.as_deref(), Some("16:9"));
+        assert_eq!(body, "A sweeping alpine vista at sunrise.");
+
+        // Streaming parser strips `ASPECT_RATIO: 16:9` across arbitrary chunk boundaries.
+        let mut parser = SplitStreamParser::new(false);
+        let mut streamed = String::new();
+        for ch in raw.chars() {
+            for chunk in parser.push(&ch.to_string()) {
+                if let StreamChunk::Positive(t) = chunk {
+                    streamed.push_str(&t);
+                }
+            }
+        }
+        for chunk in parser.finish() {
+            if let StreamChunk::Positive(t) = chunk {
+                streamed.push_str(&t);
+            }
+        }
+        assert_eq!(streamed, "A sweeping alpine vista at sunrise.");
+
+        // 2. Combined `ASPECT_RATIO:` + `POSITIVE:` + `NEGATIVE:` split output.
+        let split_raw = "ASPECT_RATIO: 3:4\nPOSITIVE:\nscore_9, 1girl, portrait\nNEGATIVE:\nblurry";
+        let (split_ratio, split_body) = strip_leading_aspect_ratio(split_raw);
+        assert_eq!(split_ratio.as_deref(), Some("3:4"));
+        let (pos, neg) = parse_split_output_for_profile(&split_body, true, Some("dialect-pony"));
+        assert_eq!(pos, "score_9, 1girl, portrait");
+        assert_eq!(neg.as_deref(), Some("blurry"));
+
+        let mut split_parser = SplitStreamParser::new(true);
+        let mut s_pos = String::new();
+        let mut s_neg = String::new();
+        for piece in ["ASP", "ECT_RATIO: ", "3:4\n", "POS", "ITIVE:\n", "score_9, 1girl\n", "NEGATIVE:\nblurry"] {
+            for chunk in split_parser.push(piece) {
+                match chunk {
+                    StreamChunk::Positive(t) => s_pos.push_str(&t),
+                    StreamChunk::Negative(t) => s_neg.push_str(&t),
+                }
+            }
+        }
+        for chunk in split_parser.finish() {
+            match chunk {
+                StreamChunk::Positive(t) => s_pos.push_str(&t),
+                StreamChunk::Negative(t) => s_neg.push_str(&t),
+            }
+        }
+        assert_eq!(s_pos, "score_9, 1girl");
+        assert_eq!(s_neg, "blurry");
+
+        // 3. `build_messages` invites an optional aspect ratio when unset & not editing,
+        //    and omits it when editing `<edit:name>`.
+        let ref_req = RewriteRequest {
+            tool: "flux-2/image".into(),
+            model: None,
+            model_tags: vec![],
+            expert: None,
+            field: "instructions".into(),
+            prompt: "Wide cinematic shot of <hero> walking across a desert".into(),
+            mentions: vec![RewriteMention {
+                key: "hero".into(),
+                role: "reference".into(),
+                kind: "image".into(),
+                asset_type: None,
+                description: None,
+            }],
+            mode: RewriteMode::Auto,
+            aspect_ratio: None,
+            supports_negative: false,
+            suggest_aspect_ratio: true,
+        };
+        let (sys_ref, _, _) = build_messages(&ref_req);
+        assert!(sys_ref.contains("ASPECT_RATIO: W:H"));
+
+        let edit_req = RewriteRequest {
+            prompt: "Make <edit:hero>'s jacket crimson".into(),
+            mentions: vec![RewriteMention {
+                key: "hero".into(),
+                role: "edit".into(),
+                kind: "image".into(),
+                asset_type: None,
+                description: None,
+            }],
+            ..ref_req
+        };
+        let (sys_edit, _, _) = build_messages(&edit_req);
+        assert!(!sys_edit.contains("ASPECT_RATIO: W:H"));
     }
 
 }

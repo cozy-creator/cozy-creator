@@ -36,6 +36,7 @@ use strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen::{DenoiseGeometry, Error, Result};
 use tensorfs::store::Checkpoint;
 
+use crate::edit_frame::resolve_inherited_canvas_aspect;
 use crate::llm_client::{
     CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery,
     SharedLlmClientCache, resolve_hidden_states_cached, resolve_hidden_states_with_client,
@@ -528,6 +529,62 @@ impl MossImageRequestExtras {
     ) -> Result<(u32, u32)> {
         resolve_moss_edit_dimensions(ref0_w, ref0_h, megapixels)
     }
+
+    /// Resolve effective output canvas `(width, height)` for MOSS-Image (`xs-261`, Owner decision
+    /// 2026-12-17):
+    /// - Explicit `width`, `height`, or `aspect_ratio` stands verbatim.
+    /// - Explicit `<edit:name>` (`has_edit_target`) inherits `first_ref_dims`.
+    /// - Spatial control maps (`is_control()`) inherit `first_ctrl_dims`.
+    /// - `init_image` / `upscale` inherits `init_dims` (`4.0` MP on `upscale`, else native area).
+    /// - Plain reference-only generations (`is_edit() == true`, `has_edit_target == false`) and
+    ///   pure T2I NEVER inherit reference 1's aspect ratio — they keep the neutral `params_w x
+    ///   params_h` (`1:1`) aspect ratio (scaled to `megapixels` if explicitly requested).
+    pub fn resolve_effective_dimensions(
+        &self,
+        params_w: u32,
+        params_h: u32,
+        first_ref_dims: Option<(u32, u32)>,
+        first_ctrl_dims: Option<(u32, u32)>,
+        init_dims: Option<(u32, u32)>,
+    ) -> Result<(u32, u32)> {
+        if let Some((fw, fh)) = resolve_inherited_canvas_aspect(
+            self.explicit_dimensions,
+            self.has_edit_target,
+            None,
+            first_ref_dims,
+        ) {
+            return Self::resolve_edit_dimensions(fw, fh, self.megapixels);
+        }
+        if let Some((cw, ch)) = resolve_inherited_canvas_aspect(
+            self.explicit_dimensions,
+            self.is_control(),
+            None,
+            first_ctrl_dims,
+        ) {
+            return Self::resolve_edit_dimensions(cw, ch, self.megapixels);
+        }
+        if let Some((iw, ih)) = resolve_inherited_canvas_aspect(
+            self.explicit_dimensions,
+            init_dims.is_some(),
+            None,
+            init_dims,
+        ) {
+            let target_mp = self.megapixels.or_else(|| {
+                if self.upscale {
+                    Some(4.0)
+                } else {
+                    Some((f64::from(iw) * f64::from(ih) / 1_048_576.0).clamp(0.25, 4.0))
+                }
+            });
+            return Self::resolve_edit_dimensions(iw, ih, target_mp);
+        }
+        if !self.explicit_dimensions
+            && let Some(mp) = self.megapixels
+        {
+            return Self::resolve_edit_dimensions(params_w, params_h, Some(mp));
+        }
+        Ok((params_w, params_h))
+    }
 }
 
 #[inline]
@@ -796,10 +853,11 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send + ?Sized>(
         }
         ref_media.push(ReferenceMedia::image(ReferenceRole::Subject, rgb, w, h));
     }
+    let mut first_ctrl_dims: Option<(u32, u32)> = None;
     for ctrl in &extras.controls {
         let (w, h, rgb) = ctrl.image.decode_rgb()?;
-        if first_ref_dims.is_none() {
-            first_ref_dims = Some((w, h));
+        if first_ctrl_dims.is_none() {
+            first_ctrl_dims = Some((w, h));
         }
         let mut media = ReferenceMedia::image(ctrl.kind.reference_role(), rgb, w, h);
         media.weight = ctrl.strength;
@@ -807,33 +865,13 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send + ?Sized>(
     }
 
     let is_edit = extras.is_edit();
-    let is_control = extras.is_control();
-    let (effective_width, effective_height) = if !extras.explicit_dimensions {
-        if is_edit || is_control {
-            let (ref0_w, ref0_h) = first_ref_dims.ok_or_else(|| {
-                Error::Config(
-                    "MOSS-Image edit/control mode requires at least one reference or control image"
-                        .into(),
-                )
-            })?;
-            MossImageRequestExtras::resolve_edit_dimensions(ref0_w, ref0_h, extras.megapixels)?
-        } else if let Some((iw, ih)) = init_dims {
-            let target_mp = extras.megapixels.or_else(|| {
-                if extras.upscale {
-                    Some(4.0)
-                } else {
-                    Some((f64::from(iw) * f64::from(ih) / 1_048_576.0).clamp(0.25, 4.0))
-                }
-            });
-            MossImageRequestExtras::resolve_edit_dimensions(iw, ih, target_mp)?
-        } else if let Some(mp) = extras.megapixels {
-            MossImageRequestExtras::resolve_edit_dimensions(params.width, params.height, Some(mp))?
-        } else {
-            (params.width, params.height)
-        }
-    } else {
-        (params.width, params.height)
-    };
+    let (effective_width, effective_height) = extras.resolve_effective_dimensions(
+        params.width,
+        params.height,
+        first_ref_dims,
+        first_ctrl_dims,
+        init_dims,
+    )?;
     let effective_steps = if is_edit && !extras.explicit_steps {
         MossImageRequestExtras::default_edit_steps()
     } else {
@@ -1970,6 +2008,31 @@ mod tests {
             MossImageRequestExtras::resolve_edit_dimensions(1920, 1080, Some(1.0)).unwrap(),
             (1360, 768)
         );
+        // Plain reference-only (`is_edit() == true`, `has_edit_target == false`) keeps neutral 1:1
+        // aspect ratio rather than inheriting reference 1's 16:9 shape (Owner decision 2026-12-17).
+        assert!(!extras.has_edit_target);
+        let (pw, ph) = extras
+            .resolve_effective_dimensions(1024, 1024, Some((1920, 1080)), None, None)
+            .unwrap();
+        assert_eq!(pw, ph, "plain reference-only must stay neutral 1:1, got {pw}x{ph}");
+
+        // Explicit `<edit:name>` (`role: "edit"`) inherits the edit target's 16:9 aspect ratio.
+        let edit_extras = MossImageRequestExtras::from_payload(
+            &json!({
+                "prompt": {
+                    "text": "recolor image 1",
+                    "references": [{"key": "cat.1", "type": "image", "file": "cat_ref", "role": "edit"}]
+                }
+            }),
+            "generate",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        assert!(edit_extras.has_edit_target);
+        let (ew, eh) = edit_extras
+            .resolve_effective_dimensions(1024, 1024, Some((1920, 1080)), None, None)
+            .unwrap();
+        assert!(ew > eh, "edit target must inherit 16:9 landscape, got {ew}x{eh}");
 
         // Exceeding MOSS_MAX_REFERENCES (10) is rejected loudly.
         let too_many_refs = json!({

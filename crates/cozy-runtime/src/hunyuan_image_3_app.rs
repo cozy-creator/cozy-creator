@@ -34,6 +34,7 @@ use strassen::engine::Engine;
 use crate::dispatch::ModelFamily;
 use strassen::{DenoiseGeometry, Error, Result};
 
+use crate::edit_frame::resolve_inherited_canvas_aspect;
 use crate::llm_client::LlmHiddenStateQuery;
 use crate::media_io::{
     ImageFormat, ImageInputSource, StagedInputError, StagedInputs, encode_rgb_with_format,
@@ -66,8 +67,11 @@ use tensorfs::store::Checkpoint;
 pub struct HunyuanImage3RequestExtras {
     /// Ordered reference pictures (`0..=3`), each carrying its mention name (`<Name>` -> `图1..图3`).
     pub pictures: Vec<(String, ImageInputSource)>,
+    /// `true` strictly when an `<edit:name>` (`role == "edit"`) reference is present.
+    pub has_edit_target: bool,
     /// Explicit target `(width, height)` when `aspect_ratio` or `width`/`height` was requested;
-    /// `None` lets the model pick its own size (`image_size="auto"`).
+    /// `None` lets the model pick its own size (`image_size="auto"`), unless `has_edit_target`
+    /// locks the canvas to the edit image's aspect ratio.
     pub target_size: Option<(usize, usize)>,
     /// Optional target output area in binary megapixels (`0.25..=4.0`).
     /// When `None` or `<= 1.25`, runs the native 1 MP single-pass path unchanged.
@@ -82,6 +86,7 @@ impl Default for HunyuanImage3RequestExtras {
     fn default() -> Self {
         Self {
             pictures: Vec::new(),
+            has_edit_target: false,
             target_size: None,
             megapixels: None,
             max_new_tokens: HUNYUAN_MAX_NEW_TOKENS,
@@ -101,6 +106,7 @@ impl HunyuanImage3RequestExtras {
         };
 
         let mut pictures = Vec::new();
+        let mut has_edit_target = false;
         let mut edit_ref_index: Option<usize> = None;
         if let Some(arr_val) = obj
             .get("pictures")
@@ -151,11 +157,12 @@ impl HunyuanImage3RequestExtras {
                     pictures.push((name, src));
                 }
             }
-            if let Some(idx) = edit_ref_index
-                && idx > 0
-            {
-                let edit_pic = pictures.remove(idx);
-                pictures.insert(0, edit_pic);
+            if let Some(idx) = edit_ref_index {
+                if idx > 0 {
+                    let edit_pic = pictures.remove(idx);
+                    pictures.insert(0, edit_pic);
+                }
+                has_edit_target = true;
             }
         }
         if pictures.is_empty() {
@@ -166,7 +173,7 @@ impl HunyuanImage3RequestExtras {
                     extracted.image_references.len()
                 ));
             }
-            extracted.promote_edit_to_front();
+            has_edit_target = extracted.promote_edit_to_front();
             for (name, src) in extracted.image_references {
                 pictures.push((name, src));
             }
@@ -217,6 +224,7 @@ impl HunyuanImage3RequestExtras {
 
         Ok(Self {
             pictures,
+            has_edit_target,
             target_size,
             megapixels,
             max_new_tokens,
@@ -295,6 +303,27 @@ pub(crate) fn resolve_hunyuan_image_3_size(
     Ok((base_w as u32, base_h as u32))
 }
 
+/// Resolve the effective Hunyuan-Image-3 target size (`xs-261`, Owner decision 2026-12-17):
+/// - Explicit `aspect_ratio` or `width`/`height` stands verbatim.
+/// - `<edit:name>` (`has_edit_target == true`) without explicit dimensions locks `target_size` to
+///   the edit image's nearest `ResolutionGroup` size.
+/// - Plain reference-only and text-to-image leave `target_size = None` (native/neutral).
+pub fn resolve_hunyuan_effective_target_size(
+    extras: &HunyuanImage3RequestExtras,
+    first_pic_dims: Option<(u32, u32)>,
+) -> Option<(usize, usize)> {
+    if let Some(explicit) = extras.target_size {
+        return Some(explicit);
+    }
+    let (rw, rh) = resolve_inherited_canvas_aspect(
+        false,
+        extras.has_edit_target,
+        None,
+        first_pic_dims,
+    )?;
+    Some(ResolutionGroup::hunyuan_1024().get_target_size(rw as usize, rh as usize))
+}
+
 /// Execute `Hunyuan-Image-3` end-to-end against an already-constructed [`HunyuanImage3Pipeline`].
 /// Works identically on both CPU and CUDA engines, returning
 /// `(images, rewritten_prompt, cancelled, peak_vram_bytes)`.
@@ -319,6 +348,11 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send + ?Sized>(
         });
     }
 
+    let first_pic_dims = pictures
+        .first()
+        .map(|p| (p.width as u32, p.height as u32));
+    let effective_target_size = resolve_hunyuan_effective_target_size(extras, first_pic_dims);
+
     let num_images = params.num_images.max(1);
     let steps = params.steps.max(1);
     let mut images = Vec::with_capacity(num_images as usize);
@@ -339,7 +373,7 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send + ?Sized>(
         let opts = HunyuanGenerateOptions {
             prompt: params.prompt.clone(),
             pictures: pictures.clone(),
-            target_size: extras.target_size,
+            target_size: effective_target_size,
             target_megapixels: extras.megapixels,
             steps,
             guidance: params.guidance_scale,
@@ -1108,7 +1142,7 @@ impl ModelApp for HunyuanImage3App {
                 .map_or((req.params.width, req.params.height), |img| {
                     (img.width, img.height)
                 });
-            let references = crate::media_io::bound_references(req.extras.pictures.iter().map(|(_, src)| src), false)?;
+            let references = crate::media_io::bound_references(req.extras.pictures.iter().map(|(_, src)| src), req.extras.has_edit_target)?;
             Ok(AppOutputs::GeneratedImages {
                 images,
                 format: req.extras.output_format,
@@ -1329,9 +1363,32 @@ mod tests {
             }
         });
         let extras = HunyuanImage3RequestExtras::from_payload(&payload, &inputs).unwrap();
+        assert!(extras.has_edit_target);
         assert_eq!(extras.pictures.len(), 2);
         assert_eq!(extras.pictures[0].0, "cafe");
         assert_eq!(extras.pictures[1].0, "alice");
+        // Edit target without explicit aspect_ratio locks target_size to the edit image's ratio.
+        assert_eq!(
+            resolve_hunyuan_effective_target_size(&extras, Some((1920, 1080))),
+            Some((1280, 720))
+        );
+
+        // Plain reference-only keeps has_edit_target = false and target_size = None (neutral/native).
+        let plain_payload = json!({
+            "instructions": {
+                "text": "Place the woman from image 1 inside image 2",
+                "references": [
+                    { "key": "alice", "type": "image", "file": "in_alice", "role": "reference" },
+                    { "key": "cafe", "type": "image", "file": "in_cafe", "role": "reference" }
+                ]
+            }
+        });
+        let plain = HunyuanImage3RequestExtras::from_payload(&plain_payload, &inputs).unwrap();
+        assert!(!plain.has_edit_target);
+        assert_eq!(
+            resolve_hunyuan_effective_target_size(&plain, Some((1920, 1080))),
+            None
+        );
 
         // Explicit top-level `pictures` array with `role: "edit"` also promotes to index 0.
         let explicit_payload = json!({
@@ -1342,6 +1399,7 @@ mod tests {
         });
         let explicit =
             HunyuanImage3RequestExtras::from_payload(&explicit_payload, &inputs).unwrap();
+        assert!(explicit.has_edit_target);
         assert_eq!(explicit.pictures.len(), 2);
         assert_eq!(explicit.pictures[0].0, "cafe");
         assert_eq!(explicit.pictures[1].0, "alice");

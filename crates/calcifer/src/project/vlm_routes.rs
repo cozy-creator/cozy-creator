@@ -495,6 +495,22 @@ impl<'a> RewriteProject<'a> {
             Some(held) => held.fields.iter().any(|f| f.field == "negative_prompt"),
             None => rewrite::supports_negative_fallback(&tool),
         });
+        let supports_aspect_ratio = match resolved_tool {
+            Some(held) => held.fields.iter().any(|f| {
+                f.field == "aspect_ratio" || f.ty == ::api::calcifer::tool::FieldType::Shape
+            }),
+            None => ::api::builtins::tool_of(&tool).is_some_and(|t| {
+                t.fields.iter().any(|f| {
+                    f.field == "aspect_ratio" || f.ty == ::api::calcifer::tool::FieldType::Shape
+                })
+            }),
+        };
+        let has_edit_frame = asset_idx.is_some_and(|i| {
+            doc.assets[i]
+                .inputs
+                .get("edit_frame")
+                .is_some_and(|v| !v.is_null())
+        });
         let model_key = rewrite::model_key(&tool, model.as_deref().map(|m| json!(m)).as_ref());
         let effective_model = model.as_deref().or_else(|| {
             resolved_tool
@@ -515,7 +531,13 @@ impl<'a> RewriteProject<'a> {
             mode: asked.mode,
             aspect_ratio,
             supports_negative,
+            suggest_aspect_ratio: false,
         };
+        rewrite_req.suggest_aspect_ratio = is_primary_field
+            && rewrite_req.aspect_ratio.is_none()
+            && supports_aspect_ratio
+            && !has_edit_frame
+            && !rewrite::request_has_edit(&rewrite_req, source_is_enhanced);
         let (system, user, profile) = if source_is_enhanced {
             rewrite::build_messages_for_source(None, &rewrite_req, true)
         } else {
@@ -734,7 +756,13 @@ pub(super) async fn rewrite_prompt(
         model_key,
         supports_negative,
         Enhancer { id: rewriter_id, label: rewriter_label, unwrap_kind },
-        Drafted { basis, labels, pictures, picture_limit },
+        Drafted {
+            basis,
+            labels,
+            pictures,
+            picture_limit,
+            suggest_aspect_ratio: request.suggest_aspect_ratio,
+        },
         REWRITE_SSE_KEEPALIVE_INTERVAL,
     ))
 }
@@ -756,6 +784,9 @@ struct Drafted {
     /// How many pictures the enhancer saw, of at most `picture_limit`.
     pictures: usize,
     picture_limit: Option<usize>,
+    /// Whether `rewrite_done` may emit an optional enhancer-suggested `aspect_ratio`
+    /// (`aspect_ratio` unset, not an edit target / `edit_frame`, primary prompt field).
+    suggest_aspect_ratio: bool,
 }
 
 fn rewrite_sse_response(
@@ -831,10 +862,8 @@ fn rewrite_sse_response(
                     for chunk in st.parser.finish() {
                         st.pending_events.push_back(sse_delta_event(chunk));
                     }
-                    let unwrapped =
-                        rewrite_native::unwrap_native_output(&st.accumulated, st.enhancer.unwrap_kind);
                     let event = match rewrite_done(
-                        &unwrapped,
+                        &st.accumulated,
                         &st.profile_id,
                         &st.profile_label,
                         &st.model_key,
@@ -884,8 +913,11 @@ fn rewrite_done(
     enhancer: &Enhancer,
     drafted: &Drafted,
 ) -> Result<Value, Value> {
+    let unwrapped =
+        rewrite_native::unwrap_native_output_with_aspect(accumulated, enhancer.unwrap_kind);
+    let (header_aspect_ratio, body) = rewrite::strip_leading_aspect_ratio(&unwrapped.text);
     let (pos, neg) =
-        rewrite::parse_split_output_for_profile(accumulated, supports_negative, Some(profile_id));
+        rewrite::parse_split_output_for_profile(&body, supports_negative, Some(profile_id));
     let lost = rewrite::lost_labels(&drafted.labels, &pos);
     if !lost.is_empty() {
         return Err(json!({
@@ -893,7 +925,11 @@ fn rewrite_done(
             "message": format!("{} left out or renumbered {}, so Cozy didn't keep its draft. Enhance again.", enhancer.label, lost.join(", ")),
         }));
     }
-    Ok(json!({
+    let recommended_aspect_ratio = drafted
+        .suggest_aspect_ratio
+        .then(|| unwrapped.aspect_ratio.or(header_aspect_ratio))
+        .flatten();
+    let mut done = json!({
         "text": pos,
         "prompt": pos,
         "negative_prompt": neg,
@@ -907,7 +943,11 @@ fn rewrite_done(
         "pictures": drafted.pictures,
         "picture_limit": drafted.picture_limit,
         "warnings": [],
-    }))
+    });
+    if let Some(ratio) = recommended_aspect_ratio {
+        done["aspect_ratio"] = Value::String(ratio);
+    }
+    Ok(done)
 }
 
 /// `POST /v1/projects/{id}/assets/{name}/caption`: auto-describes an image asset via VLM,
@@ -1636,6 +1676,97 @@ mod tests {
             done_h3_omitted["warnings"],
             json!([])
         );
+
+        // Enhancer-suggested aspect ratio is emitted ONLY when `suggest_aspect_ratio == true`.
+        let suggest_drafted = Drafted {
+            suggest_aspect_ratio: true,
+            ..Drafted::default()
+        };
+        let done_mm = rewrite_done(
+            r#"{"expanded_caption":"A sunlit coastal cliff","aspect_ratio":"16:9"}"#,
+            "minimax-h3-image",
+            "MiniMax-H3-Image",
+            "minimax-h3-image/generate",
+            false,
+            &Enhancer {
+                id: "native".into(),
+                label: "MiniMax-H3-Image PE".into(),
+                unwrap_kind: NativeOutputUnwrap::JsonField(&["expanded_caption", "caption", "prompt"]),
+            },
+            &suggest_drafted,
+        )
+        .unwrap();
+        assert_eq!(done_mm["prompt"], json!("A sunlit coastal cliff"));
+        assert_eq!(done_mm["aspect_ratio"], json!("16:9"));
+
+        let done_qwen_pe = rewrite_done(
+            r#"{"rewritten_prompt":"A tall cathedral nave","wh_ratio":"3:4"}"#,
+            "qwen-image-2",
+            "Qwen-Image 2.1",
+            "qwen-image-2/image",
+            false,
+            &Enhancer {
+                id: "native".into(),
+                label: "Qwen-Image 2.1 PE".into(),
+                unwrap_kind: NativeOutputUnwrap::JsonField(&["rewritten_prompt", "rewrited_prompt", "prompt"]),
+            },
+            &suggest_drafted,
+        )
+        .unwrap();
+        assert_eq!(done_qwen_pe["prompt"], json!("A tall cathedral nave"));
+        assert_eq!(done_qwen_pe["aspect_ratio"], json!("3:4"));
+
+        let done_ideo_ar = rewrite_done(
+            r#"{"target_canvas":"2:3","instruction_caption":{"high_level_instruction":"Place hero on poster"}}"#,
+            "ideogram-4-6-edit",
+            "Ideogram 4.6 (Edit)",
+            "ideogram-4-6/image",
+            false,
+            &Enhancer {
+                id: "native".into(),
+                label: "Ideogram Magic Prompt".into(),
+                unwrap_kind: NativeOutputUnwrap::None,
+            },
+            &suggest_drafted,
+        )
+        .unwrap();
+        assert_eq!(done_ideo_ar["aspect_ratio"], json!("2:3"));
+        assert!(!done_ideo_ar["prompt"].as_str().unwrap().contains("target_canvas"));
+
+        let done_qwen4_ar = rewrite_done(
+            "ASPECT_RATIO: 16:9\nA sweeping desert highway at sunset.",
+            "flux-2",
+            "FLUX.2",
+            "flux-2/image",
+            false,
+            &Enhancer {
+                id: "default".into(),
+                label: "Qwen-4".into(),
+                unwrap_kind: NativeOutputUnwrap::None,
+            },
+            &suggest_drafted,
+        )
+        .unwrap();
+        assert_eq!(done_qwen4_ar["prompt"], json!("A sweeping desert highway at sunset."));
+        assert_eq!(done_qwen4_ar["aspect_ratio"], json!("16:9"));
+
+        // Suppressed when `suggest_aspect_ratio == false` (explicit AR or `<edit:>` / `edit_frame`).
+        let done_suppressed = rewrite_done(
+            "ASPECT_RATIO: 16:9\nA sweeping desert highway at sunset.",
+            "flux-2",
+            "FLUX.2",
+            "flux-2/image",
+            false,
+            &Enhancer {
+                id: "default".into(),
+                label: "Qwen-4".into(),
+                unwrap_kind: NativeOutputUnwrap::None,
+            },
+            &Drafted::default(),
+        )
+        .unwrap();
+        assert_eq!(done_suppressed["prompt"], json!("A sweeping desert highway at sunset."));
+        assert!(done_suppressed.get("aspect_ratio").is_none());
     }
 
     #[test]

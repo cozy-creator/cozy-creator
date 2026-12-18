@@ -51,6 +51,8 @@ export interface RewriteDoneEvent {
   /** How many pictures the enhancer saw, of at most `picture_limit`. */
   pictures?: number
   picture_limit?: number | null
+  /** Optional `"W:H"` aspect ratio suggested by the enhancer when `aspect_ratio` is unset and not editing. */
+  aspect_ratio?: string | null
   warnings: string[]
 }
 
@@ -133,6 +135,9 @@ function dispatchRewriteEvent(eventName: string, raw: string): RewriteSseEvent |
     if (typeof obj.basis === "string" || obj.basis === null) done.basis = obj.basis
     if (typeof obj.pictures === "number") done.pictures = obj.pictures
     if (typeof obj.picture_limit === "number" || obj.picture_limit === null) done.picture_limit = obj.picture_limit
+    if (typeof obj.aspect_ratio === "string" && /^\d+(?:\.\d+)?:\d+(?:\.\d+)?$/.test(obj.aspect_ratio.trim())) {
+      done.aspect_ratio = obj.aspect_ratio.trim()
+    }
     return { type: "done", done }
   }
 

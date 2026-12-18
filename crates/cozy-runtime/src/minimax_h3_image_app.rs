@@ -36,6 +36,7 @@ use strassen::{DenoiseGeometry, Error, Result};
 
 use crate::edit_frame::{
     EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
+    resolve_inherited_canvas_aspect,
 };
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia, LlmRgbImage,
@@ -142,22 +143,22 @@ pub struct MinimaxH3ImageRequest {
 
 /// Resolve the effective output canvas `(width, height)` for `minimax-h3-image`:
 /// when `aspect_ratio` is `None` and explicit `width`/`height` were not specified, inherit
-/// Picture 1's (framed) aspect ratio snapped to `H3_IMAGE_GRID` at `req.megapixels`.
+/// Picture 1's (framed) aspect ratio snapped to `H3_IMAGE_GRID` at `req.megapixels` ONLY when
+/// `<edit:name>` (`has_edit_target`) or `edit_frame` is set (`xs-261`, Owner decision 2026-12-17).
+/// Plain reference-only generations keep the neutral `1:1` default canvas.
 pub fn resolve_minimax_h3_image_target_canvas(
     req: &MinimaxH3ImageRequest,
     first_ref_wh: Option<(u32, u32)>,
     vae_grid: u32,
 ) -> Result<(u32, u32)> {
-    if req.aspect_ratio.is_none()
-        && !req.explicit_dimensions
-        && vae_grid == H3_IMAGE_GRID
-        && let Some((rw, rh)) = first_ref_wh
-        && rw > 0
-        && rh > 0
+    if vae_grid == H3_IMAGE_GRID
+        && let Some((fw, fh)) = resolve_inherited_canvas_aspect(
+            req.explicit_dimensions || req.aspect_ratio.is_some(),
+            req.has_edit_target,
+            req.edit_frame,
+            first_ref_wh,
+        )
     {
-        let (fw, fh) = req
-            .edit_frame
-            .map_or((rw, rh), |frame| frame.framed_dimensions(rw, rh));
         return MinimaxH3ImageConfig::canonical()
             .fit_canvas(f64::from(fw), f64::from(fh), req.megapixels)
             .map_err(|e| Error::Config(e.to_string()));
@@ -1771,10 +1772,33 @@ mod tests {
         );
         assert!(req.aspect_ratio.is_none());
         assert!(!req.explicit_dimensions);
+        assert!(!req.has_edit_target);
 
-        // Portrait 9:16 Picture 1 -> inherits portrait aspect ratio (height > width).
-        let (tw, th) =
+        // Plain reference-only (no `<edit:>` or `edit_frame`) stays neutral 1:1 (Owner decision 2026-12-17).
+        let (rw, rh) =
             resolve_minimax_h3_image_target_canvas(&req, Some((1080, 1920)), H3_IMAGE_GRID).unwrap();
+        assert_eq!((rw, rh), (4096, 4096));
+
+        // Explicit `<edit:name>` (`role: "edit"`) inherits Picture 1's 9:16 portrait aspect ratio.
+        let req_edit = MinimaxH3ImageRequest::from_payload(
+            &json!({
+                "instructions": {
+                    "text": "dress <Picture 1> in <Picture 2> on a rooftop",
+                    "references": [
+                        {"key": "model.1", "type": "image", "file": "in0", "role": "edit"},
+                        {"key": "jacket", "type": "image", "file": "in1"}
+                    ]
+                },
+                "megapixels": 16.0
+            }),
+            "image",
+            &inputs,
+        )
+        .unwrap();
+        assert!(req_edit.has_edit_target);
+        let (tw, th) =
+            resolve_minimax_h3_image_target_canvas(&req_edit, Some((1080, 1920)), H3_IMAGE_GRID)
+                .unwrap();
         assert!(th > tw, "expected portrait canvas, got {tw}x{th}");
         assert_eq!((tw, th), (3072, 5472));
 

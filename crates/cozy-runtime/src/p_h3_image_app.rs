@@ -47,6 +47,7 @@ use tensorfs::store::Checkpoint;
 
 use crate::edit_frame::{
     EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
+    resolve_inherited_canvas_aspect,
 };
 use crate::llm_client::{
     LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia, LlmRgbImage, SharedLlmClientCache,
@@ -109,28 +110,24 @@ pub struct PH3ImageRequest {
 
 /// Resolve the effective output canvas `(width, height)` for `p-h3-image`:
 /// when `aspect_ratio` is `None` and explicit `width`/`height` were not specified, inherit
-/// Picture 1's aspect ratio snapped to `PH3_IMAGE_GRID` at `req.megapixels` (preventing
-/// stretched non-square `upscale` and default-aspect edits!).
+/// Picture 1's (framed) aspect ratio snapped to `PH3_IMAGE_GRID` at `req.megapixels` ONLY on
+/// `upscale`, `<edit:name>` (`has_edit_target`), or explicit `edit_frame` (`xs-261`, Owner
+/// decision 2026-12-17). Plain reference-only generations keep the neutral `1:1` default canvas.
 pub fn resolve_ph3_target_canvas(
     req: &PH3ImageRequest,
     first_ref_wh: Option<(u32, u32)>,
     vae_grid: u32,
 ) -> Result<(u32, u32)> {
-    if req.aspect_ratio.is_none()
-        && !req.explicit_dimensions
-        && vae_grid == PH3_IMAGE_GRID
-        && let Some((rw, rh)) = first_ref_wh
-        && rw > 0
-        && rh > 0
+    if vae_grid == PH3_IMAGE_GRID
+        && let Some((fw, fh)) = resolve_inherited_canvas_aspect(
+            req.explicit_dimensions || req.aspect_ratio.is_some(),
+            req.upscale || req.has_edit_target,
+            req.edit_frame,
+            first_ref_wh,
+        )
     {
-        if let Some(frame) = req.edit_frame {
-            let (fw, fh) = frame.framed_dimensions(rw, rh);
-            return PH3ImageConfig::canonical()
-                .snap_canvas(f64::from(fw), f64::from(fh), req.megapixels)
-                .map_err(|e| Error::Config(e.to_string()));
-        }
         return PH3ImageConfig::canonical()
-            .snap_canvas(f64::from(rw), f64::from(rh), req.megapixels)
+            .snap_canvas(f64::from(fw), f64::from(fh), req.megapixels)
             .map_err(|e| Error::Config(e.to_string()));
     }
     Ok((req.width, req.height))
@@ -582,11 +579,16 @@ pub fn prepare_p_h3_image_conditioning_cached(
 }
 
 impl PH3ImageRequest {
-    /// Picture 1 is encoded at the canvas: always on `upscale`, and on a render that asked for
-    /// no aspect ratio, size or megapixels (`packages/p-h3-image/p_h3_image/__init__.py`).
+    /// Picture 1 is encoded at the canvas: always on `upscale`, and on an edit (`<edit:name>` or
+    /// `edit_frame`) that asked for no aspect ratio, size or megapixels (`xs-261`, Owner decision
+    /// 2026-12-17). Plain reference-only generations keep Picture 1 at its native aspect ratio via
+    /// `size_in_range` so a non-square reference is never center-cropped to a `1:1` canvas.
     fn picture1_at_canvas(&self) -> bool {
         self.upscale
-            || !(self.aspect_ratio.is_some() || self.explicit_dimensions || self.explicit_megapixels)
+            || ((self.has_edit_target || self.edit_frame.is_some())
+                && !(self.aspect_ratio.is_some()
+                    || self.explicit_dimensions
+                    || self.explicit_megapixels))
     }
 }
 
@@ -1881,11 +1883,62 @@ mod tests {
         assert_eq!(req.references.len(), 2);
         assert!(req.aspect_ratio.is_none());
         assert!(!req.explicit_dimensions);
+        assert!(!req.has_edit_target);
+        assert!(!req.picture1_at_canvas());
 
-        // 2. Inheriting Picture 1's 16:9 aspect ratio when `aspect_ratio` is `None` produces 16:9!
-        let (tw, th) = resolve_ph3_target_canvas(&req, Some((1920, 1080)), PH3_IMAGE_GRID).unwrap();
+        // 2a. Plain reference-only keeps neutral 1:1 canvas (never inherits ref 1 AR or crops ref 1).
+        let (rw, rh) = resolve_ph3_target_canvas(&req, Some((1920, 1080)), PH3_IMAGE_GRID).unwrap();
+        assert_eq!(rw, rh, "plain reference-only must stay neutral 1:1, got {rw}x{rh}");
+
+        // Plain reference-only with omitted megapixels also keeps `picture1_at_canvas() == false`.
+        let req_plain_default_mp = PH3ImageRequest::from_payload(
+            &json!({
+                "instructions": {
+                    "text": "put <Picture 1> in a sunlit studio",
+                    "references": [{"key": "hero.1", "type": "image", "file": "in0"}]
+                }
+            }),
+            "image",
+            &inputs,
+        )
+        .unwrap();
+        assert!(!req_plain_default_mp.picture1_at_canvas());
+
+        // 2b. Explicit `<edit:name>` (`role: "edit"`) inherits Picture 1's 16:9 aspect ratio.
+        let req_edit = PH3ImageRequest::from_payload(
+            &json!({
+                "instructions": {
+                    "text": "put <Picture 1> next to <Picture 2> while keeping <Picture 1> smiling",
+                    "references": [
+                        {"key": "hero.1", "type": "image", "file": "in0", "role": "edit"},
+                        {"key": "castle", "type": "image", "file": "in1"}
+                    ]
+                },
+                "megapixels": 8.0
+            }),
+            "image",
+            &inputs,
+        )
+        .unwrap();
+        assert!(req_edit.has_edit_target);
+        let (tw, th) =
+            resolve_ph3_target_canvas(&req_edit, Some((1920, 1080)), PH3_IMAGE_GRID).unwrap();
         assert!(tw > th, "expected landscape 16:9 canvas, got {tw}x{th}");
         assert_eq!((tw, th), (3872, 2176));
+
+        // Edit target with omitted megapixels encodes Picture 1 at the canvas.
+        let req_edit_default_mp = PH3ImageRequest::from_payload(
+            &json!({
+                "instructions": {
+                    "text": "change sky on <Picture 1>",
+                    "references": [{"key": "hero.1", "type": "image", "file": "in0", "role": "edit"}]
+                }
+            }),
+            "image",
+            &inputs,
+        )
+        .unwrap();
+        assert!(req_edit_default_mp.picture1_at_canvas());
 
         // 3. Explicit `aspect_ratio` overrides Picture 1's aspect ratio.
         let req_explicit_ar = PH3ImageRequest::from_payload(
