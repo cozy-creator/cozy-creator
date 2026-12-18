@@ -59,6 +59,57 @@ fn state_name(record: &Execution) -> &'static str {
 }
 
 impl Runs {
+    /// Resolves the sealed-vault scope for reading public run `request_id` as `actor`.
+    ///
+    /// - When sealed vaults are disabled, returns `Ok(None)`.
+    /// - When an explicit task/thread vault scope is already active (e.g. HTTP
+    ///   `Cozy-Project-Scope`), enforces that exact scope and never crosses scopes:
+    ///   returns `Ok(Some(scope))` if unlocked and accessible to `actor`, else `423 vault_locked`
+    ///   naming that scope in `metadata`.
+    /// - When no ambient scope is set (WebRTC `cozy/1` sessions, HTTP play links without a scope
+    ///   header), resolves the run's scope from the manager's run-to-scope index and verifies
+    ///   `actor` is in that scope's `authorized_actors` set.
+    pub(crate) fn resolve_vault_scope(
+        &self,
+        actor: VerifiedActor,
+        request_id: &str,
+    ) -> Result<Option<String>, Error> {
+        let Some(vault) = self.service.engine.sealed_vault() else {
+            return Ok(None);
+        };
+        let signer = actor_id(actor);
+        if let Some(scope) = crate::sealed_vault::current_scope() {
+            if vault.is_scope_accessible(&scope, &signer) {
+                return Ok(Some(scope));
+            }
+            let mut err = Error::conflict(
+                "vault_locked",
+                format!(
+                    "encrypted worker vault scope {scope} is locked; unlock with its scope vault key"
+                ),
+            )
+            .with_status(Some(423));
+            err.metadata = Some(json!({ "scope": scope }));
+            return Err(err);
+        }
+        let private = crate::private_io::current();
+        let stored = crate::journal::stored_id(private.as_ref(), request_id);
+        if let Some(scope) = vault.scope_for_run(&stored, &signer, actor.owner) {
+            return Ok(Some(scope));
+        }
+        if vault.has_inaccessible_scope(&signer) {
+            return Err(Error::conflict(
+                "vault_locked",
+                "encrypted worker vault scope is locked; unlock with its scope vault key",
+            )
+            .with_status(Some(423)));
+        }
+        Err(Error::not_found(
+            "run_not_found",
+            "this machine has no such run",
+        ))
+    }
+
     fn workspace_id(&self) -> String {
         self.service.engine.workspace_id()
     }

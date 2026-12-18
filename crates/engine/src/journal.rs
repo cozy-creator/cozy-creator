@@ -692,7 +692,7 @@ fn encoded(value: &impl Serialize) -> io::Result<String> {
 }
 /// A project run's caller id as the machine's columns keep it (cl-984): digested with its project, so the machine's journal
 /// never holds a project's run identities; an unscoped run's is its own.
-fn stored_id(scope: Option<&api::machine::LocalPrivateStorage>, id: &str) -> String {
+pub(crate) fn stored_id(scope: Option<&api::machine::LocalPrivateStorage>, id: &str) -> String {
     match scope {
         Some(scope) => format!("p:{}", tensorfs::sha256::hex_digest(format!("{}\0{id}", scope.project_id).as_bytes())),
         None => id.to_owned(),
@@ -3187,6 +3187,18 @@ impl Journal {
                 "public execution does not exist for this actor",
             )
         })?)
+    }
+
+    /// Every public run `(actor, stored_request_id)` recorded in this journal.
+    pub(crate) fn public_run_ids(&self) -> io::Result<Vec<(String, String)>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT actor, request_id FROM executions WHERE actor IS NOT NULL AND request_id IS NOT NULL")
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(db_error)?;
+        rows.map(|row| row.map_err(db_error)).collect()
     }
 
     /// Closure is a durable acceptance tombstone, never implicit execution cancellation. With no

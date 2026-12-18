@@ -400,6 +400,16 @@ impl Machine {
         Err(Refusal(err, Some(StatusCode::LOCKED)))
     }
 
+    /// Resolves and authorizes the vault scope for a run-scoped read (`events`, `output`,
+    /// `preview`): honors an explicit `Cozy-Project-Scope` header strictly, or resolves the run's
+    /// unlocked scope from `SealedVaultManager` when no scope header was supplied (e.g. HTTP play
+    /// links in a browser).
+    fn require_run_scope_unlocked(&self, caller: &Caller, id: &str) -> Result<Option<String>, Refusal> {
+        self.runs
+            .resolve_vault_scope(caller.actor, id)
+            .map_err(Refusal::from)
+    }
+
     fn require_owner(&self, caller: &Caller, code: &'static str, message: &'static str) -> Result<(), Error> {
         if !self.identity.authority.keys.owns(&caller.actor.public_key) {
             return Err(Error::forbidden(code, message));
@@ -894,8 +904,12 @@ async fn events(
         let events = followed(&m.identity, events.map(|e| e.and_then(|e| run_event(&e))));
         return Ok(sse(m.authority(&caller), events));
     }
-    m.require_scope_unlocked(&headers, &caller)?;
-    let events = super::machine_runs::follow(m.runs.clone(), caller.actor, id, after, caller.limit()).await?;
+    let vault_scope = m.require_run_scope_unlocked(&caller, &id)?;
+    let events = crate::sealed_vault::in_optional_scope(
+        vault_scope,
+        super::machine_runs::follow(m.runs.clone(), caller.actor, id, after, caller.limit()),
+    )
+    .await?;
     let events = received(events);
     Ok(sse(m.authority(&caller), followed(&m.identity, events.map(|e| e.and_then(|e| run_event(&e))))))
 }
@@ -1204,10 +1218,14 @@ async fn release_artifact_lease(
 async fn preview(State(m): State<Machine>, Path(id): Path<String>, headers: HeaderMap) -> Answer {
     let caller = m.caller(&headers)?;
     caller.run(&id, None)?;
-    m.require_scope_unlocked(&headers, &caller)?;
     run_id(&id)?;
+    let vault_scope = m.require_run_scope_unlocked(&caller, &id)?;
     let actor = caller.actor;
-    let Some(preview) = m.call(move |runs| runs.preview(actor, &id)).await? else {
+    let Some(preview) = crate::sealed_vault::in_optional_scope(
+        vault_scope,
+        m.call(move |runs| runs.preview(actor, &id)),
+    )
+    .await? else {
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
     let tag = format!("\"p{}\"", preview.n);
@@ -1245,14 +1263,16 @@ async fn output(
     let Item { index, member } = query(item)?;
     let index = (index > 0).then_some(index);
     caller.run(&id, Some((&output, index)))?;
-    m.require_scope_unlocked(&headers, &caller)?;
+    let vault_scope = m.require_run_scope_unlocked(&caller, &id)?;
     let actor = caller.actor;
-    let snapshot = m
-        .call(move |runs| match member.as_str() {
+    let snapshot = crate::sealed_vault::in_optional_scope(
+        vault_scope,
+        m.call(move |runs| match member.as_str() {
             "" => runs.open_output(actor, &id, &output, index),
             member => runs.open_member(actor, &id, &output, index, member),
-        })
-        .await?;
+        }),
+    )
+    .await?;
     let tag = format!("\"{}\"", snapshot.rev);
     snapshot_response(&headers, snapshot, &tag, m.authority(&caller), m.identity.lifecycle.clone())
 }
