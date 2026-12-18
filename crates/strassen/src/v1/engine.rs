@@ -47,7 +47,7 @@ use crate::cuda_ffi::varena_bridge::{
 use crate::cuda_ffi::{
     ContextHandle, CuDevice, CuDevicePtr, CublasLt, CudaBlockGraphRuntime, CudaDriver,
     CudaScratchSlab, DeviceBuf, LoraBakeDeltaArgs, PinnedDtoHBatch, PinnedHostBuf,
-    StrassenConvVaeOps, StrassenKernelOps, StreamHandle, VmmScratchSlab,
+    StagedF32Upload, StrassenConvVaeOps, StrassenKernelOps, StreamHandle, VmmScratchSlab,
 };
 #[cfg(feature = "cuda")]
 use crate::v1::adapter::{QuantBakeGrid, QuantBakeRounding};
@@ -5415,6 +5415,28 @@ impl CudaEngineInner {
         loras: &LoraSet,
         targets: &[BakedTensorTargetSpec],
     ) -> Result<Option<ActiveWeightPin>> {
+        /// Cap for the reusable FP32 delta scratch buffer (`64 MiB`); larger matrices are baked
+        /// in 16-row-aligned strips reusing this single scratch allocation across strips/targets.
+        const DELTA_SCRATCH_CAP_BYTES: usize = 64 * 1024 * 1024;
+        /// 256-byte (`64 * sizeof(f32)`) alignment for packed `up`/`down` slices in the upload buf.
+        const PACK_ALIGN_F32: usize = 64;
+        #[inline]
+        fn align_f32(elems: usize) -> Option<usize> {
+            elems
+                .checked_add(PACK_ALIGN_F32 - 1)
+                .map(|v| v & !(PACK_ALIGN_F32 - 1))
+        }
+        struct PreparedBakeTarget<'a> {
+            target: &'a BakedTensorTargetSpec,
+            n_i32: i32,
+            k_i32: i32,
+            total_rank: usize,
+            total_rank_i32: i32,
+            up_elem_offset: usize,
+            down_elem_offset: usize,
+            scale2_offset: Option<u64>,
+        }
+
         let alloc_len = baked_region.len();
         // 1. Pin immutable base region so its physical pages cannot be evicted while we read them.
         let base_pin = base.acquire_pin(self.compute_stream)?;
@@ -5448,212 +5470,330 @@ impl CudaEngineInner {
             let _ = baked_region.evict_idle(true);
         };
 
-        // 3. Copy the full base region verbatim via single GPU D2D memcpy (~0.2 ms at 1.8 TB/s),
-        //    preserving every norm, bias, BF16 linear, and untouched slice identically.
-        if let Err(err) = self.driver.dtod_on_stream(
-            baked_region.ptr(),
-            base.stable_va,
-            alloc_len,
-            self.compute_stream,
-        ) {
-            abort_overlay(baked_pin);
-            return Err(err);
-        }
-
-        // 4. Bake each validated quantized linear target from untouched `base` into `baked_region`.
-        for target in targets {
-            let deltas = loras.unbaked_deltas_for(&target.lora_target);
-            if deltas.is_empty() {
-                continue;
-            }
-            let total_rank: usize = deltas.iter().map(|d| d.rank).sum();
-            if total_rank == 0 {
-                continue;
-            }
-            let n = target.n;
-            let k = target.k;
-            let n_i32 = match i32::try_from(n) {
-                Ok(v) => v,
-                Err(_) => {
-                    abort_overlay(baked_pin);
-                    return Err(Error::Config(format!(
-                        "quantized bake n={n} exceeds i32::MAX"
-                    )));
-                }
-            };
-            let k_i32 = match i32::try_from(k) {
-                Ok(v) => v,
-                Err(_) => {
-                    abort_overlay(baked_pin);
-                    return Err(Error::Config(format!(
-                        "quantized bake k={k} exceeds i32::MAX"
-                    )));
-                }
-            };
-            let total_rank_i32 = match i32::try_from(total_rank) {
-                Ok(v) => v,
-                Err(_) => {
-                    abort_overlay(baked_pin);
-                    return Err(Error::Config(format!(
-                        "quantized bake rank={total_rank} exceeds i32::MAX"
-                    )));
-                }
-            };
-
-            let mut up_stacked = vec![0.0f32; n * total_rank];
-            let mut down_stacked = vec![0.0f32; total_rank * k];
-            let mut r_cursor = 0usize;
-            for delta in &deltas {
-                let r = delta.rank;
-                let s = delta.effective_scale;
-                for o in 0..n {
-                    let dst_row =
-                        &mut up_stacked[o * total_rank + r_cursor..o * total_rank + r_cursor + r];
-                    let src_row = &delta.up[o * r..(o + 1) * r];
-                    for (dst_v, &src_v) in dst_row.iter_mut().zip(src_row.iter()) {
-                        *dst_v = src_v * s;
-                    }
-                }
-                let d_start = r_cursor * k;
-                down_stacked[d_start..d_start + r * k].copy_from_slice(delta.down);
-                r_cursor += r;
-            }
-            let up_bytes = match encode_f32_to_bytes(&up_stacked, DType::F32) {
-                Ok(b) => b,
-                Err(err) => {
-                    abort_overlay(baked_pin);
-                    return Err(err);
-                }
-            };
-            let down_bytes = match encode_f32_to_bytes(&down_stacked, DType::F32) {
-                Ok(b) => b,
-                Err(err) => {
-                    abort_overlay(baked_pin);
-                    return Err(err);
-                }
-            };
-            let up_buf = match DeviceBuf::alloc_on_stream(
-                Arc::clone(&self.driver),
-                self.device,
-                up_bytes.len().max(256),
+        let bake_res: Result<Option<()>> = (|| {
+            // 3. Copy the full base region verbatim via single GPU D2D memcpy (~0.2 ms at 1.8 TB/s),
+            //    preserving every norm, bias, BF16 linear, and untouched slice identically.
+            self.driver.dtod_on_stream(
+                baked_region.ptr(),
+                base.stable_va,
+                alloc_len,
                 self.compute_stream,
-            ) {
-                Ok(b) => b,
-                Err(err) if err.is_oom() => {
-                    abort_overlay(baked_pin);
-                    return Ok(None);
-                }
-                Err(err) => {
-                    abort_overlay(baked_pin);
-                    return Err(err);
-                }
-            };
-            let down_buf = match DeviceBuf::alloc_on_stream(
-                Arc::clone(&self.driver),
-                self.device,
-                down_bytes.len().max(256),
-                self.compute_stream,
-            ) {
-                Ok(b) => b,
-                Err(err) if err.is_oom() => {
-                    abort_overlay(baked_pin);
-                    return Ok(None);
-                }
-                Err(err) => {
-                    abort_overlay(baked_pin);
-                    return Err(err);
-                }
-            };
-            if let Err(err) = up_buf.upload_sync(&up_bytes, self.compute_stream) {
-                abort_overlay(baked_pin);
-                return Err(err);
-            }
-            if let Err(err) = down_buf.upload_sync(&down_bytes, self.compute_stream) {
-                abort_overlay(baked_pin);
-                return Err(err);
-            }
-            let grid = match target.lane {
-                QuantLane::Fp8Rowwise | QuantLane::Int8ConvRot => QuantBakeGrid::Refit,
-                QuantLane::Nvfp4 => QuantBakeGrid::Keep,
-                _ => unreachable!(),
-            };
-            let args = LoraBakeDeltaArgs {
-                up: Some(up_buf.ptr()),
-                down: Some(down_buf.ptr()),
-                rank: total_rank_i32,
-                alpha: 1.0,
-                rounding: QuantBakeRounding::Feedback,
-                grid,
-                seed: (lora_fingerprint & 0x7FFF_FFFF) as u32,
-                ..LoraBakeDeltaArgs::default()
-            };
+            )?;
 
-            let src_w = base.stable_va + target.weight_offset;
-            let src_s = base.stable_va + target.scale_offset;
-            let dst_w = baked_region.ptr() + target.weight_offset;
-            let dst_s = baked_region.ptr() + target.scale_offset;
-            let launch_res = match target.lane {
-                QuantLane::Fp8Rowwise => self.ops.lora_bake_fp8_rowwise(
-                    src_w,
-                    src_s,
-                    dst_w,
-                    dst_s,
-                    n_i32,
-                    k_i32,
-                    &args,
-                    self.compute_stream,
-                ),
-                QuantLane::Int8ConvRot => self.ops.lora_bake_int8_convrot(
-                    src_w,
-                    src_s,
-                    dst_w,
-                    dst_s,
-                    n_i32,
-                    k_i32,
-                    &args,
-                    self.compute_stream,
-                ),
-                QuantLane::Nvfp4 => {
-                    let s2_off = target.scale2_offset.ok_or_else(|| {
+            // 4a. Validate targets and lay out all scaled `up[n, r]` and `down[r, k]` slices for
+            //     this block into one 256-byte-aligned host FP32 buffer while the D2D copy runs.
+            let mut target_deltas = Vec::with_capacity(targets.len());
+            let mut total_packed_elems = 0usize;
+            let mut max_target_delta_bytes = 0usize;
+            for target in targets {
+                let deltas = loras.unbaked_deltas_for(&target.lora_target);
+                if deltas.is_empty() {
+                    continue;
+                }
+                let total_rank: usize = deltas.iter().map(|d| d.rank).sum();
+                if total_rank == 0 {
+                    continue;
+                }
+                let n = target.n;
+                let k = target.k;
+                let n_i32 = i32::try_from(n)
+                    .map_err(|_| Error::Config(format!("quantized bake n={n} exceeds i32::MAX")))?;
+                let k_i32 = i32::try_from(k)
+                    .map_err(|_| Error::Config(format!("quantized bake k={k} exceeds i32::MAX")))?;
+                let total_rank_i32 = i32::try_from(total_rank).map_err(|_| {
+                    Error::Config(format!("quantized bake rank={total_rank} exceeds i32::MAX"))
+                })?;
+                let scale2_offset = if target.lane == QuantLane::Nvfp4 {
+                    Some(target.scale2_offset.ok_or_else(|| {
                         Error::Weights(format!(
                             "NVFP4 CoW bake {:?} missing scale_2 offset",
                             target.key
                         ))
-                    });
-                    match s2_off {
-                        Ok(off) => self.ops.lora_bake_nvfp4(
-                            src_w,
-                            src_s,
-                            base.stable_va + off,
-                            dst_w,
-                            dst_s,
-                            baked_region.ptr() + off,
-                            None,
-                            n_i32,
-                            k_i32,
-                            &args,
+                    })?)
+                } else {
+                    None
+                };
+                let up_elems = n.checked_mul(total_rank).ok_or_else(|| {
+                    Error::Config(format!(
+                        "quantized bake up size overflow ({n} * {total_rank})"
+                    ))
+                })?;
+                let down_elems = total_rank.checked_mul(k).ok_or_else(|| {
+                    Error::Config(format!(
+                        "quantized bake down size overflow ({total_rank} * {k})"
+                    ))
+                })?;
+                let up_elem_offset = total_packed_elems;
+                let down_elem_offset = up_elem_offset
+                    .checked_add(up_elems)
+                    .and_then(align_f32)
+                    .ok_or_else(|| {
+                        Error::Config("quantized bake packed upload offset overflow".into())
+                    })?;
+                total_packed_elems = down_elem_offset
+                    .checked_add(down_elems)
+                    .and_then(align_f32)
+                    .ok_or_else(|| {
+                        Error::Config("quantized bake packed upload size overflow".into())
+                    })?;
+                if let Some(delta_bytes) = n
+                    .checked_mul(k)
+                    .and_then(|elems| elems.checked_mul(std::mem::size_of::<f32>()))
+                {
+                    max_target_delta_bytes = max_target_delta_bytes.max(delta_bytes);
+                }
+                target_deltas.push((
+                    PreparedBakeTarget {
+                        target,
+                        n_i32,
+                        k_i32,
+                        total_rank,
+                        total_rank_i32,
+                        up_elem_offset,
+                        down_elem_offset,
+                        scale2_offset,
+                    },
+                    deltas,
+                ));
+            }
+
+            if target_deltas.is_empty() {
+                self.sync_compute_stream()?;
+                return Ok(Some(()));
+            }
+
+            // 4b. Pack all LoRA factors and issue ONE stream-ordered async H2D upload per block.
+            let mut packed_f32 = vec![0.0f32; total_packed_elems];
+            for (prep, deltas) in &target_deltas {
+                let n = prep.target.n;
+                let k = prep.target.k;
+                let total_rank = prep.total_rank;
+                let mut r_cursor = 0usize;
+                for delta in deltas {
+                    let r = delta.rank;
+                    let s = delta.effective_scale;
+                    for o in 0..n {
+                        let dst_start = prep.up_elem_offset + o * total_rank + r_cursor;
+                        let dst_row = &mut packed_f32[dst_start..dst_start + r];
+                        let src_row = &delta.up[o * r..(o + 1) * r];
+                        for (dst_v, &src_v) in dst_row.iter_mut().zip(src_row.iter()) {
+                            *dst_v = src_v * s;
+                        }
+                    }
+                    let d_start = prep.down_elem_offset + r_cursor * k;
+                    packed_f32[d_start..d_start + r * k].copy_from_slice(delta.down);
+                    r_cursor += r;
+                }
+            }
+
+            let packed_bytes = total_packed_elems
+                .checked_mul(std::mem::size_of::<f32>())
+                .ok_or_else(|| {
+                    Error::Config("quantized bake packed upload byte size overflow".into())
+                })?;
+            let up_down_buf = match DeviceBuf::alloc_on_stream(
+                Arc::clone(&self.driver),
+                self.device,
+                packed_bytes.max(256),
+                self.compute_stream,
+            ) {
+                Ok(b) => b,
+                Err(err) if err.is_oom() => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            let staged_upload: StagedF32Upload<'_> =
+                up_down_buf.upload_f32_async(packed_f32, self.compute_stream)?;
+
+            // Reusable FP32 delta scratch buffer for cuBLASLt GEMM (`up @ down`). On OOM, fall
+            // back cleanly to the inline low-rank path inside `strassen_lora_bake_*`.
+            let delta_buf = if max_target_delta_bytes > 0 {
+                let scratch_bytes = max_target_delta_bytes
+                    .min(DELTA_SCRATCH_CAP_BYTES)
+                    .max(256);
+                match DeviceBuf::alloc_on_stream(
+                    Arc::clone(&self.driver),
+                    self.device,
+                    scratch_bytes,
+                    self.compute_stream,
+                ) {
+                    Ok(b) => Some(b),
+                    Err(err) if err.is_oom() => {
+                        tracing::debug!(
+                            group = %base.layout.name,
+                            scratch_mib = scratch_bytes >> 20,
+                            "LoRA bake delta scratch OOM; falling back to inline low-rank bake"
+                        );
+                        None
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                None
+            };
+
+            // 4c. Enqueue cuBLASLt FP32 delta GEMM + `strassen_lora_bake_*` for every target with
+            //     zero intermediate stream drains.
+            let factors_ptr = up_down_buf.ptr();
+            let seed = (lora_fingerprint & 0x7FFF_FFFF) as u32;
+            for (prep, _) in &target_deltas {
+                let target = prep.target;
+                let n = target.n;
+                let k = target.k;
+                let up_ptr =
+                    factors_ptr + (prep.up_elem_offset * std::mem::size_of::<f32>()) as u64;
+                let down_ptr =
+                    factors_ptr + (prep.down_elem_offset * std::mem::size_of::<f32>()) as u64;
+                let grid = match target.lane {
+                    QuantLane::Fp8Rowwise | QuantLane::Int8ConvRot => QuantBakeGrid::Refit,
+                    QuantLane::Nvfp4 => QuantBakeGrid::Keep,
+                    _ => unreachable!(),
+                };
+                let src_w = base.stable_va + target.weight_offset;
+                let src_s = base.stable_va + target.scale_offset;
+                let dst_w = baked_region.ptr() + target.weight_offset;
+                let dst_s = baked_region.ptr() + target.scale_offset;
+
+                let launch_bake = |w_off: u64,
+                                   s_off: u64,
+                                   rows_i32: i32,
+                                   args: &LoraBakeDeltaArgs|
+                 -> Result<()> {
+                    match target.lane {
+                        QuantLane::Fp8Rowwise => self.ops.lora_bake_fp8_rowwise(
+                            src_w + w_off,
+                            src_s + s_off,
+                            dst_w + w_off,
+                            dst_s + s_off,
+                            rows_i32,
+                            prep.k_i32,
+                            args,
                             self.compute_stream,
                         ),
-                        Err(err) => Err(err),
+                        QuantLane::Int8ConvRot => self.ops.lora_bake_int8_convrot(
+                            src_w + w_off,
+                            src_s + s_off,
+                            dst_w + w_off,
+                            dst_s + s_off,
+                            rows_i32,
+                            prep.k_i32,
+                            args,
+                            self.compute_stream,
+                        ),
+                        QuantLane::Nvfp4 => {
+                            let s2_off = prep.scale2_offset.ok_or_else(|| {
+                                Error::Weights(format!(
+                                    "NVFP4 CoW bake {:?} missing scale_2 offset",
+                                    target.key
+                                ))
+                            })?;
+                            self.ops.lora_bake_nvfp4(
+                                src_w + w_off,
+                                src_s + s_off,
+                                base.stable_va + s2_off,
+                                dst_w + w_off,
+                                dst_s + s_off,
+                                baked_region.ptr() + s2_off,
+                                None,
+                                rows_i32,
+                                prep.k_i32,
+                                args,
+                                self.compute_stream,
+                            )
+                        }
+                        _ => unreachable!(),
                     }
+                };
+
+                let max_strip_rows = delta_buf.as_ref().and_then(|buf| {
+                    let row_bytes = k.checked_mul(std::mem::size_of::<f32>())?;
+                    let raw = buf.bytes().checked_div(row_bytes)?;
+                    if raw == 0
+                        || (target.lane == QuantLane::Nvfp4
+                            && grid == QuantBakeGrid::Refit
+                            && raw < n)
+                    {
+                        None
+                    } else if raw >= n {
+                        Some(n)
+                    } else if raw >= 16 {
+                        Some(raw & !15)
+                    } else {
+                        Some(raw)
+                    }
+                });
+
+                if let (Some(d_buf), Some(strip_cap)) = (delta_buf.as_ref(), max_strip_rows) {
+                    let args = LoraBakeDeltaArgs {
+                        dense_delta: Some(d_buf.ptr()),
+                        dense_delta_is_bf16: false,
+                        dense_scale: 1.0,
+                        rounding: QuantBakeRounding::Feedback,
+                        grid,
+                        seed,
+                        ..LoraBakeDeltaArgs::default()
+                    };
+                    let mut row_start = 0usize;
+                    while row_start < n {
+                        let strip_rows = (n - row_start).min(strip_cap);
+                        let up_strip_ptr = up_ptr
+                            + (row_start as u64)
+                                * (prep.total_rank as u64)
+                                * (std::mem::size_of::<f32>() as u64);
+                        self.cublas.matmul_nn_f32(
+                            up_strip_ptr,
+                            down_ptr,
+                            d_buf.ptr(),
+                            strip_rows,
+                            k,
+                            prep.total_rank,
+                            &self.cublas_workspace,
+                            self.compute_stream,
+                        )?;
+                        let (w_off, s_off) = match target.lane {
+                            QuantLane::Fp8Rowwise | QuantLane::Int8ConvRot => (
+                                (row_start as u64) * (k as u64),
+                                (row_start as u64) * (std::mem::size_of::<f32>() as u64),
+                            ),
+                            QuantLane::Nvfp4 => (
+                                (row_start as u64) * ((k / 2) as u64),
+                                (row_start as u64) * ((k / 16) as u64),
+                            ),
+                            _ => unreachable!(),
+                        };
+                        launch_bake(w_off, s_off, strip_rows as i32, &args)?;
+                        row_start += strip_rows;
+                    }
+                } else {
+                    let args = LoraBakeDeltaArgs {
+                        up: Some(up_ptr),
+                        down: Some(down_ptr),
+                        rank: prep.total_rank_i32,
+                        alpha: 1.0,
+                        rounding: QuantBakeRounding::Feedback,
+                        grid,
+                        seed,
+                        ..LoraBakeDeltaArgs::default()
+                    };
+                    launch_bake(0, 0, prep.n_i32, &args)?;
                 }
-                _ => unreachable!(),
-            };
-            let sync_res = self.sync_compute_stream();
-            drop(up_buf);
-            drop(down_buf);
-            if let Err(err) = launch_res.and(sync_res) {
+            }
+
+            // 5. Single stream drain for the entire block: ensures async H2D upload, all cuBLASLt
+            //    delta GEMMs, and all GPU bake writes have completed before releasing scratch.
+            staged_upload.wait()?;
+            Ok(Some(()))
+        })();
+
+        match bake_res {
+            Ok(Some(())) => {}
+            Ok(None) => {
+                abort_overlay(baked_pin);
+                return Ok(None);
+            }
+            Err(err) => {
                 abort_overlay(baked_pin);
                 return Err(err);
             }
-        }
-
-        // 5. Ensure all GPU bake writes have completed, arm lazy pre-eviction D2H capture on
-        //    `baked_region`, and IMMEDIATELY evict the shadowed base `varena::Region`'s GPU
-        //    physical pages (`1-for-1` swap -> `~0 B` net extra VRAM!).
-        if let Err(err) = self.sync_compute_stream() {
-            abort_overlay(baked_pin);
-            return Err(err);
         }
         host_state.unbacked_evicted.store(false, Ordering::Release);
         baked_region.set_evict_capture_needed(!host_state.has_host_buf());
