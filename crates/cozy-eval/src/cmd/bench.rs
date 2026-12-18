@@ -10,9 +10,10 @@ use cozy_eval::bench::{
     DEFAULT_BENCH_DATASET, DEFAULT_POD_COMFY_DIR, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID,
     FalRunner, GPU_PROFILES, KERNEL_SETTINGS, KernelSettingSpec, ModelBenchSpec, PodManager,
     PodRentOutcome, PromptCase, PromptRewriter, TARGET_GPU_IDS, compute_kernel_ref_comparison,
-    default_model_specs, detect_machine_gpu, find_kernel_setting, find_model_spec, generate_report,
-    gpu_profile, kernel_settings_for_arch, load_prompt_suite, normalize_gpu_id,
-    resolve_hub_bench_suite, score_record_if_needed, serve_reports, validate_prompt_suite_assets,
+    default_model_specs, detect_git_rc_tag, detect_machine_info, find_kernel_setting,
+    find_model_spec, generate_report, gpu_profile, kernel_settings_for_arch, load_prompt_suite,
+    normalize_gpu_id, resolve_hub_bench_suite, resolve_rc_version, score_record_if_needed,
+    serve_reports, validate_prompt_suite_assets,
 };
 use cozy_eval::metrics::vlm_judge::{
     CozyLlamaJudge, DEFAULT_COZY_VLM_BATCH_SIZE, DEFAULT_COZY_VLM_TARGET, MAX_COZY_RUN_BATCH_SIZE,
@@ -23,7 +24,6 @@ use cozy_eval::{EvalError, Result};
 use super::{NativeScorerArgs, VlmBackendArgs, load_optional_face_id_scorer, parse_csv_list};
 
 const DEFAULT_CACHE_DIR: &str = "benchmarks/cache";
-const DEFAULT_OLD_VERSION: &str = "v0.1.0";
 const DEFAULT_FALLBACK_GPU: &str = "h100-sxm5-80gb";
 
 #[derive(Debug, Args)]
@@ -100,9 +100,11 @@ struct BenchRcArgs {
     /// Cozy GPU machine/pod name to run benchmarks and VLM judging on (`--on <machine>`).
     #[arg(long)]
     machine: String,
-    /// Cozy release/RC version label stamped onto new cache records (e.g. `rc/0.29.0`).
+    /// Cozy SemVer 2.0.0 release/RC version label stamped onto new cache records
+    /// (e.g. `0.29.0-rc.1`, `0.29.0-rc.2`, `0.29.0`). Auto-detected from
+    /// `cozy machine show <machine> --json` if omitted.
     #[arg(long)]
-    version: String,
+    version: Option<String>,
     /// Output directory for `index.html`, `report-data.json`, and `assets/` (defaults to `reports/benchmark-<version>`).
     #[arg(long)]
     out: Option<PathBuf>,
@@ -112,9 +114,10 @@ struct BenchRcArgs {
     /// Target GPU SKU override (auto-detected via `cozy machine show <machine>` if omitted).
     #[arg(long)]
     gpu: Option<String>,
-    /// Cozy baseline version ("Old Cozy") compared in Tab 3.
-    #[arg(long, default_value = DEFAULT_OLD_VERSION)]
-    old_version: String,
+    /// Optional Cozy baseline version ("Old Cozy") compared in Tab 3 (e.g. `0.29.0-rc.1`, `0.28.0`).
+    /// Defaults to the immediately preceding SemVer version in cache.
+    #[arg(long)]
+    old_version: Option<String>,
     /// Optional comma-separated model IDs (defaults to built-in model catalog).
     #[arg(long)]
     models: Option<String>,
@@ -221,7 +224,8 @@ struct BenchRunArgs {
     /// Path to the `cozy` CLI binary.
     #[arg(long, default_value = "cozy")]
     cozy_bin: PathBuf,
-    /// Cozy version label stamped onto new Cozy cache records.
+    /// Cozy SemVer 2.0.0 version label stamped onto new Cozy cache records
+    /// (e.g. `0.29.0-rc.1`, `0.29.0-rc.2`, `0.29.0`).
     #[arg(long, default_value = "current")]
     cozy_version: String,
     /// Optional Cozy worker/engine SHA override.
@@ -293,7 +297,8 @@ struct KernelSweepArgs {
     /// Ignore cached kernel-sweep records and re-run all selected kernels.
     #[arg(long)]
     force: bool,
-    /// Cozy version label stamped onto new kernel-sweep cache records.
+    /// Cozy SemVer 2.0.0 version label stamped onto new kernel-sweep cache records
+    /// (e.g. `0.29.0-rc.1`, `0.29.0-rc.2`, `0.29.0`).
     #[arg(long, default_value = "current")]
     cozy_version: String,
     /// Optional Cozy worker/engine SHA override.
@@ -334,12 +339,14 @@ struct BenchReportArgs {
     cache_dir: PathBuf,
     #[command(flatten)]
     suite_args: BenchSuiteArgs,
-    /// Cozy version treated as the current candidate in report comparisons.
+    /// Cozy SemVer 2.0.0 version treated as the current candidate in report comparisons
+    /// (e.g. `0.29.0-rc.2`, `0.29.0`). Defaults to the highest SemVer version in cache.
     #[arg(long)]
     current_version: Option<String>,
-    /// Cozy version treated as the baseline ("Old Cozy") in Tab 3.
-    #[arg(long, default_value = DEFAULT_OLD_VERSION)]
-    old_version: String,
+    /// Optional Cozy baseline version ("Old Cozy") in Tab 3 (e.g. `0.29.0-rc.1`, `0.28.0`).
+    /// Defaults to the immediately preceding SemVer version in cache.
+    #[arg(long)]
+    old_version: Option<String>,
     /// Report page title.
     #[arg(
         long,
@@ -418,11 +425,16 @@ impl BenchRcArgs {
             .map(|a| a.to_ascii_lowercase())
             .collect();
 
+        let machine_info = detect_machine_info(&self.cozy_bin, &self.machine);
+
         let gpu_sku = match self.gpu {
             Some(explicit) => normalize_gpu_id(&explicit),
-            None => match detect_machine_gpu(&self.cozy_bin, &self.machine) {
+            None => match machine_info.as_ref().and_then(|m| m.gpu_sku.clone()) {
                 Some(detected) => {
-                    println!("[bench rc] Auto-detected GPU `{detected}` on machine `{}`", self.machine);
+                    println!(
+                        "[bench rc] Auto-detected GPU `{detected}` on machine `{}`",
+                        self.machine
+                    );
                     detected
                 }
                 None => {
@@ -435,9 +447,48 @@ impl BenchRcArgs {
             },
         };
 
+        let worker_sha = self
+            .worker_sha
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let detected = machine_info.as_ref().and_then(|m| m.commit.clone());
+                if let Some(ref sha) = detected {
+                    println!(
+                        "[bench rc] Auto-detected worker SHA `{sha}` on machine `{}`",
+                        self.machine
+                    );
+                }
+                detected
+            });
+
+        let git_rc_tag = if self.version.is_none() {
+            worker_sha.as_deref().and_then(detect_git_rc_tag)
+        } else {
+            None
+        };
+        let version = resolve_rc_version(
+            self.version.as_deref(),
+            machine_info.as_ref(),
+            worker_sha.as_deref(),
+            git_rc_tag.as_deref(),
+        )
+        .ok_or_else(|| {
+            EvalError::Config(format!(
+                "could not auto-detect Cozy version from `cozy machine show {} --json`; pass `--version <semver>` (e.g. `0.29.0-rc.1`, `0.29.0-rc.2`, `0.29.0`)",
+                self.machine
+            ))
+        })?;
+        if self.version.is_none() {
+            println!(
+                "[bench rc] Auto-detected version `{version}` on machine `{}`",
+                self.machine
+            );
+        }
+
         let out_dir = self
             .out
-            .unwrap_or_else(|| default_report_out_dir(Some(&self.version)));
+            .unwrap_or_else(|| default_report_out_dir(Some(&version)));
         let cache = BenchCache::open(&self.cache_dir)?;
 
         let needs_rewriter = arms.iter().any(|a| a == "qwen4" || a == "official");
@@ -457,8 +508,8 @@ impl BenchRcArgs {
 
         let cozy = CozyRunner::new(CozyRunnerConfig {
             cozy_bin: self.cozy_bin.clone(),
-            cozy_version: self.version.clone(),
-            worker_sha: self.worker_sha.clone(),
+            cozy_version: version.clone(),
+            worker_sha,
             machine: Some(self.machine.clone()),
             gpu_sku: Some(gpu_sku.clone()),
             lane: self.lane.clone(),
@@ -524,9 +575,9 @@ impl BenchRcArgs {
         };
 
         let cfg = BenchReportConfig {
-            title: format!("Cozy Creator {} — Release Benchmark Report", self.version),
-            current_version: Some(self.version.clone()),
-            old_version: Some(self.old_version.clone()),
+            title: format!("Cozy Creator {version} — Release Benchmark Report"),
+            current_version: Some(version.clone()),
+            old_version: self.old_version,
             skip_eval: self.dry_run,
             rescore: self.rescore,
             cases,
@@ -534,7 +585,7 @@ impl BenchRcArgs {
         let summary = generate_report(&cache, &out_dir, &cfg, &scorers)?;
         println!(
             "RC benchmark complete | version={} gpu={} runs={} report={} evals_computed={} assets={} integrity_warnings={}",
-            self.version,
+            version,
             gpu_sku,
             cozy_done,
             summary.index_html.display(),
@@ -1244,7 +1295,7 @@ impl BenchReportArgs {
         let cfg = BenchReportConfig {
             title: self.title,
             current_version: self.current_version,
-            old_version: Some(self.old_version),
+            old_version: self.old_version,
             skip_eval: self.skip_eval,
             rescore: self.rescore,
             cases,

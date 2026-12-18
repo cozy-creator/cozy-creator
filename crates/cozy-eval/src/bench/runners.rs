@@ -35,8 +35,8 @@ use strassen_media::decode_image_file_rgb;
 
 use super::cache::{BenchCache, comfy_cache_key, cozy_kernel_cache_key, fal_cache_key};
 use super::schema::{
-    CacheRecord, GpuProfile, KernelTelemetry, ModelBenchSpec, PromptCase, find_kernel_setting,
-    gpu_profile, normalize_gpu_id, normalize_kernel_setting_id,
+    CacheRecord, GpuProfile, KernelTelemetry, ModelBenchSpec, PromptCase, compare_semver_versions,
+    find_kernel_setting, gpu_profile, normalize_gpu_id, normalize_kernel_setting_id,
 };
 use crate::prompt_expander::{
     discover_calcifer_holder, parse_calcifer_rewrite_sse_detailed, percent_encode_path_segment,
@@ -1940,10 +1940,20 @@ impl PodManager {
     }
 }
 
-/// Auto-detect the canonical GPU SKU slug for a Cozy machine/pod by calling
-/// `cozy machine show <pod> --json` and inspecting `rental.sku`, `rental.accelerator`,
-/// and `status.gpus[0].name`.
-pub fn detect_machine_gpu(cozy_bin: &Path, pod_name: &str) -> Option<String> {
+/// Hardware and software metadata parsed from `cozy machine show <pod> --json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MachineBuildInfo {
+    /// Canonical GPU SKU slug (e.g. `"h100-sxm5-80gb"`, `"rtx-5090"`).
+    pub gpu_sku: Option<String>,
+    /// Worker binary version from `status.version` (e.g. `"0.29.0-dev+gd3a30e9e"`, `"0.29.0-rc.1"`, `"0.29.0"`).
+    pub version: Option<String>,
+    /// Worker build commit SHA from `status.commit` (e.g. `"d3a30e9e..."`).
+    pub commit: Option<String>,
+}
+
+/// Auto-detect GPU SKU, worker version, and worker commit SHA for a Cozy machine/pod by calling
+/// `cozy machine show <pod> --json`.
+pub fn detect_machine_info(cozy_bin: &Path, pod_name: &str) -> Option<MachineBuildInfo> {
     let out = cozy_cmd(cozy_bin)
         .args(["machine", "show", pod_name, "--json"])
         .output()
@@ -1952,7 +1962,161 @@ pub fn detect_machine_gpu(cozy_bin: &Path, pod_name: &str) -> Option<String> {
         return None;
     }
     let val: Value = serde_json::from_slice(&out.stdout).ok()?;
-    extract_gpu_sku_from_machine_json(&val)
+    Some(extract_machine_info_from_json(&val))
+}
+
+/// Auto-detect the canonical GPU SKU slug for a Cozy machine/pod by calling
+/// `cozy machine show <pod> --json` and inspecting `rental.sku`, `rental.accelerator`,
+/// and `status.gpus[0].name`.
+pub fn detect_machine_gpu(cozy_bin: &Path, pod_name: &str) -> Option<String> {
+    detect_machine_info(cozy_bin, pod_name).and_then(|info| info.gpu_sku)
+}
+
+fn extract_sha_from_build_metadata(version: &str) -> Option<String> {
+    let (_, build) = version.split_once('+')?;
+    let rest = build
+        .strip_prefix("dev.g")
+        .or_else(|| build.strip_prefix('g'))
+        .unwrap_or(build);
+    let hex: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    if hex.len() >= 7 {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn short_commit_sha(commit: &str) -> Option<String> {
+    let hex: String = commit
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit())
+        .take(8)
+        .collect();
+    if hex.len() >= 7 {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn extract_machine_info_from_json(val: &Value) -> MachineBuildInfo {
+    let gpu_sku = extract_gpu_sku_from_machine_json(val);
+    let version = val
+        .pointer("/status/version")
+        .or_else(|| val.pointer("/version"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let commit = val
+        .pointer("/status/commit")
+        .or_else(|| val.pointer("/commit"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            version
+                .as_deref()
+                .and_then(extract_sha_from_build_metadata)
+        });
+    MachineBuildInfo {
+        gpu_sku,
+        version,
+        commit,
+    }
+}
+
+fn is_semver_rc_tag(tag: &str) -> bool {
+    let s = tag.strip_prefix('v').unwrap_or(tag);
+    let Some((core, rc_num)) = s.split_once("-rc.") else {
+        return false;
+    };
+    let mut parts = core.split('.');
+    let core_ok = matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), Some(c), None)
+            if !a.is_empty()
+                && !b.is_empty()
+                && !c.is_empty()
+                && a.bytes().all(|x| x.is_ascii_digit())
+                && b.bytes().all(|x| x.is_ascii_digit())
+                && c.bytes().all(|x| x.is_ascii_digit())
+    );
+    core_ok && !rc_num.is_empty() && rc_num.bytes().all(|x| x.is_ascii_digit())
+}
+
+/// Look up the highest SemVer RC tag (`v<x.y.z>-rc.<N>` or `<x.y.z>-rc.<N>`) pointing at `commit`
+/// in the local git repository, if available.
+pub fn detect_git_rc_tag(commit: &str) -> Option<String> {
+    let trimmed = commit.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let out = Command::new("git")
+        .args(["tag", "--points-at", trimmed])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut rc_tags: Vec<String> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|t| is_semver_rc_tag(t))
+        .map(str::to_owned)
+        .collect();
+    rc_tags.sort_by(|a, b| compare_semver_versions(a, b));
+    rc_tags.pop()
+}
+
+fn attach_semver_build_sha(raw_ver: &str, commit: Option<&str>) -> String {
+    let trimmed = raw_ver.trim();
+    let normalized = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .filter(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        .unwrap_or(trimmed);
+    if normalized.contains('+') {
+        return normalized.to_owned();
+    }
+    if normalized.contains('-')
+        && let Some(sha8) = commit.and_then(short_commit_sha)
+    {
+        return format!("{normalized}+{sha8}");
+    }
+    normalized.to_owned()
+}
+
+/// Resolve the canonical SemVer version label for `bench rc`:
+/// - When `explicit_version` is passed (e.g. `0.29.0-rc.1`, `0.29.0-rc.1+d3a30e9e`, `0.29.0`),
+///   normalizes any leading `v` and appends `+<sha8>` for prereleases when `commit` is known and
+///   no `+build` metadata is already present.
+/// - Otherwise prefers a matching SemVer RC git tag (`v<x.y.z>-rc.<N>`) pointing at `commit`
+///   (formatted as `<x.y.z>-rc.<N>+<sha8>`), falling back to the pod's `status.version`.
+pub fn resolve_rc_version(
+    explicit_version: Option<&str>,
+    machine_info: Option<&MachineBuildInfo>,
+    commit: Option<&str>,
+    git_rc_tag: Option<&str>,
+) -> Option<String> {
+    let effective_commit = commit.or_else(|| machine_info.and_then(|m| m.commit.as_deref()));
+    if let Some(explicit) = explicit_version.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(attach_semver_build_sha(explicit, effective_commit));
+    }
+    if let Some(tag) = git_rc_tag.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(attach_semver_build_sha(tag, effective_commit));
+    }
+    if let Some(pod_ver) = machine_info
+        .and_then(|m| m.version.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(attach_semver_build_sha(pod_ver, effective_commit));
+    }
+    None
 }
 
 fn extract_gpu_sku_from_machine_json(val: &Value) -> Option<String> {
@@ -3088,6 +3252,67 @@ mod tests {
                 "rental": { "accelerator": "NVIDIA B200" }
             })),
             Some("b200".to_owned())
+        );
+    }
+
+    #[test]
+    fn extract_machine_info_and_resolve_rc_version_handles_semver_tags_and_build_shas() {
+        let info = extract_machine_info_from_json(&json!({
+            "rental": { "sku": "h100-sxm5-80gb" },
+            "status": {
+                "version": "0.29.0-dev+gd3a30e9e",
+                "commit": "d3a30e9e11223344556677889900aabbccddeeff",
+                "gpus": [{ "name": "NVIDIA H100 80GB HBM3" }]
+            }
+        }));
+        assert_eq!(info.gpu_sku.as_deref(), Some("h100-sxm5-80gb"));
+        assert_eq!(info.version.as_deref(), Some("0.29.0-dev+gd3a30e9e"));
+        assert_eq!(
+            info.commit.as_deref(),
+            Some("d3a30e9e11223344556677889900aabbccddeeff")
+        );
+
+        // Auto-detect with matching git RC tag produces `0.29.0-rc.1+<sha8>`.
+        assert_eq!(
+            resolve_rc_version(None, Some(&info), None, Some("v0.29.0-rc.1")),
+            Some("0.29.0-rc.1+d3a30e9e".to_owned())
+        );
+        // Auto-detect without git tag preserves pod's `0.29.0-dev+gd3a30e9e`.
+        assert_eq!(
+            resolve_rc_version(None, Some(&info), None, None),
+            Some("0.29.0-dev+gd3a30e9e".to_owned())
+        );
+        // Explicit `--version 0.29.0-rc.1` with pod commit attaches `+<sha8>`.
+        assert_eq!(
+            resolve_rc_version(Some("0.29.0-rc.1"), Some(&info), None, None),
+            Some("0.29.0-rc.1+d3a30e9e".to_owned())
+        );
+        // Explicit `--version 0.29.0-rc.1+d3a30e9e` stays verbatim.
+        assert_eq!(
+            resolve_rc_version(Some("0.29.0-rc.1+d3a30e9e"), Some(&info), None, None),
+            Some("0.29.0-rc.1+d3a30e9e".to_owned())
+        );
+        // Explicit final release `--version 0.29.0` does not append `+<sha8>`.
+        assert_eq!(
+            resolve_rc_version(Some("0.29.0"), Some(&info), None, None),
+            Some("0.29.0".to_owned())
+        );
+        // Pod missing `status.commit` still extracts short SHA from `+gedbeb60e`.
+        let info_no_commit = extract_machine_info_from_json(&json!({
+            "status": { "version": "0.29.0-dev+gedbeb60e" }
+        }));
+        assert_eq!(info_no_commit.commit.as_deref(), Some("edbeb60e"));
+        assert_eq!(
+            resolve_rc_version(None, Some(&info_no_commit), None, None),
+            Some("0.29.0-dev+gedbeb60e".to_owned())
+        );
+        // Bare prerelease `0.29.0-dev` + commit attaches `+<sha8>`.
+        let info_bare_dev = extract_machine_info_from_json(&json!({
+            "status": { "version": "0.29.0-dev", "commit": "edbeb60e99887766" }
+        }));
+        assert_eq!(
+            resolve_rc_version(None, Some(&info_bare_dev), None, None),
+            Some("0.29.0-dev+edbeb60e".to_owned())
         );
     }
 }

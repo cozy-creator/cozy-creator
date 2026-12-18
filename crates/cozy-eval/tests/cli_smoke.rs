@@ -1630,10 +1630,13 @@ fn cli_bench_rc_help_defaults_and_retired_refs_dir_refusal() {
     for expected in [
         "--machine",
         "--version",
+        "--old-version",
         "--dataset",
         "fidika/cozy-bench-suite@1.0.0",
         "benchmarks/cache",
-        "v0.1.0",
+        "0.29.0-rc.1",
+        "0.29.0-rc.2",
+        "0.29.0",
         "qwen3.6/ask",
     ] {
         assert!(
@@ -1642,13 +1645,17 @@ fn cli_bench_rc_help_defaults_and_retired_refs_dir_refusal() {
         );
     }
     assert!(
+        !rc_out.contains("v0.1.0"),
+        "hardcoded `v0.1.0` default must not appear in `cozy-eval bench rc --help`:\n{rc_out}"
+    );
+    assert!(
         !rc_out.contains("--refs-dir"),
         "retired `--refs-dir` must be hidden from `cozy-eval bench rc --help`:\n{rc_out}"
     );
 
     // 2. Passing retired `--refs-dir` fails loudly across `bench rc`, `bench run`, `bench report`, `bench kernel-sweep`.
     for argv in [
-        vec!["bench", "rc", "--machine", "test-pod", "--version", "rc/0.29.0", "--refs-dir", "/tmp/old-refs"],
+        vec!["bench", "rc", "--machine", "test-pod", "--version", "0.29.0-rc.1", "--refs-dir", "/tmp/old-refs"],
         vec!["bench", "run", "--refs-dir", "/tmp/old-refs", "--dry-run"],
         vec!["bench", "report", "--refs-dir", "/tmp/old-refs", "--skip-eval"],
         vec!["bench", "kernel-sweep", "--gpu", "h100", "--refs-dir", "/tmp/old-refs", "--dry-run"],

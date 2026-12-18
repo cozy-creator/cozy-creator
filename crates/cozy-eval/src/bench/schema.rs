@@ -1754,7 +1754,7 @@ pub struct CacheRecord {
     /// ComfyUI environment fingerprint (`comfyui_sha`, `custom_nodes`, `comfy_kitchen`, `torch`, `flags`).
     #[serde(default)]
     pub comfy_fingerprint: BTreeMap<String, Value>,
-    /// Cozy version label (e.g. `"v0.1.0"`, `"v0.1.0-perf"`, `"rc/0.29.0"`).
+    /// Cozy SemVer version label (e.g. `"0.29.0-rc.1"`, `"0.29.0-rc.1+d3a30e9e"`, `"0.29.0"`).
     #[serde(default)]
     pub cozy_version: Option<String>,
     /// UTC creation timestamp (ISO-8601 / RFC 3339).
@@ -1868,6 +1868,150 @@ impl CacheRecord {
     /// then `execution_s`.
     pub fn primary_time_s(&self) -> Option<f64> {
         self.warm_median_s.or(self.wall_s).or(self.execution_s)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemVer<'a> {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Option<Vec<&'a str>>,
+}
+
+fn parse_semver(raw: &str) -> Option<ParsedSemVer<'_>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip optional leading `rc/` and/or `v` prefix for comparison.
+    let s = trimmed
+        .strip_prefix("rc/")
+        .or_else(|| trimmed.strip_prefix("RC/"))
+        .unwrap_or(trimmed);
+    let s = s
+        .strip_prefix('v')
+        .or_else(|| s.strip_prefix('V'))
+        .unwrap_or(s);
+
+    // Strip optional `+build` metadata (ignored for SemVer precedence).
+    let core_and_pre = match s.split_once('+') {
+        Some((before, build)) => {
+            if build.is_empty() {
+                return None;
+            }
+            before
+        }
+        None => s,
+    };
+
+    // Split optional `-prerelease`.
+    let (core, pre_str) = match core_and_pre.split_once('-') {
+        Some((before, pre)) => {
+            if pre.is_empty() {
+                return None;
+            }
+            (before, Some(pre))
+        }
+        None => (core_and_pre, None),
+    };
+
+    let mut parts = core.split('.');
+    let major_s = parts.next()?;
+    let minor_s = parts.next()?;
+    let patch_s = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if major_s.is_empty()
+        || minor_s.is_empty()
+        || patch_s.is_empty()
+        || !major_s.bytes().all(|b| b.is_ascii_digit())
+        || !minor_s.bytes().all(|b| b.is_ascii_digit())
+        || !patch_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let major = major_s.parse::<u64>().ok()?;
+    let minor = minor_s.parse::<u64>().ok()?;
+    let patch = patch_s.parse::<u64>().ok()?;
+
+    let prerelease = match pre_str {
+        Some(pre) => {
+            let idents: Vec<&str> = pre.split('.').collect();
+            if idents.iter().any(|id| id.is_empty()) {
+                return None;
+            }
+            Some(idents)
+        }
+        None => None,
+    };
+
+    Some(ParsedSemVer {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+fn compare_ascii_numeric_str(a: &str, b: &str) -> std::cmp::Ordering {
+    let a_trim = a.trim_start_matches('0');
+    let b_trim = b.trim_start_matches('0');
+    a_trim.len().cmp(&b_trim.len()).then_with(|| a_trim.cmp(b_trim))
+}
+
+/// Compare two version labels using SemVer 2.0.0 precedence (`major.minor.patch[-pre][+build]`),
+/// stripping optional leading `rc/` and/or `v` prefixes.
+///
+/// - `major.minor.patch` compare numerically.
+/// - Releases sort higher than prereleases (`0.29.0 > 0.29.0-rc.10 > 0.29.0-rc.2 > 0.29.0-rc.1 > 0.29.0-dev`).
+/// - Dot-separated prerelease identifiers compare numerically when both are pure ASCII digits,
+///   otherwise lexicographically, with numeric identifiers sorting lower than non-numeric
+///   identifiers (SemVer 2.0.0 §11.4).
+/// - Build metadata (`+...`) does not affect SemVer precedence; equal-precedence strings tie-break
+///   deterministically by raw string order.
+/// - Non-SemVer strings sort before valid SemVer strings lexicographically so legacy labels never panic.
+pub fn compare_semver_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (parse_semver(a), parse_semver(b)) {
+        (Some(pa), Some(pb)) => {
+            let core_ord = (pa.major, pa.minor, pa.patch).cmp(&(pb.major, pb.minor, pb.patch));
+            if core_ord != Ordering::Equal {
+                return core_ord;
+            }
+            let pre_ord = match (&pa.prerelease, &pb.prerelease) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(ida), Some(idb)) => {
+                    let mut ord = Ordering::Equal;
+                    for (ia, ib) in ida.iter().zip(idb.iter()) {
+                        let a_num = ia.bytes().all(|c| c.is_ascii_digit());
+                        let b_num = ib.bytes().all(|c| c.is_ascii_digit());
+                        let item_ord = match (a_num, b_num) {
+                            (true, true) => compare_ascii_numeric_str(ia, ib),
+                            (true, false) => Ordering::Less,
+                            (false, true) => Ordering::Greater,
+                            (false, false) => ia.cmp(ib),
+                        };
+                        if item_ord != Ordering::Equal {
+                            ord = item_ord;
+                            break;
+                        }
+                    }
+                    if ord == Ordering::Equal {
+                        ida.len().cmp(&idb.len())
+                    } else {
+                        ord
+                    }
+                }
+            };
+            pre_ord.then_with(|| a.cmp(b))
+        }
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => a.cmp(b),
     }
 }
 
@@ -2111,5 +2255,69 @@ mod tests {
             expected_outputs: vec!["/nonexistent/desired_output.png".to_owned()],
         };
         assert!(validate_prompt_suite_assets(&[missing_expected]).is_err());
+    }
+
+    #[test]
+    fn compare_semver_versions_follows_semver_2_0_0_precedence_and_build_metadata() {
+        let mut versions = vec![
+            "0.29.0",
+            "0.29.0-rc.10",
+            "0.29.0-rc.2+abcd1234",
+            "0.29.0-rc.1+d3a30e9e",
+            "0.29.0-rc.1",
+            "0.29.0-dev+g11111111",
+            "0.29.0-dev+edbeb60e",
+            "v0.28.0",
+            "v0.1.0",
+            "legacy-unversioned",
+        ];
+        versions.sort_by(|a, b| compare_semver_versions(a, b));
+        assert_eq!(
+            versions,
+            vec![
+                "legacy-unversioned",
+                "v0.1.0",
+                "v0.28.0",
+                "0.29.0-dev+edbeb60e",
+                "0.29.0-dev+g11111111",
+                "0.29.0-rc.1",
+                "0.29.0-rc.1+d3a30e9e",
+                "0.29.0-rc.2+abcd1234",
+                "0.29.0-rc.10",
+                "0.29.0",
+            ]
+        );
+
+        // SemVer 2.0.0 §11.4: numeric prerelease < non-numeric, shorter < longer prefix.
+        assert_eq!(
+            compare_semver_versions("0.29.0-1", "0.29.0-alpha"),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_semver_versions("0.29.0-rc", "0.29.0-rc.1"),
+            std::cmp::Ordering::Less
+        );
+        // Optional `v` and `rc/` prefixes strip cleanly.
+        assert_eq!(
+            compare_semver_versions("v0.29.0-rc.1", "0.29.0-rc.2"),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_semver_versions("0.29.0-rc.2", "rc/0.29.0"),
+            std::cmp::Ordering::Less
+        );
+        // Exact owner-refinement sequence: dev+<sha> < rc.1+<sha> < rc.2+<sha> < release.
+        assert_eq!(
+            compare_semver_versions("0.29.0-dev+edbeb60e", "0.29.0-rc.1+d3a30e9e"),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_semver_versions("0.29.0-rc.1+d3a30e9e", "0.29.0-rc.2+abcd1234"),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_semver_versions("0.29.0-rc.2+abcd1234", "0.29.0"),
+            std::cmp::Ordering::Less
+        );
     }
 }

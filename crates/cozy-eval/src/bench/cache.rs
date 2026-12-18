@@ -12,7 +12,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::schema::{
     BenchEvalScore, CacheRecord, KernelRefComparison, KernelTelemetry, TARGET_GPU_IDS,
-    normalize_gpu_id, normalize_kernel_setting_id,
+    compare_semver_versions, normalize_gpu_id, normalize_kernel_setting_id,
 };
 use crate::Result;
 
@@ -283,6 +283,9 @@ impl BenchCache {
             }
         }
 
+        let mut cozy_versions: Vec<String> = cozy_versions.into_iter().collect();
+        cozy_versions.sort_by(|a, b| compare_semver_versions(a, b));
+
         Ok(CacheStatus {
             cache_dir: self.root.to_string_lossy().into_owned(),
             counts: CacheCounts {
@@ -292,7 +295,7 @@ impl BenchCache {
                 eval: evals.len(),
                 blobs,
             },
-            cozy_versions: cozy_versions.into_iter().collect(),
+            cozy_versions,
             comfy_shas: comfy_shas.into_iter().collect(),
             gpu_skus: gpu_skus.into_iter().collect(),
             target_gpus: TARGET_GPU_IDS.iter().map(|s| (*s).to_owned()).collect(),

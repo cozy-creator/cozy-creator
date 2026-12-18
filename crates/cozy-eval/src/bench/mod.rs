@@ -29,15 +29,16 @@ pub use report::{
     generate_report, resolve_record_ref_paths, score_record_if_needed,
 };
 pub use runners::{
-    ComfyRunner, CozyRunner, CozyRunnerConfig, DEFAULT_POD_COMFY_DIR, FalRunner, PodManager,
-    PodRentOutcome, PromptRewriter, RentedPod, RewriteOutcome, detect_machine_gpu,
+    ComfyRunner, CozyRunner, CozyRunnerConfig, DEFAULT_POD_COMFY_DIR, FalRunner, MachineBuildInfo,
+    PodManager, PodRentOutcome, PromptRewriter, RentedPod, RewriteOutcome, detect_git_rc_tag,
+    detect_machine_gpu, detect_machine_info, resolve_rc_version,
 };
 pub use schema::{
     BenchEvalScore, CacheRecord, DEFAULT_BENCH_DATASET, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID,
     GPU_PROFILES, GpuProfile, KERNEL_SETTINGS, KernelRefComparison, KernelSettingSpec,
     KernelTelemetry, LOSSY_QUALITY_FLOOR_SSIM, LOSSY_QUALITY_FLOOR_VIE_DELTA, ModelBenchSpec,
-    PromptCase, TARGET_GPU_IDS, default_model_specs, find_kernel_setting, find_model_spec,
-    gpu_profile, kernel_settings_for_arch, load_prompt_suite, normalize_gpu_id,
+    PromptCase, TARGET_GPU_IDS, compare_semver_versions, default_model_specs, find_kernel_setting,
+    find_model_spec, gpu_profile, kernel_settings_for_arch, load_prompt_suite, normalize_gpu_id,
     normalize_kernel_setting_id, resolve_hub_bench_suite, resolve_hub_bench_suite_with_calcifer,
     validate_prompt_suite_assets,
 };
