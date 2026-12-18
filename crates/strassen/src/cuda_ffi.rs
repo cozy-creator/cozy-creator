@@ -1872,6 +1872,16 @@ impl DeviceBuf {
         unsafe { self.driver.memset_d8_async(self.ptr, 0, self.bytes, stream.raw()) }
     }
 
+    /// Record that an additional CUDA stream (`stream`) reads or writes this buffer so
+    /// `varena` fences both the allocating stream and `stream` before reusing its pages.
+    pub fn record_stream(&self, stream: StreamHandle) -> Result<()> {
+        if self.ptr == 0 {
+            return Ok(());
+        }
+        varena::working::record_stream(self.device, self.ptr, stream.raw() as u64)
+            .map_err(varena_bridge::map_varena_err)
+    }
+
     #[inline]
     pub(crate) fn driver(&self) -> &Arc<CudaDriver> {
         &self.driver
@@ -2235,6 +2245,7 @@ impl<G> Drop for PinnedDtoHBatch<G> {
 pub struct OwnedStream {
     driver: Arc<CudaDriver>,
     context: ContextHandle,
+    device: CuDevice,
     stream: CuStream,
 }
 
@@ -2243,7 +2254,7 @@ pub struct OwnedStream {
 unsafe impl Send for OwnedStream {}
 
 impl OwnedStream {
-    pub fn new(driver: Arc<CudaDriver>, context: ContextHandle) -> Result<Self> {
+    pub fn new(driver: Arc<CudaDriver>, context: ContextHandle, device: CuDevice) -> Result<Self> {
         let stream = {
             let _ctx = driver.push_context(context)?;
             driver.stream_create(CU_STREAM_NON_BLOCKING)?
@@ -2251,6 +2262,7 @@ impl OwnedStream {
         Ok(Self {
             driver,
             context,
+            device,
             stream,
         })
     }
@@ -2271,6 +2283,11 @@ impl Drop for OwnedStream {
     fn drop(&mut self) {
         if !self.stream.is_null() {
             let _ctx = self.driver.push_context(self.context).ok();
+            // Seal any pending varena fence stamps while the stream handle is still live, and
+            // retire immediately if quiescent so varena never calls `cuEventRecord` on a
+            // destroyed `CUstream`.
+            let _ = varena::working::seal_stream(self.device, self.stream as u64);
+            let _ = varena::working::retire_stream(self.device, self.stream as u64);
             // SAFETY: `self.stream` is owned exclusively by `self` on `self.context`.
             let _ = unsafe { self.driver.stream_destroy(self.stream) };
             self.stream = std::ptr::null_mut();
@@ -2522,7 +2539,11 @@ impl CudaBlockGraphRuntime {
     /// Create a dedicated non-blocking CUDA stream bound to this runtime's primary CUDA context.
     pub fn create_non_blocking_stream(&self) -> Result<OwnedStream> {
         self.make_current()?;
-        OwnedStream::new(Arc::clone(&self.driver), ContextHandle(self.context))
+        OwnedStream::new(
+            Arc::clone(&self.driver),
+            ContextHandle(self.context),
+            self.device,
+        )
     }
 
     /// Create a lightweight non-timing CUDA event bound to this runtime's primary CUDA context.
@@ -2720,13 +2741,6 @@ impl CudaBlockGraphRuntime {
         }
     }
 
-    /// Begin thread-local CUDA stream capture on `compute_stream` without holding `&mut self`
-    /// across user recording code (enables breakable CUDA graphs via `StepCtx::no_graph`).
-    pub fn begin_stream_capture(&self) -> Result<()> {
-        self.begin_stream_capture_classified()
-            .map_err(|(err, _)| err)
-    }
-
     /// End an active thread-local CUDA stream capture on `compute_stream`, instantiate the
     /// captured `CUgraph`, and store the resulting `CUgraphExec` into `block_graphs[block]`.
     ///
@@ -2766,13 +2780,6 @@ impl CudaBlockGraphRuntime {
         Ok(())
     }
 
-    /// End an active thread-local CUDA stream capture on `compute_stream`, instantiate the
-    /// captured `CUgraph`, and store the resulting `CUgraphExec` into `block_graphs[block]`.
-    pub fn end_and_store_block_graph(&mut self, block: usize) -> Result<()> {
-        self.end_and_store_block_graph_classified(block)
-            .map_err(|(err, _)| err)
-    }
-
     /// Abort an active stream capture on `compute_stream` and destroy the discarded `CUgraph`.
     /// Must ONLY be called when a segment is actively open (`segment_open == true`).
     pub fn abort_stream_capture(&self) {
@@ -2783,50 +2790,6 @@ impl CudaBlockGraphRuntime {
             // SAFETY: `graph` was just returned by `stream_end_capture`.
             let _ = unsafe { self.driver.graph_destroy(graph) };
         }
-    }
-
-    /// Capture the GPU operations recorded by `record` on `compute_stream` into
-    /// `block_graphs[block]` as an instantiated `CUgraphExec`.
-    pub fn capture_block_graph<F>(&mut self, block: usize, record: F) -> Result<()>
-    where
-        F: FnOnce() -> Result<()>,
-    {
-        if block >= self.block_graphs.len() {
-            return Err(Error::Schedule(format!(
-                "block index {block} out of range ({})",
-                self.block_graphs.len()
-            )));
-        }
-        // SAFETY: `compute_stream` is a non-blocking stream idle before capture.
-        unsafe { self.driver.stream_begin_capture(self.compute_stream) }?;
-        let record_res = record();
-        // Always end capture even if `record()` returned an error so the stream returns to normal mode.
-        // SAFETY: `compute_stream` is in capture mode from `stream_begin_capture` above.
-        let graph_res = unsafe { self.driver.stream_end_capture(self.compute_stream) };
-        let graph = match (record_res, graph_res) {
-            (Ok(()), Ok(g)) => g,
-            (Err(err), Ok(g)) => {
-                if !g.is_null() {
-                    // SAFETY: `g` was just returned by `stream_end_capture`.
-                    let _ = unsafe { self.driver.graph_destroy(g) };
-                }
-                return Err(err);
-            }
-            (Err(err), Err(_)) => return Err(err),
-            (Ok(()), Err(err)) => return Err(err),
-        };
-        // SAFETY: `graph` is a valid captured `CUgraph`.
-        let exec_res = unsafe { self.driver.graph_instantiate(graph) };
-        // SAFETY: `graph` is no longer needed once instantiated (or on failure).
-        let _ = unsafe { self.driver.graph_destroy(graph) };
-        let exec = exec_res?;
-        if let Some(old) = self.block_graphs[block].replace(exec)
-            && !old.is_null()
-        {
-            // SAFETY: Replacing a prior instantiated graph after synchronization.
-            let _ = unsafe { self.driver.graph_exec_destroy(old) };
-        }
-        Ok(())
     }
 
     /// Replay the captured `CUgraphExec` for `block` on `compute_stream`.
@@ -2976,8 +2939,6 @@ const CUBLASLT_MATMUL_DESC_FAST_ACCUM: c_int = 25;
 const CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE: c_int = 26;
 const CUBLASLT_MATMUL_DESC_A_SCALE_MODE: c_int = 31;
 const CUBLASLT_MATMUL_DESC_B_SCALE_MODE: c_int = 32;
-#[allow(dead_code)]
-const CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F: c_int = 0;
 const CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F: c_int = 3;
 const CUBLASLT_EPILOGUE_BIAS: c_uint = 4;
 const CUBLAS_STATUS_INVALID_VALUE: c_int = 7;
@@ -3104,6 +3065,13 @@ struct CublasLtPlanKey {
     max_workspace_bytes: usize,
 }
 
+/// Entry-count and byte-budget bounds for `CublasLt::plan_cache` (ST-9) so long-lived workers
+/// serving arbitrary prompt/video token counts `M` never grow host memory without bound.
+const DEFAULT_CUBLASLT_PLAN_CACHE_MAX_ENTRIES: usize = 1024;
+const DEFAULT_CUBLASLT_PLAN_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const ESTIMATED_CUBLASLT_PLAN_BYTES: usize = 4 * 1024;
+const ESTIMATED_CUBLASLT_NEG_BYTES: usize = 256;
+
 struct CachedCublasLtPlan {
     desc: CublasLtMatmulDesc,
     a_layout: CublasLtMatrixLayout,
@@ -3112,7 +3080,9 @@ struct CachedCublasLtPlan {
     algo: Option<CublasLtMatmulAlgo>,
     workspace_size: usize,
     supported: bool,
-    desc_lock: Option<Arc<Mutex<()>>>,
+    desc_lock: Option<Mutex<()>>,
+    desc_destroy: Option<FnCublasLtMatmulDescDestroy>,
+    layout_destroy: Option<FnCublasLtMatrixLayoutDestroy>,
 }
 
 impl CachedCublasLtPlan {
@@ -3126,6 +3096,38 @@ impl CachedCublasLtPlan {
             workspace_size: 0,
             supported: false,
             desc_lock: None,
+            desc_destroy: None,
+            layout_destroy: None,
+        }
+    }
+}
+
+impl Drop for CachedCublasLtPlan {
+    fn drop(&mut self) {
+        if let Some(layout_destroy) = self.layout_destroy {
+            if !self.c_layout.is_null() {
+                // SAFETY: Created by `layout_create` and owned exclusively by this plan until last
+                // `Arc` reference drops (before `CublasLt::_lib` unloads).
+                let _ = unsafe { layout_destroy(self.c_layout) };
+                self.c_layout = std::ptr::null_mut();
+            }
+            if !self.b_layout.is_null() {
+                // SAFETY: Created by `layout_create` and owned exclusively by this plan.
+                let _ = unsafe { layout_destroy(self.b_layout) };
+                self.b_layout = std::ptr::null_mut();
+            }
+            if !self.a_layout.is_null() {
+                // SAFETY: Created by `layout_create` and owned exclusively by this plan.
+                let _ = unsafe { layout_destroy(self.a_layout) };
+                self.a_layout = std::ptr::null_mut();
+            }
+        }
+        if let Some(desc_destroy) = self.desc_destroy
+            && !self.desc.is_null()
+        {
+            // SAFETY: Created by `desc_create` and owned exclusively by this plan.
+            let _ = unsafe { desc_destroy(self.desc) };
+            self.desc = std::ptr::null_mut();
         }
     }
 }
@@ -3135,14 +3137,17 @@ fn is_cublas_unsupported(rc: c_int) -> bool {
     rc == CUBLAS_STATUS_NOT_SUPPORTED || rc == CUBLAS_STATUS_INVALID_VALUE
 }
 
-// SAFETY: Cached cuBLASLt descriptors and heuristic algorithms are immutable read-only
-// handles created on the active CUDA context and destroyed on `CublasLt::drop`.
+// SAFETY: Cached cuBLASLt descriptors and heuristic algorithms are created on the active CUDA
+// context and destroyed deterministically in `Drop` when the last `Arc` drops; mutable host-side
+// descriptor attributes are serialized by `desc_lock`.
 unsafe impl Send for CachedCublasLtPlan {}
+// SAFETY: Read-only layouts and heuristic algorithms are immutable; per-call mutable descriptor
+// attributes (`BIAS_POINTER`, `A_SCALE_POINTER`, `B_SCALE_POINTER`) are serialized by `desc_lock`.
+unsafe impl Sync for CachedCublasLtPlan {}
 
 /// Dynamically loaded `cuBLASLt` handle for BF16/FP16/FP8/INT8 linear projections with
-/// per-shape descriptor & heuristic caching (`HashMap<CublasLtPlanKey, CachedCublasLtPlan>`).
+/// LRU-bounded per-shape descriptor & heuristic caching (`BoundedLruPlanCache`).
 pub struct CublasLt {
-    _lib: Library,
     handle: CublasLtHandle,
     destroy: FnCublasLtDestroy,
     desc_create: FnCublasLtMatmulDescCreate,
@@ -3155,7 +3160,12 @@ pub struct CublasLt {
     pref_set_attr: FnCublasLtMatmulPreferenceSetAttribute,
     algo_get_heuristic: FnCublasLtMatmulAlgoGetHeuristic,
     matmul: FnCublasLtMatmul,
-    plan_cache: Mutex<HashMap<CublasLtPlanKey, CachedCublasLtPlan>>,
+    plan_cache: Mutex<
+        crate::kernels::BoundedLruPlanCache<CublasLtPlanKey, Arc<CachedCublasLtPlan>>,
+    >,
+    // Declared LAST so `plan_cache` (whose `CachedCublasLtPlan::drop` invokes `layout_destroy` /
+    // `desc_destroy`) always drops before `libcublasLt` unloads.
+    _lib: Library,
 }
 
 // SAFETY: `CublasLt` owns its immutable `cublasLtHandle_t` and loaded `Library` exclusively until
@@ -3284,7 +3294,10 @@ impl CublasLt {
             pref_set_attr,
             algo_get_heuristic,
             matmul,
-            plan_cache: Mutex::new(HashMap::new()),
+            plan_cache: Mutex::new(crate::kernels::BoundedLruPlanCache::new(
+                DEFAULT_CUBLASLT_PLAN_CACHE_MAX_ENTRIES,
+                DEFAULT_CUBLASLT_PLAN_CACHE_MAX_BYTES,
+            )),
         })
     }
 
@@ -3535,15 +3548,14 @@ impl CublasLt {
             y_stride,
             max_workspace_bytes: workspace.bytes(),
         };
-        let (desc, a_layout, b_layout, c_layout, algo, workspace_size, supported, desc_lock) =
-            self.get_or_build_plan(key, Some(bias), None, None)?;
-        if !supported || workspace.bytes() < workspace_size {
+        let plan = self.get_or_build_plan(key, Some(bias), None, None)?;
+        if !plan.supported || workspace.bytes() < plan.workspace_size {
             return Ok(false);
         }
-        let Some(algo_val) = algo else {
+        let Some(algo_val) = plan.algo else {
             return Ok(false);
         };
-        let Some(lock) = desc_lock else {
+        let Some(lock) = plan.desc_lock.as_ref() else {
             return Ok(false);
         };
 
@@ -3561,11 +3573,11 @@ impl CublasLt {
         // Serialize `BIAS_POINTER` update + `cublasLtMatmul` per cached shape descriptor so
         // concurrent callers on the same shape never race on `desc`'s host-side bias pointer.
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: `desc` is owned by `self.plan_cache` until `CublasLt::drop`; `bias_ptr_val` is a
-        // validated non-null 16-byte aligned device pointer for `N` bias elements.
+        // SAFETY: `plan` (`Arc<CachedCublasLtPlan>`) keeps `plan.desc` alive across this call
+        // even if evicted from `self.plan_cache`; `bias_ptr_val` is validated 16-byte aligned.
         let set_status = unsafe {
             (self.desc_set_attr)(
-                desc,
+                plan.desc,
                 CUBLASLT_MATMUL_DESC_BIAS_POINTER,
                 (&bias_ptr_val as *const *const c_void).cast(),
                 std::mem::size_of::<*const c_void>(),
@@ -3576,22 +3588,22 @@ impl CublasLt {
         }
         check_cublas("cublasLtMatmulDescSetAttribute(BIAS_POINTER)", set_status)?;
 
-        // SAFETY: Cached descriptors and layouts live until `CublasLt::drop`; device pointers,
-        // bias pointer, workspace, and stream are valid per caller contract.
+        // SAFETY: `plan` keeps descriptors and layouts alive for the duration of `matmul`;
+        // device pointers, bias pointer, workspace, and stream are valid per caller contract.
         let status = unsafe {
             (self.matmul)(
                 self.handle,
-                desc,
+                plan.desc,
                 alpha_ptr,
                 w as *const c_void,
-                a_layout,
+                plan.a_layout,
                 x as *const c_void,
-                b_layout,
+                plan.b_layout,
                 beta_ptr,
                 y as *const c_void,
-                c_layout,
+                plan.c_layout,
                 y as *mut c_void,
-                c_layout,
+                plan.c_layout,
                 &algo_val as *const CublasLtMatmulAlgo,
                 ws_ptr,
                 workspace.bytes(),
@@ -3838,20 +3850,19 @@ impl CublasLt {
                 max_workspace_bytes: workspace.bytes(),
             };
 
-            let (desc, a_layout, b_layout, c_layout, algo, workspace_size, supported, desc_lock) =
-                self.get_or_build_plan(
-                    key,
-                    fuse_bias.then_some(epilogue_bias_ptr),
-                    Some(w_scale),
-                    Some(x_scale),
-                )?;
-            if !supported || workspace.bytes() < workspace_size {
+            let plan = self.get_or_build_plan(
+                key,
+                fuse_bias.then_some(epilogue_bias_ptr),
+                Some(w_scale),
+                Some(x_scale),
+            )?;
+            if !plan.supported || workspace.bytes() < plan.workspace_size {
                 if fuse_bias {
                     continue;
                 }
                 return Ok(CublasLtRowwiseFp8Status::Unsupported);
             }
-            let (Some(algo_val), Some(lock)) = (algo, desc_lock) else {
+            let (Some(algo_val), Some(lock)) = (plan.algo, plan.desc_lock.as_ref()) else {
                 if fuse_bias {
                     continue;
                 }
@@ -3865,18 +3876,18 @@ impl CublasLt {
             // descriptor so concurrent callers of the same shape never race on host descriptor
             // pointer attributes.
             let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: `desc` is owned by `self.plan_cache` until `CublasLt::drop` and serialized
-            // by `desc_lock`; scale and optional bias device pointers are validated non-null.
+            // SAFETY: `plan` (`Arc<CachedCublasLtPlan>`) keeps `plan.desc` alive across this call
+            // and serialized by `desc_lock`; scale and optional bias device pointers are non-null.
             let set_rc = unsafe {
                 let mut rc = (self.desc_set_attr)(
-                    desc,
+                    plan.desc,
                     CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
                     (&a_sc_ptr as *const *const c_void).cast(),
                     std::mem::size_of::<*const c_void>(),
                 );
                 if rc == 0 {
                     rc = (self.desc_set_attr)(
-                        desc,
+                        plan.desc,
                         CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
                         (&b_sc_ptr as *const *const c_void).cast(),
                         std::mem::size_of::<*const c_void>(),
@@ -3885,7 +3896,7 @@ impl CublasLt {
                 if rc == 0 && fuse_bias {
                     let b_ptr_val = epilogue_bias_ptr as *const c_void;
                     rc = (self.desc_set_attr)(
-                        desc,
+                        plan.desc,
                         CUBLASLT_MATMUL_DESC_BIAS_POINTER,
                         (&b_ptr_val as *const *const c_void).cast(),
                         std::mem::size_of::<*const c_void>(),
@@ -3901,21 +3912,22 @@ impl CublasLt {
             }
             check_cublas("cublasLtMatmulDescSetAttribute(fp8_rowwise_ptrs)", set_rc)?;
 
-            // SAFETY: Cached descriptors, layouts, device pointers, workspace, and stream are valid.
+            // SAFETY: `plan` keeps descriptors and layouts alive; device pointers, workspace, and
+            // stream are valid per caller contract.
             let matmul_rc = unsafe {
                 (self.matmul)(
                     self.handle,
-                    desc,
+                    plan.desc,
                     (&alpha_f32 as *const f32).cast(),
                     w as *const c_void,
-                    a_layout,
+                    plan.a_layout,
                     x as *const c_void,
-                    b_layout,
+                    plan.b_layout,
                     (&beta_f32 as *const f32).cast(),
                     y as *const c_void,
-                    c_layout,
+                    plan.c_layout,
                     y as *mut c_void,
-                    c_layout,
+                    plan.c_layout,
                     &algo_val as *const CublasLtMatmulAlgo,
                     ws_ptr,
                     workspace.bytes(),
@@ -3938,41 +3950,6 @@ impl CublasLt {
         }
 
         Ok(CublasLtRowwiseFp8Status::Unsupported)
-    }
-
-    /// Row-major INT8 linear projection `Y_i32[M, N] = X_i8[M, K] @ W_i8[N, K]^T` (`CUBLAS_COMPUTE_32I`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn linear_int8_to_i32(
-        &self,
-        x: CuDevicePtr,
-        w: CuDevicePtr,
-        y: CuDevicePtr,
-        m: usize,
-        n: usize,
-        k: usize,
-        workspace: &DeviceBuf,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        self.linear_row_major(
-            CublasDataType::I8,
-            CublasDataType::I8,
-            CublasDataType::F32,
-            CublasComputeType::I32,
-            CublasDataType::F32,
-            x,
-            k,
-            w,
-            k,
-            y,
-            n,
-            m,
-            n,
-            k,
-            None,
-            None,
-            workspace,
-            stream,
-        )
     }
 
     /// Row-major BF16 scaled linear projection `Y[M, N] = alpha * (X[M, K] @ W[N, K]^T)` using
@@ -4122,46 +4099,6 @@ impl CublasLt {
             true,
             alpha,
             0.0,
-            x,
-            k,
-            w,
-            k,
-            y,
-            n,
-            m,
-            n,
-            k,
-            None,
-            None,
-            workspace,
-            stream,
-        )
-    }
-
-    /// Row-major FP16 accumulating linear projection `Y[M, N] += alpha * (X[M, K] @ W[N, K]^T)`
-    /// (`beta = 1.0`) using FP32 accumulation.
-    #[allow(clippy::too_many_arguments)]
-    pub fn linear_fp16_accum(
-        &self,
-        x: CuDevicePtr,
-        w: CuDevicePtr,
-        y: CuDevicePtr,
-        m: usize,
-        n: usize,
-        k: usize,
-        alpha: f32,
-        workspace: &DeviceBuf,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        self.linear_row_major_ex(
-            CublasDataType::F16,
-            CublasDataType::F16,
-            CublasDataType::F16,
-            CublasComputeType::F32,
-            CublasDataType::F32,
-            true,
-            alpha,
-            1.0,
             x,
             k,
             w,
@@ -4353,28 +4290,30 @@ impl CublasLt {
             y_stride,
             max_workspace_bytes: workspace.bytes(),
         };
-        let (desc, a_layout, b_layout, c_layout, algo, workspace_size, _supported, desc_lock) =
-            self.get_or_build_plan(key, None, a_scale_ptr, b_scale_ptr)?;
-        if workspace.bytes() < workspace_size {
+        let plan = self.get_or_build_plan(key, None, a_scale_ptr, b_scale_ptr)?;
+        if workspace.bytes() < plan.workspace_size {
             return Err(Error::Kernel(format!(
-                "cuBLASLt workspace too small ({} < {workspace_size} bytes)",
-                workspace.bytes()
+                "cuBLASLt workspace too small ({} < {} bytes)",
+                workspace.bytes(),
+                plan.workspace_size
             )));
         }
-        let algo_ptr = algo
+        let algo_ptr = plan
+            .algo
             .as_ref()
             .map_or(std::ptr::null(), |a| a as *const CublasLtMatmulAlgo);
 
-        let _desc_guard = desc_lock
+        let _desc_guard = plan
+            .desc_lock
             .as_ref()
             .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         if let Some(a_sc) = a_scale_ptr {
             let ptr_val = a_sc as *const c_void;
-            // SAFETY: `desc` is owned by `self.plan_cache` until `CublasLt::drop` and serialized
-            // by `desc_lock`; `ptr_val` is a valid non-null F32 scale device pointer.
+            // SAFETY: `plan` (`Arc<CachedCublasLtPlan>`) keeps `plan.desc` alive across this call
+            // and serialized by `desc_lock`; `ptr_val` is a valid non-null F32 scale device pointer.
             check_cublas("cublasLtMatmulDescSetAttribute(A_SCALE)", unsafe {
                 (self.desc_set_attr)(
-                    desc,
+                    plan.desc,
                     CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
                     (&ptr_val as *const *const c_void).cast(),
                     std::mem::size_of::<*const c_void>(),
@@ -4383,11 +4322,11 @@ impl CublasLt {
         }
         if let Some(b_sc) = b_scale_ptr {
             let ptr_val = b_sc as *const c_void;
-            // SAFETY: `desc` is owned by `self.plan_cache` until `CublasLt::drop` and serialized
-            // by `desc_lock`; `ptr_val` is a valid non-null F32 scale device pointer.
+            // SAFETY: `plan` keeps `plan.desc` alive and serialized by `desc_lock`; `ptr_val` is a
+            // valid non-null F32 scale device pointer.
             check_cublas("cublasLtMatmulDescSetAttribute(B_SCALE)", unsafe {
                 (self.desc_set_attr)(
-                    desc,
+                    plan.desc,
                     CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
                     (&ptr_val as *const *const c_void).cast(),
                     std::mem::size_of::<*const c_void>(),
@@ -4395,22 +4334,22 @@ impl CublasLt {
             })?;
         }
 
-        // SAFETY: Cached descriptors and layouts live until `CublasLt::drop`; device pointers,
-        // workspace, and stream are valid per caller contract.
+        // SAFETY: `plan` keeps descriptors and layouts alive for the duration of `matmul`; device
+        // pointers, workspace, and stream are valid per caller contract.
         check_cublas("cublasLtMatmul", unsafe {
             (self.matmul)(
                 self.handle,
-                desc,
+                plan.desc,
                 alpha_ptr,
                 w as *const c_void,
-                a_layout,
+                plan.a_layout,
                 x as *const c_void,
-                b_layout,
+                plan.b_layout,
                 beta_ptr,
                 y as *const c_void,
-                c_layout,
+                plan.c_layout,
                 y as *mut c_void,
-                c_layout,
+                plan.c_layout,
                 algo_ptr,
                 ws_ptr,
                 workspace.bytes(),
@@ -4419,50 +4358,36 @@ impl CublasLt {
         })
     }
 
-    #[allow(clippy::type_complexity)]
     fn get_or_build_plan(
         &self,
         key: CublasLtPlanKey,
         sample_bias_ptr: Option<CuDevicePtr>,
         sample_a_scale_ptr: Option<CuDevicePtr>,
         sample_b_scale_ptr: Option<CuDevicePtr>,
-    ) -> Result<(
-        CublasLtMatmulDesc,
-        CublasLtMatrixLayout,
-        CublasLtMatrixLayout,
-        CublasLtMatrixLayout,
-        Option<CublasLtMatmulAlgo>,
-        usize,
-        bool,
-        Option<Arc<Mutex<()>>>,
-    )> {
-        let mut cache = self.plan_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(plan) = cache.get(&key) {
-            return Ok((
-                plan.desc,
-                plan.a_layout,
-                plan.b_layout,
-                plan.c_layout,
-                plan.algo,
-                plan.workspace_size,
-                plan.supported,
-                plan.desc_lock.clone(),
-            ));
-        }
-        let plan =
-            self.build_cached_plan(key, sample_bias_ptr, sample_a_scale_ptr, sample_b_scale_ptr)?;
-        let tup = (
-            plan.desc,
-            plan.a_layout,
-            plan.b_layout,
-            plan.c_layout,
-            plan.algo,
-            plan.workspace_size,
-            plan.supported,
-            plan.desc_lock.clone(),
-        );
-        cache.insert(key, plan);
-        Ok(tup)
+    ) -> Result<Arc<CachedCublasLtPlan>> {
+        let (built, evicted) = {
+            let mut cache = self.plan_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(plan) = cache.get(&key) {
+                return Ok(Arc::clone(plan));
+            }
+            let built = Arc::new(self.build_cached_plan(
+                key,
+                sample_bias_ptr,
+                sample_a_scale_ptr,
+                sample_b_scale_ptr,
+            )?);
+            let entry_bytes = if built.supported {
+                ESTIMATED_CUBLASLT_PLAN_BYTES
+            } else {
+                ESTIMATED_CUBLASLT_NEG_BYTES
+            };
+            let evicted = cache.insert(key, Arc::clone(&built), entry_bytes);
+            (built, evicted)
+        };
+        // Drop evicted `Arc<CachedCublasLtPlan>` entries outside `self.plan_cache` lock so
+        // descriptor destruction runs cleanly once any concurrent caller finishes with its `Arc`.
+        drop(evicted);
+        Ok(built)
     }
 
     fn build_cached_plan(
@@ -4768,7 +4693,7 @@ impl CublasLt {
         }
         let needs_desc_lock = key.has_bias || !matches!(key.scale_mode, CublasLtScaleMode::None);
         let desc_lock = if needs_desc_lock {
-            Some(Arc::new(Mutex::new(())))
+            Some(Mutex::new(()))
         } else {
             None
         };
@@ -4786,32 +4711,18 @@ impl CublasLt {
             workspace_size,
             supported: true,
             desc_lock,
+            desc_destroy: Some(self.desc_destroy),
+            layout_destroy: Some(self.layout_destroy),
         })
     }
 }
 
 impl Drop for CublasLt {
     fn drop(&mut self) {
-        if let Ok(mut cache) = self.plan_cache.lock() {
-            for (_, plan) in cache.drain() {
-                if !plan.c_layout.is_null() {
-                    // SAFETY: Created by `layout_create` and owned by `self.plan_cache`.
-                    let _ = unsafe { (self.layout_destroy)(plan.c_layout) };
-                }
-                if !plan.b_layout.is_null() {
-                    // SAFETY: Created by `layout_create` and owned by `self.plan_cache`.
-                    let _ = unsafe { (self.layout_destroy)(plan.b_layout) };
-                }
-                if !plan.a_layout.is_null() {
-                    // SAFETY: Created by `layout_create` and owned by `self.plan_cache`.
-                    let _ = unsafe { (self.layout_destroy)(plan.a_layout) };
-                }
-                if !plan.desc.is_null() {
-                    // SAFETY: Created by `desc_create` and owned by `self.plan_cache`.
-                    let _ = unsafe { (self.desc_destroy)(plan.desc) };
-                }
-            }
-        }
+        self.plan_cache
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         if !self.handle.is_null() {
             // SAFETY: `self.handle` was created by `cublasLtCreate` and is destroyed once here.
             let _ = unsafe { (self.destroy)(self.handle) };
@@ -5522,8 +5433,9 @@ impl StrassenKernelOps {
         Ok(Self { sidecar })
     }
 
-    /// Auto-discover and load the OS-appropriate sidecar for `arch` (`STRASSEN_SIDECAR_PATH`,
-    /// exe directory, `~/.cozy/runtime/strassen/`, `crates/strassen/kernels/`).
+    /// Auto-discover and load the OS-appropriate sidecar for `arch` (exe directory,
+    /// `<exe_dir>/../lib/cozy/strassen/`, `/usr/local/lib/cozy/strassen/`,
+    /// `~/.cozy/sidecars/v<version>/`, `~/.cozy/runtime/strassen/`).
     pub fn discover_and_load(arch: crate::kernels::SmArch) -> Result<Self> {
         let sidecar = Arc::new(KernelSidecarBundle::discover_and_load(arch)?);
         let _ = sidecar.require_elementwise()?;
@@ -5758,56 +5670,6 @@ impl StrassenKernelOps {
     #[inline]
     pub fn has_cudnn_sdpa_bf16(&self) -> bool {
         self.cudnn_sdpa_available()
-    }
-
-    /// Name of the active BF16 SDPA backend dispatched by [`Self::sdpa_bf16`].
-    #[inline]
-    pub fn sdpa_backend_name(&self) -> &'static str {
-        if self.cudnn_sdpa_available() {
-            "cudnn_sdpa_bf16"
-        } else {
-            "flash_sdpa_bf16"
-        }
-    }
-
-    /// Dispatch BF16 SDPA, preferring cuDNN 9 Flash SDPA when available and falling back
-    /// seamlessly to `strassen_flash_sdpa_bf16`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn sdpa_bf16(
-        &self,
-        q: CuDevicePtr,
-        k: CuDevicePtr,
-        v: CuDevicePtr,
-        out: CuDevicePtr,
-        batch: i32,
-        heads: i32,
-        seq_q: i32,
-        seq_k: i32,
-        head_dim: i32,
-        q_seq_stride: i64,
-        k_seq_stride: i64,
-        v_seq_stride: i64,
-        o_seq_stride: i64,
-        scale: f32,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        self.cudnn_sdpa_bf16(
-            q,
-            k,
-            v,
-            out,
-            batch,
-            heads,
-            seq_q,
-            seq_k,
-            head_dim,
-            q_seq_stride,
-            k_seq_stride,
-            v_seq_stride,
-            o_seq_stride,
-            scale,
-            stream,
-        )
     }
 
     /// Whether runtime-loaded cuDNN 9 Tensor Core BF16 Conv2d is available on the current CUDA device.
@@ -8379,34 +8241,10 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Execute `cozy-runtime` SM80+ `int8.convrot` MMA GEMM `out[m, n] = (q @ w^T) * scales * w_scale`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn int8_mma_sync_gemm(
-        &self,
-        q: CuDevicePtr,
-        w: CuDevicePtr,
-        scales: CuDevicePtr,
-        w_scale: CuDevicePtr,
-        out: CuDevicePtr,
-        ldo: i64,
-        m: i32,
-        n: i32,
-        k: i32,
-        sms: i32,
-        workspace: &DeviceBuf,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        self.int8_mma_sync_gemm_with_bias(
-            q, w, scales, w_scale, None, out, ldo, false, m, n, k, sms, -1, workspace, stream,
-        )
-    }
-
     /// Execute SM80+ `int8.convrot` MMA GEMM with optional row-broadcast bias:
     /// `out[m, n] = (q[m, k] @ w[n, k]^T) * scales[m] * w_scale[n] + bias[n]`.
     ///
-    /// Uses `varena`-backed `cozy_int8_mma_sync_gemm` (`gemm_sm80.cu`) as the zero-alloc default;
-    /// `comfy-kitchen v0.2.44` `strassen_ck_int8_gemm` remains exported directly via
-    /// [`Self::ck_int8_gemm`] for benchmarks.
+    /// Uses `varena`-backed `cozy_int8_mma_sync_gemm` (`gemm_sm80.cu`) as the zero-alloc default.
     #[allow(clippy::too_many_arguments)]
     pub fn int8_mma_sync_gemm_with_bias(
         &self,
@@ -9073,48 +8911,6 @@ impl StrassenKernelOps {
                 w2_rows,
                 w2_cols,
                 scale,
-                stream.raw(),
-            )
-        })
-    }
-
-    /// Execute fused affine GroupNorm + optional SiLU + Hadamard-256 + INT8 voxel quantization
-    /// feeding [`Self::conv8`] (`strassen_conv8_quant`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn conv8_quant(
-        &self,
-        x: CuDevicePtr,
-        a: CuDevicePtr,
-        b: CuDevicePtr,
-        q: CuDevicePtr,
-        qs: CuDevicePtr,
-        voxels: i64,
-        per_n: i64,
-        silu: bool,
-        half: bool,
-        sms: i32,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        crate::ops::validate_conv8_quant_params(voxels, per_n)?;
-        let func = self.sidecar.quant().conv8_quant.ok_or_else(|| {
-            Error::Kernel(
-                "loaded sidecar does not export strassen_conv8_quant; rebuild with COZY_RUNTIME_DIR"
-                    .into(),
-            )
-        })?;
-        // SAFETY: Caller supplies valid NDHWC BF16/FP16 input, F32 affine params, and INT8/F32 output buffers.
-        check_cu("strassen_conv8_quant", unsafe {
-            func(
-                x as *const c_void,
-                a as *const f32,
-                b as *const f32,
-                q as *mut i8,
-                qs as *mut f32,
-                voxels,
-                per_n,
-                silu,
-                half,
-                sms,
                 stream.raw(),
             )
         })
@@ -10387,42 +10183,6 @@ impl StrassenKernelOps {
                 stream.raw(),
             )
         })
-    }
-
-    /// Query deterministic scratch workspace bytes for cr-369 / cr-370 fused block kernels
-    /// (`strassen_fused_blocks.cu`; returns 0 because all kernels are register-only).
-    #[allow(clippy::too_many_arguments)]
-    pub fn fused_blocks_workspace_bytes(
-        &self,
-        op_kind: i32,
-        batch: i32,
-        seq: i32,
-        heads_q: i32,
-        heads_kv: i32,
-        head_dim: i32,
-        cols: i32,
-    ) -> Result<usize> {
-        let Some(func) = self.ew().fused_blocks_workspace_bytes else {
-            return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_fused_blocks_workspace_bytes; rebuild with crates/strassen/scripts/build_sidecar.sh"
-                    .into(),
-            ));
-        };
-        let mut bytes: usize = 0;
-        // SAFETY: `bytes` is a valid aligned stack `usize` out-parameter.
-        check_cu("strassen_fused_blocks_workspace_bytes", unsafe {
-            func(
-                op_kind,
-                batch,
-                seq,
-                heads_q,
-                heads_kv,
-                head_dim,
-                cols,
-                &mut bytes,
-            )
-        })?;
-        Ok(bytes)
     }
 
     /// cr-369: Single-pass packed QKV split + per-head QK-RMSNorm + 2D/3D/4D RoPE -> contiguous
@@ -12330,70 +12090,6 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Returns `true` if the loaded per-SM sidecar exports `strassen_na3d`
-    /// (`comfy-kitchen` `ops/na3d.cu` fused 3D neighborhood attention).
-    #[inline]
-    pub fn has_na3d(&self) -> bool {
-        self.sidecar.attn_sol().na3d.is_some()
-    }
-
-    /// Execute fused 3D neighborhood attention (`comfy-kitchen` `ops/na3d.cu` via `strassen_na3d`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn na3d(
-        &self,
-        q: CuDevicePtr,
-        k: CuDevicePtr,
-        v: CuDevicePtr,
-        out: CuDevicePtr,
-        batch: i32,
-        t_size: i32,
-        h_size: i32,
-        w_size: i32,
-        num_heads: i32,
-        head_dim: i32,
-        kt: i32,
-        kh: i32,
-        kw: i32,
-        causal_t: bool,
-        causal_h: bool,
-        causal_w: bool,
-        scale: f32,
-        dtype_code: i32,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let Some(func) = self.sidecar.attn_sol().na3d else {
-            return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_na3d; rebuild with crates/strassen/scripts/build_sidecar.sh --comfy-kitchen-dir ..."
-                    .into(),
-            ));
-        };
-        // SAFETY: Caller supplies valid contiguous FP16/BF16 Q/K/V/O device buffers matching
-        // `(batch, t_size, h_size, w_size, num_heads, head_dim)`.
-        check_cu("strassen_na3d", unsafe {
-            func(
-                q as *const c_void,
-                k as *const c_void,
-                v as *const c_void,
-                out as *mut c_void,
-                batch,
-                t_size,
-                h_size,
-                w_size,
-                num_heads,
-                head_dim,
-                kt,
-                kh,
-                kw,
-                i32::from(causal_t),
-                i32::from(causal_h),
-                i32::from(causal_w),
-                scale,
-                dtype_code,
-                stream.raw(),
-            )
-        })
-    }
-
     /// Returns `true` if the loaded sidecar exports `comfy-kitchen v0.2.44` `ops/adaln.cu`
     /// (`strassen_ck_adaln_bf16` and `strassen_ck_rms_adaln_bf16`).
     #[inline]
@@ -12513,52 +12209,6 @@ impl StrassenKernelOps {
         Ok(bytes)
     }
 
-    /// Compute per-frame 3D GroupNorm statistics (`[B * T * G]` float2 `(mean, rstd)`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn ck_group_norm_stats3d(
-        &self,
-        x: CuDevicePtr,
-        workspace: CuDevicePtr,
-        workspace_bytes: usize,
-        stats: CuDevicePtr,
-        batch: i32,
-        channels: i32,
-        t_in: i32,
-        h_in: i32,
-        w_in: i32,
-        groups: i32,
-        eps: f32,
-        row_stride: i64,
-        dtype_code: i32,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let Some(func) = self.sidecar.quant().ck_group_norm_stats3d else {
-            return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_ck_group_norm_stats3d; rebuild with --comfy-kitchen-dir"
-                    .into(),
-            ));
-        };
-        // SAFETY: Caller supplies valid FP16/BF16 input, float2 workspace, and float2 stats buffers.
-        check_cu("strassen_ck_group_norm_stats3d", unsafe {
-            func(
-                x as *const c_void,
-                workspace as *mut c_void,
-                workspace_bytes,
-                stats as *mut c_void,
-                batch,
-                channels,
-                t_in,
-                h_in,
-                w_in,
-                groups,
-                eps,
-                row_stride,
-                dtype_code,
-                stream.raw(),
-            )
-        })
-    }
-
     /// Execute fused per-frame 3D GroupNorm + optional SiLU + causal 3D pad (`ops/group_norm_pad3d.cu`).
     #[allow(clippy::too_many_arguments)]
     pub fn ck_group_norm_pad3d(
@@ -12620,146 +12270,6 @@ impl StrassenKernelOps {
                 i32::from(zero_pad),
                 row_stride,
                 dtype_code,
-                stream.raw(),
-            )
-        })
-    }
-
-    /// Returns `true` if the loaded sidecar exports `comfy-kitchen v0.2.44` `ops/cutlass_conv3d_fp16.cu`.
-    #[inline]
-    pub fn has_ck_cutlass_conv3d_fp16(&self) -> bool {
-        self.sidecar.quant().ck_cutlass_conv3d_fp16.is_some()
-    }
-
-    /// Execute CUTLASS FP16 NDHWC 3D convolution with fused bias and optional residual
-    /// (`comfy-kitchen v0.2.44` `ops/cutlass_conv3d_fp16.cu`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn ck_cutlass_conv3d_fp16(
-        &self,
-        x: CuDevicePtr,
-        w: CuDevicePtr,
-        bias: CuDevicePtr,
-        resid: CuDevicePtr,
-        resid_full: bool,
-        out: CuDevicePtr,
-        n: i32,
-        d: i32,
-        h: i32,
-        w_in: i32,
-        c: i32,
-        k: i32,
-        t: i32,
-        r: i32,
-        s: i32,
-        z: i32,
-        p: i32,
-        q: i32,
-        sd: i32,
-        sh: i32,
-        sw: i32,
-        config: i32,
-        xs_w: i32,
-        xs_h: i32,
-        xs_d: i32,
-        xs_n: i32,
-        os_w: i32,
-        os_h: i32,
-        os_d: i32,
-        os_n: i32,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let Some(func) = self.sidecar.quant().ck_cutlass_conv3d_fp16 else {
-            return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_ck_cutlass_conv3d_fp16; rebuild with --comfy-kitchen-dir and --cutlass-dir"
-                    .into(),
-            ));
-        };
-        // SAFETY: Caller supplies valid FP16 NDHWC device buffers matching `(n,d,h,w_in,c)`, `(k,t,r,s,c)`, and `(n,z,p,q,k)`.
-        check_cu("strassen_ck_cutlass_conv3d_fp16", unsafe {
-            func(
-                x as *const c_void,
-                w as *const c_void,
-                bias as *const c_void,
-                resid as *const c_void,
-                i32::from(resid_full),
-                out as *mut c_void,
-                n,
-                d,
-                h,
-                w_in,
-                c,
-                k,
-                t,
-                r,
-                s,
-                z,
-                p,
-                q,
-                sd,
-                sh,
-                sw,
-                config,
-                xs_w,
-                xs_h,
-                xs_d,
-                xs_n,
-                os_w,
-                os_h,
-                os_d,
-                os_n,
-                stream.raw(),
-            )
-        })
-    }
-
-    /// Returns `true` if the loaded sidecar exports `comfy-kitchen v0.2.44` `ops/cutlass_gemm_int8.cu`
-    /// (`strassen_ck_int8_gemm`).
-    #[inline]
-    pub fn has_ck_int8_gemm(&self) -> bool {
-        self.sidecar.quant().ck_int8_gemm.is_some()
-    }
-
-    /// Execute `comfy-kitchen v0.2.44` `ops/cutlass_gemm_int8.cu` INT8 EVT GEMM (#351 L2 bands)
-    /// directly via `strassen_ck_int8_gemm`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn ck_int8_gemm(
-        &self,
-        q: CuDevicePtr,
-        w: CuDevicePtr,
-        scales: CuDevicePtr,
-        w_scale: CuDevicePtr,
-        bias: Option<CuDevicePtr>,
-        out: CuDevicePtr,
-        ldo: i64,
-        out_half: bool,
-        m: i32,
-        n: i32,
-        k: i32,
-        config: i32,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let Some(func) = self.sidecar.quant().ck_int8_gemm else {
-            return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_ck_int8_gemm; rebuild with --comfy-kitchen-dir and --cutlass-dir"
-                    .into(),
-            ));
-        };
-        let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
-        // SAFETY: Caller supplies valid INT8/F32/FP16-or-BF16 device pointers and live stream.
-        check_cu("strassen_ck_int8_gemm", unsafe {
-            func(
-                q as *const i8,
-                w as *const i8,
-                scales as *const f32,
-                w_scale as *const f32,
-                bias_ptr,
-                out as *mut c_void,
-                ldo,
-                out_half,
-                m,
-                n,
-                k,
-                config,
                 stream.raw(),
             )
         })
@@ -13818,133 +13328,6 @@ fn check_cublas(op: &'static str, code: c_int) -> Result<()> {
     crate::cuda_errors::check_cublas(op, code)
 }
 
-// ============================================================================
-// Safe RAII PTX module wrapper (eliminates `unsafe` from model crates)
-// ============================================================================
-
-/// Scalar or device-pointer argument passed to [`PtxModule::launch`].
-#[derive(Debug, Clone, Copy)]
-pub enum KernelArg {
-    U64(u64),
-    I64(i64),
-    I32(i32),
-    F32(f32),
-}
-
-/// Safe RAII wrapper around a JIT-loaded PTX `CUmodule` (`cuModuleLoadData` / `cuModuleUnload`).
-///
-/// Resolved `CUfunction` handles are stored internally and referenced by opaque integer indices,
-/// making it impossible for any function handle to outlive the module.
-pub struct PtxModule {
-    driver: Arc<CudaDriver>,
-    module: CuModule,
-    functions: Vec<CuFunction>,
-}
-
-// SAFETY: `CUmodule` and `CUfunction` handles belong to the process's primary CUDA context and
-// may be invoked from any thread after binding that context.
-unsafe impl Send for PtxModule {}
-// SAFETY: Read-only invocation of resolved functions after construction is thread-safe.
-unsafe impl Sync for PtxModule {}
-
-impl PtxModule {
-    /// Load a NUL-terminated PTX image onto `runtime`'s active primary CUDA context.
-    pub fn load_ptx(runtime: &CudaBlockGraphRuntime, ptx_source: &[u8]) -> Result<Self> {
-        if !ptx_source.ends_with(b"\0") {
-            return Err(Error::Config(
-                "PTX source passed to PtxModule::load_ptx must be NUL-terminated".into(),
-            ));
-        }
-        let driver = runtime.driver_arc();
-        // SAFETY: `runtime` owns the live primary CUDA context on this thread and `ptx_source`
-        // is NUL-terminated PTX source verified above.
-        let module = unsafe { driver.module_load_data(ptx_source) }?;
-        Ok(Self {
-            driver,
-            module,
-            functions: Vec::new(),
-        })
-    }
-
-    /// Resolve a kernel entrypoint name inside this module and return its opaque handle index.
-    pub fn resolve(&mut self, name: &CStr) -> Result<usize> {
-        // SAFETY: `self.module` is live and owned exclusively by `self`.
-        let func = unsafe { self.driver.module_get_function(self.module, name) }?;
-        let idx = self.functions.len();
-        self.functions.push(func);
-        Ok(idx)
-    }
-
-    /// Launch previously resolved kernel `fn_idx` with typed `args` on `stream`.
-    pub fn launch(
-        &self,
-        fn_idx: usize,
-        grid: [u32; 3],
-        block: [u32; 3],
-        shared_mem_bytes: u32,
-        stream: StreamHandle,
-        args: &[KernelArg],
-    ) -> Result<()> {
-        let &func = self.functions.get(fn_idx).ok_or_else(|| {
-            Error::Kernel(format!(
-                "PTX function index {fn_idx} out of bounds ({})",
-                self.functions.len()
-            ))
-        })?;
-        // Keep typed storage alive for the full duration of `cuLaunchKernel`.
-        let mut storage: Vec<KernelArg> = args.to_vec();
-        let mut ptrs: Vec<*mut c_void> = storage
-            .iter_mut()
-            .map(|arg| match arg {
-                KernelArg::U64(v) => (v as *mut u64).cast::<c_void>(),
-                KernelArg::I64(v) => (v as *mut i64).cast::<c_void>(),
-                KernelArg::I32(v) => (v as *mut i32).cast::<c_void>(),
-                KernelArg::F32(v) => (v as *mut f32).cast::<c_void>(),
-            })
-            .collect();
-        // SAFETY: `func` belongs to live `self.module`, `ptrs` points into live `storage` entries
-        // matching the caller's PTX signature, and `stream` is a live CUDA stream handle.
-        unsafe {
-            self.driver.launch_kernel(
-                func,
-                grid,
-                block,
-                shared_mem_bytes,
-                stream.raw(),
-                ptrs.as_mut_ptr(),
-            )
-        }
-    }
-
-    /// Device-to-device async memcpy on `stream`.
-    pub fn copy_dtod_async(
-        &self,
-        dst: CuDevicePtr,
-        src: CuDevicePtr,
-        bytes: usize,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        if dst == 0 || src == 0 {
-            return Err(Error::Kernel("null device pointer in copy_dtod_async".into()));
-        }
-        // SAFETY: Non-null device addresses supplied by owned GPU buffers on live `stream`.
-        unsafe { self.driver.memcpy_dtod_async(dst, src, bytes, stream.raw()) }
-    }
-}
-
-impl Drop for PtxModule {
-    fn drop(&mut self) {
-        if !self.module.is_null() {
-            // SAFETY: `self.module` was loaded by `cuModuleLoadData` and is owned exclusively by `self`.
-            let _ = unsafe { self.driver.module_unload(self.module) };
-            self.module = std::ptr::null_mut();
-        }
-    }
-}
-
 /// Validated kernel parameter value passed to [`CudaCustomModule::launch`].
 ///
 /// Device pointers are unpacked exclusively from validated [`crate::v1::tensor::Tensor`] handles
@@ -14305,106 +13688,6 @@ impl StrassenConvVaeOps {
                 1,
             ) == 0
         }
-    }
-
-    /// Execute native NHWC cuDNN 9 Graph Tensor Core BF16 Conv2d directly on `[N, H, W, C]`
-    /// activations and `[C_out, kH, kW, C_in]` weights.
-    #[allow(clippy::too_many_arguments)]
-    pub fn conv2d_nhwc_bf16(
-        &self,
-        x_nhwc: CuDevicePtr,
-        w_nhwc: CuDevicePtr,
-        y_nhwc: CuDevicePtr,
-        batch: usize,
-        c_in: usize,
-        h_in: usize,
-        w_in: usize,
-        c_out: usize,
-        k_h: usize,
-        k_w: usize,
-        stride: usize,
-        pad: usize,
-        workspace: &DeviceBuf,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let func = self
-            .sidecar
-            .cudnn()
-            .and_then(|c| c.conv2d_nhwc_bf16)
-            .ok_or_else(|| {
-                Error::Kernel("loaded sidecar does not export strassen_cudnn_conv2d_nhwc_bf16".into())
-            })?;
-        // SAFETY: Caller provides valid NHWC BF16 device buffers and scratch workspace on `stream`.
-        let mut rc = unsafe {
-            func(
-                x_nhwc as *const c_void,
-                w_nhwc as *const c_void,
-                y_nhwc as *mut c_void,
-                batch as c_int,
-                c_in as c_int,
-                h_in as c_int,
-                w_in as c_int,
-                c_out as c_int,
-                k_h as c_int,
-                k_w as c_int,
-                stride as c_int,
-                stride as c_int,
-                pad as c_int,
-                pad as c_int,
-                1,
-                1,
-                workspace.ptr() as *mut c_void,
-                workspace.bytes(),
-                stream.raw(),
-            )
-        };
-        if rc == CUDA_ERROR_MEMORY_ALLOCATION
-            && prepare_cudnn_conv2d_with_varena(
-                &self.sidecar,
-                batch as c_int,
-                c_in as c_int,
-                h_in as c_int,
-                w_in as c_int,
-                c_out as c_int,
-                k_h as c_int,
-                k_w as c_int,
-                stride as c_int,
-                stride as c_int,
-                pad as c_int,
-                pad as c_int,
-                1,
-                1,
-                true,
-                stream.raw() as u64,
-            )?
-            .is_some()
-        {
-            // SAFETY: `varena`-backed workspace was just bound for this NHWC Conv2d plan.
-            rc = unsafe {
-                func(
-                    x_nhwc as *const c_void,
-                    w_nhwc as *const c_void,
-                    y_nhwc as *mut c_void,
-                    batch as c_int,
-                    c_in as c_int,
-                    h_in as c_int,
-                    w_in as c_int,
-                    c_out as c_int,
-                    k_h as c_int,
-                    k_w as c_int,
-                    stride as c_int,
-                    stride as c_int,
-                    pad as c_int,
-                    pad as c_int,
-                    1,
-                    1,
-                    workspace.ptr() as *mut c_void,
-                    workspace.bytes(),
-                    stream.raw(),
-                )
-            };
-        }
-        check_cu("strassen_cudnn_conv2d_nhwc_bf16", rc)
     }
 
     /// GroupNorm (`[B, C, HW]`, NCHW) with optional fused SiLU activation.
@@ -15050,27 +14333,6 @@ impl StrassenConvVaeOps {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn linear_bias_bf16(
-        &self,
-        cublas: &CublasLt,
-        x: CuDevicePtr,
-        weight: CuDevicePtr,
-        bias: Option<CuDevicePtr>,
-        y: CuDevicePtr,
-        m: usize,
-        n: usize,
-        k: usize,
-        cublas_ws: &DeviceBuf,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        cublas.linear_bf16(x, weight, y, m, n, k, cublas_ws, stream)?;
-        if let Some(b) = bias {
-            self.add_bias_bf16(y, b, m, n, stream)?;
-        }
-        Ok(())
-    }
-
     pub fn add_bias_bf16(
         &self,
         x: CuDevicePtr,
@@ -15638,37 +14900,6 @@ impl StrassenConvVaeOps {
                 )
             })
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn flux2_unpatchify_bn_bf16(
-        &self,
-        tokens_bf16: CuDevicePtr,
-        running_mean_f32: Option<CuDevicePtr>,
-        running_var_f32: Option<CuDevicePtr>,
-        out_nchw_bf16: CuDevicePtr,
-        rows: usize,
-        cols: usize,
-        z_channels: usize,
-        bn_eps: f32,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let mean_ptr = running_mean_f32.map_or(std::ptr::null(), |p| p as *const f32);
-        let var_ptr = running_var_f32.map_or(std::ptr::null(), |p| p as *const f32);
-        // SAFETY: Caller provides valid BF16 token/output buffers and optional F32 BN stats.
-        check_cu("strassen_flux2_unpatchify_bn_bf16", unsafe {
-            (self.cv().flux2_unpatchify_bn_bf16)(
-                tokens_bf16 as *const c_void,
-                mean_ptr,
-                var_ptr,
-                out_nchw_bf16 as *mut c_void,
-                rows as c_int,
-                cols as c_int,
-                z_channels as c_int,
-                bn_eps,
-                stream.raw(),
-            )
-        })
     }
 
     // ------------------------------------------------------------------------
@@ -17264,11 +16495,13 @@ fn plan_conv2d_im2col_fallback(
 // Sidecar-delegated cuDNN 9 GQA & Biased Composite Flash SDPA (`cr-360`)
 // ============================================================================
 //
-// Single cuDNN loader & single per-device `cudnnHandle_t` live in
-// `crates/strassen/csrc/strassen_cudnn.cu` (`strassen_cudnn_sdpa_bf16_ex`).
-// Rust performs alignment validation and maintains an LRU-bounded plan status
-// cache (bounded by BOTH entry count and tracked bytes) so host memory levels
-// off cleanly across arbitrary video lengths and resolutions.
+// Single cuDNN loader, single per-device `cudnnHandle_t`, and single bounded
+// execution-plan LRU cache live in `crates/strassen/csrc/strassen_cudnn.cu`
+// (`strassen_cudnn_sdpa_{bf16,f16}_ex`). Rust performs alignment validation and
+// distinguishes genuinely unsupported shapes (`cudaErrorNotSupported` /
+// `cudaErrorInvalidValue` -> `Ok(false)`) from transient workspace/execution
+// failures (`cudaErrorMemoryAllocation` / `cudaErrorUnknown` -> `Err(...)`)
+// without maintaining a second divergent status cache (ST-3).
 
 /// Optional additive attention logit bias descriptor for cuDNN 9 Composite Flash SDPA
 /// (`[bb, hb, qb, sk]` contiguous tensor in `F32` or `BF16`, broadcast across `[B, H_q, S_q, S_k]`).
@@ -17276,42 +16509,6 @@ fn plan_conv2d_im2col_fallback(
 pub(crate) struct CudnnSdpaBiasKey {
     pub dims: [i32; 4],
     pub is_f32: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct CudnnGqaSdpaPlanKey {
-    pub device: CuDevice,
-    pub is_f16: bool,
-    pub batch: i32,
-    pub h_q: i32,
-    pub h_kv: i32,
-    pub seq_q: i32,
-    pub seq_k: i32,
-    pub head_dim: i32,
-    pub q_batch_stride: i64,
-    pub q_seq_stride: i64,
-    pub k_batch_stride: i64,
-    pub k_seq_stride: i64,
-    pub v_batch_stride: i64,
-    pub v_seq_stride: i64,
-    pub o_batch_stride: i64,
-    pub o_seq_stride: i64,
-    pub causal: bool,
-    pub bias: Option<CudnnSdpaBiasKey>,
-}
-
-static CUDNN_SDPA_EX_PLAN_CACHE: OnceLock<
-    Mutex<crate::kernels::BoundedLruPlanCache<CudnnGqaSdpaPlanKey, bool>>,
-> = OnceLock::new();
-
-fn cudnn_sdpa_ex_plan_cache()
--> &'static Mutex<crate::kernels::BoundedLruPlanCache<CudnnGqaSdpaPlanKey, bool>> {
-    CUDNN_SDPA_EX_PLAN_CACHE.get_or_init(|| {
-        Mutex::new(crate::kernels::BoundedLruPlanCache::new(
-            crate::kernels::DEFAULT_CUDNN_PLAN_CACHE_MAX_ENTRIES,
-            crate::kernels::DEFAULT_CUDNN_PLAN_CACHE_MAX_BYTES,
-        ))
-    })
 }
 
 /// Required byte alignment for a cuDNN 9 SDPA additive `row_bias` tensor of inner dimension
@@ -17612,7 +16809,7 @@ impl StrassenKernelOps {
     fn try_cudnn_sdpa_ex_impl(
         &self,
         is_f16: bool,
-        device: CuDevice,
+        _device: CuDevice,
         q: CuDevicePtr,
         k: CuDevicePtr,
         v: CuDevicePtr,
@@ -17634,7 +16831,7 @@ impl StrassenKernelOps {
         scale: f32,
         causal: bool,
         bias: Option<(CuDevicePtr, CudnnSdpaBiasKey)>,
-        capturing: bool,
+        _capturing: bool,
         workspace: &DeviceBuf,
         stream: StreamHandle,
     ) -> Result<bool> {
@@ -17678,40 +16875,6 @@ impl StrassenKernelOps {
         else {
             return Ok(false);
         };
-
-        let key = CudnnGqaSdpaPlanKey {
-            device,
-            is_f16,
-            batch,
-            h_q,
-            h_kv,
-            seq_q,
-            seq_k,
-            head_dim,
-            q_batch_stride,
-            q_seq_stride,
-            k_batch_stride,
-            k_seq_stride,
-            v_batch_stride,
-            v_seq_stride,
-            o_batch_stride,
-            o_seq_stride,
-            causal,
-            bias: bias.map(|(_, k)| k),
-        };
-        {
-            let mut cache = cudnn_sdpa_ex_plan_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(&supported) = cache.get(&key) {
-                if !supported {
-                    return Ok(false);
-                }
-            } else if capturing {
-                // Never finalize new cuDNN plans during CUDA Graph capture.
-                return Ok(false);
-            }
-        }
 
         let (bias_ptr, bias_b, bias_h, bias_q, bias_k, bias_is_f32) = match bias {
             Some((ptr, b_key)) => (
@@ -17760,18 +16923,24 @@ impl StrassenKernelOps {
                 stream.raw(),
             )
         };
-        let executed = rc == 0;
-        if executed {
-            crate::v1::telemetry::inc_attn_cudnn9_gqa();
+        const CUDA_ERROR_INVALID_VALUE: c_int = 1;
+        const CUDA_ERROR_NOT_SUPPORTED: c_int = 801;
+        match rc {
+            0 => {
+                crate::v1::telemetry::inc_attn_cudnn9_gqa();
+                Ok(true)
+            }
+            CUDA_ERROR_NOT_SUPPORTED | CUDA_ERROR_INVALID_VALUE => Ok(false),
+            _ => {
+                let op_name = if is_f16 {
+                    "strassen_cudnn_sdpa_f16_ex"
+                } else {
+                    "strassen_cudnn_sdpa_bf16_ex"
+                };
+                check_cu(op_name, rc)?;
+                unreachable!("check_cu returns Err for nonzero rc")
+            }
         }
-        if !capturing {
-            let entry_bytes = std::mem::size_of::<CudnnGqaSdpaPlanKey>() + 64;
-            let mut cache = cudnn_sdpa_ex_plan_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let _ = cache.insert(key, executed, entry_bytes);
-        }
-        Ok(executed)
     }
 }
 
@@ -17791,7 +16960,6 @@ mod perf_fuse_ffi_tests {
         assert_eq!(CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, 26);
         assert_eq!(CUBLASLT_MATMUL_DESC_A_SCALE_MODE, 31);
         assert_eq!(CUBLASLT_MATMUL_DESC_B_SCALE_MODE, 32);
-        assert_eq!(CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F, 0);
         assert_eq!(CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F, 3);
         assert_eq!(CUBLASLT_EPILOGUE_BIAS, 4);
         assert_eq!(CUBLAS_STATUS_INVALID_VALUE, 7);
@@ -17899,50 +17067,18 @@ mod perf_fuse_ffi_tests {
     }
 
     #[test]
-    fn cudnn_sdpa_plan_key_distinguishes_row_bias_shapes_and_dtypes() {
-        let base = CudnnGqaSdpaPlanKey {
-            device: 0,
-            is_f16: false,
-            batch: 1,
-            h_q: 48,
-            h_kv: 12,
-            seq_q: 4096,
-            seq_k: 4096,
-            head_dim: 128,
-            q_batch_stride: 4096 * 6144,
-            q_seq_stride: 6144,
-            k_batch_stride: 4096 * 1536,
-            k_seq_stride: 1536,
-            v_batch_stride: 4096 * 1536,
-            v_seq_stride: 1536,
-            o_batch_stride: 4096 * 6144,
-            o_seq_stride: 6144,
-            causal: false,
-            bias: None,
+    fn cudnn_sdpa_bias_key_and_alignment_contract() {
+        let bias_f32 = CudnnSdpaBiasKey {
+            dims: [1, 1, 4096, 4096],
+            is_f32: true,
         };
-        let base_f16 = CudnnGqaSdpaPlanKey {
-            is_f16: true,
-            ..base
+        let bias_bf16 = CudnnSdpaBiasKey {
+            dims: [1, 1, 4096, 4096],
+            is_f32: false,
         };
-        assert_ne!(base, base_f16);
-        let bias_f32 = CudnnGqaSdpaPlanKey {
-            bias: Some(CudnnSdpaBiasKey {
-                dims: [1, 1, 4096, 4096],
-                is_f32: true,
-            }),
-            ..base
-        };
-        let bias_bf16 = CudnnGqaSdpaPlanKey {
-            bias: Some(CudnnSdpaBiasKey {
-                dims: [1, 1, 4096, 4096],
-                is_f32: false,
-            }),
-            ..base
-        };
-        assert_ne!(base, bias_f32);
         assert_ne!(bias_f32, bias_bf16);
 
-        // Alignment contract shared by `build_cudnn_gqa_sdpa_plan` and `try_cudnn_sdpa_bf16_ex`:
+        // Alignment contract shared by `build_sdpa_plan_locked` and `try_cudnn_sdpa_bf16_ex`:
         assert_eq!(cudnn_sdpa_bias_required_alignment(4096, true), 16);
         assert_eq!(cudnn_sdpa_bias_required_alignment(4096, false), 16);
         assert_eq!(cudnn_sdpa_bias_required_alignment(4, true), 16);

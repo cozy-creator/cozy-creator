@@ -50,7 +50,7 @@ use crate::cuda_ffi::{
     StrassenConvVaeOps, StrassenKernelOps, StreamHandle, VmmScratchSlab,
 };
 #[cfg(feature = "cuda")]
-use crate::v1::adapter::{LoraDelta, QuantBakeGrid, QuantBakeRounding};
+use crate::v1::adapter::{QuantBakeGrid, QuantBakeRounding};
 #[cfg(feature = "cuda")]
 use crate::dist::gpu::UlyssesRankWorkspace;
 #[cfg(feature = "cuda")]
@@ -866,51 +866,6 @@ impl VmmPlanRegistry {
     }
 }
 
-/// Copy-on-write quantized-LoRA VRAM profile for a single model + GPU tier with 1-for-1 base-slab
-/// host-RAM eviction (`perf/cow-lora-host-evict`).
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CowBakeVramProfile {
-    /// Net steady-state extra VRAM above the un-adapted base model (always `0` once shadowed
-    /// base `varena::Region`s are evicted immediately after baking).
-    pub steady_state_net_extra_bytes: u64,
-    /// Peak transient extra VRAM while baking one block (`R_base[i]` + `R_baked[i]` coexist only
-    /// until `R_base[i].evict_idle(true)` immediately after sync).
-    pub transient_bake_overhead_bytes: u64,
-    /// Resident weight VRAM during steady-state denoise (`min(model_bytes, weight_window)`).
-    pub steady_state_weight_vram_bytes: u64,
-    /// Whether 100% of baked blocks stay simultaneously resident during denoise (zero streaming
-    /// evictions) vs streaming cleanly through `varena`'s Belady + host-RAM capture loop.
-    pub full_resident_during_denoise: bool,
-    /// Whether 100% of all LoRA-targeted quantized layers bake (true whenever a single bake pair
-    /// `2 * max_block_bytes` fits inside the available VRAM weight window).
-    pub all_layers_bake: bool,
-}
-
-/// Compute the deterministic CoW quantized-LoRA VRAM profile for any GPU tier (`12..192 GiB`).
-#[allow(dead_code)]
-pub(crate) fn compute_cow_bake_vram_profile(
-    total_vram_bytes: u64,
-    driver_context_bytes: u64,
-    activation_scratch_bytes: u64,
-    total_model_weight_bytes: u64,
-    max_block_bytes: u64,
-) -> CowBakeVramProfile {
-    let weight_window = total_vram_bytes
-        .saturating_sub(driver_context_bytes)
-        .saturating_sub(activation_scratch_bytes);
-    let all_layers_bake = weight_window >= max_block_bytes.saturating_mul(2);
-    let full_resident_during_denoise =
-        weight_window >= total_model_weight_bytes.saturating_add(max_block_bytes);
-    CowBakeVramProfile {
-        steady_state_net_extra_bytes: 0,
-        transient_bake_overhead_bytes: max_block_bytes,
-        steady_state_weight_vram_bytes: total_model_weight_bytes.min(weight_window),
-        full_resident_during_denoise,
-        all_layers_bake,
-    }
-}
-
 /// Canonical active-LoRA fingerprint (`0` reserved strictly for empty `LoraSet`).
 #[inline]
 #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
@@ -1395,45 +1350,12 @@ impl BakedBlockOverlay {
     }
 }
 
-/// Copy-on-write baked quantized weight overlay (`Fp8Rowwise`, `Int8ConvRot`, `Nvfp4`) held in
-/// private `DeviceBuf` allocations so immutable/shared `varena` base weight regions are NEVER
-/// mutated in place. Dropping this entry reverts cleanly to base weights with `0` ULP drift.
-#[cfg(feature = "cuda")]
-pub(crate) struct BakedQuantWeight {
-    pub(crate) lora_fingerprint: u64,
-    pub(crate) weight: DeviceBuf,
-    pub(crate) scale: DeviceBuf,
-    pub(crate) scale_2: Option<DeviceBuf>,
-}
-
-#[cfg(feature = "cuda")]
-impl BakedQuantWeight {
-    #[inline]
-    fn bytes(&self) -> u64 {
-        (self.weight.bytes() as u64)
-            .saturating_add(self.scale.bytes() as u64)
-            .saturating_add(self.scale_2.as_ref().map_or(0, |b| b.bytes() as u64))
-    }
-
-    #[inline]
-    fn vas(&self) -> (CuDevicePtr, CuDevicePtr, Option<CuDevicePtr>) {
-        (
-            self.weight.ptr(),
-            self.scale.ptr(),
-            self.scale_2.as_ref().map(DeviceBuf::ptr),
-        )
-    }
-}
-
-#[cfg(feature = "cuda")]
-type BakedQuantWeightCache = HashMap<(String, QuantLane), Arc<BakedQuantWeight>>;
-
 /// Live CUDA backend owned by [`Engine`] under `--features cuda`.
 ///
 /// Field declaration order enforces exact safe Rust teardown order:
 /// 1. `Drop::drop` explicitly destroys all `CUgraphExec` handles on `runtime` FIRST while
 ///    sidecar fatbins (`ops`, `conv_vae_ops`) and `cublas` are still loaded.
-/// 2. GPU buffers (`lora_cache`, `baked_quant_cache`, `conv_ohwi_cache`, `bicubic_weights_cache`,
+/// 2. GPU buffers (`lora_cache`, `conv_ohwi_cache`, `bicubic_weights_cache`,
 ///    `conv_im2col_buf`, `conv_out_buf`, `cublas_workspace`, `scratch_slabs`) and `weight_regions`
 ///    (`varena::Region` / standalone `DeviceBuf`) drop.
 /// 3. `cublas`, `ops`, `conv_vae_ops`, `varena_upload` drop.
@@ -1441,7 +1363,6 @@ type BakedQuantWeightCache = HashMap<(String, QuantLane), Arc<BakedQuantWeight>>
 #[cfg(feature = "cuda")]
 pub(crate) struct CudaEngineInner {
     lora_cache: Mutex<LoraBufCache>,
-    baked_quant_cache: Mutex<BakedQuantWeightCache>,
     conv_ohwi_cache: Mutex<ConvOhwiCache>,
     bicubic_weights_cache: Mutex<BicubicWeightCache>,
     conv_im2col_buf: Mutex<Option<CudaScratchSlab>>,
@@ -1848,7 +1769,6 @@ impl Engine {
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Cuda(Box::new(CudaEngineInner {
                 lora_cache: Mutex::new(HashMap::new()),
-                baked_quant_cache: Mutex::new(HashMap::new()),
                 conv_ohwi_cache: Mutex::new(HashMap::new()),
                 bicubic_weights_cache: Mutex::new(HashMap::new()),
                 conv_im2col_buf: Mutex::new(None),
@@ -2699,28 +2619,7 @@ impl Engine {
         #[cfg(feature = "cuda")]
         if let EngineBackend::Cuda(cuda) = &self.backend {
             let _ctx = cuda.driver.push_context(cuda.context).ok();
-            let dropped_overlays = cuda.reset_baked_block_overlays(0);
-            let dropped_legacy = {
-                let mut baked = cuda
-                    .baked_quant_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let n = baked.len();
-                baked.clear();
-                n
-            };
-            if dropped_legacy > 0 && dropped_overlays == 0 {
-                let _ = cuda.sync_compute_stream();
-                if let Ok(mut rt) = cuda.runtime.lock() {
-                    rt.destroy_block_graphs();
-                }
-                cuda.graph_slots
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-            }
-            return dropped_overlays.saturating_add(dropped_legacy);
+            return cuda.reset_baked_block_overlays(0);
         }
         0
     }
@@ -2791,14 +2690,6 @@ impl Engine {
                         .unwrap_or_else(|e| e.into_inner())
                         .values()
                         .map(|(a, b)| (a.bytes() as u64).saturating_add(b.bytes() as u64))
-                        .fold(0u64, u64::saturating_add),
-                );
-                total = total.saturating_add(
-                    cuda.baked_quant_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .values()
-                        .map(|b| b.bytes())
                         .fold(0u64, u64::saturating_add),
                 );
                 total = total.saturating_add(
@@ -2999,16 +2890,6 @@ impl Engine {
                         any_non_vmm_freed = true;
                     }
                 }
-                {
-                    let mut baked = cuda
-                        .baked_quant_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if !baked.is_empty() {
-                        baked.clear();
-                        any_non_vmm_freed = true;
-                    }
-                }
 
                 // 2. Unmap physical pages from VMM-backed scratch slabs while keeping their exact
                 //    VA reservations intact; drop any raw `DeviceBuf` fallback slabs.
@@ -3183,10 +3064,6 @@ impl Engine {
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
                 cuda.lora_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                cuda.baked_quant_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
@@ -5800,367 +5677,6 @@ impl CudaEngineInner {
         )))
     }
 
-    /// Fetch or lazily build a copy-on-write baked quantized weight overlay (`Fp8Rowwise`,
-    /// `Int8ConvRot`, or `Nvfp4`) for `(cache_key, lane, lora_fingerprint)`.
-    ///
-    /// Safety & revert guarantees:
-    /// - **NEVER mutates `src_w_va` / `src_s_va` / `src_s2_va`** (base `varena` regions stay
-    ///   100% untouched across `content_sha`-shared VMM slabs and Trigger 2 D2H captures).
-    /// - When `lora_fingerprint` changes, re-bakes fresh from the untouched base weight after
-    ///   synchronizing the compute stream, eliminating cumulative quantization drift.
-    /// - During CUDA Graph capture (`is_capturing == true`), only serves warm cache hits; cold
-    ///   misses return `Ok(None)` without allocating or syncing.
-    /// - Returns `Ok(None)` cleanly on unsupported lanes, DoRA deltas, or tight-VRAM OOM so
-    ///   `nn::Linear` falls back gracefully to `LiveLowRank`.
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub(crate) fn get_or_bake_quant_weight(
-        &self,
-        cache_key: &str,
-        lane: QuantLane,
-        lora_fingerprint: u64,
-        src_w_va: CuDevicePtr,
-        src_s_va: CuDevicePtr,
-        src_s2_va: Option<CuDevicePtr>,
-        n: usize,
-        k: usize,
-        slices: &[(&[LoraDelta<'_>], usize, usize)],
-        is_capturing: bool,
-    ) -> Result<Option<(CuDevicePtr, CuDevicePtr, Option<CuDevicePtr>)>> {
-        let key = (cache_key.to_owned(), lane);
-        {
-            let map = self
-                .baked_quant_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = map.get(&key)
-                && entry.lora_fingerprint == lora_fingerprint
-            {
-                return Ok(Some(entry.vas()));
-            }
-        }
-        if is_capturing {
-            return Ok(None);
-        }
-        if !self.ops.quant_bake_support(true).supports_lane(lane) {
-            return Ok(None);
-        }
-        if n == 0 || k == 0 {
-            return Ok(None);
-        }
-        match lane {
-            QuantLane::Fp8Rowwise => {}
-            QuantLane::Int8ConvRot => {
-                if !k.is_multiple_of(256) {
-                    return Ok(None);
-                }
-            }
-            QuantLane::Nvfp4 => {
-                if !k.is_multiple_of(16) || src_s2_va.is_none() {
-                    return Ok(None);
-                }
-            }
-            _ => return Ok(None),
-        }
-
-        // Validate all active deltas before allocating destination overlay buffers.
-        let mut any_delta = false;
-        for &(deltas, row_off, slice_n) in slices {
-            if row_off.checked_add(slice_n).is_none_or(|end| end > n) {
-                return Err(Error::Config(format!(
-                    "quantized LoRA bake slice [{row_off}..+{slice_n}] out of bounds for {cache_key:?} (n={n})"
-                )));
-            }
-            for delta in deltas {
-                any_delta = true;
-                if delta.dora_magnitude.is_some() {
-                    return Ok(None);
-                }
-                if delta.in_features != k || delta.out_features != slice_n {
-                    return Err(Error::Weights(format!(
-                        "quantized LoRA bake {:?} shape [{}, {}] does not match Linear {cache_key:?} [{slice_n}, {k}]",
-                        delta.adapter_name, delta.out_features, delta.in_features
-                    )));
-                }
-                if !delta.effective_scale.is_finite() {
-                    return Err(Error::Weights(format!(
-                        "quantized LoRA bake {:?} has non-finite effective_scale {}",
-                        delta.adapter_name, delta.effective_scale
-                    )));
-                }
-            }
-        }
-        if !any_delta {
-            return Ok(None);
-        }
-
-        let (w_bytes, s_bytes, need_s2) = match lane {
-            QuantLane::Fp8Rowwise | QuantLane::Int8ConvRot => (
-                n.checked_mul(k)
-                    .ok_or_else(|| Error::Config("quantized bake weight byte overflow".into()))?,
-                n.checked_mul(4)
-                    .ok_or_else(|| Error::Config("quantized bake scale byte overflow".into()))?,
-                false,
-            ),
-            QuantLane::Nvfp4 => (
-                n.checked_mul(k / 2)
-                    .ok_or_else(|| Error::Config("quantized bake nvfp4 weight overflow".into()))?,
-                n.checked_mul(k / 16)
-                    .ok_or_else(|| Error::Config("quantized bake nvfp4 scale overflow".into()))?,
-                true,
-            ),
-            _ => return Ok(None),
-        };
-
-        // Guard driver VRAM headroom so CoW baked overlays can never starve `varena` or
-        // trigger an eviction/OOM feedback loop on 12-32 GiB consumer GPUs (e.g. MiniMax H3
-        // 19.3 GiB base + 6 GiB activations on 32 GiB RTX 5090). Datacenter GPUs (>= 64 GiB)
-        // retain ample headroom to bake 100% of full-trunk LoRAs; tighter GPUs cap overlay
-        // bytes and preserve >= 4..10 GiB of untouched driver headroom, falling back cleanly
-        // to LiveLowRank for overflow layers.
-        const GIB: u64 = 1024 * 1024 * 1024;
-        let overlay_bytes = (w_bytes.max(256) as u64)
-            .saturating_add(s_bytes.max(256) as u64)
-            .saturating_add(if need_s2 { 256 } else { 0 });
-        if let Ok((free_vram, total_vram)) = self.driver.mem_info() {
-            let free_u64 = free_vram as u64;
-            let total_u64 = total_vram as u64;
-            let reserve_bytes = (total_u64 / 3).clamp(4 * GIB, 10 * GIB);
-            if free_u64 < overlay_bytes.saturating_add(reserve_bytes) {
-                return Ok(None);
-            }
-            let max_cache_bytes = if total_u64 >= 64 * GIB {
-                total_u64 / 3
-            } else {
-                total_u64 / 8
-            };
-            let current_cache_bytes: u64 = self
-                .baked_quant_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .filter(|(k_entry, _)| *k_entry != &key)
-                .map(|(_, entry)| entry.bytes())
-                .sum();
-            if current_cache_bytes.saturating_add(overlay_bytes) > max_cache_bytes {
-                return Ok(None);
-            }
-        }
-
-        // Allocate private copy-on-write destination buffers; fall back cleanly to LiveLowRank on OOM.
-        let dst_w = match DeviceBuf::alloc_on_stream(
-            Arc::clone(&self.driver),
-            self.device,
-            w_bytes.max(256),
-            self.compute_stream,
-        ) {
-            Ok(b) => b,
-            Err(err) if err.is_oom() => return Ok(None),
-            Err(err) => return Err(err),
-        };
-        let dst_s = match DeviceBuf::alloc_on_stream(
-            Arc::clone(&self.driver),
-            self.device,
-            s_bytes.max(256),
-            self.compute_stream,
-        ) {
-            Ok(b) => b,
-            Err(err) if err.is_oom() => return Ok(None),
-            Err(err) => return Err(err),
-        };
-        let dst_s2 = if need_s2 {
-            match DeviceBuf::alloc_on_stream(
-                Arc::clone(&self.driver),
-                self.device,
-                256,
-                self.compute_stream,
-            ) {
-                Ok(b) => Some(b),
-                Err(err) if err.is_oom() => return Ok(None),
-                Err(err) => return Err(err),
-            }
-        } else {
-            None
-        };
-
-        let k_i32 =
-            i32::try_from(k).map_err(|_| Error::Config(format!("quantized bake k={k} exceeds i32::MAX")))?;
-
-        for &(deltas, row_off, slice_n) in slices {
-            if slice_n == 0 {
-                continue;
-            }
-            let slice_n_i32 = i32::try_from(slice_n)
-                .map_err(|_| Error::Config(format!("quantized bake n={slice_n} exceeds i32::MAX")))?;
-            let (w_off, s_off) = match lane {
-                QuantLane::Fp8Rowwise | QuantLane::Int8ConvRot => {
-                    ((row_off * k) as u64, (row_off * 4) as u64)
-                }
-                QuantLane::Nvfp4 => ((row_off * (k / 2)) as u64, (row_off * (k / 16)) as u64),
-                _ => unreachable!(),
-            };
-            let total_rank: usize = deltas.iter().map(|d| d.rank).sum();
-            let mut slice_tmp_bufs: Option<(DeviceBuf, DeviceBuf)> = None;
-            let args = if total_rank == 0 {
-                // Untouched slice of a row-concatenated linear (e.g. `to_k` in QKV): exact copy.
-                LoraBakeDeltaArgs {
-                    rounding: QuantBakeRounding::Nearest,
-                    grid: QuantBakeGrid::Keep,
-                    ..LoraBakeDeltaArgs::default()
-                }
-            } else {
-                // Fuse all stacked adapters targeting this slice into one FP32 `(up, down)` pair
-                // so the weight quantizes ONCE (no multi-adapter rounding accumulation).
-                let mut up_stacked = vec![0.0f32; slice_n * total_rank];
-                let mut down_stacked = vec![0.0f32; total_rank * k];
-                let mut r_cursor = 0usize;
-                for delta in deltas {
-                    let r = delta.rank;
-                    let s = delta.effective_scale;
-                    for o in 0..slice_n {
-                        let dst_row = &mut up_stacked
-                            [o * total_rank + r_cursor..o * total_rank + r_cursor + r];
-                        let src_row = &delta.up[o * r..(o + 1) * r];
-                        for (dst_v, &src_v) in dst_row.iter_mut().zip(src_row.iter()) {
-                            *dst_v = src_v * s;
-                        }
-                    }
-                    let d_start = r_cursor * k;
-                    down_stacked[d_start..d_start + r * k].copy_from_slice(delta.down);
-                    r_cursor += r;
-                }
-                let up_bytes = encode_f32_to_bytes(&up_stacked, DType::F32)?;
-                let down_bytes = encode_f32_to_bytes(&down_stacked, DType::F32)?;
-                let up_buf = match DeviceBuf::alloc_on_stream(
-                    Arc::clone(&self.driver),
-                    self.device,
-                    up_bytes.len().max(256),
-                    self.compute_stream,
-                ) {
-                    Ok(b) => b,
-                    Err(err) if err.is_oom() => {
-                        let _ = self.sync_compute_stream();
-                        return Ok(None);
-                    }
-                    Err(err) => {
-                        let _ = self.sync_compute_stream();
-                        return Err(err);
-                    }
-                };
-                let down_buf = match DeviceBuf::alloc_on_stream(
-                    Arc::clone(&self.driver),
-                    self.device,
-                    down_bytes.len().max(256),
-                    self.compute_stream,
-                ) {
-                    Ok(b) => b,
-                    Err(err) if err.is_oom() => {
-                        let _ = self.sync_compute_stream();
-                        return Ok(None);
-                    }
-                    Err(err) => {
-                        let _ = self.sync_compute_stream();
-                        return Err(err);
-                    }
-                };
-                up_buf.upload_sync(&up_bytes, self.compute_stream)?;
-                down_buf.upload_sync(&down_bytes, self.compute_stream)?;
-                let up_va = up_buf.ptr();
-                let down_va = down_buf.ptr();
-                slice_tmp_bufs = Some((up_buf, down_buf));
-
-                let total_rank_i32 = i32::try_from(total_rank).map_err(|_| {
-                    Error::Config(format!("quantized bake rank={total_rank} exceeds i32::MAX"))
-                })?;
-                let grid = match lane {
-                    QuantLane::Fp8Rowwise | QuantLane::Int8ConvRot => QuantBakeGrid::Refit,
-                    QuantLane::Nvfp4 => QuantBakeGrid::Keep,
-                    _ => unreachable!(),
-                };
-                LoraBakeDeltaArgs {
-                    up: Some(up_va),
-                    down: Some(down_va),
-                    rank: total_rank_i32,
-                    alpha: 1.0,
-                    rounding: QuantBakeRounding::Feedback,
-                    grid,
-                    seed: (lora_fingerprint & 0x7FFF_FFFF) as u32,
-                    ..LoraBakeDeltaArgs::default()
-                }
-            };
-
-            let launch_res = match lane {
-                QuantLane::Fp8Rowwise => self.ops.lora_bake_fp8_rowwise(
-                    src_w_va + w_off,
-                    src_s_va + s_off,
-                    dst_w.ptr() + w_off,
-                    dst_s.ptr() + s_off,
-                    slice_n_i32,
-                    k_i32,
-                    &args,
-                    self.compute_stream,
-                ),
-                QuantLane::Int8ConvRot => self.ops.lora_bake_int8_convrot(
-                    src_w_va + w_off,
-                    src_s_va + s_off,
-                    dst_w.ptr() + w_off,
-                    dst_s.ptr() + s_off,
-                    slice_n_i32,
-                    k_i32,
-                    &args,
-                    self.compute_stream,
-                ),
-                QuantLane::Nvfp4 => {
-                    let s2_src = src_s2_va.ok_or_else(|| {
-                        Error::Weights(format!("NVFP4 bake {cache_key:?} missing scale_2 VA"))
-                    })?;
-                    let s2_dst = dst_s2.as_ref().map(DeviceBuf::ptr).ok_or_else(|| {
-                        Error::Weights(format!("NVFP4 bake {cache_key:?} missing dst scale_2 buf"))
-                    })?;
-                    self.ops.lora_bake_nvfp4(
-                        src_w_va + w_off,
-                        src_s_va + s_off,
-                        s2_src,
-                        dst_w.ptr() + w_off,
-                        dst_s.ptr() + s_off,
-                        s2_dst,
-                        None,
-                        slice_n_i32,
-                        k_i32,
-                        &args,
-                        self.compute_stream,
-                    )
-                }
-                _ => unreachable!(),
-            };
-            // Synchronize before dropping this slice's temporary FP32 factor buffers (even on error).
-            if slice_tmp_bufs.is_some() {
-                let sync_res = self.sync_compute_stream();
-                drop(slice_tmp_bufs);
-                launch_res?;
-                sync_res?;
-            } else {
-                launch_res?;
-            }
-        }
-
-        // Ensure all slice copies/bakes finish before replacing any prior cached overlay.
-        self.sync_compute_stream()?;
-
-        let entry = Arc::new(BakedQuantWeight {
-            lora_fingerprint,
-            weight: dst_w,
-            scale: dst_s,
-            scale_2: dst_s2,
-        });
-        let vas = entry.vas();
-        let mut map = self
-            .baked_quant_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.insert(key, entry);
-        Ok(Some(vas))
-    }
-
     /// Assign or retrieve a dense `CUgraphExec` slot index for
     /// `(slot_namespace, block_id, phase_id, seg_idx)`, refusing collisions between two live
     /// `StepGraph` instances while cleanly reusing slots after a prior owner is dropped.
@@ -6307,8 +5823,9 @@ const MAX_CACHED_ULYSSES_WORKSPACES: usize = 8;
 /// 1. `world` drops FIRST — destroying/aborting EVERY rank's NCCL communicator while ALL ranks'
 ///    `UlyssesRankWorkspace` `DeviceBuf`s and ALL ranks' CUDA primary contexts are still live
 ///    (preventing peer GPU page faults / Xid errors when ranks drop in arbitrary order).
-/// 2. `workspaces` drops SECOND — freeing every rank's `DeviceBuf`s (`cuMemFree`) only after all
-///    NCCL communicators have closed.
+/// 2. `workspaces` drops SECOND — returning every rank's `DeviceBuf`s via stream-ordered
+///    `varena::working::free` (fenced across `compute_stream` and any recorded `comm_stream`)
+///    only after all NCCL communicators have closed.
 /// 3. `engines` drops LAST — releasing every rank's retained CUDA primary context only after all
 ///    communicators and workspace device buffers have been freed.
 #[cfg(feature = "cuda")]
@@ -6325,8 +5842,8 @@ impl Drop for NcclCliqueState {
         // 1. Close every rank's NCCL communicator FIRST while all workspace buffers & contexts live.
         drop(self.world.take());
         // 2. Drop each rank's workspace (`DeviceBuf`, `OwnedStream`, `SyncEvent`) with that rank's
-        //    retained CUDA primary context pushed onto the calling thread so `cuMemFree_v2`,
-        //    `cuStreamDestroy_v2`, and `cuEventDestroy_v2` always target the owning GPU context.
+        //    retained CUDA primary context pushed onto the calling thread so `varena::working::free`
+        //    / `seal_stream`, `cuStreamDestroy_v2`, and `cuEventDestroy_v2` target the owning GPU.
         for (ws_lock, eng_lock) in self.workspaces.iter().zip(self.engines.iter()) {
             let eng_guard = eng_lock.lock().unwrap_or_else(|e| e.into_inner());
             let _ctx = eng_guard
@@ -8002,47 +7519,6 @@ mod tests {
         let cpu = Engine::cpu(SmArch::Sm90);
         assert_eq!(cpu.reclaim_own_vmm_weights_up_to(0), 0);
         assert_eq!(cpu.reclaim_own_vmm_weights_up_to(5 * GIB), 0);
-    }
-
-    #[test]
-    fn cow_bake_vram_profile_fits_all_gpu_tiers_with_zero_net_extra_vram() {
-        const MIB: u64 = 1024 * 1024;
-        const GIB: u64 = 1024 * MIB;
-        // MiniMax H3 Turbo FP8/INT8: 50 blocks * 385 MiB + pinned_shared = 19.3 GiB total.
-        let h3_total_weights = (19_300u64) * MIB;
-        let h3_max_block = 386 * MIB;
-        let driver_ctx = 1536 * MIB;
-
-        for &(gpu_gib, scratch_gib, expect_full_resident) in &[
-            (12u64, 3u64, false),
-            (16u64, 3u64, false),
-            (24u64, 4u64, false),
-            (32u64, 5u64, true),
-            (80u64, 5u64, true),
-            (96u64, 5u64, true),
-            (192u64, 5u64, true),
-        ] {
-            let prof = compute_cow_bake_vram_profile(
-                gpu_gib * GIB,
-                driver_ctx,
-                scratch_gib * GIB,
-                h3_total_weights,
-                h3_max_block,
-            );
-            assert_eq!(
-                prof.steady_state_net_extra_bytes, 0,
-                "{gpu_gib} GiB GPU must have 0 net extra VRAM after shadowed base eviction"
-            );
-            assert_eq!(prof.transient_bake_overhead_bytes, h3_max_block);
-            assert!(
-                prof.all_layers_bake,
-                "100% of all 320 H3 Turbo layers must bake on {gpu_gib} GiB GPU"
-            );
-            assert_eq!(
-                prof.full_resident_during_denoise, expect_full_resident,
-                "unexpected full_resident_during_denoise on {gpu_gib} GiB GPU"
-            );
-        }
     }
 
     #[test]

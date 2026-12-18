@@ -3854,7 +3854,8 @@ impl KernelSidecarBundle {
     }
 
     /// Auto-discover and open the OS-appropriate per-SM kernel sidecar library for `arch`
-    /// (`STRASSEN_SIDECAR_PATH`, exe directory, `~/.cozy/runtime/strassen/`, `crates/strassen/kernels/`).
+    /// (exe directory, `<exe_dir>/../lib/cozy/strassen/`, `/usr/local/lib/cozy/strassen/`,
+    /// `~/.cozy/sidecars/v<version>/`, `~/.cozy/runtime/strassen/`).
     pub fn discover_and_load(arch: crate::kernels::SmArch) -> Result<Self> {
         let path = crate::kernels::discover_sidecar_path(arch).ok_or_else(|| {
             let searched: Vec<String> = crate::kernels::sidecar_search_candidates(arch)
@@ -4828,7 +4829,7 @@ mod tests {
         assert!(
             attn_merge_tc.contains("sol_approx_merge_bitmask_tc_kernel")
                 && attn_merge_tc.contains("sol_approx_merge_pooled_tc_kernel")
-                && attn_merge_tc.contains("sol_merge_prefix_keys_tc_kernel")
+                && !attn_merge_tc.contains("sol_merge_prefix_keys_tc_kernel")
                 && !attn_merge_tc.contains("mma.sync.aligned.m16n8k32"),
             "attn/sol_approx_merge_tc.cu must implement BF16 Tensor-Core LSE merges with zero INT8 MMA"
         );

@@ -8619,9 +8619,10 @@ fn resolve_override_sidecar(path: &Path, arch: SmArch) -> Option<PathBuf> {
 /// 2. `cozy_env_override` (`COZY_STRASSEN_SIDECAR`, file or directory),
 /// 3. `strassen::kernels::catalog::sidecar_search_candidates_with` (`STRASSEN_SIDECAR_PATH` as file
 ///    or directory, `<exe_dir>`, `<exe_dir>/../lib/cozy/strassen/`, `/usr/local/lib/cozy/strassen/`,
-///    `~/.cozy/runtime/strassen/`, `crates/strassen/kernels/`),
-/// 4. `kernel_cache_dir` (`COZY_KERNEL_CACHE`),
-/// 5. `cwd_dir`.
+///    `~/.cozy/sidecars/v<version>/`, `~/.cozy/runtime/strassen/`),
+/// 4. `kernel_cache_dir` (`COZY_KERNEL_CACHE`).
+///
+/// Never falls back to CWD-relative paths (`ST-10`).
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn discover_sidecar_path_with(
@@ -8631,7 +8632,6 @@ fn discover_sidecar_path_with(
     exe_dir: Option<&Path>,
     home_dir: Option<&Path>,
     kernel_cache_dir: Option<&Path>,
-    cwd_dir: Option<&Path>,
     arch: SmArch,
 ) -> Option<PathBuf> {
     if let Some(found) = override_path.and_then(|p| resolve_override_sidecar(p, arch)) {
@@ -8659,12 +8659,6 @@ fn discover_sidecar_path_with(
             return Some(candidate);
         }
     }
-    if let Some(cwd) = cwd_dir {
-        let candidate = cwd.join(&filename);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
     None
 }
 
@@ -8673,12 +8667,7 @@ fn discover_sidecar_path(override_path: Option<&Path>, arch: SmArch) -> Option<P
     if let Some(found) = override_path.and_then(|p| resolve_override_sidecar(p, arch)) {
         return Some(found);
     }
-    if let Some(found) = strassen::internal::kernels::catalog::discover_sidecar_path(arch) {
-        return Some(found);
-    }
-    let filename = arch.sidecar_filename();
-    let cwd_candidate = PathBuf::from(&filename);
-    cwd_candidate.is_file().then_some(cwd_candidate)
+    strassen::internal::kernels::catalog::discover_sidecar_path(arch)
 }
 
 /// Crate-internal wrapper creating an isolated per-invoke working directory (reused by `RunCtx`).
@@ -11490,7 +11479,6 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
                 arch,
             );
             assert_eq!(found, Some(so_path), "STRASSEN_SIDECAR_PATH dir lookup for {arch:?}");
@@ -11504,7 +11492,6 @@ mod tests {
                 None,
                 None,
                 Some(&direct_file),
-                None,
                 None,
                 None,
                 None,
@@ -11525,7 +11512,6 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
                 SmArch::Sm89,
             ),
             Some(cozy_env_file.clone())
@@ -11538,7 +11524,6 @@ mod tests {
                 Some(&cli_override),
                 Some(&cozy_env_file),
                 Some(&strassen_dir),
-                None,
                 None,
                 None,
                 None,
@@ -11556,7 +11541,6 @@ mod tests {
                 None,
                 None,
                 Some(&exe_dir),
-                None,
                 None,
                 None,
                 SmArch::Sm90,
@@ -11580,7 +11564,6 @@ mod tests {
                     Some(&exe_dir),
                     Some(dir.path()),
                     Some(&cache_dir),
-                    None,
                     SmArch::Sm103,
                 ),
                 Some(sm103_cache)

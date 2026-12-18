@@ -732,7 +732,8 @@ pub fn windows_cublaslt_library_candidates() -> Vec<PathBuf> {
 /// 4. System library directory on Unix (`/usr/local/lib/cozy/strassen/<sidecar_filename>`)
 /// 5. Versioned Cozy user sidecar directory (`<home>/.cozy/sidecars/v<CARGO_PKG_VERSION>/<sidecar_filename>`)
 /// 6. User runtime cache (`<home>/.cozy/runtime/strassen/<sidecar_filename>`)
-/// 7. Workspace checkout (`crates/strassen/kernels/<sidecar_filename>`)
+///
+/// Never appends CWD-relative paths (`ST-10`).
 pub fn sidecar_search_candidates_with(
     arch: SmArch,
     is_windows: bool,
@@ -797,21 +798,14 @@ pub fn sidecar_search_candidates_with(
         );
     }
 
-    push_unique(
-        PathBuf::from("crates")
-            .join("strassen")
-            .join("kernels")
-            .join(&filename),
-    );
-
     out
 }
 
 /// Ordered candidate filesystem paths for locating `arch`'s Strassen kernel sidecar on the
 /// current host (exe directory, `<exe_dir>/../lib/cozy/strassen/`, `/usr/local/lib/cozy/strassen/`
-/// on Unix, `~/.cozy/sidecars/v<version>/`, `~/.cozy/runtime/strassen/`, and
-/// `crates/strassen/kernels/`). Never reads `STRASSEN_SIDECAR_PATH` from env (`cl-1379`); callers
-/// pass explicit paths via `--sidecar` argv.
+/// on Unix, `~/.cozy/sidecars/v<version>/`, and `~/.cozy/runtime/strassen/`). Never reads
+/// `STRASSEN_SIDECAR_PATH` from env (`cl-1379`) and never falls back to CWD-relative paths
+/// (`ST-10`); callers pass explicit paths via `--sidecar` argv.
 pub fn sidecar_search_candidates(arch: SmArch) -> Vec<PathBuf> {
     let exe_dir = std::env::current_exe()
         .ok()
@@ -1507,10 +1501,6 @@ mod tests {
                     .join("runtime")
                     .join("strassen")
                     .join("strassen_kernels_sm89.dll"),
-                PathBuf::from("crates")
-                    .join("strassen")
-                    .join("kernels")
-                    .join("strassen_kernels_sm89.dll"),
             ]
         );
 
@@ -1541,10 +1531,6 @@ mod tests {
                     .join(".cozy")
                     .join("runtime")
                     .join("strassen")
-                    .join("libstrassen_kernels_sm90.so"),
-                PathBuf::from("crates")
-                    .join("strassen")
-                    .join("kernels")
                     .join("libstrassen_kernels_sm90.so"),
             ]
         );
@@ -1586,7 +1572,6 @@ mod tests {
                 PathBuf::from("/opt/cozy/bin/libstrassen_kernels_sm120.so"),
                 PathBuf::from("/opt/cozy/lib/cozy/strassen/libstrassen_kernels_sm120.so"),
                 PathBuf::from("/usr/local/lib/cozy/strassen/libstrassen_kernels_sm120.so"),
-                PathBuf::from("crates/strassen/kernels/libstrassen_kernels_sm120.so"),
             ]
         );
 
@@ -1596,7 +1581,6 @@ mod tests {
             no_exe_paths,
             vec![
                 PathBuf::from("/usr/local/lib/cozy/strassen/libstrassen_kernels_sm89.so"),
-                PathBuf::from("crates/strassen/kernels/libstrassen_kernels_sm89.so"),
             ]
         );
     }

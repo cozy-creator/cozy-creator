@@ -517,48 +517,6 @@ __global__ void __launch_bounds__(128) attn_fp8_hadamard_finalize_descale_kernel
     }
 }
 
-__global__ void __launch_bounds__(kThreads) attn_fp8_hadamard_quant_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const float* __restrict__ head_descale,
-    uint8_t* __restrict__ out_fp8,
-    int heads,
-    int seq_len,
-    int64_t x_seq_stride) {
-    const int token_blk = blockIdx.x;
-    const int head = blockIdx.y;
-    const int b = blockIdx.z;
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const int t = token_blk * kWarps + warp;
-    if (t >= seq_len) {
-        return;
-    }
-
-    const int64_t bh = static_cast<int64_t>(b) * heads + head;
-    const float inv_scale = 1.0f / head_descale[bh];
-    const __nv_bfloat16* p =
-        x + (static_cast<int64_t>(b) * seq_len + t) * x_seq_stride + static_cast<int64_t>(head) * kHeadDim + lane * 4;
-    float v[4];
-    load_bf16x4(p, v);
-    hadamard_rotate_128(v, lane);
-
-    uint8_t* dst =
-        out_fp8 + ((static_cast<int64_t>(b) * seq_len + t) * heads + head) * kHeadDim + lane * 4;
-    const uint32_t packed = pack_u8x4(
-        float_to_fp8_e4m3fn(v[0] * inv_scale),
-        float_to_fp8_e4m3fn(v[1] * inv_scale),
-        float_to_fp8_e4m3fn(v[2] * inv_scale),
-        float_to_fp8_e4m3fn(v[3] * inv_scale));
-    if ((reinterpret_cast<uintptr_t>(dst) & 3u) == 0u) {
-        *reinterpret_cast<uint32_t*>(dst) = packed;
-    } else {
-        dst[0] = static_cast<uint8_t>(packed & 0xffu);
-        dst[1] = static_cast<uint8_t>((packed >> 8) & 0xffu);
-        dst[2] = static_cast<uint8_t>((packed >> 16) & 0xffu);
-        dst[3] = static_cast<uint8_t>((packed >> 24) & 0xffu);
-    }
-}
-
 // ============================================================================
 // 6. Warp-Tiled 2-Pass Pre-Transposed FP8 E4M3fn V Quantizer (`amax / 440.0f`)
 //    Shared by Hopper `sm_90a` Sage2Fp8/SolWgmma and Blackwell `sm_100a/103a` Fp8Dense/SolFp8
@@ -885,43 +843,6 @@ cudaError_t launch_quant_v_transposed(
         attn_quant_v_pass2_transpose_kernel<false><<<quant_grid, kThreads, 0, stream>>>(
             v, v_scale, v_i8_t, nullptr, heads, seq_k, num_k_blk, seq_k_pad, v_seq_stride);
     }
-    return cudaGetLastError();
-}
-
-cudaError_t launch_fp8_hadamard_quant(
-    const __nv_bfloat16* x,
-    uint8_t* out_fp8,
-    float* out_descale,
-    int batch,
-    int heads,
-    int seq_len,
-    int64_t x_seq_stride,
-    cudaStream_t stream) {
-    const int total_bh = batch * heads;
-    cudaError_t err = cudaMemsetAsync(
-        out_descale, 0, static_cast<size_t>(total_bh) * sizeof(float), stream);
-    if (err != cudaSuccess) {
-        return err;
-    }
-
-    const dim3 amax_grid(ceil_div(seq_len, kFp8AmaxChunkRows), heads, batch);
-    attn_fp8_hadamard_amax_chunk_kernel<<<amax_grid, kThreads, 0, stream>>>(
-        x, out_descale, heads, seq_len, x_seq_stride);
-    err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        return err;
-    }
-
-    attn_fp8_hadamard_finalize_descale_kernel<<<ceil_div(total_bh, 128), 128, 0, stream>>>(
-        out_descale, total_bh);
-    err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        return err;
-    }
-
-    const dim3 quant_grid(ceil_div(seq_len, kWarps), heads, batch);
-    attn_fp8_hadamard_quant_kernel<<<quant_grid, kThreads, 0, stream>>>(
-        x, out_descale, out_fp8, heads, seq_len, x_seq_stride);
     return cudaGetLastError();
 }
 

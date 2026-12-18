@@ -2656,17 +2656,6 @@ pub fn to_dtype(ctx: &StepCtx, x: &Tensor, dtype: DType) -> Result<Tensor> {
     Ok(out)
 }
 
-/// Helper to build a shape `DimVec` replacing the last dimension.
-#[allow(dead_code)]
-pub(crate) fn replace_last_dim(shape: &[usize], new_last: usize) -> Result<DimVec> {
-    if shape.is_empty() {
-        return Err(Error::Config("cannot replace last dim of 0-D scalar".into()));
-    }
-    let mut dv = DimVec::from_slice(shape)?;
-    dv.as_mut_slice()[shape.len() - 1] = new_last;
-    Ok(dv)
-}
-
 fn gather_contiguous_bytes_from_slice(src: &Tensor, buf: &[u8]) -> Result<Vec<u8>> {
     let eb = src.dtype().byte_size();
     let byte_len = src.byte_len();

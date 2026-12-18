@@ -75,6 +75,7 @@ inline CUresult encode_tiled(
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <type_traits>
 
 #ifdef _WIN32
@@ -118,9 +119,14 @@ inline int resolve_sm_count(int device, int sms) {
 
 #ifdef _MSC_VER
 // MSVC Win64 C2719-safe by-value staging carrier for 128-byte-aligned `CUtensorMap` params
-// (matches `strassen_win_gemm_fp8.cu`, zero `cudaMalloc`, 100% CUDA Graph safe).
+// (matches `strassen_win_gemm_fp8.cu`, zero `cudaMalloc`, 100% CUDA Graph safe, partitioned into
+// 16 disjoint per-stream slices with GPU event-fenced LRU eviction, ST-8).
 constexpr size_t kParamRingSlots = 256;
 constexpr size_t kParamSlotBytes = 2048;
+constexpr size_t kParamStreamSlices = 16;
+constexpr size_t kParamSlotsPerStream = kParamRingSlots / kParamStreamSlices;
+static_assert(kParamStreamSlices * kParamSlotsPerStream == kParamRingSlots,
+              "Param ring must divide evenly into per-stream slices");
 __device__ alignas(128) unsigned char g_evt_sm120_param_ring[kParamRingSlots][kParamSlotBytes];
 
 template <typename Kernel>
@@ -167,23 +173,145 @@ void strassen_evt_msvc_tma_kernel(const typename Kernel::Params* __restrict__ pa
     op(*params_ptr, smem_buf);
 }
 
-inline cudaError_t acquire_param_slot(int device, void** out_slot) {
-    static std::atomic<void*> ring_bases[64] = {};
-    static std::atomic<uint32_t> ring_cursors[64] = {};
-    const int dev_idx = device & 63;
-    void* base = ring_bases[dev_idx].load(std::memory_order_acquire);
-    if (base == nullptr) {
-        const cudaError_t e = cudaGetSymbolAddress(&base, g_evt_sm120_param_ring);
+inline bool stream_is_capturing(cudaStream_t stream) {
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+           cap_status != cudaStreamCaptureStatusNone;
+}
+
+struct StreamParamSlice {
+    bool occupied = false;
+    cudaStream_t stream = nullptr;
+    uint32_t cursor = 0;
+    uint64_t last_used = 0;
+    cudaEvent_t done_event = nullptr;
+};
+
+struct DeviceParamRingState {
+    std::mutex mu;
+    void* base = nullptr;
+    uint64_t tick = 0;
+    StreamParamSlice slices[kParamStreamSlices];
+};
+
+inline DeviceParamRingState& param_ring_state(int device) {
+    static DeviceParamRingState states[64];
+    return states[device & 63];
+}
+
+inline cudaError_t acquire_param_slot(
+    int device,
+    cudaStream_t stream,
+    bool capturing,
+    void** out_slot,
+    int* out_slice_idx) {
+    auto& ring = param_ring_state(device);
+    std::lock_guard<std::mutex> lock(ring.mu);
+    if (ring.base == nullptr) {
+        void* sym_base = nullptr;
+        const cudaError_t e = cudaGetSymbolAddress(&sym_base, g_evt_sm120_param_ring);
         if (e != cudaSuccess) {
             return e;
         }
-        ring_bases[dev_idx].store(base, std::memory_order_release);
+        ring.base = sym_base;
     }
-    const uint32_t slot =
-        ring_cursors[dev_idx].fetch_add(1u, std::memory_order_relaxed) &
-        static_cast<uint32_t>(kParamRingSlots - 1u);
-    *out_slot = static_cast<unsigned char*>(base) + static_cast<size_t>(slot) * kParamSlotBytes;
+
+    int chosen = -1;
+    for (int i = 0; i < static_cast<int>(kParamStreamSlices); ++i) {
+        if (ring.slices[i].occupied && ring.slices[i].stream == stream) {
+            chosen = i;
+            break;
+        }
+    }
+    if (chosen < 0) {
+        for (int i = 0; i < static_cast<int>(kParamStreamSlices); ++i) {
+            if (!ring.slices[i].occupied) {
+                chosen = i;
+                ring.slices[i].occupied = true;
+                ring.slices[i].stream = stream;
+                ring.slices[i].cursor = 0;
+                break;
+            }
+        }
+    }
+    if (chosen < 0) {
+        uint64_t best_tick = ~uint64_t{0};
+        for (int i = 0; i < static_cast<int>(kParamStreamSlices); ++i) {
+            auto& sl = ring.slices[i];
+            if (sl.done_event != nullptr && cudaEventQuery(sl.done_event) == cudaSuccess &&
+                sl.last_used < best_tick) {
+                best_tick = sl.last_used;
+                chosen = i;
+            }
+        }
+        if (chosen >= 0) {
+            ring.slices[chosen].stream = stream;
+            ring.slices[chosen].cursor = 0;
+        }
+    }
+    if (chosen < 0) {
+        if (capturing) {
+            return cudaErrorNotSupported;
+        }
+        int lru_with_event = -1;
+        uint64_t best_event_tick = ~uint64_t{0};
+        int lru_any = 0;
+        uint64_t best_any_tick = ~uint64_t{0};
+        for (int i = 0; i < static_cast<int>(kParamStreamSlices); ++i) {
+            const auto& sl = ring.slices[i];
+            if (sl.last_used < best_any_tick) {
+                best_any_tick = sl.last_used;
+                lru_any = i;
+            }
+            if (sl.done_event != nullptr && sl.last_used < best_event_tick) {
+                best_event_tick = sl.last_used;
+                lru_with_event = i;
+            }
+        }
+        if (lru_with_event >= 0) {
+            const cudaError_t wait_err =
+                cudaStreamWaitEvent(stream, ring.slices[lru_with_event].done_event, 0);
+            if (wait_err != cudaSuccess) {
+                return wait_err;
+            }
+            chosen = lru_with_event;
+        } else {
+            const cudaError_t sync_err = cudaDeviceSynchronize();
+            if (sync_err != cudaSuccess) {
+                return sync_err;
+            }
+            chosen = lru_any;
+        }
+        ring.slices[chosen].stream = stream;
+        ring.slices[chosen].cursor = 0;
+    }
+
+    auto& sl = ring.slices[chosen];
+    sl.last_used = ++ring.tick;
+    const uint32_t local_slot = sl.cursor++ & static_cast<uint32_t>(kParamSlotsPerStream - 1u);
+    const size_t global_slot =
+        static_cast<size_t>(chosen) * kParamSlotsPerStream + static_cast<size_t>(local_slot);
+    *out_slot = static_cast<unsigned char*>(ring.base) + global_slot * kParamSlotBytes;
+    *out_slice_idx = chosen;
     return cudaSuccess;
+}
+
+inline void record_param_slot_done(int device, int slice_idx, cudaStream_t stream, bool capturing) {
+    if (capturing || slice_idx < 0 || slice_idx >= static_cast<int>(kParamStreamSlices)) {
+        return;
+    }
+    auto& ring = param_ring_state(device);
+    std::lock_guard<std::mutex> lock(ring.mu);
+    auto& sl = ring.slices[slice_idx];
+    if (!sl.occupied || sl.stream != stream) {
+        return;
+    }
+    if (sl.done_event == nullptr) {
+        (void)cudaEventCreateWithFlags(&sl.done_event, cudaEventDisableTiming);
+    }
+    if (sl.done_event != nullptr) {
+        (void)cudaEventRecord(sl.done_event, stream);
+    }
 }
 #endif
 
@@ -423,8 +551,11 @@ struct Sm120Fp8EvtResGate {
             configured.fetch_or(bit, std::memory_order_relaxed);
         }
 
+        const bool capturing = stream_is_capturing(stream);
         void* raw_slot = nullptr;
-        const cudaError_t slot_err = acquire_param_slot(device, &raw_slot);
+        int slice_idx = -1;
+        const cudaError_t slot_err =
+            acquire_param_slot(device, stream, capturing, &raw_slot, &slice_idx);
         if (slot_err != cudaSuccess) {
             return slot_err;
         }
@@ -435,6 +566,7 @@ struct Sm120Fp8EvtResGate {
         strassen_evt_msvc_stage_params_kernel<Kernel><<<1, 32, 0, stream>>>(d_params, carrier);
         const cudaError_t stage_err = cudaGetLastError();
         if (stage_err != cudaSuccess) {
+            record_param_slot_done(device, slice_idx, stream, capturing);
             return stage_err;
         }
 
@@ -449,10 +581,12 @@ struct Sm120Fp8EvtResGate {
             stream,
             attributes,
             1};
-        return cudaLaunchKernelEx(
+        const cudaError_t launch_err = cudaLaunchKernelEx(
             &config,
             strassen_evt_msvc_tma_kernel<Kernel>,
             static_cast<const typename Kernel::Params*>(d_params));
+        record_param_slot_done(device, slice_idx, stream, capturing);
+        return launch_err;
 #else
         static std::atomic<uint64_t> configured{0};
         const uint64_t bit = uint64_t{1} << (device & 63);
