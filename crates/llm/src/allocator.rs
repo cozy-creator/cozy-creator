@@ -865,20 +865,8 @@ impl DeviceBackend for VarenaBackend {
 
 // --------------------------------------------------------------------------- pinned host-RAM cache backing
 
-/// Additional admission floor (`0 B`) applied on top of [`host_ram_budget_and_admission`].
-///
-/// [`host_ram_budget_and_admission`] already subtracts the live OS/cgroup safety reserve
-/// (`clamp(in_play / 4, 4 GiB, 16 GiB)` on bare-metal/VM or `max(bound / 16, 512 MiB)` in cgroups)
-/// before returning `admission_bytes`, so `admission_bytes >= bytes` preserves the real OS reserve
-/// without stacking a redundant hardcoded 6 GiB double-floor.
-pub const LLM_PINNED_HOST_SAFETY_FLOOR_BYTES: u64 = 0;
-
-/// Environment variable overriding `cozy-llama`'s pinned host-RAM weight cache budget in MiB
-/// (e.g. `4096` or `0` to disable pinned caching).
-pub const LLM_PINNED_HOST_BUDGET_ENV: &str = "COZY_LLM_PINNED_HOST_BUDGET_MIB";
-
 /// Default fraction (`70%`) of host RAM budget allocated to `cozy-llama`'s pinned host-RAM weight
-/// cache when `COZY_LLM_PINNED_HOST_BUDGET_MIB` is unset.
+/// cache.
 ///
 /// Sized dynamically from actual host RAM with no arbitrary hardcoded GiB ceiling and sharing the
 /// live `varena::ledger::host::admission` pool with `cozy-runtime` (every allocation remains
@@ -918,8 +906,7 @@ pub fn host_admission_allows_pin(admission_bytes: i64, bytes: usize) -> bool {
     if admission_bytes <= 0 {
         return false;
     }
-    let needed = (bytes as u64).saturating_add(LLM_PINNED_HOST_SAFETY_FLOOR_BYTES);
-    (admission_bytes as u64) >= needed
+    (admission_bytes as u64) >= (bytes as u64)
 }
 
 /// Extra host-RAM headroom (`2 GiB`, on top of [`host_ram_budget_and_admission`]'s OS/cgroup
@@ -959,22 +946,11 @@ pub fn live_host_admission_allows_pin(bytes: usize) -> bool {
 }
 
 /// Compute the default pinned host-RAM weight cache budget for `cozy-llama`:
-/// 1. If `env_override_mib` (`COZY_LLM_PINNED_HOST_BUDGET_MIB`) parses as a non-negative integer
-///    MiB, use `mib * 1 MiB` (including `0` to disable pinned weight caching).
-/// 2. Otherwise, if `host_ram_bytes` is known, size dynamically as `70%` of `host_ram_bytes` with
+/// 1. When `host_ram_bytes` is known, size dynamically as `70%` of `host_ram_bytes` with
 ///    no arbitrary fixed GiB ceiling (every allocation is strictly gated by
 ///    [`host_ram_budget_and_admission`]'s real OS/cgroup reserve).
-/// 3. Otherwise, fall back conservatively to `12 GiB`.
-pub fn compute_default_llm_pinned_host_budget_bytes(
-    host_ram_bytes: Option<u64>,
-    env_override_mib: Option<&str>,
-) -> usize {
-    if let Some(raw) = env_override_mib
-        && let Ok(mib) = raw.trim().parse::<u64>()
-    {
-        let bytes = mib.saturating_mul(1024 * 1024);
-        return usize::try_from(bytes).unwrap_or(usize::MAX);
-    }
+/// 2. Otherwise, fall back conservatively to `12 GiB`.
+pub fn compute_default_llm_pinned_host_budget_bytes(host_ram_bytes: Option<u64>) -> usize {
     match host_ram_bytes {
         Some(total) => {
             let share = (u128::from(total) * u128::from(LLM_PINNED_HOST_BUDGET_NUM))
@@ -985,11 +961,10 @@ pub fn compute_default_llm_pinned_host_budget_bytes(
     }
 }
 
-/// Compute `cozy-llama`'s pinned host-RAM cache budget from live host memory only
-/// (`COZY_LLM_PINNED_HOST_BUDGET_MIB` env override retired in `cr-365`).
+/// Compute `cozy-llama`'s pinned host-RAM cache budget from live host memory.
 pub fn default_llm_pinned_host_budget_bytes() -> usize {
     let (host_total, _) = host_ram_budget_and_admission();
-    compute_default_llm_pinned_host_budget_bytes(host_total, None)
+    compute_default_llm_pinned_host_budget_bytes(host_total)
 }
 
 #[cfg(feature = "cuda")]
@@ -2323,50 +2298,32 @@ mod tests {
         // Dynamic 70% of actual host RAM with zero arbitrary GiB ceiling across all host sizes.
         for total_gib in [32u64, 64, 128, 180, 256, 512] {
             assert_eq!(
-                compute_default_llm_pinned_host_budget_bytes(Some(total_gib * gib), None),
+                compute_default_llm_pinned_host_budget_bytes(Some(total_gib * gib)),
                 ((u128::from(total_gib) * u128::from(gib) * u128::from(LLM_PINNED_HOST_BUDGET_NUM))
                     / u128::from(LLM_PINNED_HOST_BUDGET_DEN)) as usize
             );
         }
         // A 64 GiB host gets ~44.8 GiB (>= 33 GiB Qwen3-VL-32B TE) when sharing live admission.
         assert!(
-            compute_default_llm_pinned_host_budget_bytes(Some(64 * gib), None)
-                >= (33 * gib) as usize
+            compute_default_llm_pinned_host_budget_bytes(Some(64 * gib)) >= (33 * gib) as usize
         );
         // A 180 GiB H100 pod gets 126 GiB (>= 29 GiB PE + 33 GiB TE = 62 GiB) with no fixed cap!
         assert!(
-            compute_default_llm_pinned_host_budget_bytes(Some(180 * gib), None)
-                >= (62 * gib) as usize
+            compute_default_llm_pinned_host_budget_bytes(Some(180 * gib)) >= (62 * gib) as usize
         );
         // Unknown host RAM falls back conservatively.
         assert_eq!(
-            compute_default_llm_pinned_host_budget_bytes(None, None),
+            compute_default_llm_pinned_host_budget_bytes(None),
             FALLBACK_LLM_PINNED_HOST_BUDGET_BYTES
         );
-        // Env override (including 0 to disable)
-        assert_eq!(
-            compute_default_llm_pinned_host_budget_bytes(Some(128 * gib), Some("4096")),
-            4096 * 1024 * 1024
-        );
-        assert_eq!(
-            compute_default_llm_pinned_host_budget_bytes(Some(128 * gib), Some("0")),
-            0
-        );
         // Admission check directly honors `host_ram_budget_and_admission()` with zero double-floor.
-        assert_eq!(LLM_PINNED_HOST_SAFETY_FLOOR_BYTES, 0);
-        let exact = (1024 * 1024 + LLM_PINNED_HOST_SAFETY_FLOOR_BYTES) as i64;
+        let exact = (1024 * 1024) as i64;
         assert!(host_admission_allows_pin(exact, 1024 * 1024));
         assert!(!host_admission_allows_pin(exact - 1, 1024 * 1024));
         assert!(!host_admission_allows_pin(0, 1024 * 1024));
         assert!(!host_admission_allows_pin(-4096, 1024 * 1024));
         assert!(PinnedHostBuf::try_alloc_for_test(4096, exact - 1).is_some());
-        assert!(
-            PinnedHostBuf::try_alloc_for_test(
-                1024 * 1024,
-                (LLM_PINNED_HOST_SAFETY_FLOOR_BYTES as i64) + 512 * 1024
-            )
-            .is_none()
-        );
+        assert!(PinnedHostBuf::try_alloc_for_test(1024 * 1024, 512 * 1024).is_none());
     }
 
     #[test]

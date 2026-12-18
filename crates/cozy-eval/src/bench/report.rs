@@ -24,9 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strassen_media::{RgbImage, decode_image_file_rgb};
 
-use super::cache::{
-    BenchCache, CacheStatus, DEFAULT_V010_DIR, eval_cache_key, kernel_ref_cache_key,
-};
+use super::cache::{BenchCache, CacheStatus, eval_cache_key, kernel_ref_cache_key};
 use super::schema::{
     BenchEvalScore, CacheRecord, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID, GPU_PROFILES,
     KERNEL_SETTINGS, KernelRefComparison, KernelSettingSpec, LOSSY_QUALITY_FLOOR_SSIM,
@@ -98,7 +96,7 @@ impl Default for BenchReportConfig {
             old_version: None,
             skip_eval: false,
             rescore: false,
-            cases: default_prompt_cases(),
+            cases: default_prompt_cases(None),
         }
     }
 }
@@ -153,7 +151,7 @@ pub fn resolve_record_ref_paths(
     {
         return found;
     }
-    let fb = fallback_ref_paths_for_case(&rec.case_id, Some(Path::new(DEFAULT_V010_DIR)));
+    let fb = fallback_ref_paths_for_case(&rec.case_id, None, None);
     if let Some(found) = resolve_all(&fb) {
         return found;
     }
@@ -1492,13 +1490,18 @@ pre{background:#0a0e15;border:1px solid var(--border);border-radius:8px;padding:
   <section id="tab-comfy" class="panel"></section>
   <section id="tab-kernels" class="panel"></section>
 </main>
-<div id="lightbox" class="lightbox" onclick="this.classList.remove('open')"><img id="lb-img" alt="Zoomed output"></div>
+<div id="lightbox" class="lightbox"><img id="lb-img" alt="Zoomed output"></div>
 <script>
 const DATA = __COZY_BENCH_DATA__;
 const esc = s => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[m]);
 const fmtSec = v => v == null ? '—' : `${Number(v).toFixed(2)}s`;
 const fmtNum = (v, d=2) => v == null ? '—' : Number(v).toFixed(d);
 function zoom(src) { const lb = document.getElementById('lightbox'); document.getElementById('lb-img').src = src; lb.classList.add('open'); }
+document.getElementById('lightbox').addEventListener('click', function () { this.classList.remove('open'); });
+document.addEventListener('click', function (ev) {
+  const img = ev.target && ev.target.closest ? ev.target.closest('img[data-zoom-src]') : null;
+  if (img) zoom(img.getAttribute('data-zoom-src'));
+});
 
 document.getElementById('gen-at').textContent = DATA.generated_at;
 document.getElementById('version-line').textContent = `Current Cozy: ${DATA.current_version} · Baseline Cozy: ${DATA.old_version} · Cache: ${DATA.summary.cache.cache_dir}`;
@@ -1550,7 +1553,7 @@ function renderArmCard(label, rec) {
   const media = rec.asset
     ? (rec.media_kind === 'video'
         ? `<video controls muted loop src="${esc(rec.asset)}"></video>`
-        : `<img src="${esc(rec.asset)}" loading="lazy" onclick="zoom('${esc(rec.asset)}')">`)
+        : `<img src="${esc(rec.asset)}" loading="lazy" data-zoom-src="${esc(rec.asset)}">`)
     : `<div class="empty">${esc(rec.error || rec.notes || rec.status)}</div>`;
   const srcBadge = rec.source === 'live' ? `<span class="badge win">live</span>` : `<span class="badge neutral">${esc(rec.source)}</span>`;
   const rewriteChip = rec.rewrite_s != null ? `<span class="chip">Rewrite: ${fmtSec(rec.rewrite_s)}</span>` : '';
@@ -1628,7 +1631,7 @@ function renderArmCard(label, rec) {
           <div>${r.speed_ratio != null ? `<span class="badge ${r.speed_ratio >= 1 ? 'win' : 'warn'}">Cozy ${r.speed_ratio}× vs fal</span>` : ''}</div>
         </div>
         <div class="prompt-box">${esc(r.prompt)}</div>
-        ${r.refs.length ? `<div class="refs">${r.refs.map(u => `<img src="${esc(u)}" onclick="zoom('${esc(u)}')">`).join('')}</div>` : ''}
+        ${r.refs.length ? `<div class="refs">${r.refs.map(u => `<img src="${esc(u)}" data-zoom-src="${esc(u)}">`).join('')}</div>` : ''}
         <div class="arm-grid">
           ${renderArmCard('Cozy (' + (r.cozy?.cozy_version || 'current') + ')', r.cozy)}
           ${renderArmCard('fal.ai (' + (r.fal?.fal_endpoint || 'oracle') + ')', r.fal)}
@@ -1654,7 +1657,7 @@ function renderArmCard(label, rec) {
           <h3>${esc(r.model_name)} — ${esc(r.case_title)} <span class="badge neutral">${esc(r.category)}</span></h3>
         </div>
         <div class="prompt-box">${esc(r.prompt)}</div>
-        ${r.refs.length ? `<div class="refs">${r.refs.map(u => `<img src="${esc(u)}" onclick="zoom('${esc(u)}')">`).join('')}</div>` : ''}
+        ${r.refs.length ? `<div class="refs">${r.refs.map(u => `<img src="${esc(u)}" data-zoom-src="${esc(u)}">`).join('')}</div>` : ''}
         <div class="arm-grid">
           ${renderArmCard('Old Cozy (' + DATA.old_version + ' raw)', r.old_raw)}
           ${renderArmCard('Current Cozy (' + DATA.current_version + ' raw)', r.cur_raw)}
@@ -1720,7 +1723,8 @@ function renderArmCard(label, rec) {
   --models qwen-image-2,flux-2 \\
   --warm-repeats 2 \\
   --vlm-machine &lt;vlm-pod&gt; \\
-  --out /home/fidika/cozy_v2/reports/kernel-matrix</pre>
+  --cache-dir &lt;cache-dir&gt; \\
+  --out &lt;reports-dir&gt;/kernel-matrix</pre>
       <p class="sub">Default runs in Tabs 2–4 are isolated from kernel-sweep cache entries. Quality floors for Data-Driven Winner badges: Exact drift check <code>SSIM &ge; 0.995</code>; Lossy quality floor <code>SSIM &ge; 0.85</code> and <code>VIEScore &Delta; &ge; -0.3</code>.</p>
       ${catRows ? `<h4>Registered Kernel Settings Catalog (${catalog.length})</h4><table><thead><tr><th>ID</th><th>Label</th><th>Class</th><th>Supported Arches</th><th>Notes</th></tr></thead><tbody>${catRows}</tbody></table>` : ''}
     </div>`;
@@ -1807,7 +1811,7 @@ function renderArmCard(label, rec) {
         const thumb = asset
           ? (e.record.media_kind === 'video'
               ? `<video muted loop controls src="${esc(asset)}"></video>`
-              : `<img src="${esc(asset)}" loading="lazy" onclick="zoom('${esc(asset)}')">`)
+              : `<img src="${esc(asset)}" loading="lazy" data-zoom-src="${esc(asset)}">`)
           : `<span class="sub">—</span>`;
         return `<tr>
           <td><div><b>${esc(e.kernel_setting)}</b></div><div class="sub">${esc(e.label)}</div><div style="margin-top:4px">${badges}</div></td>
@@ -1831,7 +1835,7 @@ function renderArmCard(label, rec) {
           <div class="winner-bar">${winnerBadges}</div>
         </div>
         ${g.prompt ? `<div class="prompt-box">${esc(g.prompt)}</div>` : ''}
-        ${g.refs && g.refs.length ? `<div class="refs">${g.refs.map(u => `<img src="${esc(u)}" onclick="zoom('${esc(u)}')">`).join('')}</div>` : ''}
+        ${g.refs && g.refs.length ? `<div class="refs">${g.refs.map(u => `<img src="${esc(u)}" data-zoom-src="${esc(u)}">`).join('')}</div>` : ''}
         <table class="kernel-tbl">
           <thead><tr>
             <th>Kernel Setting</th>

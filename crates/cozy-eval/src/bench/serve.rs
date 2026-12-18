@@ -1,4 +1,4 @@
-//! Pure-Rust `tokio::net::TcpListener` HTTP/1.1 static server for `/home/fidika/cozy_v2/reports/`.
+//! Pure-Rust `tokio::net::TcpListener` HTTP/1.1 static server for generated benchmark reports.
 //!
 //! Dynamically auto-discovers every report directory containing `index.html` (preserving all
 //! `v010-*` reports) plus standalone `.html` reports, with strict path-traversal protection.
@@ -12,9 +12,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::{EvalError, Result};
-
-/// Default reports root directory served by `cozy-eval bench serve`.
-pub const DEFAULT_REPORTS_DIR: &str = "/home/fidika/cozy_v2/reports";
 
 /// Discovered report entry shown on the server's dynamic index page.
 #[derive(Debug, Clone)]

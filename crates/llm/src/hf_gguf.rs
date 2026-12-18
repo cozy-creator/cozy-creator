@@ -932,6 +932,27 @@ fn extract_config_token_id(text_cfg: &TextConfigView<'_>, key: &str) -> Option<u
         .and_then(|id| usize::try_from(id).ok())
 }
 
+fn collect_json_token_ids(val: &Json, vocab_size: usize, out: &mut Vec<u32>) {
+    let mut push_if_valid = |raw: u64| {
+        if let Ok(id_usize) = usize::try_from(raw)
+            && id_usize < vocab_size
+            && let Ok(id_u32) = u32::try_from(id_usize)
+            && !out.contains(&id_u32)
+        {
+            out.push(id_u32);
+        }
+    };
+    if let Some(id) = val.as_u64() {
+        push_if_valid(id);
+    } else if let Some(arr) = val.as_array() {
+        for item in arr {
+            if let Some(id) = item.as_u64() {
+                push_if_valid(id);
+            }
+        }
+    }
+}
+
 fn resolve_special_token_id(
     token_to_id: &HashMap<String, usize>,
     tok_cfg: Option<&serde_json::Map<String, Json>>,
@@ -1034,6 +1055,18 @@ fn synthesize_tokenizer_kvs(
         .transpose()
         .map_err(|e| LoadError::Metadata(format!("failed to parse special_tokens_map.json: {e}")))?;
     let special_map = special_map_json.as_ref().and_then(Json::as_object);
+
+    let gen_cfg_raw = assets.read_first_optional(&[
+        "generation_config.json",
+        "processor/generation_config.json",
+        "tokenizer/generation_config.json",
+    ])?;
+    let gen_cfg_json: Option<Json> = gen_cfg_raw
+        .as_deref()
+        .map(serde_json::from_slice)
+        .transpose()
+        .map_err(|e| LoadError::Metadata(format!("failed to parse generation_config.json: {e}")))?;
+    let gen_cfg = gen_cfg_json.as_ref().and_then(Json::as_object);
 
     // Prefer `vocab.json` + `merges.txt` when present (exact `minimaxai/minimax-h3` layout),
     // falling back to `tokenizer.json` when `vocab.json` is absent (e.g., Mistral3 / Gemma4 /
@@ -1282,6 +1315,10 @@ fn synthesize_tokenizer_kvs(
     ) {
         push_kv(kv, "tokenizer.ggml.bos_token_id", GgufValue::Uint32(bos_id));
     }
+    // Collect all EOS/EOT IDs from tokenizer_config/special_tokens_map, config.json,
+    // generation_config.json, and known architecture turn-end tokens (LE-11) so llama.cpp's
+    // `llama_vocab_is_eog` stops reliably on every turn-end token without dead string stops.
+    let mut eos_ids: Vec<u32> = Vec::new();
     if let Some(eos_id) = resolve_special_token_id(
         &token_to_id,
         tok_cfg,
@@ -1291,7 +1328,36 @@ fn synthesize_tokenizer_kvs(
         "eos_token_id",
         vocab_size,
     ) {
+        eos_ids.push(eos_id);
+    }
+    if let Some(val) = text_cfg.get("eos_token_id") {
+        collect_json_token_ids(val, vocab_size, &mut eos_ids);
+    }
+    if let Some(val) = gen_cfg.and_then(|m| m.get("eos_token_id")) {
+        collect_json_token_ids(val, vocab_size, &mut eos_ids);
+    }
+    let arch_eot_tokens: &[&str] = match arch {
+        HfArch::Gemma4 => &["<turn|>", "<end_of_turn>"],
+        HfArch::Mistral3 => &["</s>"],
+        _ => &["<|im_end|>", "<|endoftext|>"],
+    };
+    for &tok in arch_eot_tokens {
+        if let Some(&id_usize) = token_to_id.get(tok)
+            && id_usize < vocab_size
+            && let Ok(id_u32) = u32::try_from(id_usize)
+            && !eos_ids.contains(&id_u32)
+        {
+            eos_ids.push(id_u32);
+        }
+    }
+    if let Some(&eos_id) = eos_ids.first() {
         push_kv(kv, "tokenizer.ggml.eos_token_id", GgufValue::Uint32(eos_id));
+    }
+    if let Some(&eot_id) = eos_ids.get(1) {
+        push_kv(kv, "tokenizer.ggml.eot_token_id", GgufValue::Uint32(eot_id));
+    }
+    if let Some(&eom_id) = eos_ids.get(2) {
+        push_kv(kv, "tokenizer.ggml.eom_token_id", GgufValue::Uint32(eom_id));
     }
     if let Some(pad_id) = resolve_special_token_id(
         &token_to_id,

@@ -44,15 +44,14 @@ struct Cli {
 
     /// Maximum number of constructions kept loaded simultaneously in VRAM (LRU eviction before
     /// loading a replacement; defaults to 1 when `--multi-client` is enabled and no
-    /// `--max-vram-bytes` / `COZY_LLAMA_MAX_VRAM_BYTES` budget is configured).
+    /// `--max-vram-bytes` budget is configured).
     #[arg(long = "max-loaded")]
     max_loaded: Option<usize>,
 
-    /// Maximum cumulative resident VRAM footprint (in bytes) for multi-TE/PE LRU residency
-    /// (also configurable via `COZY_LLAMA_MAX_VRAM_BYTES`). When set > 0, `cozy-llama` keeps
-    /// multiple distinct models warm simultaneously and evicts only the oldest LRU weight set(s)
-    /// needed until `sum(resident) + incoming_bytes <= max_vram_bytes` (still respecting
-    /// `--max-loaded` when explicitly set > 0).
+    /// Maximum cumulative resident VRAM footprint (in bytes) for multi-TE/PE LRU residency.
+    /// When set > 0, `cozy-llama` keeps multiple distinct models warm simultaneously and evicts
+    /// only the oldest LRU weight set(s) needed until `sum(resident) + incoming_bytes <= max_vram_bytes`
+    /// (still respecting `--max-loaded` when explicitly set > 0).
     #[arg(long = "max-vram-bytes", value_name = "BYTES")]
     max_vram_bytes: Option<u64>,
 
@@ -168,15 +167,6 @@ struct Cli {
     #[arg(long)]
     budget_mb: Option<u64>,
 
-    /// Optional TensorFS store directory passed by Engine (replaces `TENSORFS_HOME`, `cr-365`).
-    #[arg(long = "tensorfs-store", value_name = "DIR")]
-    tensorfs_store: Option<PathBuf>,
-
-    /// Optional comma-separated operator-declared local origins passed by Engine
-    /// (replaces `TENSORFS_LOCAL_ORIGINS`, `cl-1379`).
-    #[arg(long = "local-origins", value_name = "ORIGINS")]
-    local_origins: Option<String>,
-
     /// Disable `VarenaBackend` in `--generate` even when compiled with `--features cuda`
     /// (for A/B comparison against stock `cudaMalloc`).
     #[arg(long)]
@@ -282,14 +272,9 @@ pub fn run() -> ExitCode {
         srv
     };
 
-    // `cozy-llama` operates strictly on local TensorFS stores (`tensorfs` without `net` feature);
-    // accept `--tensorfs-store` and `--local-origins` from the launcher cleanly.
-    let _ = (&cli.tensorfs_store, &cli.local_origins);
-
     let (max_loaded, max_vram_bytes) = resolve_cli_residency_limits(
         cli.max_loaded,
         cli.max_vram_bytes,
-        None,
         cli.multi_client,
     );
     server.set_max_loaded_constructions(max_loaded);
@@ -325,14 +310,9 @@ pub fn run() -> ExitCode {
 fn resolve_cli_residency_limits(
     cli_max_loaded: Option<usize>,
     cli_max_vram_bytes: Option<u64>,
-    env_max_vram_bytes: Option<&str>,
     multi_client: bool,
 ) -> (Option<usize>, Option<u64>) {
-    let max_vram_bytes = match cli_max_vram_bytes {
-        Some(0) => None,
-        Some(bytes) => Some(bytes),
-        None => crate::server::parse_max_vram_bytes_env(env_max_vram_bytes),
-    };
+    let max_vram_bytes = cli_max_vram_bytes.filter(|&bytes| bytes > 0);
     let max_loaded = match cli_max_loaded {
         Some(0) => None,
         Some(n) => Some(n),
@@ -598,12 +578,13 @@ fn run_generate(cli: &Cli) -> Result<(), String> {
 
     let req = GenerationRequest {
         prompt,
+        prompt_segments: Vec::new(),
         max_tokens: cli.max_tokens,
         temperature: cli.temperature,
         top_p: cli.top_p,
         top_k: cli.top_k,
         presence_penalty: cli.presence_penalty,
-        seed: cli.seed,
+        seed: crate::engine::sanitize_llm_seed(cli.seed),
         stop: cli.stop.clone(),
         multimodal: None,
         n_ctx: None,
@@ -756,46 +737,31 @@ mod tests {
     #[test]
     fn cli_residency_limits_preserve_backward_compatible_defaults_and_vram_budget() {
         // Multi-client with no explicit flags keeps backward-compatible `--max-loaded 1`.
-        assert_eq!(
-            resolve_cli_residency_limits(None, None, None, true),
-            (Some(1), None)
-        );
+        assert_eq!(resolve_cli_residency_limits(None, None, true), (Some(1), None));
         // Single-client without flags has no residency cap.
-        assert_eq!(
-            resolve_cli_residency_limits(None, None, None, false),
-            (None, None)
-        );
+        assert_eq!(resolve_cli_residency_limits(None, None, false), (None, None));
         // Multi-client with `--max-vram-bytes` lifts the implicit count=1 cap so multi-TE LRU works.
         assert_eq!(
-            resolve_cli_residency_limits(None, Some(68 * GIB), None, true),
+            resolve_cli_residency_limits(None, Some(68 * GIB), true),
             (None, Some(68 * GIB))
         );
         // Dedicated TE GPU spawn: both `--max-loaded 8` and `--max-vram-bytes 68GiB` apply.
         assert_eq!(
-            resolve_cli_residency_limits(Some(8), Some(68 * GIB), None, true),
+            resolve_cli_residency_limits(Some(8), Some(68 * GIB), true),
             (Some(8), Some(68 * GIB))
         );
         // Explicit `--max-loaded 1` still enforces strict single-model cap even with VRAM budget.
         assert_eq!(
-            resolve_cli_residency_limits(Some(1), Some(68 * GIB), None, true),
+            resolve_cli_residency_limits(Some(1), Some(68 * GIB), true),
             (Some(1), Some(68 * GIB))
         );
-        // Environment variable `COZY_LLAMA_MAX_VRAM_BYTES` applies when CLI flag is omitted.
-        let env_str = (68 * GIB).to_string();
+        // Explicit `--max-vram-bytes 0` restores `--multi-client` default 1.
         assert_eq!(
-            resolve_cli_residency_limits(None, None, Some(&env_str), true),
-            (None, Some(68 * GIB))
-        );
-        // Explicit `--max-vram-bytes 0` disables env override and restores `--multi-client` default 1.
-        assert_eq!(
-            resolve_cli_residency_limits(None, Some(0), Some(&env_str), true),
+            resolve_cli_residency_limits(None, Some(0), true),
             (Some(1), None)
         );
         // Explicit `--max-loaded 0` means unlimited count.
-        assert_eq!(
-            resolve_cli_residency_limits(Some(0), None, None, true),
-            (None, None)
-        );
+        assert_eq!(resolve_cli_residency_limits(Some(0), None, true), (None, None));
     }
 
     #[test]

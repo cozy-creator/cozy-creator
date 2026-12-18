@@ -23,7 +23,7 @@
 //!   and intermediate hidden-state extraction (`cb_eval` `l_out-{layer}` / multi-layer /
 //!   `result_norm` + BF16/F32 safetensors spool writer) with strict teardown order.
 //! - [`server`]: `executor-api` IPC harness speaking Engine's length-prefixed JSON seam for
-//!   `"generate"`, `"chat"`, and `"encode_hidden_states"`.
+//!   `"generate"`, `"encode_hidden_states"`, and `"ask"`/`"caption"`/`"write"`.
 
 #![deny(unsafe_code, clippy::undocumented_unsafe_blocks)]
 #![deny(unreachable_pub)]

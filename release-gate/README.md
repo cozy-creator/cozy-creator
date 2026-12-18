@@ -29,7 +29,7 @@ A session written for one issue's proof is deleted by the PR that closes the iss
 | `consumer` | SDXL's fp8 lane on its float route, on a card below sm89 (`sdxl-fp8-float`, cr-338) | rtx-3060 |
 | `edit`, `upscale` | chained Qwen Image 2 edits keep the photo (se-153); each picture upscaler beats Lanczos on small JPEGs (se-147) | rtx-4090 |
 | `packages` | built-in first-party package cells (`products.sh`) on the unified Rust `cozy` + Strassen candidate, plus `--only` | rtx-4090, rtx-5090 |
-| `quality` | objective image/edit/video quality & signal-integrity regression gate (`cozy-eval score` / PickScore / CLIP / DINOv2 / SSIM + `quality.py`) | rtx-4090 |
+| `quality` | objective image/edit/video quality & signal-integrity regression gate (`cozy-eval score` — VIEScore VLM judge, FaceID, DINOv2, CLIP-I, OCR, signal integrity & SSIM parity + `quality.py`) | rtx-4090 |
 | `rentals` | a rental idles out through updates and closes when its provider stops it (cl-1203, th-404) | cpu |
 | `kernels` | every kernel the Runtime ships, on each family it claims, against a slow reference (`suites/kernels/README.md`) | one card per family |
 | `inputs` | each package's largest inputs, the LM-heavy ones again at an 8 GiB cap (cr-279); the suite the `*-ab.sh` hooks ride on | rtx-5060-ti, rtx-5090 |
@@ -60,7 +60,7 @@ A suite is `suites/<name>/`: `cells.sh` (sourced in gate.sh: `cell`, `pkg`, `pro
 4. Ends the rental and checks that it is gone.
 5. `analyze.py` (unified via `perf_judge.py`, `quality.py`, `bench.py`, and `ledger.py`):
    - **Latency & completion gate (`perf_judge.py`):** fails loudly if any model that passed in the baseline OOMs/errors, or if warm median latency regresses >10% (`MAX_WARM_REGRESSION_PCT`, plus 3σ rolling-median bar calibrated by SM clock), printing per-stage diffs.
-   - **Quality gate (`quality.py` / `suites/quality`):** fails loudly on corrupt/blank/flat outputs or objective PickScore / CLIP / DINOv2 / SSIM / `cozy-eval` drops below tolerance.
+   - **Quality gate (`quality.py` / `suites/quality`):** fails loudly on corrupt/blank/flat outputs or objective `cozy-eval` (VIEScore / FaceID / DINOv2 / CLIP-I / OCR / SSIM parity) drops below tolerance.
    Any GPU fault in the machine's log fails the gate.
 6. Appends a row per package run to the benchmark ledger (`ledger.py`: the tracker's `benchmarks/<sku>/<YYYY-MM>.jsonl`;
    `ledger.py compare <rows>` judges against the rolling median using the same `perf_judge.py` model). `--skip-unchanged`

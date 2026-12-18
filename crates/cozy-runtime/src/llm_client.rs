@@ -1717,6 +1717,22 @@ pub struct LlmGenerateQuery {
     pub n_ctx: Option<u32>,
 }
 
+/// Deterministically fold a `u64` seed into a `u32` seed matching `cozy-llama`'s `llm_seed`
+/// (`hi ^ lo` for values above `u32::MAX`, mapping `0xFFFF_FFFF` / `LLAMA_DEFAULT_SEED` to
+/// `0xFFFF_FFFE` so sampling is always reproducible — cr-380 LE-10).
+pub const fn llm_seed(seed: u64) -> u32 {
+    let folded = if seed <= u32::MAX as u64 {
+        seed as u32
+    } else {
+        (seed as u32) ^ ((seed >> 32) as u32)
+    };
+    if folded == u32::MAX {
+        u32::MAX - 1
+    } else {
+        folded
+    }
+}
+
 impl LlmGenerateQuery {
     /// Override the minimum context length (`n_ctx`) requested from `cozy-llama`.
     pub fn with_n_ctx(mut self, n_ctx: u32) -> Self {
@@ -1742,11 +1758,9 @@ impl LlmGenerateQuery {
             top_p: fibo_2::FIBO2_UPSAMPLER_TOP_P,
             top_k: Some(fibo_2::FIBO2_UPSAMPLER_TOP_K),
             presence_penalty: None,
-            seed: (seed & 0xFFFF_FFFF) as u32,
-            stop: fibo_2::FIBO2_UPSAMPLER_STOP_TOKENS
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
+            seed: llm_seed(seed),
+            // LE-11: EOG stopping is handled via synthesized GGUF EOS/EOT IDs, not dead control-token stop strings.
+            stop: Vec::new(),
             images: edit_image.into_iter().collect(),
             n_ctx: None,
         }
@@ -1766,11 +1780,8 @@ impl LlmGenerateQuery {
             top_p: minimax_h3::image_h3::H3_IMAGE_PE_TOP_P,
             top_k: Some(minimax_h3::image_h3::H3_IMAGE_PE_TOP_K),
             presence_penalty: Some(minimax_h3::image_h3::H3_IMAGE_PE_PRESENCE_PENALTY),
-            seed: (seed & 0xFFFF_FFFF) as u32,
-            stop: minimax_h3::image_h3::H3_IMAGE_PE_STOP_TOKENS
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
+            seed: llm_seed(seed),
+            stop: Vec::new(),
             images,
             n_ctx: None,
         }
@@ -1790,11 +1801,8 @@ impl LlmGenerateQuery {
             top_p: ideogram_4_6::IDEOGRAM46_MAGIC_PROMPT_TOP_P,
             top_k: Some(ideogram_4_6::IDEOGRAM46_MAGIC_PROMPT_TOP_K),
             presence_penalty: None,
-            seed: (seed & 0xFFFF_FFFF) as u32,
-            stop: ideogram_4_6::IDEOGRAM46_MAGIC_PROMPT_STOP_TOKENS
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
+            seed: llm_seed(seed),
+            stop: Vec::new(),
             images,
             n_ctx: Some(ideogram_4_6::IDEOGRAM46_MAGIC_PROMPT_MIN_N_CTX),
         }
@@ -1825,11 +1833,8 @@ impl LlmGenerateQuery {
             } else {
                 qwen_image_2::QWEN2_PE_T2I_PRESENCE_PENALTY
             }),
-            seed: (seed & 0xFFFF_FFFF) as u32,
-            stop: qwen_image_2::QWEN2_PE_STOP_TOKENS
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
+            seed: llm_seed(seed),
+            stop: Vec::new(),
             images,
             n_ctx: None,
         }
@@ -1851,11 +1856,8 @@ impl LlmGenerateQuery {
             top_p: 1.0,
             top_k: Some(1),
             presence_penalty: None,
-            seed: (seed & 0xFFFF_FFFF) as u32,
-            stop: ltx_2_5::LTX25_GEMMA4_ENHANCE_STOP_TOKENS
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
+            seed: llm_seed(seed),
+            stop: Vec::new(),
             images: first_frame.into_iter().collect(),
             n_ctx: None,
         }
@@ -1877,11 +1879,8 @@ impl LlmGenerateQuery {
             top_p: flux_3_klein::FLUX3_PUP_TOP_P,
             top_k: Some(flux_3_klein::FLUX3_PUP_TOP_K),
             presence_penalty: (pp != 0.0).then_some(pp),
-            seed: (seed & 0xFFFF_FFFF) as u32,
-            stop: flux_3_klein::FLUX3_PUP_STOP_TOKENS
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
+            seed: llm_seed(seed),
+            stop: Vec::new(),
             images,
             n_ctx: Some(flux_3_klein::FLUX3_PUP_MIN_N_CTX),
         }
@@ -1907,11 +1906,8 @@ impl LlmGenerateQuery {
             top_p: minimax_h3::PH3_UPSAMPLER_TOP_P,
             top_k: None,
             presence_penalty: None,
-            seed: (seed & 0xFFFF_FFFF) as u32,
-            stop: minimax_h3::PH3_UPSAMPLER_STOP_TOKENS
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
+            seed: llm_seed(seed),
+            stop: Vec::new(),
             images,
             n_ctx: None,
         }
@@ -1931,11 +1927,8 @@ impl LlmGenerateQuery {
             top_p: 0.9,
             top_k: Some(40),
             presence_penalty: None,
-            seed: (seed & 0xFFFF_FFFF) as u32,
-            stop: kandinsky_6::KANDINSKY6_EXPAND_STOP_TOKENS
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
+            seed: llm_seed(seed),
+            stop: Vec::new(),
             images,
             n_ctx: None,
         }

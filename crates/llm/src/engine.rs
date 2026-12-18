@@ -530,11 +530,11 @@ impl GpuLayerBudget {
 /// F16 KV-cache size per 4096 tokens (`kv_bytes_at_4k`), live available GPU VRAM, and the current
 /// context length (whose KV cache is freed before reallocation).
 ///
-/// - When live VRAM is tight or unavailable, keeps [`AUTO_MAX_N_CTX`] (`32768`) as the safe
-///   default auto-growth floor (preserving 24 GB GPU safety).
-/// - On high-VRAM GPUs (80–141 GB) where live free VRAM comfortably fits larger KV caches beside
-///   [`DEFAULT_COMPUTE_SCRATCH_RESERVE_BYTES`], dynamically unlocks contexts up to
-///   `min(model_train_n_ctx, MAX_EXPLICIT_N_CTX)`.
+/// - When live VRAM is known (`Some(avail)`), strictly honors live VRAM headroom (computing the
+///   fitting context in 2048-token steps without inflating back to 32K on tight cards, keeping
+///   only a minimal `min(2048, model_cap)` floor).
+/// - When live VRAM is unavailable (`None`, e.g. CPU-only), keeps [`AUTO_MAX_N_CTX`] (`32768`) as
+///   the default auto cap and honors explicit per-request `n_ctx` up to `model_cap`.
 pub fn dynamic_max_n_ctx(
     model_train_n_ctx: Option<u32>,
     explicit_n_ctx: Option<u32>,
@@ -545,8 +545,8 @@ pub fn dynamic_max_n_ctx(
     let model_cap = model_train_n_ctx
         .filter(|&n| n > 0)
         .map_or(MAX_EXPLICIT_N_CTX, |t| t.min(MAX_EXPLICIT_N_CTX));
-    let safe_floor = AUTO_MAX_N_CTX.min(model_cap);
     let Some(avail) = available_vram_bytes else {
+        let safe_floor = AUTO_MAX_N_CTX.min(model_cap);
         let requested = explicit_n_ctx.unwrap_or(0).min(model_cap);
         return safe_floor.max(requested);
     };
@@ -562,8 +562,10 @@ pub fn dynamic_max_n_ctx(
     let kv_budget = avail
         .saturating_add(current_kv)
         .saturating_sub(DEFAULT_COMPUTE_SCRATCH_RESERVE_BYTES);
-    let vram_max_ctx = ((kv_budget / kv_per_4k).saturating_mul(4096)).min(u64::from(model_cap)) as u32;
-    vram_max_ctx.max(safe_floor).min(model_cap)
+    let min_floor = 2048u32.min(model_cap);
+    let raw_tokens = (u128::from(kv_budget) * 4096) / u128::from(kv_per_4k);
+    let vram_max_ctx = ((raw_tokens / 2048) * 2048).min(u128::from(model_cap)) as u32;
+    vram_max_ctx.max(min_floor).min(model_cap)
 }
 
 /// Compute a grown `n_ctx` when a request's required token count (`prompt + max_tokens`, or
@@ -1005,6 +1007,34 @@ pub fn extract_json_object_with_key(
 
 // --------------------------------------------------------------------------- sampler plan
 
+/// `llama.cpp`'s `LLAMA_DEFAULT_SEED` sentinel (`0xFFFF_FFFF`) means "draw a random seed".
+pub const LLAMA_RANDOM_SEED_SENTINEL: u32 = u32::MAX;
+
+/// Temperatures strictly below this threshold collapse to deterministic greedy decoding so tiny
+/// positive values / denormals (e.g. `1e-40`) cannot overflow `logit / temp` to ±inf (LE-10).
+pub const GREEDY_TEMPERATURE_THRESHOLD: f32 = 1e-3;
+
+/// Remap `0xFFFF_FFFF` (`LLAMA_DEFAULT_SEED`) to `0xFFFF_FFFE` so `llama_sampler_init_dist`
+/// never silently switches to non-reproducible random seeding (LE-10).
+pub const fn sanitize_llm_seed(seed: u32) -> u32 {
+    if seed == LLAMA_RANDOM_SEED_SENTINEL {
+        LLAMA_RANDOM_SEED_SENTINEL - 1
+    } else {
+        seed
+    }
+}
+
+/// Deterministically fold a `u64` seed (including 53-bit Calcifer seeds) into a `u32` seed
+/// safe for `llama_sampler_init_dist`, mapping `0xFFFF_FFFF` to `0xFFFF_FFFE` (LE-10).
+pub const fn llm_seed(seed: u64) -> u32 {
+    let folded = if seed <= u32::MAX as u64 {
+        seed as u32
+    } else {
+        (seed as u32) ^ ((seed >> 32) as u32)
+    };
+    sanitize_llm_seed(folded)
+}
+
 /// Ordered sampler step planned for `llama_sampler_chain_add` (pure-Rust testable without
 /// `libllama`).
 #[derive(Clone, Debug, PartialEq)]
@@ -1142,7 +1172,7 @@ pub fn build_sampler_plan_with_grammar(
         });
     }
 
-    if temperature <= 0.0 {
+    if temperature < GREEDY_TEMPERATURE_THRESHOLD {
         steps.push(SamplerStep::Greedy);
     } else {
         if let Some(k) = top_k
@@ -1154,7 +1184,9 @@ pub fn build_sampler_plan_with_grammar(
             steps.push(SamplerStep::TopP { p: top_p, min_keep: 1 });
         }
         steps.push(SamplerStep::Temp(temperature));
-        steps.push(SamplerStep::Dist { seed });
+        steps.push(SamplerStep::Dist {
+            seed: sanitize_llm_seed(seed),
+        });
     }
     Ok(steps)
 }
@@ -2479,6 +2511,12 @@ impl HiddenStateCaptureState {
                     "target tensor `{name}` captured 0 tokens"
                 )));
             }
+            if let Some(bad_idx) = buf.values.iter().position(|v| !v.is_finite()) {
+                return Err(EngineError::HiddenState(format!(
+                    "captured hidden-state layer `{name}` contains non-finite value ({}) at element {bad_idx}",
+                    buf.values[bad_idx]
+                )));
+            }
             match seq_len {
                 None => seq_len = Some(buf.seq_len),
                 Some(prev) if prev != buf.seq_len => {
@@ -2605,6 +2643,14 @@ impl HiddenStateCaptureState {
                 }
             }
         };
+
+        if let Some(bad_idx) = f32_packed.iter().position(|v| !v.is_finite()) {
+            let layers = self.target_names.join(", ");
+            return Err(EngineError::HiddenState(format!(
+                "packed hidden states for layer(s) [{layers}] contain non-finite value ({}) at element {bad_idx}",
+                f32_packed[bad_idx]
+            )));
+        }
 
         let raw_bytes = encode_f32_slice_as_dtype(&f32_packed, spec.dtype);
 
@@ -3429,6 +3475,8 @@ pub mod live {
         // `llama_context_params::abort_callback_data`. Dropped strictly AFTER `llama_free(self.ctx)`.
         abort_slot: Option<Arc<AbortSlot>>,
         n_ctx: u32,
+        /// Baseline default context window to shrink back to after large requests / on pressure (LE-2).
+        base_n_ctx: u32,
         n_batch: u32,
         n_ubatch: u32,
         n_embd: usize,
@@ -4258,6 +4306,7 @@ pub mod live {
                 capture_slot: Some(capture_slot),
                 abort_slot: Some(abort_slot),
                 n_ctx,
+                base_n_ctx: n_ctx,
                 n_batch,
                 n_ubatch,
                 n_embd,
@@ -4404,7 +4453,21 @@ pub mod live {
                 params
             };
 
-            let mut tried_offload = self.offload_kqv;
+            let needed_kv = u64::from(new_n_ctx)
+                .saturating_mul(self.kv_bytes_at_4k.max(128 * 1024 * 1024))
+                .div_ceil(4096);
+            let live_avail = if self.use_gpu {
+                self._allocator
+                    .as_deref()
+                    .and_then(|alloc| alloc.device_vram_room(self.device))
+                    .map(|(free, cap)| free.min(cap))
+            } else {
+                None
+            };
+            // Recompute `offload_kqv` from live VRAM on every resize so a temporary host fallback
+            // on a large request never leaves subsequent smaller contexts stuck on host RAM (LE-2).
+            let mut tried_offload =
+                self.use_gpu && live_avail.is_none_or(|avail| avail >= needed_kv);
             let mut cparams = make_cparams(new_n_ctx, tried_offload);
             // SAFETY: `self.model` is valid and `capture_slot` outlives `self.ctx`.
             let mut ctx = unsafe { ffi::llama_init_from_model(self.model, cparams) };
@@ -4463,6 +4526,17 @@ pub mod live {
             Err(EngineError::ContextInit(format!(
                 "llama_init_from_model returned null when resizing n_ctx from {old_n_ctx} to {new_n_ctx}"
             )))
+        }
+
+        /// Shrink a grown `llama_context` back down to `self.base_n_ctx` (returning peak KV cache
+        /// VRAM to `varena` after a long request or under memory pressure, and recomputing
+        /// `offload_kqv` from live VRAM so host-fallback KV moves back to GPU when room returns).
+        pub fn shrink_context_to_default(&mut self) -> Result<bool, EngineError> {
+            if self.base_n_ctx == 0 || self.n_ctx <= self.base_n_ctx {
+                return Ok(false);
+            }
+            self.resize_context(self.base_n_ctx)?;
+            Ok(true)
         }
 
         /// Lazily attach any deferred `mmproj` projector configured with `defer_mmproj = true`.
@@ -4746,10 +4820,52 @@ pub mod live {
             Ok(heap_buf)
         }
 
+        /// Tokenize structured prompt segments where trusted template delimiters use
+        /// `parse_special = true` and untrusted user content uses `parse_special = false` (LE-8).
+        fn tokenize_prompt_segments(
+            &self,
+            segments: &[crate::server::PromptTextSegment],
+            add_special: bool,
+        ) -> Result<Vec<ffi::LlamaToken>, EngineError> {
+            let mut out = Vec::new();
+            let mut is_first = true;
+            for seg in segments {
+                if seg.text.is_empty() {
+                    continue;
+                }
+                let toks = self.tokenize(&seg.text, add_special && is_first, seg.parse_special)?;
+                out.extend(toks);
+                is_first = false;
+            }
+            Ok(out)
+        }
+
         /// Run full tokenize → chunked prefill → token-by-token decode, streaming valid UTF-8
         /// deltas via `on_delta` while honoring `max_tokens`, `temperature`, `top_p`, `seed`,
         /// stop sequences, and optional cancellation.
         pub fn generate<F>(
+            &mut self,
+            req: &GenerationRequest,
+            cancel: Option<&AtomicBool>,
+            on_delta: F,
+        ) -> Result<GenerationOutput, EngineError>
+        where
+            F: FnMut(&str) -> io::Result<()>,
+        {
+            let res = self.generate_inner(req, cancel, on_delta);
+            // Reclaim any grown KV cache immediately after the request completes so large PE
+            // contexts do not hold multi-GiB KV beside diffusion models (LE-2).
+            if let Err(shrink_err) = self.shrink_context_to_default() {
+                tracing::warn!(
+                    error = %shrink_err,
+                    base_n_ctx = self.base_n_ctx,
+                    "failed to shrink grown llama context back to default after generate"
+                );
+            }
+            res
+        }
+
+        fn generate_inner<F>(
             &mut self,
             req: &GenerationRequest,
             cancel: Option<&AtomicBool>,
@@ -4790,16 +4906,56 @@ pub mod live {
                     self.ensure_mmproj_loaded()?;
                     let add_special = plan.as_ref().is_none_or(|p| p.add_special_tokens);
                     let parse_special = plan.as_ref().is_none_or(|p| p.parse_special);
-                    let chunks = {
-                        let mtmd = self.mtmd.as_mut().ok_or_else(|| {
-                            EngineError::Vision(crate::vision::VisionError::MtmdUnavailable(
-                                "multimodal request contains visual inputs but no `mmproj` projector is loaded"
-                                    .into(),
-                            ))
-                        })?;
-                        mtmd.tokenize(&mm_prompt, add_special, parse_special, &bitmaps)?
-                    };
-                    let n_tokens = chunks.total_tokens();
+                    // LE-8: when structured `prompt_segments` are provided (e.g. Qwen VLM chat
+                    // framing) and their media markers align 1:1 with `bitmaps`, tokenize trusted
+                    // template delimiters with `parse_special = true` and untrusted user content
+                    // with `parse_special = false` so user text cannot inject control tokens.
+                    let use_segmented_mm = plan.is_none()
+                        && !req.prompt_segments.is_empty()
+                        && req
+                            .prompt_segments
+                            .iter()
+                            .map(|s| s.text.matches(&default_marker).count())
+                            .sum::<usize>()
+                            == bitmaps.len();
+                    let seg_chunks: Vec<crate::ffi::mtmd_bridge::OwnedMtmdChunks> =
+                        if use_segmented_mm {
+                            let mtmd = self.mtmd.as_mut().ok_or_else(|| {
+                                EngineError::Vision(crate::vision::VisionError::MtmdUnavailable(
+                                    "multimodal request contains visual inputs but no `mmproj` projector is loaded"
+                                        .into(),
+                                ))
+                            })?;
+                            let mut chunks_vec = Vec::with_capacity(req.prompt_segments.len());
+                            let mut bitmap_cursor = 0usize;
+                            let mut is_first = true;
+                            for seg in &req.prompt_segments {
+                                if seg.text.is_empty() {
+                                    continue;
+                                }
+                                let seg_markers = seg.text.matches(&default_marker).count();
+                                let seg_bitmaps =
+                                    &bitmaps[bitmap_cursor..bitmap_cursor + seg_markers];
+                                bitmap_cursor += seg_markers;
+                                chunks_vec.push(mtmd.tokenize(
+                                    &seg.text,
+                                    add_special && is_first,
+                                    seg.parse_special,
+                                    seg_bitmaps,
+                                )?);
+                                is_first = false;
+                            }
+                            chunks_vec
+                        } else {
+                            let mtmd = self.mtmd.as_mut().ok_or_else(|| {
+                                EngineError::Vision(crate::vision::VisionError::MtmdUnavailable(
+                                    "multimodal request contains visual inputs but no `mmproj` projector is loaded"
+                                        .into(),
+                                ))
+                            })?;
+                            vec![mtmd.tokenize(&mm_prompt, add_special, parse_special, &bitmaps)?]
+                        };
+                    let n_tokens: usize = seg_chunks.iter().map(|c| c.total_tokens()).sum();
                     self.ensure_n_ctx(
                         n_tokens.saturating_add(req.max_tokens.max(1) as usize),
                         req.n_ctx,
@@ -4831,41 +4987,58 @@ pub mod live {
                             },
                         });
                     }
-                    let mtmd = self
-                        .mtmd
-                        .as_mut()
-                        .expect("mtmd presence verified immediately above");
-                    // SAFETY: `self.ctx` belongs to the same `self.model` that owns `mtmd`.
-                    if let Err(e) = unsafe {
-                        mtmd.inner_mut().eval_chunks(
-                            self.ctx,
-                            &chunks,
-                            0,
-                            0,
-                            (self.n_batch as i32).max(1),
-                            true,
-                        )
-                    } {
-                        if is_cancelled(cancel) {
-                            return Ok(GenerationOutput {
-                                text: String::new(),
-                                tokens: Vec::new(),
-                                stats: GenerationStats {
-                                    prompt_tokens: n_tokens as u32,
-                                    total_ms: t_start.elapsed().as_secs_f64() * 1000.0,
-                                    finish_reason: "cancelled".into(),
-                                    memory_breakdown: self.memory_breakdown(),
-                                    ..GenerationStats::default()
-                                },
-                            });
+                    let mut n_past: ffi::LlamaPos = 0;
+                    let n_batch_i32 = (self.n_batch as i32).max(1);
+                    for (idx, chunks) in seg_chunks.iter().enumerate() {
+                        let is_last = idx + 1 == seg_chunks.len();
+                        let eval_res = {
+                            let mtmd = self
+                                .mtmd
+                                .as_mut()
+                                .expect("mtmd presence verified immediately above");
+                            // SAFETY: `self.ctx` belongs to the same `self.model` that owns `mtmd`.
+                            unsafe {
+                                mtmd.inner_mut().eval_chunks(
+                                    self.ctx,
+                                    chunks,
+                                    n_past,
+                                    0,
+                                    n_batch_i32,
+                                    is_last,
+                                )
+                            }
+                        };
+                        match eval_res {
+                            Ok(next_past) => n_past = next_past,
+                            Err(e) => {
+                                if is_cancelled(cancel) {
+                                    return Ok(GenerationOutput {
+                                        text: String::new(),
+                                        tokens: Vec::new(),
+                                        stats: GenerationStats {
+                                            prompt_tokens: n_tokens as u32,
+                                            total_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                                            finish_reason: "cancelled".into(),
+                                            memory_breakdown: self.memory_breakdown(),
+                                            ..GenerationStats::default()
+                                        },
+                                    });
+                                }
+                                return Err(EngineError::Vision(crate::vision::VisionError::Mtmd(
+                                    e,
+                                )));
+                            }
                         }
-                        return Err(EngineError::Vision(crate::vision::VisionError::Mtmd(e)));
                     }
                     n_tokens
                 } else {
                     let add_special = plan.as_ref().is_none_or(|p| p.add_special_tokens);
                     let parse_special = plan.as_ref().is_none_or(|p| p.parse_special);
-                    let mut prompt_tokens = self.tokenize(&mm_prompt, add_special, parse_special)?;
+                    let mut prompt_tokens = if plan.is_none() && !req.prompt_segments.is_empty() {
+                        self.tokenize_prompt_segments(&req.prompt_segments, add_special)?
+                    } else {
+                        self.tokenize(&mm_prompt, add_special, parse_special)?
+                    };
                     if prompt_tokens.is_empty() {
                         // SAFETY: `self.vocab` is valid.
                         let bos = unsafe { ffi::llama_vocab_bos(self.vocab) };
@@ -4912,7 +5085,11 @@ pub mod live {
                     n_prompt
                 }
             } else {
-                let mut prompt_tokens = self.tokenize(&req.prompt, true, true)?;
+                let mut prompt_tokens = if !req.prompt_segments.is_empty() {
+                    self.tokenize_prompt_segments(&req.prompt_segments, true)?
+                } else {
+                    self.tokenize(&req.prompt, true, true)?
+                };
                 if prompt_tokens.is_empty() {
                     // SAFETY: `self.vocab` is valid.
                     let bos = unsafe { ffi::llama_vocab_bos(self.vocab) };
@@ -4997,7 +5174,26 @@ pub mod live {
                 .min((self.n_ctx as usize).saturating_sub(n_prompt) as u32);
             let mut generated_tokens = Vec::with_capacity(max_gen as usize);
             let mut full_text = String::new();
-            let mut stop_buf = StopStreamBuffer::new(&req.stop);
+            // LE-11: control tokens render as empty pieces under `llama_token_to_piece(..., special=false)`,
+            // so partition any stop strings naming a single control token into `stop_token_ids`
+            // (checked directly on sampled token IDs) and keep only visible text stops in `StopStreamBuffer`.
+            let mut text_stops: Vec<String> = Vec::with_capacity(req.stop.len());
+            let mut stop_token_ids: Vec<ffi::LlamaToken> = Vec::new();
+            for s in &req.stop {
+                if s.is_empty() {
+                    continue;
+                }
+                if let Some(tok_id) = self.single_special_token(s)
+                    && self.token_to_bytes(tok_id).is_ok_and(|b| b.is_empty())
+                {
+                    if !stop_token_ids.contains(&tok_id) {
+                        stop_token_ids.push(tok_id);
+                    }
+                } else {
+                    text_stops.push(s.clone());
+                }
+            }
+            let mut stop_buf = StopStreamBuffer::new(&text_stops);
             let mut finish_reason = "length";
             let mut decode_steps = 0u32;
 
@@ -5008,7 +5204,9 @@ pub mod live {
                     break;
                 }
                 // SAFETY: `self.vocab` is valid.
-                if unsafe { ffi::llama_vocab_is_eog(self.vocab, next_token) } {
+                if unsafe { ffi::llama_vocab_is_eog(self.vocab, next_token) }
+                    || stop_token_ids.contains(&next_token)
+                {
                     finish_reason = "stop";
                     break;
                 }
@@ -5217,6 +5415,24 @@ pub mod live {
         /// conditioning, custom `position_ids` / right-padding, Qwen-Image-2 `_drop_idx` /
         /// `image_pad_mask`, Gemma 4 packing, and early-exit truncation.
         pub fn extract_hidden_states(
+            &mut self,
+            prompt: &str,
+            spec: &HiddenStateSpec,
+            multimodal: Option<&MultimodalPayload>,
+            cancel: Option<&AtomicBool>,
+        ) -> Result<HiddenStateOutput, EngineError> {
+            let res = self.extract_hidden_states_inner(prompt, spec, multimodal, cancel);
+            if let Err(shrink_err) = self.shrink_context_to_default() {
+                tracing::warn!(
+                    error = %shrink_err,
+                    base_n_ctx = self.base_n_ctx,
+                    "failed to shrink grown llama context back to default after extract_hidden_states"
+                );
+            }
+            res
+        }
+
+        fn extract_hidden_states_inner(
             &mut self,
             prompt: &str,
             spec: &HiddenStateSpec,
@@ -7261,6 +7477,7 @@ mod tests {
             ],
             tensors,
             tensor_index,
+            unbakeable_lora_targets: Vec::new(),
         }
     }
 
@@ -7352,10 +7569,11 @@ mod tests {
         let mib = 1024u64 * 1024;
         let kv_4k = 256 * mib;
 
-        // Tight 24 GB GPU (~2.5 GiB free): stays safely at AUTO_MAX_N_CTX (32768).
+        // Tight 24 GB GPU (~2.5 GiB free + 256 MiB current KV - 1.5 GiB scratch = 1.25 GiB -> 20480):
+        // honors live VRAM rather than inflating to the 32K floor (LE-2).
         assert_eq!(
             dynamic_max_n_ctx(Some(262_144), None, kv_4k, Some(2560 * mib), 4096),
-            AUTO_MAX_N_CTX
+            20_480
         );
 
         // 80 GB H100 (~56 GiB free): unlocks full model metadata context_length up to MAX_EXPLICIT_N_CTX.

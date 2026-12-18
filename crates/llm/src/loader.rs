@@ -403,6 +403,59 @@ pub enum GgufValue {
     },
 }
 
+fn hash_gguf_value(h: &mut tensorfs::sha256::Sha256, val: &GgufValue) {
+    match val {
+        GgufValue::Uint8(v) => h.update(&[0u8, *v]),
+        GgufValue::Int8(v) => h.update(&[1u8, *v as u8]),
+        GgufValue::Uint16(v) => {
+            h.update(&[2u8]);
+            h.update(&v.to_le_bytes());
+        }
+        GgufValue::Int16(v) => {
+            h.update(&[3u8]);
+            h.update(&v.to_le_bytes());
+        }
+        GgufValue::Uint32(v) => {
+            h.update(&[4u8]);
+            h.update(&v.to_le_bytes());
+        }
+        GgufValue::Int32(v) => {
+            h.update(&[5u8]);
+            h.update(&v.to_le_bytes());
+        }
+        GgufValue::Float32(v) => {
+            h.update(&[6u8]);
+            h.update(&v.to_bits().to_le_bytes());
+        }
+        GgufValue::Bool(v) => h.update(&[7u8, u8::from(*v)]),
+        GgufValue::String(s) => {
+            h.update(&[8u8]);
+            h.update(&(s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        GgufValue::Uint64(v) => {
+            h.update(&[9u8]);
+            h.update(&v.to_le_bytes());
+        }
+        GgufValue::Int64(v) => {
+            h.update(&[10u8]);
+            h.update(&v.to_le_bytes());
+        }
+        GgufValue::Float64(v) => {
+            h.update(&[11u8]);
+            h.update(&v.to_bits().to_le_bytes());
+        }
+        GgufValue::Array { elem_type, values } => {
+            h.update(&[12u8]);
+            h.update(&elem_type.wire_tag().to_le_bytes());
+            h.update(&(values.len() as u64).to_le_bytes());
+            for elem in values {
+                hash_gguf_value(h, elem);
+            }
+        }
+    }
+}
+
 /// Element type tag for scalar and `ARRAY` GGUF metadata values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GgufScalarType {
@@ -1388,6 +1441,10 @@ pub struct GgufMetadataPlan {
     pub kv: Vec<(String, GgufValue)>,
     pub tensors: Vec<MappedTensor>,
     pub(crate) tensor_index: BTreeMap<String, usize>,
+    /// `(llama_name, source_key)` pairs for stacked or multi-source tensors that cannot be
+    /// LoRA-baked individually, tracked so `validate_lora_overlay` / `read_tensor_bytes_with_lora`
+    /// refuse cleanly instead of silently ignoring a targeting adapter module (LE-5).
+    pub unbakeable_lora_targets: Vec<(String, String)>,
 }
 
 /// Wire layout of `tfs import`'s `<file>.gguf.json` asset (mirrors `tensorfs::import::gguf::Meta`).
@@ -1477,6 +1534,7 @@ impl GgufMetadataPlan {
 
         let mut tensors = Vec::with_capacity(meta.tensors.len());
         let mut tensor_index = BTreeMap::new();
+        let mut unbakeable_lora_targets: Vec<(String, String)> = Vec::new();
         for row in meta.tensors {
             let ty = GgmlType::by_name(&row.ty).ok_or_else(|| LoadError::UnsupportedEncoding {
                 tensor: row.name.clone(),
@@ -1547,6 +1605,9 @@ impl GgufMetadataPlan {
                     found: found_bytes,
                 });
             }
+            for (_, key, _) in &row.from {
+                unbakeable_lora_targets.push((row.name.clone(), key.clone()));
+            }
             let idx = tensors.len();
             tensor_index.insert(row.name.clone(), idx);
             tensors.push(MappedTensor {
@@ -1569,6 +1630,7 @@ impl GgufMetadataPlan {
             kv,
             tensors,
             tensor_index,
+            unbakeable_lora_targets,
         })
     }
 
@@ -1588,7 +1650,7 @@ impl GgufMetadataPlan {
                 _ => None,
             });
 
-        let (tensors, tensor_index) =
+        let (tensors, tensor_index, unbakeable_lora_targets) =
             Self::populate_component_tensors(component, &kv, arch_name.as_deref(), false, None)?;
 
         Ok(Self {
@@ -1596,6 +1658,7 @@ impl GgufMetadataPlan {
             kv,
             tensors,
             tensor_index,
+            unbakeable_lora_targets,
         })
     }
 
@@ -1603,13 +1666,14 @@ impl GgufMetadataPlan {
         let synth = crate::hf_gguf::synthesize_hf_gguf_metadata(ck, component)?;
         let arch_name = synth.arch.gguf_arch();
 
-        let (mut tensors, mut tensor_index) = Self::populate_component_tensors(
-            component,
-            &synth.kv,
-            Some(arch_name),
-            true,
-            Some(synth.block_count),
-        )?;
+        let (mut tensors, mut tensor_index, unbakeable_lora_targets) =
+            Self::populate_component_tensors(
+                component,
+                &synth.kv,
+                Some(arch_name),
+                true,
+                Some(synth.block_count),
+            )?;
 
         // Pre-norm early-exit checkpoints (e.g. `cozy_h3.output == "pre_norm"`) omit
         // `output_norm.weight`, which `llama.cpp` `b12466` requires during `load_arch_tensors`.
@@ -1672,6 +1736,7 @@ impl GgufMetadataPlan {
             kv: synth.kv,
             tensors,
             tensor_index,
+            unbakeable_lora_targets,
         })
     }
 
@@ -1681,9 +1746,10 @@ impl GgufMetadataPlan {
         arch_name: Option<&str>,
         skip_all_vision: bool,
         block_cap: Option<usize>,
-    ) -> Result<(Vec<MappedTensor>, BTreeMap<String, usize>)> {
+    ) -> Result<(Vec<MappedTensor>, BTreeMap<String, usize>, Vec<(String, String)>)> {
         let mut tensors = Vec::with_capacity(component.tensors.len());
         let mut tensor_index = BTreeMap::new();
+        let mut unbakeable_lora_targets: Vec<(String, String)> = Vec::new();
         let mut split_experts: BTreeMap<String, Vec<(usize, &Tensor)>> = BTreeMap::new();
         let has_nextn_predict_layers = arch_name
             .and_then(|arch| kv_u64(kv, &format!("{arch}.nextn_predict_layers")))
@@ -2031,6 +2097,7 @@ impl GgufMetadataPlan {
                     }
                 }
 
+                unbakeable_lora_targets.push((llama_name.clone(), tensor.key.clone()));
                 if let Some(loc) = direct_loc {
                     if loc.length != expert_nbytes {
                         return Err(LoadError::ByteLengthMismatch {
@@ -2093,7 +2160,126 @@ impl GgufMetadataPlan {
             });
         }
 
-        Ok((tensors, tensor_index))
+        Ok((tensors, tensor_index, unbakeable_lora_targets))
+    }
+
+    /// Deterministic vocab-only tokenizer fingerprint hashing every `tokenizer.*` GGUF KV entry
+    /// EXCEPT `tokenizer.chat_template` (which is host-side prompt formatting, not baked into
+    /// `llama_vocab`).
+    ///
+    /// Returns `None` when the plan carries no vocab `tokenizer.*` KVs, or `Some(sha256_hex)`
+    /// otherwise. Used by `ExecutorServer` (Owner decision 2026-12-17, amending #4297) so
+    /// checkpoints with identical weights and `chat_template`-only diffs reuse resident GPU
+    /// weights with 0s reload, while checkpoints with differing vocabs, special tokens, or
+    /// `add_bos_token` reload cleanly instead of silently aliasing.
+    pub fn vocab_tokenizer_fingerprint(&self) -> Option<String> {
+        let mut entries: Vec<(&str, &GgufValue)> = self
+            .kv
+            .iter()
+            .filter(|(k, _)| k.starts_with("tokenizer.") && k != "tokenizer.chat_template")
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        if entries.is_empty() {
+            return None;
+        }
+        entries.sort_by_key(|(k, _)| *k);
+        let mut h = tensorfs::sha256::Sha256::new();
+        h.update(b"cozy-llm-vocab-fp-v1\0");
+        h.update(&(entries.len() as u64).to_le_bytes());
+        for (k, v) in entries {
+            h.update(&(k.len() as u64).to_le_bytes());
+            h.update(k.as_bytes());
+            hash_gguf_value(&mut h, v);
+        }
+        Some(tensorfs::sha256::hex(&h.finish()))
+    }
+
+    /// Validate that every PEFT LoRA module in `lora` matches a bakeable 2D base tensor in `self`
+    /// (or an optional additional vision/mmproj `source_key` in `extra_bakeable_source_keys`) and
+    /// that NO adapter module lands on an unbakeable tensor (stacked 3D MoE experts, multi-source
+    /// manifest rows, synthetic tensors, or non-2D tensors).
+    ///
+    /// Returns `(applied_modules, total_modules)` when every adapter module matches cleanly, or
+    /// refuses with [`LoadError::Metadata`] naming the first unmatched or unbakeable module(s).
+    pub fn validate_lora_overlay(
+        &self,
+        lora: &crate::lora::LoraOverlay,
+        extra_bakeable_source_keys: &[String],
+    ) -> Result<(usize, usize)> {
+        use std::collections::HashSet;
+
+        // 1. Refuse immediately if any adapter module targets a stacked or multi-source tensor.
+        for (llama_name, source_key) in &self.unbakeable_lora_targets {
+            if lora.matches_key(source_key) {
+                return Err(LoadError::Metadata(format!(
+                    "cannot bake LoRA `{source_key}` into unbakeable/stacked tensor `{llama_name}`"
+                )));
+            }
+        }
+
+        let mut matched_keys: HashSet<String> = HashSet::new();
+        for info in &self.tensors {
+            if let TensorReadMode::TranscodeStackedEncodedToQ8_0 { cozy_keys, .. }
+            | TensorReadMode::DecodeStackedEncodedLogical { cozy_keys, .. } = &info.read_mode
+                && let Some(matched_key) = cozy_keys.iter().find(|k| lora.matches_key(k))
+            {
+                return Err(LoadError::Metadata(format!(
+                    "cannot bake LoRA `{matched_key}` into stacked 3D expert tensor `{}`",
+                    info.llama_name
+                )));
+            }
+            if let Some(source_key) = info.source_key.as_deref()
+                && lora.matches_key(source_key)
+            {
+                if info.ne.len() != 2
+                    || matches!(
+                        info.read_mode,
+                        TensorReadMode::SyntheticOnesF32 | TensorReadMode::SyntheticF32Bits(_)
+                    )
+                {
+                    return Err(LoadError::Metadata(format!(
+                        "cannot bake LoRA `{source_key}` into unbakeable tensor `{}` (ne={:?})",
+                        info.llama_name, info.ne
+                    )));
+                }
+                matched_keys.insert(crate::lora::normalize_lora_module_key(source_key));
+            }
+        }
+
+        for extra_key in extra_bakeable_source_keys {
+            if lora.matches_key(extra_key) {
+                matched_keys.insert(crate::lora::normalize_lora_module_key(extra_key));
+            }
+        }
+
+        let total = lora.total_modules();
+        let applied: usize = matched_keys
+            .iter()
+            .map(|k| lora.entry_count_for_normalized(k))
+            .sum();
+        let mut unmatched: Vec<&str> = lora
+            .module_keys()
+            .filter(|k| !matched_keys.contains(*k))
+            .collect();
+        if !unmatched.is_empty() {
+            unmatched.sort_unstable();
+            let unmatched_entries: usize = unmatched
+                .iter()
+                .map(|k| lora.entry_count_for_normalized(k))
+                .sum();
+            let sample = unmatched
+                .iter()
+                .take(5)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(LoadError::Metadata(format!(
+                "PEFT LoRA overlay has {unmatched_entries}/{total} module(s) matching zero base tensors \
+                 (applied {applied}/{total}; first unmatched: {sample})"
+            )));
+        }
+
+        Ok((applied, total))
     }
 
     /// Return `general.architecture` from the plan's GGUF KV table if present.
@@ -2327,6 +2513,15 @@ impl GgufMetadataPlan {
                 && overlay.matches_key(source_key)
             {
                 return self.read_tensor_bytes_baked_lora(ck, overlay, info, source_key, dst);
+            }
+            if let Some((_, matched_key)) = self
+                .unbakeable_lora_targets
+                .iter()
+                .find(|(ln, k)| ln == llama_name && overlay.matches_key(k))
+            {
+                return Err(LoadError::Metadata(format!(
+                    "cannot bake LoRA `{matched_key}` into unbakeable/stacked tensor `{llama_name}`"
+                )));
             }
             if let TensorReadMode::TranscodeStackedEncodedToQ8_0 { cozy_keys, .. }
             | TensorReadMode::DecodeStackedEncodedLogical { cozy_keys, .. } = &info.read_mode
@@ -10642,6 +10837,7 @@ mod tests {
             ]
             .into_iter()
             .collect(),
+            unbakeable_lora_targets: Vec::new(),
         };
 
         // Reference sequential FP32 oracle for each tensor: ck.read -> decode -> naive W + scale*(B@A)

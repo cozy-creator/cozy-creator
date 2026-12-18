@@ -37,42 +37,6 @@ impl Default for DiskCacheConfig {
     }
 }
 
-impl DiskCacheConfig {
-    /// Returns the measured default headroom configuration without reading env vars (`cr-365`).
-    pub fn from_env_prefix(_prefix: &str) -> Self {
-        Self::default()
-    }
-
-    /// Parse explicit optional env-var strings into a [`DiskCacheConfig`].
-    pub fn from_env_values(
-        max_bytes_raw: Option<&str>,
-        max_gib_raw: Option<&str>,
-        min_free_bytes_raw: Option<&str>,
-        min_free_gib_raw: Option<&str>,
-    ) -> Self {
-        let mut cfg = Self::default();
-        if let Some(raw) = max_bytes_raw
-            && let Ok(bytes) = raw.trim().parse::<u64>()
-        {
-            cfg.max_cache_bytes = Some(bytes);
-        } else if let Some(raw) = max_gib_raw
-            && let Ok(gib) = raw.trim().parse::<u64>()
-        {
-            cfg.max_cache_bytes = Some(gib.saturating_mul(1024 * 1024 * 1024));
-        }
-        if let Some(raw) = min_free_bytes_raw
-            && let Ok(bytes) = raw.trim().parse::<u64>()
-        {
-            cfg.min_free_headroom_bytes = bytes;
-        } else if let Some(raw) = min_free_gib_raw
-            && let Ok(gib) = raw.trim().parse::<u64>()
-        {
-            cfg.min_free_headroom_bytes = gib.saturating_mul(1024 * 1024 * 1024);
-        }
-        cfg
-    }
-}
-
 /// Summary returned by [`prune_disk_cache`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiskCachePruneResult {

@@ -17,12 +17,6 @@ use super::schema::{
 };
 use crate::Result;
 
-/// Default persistent benchmark cache directory.
-pub const DEFAULT_CACHE_DIR: &str = "/home/fidika/cozy_v2/benchmarks/cache";
-
-/// Default verified v0.1.0 live & perf output root used by `seed-cache`.
-pub const DEFAULT_V010_DIR: &str = "/home/fidika/cozy_v2/outputs/v010-20261217-xs256-ev021";
-
 /// Summary counts for each bucket in [`BenchCache`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheCounts {
@@ -324,7 +318,7 @@ impl BenchCache {
             }
         }
 
-        let prompt_map: BTreeMap<String, String> = default_prompt_cases()
+        let prompt_map: BTreeMap<String, String> = default_prompt_cases(None)
             .into_iter()
             .map(|c| (c.id, c.prompt))
             .collect();
@@ -431,7 +425,7 @@ impl BenchCache {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let fallback_refs = fallback_ref_paths_for_case(case_id, Some(v010_dir));
+                    let fallback_refs = fallback_ref_paths_for_case(case_id, Some(v010_dir), None);
                     let (ref_paths, ref_sha256s) =
                         self.import_ref_blobs(&raw_refs, v010_dir, &fallback_refs, &mut summary)?;
 
@@ -1105,7 +1099,7 @@ fn seed_perf_tables_md(
             continue;
         };
 
-        let fallback_refs = fallback_ref_paths_for_case(case_id, Some(v010_dir));
+        let fallback_refs = fallback_ref_paths_for_case(case_id, Some(v010_dir), None);
         let (perf_ref_paths, perf_ref_shas) = if fallback_refs.is_empty() {
             (Vec::new(), Vec::new())
         } else {
