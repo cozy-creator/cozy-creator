@@ -29,6 +29,8 @@ pub mod repack;
 pub mod sha256;
 pub mod store;
 pub use store::Selection;
+/// Side-file precomputed table verification, atomic index writing, and savings inspection (`cozy.tables/1`).
+pub mod tables;
 pub mod writer;
 /// A checkpoint's objects held to their digests.
 #[cfg(feature = "net")]
