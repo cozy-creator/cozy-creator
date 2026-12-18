@@ -267,6 +267,16 @@ impl fmt::Debug for WorkerProjectRoot {
 }
 
 impl WorkerProjectRoot {
+    /// Wraps previously HKDF-derived 32-byte one-way intermediate root key material.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    /// Exposes the raw 32-byte one-way intermediate root slice.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
     /// Derives `scope_id_W = "project:" + hex(HKDF(root, salt = worker_spki_id, info = "cozy-worker-scope-id/2")[..16])`.
     pub fn scope_id(&self, worker_spki_id: &[u8; 32]) -> Result<String> {
         derive_prefixed_scope_id("project", self.0.as_slice(), worker_spki_id)

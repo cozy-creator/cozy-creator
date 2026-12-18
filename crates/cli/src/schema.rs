@@ -62,6 +62,7 @@ const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("open", meta(Mutability::ReadOnly, Cost::None, true, false)),
     ("unlock", meta(Mutability::MutatesProject, Cost::None, true, false)),
     ("lock", meta(Mutability::MutatesProject, Cost::None, true, false)),
+    ("close", meta(Mutability::MutatesProject, Cost::None, true, false)),
     ("compare", meta(Mutability::ReadOnly, Cost::None, true, false)),
     ("run", meta(Mutability::MutatesProject, Cost::MayIncurCloudSpend, true, false)),
     ("run ls", meta(Mutability::ReadOnly, Cost::None, true, false)),
@@ -549,6 +550,13 @@ mod tests {
         // Aliases resolve cleanly too.
         let via_alias = build(&["machine".into(), "list".into()]).unwrap();
         assert_eq!(via_alias.commands[0].path, "cozy machine ls");
+
+        // Top-level `close` synonym for `lock` is exposed in schema with matching mutability.
+        let close = build(&["close".into()]).unwrap();
+        assert_eq!(close.commands.len(), 1);
+        assert_eq!(close.commands[0].path, "cozy close");
+        assert_eq!(close.commands[0].mutability, Mutability::MutatesProject);
+        assert_eq!(close.commands[0].cost, Cost::None);
 
         // Exposed model authoring subcommands resolve cleanly.
         for verb in ["upload", "quantize", "publish"] {

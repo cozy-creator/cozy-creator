@@ -142,11 +142,18 @@ fn open_test_vault(api: &Arc<Api>, base: &FsPath, name: &str, passphrase: &str) 
     ROOTS.lock().unwrap().insert(view.clone(), root.clone());
     TRUSTED_KEYS.lock().unwrap().insert(root.clone(), created.keybag.clone());
     KEY_ROOTS.lock().unwrap().insert(id.clone(), root.clone());
+    let worker_scope = ProjectWorkerScope::derive(&created.secret);
+    let sync_keys = project_vault::sync::SyncKeys::derive(&created.secret).ok();
+    if let Some(ref scope) = worker_scope {
+        persist_remote_scope(&view, &created.keybag, scope, sync_keys.as_ref()).unwrap();
+    }
     let now = super::super::now_ms();
     let session = Session {
         identity: MountIdentity::fresh(),
         mount: Box::new(mount.clone()),
         secret: Some(created.secret),
+        worker_scope,
+        sync_keys,
         keybag: created.keybag,
         idle: DEFAULT_IDLE,
         maximum: 0,
@@ -904,5 +911,288 @@ async fn lock_fans_out_remote_project_scope_lock_and_clears_ram_scope() {
             );
         }
         other => panic!("expected 423 vault_locked after local lock fan-out, got {other:?}"),
+    }
+}
+
+#[test]
+fn remote_scope_round_trip_permissions_and_zero_master_secret() {
+    let temp = tempfile::tempdir().unwrap();
+    let view = platform::durable::canonical(temp.path()).unwrap().join("view");
+    fs::create_dir_all(&view).unwrap();
+
+    let passphrase = "vault-restart-passphrase-98765";
+    let created = Keybag::create("proj-remote-rt", SecretString::from(passphrase.to_owned())).unwrap();
+    let master_secret_str = created
+        .secret
+        .with_bytes(|b| String::from_utf8(b.to_vec()).unwrap());
+    let master_secret_hex = created.secret.with_bytes(hex::encode);
+    let recovery_str = created.recovery_secret.expose().to_owned();
+
+    let scope = ProjectWorkerScope::derive(&created.secret).expect("derive worker scope");
+    let sync_keys = project_vault::sync::SyncKeys::derive(&created.secret).expect("derive sync keys");
+
+    persist_remote_scope(&view, &created.keybag, &scope, Some(&sync_keys))
+        .expect("persist remote-scope.json");
+
+    let path = remote_scope_path(&view);
+    assert!(path.is_file(), "remote-scope.json must exist inside <view>/.vault-calcifer");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let file_mode = fs::symlink_metadata(&path).unwrap().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "remote-scope.json must have 0600 permissions");
+        let dir_mode = fs::symlink_metadata(view.join(REMOTE_SCOPE_DIR)).unwrap().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, ".vault-calcifer must have 0700 permissions");
+    }
+
+    let raw_json = fs::read_to_string(&path).unwrap();
+    assert!(!raw_json.contains(&master_secret_str), "remote-scope.json must NEVER contain master ProjectSecret");
+    assert!(!raw_json.contains(&master_secret_hex), "remote-scope.json must NEVER contain hex master ProjectSecret");
+    assert!(!raw_json.contains(passphrase), "remote-scope.json must NEVER contain passphrase");
+    assert!(!raw_json.contains(&recovery_str), "remote-scope.json must NEVER contain recovery secret");
+
+    // Round-trip adoption yields identical per-worker SPKI-bound scopes and SyncKeys.
+    let (loaded_scope, loaded_sync) =
+        load_remote_scope(&view, &created.keybag).expect("load_remote_scope must succeed");
+    let loaded_sync = loaded_sync.expect("sync keys must round-trip");
+
+    for spki in [[0x11u8; 32], [0xA5u8; 32]] {
+        let (orig_id, orig_key) = scope.for_worker(&spki).unwrap();
+        let (load_id, load_key) = loaded_scope.for_worker(&spki).unwrap();
+        assert_eq!(orig_id, load_id);
+        assert_eq!(orig_key.as_bytes(), load_key.as_bytes());
+    }
+
+    assert_eq!(sync_keys.vault_id(), loaded_sync.vault_id());
+    assert_eq!(
+        sync_keys.opaque_blob_id("deadbeef"),
+        loaded_sync.opaque_blob_id("deadbeef")
+    );
+    let sealed = sync_keys
+        .seal_envelope(project_vault::sync::EnvelopeKind::Delta, b"hello-restarted-sync")
+        .unwrap();
+    let opened = loaded_sync.open_envelope(&sealed).unwrap();
+    assert_eq!(opened, b"hello-restarted-sync");
+
+    // Wrong keybag (different project or generation) must be rejected fail-closed.
+    let other = Keybag::create("proj-other", SecretString::from("other-pass".to_owned())).unwrap();
+    assert!(
+        load_remote_scope(&view, &other.keybag).is_none(),
+        "mismatched keybag must reject remote-scope.json"
+    );
+    let next_gen = created
+        .keybag
+        .new_generation(SecretString::from("rotated-pass".to_owned()))
+        .unwrap();
+    assert!(
+        load_remote_scope(&view, &next_gen.keybag).is_none(),
+        "rotated keybag generation must reject stale remote-scope.json"
+    );
+
+    // Non-owner-only permissions must be rejected fail-closed on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            load_remote_scope(&view, &created.keybag).is_none(),
+            "world/group-readable remote-scope.json must be ignored"
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load_remote_scope(&view, &created.keybag).is_some());
+    }
+
+    // Cleanup on lock removes the file cleanly.
+    remove_remote_scope(&view);
+    assert!(!path.exists(), "remove_remote_scope must delete remote-scope.json");
+    assert!(load_remote_scope(&view, &created.keybag).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adopted_session_rehydrates_remote_scope_sync_and_revokes_remote_on_lock() {
+    use api::machine::capability::MlDsa65Keypair;
+    use sha2::{Digest as _, Sha256};
+
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "adopted-remote-scope", "secret-pass-adopted-1");
+
+    let scope_file = remote_scope_path(&vault.mount.view);
+    assert!(scope_file.is_file(), "unlocked vault must persist remote-scope.json inside view");
+
+    // Boot a real sealed-vault Engine HTTP server and register it as `rental-adopted`.
+    let key_path = temp.path().join("adopted-remote-key.pem");
+    let signing_key = MlDsa65Keypair::from_seed(&[0x77u8; 32]).unwrap();
+    crate::machines::write_key(&key_path, &signing_key).unwrap();
+
+    let server_dir = tempfile::tempdir().unwrap();
+    let server = engine::in_process::SealedVaultWorkerServer::start(
+        server_dir.path(),
+        vec![signing_key.verifying_key()],
+    )
+    .await
+    .expect("start real sealed-vault Engine HTTP server");
+
+    api.calcifer
+        .store()
+        .put_machine(&crate::store::MachineRow {
+            name: "rental-adopted".into(),
+            kind: api::calcifer::MachineKind::Rental,
+            hub: String::new(),
+            rental_id: Some("r-adopted-1".into()),
+            endpoint: Some(crate::store::Endpoint {
+                address: server.address().to_owned(),
+                addresses: vec![],
+                pin: server.cert_pin(),
+                worker_id: api::ids::Digest::from_bytes(server.cert_pin()).to_string(),
+            }),
+            key: key_path,
+            state: api::calcifer::MachineState::Ready,
+            served: true,
+            reason: None,
+            tier: None,
+        })
+        .unwrap();
+
+    let orig_scope = worker_scope_for_project(&vault.root).expect("initial worker scope");
+    let orig_sync = sync_context(&vault.root).expect("initial sync context");
+    let expected_scope_id = orig_scope
+        .scope_id_for_worker(&server.spki_id())
+        .expect("derive SPKI-bound scope_id_W");
+    let base_link = api.calcifer.link("rental-adopted").unwrap().expect("live remote link");
+
+    // 1. Simulate an older adopted mount without remote-scope.json -> accurate error messages.
+    {
+        let session = held(&vault.root).unwrap();
+        let mut session = session.lock().unwrap();
+        session.secret = None;
+        session.worker_scope = None;
+        session.sync_keys = None;
+    }
+    assert!(worker_scope_for_project(&vault.root).is_none());
+    let remote_err = crate::private_io::existing_run_link(&vault.id, &vault.root, "rental-adopted", &base_link)
+        .await
+        .err()
+        .expect("older adopted mount without remote-scope.json must require reauth");
+    assert_eq!(remote_err.code, "vault_reauth_required");
+    assert!(
+        remote_err.message.contains("remote encrypted execution"),
+        "unexpected remote reauth message: {}",
+        remote_err.message
+    );
+    let sync_err = sync_context(&vault.root)
+        .err()
+        .expect("older adopted mount without sync keys must require reauth");
+    assert_eq!(sync_err.code, "vault_reauth_required");
+    assert!(
+        sync_err.message.contains("encrypted vault sync"),
+        "unexpected sync reauth message: {}",
+        sync_err.message
+    );
+
+    // 2. Simulate Calcifer restart adoption reading `<view>/.vault-calcifer/remote-scope.json`
+    //    while keeping master `ProjectSecret` strictly RAM-only (`secret: None`).
+    {
+        let session = held(&vault.root).unwrap();
+        let mut session = session.lock().unwrap();
+        let (rehydrated_scope, rehydrated_sync) =
+            load_remote_scope(session.mount.view(), &session.keybag)
+                .expect("adoption must rehydrate remote-scope.json");
+        session.secret = None;
+        session.worker_scope = Some(rehydrated_scope);
+        session.sync_keys = rehydrated_sync;
+    }
+
+    // Adopted session preserves remote worker scope and sync keys without ProjectSecret.
+    let adopted_scope = worker_scope_for_project(&vault.root)
+        .expect("adopted session must provide ProjectWorkerScope");
+    assert_eq!(
+        adopted_scope.scope_id_for_worker(&server.spki_id()).as_deref(),
+        Some(expected_scope_id.as_str())
+    );
+    let adopted_sync = sync_context(&vault.root).expect("adopted session must provide SyncContext");
+    assert_eq!(adopted_sync.keys.vault_id(), orig_sync.keys.vault_id());
+    let sealed = orig_sync
+        .keys
+        .seal_envelope(project_vault::sync::EnvelopeKind::Delta, b"adopted-sync-payload")
+        .unwrap();
+    assert_eq!(adopted_sync.keys.open_envelope(&sealed).unwrap(), b"adopted-sync-payload");
+
+    // Master ProjectSecret remains absent: key/storage mutations still require reauth.
+    for action in ["passphrase", "recovery", "decrypt", "rotate"] {
+        let mut ask = VaultAsk {
+            action: action.into(),
+            passphrase: Some("new-passphrase-123".into()),
+            recovery_secret: None,
+            idle_timeout_s: None,
+            max_duration_s: None,
+        };
+        let err = tokio::task::block_in_place(|| operate(&api, &vault.root, &mut ask, &mut Progress::quiet()))
+            .err()
+            .unwrap_or_else(|| panic!("{action} must still require reauth on adopted session"));
+        assert_eq!(err.code, "vault_reauth_required");
+    }
+
+    // Remote encrypted GPU link works immediately after restart without re-unlocking.
+    let scoped_link = crate::private_io::existing_run_link(&vault.id, &vault.root, "rental-adopted", &base_link)
+        .await
+        .expect("adopted encrypted project must build scoped remote link without re-unlocking");
+    let payload = b"CANARY_ADOPTED_REMOTE_SCOPE_BYTES_9001";
+    let digest = api::ids::Digest::from_bytes(Sha256::digest(payload).into());
+    assert_eq!(
+        scoped_link.held(&digest, payload.len() as u64).await.expect("adopted scoped held should auto-unlock"),
+        0
+    );
+
+    let machine = crate::machine_client::Machine::new(
+        server.address(),
+        server.cert_pin(),
+        crate::machine_client::Auth::Key {
+            key: Arc::new(signing_key),
+            pin: server.cert_pin(),
+            legacy_rental_worker: None,
+        },
+    )
+    .unwrap();
+    machine
+        .with_project_scope(Some(adopted_scope))
+        .put_object(&digest.to_string(), bytes::Bytes::from_static(payload))
+        .await
+        .expect("put_object in adopted unlocked project scope");
+
+    // 3. Locking the adopted vault deletes `<view>/.vault-calcifer/remote-scope.json` before unmount
+    //    AND still sends `POST /v1/vault-scopes/{scope}/lock` to the remote worker!
+    let mut lock_ask = VaultAsk {
+        action: "lock".into(),
+        passphrase: None,
+        recovery_secret: None,
+        idle_timeout_s: None,
+        max_duration_s: None,
+    };
+    let changed = tokio::task::block_in_place(|| operate(&api, &vault.root, &mut lock_ask, &mut Progress::quiet()))
+        .expect("lock on adopted session must succeed");
+    assert_eq!(changed.vault.state, "locked");
+    assert!(
+        !scope_file.exists(),
+        "locking adopted vault must delete <view>/.vault-calcifer/remote-scope.json before unmount"
+    );
+    assert!(worker_scope_for_project(&vault.root).is_none());
+
+    let err = machine
+        .with_project_scope_id(&expected_scope_id)
+        .get_object(&digest.to_string())
+        .await
+        .expect_err("remote worker scope must be locked after locking an adopted vault");
+    match err {
+        crate::machine_client::Error::Refused { status: 423, error } => {
+            assert_eq!(error.code, "vault_locked");
+            assert_eq!(
+                error.metadata.as_ref().unwrap()["scope"],
+                serde_json::json!(expected_scope_id)
+            );
+        }
+        other => panic!("expected 423 vault_locked after adopted vault lock fan-out, got {other:?}"),
     }
 }

@@ -308,6 +308,14 @@ struct Session {
     /// `None` after Calcifer restarts and adopts an already-mounted detached supervisor until
     /// the user reauthenticates in-place via `cozy vault unlock`.
     secret: Option<ProjectSecret>,
+    /// One-way `HKDF-SHA256` derived remote worker root (`WorkerProjectRoot`), re-hydrated from
+    /// `<view>/.vault-calcifer/remote-scope.json` (`0o600`) when adopting an already-mounted vault
+    /// across Calcifer restarts so remote GPU renders, live previews, and remote lock revocation
+    /// continue working while `ProjectSecret` stays strictly RAM-only.
+    worker_scope: Option<ProjectWorkerScope>,
+    /// One-way `HKDF-SHA256` derived zero-knowledge sync subkeys (`SyncKeys`), re-hydrated from
+    /// `<view>/.vault-calcifer/remote-scope.json` (`0o600`) across Calcifer restarts.
+    sync_keys: Option<project_vault::sync::SyncKeys>,
     keybag: Keybag,
     idle: u64,
     maximum: u64,
@@ -326,12 +334,15 @@ struct Session {
     _folder: Option<platform::watch::Watcher>,
 }
 
-/// RAM-only remote worker vault binder derived deterministically from an unlocked encrypted
-/// project's in-memory [`ProjectSecret`] (`HKDF-SHA256`, zero ECC, never persisted to disk).
+/// One-way remote worker vault binder derived deterministically from an unlocked encrypted
+/// project's in-memory [`ProjectSecret`] (`HKDF-SHA256`, zero ECC).
 ///
 /// Holds only a one-way intermediate root (`WorkerProjectRoot`); per-worker `scope_id_W` and
 /// `K_proj_worker_W` are derived lazily in RAM once the target worker's verified TLS SPKI digest
-/// is captured. `ProjectSecret` never leaves `project::vault`.
+/// is captured. `ProjectSecret` never leaves `project::vault` and is never written to disk; only
+/// the one-way derived leaf keys are persisted inside `<view>/.vault-calcifer/remote-scope.json`
+/// (`0o600`) of the already-mounted encrypted vault view so Calcifer restarts preserve remote
+/// execution, live previews, sync, and remote lock revocation.
 #[derive(Clone, Debug)]
 pub(crate) struct ProjectWorkerScope {
     root: project_vault::wrap::WorkerProjectRoot,
@@ -342,6 +353,14 @@ impl ProjectWorkerScope {
     pub(crate) fn derive(secret: &ProjectSecret) -> Option<Self> {
         let root = project_vault::wrap::worker_project_root(secret).ok()?;
         Some(Self { root })
+    }
+
+    fn from_root(root: project_vault::wrap::WorkerProjectRoot) -> Self {
+        Self { root }
+    }
+
+    fn root_bytes(&self) -> &[u8; 32] {
+        self.root.as_bytes()
     }
 
     /// Derives `(scope_id_W, K_proj_worker_W)` bound to `worker_spki_id`.
@@ -358,11 +377,242 @@ impl ProjectWorkerScope {
     }
 }
 
-/// Derives the RAM-only remote worker vault binder for `project_root` from Calcifer's unlocked
-/// session map (`SESSIONS`).
+const REMOTE_SCOPE_DIR: &str = ".vault-calcifer";
+const REMOTE_SCOPE_FILE: &str = "remote-scope.json";
+const REMOTE_SCOPE_VERSION: u32 = 1;
+const MAX_REMOTE_SCOPE_BYTES: u64 = 8 * 1024;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoteScopeRecord {
+    version: u32,
+    project_id: String,
+    key_id: String,
+    generation: u64,
+    #[serde(with = "zeroizing_string")]
+    worker_root: Zeroizing<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sync: Option<RemoteSyncKeysRecord>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoteSyncKeysRecord {
+    #[serde(with = "zeroizing_string")]
+    k_doc: Zeroizing<String>,
+    #[serde(with = "zeroizing_string")]
+    k_blob: Zeroizing<String>,
+    #[serde(with = "zeroizing_string")]
+    k_id: Zeroizing<String>,
+}
+
+fn remote_scope_path(view: &FsPath) -> PathBuf {
+    view.join(REMOTE_SCOPE_DIR).join(REMOTE_SCOPE_FILE)
+}
+
+fn decode_hex_32(encoded: &str) -> Option<Zeroizing<[u8; 32]>> {
+    if encoded.len() != 64 || !encoded.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let decoded = Zeroizing::new(hex::decode(encoded).ok()?);
+    if decoded.len() != 32 {
+        return None;
+    }
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&decoded);
+    Some(out)
+}
+
+/// Persists ONLY one-way `HKDF-SHA256` derived leaf keys (`WorkerProjectRoot` and optional
+/// `SyncKeys`) inside `<view>/.vault-calcifer/remote-scope.json` (`0o600`).
 ///
-/// Returns `None` when the project is unencrypted, locked, or adopted without an unlocked
-/// `ProjectSecret` in RAM. Never persists worker vault keys to disk.
+/// Master `ProjectSecret`, passphrases, and recovery secrets are NEVER written to disk.
+fn persist_remote_scope(
+    view: &FsPath,
+    keybag: &Keybag,
+    worker_scope: &ProjectWorkerScope,
+    sync_keys: Option<&project_vault::sync::SyncKeys>,
+) -> Result<(), Error> {
+    let canonical_view = platform::durable::canonical(view).map_err(provider)?;
+    let dir = canonical_view.join(REMOTE_SCOPE_DIR);
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(error(
+                "vault_remote_scope",
+                "the reserved .vault-calcifer directory is not an owned directory",
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            platform::durable::private_dir(&dir).map_err(provider)?;
+        }
+        Err(e) => return Err(io(e)),
+    }
+    if !platform::durable::canonical(&dir)
+        .map_err(provider)?
+        .starts_with(&canonical_view)
+    {
+        return Err(error(
+            "vault_remote_scope",
+            "remote scope directory escapes its mounted vault view",
+        ));
+    }
+    let info = keybag.info();
+    let sync = sync_keys.map(|keys| {
+        let (k_doc, k_blob, k_id) = keys.subkeys();
+        RemoteSyncKeysRecord {
+            k_doc: Zeroizing::new(hex::encode(k_doc)),
+            k_blob: Zeroizing::new(hex::encode(k_blob)),
+            k_id: Zeroizing::new(hex::encode(k_id)),
+        }
+    });
+    let record = RemoteScopeRecord {
+        version: REMOTE_SCOPE_VERSION,
+        project_id: info.project_id,
+        key_id: info.key_id,
+        generation: info.generation,
+        worker_root: Zeroizing::new(hex::encode(worker_scope.root_bytes())),
+        sync,
+    };
+    let path = dir.join(REMOTE_SCOPE_FILE);
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(error(
+            "vault_remote_scope",
+            "remote scope record cannot be a symlink",
+        ));
+    }
+    let bytes = Zeroizing::new(
+        serde_json::to_vec(&record).map_err(|e| error("vault_remote_scope", e))?,
+    );
+    platform::durable::replace(&path, &bytes, 0o600).map_err(provider)
+}
+
+/// Reads and validates `<view>/.vault-calcifer/remote-scope.json` on Calcifer restart adoption.
+/// Returns `None` if absent (e.g., an older mount) or invalid (fail-closed; never blocks adoption).
+fn load_remote_scope(
+    view: &FsPath,
+    keybag: &Keybag,
+) -> Option<(ProjectWorkerScope, Option<project_vault::sync::SyncKeys>)> {
+    let canonical_view = platform::durable::canonical(view).ok()?;
+    let dir = canonical_view.join(REMOTE_SCOPE_DIR);
+    let dir_meta = match fs::symlink_metadata(&dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!("vault remote scope directory unreadable: {e}");
+            return None;
+        }
+    };
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+        tracing::warn!("vault remote scope directory is not a regular directory");
+        return None;
+    }
+    let path = dir.join(REMOTE_SCOPE_FILE);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!("vault remote scope file unreadable: {e}");
+            return None;
+        }
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_REMOTE_SCOPE_BYTES {
+        tracing::warn!("vault remote scope file has invalid type or size");
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.uid() != platform::process::effective_uid() || (meta.mode() & 0o077) != 0 {
+            tracing::warn!("vault remote scope file is not owner-only (0600); ignoring");
+            return None;
+        }
+    }
+    if !platform::durable::canonical(&path)
+        .ok()
+        .is_some_and(|resolved| resolved.starts_with(&canonical_view))
+    {
+        tracing::warn!("vault remote scope file escapes its mounted vault view; ignoring");
+        return None;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    let file = match platform::durable::open_nofollow(&path, &opts) {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::warn!("vault remote scope file open failed: {e}");
+            return None;
+        }
+    };
+    let mut raw = Zeroizing::new(Vec::new());
+    if let Err(e) = file.take(MAX_REMOTE_SCOPE_BYTES + 1).read_to_end(&mut *raw) {
+        tracing::warn!("vault remote scope file read failed: {e}");
+        return None;
+    }
+    if raw.len() as u64 > MAX_REMOTE_SCOPE_BYTES {
+        tracing::warn!("vault remote scope file exceeded maximum size; ignoring");
+        return None;
+    }
+    let record: RemoteScopeRecord = match serde_json::from_slice(&raw) {
+        Ok(record) => record,
+        Err(_) => {
+            tracing::warn!("vault remote scope file is malformed JSON; ignoring");
+            return None;
+        }
+    };
+    drop(raw);
+    let info = keybag.info();
+    if record.version != REMOTE_SCOPE_VERSION
+        || record.project_id != info.project_id
+        || record.key_id != info.key_id
+        || record.generation != info.generation
+        || record.generation == 0
+    {
+        tracing::warn!("vault remote scope metadata does not match keybag; ignoring");
+        return None;
+    }
+    let root_bytes = decode_hex_32(record.worker_root.as_str())?;
+    let worker_scope = ProjectWorkerScope::from_root(
+        project_vault::wrap::WorkerProjectRoot::from_bytes(*root_bytes),
+    );
+    let sync_keys = match record.sync {
+        Some(sync) => {
+            let k_doc = decode_hex_32(sync.k_doc.as_str())?;
+            let k_blob = decode_hex_32(sync.k_blob.as_str())?;
+            let k_id = decode_hex_32(sync.k_id.as_str())?;
+            let keys = project_vault::sync::SyncKeys::from_subkeys(
+                &info.project_id,
+                info.generation,
+                *k_doc,
+                *k_blob,
+                *k_id,
+            )
+            .ok()?;
+            Some(keys)
+        }
+        None => None,
+    };
+    Some((worker_scope, sync_keys))
+}
+
+/// Best-effort deletion of `<view>/.vault-calcifer/remote-scope.json` before unmounting on lock.
+fn remove_remote_scope(view: &FsPath) {
+    let path = remote_scope_path(view);
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!("could not remove vault remote scope file before unmount: {e}"),
+    }
+}
+
+/// Returns the remote worker vault binder for `project_root` from Calcifer's unlocked session map
+/// (`SESSIONS`), either freshly derived from `ProjectSecret` or re-hydrated from
+/// `<view>/.vault-calcifer/remote-scope.json` on Calcifer restart adoption.
+///
+/// Returns `None` when the project is unencrypted, locked, or an older adopted mount without
+/// `remote-scope.json` or an unlocked `ProjectSecret` in RAM.
 pub(crate) fn worker_scope_for_project(project_root: &FsPath) -> Option<ProjectWorkerScope> {
     let root = logical(project_root);
     if !encrypted(&root) {
@@ -370,24 +620,34 @@ pub(crate) fn worker_scope_for_project(project_root: &FsPath) -> Option<ProjectW
     }
     let session = held(&root)?;
     let session = session.lock().expect("vault session");
+    if let Some(scope) = session.worker_scope.as_ref() {
+        return Some(scope.clone());
+    }
     let secret = session.secret.as_ref()?;
     ProjectWorkerScope::derive(secret)
 }
 
 /// Computes `(machine_name, scope_id_W)` pairs for every live remote machine whose verified TLS
-/// SPKI identity is cached in RAM, right before `ProjectSecret` is dropped on lock.
+/// SPKI identity is cached in RAM, right before session keys are dropped on lock.
+/// Works on both freshly unlocked sessions and adopted sessions re-hydrated from `remote-scope.json`.
 fn worker_scope_targets_for_session(api: &Arc<Api>, session: &Session) -> Vec<(String, String)> {
-    let Some(secret) = session.secret.as_ref() else {
-        return Vec::new();
-    };
-    let Ok(root) = project_vault::wrap::worker_project_root(secret) else {
-        return Vec::new();
+    let scope = match session.worker_scope.as_ref() {
+        Some(scope) => scope.clone(),
+        None => {
+            let Some(secret) = session.secret.as_ref() else {
+                return Vec::new();
+            };
+            let Some(scope) = ProjectWorkerScope::derive(secret) else {
+                return Vec::new();
+            };
+            scope
+        }
     };
     api.machines
         .live_remote_spki_ids()
         .into_iter()
         .filter_map(|(name, spki_id)| {
-            let scope_id = root.scope_id(&spki_id).ok()?;
+            let scope_id = scope.scope_id_for_worker(&spki_id)?;
             Some((name, scope_id))
         })
         .collect()
@@ -412,6 +672,24 @@ pub(crate) fn reauth_required() -> Error {
         Kind::Credential,
         "vault_reauth_required",
         "re-enter your passphrase or recovery secret to change vault keys or storage after a controller restart",
+    )
+    .next("cozy vault unlock")
+}
+
+pub(crate) fn reauth_required_for_remote() -> Error {
+    Error::new(
+        Kind::Credential,
+        "vault_reauth_required",
+        "re-enter your passphrase or recovery secret to restore remote encrypted execution after a controller restart",
+    )
+    .next("cozy vault unlock")
+}
+
+fn reauth_required_for_sync() -> Error {
+    Error::new(
+        Kind::Credential,
+        "vault_reauth_required",
+        "re-enter your passphrase or recovery secret to restore encrypted vault sync after a controller restart",
     )
     .next("cozy vault unlock")
 }
@@ -1542,6 +1820,11 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
     ROOTS.lock().expect("vault roots").insert(mounted.view().to_owned(), root.to_owned());
     ROOTS.lock().expect("vault roots").insert(canonical_view.clone(), root.to_owned());
     crate::private_io::descriptor_for_mounted(&canonical_view, &keybag.info().project_id, keybag.info().generation)?;
+    let worker_scope = ProjectWorkerScope::derive(&secret);
+    let sync_keys = project_vault::sync::SyncKeys::derive(&secret).ok();
+    if let Some(ref scope) = worker_scope {
+        persist_remote_scope(&canonical_view, &keybag, scope, sync_keys.as_ref())?;
+    }
     TRUSTED_KEYS.lock().expect("trusted vault recipients").insert(root.to_owned(), keybag.clone());
     KEY_ROOTS.lock().expect("vault project roots").insert(keybag.info().project_id.clone(), root.to_owned());
     // A removal or a move of its folder is a delete (cl-1124): seen at once, not at the clock's next deadline.
@@ -1555,6 +1838,8 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
         identity,
         mount: Box::new(LiveMount(mounted)),
         secret: Some(secret),
+        worker_scope,
+        sync_keys,
         keybag,
         idle,
         maximum,
@@ -1784,6 +2069,10 @@ pub(crate) fn adopt_live(api: &Arc<Api>) {
                 live_nonces.insert(record.mount_nonce.clone());
                 continue;
             };
+            let (worker_scope, sync_keys) = match load_remote_scope(&canonical_view, &keybag) {
+                Some((scope, sync)) => (Some(scope), sync),
+                None => (None, None),
+            };
             let effective_active_ms = if record.idle_timeout_s > 0
                 && let Some(idle_dl) = sup_status.idle_deadline_ms
             {
@@ -1838,6 +2127,8 @@ pub(crate) fn adopt_live(api: &Arc<Api>) {
                 identity: MountIdentity::from_nonce(&record.mount_nonce),
                 mount: Box::new(LiveMount(mounted)),
                 secret: None,
+                worker_scope,
+                sync_keys,
                 keybag,
                 idle: record.idle_timeout_s,
                 maximum: record.max_duration_s,
@@ -2195,6 +2486,8 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
     if let Some(id) = project_id(root).or_else(|| plain_project_id(root)) { api.calcifer.retire_project(&id); }
     if let Some(held_session) = held(root) {
         let mut session = held_session.lock().expect("vault session");
+        // Remove derived remote/sync leaf keys from inside the encrypted view before unmounting.
+        remove_remote_scope(session.mount.view());
         match &sealed {
             crate::private_io::Sealed::Closed => session.mount.try_unmount().map_err(|why| match why {
                 // Another program's open file can't be waited for: said once, with who holds it.
@@ -2319,6 +2612,8 @@ fn end_if_gone(api: &Arc<Api>, root: &FsPath) -> bool {
         if let Some(socket_path) = &session.socket_path { let _ = fs::remove_file(socket_path); }
         let targets = worker_scope_targets_for_session(api, &session);
         session.secret.take();
+        session.worker_scope.take();
+        session.sync_keys.take();
         (session.keybag.project_id().to_owned(), targets)
     };
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
@@ -2846,13 +3141,16 @@ pub(super) fn sync_context(root: &FsPath) -> Result<SyncContext, Error> {
         return Err(locked(root));
     };
     let session = session.lock().expect("vault session");
-    let Some(secret) = session.secret.as_ref() else {
-        return Err(reauth_required());
+    let keys = if let Some(keys) = session.sync_keys.as_ref() {
+        keys.clone()
+    } else if let Some(secret) = session.secret.as_ref() {
+        project_vault::sync::SyncKeys::derive(secret).map_err(key)?
+    } else {
+        return Err(reauth_required_for_sync());
     };
-    let keys = project_vault::sync::SyncKeys::derive(secret).map_err(key)?;
     let keybag_bytes = session.keybag.to_bytes().map_err(key)?;
     Ok(SyncContext {
-        project_id: secret.project_id().to_owned(),
+        project_id: keys.project_id().to_owned(),
         view: session.mount.view().to_owned(),
         keybag_bytes,
         keys,
@@ -3005,7 +3303,15 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
                 let mut session = session.lock().expect("vault session");
                 if session.mount.is_mounted().map_err(provider)? {
                     if session.keybag.info().key_id != keybag.info().key_id { return Err(error("vault_key", "the active keybag was replaced; close this mount before recovery")); }
+                    let worker_scope = ProjectWorkerScope::derive(&secret);
+                    let sync_keys = project_vault::sync::SyncKeys::derive(&secret).ok();
+                    if let Some(ref scope) = worker_scope {
+                        let canonical_view = platform::durable::canonical(session.mount.view()).map_err(provider)?;
+                        persist_remote_scope(&canonical_view, &keybag, scope, sync_keys.as_ref())?;
+                    }
                     session.secret = Some(secret);
+                    session.worker_scope = worker_scope;
+                    session.sync_keys = sync_keys;
                     session.keybag = keybag;
                     session.closing = false;
                     revoke(&session.readable);

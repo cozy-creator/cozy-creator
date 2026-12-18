@@ -75,7 +75,7 @@ pub struct SealedEnvelope {
 }
 
 /// Client-side subkeys for zero-knowledge project sync, derived via HKDF-SHA256 and zeroized on drop.
-#[derive(Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct SyncKeys {
     #[zeroize(skip)]
     project_id: String,
@@ -133,6 +133,33 @@ impl SyncKeys {
             k_blob,
             k_id,
         })
+    }
+
+    /// Reconstructs [`SyncKeys`] from previously HKDF-derived one-way subkeys (`K_doc`, `K_blob`,
+    /// `K_id`) after validating `(project_id, generation)`.
+    pub fn from_subkeys(
+        project_id: &str,
+        generation: u64,
+        k_doc: [u8; 32],
+        k_blob: [u8; 32],
+        k_id: [u8; 32],
+    ) -> Result<Self> {
+        validate_project_id(project_id)?;
+        if generation == 0 {
+            return Err(Error::Format("generation must be positive"));
+        }
+        Ok(Self {
+            project_id: project_id.to_owned(),
+            generation,
+            k_doc,
+            k_blob,
+            k_id,
+        })
+    }
+
+    /// Exposes the derived 32-byte one-way subkey triple `(K_doc, K_blob, K_id)`.
+    pub fn subkeys(&self) -> (&[u8; 32], &[u8; 32], &[u8; 32]) {
+        (&self.k_doc, &self.k_blob, &self.k_id)
     }
 
     pub fn project_id(&self) -> &str {

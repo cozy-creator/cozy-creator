@@ -1008,6 +1008,22 @@ mod tests {
             Some(std::path::PathBuf::from("./my-project"))
         );
 
+        let cli = Cli::try_parse_from(["cozy", "close"]).unwrap();
+        let Some(RootCommand::Close(args)) = cli.command else {
+            panic!("expected top-level close");
+        };
+        assert_eq!(args.directory, None);
+
+        let cli = Cli::try_parse_from(["cozy", "close", "./my-project", "--json"]).unwrap();
+        assert!(cli.json);
+        let Some(RootCommand::Close(args)) = cli.command else {
+            panic!("expected top-level close");
+        };
+        assert_eq!(
+            args.directory,
+            Some(std::path::PathBuf::from("./my-project"))
+        );
+
         let cli = Cli::try_parse_from(["cozy", "open", "./my-project"]).unwrap();
         assert!(matches!(cli.command, Some(RootCommand::Open(_))));
 
