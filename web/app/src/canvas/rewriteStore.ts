@@ -10,6 +10,16 @@ import {
 
 export type RewriteStatus = "idle" | "rewriting"
 
+export type RewriteSettledOutcome = "completed" | "failed" | "canceled"
+
+export interface RewriteSettledEvent {
+  readonly projectId: string
+  readonly nodeId: string
+  readonly draftId: string
+  readonly place: string
+  readonly outcome: RewriteSettledOutcome
+}
+
 export interface RewriteFieldState {
   projectId: string
   nodeId: string
@@ -89,6 +99,7 @@ const projectPrefix = (projectId: string) => `${projectId}\0`
 export class RewriteStore {
   private entries = new Map<string, InternalEntry>()
   private listeners = new Set<() => void>()
+  private settledListeners = new Set<(event: RewriteSettledEvent) => void>()
   private revision = 0
 
   subscribe = (listener: () => void): (() => void) => {
@@ -96,6 +107,25 @@ export class RewriteStore {
     return () => {
       this.listeners.delete(listener)
     }
+  }
+
+  /** Subscribes to terminal rewrite outcomes (`completed`, `failed`, `canceled`) for render-after-enhance orchestration (`cl-1407`). */
+  onSettled = (listener: (event: RewriteSettledEvent) => void): (() => void) => {
+    this.settledListeners.add(listener)
+    return () => {
+      this.settledListeners.delete(listener)
+    }
+  }
+
+  private emitSettled(state: Pick<RewriteFieldState, "projectId" | "nodeId" | "draftId" | "place">, outcome: RewriteSettledOutcome) {
+    const event: RewriteSettledEvent = {
+      projectId: state.projectId,
+      nodeId: state.nodeId,
+      draftId: state.draftId,
+      place: state.place,
+      outcome,
+    }
+    for (const listener of [...this.settledListeners]) listener(event)
   }
 
   getRevision = (): number => this.revision
@@ -327,6 +357,7 @@ export class RewriteStore {
               ...failPatch(),
             })
             say("Prompt Enhancer returned an empty prompt.", undefined, { project: projectId })
+            this.emitSettled(entry.state, "failed")
             return
           }
           const activeTarget = entry.target
@@ -357,6 +388,7 @@ export class RewriteStore {
             })
           }
           if (!isAccordion) activeTarget?.commitInlineDraft(finalPrompt, true)
+          this.emitSettled(entry.state, "completed")
         },
         onError: (err) => {
           if (!isCurrent()) return
@@ -366,6 +398,7 @@ export class RewriteStore {
             ...failPatch(),
           })
           say(formatVlmError(err), err, { project: projectId })
+          this.emitSettled(entry.state, "failed")
         },
       })
     } catch (caught) {
@@ -373,6 +406,7 @@ export class RewriteStore {
       clearHandle()
       if (caught instanceof DOMException && caught.name === "AbortError") {
         this.updateState(entry, { status: "idle", ...failPatch() })
+        this.emitSettled(entry.state, "canceled")
       } else {
         const message =
           caught instanceof ApiError
@@ -382,6 +416,7 @@ export class RewriteStore {
               : "Prompt enhancement failed."
         this.updateState(entry, { status: "idle", ...failPatch() })
         say(message, caught, { project: projectId })
+        this.emitSettled(entry.state, "failed")
       }
     } finally {
       if (entry.requestId === reqId && (entry.controller === controller || entry.state.status === "rewriting")) {
@@ -391,6 +426,7 @@ export class RewriteStore {
             status: "idle",
             ...(isAccordion ? { streamPrompt: "", streamNegative: "" } : {}),
           })
+          this.emitSettled(entry.state, "failed")
         }
       }
     }
@@ -406,6 +442,7 @@ export class RewriteStore {
   ) {
     const entry = this.getEntry(projectId, nodeId, place, draftId)
     if (!entry) return
+    const wasRewriting = entry.state.status === "rewriting" || entry.controller !== null
     const { mode, modelKey, receivedDelta, streamPrompt, streamNegative } = entry.state
     const activeTarget = target ?? entry.target
     this.abortEntry(entry, {
@@ -427,6 +464,7 @@ export class RewriteStore {
       activeTarget.commitEnhanced(nextMap)
     }
     this.emit()
+    if (wasRewriting) this.emitSettled(entry.state, "canceled")
   }
 
   /** Aborts an in-flight stream when the user types manually into the rewriting prompt, returning partial text. */
@@ -438,6 +476,7 @@ export class RewriteStore {
   ): { streamPrompt: string; streamNegative: string } | null {
     const entry = this.getEntry(projectId, nodeId, place, draftId)
     if (!entry) return null
+    const wasRewriting = entry.state.status === "rewriting" || entry.controller !== null
     const snapshot = {
       streamPrompt: entry.state.streamPrompt,
       streamNegative: entry.state.streamNegative,
@@ -452,12 +491,14 @@ export class RewriteStore {
       ...(entry.state.mode === "inline" ? { preRewrite: null } : {}),
     })
     if (changed) this.emit()
+    if (wasRewriting) this.emitSettled(entry.state, "canceled")
     return snapshot
   }
 
   clearAccordion(projectId: string, nodeId: string, place: string, modelKey: string, draftId?: string | null) {
     const entry = this.getEntry(projectId, nodeId, place, draftId)
     if (!entry) return
+    const wasRewriting = entry.state.status === "rewriting" || entry.controller !== null
     this.abortEntry(entry, {
       status: "idle",
       modelKey,
@@ -468,6 +509,7 @@ export class RewriteStore {
       done: null,
     })
     this.emit()
+    if (wasRewriting) this.emitSettled(entry.state, "canceled")
   }
 
   revertInline(
@@ -529,12 +571,15 @@ export class RewriteStore {
   ) {
     if (!projectId || !nodeId) return
     let changed = false
+    const canceled: Array<Pick<RewriteFieldState, "projectId" | "nodeId" | "draftId" | "place">> = []
     for (const [key, entry] of this.entriesForDraft(projectId, nodeId, draftId)) {
+      if (entry.state.status === "rewriting" || entry.controller) canceled.push(entry.state)
       this.abortEntry(entry, { status: "idle" })
       this.entries.delete(key)
       changed = true
     }
     if (changed) this.emit()
+    for (const state of canceled) this.emitSettled(state, "canceled")
   }
 
   /** Resets transient rewrite state on a node (e.g. when submitting/rendering from the New tile). */

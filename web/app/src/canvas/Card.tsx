@@ -4,7 +4,6 @@ import type { MainFile, Tool, ToolField } from "../api/calcifer"
 import { Icon } from "../ui/Icon"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
-import { AssetDescription } from "./AssetDescription"
 import { AssetEdit, InFrame, RenderButton, TextAsset } from "./AssetEdit"
 import type { CarriedFile } from "./CanvasStore"
 import { AUTO_TOOL_LABEL, isAutoTool } from "./autoRoute"
@@ -19,7 +18,7 @@ import { downloadable, Media, Preview, Thumb, usePreview } from "./Media"
 import { caretToEnd } from "./MentionText"
 import { ratioWords } from "./ratios"
 import { compactAutoFrom } from "./board/presentation"
-import { enhancedModelKey, showAssetDescription } from "./rewrite"
+import { enhancedModelKey } from "./rewrite"
 import { rewriteStore } from "./rewriteStore"
 import { ContinueFrom, LeadIn, Segments, VideoTransport } from "./Segments"
 import { aspectOf, bodyWidth, faceOf, madeHere, makes, makingShape, paints, ratioOf, reshapes, shownOf, takingOf, toolName, valuesOf, viewedFailedVersion, watched, widthFor } from "./shown"
@@ -224,8 +223,8 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
   const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
   const waiting = !pending.length && !making.length && (view.ui.queued || isRenderAsked(view))
   const minNumber = Math.max(view.ui.maxVersionSeen ?? 0, asset.version ?? 0, asset.approved ?? 0)
-  const items = orderTakes({ waiting, pending, making, versions: asset.prefixes ?? [], minNumber })
   const { drafts, activeDraftId } = useDraftTakes(name)
+  const items = orderTakes({ waiting, pending, making, versions: asset.prefixes ?? [], minNumber, drafts })
   const canDraft = canDraftNewTake(asset)
   if (!shouldShowTakesRail(view, drafts.length)) return null
   // A picture's tile is its shape at a height of 100; one on its way is the shape its frame is (cl-1072), else its newest's.
@@ -239,7 +238,7 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
   }
   const coming = asset.kind === "image" ? makingShape(view) ?? (measured ? measured.width! / measured.height! : undefined) : undefined
   const comingTile = coming ? tileOf(coming) : undefined
-  const hasNonDraftTakes = Boolean(items.length || asset.sha256 || view.ui.joining)
+  const hasNonDraftTakes = Boolean(items.some((item) => item.kind !== "draft") || asset.sha256 || view.ui.joining)
   const pick = (number: number) => {
     store.pickTake(name, number)
     if (watch) store.clearWatch(name)
@@ -260,77 +259,99 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
           className="take-new-btn canvas-control"
           data-new-take-btn="true"
           aria-label="New Take"
-          title="Create a new draft take inheriting the current take's settings"
+          title="Create a new draft take copying the newest take"
           onClick={() => void store.newDraftTake(name)}
         >
           <Icon name="plus" />
           <span>New Take</span>
         </button>
       )}
-      {drafts.map((draft) => {
-        const isSelected = Boolean(onWords) && !watch && activeDraftId === draft.id
-        const effectiveTool = draft.tool ?? asset.tool ?? undefined
-        const modelKey = effectiveTool ? (enhancedModelKey(effectiveTool, draft.fields.models) ?? "") : ""
-        const rewriting = Boolean(projectId && rewriteStore.isDraftRewriting(projectId, nodeId, draft.id, modelKey || undefined))
-        const summary = draftPromptSummary(draft, asset, tools, isSelected)
-        const toolLabel = draftToolLabel(draft.tool ?? asset.tool ?? null, tools)
-        const canDiscard = drafts.length > 1 || hasNonDraftTakes
-        return (
-          <span
-            key={`draft:${draft.id}`}
-            className={`take-at take-draft-entry ${asset.kind === "image" ? "image-version-entry" : ""}`}
-            data-draft-entry={draft.id}
-          >
-            {asset.kind === "image" && (
-              <span className={`variant-number draft ${isSelected ? "on" : ""}`} aria-hidden="true">
-                D{draft.number}
-              </span>
-            )}
-            <button
-              type="button"
-              className={`take take-draft ${isSelected ? "on" : ""} ${rewriting ? "rewriting" : ""}`}
-              data-take-draft="true"
-              data-draft-id={draft.id}
-              data-draft-number={draft.number}
-              data-rewriting={rewriting ? "true" : undefined}
-              aria-label={rewriting ? `Draft ${draft.number} (enhancing prompt)` : `Draft ${draft.number}`}
-              aria-pressed={isSelected}
-              title={[`Draft ${draft.number}`, toolLabel, rewriting ? "Enhancing prompt…" : summary].filter(Boolean).join(" · ")}
-              onClick={() => selectDraft(draft.id)}
+      {items.map((item) => {
+        if (item.kind === "draft") {
+          const { draft } = item
+          const isSelected = Boolean(onWords) && !watch && activeDraftId === draft.id
+          const effectiveTool = draft.tool ?? asset.tool ?? undefined
+          const modelKey = effectiveTool ? (enhancedModelKey(effectiveTool, draft.fields.models) ?? "") : ""
+          const rewriting = Boolean(projectId && rewriteStore.isDraftRewriting(projectId, nodeId, draft.id, modelKey || undefined))
+          const pendingRender = Boolean(draft.pendingRender && rewriting)
+          const summary = draftPromptSummary(draft, asset, tools, isSelected)
+          const toolLabel = draftToolLabel(draft.tool ?? asset.tool ?? null, tools)
+          const canDiscard = drafts.length > 1 || hasNonDraftTakes
+          const versionTag = `v${draft.number}`
+          return (
+            <span
+              key={`draft:${draft.id}`}
+              className={`take-at take-draft-entry ${asset.kind === "image" ? "image-version-entry" : ""}`}
+              data-draft-entry={draft.id}
             >
-              <span className="take-draft-head">
-                <span className="take-draft-title">Draft {draft.number}</span>
-                {toolLabel && <span className="take-draft-tool">{toolLabel}</span>}
-              </span>
-              {rewriting ? (
-                <span className="take-draft-status rewriting" role="status">
-                  <span className="take-draft-spinner" aria-hidden="true" />
-                  <span>Enhancing…</span>
+              {asset.kind === "image" && (
+                <span className={`variant-number draft ${isSelected ? "on" : ""}`} aria-hidden="true">
+                  {versionTag}
                 </span>
-              ) : summary ? (
-                <span className="take-draft-summary">{summary}</span>
-              ) : (
-                <span className="take-draft-empty">Empty prompt</span>
               )}
-            </button>
-            {canDiscard ? (
               <button
                 type="button"
-                className="take-off take-draft-close"
-                data-draft-discard={draft.id}
-                aria-label={`Discard Draft ${draft.number}`}
-                title={`Discard Draft ${draft.number}`}
-                onClick={() => store.discardDraftTake(name, draft.id)}
+                className={`take take-draft ${isSelected ? "on" : ""} ${rewriting ? "rewriting" : ""} ${pendingRender ? "pending-render" : ""}`}
+                data-take-draft="true"
+                data-draft-id={draft.id}
+                data-draft-number={draft.number}
+                data-take-number={draft.number}
+                data-rewriting={rewriting ? "true" : undefined}
+                data-pending-render={pendingRender ? "true" : undefined}
+                aria-label={
+                  pendingRender
+                    ? `${versionTag} Draft (enhancing then rendering)`
+                    : rewriting
+                      ? `${versionTag} Draft (enhancing prompt)`
+                      : `${versionTag} Draft`
+                }
+                aria-pressed={isSelected}
+                title={[
+                  `${versionTag} · Draft`,
+                  toolLabel,
+                  pendingRender ? "Enhancing prompt — queued to render automatically" : rewriting ? "Enhancing prompt…" : summary,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+                onClick={() => selectDraft(draft.id)}
               >
-                <Icon name="close" />
+                <span className="take-draft-head">
+                  <span className="take-draft-title">{asset.kind === "image" ? "Draft" : `${versionTag} · Draft`}</span>
+                  {toolLabel && <span className="take-draft-tool">{toolLabel}</span>}
+                </span>
+                {pendingRender ? (
+                  <span className="take-draft-status pending-render" role="status">
+                    <span className="take-draft-spinner" aria-hidden="true" />
+                    <span>Enhancing → Render</span>
+                  </span>
+                ) : rewriting ? (
+                  <span className="take-draft-status rewriting" role="status">
+                    <span className="take-draft-spinner" aria-hidden="true" />
+                    <span>Enhancing…</span>
+                  </span>
+                ) : summary ? (
+                  <span className="take-draft-summary">{summary}</span>
+                ) : (
+                  <span className="take-draft-empty">Empty prompt</span>
+                )}
               </button>
-            ) : asset.kind === "image" ? (
-              <span className="take-draft-spacer" aria-hidden="true" />
-            ) : null}
-          </span>
-        )
-      })}
-      {items.map((item) => {
+              {canDiscard ? (
+                <button
+                  type="button"
+                  className="take-off take-draft-close"
+                  data-draft-discard={draft.id}
+                  aria-label={`Discard ${versionTag} Draft`}
+                  title={`Discard ${versionTag} Draft`}
+                  onClick={() => store.discardDraftTake(name, draft.id)}
+                >
+                  <Icon name="close" />
+                </button>
+              ) : asset.kind === "image" ? (
+                <span className="take-draft-spacer" aria-hidden="true" />
+              ) : null}
+            </span>
+          )
+        }
         if (item.kind === "waiting") {
           const takeLabel = item.number !== undefined ? `v${item.number}` : undefined
           return (
@@ -1027,9 +1048,9 @@ const CardBody = memo(function CardBody({ name, width, actionsSlot }: { name: st
   const looking = here && asset?.kind !== "image" && !view.ui.hereWords && paints(view, tools)
   // An Edit is a video editor: its cut playing in the frame, its timeline under it, its versions beside it (cl-957).
   const cut = Boolean(asset?.timeline)
-  const hasDescription = here && !cropping && Boolean(asset) && !placing && !failedTake && showAssetDescription(asset, store.valueOf(name, "description"))
-  // Under it: its fields and Render, its description (on image assets with media), or what it says (Status). Hidden while cropping.
-  const under = here && !cropping && Boolean(asset) && !cut && !failedTake && (hasDescription || ((asset?.kind !== "image" || editing) && !(asset?.kind === "video" && !asset.timeline && !editing)))
+  // Under it: its fields and Render, or what it says (Status). Hidden while cropping.
+  // Asset descriptions are intentionally omitted from the UI for now (Owner decision 2026-12-18).
+  const under = here && !cropping && Boolean(asset) && !cut && !failedTake && (asset?.kind !== "image" || editing) && !(asset?.kind === "video" && !asset.timeline && !editing)
   // Any other video plays on the same transport and track, its segments on it (cl-965).
   const plays = asset?.kind === "video" && !asset.timeline && !editing && !failedTake
   // Its fields show under it, Render first (cl-938).
@@ -1041,18 +1062,6 @@ const CardBody = memo(function CardBody({ name, width, actionsSlot }: { name: st
   const hasTakes = shouldShowTakesRail(view, cardDrafts.length)
   const focusRefs = here && asset && !placing && !cut ? collectFocusReferences(store, name, view, tools) : []
   const hasRefs = focusRefs.length > 0
-  const captionOnlyUnder = Boolean(
-    under &&
-      hasDescription &&
-      !fielded &&
-      !view.ui.slowOpen &&
-      !(view.ui.warned && warned) &&
-      asset?.kind === "image" &&
-      !view.ui.waiting &&
-      !view.ui.noRoom &&
-      !view.ui.noGpu &&
-      !(asset.standing === "making" && view.run?.stalled),
-  )
   const savedFrameDims =
     savedEditFrame && !isIdentityCrop(savedEditFrame)
       ? editTargetImg
@@ -1061,7 +1070,7 @@ const CardBody = memo(function CardBody({ name, width, actionsSlot }: { name: st
           ? computeFramePixels(savedEditFrame, shown.width, shown.height)
           : null
       : null
-  const footerRoom = cut || cropping ? 0 : fielded ? ((asset?.kind === "image" || asset?.kind === "video") && !asset.timeline ? 320 : 220) : captionOnlyUnder ? 120 : hasDescription || view.ui.slowOpen ? 160 : 0
+  const footerRoom = cut || cropping ? 0 : fielded ? ((asset?.kind === "image" || asset?.kind === "video") && !asset.timeline ? 320 : 220) : view.ui.slowOpen ? 160 : 0
   const style: CSSProperties & Record<`--${string}`, string | number> = { width: "100%", "--focus-footer-room": `${footerRoom}px` }
   return (
     <div
@@ -1165,17 +1174,16 @@ const CardBody = memo(function CardBody({ name, width, actionsSlot }: { name: st
         </div>
       )}
       {under && asset && (
-        <div className={`here-under canvas-control ${captionOnlyUnder ? "is-caption-only" : ""}`}>
+        <div className="here-under canvas-control">
           <div className="here-all">
             {(asset.kind !== "text" || asset.tool) && <>
               {/* Slow here, opened from Render's row: first under the frame (cl-1004). */}
               <SlowNotice name={name} view={view} />
               {editing && asset.kind === "video" && !asset.timeline && <ContinueFrom name={name} view={view} />}
               {asset.kind !== "image" && !editing && <Bar view={view} name={name} />}
-              {/* Looking at a take an image tool made, only its description: its tool and words are the next take's, behind its +. */}
+              {/* Looking at a take an image tool made, hide its tool and words: they belong to the next take. */}
               {/* With no tool, a picture or a video asks nothing and has nothing to render (Paul, 11-12). */}
               {!looking && (asset.kind !== "image" || editing) && Boolean(asset.tool) && <AssetEdit name={name} view={view} editing={editing} />}
-              {hasDescription && <AssetDescription name={name} view={view} />}
               {asset.kind !== "image" && !view.ui.hereWords && <TakeName view={view} />}
               {view.ui.warned && warned ? (
                 <div className="warned-lines">

@@ -13,7 +13,7 @@ import { progressOfBeats } from "./beatProgress"
 import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { carriedAt, carriedFile, LET_GO } from "./carry"
 import { ClipRange } from "./ClipRange"
-import { useCanvasStore, useElement } from "./context"
+import { useCanvasStore, useDraftTakes, useElement } from "./context"
 import { atDefault, fieldsOf, fieldWords, fullRows, mainText, newRow, optionWord, timedList, totalOf, WANTED } from "./controls"
 import { type AnchoredMenuPlacement, computeAnchoredMenuPlacement, faceRefKey, projectMediaCandidates } from "./faceIdentity"
 import { sortChoiceOptions } from "./fieldOptions"
@@ -27,6 +27,7 @@ import { angleOf, baseOf, degrees, FPS, framesIn, rangeOf, ranged, timecode } fr
 import { useClosesInPlace } from "./RenderOnNew"
 import { RenderTime } from "./RenderTime"
 import { makes, makingRun, valuesOf, watched } from "./shown"
+import { shouldShowRenderButton } from "./takeOrder"
 import { mentionsIn, type Row, rowsIn } from "./text"
 import { UNSUPPORTED, UnsupportedNote } from "./Unsupported"
 import { WhenOff, whenOff } from "./When"
@@ -915,25 +916,46 @@ export function TextAsset({ name, view }: { name: string; view: NodeRecord }) {
   )
 }
 
-/** Render. How far it's got is on the picture. On an approved box it makes one more to look at, and what's approved stays. */
+/** Render. Shown only inside an unrendered draft take slot (Owner decision 2026-12-18). */
 export function RenderButton({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
-  // An Edit's film is only a moment's work here, and has no run to cancel.
-  if (view.asset?.rendering !== undefined) return null
-  // Render while it's making queues one more: each take in the row has its own ×. How long it takes where it would go, beside it (cl-1004).
+  const draftState = useDraftTakes(name)
+  if (!shouldShowRenderButton(view)) return null
+  const onDraft = Boolean(view.ui.hereWords) && !watched(view)
+  const activeDraftId = onDraft ? draftState.activeDraftId : null
+  const activeDraft = activeDraftId ? draftState.drafts.find((draft) => draft.id === activeDraftId) : undefined
+  const pendingRender = Boolean(
+    onDraft && (activeDraft?.pendingRender || store.isPendingRenderAfterEnhance(name, activeDraftId)),
+  )
+  // Render converts the active draft slot in place (or queues after prompt enhancement, cl-1407).
   return (
     <span className="render-at">
       <RenderTime name={name} view={view} />
-      <button
-        type="button"
-        className="run canvas-control"
-        aria-label="Render"
-        title={view.asset?.pinned ? `Render another ${view.asset.noun}. The approved one stays.` : "Render"}
-        onClick={() => store.run(name)}
-      >
-        <Icon name="play" />
-        Render
-      </button>
+      {pendingRender ? (
+        <button
+          type="button"
+          className="run pending-render canvas-control"
+          data-pending-render="true"
+          aria-label="Cancel queued render after enhance"
+          title="Prompt is enhancing — Render will start automatically when done. Click to cancel queued render."
+          onClick={() => store.cancelPendingRender(name, activeDraftId)}
+        >
+          <span className="take-draft-spinner" aria-hidden="true" />
+          <span>Enhancing → Render</span>
+          <Icon name="close" />
+        </button>
+      ) : (
+        <button
+          type="button"
+          className="run canvas-control"
+          aria-label="Render"
+          title={view.asset?.pinned ? `Render another ${view.asset.noun}. The approved one stays.` : "Render"}
+          onClick={() => store.run(name)}
+        >
+          <Icon name="play" />
+          Render
+        </button>
+      )}
     </span>
   )
 }

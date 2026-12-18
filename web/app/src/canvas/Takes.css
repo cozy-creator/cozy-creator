@@ -231,6 +231,37 @@
   background: color-mix(in srgb, var(--ember) 14%, var(--float));
   color: var(--ember);
 }
+.take-draft-status.pending-render {
+  border: 1px solid color-mix(in srgb, var(--ember) 65%, var(--line));
+  background: color-mix(in srgb, var(--ember) 22%, var(--float));
+  color: var(--ember);
+}
+.focus-actions .run.pending-render {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--ember);
+  background: color-mix(in srgb, var(--ember) 18%, var(--float));
+  color: var(--ink);
+  font-size: 16px;
+}
+.focus-actions .run.pending-render:hover {
+  border-color: var(--bad);
+  background: color-mix(in srgb, var(--bad) 16%, var(--float));
+}
+.focus-actions .run.pending-render .take-draft-spinner {
+  width: 14px;
+  height: 14px;
+  border-width: 2px;
+}
+.focus-actions .run.pending-render .icon {
+  width: 15px;
+  height: 15px;
+  color: var(--mute);
+}
+.focus-actions .run.pending-render:hover .icon {
+  color: var(--bad);
+}
 .take-draft-spinner {
   width: 10px;
   height: 10px;

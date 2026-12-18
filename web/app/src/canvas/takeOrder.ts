@@ -1,9 +1,25 @@
 import type { Asset, ErrorBody } from "../api/calcifer"
-import { madeHere, takingOf, type Taking } from "./shown"
+import { madeHere, takingOf, viewedFailedVersion, watched, type Taking } from "./shown"
 import { isRenderAsked, type NodeRecord } from "./state"
 
 export function canDraftNewTake(asset: Pick<Asset, "tool" | "timeline"> | undefined): boolean {
   return Boolean(asset && asset.tool && !asset.timeline && !madeHere(asset.tool))
+}
+
+/**
+ * Whether the Focus `Render` button (and its estimated `RenderTime`) should be shown
+ * (Owner decision 2026-12-18):
+ * - ONLY visible while actively editing an unrendered draft take slot (`ui.hereWords` with
+ *   no watched rendering take and no viewed failed take).
+ * - Hidden when viewing an already-rendered take, a currently rendering/queued take, or a
+ *   failed take (users click `+ New Take` to open a new draft slot before rendering).
+ */
+export function shouldShowRenderButton(view: NodeRecord): boolean {
+  const asset = view.asset
+  if (!asset?.tool || asset.rendering !== undefined) return false
+  if (watched(view) || viewedFailedVersion(view)) return false
+  if (canDraftNewTake(asset)) return Boolean(view.ui.hereWords)
+  return Boolean(view.ui.hereWords) || !(asset.prefixes?.some((version) => !version.failure) || asset.sha256)
 }
 
 /**
@@ -40,17 +56,32 @@ export interface TakeVersionLike {
   failure?: ErrorBody | null
 }
 
-export type OrderedTake<V extends TakeVersionLike = TakeVersionLike> =
+export interface TakeDraftLike {
+  id: string
+  number: number
+  createdAt?: number
+}
+
+export type OrderedTake<
+  V extends TakeVersionLike = TakeVersionLike,
+  D extends TakeDraftLike = TakeDraftLike,
+> =
+  | { kind: "draft"; draft: D; number: number }
   | { kind: "waiting"; number?: number }
   | { kind: "pending"; take: Taking; number?: number }
   | { kind: "making"; run: number; number?: number }
   | { kind: "version"; version: V; number: number }
 
-export interface OrderTakesInput<V extends TakeVersionLike> {
+export interface OrderTakesInput<
+  V extends TakeVersionLike,
+  D extends TakeDraftLike = TakeDraftLike,
+> {
   waiting?: boolean
   pending?: readonly Taking[]
   making?: readonly number[]
   versions?: readonly V[]
+  /** Open unrendered draft takes interleaved in chronological `vN` position (`cl-1407`). */
+  drafts?: readonly D[]
   /** Highest version number already allocated for this asset (including discarded takes in this session). */
   minNumber?: number
 }
@@ -81,14 +112,18 @@ function compareKeysDesc(a: SortKey, b: SortKey): number {
  * entries when their status transitions between queued, running, and completed
  * (including out-of-order completions across multiple GPUs).
  */
-export function orderTakes<V extends TakeVersionLike>({
+export function orderTakes<
+  V extends TakeVersionLike,
+  D extends TakeDraftLike = TakeDraftLike,
+>({
   waiting = false,
   pending = [],
   making = [],
   versions = [],
+  drafts = [],
   minNumber = 0,
-}: OrderTakesInput<V>): OrderedTake<V>[] {
-  const entries: { item: OrderedTake<V>; key: SortKey }[] = []
+}: OrderTakesInput<V, D>): OrderedTake<V, D>[] {
+  const entries: { item: OrderedTake<V, D>; key: SortKey }[] = []
 
   if (waiting) {
     entries.push({ item: { kind: "waiting" }, key: { tier: 2, run: 0, sub: 0, tie: 0 } })
@@ -209,5 +244,38 @@ export function orderTakes<V extends TakeVersionLike>({
     }
   }
 
-  return ordered
+  if (!drafts.length) return ordered
+
+  // Interleave unrendered draft takes strictly in chronological `vN` position alongside
+  // rendered/making/queued takes (Owner decision 2026-12-18): drafts keep their place
+  // instead of always floating to the top. Non-draft takes keep their exact relative order;
+  // each draft sits immediately above the first non-draft take whose floor number is lower.
+  const floorNumbers = new Array<number>(ordered.length)
+  let runningMax = 0
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const num = ordered[i].number
+    if (isFiniteNumber(num) && num > runningMax) runningMax = num
+    floorNumbers[i] = runningMax
+  }
+
+  const sortedDrafts = [...drafts].sort(
+    (a, b) => (b.number - a.number) || ((b.createdAt ?? 0) - (a.createdAt ?? 0)),
+  )
+
+  const merged: OrderedTake<V, D>[] = []
+  let draftIdx = 0
+  for (let i = 0; i < ordered.length; i++) {
+    const floor = floorNumbers[i]
+    while (draftIdx < sortedDrafts.length && sortedDrafts[draftIdx].number > floor) {
+      const draft = sortedDrafts[draftIdx++]
+      merged.push({ kind: "draft", draft, number: draft.number })
+    }
+    merged.push(ordered[i])
+  }
+  while (draftIdx < sortedDrafts.length) {
+    const draft = sortedDrafts[draftIdx++]
+    merged.push({ kind: "draft", draft, number: draft.number })
+  }
+
+  return merged
 }
