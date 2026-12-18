@@ -159,7 +159,7 @@ struct Cli {
     #[arg(long, default_value_t = 0)]
     device: i32,
 
-    /// CPU thread count (`0` = libllama default).
+    /// CPU thread count (`0` = auto physical performance cores).
     #[arg(long, default_value_t = 0)]
     n_threads: i32,
 
@@ -178,7 +178,8 @@ struct Cli {
     #[arg(long)]
     self_check: bool,
 
-    /// With `--self-check`, also verify the GPU backend reports at least one usable device.
+    /// With `--self-check`, also verify the GPU backend reports at least one usable device and
+    /// executes a trivial ggml GPU kernel (`1.5 + 2.5 == 4.0`).
     #[arg(long, requires = "self_check")]
     require_gpu: bool,
 

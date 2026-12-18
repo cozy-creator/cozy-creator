@@ -18,9 +18,17 @@ use crate::ffi_gen;
 
 // --------------------------------------------------------------------------- C handles
 
+/// Opaque handle for `struct ggml_backend` (`ggml-backend.h`).
+#[repr(C)]
+#[derive(Debug)]
+pub struct GgmlBackend {
+    _unused: [u8; 0],
+}
+
 pub use ffi_gen::ggml_backend_buffer as GgmlBackendBuffer;
 pub use ffi_gen::ggml_backend_buffer_type as GgmlBackendBufferType;
 pub use ffi_gen::ggml_backend_device as GgmlBackendDevice;
+pub use ffi_gen::ggml_cgraph as GgmlCgraph;
 pub use ffi_gen::ggml_context as GgmlContext;
 pub use ffi_gen::ggml_tensor as GgmlTensor;
 pub use ffi_gen::gguf_context as GgufContext;
@@ -966,6 +974,27 @@ unsafe extern "C" {
         addr: *mut c_void,
     ) -> c_int;
     pub fn ggml_backend_view_init(tensor: *mut GgmlTensor) -> c_int;
+    pub fn ggml_add(
+        ctx: *mut GgmlContext,
+        a: *mut GgmlTensor,
+        b: *mut GgmlTensor,
+    ) -> *mut GgmlTensor;
+    pub fn ggml_graph_overhead_custom(size: usize, grads: bool) -> usize;
+    pub fn ggml_new_graph_custom(
+        ctx: *mut GgmlContext,
+        size: usize,
+        grads: bool,
+    ) -> *mut GgmlCgraph;
+    pub fn ggml_build_forward_expand(cgraph: *mut GgmlCgraph, tensor: *mut GgmlTensor);
+    pub fn ggml_backend_alloc_ctx_tensors(
+        ctx: *mut GgmlContext,
+        backend: *mut GgmlBackend,
+    ) -> *mut GgmlBackendBuffer;
+    pub fn ggml_backend_graph_compute(
+        backend: *mut GgmlBackend,
+        cgraph: *mut GgmlCgraph,
+    ) -> c_int;
+    pub fn ggml_backend_free(backend: *mut GgmlBackend);
     /// Initialize a GBNF grammar-constrained sampler (`llama.h` b13235). Returns null if
     /// `grammar_str` fails to parse or `grammar_root` is missing.
     pub fn llama_sampler_init_grammar(
@@ -1019,6 +1048,194 @@ pub use ffi_gen::{
     ggml_backend_cuda_buffer_type, ggml_backend_cuda_get_device_count,
     ggml_backend_cuda_set_allocator,
 };
+
+#[cfg(all(feature = "llama", feature = "cuda"))]
+unsafe extern "C" {
+    pub fn ggml_backend_cuda_init(device: c_int) -> *mut GgmlBackend;
+}
+
+#[cfg(all(feature = "llama", feature = "metal", target_os = "macos"))]
+unsafe extern "C" {
+    pub fn ggml_backend_metal_init() -> *mut GgmlBackend;
+}
+
+/// Query macOS physical performance-core count via `sysctlbyname` (`hw.perflevel0.physicalcpu`,
+/// falling back to `hw.physicalcpu`), matching upstream `llama.cpp` without external crates.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_physical_perf_cores() -> Option<usize> {
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *const c_void,
+            newlen: usize,
+        ) -> c_int;
+    }
+    for key in [c"hw.perflevel0.physicalcpu", c"hw.physicalcpu"] {
+        let mut val: i32 = 0;
+        let mut size = std::mem::size_of::<i32>();
+        // SAFETY: `key` is a static NUL-terminated C string; `val` and `size` are valid writable
+        // stack locations matching `sizeof(int32_t)`.
+        let rc = unsafe {
+            sysctlbyname(
+                key.as_ptr(),
+                (&mut val as *mut i32).cast::<c_void>(),
+                &mut size,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if rc == 0 && val > 0 {
+            return Some(val as usize);
+        }
+    }
+    None
+}
+
+/// Execute a trivial 1-element `ggml_add` (`1.5 + 2.5 == 4.0`) on the active GPU backend so
+/// `--self-check --require-gpu` actually launches a device kernel and catches missing SM/PTX
+/// images (`CUDA_ERROR_NO_KERNEL_IMAGE_FOR_DEVICE` / `UNSUPPORTED_PTX_VERSION`) at install time
+/// (`cr-384` `BD-1`).
+#[cfg(all(
+    feature = "llama",
+    any(feature = "cuda", all(feature = "metal", target_os = "macos"))
+))]
+fn run_trivial_gpu_op_self_check() -> Result<(), String> {
+    struct BackendGuard(*mut GgmlBackend);
+    impl Drop for BackendGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was initialized by `ggml_backend_{cuda,metal}_init` and freed once.
+                unsafe { ggml_backend_free(self.0) };
+            }
+        }
+    }
+    struct CtxGuard(*mut GgmlContext);
+    impl Drop for CtxGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was returned by `ggml_init` and freed once.
+                unsafe { ggml_free(self.0) };
+            }
+        }
+    }
+    struct BufGuard(*mut GgmlBackendBuffer);
+    impl Drop for BufGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was returned by `ggml_backend_alloc_ctx_tensors` and freed once.
+                unsafe { ggml_backend_buffer_free(self.0) };
+            }
+        }
+    }
+
+    let backend_ptr = {
+        #[cfg(feature = "cuda")]
+        {
+            // SAFETY: Caller already verified `ggml_backend_cuda_get_device_count() > 0`.
+            unsafe { ggml_backend_cuda_init(0) }
+        }
+        #[cfg(all(not(feature = "cuda"), feature = "metal", target_os = "macos"))]
+        {
+            // SAFETY: Initializes the default Metal GPU backend on macOS.
+            unsafe { ggml_backend_metal_init() }
+        }
+    };
+    if backend_ptr.is_null() {
+        return Err("failed to initialize GPU ggml backend during --require-gpu self-check".into());
+    }
+    let backend = BackendGuard(backend_ptr);
+
+    // SAFETY: Pure constant/sizing queries in `libggml-base`.
+    let mem_size = unsafe {
+        ggml_tensor_overhead()
+            .saturating_mul(4)
+            .saturating_add(ggml_graph_overhead_custom(8, false))
+            .saturating_add(4096)
+    };
+    // SAFETY: Allocates an isolated metadata-only (`no_alloc = true`) `ggml_context`.
+    let ctx_ptr = unsafe {
+        ggml_init(GgmlInitParams {
+            mem_size,
+            mem_buffer: std::ptr::null_mut(),
+            no_alloc: true,
+        })
+    };
+    if ctx_ptr.is_null() {
+        return Err("ggml_init returned null during --require-gpu self-check".into());
+    }
+    let ctx = CtxGuard(ctx_ptr);
+
+    let ne: [i64; 1] = [1];
+    // SAFETY: `ctx.0` is valid and `ne` holds 1 positive dimension for `n_dims = 1`.
+    let (a, b, c) = unsafe {
+        let a = ggml_new_tensor(ctx.0, GGML_TYPE_F32, 1, ne.as_ptr());
+        let b = ggml_new_tensor(ctx.0, GGML_TYPE_F32, 1, ne.as_ptr());
+        let c = if !a.is_null() && !b.is_null() {
+            ggml_add(ctx.0, a, b)
+        } else {
+            std::ptr::null_mut()
+        };
+        (a, b, c)
+    };
+    if a.is_null() || b.is_null() || c.is_null() {
+        return Err("ggml tensor/op creation failed during --require-gpu self-check".into());
+    }
+
+    // SAFETY: `ctx.0` and `backend.0` are valid; `_buf` drops before `ctx` and `backend`.
+    let buf_ptr = unsafe { ggml_backend_alloc_ctx_tensors(ctx.0, backend.0) };
+    if buf_ptr.is_null() {
+        return Err("ggml_backend_alloc_ctx_tensors failed on GPU during --require-gpu self-check".into());
+    }
+    let _buf = BufGuard(buf_ptr);
+
+    let lhs: f32 = 1.5;
+    let rhs: f32 = 2.5;
+    let mut out: f32 = 0.0;
+    // SAFETY: `a`, `b`, `c` are allocated 1-element `f32` GPU tensors backed by `_buf`; `gf` lives
+    // inside `ctx.0`; `ggml_backend_graph_compute` executes synchronously before reading `out`.
+    let status = unsafe {
+        ggml_backend_tensor_set(
+            a,
+            (&lhs as *const f32).cast::<c_void>(),
+            0,
+            std::mem::size_of::<f32>(),
+        );
+        ggml_backend_tensor_set(
+            b,
+            (&rhs as *const f32).cast::<c_void>(),
+            0,
+            std::mem::size_of::<f32>(),
+        );
+        let gf = ggml_new_graph_custom(ctx.0, 8, false);
+        if gf.is_null() {
+            return Err("ggml_new_graph_custom returned null during --require-gpu self-check".into());
+        }
+        ggml_build_forward_expand(gf, c);
+        let rc = ggml_backend_graph_compute(backend.0, gf);
+        if rc == 0 {
+            ggml_backend_tensor_get(
+                c,
+                (&mut out as *mut f32).cast::<c_void>(),
+                0,
+                std::mem::size_of::<f32>(),
+            );
+        }
+        rc
+    };
+    if status != 0 {
+        return Err(format!(
+            "ggml GPU kernel self-check failed with ggml_status={status} (check CUDA SM/PTX compatibility)"
+        ));
+    }
+    if !out.is_finite() || (out - 4.0f32).abs() > 1e-4 {
+        return Err(format!(
+            "ggml GPU kernel self-check produced unexpected result {out} (expected 4.0)"
+        ));
+    }
+    Ok(())
+}
 
 /// Result of `cozy-llama --self-check` (`cr-361`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -1098,6 +1315,7 @@ pub fn self_check(require_gpu: bool) -> Result<SelfCheckReport, String> {
                         "CUDA backend reported {count} usable GPU devices (--require-gpu)"
                     ));
                 }
+                run_trivial_gpu_op_self_check()?;
                 Some(count)
             } else {
                 None
@@ -1106,11 +1324,18 @@ pub fn self_check(require_gpu: bool) -> Result<SelfCheckReport, String> {
 
         #[cfg(not(feature = "cuda"))]
         let cuda_devices = {
-            if require_gpu && !cfg!(feature = "metal") {
-                return Err(
-                    "cozy-llama was compiled without a GPU backend (--features cuda or metal)"
-                        .to_owned(),
-                );
+            if require_gpu {
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                {
+                    run_trivial_gpu_op_self_check()?;
+                }
+                #[cfg(not(all(feature = "metal", target_os = "macos")))]
+                {
+                    return Err(
+                        "cozy-llama was compiled without a GPU backend (--features cuda or metal)"
+                            .to_owned(),
+                    );
+                }
             }
             None
         };

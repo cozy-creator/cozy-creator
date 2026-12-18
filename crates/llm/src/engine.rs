@@ -73,21 +73,130 @@ impl Default for EngineConfig {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn parse_linux_cpu_list(spec: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for part in spec.trim().split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = part.split_once('-') {
+            if let (Ok(start), Ok(end)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>())
+                && start <= end
+                && end.saturating_sub(start) <= 4096
+            {
+                out.extend(start..=end);
+            }
+        } else if let Ok(id) = part.parse::<u32>() {
+            out.push(id);
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn linux_physical_perf_cores() -> Option<usize> {
+    use std::collections::BTreeSet;
+
+    // Prefer Intel hybrid P-core PMU list when present (excludes E-cores).
+    let mut candidates = fs::read_to_string("/sys/devices/cpu_core/cpus")
+        .ok()
+        .map(|s| parse_linux_cpu_list(&s))
+        .unwrap_or_default();
+
+    // Otherwise enumerate online CPUs and filter ARM big.LITTLE cores to max capacity.
+    if candidates.is_empty() {
+        candidates = fs::read_to_string("/sys/devices/system/cpu/online")
+            .ok()
+            .map(|s| parse_linux_cpu_list(&s))
+            .unwrap_or_default();
+        if !candidates.is_empty() {
+            let caps: Vec<(u32, u32)> = candidates
+                .iter()
+                .filter_map(|&cpu| {
+                    let cap = fs::read_to_string(format!(
+                        "/sys/devices/system/cpu/cpu{cpu}/cpu_capacity"
+                    ))
+                    .ok()?
+                    .trim()
+                    .parse::<u32>()
+                    .ok()?;
+                    Some((cpu, cap))
+                })
+                .collect();
+            if caps.len() == candidates.len() {
+                let min_cap = caps.iter().map(|&(_, c)| c).min().unwrap_or(0);
+                let max_cap = caps.iter().map(|&(_, c)| c).max().unwrap_or(0);
+                if min_cap < max_cap {
+                    candidates = caps
+                        .into_iter()
+                        .filter(|&(_, c)| c == max_cap)
+                        .map(|(cpu, _)| cpu)
+                        .collect();
+                }
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Deduplicate SMT sibling threads into physical cores via sysfs topology.
+    let mut physical_cores = BTreeSet::new();
+    for cpu in &candidates {
+        let base = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
+        let key = fs::read_to_string(format!("{base}/thread_siblings_list"))
+            .or_else(|_| fs::read_to_string(format!("{base}/core_cpus_list")))
+            .or_else(|_| fs::read_to_string(format!("{base}/thread_siblings")))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if let Some(k) = key {
+            physical_cores.insert(k);
+        }
+    }
+    if !physical_cores.is_empty() {
+        Some(physical_cores.len())
+    } else {
+        Some(candidates.len())
+    }
+}
+
+fn detect_physical_performance_cores() -> i32 {
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8);
+
+    #[cfg(target_os = "linux")]
+    let physical = linux_physical_perf_cores();
+    #[cfg(target_os = "macos")]
+    let physical = crate::ffi::macos_physical_perf_cores();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let physical: Option<usize> = None;
+
+    let count = match physical {
+        Some(p) if p > 0 => p.min(logical),
+        _ if logical <= 4 => logical,
+        _ => logical / 2,
+    };
+    count.clamp(1, 32) as i32
+}
+
 /// Resolve the effective CPU thread count for `llama_context_params` (`n_threads` and
 /// `n_threads_batch`) and `mtmd_context_params`.
 ///
-/// When `configured <= 0` (the default `EngineConfig::n_threads = 0`), instead of leaving
-/// `llama.cpp`'s hardcoded 4-thread fallback (which turns partial CPU layer offload on a
-/// multi-core server into a multi-minute stall), select `available_parallelism().clamp(1, 32)`
-/// (falling back to `8` if parallelism cannot be queried). Explicit positive thread counts are
-/// honored verbatim.
+/// When `configured <= 0` (the default `EngineConfig::n_threads = 0`), selects the host's
+/// physical performance core count (excluding SMT siblings and E-cores, capped by process CPU
+/// affinity and clamped to `1..=32`) so CPU-offloaded MoE experts and layers avoid SMT/E-core
+/// thrashing (`cr-384` `ML-3`). Explicit positive thread counts are honored verbatim.
 pub fn resolved_cpu_threads(configured: i32) -> i32 {
     if configured > 0 {
         return configured;
     }
-    std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 32) as i32)
-        .unwrap_or(8)
+    static AUTO_THREADS: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *AUTO_THREADS.get_or_init(detect_physical_performance_cores)
 }
 
 /// Default compute scratch + cuBLAS + CUDA graph reserve subtracted from available GPU VRAM
@@ -452,9 +561,90 @@ pub fn should_disable_llama_host_pinning(
     place_ple_on_cpu || from_pinned_weights
 }
 
-/// Shared VRAM-aware `n_gpu_layers` budget and OOM step-down schedule used identically by
-/// `LlamaEngine::load_from_checkpoint_with_cache` and `LlamaEngine::load_from_gguf_file_with_plan`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Returns `Some(block_idx)` when `llama_name` names a routed MoE expert tensor
+/// (`blk.{i}.ffn_{gate,up,gate_up,down}_{,ch}exps.*`), excluding shared experts (`ffn_*_shexp`)
+/// and routers (`ffn_gate_inp`) so attention, linear-attention state, KV cache, routers, and
+/// shared experts remain GPU-resident (`cr-384` `ML-3`).
+pub fn routed_moe_expert_block_index(llama_name: &str) -> Option<usize> {
+    let after_blk = llama_name.strip_prefix("blk.")?;
+    let (idx_str, rest) = after_blk.split_once('.')?;
+    let bid = idx_str.parse::<usize>().ok()?;
+    let stem = rest.split_once('.').map_or(rest, |(head, _)| head);
+    match stem {
+        "ffn_gate_exps"
+        | "ffn_up_exps"
+        | "ffn_gate_up_exps"
+        | "ffn_down_exps"
+        | "ffn_gate_chexps"
+        | "ffn_up_chexps"
+        | "ffn_gate_up_chexps"
+        | "ffn_down_chexps" => Some(bid),
+        _ => None,
+    }
+}
+
+/// Build one `llama_model_tensor_buft_override` regex offloading ONLY the routed MoE expert
+/// tensors of `layers` to CPU host memory (`cr-384` `ML-3`).
+pub fn build_moe_expert_cpu_override_pattern(layers: &[usize]) -> Option<String> {
+    if layers.is_empty() {
+        return None;
+    }
+    let layer_alt = layers
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join("|");
+    Some(format!(
+        r"^blk\.({layer_alt})\.ffn_(gate|up|gate_up|down)_(ch)?exps(\.|$)"
+    ))
+}
+
+/// Maximum prefill `n_batch` / `n_ubatch` target when host-resident weights (MoE CPU experts or
+/// partial GPU layers) are active, avoiding 4× redundant CPU weight passes on 1k–2k prompts
+/// (`cr-384` `ML-3`).
+pub const HOST_OFFLOAD_MAX_BATCH: u32 = 2048;
+
+/// Resolve effective `(n_batch, n_ubatch)` for `config` given whether weights are host-resident
+/// and the planned GPU VRAM budget.
+pub fn resolve_effective_batch_sizes(
+    config: &EngineConfig,
+    has_host_weights: bool,
+    avail_vram_bytes: Option<u64>,
+    plan: &crate::loader::GgufMetadataPlan,
+    budget: &GpuLayerBudget,
+) -> (u32, u32) {
+    let base_batch = config.n_batch.max(1);
+    let base_ubatch = config.n_ubatch.min(base_batch).max(1);
+    if !has_host_weights {
+        return (base_batch, base_ubatch);
+    }
+    let prompt_budget = config.n_ctx.max(base_batch);
+    let target = prompt_budget.min(HOST_OFFLOAD_MAX_BATCH);
+    let budget_cap = match avail_vram_bytes {
+        Some(avail) if config.n_gpu_layers != 0 => {
+            let kv_bytes = estimate_kv_cache_bytes(plan, config.n_ctx);
+            let reserved_non_scratch = budget
+                .estimated_gpu_weight_bytes
+                .saturating_add(kv_bytes)
+                .saturating_add(budget.mmproj_vram_bytes);
+            let scratch_room = avail.saturating_sub(reserved_non_scratch);
+            if scratch_room >= DEFAULT_COMPUTE_SCRATCH_RESERVE_BYTES {
+                HOST_OFFLOAD_MAX_BATCH
+            } else if scratch_room >= DEFAULT_COMPUTE_SCRATCH_RESERVE_BYTES * 2 / 3 {
+                1024
+            } else {
+                base_batch
+            }
+        }
+        _ => HOST_OFFLOAD_MAX_BATCH,
+    };
+    let eff_batch = base_batch.max(target.min(budget_cap)).min(prompt_budget);
+    (eff_batch, eff_batch)
+}
+
+/// Shared VRAM-aware `n_gpu_layers` + MoE routed-expert offload budget and OOM step-down schedule
+/// used identically by checkpoint, pinned-RAM, and cached-GGUF loaders.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuLayerBudget {
     pub planned_ngl: i32,
     pub n_layers: usize,
@@ -462,6 +652,17 @@ pub struct GpuLayerBudget {
     pub ple_cpu_bytes: u64,
     pub place_ple_on_cpu: bool,
     pub allow_retry: bool,
+    /// All block indices in `plan` containing routed MoE expert tensors (`_exps`).
+    pub all_moe_layers: Vec<usize>,
+    /// Minimal subset of `all_moe_layers` whose routed experts are offloaded to CPU via
+    /// `tensor_buft_overrides` while keeping attention, linear-attention state, KV cache,
+    /// routers, and shared experts GPU-resident (`cr-384` `ML-3`).
+    pub moe_cpu_expert_layers: Vec<usize>,
+    /// Total bytes of routed MoE expert tensors offloaded to CPU by `moe_cpu_expert_layers`.
+    pub moe_cpu_expert_bytes: u64,
+    /// Estimated GPU-resident weight bytes under the initial plan (used to verify compute-scratch
+    /// headroom before lifting `n_batch`/`n_ubatch`).
+    pub estimated_gpu_weight_bytes: u64,
 }
 
 impl GpuLayerBudget {
@@ -478,7 +679,6 @@ impl GpuLayerBudget {
         let ple_cpu_bytes = ple_cpu_resident_bytes(plan);
         let place_ple_on_cpu =
             should_place_ple_on_cpu(plan, config, initial_avail_vram, mmproj_vram_bytes);
-        let planned_ngl = plan_n_gpu_layers(plan, config, initial_avail_vram, mmproj_vram_bytes);
         let max_idx_plus_one = plan
             .tensors
             .iter()
@@ -487,6 +687,111 @@ impl GpuLayerBudget {
             .map(|m| m.saturating_add(1))
             .unwrap_or(0);
         let n_layers = plan.block_count().unwrap_or(0).max(max_idx_plus_one);
+
+        let mut routed_expert_bytes = vec![0u64; n_layers];
+        let mut non_expert_layer_bytes = vec![0u64; n_layers];
+        let mut total_routed_expert_bytes = 0u64;
+        for t in &plan.tensors {
+            if let Some(idx) = routed_moe_expert_block_index(&t.llama_name)
+                && idx < n_layers
+            {
+                routed_expert_bytes[idx] = routed_expert_bytes[idx].saturating_add(t.nbytes);
+                total_routed_expert_bytes = total_routed_expert_bytes.saturating_add(t.nbytes);
+            } else if let Some(idx) = crate::loader::parse_gguf_block_index(&t.llama_name)
+                && idx < n_layers
+            {
+                non_expert_layer_bytes[idx] = non_expert_layer_bytes[idx].saturating_add(t.nbytes);
+            }
+        }
+        let all_moe_layers: Vec<usize> = routed_expert_bytes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &b)| (b > 0).then_some(idx))
+            .collect();
+
+        let gpu_weight_bytes = plan.total_weight_bytes().saturating_sub(ple_cpu_bytes);
+        let kv_bytes = estimate_kv_cache_bytes(plan, config.n_ctx);
+        let fixed_reserve = DEFAULT_COMPUTE_SCRATCH_RESERVE_BYTES.saturating_add(mmproj_vram_bytes);
+        let total_needed = gpu_weight_bytes
+            .saturating_add(kv_bytes)
+            .saturating_add(fixed_reserve);
+
+        let mut moe_cpu_expert_layers = Vec::new();
+        let mut moe_cpu_expert_bytes = 0u64;
+        let planned_ngl;
+        let estimated_gpu_weight_bytes;
+
+        if config.n_gpu_layers >= 0 {
+            planned_ngl = config.n_gpu_layers;
+            estimated_gpu_weight_bytes = if planned_ngl == 0 {
+                0
+            } else {
+                gpu_weight_bytes
+            };
+        } else if let Some(avail) = initial_avail_vram
+            && total_needed > avail
+            && total_routed_expert_bytes > 0
+        {
+            // MoE model exceeds VRAM: keep all layers' attention, linear-attention state, KV
+            // cache, routers, and shared experts on GPU (`planned_ngl = -1`) and offload ONLY
+            // the fewest routed-expert layers needed to CPU (`cr-384` `ML-3`).
+            let excess = total_needed.saturating_sub(avail);
+            for (idx, &exp_bytes) in routed_expert_bytes.iter().enumerate() {
+                if exp_bytes == 0 {
+                    continue;
+                }
+                moe_cpu_expert_layers.push(idx);
+                moe_cpu_expert_bytes = moe_cpu_expert_bytes.saturating_add(exp_bytes);
+                if moe_cpu_expert_bytes >= excess {
+                    break;
+                }
+            }
+            if moe_cpu_expert_bytes >= excess {
+                planned_ngl = -1;
+                estimated_gpu_weight_bytes = gpu_weight_bytes.saturating_sub(moe_cpu_expert_bytes);
+            } else {
+                // Even with all routed experts on CPU, remaining non-expert weights exceed VRAM:
+                // keep routed experts on CPU and fit as many non-expert layers on GPU as room allows.
+                let kv_per_layer = kv_bytes / (n_layers as u64).max(1);
+                let budget_for_layers = avail.saturating_sub(fixed_reserve);
+                let mut used = 0u64;
+                let mut gpu_layer_weights = 0u64;
+                let mut fit_layers = 0usize;
+                for &layer_bytes in non_expert_layer_bytes.iter().rev() {
+                    let layer_cost = layer_bytes.saturating_add(kv_per_layer);
+                    if used.saturating_add(layer_cost) > budget_for_layers {
+                        break;
+                    }
+                    used = used.saturating_add(layer_cost);
+                    gpu_layer_weights = gpu_layer_weights.saturating_add(layer_bytes);
+                    fit_layers += 1;
+                }
+                if fit_layers == 0 {
+                    moe_cpu_expert_layers.clear();
+                    moe_cpu_expert_bytes = 0;
+                }
+                planned_ngl = i32::try_from(fit_layers).unwrap_or(i32::MAX);
+                estimated_gpu_weight_bytes = gpu_layer_weights;
+            }
+        } else {
+            // Dense model or full-fit MoE: preserve existing whole-layer split / full GPU offload.
+            planned_ngl = plan_n_gpu_layers(plan, config, initial_avail_vram, mmproj_vram_bytes);
+            estimated_gpu_weight_bytes = if planned_ngl < 0 {
+                gpu_weight_bytes
+            } else if planned_ngl == 0 {
+                0
+            } else {
+                non_expert_layer_bytes
+                    .iter()
+                    .zip(&routed_expert_bytes)
+                    .rev()
+                    .take(planned_ngl as usize)
+                    .fold(0u64, |acc, (&non_exp, &exp)| {
+                        acc.saturating_add(non_exp).saturating_add(exp)
+                    })
+            };
+        }
+
         Self {
             planned_ngl,
             n_layers,
@@ -494,7 +799,97 @@ impl GpuLayerBudget {
             ple_cpu_bytes,
             place_ple_on_cpu,
             allow_retry: config.n_gpu_layers < 0,
+            all_moe_layers,
+            moe_cpu_expert_layers,
+            moe_cpu_expert_bytes,
+            estimated_gpu_weight_bytes,
         }
+    }
+
+    /// Build the routed-expert CPU override regex for a retry attempt (`None` on CPU-only or
+    /// when `moe_cpu_layers == 0`).
+    pub fn moe_override_pattern_for_attempt(
+        &self,
+        attempt_ngl: i32,
+        moe_cpu_layers: usize,
+    ) -> Option<String> {
+        if attempt_ngl == 0 {
+            return None;
+        }
+        build_moe_expert_cpu_override_pattern(
+            &self.all_moe_layers[..moe_cpu_layers.min(self.all_moe_layers.len())],
+        )
+    }
+
+    /// Build the per-attempt [`EngineConfig`], lifting `n_batch`/`n_ubatch` on attempt 0 when
+    /// weights are host-resident and VRAM scratch headroom allows.
+    pub fn attempt_config(
+        &self,
+        base: &EngineConfig,
+        attempt: usize,
+        attempt_ngl: i32,
+        has_moe_override: bool,
+        initial_avail_vram: Option<u64>,
+        plan: &crate::loader::GgufMetadataPlan,
+    ) -> EngineConfig {
+        let mut cfg = base.clone();
+        cfg.n_gpu_layers = attempt_ngl;
+        let has_host_weights = has_moe_override
+            || self.place_ple_on_cpu
+            || (attempt_ngl >= 0 && (attempt_ngl as usize) < self.n_layers);
+        if attempt == 0 {
+            let (eff_batch, eff_ubatch) = resolve_effective_batch_sizes(
+                &cfg,
+                has_host_weights,
+                initial_avail_vram,
+                plan,
+                self,
+            );
+            cfg.n_batch = eff_batch;
+            cfg.n_ubatch = eff_ubatch;
+        }
+        cfg
+    }
+
+    /// Advance `(n_gpu_layers, moe_cpu_expert_layer_count)` after a GPU OOM during model/context
+    /// init. For MoE models with GPU-resident routed experts remaining, offloads more routed-expert
+    /// layers to CPU first before dropping whole layers from GPU.
+    pub fn resolve_retry(
+        &self,
+        attempt: usize,
+        attempted_ngl: i32,
+        attempted_moe_cpu_layers: usize,
+        plan: &crate::loader::GgufMetadataPlan,
+        config: &EngineConfig,
+        current_free_vram: Option<u64>,
+    ) -> Option<(i32, usize)> {
+        if attempt + 1 >= MAX_GPU_LOAD_ATTEMPTS {
+            return None;
+        }
+        // Guarantee the final retry always gets a clean CPU fallback (`0`) even on MoE models.
+        if attempt + 2 == MAX_GPU_LOAD_ATTEMPTS {
+            return (attempted_ngl != 0).then_some((0, 0));
+        }
+        let total_moe = self.all_moe_layers.len();
+        if attempted_ngl != 0 && total_moe > 0 && attempted_moe_cpu_layers < total_moe {
+            let remaining = total_moe - attempted_moe_cpu_layers;
+            // First MoE OOM halves remaining GPU-resident experts; next MoE OOM offloads all
+            // routed experts to CPU so subsequent retries can step down whole layers cleanly.
+            let next_moe = if attempt == 0 && remaining > 1 {
+                (attempted_moe_cpu_layers + remaining.div_ceil(2)).min(total_moe)
+            } else {
+                total_moe
+            };
+            return Some((attempted_ngl, next_moe));
+        }
+        let next_ngl =
+            self.resolve_retry_ngl(attempt, attempted_ngl, plan, config, current_free_vram)?;
+        let next_moe = if next_ngl == 0 {
+            0
+        } else {
+            attempted_moe_cpu_layers
+        };
+        Some((next_ngl, next_moe))
     }
 
     pub fn resolve_retry_ngl(
@@ -3488,9 +3883,13 @@ pub mod live {
         loaded_mmproj_path: Option<PathBuf>,
         pending_mmproj_path: Option<PathBuf>,
         // Arc-backed slot whose stable pointer (`Arc::as_ptr`) is passed to
-        // `llama_context_params::cb_eval_user_data` (avoids `Box`/`Unique` aliasing UB on move).
-        // Dropped strictly AFTER `llama_free(self.ctx)`.
+        // `llama_context_params::cb_eval_user_data` ONLY when hidden-state capture is active
+        // (avoids `Box`/`Unique` aliasing UB on move). Dropped strictly AFTER `llama_free(self.ctx)`.
         capture_slot: Option<Arc<CaptureSlot>>,
+        /// Whether `self.ctx` currently has `hidden_state_eval_callback` installed. Kept `false`
+        /// during plain generation so `ggml_backend_sched` skips per-node eval callbacks and
+        /// per-split synchronizations (`cr-384`).
+        cb_eval_installed: bool,
         // Arc-backed lock-free abort flag pointer slot passed to
         // `llama_context_params::abort_callback_data`. Dropped strictly AFTER `llama_free(self.ctx)`.
         abort_slot: Option<Arc<AbortSlot>>,
@@ -3629,7 +4028,19 @@ pub mod live {
                 );
             }
 
-            if config.n_gpu_layers < 0
+            if !budget.moe_cpu_expert_layers.is_empty() {
+                tracing::info!(
+                    device = config.main_gpu,
+                    total_weight_mib = plan.total_weight_bytes() / (1024 * 1024),
+                    moe_cpu_expert_mib = budget.moe_cpu_expert_bytes / (1024 * 1024),
+                    moe_cpu_expert_layers = budget.moe_cpu_expert_layers.len(),
+                    total_moe_layers = budget.all_moe_layers.len(),
+                    avail_vram_mib = initial_avail_vram.unwrap_or(0) / (1024 * 1024),
+                    planned_n_gpu_layers = budget.planned_ngl,
+                    n_threads = super::resolved_cpu_threads(config.n_threads),
+                    "offloading routed MoE expert tensors to CPU while keeping attention, KV, routers, and shared experts on GPU"
+                );
+            } else if config.n_gpu_layers < 0
                 && budget.planned_ngl >= 0
                 && (budget.planned_ngl as usize) < budget.n_layers
             {
@@ -3647,11 +4058,20 @@ pub mod live {
             }
 
             let mut attempt_ngl = budget.planned_ngl;
+            let mut attempt_moe_cpu_layers = budget.moe_cpu_expert_layers.len();
             let mut last_err: Option<EngineError> = None;
 
             for attempt in 0..MAX_GPU_LOAD_ATTEMPTS {
-                let mut attempt_cfg = config.clone();
-                attempt_cfg.n_gpu_layers = attempt_ngl;
+                let moe_override_pattern =
+                    budget.moe_override_pattern_for_attempt(attempt_ngl, attempt_moe_cpu_layers);
+                let attempt_cfg = budget.attempt_config(
+                    config,
+                    attempt,
+                    attempt_ngl,
+                    moe_override_pattern.is_some(),
+                    initial_avail_vram,
+                    plan,
+                );
 
                 let t_model = Instant::now();
                 let gguf = loader::live::build_gguf_context(plan)?;
@@ -3675,6 +4095,7 @@ pub mod live {
                     budget.place_ple_on_cpu,
                     false,
                     false,
+                    moe_override_pattern.as_deref(),
                     borrowed_cpu_buft,
                 );
                 let mparams = owned_mparams.as_raw();
@@ -3729,19 +4150,27 @@ pub mod live {
                         .as_ref()
                         .and_then(|a| a.device_vram_room(config.main_gpu))
                         .map(|(free, _)| free);
-                    let Some(next_ngl) =
-                        budget.resolve_retry_ngl(attempt, attempt_ngl, plan, config, free_vram)
-                    else {
+                    let Some((next_ngl, next_moe)) = budget.resolve_retry(
+                        attempt,
+                        attempt_ngl,
+                        attempt_moe_cpu_layers,
+                        plan,
+                        config,
+                        free_vram,
+                    ) else {
                         return Err(err);
                     };
                     tracing::warn!(
                         attempt,
                         attempted_n_gpu_layers = attempt_ngl,
                         retry_n_gpu_layers = next_ngl,
+                        attempted_moe_cpu_layers = attempt_moe_cpu_layers,
+                        retry_moe_cpu_layers = next_moe,
                         total_weight_mib = plan.total_weight_bytes() / (1024 * 1024),
-                        "llama_model_init_from_user returned null; retrying with lower n_gpu_layers"
+                        "llama_model_init_from_user returned null; retrying with reduced GPU placement"
                     );
                     attempt_ngl = next_ngl;
+                    attempt_moe_cpu_layers = next_moe;
                     last_err = Some(err);
                     continue;
                 }
@@ -3778,9 +4207,10 @@ pub mod live {
                             .as_ref()
                             .and_then(|a| a.device_vram_room(config.main_gpu))
                             .map(|(free, _)| free);
-                        let Some(next_ngl) = budget.resolve_retry_ngl(
+                        let Some((next_ngl, next_moe)) = budget.resolve_retry(
                             attempt,
                             attempt_ngl,
+                            attempt_moe_cpu_layers,
                             plan,
                             config,
                             free_vram,
@@ -3791,10 +4221,13 @@ pub mod live {
                             attempt,
                             attempted_n_gpu_layers = attempt_ngl,
                             retry_n_gpu_layers = next_ngl,
+                            attempted_moe_cpu_layers = attempt_moe_cpu_layers,
+                            retry_moe_cpu_layers = next_moe,
                             error = %err,
-                            "llama_init_from_model failed on tight GPU; retrying with lower n_gpu_layers"
+                            "llama_init_from_model failed on tight GPU; retrying with reduced GPU placement"
                         );
                         attempt_ngl = next_ngl;
+                        attempt_moe_cpu_layers = next_moe;
                         last_err = Some(err);
                     }
                     Err(err) => return Err(err),
@@ -3843,7 +4276,19 @@ pub mod live {
                 super::initial_available_vram_bytes(allocator.as_deref(), config.main_gpu);
             let budget = GpuLayerBudget::from_plan(plan, config, initial_avail_vram);
 
-            if config.n_gpu_layers < 0
+            if !budget.moe_cpu_expert_layers.is_empty() {
+                tracing::info!(
+                    device = config.main_gpu,
+                    total_weight_mib = plan.total_weight_bytes() / (1024 * 1024),
+                    moe_cpu_expert_mib = budget.moe_cpu_expert_bytes / (1024 * 1024),
+                    moe_cpu_expert_layers = budget.moe_cpu_expert_layers.len(),
+                    total_moe_layers = budget.all_moe_layers.len(),
+                    avail_vram_mib = initial_avail_vram.unwrap_or(0) / (1024 * 1024),
+                    planned_n_gpu_layers = budget.planned_ngl,
+                    n_threads = super::resolved_cpu_threads(config.n_threads),
+                    "offloading routed MoE expert tensors to CPU for pinned-RAM model while keeping attention, KV, routers, and shared experts on GPU"
+                );
+            } else if config.n_gpu_layers < 0
                 && budget.planned_ngl >= 0
                 && (budget.planned_ngl as usize) < budget.n_layers
             {
@@ -3860,11 +4305,20 @@ pub mod live {
             }
 
             let mut attempt_ngl = budget.planned_ngl;
+            let mut attempt_moe_cpu_layers = budget.moe_cpu_expert_layers.len();
             let mut last_err: Option<EngineError> = None;
 
             for attempt in 0..MAX_GPU_LOAD_ATTEMPTS {
-                let mut attempt_cfg = config.clone();
-                attempt_cfg.n_gpu_layers = attempt_ngl;
+                let moe_override_pattern =
+                    budget.moe_override_pattern_for_attempt(attempt_ngl, attempt_moe_cpu_layers);
+                let attempt_cfg = budget.attempt_config(
+                    config,
+                    attempt,
+                    attempt_ngl,
+                    moe_override_pattern.is_some(),
+                    initial_avail_vram,
+                    plan,
+                );
 
                 let t_model = Instant::now();
                 let gguf = loader::live::build_gguf_context(plan)?;
@@ -3887,6 +4341,7 @@ pub mod live {
                     budget.place_ple_on_cpu,
                     false,
                     true,
+                    moe_override_pattern.as_deref(),
                     borrowed_cpu_buft,
                 );
                 let mparams = owned_mparams.as_raw();
@@ -3941,19 +4396,27 @@ pub mod live {
                         .as_ref()
                         .and_then(|a| a.device_vram_room(config.main_gpu))
                         .map(|(free, _)| free);
-                    let Some(next_ngl) =
-                        budget.resolve_retry_ngl(attempt, attempt_ngl, plan, config, free_vram)
-                    else {
+                    let Some((next_ngl, next_moe)) = budget.resolve_retry(
+                        attempt,
+                        attempt_ngl,
+                        attempt_moe_cpu_layers,
+                        plan,
+                        config,
+                        free_vram,
+                    ) else {
                         return Err(err);
                     };
                     tracing::warn!(
                         attempt,
                         attempted_n_gpu_layers = attempt_ngl,
                         retry_n_gpu_layers = next_ngl,
+                        attempted_moe_cpu_layers = attempt_moe_cpu_layers,
+                        retry_moe_cpu_layers = next_moe,
                         total_weight_mib = plan.total_weight_bytes() / (1024 * 1024),
-                        "llama_model_init_from_user (pinned) returned null; retrying with lower n_gpu_layers"
+                        "llama_model_init_from_user (pinned) returned null; retrying with reduced GPU placement"
                     );
                     attempt_ngl = next_ngl;
+                    attempt_moe_cpu_layers = next_moe;
                     last_err = Some(err);
                     continue;
                 }
@@ -4003,9 +4466,10 @@ pub mod live {
                             .as_ref()
                             .and_then(|a| a.device_vram_room(config.main_gpu))
                             .map(|(free, _)| free);
-                        let Some(next_ngl) = budget.resolve_retry_ngl(
+                        let Some((next_ngl, next_moe)) = budget.resolve_retry(
                             attempt,
                             attempt_ngl,
+                            attempt_moe_cpu_layers,
                             plan,
                             config,
                             free_vram,
@@ -4016,10 +4480,13 @@ pub mod live {
                             attempt,
                             attempted_n_gpu_layers = attempt_ngl,
                             retry_n_gpu_layers = next_ngl,
+                            attempted_moe_cpu_layers = attempt_moe_cpu_layers,
+                            retry_moe_cpu_layers = next_moe,
                             error = %err,
-                            "llama_init_from_model (pinned) failed on tight GPU; retrying with lower n_gpu_layers"
+                            "llama_init_from_model (pinned) failed on tight GPU; retrying with reduced GPU placement"
                         );
                         attempt_ngl = next_ngl;
+                        attempt_moe_cpu_layers = next_moe;
                         last_err = Some(err);
                     }
                     Err(err) => return Err(err),
@@ -4053,7 +4520,20 @@ pub mod live {
                 super::initial_available_vram_bytes(allocator.as_deref(), config.main_gpu);
             let budget = GpuLayerBudget::from_plan(plan, config, initial_avail_vram);
 
-            if config.n_gpu_layers < 0
+            if !budget.moe_cpu_expert_layers.is_empty() {
+                tracing::info!(
+                    device = config.main_gpu,
+                    path = %path.display(),
+                    total_weight_mib = plan.total_weight_bytes() / (1024 * 1024),
+                    moe_cpu_expert_mib = budget.moe_cpu_expert_bytes / (1024 * 1024),
+                    moe_cpu_expert_layers = budget.moe_cpu_expert_layers.len(),
+                    total_moe_layers = budget.all_moe_layers.len(),
+                    avail_vram_mib = initial_avail_vram.unwrap_or(0) / (1024 * 1024),
+                    planned_n_gpu_layers = budget.planned_ngl,
+                    n_threads = super::resolved_cpu_threads(config.n_threads),
+                    "offloading routed MoE expert tensors to CPU for cached GGUF while keeping attention, KV, routers, and shared experts on GPU"
+                );
+            } else if config.n_gpu_layers < 0
                 && budget.planned_ngl >= 0
                 && (budget.planned_ngl as usize) < budget.n_layers
             {
@@ -4071,14 +4551,29 @@ pub mod live {
             }
 
             let mut attempt_ngl = budget.planned_ngl;
+            let mut attempt_moe_cpu_layers = budget.moe_cpu_expert_layers.len();
             let mut last_err: Option<EngineError> = None;
 
             for attempt in 0..MAX_GPU_LOAD_ATTEMPTS {
-                let mut attempt_cfg = config.clone();
-                attempt_cfg.n_gpu_layers = attempt_ngl;
+                let moe_override_pattern =
+                    budget.moe_override_pattern_for_attempt(attempt_ngl, attempt_moe_cpu_layers);
+                let attempt_cfg = budget.attempt_config(
+                    config,
+                    attempt,
+                    attempt_ngl,
+                    moe_override_pattern.is_some(),
+                    initial_avail_vram,
+                    plan,
+                );
 
-                let owned_mparams =
-                    OwnedModelParams::new(&attempt_cfg, budget.place_ple_on_cpu, true, false);
+                let owned_mparams = OwnedModelParams::new_with_borrowed_cpu_buft(
+                    &attempt_cfg,
+                    budget.place_ple_on_cpu,
+                    true,
+                    false,
+                    moe_override_pattern.as_deref(),
+                    None,
+                );
                 let mparams = owned_mparams.as_raw();
                 let t_model = Instant::now();
 
@@ -4104,9 +4599,14 @@ pub mod live {
                         .as_ref()
                         .and_then(|a| a.device_vram_room(config.main_gpu))
                         .map(|(free, _)| free);
-                    let Some(next_ngl) =
-                        budget.resolve_retry_ngl(attempt, attempt_ngl, plan, config, free_vram)
-                    else {
+                    let Some((next_ngl, next_moe)) = budget.resolve_retry(
+                        attempt,
+                        attempt_ngl,
+                        attempt_moe_cpu_layers,
+                        plan,
+                        config,
+                        free_vram,
+                    ) else {
                         return Err(err);
                     };
                     tracing::warn!(
@@ -4114,10 +4614,13 @@ pub mod live {
                         path = %path.display(),
                         attempted_n_gpu_layers = attempt_ngl,
                         retry_n_gpu_layers = next_ngl,
+                        attempted_moe_cpu_layers = attempt_moe_cpu_layers,
+                        retry_moe_cpu_layers = next_moe,
                         total_weight_mib = plan.total_weight_bytes() / (1024 * 1024),
-                        "llama_model_load_from_file returned null; retrying with lower n_gpu_layers"
+                        "llama_model_load_from_file returned null; retrying with reduced GPU placement"
                     );
                     attempt_ngl = next_ngl;
+                    attempt_moe_cpu_layers = next_moe;
                     last_err = Some(err);
                     continue;
                 }
@@ -4155,9 +4658,10 @@ pub mod live {
                             .as_ref()
                             .and_then(|a| a.device_vram_room(config.main_gpu))
                             .map(|(free, _)| free);
-                        let Some(next_ngl) = budget.resolve_retry_ngl(
+                        let Some((next_ngl, next_moe)) = budget.resolve_retry(
                             attempt,
                             attempt_ngl,
+                            attempt_moe_cpu_layers,
                             plan,
                             config,
                             free_vram,
@@ -4169,10 +4673,13 @@ pub mod live {
                             path = %path.display(),
                             attempted_n_gpu_layers = attempt_ngl,
                             retry_n_gpu_layers = next_ngl,
+                            attempted_moe_cpu_layers = attempt_moe_cpu_layers,
+                            retry_moe_cpu_layers = next_moe,
                             error = %err,
-                            "llama_init_from_model failed on tight GPU for cached GGUF; retrying with lower n_gpu_layers"
+                            "llama_init_from_model failed on tight GPU for cached GGUF; retrying with reduced GPU placement"
                         );
                         attempt_ngl = next_ngl;
+                        attempt_moe_cpu_layers = next_moe;
                         last_err = Some(err);
                     }
                     Err(err) => return Err(err),
@@ -4259,9 +4766,16 @@ pub mod live {
             let abort_slot = Arc::new(AtomicPtr::new(std::ptr::null_mut()));
             let abort_ptr = Arc::as_ptr(&abort_slot) as *mut c_void;
 
+            // Leave `cb_eval` unset during plain generation so `ggml_backend_sched` skips per-node
+            // callback dispatch, `ggml_graph_view` CUDA graph breaks, and per-split syncs (`cr-384`).
+            // Dedicated hidden-state extractors (`skip_lm_head = true`) install it eagerly; dual-use
+            // models toggle it on demand in `ensure_n_ctx`.
+            let install_cb_eval = config.skip_lm_head;
             let mut cparams = build_context_params(config);
-            cparams.cb_eval = Some(hidden_state_eval_callback);
-            cparams.cb_eval_user_data = capture_ptr;
+            if install_cb_eval {
+                cparams.cb_eval = Some(hidden_state_eval_callback);
+                cparams.cb_eval_user_data = capture_ptr;
+            }
             cparams.abort_callback = Some(llama_abort_callback);
             cparams.abort_callback_data = abort_ptr;
 
@@ -4324,6 +4838,7 @@ pub mod live {
                 loaded_mmproj_path: None,
                 pending_mmproj_path: None,
                 capture_slot: Some(capture_slot),
+                cb_eval_installed: install_cb_eval,
                 abort_slot: Some(abort_slot),
                 n_ctx,
                 base_n_ctx: n_ctx,
@@ -4366,6 +4881,7 @@ pub mod live {
             &mut self,
             needed_tokens: usize,
             explicit_n_ctx: Option<u32>,
+            need_cb_eval: bool,
         ) -> Result<(), EngineError> {
             let desired = needed_tokens.max(explicit_n_ctx.unwrap_or(0) as usize);
             // SAFETY: `self.model` is valid for the lifetime of `self`.
@@ -4397,31 +4913,47 @@ pub mod live {
                     .next_multiple_of(2048)
                     .min(cap)
                     .max(1);
-                self.resize_context(target_n_ctx)?;
+                self.resize_context(target_n_ctx, need_cb_eval)?;
                 if self.ctx.is_null() {
                     return Err(EngineError::ContextInit(format!(
                         "llama_context remained null after recreating n_ctx={target_n_ctx}"
                     )));
                 }
+                if need_cb_eval && !self.cb_eval_installed {
+                    return Err(EngineError::ContextInit(
+                        "failed to recreate llama_context with hidden-state cb_eval enabled".into(),
+                    ));
+                }
                 return Ok(());
             }
-            let Some(target_n_ctx) =
-                compute_grown_n_ctx(self.n_ctx, desired, train_n_ctx, hard_cap)
-            else {
-                return Ok(());
-            };
-            self.resize_context(target_n_ctx)?;
+            let target_n_ctx =
+                match compute_grown_n_ctx(self.n_ctx, desired, train_n_ctx, hard_cap) {
+                    Some(grown) => grown,
+                    None if self.cb_eval_installed != need_cb_eval => self.n_ctx,
+                    None => return Ok(()),
+                };
+            self.resize_context(target_n_ctx, need_cb_eval)?;
             if self.ctx.is_null() {
                 return Err(EngineError::ContextInit(format!(
                     "llama_context is null after resizing to n_ctx={target_n_ctx}"
                 )));
             }
+            if need_cb_eval && !self.cb_eval_installed {
+                return Err(EngineError::ContextInit(
+                    "failed to recreate llama_context with hidden-state cb_eval enabled".into(),
+                ));
+            }
             Ok(())
         }
 
-        fn resize_context(&mut self, new_n_ctx: u32) -> Result<(), EngineError> {
+        fn resize_context(
+            &mut self,
+            new_n_ctx: u32,
+            install_cb_eval: bool,
+        ) -> Result<(), EngineError> {
             let old_n_ctx = if self.ctx.is_null() { 0 } else { self.n_ctx };
             let old_offload_kqv = self.offload_kqv;
+            let old_cb_eval = self.cb_eval_installed;
             let capture_ptr = self
                 .capture_slot
                 .as_ref()
@@ -4445,11 +4977,12 @@ pub mod live {
                 self.ctx = std::ptr::null_mut();
             }
             self.n_ctx = 0;
+            self.cb_eval_installed = false;
             if let Some(ref alloc) = self._allocator {
                 let _ = alloc.reclaim_idle(self.device);
             }
 
-            let make_cparams = |n_ctx: u32, offload_kqv: bool| {
+            let make_cparams = |n_ctx: u32, offload_kqv: bool, with_cb_eval: bool| {
                 // SAFETY: Always initialize from `llama_context_default_params()`.
                 let mut params = unsafe { ffi::llama_context_default_params() };
                 params.n_ctx = n_ctx;
@@ -4462,7 +4995,7 @@ pub mod live {
                 let threads = super::resolved_cpu_threads(self.n_threads);
                 params.n_threads = threads;
                 params.n_threads_batch = threads;
-                if !capture_ptr.is_null() {
+                if with_cb_eval && !capture_ptr.is_null() {
                     params.cb_eval = Some(hidden_state_eval_callback);
                     params.cb_eval_user_data = capture_ptr;
                 }
@@ -4488,7 +5021,7 @@ pub mod live {
             // on a large request never leaves subsequent smaller contexts stuck on host RAM (LE-2).
             let mut tried_offload =
                 self.use_gpu && live_avail.is_none_or(|avail| avail >= needed_kv);
-            let mut cparams = make_cparams(new_n_ctx, tried_offload);
+            let mut cparams = make_cparams(new_n_ctx, tried_offload, install_cb_eval);
             // SAFETY: `self.model` is valid and `capture_slot` outlives `self.ctx`.
             let mut ctx = unsafe { ffi::llama_init_from_model(self.model, cparams) };
             if ctx.is_null() && tried_offload {
@@ -4498,7 +5031,7 @@ pub mod live {
                     "llama_init_from_model failed when growing n_ctx on GPU; retrying with KV cache on host RAM"
                 );
                 tried_offload = false;
-                cparams = make_cparams(new_n_ctx, false);
+                cparams = make_cparams(new_n_ctx, false, install_cb_eval);
                 // SAFETY: Same invariants as above with `offload_kqv = false`.
                 ctx = unsafe { ffi::llama_init_from_model(self.model, cparams) };
             }
@@ -4508,24 +5041,26 @@ pub mod live {
                 // SAFETY: `ctx` is non-null and valid.
                 self.n_ctx = unsafe { ffi::llama_n_ctx(ctx) };
                 self.offload_kqv = tried_offload;
+                self.cb_eval_installed = install_cb_eval && !capture_ptr.is_null();
                 tracing::info!(
                     old_n_ctx,
                     new_n_ctx = self.n_ctx,
                     offload_kqv = self.offload_kqv,
-                    "expanded llama context window on demand without reloading weights"
+                    cb_eval = self.cb_eval_installed,
+                    "recreated llama context window on demand without reloading weights"
                 );
                 return Ok(());
             }
 
             // Restore the previous context when one existed so `self.ctx` is never left null.
             if old_n_ctx > 0 {
-                let restore_gpu = make_cparams(old_n_ctx, old_offload_kqv);
+                let restore_gpu = make_cparams(old_n_ctx, old_offload_kqv, old_cb_eval);
                 // SAFETY: `self.model` is valid and `capture_slot` outlives `self.ctx`.
                 let mut restored = unsafe { ffi::llama_init_from_model(self.model, restore_gpu) };
                 let mut restored_offload = old_offload_kqv;
                 if restored.is_null() && old_offload_kqv {
                     restored_offload = false;
-                    let restore_cpu = make_cparams(old_n_ctx, false);
+                    let restore_cpu = make_cparams(old_n_ctx, false, old_cb_eval);
                     // SAFETY: Same invariants as above with `offload_kqv = false`.
                     restored = unsafe { ffi::llama_init_from_model(self.model, restore_cpu) };
                 }
@@ -4534,6 +5069,7 @@ pub mod live {
                     // SAFETY: `restored` is non-null and valid.
                     self.n_ctx = unsafe { ffi::llama_n_ctx(restored) };
                     self.offload_kqv = restored_offload;
+                    self.cb_eval_installed = old_cb_eval && !capture_ptr.is_null();
                     tracing::warn!(
                         old_n_ctx,
                         requested_n_ctx = new_n_ctx,
@@ -4543,6 +5079,7 @@ pub mod live {
                 }
             }
             self.n_ctx = 0;
+            self.cb_eval_installed = false;
             Err(EngineError::ContextInit(format!(
                 "llama_init_from_model returned null when resizing n_ctx from {old_n_ctx} to {new_n_ctx}"
             )))
@@ -4555,7 +5092,7 @@ pub mod live {
             if self.base_n_ctx == 0 || self.n_ctx <= self.base_n_ctx {
                 return Ok(false);
             }
-            self.resize_context(self.base_n_ctx)?;
+            self.resize_context(self.base_n_ctx, self.cb_eval_installed)?;
             Ok(true)
         }
 
@@ -4987,6 +5524,7 @@ pub mod live {
                     self.ensure_n_ctx(
                         n_tokens.saturating_add(req.max_tokens.max(1) as usize),
                         req.n_ctx,
+                        false,
                     )?;
                     // Clear KV / recurrent state from any previous request on this context.
                     // SAFETY: `self.ctx` is valid and exclusively borrowed via `&mut self`.
@@ -5082,6 +5620,7 @@ pub mod live {
                     self.ensure_n_ctx(
                         n_prompt.saturating_add(req.max_tokens.max(1) as usize),
                         req.n_ctx,
+                        false,
                     )?;
                     // Clear KV / recurrent state from any previous request on this context.
                     // SAFETY: `self.ctx` is valid and exclusively borrowed via `&mut self`.
@@ -5134,6 +5673,7 @@ pub mod live {
                 self.ensure_n_ctx(
                     n_prompt.saturating_add(req.max_tokens.max(1) as usize),
                     req.n_ctx,
+                    false,
                 )?;
                 // Clear KV / recurrent state from any previous request on this context.
                 // SAFETY: `self.ctx` is valid and exclusively borrowed via `&mut self`.
@@ -5576,7 +6116,7 @@ pub mod live {
                         let imask = spec.return_image_pad_mask.then(|| {
                             build_image_pad_mask_from_mtmd_chunks(chunks.spans(), image_pad_id)
                         });
-                        self.ensure_n_ctx(total_tokens, spec.n_ctx)?;
+                        self.ensure_n_ctx(total_tokens, spec.n_ctx, true)?;
                         PreparedHsInput::Multimodal {
                             chunks,
                             total_tokens,
@@ -5592,7 +6132,7 @@ pub mod live {
                         let required = spec
                             .effective_max_length()
                             .map_or(raw_tokens.len(), |max_len| raw_tokens.len().min(max_len));
-                        self.ensure_n_ctx(required, spec.n_ctx)?;
+                        self.ensure_n_ctx(required, spec.n_ctx, true)?;
                         PreparedHsInput::Text { raw_tokens }
                     }
                 } else {
@@ -5604,7 +6144,7 @@ pub mod live {
                     let required = spec
                         .effective_max_length()
                         .map_or(raw_tokens.len(), |max_len| raw_tokens.len().min(max_len));
-                    self.ensure_n_ctx(required, spec.n_ctx)?;
+                    self.ensure_n_ctx(required, spec.n_ctx, true)?;
                     PreparedHsInput::Text { raw_tokens }
                 };
 
@@ -5858,12 +6398,16 @@ pub mod live {
     /// NUL-terminated C regex pattern matching [`super::PLE_CPU_OVERRIDE_PATTERN`].
     const PLE_CPU_OVERRIDE_CSTR: &std::ffi::CStr = c"^(per_layer_token_embd|engram_embd)\\.";
 
-    /// Owns `llama_model_params` alongside any `tensor_buft_overrides` array and optional
-    /// temporary borrowed-CPU placement buffer type so pointers passed to
-    /// `llama_model_init_from_user` / `llama_model_load_from_file` stay valid for the entire load.
+    /// Owns `llama_model_params` alongside any `tensor_buft_overrides` array, dynamic override
+    /// regex string(s), and optional temporary borrowed-CPU placement buffer type so pointers
+    /// passed to `llama_model_init_from_user` / `llama_model_load_from_file` stay valid for the
+    /// entire load.
     pub(super) struct OwnedModelParams<'a> {
         params: ffi::LlamaModelParams,
         overrides: Vec<ffi::LlamaModelTensorBuftOverride>,
+        /// Arc-backed NUL-terminated MoE routed-expert override regex referenced by `overrides`
+        /// (avoids `Box`/`Unique` pointer invalidation when `OwnedModelParams` moves).
+        _moe_override_pattern: Option<Arc<CString>>,
         _borrowed_cpu_buft: Option<loader::live::BorrowedCpuBuftGuard<'a>>,
     }
 
@@ -5880,6 +6424,7 @@ pub mod live {
                 is_mmap_file,
                 from_pinned_weights,
                 None,
+                None,
             )
         }
     }
@@ -5890,6 +6435,7 @@ pub mod live {
             place_ple_on_cpu: bool,
             is_mmap_file: bool,
             from_pinned_weights: bool,
+            moe_override_pattern: Option<&str>,
             borrowed_cpu_buft: Option<loader::live::BorrowedCpuBuftGuard<'a>>,
         ) -> Self {
             // SAFETY: Always initialize from `llama_model_default_params()` to preserve ABI defaults.
@@ -5923,6 +6469,21 @@ pub mod live {
                     pattern: PLE_CPU_OVERRIDE_CSTR.as_ptr(),
                     buft: cpu_buft,
                 });
+            }
+            let moe_override_cstr = moe_override_pattern
+                .and_then(|pat| CString::new(pat).ok())
+                .map(Arc::new);
+            if let Some(ref pat) = moe_override_cstr {
+                // SAFETY: `ggml_backend_cpu_buffer_type()` returns the global static CPU buffer
+                // type (enabling upstream `llama_model_loader` to select optimal CPU repacked
+                // weight buffer types for routed MoE experts).
+                let cpu_buft = unsafe { ffi::ggml_backend_cpu_buffer_type() };
+                overrides.push(ffi::LlamaModelTensorBuftOverride {
+                    pattern: pat.as_ptr(),
+                    buft: cpu_buft,
+                });
+            }
+            if !overrides.is_empty() {
                 overrides.push(ffi::LlamaModelTensorBuftOverride {
                     pattern: std::ptr::null(),
                     buft: std::ptr::null_mut(),
@@ -5932,6 +6493,7 @@ pub mod live {
             Self {
                 params,
                 overrides,
+                _moe_override_pattern: moe_override_cstr,
                 _borrowed_cpu_buft: borrowed_cpu_buft,
             }
         }
