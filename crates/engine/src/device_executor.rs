@@ -1495,6 +1495,31 @@ impl DeviceExecutor {
             "executor stalled on liveness evidence; stopping"
         );
         let _ = self.cancellation.kill();
+        // On a shared multi-lane `cozy-runtime` daemon (`lane_attached == true`),
+        // `cancellation.kill()` only sends a cooperative Cancel and closes this lane's socket so
+        // sibling lanes stay alive. When liveness proves the runtime itself is wedged (sustained
+        // `busy_without_progress`, `driver_fault`, `stuck_in_kernel`, or `hung`), cooperative
+        // Cancel cannot execute inside a spinning NCCL/CUDA thread: SIGKILL the wedged daemon OS
+        // process immediately so it releases its GPUs and Engine respawns a fresh daemon (cl-1435).
+        let fatal_wedge = matches!(
+            report.evidence,
+            Some(
+                platform::liveness::Evidence::BusyWithoutProgress
+                    | platform::liveness::Evidence::DriverFault
+                    | platform::liveness::Evidence::StuckInKernel
+                    | platform::liveness::Evidence::Hung
+            )
+        );
+        if self.lane_attached && fatal_wedge {
+            tracing::error!(
+                request = request.unwrap_or(""),
+                command = command_name,
+                pid,
+                evidence,
+                "SIGKILLing wedged shared cozy-runtime daemon so stuck GPU/NCCL threads release all GPUs"
+            );
+            let _ = self.exact.kill();
+        }
         io::Error::new(
             io::ErrorKind::TimedOut,
             ExecutorStalled { pid, report },
@@ -1544,6 +1569,13 @@ impl DeviceExecutor {
             platform::liveness::ProcessSampler::with_gpus(self.birth.clone(), gpu_entries)
         };
         let mut tracker = platform::liveness::Tracker::with_floor(Instant::now(), liveness_floor);
+        if matches!(command, Command::Invoke(_)) {
+            // Owner decision (2026-12-18, cl-1435): automatically kill invokes that sustain
+            // `busy_without_progress` past the safe 240 s ceiling rather than warning indefinitely.
+            tracker = tracker.with_busy_without_progress_kill_after(
+                platform::liveness::DEFAULT_BUSY_WITHOUT_PROGRESS_KILL_AFTER,
+            );
+        }
         let mut progress_count = 0u64;
         // Prime baseline OS/GPU meters before entering the frame loop.
         let initial_obs = sampler.sample(progress_count);

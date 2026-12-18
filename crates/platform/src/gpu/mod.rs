@@ -5,9 +5,15 @@
 mod apple;
 mod cuda;
 mod faults;
+mod monitor;
 
 pub use cuda::{open as open_cuda, probe_cudnn_version};
 pub use faults::{Fault, watch_faults};
+pub use monitor::{
+    DeviceSnapshot, cached_display_active, cached_gauge, cached_reading, cached_utilization,
+    is_monitored, monitor_has_nvml, nvml_in_flight_since_ms, nvml_last_ok_ms, nvml_wedge_age_ms,
+    start_monitor,
+};
 
 use crate::{Error, Result};
 use nvml_wrapper::{
@@ -23,7 +29,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-static NVML: OnceLock<Nvml> = OnceLock::new();
+pub(super) static NVML: OnceLock<Nvml> = OnceLock::new();
 static NVML_INIT: Mutex<()> = Mutex::new(());
 
 /// Returns the process-wide NVML handle, initializing it once on first success.
@@ -726,11 +732,15 @@ struct Row {
     said: bool,
 }
 
+/// Bounded wait for `gpu-peak` to return its collected samples on `Peak::end` / `Drop` so a wedged
+/// NVIDIA driver (`os_acquire_rwlock_read`) can never deadlock run cleanup (`cl-1435`).
+const PEAK_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// A call's GPUs, read every 100 ms on a thread of its own from [`Peak::watch`] until
 /// [`Peak::end`] (or its drop). A GPU NVML cannot open is left out.
 pub struct Peak {
     stop: Option<std::sync::mpsc::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<Vec<Used>>>,
+    done: Option<std::sync::mpsc::Receiver<Vec<Used>>>,
 }
 
 impl Peak {
@@ -756,6 +766,7 @@ impl Peak {
 
     fn spawn(source: impl FnOnce() -> Source + Send + 'static, mut hot: Option<Slowed>) -> Option<Peak> {
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Vec<Used>>(1);
         let thread = std::thread::Builder::new().name("gpu-peak".into()).spawn(move || {
             let source = source();
             // Each GPU's row owns its device/recording source so filtering never misaligns indices.
@@ -823,27 +834,32 @@ impl Peak {
                     }
                 }
             }
-            rows.into_iter()
+            let out: Vec<Used> = rows
+                .into_iter()
                 .map(|mut row| {
                     row.clocks.fill(&mut row.used, row.limit);
                     row.used
                 })
-                .collect()
+                .collect();
+            let _ = done_tx.send(out);
         });
-        thread.ok().map(|thread| Peak { stop: Some(stop), thread: Some(thread) })
+        thread.ok().map(|_| Peak { stop: Some(stop), done: Some(done_rx) })
     }
 
     pub fn end(mut self) -> Vec<Used> {
         self.stop.take();
-        self.thread.take().and_then(|thread| thread.join().ok()).unwrap_or_default()
+        self.done
+            .take()
+            .and_then(|done| done.recv_timeout(PEAK_JOIN_TIMEOUT).ok())
+            .unwrap_or_default()
     }
 }
 
 impl Drop for Peak {
     fn drop(&mut self) {
         self.stop.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(done) = self.done.take() {
+            let _ = done.recv_timeout(PEAK_JOIN_TIMEOUT);
         }
     }
 }
