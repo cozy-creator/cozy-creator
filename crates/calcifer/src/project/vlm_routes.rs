@@ -3,7 +3,7 @@
 //! - `POST /v1/projects/{id}/rewrite` (SSE streaming Universal Live Prompt Rewriter, `#4406` Phase 1)
 //! - `POST /v1/projects/{id}/assets/{name}/caption` (per-asset VLM auto-description, `#4408` Phase 3)
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     convert::Infallible,
     path::{Path as FsPath, PathBuf},
     sync::Arc,
@@ -243,8 +243,15 @@ pub(super) fn collect_rewrite_context(
     prompt: &str,
     include_images: bool,
 ) -> (Vec<RewriteMention>, Vec<(String, PathBuf)>) {
-    let (mentions, image_targets, _image_slots) =
-        collect_rewrite_context_from_prompts(folder, doc, lock, stand, &[prompt], include_images);
+    let (mentions, image_targets, _image_slots) = collect_rewrite_context_from_prompts(
+        folder,
+        doc,
+        lock,
+        stand,
+        None,
+        &[prompt],
+        include_images,
+    );
     (mentions, image_targets)
 }
 
@@ -253,24 +260,37 @@ fn collect_rewrite_context_from_prompts(
     doc: &Doc,
     lock: &folder::Lock,
     stand: &[format::Standing],
+    own_asset: Option<usize>,
     prompts: &[&str],
     include_images: bool,
 ) -> (
     Vec<RewriteMention>,
     Vec<(String, PathBuf)>,
-    std::collections::BTreeMap<String, usize>,
+    BTreeMap<String, usize>,
 ) {
     let mut mentions: Vec<RewriteMention> = Vec::new();
     let mut image_targets: Vec<(String, PathBuf)> = Vec::new();
     let mut edit_image_pos: Option<usize> = None;
     let mut seen_mentions: HashMap<(String, String), usize> = HashMap::new();
-    let mut image_key_to_idx: std::collections::BTreeMap<String, usize> =
-        std::collections::BTreeMap::new();
+    let mut image_key_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut slot_image_to_idx: HashMap<(String, String), usize> = HashMap::new();
 
     for prompt in prompts {
         for inner in graph::mentions(prompt) {
-            let Some(parsed) = graph::mention(inner) else {
-                continue;
+            let (role_prefix, stripped) = graph::strip_role(inner);
+            let parsed = if doc.dotted_box(stripped).is_some() {
+                graph::Mention {
+                    role: role_prefix,
+                    name: stripped,
+                    version: None,
+                    part: None,
+                    span: None,
+                }
+            } else {
+                let Some(m) = graph::mention(inner) else {
+                    continue;
+                };
+                m
             };
             let role = if parsed.is_edit() {
                 "edit".to_owned()
@@ -279,6 +299,13 @@ fn collect_rewrite_context_from_prompts(
             } else {
                 "reference".to_owned()
             };
+            let is_self = graph::name_key(parsed.name) == graph::SELF;
+            let found_idx = if is_self {
+                own_asset.filter(|_| parsed.version.is_some())
+            } else {
+                doc.find(parsed.name)
+                    .or_else(|| doc.dotted_box(parsed.name))
+            };
             let spelled_key = parsed
                 .spelled(&graph::name_key(parsed.name))
                 .to_ascii_lowercase();
@@ -286,15 +313,13 @@ fn collect_rewrite_context_from_prompts(
             // (promoting `"edit"` over `"reference"`, matching `binder.rs`), while keeping distinct
             // slot roles (`first_frame`, `last_frame`, ...) and distinct spans (`:0-48` vs `:48-96`)
             // separate.
-            let dedup_bucket = if parsed.is_edit() || parsed.role.is_reference() {
+            let is_positional = parsed.is_edit() || parsed.role.is_reference();
+            let dedup_bucket = if is_positional {
                 "media".to_owned()
             } else {
                 role.clone()
             };
             let dedup_key = (dedup_bucket, spelled_key.clone());
-            let found_idx = doc
-                .find(parsed.name)
-                .or_else(|| doc.dotted_box(parsed.name));
 
             if let Some(&existing_idx) = seen_mentions.get(&dedup_key) {
                 if parsed.is_edit() && !mentions[existing_idx].role.eq_ignore_ascii_case("edit") {
@@ -310,8 +335,13 @@ fn collect_rewrite_context_from_prompts(
                         let asset = &doc.assets[j];
                         let description = (!asset.description.trim().is_empty())
                             .then(|| asset.description.clone());
+                        let key = if is_self {
+                            parsed.spelled(parsed.name)
+                        } else {
+                            parsed.spelled(&asset.name)
+                        };
                         mentions.push(RewriteMention {
-                            key: parsed.spelled(&asset.name),
+                            key,
                             role: role.clone(),
                             kind: asset.kind.clone(),
                             asset_type: asset.asset_type.clone(),
@@ -335,39 +365,43 @@ fn collect_rewrite_context_from_prompts(
                 && doc.assets[j].kind == "image"
             {
                 let needs_edit_slot = parsed.is_edit() && edit_image_pos.is_none();
-                if let Some((sha, path)) = asset_image_file(folder, doc, lock, stand, j, parsed.version) {
-                    if let Some(&existing_pos) = image_key_to_idx.get(&spelled_key) {
-                        if needs_edit_slot {
-                            image_targets[existing_pos] = (sha, path);
-                            edit_image_pos = Some(existing_pos);
-                        }
-                    } else if let Some(existing_pos) = image_targets
-                        .iter()
-                        .position(|(held_sha, _)| *held_sha == sha)
-                    {
-                        if needs_edit_slot {
-                            edit_image_pos = Some(existing_pos);
-                        }
-                        if parsed.is_edit() || parsed.role.is_reference() {
-                            image_key_to_idx.insert(spelled_key, existing_pos);
-                        }
-                    } else {
-                        let pos = image_targets.len();
-                        if needs_edit_slot {
-                            edit_image_pos = Some(pos);
-                        }
-                        image_targets.push((sha, path));
-                        if parsed.is_edit() || parsed.role.is_reference() {
+                if let Some((sha, path)) =
+                    asset_image_file(folder, doc, lock, stand, j, parsed.version)
+                {
+                    if is_positional {
+                        // Deduplicate strictly by logical mention key (matching `binder.rs`
+                        // Render, cl-1431 / QP-6 / xs-266 case 1): repeated mentions of the same
+                        // logical asset share one slot, while distinct named boxes or versioned
+                        // mentions that happen to hold the same file bytes keep distinct slots so
+                        // Enhance and Render never diverge on `<imageN>` numbering.
+                        if let Some(&existing_pos) = image_key_to_idx.get(&spelled_key) {
+                            if needs_edit_slot {
+                                image_targets[existing_pos] = (sha, path);
+                                edit_image_pos = Some(existing_pos);
+                            }
+                        } else {
+                            let pos = image_targets.len();
+                            if needs_edit_slot {
+                                edit_image_pos = Some(pos);
+                            }
+                            image_targets.push((sha, path));
                             image_key_to_idx.insert(spelled_key, pos);
                         }
+                    } else {
+                        let slot_key = (role, spelled_key);
+                        slot_image_to_idx.entry(slot_key).or_insert_with(|| {
+                            let pos = image_targets.len();
+                            image_targets.push((sha, path));
+                            pos
+                        });
                     }
                 }
             }
         }
     }
 
-    // Match `cozy-runtime`'s `promote_edit_to_front()` so Image 1 / Picture 1 seen by the VLM
-    // aligns 1-to-1 with the edit target image received by the diffusion model.
+    // Match `binder.rs`'s `promote_edit_to_front` so Image 1 / `<image1>` seen by the enhancer
+    // aligns 1-to-1 with the edit target image sent by Render.
     if let Some(pos) = edit_image_pos
         && pos > 0
     {
@@ -504,6 +538,7 @@ impl<'a> RewriteProject<'a> {
             doc,
             self.lock,
             &stand,
+            asset_idx,
             &prompt_sources,
             asked.include_images,
         );
@@ -670,6 +705,7 @@ pub(super) async fn rewrite_prompt(
         .iter()
         .map(|(_, path)| strassen_media::image::probe_file(path).map(|h| (h.width, h.height)))
         .collect();
+    let empty_slots = BTreeMap::new();
     let native_plan = rewrite_native::resolve_rewriter_override(
         rewriter.as_deref(),
         &request.tool,
@@ -677,6 +713,11 @@ pub(super) async fn rewrite_prompt(
         asset_models.as_ref(),
         &request.prompt,
         if source_is_enhanced { &[] } else { &request.mentions },
+        if source_is_enhanced {
+            &empty_slots
+        } else {
+            &request.image_slots
+        },
         image_targets.len(),
         &image_sizes,
         request.aspect_ratio.as_deref(),
@@ -716,6 +757,7 @@ pub(super) async fn rewrite_prompt(
         max_tokens,
         temperature,
         top_p,
+        top_k,
         presence_penalty,
         thinking,
         stop,
@@ -731,6 +773,7 @@ pub(super) async fn rewrite_prompt(
             plan.max_tokens,
             plan.temperature,
             plan.top_p,
+            plan.top_k,
             plan.presence_penalty,
             plan.thinking,
             plan.stop,
@@ -754,6 +797,7 @@ pub(super) async fn rewrite_prompt(
                 profile.temperature,
                 profile.top_p,
                 None,
+                None,
                 thinking,
                 Vec::new(),
                 request.supports_negative,
@@ -773,6 +817,7 @@ pub(super) async fn rewrite_prompt(
         max_tokens,
         temperature,
         top_p,
+        top_k,
         presence_penalty,
         thinking,
         stop,
@@ -793,6 +838,7 @@ pub(super) async fn rewrite_prompt(
             labels,
             pictures,
             picture_limit,
+            image_sizes,
             suggest_aspect_ratio: request.suggest_aspect_ratio,
         },
         REWRITE_SSE_KEEPALIVE_INTERVAL,
@@ -816,6 +862,8 @@ struct Drafted {
     /// How many pictures the enhancer saw, of at most `picture_limit`.
     pictures: usize,
     picture_limit: Option<usize>,
+    /// Ordered dimensions of the attached pictures (used to resolve Qwen-Image 2.1 PE `ratio_follow`).
+    image_sizes: Vec<Option<(u32, u32)>>,
     /// Whether `rewrite_done` may emit an optional enhancer-suggested `aspect_ratio`
     /// (`aspect_ratio` unset, not an edit target / `edit_frame`, primary prompt field).
     suggest_aspect_ratio: bool,
@@ -945,8 +993,11 @@ fn rewrite_done(
     enhancer: &Enhancer,
     drafted: &Drafted,
 ) -> Result<Value, Value> {
-    let unwrapped =
-        rewrite_native::unwrap_native_output_with_aspect(accumulated, enhancer.unwrap_kind);
+    let unwrapped = rewrite_native::unwrap_native_output_with_aspect(
+        accumulated,
+        enhancer.unwrap_kind,
+        &drafted.image_sizes,
+    );
     let cleaned = vlm::strip_think_blocks(&unwrapped.text);
     let (header_aspect_ratio, body) = rewrite::strip_leading_aspect_ratio(&cleaned);
     let (pos, neg) =
@@ -1039,6 +1090,7 @@ pub(super) async fn caption_asset(
         max_tokens: CAPTION_MAX_TOKENS,
         temperature: 0.25,
         top_p: None,
+        top_k: None,
         presence_penalty: None,
         thinking: false,
         stop: Vec::new(),
@@ -1711,13 +1763,60 @@ mod tests {
             &Enhancer {
                 id: "native".into(),
                 label: "Qwen-Image 2.1 PE".into(),
-                unwrap_kind: NativeOutputUnwrap::JsonField(&["rewritten_prompt", "rewrited_prompt", "prompt"]),
+                unwrap_kind: NativeOutputUnwrap::QwenImage2Pe,
             },
             &suggest_drafted,
         )
         .unwrap();
         assert_eq!(done_qwen_pe["prompt"], json!("A tall cathedral nave"));
         assert_eq!(done_qwen_pe["aspect_ratio"], json!("3:4"));
+
+        // Qwen-Image 2.1 PE `ratio_follow` resolves against `drafted.image_sizes` ONLY when
+        // `suggest_aspect_ratio == true`, preserving the neutral-canvas / explicit-AR / edit guard.
+        let follow_drafted = Drafted {
+            pictures: 2,
+            image_sizes: vec![Some((768, 1344)), Some((1344, 768))],
+            suggest_aspect_ratio: true,
+            ..Drafted::default()
+        };
+        let done_qwen_follow = rewrite_done(
+            r#"{"rewrited_prompt":"Place <image1> into <image2>","ratio_follow":"<image2>"}"#,
+            "qwen-image-2",
+            "Qwen-Image 2.1",
+            "qwen-image-2/image",
+            false,
+            &Enhancer {
+                id: "native".into(),
+                label: "Qwen-Image 2.1 PE".into(),
+                unwrap_kind: NativeOutputUnwrap::QwenImage2Pe,
+            },
+            &follow_drafted,
+        )
+        .unwrap();
+        assert_eq!(done_qwen_follow["prompt"], json!("Place <image1> into <image2>"));
+        assert_eq!(done_qwen_follow["aspect_ratio"], json!("7:4"));
+
+        let follow_suppressed = Drafted {
+            pictures: 2,
+            image_sizes: vec![Some((768, 1344)), Some((1344, 768))],
+            suggest_aspect_ratio: false,
+            ..Drafted::default()
+        };
+        let done_qwen_follow_suppressed = rewrite_done(
+            r#"{"rewritten_prompt":"Edit <image1>","ratio_follow":"<image2>"}"#,
+            "qwen-image-2",
+            "Qwen-Image 2.1",
+            "qwen-image-2/image",
+            false,
+            &Enhancer {
+                id: "native".into(),
+                label: "Qwen-Image 2.1 PE".into(),
+                unwrap_kind: NativeOutputUnwrap::QwenImage2Pe,
+            },
+            &follow_suppressed,
+        )
+        .unwrap();
+        assert!(done_qwen_follow_suppressed.get("aspect_ratio").is_none());
 
         let done_ideo_ar = rewrite_done(
             r#"{"target_canvas":"2:3","instruction_caption":{"high_level_instruction":"Place hero on poster"}}"#,
@@ -1932,5 +2031,144 @@ mod tests {
         assert!(body.contains("event: delta\n"));
         assert!(body.contains("event: done\n"));
         assert!(body.contains("A cinematic fox in snow."));
+    }
+
+    #[test]
+    fn collect_rewrite_context_keeps_distinct_named_assets_sharing_bytes_aligned_with_binder() {
+        let dir = tempfile::tempdir().unwrap();
+        let files_dir = dir.path().join(folder::FILES);
+        std::fs::create_dir_all(&files_dir).unwrap();
+
+        let shared_hex = "1".repeat(64);
+        let cat_hex = "2".repeat(64);
+        let shared_sha = format!("sha256:{shared_hex}");
+        let cat_sha = format!("sha256:{cat_hex}");
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        std::fs::write(files_dir.join(format!("{shared_hex}.png")), png).unwrap();
+        std::fs::write(files_dir.join(format!("{cat_hex}.png")), png).unwrap();
+
+        let mut lock = Lock::default();
+        for (sha, hex) in [(&shared_sha, &shared_hex), (&cat_sha, &cat_hex)] {
+            lock.files.insert(
+                sha.clone(),
+                File {
+                    sha256: sha.clone(),
+                    path: format!("files/{hex}.png"),
+                    here: true,
+                    ..Default::default()
+                },
+            );
+        }
+        // `hero` (v1) and `hero_copy` (v1) share the exact same file bytes (`shared_sha`),
+        // and `hero` standing version is v1 so `<hero>` and `<hero.1>` also share `shared_sha`.
+        lock.asset_mut("hero", "image").versions.push(Version {
+            number: 1,
+            files: Files::from([("image".to_owned(), shared_sha.clone())]),
+            ..Default::default()
+        });
+        lock.asset_mut("hero_copy", "image").versions.push(Version {
+            number: 1,
+            files: Files::from([("image".to_owned(), shared_sha.clone())]),
+            ..Default::default()
+        });
+        lock.asset_mut("cat", "image").versions.push(Version {
+            number: 1,
+            files: Files::from([("image".to_owned(), cat_sha.clone())]),
+            ..Default::default()
+        });
+
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "hero-id".into(),
+                    name: "hero".into(),
+                    fields: vec![("node_kind".into(), json!("image"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "hero-copy-id".into(),
+                    name: "hero_copy".into(),
+                    fields: vec![("node_kind".into(), json!("image"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "cat-id".into(),
+                    name: "cat".into(),
+                    fields: vec![("node_kind".into(), json!("image"))],
+                    at: None,
+                },
+            ],
+        };
+        let folder = Folder::at(dir.path());
+        let doc = Doc::of(&folder, &written, &lock).unwrap();
+        let stand = doc.stand(&lock);
+
+        // 1. Two distinct named boxes sharing bytes (`<hero>`, `<hero_copy>`) + `<cat>` keep
+        //    3 distinct slots (0, 1, 2) so `<cat>` is `<image3>` in both Enhance and Render.
+        let (mentions, images, slots) = collect_rewrite_context_from_prompts(
+            &folder,
+            &doc,
+            &lock,
+            &stand,
+            None,
+            &["Combine <hero> and <hero_copy> beside <cat>"],
+            true,
+        );
+        assert_eq!(mentions.len(), 3);
+        assert_eq!(images.len(), 3);
+        assert_eq!(slots.get("hero"), Some(&0));
+        assert_eq!(slots.get("hero copy"), Some(&1));
+        assert_eq!(slots.get("cat"), Some(&2));
+        let (ordered, key_to_idx) = rewrite::ordered_image_refs_with_slots(&mentions, &slots);
+        assert_eq!(ordered.len(), 3);
+        assert_eq!(key_to_idx.get("hero"), Some(&0));
+        assert_eq!(key_to_idx.get("hero copy"), Some(&1));
+        assert_eq!(key_to_idx.get("cat"), Some(&2));
+
+        // 2. `<hero>` + `<hero.1>` (same standing version bytes) + `<cat>` also keep 3 slots.
+        let (_v_mentions, v_images, v_slots) = collect_rewrite_context_from_prompts(
+            &folder,
+            &doc,
+            &lock,
+            &stand,
+            None,
+            &["Compare <hero> with <hero.1> next to <cat>"],
+            true,
+        );
+        assert_eq!(v_images.len(), 3);
+        assert_eq!(v_slots.get("hero"), Some(&0));
+        assert_eq!(v_slots.get("hero.1"), Some(&1));
+        assert_eq!(v_slots.get("cat"), Some(&2));
+
+        // 3. Repeated mentions of the SAME named asset still deduplicate cleanly.
+        let (_r_mentions, r_images, r_slots) = collect_rewrite_context_from_prompts(
+            &folder,
+            &doc,
+            &lock,
+            &stand,
+            None,
+            &["Show <hero> beside <cat> and zoom on <hero>"],
+            true,
+        );
+        assert_eq!(r_images.len(), 2);
+        assert_eq!(r_slots.get("hero"), Some(&0));
+        assert_eq!(r_slots.get("cat"), Some(&1));
+
+        // 4. Edit promotion on the second duplicate-byte box (`<edit:hero_copy>`) promotes
+        //    `hero_copy` to slot 0 (`<image1>`), shifting `hero` to slot 1 and keeping `cat` at 2.
+        let (_e_mentions, e_images, e_slots) = collect_rewrite_context_from_prompts(
+            &folder,
+            &doc,
+            &lock,
+            &stand,
+            None,
+            &["Put <hero> onto <edit:hero_copy> beside <cat>"],
+            true,
+        );
+        assert_eq!(e_images.len(), 3);
+        assert_eq!(e_slots.get("hero copy"), Some(&0));
+        assert_eq!(e_slots.get("hero"), Some(&1));
+        assert_eq!(e_slots.get("cat"), Some(&2));
     }
 }

@@ -798,10 +798,10 @@ pub(crate) fn ordered_image_refs(mentions: &[RewriteMention]) -> Vec<&RewriteMen
     refs
 }
 
-/// Orders positional image mentions aligned 1-to-1 with `image_slots` when present (so
-/// duplicate-SHA asset aliases share the same image slot index as `image_targets` after edit
-/// promotion), returning `(ordered_refs, canonical_key_to_label_idx)`.
-fn ordered_image_refs_with_slots<'a>(
+/// Orders positional image mentions aligned 1-to-1 with `image_slots` when present (keyed by
+/// logical mention identity after edit promotion, matching `binder.rs` and `image_targets`),
+/// returning `(ordered_refs, canonical_key_to_label_idx)`.
+pub(crate) fn ordered_image_refs_with_slots<'a>(
     mentions: &'a [RewriteMention],
     image_slots: &BTreeMap<String, usize>,
 ) -> (Vec<&'a RewriteMention>, BTreeMap<String, usize>) {
