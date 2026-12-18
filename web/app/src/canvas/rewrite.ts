@@ -234,11 +234,10 @@ function primaryModelRef(modelsField: unknown): string | undefined {
 /**
  * Deterministic CRDT map key for `fields.enhanced`, matching Rust `rewrite::model_key` and `Asset::active_model_key`:
  * 1. Strip `@release` and leading `_/` or `local/` from `tool` -> `plainTool`.
- * 2. Return `undefined` for `cozy/auto` (Auto routes & compiles into the chosen concrete model's slot at render time).
- * 3. Extract the explicit primary checkpoint override from `modelsField` via `primaryModelRef`
+ * 2. Extract the explicit primary checkpoint override from `modelsField` via `primaryModelRef`
  *    (supporting bare strings, sorted map keys, `.models.` leaf suffixes, `PRIMARY_MODEL_SLOTS` priority,
  *    and non-auxiliary fallback for slots such as `full` / `base_model`), stripping `@release` -> `checkpointSlug`.
- * 4. Return `checkpointSlug ? `${plainTool}@${checkpointSlug}` : plainTool`.
+ * 3. Return `checkpointSlug ? `${plainTool}@${checkpointSlug}` : plainTool`.
  */
 export function enhancedModelKey(tool: string | null | undefined, modelsField?: unknown): string | undefined {
   if (typeof tool !== "string") return ""

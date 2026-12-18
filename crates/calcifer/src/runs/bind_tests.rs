@@ -435,7 +435,7 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
             vec![r#"instructions:={"text":"make <a1> realistic","references":[{"key":"a1","type":"image","role":"edit"}]}"#.into()],
             vec![FileTerm {
                 name: Some("instructions.references.0.file".into()),
-                file: handle,
+                file: handle.clone(),
             }],
         ),
     )
@@ -446,6 +446,38 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
     assert_eq!(bound_dotted.payload["instructions"]["references"][0]["role"], json!("edit"));
     assert_eq!(bound_dotted.payload["instructions"]["references"][0]["file"], json!(digest.to_string()));
     assert_eq!(bound_dotted.files.len(), 1);
+
+    // 2b. Empty references array and string-shorthand references both bind cleanly.
+    let bound_empty = bind(
+        "_/minimax-h3-image/generate",
+        None,
+        "",
+        &interface,
+        callable,
+        &mk_terms(
+            vec![r#"instructions:={"text":"a quiet harbor","references":[]}"#.into()],
+            vec![],
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(bound_empty.files.is_empty());
+
+    let bound_shorthand = bind(
+        "_/minimax-h3-image/generate",
+        None,
+        "",
+        &interface,
+        callable,
+        &mk_terms(
+            vec![r#"instructions:={"text":"edit <a1>","references":["a1"]}"#.into()],
+            vec![FileTerm { name: Some("a1".into()), file: handle }],
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bound_shorthand.payload["instructions"]["references"][0], json!(digest.to_string()));
+    assert_eq!(bound_shorthand.files.len(), 1);
 
     // 3. Wrong reference file name fails immediately at submit (before placement).
     let err_wrong = bind(
@@ -464,7 +496,7 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
     assert_eq!(err_wrong.code, "input_file_absent");
     assert!(err_wrong.message.contains("instructions.references.0.file"));
 
-    // 4. Missing `file` on a non-text prompt reference fails immediately with `input_not_staged`.
+    // 4. Missing `file` or disallowed raw `path` locator on a non-text prompt reference fails immediately with `input_not_staged`.
     let err_missing = bind(
         "_/minimax-h3-image/generate",
         None,
@@ -480,4 +512,43 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
     .unwrap_err();
     assert_eq!(err_missing.code, "input_not_staged");
     assert!(err_missing.message.contains("instructions.references.0.file"));
+
+    let err_disallowed = bind(
+        "_/minimax-h3-image/generate",
+        None,
+        "",
+        &interface,
+        callable,
+        &mk_terms(
+            vec![r#"instructions:={"text":"make <a1> realistic","references":[{"key":"a1","type":"image","path":"/etc/passwd","role":"edit"}]}"#.into()],
+            vec![],
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_disallowed.code, "input_not_staged");
+    assert!(err_disallowed.message.contains("instructions.references.0.path"));
+
+    // 5. Text-only `Type::Str` prompts (cl-944) are never falsely rejected by `validate_staged_files`.
+    let anima = api::builtins::find("anima").expect("anima builtin");
+    let anima_iface = anima.interface();
+    let anima_callable = anima_iface
+        .callables
+        .iter()
+        .find(|c| c.name == "image")
+        .expect("anima/image callable");
+    let bound_str = bind(
+        "_/anima/image",
+        None,
+        "",
+        &anima_iface,
+        anima_callable,
+        &mk_terms(
+            vec![r#"instructions:={"text":"a cat in snow","references":[{"key":"a1","type":"image","file":"ignored.png"}]}"#.into()],
+            vec![],
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(bound_str.files.is_empty());
 }

@@ -1460,10 +1460,10 @@ fn asset_at(
             asset_at(&field.ty, &parts[1..], &field.asset_bound.media_types, field.asset_bound.max_bytes)
         }
         Type::Prompt(_)
-            if parts.len() == 3
-                && parts[0] == "references"
-                && !parts[1].is_empty()
-                && matches!(parts[2].as_str(), "file" | "image") =>
+            if parts.first().map(String::as_str) == Some("references")
+                && parts.get(1).is_some_and(|p| !p.is_empty())
+                && (parts.len() == 2
+                    || (parts.len() == 3 && matches!(parts[2].as_str(), "file" | "image"))) =>
         {
             Some((Vec::new(), max))
         }
@@ -1505,10 +1505,10 @@ fn kinds_at(ty: &Type, parts: &[String]) -> Vec<String> {
         Type::Asset(kind) | Type::Media { kind, .. } if parts.is_empty() => vec![kind.clone()],
         Type::Media { kind, .. } if parts == ["file"] => vec![kind.clone()],
         Type::Prompt(spec)
-            if parts.len() == 3
-                && parts[0] == "references"
-                && !parts[1].is_empty()
-                && matches!(parts[2].as_str(), "file" | "image") =>
+            if parts.first().map(String::as_str) == Some("references")
+                && parts.get(1).is_some_and(|p| !p.is_empty())
+                && (parts.len() == 2
+                    || (parts.len() == 3 && matches!(parts[2].as_str(), "file" | "image"))) =>
         {
             spec.kinds().to_vec()
         }
@@ -1575,7 +1575,7 @@ fn embedded_files(ty: &Type, value: &Value, path: &str, terms: &Terms, out: &mut
                 }
             }
         }
-        (Type::Prompt(_), Value::Object(object)) | (Type::Str, Value::Object(object)) => {
+        (Type::Prompt(_), Value::Object(object)) => {
             if let Some(refs) = object.get("references") {
                 embedded_prompt_refs(refs, &format!("{path}.references"), out)?;
             }
@@ -2133,14 +2133,6 @@ fn check_staged_value(
             }
             _ => Ok(()),
         },
-        Type::Str => {
-            if let Value::Object(obj) = value
-                && let Some(refs) = obj.get("references")
-            {
-                check_staged_prompt_refs(refs, &format!("{path}.references"), staged)?;
-            }
-            Ok(())
-        }
         Type::Struct(members) | Type::Pickup(members) => {
             let Value::Object(obj) = value else {
                 return Ok(());
@@ -2205,7 +2197,8 @@ fn check_staged_value(
             }
             Err(first_err.unwrap_or_else(|| not_staged(path)))
         }
-        Type::Int
+        Type::Str
+        | Type::Int
         | Type::Float
         | Type::Bool
         | Type::Null
