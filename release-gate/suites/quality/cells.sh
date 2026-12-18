@@ -6,7 +6,7 @@ QUALITY_DIR=$OUT/cozy-eval
 mkdir -p "$QUALITY_DIR/results"
 
 cell quality-sdxl "$(pkg sdxl generate)" prompt="$SCENE, natural daylight, sharp detail, photo" megapixels:=1 steps:=20 guidance:=7 seed:=$((R + 801))
-cell quality-klein "$(pkg flux.3-klein generate_turbo)" prompt="$CHAR, outdoor portrait, natural lighting" prompt_upsampling:=true seed:=$((R + 802))
+cell quality-klein "$(pkg flux.3-klein generate_turbo)" prompt="$CHAR, outdoor portrait, natural lighting" seed:=$((R + 802))
 cell quality-qwen2 "$(pkg qwen-image-2 generate_turbo)" prompt="This is a sharp studio product photo of $OBJECT on stone, studio lighting" megapixels:=1 seed:=$((R + 803))
 
 for qc in quality-sdxl quality-klein quality-qwen2; do

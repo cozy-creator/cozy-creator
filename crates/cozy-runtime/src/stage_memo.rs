@@ -1441,7 +1441,7 @@ mod tests {
             )
         );
 
-        // 1. Different prompt (or prompt_upsampling expanding the prompt text).
+        // 1. Different prompt.
         let q_upsampled = LlmHiddenStateQuery::flux2(
             "A vivid close-up of a red fox standing in fresh powder snow at dawn",
             Flux2EncoderProfile::Dev,

@@ -788,7 +788,7 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
         .filter(|(key, _)| seen.insert((*key).clone()))
         .map(|(key, slot)| model_slot(key, slot)).collect();
     let package_title = title(&package, summary);
-    let native_rewriter = native_rewriter_of(&package, &package_title, callable, &models);
+    let native_rewriter = native_rewriter_of(&package, &package_title, &models);
     Some(Tool {
         id: format!("{package}/{}", callable.name),
         name: box_name(&package, callable),
@@ -810,12 +810,11 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
     })
 }
 
-/// Declarative single source of truth mapping a tool's package + declared manifest slots/fields
-/// to its optional native prompt rewriter / expander.
+/// Declarative single source of truth mapping a tool's package + declared model slots to its
+/// optional native prompt rewriter / expander (the Enhance step; never run at render).
 pub fn native_rewriter_of(
     package: &str,
     package_title: &str,
-    callable: &Callable,
     models: &[ToolModel],
 ) -> Option<ToolRewriter> {
     let pkg = canonical_package_name(package).to_ascii_lowercase();
@@ -823,13 +822,6 @@ pub fn native_rewriter_of(
         models
             .iter()
             .any(|m| crate::model_ref::slot_leaf(&m.slot).eq_ignore_ascii_case(want))
-    };
-    let has_field = |want: &str| {
-        callable
-            .request
-            .fields
-            .iter()
-            .any(|f| f.name.eq_ignore_ascii_case(want))
     };
     let present_slots = |candidates: &[&str]| -> Vec<String> {
         candidates
@@ -876,7 +868,7 @@ pub fn native_rewriter_of(
             description: Some("Ideogram 4.6 native Qwen3-VL + Magic Prompt LoRA".to_owned()),
             slots: present_slots(&["magic_prompt_lora", "text_encoder"]),
         }),
-        "ltx-2.5" | "ltx-2-5" if has_field("prompt_upsampling") && has_slot("text_encoder") => {
+        "ltx-2.5" | "ltx-2-5" if has_slot("text_encoder") => {
             Some(ToolRewriter {
                 id: "native".to_owned(),
                 label: "LTX-2.5 Gemma-4 Upsampler".to_owned(),
@@ -884,7 +876,7 @@ pub fn native_rewriter_of(
                 slots: present_slots(&["text_encoder"]),
             })
         }
-        "kandinsky-6" if has_field("expand_prompts") && has_slot("text_encoder") => {
+        "kandinsky-6" if has_slot("text_encoder") => {
             Some(ToolRewriter {
                 id: "native".to_owned(),
                 label: "Kandinsky 6.0 Expander".to_owned(),

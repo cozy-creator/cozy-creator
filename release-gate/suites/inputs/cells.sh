@@ -73,30 +73,30 @@ run_inputs() {  # run_inputs <suffix> <seed offset>: every cell, named with <suf
   pictures p 1 2
   cell "ph3-46479$x" "$(pkg p-h3-image generate)" references:="$PICS" seed:=$((R + 900 + o)) instructions="$PH3_46479"
   fits "ph3-46479$x"
-  cell "ph3-t2i-max$x" "$(pkg p-h3-image generate)" instructions="$(words $LONG)" megapixels:=16 prompt_upsampling:=true seed:=$((R + 901 + o))
+  cell "ph3-t2i-max$x" "$(pkg p-h3-image generate)" instructions="$(words $LONG)" megapixels:=16 seed:=$((R + 901 + o))
   fits "ph3-t2i-max$x"
-  cell "ph3-t2i-noup$x" "$(pkg p-h3-image generate)" instructions="$(words $LONG)" megapixels:=16 prompt_upsampling:=false seed:=$((R + 902 + o))
+  cell "ph3-t2i-noup$x" "$(pkg p-h3-image generate)" instructions="$(words $LONG)" megapixels:=16 seed:=$((R + 902 + o))
   fits "ph3-t2i-noup$x"
   pictures e 8 8
   cell "ph3-edit-max$x" "$(pkg p-h3-image generate)" references:="$PICS" instructions="$MENTIONS$(words $LONG "$MENTIONS")" \
-    megapixels:=16 prompt_upsampling:=true seed:=$((R + 903 + o))
+    megapixels:=16 seed:=$((R + 903 + o))
   fits "ph3-edit-max$x"
   cell "ph3-edit-noup$x" "$(pkg p-h3-image generate)" references:="$PICS" instructions="$MENTIONS$(words $LONG "$MENTIONS")" \
-    megapixels:=16 prompt_upsampling:=false seed:=$((R + 904 + o))
+    megapixels:=16 seed:=$((R + 904 + o))
   fits "ph3-edit-noup$x"
   pictures k 10 4
   cell "klein-max$x" "$(pkg flux.3-klein generate_turbo)" references:="$PICS" prompt="$MENTIONS$(words $LONG "$MENTIONS")" \
-    megapixels:=4 prompt_upsampling:=true seed:=$((R + 905 + o))
+    megapixels:=4 seed:=$((R + 905 + o))
   fits "klein-max$x"
   cell "qwen2-max$x" "$(pkg qwen-image-2 generate)" references:="$PICS" prompt="$MENTIONS$(words $LONG "$MENTIONS")" \
-    megapixels:=4 prompt_upsampling:=true seed:=$((R + 906 + o))
+    megapixels:=4 seed:=$((R + 906 + o))
   fits "qwen2-max$x"
   loads "qwen2-max$x"
   cell "qwen2-noup$x" "$(pkg qwen-image-2 generate)" references:="$PICS" prompt="$MENTIONS$(words $LONG "$MENTIONS")" \
-    megapixels:=4 prompt_upsampling:=false seed:=$((R + 913 + o))
+    megapixels:=4 seed:=$((R + 913 + o))
   fits "qwen2-noup$x"
   cell "flux2-max$x" "$(pkg flux-2 generate_turbo)" references:="$PICS" prompt="$MENTIONS$(words $LONG "$MENTIONS")" \
-    megapixels:=4 prompt_upsampling:=true seed:=$((R + 907 + o))
+    megapixels:=4 seed:=$((R + 907 + o))
   fits "flux2-max$x"
   # The longest prompt on Qwen-Image-2 Turbo at 2 MP (replaced retired qwen-image; se-119).
   cell "qwen-image-max$x" "$(pkg qwen-image-2 generate_turbo)" references:="$PICS" prompt="$MENTIONS$(words $LONG "$MENTIONS")" \
@@ -104,9 +104,9 @@ run_inputs() {  # run_inputs <suffix> <seed offset>: every cell, named with <suf
   fits "qwen-image-max$x"
   pictures f 4 1
   cell "fibo-max$x" "$(pkg fibo-2 generate)" references:="$PICS" prompt="$MENTIONS$(words $LONG "$MENTIONS")" \
-    megapixels:=1 prompt_upsampling:=true seed:=$((R + 909 + o))
+    megapixels:=1 seed:=$((R + 909 + o))
   fits "fibo-max$x"
-  cell "ideogram-max$x" "$(pkg ideogram-4-6 generate)" prompt="$(words $LONG)" magic_prompt:=true seed:=$((R + 910 + o))
+  cell "ideogram-max$x" "$(pkg ideogram-4-6 generate)" prompt="$(words $LONG)" seed:=$((R + 910 + o))
   fits "ideogram-max$x"
   pictures d 16 2
   # The describer's images bind by kind, as positional files.

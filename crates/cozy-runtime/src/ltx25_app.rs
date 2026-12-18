@@ -30,7 +30,7 @@ use ltx_2_5::{
     AudioSpliceSide, AutoencoderKLLTX2Audio, AutoencoderKLLTX2Video,
     FrameEditCompositor, LTX25_AUDIO_CROSSFADE_SECS, LTX25_AUDIO_VAE_LATENT_DOWNSAMPLE_FACTOR,
     LTX25_CONNECTORS_DEFAULT_LEARNABLE_REGISTERS, LTX25_CONNECTORS_TEXT_PROJ_IN_FACTOR, LTX25_FPS,
-    LTX25_GEMMA4_ENHANCE_IMAGE_LONG_SIDE, LTX25_MAX_DURATION_SECS, LTX25_MIN_DURATION_SECS,
+    LTX25_MAX_DURATION_SECS, LTX25_MIN_DURATION_SECS,
     LTX25_SHOT_CUT_SNAP_RADIUS, LTX25_TWO_STAGE_SPATIAL_ALIGN, LTX25_VAE_SPATIAL_STRIDE,
     LTX25_VOCODER_OUTPUT_SAMPLE_RATE, LTX2LatentUpsamplerModel, LTX2VocoderWithBWE,
     Ltx25AudioInput, Ltx25CanvasScheduler, Ltx25DfrRequest, Ltx25ExtendedInputs,
@@ -56,8 +56,8 @@ use tensorfs::store::Checkpoint;
 
 use crate::dispatch::ModelFamily;
 use crate::llm_client::{
-    ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRgbImage, SharedLlmClientCache,
-    resolve_hidden_states_cached, resolve_ltx25_enhanced_prompt,
+    ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache,
+    resolve_hidden_states_cached,
 };
 use crate::media_io::{
     ImageInputSource, IpcStepCallbacks, StagedFileRef, StagedInputError, StagedInputs,
@@ -190,8 +190,6 @@ pub struct Ltx25Request {
     pub dfr: bool,
     /// `1` = 2-stage DFR (e.g. 1080p); `2` = 3-stage 4K UHD DFR with spatial epilogue.
     pub spatial_upscalings: u32,
-    /// Opt-in Gemma-4 prompt enhancement (`base_encoder.py` + `gemma4_{t2v,i2v}_system_prompt.txt`).
-    pub prompt_upsampling: bool,
     pub aspect_ratio: Option<String>,
     pub resolution: Ltx25Resolution,
     pub explicit_dimensions: bool,
@@ -604,17 +602,6 @@ impl Ltx25Request {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let prompt_upsampling = match obj
-            .get("prompt_upsampling")
-            .or_else(|| obj.get("enhance_prompt"))
-            .filter(|v| !v.is_null())
-        {
-            None => false,
-            Some(v) => v
-                .as_bool()
-                .ok_or_else(|| "`prompt_upsampling` must be a boolean".to_owned())?,
-        };
-
         let is_retake_ep = entrypoint.trim().eq_ignore_ascii_case("retake");
         let retake = if is_retake_ep {
             let video_val = obj
@@ -704,7 +691,6 @@ impl Ltx25Request {
             stage_2_ic_lora,
             dfr,
             spatial_upscalings,
-            prompt_upsampling,
             aspect_ratio,
             resolution,
             explicit_dimensions,
@@ -778,7 +764,6 @@ impl Ltx25Request {
         f.insert("ic_lora_video".into(), Value::from(self.video_input.is_some()));
         f.insert("dfr".into(), Value::from(self.dfr));
         f.insert("spatial_upscalings".into(), Value::from(self.spatial_upscalings));
-        f.insert("prompt_upsampling".into(), Value::from(self.prompt_upsampling));
         f.insert("audio".into(), Value::from(self.decode_audio));
         f.insert("profile".into(), Value::from(self.profile.as_str()));
         if let Some(backend) = self.attention_backend {
@@ -812,7 +797,8 @@ pub struct Ltx25Output {
     pub seed: u64,
     pub cancelled: bool,
     pub peak_vram_bytes: u64,
-    pub effective_prompt: Option<String>,
+    /// The text the Gemma text encoder received.
+    pub effective_prompt: String,
 }
 
 /// Companion checkpoint bindings for live CUDA LTX-2.5 execution.
@@ -1103,23 +1089,6 @@ fn rgb8_frames_to_5d_tensor(
     } else {
         ctx.from_host_f32(&ncthw, [1, 3, num_frames, h, w])
     }
-}
-
-fn resize_aspect_ratio_preserving_rgb8(
-    rgb: &[u8],
-    w: u32,
-    h: u32,
-    long_side: u32,
-) -> (u32, u32, Vec<u8>) {
-    let max_dim = w.max(h).max(1);
-    if max_dim <= long_side {
-        return (w, h, rgb.to_vec());
-    }
-    let scale = f64::from(long_side) / f64::from(max_dim);
-    let dst_w = ((f64::from(w) * scale).round() as u32).max(1);
-    let dst_h = ((f64::from(h) * scale).round() as u32).max(1);
-    let resized = strassen_media::fit::cover(rgb, w, h, dst_w, dst_h).unwrap_or_else(|_| rgb.to_vec());
-    (dst_w, dst_h, resized)
 }
 
 fn parse_wav_sample_rate(bytes: &[u8]) -> Option<u32> {
@@ -1420,7 +1389,7 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
             seed: req.seed,
             cancelled: true,
             peak_vram_bytes: 0,
-            effective_prompt: None,
+            effective_prompt: req.prompt.clone(),
         });
     }
 
@@ -1458,39 +1427,13 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
         req.num_frames
     };
 
-    // Optional Gemma-4 prompt enhancement reusing the loaded Gemma-4 text encoder via `cozy-llama`.
     let decoded_first_frame = if let Some(ref src) = req.first_frame {
         Some(src.decode_rgb()?)
     } else {
         None
     };
-    let enhanced_prompt = if req.prompt_upsampling {
-        let ref_img = decoded_first_frame.as_ref().map(|(iw, ih, irgb)| {
-            let (rw, rh, rrgb) = resize_aspect_ratio_preserving_rgb8(
-                irgb,
-                *iw,
-                *ih,
-                LTX25_GEMMA4_ENHANCE_IMAGE_LONG_SIDE,
-            );
-            LlmRgbImage {
-                width: rw,
-                height: rh,
-                rgb: rrgb,
-                id: None,
-            }
-        });
-        let expanded = resolve_ltx25_enhanced_prompt(
-            llm_cfg,
-            llm_cache,
-            &req.prompt,
-            ref_img,
-            req.seed,
-        )?;
-        Some(expanded)
-    } else {
-        None
-    };
-    let prompt_for_conditioning = enhanced_prompt.as_deref().unwrap_or(&req.prompt);
+    let encoded_prompt = req.prompt.clone();
+    let prompt_for_conditioning = encoded_prompt.as_str();
 
     let text_encoder_dim = connectors.config.text_encoder_dim();
     let num_gemma_layers = connectors.config.text_proj_in_factor.saturating_sub(1).max(1);
@@ -1574,7 +1517,7 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
             vocoder,
             &text_tensor,
             &text_mask,
-            enhanced_prompt,
+            encoded_prompt,
             attn_policy,
             work_dir,
             cancel_flag,
@@ -1594,7 +1537,7 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
             vocoder,
             &text_tensor,
             &text_mask,
-            enhanced_prompt,
+            encoded_prompt,
             attn_policy,
             work_dir,
             cancel_flag,
@@ -1845,7 +1788,7 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
             seed: req.seed,
             cancelled: true,
             peak_vram_bytes: 0,
-            effective_prompt: enhanced_prompt,
+            effective_prompt: encoded_prompt,
         });
     }
     let ts_out = ts_res.map_err(|err| Error::Config(err.to_string()))?;
@@ -1895,7 +1838,7 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
         seed: req.seed,
         cancelled: false,
         peak_vram_bytes,
-        effective_prompt: enhanced_prompt,
+        effective_prompt: encoded_prompt,
     })
 }
 
@@ -2033,7 +1976,7 @@ fn execute_ltx25_retake<W: Write + Send + ?Sized>(
     vocoder: &LTX2VocoderWithBWE,
     text_tensor: &Tensor,
     text_mask: &[bool],
-    enhanced_prompt: Option<String>,
+    encoded_prompt: String,
     attn_policy: AttentionPolicy,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
@@ -2148,7 +2091,7 @@ fn execute_ltx25_retake<W: Write + Send + ?Sized>(
                 seed: req.seed,
                 cancelled: true,
                 peak_vram_bytes,
-                effective_prompt: enhanced_prompt,
+                effective_prompt: encoded_prompt,
             });
         }
         let mut piece_rgb = Vec::with_capacity(piece.frames * dst_frame_bytes);
@@ -2338,7 +2281,7 @@ fn execute_ltx25_retake<W: Write + Send + ?Sized>(
         seed: req.seed,
         cancelled: false,
         peak_vram_bytes,
-        effective_prompt: enhanced_prompt,
+        effective_prompt: encoded_prompt,
     })
 }
 
@@ -2358,7 +2301,7 @@ fn execute_ltx25_pickup<W: Write + Send + ?Sized>(
     vocoder: &LTX2VocoderWithBWE,
     text_tensor: &Tensor,
     text_mask: &[bool],
-    enhanced_prompt: Option<String>,
+    encoded_prompt: String,
     attn_policy: AttentionPolicy,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
@@ -2495,7 +2438,7 @@ fn execute_ltx25_pickup<W: Write + Send + ?Sized>(
             seed: req.seed,
             cancelled: true,
             peak_vram_bytes: 0,
-            effective_prompt: enhanced_prompt,
+            effective_prompt: encoded_prompt,
         });
     }
     let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
@@ -2572,7 +2515,7 @@ fn execute_ltx25_pickup<W: Write + Send + ?Sized>(
         seed: req.seed,
         cancelled: false,
         peak_vram_bytes,
-        effective_prompt: enhanced_prompt,
+        effective_prompt: encoded_prompt,
     })
 }
 
@@ -3102,10 +3045,6 @@ struct Ltx25WireRequest {
     #[serde(default)]
     spatial_upscalings: Option<Value>,
     #[serde(default)]
-    prompt_upsampling: Option<Value>,
-    #[serde(default)]
-    enhance_prompt: Option<Value>,
-    #[serde(default)]
     pickup: Option<Value>,
     #[serde(default)]
     video: Option<Value>,
@@ -3179,8 +3118,6 @@ const LTX25_GENERATE_FIELDS: &[&str] = &[
     "stage_2_ic_lora",
     "dfr",
     "spatial_upscalings",
-    "prompt_upsampling",
-    "enhance_prompt",
     "pickup",
     "profile",
     "attention_backend",
@@ -3621,9 +3558,7 @@ impl ModelApp for Ltx25App {
             extra_doc_fields.insert("fps".into(), json!(out.fps));
             extra_doc_fields.insert("has_audio".into(), json!(out.has_audio));
             extra_doc_fields.insert("seed".into(), json!(out.seed));
-            if let Some(prompt) = out.effective_prompt {
-                extra_doc_fields.insert("prompt".into(), json!(prompt));
-            }
+            extra_doc_fields.insert("prompt".into(), json!(out.effective_prompt));
 
             Ok(AppOutputs::Video {
                 bytes: out.mp4_bytes,
@@ -3861,7 +3796,6 @@ mod tests {
                 "reference_downscale_factor": 2,
                 "reference_temporal_scale_factor": 2,
                 "stage_2_ic_lora": true,
-                "prompt_upsampling": true,
                 // Legacy raw-path fields are ignored (LoRAs come from bound model slots only).
                 "loras": [{"path": "/etc/passwd", "strength": 0.7}],
                 "detailing_lora": "/etc/passwd",
@@ -3898,7 +3832,6 @@ mod tests {
         assert_eq!(req_4k.reference_downscale_factor, Some(2));
         assert_eq!(req_4k.reference_temporal_scale_factor, Some(2));
         assert!(req_4k.stage_2_ic_lora);
-        assert!(req_4k.prompt_upsampling);
 
         // Raw filesystem paths in `audio_input`, `video_input`, or `last_frame` fail with
         // `input_not_staged` during `resolve_inputs` (never opened!).

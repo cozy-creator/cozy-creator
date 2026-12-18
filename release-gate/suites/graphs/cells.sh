@@ -75,9 +75,9 @@ if ! gwant graphs-ph3; then :
 elif gcopy p-h3-image; then
   # A text-to-image records its DiT in the call; another prompt's key then moved, so a short step (under the
   # Runtime's 1 s idle bound: a 4090's edit DiT step is past it) records at idle on its own call's inputs.
-  grun graphs-ph3-t2i p-h3-image generate prompt_upsampling:=false seed:=$((R + 601)) \
+  grun graphs-ph3-t2i p-h3-image generate seed:=$((R + 601)) \
     instructions="A lighthouse keeper's kitchen at dawn, copper pots, steam, $OBJECT on the table (take $R)"
-  gshort=(prompt_upsampling:=false seed:=$((R + 602)) instructions="$OBJECT, studio photo")
+  gshort=( seed:=$((R + 602)) instructions="$OBJECT, studio photo")
   grun graphs-ph3-short-1 p-h3-image generate "${gshort[@]}"
   sleep 30  # an idle period: the short prompt's DiT records
   for i in 2 3; do grun graphs-ph3-short-$i p-h3-image generate "${gshort[@]}"; done
@@ -124,7 +124,7 @@ elif gcopy anima; then
 else
   expect graphs-anima FAIL "no copy of anima"
 fi
-cell graphs-klein-283 "$(pkg flux.3-klein generate_turbo)" prompt_upsampling:=true seed:=241107249 \
+cell graphs-klein-283 "$(pkg flux.3-klein generate_turbo)" seed:=241107249 \
   prompt="a vintage tin robot playing a saxophone on a small stage in a smoky jazz club"
 log "graphs-klein-283: decode $(jq -c '[.measurements.residency.graphs // {} | to_entries[] | select(.value.decode) | {lm: .key, captures: .value.decode.captures, replays: .value.decode.replays, refused: .value.decode.refused, partial: .value.decode.partial_restore}]' graphs-klein-283.json 2>/dev/null)"
 if gwant graphs-lm; then

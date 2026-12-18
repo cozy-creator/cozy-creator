@@ -61,10 +61,10 @@ ab_model() {
           megapixels:=1 steps:=20 guidance:=7 seed:=$s ;;
       klein) s=$((R + 710 + i + 100 * AB_PASS))
         cell "$n-$i$sfx" "$(pkg flux.3-klein generate_turbo)" prompt="A ceramic teapot on a windowsill $v, studio photo" \
-          prompt_upsampling:=true seed:=$s ;;
+          seed:=$s ;;
       qwen4mp) s=$((R + 720 + i + 100 * AB_PASS))
         cell "$n-$i$sfx" "$(pkg qwen-image-2 generate)" prompt="A vintage tram crossing a cobbled square $v, fine architectural detail" \
-          megapixels:=4 prompt_upsampling:=true seed:=$s ;;
+          megapixels:=4 seed:=$s ;;
       h3) s=$((R + 730 + i + 100 * AB_PASS))
         cell "$n-$i$sfx" "$(pkg minimax-h3 generate)" \
           "beats:=[{\"description\":\"[Shot 1]\\nA paper boat drifts down a rain-filled gutter past glowing shop windows $v. The camera follows at street level as drops ripple the water.\",\"duration\":15}]" \

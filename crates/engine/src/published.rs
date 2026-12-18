@@ -4628,26 +4628,15 @@ mod tests {
     }
 
     #[test]
-    fn skipped_on_demand_slots_skips_unneeded_prompt_enhancers_and_separates_cache_keys() {
+    fn skipped_on_demand_slots_skips_prompt_enhancers() {
         let h3 = api::builtins::find("minimax-h3-image").expect("minimax-h3-image builtin");
         let h3_iface = h3.interface_value();
 
-        // Default / explicit `prompt_upsampling: false` skips the `expander` on-demand slot.
+        // A render never needs the enhancer slot (the Enhance step runs it, not the render).
         let skipped_default = skipped_on_demand_slots(&h3_iface, "generate", &json!({}));
         assert!(
             skipped_default.contains("expander"),
-            "default minimax-h3-image request must skip on-demand expander: {skipped_default:?}"
-        );
-        let skipped_false =
-            skipped_on_demand_slots(&h3_iface, "generate", &json!({"prompt_upsampling": false}));
-        assert!(skipped_false.contains("expander"));
-
-        // Explicit `prompt_upsampling: true` keeps `expander` active for Hub resolution.
-        let skipped_true =
-            skipped_on_demand_slots(&h3_iface, "generate", &json!({"prompt_upsampling": true}));
-        assert!(
-            !skipped_true.contains("expander"),
-            "opt-in prompt_upsampling=true must resolve expander: {skipped_true:?}"
+            "minimax-h3-image render must skip the on-demand expander: {skipped_default:?}"
         );
 
         // `Value::Null` (e.g. warm sets with no request input) skips nothing.
@@ -4663,37 +4652,6 @@ mod tests {
                 "fibo-2/{ep} default request must skip upsampler and edit_upsampler: {skipped:?}"
             );
         }
-
-        // Resolution cache keys must differ between `prompt_upsampling: false` and `true`.
-        let inst = Installation {
-            alias: "h3-alias".into(),
-            package: "_/minimax-h3-image".into(),
-            release: h3.release.into(),
-            interface: serde_json::to_vec(&h3_iface).unwrap(),
-            ..Default::default()
-        };
-        let mut req_off = Request {
-            run: String::new(),
-            source: None,
-            package: "_/minimax-h3-image".into(),
-            release: h3.release.into(),
-            digest: String::new(),
-            installed: None,
-            owner: String::new(),
-            providers: Providers::default(),
-            entrypoint: "generate".into(),
-            choices: Vec::new(),
-            gpus: 1,
-            lane: String::new(),
-            order: 0,
-            card: None,
-            wasm_object: None,
-            input: json!({"prompt_upsampling": false}),
-        };
-        let key_off = Publisher::resolution_key(&inst, &req_off, "1x[sm90]", 1).unwrap();
-        req_off.input = json!({"prompt_upsampling": true});
-        let key_on = Publisher::resolution_key(&inst, &req_off, "1x[sm90]", 1).unwrap();
-        assert_ne!(key_off, key_on);
     }
 
     #[test]

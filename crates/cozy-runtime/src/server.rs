@@ -297,14 +297,6 @@ struct LoadedConstruction {
     vocoder_checkpoint: Option<Arc<Checkpoint>>,
     text_encoder_binding: Option<(PathBuf, Option<PathBuf>, String)>,
     text_encoder_weights_fingerprint: Option<String>,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    upsampler_binding: Option<(PathBuf, Option<PathBuf>, String)>,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    edit_upsampler_binding: Option<(PathBuf, Option<PathBuf>, String)>,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    expander_binding: Option<(PathBuf, Option<PathBuf>, String, Arc<Checkpoint>)>,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    magic_prompt_lora_binding: Option<(PathBuf, Option<PathBuf>, String, Arc<Checkpoint>)>,
     tokenizer: Option<Arc<Tokenizer>>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     tokenizer_2: Option<Arc<Tokenizer>>,
@@ -775,16 +767,6 @@ pub struct GeneratedImage {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) seed: u64,
-}
-
-#[cfg(test)]
-struct ExecutionOutcome {
-    images: Vec<GeneratedImage>,
-    rewritten_prompt: Option<String>,
-    #[allow(dead_code)]
-    cancelled: bool,
-    #[allow(dead_code)]
-    peak_vram_bytes: u64,
 }
 
 /// Resolve effective `(hard_varena_cap_bytes, planning_vram_budget_bytes)` from CLI `--vram-gib`,
@@ -3339,15 +3321,6 @@ impl ExecutorSession {
         let mut text_encoder_binding: Option<(PathBuf, Option<PathBuf>, String)> = None;
         let mut text_encoder_weights_fingerprint: Option<String> = None;
         let mut text_encoder_explicit = false;
-        let mut upsampler_binding: Option<(PathBuf, Option<PathBuf>, String)> = None;
-        let mut edit_upsampler_binding: Option<(PathBuf, Option<PathBuf>, String)> = None;
-        let mut expander_binding: Option<(PathBuf, Option<PathBuf>, String, Arc<Checkpoint>)> = None;
-        let mut magic_prompt_lora_binding: Option<(
-            PathBuf,
-            Option<PathBuf>,
-            String,
-            Arc<Checkpoint>,
-        )> = None;
         let mut tokenizer: Option<Arc<Tokenizer>> = None;
         let mut tokenizer_2: Option<Arc<Tokenizer>> = None;
         let mut first_arch_err: Option<Error> = None;
@@ -3539,65 +3512,6 @@ impl ExecutorSession {
                         }
                     }
                 }
-            }
-            if upsampler_binding.is_none()
-                && slot_leaf_name(&slot_name) == "upsampler"
-                && !binding.snapshot.is_empty()
-                && let Some(comp) = ck
-                    .header()
-                    .component("model")
-                    .or_else(|| ck.header().components().first())
-            {
-                upsampler_binding = Some((
-                    PathBuf::from(&binding.snapshot),
-                    store_path.clone().or_else(|| self.config.root.clone()),
-                    comp.name.clone(),
-                ));
-            }
-            if edit_upsampler_binding.is_none()
-                && slot_leaf_name(&slot_name) == "edit_upsampler"
-                && !binding.snapshot.is_empty()
-                && let Some(comp) = ck
-                    .header()
-                    .component("model")
-                    .or_else(|| ck.header().components().first())
-            {
-                edit_upsampler_binding = Some((
-                    PathBuf::from(&binding.snapshot),
-                    store_path.clone().or_else(|| self.config.root.clone()),
-                    comp.name.clone(),
-                ));
-            }
-            if expander_binding.is_none()
-                && slot_leaf_name(&slot_name) == "expander"
-                && !binding.snapshot.is_empty()
-                && let Some(comp) = ck
-                    .header()
-                    .component("prompt_upsampler")
-                    .or_else(|| ck.header().component("model"))
-                    .or_else(|| ck.header().components().first())
-            {
-                expander_binding = Some((
-                    PathBuf::from(&binding.snapshot),
-                    store_path.clone().or_else(|| self.config.root.clone()),
-                    comp.name.clone(),
-                    Arc::clone(&ck),
-                ));
-            }
-            if magic_prompt_lora_binding.is_none()
-                && slot_leaf_name(&slot_name) == "magic_prompt_lora"
-                && !binding.snapshot.is_empty()
-                && let Some(comp) = ck
-                    .header()
-                    .component("model")
-                    .or_else(|| ck.header().components().first())
-            {
-                magic_prompt_lora_binding = Some((
-                    PathBuf::from(&binding.snapshot),
-                    store_path.clone().or_else(|| self.config.root.clone()),
-                    comp.name.clone(),
-                    Arc::clone(&ck),
-                ));
             }
             if !is_optional_companion_slot(&slot_name) {
                 if tokenizer.is_none()
@@ -3803,10 +3717,6 @@ impl ExecutorSession {
                 vocoder_checkpoint,
                 text_encoder_binding,
                 text_encoder_weights_fingerprint,
-                upsampler_binding,
-                edit_upsampler_binding,
-                expander_binding,
-                magic_prompt_lora_binding,
                 tokenizer,
                 tokenizer_2,
                 slots,
@@ -6571,10 +6481,6 @@ impl ExecutorSession {
                 tokenizer: loaded.tokenizer.clone(),
                 tokenizer_2: loaded.tokenizer_2.clone(),
                 face_identity_bindings: &loaded.face_identity_bindings,
-                upsampler_binding: loaded.upsampler_binding.as_ref(),
-                edit_upsampler_binding: loaded.edit_upsampler_binding.as_ref(),
-                expander_binding: loaded.expander_binding.as_ref(),
-                magic_prompt_lora_binding: loaded.magic_prompt_lora_binding.as_ref(),
                 store_root: loaded.store_root.as_deref(),
                 invoke_sources: &invoke.sources,
                 invoke_store: invoke.store.as_deref(),
@@ -13362,10 +13268,6 @@ mod tests {
             vocoder_checkpoint: None,
             text_encoder_binding: None,
             text_encoder_weights_fingerprint: None,
-            upsampler_binding: None,
-            edit_upsampler_binding: None,
-            expander_binding: None,
-            magic_prompt_lora_binding: None,
             tokenizer: None,
             tokenizer_2: None,
             slots,
@@ -14809,10 +14711,6 @@ mod tests {
             vocoder_checkpoint: None,
             text_encoder_binding: None,
             text_encoder_weights_fingerprint: None,
-            upsampler_binding: None,
-            edit_upsampler_binding: None,
-            expander_binding: None,
-            magic_prompt_lora_binding: None,
             tokenizer: None,
             tokenizer_2: None,
             slots,
@@ -15334,10 +15232,6 @@ mod tests {
             vocoder_checkpoint: None,
             text_encoder_binding: None,
             text_encoder_weights_fingerprint: None,
-            upsampler_binding: None,
-            edit_upsampler_binding: None,
-            expander_binding: None,
-            magic_prompt_lora_binding: None,
             tokenizer: None,
             tokenizer_2: None,
             slots,
@@ -15442,10 +15336,6 @@ mod tests {
             vocoder_checkpoint: None,
             text_encoder_binding: None,
             text_encoder_weights_fingerprint: None,
-            upsampler_binding: None,
-            edit_upsampler_binding: None,
-            expander_binding: None,
-            magic_prompt_lora_binding: None,
             tokenizer: None,
             tokenizer_2: None,
             slots: BTreeMap::new(),
@@ -16051,57 +15941,6 @@ mod tests {
     }
 
     #[test]
-    fn fibo2_rewritten_prompt_propagates_to_result_document() {
-        let dir = tempfile::tempdir().unwrap();
-        let spool = dir.path().join("spool");
-        fs::create_dir_all(&spool).unwrap();
-        let invoke = match sample_invoke_command("req-fibo2-prompt", &spool) {
-            Command::Invoke(inv) => *inv,
-            _ => unreachable!(),
-        };
-        let mut params = GenerationParams {
-            prompt: "a neon sign saying OPEN".into(),
-            negative_prompt: String::new(),
-            width: 64,
-            height: 64,
-            steps: 8,
-            guidance_scale: 5.0,
-            seed: 42,
-            num_images: 1,
-            turbo: true,
-            aspect_ratio: None,
-            adjustments: Vec::new(),
-        };
-        let expanded = r#"{"short_description":"A red neon sign reading OPEN"}"#.to_owned();
-        let outcome = ExecutionOutcome {
-            images: vec![GeneratedImage {
-                png_bytes: vec![0u8; 16],
-                width: 64,
-                height: 64,
-                seed: 42,
-            }],
-            rewritten_prompt: Some(expanded.clone()),
-            cancelled: false,
-            peak_vram_bytes: 0,
-        };
-        if let Some(rewritten) = outcome.rewritten_prompt {
-            params.prompt = rewritten;
-        }
-        write_invoke_outputs_with_format(
-            &invoke,
-            &OutputSchema::Single("image".into()),
-            "fibo-2-edit-turbo",
-            &params,
-            &outcome.images,
-            ImageFormat::Webp,
-        )
-        .unwrap();
-        let doc: Value =
-            serde_json::from_slice(&fs::read(spool.join(RESULT_DOCUMENT)).unwrap()).unwrap();
-        assert_eq!(doc["prompt"], json!(expanded));
-    }
-
-    #[test]
     fn load_tokenizer_from_checkpoint_reads_local_weight_bearing_asset_and_skips_absent() {
         use std::sync::atomic::AtomicUsize;
 
@@ -16192,282 +16031,6 @@ mod tests {
             .expect("locally cached weight-bearing tokenizer.json must load");
         assert!(tok.token_to_id("weight_local").is_some());
         assert_eq!(fetcher.calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn resolve_optional_prompt_slots_skip_checkpoint_assets_when_feature_disabled() {
-        use std::sync::atomic::AtomicUsize;
-
-        use minimax_h3::image_h3::{
-            H3_IMAGE_PE_EDIT_TASK_ASSET, H3_IMAGE_PE_T2I_SYSTEM_ASSET, H3_IMAGE_PE_T2I_TASK_ASSET,
-        };
-        use tensorfs::format::{
-            Body, ClassRef, Component, Dtype, Header, Location, ObjectRef, Tensor,
-        };
-
-        struct HealingCountingFetcher {
-            store_path: PathBuf,
-            blobs: BTreeMap<String, Vec<u8>>,
-            calls: AtomicUsize,
-        }
-
-        impl ObjectFetcher for HealingCountingFetcher {
-            fn ensure_component(
-                &self,
-                _checkpoint_id: &str,
-                _component: Option<&str>,
-                object: &str,
-            ) -> tensorfs::store::Result<()> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                if let Some(bytes) = self.blobs.get(object) {
-                    let store = Store::open(self.store_path.as_path())?;
-                    let _ = store.put_bytes(bytes)?;
-                }
-                Ok(())
-            }
-            fn ensure_objects(
-                &self,
-                _checkpoint_id: &str,
-                objects: &[String],
-            ) -> tensorfs::store::Result<()> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                let store = Store::open(self.store_path.as_path())?;
-                for object in objects {
-                    if let Some(bytes) = self.blobs.get(object) {
-                        let _ = store.put_bytes(bytes)?;
-                    }
-                }
-                Ok(())
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let store_dir = dir.path().join("store");
-        let spool = dir.path().join("spool");
-        fs::create_dir_all(&spool).unwrap();
-        let store = Store::open(store_dir.as_path()).unwrap();
-
-        let make_weighted_asset_ck = |assets_in: Vec<(&str, Vec<u8>)>| -> (
-            ObjectRef,
-            Arc<Checkpoint>,
-            Arc<HealingCountingFetcher>,
-        ) {
-            let mut assets = BTreeMap::new();
-            let mut blobs = BTreeMap::new();
-            for (name, bytes) in assets_in {
-                let obj = ObjectRef::of(&bytes);
-                blobs.insert(obj.sha256.clone(), bytes);
-                assets.insert(name.to_owned(), obj);
-            }
-            let weight_ref = ObjectRef::of(&[0x77u8; 64]);
-            let comp = Component {
-                name: "model".into(),
-                class: ClassRef::new("transformers", "5", "PromptExpander"),
-                tensors: vec![Tensor {
-                    key: "model.weight".into(),
-                    dtype: Dtype::U8,
-                    shape: vec![64],
-                    body: Body::Data(Location {
-                        chunk: 0,
-                        offset: 0,
-                        length: 64,
-                    }),
-                }],
-                assets,
-                ..Default::default()
-            };
-            let hdr = Header::new(vec![weight_ref], None, vec![comp], BTreeMap::new()).unwrap();
-            let hdr_ref = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
-            let fetcher = Arc::new(HealingCountingFetcher {
-                store_path: store_dir.clone(),
-                blobs,
-                calls: AtomicUsize::new(0),
-            });
-            let ck = Arc::new(
-                store
-                    .checkpoint_by_digest(&hdr_ref.sha256)
-                    .unwrap()
-                    .with_fetcher(Arc::clone(&fetcher) as Arc<dyn ObjectFetcher>),
-            );
-            (hdr_ref, ck, fetcher)
-        };
-
-        let (expander_ref, expander_ck, expander_fetcher) = make_weighted_asset_ck(vec![
-            (
-                H3_IMAGE_PE_T2I_SYSTEM_ASSET,
-                b"You are a helpful prompt expander.".to_vec(),
-            ),
-            (H3_IMAGE_PE_T2I_TASK_ASSET, b"Expand: {}".to_vec()),
-            (H3_IMAGE_PE_EDIT_TASK_ASSET, b"Edit: {}".to_vec()),
-        ]);
-
-        let sys_prompts_json = serde_json::to_vec(&json!({
-            "text_to_image_brief": { "text": "custom brief" },
-            "text_to_image_caption": { "text": "custom caption" },
-            "image_to_image": { "text": "custom i2i" },
-        }))
-        .unwrap();
-        let (magic_ref, magic_ck, magic_fetcher) =
-            make_weighted_asset_ck(vec![("system_prompts.json", sys_prompts_json)]);
-
-        let flux2_rf = store
-            .put_bytes(&build_synthetic_flux2_header_cbor())
-            .unwrap();
-        let flux2_ck = Arc::new(store.checkpoint_by_digest(&flux2_rf.sha256).unwrap());
-        let model = resolve_model(flux2_ck.header()).unwrap();
-
-        let loaded = LoadedConstruction {
-            application: "minimax_h3_image:app".into(),
-            package_interface: None,
-            model,
-            dit_plan: None,
-            primary_checkpoint: flux2_ck,
-            vae_checkpoint: None,
-            vae_explicit: false,
-            audio_vae_checkpoint: None,
-            pdd8_checkpoint: None,
-            regenerate_lora_checkpoint: None,
-            connectors_checkpoint: None,
-            text_connector_checkpoint: None,
-            flash_vsr_checkpoint: None,
-            latent_upsampler_checkpoint: None,
-            vocoder_checkpoint: None,
-            text_encoder_binding: None,
-            text_encoder_weights_fingerprint: None,
-            upsampler_binding: None,
-            edit_upsampler_binding: None,
-            expander_binding: Some((
-                PathBuf::from(expander_ref.id()),
-                Some(store_dir.clone()),
-                "model".into(),
-                expander_ck,
-            )),
-            magic_prompt_lora_binding: Some((
-                PathBuf::from(magic_ref.id()),
-                Some(store_dir.clone()),
-                "model".into(),
-                magic_ck,
-            )),
-            tokenizer: None,
-            tokenizer_2: None,
-            slots: BTreeMap::new(),
-            store_root: Some(store_dir),
-            warm_runner: Arc::new(ConstructionWarmCache::new()),
-            face_identity_bindings: Default::default(),
-        };
-
-        let invoke = match sample_invoke_command("req-opt-slots", &spool) {
-            Command::Invoke(inv) => *inv,
-            _ => unreachable!(),
-        };
-        let empty_slots = Vec::new();
-        let empty_store_paths = BTreeMap::new();
-        let empty_snapshot_paths = BTreeMap::new();
-        let empty_unbound = BTreeSet::new();
-        let empty_invoke_unbound = BTreeMap::new();
-        let binding = AppBinding {
-            variant_name: "minimax-h3-image",
-            model: &loaded.model,
-            primary_checkpoint: Arc::clone(&loaded.primary_checkpoint),
-            vae_checkpoint: None,
-            vae_explicit: false,
-            audio_vae_checkpoint: None,
-            vocoder_checkpoint: None,
-            connectors_checkpoint: None,
-            latent_upsampler_checkpoint: None,
-            pdd8_checkpoint: None,
-            regenerate_lora_checkpoint: None,
-            flash_vsr_checkpoint: None,
-            text_connector_checkpoint: None,
-            slots: empty_slots,
-            slot_store_paths: empty_store_paths,
-            slot_snapshot_paths: empty_snapshot_paths,
-            unbound_slots: empty_unbound,
-            invoke_unbound: &empty_invoke_unbound,
-            tokenizer: None,
-            tokenizer_2: None,
-            face_identity_bindings: &loaded.face_identity_bindings,
-            upsampler_binding: None,
-            edit_upsampler_binding: None,
-            expander_binding: loaded.expander_binding.as_ref(),
-            magic_prompt_lora_binding: loaded.magic_prompt_lora_binding.as_ref(),
-            store_root: loaded.store_root.as_deref(),
-            invoke_sources: &invoke.sources,
-            invoke_store: invoke.store.as_deref(),
-            object_fetcher: None,
-        };
-
-        // Disabled feature flags MUST return None with ZERO checkpoint asset fetches.
-        assert!(
-            crate::minimax_h3_image_app::resolve_minimax_h3_image_expander_from_binding(
-                &binding, false
-            )
-            .is_none()
-        );
-        assert!(
-            crate::p_h3_image_app::resolve_p_h3_image_expander_from_binding(&binding, false)
-                .is_none()
-        );
-        assert_eq!(
-            expander_fetcher.calls.load(Ordering::SeqCst),
-            0,
-            "prompt_upsampling=false must never fetch expander checkpoint assets"
-        );
-        assert!(
-            crate::ideogram_4_6_app::resolve_ideogram46_magic_prompt_from_binding(&binding, false)
-                .is_none()
-        );
-        assert_eq!(
-            magic_fetcher.calls.load(Ordering::SeqCst),
-            0,
-            "magic_prompt=false must never fetch magic_prompt_lora checkpoint assets"
-        );
-
-        // Qualified unbound slots (`generate.models.expander`, `generate.models.magic_prompt_lora`)
-        // MUST suppress fetches even when enabled!
-        let mut binding_unbound = binding;
-        binding_unbound.unbound_slots = BTreeSet::from([
-            "generate.models.expander".to_owned(),
-            "generate.models.magic_prompt_lora".to_owned(),
-        ]);
-        assert!(
-            crate::minimax_h3_image_app::resolve_minimax_h3_image_expander_from_binding(
-                &binding_unbound,
-                true
-            )
-            .is_none()
-        );
-        assert!(
-            crate::p_h3_image_app::resolve_p_h3_image_expander_from_binding(&binding_unbound, true)
-                .is_none()
-        );
-        assert!(
-            crate::ideogram_4_6_app::resolve_ideogram46_magic_prompt_from_binding(
-                &binding_unbound,
-                true
-            )
-            .is_none()
-        );
-        assert_eq!(expander_fetcher.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(magic_fetcher.calls.load(Ordering::SeqCst), 0);
-
-        // Enabled feature flags with bound slots MUST lazily load the assets via read-through fetch.
-        binding_unbound.unbound_slots.clear();
-        let exp = crate::minimax_h3_image_app::resolve_minimax_h3_image_expander_from_binding(
-            &binding_unbound,
-            true,
-        )
-        .expect("prompt_upsampling=true must load expander slot");
-        assert_eq!(exp.t2i_system, "You are a helpful prompt expander.");
-        assert!(expander_fetcher.calls.load(Ordering::SeqCst) > 0);
-
-        let mp = crate::ideogram_4_6_app::resolve_ideogram46_magic_prompt_from_binding(
-            &binding_unbound,
-            true,
-        )
-        .expect("magic_prompt=true must load magic_prompt_lora slot");
-        assert_eq!(mp.systems.t2i_brief, "custom brief");
-        assert!(magic_fetcher.calls.load(Ordering::SeqCst) > 0);
     }
 
     #[test]

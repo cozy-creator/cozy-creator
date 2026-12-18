@@ -72,8 +72,6 @@ pub struct HunyuanImage3RequestExtras {
     /// Optional target output area in binary megapixels (`0.25..=4.0`).
     /// When `None` or `<= 1.25`, runs the native 1 MP single-pass path unchanged.
     pub megapixels: Option<f64>,
-    /// Whether to run the built-in think-then-recaption stage (default `false`).
-    pub prompt_upsampling: bool,
     /// Maximum tokens generated during the think stage (default `2048`).
     pub max_new_tokens: usize,
     /// Output image encoding format (`png` default).
@@ -86,7 +84,6 @@ impl Default for HunyuanImage3RequestExtras {
             pictures: Vec::new(),
             target_size: None,
             megapixels: None,
-            prompt_upsampling: false,
             max_new_tokens: HUNYUAN_MAX_NEW_TOKENS,
             output_format: ImageFormat::Webp,
         }
@@ -207,11 +204,6 @@ impl HunyuanImage3RequestExtras {
             }
         };
 
-        let prompt_upsampling = obj
-            .get("prompt_upsampling")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
         let max_new_tokens = obj
             .get("max_new_tokens")
             .and_then(Value::as_u64)
@@ -227,7 +219,6 @@ impl HunyuanImage3RequestExtras {
             pictures,
             target_size,
             megapixels,
-            prompt_upsampling,
             max_new_tokens,
             output_format,
         })
@@ -353,7 +344,8 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send + ?Sized>(
             steps,
             guidance: params.guidance_scale,
             seed: img_seed,
-            prompt_upsampling: extras.prompt_upsampling,
+            // No render-time think/recaption (Paul, 2026-12-17): the prompt renders as written.
+            prompt_upsampling: false,
             max_new_tokens: extras.max_new_tokens,
         };
 
@@ -819,8 +811,6 @@ struct HunyuanImage3WireRequest {
     #[serde(default)]
     batch_size: Option<Value>,
     #[serde(default)]
-    prompt_upsampling: Option<Value>,
-    #[serde(default)]
     max_new_tokens: Option<Value>,
     #[serde(default)]
     output_format: Option<Value>,
@@ -892,7 +882,6 @@ const HUNYUAN_IMAGE_3_COMMON_FIELDS: &[&str] = &[
     "turbo",
     "num_images",
     "batch_size",
-    "prompt_upsampling",
     "max_new_tokens",
     "output_format",
 ];
@@ -1006,10 +995,6 @@ impl ModelApp for HunyuanImage3App {
         features.insert(
             "reference_count".into(),
             Value::from(req.extras.pictures.len()),
-        );
-        features.insert(
-            "prompt_upsampling".into(),
-            Value::from(req.extras.prompt_upsampling),
         );
         if let Some(mp) = req.extras.megapixels {
             features.insert("megapixels".into(), Value::from(mp));
@@ -1156,7 +1141,6 @@ mod tests {
             &json!({
                 "prompt": "A paper boat",
                 "aspect_ratio": "16:9",
-                "prompt_upsampling": false,
                 "max_new_tokens": 512,
                 "output_format": "webp"
             }),
@@ -1164,7 +1148,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(extras.target_size, Some((1280, 720)));
-        assert!(!extras.prompt_upsampling);
         assert_eq!(extras.max_new_tokens, 512);
         assert_eq!(extras.output_format, ImageFormat::Webp);
 
@@ -1175,13 +1158,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(auto.target_size, None);
-        assert!(!auto.prompt_upsampling);
-        let opt_in = HunyuanImage3RequestExtras::from_payload(
-            &json!({ "prompt": "Opt-in think", "prompt_upsampling": true }),
-            &StagedInputs::empty(),
-        )
-        .unwrap();
-        assert!(opt_in.prompt_upsampling);
         assert_eq!(HunyuanImage3RequestExtras::default_steps(true), 8);
         assert_eq!(HunyuanImage3RequestExtras::default_steps(false), 50);
         assert_eq!(HunyuanImage3RequestExtras::default_guidance(), 2.5);

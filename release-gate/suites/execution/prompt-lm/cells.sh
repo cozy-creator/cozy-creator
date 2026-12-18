@@ -15,13 +15,13 @@ if [ -z "$ONLY" ] || [[ $ONLY == *",prompt-lm,"* ]]; then
   [ -f "$plm_photo" ] || nice -n 19 ffmpeg -v error -y -i "$REF" -vf "scale=w='trunc(sqrt(1048576*iw/ih)/32)*32':h=-2" -q:v 3 "$plm_photo"
   plm_refs="[{\"name\":\"photo\",\"image\":\"$plm_photo\"}]"
   plm_cell() { local c=$1; shift; ONLY=${ONLY:+$ONLY,$c,} cell "$c" "$@"; }
-  plm_cell prompt-lm-ph3-t2i "$(pkg p-h3-image generate)" prompt_upsampling:=true seed:=$((R + 459)) \
+  plm_cell prompt-lm-ph3-t2i "$(pkg p-h3-image generate)" seed:=$((R + 459)) \
     instructions="A lighthouse keeper's kitchen at dawn, copper pots, steam, $OBJECT on the table (take $R)"
-  plm_cell prompt-lm-ph3-edit "$(pkg p-h3-image generate)" references:="$plm_refs" prompt_upsampling:=true seed:=$((R + 460)) \
+  plm_cell prompt-lm-ph3-edit "$(pkg p-h3-image generate)" references:="$plm_refs" seed:=$((R + 460)) \
     instructions="<photo> make her hair light brunette pastel pink, she holds a small pistol in her right hand. Get rid of the orange blob at the bottom left (take $R)"
   plm_cell prompt-lm-sdxl "$(pkg sdxl generate)" prompt="$OBJECT in $SCENE, ink and watercolor" seed:=$((R + 461))
-  plm_cell prompt-lm-klein-after "$(pkg flux.3-klein generate_turbo)" prompt="$CHAR (take $R)" prompt_upsampling:=true seed:=$((R + 462))
-  plm_cell prompt-lm-ph3-after "$(pkg p-h3-image generate)" references:="$plm_refs" prompt_upsampling:=true seed:=$((R + 463)) \
+  plm_cell prompt-lm-klein-after "$(pkg flux.3-klein generate_turbo)" prompt="$CHAR (take $R)" seed:=$((R + 462))
+  plm_cell prompt-lm-ph3-after "$(pkg p-h3-image generate)" references:="$plm_refs" seed:=$((R + 463)) \
     instructions="<photo> at night under neon signs, everything else kept (take $R)"
   plm=() plmbad=()
   for c in prompt-lm-ph3-t2i prompt-lm-ph3-edit prompt-lm-klein-after prompt-lm-ph3-after; do

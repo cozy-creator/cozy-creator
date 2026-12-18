@@ -81,7 +81,7 @@ ask() {
   seed=$((seed + 1))
   case $1 in
     # The prompt too: a child call (a text encoder's) the memo answers by its prompt would load no weights.
-    qimg) jq -n --argjson s "$seed" '{prompt: {text: "a lighthouse keeper'"'"'s desk at dawn, watercolor, study \($s)"}, megapixels: 1, prompt_upsampling: false, seed: $s}' ;;
+    qimg) jq -n --argjson s "$seed" '{prompt: {text: "a lighthouse keeper'"'"'s desk at dawn, watercolor, study \($s)"}, megapixels: 1, seed: $s}' ;;
     sdxl) jq -n --argjson s "$seed" '{prompt: "a lighthouse keeper'"'"'s desk at dawn, watercolor, study \($s)", megapixels: 1.0, aspect_ratio: "1:1", steps: 20, seed: $s}' ;;
     h3) jq -n --argjson s "$seed" '{summary: {references: [], text: "A lighthouse on a rocky point at dusk, waves breaking below, take \($s)."},
       beats: [{duration: 1, description: {references: [], text: "The beam sweeps once across the water."}}], seed: $s}' ;;

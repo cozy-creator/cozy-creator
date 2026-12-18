@@ -115,7 +115,7 @@ product_seedvr2() {
 }
 product_sdxl() { cell sdxl "$(pkg sdxl generate)" prompt="$SCENE, photo" seed:=$((R + 3)); }
 product_flux_3_klein() {
-  cell klein "$(pkg flux.3-klein generate_turbo)" prompt="$CHAR" prompt_upsampling:=true seed:=$((R + 4))
+  cell klein "$(pkg flux.3-klein generate_turbo)" prompt="$CHAR" seed:=$((R + 4))
   K=$(output klein 'png|webp|jpg')
   refs klein-refs flux.3-klein generate_turbo $((R + 19))
 }
@@ -163,7 +163,7 @@ product_qwen3() {
 }
 # Fibo's prompt upsampler (a greedy VLM) runs, as by default.
 product_fibo_2() {
-  cell fibo "$(pkg fibo-2 generate)" prompt="$SCENE" prompt_upsampling:=true seed:=$((R + 8))
+  cell fibo "$(pkg fibo-2 generate)" prompt="$SCENE" seed:=$((R + 8))
   refs fibo-refs fibo-2 generate_turbo $((R + 21))
 }
 product_hidream_o1() {
@@ -233,7 +233,7 @@ product_minimax_h3_image() {
   # second of two edits in a row ran out of memory in the picture encoder with 0.3 GiB live (pod-session 44183324285,
   # PRO-4/PRO-6): varena scaled an unmeasured split level from the first edit's measure and chose one too coarse. This
   # second edit runs at once on the warm executor, prompt as written: the path that failed, about a minute.
-  cell h3i-edit-again "$(pkg minimax-h3-image generate)" seed:=$((R + 37)) prompt_upsampling:=false \
+  cell h3i-edit-again "$(pkg minimax-h3-image generate)" seed:=$((R + 37)) \
     instructions="Put <Hero> on the rocks below <Lighthouse>, in its light and weather" \
     references:="[{\"name\": \"Hero\", \"image\": \"${K:-$REF}\"}, {\"name\": \"Lighthouse\", \"image\": \"$REF\"}]"
 }

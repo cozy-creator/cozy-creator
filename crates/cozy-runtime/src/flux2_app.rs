@@ -433,18 +433,6 @@ impl Flux2RequestExtras {
         };
         let edit_frame = EditFrame::parse_field(obj)?;
         let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
-        if let Some(pu_val) = obj.get("prompt_upsampling").filter(|v| !v.is_null()) {
-            let enabled = pu_val
-                .as_bool()
-                .ok_or_else(|| "FLUX.2 `prompt_upsampling` must be a boolean".to_owned())?;
-            if enabled {
-                return Err(
-                    "FLUX.2 does not support built-in `prompt_upsampling: true`; \
-                     use the universal prompt enhancer or omit `prompt_upsampling` (or pass `false`)"
-                        .to_owned(),
-                );
-            }
-        }
         Ok(Self {
             references,
             reference_keys,
@@ -759,8 +747,6 @@ struct Flux2WireRequest {
     #[serde(default)]
     batch_size: Option<Value>,
     #[serde(default)]
-    prompt_upsampling: Option<Value>,
-    #[serde(default)]
     edit_frame: Option<Value>,
     #[serde(default)]
     denoise: Option<Value>,
@@ -838,7 +824,6 @@ const FLUX2_GENERATE_FIELDS: &[&str] = &[
     "seed",
     "guidance",
     "guidance_scale",
-    "prompt_upsampling",
     "steps",
     "num_inference_steps",
     "turbo",
@@ -871,7 +856,6 @@ const FLUX2_GENERATE_TURBO_FIELDS: &[&str] = &[
     "guidance",
     "guidance_scale",
     "turbo",
-    "prompt_upsampling",
     "num_images",
     "batch_size",
     "edit_frame",
@@ -904,7 +888,6 @@ const FLUX2_IMAGE_FIELDS: &[&str] = &[
     "guidance_scale",
     "num_images",
     "batch_size",
-    "prompt_upsampling",
     "edit_frame",
     "denoise",
     "strength",
@@ -940,7 +923,6 @@ const FLUX2_UPSCALE_FIELDS: &[&str] = &[
     "guidance",
     "guidance_scale",
     "turbo",
-    "prompt_upsampling",
     "edit_frame",
     "output_format",
     "profile",
@@ -2486,42 +2468,7 @@ mod tests {
     }
 
     #[test]
-    fn flux2_prepare_decoded_references_applies_edit_frame_and_rejects_prompt_upsampling_true() {
-        use serde_json::json;
-
-        // 1. `prompt_upsampling`: omitted, null, and false are accepted; true and non-boolean fail loudly.
-        assert!(Flux2RequestExtras::from_payload(&json!({}), &StagedInputs::empty()).is_ok());
-        assert!(
-            Flux2RequestExtras::from_payload(
-                &json!({"prompt_upsampling": null}),
-                &StagedInputs::empty()
-            )
-            .is_ok()
-        );
-        assert!(
-            Flux2RequestExtras::from_payload(
-                &json!({"prompt_upsampling": false}),
-                &StagedInputs::empty()
-            )
-            .is_ok()
-        );
-        let err_true = Flux2RequestExtras::from_payload(
-            &json!({"prompt_upsampling": true}),
-            &StagedInputs::empty(),
-        )
-        .unwrap_err();
-        assert!(
-            err_true.contains("prompt_upsampling"),
-            "expected explicit prompt_upsampling refusal, got: {err_true}"
-        );
-        assert!(
-            Flux2RequestExtras::from_payload(
-                &json!({"prompt_upsampling": "yes"}),
-                &StagedInputs::empty()
-            )
-            .is_err()
-        );
-
+    fn flux2_prepare_decoded_references_applies_edit_frame() {
         // 2. `prepare_flux2_decoded_references` applies `edit_frame` crop/outpaint once up front
         //    (shared by both `coresident_vae` and constrained-VRAM `!coresident_vae` paths so
         //    `< 20 GiB` GPUs never discard crop/outpaint via a shadowing re-decode!).
