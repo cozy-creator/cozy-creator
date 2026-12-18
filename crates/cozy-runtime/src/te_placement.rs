@@ -570,23 +570,6 @@ impl TePlacementRouter {
     }
 
     /// Create a router wired into [`crate::node_daemon::NodeDaemonState`]'s per-GPU
-    /// `SharedLlmClientCache` map, using default [`TeGpuTopologyPolicy::Auto`].
-    pub fn with_llm_lookup(
-        scheduler: Arc<GpuLaneScheduler>,
-        vram_authority: Arc<GpuMemoryAuthority>,
-        mode: TePlacementMode,
-        llm_lookup: LlmCacheLookup,
-    ) -> Arc<Self> {
-        Self::build(
-            scheduler,
-            vram_authority,
-            mode,
-            TeGpuTopologyPolicy::Auto,
-            Some(llm_lookup),
-        )
-    }
-
-    /// Create a router wired into [`crate::node_daemon::NodeDaemonState`]'s per-GPU
     /// `SharedLlmClientCache` map with explicit [`TePlacementMode`] and [`TeGpuTopologyPolicy`]
     /// (initialized from `COZY_TE_PLACEMENT` and `COZY_TE_GPUS` in live daemon boot).
     pub fn with_llm_lookup_and_policy(

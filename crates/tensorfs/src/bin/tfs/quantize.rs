@@ -16,13 +16,14 @@ pub(crate) async fn run(_client: &Client, _root: &Path, _args: &Args) -> Done {
 
 #[cfg(feature = "quantize")]
 mod enabled {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::path::Path;
 
     use serde_json::json;
     use tensorfs::failure::fail;
-    use tensorfs::format::{
-        encode, label, Body, Dtype, Encoding, GlobalScale, NibbleOrder, ScaleLayout, Value,
+    use tensorfs::format::{label, Value};
+    use tensorfs::quantize::{
+        effective_excludes, select_tensors as select_quantize_tensors, SchemeSpec, SelectionOptions,
     };
     use tensorfs::{
         Checkpoint, Client, ConversionControl, Failure, Kind, Open, Quantization, QuantizeTensor,
@@ -30,134 +31,6 @@ mod enabled {
     };
 
     use crate::{object, Args, Done};
-
-    /// Default tensor key globs excluded when quantizing with any `ggml.*` scheme so vision/audio
-    /// encoders & projectors (synthesized separately into `mmproj`) and MoE router/shared-expert
-    /// gates (required in F32 by `llama.cpp`) stay plain BF16/F32 unless explicitly included.
-    const GGML_DEFAULT_EXCLUDES: &[&str] = &[
-        "*visual.*",
-        "*vision_tower.*",
-        "*vision_model.*",
-        "*multi_modal_projector.*",
-        "*mm_projector.*",
-        "*embed_vision.*",
-        "*embed_audio.*",
-        "*mlp.gate.weight",
-        "*shared_expert_gate.weight",
-        "*block_sparse_moe.gate.weight",
-    ];
-
-    /// Additional default excludes for 256-element super-block `ggml.*` schemes (`ggml.q4_k`,
-    /// `ggml.q5_k`, `ggml.q6_k`), keeping Qwen3.5 linear-attention output projections plain by
-    /// default because their V-head column reorder (`head_dim = 128`) cannot permute half of a
-    /// 256-element block in place.
-    const GGML_BLOCK256_EXTRA_EXCLUDES: &[&str] = &[
-        "*linear_attn.out_proj.weight",
-        "*ssm_out.weight",
-    ];
-
-    #[derive(Clone, Debug)]
-    struct SchemeSpec {
-        name: &'static str,
-        encoding: Encoding,
-        strategy: &'static str,
-        block: u64,
-        default_lane: &'static str,
-        default_excludes: &'static [&'static [&'static str]],
-    }
-
-    impl SchemeSpec {
-        fn parse(name: &str) -> Result<Self> {
-            match name {
-                "int8.convrot" => Ok(Self {
-                    name: "int8.convrot",
-                    encoding: Encoding::int8_convrot(256),
-                    strategy: encode::CONVROT_STRATEGY,
-                    block: 256,
-                    default_lane: "int8",
-                    default_excludes: &[],
-                }),
-                "fp8.rowwise" => Ok(Self {
-                    name: "fp8.rowwise",
-                    encoding: Encoding::fp8_rowwise(),
-                    strategy: encode::FP8_ROWWISE_STRATEGY,
-                    block: 1,
-                    default_lane: "fp8",
-                    default_excludes: &[],
-                }),
-                "nvfp4" => Ok(Self {
-                    name: "nvfp4",
-                    encoding: Encoding::nvfp4(
-                        GlobalScale::Multiply,
-                        NibbleOrder::LowFirst,
-                        ScaleLayout::RowMajor,
-                    ),
-                    strategy: encode::MIN_SSE_STRATEGY,
-                    block: 16,
-                    default_lane: "nvfp4",
-                    default_excludes: &[],
-                }),
-                "w4a8.convrot" => Ok(Self {
-                    name: "w4a8.convrot",
-                    encoding: Encoding::w4a8_convrot(256),
-                    strategy: encode::W4A8_STRATEGY,
-                    block: 256,
-                    default_lane: "w4a8",
-                    default_excludes: &[],
-                }),
-                "ggml.q8_0" => {
-                    let ty = encode::ggml_written("ggml.q8_0").expect("ggml.q8_0 is supported");
-                    Ok(Self {
-                        name: "ggml.q8_0",
-                        encoding: ty.encoding(),
-                        strategy: encode::GGML_REF_STRATEGY,
-                        block: ty.block,
-                        default_lane: "q8_0",
-                        default_excludes: &[GGML_DEFAULT_EXCLUDES],
-                    })
-                }
-                "ggml.q4_k" => {
-                    let ty = encode::ggml_written("ggml.q4_k").expect("ggml.q4_k is supported");
-                    Ok(Self {
-                        name: "ggml.q4_k",
-                        encoding: ty.encoding(),
-                        strategy: encode::GGML_REF_STRATEGY,
-                        block: ty.block,
-                        default_lane: "q4_k",
-                        default_excludes: &[GGML_DEFAULT_EXCLUDES, GGML_BLOCK256_EXTRA_EXCLUDES],
-                    })
-                }
-                "ggml.q5_k" => {
-                    let ty = encode::ggml_written("ggml.q5_k").expect("ggml.q5_k is supported");
-                    Ok(Self {
-                        name: "ggml.q5_k",
-                        encoding: ty.encoding(),
-                        strategy: encode::GGML_REF_STRATEGY,
-                        block: ty.block,
-                        default_lane: "q5_k",
-                        default_excludes: &[GGML_DEFAULT_EXCLUDES, GGML_BLOCK256_EXTRA_EXCLUDES],
-                    })
-                }
-                "ggml.q6_k" => {
-                    let ty = encode::ggml_written("ggml.q6_k").expect("ggml.q6_k is supported");
-                    Ok(Self {
-                        name: "ggml.q6_k",
-                        encoding: ty.encoding(),
-                        strategy: encode::GGML_REF_STRATEGY,
-                        block: ty.block,
-                        default_lane: "q6_k",
-                        default_excludes: &[GGML_DEFAULT_EXCLUDES, GGML_BLOCK256_EXTRA_EXCLUDES],
-                    })
-                }
-                other => fail(
-                    Kind::Invalid,
-                    format!(
-                        "unknown --scheme {other:?}: expected int8.convrot, fp8.rowwise, nvfp4, w4a8.convrot, ggml.q8_0, ggml.q4_k, ggml.q5_k or ggml.q6_k"
-                    ),
-                ),
-            }
-        }
-    }
 
     enum Output<'a> {
         Upload(Ref),
@@ -206,162 +79,6 @@ mod enabled {
         }
     }
 
-    #[derive(Debug)]
-    enum GlobToken {
-        Star,
-        Any,
-        Literal(char),
-        Class {
-            negated: bool,
-            chars: Vec<char>,
-            ranges: Vec<(char, char)>,
-        },
-    }
-
-    impl GlobToken {
-        fn matches(&self, ch: char) -> bool {
-            match self {
-                Self::Star => true,
-                Self::Any => true,
-                Self::Literal(expected) => *expected == ch,
-                Self::Class {
-                    negated,
-                    chars,
-                    ranges,
-                } => {
-                    let hit = chars.contains(&ch)
-                        || ranges.iter().any(|&(lo, hi)| lo <= ch && ch <= hi);
-                    if *negated { !hit } else { hit }
-                }
-            }
-        }
-    }
-
-    fn parse_glob(pattern: &str) -> Vec<GlobToken> {
-        let chars: Vec<char> = pattern.chars().collect();
-        let mut tokens = Vec::with_capacity(chars.len());
-        let mut i = 0;
-        while i < chars.len() {
-            match chars[i] {
-                '*' => {
-                    if !matches!(tokens.last(), Some(GlobToken::Star)) {
-                        tokens.push(GlobToken::Star);
-                    }
-                    i += 1;
-                }
-                '?' => {
-                    tokens.push(GlobToken::Any);
-                    i += 1;
-                }
-                '[' => {
-                    if let Some((token, next_i)) = parse_char_class(&chars, i) {
-                        tokens.push(token);
-                        i = next_i;
-                    } else {
-                        tokens.push(GlobToken::Literal('['));
-                        i += 1;
-                    }
-                }
-                ch => {
-                    tokens.push(GlobToken::Literal(ch));
-                    i += 1;
-                }
-            }
-        }
-        tokens
-    }
-
-    fn parse_char_class(chars: &[char], open: usize) -> Option<(GlobToken, usize)> {
-        let mut i = open + 1;
-        if i >= chars.len() {
-            return None;
-        }
-        let negated = matches!(chars[i], '!' | '^');
-        if negated {
-            i += 1;
-        }
-        let mut singles = Vec::new();
-        let mut ranges = Vec::new();
-        let start = i;
-        while i < chars.len() {
-            let c = chars[i];
-            if c == ']' && i > start {
-                return Some((
-                    GlobToken::Class {
-                        negated,
-                        chars: singles,
-                        ranges,
-                    },
-                    i + 1,
-                ));
-            }
-            if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i + 2] != ']' {
-                let hi = chars[i + 2];
-                if c <= hi {
-                    ranges.push((c, hi));
-                }
-                i += 3;
-            } else {
-                singles.push(c);
-                i += 1;
-            }
-        }
-        None
-    }
-
-    pub(super) fn glob_match(pattern: &str, text: &str) -> bool {
-        let tokens = parse_glob(pattern);
-        let m = tokens.len();
-        let mut dp = vec![false; m + 1];
-        dp[0] = true;
-        for j in 0..m {
-            if matches!(tokens[j], GlobToken::Star) {
-                dp[j + 1] = dp[j];
-            }
-        }
-        for ch in text.chars() {
-            let mut next = vec![false; m + 1];
-            for j in 0..m {
-                match &tokens[j] {
-                    GlobToken::Star => {
-                        next[j + 1] = next[j] || dp[j + 1];
-                    }
-                    tok => {
-                        if dp[j] && tok.matches(ch) {
-                            next[j + 1] = true;
-                        }
-                    }
-                }
-            }
-            dp = next;
-        }
-        dp[m]
-    }
-
-    fn matches_key(glob: &str, full_key: &str, key: &str) -> bool {
-        glob_match(glob, full_key) || glob_match(glob, key)
-    }
-
-    fn effective_excludes<'a>(
-        scheme: &SchemeSpec,
-        includes: &[&'a str],
-        excludes: &[&'a str],
-    ) -> Vec<&'a str> {
-        let default_count: usize = if includes.is_empty() {
-            scheme.default_excludes.iter().map(|s| s.len()).sum()
-        } else {
-            0
-        };
-        let mut out = Vec::with_capacity(excludes.len() + default_count);
-        if includes.is_empty() {
-            for group in scheme.default_excludes {
-                out.extend_from_slice(group);
-            }
-        }
-        out.extend_from_slice(excludes);
-        out
-    }
-
     fn select_tensors(
         source: &Checkpoint,
         scheme: &SchemeSpec,
@@ -369,107 +86,24 @@ mod enabled {
         includes: &[&str],
         excludes: &[&str],
     ) -> Result<Vec<QuantizeTensor>> {
-        let excludes = effective_excludes(scheme, includes, excludes);
-        let known_components: BTreeSet<&str> =
-            source.components().iter().map(|c| c.name()).collect();
-        for &name in components {
-            if !known_components.contains(name) {
-                return fail(
-                    Kind::NotFound,
-                    format!("source checkpoint has no component {name:?}"),
-                );
-            }
-        }
-        let component_filter: Option<BTreeSet<&str>> = (!components.is_empty())
-            .then(|| components.iter().copied().collect());
-
-        let mut selected = Vec::new();
-        for comp in source.components() {
-            if let Some(filter) = &component_filter {
-                if !filter.contains(comp.name()) {
-                    continue;
-                }
-            }
-            for tensor in comp.tensors() {
-                let full_key = format!("{}.{}", comp.name(), tensor.key);
-                if excludes
-                    .iter()
-                    .any(|g| matches_key(g, &full_key, &tensor.key))
-                {
-                    continue;
-                }
-                if !includes.is_empty() {
-                    if !includes
-                        .iter()
-                        .any(|g| matches_key(g, &full_key, &tensor.key))
-                    {
-                        continue;
-                    }
-                    if !matches!(tensor.body, Body::Data(_)) {
-                        return fail(
-                            Kind::Invalid,
-                            format!(
-                                "{full_key}: matched --include but tensor is already encoded (expected plain F32/F16/BF16)"
-                            ),
-                        );
-                    }
-                    if !matches!(tensor.dtype, Dtype::F32 | Dtype::F16 | Dtype::BF16) {
-                        return fail(
-                            Kind::Invalid,
-                            format!(
-                                "{full_key}: matched --include but dtype {} is not F32, F16 or BF16",
-                                tensor.dtype
-                            ),
-                        );
-                    }
-                    let [rows, cols] = tensor.shape.as_slice() else {
-                        return fail(
-                            Kind::Invalid,
-                            format!(
-                                "{full_key}: matched --include but shape {:?} is not rank-2",
-                                tensor.shape
-                            ),
-                        );
-                    };
-                    if *rows == 0 || *cols == 0 || cols % scheme.block != 0 {
-                        return fail(
-                            Kind::Invalid,
-                            format!(
-                                "{full_key}: matched tensor shape {:?} has cols={cols} not divisible by block={} for scheme {}",
-                                tensor.shape, scheme.block, scheme.name
-                            ),
-                        );
-                    }
-                } else {
-                    if !matches!(tensor.body, Body::Data(_)) {
-                        continue;
-                    }
-                    if !matches!(tensor.dtype, Dtype::F32 | Dtype::F16 | Dtype::BF16) {
-                        continue;
-                    }
-                    let [rows, cols] = tensor.shape.as_slice() else {
-                        continue;
-                    };
-                    if *rows == 0 || *cols == 0 || cols % scheme.block != 0 {
-                        continue;
-                    }
-                }
-                selected.push(QuantizeTensor {
-                    component: comp.name().to_owned(),
-                    key: tensor.key.clone(),
-                    source_dtype: tensor.dtype.clone(),
-                    shape: tensor.shape.clone(),
-                    dtype: tensor.dtype.clone(),
-                    encoding: scheme.encoding.clone(),
-                    strategy: scheme.strategy.to_owned(),
-                    fit: None,
-                });
-            }
-        }
-        if selected.is_empty() {
+        let selected = select_quantize_tensors(
+            source,
+            &SelectionOptions {
+                default_scheme: scheme,
+                overrides: &[],
+                components,
+                includes,
+                excludes,
+                output_precision: "preserve",
+                strict_includes: true,
+                always_apply_scheme_default_excludes: false,
+                require_all_components: true,
+            },
+        )?;
+        if selected.tensors.is_empty() {
             return fail(Kind::Invalid, "no tensors matched quantization selection");
         }
-        Ok(selected)
+        Ok(selected.tensors)
     }
 
     fn provenance_metadata(
@@ -682,7 +316,8 @@ mod enabled {
         use tensorfs::format::{Body, ClassRef, Dtype, Encoding, Value};
         use tensorfs::{Client, Config, Open, Selection, WriterOptions};
 
-        use super::{glob_match, matches_key, run, SchemeSpec};
+        use super::run;
+        use tensorfs::quantize::{glob_match, matches_key, SchemeSpec};
         use crate::Args;
 
         fn read_safetensors_header(path: &PathBuf) -> BTreeMap<String, Vec<u64>> {

@@ -59,18 +59,47 @@ pub const HOST_ENVELOPE_FIELDS: &[&str] = &[
 /// Return a shallow copy of `payload` with unconsumed [`HOST_ENVELOPE_FIELDS`] stripped while
 /// keeping every field listed in `consumed_fields` AND every non-host field intact so
 /// `#[serde(deny_unknown_fields)]` still refuses arbitrary unknown keys loudly.
-pub fn strip_unconsumed_host_fields(payload: &Value, consumed_fields: &[&str]) -> Value {
+///
+/// For each stripped field that carries a non-null, non-blank value, emits a
+/// `{"field", "kind": "ignored", "reason"}` adjustment warning (`cr-378` RT-15).
+pub fn strip_unconsumed_host_fields_with_adjustments(
+    payload: &Value,
+    consumed_fields: &[&str],
+    family: &str,
+    entrypoint: &str,
+) -> (Value, Vec<Value>) {
     let Some(obj) = payload.as_object() else {
-        return payload.clone();
+        return (payload.clone(), Vec::new());
     };
     let mut filtered = serde_json::Map::with_capacity(obj.len());
+    let mut adjustments = Vec::new();
     for (k, v) in obj {
         if HOST_ENVELOPE_FIELDS.contains(&k.as_str()) && !consumed_fields.contains(&k.as_str()) {
+            let is_empty = v.is_null() || matches!(v, Value::String(s) if s.trim().is_empty());
+            if !is_empty {
+                let target = if entrypoint.is_empty() {
+                    family.to_owned()
+                } else {
+                    format!("{family}/{entrypoint}")
+                };
+                adjustments.push(serde_json::json!({
+                    "field": k,
+                    "kind": "ignored",
+                    "reason": format!("field `{k}` is not supported by `{target}` and was ignored"),
+                }));
+            }
             continue;
         }
         filtered.insert(k.clone(), v.clone());
     }
-    Value::Object(filtered)
+    (Value::Object(filtered), adjustments)
+}
+
+/// Return a shallow copy of `payload` with unconsumed [`HOST_ENVELOPE_FIELDS`] stripped while
+/// keeping every field listed in `consumed_fields` AND every non-host field intact so
+/// `#[serde(deny_unknown_fields)]` still refuses arbitrary unknown keys loudly.
+pub fn strip_unconsumed_host_fields(payload: &Value, consumed_fields: &[&str]) -> Value {
+    strip_unconsumed_host_fields_with_adjustments(payload, consumed_fields, "", "").0
 }
 
 // ============================================================================
@@ -237,8 +266,22 @@ pub trait Runner: Any + Send + 'static {
         Ok(())
     }
 
-    /// Release ephemeral GPU scratch buffers (and VMM weight pages when demoting).
-    fn release_ephemera(&mut self);
+    /// Release ephemeral GPU scratch buffers, step states, and captured graphs WITHOUT unmapping
+    /// resident VMM weight pages (called on recoverable OOM so warm weights remain resident when
+    /// they fit, `cr-378` RT-4).
+    fn release_scratch(&mut self);
+
+    /// Demote this runner to host RAM (`Command::Map(Level::Ram)`): release ephemeral scratch
+    /// buffers AND reclaim every owned VMM engine's mapped weight pages (`cr-378` RT-4).
+    fn demote(&mut self) {
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        let engines = self.engines();
+        self.release_scratch();
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        for engine in engines {
+            let _ = engine.reclaim_own_vmm_weights();
+        }
+    }
 
     /// Type-erased mutable access for blanket [`ErasedModelApp`] downcasting.
     fn as_any_mut(&mut self) -> &mut dyn Any;
@@ -254,8 +297,13 @@ pub(crate) struct WarmModelAppRunner(pub(crate) Box<dyn Runner>);
 
 impl WarmModelAppRunner {
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
-    pub(crate) fn release_gpu_ephemera(&mut self) {
-        self.0.release_ephemera();
+    pub(crate) fn release_scratch(&mut self) {
+        self.0.release_scratch();
+    }
+
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn demote(&mut self) {
+        self.0.demote();
     }
 
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
@@ -921,6 +969,15 @@ pub trait ModelApp: Send + Sync + 'static {
     ) -> Result<AppOutputs>;
 }
 
+/// Error returned by [`ErasedModelApp::resolve_prepared_inputs`] (`cr-378` RT-6).
+#[derive(Debug)]
+pub enum ResolvePreparedError {
+    /// A staged input reference could not be resolved from `Invoke.inputs`.
+    NotStaged(StagedInputError),
+    /// The type-erased prepared request did not belong to this [`ModelApp`].
+    TypeMismatch(String),
+}
+
 /// Object-safe host dispatch seam derived automatically via blanket impl for every [`ModelApp`].
 pub trait ErasedModelApp: Send + Sync {
     fn family(&self) -> &'static str;
@@ -940,12 +997,15 @@ pub trait ErasedModelApp: Send + Sync {
         &self,
         req: &mut (dyn Any + Send),
         staged: &StagedInputs,
-    ) -> std::result::Result<(), StagedInputError>;
+    ) -> std::result::Result<(), ResolvePreparedError>;
 
     /// Recompute [`DenoiseGeometry`] from a typed request after staged inputs have been resolved
     /// (so reference-image dimensions can be probed via lightweight header inspection before VRAM
     /// pressure planning).
-    fn denoise_geometry_erased(&self, req: &(dyn Any + Send)) -> Option<DenoiseGeometry>;
+    fn denoise_geometry_erased(
+        &self,
+        req: &(dyn Any + Send),
+    ) -> std::result::Result<Option<DenoiseGeometry>, String>;
 
     fn invoke_erased(
         &self,
@@ -982,21 +1042,32 @@ impl<A: ModelApp> ErasedModelApp for A {
         meta: &PrepareMeta<'_>,
     ) -> std::result::Result<PreparedAppRequest, String> {
         let info = A::info();
-        let matched_ep = info
+        let Some(matched_ep) = info
             .entrypoints
             .iter()
-            .find(|ep| ep.matches_entrypoint(entrypoint));
+            .find(|ep| ep.matches_entrypoint(entrypoint))
+        else {
+            let known: Vec<&str> = info.entrypoints.iter().map(|ep| ep.name).collect();
+            return Err(format!(
+                "unknown entrypoint `{entrypoint}` for family `{}` (supported: {})",
+                info.family,
+                known.join(", ")
+            ));
+        };
         let consumed: Vec<&str> = HOST_ENVELOPE_FIELDS
             .iter()
             .copied()
-            .filter(|field| match matched_ep {
-                Some(ep) => ep.accepts_field(field),
-                None => info.entrypoints.iter().any(|ep| ep.accepts_field(field)),
-            })
+            .filter(|field| matched_ep.accepts_field(field))
             .collect();
-        let sanitized = strip_unconsumed_host_fields(payload, &consumed);
-        let (typed, adjustments, pre_encode_query) =
+        let (sanitized, mut host_adjustments) = strip_unconsumed_host_fields_with_adjustments(
+            payload,
+            &consumed,
+            info.family,
+            entrypoint,
+        );
+        let (typed, mut adjustments, pre_encode_query) =
             A::parse_request(entrypoint, &sanitized, staged, meta)?;
+        host_adjustments.append(&mut adjustments);
         let geometry = A::denoise_geometry(&typed);
         let features = A::summary_features(&typed, meta);
         let variant_name = A::active_variant_name(&typed, meta.variant_name);
@@ -1004,7 +1075,7 @@ impl<A: ModelApp> ErasedModelApp for A {
             request: Box::new(typed),
             geometry,
             features,
-            adjustments,
+            adjustments: host_adjustments,
             pre_encode_query,
             variant_name,
         })
@@ -1014,18 +1085,27 @@ impl<A: ModelApp> ErasedModelApp for A {
         &self,
         req: &mut (dyn Any + Send),
         staged: &StagedInputs,
-    ) -> std::result::Result<(), StagedInputError> {
-        let typed = req
-            .downcast_mut::<A::Request>()
-            .expect("PreparedAppRequest type must match registered ModelApp");
-        A::resolve_inputs(typed, staged)
+    ) -> std::result::Result<(), ResolvePreparedError> {
+        let Some(typed) = req.downcast_mut::<A::Request>() else {
+            return Err(ResolvePreparedError::TypeMismatch(format!(
+                "mismatched prepared request type for app `{}`",
+                A::FAMILY
+            )));
+        };
+        A::resolve_inputs(typed, staged).map_err(ResolvePreparedError::NotStaged)
     }
 
-    fn denoise_geometry_erased(&self, req: &(dyn Any + Send)) -> Option<DenoiseGeometry> {
-        let typed = req
-            .downcast_ref::<A::Request>()
-            .expect("PreparedAppRequest type must match registered ModelApp");
-        A::denoise_geometry(typed)
+    fn denoise_geometry_erased(
+        &self,
+        req: &(dyn Any + Send),
+    ) -> std::result::Result<Option<DenoiseGeometry>, String> {
+        let Some(typed) = req.downcast_ref::<A::Request>() else {
+            return Err(format!(
+                "mismatched prepared request type for app `{}`",
+                A::FAMILY
+            ));
+        };
+        Ok(A::denoise_geometry(typed))
     }
 
     fn invoke_erased(
@@ -1096,7 +1176,7 @@ impl Runner for NullPlaceholderRunner {
         false
     }
 
-    fn release_ephemera(&mut self) {}
+    fn release_scratch(&mut self) {}
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
@@ -1229,7 +1309,7 @@ mod tests {
             self.demotable
         }
 
-        fn release_ephemera(&mut self) {}
+        fn release_scratch(&mut self) {}
 
         fn as_any_mut(&mut self) -> &mut dyn Any {
             self
@@ -1294,7 +1374,6 @@ mod tests {
             WarmRunnerKey::new(
                 ModelFamily::BiRefNet,
                 ctx.device,
-                ctx.vram_budget_bytes,
                 &bind.primary_checkpoint.id().sha256,
                 "",
                 ctx.quant_policy.clone(),

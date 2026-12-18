@@ -325,11 +325,6 @@ impl NcclCliqueCache {
             }
         }
     }
-
-    /// Number of currently cached multi-GPU cliques.
-    pub fn cached_count(&self) -> usize {
-        self.cliques.lock().unwrap_or_else(|e| e.into_inner()).len()
-    }
 }
 
 /// RAII guard that revokes and evicts an NCCL clique on panic or error unless explicitly disarmed
@@ -860,40 +855,57 @@ pub(crate) enum FollowerDitRunner {
 
 #[cfg(feature = "cuda")]
 impl FollowerDitRunner {
-    pub(crate) fn release_gpu_ephemera(&mut self) {
+    fn engine(&self) -> &strassen::engine::Engine {
+        match self {
+            Self::MinimaxH3 { engine, .. } | Self::Kandinsky6 { engine, .. } => engine,
+            Self::MinimaxH3Image { pipeline, .. } => pipeline.engine(),
+            Self::Ltx25 { pipeline } => pipeline.engine(),
+        }
+    }
+
+    pub(crate) fn release_scratch(&mut self) {
         match self {
             Self::MinimaxH3 {
                 engine, pipeline, ..
             } => {
                 pipeline.clear_cached_ctx();
                 engine.release_ephemeral_buffers();
-                engine.reclaim_own_vmm_weights();
             }
             Self::MinimaxH3Image { pipeline, .. } => {
                 pipeline.engine().release_ephemeral_buffers();
-                pipeline.engine().reclaim_own_vmm_weights();
             }
             Self::Ltx25 { pipeline, .. } => {
                 pipeline.release_streamed_residency();
-                pipeline.engine().reclaim_own_vmm_weights();
             }
             Self::Kandinsky6 { engine, .. } => {
                 engine.release_ephemeral_buffers();
-                engine.reclaim_own_vmm_weights();
             }
         }
+    }
+
+    pub(crate) fn demote(&mut self) {
+        self.release_scratch();
+        self.engine().reclaim_own_vmm_weights();
     }
 }
 
 #[cfg(feature = "cuda")]
 impl crate::warm_cache::WarmCacheValue for FollowerDitRunner {
     fn on_checkout(&self) {
-        let engine = match self {
-            Self::MinimaxH3 { engine, .. } | Self::Kandinsky6 { engine, .. } => engine,
-            Self::MinimaxH3Image { pipeline, .. } => pipeline.engine(),
-            Self::Ltx25 { pipeline } => pipeline.engine(),
-        };
-        let _ = engine.bind_current_thread_context();
+        let _ = self.engine().bind_current_thread_context();
+    }
+
+    fn release_scratch(&mut self) {
+        FollowerDitRunner::release_scratch(self);
+    }
+
+    fn has_mapped_gpu_weights(&self) -> Option<bool> {
+        let eng = self.engine();
+        if eng.use_vmm_streaming() {
+            Some(eng.vmm_weight_vram_bytes() > 0)
+        } else {
+            None
+        }
     }
 }
 
@@ -961,7 +973,7 @@ impl MultiRankWarmCache {
         let mut demoted_any = false;
         for cache in slots {
             if cache
-                .demote_to_ram_with(|runner| runner.release_gpu_ephemera())
+                .demote_to_ram_with(|runner| runner.demote())
                 .is_some()
             {
                 demoted_any = true;
@@ -982,33 +994,6 @@ impl MultiRankWarmCache {
             cache.clear();
         }
     }
-}
-
-/// Uniform trait for multi-GPU Ulysses Sequence Parallelism pipelines (`minimax-h3`,
-/// `minimax-h3-image`, `ltx25`, `kandinsky-6`).
-pub trait MultiRankApp: Send + Sync {
-    /// Truthful capability descriptor published verbatim in `Hello::parallel_capabilities`.
-    fn capability(&self) -> ParallelCapability;
-
-    type SharedInputs: Send + Sync + 'static;
-    type RankLatentShard: Send + 'static;
-    type Output: Send;
-
-    /// Runs ONCE on rank 0 before the rank barrier (TE/PE + media decode/encode + RNG/plan).
-    fn prepare_rank0(&self) -> Result<Self::SharedInputs>;
-
-    /// Runs concurrently on every rank `r in 0..P` inside `RankPool`'s pinned GPU threads.
-    fn denoise_rank(
-        &self,
-        rank: usize,
-        device: i32,
-        pg: Arc<ProcessGroup>,
-        shared: &Self::SharedInputs,
-        cancel_flag: &AtomicBool,
-    ) -> Result<Self::RankLatentShard>;
-
-    /// Runs ONCE on rank 0 after rank denoising completes (VAE decode, upscale, mux/image encode).
-    fn decode_rank0(&self, shards: Vec<Self::RankLatentShard>) -> Result<Self::Output>;
 }
 
 /// Process-wide Ulysses multi-GPU execution runtime owned by [`crate::node_daemon::NodeDaemonState`].
@@ -1094,23 +1079,6 @@ impl UlyssesRuntime {
             rank0_fn,
             follower_fn,
         )
-    }
-
-    /// Execute a full 3-stage [`MultiRankApp`] (`prepare_rank0` -> parallel `denoise_rank` ->
-    /// `decode_rank0`) on `devices`.
-    pub fn execute_app<A: MultiRankApp + 'static>(
-        &self,
-        app: Arc<A>,
-        devices: &[i32],
-        cancel_flag: Arc<AtomicBool>,
-    ) -> Result<A::Output> {
-        let shared = Arc::new(app.prepare_rank0()?);
-        let app_for_ranks = Arc::clone(&app);
-        let cancel_for_ranks = Arc::clone(&cancel_flag);
-        let shards = self.run_on_ranks(devices, cancel_flag, move |rank, device, pg| {
-            app_for_ranks.denoise_rank(rank, device, pg, &shared, &cancel_for_ranks)
-        })?;
-        app.decode_rank0(shards)
     }
 
     /// Return the dedicated per-device DiT-only warm runner cache slot for a follower rank.

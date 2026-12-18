@@ -7390,11 +7390,6 @@ impl Pool {
             ))),
             false => error,
         })?;
-        // Its pin needs another build of a kernel than this executor imported: the request
-        // never started, so a fresh executor, loaded with the pin, runs it.
-        if retained && !prepared.ok && prepared.code == "attention_kernel_needs_executor" {
-            return Err(io::Error::other(Undelivered(prepared.detail.clone())));
-        }
         if !prepared.ok && is_reply_cuda_poisoned(&prepared) {
             let detail = if !prepared.detail.is_empty() {
                 prepared.detail.clone()

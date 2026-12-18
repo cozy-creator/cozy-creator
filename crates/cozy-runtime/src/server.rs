@@ -62,7 +62,8 @@ use crate::minimax_h3_app::{MinimaxH3Request, MinimaxH3UpscaleRequest};
 #[cfg(test)]
 use crate::minimax_h3_image_app::MinimaxH3ImageRequest;
 use crate::model_app::{
-    AppBinding, AppOutputs, AppRegistry, LoadCtx, PrepareMeta, RunCtx, RunPolicies,
+    AppBinding, AppOutputs, AppRegistry, LoadCtx, PrepareMeta, ResolvePreparedError, RunCtx,
+    RunPolicies,
 };
 use crate::model_need::{AnswerDemux, IpcObjectFetcher, SharedWriter, SwappableObjectFetcher};
 use crate::moss_image_app::MossImageRequestExtras;
@@ -389,7 +390,7 @@ impl DemotableLaneModel for WarmCacheDemoter {
             if cache
                 .demote_to_ram_or_evict(
                     WarmRunner::supports_host_ram_demotion,
-                    WarmRunner::release_gpu_ephemera,
+                    WarmRunner::demote,
                 )
                 .is_changed()
             {
@@ -437,7 +438,7 @@ impl LoadedConstruction {
         {
             let outcome = self.warm_runner.demote_to_ram_or_evict(
                 WarmRunner::supports_host_ram_demotion,
-                WarmRunner::release_gpu_ephemera,
+                WarmRunner::demote,
             );
             if outcome.is_changed()
                 && let Some(device) = outcome.device()
@@ -2550,11 +2551,6 @@ impl ExecutorSession {
                 .get_or_create_device(dev, effective_total_vram);
             let mut seen_engines: std::collections::HashSet<usize> = std::collections::HashSet::new();
             for (name, c) in &self.constructions {
-                let tier = match c.warm_runner.residency() {
-                    Some(WarmResidency::Gpu) => ModelResidencyTier::Gpu,
-                    Some(WarmResidency::HostRam) => ModelResidencyTier::HostRam,
-                    None => ModelResidencyTier::Cold,
-                };
                 let engines = c.warm_runner.resident_engines();
                 let engine_devs: Vec<i32> = engines.iter().map(|e| e.device_ordinal()).collect();
                 let cached_key_dev = c.warm_runner.cached_key().map(|k| k.device);
@@ -2569,13 +2565,22 @@ impl ExecutorSession {
                     continue;
                 }
                 let mut live_vmm_weight_bytes = 0u64;
+                let mut any_vmm_on_dev = false;
+                let mut any_mapped_vmm_on_dev = false;
                 for (idx, eng) in engines.iter().enumerate() {
                     if eng.device_ordinal() == dev {
+                        let eng_vmm_bytes = eng.vmm_weight_vram_bytes();
+                        if eng.use_vmm_streaming() {
+                            any_vmm_on_dev = true;
+                            if eng_vmm_bytes > 0 {
+                                any_mapped_vmm_on_dev = true;
+                            }
+                        }
                         // Deduplicate shared `Arc<Engine>` instances (e.g. shared FLUX.2 VAE)
                         // so shared weights are never double-counted when summing VRAM (`cr-358`).
                         if seen_engines.insert(Arc::as_ptr(eng) as usize) {
                             live_vmm_weight_bytes =
-                                live_vmm_weight_bytes.saturating_add(eng.vmm_weight_vram_bytes());
+                                live_vmm_weight_bytes.saturating_add(eng_vmm_bytes);
                         }
                         ctx.register_ephemeral_pool(Arc::new(VmmScratchPoolHandle::new(
                             format!("gpu{dev}:vmm_scratch:{name}:{idx}"),
@@ -2584,10 +2589,26 @@ impl ExecutorSession {
                         )));
                     }
                 }
-                let weight_vram_bytes = if live_vmm_weight_bytes > 0 {
-                    live_vmm_weight_bytes
-                } else {
-                    c.estimated_gpu_weight_bytes()
+                let tier = match c.warm_runner.residency() {
+                    Some(WarmResidency::Gpu) => {
+                        if any_vmm_on_dev && !any_mapped_vmm_on_dev {
+                            ModelResidencyTier::HostRam
+                        } else {
+                            ModelResidencyTier::Gpu
+                        }
+                    }
+                    Some(WarmResidency::HostRam) => ModelResidencyTier::HostRam,
+                    None => ModelResidencyTier::Cold,
+                };
+                let weight_vram_bytes = match tier {
+                    ModelResidencyTier::Gpu => {
+                        if live_vmm_weight_bytes > 0 {
+                            live_vmm_weight_bytes
+                        } else {
+                            c.estimated_gpu_weight_bytes()
+                        }
+                    }
+                    ModelResidencyTier::HostRam | ModelResidencyTier::Cold => 0,
                 };
                 ctx.set_model_residency(
                     name,
@@ -2713,11 +2734,6 @@ impl ExecutorSession {
         Ok(())
     }
 
-    /// Attach the IPC `Answer` receiver so sandboxed `.wasm` plugins can issue bidirectional
-    /// `Request::ChildCall` / `ChildPoll` frames through `cozy:package/host.call-builtin`.
-    pub fn attach_answer_channel(&mut self, rx: mpsc::Receiver<Answer>) {
-        self.answer_rx = Some(rx);
-    }
     /// Effective VRAM budget (in bytes) used for residency/streaming planning.
     pub fn vram_budget_bytes(&self) -> u64 {
         self.vram_budget_bytes
@@ -5098,12 +5114,7 @@ impl ExecutorSession {
                     match action {
                         AdmissionAction::TrimCudnnAndGraphMemPool { .. } => {
                             for &d in devs {
-                                strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(d);
-                                if let Ok(rt) =
-                                    strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(d, 0)
-                                {
-                                    let _ = rt.driver_arc().device_graph_mem_trim(d);
-                                }
+                                crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(d);
                             }
                         }
                         AdmissionAction::TrimEphemeralPool {
@@ -5187,7 +5198,7 @@ impl ExecutorSession {
                                     }
                                 }
                                 for &d in devs {
-                                    strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(d);
+                                    crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(d);
                                 }
                                 tracing::info!(
                                     evicted_sibling = %model,
@@ -5204,7 +5215,7 @@ impl ExecutorSession {
                             {
                                 demoted_any = true;
                                 for &d in devs {
-                                    strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(d);
+                                    crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(d);
                                 }
                                 tracing::info!(
                                     evicted_sibling = %model,
@@ -5247,7 +5258,7 @@ impl ExecutorSession {
                             {
                                 demoted_any = true;
                                 for &d in devs {
-                                    strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(d);
+                                    crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(d);
                                 }
                                 tracing::info!(
                                     evicted_sibling = %model,
@@ -5275,10 +5286,7 @@ impl ExecutorSession {
                 // Always run Tier-1 cuDNN/graph/idle-ephemeral trim even when Tier 4 flags a
                 // capacity shortfall so idle scratch/VAE pools yield before fallback sibling eviction.
                 for &d in devs {
-                    strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(d);
-                    if let Ok(rt) = strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(d, 0) {
-                        let _ = rt.driver_arc().device_graph_mem_trim(d);
-                    }
+                    crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(d);
                 }
                 let gpu_ctx = self.vram_authority.get_or_create_device(dev, total_vram);
                 let trimmed = gpu_ctx.trim_all_idle_ephemeral_pools();
@@ -5340,7 +5348,7 @@ impl ExecutorSession {
                                     demoted_any = true;
                                 }
                                 for &d in devs {
-                                    strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(d);
+                                    crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(d);
                                 }
                                 false
                             } else {
@@ -5567,7 +5575,8 @@ impl ExecutorSession {
                 }
             }
             Level::Gpu => {
-                loaded.warm_runner.promote_to_gpu();
+                // RT-4 (`cr-378`): never flip residency to `Gpu` unless weights are actually
+                // mapped in VRAM; `on_map` reports `residency` from live mapped VMM state below.
                 None
             }
         };
@@ -5577,19 +5586,16 @@ impl ExecutorSession {
         if let Some(c) = self.constructions.get(&map.construction) {
             let session_devs = parse_all_cuda_devices(&self.devices);
             #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-            let engine_devs: Vec<i32> = c
-                .warm_runner
-                .resident_engines()
-                .iter()
-                .map(|e| e.device_ordinal())
-                .collect();
+            let engines = c.warm_runner.resident_engines();
+            #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+            let engine_devs: Vec<i32> = engines.iter().map(|e| e.device_ordinal()).collect();
             #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
             let engine_devs: Vec<i32> = Vec::new();
             let cached_key_dev = c.warm_runner.cached_key().map(|k| k.device).or(evicted_dev);
             let target_devs =
                 construction_target_devices(&engine_devs, cached_key_dev, &session_devs);
-            // Derive tier strictly from the actual warm-cache slot (`Warm`/`Leased`/`Empty`),
-            // never from phantom `warm_level` fallbacks (`cr-358`, `#4474`).
+            // Derive tier strictly from actual mapped GPU residency (`cr-378` RT-4),
+            // never from phantom `warm_level` or `promote_to_gpu` flags.
             let tier = match c.warm_runner.residency() {
                 Some(WarmResidency::Gpu) => ModelResidencyTier::Gpu,
                 Some(WarmResidency::HostRam) => ModelResidencyTier::HostRam,
@@ -5597,10 +5603,38 @@ impl ExecutorSession {
             };
             for ctx in self.vram_authority.device_contexts() {
                 if target_devs.contains(&ctx.gpu_id()) {
+                    let weight_vram_bytes = match tier {
+                        ModelResidencyTier::Gpu => {
+                            #[cfg(all(
+                                feature = "cuda",
+                                any(target_os = "linux", target_os = "windows")
+                            ))]
+                            {
+                                let mapped: u64 = engines
+                                    .iter()
+                                    .filter(|e| e.device_ordinal() == ctx.gpu_id())
+                                    .map(|e| e.vmm_weight_vram_bytes())
+                                    .sum();
+                                if mapped > 0 {
+                                    mapped
+                                } else {
+                                    c.estimated_gpu_weight_bytes()
+                                }
+                            }
+                            #[cfg(not(all(
+                                feature = "cuda",
+                                any(target_os = "linux", target_os = "windows")
+                            )))]
+                            {
+                                c.estimated_gpu_weight_bytes()
+                            }
+                        }
+                        ModelResidencyTier::HostRam | ModelResidencyTier::Cold => 0,
+                    };
                     ctx.set_model_residency(
                         &map.construction,
                         tier,
-                        c.estimated_gpu_weight_bytes(),
+                        weight_vram_bytes,
                         c.effective_verified_peak_vram(),
                         c.estimated_host_ram_bytes(),
                         c.warm_runner.last_used_seq().unwrap_or(0),
@@ -5818,11 +5852,12 @@ impl ExecutorSession {
                 });
             }
         };
+        self.apply_invoke_display_limit(&invoke.display_limit, &target_devs);
         if let Some(plugin) = self.wasm_plugin.clone() {
             return self.on_invoke_wasm(plugin, invoke, writer);
         }
         let was_cancelled = is_cancelled(&self.cancelled_ids, &invoke.request_id);
-        let mut prepared_app = self.prepared_apps.remove(&invoke.request_id);
+        let prepared_app = self.prepared_apps.remove(&invoke.request_id);
         let prepared_quantize = self.prepared_quantize.remove(&invoke.request_id);
         if was_cancelled {
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
@@ -5966,10 +6001,32 @@ impl ExecutorSession {
             ));
         }
 
-        let cancel_flag = prepared_app
-            .as_ref()
-            .map(|p| Arc::clone(&p.cancelled))
-            .unwrap_or_else(|| acquire_cancel_flag(&self.cancelled_ids, &invoke.request_id));
+        // RT-6 (`cr-378`): every `ModelApp` `Invoke` must match a prior `PrepareRequest` for
+        // the same `request_id` and `construction`; never synthesize an empty `{}` request.
+        let mut prepared_app = match prepared_app {
+            Some(p) if p.construction == invoke.construction => p,
+            Some(p) => {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(refusal(
+                    "invoke",
+                    "invalid_request",
+                    &format!(
+                        "invoke construction {:?} does not match prepare_request construction {:?}",
+                        invoke.construction, p.construction
+                    ),
+                ));
+            }
+            None => {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(refusal(
+                    "invoke",
+                    "invalid_request",
+                    "invoke without prepare_request",
+                ));
+            }
+        };
+
+        let cancel_flag = Arc::clone(&prepared_app.cancelled);
 
         // RAII guard removing `invoke.request_id` from the cancel registry on drop (including
         // early returns or panics, `cl-1385`) and wiring the cancel flag into on-demand
@@ -5985,17 +6042,30 @@ impl ExecutorSession {
         // reference geometry) can probe actual reference dimensions instead of falling back to
         // output-dimension upper bounds.
         let staged_inputs = crate::media_io::StagedInputs::from_invoke(&invoke.inputs);
-        if let Some(ref mut prep_app) = prepared_app
-            && prep_app.construction == invoke.construction
-            && let Some(loaded) = self.constructions.get(&invoke.construction)
+        if let Some(loaded) = self.constructions.get(&invoke.construction)
             && let Some(app) = self.app_registry.get(loaded.family().as_str())
         {
-            if let Err(err) = app.resolve_prepared_inputs(&mut *prep_app.request, &staged_inputs) {
+            if let Err(err) = app.resolve_prepared_inputs(&mut *prepared_app.request, &staged_inputs)
+            {
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
+                return match err {
+                    ResolvePreparedError::NotStaged(staged_err) => {
+                        Ok(input_not_staged_invoke_frame(invoke.request_id, &staged_err, t0))
+                    }
+                    ResolvePreparedError::TypeMismatch(detail) => {
+                        Ok(refusal("invoke", "invalid_request", &detail))
+                    }
+                };
             }
-            if let Some(geom) = app.denoise_geometry_erased(&*prep_app.request) {
-                prep_app.geometry = Some(geom);
+            match app.denoise_geometry_erased(&*prepared_app.request) {
+                Ok(Some(geom)) => {
+                    prepared_app.geometry = Some(geom);
+                }
+                Ok(None) => {}
+                Err(detail) => {
+                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                    return Ok(refusal("invoke", "invalid_request", &detail));
+                }
             }
         }
 
@@ -6030,9 +6100,7 @@ impl ExecutorSession {
                 && !scheduler.has_pending_gang_overlapping(&[dit_gpu])
                 && let Some(loaded) = self.constructions.get(&invoke.construction)
             {
-                let pre_query = prepared_app
-                    .as_ref()
-                    .and_then(|p| p.pre_encode_query.clone());
+                let pre_query = prepared_app.pre_encode_query.clone();
                 if let Some(query) = pre_query {
                     let mut pre_llm_cfg = resolve_llm_client_config(
                         &self.config.llm_client,
@@ -6049,9 +6117,7 @@ impl ExecutorSession {
                             loaded.text_encoder_estimated_weight_bytes();
                     }
                     let dit_required_vram = loaded
-                        .effective_verified_peak_vram_for_geometry(
-                            prepared_app.as_ref().and_then(|p| p.geometry.as_ref()),
-                        );
+                        .effective_verified_peak_vram_for_geometry(prepared_app.geometry.as_ref());
                     let dit_warm_vram =
                         if loaded.warm_runner.residency() == Some(WarmResidency::Gpu) {
                             loaded.estimated_gpu_weight_bytes()
@@ -6145,7 +6211,7 @@ impl ExecutorSession {
         let _te_reclaim_guards: Vec<_> = if !target_devs.is_empty() {
             let router = self.node_state.te_placement_router();
             let is_gang = target_devs.len() > 1;
-            let invoke_geom = prepared_app.as_ref().and_then(|p| p.geometry.as_ref());
+            let invoke_geom = prepared_app.geometry.as_ref();
             let incoming_metrics = self.constructions.get(&invoke.construction).map(|c| {
                 (
                     c.effective_verified_peak_vram_for_geometry(invoke_geom),
@@ -6214,8 +6280,13 @@ impl ExecutorSession {
                 .constructions
                 .get(&invoke.construction)
                 .map(|c| {
-                    c.effective_verified_peak_vram_for_geometry(
-                        prepared_app.as_ref().and_then(|p| p.geometry.as_ref()),
+                    let single_gpu_peak = c.effective_verified_peak_vram_for_geometry(
+                        prepared_app.geometry.as_ref(),
+                    );
+                    sharded_gang_per_gpu_vram_bytes(
+                        single_gpu_peak,
+                        c.estimated_gpu_weight_bytes(),
+                        target_devs.len(),
                     )
                 })
                 .unwrap_or(0);
@@ -6224,9 +6295,53 @@ impl ExecutorSession {
                     .iter()
                     .all(|&d| self.vram_authority.device(d).is_some_and(|c| c.total_vram_bytes() > 0))
             {
-                self.vram_authority
-                    .reserve_gang(&target_devs, per_gpu_bytes, &invoke.request_id, &protected)
-                    .ok()
+                match self.vram_authority.reserve_gang(
+                    &target_devs,
+                    per_gpu_bytes,
+                    &invoke.request_id,
+                    &protected,
+                ) {
+                    Ok(guard) => Some(guard),
+                    Err(first_err) => {
+                        tracing::warn!(
+                            construction = %invoke.construction,
+                            request_id = %invoke.request_id,
+                            gpus = ?target_devs,
+                            per_gpu_mib = per_gpu_bytes >> 20,
+                            report = %first_err,
+                            "GpuMemoryAuthority: Ulysses gang VRAM reservation failed; trimming idle pools and retrying"
+                        );
+                        for &d in &target_devs {
+                            if let Some(ctx) = self.vram_authority.device(d) {
+                                let _ = ctx.trim_all_idle_ephemeral_pools();
+                            }
+                            #[cfg(feature = "cuda")]
+                            crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(d);
+                        }
+                        let _ = self
+                            .node_state
+                            .quiesce_gpus_for_gang(&target_devs, &protected);
+                        match self.vram_authority.reserve_gang(
+                            &target_devs,
+                            per_gpu_bytes,
+                            &invoke.request_id,
+                            &protected,
+                        ) {
+                            Ok(guard) => Some(guard),
+                            Err(second_err) => {
+                                tracing::warn!(
+                                    construction = %invoke.construction,
+                                    request_id = %invoke.request_id,
+                                    gpus = ?target_devs,
+                                    per_gpu_mib = per_gpu_bytes >> 20,
+                                    report = %second_err,
+                                    "GpuMemoryAuthority: Ulysses gang VRAM reservation still short after retry; proceeding with VMM streaming"
+                                );
+                                None
+                            }
+                        }
+                    }
+                }
             } else {
                 None
             }
@@ -6265,7 +6380,7 @@ impl ExecutorSession {
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         let (_post_te_headroom_guard, _active_model_leases) =
             if !target_devs.is_empty() {
-                let invoke_geom = prepared_app.as_ref().and_then(|p| p.geometry.as_ref());
+                let invoke_geom = prepared_app.geometry.as_ref();
                 let (required_headroom, effective_total_vram, incoming_engines) = self
                     .relieve_vram_pressure_for_invoke(
                         &invoke.construction,
@@ -6310,24 +6425,18 @@ impl ExecutorSession {
             } else {
                 (None, Vec::new())
             };
-        let (output_schema, construction_application) = {
+        let output_schema = {
             let loaded_ref = self
                 .constructions
                 .get(&invoke.construction)
                 .expect("construction presence checked above");
-            let schema = Self::resolve_output_schema_for(
+            Self::resolve_output_schema_for(
                 loaded_ref
                     .package_interface
                     .as_ref()
                     .or(self.package_interface.as_ref()),
                 &invoke.entrypoint,
-            );
-            let app = if loaded_ref.application.is_empty() {
-                self.application.clone()
-            } else {
-                loaded_ref.application.clone()
-            };
-            (schema, app)
+            )
         };
         let vram_budget_bytes = self.vram_budget_bytes;
         let vram_cap_bytes = self.vram_cap_bytes;
@@ -6337,7 +6446,16 @@ impl ExecutorSession {
         let llm_client_cfg = self.config.llm_client.clone();
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         let mut varena_req_guard = (!target_devs.is_empty()).then(|| {
-            let work = format!("{}:{}", construction_application, invoke.entrypoint);
+            let loaded_ref = self
+                .constructions
+                .get(&invoke.construction)
+                .expect("construction presence checked above");
+            let app = if loaded_ref.application.is_empty() {
+                self.application.as_str()
+            } else {
+                loaded_ref.application.as_str()
+            };
+            let work = format!("{app}:{}", invoke.entrypoint);
             VarenaInvokeBoundaryGuard::begin(target_devs.clone(), work)
         });
         let mut result: io::Result<Frame> = (|| {
@@ -6388,32 +6506,13 @@ impl ExecutorSession {
         // Unified `ModelApp` host invoke dispatch (`cr-362`): replaces all per-family invoke
         // branches with one host-owned lease, cancel/error policy, and spool custody path.
         if let Some(app) = self.app_registry.get(family.as_str()) {
-            let (mut typed_req, mut adjustments, active_variant_override) = match prepared_app {
-                Some(p) => (p.request, p.adjustments, p.variant_name),
-                None => {
-                    let meta = PrepareMeta {
-                        application: &construction_application,
-                        variant_name: &variant_name,
-                        block_count,
-                        residency_mode: loaded.residency_mode_value(),
-                        output_schema: Some(&output_schema),
-                    };
-                    match app.parse_prepared(&invoke.entrypoint, &json!({}), &staged_inputs, &meta)
-                    {
-                        Ok(p) => (p.request, p.adjustments, p.variant_name),
-                        Err(detail) => {
-                            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                            return Ok(refusal("invoke", "invalid_request", &detail));
-                        }
-                    }
-                }
-            };
+            let (typed_req, mut adjustments, active_variant_override) = (
+                prepared_app.request,
+                prepared_app.adjustments,
+                prepared_app.variant_name,
+            );
             let effective_variant_name =
                 active_variant_override.unwrap_or_else(|| variant_name.clone());
-            if let Err(err) = app.resolve_prepared_inputs(&mut *typed_req, &staged_inputs) {
-                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
-            }
             let (device_ordinal, sidecar_path) = match probe_model_app_device(
                 loaded,
                 &devices,
@@ -6661,19 +6760,67 @@ impl ExecutorSession {
         }
     }
 
-    /// Recompute `(self.vram_cap_bytes, self.vram_budget_bytes)` from explicit CLI/Start caps
-    /// and (when live CUDA is active) the physical GPU's total memory (`cuDeviceTotalMem_v2`).
-    fn refresh_live_vram_policy(&mut self) {
+    /// Recompute `(self.vram_cap_bytes, self.vram_budget_bytes)` from explicit CLI/Start caps,
+    /// `display_limit`, and (when live CUDA is active) the physical GPU's total memory
+    /// (`cuDeviceTotalMem_v2`).
+    fn refresh_live_vram_policy_with_display_limit(&mut self, display_limit: &[u64]) {
         let live_total = self.query_live_device_total_mem();
         let (cap, budget) = resolve_vram_policy(
             self.config.explicit_vram_cap_bytes,
             self.start_gpu_memory_limit,
-            &self.start_display_limit,
+            display_limit,
             live_total,
             self.config.default_vram_bytes,
         );
         self.vram_cap_bytes = cap;
         self.vram_budget_bytes = budget;
+    }
+
+    fn refresh_live_vram_policy(&mut self) {
+        let start_limit = self.start_display_limit.clone();
+        self.refresh_live_vram_policy_with_display_limit(&start_limit);
+    }
+
+    /// Apply `Invoke.display_limit` on every `Invoke` (`cr-378` RT-3): recomputes VRAM policy
+    /// and pushes updated limits into `GpuMemoryAuthority` and `varena` without including
+    /// `vram_budget_bytes` in `WarmRunnerKey`.
+    fn apply_invoke_display_limit(&mut self, invoke_display_limit: &[u64], target_devs: &[i32]) {
+        let prev_cap = self.vram_cap_bytes;
+        let prev_budget = self.vram_budget_bytes;
+        if invoke_display_limit.is_empty() {
+            self.refresh_live_vram_policy();
+        } else {
+            self.refresh_live_vram_policy_with_display_limit(invoke_display_limit);
+        }
+        let changed = self.vram_cap_bytes != prev_cap || self.vram_budget_bytes != prev_budget;
+        if !changed && invoke_display_limit.is_empty() {
+            return;
+        }
+        let effective_devs: Vec<i32> = if target_devs.is_empty() {
+            parse_all_cuda_devices(&self.devices)
+        } else {
+            target_devs.to_vec()
+        };
+        for &dev in &effective_devs {
+            let _ = self
+                .vram_authority
+                .get_or_create_device(dev, self.vram_budget_bytes);
+            #[cfg(feature = "cuda")]
+            if changed {
+                let limit = self.vram_cap_bytes.map(|b| b as usize);
+                if let Err(err) = varena::set_limit(dev, limit) {
+                    tracing::debug!(
+                        device = dev,
+                        limit_bytes = ?limit,
+                        error = %err,
+                        "varena::set_limit on invoke display_limit update skipped"
+                    );
+                }
+            }
+        }
+        if changed {
+            self.sync_prewarm_context();
+        }
     }
 
     fn query_live_device_total_mem(&self) -> Option<u64> {
@@ -6696,6 +6843,19 @@ impl ExecutorSession {
         }
         None
     }
+}
+
+/// Estimate per-GPU VRAM needed for a Ulysses sequence-parallel gang (`cr-378` RT-13):
+/// weights are replicated per rank while sequence activations shard across `ranks` GPUs.
+fn sharded_gang_per_gpu_vram_bytes(
+    single_gpu_peak_bytes: u64,
+    weight_bytes: u64,
+    ranks: usize,
+) -> u64 {
+    let ranks = (ranks.max(1)) as u64;
+    let replicated_weights = weight_bytes.min(single_gpu_peak_bytes);
+    let activation_bytes = single_gpu_peak_bytes.saturating_sub(replicated_weights);
+    replicated_weights.saturating_add(activation_bytes.div_ceil(ranks))
 }
 
 fn llm_construction_name(
@@ -12088,7 +12248,6 @@ mod tests {
         let key = WarmRunnerKey::new(
             ModelFamily::Flux2,
             0,
-            6 * 1024 * 1024 * 1024,
             "prim-sha",
             "vae-sha",
             strassen::adapter::QuantPolicy::auto(),
@@ -13705,6 +13864,15 @@ mod tests {
         // 3. `on_invoke` must release `&invoke.construction` from `state.retained` on exit.
         insert_dummy_retained("c-flux");
         assert_eq!(coord.retained_count(), 1);
+        let prep = session
+            .handle_command(make_test_prepare(
+                "req-prewarm-release",
+                "c-flux",
+                "generate",
+                json!({"prompt": "test"}),
+            ))
+            .unwrap();
+        assert!(prep.ok, "{prep:?}");
         let spool = dir.path().join("spool-prewarm-release");
         let inv = session
             .handle_command(Command::Invoke(Box::new(Invoke {
@@ -14308,7 +14476,6 @@ mod tests {
         let key = WarmRunnerKey::new(
             ModelFamily::Flux2,
             0,
-            24 * 1024 * 1024 * 1024,
             "prim-sha",
             "vae-sha",
             strassen::adapter::QuantPolicy::auto(),
@@ -14437,7 +14604,6 @@ mod tests {
         let key = WarmRunnerKey::new(
             ModelFamily::Flux2,
             0,
-            24 * 1024 * 1024 * 1024,
             "prim-sha",
             "vae-sha",
             strassen::adapter::QuantPolicy::auto(),
@@ -15667,7 +15833,6 @@ mod tests {
         let key = WarmRunnerKey::new(
             ModelFamily::Flux2,
             0,
-            24 * 1024 * 1024 * 1024,
             "prim-evict",
             "vae-evict",
             strassen::adapter::QuantPolicy::auto(),
@@ -16755,7 +16920,6 @@ mod tests {
             let key = WarmRunnerKey::new(
                 ModelFamily::BiRefNet,
                 0,
-                32 * 1024 * 1024 * 1024,
                 "birefnet-sha",
                 "",
                 strassen::adapter::QuantPolicy::force_bf16(),
@@ -16962,7 +17126,6 @@ mod tests {
         let key_gpu1 = WarmRunnerKey::new(
             ModelFamily::BiRefNet,
             1,
-            24 * 1024 * 1024 * 1024,
             "biref-sha",
             "",
             strassen::adapter::QuantPolicy::force_bf16(),

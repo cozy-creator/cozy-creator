@@ -1604,7 +1604,7 @@ impl Qwen2AdapterStackCache {
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn build_qwen_image_2_warm_key(
     device: i32,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
     primary_sha256: &str,
     vae_sha256: &str,
     _adapter_slots: &[QwenImage2AdapterSlot],
@@ -1614,7 +1614,6 @@ pub(crate) fn build_qwen_image_2_warm_key(
     WarmRunnerKey::new(
         ModelFamily::QwenImage2,
         device,
-        vram_budget_bytes,
         primary_sha256,
         vae_sha256,
         quant_policy,
@@ -1659,11 +1658,10 @@ impl Runner for WarmQwenImage2Runner {
         }
     }
 
-    fn release_ephemera(&mut self) {
+    fn release_scratch(&mut self) {
         #[cfg(feature = "cuda")]
         {
             self.engine.release_ephemeral_buffers();
-            self.engine.reclaim_own_vmm_weights();
         }
     }
 

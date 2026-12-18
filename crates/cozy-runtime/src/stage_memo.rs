@@ -98,91 +98,7 @@ impl StageMemoKey {
 
         hash_str(&mut h, stage);
         hash_str(&mut h, numerics);
-
-        // Model / revision / component / weights / LoRA identity.
-        hash_opt_str(
-            &mut h,
-            config
-                .model_snapshot
-                .as_ref()
-                .map(|p| p.to_string_lossy())
-                .as_deref(),
-        );
-        hash_opt_str(
-            &mut h,
-            config
-                .model_store
-                .as_ref()
-                .map(|p| p.to_string_lossy())
-                .as_deref(),
-        );
-        hash_opt_str(&mut h, config.model_component.as_deref());
-        hash_opt_str(&mut h, config.weights_fingerprint.as_deref());
-        hash_opt_str(
-            &mut h,
-            config
-                .lora_snapshot
-                .as_ref()
-                .map(|p| p.to_string_lossy())
-                .as_deref(),
-        );
-        hash_opt_str(
-            &mut h,
-            config
-                .lora_store
-                .as_ref()
-                .map(|p| p.to_string_lossy())
-                .as_deref(),
-        );
-        hash_opt_str(&mut h, config.lora_component.as_deref());
-        hash_str(&mut h, &config.construction);
-        // Include `endpoint` only when no explicit checkpoint snapshot is bound (e.g., an external
-        // standalone `--llm-socket` whose served model is identified solely by its endpoint).
-        if config.model_snapshot.is_none() {
-            hash_opt_str(
-                &mut h,
-                config
-                    .endpoint
-                    .as_ref()
-                    .map(|p| p.to_string_lossy())
-                    .as_deref(),
-            );
-        } else {
-            hash_opt_str(&mut h, None);
-        }
-
-        // Full wire-affecting query parameters.
-        hash_str(&mut h, &query.prompt);
-        hash_u64(&mut h, query.layers.len() as u64);
-        for &layer in &query.layers {
-            hash_u64(&mut h, layer as u64);
-        }
-        hash_opt_u64(&mut h, query.gemma4_all_layers.map(|v| v as u64));
-        hash_opt_str(&mut h, query.packing.as_deref());
-        hash_bool(&mut h, query.hf_hidden_state_index);
-        hash_bool(&mut h, query.include_final_norm);
-        hash_bool(&mut h, query.pre_final_norm);
-        hash_bool(&mut h, query.concat_layers);
-        hash_bool(&mut h, query.add_special_tokens);
-        hash_bool(&mut h, query.parse_special);
-        hash_opt_str(&mut h, query.qwen3vl_mode.map(|m| m.as_str()));
-
-        hash_u64(&mut h, query.references.len() as u64);
-        for r in &query.references {
-            hash_ref_media(&mut h, r);
-        }
-
-        hash_opt_u64(&mut h, query.pad_multiple.map(|v| v as u64));
-        hash_opt_u64(&mut h, query.max_length.map(|v| v as u64));
-        hash_u64(&mut h, query.drop_idx as u64);
-        hash_bool(&mut h, query.return_image_pad_mask);
-        hash_opt_str(&mut h, query.dtype.as_deref());
-        hash_opt_u64(&mut h, query.max_layer.map(|v| v as u64));
-
-        hash_u64(&mut h, query.images.len() as u64);
-        for img in &query.images {
-            hash_rgb_image(&mut h, img);
-        }
+        hash_llm_query_key(&mut h, config, query, false);
 
         Self(h.finish())
     }
@@ -1126,7 +1042,105 @@ impl Eq for StageMemoHandle {}
 // Hashing & Binary Cursor Helpers
 // ============================================================================
 
-fn hash_u64(h: &mut Sha256, v: u64) {
+/// Shared canonical LLM query hasher used by both [`StageMemoKey`] and [`crate::pre_encode::PreEncodeKey`]
+/// (`cr-378` RT-14).
+///
+/// Deterministically commits to the exact TE model identity (`model_snapshot`, `model_store`,
+/// `model_component`, `weights_fingerprint`, `lora_snapshot`, `lora_store`, `lora_component`,
+/// `construction`, and `endpoint`) AND every wire-affecting field of [`LlmHiddenStateQuery`],
+/// while excluding transport/placement fields (`devices`, `cancel_flag`, `expected_hidden_dim`,
+/// `shared_daemon_*`).
+pub(crate) fn hash_llm_query_key(
+    h: &mut Sha256,
+    config: &LlmClientConfig,
+    query: &LlmHiddenStateQuery,
+    always_hash_endpoint: bool,
+) {
+    // Model / revision / component / weights / LoRA identity.
+    hash_opt_str(
+        h,
+        config
+            .model_snapshot
+            .as_ref()
+            .map(|p| p.to_string_lossy())
+            .as_deref(),
+    );
+    hash_opt_str(
+        h,
+        config
+            .model_store
+            .as_ref()
+            .map(|p| p.to_string_lossy())
+            .as_deref(),
+    );
+    hash_opt_str(h, config.model_component.as_deref());
+    hash_opt_str(h, config.weights_fingerprint.as_deref());
+    hash_opt_str(
+        h,
+        config
+            .lora_snapshot
+            .as_ref()
+            .map(|p| p.to_string_lossy())
+            .as_deref(),
+    );
+    hash_opt_str(
+        h,
+        config
+            .lora_store
+            .as_ref()
+            .map(|p| p.to_string_lossy())
+            .as_deref(),
+    );
+    hash_opt_str(h, config.lora_component.as_deref());
+    hash_str(h, &config.construction);
+    if always_hash_endpoint || config.model_snapshot.is_none() {
+        hash_opt_str(
+            h,
+            config
+                .endpoint
+                .as_ref()
+                .map(|p| p.to_string_lossy())
+                .as_deref(),
+        );
+    } else {
+        hash_opt_str(h, None);
+    }
+
+    // Full wire-affecting query parameters.
+    hash_str(h, &query.prompt);
+    hash_u64(h, query.layers.len() as u64);
+    for &layer in &query.layers {
+        hash_u64(h, layer as u64);
+    }
+    hash_opt_u64(h, query.gemma4_all_layers.map(|v| v as u64));
+    hash_opt_str(h, query.packing.as_deref());
+    hash_bool(h, query.hf_hidden_state_index);
+    hash_bool(h, query.include_final_norm);
+    hash_bool(h, query.pre_final_norm);
+    hash_bool(h, query.concat_layers);
+    hash_bool(h, query.add_special_tokens);
+    hash_bool(h, query.parse_special);
+    hash_opt_str(h, query.qwen3vl_mode.map(|m| m.as_str()));
+
+    hash_u64(h, query.references.len() as u64);
+    for r in &query.references {
+        hash_ref_media(h, r);
+    }
+
+    hash_opt_u64(h, query.pad_multiple.map(|v| v as u64));
+    hash_opt_u64(h, query.max_length.map(|v| v as u64));
+    hash_u64(h, query.drop_idx as u64);
+    hash_bool(h, query.return_image_pad_mask);
+    hash_opt_str(h, query.dtype.as_deref());
+    hash_opt_u64(h, query.max_layer.map(|v| v as u64));
+
+    hash_u64(h, query.images.len() as u64);
+    for img in &query.images {
+        hash_rgb_image(h, img);
+    }
+}
+
+pub(crate) fn hash_u64(h: &mut Sha256, v: u64) {
     h.update(&v.to_le_bytes());
 }
 
@@ -1134,12 +1148,12 @@ fn hash_bool(h: &mut Sha256, v: bool) {
     h.update(&[u8::from(v)]);
 }
 
-fn hash_bytes(h: &mut Sha256, bytes: &[u8]) {
+pub(crate) fn hash_bytes(h: &mut Sha256, bytes: &[u8]) {
     hash_u64(h, bytes.len() as u64);
     h.update(bytes);
 }
 
-fn hash_str(h: &mut Sha256, s: &str) {
+pub(crate) fn hash_str(h: &mut Sha256, s: &str) {
     hash_bytes(h, s.as_bytes());
 }
 
@@ -1153,7 +1167,7 @@ fn hash_opt_str(h: &mut Sha256, opt: Option<&str>) {
     }
 }
 
-fn hash_opt_u64(h: &mut Sha256, opt: Option<u64>) {
+pub(crate) fn hash_opt_u64(h: &mut Sha256, opt: Option<u64>) {
     match opt {
         Some(v) => {
             h.update(&[1u8]);
@@ -1307,7 +1321,8 @@ impl<'a> ByteCursor<'a> {
 }
 
 /// Derive a deterministic runtime numerics tag for `cozy-llama` hidden-state extraction so entries
-/// are never shared across different backend families (CUDA vs Metal vs CPU) or GPU SM targets.
+/// are never shared across different backend families (CUDA vs Metal vs CPU), GPU SM targets, or
+/// Cozy/cozy-llama builds (`cr-378` RT-14).
 pub fn llm_numerics_tag(devices: &str, target_arch: &str) -> String {
     let lower = devices.trim().to_ascii_lowercase();
     let backend = if lower.is_empty() || lower == "cpu" {
@@ -1317,7 +1332,7 @@ pub fn llm_numerics_tag(devices: &str, target_arch: &str) -> String {
     } else {
         "cuda"
     };
-    format!("cozy-llama:{backend}:{target_arch}")
+    format!("cozy-llama:{backend}:{target_arch}:{}", api::VERSION)
 }
 
 /// Verify an optional `expected_hidden_dim` on a memoized [`ExtractedHiddenStates`] hit.

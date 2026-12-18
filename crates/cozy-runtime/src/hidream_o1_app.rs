@@ -570,14 +570,13 @@ pub fn load_hidream_o1_tokenizer(
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn build_hidream_o1_warm_key(
     device: i32,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
     primary_sha256: &str,
     quant_policy: QuantPolicy,
 ) -> WarmRunnerKey {
     WarmRunnerKey::new(
         ModelFamily::HiDreamO1,
         device,
-        vram_budget_bytes,
         primary_sha256,
         "",
         quant_policy,
@@ -717,11 +716,10 @@ impl Runner for WarmHiDreamO1Runner {
         }
     }
 
-    fn release_ephemera(&mut self) {
+    fn release_scratch(&mut self) {
         #[cfg(feature = "cuda")]
         {
             self.engine.release_ephemeral_buffers();
-            self.engine.reclaim_own_vmm_weights();
         }
     }
 

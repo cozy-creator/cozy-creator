@@ -1006,7 +1006,7 @@ pub(crate) fn ideogram46_adapter_keys(lora_digests: &[(String, String)]) -> Vec<
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn build_ideogram46_warm_key(
     device: i32,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
     primary_sha256: &str,
     vae_weights_fp: &str,
     quant_policy: QuantPolicy,
@@ -1014,7 +1014,6 @@ pub(crate) fn build_ideogram46_warm_key(
     WarmRunnerKey::new(
         ModelFamily::Ideogram46,
         device,
-        vram_budget_bytes,
         primary_sha256,
         vae_weights_fp,
         quant_policy,
@@ -1077,13 +1076,20 @@ impl Runner for WarmIdeogram46Runner {
         Ok(())
     }
 
-    fn release_ephemera(&mut self) {
+    fn release_scratch(&mut self) {
         #[cfg(feature = "cuda")]
         {
             self.pipeline.clear_graph_cache();
             self.pipeline.detach_shared_vae();
             self.engine.release_ephemeral_buffers();
-            self.engine.reclaim_own_vmm_weights();
+        }
+    }
+
+    fn demote(&mut self) {
+        self.release_scratch();
+        #[cfg(feature = "cuda")]
+        {
+            let _ = self.engine.reclaim_own_vmm_weights();
         }
     }
 

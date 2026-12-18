@@ -697,7 +697,6 @@ struct H3ImageMultiGpuConfig<'a> {
     primary_checkpoint: Arc<Checkpoint>,
     lora_slots: Vec<(String, Arc<Checkpoint>, f32)>,
     requested_adapters: Vec<WarmAdapterKey>,
-    vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
     sidecar_path: &'a Path,
     quant_policy: QuantPolicy,
@@ -956,7 +955,6 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send + ?Sized>(
                 let follower_ck = Arc::clone(&mg.primary_checkpoint);
                 let follower_loras = mg.lora_slots.clone();
                 let follower_adapters = mg.requested_adapters.clone();
-                let follower_vram_budget = mg.vram_budget_bytes;
                 let follower_vram_cap = mg.vram_cap_bytes;
                 let follower_sidecar = mg.sidecar_path.to_path_buf();
                 let follower_quant = mg.quant_policy.clone();
@@ -998,7 +996,6 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send + ?Sized>(
                         let follower_key = WarmRunnerKey::new(
                             ModelFamily::MinimaxH3Image,
                             dev,
-                            follower_vram_budget,
                             &follower_ck.id().sha256,
                             "dit-only-follower",
                             follower_quant.clone(),
@@ -1299,7 +1296,7 @@ fn resolve_h3_image_vae_components(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_minimax_h3_image_warm_key(
     device: i32,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
     primary_sha256: &str,
     encoder_sha256: Option<&str>,
     encoder_comp_name: Option<&str>,
@@ -1310,7 +1307,6 @@ pub(crate) fn build_minimax_h3_image_warm_key(
     WarmRunnerKey::new(
         ModelFamily::MinimaxH3Image,
         device,
-        vram_budget_bytes,
         primary_sha256,
         decoder_sha256,
         quant_policy,
@@ -1370,12 +1366,11 @@ impl Runner for WarmMinimaxH3ImageRunner {
         Ok(())
     }
 
-    fn release_ephemera(&mut self) {
+    fn release_scratch(&mut self) {
         #[cfg(feature = "cuda")]
         {
             self.vae_bridge.clear_graph_state();
             self.pipeline.engine().release_ephemeral_buffers();
-            self.pipeline.engine().reclaim_own_vmm_weights();
         }
     }
 
@@ -1851,7 +1846,6 @@ impl ModelApp for MinimaxH3ImageApp {
                     primary_checkpoint: Arc::clone(&bind.primary_checkpoint),
                     lora_slots: lora_slots.clone(),
                     requested_adapters: runner.active_adapters.clone(),
-                    vram_budget_bytes: policies.vram_budget_bytes,
                     vram_cap_bytes: policies.vram_cap_bytes,
                     sidecar_path: &policies.sidecar_path,
                     quant_policy: QuantPolicy::auto(),

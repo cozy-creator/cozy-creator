@@ -1018,7 +1018,7 @@ pub(crate) fn anima_adapter_keys(lora_sources: &[AnimaLoraSource]) -> Vec<WarmAd
 /// ONLY `Arc<LoraSet>`.
 pub(crate) fn build_anima_warm_key(
     device: i32,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
     primary_sha256: &str,
     vae_sha256: &str,
     conditioner_sha256: &str,
@@ -1028,7 +1028,6 @@ pub(crate) fn build_anima_warm_key(
     WarmRunnerKey::new(
         ModelFamily::Anima,
         device,
-        vram_budget_bytes,
         primary_sha256,
         vae_sha256,
         quant_policy,
@@ -1086,11 +1085,10 @@ impl Runner for WarmAnimaRunner {
         Ok(())
     }
 
-    fn release_ephemera(&mut self) {
+    fn release_scratch(&mut self) {
         #[cfg(feature = "cuda")]
         {
             self.engine.release_ephemeral_buffers();
-            self.engine.reclaim_own_vmm_weights();
         }
     }
 

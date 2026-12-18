@@ -28,17 +28,11 @@ use tensorfs::sha256::{Sha256, hex as sha256_hex};
 
 use crate::llm_client::{
     CancelFlag, CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery,
-    LlmRefMedia, LlmRgbImage, LlmVideoClip, ModelNeedRelay, SharedLlmClientCache,
-    estimate_config_llm_weight_bytes, required_llm_vram_bytes,
+    ModelNeedRelay, SharedLlmClientCache, estimate_config_llm_weight_bytes,
+    required_llm_vram_bytes,
 };
+use crate::stage_memo::{hash_bytes, hash_llm_query_key, hash_opt_u64, hash_str, hash_u64};
 use crate::te_placement::{TeModelKey, TePlacementRequest, TePlacementRouter, TeRpcGrant};
-
-/// Environment variable controlling opportunistic pipelined `PreEncodeText` overlap.
-///
-/// - Unset / `"auto"` / `"1"` / `"true"` / `"on"` / `"yes"` (default): enabled on multi-GPU
-///   hosts whenever `TePlacementRouter` is in `Opportunistic` mode.
-/// - `"0"` / `"false"` / `"off"` / `"no"` / `"disabled"`: disabled cleanly.
-pub const ENV_COZY_PRE_ENCODE: &str = "COZY_PRE_ENCODE";
 
 /// Default maximum number of ready hidden-state entries kept in [`PreEncodeCache`].
 pub const DEFAULT_MAX_ENTRIES: usize = 64;
@@ -47,58 +41,6 @@ pub const DEFAULT_MAX_ENTRIES: usize = 64;
 /// Cr-364: entries are freed on consumer `take`, request cancel, or LRU byte/count eviction —
 /// never evicted by an arbitrary 120 s wall-clock TTL while a long video renders.
 pub const DEFAULT_MAX_TOTAL_BYTES: usize = 1024 * 1024 * 1024;
-
-/// Feature toggle parsed from [`ENV_COZY_PRE_ENCODE`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PreEncodeMode {
-    /// Default: opportunistically overlap `R_{i+1}` text encoding on an idle peer / dedicated TE
-    /// GPU while `R_i` denoises on `dit_gpu`.
-    #[default]
-    Enabled,
-    /// Explicit opt-out (`COZY_PRE_ENCODE=0` / `off` / `false` / `disabled`).
-    Disabled,
-}
-
-impl PreEncodeMode {
-    /// Parse an optional raw environment string into a [`PreEncodeMode`].
-    pub fn parse(raw: Option<&str>) -> Option<Self> {
-        let Some(s) = raw else {
-            return Some(Self::Enabled);
-        };
-        let norm = s.trim().to_ascii_lowercase();
-        match norm.as_str() {
-            "" | "auto" | "1" | "true" | "on" | "yes" | "enabled" => Some(Self::Enabled),
-            "0" | "false" | "off" | "no" | "disabled" => Some(Self::Disabled),
-            _ => None,
-        }
-    }
-
-    /// Resolve a [`PreEncodeMode`] from an optional raw env value, warning and defaulting to
-    /// [`Self::Enabled`] if unrecognized.
-    pub fn from_env_str(raw: Option<&str>) -> Self {
-        match Self::parse(raw) {
-            Some(mode) => mode,
-            None => {
-                tracing::warn!(
-                    env = ENV_COZY_PRE_ENCODE,
-                    value = raw.unwrap_or(""),
-                    "unrecognized COZY_PRE_ENCODE value; defaulting to enabled (valid: 1 | 0 | on | off)"
-                );
-                Self::Enabled
-            }
-        }
-    }
-
-    /// Returns the measured default (`Enabled`); `COZY_PRE_ENCODE` env override is retired (`cr-365`).
-    pub fn from_env() -> Self {
-        Self::Enabled
-    }
-
-    /// Returns `true` when pipelined pre-encoding is enabled.
-    pub const fn is_enabled(self) -> bool {
-        matches!(self, Self::Enabled)
-    }
-}
 
 /// Capacity and TTL configuration for [`PreEncodeCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,87 +80,7 @@ impl PreEncodeKey {
     pub fn from_llm_query(config: &LlmClientConfig, query: &LlmHiddenStateQuery) -> Self {
         let mut h = Sha256::new();
         h.update(b"cozy-pre-encode-v1\0llm-query\0");
-
-        // Model / checkpoint identity (strictly excluding `devices`, `cancel_flag`, `spool_root`,
-        // `model_need_relay`, and shared-daemon residency knobs so `te_gpu` == `dit_gpu`).
-        hash_opt_str(
-            &mut h,
-            config
-                .model_snapshot
-                .as_ref()
-                .map(|p| p.to_string_lossy())
-                .as_deref(),
-        );
-        hash_opt_str(
-            &mut h,
-            config
-                .model_store
-                .as_ref()
-                .map(|p| p.to_string_lossy())
-                .as_deref(),
-        );
-        hash_opt_str(&mut h, config.model_component.as_deref());
-        hash_opt_str(&mut h, config.weights_fingerprint.as_deref());
-        hash_opt_str(
-            &mut h,
-            config
-                .lora_snapshot
-                .as_ref()
-                .map(|p| p.to_string_lossy())
-                .as_deref(),
-        );
-        hash_opt_str(
-            &mut h,
-            config
-                .lora_store
-                .as_ref()
-                .map(|p| p.to_string_lossy())
-                .as_deref(),
-        );
-        hash_opt_str(&mut h, config.lora_component.as_deref());
-        hash_str(&mut h, &config.construction);
-        hash_opt_str(
-            &mut h,
-            config
-                .endpoint
-                .as_ref()
-                .map(|p| p.to_string_lossy())
-                .as_deref(),
-        );
-
-        // Full wire-affecting query fields (strictly excluding client-side `expected_hidden_dim`).
-        hash_str(&mut h, &query.prompt);
-        hash_u64(&mut h, query.layers.len() as u64);
-        for &layer in &query.layers {
-            hash_u64(&mut h, layer as u64);
-        }
-        hash_opt_u64(&mut h, query.gemma4_all_layers.map(|v| v as u64));
-        hash_opt_str(&mut h, query.packing.as_deref());
-        hash_bool(&mut h, query.hf_hidden_state_index);
-        hash_bool(&mut h, query.include_final_norm);
-        hash_bool(&mut h, query.pre_final_norm);
-        hash_bool(&mut h, query.concat_layers);
-        hash_bool(&mut h, query.add_special_tokens);
-        hash_bool(&mut h, query.parse_special);
-        hash_opt_str(&mut h, query.qwen3vl_mode.map(|m| m.as_str()));
-
-        hash_u64(&mut h, query.references.len() as u64);
-        for r in &query.references {
-            hash_ref_media(&mut h, r);
-        }
-
-        hash_opt_u64(&mut h, query.pad_multiple.map(|v| v as u64));
-        hash_opt_u64(&mut h, query.max_length.map(|v| v as u64));
-        hash_u64(&mut h, query.drop_idx as u64);
-        hash_bool(&mut h, query.return_image_pad_mask);
-        hash_opt_str(&mut h, query.dtype.as_deref());
-        hash_opt_u64(&mut h, query.max_layer.map(|v| v as u64));
-
-        hash_u64(&mut h, query.images.len() as u64);
-        for img in &query.images {
-            hash_rgb_image(&mut h, img);
-        }
-
+        hash_llm_query_key(&mut h, config, query, true);
         Self(h.finish())
     }
 
@@ -272,100 +134,6 @@ impl fmt::Debug for PreEncodeKey {
 impl fmt::Display for PreEncodeKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_hex()[..16])
-    }
-}
-
-fn hash_u64(h: &mut Sha256, v: u64) {
-    h.update(&v.to_le_bytes());
-}
-
-fn hash_bool(h: &mut Sha256, v: bool) {
-    h.update(&[u8::from(v)]);
-}
-
-fn hash_bytes(h: &mut Sha256, bytes: &[u8]) {
-    hash_u64(h, bytes.len() as u64);
-    h.update(bytes);
-}
-
-fn hash_str(h: &mut Sha256, s: &str) {
-    hash_bytes(h, s.as_bytes());
-}
-
-fn hash_opt_str(h: &mut Sha256, opt: Option<&str>) {
-    match opt {
-        Some(s) => {
-            h.update(&[1u8]);
-            hash_str(h, s);
-        }
-        None => h.update(&[0u8]),
-    }
-}
-
-fn hash_opt_u64(h: &mut Sha256, opt: Option<u64>) {
-    match opt {
-        Some(v) => {
-            h.update(&[1u8]);
-            hash_u64(h, v);
-        }
-        None => h.update(&[0u8]),
-    }
-}
-
-fn hash_f64(h: &mut Sha256, v: f64) {
-    let bits = if v == 0.0 {
-        0.0f64.to_bits()
-    } else {
-        v.to_bits()
-    };
-    hash_u64(h, bits);
-}
-
-fn hash_rgb_image(h: &mut Sha256, img: &LlmRgbImage) {
-    hash_u64(h, u64::from(img.width));
-    hash_u64(h, u64::from(img.height));
-    hash_opt_str(h, img.id.as_deref());
-    hash_bytes(h, &img.rgb);
-}
-
-fn hash_video_clip(h: &mut Sha256, vid: &LlmVideoClip) {
-    hash_u64(h, vid.frames.len() as u64);
-    for frame in &vid.frames {
-        hash_rgb_image(h, frame);
-    }
-    hash_bool(h, vid.has_audio);
-    match vid.source_fps {
-        Some(fps) => {
-            h.update(&[1u8]);
-            hash_f64(h, fps);
-        }
-        None => h.update(&[0u8]),
-    }
-    hash_f64(h, vid.sample_fps);
-    hash_u64(h, vid.temporal_patch as u64);
-    match vid.timestamps_sec.as_ref() {
-        Some(ts) => {
-            h.update(&[1u8]);
-            hash_u64(h, ts.len() as u64);
-            for &t in ts {
-                hash_f64(h, t);
-            }
-        }
-        None => h.update(&[0u8]),
-    }
-}
-
-fn hash_ref_media(h: &mut Sha256, media: &LlmRefMedia) {
-    match media {
-        LlmRefMedia::Audio => h.update(&[0u8]),
-        LlmRefMedia::Image(img) => {
-            h.update(&[1u8]);
-            hash_rgb_image(h, img);
-        }
-        LlmRefMedia::Video(vid) => {
-            h.update(&[2u8]);
-            hash_video_clip(h, vid);
-        }
     }
 }
 
@@ -1933,37 +1701,6 @@ mod tests {
         assert_ne!(
             k_base,
             PreEncodeKey::from_request_digest("h3", "cat", Some(1), &[b"refA"])
-        );
-    }
-
-    #[test]
-    fn pre_encode_mode_env_parsing() {
-        assert_eq!(PreEncodeMode::parse(None), Some(PreEncodeMode::Enabled));
-        assert_eq!(PreEncodeMode::parse(Some("")), Some(PreEncodeMode::Enabled));
-        assert_eq!(
-            PreEncodeMode::parse(Some("auto")),
-            Some(PreEncodeMode::Enabled)
-        );
-        assert_eq!(
-            PreEncodeMode::parse(Some("1")),
-            Some(PreEncodeMode::Enabled)
-        );
-        assert_eq!(
-            PreEncodeMode::parse(Some("0")),
-            Some(PreEncodeMode::Disabled)
-        );
-        assert_eq!(
-            PreEncodeMode::parse(Some("off")),
-            Some(PreEncodeMode::Disabled)
-        );
-        assert_eq!(
-            PreEncodeMode::parse(Some("disabled")),
-            Some(PreEncodeMode::Disabled)
-        );
-        assert_eq!(PreEncodeMode::parse(Some("bogus")), None);
-        assert_eq!(
-            PreEncodeMode::from_env_str(Some("bogus")),
-            PreEncodeMode::Enabled
         );
     }
 

@@ -16,7 +16,9 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+#[cfg(feature = "cuda")]
+use std::io;
+use std::io::Write;
 use std::path::Path;
 #[cfg(any(feature = "cuda", test))]
 use std::path::PathBuf;
@@ -26,7 +28,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "cuda")]
 use std::time::Instant;
 
-use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
 use kandinsky_6::{
     KANDINSKY6_AUDIO_SAMPLE_RATE, KANDINSKY6_DEFAULT_FRAMES, KANDINSKY6_DEFAULT_HEIGHT,
     KANDINSKY6_DEFAULT_WIDTH, KANDINSKY6_FPS, KANDINSKY6_SPATIAL_STRIDE,
@@ -44,7 +45,6 @@ use strassen::engine::Engine;
 use crate::dispatch::ModelFamily;
 use strassen::{DenoiseGeometry, Error, Result};
 use strassen_media::mux::{Mp4AudioConfig, Mp4StreamWriter, Mp4StreamWriterConfig};
-use tensorfs::sha256::hex_digest;
 use tensorfs::store::Checkpoint;
 
 use crate::llm_client::{
@@ -56,9 +56,7 @@ use crate::model_app::{
     AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
     Runner, strip_unconsumed_host_fields,
 };
-use crate::server::{
-    send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
-};
+use crate::server::send_progress_frame;
 use crate::warm_cache::WarmRunnerKey;
 
 #[cfg(feature = "cuda")]
@@ -143,10 +141,6 @@ pub fn resolve_kandinsky6_canvas(
         KANDINSKY6_DEFAULT_HEIGHT,
     );
     strassen_media::fit::video_canvas(rule, aspect, first_frame)
-}
-/// Resolve Kandinsky 6.0 canvas dimensions from an optional aspect ratio pair (`16`-pixel aligned).
-pub fn resolve_kandinsky6_dimensions(aspect: Option<(f64, f64)>) -> (u32, u32) {
-    resolve_kandinsky6_canvas(aspect, None)
 }
 
 impl Kandinsky6Request {
@@ -626,7 +620,7 @@ pub fn prepare_kandinsky6_qwen_conditioning_cached(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_kandinsky6_warm_key(
     device: i32,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
     primary_sha256: &str,
     video_vae_sha256: &str,
     video_vae_comp: &str,
@@ -638,7 +632,6 @@ pub(crate) fn build_kandinsky6_warm_key(
     WarmRunnerKey::new(
         ModelFamily::Kandinsky6,
         device,
-        vram_budget_bytes,
         primary_sha256,
         video_vae_sha256,
         quant_policy,
@@ -978,11 +971,10 @@ impl Runner for WarmKandinsky6Runner {
         Ok(())
     }
 
-    fn release_ephemera(&mut self) {
+    fn release_scratch(&mut self) {
         #[cfg(feature = "cuda")]
         {
             self.engine.release_ephemeral_buffers();
-            self.engine.reclaim_own_vmm_weights();
         }
     }
 
@@ -1053,14 +1045,13 @@ fn load_clip_tokenizer_from_checkpoint(ck: &Checkpoint) -> Option<ClipTokenizer>
 #[cfg(feature = "cuda")]
 fn build_kandinsky6_follower_warm_key(
     device: i32,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
     primary_sha256: &str,
     quant_policy: QuantPolicy,
 ) -> WarmRunnerKey {
     WarmRunnerKey::new(
         ModelFamily::Kandinsky6,
         device,
-        vram_budget_bytes,
         primary_sha256,
         "dit-only",
         quant_policy,
@@ -2768,73 +2759,6 @@ fn execute_kandinsky6_with_runner<W: Write + Send + ?Sized>(
         cancelled: false,
         peak_vram_bytes,
     })
-}
-
-/// Write Kandinsky 6.0 MP4 artifact into `<spool>/video-0` and canonical `result.canonical`,
-/// returning `(ResultRef, Vec<Output>)` matching Engine's wire contract.
-pub fn write_kandinsky6_spool_outputs(
-    invoke: &executor_api::Invoke,
-    variant_name: &str,
-    out: &Kandinsky6Output,
-) -> io::Result<(ResultRef, Vec<Output>)> {
-    validate_spool_dir_pub(&invoke.spool)?;
-    let size_bytes = out.mp4_bytes.len() as u64;
-    if invoke.max_output_bytes > 0 && size_bytes > invoke.max_output_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "Kandinsky 6.0 MP4 bytes ({size_bytes}) exceed max_output_bytes ({})",
-                invoke.max_output_bytes
-            ),
-        ));
-    }
-
-    let asset_ref = format!("attempt:{}/video/0", invoke.request_id);
-    let spool_file = invoke.spool.join("video-0");
-    write_spool_file_checked_pub(&spool_file, &out.mp4_bytes)?;
-
-    let mp4_digest = format!("sha256:{}", hex_digest(&out.mp4_bytes));
-    let outputs = vec![Output {
-        output_id: "video".into(),
-        asset_ref: asset_ref.clone(),
-        kind: "video".into(),
-        media_type: "video/mp4".into(),
-        size_bytes: Some(size_bytes),
-    }];
-
-    let result_doc = json!({
-        "video": {
-            "asset_ref": asset_ref,
-            "kind": "video",
-            "media_type": "video/mp4",
-            "width": out.width,
-            "height": out.height,
-            "num_frames": out.num_frames,
-            "fps": out.fps,
-            "has_audio": out.has_audio,
-            "audio_sample_rate": out.audio_sample_rate,
-            "digest": mp4_digest,
-            "length": size_bytes,
-            "seed": out.seed,
-        },
-        "model": variant_name,
-        "width": out.width,
-        "height": out.height,
-        "fps": out.fps,
-        "frame_count": out.num_frames,
-        "seed": out.seed,
-        "prompt": out.prompt,
-        "has_audio": out.has_audio,
-        "audio_sample_rate": out.audio_sample_rate,
-    });
-    let result_bytes = serde_json::to_vec(&result_doc)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    write_spool_file_checked_pub(&invoke.spool.join(RESULT_DOCUMENT), &result_bytes)?;
-    let result_ref = ResultRef {
-        digest: format!("sha256:{}", hex_digest(&result_bytes)),
-        length: result_bytes.len() as u64,
-    };
-    Ok((result_ref, outputs))
 }
 
 #[cfg(test)]

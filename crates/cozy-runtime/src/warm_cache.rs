@@ -83,8 +83,16 @@ pub trait WarmCacheValue {
     }
 
     /// Release ephemeral GPU scratch buffers without dropping weights (called on recoverable
-    /// varena OOM before returning the runner to the warm cache).
-    fn release_ephemera(&mut self) {}
+    /// varena OOM before returning the runner to the warm cache, `cr-378` RT-4).
+    fn release_scratch(&mut self) {}
+
+    /// Live VMM weight residency telemetry (`cr-378` RT-4):
+    /// - `Some(true)` when VMM-streaming engines currently have mapped weight pages in GPU VRAM.
+    /// - `Some(false)` when VMM-streaming engines have `0` mapped weight bytes (weights in Host RAM).
+    /// - `None` for non-VMM runners, Metal, or CPU test stubs (falls back to stored slot residency).
+    fn has_mapped_gpu_weights(&self) -> Option<bool> {
+        None
+    }
 }
 
 impl WarmCacheValue for () {}
@@ -484,7 +492,6 @@ impl WarmAdapterKey {
 pub struct WarmRunnerKey {
     pub family: ModelFamily,
     pub device: i32,
-    pub vram_budget_bytes: u64,
     pub primary_sha256: String,
     pub vae_sha256: String,
     pub companion_digests: Vec<(String, String)>,
@@ -497,7 +504,6 @@ impl WarmRunnerKey {
     pub fn new(
         family: ModelFamily,
         device: i32,
-        vram_budget_bytes: u64,
         primary_sha256: impl Into<String>,
         vae_sha256: impl Into<String>,
         quant_policy: QuantPolicy,
@@ -505,7 +511,6 @@ impl WarmRunnerKey {
         Self {
             family,
             device,
-            vram_budget_bytes,
             primary_sha256: primary_sha256.into(),
             vae_sha256: vae_sha256.into(),
             companion_digests: Vec::new(),
@@ -528,15 +533,6 @@ impl WarmRunnerKey {
     /// LoRA swaps hit the resident base runner instead of triggering a 10–30 GB weight reload.
     pub fn with_baked_adapter(mut self, adapter: WarmAdapterKey) -> Self {
         self.baked_adapters.push(adapter);
-        self
-    }
-
-    /// Append multiple construction-time **baked** adapter entries in application order.
-    pub fn with_baked_adapters(
-        mut self,
-        adapters: impl IntoIterator<Item = WarmAdapterKey>,
-    ) -> Self {
-        self.baked_adapters.extend(adapters);
         self
     }
 
@@ -613,14 +609,28 @@ impl<T> WarmRunnerCache<T> {
         )
     }
 
-    /// Returns the current [`WarmResidency`] tier if a runner is cached or actively leased on GPU.
+    /// Returns the current [`WarmResidency`] tier derived from live mapped GPU weight bytes
+    /// (`WarmCacheValue::has_mapped_gpu_weights`, `cr-378` RT-4) when available, falling back to
+    /// the stored slot residency for non-VMM/CPU runners.
     ///
     /// An actively `Leased` slot ALWAYS reports `Some(WarmResidency::Gpu)` so `vram_authority` and
     /// sibling lanes never observe an executing model as `Cold` (`cr-358`).
-    pub fn residency(&self) -> Option<WarmResidency> {
+    pub fn residency(&self) -> Option<WarmResidency>
+    where
+        T: WarmCacheValue,
+    {
         match &*self.inner.lock().unwrap_or_else(|e| e.into_inner()) {
             WarmSlot::Empty => None,
-            WarmSlot::Warm(entry) => Some(entry.residency),
+            WarmSlot::Warm(entry) => Some(entry.value.has_mapped_gpu_weights().map_or(
+                entry.residency,
+                |mapped| {
+                    if mapped {
+                        WarmResidency::Gpu
+                    } else {
+                        WarmResidency::HostRam
+                    }
+                },
+            )),
             WarmSlot::Leased(_) => Some(WarmResidency::Gpu),
         }
     }
@@ -714,20 +724,6 @@ impl<T> WarmRunnerCache<T> {
         match device {
             Some(dev) => WarmDemoteOutcome::EvictedToCold(dev),
             None => WarmDemoteOutcome::Empty,
-        }
-    }
-
-    /// Promote a host-RAM resident runner back to [`WarmResidency::Gpu`] without rebuilding it.
-    pub fn promote_to_gpu(&self) -> Option<i32> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match &mut *guard {
-            WarmSlot::Empty => None,
-            WarmSlot::Leased(meta) => Some(meta.key.device),
-            WarmSlot::Warm(entry) => {
-                entry.residency = WarmResidency::Gpu;
-                entry.last_used_seq = next_warm_use_seq();
-                Some(entry.key.device)
-            }
         }
     }
 
@@ -945,18 +941,32 @@ impl<T> WarmRunnerCache<T> {
     }
 
     /// Return a leased runner to `WarmSlot::Warm` if `lease_id` is still active; otherwise drop
-    /// it outside the lock.
-    fn release_lease(&self, lease_id: u64, key: WarmRunnerKey, value: Option<T>) {
+    /// it outside the lock. Derives returned residency from live mapped GPU weight bytes (`cr-378`
+    /// RT-4) rather than unconditionally assuming `Gpu`.
+    fn release_lease(&self, lease_id: u64, key: WarmRunnerKey, value: Option<T>)
+    where
+        T: WarmCacheValue,
+    {
         let drop_outside = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let still_ours = matches!(&*guard, WarmSlot::Leased(meta) if meta.lease_id == lease_id);
             if still_ours {
                 match value {
                     Some(v) => {
+                        let residency = v.has_mapped_gpu_weights().map_or(
+                            WarmResidency::Gpu,
+                            |mapped| {
+                                if mapped {
+                                    WarmResidency::Gpu
+                                } else {
+                                    WarmResidency::HostRam
+                                }
+                            },
+                        );
                         *guard = WarmSlot::Warm(WarmCacheEntry {
                             key,
                             value: v,
-                            residency: WarmResidency::Gpu,
+                            residency,
                             last_used_seq: next_warm_use_seq(),
                         });
                         None
@@ -1027,7 +1037,7 @@ impl<T: WarmCacheValue> WarmLease<'_, T> {
         } else if err.is_oom()
             && let Some(val) = self.value.as_mut()
         {
-            val.release_ephemera();
+            val.release_scratch();
         }
     }
 
@@ -1130,7 +1140,7 @@ impl<T: WarmCacheValue, U> Drop for TypedWarmLease<'_, T, U> {
         } else if let Some(u) = val {
             let mut wrapped = (self.wrap)(u);
             if self.release_ephemera_on_return {
-                wrapped.release_ephemera();
+                wrapped.release_scratch();
             }
             self.cache
                 .release_lease(self.lease_id, self.key.clone(), Some(wrapped));
@@ -1155,13 +1165,20 @@ pub(crate) enum WarmRunner {
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
 impl WarmRunner {
-    /// Release non-`varena` GPU ephemeral activation caches, scratch slabs (`cuMemAlloc`),
-    /// conv/LoRA scratch buffers, and captured `CUgraphExec`s when demoting to host RAM, so
-    /// `varena::reclaim_idle` returns ~100% of GPU VRAM while pre-packed weight regions
-    /// (`CheckpointRegionSource`) remain resident in host RAM.
-    pub(crate) fn release_gpu_ephemera(&mut self) {
+    /// Release ephemeral GPU scratch buffers WITHOUT unmapping VMM weights (used on recoverable
+    /// OOM so resident weights stay mapped when they fit, `cr-378` RT-4).
+    pub(crate) fn release_scratch(&mut self) {
         let Self::ModelApp(r) = self;
-        r.release_gpu_ephemera();
+        r.release_scratch();
+    }
+
+    /// Demote this runner to host RAM (`Map(Level::Ram)`): release non-`varena` GPU ephemeral
+    /// activation caches, scratch slabs, captured `CUgraphExec`s, AND reclaim every owned VMM
+    /// engine's mapped GPU weight pages while preserving pre-packed host-RAM weight regions
+    /// (`cr-378` RT-4).
+    pub(crate) fn demote(&mut self) {
+        let Self::ModelApp(r) = self;
+        r.demote();
     }
 
     /// Return all `strassen::engine::Engine` instances owned by this warm runner so
@@ -1206,8 +1223,28 @@ impl WarmCacheValue for WarmRunner {
         self.engines()
     }
 
-    fn release_ephemera(&mut self) {
-        self.release_gpu_ephemera();
+    fn release_scratch(&mut self) {
+        WarmRunner::release_scratch(self);
+    }
+
+    fn has_mapped_gpu_weights(&self) -> Option<bool> {
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        {
+            let engines = self.engines();
+            let mut any_vmm = false;
+            let mut mapped_bytes = 0u64;
+            for eng in &engines {
+                if eng.use_vmm_streaming() {
+                    any_vmm = true;
+                    mapped_bytes = mapped_bytes.saturating_add(eng.vmm_weight_vram_bytes());
+                }
+            }
+            any_vmm.then_some(mapped_bytes > 0)
+        }
+        #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+        {
+            None
+        }
     }
 }
 
@@ -1246,7 +1283,6 @@ mod tests {
         WarmRunnerKey::new(
             ModelFamily::QwenImage2,
             0,
-            24 * 1024 * 1024 * 1024,
             "sha-primary-a",
             "sha-vae-a",
             QuantPolicy::auto(),
@@ -1270,26 +1306,20 @@ mod tests {
         diff_dev.device = 1;
         assert_ne!(k, diff_dev);
 
-        // 2. VRAM budget change invalidates.
-        let mut diff_vram = k.clone();
-        diff_vram.vram_budget_bytes = 16 * 1024 * 1024 * 1024;
-        assert_ne!(k, diff_vram);
-
-        // 3. Primary checkpoint SHA change invalidates.
+        // 2. Primary checkpoint SHA change invalidates.
         let mut diff_primary = k.clone();
         diff_primary.primary_sha256 = "sha-primary-b".into();
         assert_ne!(k, diff_primary);
 
-        // 4. VAE SHA change invalidates.
+        // 3. VAE SHA change invalidates.
         let mut diff_vae = k.clone();
         diff_vae.vae_sha256 = "sha-vae-b".into();
         assert_ne!(k, diff_vae);
 
-        // 5. Execution flag change invalidates.
+        // 4. Execution flag change invalidates.
         let diff_flag = WarmRunnerKey::new(
             ModelFamily::QwenImage2,
             0,
-            24 * 1024 * 1024 * 1024,
             "sha-primary-a",
             "sha-vae-a",
             QuantPolicy::auto(),
@@ -1303,11 +1333,10 @@ mod tests {
         .with_flag("variant", "alt");
         assert_ne!(k, diff_flag);
 
-        // 6. Baked adapter strength tweak invalidates.
+        // 5. Baked adapter strength tweak invalidates.
         let diff_strength = WarmRunnerKey::new(
             ModelFamily::QwenImage2,
             0,
-            24 * 1024 * 1024 * 1024,
             "sha-primary-a",
             "sha-vae-a",
             QuantPolicy::auto(),
@@ -1321,11 +1350,10 @@ mod tests {
         .with_flag("variant", "base");
         assert_ne!(k, diff_strength);
 
-        // 7. Baked adapter SHA change invalidates.
+        // 6. Baked adapter SHA change invalidates.
         let diff_adapter_sha = WarmRunnerKey::new(
             ModelFamily::QwenImage2,
             0,
-            24 * 1024 * 1024 * 1024,
             "sha-primary-a",
             "sha-vae-a",
             QuantPolicy::auto(),
@@ -1933,14 +1961,7 @@ mod tests {
             "demote_to_ram must NOT drop the cached runner"
         );
 
-        // Promoting back to GPU flips residency without dropping.
-        assert_eq!(cache.promote_to_gpu(), Some(0));
-        assert_eq!(cache.residency(), Some(WarmResidency::Gpu));
-        assert_eq!(drops.load(Ordering::SeqCst), 0);
-
-        // Demote again and verify `take_matching_or_evict` hits the `HostRam` runner cleanly!
-        assert_eq!(cache.demote_to_ram(), Some(0));
-        assert_eq!(cache.residency(), Some(WarmResidency::HostRam));
+        // Verify `take_matching_or_evict` hits the `HostRam` runner cleanly!
         let (hit, evicted_dev) = cache.take_matching_or_evict(&key);
         assert_eq!(evicted_dev, None);
         let tracker = hit.expect("HostRam runner must still satisfy matching WarmRunnerKey");
@@ -2215,7 +2236,7 @@ mod tests {
     }
 
     impl WarmCacheValue for LeaseTestRunner {
-        fn release_ephemera(&mut self) {
+        fn release_scratch(&mut self) {
             self.ephemera_releases.fetch_add(1, Ordering::SeqCst);
         }
     }

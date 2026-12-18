@@ -17,7 +17,6 @@ use std::any::Any;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 #[cfg(feature = "cuda")]
 use std::fs;
-use std::io;
 #[cfg(feature = "cuda")]
 use std::io::Write;
 use std::sync::Arc;
@@ -26,7 +25,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "cuda")]
 use std::time::Instant;
 
-use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
 use hy_nomas::{
     CameraExtrinsics, CameraPreset, CameraTrajectory, DecoderKind, HY_NOMAS_DEFAULT_FRAMES,
     HY_NOMAS_DEFAULT_HEIGHT, HY_NOMAS_DEFAULT_STEPS, HY_NOMAS_DEFAULT_WIDTH, HY_NOMAS_FLOW_SHIFT,
@@ -45,7 +43,6 @@ use strassen::adapter::{LoraSet, QuantPolicy};
 use strassen::engine::Engine;
 use crate::dispatch::ModelFamily;
 use strassen::{DenoiseGeometry, Error, Result};
-use tensorfs::sha256::hex_digest;
 use tensorfs::store::Checkpoint;
 
 use crate::llm_client::LlmHiddenStateQuery;
@@ -56,7 +53,6 @@ use crate::model_app::{
     AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
     Runner, strip_unconsumed_host_fields,
 };
-use crate::server::{validate_spool_dir_pub, write_spool_file_checked_pub};
 #[cfg(feature = "cuda")]
 use crate::server::send_progress_frame;
 use crate::warm_cache::WarmRunnerKey;
@@ -402,7 +398,7 @@ pub struct HyNomasOutput {
 /// Build the [`WarmRunnerKey`] for Hy-Nomas (keyed on DiT SHA, codec SHA, decoder kind, KV precision, QuantPolicy).
 pub fn build_hy_nomas_warm_key(
     device: i32,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
     dit_sha256: &str,
     codec_tag: &str,
     decoder: DecoderKind,
@@ -417,7 +413,6 @@ pub fn build_hy_nomas_warm_key(
     WarmRunnerKey::new(
         ModelFamily::HyNomas,
         device,
-        vram_budget_bytes,
         dit_sha256,
         variant_tag,
         quant_policy,
@@ -541,7 +536,7 @@ impl Runner for WarmHyNomasRunner {
         Ok(())
     }
 
-    fn release_ephemera(&mut self) {
+    fn release_scratch(&mut self) {
         #[cfg(feature = "cuda")]
         {
             // Release active GPU KV buffers on every cached session while preserving CPU archives
@@ -551,7 +546,6 @@ impl Runner for WarmHyNomasRunner {
             }
             self.pipeline.release_gpu_ephemera();
             self.engine.release_ephemeral_buffers();
-            self.engine.reclaim_own_vmm_weights();
         }
     }
 
@@ -1171,74 +1165,6 @@ impl ModelApp for HyNomasApp {
             ))
         }
     }
-}
-
-/// Spool Hy-Nomas MP4 video + canonical `result.canonical` JSON document into `invoke.spool`.
-pub fn write_hy_nomas_spool_outputs(
-    invoke: &executor_api::Invoke,
-    variant_name: &str,
-    out: &HyNomasOutput,
-) -> io::Result<(ResultRef, Vec<Output>)> {
-    validate_spool_dir_pub(&invoke.spool)?;
-    let size_bytes = out.mp4_bytes.len() as u64;
-    if invoke.max_output_bytes > 0 && size_bytes > invoke.max_output_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "Hy-Nomas MP4 bytes ({size_bytes}) exceed max_output_bytes ({})",
-                invoke.max_output_bytes
-            ),
-        ));
-    }
-
-    let asset_ref = format!("attempt:{}/video/0", invoke.request_id);
-    let spool_file = invoke.spool.join("video-0");
-    write_spool_file_checked_pub(&spool_file, &out.mp4_bytes)?;
-
-    let mp4_digest = format!("sha256:{}", hex_digest(&out.mp4_bytes));
-    let outputs = vec![Output {
-        output_id: "video".into(),
-        asset_ref: asset_ref.clone(),
-        kind: "video".into(),
-        media_type: "video/mp4".into(),
-        size_bytes: Some(size_bytes),
-    }];
-
-    let doc = json!({
-        "video": {
-            "asset_ref": asset_ref,
-            "kind": "video",
-            "media_type": "video/mp4",
-            "width": out.width,
-            "height": out.height,
-            "frame_count": out.num_frames,
-            "fps": out.fps,
-            "digest": mp4_digest,
-            "length": size_bytes,
-            "seed": out.seed,
-        },
-        "model": variant_name,
-        "width": out.width,
-        "height": out.height,
-        "fps": out.fps,
-        "frame_count": out.num_frames,
-        "seed": out.seed,
-        "prompt": out.prompt,
-        "session_id": out.session_id,
-        "turn_index": out.turn_index,
-        "global_frame_start": out.global_frame_start,
-        "global_frame_end": out.global_frame_end,
-        "decoder": out.decoder.as_str(),
-    });
-    let doc_bytes = serde_json::to_vec(&doc)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    write_spool_file_checked_pub(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
-
-    let result_ref = ResultRef {
-        digest: format!("sha256:{}", hex_digest(&doc_bytes)),
-        length: doc_bytes.len() as u64,
-    };
-    Ok((result_ref, outputs))
 }
 
 #[cfg(test)]

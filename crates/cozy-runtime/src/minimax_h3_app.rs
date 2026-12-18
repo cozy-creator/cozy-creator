@@ -2035,29 +2035,6 @@ fn extract_pdd8_component_safetensors(
     Ok((out, layout))
 }
 
-/// Load a [`Pdd8TurboOverlay`] for `trunk` directly from a companion TensorFS `Checkpoint`
-/// (e.g. `alibaba-pai/minimax-h3-turbo-lora@1.0.2` with `"fl2va_turbo"` and `"ref2va_turbo"`
-/// components and optional `"timestep-plan.json"` asset).
-pub fn load_pdd8_overlay_from_checkpoint(
-    checkpoint: &Checkpoint,
-    trunk: MinimaxH3Variant,
-    adaln_layout: Option<AdalnTableLayout>,
-) -> Result<Pdd8TurboOverlay> {
-    let (st_bytes, ck_layout) = extract_pdd8_component_safetensors(checkpoint, trunk)?;
-    let layout = match adaln_layout.or(ck_layout) {
-        Some(l) => l,
-        None => {
-            let sched = minimax_h3::pdd::Pdd8Schedule::canonical()
-                .map_err(|e| Error::Config(e.to_string()))?;
-            sched
-                .default_table_layout(false, true)
-                .map_err(|e| Error::Config(e.to_string()))?
-        }
-    };
-    Pdd8TurboOverlay::from_safetensors_bytes(trunk, &st_bytes, layout, 1.0)
-        .map_err(|e| Error::Config(format!("invalid PDD-8 Turbo TensorFS checkpoint: {e}")))
-}
-
 /// Canonical MiniMax-H3 AdaLN projection tensor patterns skipped when a precomputed side-file
 /// AdaLN table (`tables/index.json` -> `adaln/{trunk}/default`) covers the requested schedule.
 pub const H3_ADALN_EXCLUDE_PATTERNS: &[&str] = &[
@@ -2527,96 +2504,6 @@ struct DecodedRefMedia {
 /// Core end-to-end MiniMax-H3 orchestrator over any `MinimaxH3Pipeline` + `H3VaeEncoder` /
 /// `H3ViTDecoder` / `H3AudioVae` + `cozy-llama` IPC client!
 ///
-/// - Uses `StepCtx::with_engine(Arc::clone(pipeline.engine()), ...)` for GPU-resident Video VAE
-///   encoding/decoding and downloading DiT outputs.
-/// - Uses `audio_ctx` (strict-FP32 CUDA `StepCtx` backed by `pipeline.engine()` on GPU, or CPU
-///   `StepCtx` fallback when `!engine.is_cuda()`) matching the exact context that loaded
-///   `audio_vae` for strict-FP32 `H3AudioVae::encode_stereo` / `decode_stereo`.
-/// - When `allow_synthetic_fallbacks == false` (live GPU mode), refuses loudly if required VAE
-///   components are missing instead of silently emitting all-zero audio or placeholder frames.
-#[allow(clippy::too_many_arguments)]
-pub fn execute_minimax_h3_with_components<W: Write + Send>(
-    request_id: &str,
-    req: &MinimaxH3Request,
-    pipeline: &mut MinimaxH3Pipeline,
-    video_encoder: Option<&H3VaeEncoder>,
-    video_decoder: Option<&mut H3ViTDecoder>,
-    audio_vae: Option<&H3AudioVae>,
-    audio_ctx: &StepCtx,
-    llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&SharedLlmClientCache>,
-    pdd8_overlay_bytes: Option<&[u8]>,
-    allow_synthetic_fallbacks: bool,
-    work_dir: &Path,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> Result<MinimaxH3Output> {
-    execute_minimax_h3_with_components_inner(
-        request_id,
-        req,
-        pipeline,
-        video_encoder,
-        video_decoder,
-        audio_vae,
-        audio_ctx,
-        llm_cfg,
-        llm_cache,
-        pdd8_overlay_bytes,
-        None,
-        allow_synthetic_fallbacks,
-        None,
-        None,
-        #[cfg(feature = "cuda")]
-        None,
-        work_dir,
-        cancel_flag,
-        writer,
-    )
-}
-
-/// Execute MiniMax-H3 with an optional [`SteppeH3VideoPipeline`] hook applied directly to the
-/// normalized `[1, 24, T, H, W]` video latents right before `H3ViTDecoder`.
-#[allow(clippy::too_many_arguments)]
-pub fn execute_minimax_h3_with_components_and_steppe<W: Write + Send>(
-    request_id: &str,
-    req: &MinimaxH3Request,
-    pipeline: &mut MinimaxH3Pipeline,
-    video_encoder: Option<&H3VaeEncoder>,
-    video_decoder: Option<&mut H3ViTDecoder>,
-    audio_vae: Option<&H3AudioVae>,
-    audio_ctx: &StepCtx,
-    llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&SharedLlmClientCache>,
-    pdd8_overlay_bytes: Option<&[u8]>,
-    allow_synthetic_fallbacks: bool,
-    steppe_upscaler: Option<&SteppeH3VideoPipeline>,
-    work_dir: &Path,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> Result<MinimaxH3Output> {
-    execute_minimax_h3_with_components_inner(
-        request_id,
-        req,
-        pipeline,
-        video_encoder,
-        video_decoder,
-        audio_vae,
-        audio_ctx,
-        llm_cfg,
-        llm_cache,
-        pdd8_overlay_bytes,
-        None,
-        allow_synthetic_fallbacks,
-        steppe_upscaler,
-        None,
-        #[cfg(feature = "cuda")]
-        None,
-        work_dir,
-        cancel_flag,
-        writer,
-    )
-}
-
 /// Cancellation-only [`RunCallbacks`] used by multi-GPU Ulysses follower ranks (`1..P-1`) so
 /// only rank 0 emits progress frames over the executor IPC seam.
 #[cfg(feature = "cuda")]
@@ -2633,7 +2520,7 @@ impl RunCallbacks for FollowerCancelCallbacks {
     fn on_progress(&mut self, _step: usize, _total_steps: usize, _sigma: f64) {}
 }
 
-/// Multi-GPU Ulysses dispatch parameters passed from `run_minimax_h3_gpu_pipeline_cached` into
+/// Multi-GPU Ulysses dispatch parameters passed from `execute_minimax_h3_on_warm_runner` into
 /// `execute_minimax_h3_with_components_inner`.
 #[cfg(feature = "cuda")]
 struct H3MultiGpuConfig<'a> {
@@ -2641,7 +2528,6 @@ struct H3MultiGpuConfig<'a> {
     ulysses_runtime: Arc<UlyssesRuntime>,
     primary_ck: Arc<Checkpoint>,
     trunk_name: &'static str,
-    vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
     sidecar_path: &'a Path,
     quant_policy: QuantPolicy,
@@ -2649,6 +2535,7 @@ struct H3MultiGpuConfig<'a> {
     turbo: bool,
 }
 
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
     request_id: &str,
@@ -3543,7 +3430,6 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
             let follower_runtime = Arc::clone(&mg.ulysses_runtime);
             let follower_ck = Arc::clone(&mg.primary_ck);
             let follower_trunk = mg.trunk_name;
-            let follower_vram_budget = mg.vram_budget_bytes;
             let follower_vram_cap = mg.vram_cap_bytes;
             let follower_sidecar = mg.sidecar_path.to_path_buf();
             let follower_quant = mg.quant_policy.clone();
@@ -3594,7 +3480,6 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
                     let follower_key = WarmRunnerKey::new(
                         ModelFamily::MinimaxH3,
                         dev,
-                        follower_vram_budget,
                         &follower_ck.id().sha256,
                         "dit-only-follower",
                         follower_quant.clone(),
@@ -4101,25 +3986,6 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
     })
 }
 
-/// Tiny synthetic CPU MiniMax-H3 config for fast deterministic E2E IPC & pipeline tests
-/// (24 video latent channels, 32 audio latent channels, 1 transformer block, 1 refiner block,
-/// `hidden_size = 64`, `text_dim = 64`).
-pub fn tiny_synthetic_h3_config() -> MinimaxH3Config {
-    let mut cfg = MinimaxH3Config::ref2va();
-    cfg.num_layers = 1;
-    cfg.num_refiner_layers = 1;
-    cfg.num_attention_heads = 2;
-    cfg.attention_head_dim = 32; // hidden_size = 64, rotary_dim = 32
-    cfg.hidden_size = 64;
-    cfg.ffn_dim = 128;
-    cfg.text_dim = 64;
-    cfg.freq_dim = 32;
-    cfg.time_embed_hidden_dim = 64;
-    cfg.time_embed_dim = 64;
-    cfg.rope_freq_dim = 4; // rotary_dim = 6 * 4 = 24 <= head_dim = 32
-    cfg
-}
-
 /// Build the deterministic runtime adapter fingerprint list (PDD-8 Turbo overlay + caller/plate/
 /// `orb360` LoRAs + canonical strength bits) for hot-swapping adapters on a warm
 /// [`WarmMinimaxH3Runner`] without reloading the 30 GB base DiT, Video VAE, or Audio VAE.
@@ -4182,7 +4048,7 @@ pub(crate) fn minimax_h3_adapter_keys(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_minimax_h3_warm_key_with_vae_int8(
     device: i32,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
     primary_sha256: &str,
     trunk_name: &str,
     effective_trunk: MinimaxH3Variant,
@@ -4196,7 +4062,6 @@ pub(crate) fn build_minimax_h3_warm_key_with_vae_int8(
     let mut key = WarmRunnerKey::new(
         ModelFamily::MinimaxH3,
         device,
-        vram_budget_bytes,
         primary_sha256,
         video_vae_sha256,
         quant_policy,
@@ -4367,13 +4232,12 @@ impl Runner for WarmMinimaxH3Runner {
         Ok(())
     }
 
-    fn release_ephemera(&mut self) {
+    fn release_scratch(&mut self) {
         #[cfg(feature = "cuda")]
         {
             self.video_decoder.clear_graph_state();
             self.pipeline.clear_cached_ctx();
             self.engine.release_ephemeral_buffers();
-            self.engine.reclaim_own_vmm_weights();
         }
     }
 
@@ -4608,53 +4472,6 @@ fn load_warm_minimax_h3_runner(
     })
 }
 
-/// Live CUDA GPU execution entrypoint for `ModelFamily::MinimaxH3` (uncached convenience wrapper).
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
-    request_id: &str,
-    req: &MinimaxH3Request,
-    checkpoints: &MinimaxH3Checkpoints,
-    device: i32,
-    vram_budget_bytes: u64,
-    sidecar_path: &Path,
-    llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&SharedLlmClientCache>,
-    dist: Option<Arc<ProcessGroup>>,
-    work_dir: &Path,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> Result<MinimaxH3Output> {
-    let mut warm = load_warm_minimax_h3_runner(
-        checkpoints,
-        req.target_trunk(),
-        req.profile.allows_consumer_int8_vae(),
-        true,
-        device,
-        Some(vram_budget_bytes),
-        sidecar_path,
-        QuantPolicy::auto(),
-        dist.clone(),
-    )?;
-    execute_minimax_h3_on_warm_runner(
-        request_id,
-        req,
-        checkpoints,
-        &mut warm,
-        &[device],
-        None,
-        vram_budget_bytes,
-        Some(vram_budget_bytes),
-        sidecar_path,
-        llm_cfg,
-        llm_cache,
-        dist,
-        work_dir,
-        cancel_flag,
-        writer,
-    )
-}
-
 /// Guard invoked at the MiniMax-H3 GPU execution boundary: when `req.turbo == true`, at least one
 /// PDD-8 overlay source (`pdd8_overlay_bytes` or `pdd8_checkpoint`) MUST be
 /// bound so we never silently run the 8-step PDD-8 schedule on the un-distilled base model.
@@ -4682,7 +4499,7 @@ pub(crate) fn execute_minimax_h3_on_warm_runner<W: Write + Send + ?Sized>(
     warm: &mut WarmMinimaxH3Runner,
     target_devices: &[i32],
     ulysses_runtime: Option<Arc<UlyssesRuntime>>,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
     llm_cfg: &LlmClientConfig,
@@ -4901,7 +4718,6 @@ pub(crate) fn execute_minimax_h3_on_warm_runner<W: Write + Send + ?Sized>(
             ulysses_runtime: rt,
             primary_ck: Arc::clone(primary_ck),
             trunk_name,
-            vram_budget_bytes,
             vram_cap_bytes,
             sidecar_path,
             quant_policy: QuantPolicy::auto(),
@@ -6272,133 +6088,6 @@ fn cancelled_h3_output(req: &MinimaxH3Request) -> MinimaxH3Output {
         upscale_resolution: None,
         upscale_strength: None,
     }
-}
-
-/// Write a `minimax-h3` video artifact (`attempt:<id>/video/0` -> `<spool>/video-0`, `video/mp4`),
-/// optional `AVContext` v3 sidecar (`<spool>/tensor-av_context.safetensors`), and `result.canonical`
-/// matching Engine's exact `device_executor::read_result` + `spool_name` custody contract.
-pub fn write_minimax_h3_spool_outputs(
-    invoke: &executor_api::Invoke,
-    variant_name: &str,
-    out: &MinimaxH3Output,
-) -> std::io::Result<(executor_api::ResultRef, Vec<executor_api::Output>)> {
-    use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
-    use tensorfs::sha256::hex_digest;
-
-    crate::server::validate_spool_dir_pub(&invoke.spool)?;
-
-    let video_size = out.mp4_bytes.len() as u64;
-    let ctx_size = out
-        .av_context_safetensors
-        .as_ref()
-        .map_or(0u64, |b| b.len() as u64);
-    let total_bytes = video_size.saturating_add(ctx_size);
-    if invoke.max_output_bytes > 0 && total_bytes > invoke.max_output_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "encoded video+av_context bytes ({total_bytes}) exceed max_output_bytes ({})",
-                invoke.max_output_bytes
-            ),
-        ));
-    }
-
-    let video_asset_ref = format!("attempt:{}/video/0", invoke.request_id);
-    let video_file = invoke.spool.join("video-0");
-    crate::server::write_spool_file_checked_pub(&video_file, &out.mp4_bytes)?;
-    let video_digest = format!("sha256:{}", hex_digest(&out.mp4_bytes));
-
-    let mut outputs = vec![Output {
-        output_id: "video".into(),
-        asset_ref: video_asset_ref.clone(),
-        kind: "video".into(),
-        media_type: "video/mp4".into(),
-        size_bytes: Some(video_size),
-    }];
-
-    let mut doc = serde_json::Map::new();
-    doc.insert(
-        "video".into(),
-        json!({
-            "asset_ref": video_asset_ref,
-            "kind": "video",
-            "media_type": "video/mp4",
-            "width": out.width,
-            "height": out.height,
-            "num_frames": out.num_frames,
-            "fps": out.fps,
-            "duration_s": out.duration_s,
-            "digest": video_digest,
-            "length": video_size,
-            "seed": out.seed,
-        }),
-    );
-
-    if let Some(ref ctx_bytes) = out.av_context_safetensors {
-        let ctx_asset_ref = format!("attempt:{}/tensor/av_context.safetensors", invoke.request_id);
-        let ctx_file = invoke.spool.join("tensor-av_context.safetensors");
-        crate::server::write_spool_file_checked_pub(&ctx_file, ctx_bytes)?;
-        let ctx_digest = format!("sha256:{}", hex_digest(ctx_bytes));
-        outputs.push(Output {
-            output_id: "av_context".into(),
-            asset_ref: ctx_asset_ref.clone(),
-            kind: "tensor".into(),
-            media_type: "application/x-safetensors".into(),
-            size_bytes: Some(ctx_bytes.len() as u64),
-        });
-        doc.insert(
-            "av_context".into(),
-            json!({
-                "asset_ref": ctx_asset_ref,
-                "kind": "tensor",
-                "media_type": "application/x-safetensors",
-                "filename": "tensor-av_context.safetensors",
-                "digest": ctx_digest,
-                "length": ctx_bytes.len(),
-                "version": 3,
-                "provenance": out.av_context_provenance,
-            }),
-        );
-    }
-
-    doc.insert("model".into(), json!(variant_name));
-    doc.insert("prompt".into(), json!(out.effective_prompt));
-    doc.insert("width".into(), json!(out.width));
-    doc.insert("height".into(), json!(out.height));
-    doc.insert("num_frames".into(), json!(out.num_frames));
-    doc.insert("fps".into(), json!(out.fps));
-    doc.insert("turbo".into(), json!(out.turbo));
-    doc.insert("steps".into(), json!(out.steps));
-    doc.insert("seed".into(), json!(out.seed));
-    if let Some(mode) = out.plate_mode {
-        doc.insert("plate".into(), json!(mode));
-    }
-    if let Some(receipt) = &out.plate_adapter {
-        doc.insert("plate_adapter".into(), receipt.clone());
-    }
-    if !out.adapter_names.is_empty() {
-        doc.insert("adapters".into(), json!(out.adapter_names));
-    }
-    if !out.warnings.is_empty() {
-        doc.insert("warnings".into(), json!(out.warnings));
-    }
-    if let Some(res) = out.upscale_resolution {
-        doc.insert("resolution".into(), json!(res));
-    }
-    if let Some(st) = out.upscale_strength {
-        doc.insert("strength".into(), json!(st));
-    }
-
-    let doc_bytes = serde_json::to_vec(&Value::Object(doc))
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    let doc_path = invoke.spool.join(RESULT_DOCUMENT);
-    crate::server::write_spool_file_checked_pub(&doc_path, &doc_bytes)?;
-
-    let result_ref = ResultRef {
-        digest: format!("sha256:{}", hex_digest(&doc_bytes)),
-        length: doc_bytes.len() as u64,
-    };
-    Ok((result_ref, outputs))
 }
 
 // ============================================================================
@@ -7928,8 +7617,8 @@ fn execute_minimax_h3_upscale_on_warm_runner<W: Write + Send + ?Sized>(
     res
 }
 
-/// Convert a completed [`MinimaxH3Output`] into unified [`AppOutputs::Video`] preserving 100% wire
-/// parity with [`write_minimax_h3_spool_outputs`].
+/// Convert a completed [`MinimaxH3Output`] into unified [`AppOutputs::Video`] matching Engine's
+/// wire contract.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 fn minimax_h3_output_to_app_outputs(
     active_variant_name: String,
@@ -8413,28 +8102,6 @@ const MINIMAX_H3_ENTRYPOINTS: &[EntrypointSchema] = &[
         aliases: &[],
         fields: MINIMAX_H3_REF2VA_SEGMENT_FIELDS,
     },
-    // Python-package diagnostic/workflow helper functions declared in `minimax-h3.json`; refused
-    // explicitly if invoked directly on native `cozy-runtime`.
-    EntrypointSchema {
-        name: "latent_upscale",
-        aliases: &[],
-        fields: &["latents", "resolution"],
-    },
-    EntrypointSchema {
-        name: "render_shot",
-        aliases: &[],
-        fields: &["shot", "loras"],
-    },
-    EntrypointSchema {
-        name: "vae_encode_picture",
-        aliases: &[],
-        fields: &["image"],
-    },
-    EntrypointSchema {
-        name: "vae_round_trip",
-        aliases: &[],
-        fields: &["video", "latents"],
-    },
 ];
 
 fn requested_trunk_from_warm_key(key: &WarmRunnerKey) -> MinimaxH3Variant {
@@ -8472,15 +8139,6 @@ impl ModelApp for MinimaxH3App {
         meta: &PrepareMeta<'_>,
     ) -> std::result::Result<(Self::Request, Vec<Value>, Option<LlmHiddenStateQuery>), String> {
         let ep_lower = entrypoint.trim().to_ascii_lowercase();
-        if matches!(
-            ep_lower.as_str(),
-            "latent_upscale" | "render_shot" | "vae_encode_picture" | "vae_round_trip"
-        ) {
-            return Err(format!(
-                "minimax-h3 entrypoint `{entrypoint}` is a Python-package helper not supported by native cozy-runtime"
-            ));
-        }
-
         let normalized = if payload.is_null() {
             json!({})
         } else {
@@ -8503,9 +8161,14 @@ impl ModelApp for MinimaxH3App {
         if matches!(ep_lower.as_str(), "fl2va_segment" | "ref2va_segment") {
             let _wire: MinimaxH3SegmentWireRequest = serde_json::from_value(normalized.clone())
                 .map_err(|e| format!("invalid minimax-h3 segment request: {e}"))?;
-        } else {
+        } else if matches!(
+            ep_lower.as_str(),
+            "" | "generate" | "generate_turbo" | "edit" | "retake"
+        ) {
             let _wire: MinimaxH3WireRequest = serde_json::from_value(normalized.clone())
                 .map_err(|e| format!("invalid minimax-h3 request: {e}"))?;
+        } else {
+            return Err(format!("unknown minimax-h3 entrypoint `{entrypoint}`"));
         }
         let req = MinimaxH3Request::from_payload(&normalized, entrypoint, staged)?;
         let pre_encode_query =

@@ -20,13 +20,11 @@ use std::time::Duration;
 use executor_api::{Event, Frame, TensorFSOptions, write_frame};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
-use tensorfs::format::{
-    Body, Dtype, Encoding, GlobalScale, NibbleOrder, Provenance, ScaleLayout, Value as TfsValue,
-    encode,
-};
+use tensorfs::format::{Provenance, Value as TfsValue};
+use tensorfs::quantize::{SchemeSpec, SelectionOptions, select_tensors_with_policy};
 use tensorfs::{
-    Checkpoint, Client, Component, Config, ConversionControl, Open, Quantization, QuantizeTensor,
-    WriterOptions,
+    Checkpoint, Client, Component, Config, ConversionControl, Kind, Open, Quantization,
+    QuantizeTensor, WriterOptions,
 };
 
 /// Normalized request parameters for the `quantize` entrypoint (`cozy model quantize`).
@@ -93,27 +91,6 @@ pub struct QuantizeOutput {
     pub worst_relative_frobenius: Option<f64>,
     pub cancelled: bool,
 }
-
-/// Default tensor key globs excluded whenever encoding with any `ggml.*` scheme so vision/audio
-/// encoders & projectors (synthesized separately into `mmproj`) and MoE router/shared-expert
-/// gates (required in F32 by `llama.cpp`) always stay plain BF16/F32.
-const GGML_DEFAULT_EXCLUDES: &[&str] = &[
-    "*visual.*",
-    "*vision_tower.*",
-    "*vision_model.*",
-    "*multi_modal_projector.*",
-    "*mm_projector.*",
-    "*embed_vision.*",
-    "*embed_audio.*",
-    "*mlp.gate.weight",
-    "*shared_expert_gate.weight",
-    "*block_sparse_moe.gate.weight",
-];
-
-/// Additional excludes for 256-element super-block `ggml.*` schemes (`ggml.q4_k`, `ggml.q5_k`,
-/// `ggml.q6_k`), keeping Qwen3.5 linear-attention output projections plain because their V-head
-/// column reorder (`head_dim = 128`) cannot permute half of a 256-element block in place.
-const GGML_BLOCK256_EXTRA_EXCLUDES: &[&str] = &["*linear_attn.out_proj.weight", "*ssm_out.weight"];
 
 /// Standalone `cozy-llama`-only recipe model classes that must always use native `ggml.*`
 /// encodings (`ggml.q8_0` / `ggml.q4_k`), never Strassen `int8.convrot`, `fp8.rowwise`, `nvfp4`,
@@ -231,60 +208,6 @@ fn is_cozy_llama_component(comp: &Component) -> bool {
         .is_some_and(is_cozy_llama_arch_tag)
 }
 
-#[derive(Clone, Debug)]
-struct SchemeSpec {
-    encoding: Encoding,
-    strategy: &'static str,
-    block: u64,
-}
-
-impl SchemeSpec {
-    fn is_ggml(&self) -> bool {
-        self.encoding.scheme.starts_with("ggml.")
-    }
-
-    fn parse(name: &str) -> Result<Self, String> {
-        match name {
-            "int8.convrot" => Ok(Self {
-                encoding: Encoding::int8_convrot(256),
-                strategy: encode::CONVROT_STRATEGY,
-                block: 256,
-            }),
-            "fp8.rowwise" => Ok(Self {
-                encoding: Encoding::fp8_rowwise(),
-                strategy: encode::FP8_ROWWISE_STRATEGY,
-                block: 1,
-            }),
-            "nvfp4" => Ok(Self {
-                encoding: Encoding::nvfp4(
-                    GlobalScale::Multiply,
-                    NibbleOrder::LowFirst,
-                    ScaleLayout::RowMajor,
-                ),
-                strategy: encode::MIN_SSE_STRATEGY,
-                block: 16,
-            }),
-            "w4a8.convrot" => Ok(Self {
-                encoding: Encoding::w4a8_convrot(256),
-                strategy: encode::W4A8_STRATEGY,
-                block: 256,
-            }),
-            "ggml.q8_0" | "ggml.q4_k" | "ggml.q5_k" | "ggml.q6_k" | "ggml.q5_0" | "ggml.q5_1" => {
-                let ty = encode::ggml_written(name)
-                    .ok_or_else(|| format!("unsupported ggml quantization encoding {name:?}"))?;
-                Ok(Self {
-                    encoding: ty.encoding(),
-                    strategy: encode::GGML_REF_STRATEGY,
-                    block: ty.block,
-                })
-            }
-            other => Err(format!(
-                "unsupported quantization encoding {other:?} in native quantizer"
-            )),
-        }
-    }
-}
-
 #[derive(Clone, Debug, Deserialize)]
 struct RecipeEntry {
     #[serde(default)]
@@ -398,7 +321,12 @@ pub fn validate_request(
         let Ok(overrides) = plan
             .encodings
             .iter()
-            .map(|ov| Ok((ov.pattern.as_str(), SchemeSpec::parse(&ov.encoding)?)))
+            .map(|ov| {
+                Ok((
+                    ov.pattern.as_str(),
+                    SchemeSpec::parse(&ov.encoding).map_err(|e| e.to_string())?,
+                ))
+            })
             .collect::<Result<Vec<_>, String>>()
         else {
             any_valid = true;
@@ -430,151 +358,8 @@ fn parse_recipes(package_interface: Option<&JsonValue>) -> Result<Vec<RecipeEntr
         .collect()
 }
 
-/// Glob matcher matching `fnmatch`-style `*`, `?`, and `[...]` character classes.
-#[derive(Debug)]
-enum GlobToken {
-    Star,
-    Any,
-    Literal(char),
-    Class {
-        negated: bool,
-        chars: Vec<char>,
-        ranges: Vec<(char, char)>,
-    },
-}
-
-impl GlobToken {
-    fn matches(&self, ch: char) -> bool {
-        match self {
-            Self::Star | Self::Any => true,
-            Self::Literal(expected) => *expected == ch,
-            Self::Class {
-                negated,
-                chars,
-                ranges,
-            } => {
-                let hit =
-                    chars.contains(&ch) || ranges.iter().any(|&(lo, hi)| lo <= ch && ch <= hi);
-                if *negated { !hit } else { hit }
-            }
-        }
-    }
-}
-
-fn parse_char_class(chars: &[char], open: usize) -> Option<(GlobToken, usize)> {
-    let mut i = open + 1;
-    if i >= chars.len() {
-        return None;
-    }
-    let negated = matches!(chars[i], '!' | '^');
-    if negated {
-        i += 1;
-    }
-    let mut singles = Vec::new();
-    let mut ranges = Vec::new();
-    let start = i;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == ']' && i > start {
-            return Some((
-                GlobToken::Class {
-                    negated,
-                    chars: singles,
-                    ranges,
-                },
-                i + 1,
-            ));
-        }
-        if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i + 2] != ']' {
-            let hi = chars[i + 2];
-            if c <= hi {
-                ranges.push((c, hi));
-            }
-            i += 3;
-        } else {
-            singles.push(c);
-            i += 1;
-        }
-    }
-    None
-}
-
-fn parse_glob(pattern: &str) -> Vec<GlobToken> {
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut tokens = Vec::with_capacity(chars.len());
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '*' => {
-                if !matches!(tokens.last(), Some(GlobToken::Star)) {
-                    tokens.push(GlobToken::Star);
-                }
-                i += 1;
-            }
-            '?' => {
-                tokens.push(GlobToken::Any);
-                i += 1;
-            }
-            '[' => {
-                if let Some((token, next_i)) = parse_char_class(&chars, i) {
-                    tokens.push(token);
-                    i = next_i;
-                } else {
-                    tokens.push(GlobToken::Literal('['));
-                    i += 1;
-                }
-            }
-            ch => {
-                tokens.push(GlobToken::Literal(ch));
-                i += 1;
-            }
-        }
-    }
-    tokens
-}
-
-pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
-    let tokens = parse_glob(pattern);
-    let m = tokens.len();
-    let mut dp = vec![false; m + 1];
-    dp[0] = true;
-    for j in 0..m {
-        if matches!(tokens[j], GlobToken::Star) {
-            dp[j + 1] = dp[j];
-        }
-    }
-    for ch in text.chars() {
-        let mut next = vec![false; m + 1];
-        for j in 0..m {
-            match &tokens[j] {
-                GlobToken::Star => {
-                    next[j + 1] = next[j] || dp[j + 1];
-                }
-                tok => {
-                    if dp[j] && tok.matches(ch) {
-                        next[j + 1] = true;
-                    }
-                }
-            }
-        }
-        dp = next;
-    }
-    dp[m]
-}
-
-fn matches_key(glob: &str, full_key: &str, key: &str) -> bool {
-    glob_match(glob, full_key) || glob_match(glob, key)
-}
-
-fn resolve_output_dtype(source_dtype: &Dtype, output_precision: &str) -> Result<Dtype, String> {
-    match output_precision.trim() {
-        "" | "preserve" => Ok(source_dtype.clone()),
-        "bf16" | "BF16" => Ok(Dtype::BF16),
-        "f16" | "F16" | "fp16" => Ok(Dtype::F16),
-        "f32" | "F32" | "fp32" => Ok(Dtype::F32),
-        other => Err(format!("unsupported recipe output_precision {other:?}")),
-    }
-}
+#[cfg(test)]
+pub(crate) use tensorfs::quantize::glob_match;
 
 struct SelectedRecipe {
     entry: RecipeEntry,
@@ -621,101 +406,58 @@ fn select_for_recipe(
     {
         return Ok(None);
     }
-    let default_scheme = SchemeSpec::parse(&plan.encoding)?;
+    let default_scheme = SchemeSpec::parse(&plan.encoding).map_err(|e| e.to_string())?;
     let overrides: Vec<(&str, SchemeSpec)> = plan
         .encodings
         .iter()
-        .map(|ov| Ok((ov.pattern.as_str(), SchemeSpec::parse(&ov.encoding)?)))
+        .map(|ov| {
+            Ok((
+                ov.pattern.as_str(),
+                SchemeSpec::parse(&ov.encoding).map_err(|e| e.to_string())?,
+            ))
+        })
         .collect::<Result<Vec<_>, String>>()?;
     check_cozy_llama_recipe_policy(entry, &default_scheme, &overrides)?;
 
-    let component_filter: Option<BTreeSet<&str>> = (!plan.components.is_empty())
-        .then(|| plan.components.iter().map(String::as_str).collect());
+    let components: Vec<&str> = plan.components.iter().map(String::as_str).collect();
+    let includes: Vec<&str> = plan.include.iter().map(String::as_str).collect();
+    let excludes: Vec<&str> = plan.exclude.iter().map(String::as_str).collect();
 
-    let mut selected = Vec::new();
-    let mut hit_components = BTreeSet::new();
-
-    for comp in source.components() {
-        if let Some(filter) = &component_filter
-            && !filter.contains(comp.name())
-        {
-            continue;
-        }
-        let comp_is_cozy_llama = entry.model.class != "HiDreamO1" && is_cozy_llama_component(comp);
-        for tensor in comp.tensors() {
-            let full_key = format!("{}.{}", comp.name(), tensor.key);
-            if plan
-                .exclude
-                .iter()
-                .any(|g| matches_key(g, &full_key, &tensor.key))
-            {
-                continue;
-            }
-            if !plan.include.is_empty()
-                && !plan
-                    .include
-                    .iter()
-                    .any(|g| matches_key(g, &full_key, &tensor.key))
-            {
-                continue;
-            }
-            if !matches!(tensor.body, Body::Data(_)) {
-                continue;
-            }
-            if !matches!(tensor.dtype, Dtype::F32 | Dtype::F16 | Dtype::BF16) {
-                continue;
-            }
-            let [rows, cols] = tensor.shape.as_slice() else {
-                continue;
-            };
-            let scheme = overrides
-                .iter()
-                .find(|(pat, _)| matches_key(pat, &full_key, &tensor.key))
-                .map_or(&default_scheme, |(_, s)| s);
+    let selected = select_tensors_with_policy(
+        source,
+        &SelectionOptions {
+            default_scheme: &default_scheme,
+            overrides: &overrides,
+            components: &components,
+            includes: &includes,
+            excludes: &excludes,
+            output_precision: &plan.output_precision,
+            strict_includes: false,
+            always_apply_scheme_default_excludes: true,
+            require_all_components: false,
+        },
+        |comp, tensor, scheme| {
+            let comp_is_cozy_llama =
+                entry.model.class != "HiDreamO1" && is_cozy_llama_component(comp);
             if comp_is_cozy_llama && !scheme.is_ggml() {
-                return Err(format!(
-                    "recipe {:?} would encode cozy-llama component {:?} ({}) tensor {:?} with non-ggml scheme {:?}; use ggml.q8_0 or ggml.q4_k",
-                    entry.name,
-                    comp.name(),
-                    comp.cls().name,
-                    tensor.key,
-                    scheme.encoding.scheme
-                ));
+                return tensorfs::failure::fail(
+                    Kind::Invalid,
+                    format!(
+                        "recipe {:?} would encode cozy-llama component {:?} ({}) tensor {:?} with non-ggml scheme {:?}; use ggml.q8_0 or ggml.q4_k",
+                        entry.name,
+                        comp.name(),
+                        comp.cls().name,
+                        tensor.key,
+                        scheme.encoding.scheme
+                    ),
+                );
             }
-            if scheme.is_ggml() {
-                if GGML_DEFAULT_EXCLUDES
-                    .iter()
-                    .any(|g| matches_key(g, &full_key, &tensor.key))
-                {
-                    continue;
-                }
-                if scheme.block >= 256
-                    && GGML_BLOCK256_EXTRA_EXCLUDES
-                        .iter()
-                        .any(|g| matches_key(g, &full_key, &tensor.key))
-                {
-                    continue;
-                }
-            }
-            if *rows == 0 || *cols == 0 || cols % scheme.block != 0 {
-                continue;
-            }
-            let out_dtype = resolve_output_dtype(&tensor.dtype, &plan.output_precision)?;
-            hit_components.insert(comp.name().to_owned());
-            selected.push(QuantizeTensor {
-                component: comp.name().to_owned(),
-                key: tensor.key.clone(),
-                source_dtype: tensor.dtype.clone(),
-                shape: tensor.shape.clone(),
-                dtype: out_dtype,
-                encoding: scheme.encoding.clone(),
-                strategy: scheme.strategy.to_owned(),
-                fit: None,
-            });
-        }
-    }
+            Ok(())
+        },
+    )
+    .map_err(|e| e.detail)?;
 
-    if selected.is_empty() {
+    if selected.tensors.is_empty() {
         return Ok(None);
     }
     let planned_components = if plan.components.is_empty() {
@@ -725,8 +467,8 @@ fn select_for_recipe(
     };
     Ok(Some(SelectedRecipe {
         entry: entry.clone(),
-        tensors: selected,
-        covered_components: hit_components.len(),
+        tensors: selected.tensors,
+        covered_components: selected.covered_components.len(),
         planned_components,
     }))
 }

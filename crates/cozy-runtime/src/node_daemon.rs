@@ -28,7 +28,7 @@ use strassen::{Error, Result};
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 use crate::llm_client::SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES;
 use crate::llm_client::{PreLlmVramHost, SharedLlmClientCache};
-use crate::pre_encode::{PreEncodeCache, PreEncodeMode};
+use crate::pre_encode::PreEncodeCache;
 use crate::server::{ExecutorSession, ServerConfig, serve_ipc_stream_with_session};
 use crate::stage_memo::StageMemoCache;
 use crate::te_placement::{
@@ -548,7 +548,6 @@ pub struct NodeDaemonState {
     default_pre_llm_vram_host: Arc<dyn PreLlmVramHost>,
     te_placement_router: Arc<TePlacementRouter>,
     pre_encode_cache: Arc<PreEncodeCache>,
-    pre_encode_mode: PreEncodeMode,
     stage_memo_cache: Arc<StageMemoCache>,
     ulysses_runtime: Arc<UlyssesRuntime>,
     #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -579,7 +578,6 @@ impl NodeDaemonState {
                     node_state: weak_node.clone(),
                 });
             let pre_encode_cache = PreEncodeCache::new();
-            let pre_encode_mode = PreEncodeMode::from_env();
             let llm_clients_lookup = Arc::clone(&llm_clients);
             let default_host_for_lookup = Arc::clone(&default_pre_llm_vram_host);
             let pre_encode_for_lookup = Arc::clone(&pre_encode_cache);
@@ -615,7 +613,6 @@ impl NodeDaemonState {
                 default_pre_llm_vram_host,
                 te_placement_router,
                 pre_encode_cache,
-                pre_encode_mode,
                 stage_memo_cache: StageMemoCache::new(),
                 ulysses_runtime: Arc::new(UlyssesRuntime::new()),
                 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -695,7 +692,7 @@ impl NodeDaemonState {
 
     /// Whether pipelined `PreEncodeText` overlap is enabled for this daemon (`COZY_PRE_ENCODE`).
     pub fn pre_encode_enabled(&self) -> bool {
-        self.pre_encode_mode.is_enabled()
+        true
     }
 
     /// Discover visible CUDA GPUs on this host (respecting `CUDA_VISIBLE_DEVICES`, without
