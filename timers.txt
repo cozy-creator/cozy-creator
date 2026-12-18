@@ -88,7 +88,6 @@ crates/calcifer/src/rc.rs | Read::now | elapsed_cmp | FRESH | n | RC update read
 crates/calcifer/src/rc.rs | client | read_timeout | read_silence | a | per-call RC download read silence bound (resets on every byte)
 crates/calcifer/src/rentals.rs | Machines::boot | elapsed_cmp | dyn | n | boot progress log/event cadence while rental boots
 crates/calcifer/src/rentals.rs | Machines::end_once | elapsed_cmp | dyn | e | retry/backoff window while ending a rental
-crates/calcifer/src/rentals.rs | Machines::outputs_landed | tokio::sleep_until | at | n | one-shot stall notification while waiting for rental outputs to land (disabled once notified; never releases rental)
 crates/calcifer/src/runs/target.rs | Releases::fresh | elapsed_cmp | FRESH | n | release catalog cache freshness TTL
 crates/calcifer/src/runs/target.rs | Releases::fresh | tokio::timeout | CACHED_REFRESH_PREFERENCE | a | short Hub refresh preference falling back to cached release catalog
 crates/calcifer/src/runs/target.rs | Releases::kept | elapsed_cmp | RECENT | n | recent release lookup cache TTL
