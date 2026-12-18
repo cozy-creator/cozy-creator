@@ -190,10 +190,10 @@ impl Drop for H3PipelineSessionGuard<'_> {
 }
 
 /// Default maximum number of host-backed visual reference/guide/keyframe latents retained by
-/// [`H3ReferenceMemo`] per warm runner (mirroring `packages/minimax-h3/minimax_h3/official.py`).
-pub const H3_REFERENCE_MEMO_MAX_ENTRIES: usize = 32;
-/// Default maximum host-RAM footprint (64 MiB; 0 bytes GPU VRAM) for [`H3ReferenceMemo`].
-pub const H3_REFERENCE_MEMO_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// [`H3ReferenceMemo`] per warm runner.
+pub const H3_REFERENCE_MEMO_MAX_ENTRIES: usize = 128;
+/// Default maximum host-RAM footprint (512 MiB; 0 bytes GPU VRAM) for [`H3ReferenceMemo`].
+pub const H3_REFERENCE_MEMO_MAX_BYTES: usize = 512 * 1024 * 1024;
 
 /// Exact content-addressed cache key for one `H3VaeEncoder::encode_condition` output
 /// (`official.py::_encode_identity` + `reference_digest(pixels)`).

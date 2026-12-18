@@ -41,7 +41,7 @@ use tensorfs::sha256;
 use tensorfs::store::{Partial, Stretch};
 
 /// The largest memoized result record this machine holds for reuse.
-const MEMO_RESULT_BYTES: usize = 48 << 10;
+const MEMO_RESULT_BYTES: usize = 1 << 20;
 
 /// Byte ranges `[start, end)`, sorted and apart.
 pub(crate) type Ranges = Vec<(u64, u64)>;

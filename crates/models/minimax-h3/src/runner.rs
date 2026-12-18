@@ -1441,21 +1441,36 @@ pub(crate) fn should_retain_dual_regime_graphs(
     free_vram_bytes.is_some_and(|free| free >= DUAL_REGIME_GRAPH_MIN_FREE_BYTES)
 }
 
-/// Dual regime-keyed [`StepGraph`] container (`dense` at `slot_namespace = 0`, optional `sparse`
-/// at `slot_namespace = 1`) sharing one fixed-VA staging state.
+/// Maximum number of distinct geometry states (each with dual `dense` + optional `sparse`
+/// `StepGraph`s and fixed-VA staging buffers) retained in [`MinimaxH3Pipeline`]'s LRU warm graph cache.
+pub const H3_WARM_GRAPH_LRU_CAPACITY: usize = 4;
+
+/// Dual regime-keyed [`StepGraph`] container (`dense` at `base_slot_namespace`, optional `sparse`
+/// at `base_slot_namespace + 1`) sharing one fixed-VA staging state.
 struct H3RegimeStepGraphs {
     dense: StepGraph,
     sparse: Option<StepGraph>,
     enabled: bool,
+    base_slot_namespace: u16,
 }
 
 impl H3RegimeStepGraphs {
     fn new(enabled: bool) -> Self {
+        Self::with_base_slot_namespace(enabled, 0)
+    }
+
+    fn with_base_slot_namespace(enabled: bool, base_slot_namespace: u16) -> Self {
         Self {
-            dense: StepGraph::with_slot_namespace(enabled, 0),
+            dense: StepGraph::with_slot_namespace(enabled, base_slot_namespace),
             sparse: None,
             enabled,
+            base_slot_namespace,
         }
+    }
+
+    #[inline]
+    fn base_slot_namespace(&self) -> u16 {
+        self.base_slot_namespace
     }
 
     #[inline]
@@ -1514,7 +1529,10 @@ impl H3RegimeStepGraphs {
             H3GraphRegime::Sparse => {
                 if allow_dual_slots {
                     if self.sparse.is_none() {
-                        self.sparse = Some(StepGraph::with_slot_namespace(self.enabled, 1));
+                        self.sparse = Some(StepGraph::with_slot_namespace(
+                            self.enabled,
+                            self.base_slot_namespace + 1,
+                        ));
                     }
                 } else if self.sparse.is_some() {
                     sync_cuda();
@@ -1567,11 +1585,13 @@ fn position_ids_bits_eq(a: &[[f64; 3]], b: &[[f64; 3]]) -> bool {
 /// End-to-end MiniMax-H3 joint Audio+Video pipeline on `strassen::v1` (supports unchunked,
 /// tight-VRAM chunked via `StepCtx::chunked()`, and 1x-8x Ulysses SP via `ProcessGroup`).
 ///
-/// Field declaration order is safety-critical: `warm_ref2va_graph` MUST drop before `cached_ctx`,
+/// Field declaration order is safety-critical: `warm_ref2va_graphs` MUST drop before `cached_ctx`,
 /// `weights`, and `engine` so every captured `StepGraph` releases before persistent buffers or
 /// scratch arenas.
 pub struct MinimaxH3Pipeline {
-    warm_ref2va_graph: Option<Ref2VaWarmGraphState>,
+    /// LRU cache (oldest at index `0`, MRU at back) of up to `H3_WARM_GRAPH_LRU_CAPACITY`
+    /// fixed-VA staging + dual-regime `StepGraph` states.
+    warm_ref2va_graphs: Vec<Ref2VaWarmGraphState>,
     cached_ctx: Option<StepCtx>,
     engine: Arc<Engine>,
     weights: MinimaxH3Weights,
@@ -1596,7 +1616,7 @@ impl MinimaxH3Pipeline {
     pub fn new(engine: Arc<Engine>, weights: MinimaxH3Weights, use_graphs: bool) -> Self {
         let variant_label = MinimaxH3Model::new(weights.config.clone()).variant_name();
         Self {
-            warm_ref2va_graph: None,
+            warm_ref2va_graphs: Vec::new(),
             cached_ctx: None,
             engine,
             weights,
@@ -1615,12 +1635,14 @@ impl MinimaxH3Pipeline {
     }
 
     fn clear_warm_ref2va_graph(&mut self) {
-        if let Some(mut st) = self.warm_ref2va_graph.take() {
+        if !self.warm_ref2va_graphs.is_empty() {
             if self.engine.is_cuda() {
                 let _ = self.engine.sync_compute();
             }
-            st.graphs.invalidate_all();
-            drop(st);
+            for st in &mut self.warm_ref2va_graphs {
+                st.graphs.invalidate_all();
+            }
+            self.warm_ref2va_graphs.clear();
         }
     }
 
@@ -1669,16 +1691,21 @@ impl MinimaxH3Pipeline {
         Some(res)
     }
 
-    /// Whether a warm fixed-VA `StepGraph` state is currently cached for `denoise_ref2va`.
+    /// Whether any warm fixed-VA `StepGraph` state is currently cached for `denoise_ref2va`.
     pub fn has_cached_ref2va_graph(&self) -> bool {
-        self.warm_ref2va_graph.is_some()
+        !self.warm_ref2va_graphs.is_empty()
     }
 
-    /// Whether the cached warm `denoise_ref2va` graph state currently retains distinct `dense` and
-    /// `sparse` `StepGraph` slots simultaneously.
+    /// Number of warm geometry states currently resident in the `denoise_ref2va` LRU graph cache.
+    pub fn cached_ref2va_graph_count(&self) -> usize {
+        self.warm_ref2va_graphs.len()
+    }
+
+    /// Whether the most recently used cached warm `denoise_ref2va` graph state currently retains
+    /// distinct `dense` and `sparse` `StepGraph` slots simultaneously.
     pub fn has_dual_regime_ref2va_graphs(&self) -> bool {
-        self.warm_ref2va_graph
-            .as_ref()
+        self.warm_ref2va_graphs
+            .last()
             .is_some_and(|w| w.graphs.has_sparse_slot())
     }
 
@@ -2367,9 +2394,9 @@ impl MinimaxH3Pipeline {
         .with_attn_policy(attn_policy)
         .with_loras(self.loras.clone().unwrap_or_else(LoraSet::empty_arc))
         .with_cancel(cb.cancel_token());
-        // Take `warm_ref2va_graph` immediately after `ctx` so Rust's reverse-declaration drop order
-        // always destroys any cached StepGraph BEFORE `ctx`'s scratch arena on any early `?` exit.
-        let prev_warm = self.warm_ref2va_graph.take();
+        // Take `warm_ref2va_graphs` immediately after `ctx` so Rust's reverse-declaration drop order
+        // always destroys any cached StepGraphs BEFORE `ctx`'s scratch arena on any early `?` exit.
+        let mut prev_warms = std::mem::take(&mut self.warm_ref2va_graphs);
         if let Some(ref pg) = self.dist {
             ctx = ctx.with_dist(Arc::clone(pg));
         }
@@ -2489,37 +2516,66 @@ impl MinimaxH3Pipeline {
             lora_ptr,
         };
         let cur_scratch_cap = ctx.scratch().capacity_bytes();
-        let warm = match prev_warm {
-            Some(mut cached)
-                if cached.key == target_key
-                    && cached.captured_scratch_capacity == cur_scratch_cap
-                    && cached.graphs.is_enabled() == self.use_graphs =>
-            {
-                self.ref2va_graph_cache_hits += 1;
-                cached.refresh_rope(&ctx, plan, &cfg, rotary_dim)?;
-                cached
-            }
-            other => {
-                self.ref2va_graph_cache_misses += 1;
-                if let Some(mut stale) = other {
-                    if self.engine.is_cuda() {
-                        let _ = self.engine.sync_compute();
-                    }
-                    stale.graphs.invalidate_all();
-                    drop(stale);
+        let hit_pos = prev_warms.iter().position(|w| w.key == target_key);
+        let hit_entry = if let Some(pos) = hit_pos {
+            let is_valid = prev_warms[pos].captured_scratch_capacity == cur_scratch_cap
+                && prev_warms[pos].graphs.is_enabled() == self.use_graphs;
+            if is_valid {
+                Some(prev_warms.remove(pos))
+            } else {
+                if self.engine.is_cuda() {
+                    let _ = self.engine.sync_compute();
                 }
-                Ref2VaWarmGraphState::allocate(
-                    &ctx,
-                    plan,
-                    &cfg,
-                    target_key,
-                    cur_scratch_cap,
-                    h,
-                    heads,
-                    hd,
-                    rotary_dim,
-                )?
+                let mut stale = prev_warms.remove(pos);
+                stale.graphs.invalidate_all();
+                drop(stale);
+                None
             }
+        } else {
+            None
+        };
+        let warm = if let Some(mut cached) = hit_entry {
+            self.ref2va_graph_cache_hits += 1;
+            cached.refresh_rope(&ctx, plan, &cfg, rotary_dim)?;
+            cached
+        } else {
+            self.ref2va_graph_cache_misses += 1;
+            // Under tight VRAM on CUDA (< DUAL_REGIME_GRAPH_MIN_FREE_BYTES), evict inactive LRU
+            // entries before allocating fresh persistent buffers; otherwise evict LRU at capacity.
+            let free_vram = self.engine.mem_info().map(|(used, total)| {
+                let raw_free = total.saturating_sub(used);
+                if self.engine.use_vmm_streaming() {
+                    raw_free.saturating_add(self.engine.vmm_weight_vram_bytes())
+                } else {
+                    raw_free
+                }
+            });
+            let retain_cap = if should_retain_dual_regime_graphs(self.engine.is_cuda(), free_vram) {
+                H3_WARM_GRAPH_LRU_CAPACITY.saturating_sub(1)
+            } else {
+                0
+            };
+            while prev_warms.len() > retain_cap {
+                if self.engine.is_cuda() {
+                    let _ = self.engine.sync_compute();
+                }
+                let mut evicted = prev_warms.remove(0);
+                evicted.graphs.invalidate_all();
+                drop(evicted);
+            }
+            let base_ns = next_free_h3_base_slot_namespace(&prev_warms);
+            Ref2VaWarmGraphState::allocate(
+                &ctx,
+                plan,
+                &cfg,
+                target_key,
+                cur_scratch_cap,
+                base_ns,
+                h,
+                heads,
+                hd,
+                rotary_dim,
+            )?
         };
         let stats_before = warm.graphs.combined_stats();
         let mut warm_slot = Some(warm);
@@ -2626,19 +2682,24 @@ impl MinimaxH3Pipeline {
                             attn_policy: AttentionPolicyKey::from(ctx.attn_policy()),
                             lora_ptr,
                         };
-                        if let Some(mut old_warm) = warm_slot.take() {
+                        let rebuild_base_ns = if let Some(mut old_warm) = warm_slot.take() {
+                            let ns = old_warm.graphs.base_slot_namespace();
                             if self.engine.is_cuda() {
                                 let _ = self.engine.sync_compute();
                             }
                             old_warm.graphs.invalidate_all();
                             drop(old_warm);
-                        }
+                            ns
+                        } else {
+                            0
+                        };
                         warm_slot = Some(Ref2VaWarmGraphState::allocate(
                             &ctx,
                             plan,
                             &cfg,
                             rebuild_key,
                             ctx.scratch().capacity_bytes(),
+                            rebuild_base_ns,
                             h,
                             heads,
                             hd,
@@ -3140,7 +3201,7 @@ impl MinimaxH3Pipeline {
         warm.captured_scratch_capacity = ctx.scratch().capacity_bytes();
         self.cached_ctx = Some(ctx);
         if graph_rebuilds == 0 {
-            self.warm_ref2va_graph = Some(warm);
+            prev_warms.push(warm);
         } else {
             if self.engine.is_cuda() {
                 let _ = self.engine.sync_compute();
@@ -3148,6 +3209,7 @@ impl MinimaxH3Pipeline {
             warm.graphs.invalidate_all();
             drop(warm);
         }
+        self.warm_ref2va_graphs = prev_warms;
 
         Ok(Ref2VaDenoiseOutput {
             target_video: out_v,
@@ -3559,6 +3621,21 @@ fn build_ref2va_runs(
     })
 }
 
+/// Allocate the smallest unused dual-regime `StepGraph` base slot namespace pair
+/// `(2*k, 2*k + 1)` for `k in 0..H3_WARM_GRAPH_LRU_CAPACITY`.
+fn next_free_h3_base_slot_namespace(warms: &[Ref2VaWarmGraphState]) -> u16 {
+    for slot in 0..(H3_WARM_GRAPH_LRU_CAPACITY as u16) {
+        let base = slot * 2;
+        if !warms
+            .iter()
+            .any(|w| w.graphs.base_slot_namespace() == base)
+        {
+            return base;
+        }
+    }
+    0
+}
+
 impl Ref2VaWarmGraphState {
     #[allow(clippy::too_many_arguments)]
     fn allocate(
@@ -3567,6 +3644,7 @@ impl Ref2VaWarmGraphState {
         cfg: &MinimaxH3Config,
         key: Ref2VaWarmGraphKey,
         captured_scratch_capacity: usize,
+        base_slot_namespace: u16,
         h: usize,
         heads: usize,
         hd: usize,
@@ -3607,7 +3685,10 @@ impl Ref2VaWarmGraphState {
         };
 
         Ok(Self {
-            graphs: H3RegimeStepGraphs::new(key.use_graphs),
+            graphs: H3RegimeStepGraphs::with_base_slot_namespace(
+                key.use_graphs,
+                base_slot_namespace,
+            ),
             key,
             captured_scratch_capacity,
             packed_hidden,

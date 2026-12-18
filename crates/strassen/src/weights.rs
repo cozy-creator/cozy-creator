@@ -48,10 +48,12 @@ pub const LARGE_HOST_RAM_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 pub const MAX_DEFAULT_PINNED_HOST_BUDGET_BYTES: usize =
     MAX_DEFAULT_PINNED_HOST_BUDGET_LARGE_BYTES;
 
-/// Minimum live `varena::ledger::host::admission` headroom (`6 GiB`) kept free after EVERY
-/// `cuMemHostAlloc` so `cozy-runtime` + `cozy-llama` (separate OS processes) never OOM-kill a
-/// 64 GiB host.
-pub const PINNED_HOST_SAFETY_FLOOR_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+/// Additional admission floor (`0 B`) applied on top of `varena::ledger::host::admission`.
+///
+/// `varena::ledger::host::admission` already subtracts the live OS/cgroup safety reserve before
+/// returning `admission_bytes`, matching `crates/llm/src/allocator.rs` (`LLM_PINNED_HOST_SAFETY_FLOOR_BYTES = 0`)
+/// without stacking a redundant hardcoded 6 GiB double-floor.
+pub const PINNED_HOST_SAFETY_FLOOR_BYTES: u64 = 0;
 
 /// Conservative fallback cap when total host RAM cannot be queried from the OS.
 const FALLBACK_DEFAULT_PINNED_HOST_BUDGET_BYTES: usize = 12 * 1024 * 1024 * 1024;
@@ -145,8 +147,8 @@ impl GlobalPinnedHostBudget {
     }
 
     /// Atomically reserve `bytes` from this budget ONLY if BOTH `used + bytes <= limit` AND
-    /// `admission_bytes` (from `varena::ledger::host::admission`) leaves at least
-    /// [`PINNED_HOST_SAFETY_FLOOR_BYTES`] (`6 GiB`) free after pinning `bytes`.
+    /// `admission_bytes` (from `varena::ledger::host::admission`, which already excludes the
+    /// OS/cgroup reserve) leaves at least [`PINNED_HOST_SAFETY_FLOOR_BYTES`] free after pinning `bytes`.
     pub fn try_reserve_admitted(
         self: &Arc<Self>,
         bytes: usize,
@@ -159,7 +161,7 @@ impl GlobalPinnedHostBudget {
     }
 
     /// Atomically reserve `bytes` from this budget ONLY if BOTH `used + bytes <= limit` AND live
-    /// `varena::ledger::host::admission(&varena::ledger::host::budget()) >= bytes + 6 GiB`.
+    /// `varena::ledger::host::admission(&varena::ledger::host::budget()) >= bytes + PINNED_HOST_SAFETY_FLOOR_BYTES`.
     pub fn try_reserve_live(self: &Arc<Self>, bytes: usize) -> Option<PinnedHostReservation> {
         let now = varena::ledger::host::budget();
         let admission = varena::ledger::host::admission(&now);
@@ -167,9 +169,9 @@ impl GlobalPinnedHostBudget {
     }
 }
 
-/// Pure check whether `admission_bytes` (from `varena::ledger::host::admission`) safely permits
-/// pinning `bytes` while preserving [`PINNED_HOST_SAFETY_FLOOR_BYTES`] (`6 GiB`) of live host
-/// headroom.
+/// Pure check whether `admission_bytes` (from `varena::ledger::host::admission`, which already
+/// excludes the live OS/cgroup reserve) safely permits pinning `bytes` while preserving
+/// [`PINNED_HOST_SAFETY_FLOOR_BYTES`] of additional headroom.
 #[inline]
 pub fn host_admission_allows_pin(admission_bytes: i64, bytes: usize) -> bool {
     if bytes == 0 {
@@ -186,7 +188,7 @@ pub fn host_admission_allows_pin(admission_bytes: i64, bytes: usize) -> bool {
 }
 
 /// Query live `varena::ledger::host::admission(&varena::ledger::host::budget())` and return `true`
-/// iff pinning `bytes` preserves at least [`PINNED_HOST_SAFETY_FLOOR_BYTES`] (`6 GiB`) free.
+/// iff pinning `bytes` fits within live host admission headroom.
 #[inline]
 pub fn live_host_admission_allows_pin(bytes: usize) -> bool {
     let now = varena::ledger::host::budget();
@@ -232,7 +234,8 @@ fn detect_host_ram_bytes() -> Option<u64> {
 ///    `os_floor` is `8 GiB` on `>= 32 GiB` hosts and `4 GiB` on smaller hosts (`< 32 GiB`), so
 ///    streamed transformer weights stay DMA-pinned in host RAM instead of falling back to
 ///    single-threaded `pread` through 32 MiB staging buffers. Live `cuMemHostAlloc` calls remain
-///    independently guarded by [`PINNED_HOST_SAFETY_FLOOR_BYTES`] (`6 GiB` live free admission).
+///    independently guarded by `varena::ledger::host::admission`'s live OS/cgroup reserve
+///    (plus [`PINNED_HOST_SAFETY_FLOOR_BYTES`]).
 /// 3. Otherwise, fall back conservatively to `12 GiB`.
 pub fn compute_default_pinned_host_budget_bytes(
     host_ram_bytes: Option<u64>,
@@ -581,8 +584,9 @@ pub fn demoted_pinned_host_slab_bytes() -> usize {
 }
 
 /// Trim least-recently-used demoted/streamed pinned host-RAM slabs whenever live
-/// `varena::ledger::host::admission` falls below [`PINNED_HOST_SAFETY_FLOOR_BYTES`] (`6 GiB`),
-/// protecting slabs owned by `exclude_owner`. Returns exact bytes released.
+/// `varena::ledger::host::admission` falls below [`PINNED_HOST_SAFETY_FLOOR_BYTES`] (`0 B`, on top
+/// of `admission`'s OS/cgroup reserve), protecting slabs owned by `exclude_owner`. Returns exact
+/// bytes released.
 pub fn trim_pinned_host_slabs_to_safety_floor_excluding(exclude_owner: Option<&str>) -> usize {
     match exclude_owner {
         Some(ex) => trim_pinned_host_slabs_to_safety_floor_excluding_any(&[ex]),
@@ -602,7 +606,7 @@ pub fn trim_pinned_host_slabs_to_safety_floor_excluding_any(exclude_owners: &[&s
     if avail >= floor {
         return 0;
     }
-    let shortfall = usize::try_from(floor.saturating_sub(avail.max(0))).unwrap_or(usize::MAX);
+    let shortfall = usize::try_from(floor.saturating_sub(avail)).unwrap_or(usize::MAX);
     global_pinned_slab_registry().evict_to_fit_excluding_any(shortfall, exclude_owners)
 }
 
@@ -5540,22 +5544,24 @@ mod tests {
     }
 
     #[test]
-    fn host_admission_safety_floor_refuses_pin_within_6gib_margin() {
+    fn host_admission_safety_floor_honors_admission_without_double_floor() {
         let gib = 1024u64 * 1024 * 1024;
         let mib = 1024usize * 1024;
         let budget = GlobalPinnedHostBudget::with_limit(20 * gib as usize);
 
-        // Exactly bytes + 6 GiB -> allowed!
+        assert_eq!(PINNED_HOST_SAFETY_FLOOR_BYTES, 0);
+
+        // Exactly bytes + floor -> allowed!
         let exact = (512 * mib as u64 + PINNED_HOST_SAFETY_FLOOR_BYTES) as i64;
         assert!(host_admission_allows_pin(exact, 512 * mib));
         let res = budget
             .try_reserve_admitted(512 * mib, exact)
-            .expect("exact 6 GiB floor must be admitted");
+            .expect("exact admission floor must be admitted");
         assert_eq!(budget.used_bytes(), 512 * mib);
         drop(res);
         assert_eq!(budget.used_bytes(), 0);
 
-        // 1 byte below bytes + 6 GiB -> refused without mutating budget!
+        // 1 byte below bytes + floor -> refused without mutating budget!
         assert!(!host_admission_allows_pin(exact - 1, 512 * mib));
         assert!(budget.try_reserve_admitted(512 * mib, exact - 1).is_none());
         assert_eq!(budget.used_bytes(), 0);

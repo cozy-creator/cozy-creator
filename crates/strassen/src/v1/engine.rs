@@ -68,7 +68,7 @@ use varena::metal::{MetalBufferHandle, MetalBufferPool};
 pub const DEFAULT_CUBLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Default maximum per-block/phase `CUgraphExec` slots managed by an [`Engine`].
-pub const DEFAULT_MAX_GRAPH_SLOTS: usize = 256;
+pub const DEFAULT_MAX_GRAPH_SLOTS: usize = 1024;
 
 /// Minimum virtual address reservation floor per stable-VA CUDA VMM scratch slab (16 GiB).
 ///
@@ -6212,10 +6212,9 @@ type UlyssesWorkspaceKey = (usize, usize, usize, usize, usize);
 #[cfg(feature = "cuda")]
 type RankWorkspaceCache = Vec<(UlyssesWorkspaceKey, UlyssesRankWorkspace)>;
 /// Maximum number of Ulysses `(seq_q, seq_kv, num_heads, head_dim, elem_bytes)` workspaces kept
-/// resident per rank during an active multi-GPU request (covers all 4 AV attention geometries in
-/// LTX-2.5 / Kandinsky 6.0 without thrashing while bounding peak workspace VRAM).
+/// resident per rank (LRU-evicted) during active multi-GPU requests.
 #[cfg(feature = "cuda")]
-const MAX_CACHED_ULYSSES_WORKSPACES: usize = 4;
+const MAX_CACHED_ULYSSES_WORKSPACES: usize = 8;
 
 /// Shared multi-GPU NCCL clique state owned jointly by ALL ranks' [`ProcessGroup`] handles.
 ///
@@ -6516,7 +6515,11 @@ impl ProcessGroup {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let ws_idx = if let Some(pos) = ws_cache.iter().position(|(k, _)| *k == key) {
-            pos
+            if pos + 1 < ws_cache.len() {
+                let entry = ws_cache.remove(pos);
+                ws_cache.push(entry);
+            }
+            ws_cache.len() - 1
         } else {
             {
                 let mut eng_slot = clique.engines[self.rank]

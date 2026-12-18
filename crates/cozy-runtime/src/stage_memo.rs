@@ -5,7 +5,7 @@
 //! `cozy_runtime/internal/stage_memo.py`:
 //!
 //! - **Tier 0 (in-process host-RAM LRU):** Shared across all lanes on [`crate::node_daemon::NodeDaemonState`],
-//!   bounded by `Start.memo.process_bytes` (default `256 MiB`, disabled when `0`). Eliminates
+//!   bounded by `Start.memo.process_bytes` (default `1 GiB`, disabled when `0`). Eliminates
 //!   repeated text encoding AND DiT↔TE VRAM eviction on repeated prompts / seed sweeps / edits
 //!   even for large multi-layer concat embeddings (`FLUX.2`, `FLUX.3`, `Fibo 2.0`, `Krea 2`,
 //!   `Ideogram 4.6`).
@@ -50,10 +50,10 @@ pub const STAGE_LLM_HIDDEN_STATES_BF16: &str = "cozy_runtime.llm_hidden_states_b
 /// Canonical stage identifier for F32 `cozy-llama` hidden-state extraction (e.g. Fibo 2.0).
 pub const STAGE_LLM_HIDDEN_STATES_F32: &str = "cozy_runtime.llm_hidden_states_f32/1";
 
-/// Default Tier 0 in-process host-RAM LRU budget (`256 MiB`) when `Start.memo.process_bytes < 0`.
-pub const DEFAULT_STAGE_MEMO_PROCESS_BYTES: usize = 256 * 1024 * 1024;
-/// Upper bound on Tier 0 in-process host-RAM LRU budget (`1 GiB`).
-pub const MAX_STAGE_MEMO_PROCESS_BYTES: usize = 1024 * 1024 * 1024;
+/// Default Tier 0 in-process host-RAM LRU budget (`1 GiB`) when `Start.memo.process_bytes < 0`.
+pub const DEFAULT_STAGE_MEMO_PROCESS_BYTES: usize = 1024 * 1024 * 1024;
+/// Upper bound on Tier 0 in-process host-RAM LRU budget (`4 GiB`).
+pub const MAX_STAGE_MEMO_PROCESS_BYTES: usize = 4 * 1024 * 1024 * 1024;
 
 const ENTRY_MAGIC: [u8; 4] = *b"CZSM";
 const ENTRY_VERSION: u8 = 1;
