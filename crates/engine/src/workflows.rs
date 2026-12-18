@@ -941,6 +941,9 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
     }
 
     fn purge_child_run(&self, child_run_id: &str) {
+        if !self.runs.service.engine.is_zero_trace() {
+            return;
+        }
         // Ensure the child run has reached a terminal state before calling `purge_artifacts`.
         let deadline = Instant::now() + CHILD_PURGE_WAIT_TIMEOUT;
         loop {

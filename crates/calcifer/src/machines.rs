@@ -2734,8 +2734,14 @@ impl Machines {
     /// This controller's signer for its own local machine only (never leaves this computer), minted on first use.
     pub(crate) fn owner_key(&self) -> Result<PathBuf, Error> {
         let path = self.home.owner_key();
+        let pub_path = self.home.owner_public_key();
         if !path.exists() {
-            mint_key(&path)?;
+            let key = mint_key(&path)?;
+            write_public_key(&pub_path, &key)?;
+        } else if !pub_path.exists()
+            && let Ok(key) = signer(&path)
+        {
+            let _ = write_public_key(&pub_path, &key);
         }
         Ok(path)
     }
@@ -3512,6 +3518,17 @@ pub(crate) fn write_key(path: &Path, key: &MlDsa65Keypair) -> Result<(), Error> 
     let dir = path.parent().unwrap_or(Path::new("."));
     durable::private_dir(dir)
         .and_then(|()| durable::replace(path, pem.as_bytes(), 0o600))
+        .map_err(|e| internal(e.to_string()))
+}
+
+/// Keeps the public verifying half of `key` at `path` (unpadded base64url of the raw
+/// 1952-byte FIPS 204 `ML-DSA-65` public key).
+fn write_public_key(path: &Path, key: &MlDsa65Keypair) -> Result<(), Error> {
+    let mut encoded = URL_SAFE_NO_PAD.encode(key.public_key());
+    encoded.push('\n');
+    let dir = path.parent().unwrap_or(Path::new("."));
+    durable::private_dir(dir)
+        .and_then(|()| durable::replace(path, encoded.as_bytes(), 0o644))
         .map_err(|e| internal(e.to_string()))
 }
 
