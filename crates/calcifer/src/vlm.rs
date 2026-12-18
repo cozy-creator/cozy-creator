@@ -94,6 +94,7 @@ pub(crate) struct ChatRequest {
     pub(crate) max_tokens: u32,
     pub(crate) temperature: f32,
     pub(crate) top_p: Option<f32>,
+    pub(crate) top_k: Option<i32>,
     pub(crate) presence_penalty: Option<f32>,
     pub(crate) thinking: bool,
     pub(crate) stop: Vec<String>,
@@ -110,6 +111,7 @@ impl fmt::Debug for ChatRequest {
             .field("max_tokens", &self.max_tokens)
             .field("temperature", &self.temperature)
             .field("top_p", &self.top_p)
+            .field("top_k", &self.top_k)
             .field("presence_penalty", &self.presence_penalty)
             .field("thinking", &self.thinking)
             .field("stop", &self.stop.len())
@@ -820,6 +822,9 @@ async fn stream_calcifer_run(
     );
     if let Some(top_p) = req.top_p {
         input.insert("top_p".into(), Value::from(f64::from(top_p)));
+    }
+    if let Some(top_k) = req.top_k {
+        input.insert("top_k".into(), Value::from(top_k));
     }
     if let Some(pp) = req.presence_penalty {
         input.insert("presence_penalty".into(), Value::from(f64::from(pp)));

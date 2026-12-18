@@ -3378,6 +3378,10 @@ approve?: boolean,
  */
 pickup?: Pickup | null,
 /**
+ * Explicit per-take seeds (`cozy render --seed A,B,C`), overriding any seed saved on the node.
+ */
+seeds?: Array<number>,
+/**
  * The ids of the takes it asks for, one each, made by whoever asks (the page, as Render is pressed): a take is known by its id
  * from here to its version. Only for one box named; asked again with an id it already has, it's the same take. None: Calcifer's.
  */

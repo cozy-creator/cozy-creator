@@ -798,10 +798,10 @@ pub(crate) fn ordered_image_refs(mentions: &[RewriteMention]) -> Vec<&RewriteMen
     refs
 }
 
-/// Orders positional image mentions aligned 1-to-1 with `image_slots` when present (so
-/// duplicate-SHA asset aliases share the same image slot index as `image_targets` after edit
-/// promotion), returning `(ordered_refs, canonical_key_to_label_idx)`.
-fn ordered_image_refs_with_slots<'a>(
+/// Orders positional image mentions aligned 1-to-1 with `image_slots` when present (keyed by
+/// logical mention identity after edit promotion, matching `binder.rs` and `image_targets`),
+/// returning `(ordered_refs, canonical_key_to_label_idx)`.
+pub(crate) fn ordered_image_refs_with_slots<'a>(
     mentions: &'a [RewriteMention],
     image_slots: &BTreeMap<String, usize>,
 ) -> (Vec<&'a RewriteMention>, BTreeMap<String, usize>) {
@@ -879,10 +879,20 @@ pub(crate) fn replace_cozy_mentions(
         .is_some_and(|m| m.role.eq_ignore_ascii_case("edit"));
 
     let replaced = graph::mentions_replaced(prompt, &mut |inner| {
-        let parsed = graph::mention(inner)?;
-        let key = parsed
-            .spelled(&graph::name_key(parsed.name))
-            .to_ascii_lowercase();
+        let key = match graph::mention(inner) {
+            Some(parsed) => parsed
+                .spelled(&graph::name_key(parsed.name))
+                .to_ascii_lowercase(),
+            None => {
+                let (_, stripped) = graph::strip_role(inner);
+                let normalized = graph::name_key(stripped).to_ascii_lowercase();
+                if key_to_idx.contains_key(&normalized) {
+                    normalized
+                } else {
+                    return None;
+                }
+            }
+        };
         if let Some(&i) = key_to_idx.get(&key) {
             return Some(format!("Image {}", i + 1));
         }

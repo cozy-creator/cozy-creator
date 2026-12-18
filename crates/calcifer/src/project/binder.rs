@@ -163,8 +163,6 @@ struct Binder<'a> {
     text_edits: Vec<String>,
     /// Canonical keys of `<edit:...>` targets seen across all prompt fields in this call.
     edited_keys: BTreeSet<String>,
-    /// `(asset_name_key, version)` pairs targeted by `<edit:...>` across all prompt fields in this call.
-    edited_versions: BTreeSet<(String, u32)>,
     /// Bound before it's sent (`foreseen`): a mention of a box with no file yet goes as its kind, with no file.
     foreseen: bool,
     /// Names that reached a typed prompt or slot, including explicit slot mentions.
@@ -192,7 +190,6 @@ impl<'a> Binder<'a> {
             extra_edits: vec![],
             text_edits: vec![],
             edited_keys: BTreeSet::new(),
-            edited_versions: BTreeSet::new(),
             foreseen,
             used_inline: BTreeSet::new(),
             inline_overflow: None,
@@ -564,38 +561,22 @@ impl<'a> Binder<'a> {
         }
     }
 
-    fn resolve_version(&self, j: usize, mention: &graph::Mention) -> Option<(Files, u32)> {
-        let asset = &self.call.doc.assets[j];
-        let (files, number) = match mention.version {
-            Some(number) => (self.call.doc.version_files(j, number, self.call.lock)?, Some(number)),
-            None => match self.call.stand[j].files.as_ref().filter(|files| !files.is_empty()) {
-                Some(files) => (files.clone(), self.call.stand[j].version()),
-                None => {
-                    let newest = self.call.lock.asset(&asset.name).and_then(folder::Asset::latest_succeeded)?;
-                    (newest.files.clone(), Some(newest.number))
-                }
-            },
-        };
-        Some((files, number?))
-    }
-
     fn scan_edited(&mut self) {
-        let (mut keys, mut versions) = (BTreeSet::new(), BTreeSet::new());
+        let mut keys = BTreeSet::new();
         for field in &self.call.callable.request.fields {
             if let Type::Prompt(_) = field.ty.plain()
                 && let Some(orig) = self.overridden_original_prompt(field)
             {
-                self.collect_edited_text(&orig, &mut keys, &mut versions);
+                self.collect_edited_text(&orig, &mut keys);
                 continue;
             }
             let Some(value) = self.effective_value(field) else { continue };
-            self.collect_edited(&field.ty, &value, &mut keys, &mut versions);
+            self.collect_edited(&field.ty, &value, &mut keys);
         }
         self.edited_keys = keys;
-        self.edited_versions = versions;
     }
 
-    fn collect_edited_text(&self, text: &str, edited_keys: &mut BTreeSet<String>, edited_versions: &mut BTreeSet<(String, u32)>) {
+    fn collect_edited_text(&self, text: &str, edited_keys: &mut BTreeSet<String>) {
         for inner in mentions(text) {
             if self.tag(inner) {
                 continue;
@@ -605,32 +586,26 @@ impl<'a> Binder<'a> {
                 continue;
             }
             edited_keys.insert(self.canonical_target_key(&mention));
-            if mention.span.is_none()
-                && let Some(j) = self.box_of(&mention)
-                && let Some((_, version)) = self.resolve_version(j, &mention)
-            {
-                edited_versions.insert((name_key(&self.call.doc.assets[j].name), version));
-            }
         }
     }
 
-    fn collect_edited(&self, ty: &Type, value: &Value, edited_keys: &mut BTreeSet<String>, edited_versions: &mut BTreeSet<(String, u32)>) {
+    fn collect_edited(&self, ty: &Type, value: &Value, edited_keys: &mut BTreeSet<String>) {
         if value.is_null() {
             return;
         }
         match (ty.plain(), value) {
             (Type::Prompt(_), Value::String(text)) => {
-                self.collect_edited_text(text, edited_keys, edited_versions);
+                self.collect_edited_text(text, edited_keys);
             }
             (Type::List(item), Value::Array(rows)) => {
                 for row in rows {
-                    self.collect_edited(item, row, edited_keys, edited_versions);
+                    self.collect_edited(item, row, edited_keys);
                 }
             }
             (Type::Struct(members), Value::Object(written)) => {
                 for (key, val) in written {
                     if let Some(field) = members.fields.iter().find(|field| field.name == *key) {
-                        self.collect_edited(&field.ty, val, edited_keys, edited_versions);
+                        self.collect_edited(&field.ty, val, edited_keys);
                     }
                 }
             }
@@ -639,14 +614,7 @@ impl<'a> Binder<'a> {
     }
 
     fn is_edited_mention(&self, mention: &graph::Mention) -> bool {
-        if mention.is_edit() || self.edited_keys.contains(&self.canonical_target_key(mention)) {
-            return true;
-        }
-        mention.span.is_none()
-            && self.box_of(mention).is_some_and(|j| {
-                self.resolve_version(j, mention)
-                    .is_some_and(|(_, version)| self.edited_versions.contains(&(name_key(&self.call.doc.assets[j].name), version)))
-            })
+        mention.is_edit() || self.edited_keys.contains(&self.canonical_target_key(mention))
     }
 
     /// A model-native rewrite can keep positional references while removing all Cozy mentions.

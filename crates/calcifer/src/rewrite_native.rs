@@ -14,7 +14,23 @@ use ::api::{
 };
 use serde_json::Value;
 
-use crate::rewrite::{PromptProfile, RewriteMention};
+use crate::{
+    project::graph,
+    rewrite::{PromptProfile, RewriteMention, canonical_media_key, ordered_image_refs_with_slots},
+};
+
+/// Official Qwen-Image 2.1 Prompt Enhancer (`PE-T2I` & `PE-I2I`) upstream sampling & formatting
+/// constants (`QwenLM/Qwen-Image-2.1@ab96caa9` `prompt_rewrite/pe_core.py`).
+const QWEN2_PE_TEMPERATURE: f32 = 1.0;
+const QWEN2_PE_TOP_P: f32 = 0.95;
+const QWEN2_PE_TOP_K: i32 = 20;
+const QWEN2_PE_T2I_PRESENCE_PENALTY: f32 = 1.5;
+const QWEN2_PE_I2I_PRESENCE_PENALTY: f32 = 0.0;
+const QWEN2_PE_T2I_MAX_TOKENS: u32 = 16_256;
+const QWEN2_PE_I2I_MAX_TOKENS: u32 = 24_000;
+/// Cozy's single user-turn addition for RGBA transparency requests (Owner decision, 2026-11-19;
+/// template from HF `Qwen/Qwen-Image-2.1` "Transparent Image Generation (RGBA)").
+const QWEN2_PE_TRANSPARENCY_INSTRUCTION: &str = "If this request asks for a transparent background, or for the background to be removed with nothing put in its place, write rewritten_prompt in Qwen-Image-2.1's transparency template: \"This is an RGBA image with transparency. <description>. The image has alpha channel and the background is transparent.\", and describe no backdrop, white background or checkerboard.";
 
 /// Common JSON envelope keys used by native prompt expanders.
 const GENERIC_JSON_PROMPT_KEYS: &[&str] = &[
@@ -48,6 +64,10 @@ pub(crate) enum NativeOutputUnwrap {
         open: &'static str,
         close: &'static str,
     },
+    /// Official Qwen-Image 2.1 PE JSON unwrapper (`pe_core.parse_answer`): extracts the last
+    /// balanced JSON object with `rewritten_prompt` (or upstream typo `rewrited_prompt`) plus
+    /// `wh_ratio` or `ratio_follow: "<imageN>"`.
+    QwenImage2Pe,
 }
 
 /// Resolved execution plan for a non-default prompt rewriter override.
@@ -73,6 +93,8 @@ pub(crate) struct NativeRewriterPlan {
     pub(crate) temperature: f32,
     /// Optional nucleus sampling `top_p`.
     pub(crate) top_p: Option<f32>,
+    /// Optional top-k truncation (`top_k = 20` for official Qwen-Image 2.1 PE).
+    pub(crate) top_k: Option<i32>,
     /// Optional presence penalty.
     pub(crate) presence_penalty: Option<f32>,
     /// Maximum tokens to decode.
@@ -311,9 +333,9 @@ fn resolve_slot_checkpoint(
     None
 }
 
-/// Reduce `width:height` by GCD and clamp to `1:6..6:1`, matching
-/// `ideogram_4_6::magic_prompt::lowest_terms_aspect_ratio` and upstream `lora_magic_prompt.py`.
-fn ideogram46_lowest_terms_aspect_ratio(width: u32, height: u32) -> Option<String> {
+/// Reduce `width:height` by GCD and clamp to `1:6..6:1` (used by Ideogram 4.6 Magic Prompt and
+/// Qwen-Image 2.1 PE `ratio_follow`).
+fn lowest_terms_aspect_ratio(width: u32, height: u32) -> Option<String> {
     if width == 0 || height == 0 {
         return None;
     }
@@ -333,6 +355,48 @@ fn ideogram46_lowest_terms_aspect_ratio(width: u32, height: u32) -> Option<Strin
     Some(format!("{}:{}", width / a, height / a))
 }
 
+/// Format the user turn for official `Qwen-Image-2.1-PE-T2I` / `PE-I2I`: translates Cozy mentions
+/// into Qwen's native `<imageN>` positional labels (sharing `ordered_image_refs_with_slots` with
+/// Calcifer's binder/enhancer ordering) and appends Cozy's single approved RGBA transparency line.
+fn format_qwen2_pe_user_prompt(
+    draft_prompt: &str,
+    mentions: &[RewriteMention],
+    image_slots: &BTreeMap<String, usize>,
+) -> String {
+    let body = if mentions.is_empty() {
+        draft_prompt.trim().to_owned()
+    } else {
+        let (_images, key_to_idx) = ordered_image_refs_with_slots(mentions, image_slots);
+        graph::mentions_replaced(draft_prompt, &mut |inner| {
+            let key = match graph::mention(inner) {
+                Some(parsed) => parsed
+                    .spelled(&graph::name_key(parsed.name))
+                    .to_ascii_lowercase(),
+                None => {
+                    let (_, stripped) = graph::strip_role(inner);
+                    let normalized = graph::name_key(stripped).to_ascii_lowercase();
+                    if key_to_idx.contains_key(&normalized) {
+                        normalized
+                    } else {
+                        return None;
+                    }
+                }
+            };
+            if let Some(&i) = key_to_idx.get(&key) {
+                return Some(format!("<image{}>", i + 1));
+            }
+            let m = mentions.iter().find(|m| canonical_media_key(&m.key) == key)?;
+            if m.kind == "unknown" {
+                return None;
+            }
+            Some(m.key.clone())
+        })
+        .trim()
+        .to_owned()
+    };
+    format!("{body}\n\n{QWEN2_PE_TRANSPARENCY_INSTRUCTION}")
+}
+
 /// Resolves an optional `rewriter` override (`None` / `"default"` -> `Ok(None)`, `"native"` ->
 /// tool's native prompt expander plan, or explicit model reference -> custom VLM checkpoint).
 #[allow(clippy::too_many_arguments)]
@@ -343,6 +407,7 @@ pub(crate) fn resolve_rewriter_override(
     asset_models: Option<&Value>,
     draft_prompt: &str,
     mentions: &[RewriteMention],
+    image_slots: &BTreeMap<String, usize>,
     image_count: usize,
     image_sizes: &[Option<(u32, u32)>],
     aspect_ratio: Option<&str>,
@@ -404,6 +469,7 @@ pub(crate) fn resolve_rewriter_override(
             thinking,
             temperature: default_profile.temperature,
             top_p: default_profile.top_p,
+            top_k: None,
             presence_penalty: None,
             max_tokens,
             stop: Vec::new(),
@@ -440,8 +506,8 @@ pub(crate) fn resolve_rewriter_override(
 
     // Owner decision (2026-12-18, cl-1409): Layer-1 Cozy mention translation is uniform and
     // model-agnostic (`Image 1` / `Edit Image 1: ...`, `Image 2`, ...) across Qwen-4 and all
-    // official native prompt enhancers.
-    let clean_draft = || crate::rewrite::replace_cozy_mentions(draft_prompt, mentions, &BTreeMap::new());
+    // official native prompt enhancers that accept natural-language drafts.
+    let clean_draft = || crate::rewrite::replace_cozy_mentions(draft_prompt, mentions, image_slots);
 
     let plan = match pkg.as_str() {
         "minimax-h3-image" => {
@@ -464,6 +530,7 @@ pub(crate) fn resolve_rewriter_override(
                 thinking: true,
                 temperature: 1.0,
                 top_p: Some(0.95),
+                top_k: None,
                 presence_penalty: Some(0.0),
                 max_tokens: 4096,
                 stop: Vec::new(),
@@ -502,6 +569,7 @@ pub(crate) fn resolve_rewriter_override(
                 thinking: false,
                 temperature: if has_images { 0.4 } else { 0.2 },
                 top_p: Some(0.9),
+                top_k: None,
                 presence_penalty: None,
                 max_tokens: 4096,
                 stop: Vec::new(),
@@ -529,20 +597,27 @@ pub(crate) fn resolve_rewriter_override(
                 target: "qwen3.5/ask".to_owned(),
                 checkpoint,
                 loras: Vec::new(),
-                system: default_system.to_owned(),
-                user: default_user.to_owned(),
+                // Empty `system` instructs `cozy-llama` to load each enhancer checkpoint's own
+                // embedded `system_prompt.txt` verbatim (nothing of ours added, cl-1432 / QP-4).
+                system: String::new(),
+                user: format_qwen2_pe_user_prompt(draft_prompt, mentions, image_slots),
                 thinking: true,
-                temperature: 1.0,
-                top_p: Some(0.95),
-                presence_penalty: Some(if has_images { 0.0 } else { 1.5 }),
-                max_tokens: if has_images { 24_000 } else { 16_256 },
+                temperature: QWEN2_PE_TEMPERATURE,
+                top_p: Some(QWEN2_PE_TOP_P),
+                top_k: Some(QWEN2_PE_TOP_K),
+                presence_penalty: Some(if has_images {
+                    QWEN2_PE_I2I_PRESENCE_PENALTY
+                } else {
+                    QWEN2_PE_T2I_PRESENCE_PENALTY
+                }),
+                max_tokens: if has_images {
+                    QWEN2_PE_I2I_MAX_TOKENS
+                } else {
+                    QWEN2_PE_T2I_MAX_TOKENS
+                },
                 stop: Vec::new(),
                 supports_negative: false,
-                unwrap_kind: NativeOutputUnwrap::JsonField(&[
-                    "rewritten_prompt",
-                    "rewrited_prompt",
-                    "prompt",
-                ]),
+                unwrap_kind: NativeOutputUnwrap::QwenImage2Pe,
             }
         }
         "flux.3-klein" | "flux-3-klein" => {
@@ -574,6 +649,7 @@ pub(crate) fn resolve_rewriter_override(
                 thinking: false,
                 temperature: 0.0,
                 top_p: Some(0.95),
+                top_k: None,
                 presence_penalty: Some(if has_images { 0.0 } else { 1.5 }),
                 max_tokens: 3584,
                 stop: Vec::new(),
@@ -615,6 +691,7 @@ pub(crate) fn resolve_rewriter_override(
                 thinking: true,
                 temperature: 0.0,
                 top_p: Some(1.0),
+                top_k: None,
                 presence_penalty: None,
                 max_tokens: if has_images { 1536 } else { 1024 },
                 stop: Vec::new(),
@@ -644,7 +721,7 @@ pub(crate) fn resolve_rewriter_override(
                 let mut ratio_lines = Vec::new();
                 for (idx, dims) in image_sizes.iter().take(image_count).enumerate() {
                     if let Some((w, h)) = *dims
-                        && let Some(ar) = ideogram46_lowest_terms_aspect_ratio(w, h)
+                        && let Some(ar) = lowest_terms_aspect_ratio(w, h)
                     {
                         ratio_lines.push(format!("  image {}: {ar}", idx + 1));
                     }
@@ -675,6 +752,7 @@ pub(crate) fn resolve_rewriter_override(
                 thinking: false,
                 temperature: 0.7,
                 top_p: Some(0.8),
+                top_k: None,
                 presence_penalty: None,
                 max_tokens: 4096,
                 stop: Vec::new(),
@@ -712,6 +790,7 @@ pub(crate) fn resolve_rewriter_override(
                 thinking: false,
                 temperature: 0.0,
                 top_p: Some(1.0),
+                top_k: None,
                 presence_penalty: None,
                 max_tokens: 600,
                 stop: vec![
@@ -752,6 +831,7 @@ pub(crate) fn resolve_rewriter_override(
                 thinking: false,
                 temperature: 0.7,
                 top_p: Some(0.9),
+                top_k: None,
                 presence_penalty: None,
                 max_tokens: 1024,
                 stop: Vec::new(),
@@ -791,6 +871,7 @@ pub(crate) fn resolve_rewriter_override(
                 thinking: true,
                 temperature: 0.7,
                 top_p: Some(0.95),
+                top_k: None,
                 presence_penalty: None,
                 max_tokens: 2048,
                 stop: Vec::new(),
@@ -824,6 +905,7 @@ pub(crate) fn resolve_rewriter_override(
                 thinking: false,
                 temperature: default_profile.temperature,
                 top_p: None,
+                top_k: None,
                 presence_penalty: None,
                 max_tokens: default_max_tokens,
                 stop: Vec::new(),
@@ -884,6 +966,68 @@ fn parse_json_envelope(raw: &str) -> Option<serde_json::Map<String, Value>> {
     }
 }
 
+fn balanced_json_spans(answer: &str) -> Vec<&str> {
+    let mut spans = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i, ch) in answer.char_indices() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' if depth > 0 => quoted = true,
+            '{' => {
+                if depth == 0 {
+                    start = i;
+                }
+                depth += 1;
+            }
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    spans.push(&answer[start..=i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    spans
+}
+
+fn parse_json_object_lenient(candidate: &str) -> Option<serde_json::Map<String, Value>> {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(candidate) {
+        return Some(map);
+    }
+    // Lightweight trailing-comma cleanup for slightly malformed LLM JSON (`{"a": "b",}`).
+    let trimmed = candidate.trim();
+    if let Some(body) = trimmed.strip_suffix('}')
+        && let Some(without_comma) = body.trim_end().strip_suffix(',')
+        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&format!("{without_comma}}}"))
+    {
+        return Some(map);
+    }
+    None
+}
+
+fn parse_qwen2_ratio_follow(raw: &str, num_pictures: usize) -> Option<usize> {
+    let trimmed = raw.trim();
+    let inner = trimmed.strip_prefix("<image")?.strip_suffix('>')?;
+    if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let idx: usize = inner.parse().ok()?;
+    (1..=num_pictures).contains(&idx).then_some(idx)
+}
+
 fn extract_aspect_ratio_from_map(map: &serde_json::Map<String, Value>) -> Option<String> {
     for &key in JSON_ASPECT_RATIO_KEYS {
         if let Some(val) = map.get(key).and_then(Value::as_str)
@@ -896,10 +1040,12 @@ fn extract_aspect_ratio_from_map(map: &serde_json::Map<String, Value>) -> Option
 }
 
 /// Unwraps native prompt expander envelope formats (JSON string fields or tag-delimited
-/// reasoning blocks) while preserving any optional recommended `"W:H"` aspect ratio.
+/// reasoning blocks) while preserving any optional recommended `"W:H"` aspect ratio (including
+/// Qwen-Image 2.1 PE's `ratio_follow: "<imageN>"` resolved against `image_sizes`).
 pub(crate) fn unwrap_native_output_with_aspect(
     raw: &str,
     kind: NativeOutputUnwrap,
+    image_sizes: &[Option<(u32, u32)>],
 ) -> UnwrappedNativeOutput {
     match kind {
         NativeOutputUnwrap::None => {
@@ -951,12 +1097,58 @@ pub(crate) fn unwrap_native_output_with_aspect(
                 aspect_ratio: None,
             }
         }
+        NativeOutputUnwrap::QwenImage2Pe => {
+            let no_think = crate::vlm::strip_think_blocks(raw);
+            let answer = no_think.trim();
+            if answer.is_empty() {
+                return UnwrappedNativeOutput {
+                    text: String::new(),
+                    aspect_ratio: None,
+                };
+            }
+            for span in balanced_json_spans(answer).into_iter().rev() {
+                let Some(map) = parse_json_object_lenient(span) else {
+                    continue;
+                };
+                let Some(prompt) = map
+                    .get("rewritten_prompt")
+                    .or_else(|| map.get("rewrited_prompt"))
+                    .or_else(|| map.get("prompt"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                // Upstream `pe_core.parse_answer`: valid `wh_ratio` takes precedence over `ratio_follow`.
+                let wh_ratio = map
+                    .get("wh_ratio")
+                    .and_then(Value::as_str)
+                    .and_then(normalize_recommended_aspect_ratio);
+                let aspect_ratio = wh_ratio.or_else(|| {
+                    let idx = map
+                        .get("ratio_follow")
+                        .and_then(Value::as_str)
+                        .and_then(|s| parse_qwen2_ratio_follow(s, image_sizes.len()))?;
+                    let (w, h) = image_sizes.get(idx - 1).copied().flatten()?;
+                    lowest_terms_aspect_ratio(w, h)
+                });
+                return UnwrappedNativeOutput {
+                    text: prompt.to_owned(),
+                    aspect_ratio,
+                };
+            }
+            UnwrappedNativeOutput {
+                text: answer.to_owned(),
+                aspect_ratio: None,
+            }
+        }
     }
 }
 
 #[cfg(test)]
 pub(crate) fn unwrap_native_output(raw: &str, kind: NativeOutputUnwrap) -> String {
-    unwrap_native_output_with_aspect(raw, kind).text
+    unwrap_native_output_with_aspect(raw, kind, &[]).text
 }
 
 #[cfg(test)]
@@ -969,6 +1161,7 @@ mod tests {
     #[test]
     fn resolve_rewriter_override_covers_default_native_and_unsupported_tools() {
         let profile = rewrite::profile_for("fibo-2/image", None, &[], false);
+        let no_slots = BTreeMap::new();
 
         // Default / omitted returns None (keep Qwen-4 path).
         assert!(
@@ -979,6 +1172,7 @@ mod tests {
                 None,
                 "a fox",
                 &[],
+                &no_slots,
                 0,
                 &[],
                 Some("16:9"),
@@ -999,6 +1193,7 @@ mod tests {
                 None,
                 "a fox",
                 &[],
+                &no_slots,
                 0,
                 &[],
                 None,
@@ -1020,6 +1215,7 @@ mod tests {
             None,
             "a red fox in snow",
             &[],
+            &no_slots,
             0,
             &[],
             None,
@@ -1053,6 +1249,7 @@ mod tests {
                 asset_type: None,
                 description: None,
             }],
+            &no_slots,
             1,
             &[Some((768, 1344))],
             None,
@@ -1081,6 +1278,7 @@ mod tests {
             None,
             "poster reading ALPINE",
             &[],
+            &no_slots,
             0,
             &[],
             Some("3:4"),
@@ -1127,6 +1325,7 @@ mod tests {
                     description: None,
                 },
             ],
+            &no_slots,
             3,
             &[],
             None,
@@ -1168,6 +1367,7 @@ mod tests {
                     description: None,
                 },
             ],
+            &no_slots,
             2,
             &[Some((768, 1344)), Some((1344, 768))],
             None,
@@ -1209,6 +1409,7 @@ mod tests {
                     description: None,
                 },
             ],
+            &no_slots,
             2,
             &[],
             None,
@@ -1248,6 +1449,7 @@ mod tests {
                     description: None,
                 },
             ],
+            &no_slots,
             2,
             &[],
             None,
@@ -1265,6 +1467,117 @@ mod tests {
             "<Picture 1>: <__media__><Picture 2>: <__media__>Edit Image 1: replace the mug with Image 2"
         );
 
+        // Qwen-Image 2.1 native enhancer (cl-1432 / QP-4): leaves `system` empty so `cozy-llama`
+        // loads each expander checkpoint's own embedded `system_prompt.txt` verbatim, sends
+        // upstream sampling (`top_k = 20`, `temperature = 1.0`, `top_p = 0.95`, `presence_penalty`
+        // 1.5 for T2I / 0.0 for I2I), formats mentions in Qwen's `<imageN>` labels after edit
+        // promotion + transparency instruction, and unwraps via `QwenImage2Pe`.
+        let qwen_t2i = resolve_rewriter_override(
+            Some("native"),
+            "qwen-image-2/image",
+            None,
+            None,
+            "  a red barn in winter  ",
+            &[],
+            &no_slots,
+            0,
+            &[],
+            None,
+            "OUR_QWEN4_SYSTEM",
+            "Rewrite this prompt:\n\na red barn in winter",
+            &profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("qwen-image-2 native t2i plan");
+        assert!(qwen_t2i.system.is_empty());
+        assert_eq!(
+            qwen_t2i.user,
+            format!("a red barn in winter\n\n{QWEN2_PE_TRANSPARENCY_INSTRUCTION}")
+        );
+        assert!(qwen_t2i.thinking);
+        assert_eq!(qwen_t2i.temperature, 1.0);
+        assert_eq!(qwen_t2i.top_p, Some(0.95));
+        assert_eq!(qwen_t2i.top_k, Some(20));
+        assert_eq!(qwen_t2i.presence_penalty, Some(1.5));
+        assert_eq!(qwen_t2i.max_tokens, 16_256);
+        assert_eq!(qwen_t2i.unwrap_kind, NativeOutputUnwrap::QwenImage2Pe);
+
+        let qwen_i2i = resolve_rewriter_override(
+            Some("native"),
+            "qwen-image-2/image",
+            None,
+            None,
+            "Place <hero> onto <edit:coast>",
+            &[
+                RewriteMention {
+                    key: "hero".into(),
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+                RewriteMention {
+                    key: "coast".into(),
+                    role: "edit".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+            ],
+            &no_slots,
+            2,
+            &[Some((1344, 768)), Some((768, 1344))],
+            None,
+            "OUR_QWEN4_SYSTEM",
+            "Rewrite this prompt:\n\nEdit Image 1: Place Image 2 onto Image 1",
+            &profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("qwen-image-2 native i2i plan");
+        assert!(qwen_i2i.system.is_empty());
+        assert_eq!(
+            qwen_i2i.user,
+            format!("Place <image2> onto <image1>\n\n{QWEN2_PE_TRANSPARENCY_INSTRUCTION}")
+        );
+        assert_eq!(qwen_i2i.top_k, Some(20));
+        assert_eq!(qwen_i2i.presence_penalty, Some(0.0));
+        assert_eq!(qwen_i2i.max_tokens, 24_000);
+        assert_eq!(qwen_i2i.unwrap_kind, NativeOutputUnwrap::QwenImage2Pe);
+
+        // Dotted box names with underscores/hyphens normalize identically to `vlm_routes.rs`.
+        let dotted_slots = BTreeMap::from([
+            ("canvas 1.bg".to_owned(), 0usize),
+            ("hero 1.v1".to_owned(), 1usize),
+        ]);
+        let dotted_user = format_qwen2_pe_user_prompt(
+            "Place <hero_1.v1> onto <edit:canvas_1.bg>",
+            &[
+                RewriteMention {
+                    key: "hero_1.v1".into(),
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+                RewriteMention {
+                    key: "canvas_1.bg".into(),
+                    role: "edit".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+            ],
+            &dotted_slots,
+        );
+        assert_eq!(
+            dotted_user,
+            format!("Place <image2> onto <image1>\n\n{QWEN2_PE_TRANSPARENCY_INSTRUCTION}")
+        );
+
         // LTX-2.5 selects Gemma-4 `:text_encoder` component (avoiding empty stub `model`) with
         // Gemma-4 stop tokens.
         let ltx = resolve_rewriter_override(
@@ -1274,6 +1587,7 @@ mod tests {
             None,
             "A steam train crossing a stone viaduct",
             &[],
+            &no_slots,
             0,
             &[],
             None,
@@ -1299,6 +1613,7 @@ mod tests {
             None,
             "A sailboat gliding through fog",
             &[],
+            &no_slots,
             0,
             &[],
             None,
@@ -1323,6 +1638,7 @@ mod tests {
             None,
             "a fox",
             &[],
+            &no_slots,
             0,
             &[],
             None,
@@ -1367,27 +1683,64 @@ mod tests {
         let mm = unwrap_native_output_with_aspect(
             r#"{"expanded_caption":"A sunlit harbor","target_aspect_ratio":"16:9"}"#,
             NativeOutputUnwrap::JsonField(GENERIC_JSON_PROMPT_KEYS),
+            &[],
         );
         assert_eq!(mm.text, "A sunlit harbor");
         assert_eq!(mm.aspect_ratio.as_deref(), Some("16:9"));
 
-        // Qwen-Image 2.1 PE JSON preserves `wh_ratio`.
-        let qwen = unwrap_native_output_with_aspect(
-            "```json\n{\"rewritten_prompt\":\"A misty forest\",\"wh_ratio\":\"3:4\"}\n```",
-            NativeOutputUnwrap::JsonField(GENERIC_JSON_PROMPT_KEYS),
+        // Qwen-Image 2.1 PE JSON: `wh_ratio`, `ratio_follow`, upstream typo `rewrited_prompt`,
+        // trailing comma, stray quote in prose before JSON, and `wh_ratio` precedence.
+        let qwen_wh = unwrap_native_output_with_aspect(
+            "Here's a \"quote before JSON:\n{\"draft\": true}\n{\"rewritten_prompt\":\"A misty {forest} at dawn\",\"wh_ratio\":\" 3 : 4 \"}",
+            NativeOutputUnwrap::QwenImage2Pe,
+            &[],
         );
-        assert_eq!(qwen.text, "A misty forest");
-        assert_eq!(qwen.aspect_ratio.as_deref(), Some("3:4"));
+        assert_eq!(qwen_wh.text, "A misty {forest} at dawn");
+        assert_eq!(qwen_wh.aspect_ratio.as_deref(), Some("3:4"));
+
+        let qwen_follow = unwrap_native_output_with_aspect(
+            "<think>planning edit</think>\n{\"rewrited_prompt\":\"Keep <image1> and change coat to crimson.\",\"ratio_follow\":\"<image2>\",}",
+            NativeOutputUnwrap::QwenImage2Pe,
+            &[Some((768, 1344)), Some((1344, 768))],
+        );
+        assert_eq!(qwen_follow.text, "Keep <image1> and change coat to crimson.");
+        assert_eq!(qwen_follow.aspect_ratio.as_deref(), Some("7:4"));
+
+        // Out-of-bounds `ratio_follow` yields None.
+        let qwen_oob = unwrap_native_output_with_aspect(
+            r#"{"rewritten_prompt":"Keep <image1>","ratio_follow":"<image3>"}"#,
+            NativeOutputUnwrap::QwenImage2Pe,
+            &[Some((768, 1344))],
+        );
+        assert_eq!(qwen_oob.aspect_ratio, None);
+
+        // `wh_ratio` takes precedence over `ratio_follow`.
+        let qwen_both = unwrap_native_output_with_aspect(
+            r#"{"rewritten_prompt":"Wide shot","wh_ratio":"3:2","ratio_follow":"<image1>"}"#,
+            NativeOutputUnwrap::QwenImage2Pe,
+            &[Some((768, 1344))],
+        );
+        assert_eq!(qwen_both.aspect_ratio.as_deref(), Some("3:2"));
+
+        // Unclosed `<think>` returns empty text so reasoning never leaks into the prompt.
+        let qwen_unclosed = unwrap_native_output_with_aspect(
+            "<think>still thinking {\"rewritten_prompt\":\"never finished\"}",
+            NativeOutputUnwrap::QwenImage2Pe,
+            &[],
+        );
+        assert!(qwen_unclosed.text.is_empty());
 
         // Ideogram 4.6 T2I (`aspect_ratio`) and I2I (`target_canvas`) preserve recommended ratio.
         let ideo_t2i = unwrap_native_output_with_aspect(
             r#"{"aspect_ratio":"2:3","high_level_description":"Poster"}"#,
             NativeOutputUnwrap::None,
+            &[],
         );
         assert_eq!(ideo_t2i.aspect_ratio.as_deref(), Some("2:3"));
         let ideo_i2i = unwrap_native_output_with_aspect(
             r#"{"target_canvas":"16:9","instruction_caption":{"high_level_instruction":"Place hero"}}"#,
             NativeOutputUnwrap::None,
+            &[],
         );
         assert_eq!(ideo_i2i.aspect_ratio.as_deref(), Some("16:9"));
 
@@ -1400,6 +1753,7 @@ mod tests {
         // HunyuanImage 3.0 official think/recaption resolves to `hunyuan-image-3/think` and
         // unwraps both JSON (`{"recaption": ..., "aspect_ratio": ...}`) and plain text outputs.
         let hy_profile = rewrite::profile_for("hunyuan-image-3/image", None, &[], false);
+        let no_slots = BTreeMap::new();
         let hy_plan = resolve_rewriter_override(
             Some("native"),
             "hunyuan-image-3/image",
@@ -1407,6 +1761,7 @@ mod tests {
             None,
             "A paper boat in the rain",
             &[],
+            &no_slots,
             0,
             &[],
             None,
@@ -1424,6 +1779,7 @@ mod tests {
         let hy_out = unwrap_native_output_with_aspect(
             r#"{"recaption":"A folded white paper boat floating in a rain puddle","aspect_ratio":"16:9"}"#,
             hy_plan.unwrap_kind,
+            &[],
         );
         assert_eq!(hy_out.text, "A folded white paper boat floating in a rain puddle");
         assert_eq!(hy_out.aspect_ratio.as_deref(), Some("16:9"));

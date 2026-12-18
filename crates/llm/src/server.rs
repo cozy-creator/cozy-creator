@@ -677,6 +677,53 @@ fn handle_cached_gguf_load_error(
     }
 }
 
+/// Reads a checkpoint's embedded `system_prompt.txt` asset verbatim (trimmed), if present.
+///
+/// Used by official prompt enhancers such as `Qwen-Image-2.1-PE-T2I` and `Qwen-Image-2.1-PE-I2I`
+/// when the caller omits `system` so the model runs under its authors' own instructions.
+fn read_checkpoint_default_system_prompt(checkpoint: &Checkpoint) -> Option<String> {
+    const ASSET_NAME: &str = "system_prompt.txt";
+    let preferred_names = ["model", "prompt_upsampler", "text_encoder"];
+    let comp_name = preferred_names
+        .into_iter()
+        .find(|name| {
+            checkpoint
+                .component(name)
+                .is_ok_and(|c| c.assets.contains_key(ASSET_NAME))
+        })
+        .or_else(|| {
+            checkpoint
+                .components()
+                .iter()
+                .find(|c| c.assets.contains_key(ASSET_NAME))
+                .map(|c| c.name.as_str())
+        })?;
+    match checkpoint.asset(comp_name, ASSET_NAME) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => {
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            Err(err) => {
+                tracing::warn!(
+                    component = %comp_name,
+                    error = %err,
+                    "checkpoint system_prompt.txt asset is not valid UTF-8; ignoring"
+                );
+                None
+            }
+        },
+        Err(err) => {
+            tracing::warn!(
+                component = %comp_name,
+                error = %err,
+                "failed to read checkpoint system_prompt.txt asset; ignoring"
+            );
+            None
+        }
+    }
+}
+
 fn compute_llm_weights_fingerprint(checkpoint: &Checkpoint, component: Option<&str>) -> String {
     let target = component
         .map(str::trim)
@@ -3621,16 +3668,31 @@ impl ExecutorServer {
                 }
             }
             PreparedRequest::QwenVlm(vlm_req) => {
-                let arch = self
-                    .constructions
-                    .get(&invoke.construction)
-                    .and_then(|c| c.plan.architecture());
-                let turn_requests = match vlm_req.materialize_turns_for_arch(
+                let (arch, checkpoint_system) = match self.constructions.get(&invoke.construction) {
+                    Some(c) => {
+                        let default_system = if vlm_req.system.trim().is_empty() {
+                            read_checkpoint_default_system_prompt(&c.checkpoint)
+                        } else {
+                            None
+                        };
+                        (c.plan.architecture(), default_system)
+                    }
+                    None => (None, None),
+                };
+                if let Some(sys) = checkpoint_system.as_deref() {
+                    tracing::info!(
+                        construction = %invoke.construction,
+                        system_bytes = sys.len(),
+                        "applied checkpoint embedded system_prompt.txt for Qwen VLM invoke"
+                    );
+                }
+                let turn_requests = match vlm_req.materialize_turns_for_arch_and_system(
                     &invoke.inputs,
                     None,
                     invoke.scratch.as_deref(),
                     Some(&cancel_flag),
                     arch,
+                    checkpoint_system.as_deref(),
                 ) {
                     Ok(reqs) => reqs,
                     Err(detail) => {

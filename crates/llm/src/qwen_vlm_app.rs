@@ -336,10 +336,32 @@ impl QwenVlmRequest {
     pub fn materialize_turns_for_arch(
         &self,
         invoke_inputs: &BTreeMap<String, InputFile>,
+        store_root: Option<&Path>,
+        scratch_dir: Option<&Path>,
+        cancel_flag: Option<&AtomicBool>,
+        architecture: Option<&str>,
+    ) -> Result<Vec<GenerationRequest>, String> {
+        self.materialize_turns_for_arch_and_system(
+            invoke_inputs,
+            store_root,
+            scratch_dir,
+            cancel_flag,
+            architecture,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::materialize_turns_for_arch`] that also accepts an optional checkpoint
+    /// default system prompt (e.g. `system_prompt.txt` embedded in `Qwen-Image-2.1-PE-T2I` /
+    /// `PE-I2I`), applied verbatim only when the caller left `system` empty.
+    pub fn materialize_turns_for_arch_and_system(
+        &self,
+        invoke_inputs: &BTreeMap<String, InputFile>,
         _store_root: Option<&Path>,
         _scratch_dir: Option<&Path>,
         cancel_flag: Option<&AtomicBool>,
         architecture: Option<&str>,
+        default_system: Option<&str>,
     ) -> Result<Vec<GenerationRequest>, String> {
         let staged_inputs = StagedInputs::from_invoke(invoke_inputs);
         let mut out = Vec::with_capacity(self.turns.len());
@@ -353,6 +375,7 @@ impl QwenVlmRequest {
                 &staged_inputs,
                 cancel_flag,
                 architecture,
+                default_system,
             )?;
             out.push(gen_req);
         }
@@ -366,8 +389,14 @@ impl QwenVlmRequest {
         staged_inputs: &StagedInputs,
         cancel_flag: Option<&AtomicBool>,
         architecture: Option<&str>,
+        default_system: Option<&str>,
     ) -> Result<GenerationRequest, String> {
-        if self.system.contains(DEFAULT_MEDIA_MARKER) {
+        let effective_system = if self.system.trim().is_empty() {
+            default_system.map(str::trim).unwrap_or("")
+        } else {
+            self.system.as_str()
+        };
+        if effective_system.contains(DEFAULT_MEDIA_MARKER) {
             return Err(format!(
                 "`system` must not contain reserved media marker `{DEFAULT_MEDIA_MARKER}`"
             ));
@@ -502,18 +531,18 @@ impl QwenVlmRequest {
                 a.eq_ignore_ascii_case("qwen3vl") || a.eq_ignore_ascii_case("qwen2")
             });
         let prompt_segments = if is_gemma4 {
-            format_gemma4_chat_segments(&self.system, &user_content, self.thinking)
+            format_gemma4_chat_segments(effective_system, &user_content, self.thinking)
         } else if self.is_qwen4 {
             format_qwen4_chatml_segments(
-                &self.system,
+                effective_system,
                 &user_content,
                 self.thinking,
                 self.reasoning_effort.as_deref(),
             )
         } else if is_non_thinking_qwen_vl {
-            format_qwen_plain_chatml_segments(&self.system, &user_content)
+            format_qwen_plain_chatml_segments(effective_system, &user_content)
         } else {
-            format_qwen_chatml_segments(&self.system, &user_content, self.thinking)
+            format_qwen_chatml_segments(effective_system, &user_content, self.thinking)
         };
         let prompt = concat_prompt_segments(&prompt_segments);
 
@@ -2965,5 +2994,59 @@ mod tests {
             &json!({ "prompt": "hi", "thinking": true, "schema": judge_schema })
         )
         .is_err());
+    }
+
+    #[test]
+    fn default_system_fallback_applies_only_when_request_system_is_empty() {
+        let req_empty = QwenVlmRequest::from_payload(
+            "qwen3_5:app",
+            "ask",
+            &json!({
+                "prompt": "a red barn in winter",
+                "thinking": true,
+                "top_k": 20,
+            }),
+        )
+        .expect("valid request");
+        assert_eq!(req_empty.top_k, Some(20));
+        let turns = req_empty
+            .materialize_turns_for_arch_and_system(
+                &BTreeMap::new(),
+                None,
+                None,
+                None,
+                None,
+                Some("  Official Qwen-Image 2.1 PE system prompt.\n"),
+            )
+            .expect("materialize with default system");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].top_k, Some(20));
+        assert!(turns[0].prompt.starts_with(
+            "<|im_start|>system\nOfficial Qwen-Image 2.1 PE system prompt.<|im_end|>\n<|im_start|>user\na red barn in winter<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        ));
+
+        let req_explicit = QwenVlmRequest::from_payload(
+            "qwen3_5:app",
+            "ask",
+            &json!({
+                "system": "Caller override",
+                "prompt": "a red barn in winter",
+                "thinking": true,
+            }),
+        )
+        .expect("valid request with explicit system");
+        let turns_explicit = req_explicit
+            .materialize_turns_for_arch_and_system(
+                &BTreeMap::new(),
+                None,
+                None,
+                None,
+                None,
+                Some("Official Qwen-Image 2.1 PE system prompt."),
+            )
+            .expect("materialize with explicit system");
+        assert!(turns_explicit[0]
+            .prompt
+            .starts_with("<|im_start|>system\nCaller override<|im_end|>\n"));
     }
 }
