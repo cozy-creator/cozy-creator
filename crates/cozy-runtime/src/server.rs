@@ -1905,7 +1905,9 @@ impl BackgroundPrewarmCoordinator {
                 None
             } else {
                 match (
-                    strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(dev_ord, 0),
+                    strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device_scoped(
+                        dev_ord, 0,
+                    ),
                     varena::Device::open(dev_ord),
                 ) {
                     (Ok(runtime), Ok(vdev)) => {
@@ -1967,9 +1969,11 @@ impl BackgroundPrewarmCoordinator {
             {
                 let dev_ord = parse_first_cuda_device(&ctx.devices);
                 let has_headroom =
-                    strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(dev_ord, 0)
+                    strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device_scoped(
+                        dev_ord, 0,
+                    )
                         .ok()
-                        .and_then(|rt| rt.driver_arc().mem_info().ok())
+                        .and_then(|rt| rt.mem_info().ok())
                         .is_some_and(|(free, total)| {
                             te_prewarm_headroom_allows(
                                 free as u64,
@@ -4799,8 +4803,8 @@ impl ExecutorSession {
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         {
             let (live_free, raw_total) = if let Ok(rt) =
-                strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(device, 0)
-                && let Ok((free, total)) = rt.driver_arc().mem_info()
+                strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device_scoped(device, 0)
+                && let Ok((free, total)) = rt.mem_info()
             {
                 (Some(free as u64), total as u64)
             } else {
@@ -4855,11 +4859,12 @@ impl ExecutorSession {
         };
         // Keep one primary-context runtime handle open for the duration of this check so every
         // re-check calls synchronous `cuMemGetInfo_v2` directly (reflecting freed pages immediately).
-        let cu_rt = strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(dev, 0).ok();
+        let cu_rt =
+            strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device_scoped(dev, 0).ok();
         let llm_cache_for_mem = self.llm_client_cache.clone();
         let query_mem = || -> Option<(u64, u64)> {
             if let Some(ref rt) = cu_rt
-                && let Ok((free, total)) = rt.driver_arc().mem_info()
+                && let Ok((free, total)) = rt.mem_info()
             {
                 return Some((free as u64, total as u64));
             }

@@ -1097,6 +1097,31 @@ impl Device {
         self.fences.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Verify that `stream` belongs to this device's primary CUDA context (`cuStreamGetCtx`),
+    /// caching proven non-default handles in [`Fences`] until [`Fences::retire`] removes them.
+    ///
+    /// Rejects cross-device streams up front with [`Error::Invalid`] instead of allowing a
+    /// foreign `CUstream` to enter `Fences` and later fault `cuEventRecord` (`cr-394`).
+    pub(crate) fn validate_stream(&self, stream: u64) -> Result<()> {
+        if stream == 2 {
+            return Err(Error::Invalid(
+                "per-thread default CUDA streams are unsupported",
+            ));
+        }
+        if stream <= 1 {
+            return Ok(());
+        }
+        let stream_usize = usize::try_from(stream)
+            .map_err(|_| Error::Invalid("CUDA stream handle overflow"))?;
+        if self.fences().is_validated(stream) {
+            return Ok(());
+        }
+        let _context = self.driver().enter()?;
+        self.driver().validate_stream(stream_usize)?;
+        self.fences().mark_validated(stream);
+        Ok(())
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, State>> {
         let state = self
             .state
@@ -2241,6 +2266,7 @@ impl Region {
     /// `consumer` is live in this primary context and reads nothing before this returns.
     #[allow(unsafe_code)]
     pub unsafe fn use_on(self: &Arc<Self>, consumer: u64) -> Result<Pin> {
+        self.gpu.validate_stream(consumer)?;
         let pin = loop {
             let seq_before = self.uses.fill_seq();
             // SAFETY: this method's own contract.
@@ -2284,6 +2310,7 @@ impl Region {
     /// `consumer` is live in this primary context and reads nothing before this returns.
     #[allow(unsafe_code)]
     pub unsafe fn use_ahead(self: &Arc<Self>, consumer: u64) -> Result<Option<Pin>> {
+        self.gpu.validate_stream(consumer)?;
         let hold = match enter_producer(self.device()) {
             Ok(hold) => hold,
             Err(Error::CaptureActive) => return Ok(None),

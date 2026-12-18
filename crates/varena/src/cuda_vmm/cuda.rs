@@ -545,13 +545,21 @@ impl Driver {
     }
 
     pub(crate) fn validate_stream(&self, stream: usize) -> Result<()> {
+        if stream <= 1 {
+            return Ok(());
+        }
+        if stream == 2 {
+            return Err(Error::Invalid(
+                "per-thread default CUDA streams are unsupported",
+            ));
+        }
         let mut context = std::ptr::null_mut();
         // SAFETY: writable output and caller-owned stream; this primary context is entered.
         status("cuStreamGetCtx", unsafe {
             (self.stream_context)(stream as Object, &mut context)
         })?;
         if context as usize != self.context {
-            return Err(Error::Invalid("fill stream is not in the arena primary context"));
+            return Err(Error::Invalid("stream is not in the arena primary context"));
         }
         Ok(())
     }
