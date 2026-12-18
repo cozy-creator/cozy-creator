@@ -906,8 +906,8 @@ fn compute_hires_canvas_size_16px_aligned_across_aspects_at_2mp_and_4mp() {
             "aspect ratio drift too high for ({bw},{bh}) @ {mp}MP: {base_ar} vs {got_ar}"
         );
     }
-    // Clamping guard: values above 4.0 clamp to 4.0, below 0.25 clamp to 0.25.
-    assert_eq!(compute_hires_canvas_size(1024, 1024, 99.0, 16), (2048, 2048));
+    // Clamping guard: values above 16.0 clamp to 16.0, below 0.25 clamp to 0.25.
+    assert_eq!(compute_hires_canvas_size(1024, 1024, 99.0, 16), (4096, 4096));
     assert_eq!(compute_hires_canvas_size(1024, 1024, 0.01, 16), (512, 512));
 }
 

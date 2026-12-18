@@ -104,17 +104,17 @@ fn map_qwen2_vae_decode_err(err: QwenImage2Error) -> Error {
 pub const QWEN2_MAX_REFERENCES: usize = 10;
 
 /// Fit an aspect ratio `(aspect_w, aspect_h)` to `target_megapixels` (in `1024²` binary MiP units)
-/// on Qwen-Image 2.1's `QWEN2_SIZE_MULTIPLE` (32 px) grid within `64..=4096` px sides and `<= 4 MiP`.
+/// on Qwen-Image 2.1's `QWEN2_SIZE_MULTIPLE` (32 px) grid within `64..=8192` px sides and `<= 16 MiP`.
 pub fn resolve_qwen_image_2_size(
     aspect_w: u32,
     aspect_h: u32,
     target_megapixels: f64,
 ) -> std::result::Result<(u32, u32), String> {
     const MIN_SIDE: u32 = 64;
-    const MAX_SIDE: u32 = 4096;
+    const MAX_SIDE: u32 = 8192;
     const GRID: u32 = QWEN2_SIZE_MULTIPLE;
     const MIN_PIXELS: u64 = (MIN_SIDE as u64) * (MIN_SIDE as u64);
-    const MAX_PIXELS: u64 = 4 * 1024 * 1024;
+    const MAX_PIXELS: u64 = 16 * 1024 * 1024;
 
     if aspect_w == 0 || aspect_h == 0 {
         return Err(format!(
@@ -3075,16 +3075,22 @@ mod tests {
             .is_err()
         );
 
-        // 3. Megapixel sizing snaps to 32 px grid cleanly (1/2/4 MP) and preserves non-square
+        // 3. Megapixel sizing snaps to 32 px grid cleanly (1/2/4/16 MP) and preserves non-square
         //    input aspect ratio on `upscale` (16:9 and 3:4) when dimensions are omitted.
         assert_eq!(resolve_qwen_image_2_size(1, 1, 1.0).unwrap(), (1024, 1024));
         assert_eq!(resolve_qwen_image_2_size(1, 1, 2.0).unwrap(), (1440, 1440));
         assert_eq!(resolve_qwen_image_2_size(1, 1, 4.0).unwrap(), (2048, 2048));
         assert_eq!(resolve_qwen_image_2_size(2, 3, 4.0).unwrap(), (1664, 2496));
         assert_eq!(resolve_qwen_image_2_size(3, 4, 4.0).unwrap(), (1760, 2368));
-        // Overflow trim minimizes aspect error rather than trimming only the longer side:
-        // ratio 1.32 at 4 MP initially snaps to 2368x1792 (>4 MiP); optimal pair is 2336x1760 (0.55% err).
-        assert_eq!(resolve_qwen_image_2_size(132, 100, 4.0).unwrap(), (2336, 1760));
+        assert_eq!(resolve_qwen_image_2_size(1, 1, 16.0).unwrap(), (4096, 4096));
+        assert_eq!(resolve_qwen_image_2_size(16, 9, 16.0).unwrap(), (5440, 3072));
+        // Overflow trim at the 16 MiP ceiling minimizes aspect error rather than trimming only the
+        // longer side: ratio 1.04 at 16 MP initially snaps to 4192x4032 (>16 MiP); optimal pair
+        // is 4160x4000 (exact 1.04) rather than 4160x4032.
+        assert_eq!(
+            resolve_qwen_image_2_size(104, 100, 16.0).unwrap(),
+            (4160, 4000)
+        );
 
         let (up_w16, up_h16) =
             resolve_qwen_image_2_upscale_dimensions(2048, 2048, &up, Some((1280, 720))).unwrap();

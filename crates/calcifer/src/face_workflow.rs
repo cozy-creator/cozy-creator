@@ -19,7 +19,6 @@ use std::{
     collections::{HashMap, HashSet},
     io::Write as _,
     path::PathBuf,
-    time::Duration,
 };
 
 use ::api::{
@@ -41,8 +40,6 @@ use crate::{
 };
 
 const FACE_IDENTITY_PACKAGE: &str = "_/face-identity";
-const FACE_PRE_STEP_TIMEOUT: Duration = Duration::from_secs(120);
-const FACE_LOCK_STEP_TIMEOUT: Duration = Duration::from_secs(180);
 const TOP_LEVEL_REF_LISTS: [&str; 4] = ["pictures", "references", "reference_images", "images"];
 
 /// Active face-identity workflow mode requested on a run.
@@ -838,14 +835,20 @@ enum SubrunResult {
 }
 
 impl Calcifer {
-    fn is_parent_canceled(&self, run_id: &str) -> bool {
-        if lock(&self.canceling).contains(run_id) {
+    fn is_parent_canceled(&self, parent: &RunRow, machine: &str) -> bool {
+        if self.closed() || lock(&self.canceling).contains(parent.id.as_str()) {
             return true;
         }
-        self.with_run_store(run_id, |store| store.run(run_id))
+        let sent = parent.sent_id();
+        self.with_run_store(parent.id.as_str(), |store| store.run(parent.id.as_str()))
             .ok()
             .flatten()
-            .is_none_or(|row| row.state == State::Settled || row.cancel_requested)
+            .is_none_or(|row| {
+                row.state == State::Settled
+                    || row.cancel_requested
+                    || row.machine.as_deref() != Some(machine)
+                    || row.sent_id() != sent
+            })
     }
 
     async fn ensure_face_subrun_objects(
@@ -958,28 +961,24 @@ impl Calcifer {
 
     async fn race_face_step<T>(
         &self,
-        parent_id: &str,
+        parent: &RunRow,
+        machine: &str,
         wake: &Notify,
-        deadline: &mut std::pin::Pin<&mut tokio::time::Sleep>,
-        timeout: Duration,
         fut: impl std::future::Future<Output = T>,
-    ) -> Result<Option<T>, String> {
-        if self.is_parent_canceled(parent_id) {
-            return Ok(None);
+    ) -> Option<T> {
+        if self.is_parent_canceled(parent, machine) {
+            return None;
         }
         tokio::pin!(fut);
         loop {
             tokio::select! {
                 biased;
-                () = &mut *deadline => {
-                    return Err(format!("timed out after {}s", timeout.as_secs()));
-                }
                 () = wake.notified() => {
-                    if self.is_parent_canceled(parent_id) {
-                        return Ok(None);
+                    if self.is_parent_canceled(parent, machine) {
+                        return None;
                     }
                 }
-                res = &mut fut => return Ok(Some(res)),
+                res = &mut fut => return Some(res),
             }
         }
     }
@@ -996,20 +995,12 @@ impl Calcifer {
         card_digest: Digest,
         card_bytes: Vec<u8>,
         local_refs: &[&ReferenceInput],
-        timeout: Duration,
     ) -> Result<SubrunResult, String> {
-        let deadline = tokio::time::sleep(timeout);
-        tokio::pin!(deadline);
-
+        // Cl-1375 / xs-260: rely on engine liveness/link errors and parent cancellation rather
+        // than hardcoded wall-clock timeouts that kill slow cold weight downloads or face swaps.
         let Some(access_res) = self
-            .race_face_step(
-                parent.id.as_str(),
-                wake,
-                &mut deadline,
-                timeout,
-                self.access(parent, &spec),
-            )
-            .await?
+            .race_face_step(parent, machine, wake, self.access(parent, &spec))
+            .await
         else {
             return Ok(SubrunResult::Canceled);
         };
@@ -1018,10 +1009,9 @@ impl Calcifer {
 
         let Some(carried_res) = self
             .race_face_step(
-                parent.id.as_str(),
+                parent,
+                machine,
                 wake,
-                &mut deadline,
-                timeout,
                 self.ensure_face_subrun_objects(
                     link,
                     machine,
@@ -1031,7 +1021,7 @@ impl Calcifer {
                     local_refs,
                 ),
             )
-            .await?
+            .await
         else {
             return Ok(SubrunResult::Canceled);
         };
@@ -1039,22 +1029,17 @@ impl Calcifer {
 
         let admit_res = match self
             .race_face_step(
-                parent.id.as_str(),
+                parent,
+                machine,
                 wake,
-                &mut deadline,
-                timeout,
                 link.admit(vec![(sub_id.clone(), spec)], sub_id, carried),
             )
             .await
         {
-            Ok(Some(res)) => res,
-            Ok(None) => {
+            Some(res) => res,
+            None => {
                 let _ = link.cancel(sub_id).await;
                 return Ok(SubrunResult::Canceled);
-            }
-            Err(err) => {
-                let _ = link.cancel(sub_id).await;
-                return Err(err);
             }
         };
         let (answers, stream_opt) = admit_res.map_err(|e| e.to_string())?;
@@ -1070,23 +1055,13 @@ impl Calcifer {
             Some(stream) => stream,
             None => {
                 let events_res = match self
-                    .race_face_step(
-                        parent.id.as_str(),
-                        wake,
-                        &mut deadline,
-                        timeout,
-                        link.events(sub_id, 0),
-                    )
+                    .race_face_step(parent, machine, wake, link.events(sub_id, 0))
                     .await
                 {
-                    Ok(Some(res)) => res,
-                    Ok(None) => {
+                    Some(res) => res,
+                    None => {
                         let _ = link.cancel(sub_id).await;
                         return Ok(SubrunResult::Canceled);
-                    }
-                    Err(err) => {
-                        let _ = link.cancel(sub_id).await;
-                        return Err(err);
                     }
                 };
                 events_res.map_err(|e| e.to_string())?
@@ -1094,18 +1069,14 @@ impl Calcifer {
         };
 
         loop {
-            if self.is_parent_canceled(parent.id.as_str()) {
+            if self.is_parent_canceled(parent, machine) {
                 let _ = link.cancel(sub_id).await;
                 return Ok(SubrunResult::Canceled);
             }
             let next = tokio::select! {
                 biased;
-                () = &mut deadline => {
-                    let _ = link.cancel(sub_id).await;
-                    return Err(format!("timed out after {}s", timeout.as_secs()));
-                }
                 () = wake.notified() => {
-                    if self.is_parent_canceled(parent.id.as_str()) {
+                    if self.is_parent_canceled(parent, machine) {
                         let _ = link.cancel(sub_id).await;
                         return Ok(SubrunResult::Canceled);
                     }
@@ -1135,9 +1106,9 @@ impl Calcifer {
     /// Step 1 (Pre-step for `refine` and `lock`): invokes `_/face-identity/extract_faces` on
     /// `link` to crop and upscale faces from the reference images.
     ///
-    /// Always fail-soft: if extraction fails (e.g. missing weights, timeout, runtime error) or
-    /// detects zero faces, records a non-fatal warning on failure and returns cleanly so Step 2
-    /// proceeds with the original uncropped references.
+    /// Always fail-soft: if extraction fails (e.g. missing weights, machine liveness loss, runtime
+    /// error) or detects zero faces, records a non-fatal warning on failure and returns cleanly so
+    /// Step 2 proceeds with the original uncropped references.
     pub(crate) async fn run_face_extract_pre_step(
         &self,
         run: &RunRow,
@@ -1218,7 +1189,6 @@ impl Calcifer {
                 card_digest,
                 card_bytes,
                 &ref_slices,
-                FACE_PRE_STEP_TIMEOUT,
             )
             .await
         {
@@ -1391,7 +1361,6 @@ impl Calcifer {
                     card_digest,
                     card_bytes,
                     &ref_slices,
-                    FACE_LOCK_STEP_TIMEOUT,
                 )
                 .await;
 

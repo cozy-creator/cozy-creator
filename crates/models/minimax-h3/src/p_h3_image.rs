@@ -1532,9 +1532,10 @@ impl PH3ImageVaeBridge {
 
 /// Prompt upsampler vision image area target (`~1_000_000` pixels, sides multiples of 32).
 pub const PH3_UPSAMPLER_IMAGE_PIXELS: u64 = 1_000_000;
-/// Prompt upsampler max generation tokens (reasoning included): `1024` T2I, `1536` Edit.
-pub const PH3_UPSAMPLER_T2I_MAX_TOKENS: u32 = 1024;
-pub const PH3_UPSAMPLER_EDIT_MAX_TOKENS: u32 = 1536;
+/// Prompt upsampler max generation tokens (reasoning included): `4096` for both T2I and Edit so
+/// `thinking: true` never truncates P-H3-Image prompt expansion.
+pub const PH3_UPSAMPLER_T2I_MAX_TOKENS: u32 = 4096;
+pub const PH3_UPSAMPLER_EDIT_MAX_TOKENS: u32 = 4096;
 /// Prompt upsampler greedy decoding (`do_sample=False`).
 pub const PH3_UPSAMPLER_TEMPERATURE: f32 = 0.0;
 pub const PH3_UPSAMPLER_TOP_P: f32 = 1.0;

@@ -2329,7 +2329,7 @@ fn main_file(folder: &Folder, lock: &Lock, version: &Version) -> Option<MainFile
 }
 
 /// The most metadata a file keeps, as its Runtime bounds it.
-pub(super) const METADATA_MAX: usize = 4096;
+pub(super) const METADATA_MAX: usize = 65_536;
 
 /// What a run's `result` says of the file it returned at output `name` (`pair.thumb`, `takes[2].video`), a list's item `index` (1 first):
 /// the `metadata` its function declared on it (`File.with_metadata`).

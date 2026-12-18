@@ -9,7 +9,7 @@
 //!    lightweight keyword/tag/style overlap so the routing prompt stays compact (< ~2,000 tokens).
 //! 3. **Structured Qwen4-35B JSON call + deterministic validation** (`route_with_backend` /
 //!    `validate_and_finalize_plan`): reuses `crate::vlm::VlmBackend` (temperature `0.2`,
-//!    `max_tokens: 1024`, vision thumbnails), strips `<think>` / code fences, validates tool,
+//!    `max_tokens: 4096`, vision thumbnails), strips `<think>` / code fences, validates tool,
 //!    checkpoint family, LoRA family/strength/triggers, whitelisted parameters, user-set framing
 //!    overrides and negative-prompt support. Project references are bound from Original.
 use std::{
@@ -46,11 +46,11 @@ pub(crate) const MAX_DIGEST_CHECKPOINTS: usize = 12;
 /// Maximum number of compatible LoRAs included in the compact routing digest.
 pub(crate) const MAX_DIGEST_LORAS: usize = 12;
 /// Maximum LoRAs accepted from a single routing decision.
-const MAX_SELECTED_LORAS: usize = 4;
+const MAX_SELECTED_LORAS: usize = 12;
 /// Sampling temperature for structured JSON routing calls.
 pub(crate) const ROUTER_TEMPERATURE: f32 = 0.2;
 /// Maximum tokens requested from Qwen4-35B for the routing JSON plan.
-pub(crate) const ROUTER_MAX_TOKENS: u32 = 1024;
+pub(crate) const ROUTER_MAX_TOKENS: u32 = 4096;
 /// Clamp bounds for router-selected LoRA strengths.
 const LORA_STRENGTH_MIN: f64 = -2.0;
 const LORA_STRENGTH_MAX: f64 = 2.0;

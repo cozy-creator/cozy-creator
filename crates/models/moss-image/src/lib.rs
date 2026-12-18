@@ -70,7 +70,7 @@ pub const MOSS_EDIT_DEFAULT_MEGAPIXELS: f64 = 2.0;
 /// Maximum longest-edge dimension (pixels) for MOSS-Image-Edit reference preprocessing.
 pub const MOSS_REFERENCE_EDGE: u32 = 512;
 /// Maximum number of reference conditioning images packed into `MossRefKvCache` (MOSS-Image-Edit).
-pub const MOSS_MAX_REFERENCES: usize = 4;
+pub const MOSS_MAX_REFERENCES: usize = 10;
 /// Upstream text encoder identifier and final output norm weight key (`result_norm`).
 pub const MOSS_TEXT_ENCODER_MODEL: &str = "Qwen3.5-9B";
 pub const MOSS_TEXT_ENCODER_NORM_KEY: &str = "language_model.norm.weight";
