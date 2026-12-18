@@ -4189,7 +4189,7 @@ mod tests {
 
         for t in &base_comp.tensors {
             let raw = base_ck.read("text_encoder", &t.key).unwrap();
-            let floats: Vec<f32> = match t.dtype {
+            let floats: Vec<f32> = match &t.dtype {
                 Dtype::BF16 => raw
                     .as_chunks::<2>()
                     .0

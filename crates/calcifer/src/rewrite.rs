@@ -419,11 +419,12 @@ pub(crate) fn reference_labels(iface: Option<&::api::interface::Interface>, req:
 fn natural_image_list_numbers(text: &str) -> HashSet<u64> {
     let mut found = HashSet::new();
     let bytes = text.as_bytes();
-    for (at, _) in text.match_indices("images ") {
-        if at > 0 && bytes[at - 1].is_ascii_alphanumeric() {
-            continue;
-        }
-        let mut rest = &text[at + "images ".len()..];
+    for prefix in ["images ", "pictures "] {
+        for (at, _) in text.match_indices(prefix) {
+            if at > 0 && bytes[at - 1].is_ascii_alphanumeric() {
+                continue;
+            }
+            let mut rest = &text[at + prefix.len()..];
         let mut saw_any = false;
         loop {
             rest = rest.trim_start();
@@ -463,8 +464,55 @@ fn natural_image_list_numbers(text: &str) -> HashSet<u64> {
                 break;
             }
         }
-        if !saw_any {
-            continue;
+            if !saw_any {
+                continue;
+            }
+        }
+    }
+    found
+}
+
+/// Numbered slot references written in any model-native image reference format (e.g.
+/// `<Picture 1>`, `Picture 1`, `image_1`, `image-1`, `img1`, `@image1`, `pic 1`) when
+/// Layer-1 `replace_cozy_mentions` sent uniform `Image 1`, `Image 2`, ... into a native PE.
+fn equivalent_image_slot_numbers(text: &str) -> HashSet<u64> {
+    let mut found = HashSet::new();
+    let bytes = text.as_bytes();
+    for prefix in [
+        "<picture ",
+        "picture ",
+        "image_",
+        "image-",
+        "@image",
+        "img ",
+        "img",
+        "pic ",
+        "pic_",
+    ] {
+        for (at, _) in text.match_indices(prefix) {
+            if !prefix.starts_with('<')
+                && !prefix.starts_with('@')
+                && at > 0
+                && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_')
+            {
+                continue;
+            }
+            let after = &text[at + prefix.len()..];
+            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                continue;
+            }
+            let tail = &after[digits..];
+            if prefix.starts_with('<') {
+                if !tail.starts_with('>') {
+                    continue;
+                }
+            } else if tail.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+                continue;
+            }
+            if let Ok(n) = after[..digits].parse::<u64>() {
+                found.insert(n);
+            }
         }
     }
     found
@@ -479,6 +527,7 @@ pub(crate) fn lost_labels(labels: &[String], rewritten: &str) -> Vec<String> {
     let text = rewritten.to_lowercase();
     let at_label_end = |end: usize| !text[end..].starts_with(|c: char| c.is_ascii_digit());
     let plural_image_nums = natural_image_list_numbers(&text);
+    let equiv_image_nums = equivalent_image_slot_numbers(&text);
     let mut lost: Vec<String> = labels
         .iter()
         .filter(|label| {
@@ -496,7 +545,7 @@ pub(crate) fn lost_labels(labels: &[String], rewritten: &str) -> Vec<String> {
                 && !num_str.is_empty()
                 && num_str.bytes().all(|b| b.is_ascii_digit())
                 && let Ok(n) = num_str.parse::<u64>()
-                && plural_image_nums.contains(&n)
+                && (plural_image_nums.contains(&n) || equiv_image_nums.contains(&n))
             {
                 return false;
             }
@@ -537,7 +586,7 @@ pub(crate) fn lost_labels(labels: &[String], rewritten: &str) -> Vec<String> {
             }
         }
         if head == "image " && tail.is_empty() {
-            for &number in &plural_image_nums {
+            for &number in plural_image_nums.iter().chain(equiv_image_nums.iter()) {
                 if !numbers.contains(&number) {
                     let stray = format!("image {number}");
                     if !lost.contains(&stray) {
@@ -3656,5 +3705,27 @@ mod tests {
         // Properly anchored Ideogram 4.6 edit JSON passes cleanly.
         let anchored = r#"{"instruction_caption":{"high_level_instruction":"Replace the face of the woman in image 1 with the face from images 2 and 3","content_change_instructions":[{"type":"character_reference:character_modify","desc":"Replace the face in image 1 with the facial features shown across images 2 and 3"}],"content_that_stay_the_same":[{"type":"background_reference","desc":"Keep the sunlit studio background and outfit from image 1 unchanged"}],"style_change_instructions":[],"style_that_stay_the_same":[]}}"#;
         assert!(lost_labels(&labels, anchored).is_empty());
+
+        // Native MiniMax-H3-Image PE outputs `<Picture 1>`, `<Picture 2>`, `<Picture 3>` when given
+        // uniform Layer-1 `Image 1`..`Image 3`; accept equivalent slot references while still
+        // rejecting dropped `<Picture 1>` or out-of-range `<Picture 4>`.
+        assert!(lost_labels(
+            &labels,
+            "The target image is an edited photograph of the woman in <Picture 1>, wearing a cloak inspired by <Picture 2> with twilight light from <Picture 3>."
+        ).is_empty());
+        assert_eq!(
+            lost_labels(
+                &labels,
+                "Portrait of the woman from <Picture 2> and <Picture 3>."
+            ),
+            vec!["image 1"]
+        );
+        assert_eq!(
+            lost_labels(
+                &labels,
+                "Edit <Picture 1> using <Picture 2>, <Picture 3>, and <Picture 4>."
+            ),
+            vec!["image 4"]
+        );
     }
 }
