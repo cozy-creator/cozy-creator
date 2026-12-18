@@ -5076,8 +5076,6 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
         Ok((canon, artifact_filename, raw_bytes))
     }
 
-    }
-
     fn send_and_recv(&mut self, cmd: &Command) -> Result<Frame> {
         if self.is_cancelled() {
             return Err(Error::Cancelled);
