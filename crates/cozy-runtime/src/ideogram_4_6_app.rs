@@ -67,8 +67,8 @@ use strassen::weights::WeightLoader;
 use strassen_components::vae::autoencoder_kl::VaeConfig;
 
 /// Default output area in binary megapixels (`1024²`) for Ideogram 4.6
-/// (Owner decision 2026-12-16: 2 MP default, 4 MP selectable).
-pub const IDEOGRAM46_DEFAULT_MEGAPIXELS: f64 = 2.0;
+/// (Owner decision 2026-12-18: 4 MP default across all image generation/edit models).
+pub const IDEOGRAM46_DEFAULT_MEGAPIXELS: f64 = strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 
 /// Fit an aspect ratio `(aspect_w, aspect_h)` to `target_megapixels` (in `1024²` binary MiP units)
 /// on Ideogram 4.6's 16-pixel stride (`IDEOGRAM46_PIXEL_STRIDE`), within `256..=8192` px sides,
@@ -420,17 +420,10 @@ pub(crate) struct PreparedIdeogram46Inputs {
     hs: ExtractedHiddenStates,
 }
 
-/// Default output area in binary megapixels (`1024²`) for an edit target of `(width, height)`
-/// when the caller omitted `megapixels`: preserves the source area clamped to `1.0..=16.0` MP
-/// so small edit targets (e.g. `480×576`) are not starved of 4×4 reference tokens.
-fn default_edit_megapixels(width: u32, height: u32) -> f64 {
-    (f64::from(width) * f64::from(height) / 1_048_576.0).clamp(1.0, 16.0)
-}
-
 /// Output `(width, height)` when the caller omitted `width`, `height` and `aspect_ratio`: an edit
-/// target (`has_edit_target` or `edit_frame`) keeps its framed ratio at `extras.megapixels` or its
-/// own area clamped to `1.0..=16.0` MP; plain references never set the shape (owner decision
-/// 2026-12-17), so the request's default canvas stands.
+/// target (`has_edit_target` or `edit_frame`) keeps its framed ratio at `extras.megapixels` or
+/// `IDEOGRAM46_DEFAULT_MEGAPIXELS` (`4.0` MP, Owner decision 2026-12-18); plain references never
+/// set the shape (Owner decision 2026-12-17), so the request's default canvas stands.
 fn resolve_ideogram46_effective_dimensions(
     params_w: u32,
     params_h: u32,
@@ -443,9 +436,7 @@ fn resolve_ideogram46_effective_dimensions(
         extras.edit_frame,
         first_ref_dims,
     ) {
-        let target_mp = extras
-            .megapixels
-            .unwrap_or_else(|| default_edit_megapixels(fw, fh));
+        let target_mp = extras.megapixels.unwrap_or(IDEOGRAM46_DEFAULT_MEGAPIXELS);
         return resolve_ideogram_4_6_size(fw, fh, target_mp);
     }
     Ok((params_w, params_h))
@@ -1650,9 +1641,10 @@ mod tests {
 
     #[test]
     fn ideogram46_megapixels_size_resolution_respects_grid_and_bounds() {
+        // Owner decision (2026-12-18): Ideogram 4.6 defaults to 4.0 MP (2048×2048 at 1:1).
         assert_eq!(
             resolve_ideogram_4_6_size(1, 1, IDEOGRAM46_DEFAULT_MEGAPIXELS).unwrap(),
-            (1456, 1456)
+            (2048, 2048)
         );
         assert_eq!(resolve_ideogram_4_6_size(1, 1, 4.0).unwrap(), (2048, 2048));
         assert_eq!(resolve_ideogram_4_6_size(1, 1, 2.0).unwrap(), (1456, 1456));
@@ -1740,20 +1732,44 @@ mod tests {
     }
 
     #[test]
-    fn ideogram46_default_edit_megapixels_enforces_one_mp_floor_and_preserves_aspect_ratio() {
-        // Small edit source (480×576 ≈ 0.264 MP) floors at 1.0 MP while keeping 5:6 aspect ratio.
-        let small_mp = default_edit_megapixels(480, 576);
-        assert!((small_mp - 1.0).abs() < 1e-12);
-        let (w, h) = resolve_ideogram_4_6_size(480, 576, small_mp).unwrap();
-        assert_eq!((w, h), (928, 1120));
+    fn ideogram46_default_edit_megapixels_defaults_to_4mp_and_preserves_aspect_ratio() {
+        // Owner decision (2026-12-18): omitted `megapixels` on `<edit:>` defaults to 4.0 MP while
+        // preserving the edited image's aspect ratio; explicit `megapixels` overrides still apply.
+        let edit_extras = Ideogram46RequestExtras {
+            explicit_dimensions: false,
+            has_edit_target: true,
+            ..Default::default()
+        };
+        let (w, h) =
+            resolve_ideogram46_effective_dimensions(2048, 2048, &edit_extras, Some((480, 576)))
+                .unwrap();
+        assert_eq!((w, h), (1872, 2240));
         let src_ratio = 480.0 / 576.0;
         let out_ratio = f64::from(w) / f64::from(h);
         assert!((out_ratio - src_ratio).abs() < 0.01);
 
-        // Native >= 1 MP edit source preserves its exact megapixel area up to 16 MP.
-        assert!((default_edit_megapixels(1536, 2048) - 3.0).abs() < 1e-12);
-        assert!((default_edit_megapixels(2048, 2048) - 4.0).abs() < 1e-12);
-        assert!((default_edit_megapixels(6000, 4000) - 16.0).abs() < 1e-12);
+        let explicit_1mp = Ideogram46RequestExtras {
+            explicit_dimensions: false,
+            has_edit_target: true,
+            megapixels: Some(1.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_ideogram46_effective_dimensions(2048, 2048, &explicit_1mp, Some((480, 576)))
+                .unwrap(),
+            (928, 1120)
+        );
+        let explicit_16mp = Ideogram46RequestExtras {
+            explicit_dimensions: false,
+            has_edit_target: true,
+            megapixels: Some(16.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_ideogram46_effective_dimensions(2048, 2048, &explicit_16mp, Some((2048, 2048)))
+                .unwrap(),
+            (4096, 4096)
+        );
 
         // A plain `<ref>` never sets the canvas shape.
         let ref_extras = Ideogram46RequestExtras {
@@ -1942,7 +1958,8 @@ mod tests {
             "ideogram-4-6-dev",
         )
         .unwrap();
-        assert_eq!((params.width, params.height), (1456, 1456));
+        // Owner decision (2026-12-18): Ideogram 4.6 defaults to 4.0 MP (2048×2048 at 1:1).
+        assert_eq!((params.width, params.height), (2048, 2048));
 
         let req = Ideogram46AppRequest {
             params,

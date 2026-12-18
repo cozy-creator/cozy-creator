@@ -220,8 +220,9 @@ pub struct Fibo2RequestExtras {
     /// Whether this invocation targets the `image` canvas box (`model` = Turbo, `full` = Dev).
     pub is_canvas_box: bool,
     pub output_format: ImageFormat,
-    /// Optional target output area in binary megapixels (`1024²`, default `1.0`) used to preserve
-    /// `images[0]`'s aspect ratio when editing without explicit `aspect_ratio`/`width`/`height`.
+    /// Optional target output area in binary megapixels (`1024²`, default `4.0`, Owner decision
+    /// 2026-12-18) used to preserve `images[0]`'s aspect ratio when editing without explicit
+    /// `aspect_ratio`/`width`/`height`.
     pub megapixels: Option<f64>,
     /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
     pub explicit_dimensions: bool,
@@ -254,15 +255,15 @@ impl Default for Fibo2RequestExtras {
     }
 }
 
-/// Preserve `references[0]`'s aspect ratio at `megapixels` (default `1.0` MP, clamped to Fibo 2.0's
-/// `0.25..=4.0` MP range) on Fibo 2.0's 16-pixel grid.
+/// Preserve `references[0]`'s aspect ratio at `megapixels` (default `4.0` MP, Owner decision
+/// 2026-12-18; clamped to Fibo 2.0's `0.25..=4.0` MP range) on Fibo 2.0's 16-pixel grid.
 pub fn resolve_fibo2_edit_dimensions(
     ref0_w: u32,
     ref0_h: u32,
     megapixels: Option<f64>,
 ) -> (u32, u32) {
     let mp = megapixels
-        .unwrap_or(1.0)
+        .unwrap_or(strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS)
         .clamp(FIBO2_MIN_MEGAPIXELS, FIBO2_MAX_MEGAPIXELS);
     let area = (mp * 1_048_576.0).round() as u32;
     let aspect = f64::from(ref0_w.max(1)) / f64::from(ref0_h.max(1));
@@ -1559,6 +1560,12 @@ impl ModelApp for Fibo2App {
             let obj = normalized.as_object();
             params.prompt = rmbg3_prompt_json();
             params.turbo = true;
+            // RMBG-3.0 is a 1 MP background-matting model (not image generation/edit); keep its
+            // default denoise geometry at native 1 MP (1024×1024) matching `extras.megapixels = Some(1.0)`.
+            if !extras.explicit_dimensions {
+                params.width = 1024;
+                params.height = 1024;
+            }
             if obj.is_none_or(|o| {
                 o.get("steps").is_none_or(Value::is_null)
                     && o.get("num_inference_steps").is_none_or(Value::is_null)
@@ -2079,6 +2086,9 @@ mod tests {
         assert!(w_wide > h_wide, "16:9 edit must stay landscape, got {w_wide}x{h_wide}");
         assert_eq!(w_wide % FIBO2_PIXEL_STRIDE, 0);
         assert_eq!(h_wide % FIBO2_PIXEL_STRIDE, 0);
+        // Owner decision (2026-12-18): omitted megapixels defaults to 4.0 MP.
+        assert!(u64::from(w_wide) * u64::from(h_wide) > 3_700_000);
+        assert_eq!(resolve_fibo2_edit_dimensions(1024, 1024, None), (2048, 2048));
 
         let (w_tall, h_tall) = resolve_fibo2_edit_dimensions(1080, 1920, Some(0.5));
         assert!(h_tall > w_tall, "9:16 edit must stay portrait, got {w_tall}x{h_tall}");

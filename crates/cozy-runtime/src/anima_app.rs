@@ -115,7 +115,7 @@ pub struct AnimaRequestExtras {
     pub cfg_interval_stop: f64,
     /// First-Block Cache threshold in `[0.0, 1.0]` (default `0.0` = OFF).
     pub first_block_cache: f32,
-    /// Optional megapixels target (`"1"` / `"2.25"` or float in `1.0..=2.25`) for `image` box.
+    /// Optional megapixels target (`"1"` / `"2.25"` / `"4"` or float in `1.0..=4.0`) for `image` box.
     pub megapixels: Option<f64>,
     /// Whether `width` or `height` was explicitly passed in the request payload.
     pub explicit_size: bool,
@@ -463,8 +463,8 @@ impl AnimaRequestExtras {
     }
 }
 
-/// Resolve Anima's native canvas size on a 32px grid within `1.0..=2.25 MP` and `<= 2048` per side
-/// (matching `packages/anima::SIZES`).
+/// Resolve Anima's native canvas size on a 32px grid within `1.0..=4.0 MP` (default `4.0` MP,
+/// Owner decision 2026-12-18) and `<= 3840` per side (`max_size = [128, 240, 240]`).
 pub fn resolve_anima_size(
     aspect_ratio: Option<&str>,
     megapixels: Option<f64>,
@@ -1659,6 +1659,9 @@ mod tests {
         let (w_16_9, h_16_9) = resolve_anima_size(Some("16:9"), Some(2.25)).unwrap();
         assert!(w_16_9.is_multiple_of(32) && h_16_9.is_multiple_of(32));
         assert!(w_16_9 <= 2048 && h_16_9 <= 2048);
+        // Owner decision (2026-12-18): Anima defaults to 4.0 MP (`2048×2048` at 1:1, `2720×1536` at 16:9).
+        assert_eq!(resolve_anima_size(None, None).unwrap(), (2048, 2048));
+        assert_eq!(resolve_anima_size(Some("16:9"), None).unwrap(), (2720, 1536));
 
         // Invalid strength / cfg interval rejected loudly.
         assert!(

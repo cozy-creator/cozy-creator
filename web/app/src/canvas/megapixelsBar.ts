@@ -110,13 +110,11 @@ export function resolveMegapixelsBarSpec(field: ToolField, value: unknown): Mega
   const hasMax = typeof field.max === "number" && Number.isFinite(field.max)
   const min = hasMin ? (field.min as number) : 0.25
   const rawMax = hasMax ? (field.max as number) : 16
+  // Owner decision (2026-12-18): all image generation/edit models default to 4 MP when unset.
+  const DEFAULT_IMAGE_MEGAPIXELS = 4
   const fallback = hasExplicitDefault
     ? (field.default as number)
-    : hasMin
-      ? field.auto && min < 1 && rawMax >= 1
-        ? 1
-        : min
-      : 1
+    : Math.min(rawMax, Math.max(min, DEFAULT_IMAGE_MEGAPIXELS))
   const shown = held ?? fallback
   const isAuto = Boolean(field.auto && held === undefined)
   const max = Math.max(rawMax, shown)

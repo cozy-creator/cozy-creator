@@ -7577,7 +7577,7 @@ fn family_supports_host_ram_demotion(family: ModelFamily) -> bool {
 /// For high-resolution image defaults (`frames <= 1` and `width * height > 1024 * 1024`, e.g. 4 MP
 /// or 2 MP), return the corresponding 1 MP (`1024x1024`) fallback geometry preserving `text_tokens`
 /// so ultra-tight VRAM budgets can still verify a 1 MP streaming schedule. Never fires for video
-/// geometries (`frames > 1`) or `<= 1 MP` defaults (e.g. `RelayVsr` 512x512, `Fibo2` 1024x1024).
+/// geometries (`frames > 1`) or `<= 1 MP` defaults (e.g. `RelayVsr` 512x512, `BiRefNet` 1024x1024).
 fn fallback_1mp_image_geometry(geom: &DenoiseGeometry) -> Option<DenoiseGeometry> {
     if geom.frames > 1 {
         return None;
@@ -7614,12 +7614,17 @@ fn default_denoise_geometry_for_family(family: ModelFamily) -> DenoiseGeometry {
             DenoiseGeometry::image(2048, 2048).with_text_tokens(128)
         }
         ModelFamily::QwenImage2 => DenoiseGeometry::image(2048, 2048).with_text_tokens(512),
+        // Owner decision (2026-12-18): all image generation/edit models default to 4 MP (2048x2048).
         ModelFamily::Flux2
         | ModelFamily::Flux3Klein
         | ModelFamily::Krea2
         | ModelFamily::Ideogram46
-        | ModelFamily::Sdxl => DenoiseGeometry::image(2048, 2048),
-        ModelFamily::MossImage => DenoiseGeometry::image(1440, 1440),
+        | ModelFamily::Sdxl
+        | ModelFamily::MossImage
+        | ModelFamily::Fibo2
+        | ModelFamily::Anima
+        | ModelFamily::HiDreamO1
+        | ModelFamily::HunyuanImage3 => DenoiseGeometry::image(2048, 2048),
         ModelFamily::RelayVsr => DenoiseGeometry::image(512, 512).with_text_tokens(0),
         _ => DenoiseGeometry::image_1024(),
     }
@@ -9472,12 +9477,11 @@ pub(crate) fn parse_generation_params(
             Some(mp)
         }
     };
-    // Owner decision (2026-12-16): 2 MP default image size across `qwen-image-2`, `flux-2`,
-    // `flux.3-klein`, `sdxl`, `krea-2`, and `ideogram-4-6` (keeping 4 MP selectable via explicit
-    // `megapixels: 4`, and keeping `upscale` at 4 MP / SDXL 8 MP).
-    let (ar_w, ar_h) = if family == ModelFamily::Fibo2
-        && let Some(mp) = explicit_megapixels
-    {
+    // Owner decision (2026-12-18): Default all image generation/edit models to 4 MP (4.0 binary
+    // megapixels), while keeping explicit `megapixels` overrides and dedicated `upscale` defaults
+    // (`4.0` MP, or `8.0` MP on SDXL / P-H3-Image) intact.
+    let default_image_mp = strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
+    let (ar_w, ar_h) = if family == ModelFamily::Fibo2 {
         let aspect = match aspect_ratio.as_deref() {
             Some(ar) => {
                 let (w, h) = strassen_media::aspect::parse_aspect_pair(ar)
@@ -9486,7 +9490,9 @@ pub(crate) fn parse_generation_params(
             }
             None => 1.0,
         };
-        let clamped_mp = mp.clamp(fibo_2::FIBO2_MIN_MEGAPIXELS, fibo_2::FIBO2_MAX_MEGAPIXELS);
+        let clamped_mp = explicit_megapixels
+            .unwrap_or(default_image_mp)
+            .clamp(fibo_2::FIBO2_MIN_MEGAPIXELS, fibo_2::FIBO2_MAX_MEGAPIXELS);
         let area = (clamped_mp * 1_048_576.0).round() as u32;
         fibo_2::BriaFibo2ImageProcessor::default().get_image_size(aspect, area)
     } else if family == ModelFamily::Anima {
@@ -9497,17 +9503,17 @@ pub(crate) fn parse_generation_params(
             explicit_megapixels,
         )?
     } else if family == ModelFamily::Flux2 {
-        let target_mp = explicit_megapixels.unwrap_or(if ep_upscale { 4.0 } else { 2.0 });
+        let target_mp = explicit_megapixels.unwrap_or(default_image_mp);
         let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
         let (w, h, _warns) =
             flux_2::fit_canvas_size(rw, rh, target_mp).map_err(|e| e.to_string())?;
         (w, h)
     } else if family == ModelFamily::Flux3Klein {
-        let target_mp = explicit_megapixels.unwrap_or(if ep_upscale { 4.0 } else { 2.0 });
+        let target_mp = explicit_megapixels.unwrap_or(default_image_mp);
         let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
         crate::flux3_klein_app::resolve_flux3_klein_size(rw, rh, target_mp)?
     } else if family == ModelFamily::QwenImage2 {
-        let target_mp = explicit_megapixels.unwrap_or(if ep_upscale { 4.0 } else { 2.0 });
+        let target_mp = explicit_megapixels.unwrap_or(default_image_mp);
         let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
         crate::qwen_image_2_app::resolve_qwen_image_2_size(rw, rh, target_mp)?
     } else if family == ModelFamily::Krea2 {
@@ -9520,7 +9526,7 @@ pub(crate) fn parse_generation_params(
         crate::krea2_app::resolve_krea2_size(rw, rh, target_mp)?
     } else if family == ModelFamily::MossImage {
         let target_mp = explicit_megapixels.unwrap_or(if ep_upscale {
-            4.0
+            default_image_mp
         } else {
             moss_image::MOSS_EDIT_DEFAULT_MEGAPIXELS
         });
@@ -9532,7 +9538,7 @@ pub(crate) fn parse_generation_params(
         let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
         crate::ideogram_4_6_app::resolve_ideogram_4_6_size(rw, rh, target_mp)?
     } else if family == ModelFamily::Sdxl {
-        let target_mp = explicit_megapixels.unwrap_or(if ep_upscale { 8.0 } else { 2.0 });
+        let target_mp = explicit_megapixels.unwrap_or(if ep_upscale { 8.0 } else { default_image_mp });
         let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
         crate::sdxl_app::resolve_sdxl_size(rw, rh, target_mp)?
     } else if family == ModelFamily::HunyuanImage3 {
@@ -11842,19 +11848,19 @@ mod tests {
 
     #[test]
     fn legacy_python_packages_parity_steps_turbo_and_megapixels_across_apps() {
-        // Owner decision (2026-12-16) / cm-003:
-        // 1. FLUX.2: default 2 MP (1456×1456 at 1:1; 4 MP selectable via `megapixels: 4`, upscale 4 MP).
+        // Owner decision (2026-12-18): Default all image generation/edit models to 4 MP (2048×2048 at 1:1).
+        // 1. FLUX.2: default 4 MP (2048×2048 at 1:1; 1/2/4 MP selectable, upscale 4 MP).
         //    [dev] runs Turbo by default (8 steps, guidance 2.5), else 28 steps (`turbo: false`), never 50;
         //    Klein 9B/4B always run 4 distilled steps at guidance 1.0 even if `turbo: false`.
         let f2_dev = parse_generation_params(&json!({}), "generate", ModelFamily::Flux2, "flux-2-dev").unwrap();
         assert!(f2_dev.turbo);
         assert_eq!(f2_dev.steps, 8);
-        assert_eq!((f2_dev.width, f2_dev.height), (1456, 1456));
+        assert_eq!((f2_dev.width, f2_dev.height), (2048, 2048));
 
         let f2_dev_base = parse_generation_params(&json!({"turbo": false}), "generate", ModelFamily::Flux2, "flux-2-dev").unwrap();
         assert!(!f2_dev_base.turbo);
         assert_eq!(f2_dev_base.steps, 28);
-        assert_eq!((f2_dev_base.width, f2_dev_base.height), (1456, 1456));
+        assert_eq!((f2_dev_base.width, f2_dev_base.height), (2048, 2048));
 
         let f2_dev_1mp = parse_generation_params(
             &json!({"megapixels": 1}),
@@ -11893,7 +11899,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(f2_klein_gen.steps, 4, "{klein_variant} generate must default to 4 steps");
-            assert_eq!((f2_klein_gen.width, f2_klein_gen.height), (1456, 1456));
+            assert_eq!((f2_klein_gen.width, f2_klein_gen.height), (2048, 2048));
         }
         let f2_klein_turbo_false = parse_generation_params(
             &json!({"turbo": false}),
@@ -11905,7 +11911,7 @@ mod tests {
         assert_eq!(f2_klein_turbo_false.steps, 4);
         assert_eq!(f2_klein_turbo_false.adjustments.len(), 1);
 
-        // 2. FLUX.3 Klein: defaults to 2 MP on generate/generate_turbo/image (Owner decision 2026-12-16), 4 MP on upscale; honors megapixels 1|2|4.
+        // 2. FLUX.3 Klein: defaults to 4 MP on generate/generate_turbo/image (Owner decision 2026-12-18), 4 MP on upscale; honors megapixels 1|2|4.
         let f3_default = parse_generation_params(
             &json!({}),
             "generate_turbo",
@@ -11913,7 +11919,7 @@ mod tests {
             "flux-3-klein-4b",
         )
         .unwrap();
-        assert_eq!((f3_default.width, f3_default.height), (1440, 1440));
+        assert_eq!((f3_default.width, f3_default.height), (2048, 2048));
         let f3_1mp = parse_generation_params(
             &json!({"megapixels": 1}),
             "generate_turbo",
@@ -11939,9 +11945,9 @@ mod tests {
         .unwrap();
         assert_eq!((f3_up.width, f3_up.height), (2048, 2048));
 
-        // 3. Qwen-Image 2.1: default 2 MP on generate/image (Owner decision 2026-12-16), 4 MP on upscale; turbo=true (4 steps) on upscale; explicit megapixels/width/height override.
+        // 3. Qwen-Image 2.1: default 4 MP on generate/image (Owner decision 2026-12-18), 4 MP on upscale; turbo=true (4 steps) on upscale; explicit megapixels/width/height override.
         let q2_gen = parse_generation_params(&json!({}), "generate", ModelFamily::QwenImage2, "qwen-image-2.1").unwrap();
-        assert_eq!((q2_gen.width, q2_gen.height), (1440, 1440));
+        assert_eq!((q2_gen.width, q2_gen.height), (2048, 2048));
         assert!(!q2_gen.turbo);
         assert_eq!(q2_gen.steps, 40);
 
@@ -11968,14 +11974,14 @@ mod tests {
         assert_eq!(q2_up.steps, 4);
         assert_eq!((q2_up.width, q2_up.height), (2048, 2048));
 
-        // 4. Krea 2: Raw and Turbo both default to 2 MP (1456x1456, Owner decision 2026-12-16); explicit megapixels/width overrides (4 MP selectable).
+        // 4. Krea 2: Raw and Turbo both default to 4 MP (2048x2048, Owner decision 2026-12-18); explicit megapixels/width overrides.
         let k2_raw = parse_generation_params(&json!({}), "generate", ModelFamily::Krea2, "krea-2").unwrap();
         assert!(!k2_raw.turbo);
-        assert_eq!((k2_raw.width, k2_raw.height), (1456, 1456));
+        assert_eq!((k2_raw.width, k2_raw.height), (2048, 2048));
 
         let k2_turbo = parse_generation_params(&json!({}), "generate_turbo", ModelFamily::Krea2, "krea-2").unwrap();
         assert!(k2_turbo.turbo);
-        assert_eq!((k2_turbo.width, k2_turbo.height), (1456, 1456));
+        assert_eq!((k2_turbo.width, k2_turbo.height), (2048, 2048));
 
         let k2_turbo_1mp = parse_generation_params(
             &json!({"megapixels": 1}),
@@ -11986,9 +11992,9 @@ mod tests {
         .unwrap();
         assert_eq!((k2_turbo_1mp.width, k2_turbo_1mp.height), (1024, 1024));
 
-        // 5. MOSS-Image: defaults to 2 MP on generate/image and 4 MP on upscale; honors explicit megapixels.
+        // 5. MOSS-Image: defaults to 4 MP on generate/image and upscale (Owner decision 2026-12-18); honors explicit megapixels.
         let moss_default = parse_generation_params(&json!({}), "generate", ModelFamily::MossImage, "moss-image").unwrap();
-        assert_eq!((moss_default.width, moss_default.height), (1456, 1456));
+        assert_eq!((moss_default.width, moss_default.height), (2048, 2048));
         let moss_1mp = parse_generation_params(&json!({"megapixels": 1}), "generate", ModelFamily::MossImage, "moss-image").unwrap();
         assert_eq!((moss_1mp.width, moss_1mp.height), (1024, 1024));
         let moss_2mp = parse_generation_params(&json!({"megapixels": 2}), "generate", ModelFamily::MossImage, "moss-image").unwrap();
@@ -11996,7 +12002,7 @@ mod tests {
         let moss_up = parse_generation_params(&json!({}), "upscale", ModelFamily::MossImage, "moss-image").unwrap();
         assert_eq!((moss_up.width, moss_up.height), (2048, 2048));
 
-        // 6. Ideogram 4.6: defaults to 2 MP (1456x1456, Owner decision 2026-12-16) and honors explicit megapixels & aspect_ratio (4 MP selectable).
+        // 6. Ideogram 4.6: defaults to 4 MP (2048x2048, Owner decision 2026-12-18) and honors explicit megapixels & aspect_ratio.
         let id46_default = parse_generation_params(
             &json!({}),
             "generate",
@@ -12004,7 +12010,7 @@ mod tests {
             "ideogram-4-6-dev",
         )
         .unwrap();
-        assert_eq!((id46_default.width, id46_default.height), (1456, 1456));
+        assert_eq!((id46_default.width, id46_default.height), (2048, 2048));
         let id46_16_9_4mp = parse_generation_params(
             &json!({"aspect_ratio": "16:9", "megapixels": 4}),
             "image",
@@ -12022,13 +12028,13 @@ mod tests {
         .unwrap();
         assert_eq!((id46_1mp.width, id46_1mp.height), (1024, 1024));
 
-        // 7. SDXL: honors megapixels 1|2|4|8|16, defaults generate/image to 2 MP (1472×1472 at
-        //    1:1, Owner decision 2026-12-16; 4 MP selectable via `megapixels: 4`), upscale defaults
-        //    to 8 MP + production upscale prompts, 30 steps default across generate / image / upscale.
+        // 7. SDXL: honors megapixels 1|2|4|8|16, defaults generate/image to 4 MP (2048×2048 at
+        //    1:1, Owner decision 2026-12-18), upscale defaults to 8 MP + production upscale prompts,
+        //    30 steps default across generate / image / upscale.
         let sdxl_gen = parse_generation_params(&json!({}), "generate", ModelFamily::Sdxl, "sdxl").unwrap();
         assert_eq!(sdxl_gen.steps, 30);
         assert!((sdxl_gen.guidance_scale - 7.0).abs() < 1e-6);
-        assert_eq!((sdxl_gen.width, sdxl_gen.height), (1472, 1472));
+        assert_eq!((sdxl_gen.width, sdxl_gen.height), (2048, 2048));
 
         let sdxl_16_9_4mp = parse_generation_params(
             &json!({"aspect_ratio": "16:9", "megapixels": 4}),
@@ -12068,7 +12074,7 @@ mod tests {
         let sdxl_img = parse_generation_params(&json!({}), "image", ModelFamily::Sdxl, "sdxl").unwrap();
         assert_eq!(sdxl_img.steps, 30);
         assert!((sdxl_img.guidance_scale - 7.0).abs() < 1e-6);
-        assert_eq!((sdxl_img.width, sdxl_img.height), (1472, 1472));
+        assert_eq!((sdxl_img.width, sdxl_img.height), (2048, 2048));
 
         let sdxl_1mp = parse_generation_params(&json!({"megapixels": 1}), "generate", ModelFamily::Sdxl, "sdxl").unwrap();
         assert_eq!((sdxl_1mp.width, sdxl_1mp.height), (1024, 1024));
@@ -12082,6 +12088,22 @@ mod tests {
 
         let sdxl_16mp = parse_generation_params(&json!({"megapixels": 16}), "generate", ModelFamily::Sdxl, "sdxl").unwrap();
         assert_eq!((sdxl_16mp.width, sdxl_16mp.height), (4096, 4096));
+
+        // 9. Owner decision (2026-12-18): Fibo 2.0, Anima, HiDream-O1, and HunyuanImage 3.0 also
+        //    default to 4 MP (2048×2048 at 1:1) when `megapixels` is omitted.
+        for (fam, variant) in [
+            (ModelFamily::Fibo2, "fibo-2"),
+            (ModelFamily::Anima, "anima"),
+            (ModelFamily::HiDreamO1, "hidream-o1"),
+            (ModelFamily::HunyuanImage3, "hunyuan-image-3"),
+        ] {
+            let p = parse_generation_params(&json!({}), "generate", fam, variant).unwrap();
+            assert_eq!(
+                (p.width, p.height),
+                (2048, 2048),
+                "{fam:?} must default to 4 MP (2048x2048)"
+            );
+        }
     }
 
     #[test]
@@ -16442,6 +16464,7 @@ mod tests {
         let gib = 1024u64 * 1024 * 1024;
         let mib = 1024u64 * 1024;
 
+        // Owner decision (2026-12-18): all image generation/edit families default to 4 MP (2048x2048).
         for fam in [
             ModelFamily::PH3Image,
             ModelFamily::MinimaxH3Image,
@@ -16451,6 +16474,11 @@ mod tests {
             ModelFamily::Krea2,
             ModelFamily::Ideogram46,
             ModelFamily::Sdxl,
+            ModelFamily::MossImage,
+            ModelFamily::Fibo2,
+            ModelFamily::Anima,
+            ModelFamily::HiDreamO1,
+            ModelFamily::HunyuanImage3,
         ] {
             let g = default_denoise_geometry_for_family(fam);
             assert_eq!(
@@ -16459,13 +16487,9 @@ mod tests {
                 "{fam:?} must default to 4 MP (2048x2048) on load"
             );
         }
-        let moss_g = default_denoise_geometry_for_family(ModelFamily::MossImage);
-        assert_eq!((moss_g.width, moss_g.height), (1440, 1440));
-        let fibo_g = default_denoise_geometry_for_family(ModelFamily::Fibo2);
-        assert_eq!((fibo_g.width, fibo_g.height), (1024, 1024));
 
         // When `geom == None` (idle authority accounting), 4 MP shared-Flux2Vae families budget
-        // 3 GiB non-VMM VAE runtime overhead while 1 MP Fibo2 keeps 1536 MiB.
+        // 3 GiB non-VMM VAE runtime overhead, while an explicit 1 MP geom budgets 1536 MiB.
         assert_eq!(
             non_vmm_vae_vram_overhead_bytes(ModelFamily::Ideogram46, true, 168 * mib, None),
             168 * mib + 3 * gib
@@ -16480,6 +16504,11 @@ mod tests {
         );
         assert_eq!(
             non_vmm_vae_vram_overhead_bytes(ModelFamily::Fibo2, true, 168 * mib, None),
+            168 * mib + 3 * gib
+        );
+        let geom_1mp = DenoiseGeometry::image_1024();
+        assert_eq!(
+            non_vmm_vae_vram_overhead_bytes(ModelFamily::Fibo2, true, 168 * mib, Some(&geom_1mp)),
             168 * mib + 1536 * mib
         );
     }
@@ -16591,8 +16620,14 @@ mod tests {
             ModelFamily::MossImage
         ))
         .is_some());
+        // Owner decision (2026-12-18): Fibo 2.0 defaults to 4 MP, so it offers 1 MP fallback;
+        // <= 1 MP utilities (`BiRefNet`, `RelayVsr`) return `None`.
         assert!(fallback_1mp_image_geometry(&default_denoise_geometry_for_family(
             ModelFamily::Fibo2
+        ))
+        .is_some());
+        assert!(fallback_1mp_image_geometry(&default_denoise_geometry_for_family(
+            ModelFamily::BiRefNet
         ))
         .is_none());
         assert!(fallback_1mp_image_geometry(&default_denoise_geometry_for_family(

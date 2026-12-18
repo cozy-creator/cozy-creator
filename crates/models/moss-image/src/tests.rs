@@ -744,18 +744,18 @@ fn moss_edit_defaults_match_contract() {
 
 #[test]
 fn resolve_moss_edit_dimensions_preserves_aspect_on_16px_grid() {
-    // Owner decision (2026-12-13): MOSS-Image defaults to 2.0 MP.
+    // Owner decision (2026-12-18): MOSS-Image defaults to 4.0 MP.
     assert_eq!(
         resolve_moss_edit_dimensions(1024, 1024, None).unwrap(),
-        (1456, 1456)
+        (2048, 2048)
     );
     assert_eq!(
         resolve_moss_edit_dimensions(1920, 1080, None).unwrap(),
-        (1936, 1088)
+        (2736, 1536)
     );
     assert_eq!(
         resolve_moss_edit_dimensions(768, 1024, None).unwrap(),
-        (1248, 1680)
+        (1776, 2368)
     );
     // Explicit 1.0 MP override still preserves aspect cleanly on 16px grid.
     assert_eq!(

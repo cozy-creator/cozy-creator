@@ -21,13 +21,14 @@ pub const ANIMA_CONDITIONER_COMPONENT: &str = "text_conditioner";
 
 /// Pixels per spatial DiT patch (`8×` VAE downsample × `2×2` patchify).
 pub const ANIMA_PATCH_PX: u32 = 16;
-/// Native canvas grid alignment in pixels (`packages/anima`: `SIZES = Sizes((1.0, 2.25), (32, 2048), 32)`).
+/// Native canvas grid alignment in pixels (`32`-px grid).
 pub const ANIMA_SIZE_GRID: u32 = 32;
-/// Native resolution bounds (megapixels and axis side cap).
+/// Native resolution bounds (megapixels and axis side cap matching Cosmos RoPE `max_size = [128, 240, 240]`,
+/// i.e. `240 * 16 = 3840` px per spatial axis; Owner decision 2026-12-18: default `4.0` MP).
 pub const ANIMA_MIN_MEGAPIXELS: f64 = 1.0;
-pub const ANIMA_MAX_MEGAPIXELS: f64 = 2.25;
-pub const ANIMA_DEFAULT_MEGAPIXELS: f64 = 2.25;
-pub const ANIMA_MAX_SIDE: u32 = 2048;
+pub const ANIMA_MAX_MEGAPIXELS: f64 = strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
+pub const ANIMA_DEFAULT_MEGAPIXELS: f64 = strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
+pub const ANIMA_MAX_SIDE: u32 = 3840;
 
 /// Default sampling parameters matching `packages/anima/anima/__init__.py`.
 pub const ANIMA_DEFAULT_STEPS: usize = 30;

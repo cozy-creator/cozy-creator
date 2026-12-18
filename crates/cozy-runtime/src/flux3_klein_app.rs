@@ -274,17 +274,12 @@ pub fn resolve_flux3_klein_canvas_dimensions(
     ) else {
         return Ok((params_w, params_h));
     };
-    if !extras.upscale && extras.megapixels.is_none() {
-        if u64::from(ref_w).saturating_mul(u64::from(ref_h)) < 1_048_576 {
-            let target_mp = (f64::from(ref_w) * f64::from(ref_h) / 1_048_576.0).clamp(1.0, 4.0);
-            resolve_flux3_klein_size(ref_w, ref_h, target_mp)
-        } else {
-            Ok(flux3_klein_reference_canvas(ref_w, ref_h).1)
-        }
-    } else {
-        let target_mp = extras.megapixels.unwrap_or(4.0);
-        resolve_flux3_klein_size(ref_w, ref_h, target_mp)
-    }
+    // Owner decision (2026-12-18): preserve edit/init/upscale target aspect ratio while defaulting
+    // omitted `megapixels` to 4.0 MP (clamped cleanly to FLUX.3 Klein's <= 4 MiP bounds).
+    let target_mp = extras
+        .megapixels
+        .unwrap_or(strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS);
+    resolve_flux3_klein_size(ref_w, ref_h, target_mp)
 }
 
 /// Compile any `boxes`/`regions` layout rows into FLUX.3 Klein's 0-1000 JSON layout caption
@@ -1573,8 +1568,7 @@ mod tests {
         );
 
         // 1b. Explicit `<edit:name>` (`role: "edit"`) with omitted aspect_ratio/width/height/megapixels
-        //     preserves the edit target's aspect ratio with a 1.0 MP minimum floor (`512x512` ->
-        //     `1024x1024`, `1280x720` -> `1376x768`), while >= 1 MP keeps native `reference_canvas`.
+        //     preserves the edit target's aspect ratio at 4.0 MP default (Owner decision 2026-12-18).
         let edit_single = Flux3KleinRequestExtras::from_payload(
             &json!({
                 "prompt": {
@@ -1590,27 +1584,27 @@ mod tests {
         assert!(edit_single.has_edit_target);
         assert_eq!(edit_single.megapixels, None);
         assert_eq!(
-            resolve_flux3_klein_canvas_dimensions(1024, 1024, &edit_single, Some((512, 512)), 1)
+            resolve_flux3_klein_canvas_dimensions(2048, 2048, &edit_single, Some((512, 512)), 1)
                 .unwrap(),
-            (1024, 1024)
+            (2048, 2048)
         );
         assert_eq!(
-            resolve_flux3_klein_canvas_dimensions(1024, 1024, &edit_single, Some((1280, 720)), 1)
+            resolve_flux3_klein_canvas_dimensions(2048, 2048, &edit_single, Some((1280, 720)), 1)
                 .unwrap(),
-            (1376, 768)
+            (2720, 1536)
         );
         assert_eq!(
-            resolve_flux3_klein_canvas_dimensions(1024, 1024, &edit_single, Some((1920, 1080)), 1)
+            resolve_flux3_klein_canvas_dimensions(2048, 2048, &edit_single, Some((1920, 1080)), 1)
                 .unwrap(),
-            (1920, 1088)
+            (2720, 1536)
         );
-        // Oversized edit target (> 4 MiP) is fitted down while preserving aspect ratio on 16px grid.
+        // Oversized edit target (> 4 MiP) is fitted down while preserving aspect ratio on 32px grid.
         let (w_big, h_big) =
-            resolve_flux3_klein_canvas_dimensions(1024, 1024, &edit_single, Some((4000, 2000)), 1)
+            resolve_flux3_klein_canvas_dimensions(2048, 2048, &edit_single, Some((4000, 2000)), 1)
                 .unwrap();
         assert!(w_big > h_big);
-        assert_eq!(w_big % 16, 0);
-        assert_eq!(h_big % 16, 0);
+        assert_eq!(w_big % 32, 0);
+        assert_eq!(h_big % 32, 0);
         assert!(u64::from(w_big) * u64::from(h_big) <= 4 * 1024 * 1024);
 
         // 2. `upscale` entrypoint defaults `megapixels = 4` and preserves input aspect ratio at 4 MP.

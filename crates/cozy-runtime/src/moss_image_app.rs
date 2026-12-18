@@ -165,8 +165,8 @@ pub struct MossImageRequestExtras {
     pub output_format: ImageFormat,
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
-    /// Optional target output area in binary megapixels (`1024²`, default `2.0`) used when edit
-    /// output dimensions are omitted.
+    /// Optional target output area in binary megapixels (`1024²`, default `4.0`, Owner decision
+    /// 2026-12-18) used when edit output dimensions are omitted.
     pub megapixels: Option<f64>,
     /// Whether the request explicitly provided `steps` / `num_inference_steps`.
     pub explicit_steps: bool,
@@ -556,7 +556,8 @@ impl MossImageRequestExtras {
     }
 
     /// Fit the first reference image's aspect ratio `(ref0_w, ref0_h)` to `megapixels` (default
-    /// `2.0` binary megapixels = `2 * 1024²`) snapped onto MOSS-Image's `16`-pixel patch grid.
+    /// `4.0` binary megapixels = `4 * 1024²`, Owner decision 2026-12-18) snapped onto MOSS-Image's
+    /// `16`-pixel patch grid.
     pub fn resolve_edit_dimensions(
         ref0_w: u32,
         ref0_h: u32,
@@ -604,13 +605,10 @@ impl MossImageRequestExtras {
             None,
             init_dims,
         ) {
-            let target_mp = self.megapixels.or_else(|| {
-                if self.upscale {
-                    Some(4.0)
-                } else {
-                    Some((f64::from(iw) * f64::from(ih) / 1_048_576.0).clamp(0.25, 4.0))
-                }
-            });
+            let target_mp = Some(
+                self.megapixels
+                    .unwrap_or(strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS),
+            );
             return Self::resolve_edit_dimensions(iw, ih, target_mp);
         }
         if !self.explicit_dimensions
@@ -2083,9 +2081,10 @@ mod tests {
         assert_eq!(extras.megapixels, Some(1.5));
         assert_eq!(extras.resolved_default_steps(), 30);
         assert_eq!(extras.resolved_default_guidance(), 4.0);
+        // Owner decision (2026-12-18): MOSS-Image defaults to 4.0 MP (`2736×1536` for 16:9).
         assert_eq!(
             MossImageRequestExtras::resolve_edit_dimensions(1920, 1080, None).unwrap(),
-            (1936, 1088)
+            (2736, 1536)
         );
         assert_eq!(
             MossImageRequestExtras::resolve_edit_dimensions(1920, 1080, Some(1.0)).unwrap(),

@@ -64,7 +64,7 @@ pub const HIDREAM_O1_MAX_PICTURES: usize = 10;
 pub const HIDREAM_O1_MP: usize = 1 << 20;
 
 /// Native output pixel budget (`4.0 MP`, e.g. `2048×2048`).
-pub const HIDREAM_O1_NATIVE_MEGAPIXELS: f64 = 4.0;
+pub const HIDREAM_O1_NATIVE_MEGAPIXELS: f64 = strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 
 /// Minimum supported output megapixels (`2560 × 1440 / 1024^2 ≈ 3.515625`).
 pub const HIDREAM_O1_MIN_MEGAPIXELS: f64 = (2560.0 * 1440.0) / (1_048_576.0);

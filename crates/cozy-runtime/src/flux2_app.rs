@@ -224,8 +224,7 @@ pub fn resolve_flux2_guidance_for_variant(
 /// Preserve the input image's aspect ratio when `width`, `height`, and `aspect_ratio` were omitted:
 /// - On `flux-2/upscale`, fits `megapixels` (default `4.0` MP).
 /// - On `<edit:name>` edits (`has_edit_target == true`) or explicit `edit_frame`, fits the framed
-///   aspect ratio at `megapixels` (defaulting to the framed target's binary megapixels clamped to
-///   `1.0..=4.0` MP).
+///   aspect ratio at `megapixels` (default `4.0` MP, Owner decision 2026-12-18).
 pub fn resolve_flux2_upscale_dimensions(
     params_w: u32,
     params_h: u32,
@@ -238,13 +237,9 @@ pub fn resolve_flux2_upscale_dimensions(
         if extras.upscale { None } else { extras.edit_frame },
         src_dims,
     ) {
-        let target_mp = if extras.upscale {
-            extras.megapixels.unwrap_or(4.0)
-        } else {
-            extras.megapixels.unwrap_or_else(|| {
-                (f64::from(fw) * f64::from(fh) / (1024.0 * 1024.0)).clamp(1.0, 4.0)
-            })
-        };
+        let target_mp = extras
+            .megapixels
+            .unwrap_or(strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS);
         let (w, h, _warns) =
             flux_2::fit_canvas_size(fw, fh, target_mp).map_err(|e| e.to_string())?;
         return Ok((w, h));
@@ -1100,8 +1095,8 @@ impl ModelApp for Flux2App {
                 synthetic: false,
                 sidecar_path: ctx.sidecar_path.to_path_buf(),
                 device: ctx.device,
-                width: 1456,
-                height: 1456,
+                width: 2048,
+                height: 2048,
                 text_tokens: flux_2::FLUX2_MAX_TEXT_TOKENS,
                 steps: 4,
                 turbo: false,
@@ -2688,7 +2683,7 @@ mod tests {
     }
 
     #[test]
-    fn flux2_model_app_enforces_2mp_default_author_recipes_and_deny_unknown_fields() {
+    fn flux2_model_app_enforces_4mp_default_author_recipes_and_deny_unknown_fields() {
         let meta_klein = PrepareMeta {
             application: "flux_2:app",
             variant_name: "flux-2-klein-9b",
@@ -2703,7 +2698,8 @@ mod tests {
             &meta_klein,
         )
         .unwrap();
-        assert_eq!((klein_req.params.width, klein_req.params.height), (1456, 1456));
+        // Owner decision (2026-12-18): default all image models to 4 MP (2048×2048 at 1:1).
+        assert_eq!((klein_req.params.width, klein_req.params.height), (2048, 2048));
         assert_eq!(klein_req.params.steps, 4);
         assert!((klein_req.params.guidance_scale - 1.0).abs() < 1e-6);
         assert!(!klein_req.params.turbo);
@@ -2720,7 +2716,7 @@ mod tests {
         let (dev_turbo, _, _) =
             Flux2App::parse_request("generate", &json!({"prompt": "a cabin"}), &StagedInputs::empty(), &meta_dev)
                 .unwrap();
-        assert_eq!((dev_turbo.params.width, dev_turbo.params.height), (1456, 1456));
+        assert_eq!((dev_turbo.params.width, dev_turbo.params.height), (2048, 2048));
         assert!(dev_turbo.params.turbo);
         assert_eq!(dev_turbo.params.steps, 8);
         assert!((dev_turbo.params.guidance_scale - 2.5).abs() < 1e-6);

@@ -481,7 +481,11 @@ pub fn resolve_sdxl_input_dimensions(
                 .edit_frame
                 .map_or((sw, sh), |f| f.framed_dimensions(sw, sh))
         };
-        let default_mp = if extras.upscale { 8.0 } else { 4.0 };
+        let default_mp = if extras.upscale {
+            8.0
+        } else {
+            strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS
+        };
         return resolve_sdxl_size(fw, fh, extras.megapixels.unwrap_or(default_mp));
     }
     Ok((params_w, params_h))
@@ -1934,10 +1938,10 @@ impl ModelApp for SdxlApp {
                 ));
             }
             // Keep `WarmRunnerKey` resolution-independent so warm SDXL is reused across aspect
-            // ratios via `WarmSdxlStepCache`, and budget UNet activations for 2 MP (`1408x1408`,
-            // CFG batch 2) so quantization/spill admission stays safe without per-resolution reload.
+            // ratios via `WarmSdxlStepCache`, and budget UNet activations for 4 MP (`2048x2048`,
+            // CFG batch 2, Owner decision 2026-12-18) so quantization/spill admission stays safe.
             let act_est =
-                SdxlModel::new(model_cfg.clone()).estimate_activation_bytes_for(1408, 1408, 2);
+                SdxlModel::new(model_cfg.clone()).estimate_activation_bytes_for(2048, 2048, 2);
             let unet_loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
                 Arc::clone(&bind.primary_checkpoint),

@@ -67,7 +67,7 @@ pub const PH3_IMAGE_MAX_SIDE: u32 = 8192;
 /// generation per owner decision 2026-12-13, `8.0` MP for `upscale`).
 pub const PH3_IMAGE_MIN_MEGAPIXELS: f64 = 1.0;
 pub const PH3_IMAGE_MAX_MEGAPIXELS: f64 = 16.0;
-pub const PH3_IMAGE_DEFAULT_MEGAPIXELS: f64 = 4.0;
+pub const PH3_IMAGE_DEFAULT_MEGAPIXELS: f64 = strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 pub const PH3_IMAGE_DEFAULT_UPSCALE_MEGAPIXELS: f64 = 8.0;
 /// Supported canvas aspect ratio bounds (`[1/4..=4/1]`).
 pub const PH3_IMAGE_MIN_ASPECT: f64 = 0.25;
