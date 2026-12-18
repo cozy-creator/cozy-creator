@@ -42,8 +42,7 @@ use crate::llm_client::{
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, StagedInputError, StagedInputs,
-    encode_rgba_with_format, maybe_preserve_edit_rgba8, parse_reference_role_field,
-    record_edit_reference_index,
+    encode_rgba_with_format, parse_reference_role_field, record_edit_reference_index,
 };
 use crate::model_app::{
     AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
@@ -790,17 +789,10 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send + ?Sized>(
         ref_media.push(media);
     }
     let mut first_ref_dims: Option<(u32, u32)> = None;
-    let mut raw_edit_source: Option<qwen_image_2::SourceImage> = None;
-    for (idx, (_, src)) in extras.references.iter().enumerate() {
+    for (_, src) in &extras.references {
         let (w, h, rgb) = src.decode_rgb()?;
         if first_ref_dims.is_none() {
             first_ref_dims = Some((w, h));
-        }
-        if idx == 0 && extras.has_edit_target && !extras.upscale {
-            raw_edit_source = Some(
-                qwen_image_2::SourceImage::from_rgb8(w as usize, h as usize, rgb.clone())
-                    .map_err(|e| Error::Config(e.to_string()))?,
-            );
         }
         ref_media.push(ReferenceMedia::image(ReferenceRole::Subject, rgb, w, h));
     }
@@ -1007,7 +999,9 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send + ?Sized>(
     };
 
     let num_images = params.num_images.max(1);
-    let steps_per_img = effective_steps.max(1) as u64;
+    let planned_steps = effective_steps.max(1);
+    engine.set_planned_denoise_steps(Some(planned_steps));
+    let steps_per_img = planned_steps as u64;
     let total_steps_all = steps_per_img * u64::from(num_images);
     let mut images = Vec::with_capacity(num_images as usize);
     let mut peak_vram_bytes = 0u64;
@@ -1082,13 +1076,6 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send + ?Sized>(
         let rgba = io_ctx.to_host_bytes(img)?;
         let out_h = shape[0] as u32;
         let out_w = shape[1] as u32;
-        let rgba = maybe_preserve_edit_rgba8(
-            raw_edit_source.as_ref(),
-            rgba,
-            out_w,
-            out_h,
-            "moss-image",
-        )?;
         let encoded = encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?;
         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
         send_progress_frame(

@@ -50,8 +50,8 @@ use crate::llm_client::{
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, StagedInputError, StagedInputs, encode_rgba_with_format,
-    is_vram_oom_error, maybe_preserve_edit_rgba8, parse_reference_role_field,
-    query_engine_free_vram, record_edit_reference_index, release_engine_ephemera_only,
+    is_vram_oom_error, parse_reference_role_field, query_engine_free_vram,
+    record_edit_reference_index, release_engine_ephemera_only,
 };
 use crate::minimax_h3_app::resize_rgb8;
 use crate::model_app::{
@@ -1056,6 +1056,17 @@ pub fn validate_krea2_control_inputs(extras: &Krea2RequestExtras) -> Result<()> 
             }
         }
     }
+    let edit_source_count =
+        if extras.control_mode == Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit) {
+            usize::from(extras.control_image.is_some()) + extras.reference_images.len()
+        } else {
+            extras.reference_images.len()
+        };
+    if edit_source_count > KREA2_EDIT_MAX_PICTURES {
+        return Err(Error::Config(format!(
+            "Krea 2 Identity Edit supports at most {KREA2_EDIT_MAX_PICTURES} reference pictures (got {edit_source_count})"
+        )));
+    }
     Ok(())
 }
 
@@ -1356,7 +1367,7 @@ fn encode_krea2_conditioning(
     //      with centered fractional RoPE origins, `beside` column placement, and `boost = 2.0`.
     //    - ai-toolkit context-concat control maps (Pose/Lineart/Inpaint without `img_in_override`)
     //      go AFTER target (`Branch.after`) with `t = 0.0` modulation and `-inf` isolation mask.
-    let mut edit_sources: Vec<&ImageInputSource> =
+    let edit_sources: Vec<&ImageInputSource> =
         if extras.control_mode == Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit) {
             extras
                 .control_image
@@ -1367,12 +1378,10 @@ fn encode_krea2_conditioning(
             extras.reference_images.iter().collect()
         };
     if edit_sources.len() > KREA2_EDIT_MAX_PICTURES {
-        tracing::warn!(
-            requested = edit_sources.len(),
-            max = KREA2_EDIT_MAX_PICTURES,
-            "krea-2 Identity Edit supports at most 2 reference pictures; truncating extra references"
-        );
-        edit_sources.truncate(KREA2_EDIT_MAX_PICTURES);
+        return Err(Error::Config(format!(
+            "Krea 2 Identity Edit supports at most {KREA2_EDIT_MAX_PICTURES} reference pictures (got {})",
+            edit_sources.len()
+        )));
     }
 
     let context_control_source: Option<(&ImageInputSource, Krea2BuiltinAdapter)> =
@@ -1548,27 +1557,12 @@ fn execute_krea2_with_ctx<W: Write + Send + ?Sized>(
     let cfg = pipeline.transformer.config.clone();
     let expected_concat_dim = cfg.text_num_layers * cfg.text_dim;
 
-    // Retain raw full-resolution edit target BEFORE 1 MP VAE downscale / Identity Edit fit, and
-    // inherit its aspect ratio when `width`/`height`/`aspect_ratio` were omitted.
-    let raw_edit_source: Option<qwen_image_2::SourceImage> = if extras.has_edit_target {
-        match extras.reference_images.first() {
-            Some(src) => {
-                let (rw, rh, rrgb) = src.decode_rgb()?;
-                Some(
-                    qwen_image_2::SourceImage::from_rgb8(rw as usize, rh as usize, rrgb)
-                        .map_err(|e| Error::Config(e.to_string()))?,
-                )
-            }
-            None => None,
-        }
-    } else {
-        None
-    };
+    // Inherit the edit target's aspect ratio when `width`/`height`/`aspect_ratio` were omitted.
     let (eff_w, eff_h) = if !extras.explicit_dimensions
-        && let Some(ref edit_src) = raw_edit_source
+        && extras.has_edit_target
+        && let Some(src) = extras.reference_images.first()
     {
-        let sw = edit_src.width as u32;
-        let sh = edit_src.height as u32;
+        let (sw, sh, _rrgb) = src.decode_rgb()?;
         let target_mp = extras.megapixels.unwrap_or_else(|| {
             (f64::from(sw) * f64::from(sh) / (1024.0 * 1024.0)).clamp(1.0, 4.0)
         });
@@ -1691,10 +1685,12 @@ fn execute_krea2_with_ctx<W: Write + Send + ?Sized>(
     };
 
     let num_images = params.num_images.max(1);
-    let steps_per_img = match img2img_sigmas.as_ref() {
-        Some(s) => s.len().saturating_sub(1).max(1) as u64,
-        None => krea_params.steps.max(1) as u64,
+    let planned_steps = match img2img_sigmas.as_ref() {
+        Some(s) => s.len().saturating_sub(1).max(1),
+        None => krea_params.steps.max(1),
     };
+    engine.set_planned_denoise_steps(Some(planned_steps));
+    let steps_per_img = planned_steps as u64;
     let total_steps_all = steps_per_img * u64::from(num_images);
     let mut images = Vec::with_capacity(num_images as usize);
     let mut peak_vram_bytes = 0u64;
@@ -1937,13 +1933,6 @@ fn execute_krea2_with_ctx<W: Write + Send + ?Sized>(
         let out_w = decoded.width;
         let out_h = decoded.height;
         let rgba = decoded.into_rgba8();
-        let rgba = maybe_preserve_edit_rgba8(
-            raw_edit_source.as_ref(),
-            rgba,
-            out_w,
-            out_h,
-            "krea-2",
-        )?;
         let encoded = encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?;
         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
         send_progress_frame(
@@ -2611,7 +2600,25 @@ mod tests {
             validate_krea2_control_inputs(&Krea2RequestExtras {
                 control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Depth),
                 control_image: Some(dummy_src.clone()),
-                mask_image: Some(dummy_src),
+                mask_image: Some(dummy_src.clone()),
+                ..Krea2RequestExtras::default()
+            })
+            .is_err()
+        );
+        // Exceeding `KREA2_EDIT_MAX_PICTURES` (2) must fail loudly instead of silently truncating.
+        assert!(
+            validate_krea2_control_inputs(&Krea2RequestExtras {
+                control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit),
+                reference_images: vec![dummy_src.clone(), dummy_src.clone(), dummy_src.clone()],
+                ..Krea2RequestExtras::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_krea2_control_inputs(&Krea2RequestExtras {
+                control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit),
+                control_image: Some(dummy_src.clone()),
+                reference_images: vec![dummy_src.clone(), dummy_src],
                 ..Krea2RequestExtras::default()
             })
             .is_err()

@@ -650,7 +650,7 @@ impl Linear {
         let mode = crate::v1::adapter::choose_lora_execution_mode(
             effective_lane,
             s.loras().has_dora(),
-            20,
+            cuda.planned_denoise_steps(),
             1,
             support,
         );
