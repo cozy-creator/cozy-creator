@@ -7683,17 +7683,7 @@ fn read_stderr_excerpt(stderr_path: &Path) -> String {
     }
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0x20000);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0x0100);
-    }
-    let Ok(mut file) = opts.open(stderr_path) else {
+    let Ok(mut file) = platform::durable::open_nofollow(stderr_path, &opts) else {
         return String::new();
     };
     let Ok(meta) = file.metadata() else {
@@ -8704,7 +8694,7 @@ impl Drop for ScopedSpoolDir {
     }
 }
 
-/// Read a regular file atomically refusing symlinks (`O_NOFOLLOW` on Linux/macOS + metadata check)
+/// Read a regular file atomically refusing symlinks (`platform::durable::open_nofollow` + metadata check)
 /// and enforcing `file_len <= max_bytes` BEFORE allocating any read buffer.
 pub(crate) fn read_file_no_symlink_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     if let Ok(meta) = fs::symlink_metadata(path)
@@ -8718,26 +8708,7 @@ pub(crate) fn read_file_no_symlink_bounded(path: &Path, max_bytes: u64) -> io::R
 
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // `O_NOFOLLOW` on Linux x86_64 (`0x20000`) atomically refuses symlink targets.
-        opts.custom_flags(0x20000);
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // `O_NOFOLLOW` on Linux aarch64 (`0x10000`) atomically refuses symlink targets.
-        opts.custom_flags(0x10000);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // `O_NOFOLLOW` on macOS (`0x0100`) atomically refuses symlink targets.
-        opts.custom_flags(0x0100);
-    }
-
-    let file = opts.open(path)?;
+    let file = platform::durable::open_nofollow(path, &opts).map_err(io::Error::from)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(

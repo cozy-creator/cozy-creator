@@ -8800,22 +8800,7 @@ fn write_spool_file_checked(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let tmp_path = parent.join(format!(".{file_name}.{nonce:016x}.tmp"));
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.custom_flags(0x20000); // O_NOFOLLOW on Linux x86_64
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.custom_flags(0x10000); // O_NOFOLLOW on Linux aarch64
-        }
-        #[cfg(target_os = "macos")]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.custom_flags(0x0100); // O_NOFOLLOW on macOS
-        }
-        match opts.open(&tmp_path) {
+        match platform::durable::open_nofollow(&tmp_path, &opts).map_err(io::Error::from) {
             Ok(mut file) => {
                 if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
                     drop(file);

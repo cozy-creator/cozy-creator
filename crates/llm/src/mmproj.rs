@@ -2679,23 +2679,8 @@ fn create_unique_temp_file_no_symlink(dir: &Path) -> Result<(PathBuf, File)> {
 
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.custom_flags(0x20000); // O_NOFOLLOW
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.custom_flags(0x10000); // O_NOFOLLOW
-        }
-        #[cfg(target_os = "macos")]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.custom_flags(0x0100); // O_NOFOLLOW
-        }
 
-        match opts.open(&path) {
+        match platform::durable::open_nofollow(&path, &opts).map_err(io::Error::from) {
             Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => {

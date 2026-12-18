@@ -3077,24 +3077,6 @@ pub(crate) fn write_file_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), Eng
 
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // `O_NOFOLLOW` on Linux x86_64 (`0x20000`) atomically refuses symlink targets.
-        opts.custom_flags(0x20000);
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // `O_NOFOLLOW` on Linux aarch64 (`0x10000`) atomically refuses symlink targets.
-        opts.custom_flags(0x10000);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // `O_NOFOLLOW` on macOS (`0x0100`) atomically refuses symlink targets.
-        opts.custom_flags(0x0100);
-    }
 
     // Double-check symlink metadata on all platforms before opening.
     if let Ok(meta) = fs::symlink_metadata(path)
@@ -3106,7 +3088,8 @@ pub(crate) fn write_file_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), Eng
         )));
     }
 
-    let mut file = opts.open(path).map_err(|e| {
+    let mut file = platform::durable::open_nofollow(path, &opts).map_err(|e| {
+        let e = std::io::Error::from(e);
         EngineError::HiddenState(format!("open spool artifact `{}`: {e}", path.display()))
     })?;
     file.write_all(bytes).map_err(|e| {
