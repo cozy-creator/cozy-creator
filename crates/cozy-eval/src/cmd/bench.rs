@@ -6,14 +6,15 @@ use std::process::ExitCode;
 use clap::{Args, Subcommand};
 
 use cozy_eval::bench::{
-    BenchCache, BenchReportConfig, BenchScorers, ComfyRunner, CozyRunner, CozyRunnerConfig,
-    DEFAULT_BENCH_DATASET, DEFAULT_POD_COMFY_DIR, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID,
-    FalRunner, GPU_PROFILES, KERNEL_SETTINGS, KernelSettingSpec, ModelBenchSpec, PodManager,
-    PodRentOutcome, PromptCase, PromptRewriter, TARGET_GPU_IDS, compute_kernel_ref_comparison,
+    BenchCache, BenchReportConfig, BenchScorers, ComfyRunner, ConsecutiveFailureGuard, CozyRunner,
+    CozyRunnerConfig, DEFAULT_BENCH_DATASET, DEFAULT_MAX_CONSECUTIVE_FAILURES,
+    DEFAULT_POD_COMFY_DIR, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID, FalRunner, GPU_PROFILES,
+    KERNEL_SETTINGS, KernelSettingSpec, ModelBenchSpec, PodManager, PodRentOutcome, PromptCase,
+    PromptRewriter, TARGET_GPU_IDS, comfy_model_supported, compute_kernel_ref_comparison,
     default_model_specs, detect_git_rc_tag, detect_machine_info, find_kernel_setting,
-    find_model_spec, generate_report, gpu_profile, kernel_settings_for_arch, load_prompt_suite,
-    normalize_gpu_id, resolve_hub_bench_suite, resolve_rc_version, score_record_if_needed,
-    serve_reports, validate_prompt_suite_assets,
+    find_model_spec, generate_report, gpu_profile, is_fatal_preflight_error,
+    kernel_settings_for_arch, load_prompt_suite, normalize_gpu_id, resolve_hub_bench_suite,
+    resolve_rc_version, score_record_if_needed, serve_reports, validate_prompt_suite_assets,
 };
 use cozy_eval::metrics::vlm_judge::{
     CozyLlamaJudge, DEFAULT_COZY_VLM_BATCH_SIZE, DEFAULT_COZY_VLM_TARGET, MAX_COZY_RUN_BATCH_SIZE,
@@ -168,6 +169,18 @@ struct BenchRcArgs {
     /// Recompute `cozy-eval` scores even when already cached in `cache/eval/`.
     #[arg(long)]
     rescore: bool,
+    /// Run ComfyUI FIRST (on an idle GPU) before Cozy, then VLM-judge both Cozy and ComfyUI blobs into the 5-tab report.
+    #[arg(long)]
+    with_comfyui: bool,
+    /// ComfyUI installation directory on the GPU pod (used with `--with-comfyui`).
+    #[arg(long, default_value = DEFAULT_POD_COMFY_DIR)]
+    comfy_dir: String,
+    /// Ignore cached ComfyUI records and re-run ComfyUI cells (used with `--with-comfyui`).
+    #[arg(long)]
+    refresh_comfyui: bool,
+    /// Abort immediately after N consecutive failed cells (`0` disables abort-early).
+    #[arg(long, default_value_t = DEFAULT_MAX_CONSECUTIVE_FAILURES)]
+    max_consecutive_failures: usize,
     /// Plan runs without executing remote GPU jobs or VLM judging.
     #[arg(long)]
     dry_run: bool,
@@ -264,6 +277,9 @@ struct BenchRunArgs {
     /// Ignore cached ComfyUI records and re-run ComfyUI cells.
     #[arg(long)]
     refresh_comfyui: bool,
+    /// Abort immediately after N consecutive failed cells per runner (`0` disables abort-early).
+    #[arg(long, default_value_t = DEFAULT_MAX_CONSECUTIVE_FAILURES)]
+    max_consecutive_failures: usize,
     /// Plan runs and check cache hits without executing remote APIs or GPU jobs.
     #[arg(long)]
     dry_run: bool,
@@ -313,6 +329,9 @@ struct KernelSweepArgs {
     /// Per-invocation timeout in seconds.
     #[arg(long, default_value_t = 600)]
     timeout_secs: u64,
+    /// Abort immediately after N consecutive failed cells (`0` disables abort-early).
+    #[arg(long, default_value_t = DEFAULT_MAX_CONSECUTIVE_FAILURES)]
+    max_consecutive_failures: usize,
     /// Plan kernel sweep and check cache hits without executing remote GPU jobs.
     #[arg(long)]
     dry_run: bool,
@@ -506,6 +525,76 @@ impl BenchRcArgs {
             None
         };
 
+        let mut comfy_done = 0usize;
+        if self.with_comfyui {
+            let comfy = ComfyRunner::new(
+                self.cozy_bin.clone(),
+                self.warm_runs,
+                self.refresh_comfyui,
+                self.dry_run,
+            )
+            .with_comfy_dir(self.comfy_dir.clone());
+
+            let comfy_models: Vec<ModelBenchSpec> = models
+                .iter()
+                .filter(|m| comfy_model_supported(&m.id))
+                .cloned()
+                .collect();
+
+            if !self.dry_run {
+                let used_mib = comfy.ensure_idle_gpu(&self.machine)?;
+                println!(
+                    "[rc:comfyui] Idle-GPU preflight OK on `{}` ({used_mib} MiB in use)",
+                    self.machine
+                );
+                comfy.ensure_installed(&self.machine, &comfy_models)?;
+            }
+
+            let fingerprint = if self.dry_run {
+                std::collections::BTreeMap::new()
+            } else {
+                comfy.probe_fingerprint(&self.machine, &gpu_sku)?
+            };
+
+            let mut comfy_guard =
+                ConsecutiveFailureGuard::new(self.max_consecutive_failures, "rc:comfyui");
+            for model in &comfy_models {
+                for case in &cases {
+                    if !model.supports_case(&case.id) {
+                        continue;
+                    }
+                    let cell_label = format!("{}/{}", model.id, case.id);
+                    match comfy.run_case(&cache, &self.machine, &gpu_sku, model, case, &fingerprint) {
+                        Ok(rec) => {
+                            if rec.status == "ok" || rec.status == "dry_run" {
+                                comfy_guard.record_success();
+                                comfy_done += 1;
+                                println!(
+                                    "[rc:comfyui] {cell_label} ({gpu_sku}) -> status={} key={} warm_median={:?} blob={:?}",
+                                    rec.status, rec.cache_key, rec.warm_median_s, rec.output_blob
+                                );
+                            } else {
+                                let reason = rec
+                                    .error
+                                    .as_deref()
+                                    .unwrap_or(rec.status.as_str());
+                                eprintln!("warning: rc:comfyui {cell_label} failed: {reason}");
+                                comfy_guard.record_failure(&cell_label, reason)?;
+                            }
+                        }
+                        Err(err) => {
+                            if is_fatal_preflight_error(&err) {
+                                return Err(err);
+                            }
+                            let reason = err.to_string();
+                            eprintln!("warning: rc:comfyui {cell_label} errored: {reason}");
+                            comfy_guard.record_failure(&cell_label, &reason)?;
+                        }
+                    }
+                }
+            }
+        }
+
         let cozy = CozyRunner::new(CozyRunnerConfig {
             cozy_bin: self.cozy_bin.clone(),
             cozy_version: version.clone(),
@@ -521,6 +610,7 @@ impl BenchRcArgs {
         });
 
         let mut cozy_done = 0usize;
+        let mut cozy_guard = ConsecutiveFailureGuard::new(self.max_consecutive_failures, "rc:cozy");
         for model in &models {
             for case in &cases {
                 if !model.supports_case(&case.id) {
@@ -533,19 +623,32 @@ impl BenchRcArgs {
                     if arm == "qwen4" && !model.supports_qwen4_pe {
                         continue;
                     }
+                    let cell_label = format!("{}/{}/{arm}", model.id, case.id);
                     match cozy.run_case(&cache, model, case, arm, rewriter.as_ref()) {
                         Ok(rec) => {
-                            cozy_done += 1;
-                            println!(
-                                "[rc:{arm}] {}/{} ({gpu_sku}) -> status={} key={} warm_median={:?}",
-                                model.id, case.id, rec.status, rec.cache_key, rec.warm_median_s
-                            );
+                            if rec.status == "ok" || rec.status == "dry_run" {
+                                cozy_guard.record_success();
+                                cozy_done += 1;
+                                println!(
+                                    "[rc:{arm}] {}/{} ({gpu_sku}) -> status={} key={} warm_median={:?}",
+                                    model.id, case.id, rec.status, rec.cache_key, rec.warm_median_s
+                                );
+                            } else {
+                                let reason = rec
+                                    .error
+                                    .as_deref()
+                                    .unwrap_or(rec.status.as_str());
+                                eprintln!("warning: rc {cell_label} failed: {reason}");
+                                cozy_guard.record_failure(&cell_label, reason)?;
+                            }
                         }
                         Err(err) => {
-                            eprintln!(
-                                "warning: rc {}/{}/{} failed: {err}",
-                                model.id, case.id, arm
-                            );
+                            if is_fatal_preflight_error(&err) {
+                                return Err(err);
+                            }
+                            let reason = err.to_string();
+                            eprintln!("warning: rc {cell_label} failed: {reason}");
+                            cozy_guard.record_failure(&cell_label, &reason)?;
                         }
                     }
                 }
@@ -584,10 +687,11 @@ impl BenchRcArgs {
         };
         let summary = generate_report(&cache, &out_dir, &cfg, &scorers)?;
         println!(
-            "RC benchmark complete | version={} gpu={} runs={} report={} evals_computed={} assets={} integrity_warnings={}",
+            "RC benchmark complete | version={} gpu={} cozy_runs={} comfyui_runs={} report={} evals_computed={} assets={} integrity_warnings={}",
             version,
             gpu_sku,
             cozy_done,
+            comfy_done,
             summary.index_html.display(),
             summary.evals_computed,
             summary.assets_copied,
@@ -688,22 +792,37 @@ impl BenchRunArgs {
                     "warning: FAL_API_KEY unavailable (set FAL_API_KEY or pass --fal-key-file); fal.ai cache misses will be skipped"
                 );
             }
+            let mut fal_guard =
+                ConsecutiveFailureGuard::new(self.max_consecutive_failures, "fal");
             for model in &models {
                 for case in &cases {
                     if !model.supports_case(&case.id) {
                         continue;
                     }
+                    let cell_label = format!("{}/{}", model.id, case.id);
                     match fal.run_case(&cache, model, case) {
                         Ok(Some(rec)) => {
-                            fal_done += 1;
-                            println!(
-                                "[fal] {}/{} -> status={} key={} time={:?}",
-                                model.id, case.id, rec.status, rec.cache_key, rec.wall_s
-                            );
+                            if matches!(rec.status.as_str(), "ok" | "dry_run" | "gone_410") {
+                                fal_guard.record_success();
+                                fal_done += 1;
+                                println!(
+                                    "[fal] {cell_label} -> status={} key={} time={:?}",
+                                    rec.status, rec.cache_key, rec.wall_s
+                                );
+                            } else {
+                                let reason = rec.error.as_deref().unwrap_or(rec.status.as_str());
+                                eprintln!("warning: fal {cell_label} failed: {reason}");
+                                fal_guard.record_failure(&cell_label, reason)?;
+                            }
                         }
                         Ok(None) => {}
                         Err(err) => {
-                            eprintln!("warning: fal {}/{} failed: {err}", model.id, case.id);
+                            if is_fatal_preflight_error(&err) {
+                                return Err(err);
+                            }
+                            let reason = err.to_string();
+                            eprintln!("warning: fal {cell_label} failed: {reason}");
+                            fal_guard.record_failure(&cell_label, &reason)?;
                         }
                     }
                 }
@@ -740,6 +859,8 @@ impl BenchRunArgs {
                 dry_run: self.dry_run,
             });
 
+            let mut cozy_guard =
+                ConsecutiveFailureGuard::new(self.max_consecutive_failures, "cozy");
             for model in &models {
                 for case in &cases {
                     if !model.supports_case(&case.id) {
@@ -752,19 +873,30 @@ impl BenchRunArgs {
                         if arm == "qwen4" && !model.supports_qwen4_pe {
                             continue;
                         }
+                        let cell_label = format!("{}/{}/{arm}", model.id, case.id);
                         match cozy.run_case(&cache, model, case, arm, rewriter.as_ref()) {
                             Ok(rec) => {
-                                cozy_done += 1;
-                                println!(
-                                    "[cozy:{arm}] {}/{} -> status={} key={} warm_median={:?}",
-                                    model.id, case.id, rec.status, rec.cache_key, rec.warm_median_s
-                                );
+                                if rec.status == "ok" || rec.status == "dry_run" {
+                                    cozy_guard.record_success();
+                                    cozy_done += 1;
+                                    println!(
+                                        "[cozy:{arm}] {}/{} -> status={} key={} warm_median={:?}",
+                                        model.id, case.id, rec.status, rec.cache_key, rec.warm_median_s
+                                    );
+                                } else {
+                                    let reason =
+                                        rec.error.as_deref().unwrap_or(rec.status.as_str());
+                                    eprintln!("warning: cozy {cell_label} failed: {reason}");
+                                    cozy_guard.record_failure(&cell_label, reason)?;
+                                }
                             }
                             Err(err) => {
-                                eprintln!(
-                                    "warning: cozy {}/{}/{} failed: {err}",
-                                    model.id, case.id, arm
-                                );
+                                if is_fatal_preflight_error(&err) {
+                                    return Err(err);
+                                }
+                                let reason = err.to_string();
+                                eprintln!("warning: cozy {cell_label} failed: {reason}");
+                                cozy_guard.record_failure(&cell_label, &reason)?;
                             }
                         }
                     }
@@ -814,19 +946,70 @@ impl BenchRunArgs {
                     continue;
                 };
 
+                let comfy_models: Vec<ModelBenchSpec> = models
+                    .iter()
+                    .filter(|m| comfy_model_supported(&m.id))
+                    .cloned()
+                    .collect();
+
+                if !self.dry_run {
+                    let used_mib = comfy.ensure_idle_gpu(&pod_name)?;
+                    println!(
+                        "[comfyui:{gpu_sku}] Idle-GPU preflight OK on `{pod_name}` ({used_mib} MiB in use)"
+                    );
+                    comfy.ensure_installed(&pod_name, &comfy_models)?;
+                }
+
                 let fingerprint = if self.dry_run {
                     std::collections::BTreeMap::new()
                 } else {
-                    match comfy.probe_fingerprint(&pod_name, gpu_sku) {
-                        Ok(fp) => fp,
-                        Err(err) => {
-                            eprintln!(
-                                "warning: failed to probe ComfyUI on `{pod_name}` ({gpu_sku}): {err}"
-                            );
+                    comfy.probe_fingerprint(&pod_name, gpu_sku)?
+                };
+
+                // Run ComfyUI FIRST while the GPU is clean/idle, then run Cozy on the same pod.
+                let mut comfy_guard = ConsecutiveFailureGuard::new(
+                    self.max_consecutive_failures,
+                    format!("comfyui:{gpu_sku}"),
+                );
+                for model in &comfy_models {
+                    for case in &cases {
+                        if !model.supports_case(&case.id) {
                             continue;
                         }
+                        let cell_label = format!("{}/{}", model.id, case.id);
+                        match comfy.run_case(&cache, &pod_name, gpu_sku, model, case, &fingerprint) {
+                            Ok(rec) => {
+                                if rec.status == "ok" || rec.status == "dry_run" {
+                                    comfy_guard.record_success();
+                                    comfy_done += 1;
+                                    println!(
+                                        "[comfyui:{gpu_sku}] {cell_label} -> status={} time={:?} blob={:?}",
+                                        rec.status,
+                                        rec.primary_time_s(),
+                                        rec.output_blob
+                                    );
+                                } else {
+                                    let reason =
+                                        rec.error.as_deref().unwrap_or(rec.status.as_str());
+                                    eprintln!(
+                                        "warning: comfyui {gpu_sku} {cell_label} failed: {reason}"
+                                    );
+                                    comfy_guard.record_failure(&cell_label, reason)?;
+                                }
+                            }
+                            Err(err) => {
+                                if is_fatal_preflight_error(&err) {
+                                    return Err(err);
+                                }
+                                let reason = err.to_string();
+                                eprintln!(
+                                    "warning: comfyui {gpu_sku} {cell_label} failed: {reason}"
+                                );
+                                comfy_guard.record_failure(&cell_label, &reason)?;
+                            }
+                        }
                     }
-                };
+                }
 
                 let gpu_cozy = CozyRunner::new(CozyRunnerConfig {
                     cozy_bin: self.cozy_bin.clone(),
@@ -842,31 +1025,42 @@ impl BenchRunArgs {
                     dry_run: self.dry_run,
                 });
 
+                let mut gpu_cozy_guard = ConsecutiveFailureGuard::new(
+                    self.max_consecutive_failures,
+                    format!("cozy:{gpu_sku}"),
+                );
                 for model in &models {
                     for case in &cases {
                         if !model.supports_case(&case.id) {
                             continue;
                         }
-                        if let Ok(rec) = gpu_cozy.run_case(&cache, model, case, "raw", None) {
-                            cozy_done += 1;
-                            println!(
-                                "[cozy:{gpu_sku}] {}/{} -> status={} time={:?}",
-                                model.id, case.id, rec.status, rec.primary_time_s()
-                            );
-                        }
-                        match comfy.run_case(&cache, &pod_name, gpu_sku, model, case, &fingerprint) {
+                        let cell_label = format!("{}/{}", model.id, case.id);
+                        match gpu_cozy.run_case(&cache, model, case, "raw", None) {
                             Ok(rec) => {
-                                comfy_done += 1;
-                                println!(
-                                    "[comfyui:{gpu_sku}] {}/{} -> status={} time={:?}",
-                                    model.id, case.id, rec.status, rec.primary_time_s()
-                                );
+                                if rec.status == "ok" || rec.status == "dry_run" {
+                                    gpu_cozy_guard.record_success();
+                                    cozy_done += 1;
+                                    println!(
+                                        "[cozy:{gpu_sku}] {cell_label} -> status={} time={:?}",
+                                        rec.status,
+                                        rec.primary_time_s()
+                                    );
+                                } else {
+                                    let reason =
+                                        rec.error.as_deref().unwrap_or(rec.status.as_str());
+                                    eprintln!(
+                                        "warning: cozy {gpu_sku} {cell_label} failed: {reason}"
+                                    );
+                                    gpu_cozy_guard.record_failure(&cell_label, reason)?;
+                                }
                             }
                             Err(err) => {
-                                eprintln!(
-                                    "warning: comfyui {gpu_sku} {}/{} failed: {err}",
-                                    model.id, case.id
-                                );
+                                if is_fatal_preflight_error(&err) {
+                                    return Err(err);
+                                }
+                                let reason = err.to_string();
+                                eprintln!("warning: cozy {gpu_sku} {cell_label} failed: {reason}");
+                                gpu_cozy_guard.record_failure(&cell_label, &reason)?;
                             }
                         }
                     }
@@ -993,6 +1187,8 @@ impl KernelSweepArgs {
 
         let includes_cudnn9 = selected_kernels.iter().any(|k| k.id == EXACT_REF_KERNEL_ID);
         let existing_cozy = cache.list_records("cozy")?;
+        let mut sweep_guard =
+            ConsecutiveFailureGuard::new(self.max_consecutive_failures, "kernel-sweep");
 
         for model in &models {
             for case in &cases {
@@ -1044,22 +1240,31 @@ impl KernelSweepArgs {
                         refresh: self.force,
                         dry_run: false,
                     });
+                    let ref_cell = format!("{}/{}/{EXACT_REF_KERNEL_ID}", model.id, case.id);
                     match ref_runner.run_case(&cache, model, case, "raw", None) {
                         Ok(rec) if rec.status == "ok" => {
+                            sweep_guard.record_success();
                             total_runs += 1;
                             ref_record = Some(rec);
                         }
                         Ok(rec) => {
+                            let reason = rec.error.as_deref().unwrap_or(rec.status.as_str());
                             eprintln!(
-                                "warning: exact reference `{EXACT_REF_KERNEL_ID}` failed for {}/{}: {:?}",
-                                model.id, case.id, rec.error
-                            );
-                        }
-                        Err(err) => {
-                            eprintln!(
-                                "warning: exact reference `{EXACT_REF_KERNEL_ID}` errored for {}/{}: {err}",
+                                "warning: exact reference `{EXACT_REF_KERNEL_ID}` failed for {}/{}: {reason}",
                                 model.id, case.id
                             );
+                            sweep_guard.record_failure(&ref_cell, reason)?;
+                        }
+                        Err(err) => {
+                            if is_fatal_preflight_error(&err) {
+                                return Err(err);
+                            }
+                            let reason = err.to_string();
+                            eprintln!(
+                                "warning: exact reference `{EXACT_REF_KERNEL_ID}` errored for {}/{}: {reason}",
+                                model.id, case.id
+                            );
+                            sweep_guard.record_failure(&ref_cell, &reason)?;
                         }
                     }
                 }
@@ -1090,16 +1295,26 @@ impl KernelSweepArgs {
                         dry_run: self.dry_run,
                     });
 
+                    let cell_label = format!("{}/{}/{}", model.id, case.id, spec.id);
                     let rec = match runner.run_case(&cache, model, case, "raw", None) {
                         Ok(r) => r,
                         Err(err) => {
-                            eprintln!(
-                                "warning: [kernel-sweep] {}/{} ({}) failed: {err}",
-                                model.id, case.id, spec.id
-                            );
+                            if is_fatal_preflight_error(&err) {
+                                return Err(err);
+                            }
+                            let reason = err.to_string();
+                            eprintln!("warning: [kernel-sweep] {cell_label} failed: {reason}");
+                            sweep_guard.record_failure(&cell_label, &reason)?;
                             continue;
                         }
                     };
+                    if rec.status == "ok" || rec.status == "dry_run" {
+                        sweep_guard.record_success();
+                    } else {
+                        let reason = rec.error.as_deref().unwrap_or(rec.status.as_str());
+                        eprintln!("warning: [kernel-sweep] {cell_label} failed: {reason}");
+                        sweep_guard.record_failure(&cell_label, reason)?;
+                    }
                     total_runs += 1;
 
                     let unapplied = rec

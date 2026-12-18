@@ -90,6 +90,11 @@ impl BenchCache {
     }
 
     /// Store raw media bytes into `blobs/<sha256>.<ext>` and return `(sha256, rel_path)`.
+    pub fn store_blob(&self, bytes: &[u8], ext: &str) -> Result<(String, String)> {
+        self.put_blob_bytes(bytes, ext)
+    }
+
+    /// Store raw media bytes into `blobs/<sha256>.<ext>` and return `(sha256, rel_path)`.
     pub fn put_blob_bytes(&self, bytes: &[u8], ext: &str) -> Result<(String, String)> {
         let sha = hex::encode(Sha256::digest(bytes));
         let clean_ext = ext.trim_start_matches('.').to_ascii_lowercase();

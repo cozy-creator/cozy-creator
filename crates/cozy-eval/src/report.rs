@@ -8,7 +8,6 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::EvalTrack;
-use crate::metrics::fid::DistributionReport;
 use crate::protocols::ProtocolReports;
 use crate::validity::{
     ComparisonReport, EvalProtocol, FailureFlag, GateVerdict, ItemEvalScore, MetricStats,
@@ -913,28 +912,5 @@ pub fn render_null_control_markdown(
     }
 
     lines.push(String::new());
-    lines.join("\n")
-}
-
-/// Render a [`DistributionReport`] (Clean-FID / DINOv2-FID & KID) as concise Markdown.
-pub fn render_distribution_markdown(report: &DistributionReport) -> String {
-    let lines = vec![
-        "# Cozy Distribution Drift Report (FID / KID)".to_owned(),
-        String::new(),
-        format!("- **Backbone:** `{}`", md_cell(&report.backbone)),
-        format!(
-            "- **Samples:** `real={}` | `gen={}` | **Feature Dim:** `{}`",
-            report.n_real, report.n_gen, report.feature_dim
-        ),
-        String::new(),
-        "| Metric | Value |".to_owned(),
-        "|---|---:|".to_owned(),
-        format!("| **FID** (lower is better) | **{:.4}** |", report.fid),
-        format!(
-            "| **KID** (mean ± std) | `{:.6} ± {:.6}` |",
-            report.kid_mean, report.kid_std
-        ),
-        String::new(),
-    ];
     lines.join("\n")
 }

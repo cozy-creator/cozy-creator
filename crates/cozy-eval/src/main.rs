@@ -33,24 +33,8 @@ enum Commands {
     /// quality, optional native FaceID, optional VLM judge) and emit JSON + Markdown scorecard +
     /// optional PNG contact sheets.
     Score(cmd::score::ScoreArgs),
-    /// Generate paired PNG contact sheets (and video filmstrip sheets) from a results directory
-    /// and optional `scores.json`.
-    Sheet(cmd::sheet::SheetArgs),
     /// Compare a baseline and candidate `scores.json` report for regressions & CI release gates.
     Compare(cmd::compare::CompareArgs),
-    /// Measure a zero-change (`seed-only`) null control across two same-weight, different-seed
-    /// `scores.json` reports and emit JSON + Markdown noise-budget summary.
-    NullControl(cmd::null_control::NullControlArgs),
-    /// Analyze a multi-checkpoint fine-tuning / LoRA / training series for Pareto frontier and
-    /// overfitting / mode-collapse alerts.
-    Trajectory(cmd::trajectory::TrajectoryArgs),
-    /// Blind A/B pairwise arena comparing 2+ models/checkpoints with position-swap de-biasing and
-    /// deterministic Bradley-Terry Elo ratings (`arena.json` + `arena.md`).
-    Arena(cmd::arena::ArenaArgs),
-    /// Compute pure-Rust Clean-FID / DINOv2-FID & unbiased polynomial-kernel KID between two
-    /// directories of real and generated images.
-    #[command(visible_alias = "fid")]
-    Distribution(cmd::distribution::DistributionArgs),
     /// 3-Arm Prompt-Expander Benchmark (#4457, #4543): compare Arm 1 (Raw draft) vs Arm 2 (Official PE)
     /// vs Arm 3 (4-bit Qwen4-35B + `rewrite.rs` profiles) across Track 1 (T2I), Track 2 (Image-Edit),
     /// and Track 3 (Image-Reference), emitting JSON + side-by-side HTML + Markdown reports with
@@ -58,15 +42,7 @@ enum Commands {
     /// position-swap de-biased Bradley-Terry Elo (95% bootstrap CIs).
     #[command(name = "prompt-expander", visible_alias = "pe-bench")]
     PromptExpander(cmd::prompt_expander::PromptExpanderArgs),
-    /// Pure-Rust edit-fidelity, global alignment `(dx, dy, scale)`, anti-copy-paste guard,
-    /// unchanged-region Lab ΔE preservation, and Laplacian sharpness ratio probe (`xs-265` R9).
-    #[command(name = "edit-probe")]
-    EditProbe(cmd::edit_probe::EditProbeArgs),
-    /// Pure-Rust multi-reference identity anchor, held-out photo similarity, copy-paste guard,
-    /// match-rate curve (`[0.4..=0.8]`), and 16-frame video motion-amplitude probe (`xs-265` R9).
-    #[command(name = "identity-probe")]
-    IdentityProbe(cmd::identity_probe::IdentityProbeArgs),
-    /// General-purpose cached benchmark & checking system (`seed-cache`, `status`, `run`, `report`, `serve`).
+    /// General-purpose cached benchmark & checking system (`rc`, `seed-cache`, `status`, `run`, `kernel-sweep`, `report`, `serve`).
     Bench(cmd::bench::BenchArgs),
 }
 
@@ -76,15 +52,8 @@ impl Commands {
             Self::ListModels(args) => args.run(),
             Self::Run(args) => args.run(),
             Self::Score(args) => args.run(),
-            Self::Sheet(args) => args.run(),
             Self::Compare(args) => args.run(),
-            Self::NullControl(args) => args.run(),
-            Self::Trajectory(args) => args.run(),
-            Self::Arena(args) => args.run(),
-            Self::Distribution(args) => args.run(),
             Self::PromptExpander(args) => args.run(),
-            Self::EditProbe(args) => args.run(),
-            Self::IdentityProbe(args) => args.run(),
             Self::Bench(args) => args.run(),
         }
     }

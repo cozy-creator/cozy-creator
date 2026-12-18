@@ -128,18 +128,6 @@ pub use metrics::face_id::{
     FaceIdScore, FaceIdScorer, FaceIdStatus, MatchedFacePair, NativeFaceIdScorer,
     PreAlignedArcFaceEmbedder, discover_face_id_weights, select_primary_face,
 };
-pub use metrics::fid::{
-    DEFAULT_KID_NUM_SUBSETS, DEFAULT_KID_SUBSET_SIZE, Dinov2DistributionScorer, DistributionReport,
-    compute_mean_and_covariance, frechet_distance, frechet_distance_f32,
-    frechet_distance_from_stats, kernel_inception_distance, kernel_inception_distance_f32,
-    symmetric_eigendecomposition, symmetric_eigenvalues,
-};
-pub use metrics::identity_probe::{
-    DEFAULT_IDENTITY_THRESHOLDS, IdentityAnchor, IdentityEmbeddingBundle, IdentityEmbeddingSample,
-    IdentityProbeReport, IdentitySampleScore, MatchRateCurve, MatchRatePoint,
-    build_identity_anchor, compute_match_rate_curve, l2_normalize, render_identity_probe_markdown,
-    score_identity_embedding_bundle, score_identity_images, score_identity_video,
-};
 pub use metrics::similarity::{
     ColorHistogramScorer, DistributionScorer, ImageTextScorer, PairwiseDiversityReport,
     SubjectSimilarityScorer, compute_set_diversity, cosine_similarity_f64, dhash_64,
@@ -226,9 +214,8 @@ pub use protocols::{
     parse_ocr_response, parse_protocol_modes, resolve_dpg_questions, score_ocr_targets,
 };
 pub use report::{
-    EvalReport, load_json_report, render_comparison_markdown, render_distribution_markdown,
-    render_markdown_scorecard, render_null_control_markdown, render_trajectory_markdown,
-    save_json_report,
+    EvalReport, load_json_report, render_comparison_markdown, render_markdown_scorecard,
+    render_null_control_markdown, render_trajectory_markdown, save_json_report,
 };
 pub use runner::{
     CheckpointTarget, RunLog, RunRecord, RunStatus, RunnerConfig, build_cozy_command,

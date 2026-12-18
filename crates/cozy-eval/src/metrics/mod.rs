@@ -11,8 +11,6 @@ pub mod clip;
 pub mod dinov2;
 pub mod edit_probe;
 pub mod face_id;
-pub mod fid;
-pub mod identity_probe;
 pub mod similarity;
 pub mod ssim;
 pub mod video;
