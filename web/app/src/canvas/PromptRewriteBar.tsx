@@ -516,10 +516,6 @@ export function PromptRewriteField({
 
   const onUserSubmit = onSubmit
     ? () => {
-        if (projectId) {
-          if (activeDraftId) rewriteStore.resetDraft(projectId, nodeId, activeDraftId)
-          else rewriteStore.resetNode(projectId, nodeId)
-        }
         onSubmit()
       }
     : undefined

@@ -19,6 +19,8 @@ export interface DraftTake {
   readonly fields: Readonly<Record<string, unknown>>
   /** Creation timestamp in epoch milliseconds. */
   readonly createdAt: number
+  /** Ephemeral runtime flag: Render was clicked while prompt enhancement is in-flight (`cl-1407`). Never persisted. */
+  readonly pendingRender?: boolean
 }
 
 /** Per-node collection of open draft takes and active selection. */
@@ -134,12 +136,13 @@ export function newDraftId(): string {
   return `draft-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
 }
 
-/** Ensures a node has an active draft slot; creates `Draft 1` from `seed` if none exist yet. */
+/** Ensures a node has an active draft slot; creates the next unified `vN` draft from `seed` if none exist yet. */
 export function ensureActiveDraft(
   state: NodeDraftState,
   seed: DraftSeed,
   createId: () => string = newDraftId,
   now: number = Date.now(),
+  minNumber = 0,
 ): { state: NodeDraftState; draft: DraftTake; created: boolean } {
   if (state.activeDraftId) {
     const active = state.drafts.find((draft) => draft.id === state.activeDraftId)
@@ -153,19 +156,24 @@ export function ensureActiveDraft(
       created: false,
     }
   }
-  const created = createDraftTake(state, seed, createId, now)
+  const created = createDraftTake(state, seed, createId, now, minNumber)
   return { ...created, created: true }
 }
 
-/** Prepends a new independent draft take slot inheriting `source`, and selects it as active. */
+/**
+ * Prepends a new independent draft take slot inheriting `source`, assigned the next unified
+ * `vN` take number (`max(state.nextNumber, maxExistingDraft + 1, minNumber + 1)`), and selects it as active.
+ */
 export function createDraftTake(
   state: NodeDraftState,
   source: DraftSeed,
   createId: () => string = newDraftId,
   now: number = Date.now(),
+  minNumber = 0,
 ): { state: NodeDraftState; draft: DraftTake } {
   const maxExisting = state.drafts.reduce((max, draft) => Math.max(max, draft.number), 0)
-  const number = Math.max(1, state.nextNumber, maxExisting + 1)
+  const floor = Number.isFinite(minNumber) && minNumber > 0 ? Math.floor(minNumber) : 0
+  const number = Math.max(1, state.nextNumber, maxExisting + 1, floor + 1)
   const draft: DraftTake = {
     id: createId(),
     number,
@@ -202,6 +210,30 @@ export function updateDraftTake(
     tool: nextTool,
     fields: nextFields,
   }
+  const drafts = state.drafts.slice()
+  drafts[index] = updated
+  return { ...state, drafts }
+}
+
+/** Updates a draft take's ephemeral `pendingRender` flag (`cl-1407`); returns the same reference if unchanged. */
+export function setDraftPendingRender(
+  state: NodeDraftState,
+  draftId: string,
+  pendingRender: boolean,
+): NodeDraftState {
+  const index = state.drafts.findIndex((draft) => draft.id === draftId)
+  if (index < 0) return state
+  const existing = state.drafts[index]
+  if (Boolean(existing.pendingRender) === pendingRender) return state
+  const updated: DraftTake = pendingRender
+    ? { ...existing, pendingRender: true }
+    : {
+        id: existing.id,
+        number: existing.number,
+        tool: existing.tool,
+        fields: existing.fields,
+        createdAt: existing.createdAt,
+      }
   const drafts = state.drafts.slice()
   drafts[index] = updated
   return { ...state, drafts }
@@ -386,7 +418,12 @@ export function saveProjectDraftTakes(
   try {
     const compact: Record<string, NodeDraftState> = {}
     for (const [name, state] of Object.entries(byName)) {
-      if (name && state.drafts.length > 0) compact[name] = state
+      if (name && state.drafts.length > 0) {
+        compact[name] = {
+          ...state,
+          drafts: state.drafts.map(({ pendingRender: _, ...persisted }) => persisted),
+        }
+      }
     }
     if (Object.keys(compact).length === 0) {
       store.removeItem(key)

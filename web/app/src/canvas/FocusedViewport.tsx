@@ -144,7 +144,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
               <Icon name="edit" />
             </button>
           )}
-          {/* Which take it is, a picture's or a video's: being written, `Draft N` matching the rail (cl-1406). */}
+          {/* Which take it is, a picture's or a video's: being written, unified `vN · Draft` matching the rail (Owner decision 2026-12-18). */}
           {(view.asset?.kind === "image" || view.asset?.kind === "video") && (() => {
             const activeDraft = writing && draftState.activeDraftId
               ? draftState.drafts.find((draft) => draft.id === draftState.activeDraftId) ?? null
@@ -152,7 +152,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
             const hasSucceeded = Boolean(view.asset.prefixes?.some((held) => !held.failure))
             const labelText = writing
               ? activeDraft
-                ? `Draft ${activeDraft.number}`
+                ? `v${activeDraft.number} · Draft`
                 : hasSucceeded || Boolean(view.asset.sha256) || onItsWay
                   ? "New take"
                   : null
