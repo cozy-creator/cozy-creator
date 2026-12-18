@@ -141,7 +141,8 @@
 .card.focus-card {
   height: 100%;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) min(26vw, 280px);
+  --takes-rail-w: clamp(192px, 23vw, 280px);
+  grid-template-columns: minmax(0, 1fr) var(--takes-rail-w);
   /* The frame; its tool under it; Render and the fields (cl-938), the same for a picture and a video. */
   /* The frame at least 440px, or 55% where that's less; the fields take what they need, at most the footer's room, scrolling past it. */
   grid-template-rows: minmax(min(440px, 55%), 1fr) auto fit-content(var(--focus-footer-room, 0px));
@@ -153,14 +154,18 @@
   box-shadow: none;
   --here: 1;
 }
+/* Compact, resize-responsive takes rail on video nodes reclaims room for the main player (Owner decision 2026-12-18). */
+.card.focus-card:has(> .here-side.video-history) {
+  --takes-rail-w: clamp(172px, 18vw, 232px);
+}
 .card.focus-card.has-no-takes {
   grid-template-columns: minmax(0, 1fr);
 }
 .card.focus-card.has-refs {
-  grid-template-columns: clamp(200px, 20vw, 252px) minmax(0, 1fr) min(26vw, 280px);
+  grid-template-columns: clamp(180px, 19vw, 252px) minmax(0, 1fr) var(--takes-rail-w);
 }
 .card.focus-card.has-refs.has-no-takes {
-  grid-template-columns: clamp(200px, 20vw, 252px) minmax(0, 1fr);
+  grid-template-columns: clamp(180px, 19vw, 252px) minmax(0, 1fr);
 }
 .card.focus-card.has-refs > .focus-references {
   grid-column: 1;
@@ -785,11 +790,15 @@ button.focus-ref-card:focus-visible {
   color: var(--ember2);
   font: 700 0.78em / 1 var(--mono);
 }
+@media (max-width: 1120px) {
+  .card.focus-card { gap: 10px 14px; }
+}
 @media (max-width: 760px) {
   .focus-viewport { inset: 58px 6px 6px; }
-  .card.focus-card { grid-template-columns: minmax(0, 1fr) min(25vw, 150px); gap: 8px; }
+  .card.focus-card { --takes-rail-w: min(26vw, 168px); grid-template-columns: minmax(0, 1fr) var(--takes-rail-w); gap: 8px; }
+  .card.focus-card:has(> .here-side.video-history) { --takes-rail-w: min(26vw, 156px); }
   .card.focus-card.has-no-takes { grid-template-columns: minmax(0, 1fr); }
-  .card.focus-card.has-refs { grid-template-columns: clamp(132px, 24vw, 176px) minmax(0, 1fr) min(25vw, 150px); }
+  .card.focus-card.has-refs { grid-template-columns: clamp(132px, 24vw, 176px) minmax(0, 1fr) var(--takes-rail-w); }
   .card.focus-card.has-refs.has-no-takes { grid-template-columns: clamp(132px, 24vw, 176px) minmax(0, 1fr); }
   .focus-references { padding: 6px; }
   .focus-ref-thumb { width: 36px; height: 36px; }
