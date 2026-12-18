@@ -1426,7 +1426,7 @@ locked?: boolean, };
  */
 export type LocalCode = { tree: Digest,
 /**
- * The package's folder or script in the tree, `/`-separated; empty: the tree itself.
+ * The package's folder or `.wasm` module in the tree, `/`-separated; empty: the tree itself.
  */
 at?: string, };
 
