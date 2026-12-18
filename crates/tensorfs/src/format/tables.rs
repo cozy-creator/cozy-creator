@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::model::check_file;
-use super::{check_format, invalid, json, Result};
+use super::{check_format, invalid, is_digest, json, Result};
 
 /// Canonical repository path for a commit's side-file table index.
 pub const TABLE_INDEX_PATH: &str = "tables/index.json";
@@ -23,6 +23,10 @@ pub struct TableIndex {
     pub format: String,
     #[serde(default)]
     pub tables: BTreeMap<String, TableEntry>,
+    /// Optional lowercase hex SHA-256 digests keyed by repository side-file path (`entry.file`,
+    /// `entry.meta`). Populated by `tfs table attach` and verified by `tfs table verify`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub digests: BTreeMap<String, String>,
 }
 
 /// One precomputed side-file table entry in [`TableIndex`].
@@ -57,6 +61,7 @@ impl TableIndex {
         Self {
             format: TABLE_INDEX_FORMAT.to_owned(),
             tables: BTreeMap::new(),
+            digests: BTreeMap::new(),
         }
     }
 
@@ -87,6 +92,17 @@ impl TableIndex {
             .collect()
     }
 
+    /// Record the lowercase hex SHA-256 digest of a repository side-file (`entry.file` or
+    /// `entry.meta`).
+    pub fn set_digest(&mut self, path: impl Into<String>, sha256: impl Into<String>) {
+        self.digests.insert(path.into(), sha256.into());
+    }
+
+    /// Look up the recorded SHA-256 hex digest for repository side-file `path`.
+    pub fn digest_of(&self, path: &str) -> Option<&str> {
+        self.digests.get(path).map(String::as_str)
+    }
+
     fn validate(&self) -> Result<()> {
         check_format(&self.format, TABLE_INDEX_FORMAT)?;
         for (id, entry) in &self.tables {
@@ -102,6 +118,14 @@ impl TableIndex {
             }
             if entry.kind.trim().is_empty() {
                 return invalid(format!("table {id:?} has an empty kind"));
+            }
+        }
+        for (path, digest) in &self.digests {
+            check_file(path)?;
+            if !is_digest(digest) {
+                return invalid(format!(
+                    "table index digest for {path:?} is not a 64-char lowercase sha256 hex digest: {digest:?}"
+                ));
             }
         }
         Ok(())
@@ -337,6 +361,29 @@ mod tests {
         // Rejects path traversal or chunks/ paths.
         let bad_path = br#"{"format":"cozy.tables/1","tables":{"x":{"file":"chunks/abc","component":"dit","kind":"adaln_table"}}}"#;
         assert!(TableIndex::parse(bad_path).is_err());
+
+        // Records and validates canonical SHA-256 digests.
+        let good_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        idx.set_digest("tables/adaln_fl2va_default.safetensors", good_sha);
+        let bytes_with_digest = idx.to_bytes().expect("serialize with digest");
+        let parsed_with_digest = TableIndex::parse(&bytes_with_digest).expect("parse with digest");
+        assert_eq!(
+            parsed_with_digest.digest_of("tables/adaln_fl2va_default.safetensors"),
+            Some(good_sha)
+        );
+        // Canonical JSON places top-level keys in byte-sorted order: digests, format, tables.
+        let json_str = std::str::from_utf8(&bytes_with_digest).unwrap();
+        let d_pos = json_str.find("\"digests\":").unwrap();
+        let f_pos = json_str.find("\"format\":").unwrap();
+        let t_pos = json_str.find("\"tables\":").unwrap();
+        assert!(d_pos < f_pos && f_pos < t_pos);
+
+        // Rejects malformed digest strings.
+        let mut bad_idx = idx.clone();
+        bad_idx.set_digest("tables/adaln_fl2va_default.safetensors", "not-a-sha256");
+        assert!(bad_idx.to_bytes().is_err());
+        let bad_digest_json = br#"{"digests":{"tables/a.safetensors":"UPPERCASE"},"format":"cozy.tables/1","tables":{}}"#;
+        assert!(TableIndex::parse(bad_digest_json).is_err());
     }
 
     #[test]

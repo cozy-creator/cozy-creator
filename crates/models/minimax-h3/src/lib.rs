@@ -29,6 +29,7 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod adaln_table;
 pub mod audio_vae;
 pub mod continuation;
 pub mod image_h3;
