@@ -469,7 +469,8 @@ if [[ -n "${KITCHEN_CUDA}" && ( \
 ) ]]; then
     KITCHEN_NVCC_FLAGS=(
         "-DNDEBUG"
-        "--use_fast_math"
+        "-DNDEBUG"
+            "--use_fast_math"
         "--expt-relaxed-constexpr"
         "--expt-extended-lambda"
         "-U__CUDA_NO_HALF_OPERATORS__"
@@ -630,6 +631,7 @@ if [[ -n "${COZY_CSRC}" ]]; then
         KITCHEN_CUDA="${COMFY_KITCHEN_DIR}/comfy_kitchen/backends/cuda"
         echo "[strassen-kernels] compiling cozy-runtime attn4/{quant,fwd}.cu (INT4 QK^T attention, COMFY_KITCHEN=${COMFY_KITCHEN_DIR}) for sm_${ARCH}..."
         ATTN4_FLAGS=(
+            "-DNDEBUG"
             "--use_fast_math"
             "--expt-relaxed-constexpr"
             "--expt-extended-lambda"
