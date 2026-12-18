@@ -1608,7 +1608,12 @@ export class CanvasStore {
     this.updateRecord(id, (cur) => ({
       ...cur,
       render: startRenderOverlay(addOptimisticTake(cur.render, take), { takeId: take }),
-      ui: { ...cur.ui, waiting: undefined, scrub: undefined },
+      ui: {
+        ...cur.ui,
+        waiting: undefined,
+        scrub: undefined,
+        takeSlots: { ...cur.ui.takeSlots, [take]: targetDraft.number },
+      },
     }))
 
     // Shield the active draft's UI state so intermediate SSE snapshots during the brief
@@ -2545,6 +2550,25 @@ export class CanvasStore {
     const nextNoGpu = snapshot.noGpu.get(asset.name)
     const nextSlid = renderRes.slid !== undefined ? renderRes.slid : cur.ui.slid
     const nextMaxVersion = nextMaxVersionSeen > 0 ? nextMaxVersionSeen : cur.ui.maxVersionSeen
+    let nextTakeSlots = cur.ui.takeSlots
+    if (cur.ui.takeSlots) {
+      const landedIds = new Set<string>(
+        (asset.prefixes ?? []).map((p) => p.id).filter((x): x is string => Boolean(x)),
+      )
+      const suppressedIds = renderRes.render.suppressedTakes
+      let changed = false
+      const kept: Record<string, number> = {}
+      for (const [takeId, slotNum] of Object.entries(cur.ui.takeSlots)) {
+        if (!landedIds.has(takeId) && !suppressedIds.has(takeId)) {
+          kept[takeId] = slotNum
+        } else {
+          changed = true
+        }
+      }
+      if (changed) {
+        nextTakeSlots = Object.keys(kept).length ? kept : undefined
+      }
+    }
     const uiChanged =
       Boolean(cur.ui.queued) !== nextQueued ||
       cur.ui.noRoom !== nextNoRoom ||
@@ -2555,7 +2579,8 @@ export class CanvasStore {
       cur.ui.continuing !== nextContinuing ||
       cur.ui.continuingFps !== nextContinuingFps ||
       cur.ui.slid !== nextSlid ||
-      cur.ui.maxVersionSeen !== nextMaxVersion
+      cur.ui.maxVersionSeen !== nextMaxVersion ||
+      cur.ui.takeSlots !== nextTakeSlots
     const nextAsset =
       asset === cur.serverAsset && nextOverlay === cur.overlay
         ? cur.asset
@@ -2582,6 +2607,7 @@ export class CanvasStore {
             continuingFps: nextContinuingFps,
             ...(renderRes.slid !== undefined ? { slid: renderRes.slid } : {}),
             ...(nextMaxVersionSeen > 0 ? { maxVersionSeen: nextMaxVersionSeen } : {}),
+            takeSlots: nextTakeSlots,
           }
         : cur.ui
 
@@ -3293,7 +3319,9 @@ export class CanvasStore {
     const id = rec.id
     if (!also.take) this.sayLeftOut(key, asset)
     if (!also.pickup && rec.ui.continuing) also = { ...also, pickup: rec.ui.continuing }
-    const submittingDraftId = Boolean(rec.ui.hereWords) && !watched(rec) ? this.activeDraftIdOf(key) : null
+    const wasEditingDraft = Boolean(rec.ui.hereWords) && !watched(rec)
+    const submittingDraftId = wasEditingDraft ? this.activeDraftIdOf(key) : null
+    const submittingSlotNumber = submittingDraftId ? this.draftTakeById(key, submittingDraftId)?.number : undefined
 
     // Async Render-after-Enhance (cl-1407, Owner decision 2026-12-17):
     // When Render is pressed while prompt enhancement is still running on this draft,
@@ -3326,8 +3354,9 @@ export class CanvasStore {
     }
 
     // Convert the draft slot in place into the newly queued/running take (Owner decision 2026-12-18):
-    // remove the draft entry BEFORE adding the optimistic take and skip draft-resync in watchTake so
-    // the rail's total slot count never duplicates/clones, while all other drafts remain intact.
+    // remove the draft entry BEFORE adding the optimistic take, anchor its original `vN` slot number
+    // so the rendering take never jumps above higher-numbered takes, and immediately exit editable
+    // prompt mode (`words = false`) for every asset kind (image, video, audio, text tool).
     if (submittingDraftId) {
       const curDrafts = this.draftTakes.get(id)
       if (curDrafts) {
@@ -3341,16 +3370,27 @@ export class CanvasStore {
     this.updateRecord(id, (cur) => ({
       ...cur,
       render: addOptimisticTake(cur.render, take),
+      ui:
+        submittingSlotNumber !== undefined
+          ? { ...cur.ui, takeSlots: { ...cur.ui.takeSlots, [take]: submittingSlotNumber } }
+          : cur.ui,
     }))
 
     const aimed = this.aims.get(id) === take
     if (aimed) this.aims.delete(id)
-    if (aimed && (asset.kind === "image" || asset.kind === "video")) this.watchTake(key, take, asset.kind === "video", true)
+    if (aimed || wasEditingDraft) {
+      this.watchTake(key, take, false, true)
+    }
     this.clearAssetLevelFailures(id)
     this.updateRecord(id, (cur) => ({
       ...cur,
       render: startRenderOverlay(cur.render, { takeId: take }),
-      ui: { ...cur.ui, waiting: undefined, scrub: undefined },
+      ui: {
+        ...cur.ui,
+        waiting: undefined,
+        scrub: undefined,
+        ...(wasEditingDraft ? { hereWords: undefined, continuing: undefined, continuingFps: undefined } : {}),
+      },
     }))
 
     const settle = (ackSeq?: MutationSeq) => {

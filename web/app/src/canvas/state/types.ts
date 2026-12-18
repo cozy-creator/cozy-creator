@@ -209,6 +209,8 @@ export interface NodeUiState {
   readonly collapsed?: boolean
   /** Highest version number observed for this node in the current session (including discarded takes). */
   readonly maxVersionSeen?: number
+  /** Logical vN slot numbers anchored to in-flight takes converted from draft slots (Owner decision 2026-12-18). */
+  readonly takeSlots?: Readonly<Record<string, number>>
 }
 
 /** Single canonical per-node state record stored in `CanvasStore`'s `Map<NodeId, NodeRecord>`. */

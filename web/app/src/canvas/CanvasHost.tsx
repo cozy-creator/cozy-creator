@@ -30,7 +30,7 @@ import type { Box } from "./graph"
 import { Placer } from "./place"
 import { leadsTo } from "./RunFace"
 import { Dots, Sheet } from "./Sheet"
-import { aspectOf, bandOf, bodyBox, HEAD, madeHere, shownOf, viewedFailedVersion } from "./shown"
+import { aspectOf, bandOf, bodyBox, HEAD, madeHere, shownOf, takingOf, viewedFailedVersion } from "./shown"
 import { isControl, pressBeganOutside } from "../ui/press"
 import { ToolPanel } from "./ToolPanel"
 import { keys, stepZoom, ZOOMS, ZoomControl, type ZoomItem } from "./ZoomControl"
@@ -513,7 +513,10 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
       const owner = { name }
       store.inPlace = owner
       store.view(name)
-      const words = !view.asset.prefixes?.some((version) => !version.failure) && !view.asset.sha256
+      const activeTakes = takingOf(view)
+      const inFlight = activeTakes.length > 0 || Boolean(view.asset.making?.length)
+      const hasRendered = Boolean(view.asset.prefixes?.some((version) => !version.failure) || view.asset.sha256)
+      const words = !hasRendered && !inFlight
       if (words) {
         store.focusing = name
         store.ensureDraftForLive(name)
@@ -521,6 +524,9 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
         store.prefetchVersionInputs(name)
       }
       store.patchUi(name, { here: true, hereWords: words || undefined })
+      if (!words && !hasRendered && activeTakes.length > 0) {
+        store.watchTake(name, activeTakes[activeTakes.length - 1].id, false, true)
+      }
       if (store.writeOnOpen === name) {
         const opened = store.get(name) ?? view
         const number = shownOf(opened)?.number

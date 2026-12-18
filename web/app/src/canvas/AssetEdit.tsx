@@ -967,7 +967,8 @@ const Sections = createContext<{ row: number | null; setRow: Dispatch<SetStateAc
  *  slot), and the list of prompts that adds up to it (H3's beats). */
 export function framedOf(view: NodeRecord, fields: ToolField[]): ToolField[] {
   // A picture or a video with no tool asks nothing: its words are a tool's to ask for (Paul, 11-12, cl-933).
-  if (!view.ui.hereWords || (!view.asset?.tool && view.asset?.kind !== "text")) return []
+  // Never mount editable prompts while watching a rendering/queued take (Owner decision 2026-12-18).
+  if (!view.ui.hereWords || watched(view) || (!view.asset?.tool && view.asset?.kind !== "text")) return []
   const rows = fields.find((field) => timedList(field) && field.members?.some((member) => member.type === "prompt"))
   const first = mainText(fields) ?? (rows ? undefined : fields.find((field) => field.type === "slot" && !field.hidden))
   return [...(first ? [first] : []), ...(rows ? [rows] : [])]

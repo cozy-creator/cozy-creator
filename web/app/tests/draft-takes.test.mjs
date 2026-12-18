@@ -82,6 +82,8 @@ const {
 
 const { orderTakes, shouldShowRenderButton, shouldShowTakesRail } = await import("../src/canvas/takeOrder.ts")
 const { addOptimisticTake, QUIET_RENDER, watchTakeOverlay } = await import("../src/canvas/state/index.ts")
+const { takingOf, watched } = await import("../src/canvas/shown.ts")
+const { framedOf } = await import("../src/canvas/AssetEdit.tsx")
 const { RewriteStore, rewriteStore } = await import("../src/canvas/rewriteStore.ts")
 const { CanvasStore } = await import("../src/canvas/CanvasStore.ts")
 
@@ -1054,6 +1056,176 @@ describe("unified vN chronological ordering, newest-take cloning, and in-place s
     store.run("shot")
     await new Promise((r) => setTimeout(r, 20))
     assert.equal(store.draftTakesOf("shot").length, 0, "Converting the only draft must NOT spawn a phantom duplicate draft")
+
+    store.retire()
+  })
+})
+
+describe("rendering order preservation & exiting editable prompt mode on Render (Owner decision 2026-12-18)", () => {
+  it("never hoists a rendering take above higher-numbered drafts or versions, even across concurrent out-of-order runs", () => {
+    const versions = [
+      { number: 1, run: 1 },
+      { number: 2, run: 2 },
+    ]
+    const draft4 = { id: "d-4", number: 4, createdAt: 1000 }
+    const draft5 = { id: "d-5", number: 5, createdAt: 2000 }
+
+    // 1. Render v3 while v4 (version) and v5 (draft) exist -> v3 stays strictly BELOW v4 and v5!
+    const belowHigherVersion = orderTakes({
+      versions: [...versions, { number: 4, run: 101 }],
+      pending: [{ id: "take-3", run: 102, slotNumber: 3 }],
+      drafts: [draft5],
+    })
+    assert.deepEqual(
+      belowHigherVersion.map((i) => `${i.kind}:${i.number}`),
+      ["draft:5", "version:4", "pending:3", "version:2", "version:1"],
+    )
+
+    // 2. Render v5 first (run 101), then render v3 second (run 102) while v4 stays draft:
+    // v3 (newer run 102) MUST stay below v4 (draft) and v5 (older run 101)!
+    const concurrentOutOfOrder = orderTakes({
+      versions,
+      pending: [
+        { id: "take-5", run: 101, slotNumber: 5 },
+        { id: "take-3", run: 102, slotNumber: 3 },
+      ],
+      drafts: [draft4],
+    })
+    assert.deepEqual(
+      concurrentOutOfOrder.map((i) => `${i.kind}:${i.number}`),
+      ["pending:5", "draft:4", "pending:3", "version:2", "version:1"],
+    )
+  })
+
+  it("immediately exits editable prompt mode on Render for BOTH image and video nodes (even during debounced save + SSE echo) and preserves slotNumber", async () => {
+    let etagSeq = 1
+    const submittedTakes = []
+    let releasePatch
+    const patchGate = new Promise((r) => { releasePatch = r })
+    const client = {
+      async patchAsset() {
+        await patchGate
+        return { etag: `e-${++etagSeq}`, warnings: [] }
+      },
+      async render(_projectId, names, _on, _once, also) {
+        submittedTakes.push({ name: names[0], take: also?.takes?.[0] })
+        return { run: 201 }
+      },
+      async run(_projectId, number) {
+        return { number, status: "running", output: [] }
+      },
+      async asset() {
+        return { versions: [] }
+      },
+    }
+    const outbox = {
+      add(action) {
+        Promise.resolve().then(() => action.send("k", new AbortController().signal)).then((r) => action.done?.(r))
+      },
+    }
+    const store = new CanvasStore(client, outbox, "proj-exit-edit", [], { machines: () => ["gpu-1"] })
+    store.attach({ getNode: () => undefined, replaceNodes() {}, upsertNodes() {}, updateNode() {}, removeNodes() {} })
+    store.applyCanvas({ img: { x: 0, y: 0, w: 300 }, vid: { x: 400, y: 0, w: 300 } }, 1)
+    store.applyState({
+      id: "proj-exit-edit",
+      key: "E",
+      assets: [
+        {
+          name: "img",
+          standing: "current",
+          kind: "image",
+          noun: "version",
+          tool: "qwen-image-2/image",
+          versions: 2,
+          version: 2,
+          status: "version 2",
+          fields: { instructions: "base img", node_kind: "image" },
+          prefixes: [
+            { number: 1, run: 1, main: { output: "image", field: "image", path: "v1.png", sha256: "s1" } },
+            { number: 2, run: 2, main: { output: "image", field: "image", path: "v2.png", sha256: "s2" } },
+          ],
+          chosen: [],
+          etag: "e-1",
+        },
+        {
+          name: "vid",
+          standing: "missing",
+          kind: "video",
+          noun: "take",
+          tool: "ltx-2/video",
+          versions: 0,
+          status: "",
+          fields: { prompt: "initial video prompt", node_kind: "video" },
+          prefixes: [],
+          chosen: [],
+          etag: "e-2",
+        },
+      ],
+      began: 1,
+    })
+
+    const promptFields = [{ field: "prompt", label: "Prompt", type: "prompt" }]
+
+    // 1. Video node: edit prompt -> immediately click Render -> MUST exit hereWords & framedOf() === []!
+    store.patchUi("vid", { here: true, hereWords: true })
+    const vidDraft = store.ensureDraftForLive("vid")
+    assert.ok(vidDraft)
+    store.setDraft("vid", "prompt", "edited video prompt right before render")
+    assert.equal(framedOf(store.get("vid"), promptFields).length, 1, "Prompt is editable before clicking Render")
+
+    store.run("vid")
+    const vidAfterRun = store.get("vid")
+    assert.equal(vidAfterRun?.ui.hereWords, undefined, "Video node MUST clear hereWords immediately on Render")
+    assert.ok(watched(vidAfterRun), "Video node immediately watches the rendering take")
+    assert.equal(framedOf(vidAfterRun, promptFields).length, 0, "framedOf MUST be empty while watching rendering video")
+
+    // Release debounced save & simulate SSE snapshot echoing the running take -> hereWords MUST stay cleared!
+    releasePatch()
+    await new Promise((r) => setTimeout(r, 25))
+    const vidTakeId = submittedTakes.find((t) => t.name === "vid")?.take
+    assert.ok(vidTakeId)
+    store.applyState({
+      id: "proj-exit-edit",
+      key: "E",
+      assets: [
+        store.get("img").serverAsset,
+        {
+          ...store.get("vid").serverAsset,
+          standing: "making",
+          making: [201],
+          takes: [{ id: vidTakeId, run: 201 }],
+        },
+      ],
+      began: 2,
+    })
+    assert.equal(store.get("vid")?.ui.hereWords, undefined, "SSE snapshot during render must NOT flip hereWords back on")
+    assert.equal(takingOf(store.get("vid"))[0]?.slotNumber, 1, "takeSlots preserves v1 slotNumber after Calcifer echoes asset.takes")
+
+    // 2. Image node with [v4 Draft, v3 Draft, v2, v1]: edit v3 and render v3 -> exits edit mode & preserves slotNumber 3!
+    store.patchUi("img", { here: true })
+    const d3 = await store.newDraftTake("img")
+    const d4 = await store.newDraftTake("img")
+    assert.equal(d3.number, 3)
+    assert.equal(d4.number, 4)
+    store.selectDraftTake("img", d3.id)
+    store.setDraft("img", "instructions", "v3 prompt edited right before render")
+    store.run("img")
+
+    const imgAfterRun = store.get("img")
+    assert.equal(imgAfterRun?.ui.hereWords, undefined, "Image node clears hereWords immediately on Render")
+    assert.ok(watched(imgAfterRun), "Image node immediately watches v3")
+    const imgPending = takingOf(imgAfterRun)
+    assert.equal(imgPending[0]?.slotNumber, 3, "v3 preserves slotNumber 3")
+    const imgOrder = orderTakes({
+      versions: imgAfterRun.asset.prefixes,
+      pending: imgPending,
+      drafts: store.draftTakesOf("img"),
+    })
+    assert.deepEqual(
+      imgOrder.map((i) => `${i.kind}:${i.number}`),
+      ["draft:4", "pending:3", "version:2", "version:1"],
+      "v3 stays strictly below v4 Draft and above v2 Rendered!",
+    )
 
     store.retire()
   })
