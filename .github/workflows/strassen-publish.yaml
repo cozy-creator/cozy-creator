@@ -42,7 +42,7 @@ on:
         default: ''
         type: string
       allow_csrc_drift:
-        description: "Escape hatch: allow reusing CUDA sidecars even if crates/strassen/csrc/, sidecar build scripts, or pinned kernel repo refs changed since reuse_sidecars_from"
+        description: "Escape hatch: allow reusing CUDA sidecars even if crates/strassen-kernels/csrc/, sidecar build scripts, or pinned kernel repo refs changed since reuse_sidecars_from"
         required: false
         default: false
         type: boolean
@@ -164,9 +164,9 @@ jobs:
           ws_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           sha8="${GITHUB_SHA:0:8}"
           version="${tag:-${ws_version}+g${sha8}}"
-          supported="$(tr -d '[:space:]' < crates/strassen/linux-sm.txt)"
+          supported="$(tr -d '[:space:]' < crates/strassen-kernels/linux-sm.txt)"
           arches="${INPUT_SM_ARCHES:-$supported}"
-          windows_sms="$(tr -d '[:space:]' < crates/strassen/windows-sm.txt)"
+          windows_sms="$(tr -d '[:space:]' < crates/strassen-kernels/windows-sm.txt)"
           echo "windows_sms=$windows_sms" >> "$GITHUB_OUTPUT"
           IFS=',' read -r -a requested <<< "$arches"
           for sm in "${requested[@]}"; do
@@ -210,7 +210,7 @@ jobs:
             /^[[:space:]]*image:[[:space:]]*nvidia\/cuda:/ {
               img = $2; gsub(/["\047]/, "", img); print "cuda_image=" img; next
             }
-            /^[[:space:]]*repository:[[:space:]]*(cozy-creator\/cozy-runtime|NVIDIA\/cutlass|Comfy-Org\/comfy-kitchen)([[:space:]]*(#.*)?)?$/ {
+            /^[[:space:]]*repository:[[:space:]]*(NVIDIA\/cutlass|Comfy-Org\/comfy-kitchen)([[:space:]]*(#.*)?)?$/ {
               repo = $2; next
             }
             repo != "" && /^[[:space:]]*ref:[[:space:]]*/ {
@@ -284,11 +284,13 @@ jobs:
 
           git fetch --no-tags --depth=1 origin "+refs/tags/$REUSE_TAG:refs/tags/$REUSE_TAG"
           drift="$(git diff --name-only "$REUSE_TAG"..HEAD -- \
-            crates/strassen/csrc/ \
-            crates/strassen/scripts/build_sidecar.sh \
-            crates/strassen/scripts/build_sidecar.ps1)"
+            crates/strassen-kernels/csrc/ \
+            crates/strassen-kernels/scripts/build_sidecar.sh \
+            crates/strassen-kernels/scripts/build_sidecar.ps1 \
+            crates/strassen-kernels/linux-sm.txt \
+            crates/strassen-kernels/windows-sm.txt)"
 
-          # Also detect bumps to pinned external kernel repositories (cozy-runtime, NVIDIA/cutlass,
+          # Also detect bumps to pinned external kernel repositories (NVIDIA/cutlass,
           # Comfy-Org/comfy-kitchen) or the CUDA container image without false-positiving on unrelated workflow edits (CI-12).
           extract_kernel_pins() {
             awk '
@@ -298,7 +300,7 @@ jobs:
                 print "cuda_image=" img
                 next
               }
-              /^[[:space:]]*repository:[[:space:]]*(cozy-creator\/cozy-runtime|NVIDIA\/cutlass|Comfy-Org\/comfy-kitchen)([[:space:]]*(#.*)?)?$/ {
+              /^[[:space:]]*repository:[[:space:]]*(NVIDIA\/cutlass|Comfy-Org\/comfy-kitchen)([[:space:]]*(#.*)?)?$/ {
                 repo = $2
                 next
               }
@@ -313,10 +315,9 @@ jobs:
           head_pins="$(extract_kernel_pins < .github/workflows/strassen-publish.yaml)"
           old_pins="$(git show "$REUSE_TAG":.github/workflows/strassen-publish.yaml | extract_kernel_pins)"
           if ! printf '%s\n' "$head_pins" | grep -q '^cuda_image=' || \
-             ! printf '%s\n' "$head_pins" | grep -q '^cozy-creator/cozy-runtime=' || \
              ! printf '%s\n' "$head_pins" | grep -q '^NVIDIA/cutlass=' || \
              ! printf '%s\n' "$head_pins" | grep -q '^Comfy-Org/comfy-kitchen='; then
-            echo "::error::failed to extract pinned CUDA image and cozy-creator/cozy-runtime, NVIDIA/cutlass, Comfy-Org/comfy-kitchen refs from .github/workflows/strassen-publish.yaml"
+            echo "::error::failed to extract pinned CUDA image and NVIDIA/cutlass, Comfy-Org/comfy-kitchen refs from .github/workflows/strassen-publish.yaml"
             exit 1
           fi
           if [ "$old_pins" != "$head_pins" ]; then
@@ -1189,7 +1190,7 @@ jobs:
           mkdir -p "$stage"
 
           # 1. Compile universal Apple Silicon Metal shader library (M1–M5, MSL 3.1).
-          bash ./crates/strassen/scripts/build_metallib.sh "$stage/strassen_kernels_apple.metallib"
+          bash ./crates/strassen-kernels/scripts/build_metallib.sh "$stage/strassen_kernels_apple.metallib"
           chmod 0644 "$stage/strassen_kernels_apple.metallib"
           metallib_magic="$(head -c 4 "$stage/strassen_kernels_apple.metallib" || true)"
           if [ "$metallib_magic" != "MTLB" ]; then
@@ -1326,7 +1327,7 @@ jobs:
           retention-days: 14
 
   # Fan out per-(arch, SM) Linux CUDA sidecar compilation across parallel runners (xs-259),
-  # sharing one pinned CUTLASS + comfy-kitchen + cozy-runtime cache across all shards.
+  # sharing one pinned CUTLASS + comfy-kitchen cache across all shards.
   build-sidecars-linux:
     name: sidecar (${{ matrix.name }} sm${{ matrix.sm }})
     needs: [plan]
@@ -1347,25 +1348,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Cache pinned kernel repositories (cozy-runtime, CUTLASS, comfy-kitchen)
+      - name: Cache pinned kernel repositories (CUTLASS, comfy-kitchen)
         id: kernel-repos-cache
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
-            third_party/cozy-runtime
             third_party/cutlass
             third_party/comfy-kitchen
           key: kernel-repos-Linux-${{ needs.plan.outputs.kernel_pins_hash }}
-
-      - name: Checkout pinned cozy-runtime kernels
-        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          repository: cozy-creator/cozy-runtime
-          ref: b0aa48046191e42d6f70b10334f1e1b95dc15e3c
-          path: third_party/cozy-runtime
-          fetch-depth: 1
-          persist-credentials: false
 
       - name: Checkout pinned NVIDIA CUTLASS (v4.9.0)
         if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
@@ -1398,61 +1388,69 @@ jobs:
           nvcc --version
           mkdir -p dist
 
-          # Builds full per-SM CUDA sidecar (elementwise/cuDNN/VAE + pinned cozy-runtime
-          # quantized/Conv8/W4A8/SVDQ + CUTLASS INT8/TMA/FP8 GEMM + comfy-kitchen v0.2.44 na3d/Sol/Sage).
+          # Builds full per-SM CUDA sidecar from crates/strassen-kernels/ + CUTLASS + comfy-kitchen v0.2.44.
           # Invoke via `bash` in case actions/checkout REST fallback drops +x.
           out="dist/libstrassen_kernels_sm${SM}-${ARCH_SLUG}.so"
-          bash ./crates/strassen/scripts/build_sidecar.sh \
+          bash ./crates/strassen-kernels/scripts/build_sidecar.sh \
             --arch "sm${SM}" \
             --out "$out" \
-            --cozy-runtime-dir "$PWD/third_party/cozy-runtime" \
             --cutlass-dir "$PWD/third_party/cutlass" \
             --comfy-kitchen-dir "$PWD/third_party/comfy-kitchen"
           chmod 0755 "$out"
 
-          # Verify expected quantized/CUTLASS/comfy-kitchen symbols were compiled into the sidecar.
-          exported_syms="$(nm -D --defined-only "$out" | awk '$2 == "T" { print $3 }')"
+          # Verify single public `kernel_table` export and compiled internal symbols.
+          # Use temp files rather than `printf ... | grep -q` to avoid SIGPIPE under `set -o pipefail`.
+          exported_syms_file="$(mktemp)"
+          internal_syms_file="$(mktemp)"
+          trap 'rm -f "$exported_syms_file" "$internal_syms_file"' EXIT
+          nm -D --defined-only "$out" | awk '$2 == "T" { print $3 }' > "$exported_syms_file"
+          if ! grep -Fxq "kernel_table" "$exported_syms_file"; then
+            echo "::error::$out is missing sole public C-ABI export 'kernel_table' for sm${SM}"
+            exit 1
+          fi
+          nm --defined-only "$out" | awk '($2 == "T" || $2 == "t") { print $3 }' > "$internal_syms_file"
           required_syms=(
-            cozy_int8_rotate_quantize
-            strassen_fp8_quantize
-            strassen_int8_gemv
-            strassen_window_attention_na3d
-            strassen_na3d
-            strassen_ck_adaln_bf16
-            strassen_ck_rms_adaln_bf16
-            strassen_ck_group_norm_pad3d_workspace_bytes
-            strassen_ck_group_norm_stats3d
-            strassen_ck_group_norm_pad3d
-            strassen_ck_cutlass_conv3d_fp16
+            kernel_table
+            quantize_int8_hadamard
+            quantize_fp8_rowwise
+            gemv_int8_hadamard
+            window_attention_3d
+            neighborhood_attention_3d
+            ck_adaln_layer_norm_bf16
+            ck_adaln_rms_norm_bf16
+            group_norm_silu_pad3d_workspace_bytes
+            group_norm_stats_3d
+            group_norm_silu_pad3d
+            ck_conv3d_fp16
           )
           if [ "$SM" != "103" ]; then
             required_syms+=(
-              cozy_int8_mma_sync_gemm
-              strassen_ck_int8_gemm
-              strassen_w4a8_gemm
-              strassen_conv8
-              strassen_attn_sol_workspace_bytes
-              strassen_attn_sol_bf16
-              strassen_attn_int8_dense_bf16
-              strassen_comfy_kitchen_sol_bf16
-              strassen_comfy_kitchen_sage_int8_bf16
+              gemm_int8_mma
+              ck_gemm_int8_mma
+              gemm_w4a8_mma
+              conv3d_int8_mma
+              block_sparse_attention_workspace_bytes
+              block_sparse_attention_int8_mma
+              attention_int8_mma
+              ck_block_sparse_attention_int8_mma
+              ck_attention_int8_mma
             )
           fi
           case "$SM" in
-            90|100) required_syms+=(strassen_int8_tma_gemm) ;;
+            90|100) required_syms+=(gemm_int8_tma) ;;
           esac
           case "$SM" in
-            90|100|103|120|121) required_syms+=(strassen_fp8_gemm) ;;
+            90|100|103|120|121) required_syms+=(gemm_fp8_tma) ;;
           esac
           case "$SM" in
-            100|103|120|121) required_syms+=(strassen_nvfp4_gemm) ;;
+            100|103|120|121) required_syms+=(gemm_nvfp4) ;;
           esac
           case "$SM" in
-            120|121) required_syms+=(strassen_svdq_quantize strassen_svdq_gemm) ;;
+            120|121) required_syms+=(svdquant_quantize svdquant_gemm) ;;
           esac
           for sym in "${required_syms[@]}"; do
-            if ! printf '%s\n' "$exported_syms" | grep -qx "$sym"; then
-              echo "::error::$out is missing expected exported symbol '$sym' for sm${SM}"
+            if ! grep -Fxq "$sym" "$internal_syms_file"; then
+              echo "::error::$out is missing expected compiled symbol '$sym' for sm${SM}"
               exit 1
             fi
           done
@@ -1578,25 +1576,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Cache pinned kernel repositories (cozy-runtime, CUTLASS, comfy-kitchen)
+      - name: Cache pinned kernel repositories (CUTLASS, comfy-kitchen)
         id: kernel-repos-cache
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
-            third_party/cozy-runtime
             third_party/cutlass
             third_party/comfy-kitchen
           key: kernel-repos-Windows-${{ needs.plan.outputs.kernel_pins_hash }}
-
-      - name: Checkout pinned cozy-runtime kernels
-        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          repository: cozy-creator/cozy-runtime
-          ref: b0aa48046191e42d6f70b10334f1e1b95dc15e3c
-          path: third_party/cozy-runtime
-          fetch-depth: 1
-          persist-credentials: false
 
       - name: Checkout pinned NVIDIA CUTLASS (v4.9.0)
         if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
@@ -1686,60 +1673,23 @@ jobs:
           $DistDir = Join-Path $PWD "dist"
           New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
-          # Builds full per-SM Windows CUDA sidecar (elementwise/cuDNN/VAE/NVFP4/MoE + pinned
-          # cozy-runtime quantized/Conv8/W4A8/SVDQ + CUTLASS mma.sync INT8 & MSVC-safe FP8 TMA GEMM
-          # + comfy-kitchen v0.2.44 na3d/Sol/Sage).
-          $CozyRuntimeDir = Join-Path $PWD "third_party\cozy-runtime"
+          # Builds full per-SM Windows CUDA sidecar from crates/strassen-kernels/ + CUTLASS + comfy-kitchen v0.2.44.
           $CutlassDir = Join-Path $PWD "third_party\cutlass"
           $ComfyKitchenDir = Join-Path $PWD "third_party\comfy-kitchen"
           $IndivName = "strassen_kernels_sm$Sm-windows-x86_64.dll"
           $OutDll = Join-Path $DistDir $IndivName
-          & .\crates\strassen\scripts\build_sidecar.ps1 `
+          & .\crates\strassen-kernels\scripts\build_sidecar.ps1 `
             -Arch "sm$Sm" `
             -Out $OutDll `
-            -CozyRuntimeDir $CozyRuntimeDir `
             -CutlassDir $CutlassDir `
             -ComfyKitchenDir $ComfyKitchenDir
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          # Verify expected quantized/CUTLASS/Sol/comfy-kitchen symbols were exported from the DLL
-          # (matching `ArchSpec::required_sidecar_symbols(is_windows = true)`).
+          # Verify sole public `kernel_table` export from the DLL (`xs-257` Rule 7).
           $ExportsText = (& dumpbin /EXPORTS $OutDll | Out-String)
           if ($LASTEXITCODE -ne 0) { throw "dumpbin /EXPORTS failed for $OutDll" }
-          $RequiredSyms = @(
-            "cozy_int8_rotate_quantize",
-            "strassen_fp8_quantize",
-            "strassen_int8_gemv",
-            "cozy_int8_mma_sync_gemm",
-            "strassen_ck_int8_gemm",
-            "strassen_w4a8_gemm",
-            "strassen_conv8",
-            "strassen_attn_sol_workspace_bytes",
-            "strassen_attn_sol_bf16",
-            "strassen_attn_int8_dense_bf16",
-            "strassen_window_attention_na3d",
-            "strassen_na3d",
-            "strassen_comfy_kitchen_sol_bf16",
-            "strassen_comfy_kitchen_sage_int8_bf16",
-            "strassen_ck_adaln_bf16",
-            "strassen_ck_rms_adaln_bf16",
-            "strassen_ck_group_norm_pad3d_workspace_bytes",
-            "strassen_ck_group_norm_stats3d",
-            "strassen_ck_group_norm_pad3d",
-            "strassen_ck_cutlass_conv3d_fp16"
-          )
-          if ($Sm -eq "120" -or $Sm -eq "121") {
-            $RequiredSyms += @(
-              "strassen_fp8_gemm",
-              "strassen_nvfp4_gemm",
-              "strassen_svdq_quantize",
-              "strassen_svdq_gemm"
-            )
-          }
-          foreach ($Sym in $RequiredSyms) {
-            if ($ExportsText -notmatch "(?m)\b$([regex]::Escape($Sym))\b") {
-              throw "$OutDll is missing expected exported symbol '$Sym' for sm$Sm"
-            }
+          if ($ExportsText -notmatch "(?m)\bkernel_table\b") {
+            throw "$OutDll is missing sole public C-ABI export 'kernel_table' for sm$Sm"
           }
 
           # Remove MSVC import/export artifacts (.lib/.exp) emitted by `nvcc --shared`.

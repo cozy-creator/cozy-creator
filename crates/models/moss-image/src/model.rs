@@ -638,7 +638,7 @@ impl MossDiTBlock {
     ///   + FlashAttention directly on contiguous Q/K/V views.
     /// - Otherwise (`s_cond != s_uncond`): runs ONE single `rope_cfg_packed.apply_qk_in_place`
     ///   over contiguous `[1, s_cond + s_uncond, h, hd]` `q_packed`/`k_packed`, then two zero-copy
-    ///   contiguous `B = 1` SDPA calls (keeping `SolInt8` active with zero padding error).
+    ///   contiguous `B = 1` SDPA calls (keeping `BlockSparseInt8Mma` active with zero padding error).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_cfg_batched(
         &self,
@@ -712,7 +712,7 @@ impl MossDiTBlock {
                                     self.attn.forward_into(in_s, &q, &k, &v, spec, &mut out_4d)
                                 } else {
                                     // Single packed QK-RMSNorm+RoPE launch over contiguous `[1, s_cond + s_uncond, h, hd]`
-                                    // + two zero-copy contiguous `B = 1` SDPA calls (keeping `SolInt8` active, zero padding error!).
+                                    // + two zero-copy contiguous `B = 1` SDPA calls (keeping `BlockSparseInt8Mma` active, zero padding error!).
                                     let mut q_packed = q_all.view([1, total_seq, h, hd])?;
                                     let mut k_packed = k_all.view([1, total_seq, h, hd])?;
                                     let v_packed = v_all.view([1, total_seq, h, hd])?;

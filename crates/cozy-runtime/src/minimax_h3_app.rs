@@ -1721,9 +1721,10 @@ impl MinimaxH3Request {
     /// [`strassen::adapter::AttentionTable`] (`profile` + optional explicit `attention_backend`
     /// override).
     ///
-    /// Defaults to [`InferenceProfile::Fast`] (`4+4` Hybrid Sol on Turbo, `10+20` on Regular;
-    /// `SolInt8` on SM80–89/120–121, native Hopper `SolWgmma` on SM90, native Blackwell `SolFp8`
-    /// on SM100/103). Callers can opt into 100% lossless dense via `profile = "quality"` or `"exact"`.
+    /// Defaults to [`InferenceProfile::Fast`] (`4+4` Hybrid block-sparse on Turbo, `10+20` on Regular;
+    /// `BlockSparseInt8Mma` on SM80–89/120–121, native Hopper `BlockSparseInt8Fp8Wgmma` on SM90,
+    /// native Blackwell `BlockSparseFp8Tcgen05` on SM100/103). Callers can opt into 100% lossless
+    /// dense via `profile = "quality"` or `"exact"`.
     pub fn resolve_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
         let workload = if self.turbo {
             ModelWorkload::H3Turbo
@@ -10949,7 +10950,7 @@ mod tests {
         assert_eq!(default_req.profile, InferenceProfile::Fast);
         assert_eq!(default_req.attention_backend, None);
         let default_pol_4090 = default_req.resolve_attention_policy(SmArch::Sm89).unwrap();
-        assert_eq!(default_pol_4090.backend, AttentionBackend::SolInt8);
+        assert_eq!(default_pol_4090.backend, AttentionBackend::BlockSparseInt8Mma);
         assert_eq!(default_pol_4090.dense_first_steps, 4);
         assert_eq!(default_pol_4090.min_seq_len, 0);
 
@@ -10961,7 +10962,7 @@ mod tests {
         .unwrap();
         assert!(!regular_req.turbo);
         let regular_pol_4090 = regular_req.resolve_attention_policy(SmArch::Sm89).unwrap();
-        assert_eq!(regular_pol_4090.backend, AttentionBackend::SolInt8);
+        assert_eq!(regular_pol_4090.backend, AttentionBackend::BlockSparseInt8Mma);
         assert_eq!(regular_pol_4090.dense_first_steps, 10);
         assert_eq!(regular_pol_4090.min_seq_len, 0);
         let default_turbo_req = MinimaxH3Request::from_payload(
@@ -10972,36 +10973,36 @@ mod tests {
         .unwrap();
         assert_eq!(default_turbo_req.profile, InferenceProfile::Fast);
         let default_turbo_4090 = default_turbo_req.resolve_attention_policy(SmArch::Sm89).unwrap();
-        assert_eq!(default_turbo_4090.backend, AttentionBackend::SolInt8);
+        assert_eq!(default_turbo_4090.backend, AttentionBackend::BlockSparseInt8Mma);
         assert_eq!(default_turbo_4090.dense_first_steps, 4);
         assert_eq!(default_turbo_4090.min_seq_len, 0);
         let default_pol_h100 = default_turbo_req.resolve_attention_policy(SmArch::Sm90).unwrap();
-        assert_eq!(default_pol_h100.backend, AttentionBackend::SolWgmma);
-        assert_eq!(default_pol_h100.dense_step_backend, AttentionBackend::Cudnn9);
+        assert_eq!(default_pol_h100.backend, AttentionBackend::BlockSparseInt8Fp8Wgmma);
+        assert_eq!(default_pol_h100.dense_step_backend, AttentionBackend::Cudnn);
         assert_eq!(
             default_pol_h100.min_seq_len,
             strassen::adapter::H3_DATACENTER_MIN_SOL_SEQ_LEN
         );
-        // Hopper H100 routes dense warmup / short sequences (< 16k) to `Cudnn9` BF16 (measured
-        // 37.4s/step vs 44.6s/step for `Sage2Fp8` on H100), and native WGMMA `SolWgmma` on long
-        // 5s/15s clips (33k–99k tokens).
+        // Hopper H100 routes dense warmup / short sequences (< 16k) to `Cudnn` BF16 (measured
+        // 37.4s/step vs 44.6s/step for `Int8Fp8Wgmma` on H100), and native WGMMA
+        // `BlockSparseInt8Fp8Wgmma` on long 5s/15s clips (33k–99k tokens).
         assert_eq!(
             default_pol_h100
                 .effective_backend(SmArch::Sm90, 5, 4, 8, 8_192, 512, false)
                 .unwrap(),
-            AttentionBackend::Cudnn9
+            AttentionBackend::Cudnn
         );
         for seq_len in [33_000usize, 99_000] {
             assert_eq!(
                 default_pol_h100
                     .effective_backend(SmArch::Sm90, 5, 4, 8, seq_len, 1000, false)
                     .unwrap(),
-                AttentionBackend::SolWgmma
+                AttentionBackend::BlockSparseInt8Fp8Wgmma
             );
         }
         let default_pol_b300 = default_turbo_req.resolve_attention_policy(SmArch::Sm103).unwrap();
-        assert_eq!(default_pol_b300.backend, AttentionBackend::SolFp8);
-        assert_eq!(default_pol_b300.dense_step_backend, AttentionBackend::Cudnn9);
+        assert_eq!(default_pol_b300.backend, AttentionBackend::BlockSparseFp8Tcgen05);
+        assert_eq!(default_pol_b300.dense_step_backend, AttentionBackend::Cudnn);
 
         // Explicit `profile: "quality"` and `"exact"` opt into 100% lossless dense attention.
         for lossless in ["quality", "exact"] {
@@ -11024,11 +11025,12 @@ mod tests {
         .unwrap();
         assert_eq!(default_up.profile, InferenceProfile::Fast);
         let up_pol_5090 = default_up.resolve_attention_policy(SmArch::Sm120).unwrap();
-        assert_eq!(up_pol_5090.backend, AttentionBackend::SolInt8);
+        assert_eq!(up_pol_5090.backend, AttentionBackend::BlockSparseInt8Mma);
         assert_eq!(up_pol_5090.dense_first_steps, 1);
 
-        // 2. Explicit `profile: "fast"` on turbo resolves Sol 4+4 on SM89 and SolFp8 on SM103,
-        //    and explicit `attention_backend: "sol-int8"` on SM90 clears `min_seq_len` to 0.
+        // 2. Explicit `profile: "fast"` on turbo resolves BlockSparseInt8Mma 4+4 on SM89 and
+        //    BlockSparseFp8Tcgen05 on SM103, and explicit `attention_backend: "block-sparse-int8-mma"`
+        //    on SM90 clears `min_seq_len` to 0.
         let fast_turbo = MinimaxH3Request::from_payload(
             &json!({"prompt": "neon", "turbo": true, "profile": "fast"}),
             "generate_turbo",
@@ -11037,12 +11039,12 @@ mod tests {
         .unwrap();
         assert_eq!(fast_turbo.profile, InferenceProfile::Fast);
         let pol_4090 = fast_turbo.resolve_attention_policy(SmArch::Sm89).unwrap();
-        assert_eq!(pol_4090.backend, AttentionBackend::SolInt8);
+        assert_eq!(pol_4090.backend, AttentionBackend::BlockSparseInt8Mma);
         assert_eq!(pol_4090.dense_first_steps, 4);
         let pol_b300 = fast_turbo.resolve_attention_policy(SmArch::Sm103).unwrap();
-        assert_eq!(pol_b300.backend, AttentionBackend::SolFp8);
+        assert_eq!(pol_b300.backend, AttentionBackend::BlockSparseFp8Tcgen05);
         let pinned_sol_h100 = MinimaxH3Request::from_payload(
-            &json!({"prompt": "neon", "attention_backend": "sol-int8"}),
+            &json!({"prompt": "neon", "attention_backend": "block-sparse-int8-mma"}),
             "generate",
             &inputs,
         )
@@ -11054,36 +11056,36 @@ mod tests {
             pinned_sol_h100
                 .effective_backend(SmArch::Sm90, 5, 10, 30, 99_000, 1000, false)
                 .unwrap(),
-            AttentionBackend::SolInt8
+            AttentionBackend::BlockSparseInt8Mma
         );
 
-        // 3. Explicit `int8-dense` on Sm103 (B300) is refused loudly at policy resolution,
+        // 3. Explicit `int8-mma` on Sm103 (B300) is refused loudly at policy resolution,
         //    and on supported arches (`Sm89`, `Sm120`) clears `dense_first_steps` to 0 so
         //    explicit dense pins never flip backends mid-denoise at step 5.
         let int8_pin = MinimaxH3Request::from_payload(
-            &json!({"prompt": "neon", "attention_backend": "int8-dense"}),
+            &json!({"prompt": "neon", "attention_backend": "int8-mma"}),
             "generate_turbo",
             &inputs,
         )
         .unwrap();
         assert!(int8_pin.resolve_attention_policy(SmArch::Sm103).is_err());
         let int8_pol_4090 = int8_pin.resolve_attention_policy(SmArch::Sm89).unwrap();
-        assert_eq!(int8_pol_4090.backend, AttentionBackend::Int8Dense);
+        assert_eq!(int8_pol_4090.backend, AttentionBackend::Int8Mma);
         assert_eq!(int8_pol_4090.dense_first_steps, 0);
         let int8_pol_5090 = int8_pin.resolve_attention_policy(SmArch::Sm120).unwrap();
-        assert_eq!(int8_pol_5090.backend, AttentionBackend::Int8Dense);
+        assert_eq!(int8_pol_5090.backend, AttentionBackend::Int8Mma);
         assert_eq!(int8_pol_5090.dense_first_steps, 0);
         assert_eq!(
             int8_pol_5090
                 .effective_backend(SmArch::Sm120, 5, 0, 8, 48000, 1000, false)
                 .unwrap(),
-            AttentionBackend::Int8Dense
+            AttentionBackend::Int8Mma
         );
         assert_eq!(
             int8_pol_5090
                 .effective_backend(SmArch::Sm120, 5, 4, 8, 48000, 1000, false)
                 .unwrap(),
-            AttentionBackend::Int8Dense
+            AttentionBackend::Int8Mma
         );
 
         // 3b. `"quality"` shorthand maps to InferenceProfile when explicit `"profile"` is absent,
@@ -11195,14 +11197,14 @@ mod tests {
             SmArch::Sm89,
         )
         .unwrap();
-        assert_eq!(img_pol.backend, AttentionBackend::Int8Dense);
+        assert_eq!(img_pol.backend, AttentionBackend::Int8Mma);
         assert_eq!(
             img_pol.min_seq_len,
             strassen::adapter::IMAGE_QUANTIZED_DENSE_MIN_SEQ_LEN
         );
         assert_eq!(img_pol.outlier_layers, vec![0]);
 
-        // 6. Owner decision (2026-12-17): consumer `MmaSync` quantized image DiTs use `Int8Dense`
+        // 6. Owner decision (2026-12-17): consumer `MmaSync` quantized image DiTs use `Int8Mma`
         //    by default under `Quality` (block 0 exact, seq_len >= 2048), while `--lane bf16`,
         //    `Exact`, and datacenter Hopper/Blackwell stay exact 16-bit `Auto`.
         for arch in [SmArch::Sm80, SmArch::Sm86, SmArch::Sm89, SmArch::Sm120, SmArch::Sm121] {
@@ -11218,7 +11220,7 @@ mod tests {
                     lane,
                 )
                 .unwrap();
-                assert_eq!(q_pol.backend, AttentionBackend::Int8Dense);
+                assert_eq!(q_pol.backend, AttentionBackend::Int8Mma);
                 assert_eq!(q_pol.outlier_layers, vec![0]);
                 assert_eq!(
                     q_pol.min_seq_len,
@@ -11234,7 +11236,7 @@ mod tests {
                 );
                 assert_eq!(
                     q_pol.effective_backend(arch, 1, 0, 8, 4096, 0, false).unwrap(),
-                    AttentionBackend::Int8Dense
+                    AttentionBackend::Int8Mma
                 );
             }
             let bf16_pol = crate::resolve_image_attention_policy_for_lane(
@@ -12387,7 +12389,7 @@ mod tests {
                     "beats_from": 5.0
                 },
                 "carried_frames": 39,
-                "attention_backend": "int8-dense"
+                "attention_backend": "int8-mma"
             }),
             "generate",
             &staged,
@@ -12403,7 +12405,7 @@ mod tests {
         assert_eq!(with_lat.target_trunk(), MinimaxH3Variant::Ref2va);
         assert_eq!(with_lat.qwen3vl_mode(), Qwen3VlMode::Ref2va);
         let dec_pol = with_lat.resolve_decoder_attention_policy(SmArch::Sm120).unwrap();
-        assert_eq!(dec_pol.backend, AttentionBackend::Int8Dense);
+        assert_eq!(dec_pol.backend, AttentionBackend::Int8Mma);
 
         // 2. Video-only pickup (without `take.latents`) still routes to Ref2va and retains `take_video`.
         let vid_only = MinimaxH3Request::from_payload(

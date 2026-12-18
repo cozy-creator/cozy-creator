@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
 pub use crate::kernels::abi::{
-    CozyAttn4Call, CozyInt8Prologue, CuFunction, CuModule, CuResult, CuStream,
+    CozyInt8Prologue, CuFunction, CuModule, CuResult, CuStream,
     FnCozyFp8Quantize, FnCozyInt8Gemv, FnCozyInt8MmaSyncGemm, FnCozyInt8RotateQuantize,
     FnCozyKernelsAbiVersion, FnCozySvdqGemm, FnCozySvdqQuantize, FnStrassenCausalPad3dBf16F32,
     FnStrassenConv1dF32, FnStrassenConv8, FnStrassenConv8Quant, FnStrassenConvTranspose1dF32,
@@ -3915,7 +3915,7 @@ impl CublasLt {
     /// Returns [`CublasLtRowwiseFp8Status::Unsupported`] cleanly (never panicking or poisoning the
     /// handle) when the host `libcublasLt` rejects `A_SCALE_MODE`/`B_SCALE_MODE = OUTER_VEC_32F`,
     /// returns `CUBLAS_STATUS_NOT_SUPPORTED` / `CUBLAS_STATUS_INVALID_VALUE`, or finds no viable
-    /// heuristic algorithm — enabling transparent fallback to sidecar `strassen_fp8_gemm`.
+    /// heuristic algorithm — enabling transparent fallback to sidecar `gemm_fp8_tma`.
     #[allow(clippy::too_many_arguments)]
     pub fn try_linear_fp8_e4m3_rowwise(
         &self,
@@ -5287,7 +5287,7 @@ fn collect_live_cudnn_sidecars() -> Vec<Arc<KernelSidecarBundle>> {
 
 /// Ensure per-device `varena::working`-backed cuDNN workspace and (up to 256 MiB) persistent NHWC
 /// transpose scratch buffers cover `needed_ws` and `needed_conv_scratch`, binding them into
-/// `sidecar` via `strassen_cudnn_set_external_workspace`.
+/// `sidecar` via `cudnn_set_external_workspace`.
 fn ensure_cudnn_varena_buffers(
     sidecar: &KernelSidecarBundle,
     needed_ws: usize,
@@ -5325,7 +5325,7 @@ fn ensure_cudnn_varena_buffers(
                     )
                 };
                 drop(map);
-                check_cu("strassen_cudnn_set_external_workspace", rc)?;
+                check_cu("cudnn_set_external_workspace", rc)?;
                 return Ok(true);
             }
             (need_ws, need_conv)
@@ -5405,7 +5405,7 @@ fn ensure_cudnn_varena_buffers(
         // Previously bound buffers require a device context sync outside the mutex before free.
         sync_and_free_cudnn_varena_ptrs(dev, &old_bound_ptrs, false);
 
-        check_cu("strassen_cudnn_set_external_workspace", rc)?;
+        check_cu("cudnn_set_external_workspace", rc)?;
         if satisfied {
             return Ok(true);
         }
@@ -5732,7 +5732,7 @@ pub fn release_loaded_cudnn_scratch(device: i32) {
         for sidecar in &live {
             if let Some(f) = sidecar.cudnn().and_then(|c| c.release_scratch) {
                 // SAFETY: `sidecar` holds the `Library` alive for the full duration of this call;
-                // `strassen_cudnn_release_scratch` clears external pointers and bumps generation
+                // `cudnn_release_scratch` clears external pointers and bumps generation
                 // atomically with zeroing `map[target_dev]` under `CUDNN_VARENA_SCRATCH`.
                 let _ = unsafe { f(target_dev) };
             }
@@ -5800,7 +5800,7 @@ impl StrassenKernelOps {
 
     #[inline]
     fn ltx(&self) -> Result<&StrassenLtxOpsBundle> {
-        self.sidecar.require_ltx_ops()
+        Ok(self.sidecar.require_ltx_ops()?)
     }
 
     /// Verify that the loaded sidecar exports all LTX-2.5 dual-stream BF16 elementwise/RoPE/gating kernels.
@@ -5809,7 +5809,7 @@ impl StrassenKernelOps {
         Ok(())
     }
 
-    /// Whether the loaded sidecar exports `cozy_int8_rotate_quantize` + `cozy_int8_mma_sync_gemm`.
+    /// Whether the loaded sidecar exports `quantize_int8_hadamard` + `gemm_int8_mma`.
     pub fn has_int8_convrot(&self) -> bool {
         self.sidecar.has_int8_convrot()
     }
@@ -5820,57 +5820,57 @@ impl StrassenKernelOps {
         self.has_int8_convrot()
     }
 
-    /// Whether the loaded sidecar exports FP8 rowwise activation quantization (`strassen_fp8_quantize`).
+    /// Whether the loaded sidecar exports FP8 rowwise activation quantization (`quantize_fp8_rowwise`).
     #[inline]
     pub fn has_fp8_quantize(&self) -> bool {
         self.sidecar.has_fp8_quantize()
     }
 
-    /// Whether the loaded sidecar exports FP8 rowwise quantization + GEMM (`strassen_fp8_quantize` + `strassen_fp8_gemm`).
+    /// Whether the loaded sidecar exports FP8 rowwise quantization + GEMM (`quantize_fp8_rowwise` + `gemm_fp8_tma`).
     #[inline]
     pub fn has_fp8_gemm(&self) -> bool {
         self.sidecar.has_fp8_gemm()
     }
 
     /// Whether the loaded sidecar exports the native CUTLASS 4.x `sm_120a` FP8 GEMM + Fused
-    /// Residual/Gate EVT epilogue (`strassen_cutlass_fp8_gemm_evt_res_gate_sm120` +
-    /// `strassen_cutlass_fp8_gemm_evt_workspace_bytes`, cr-371).
+    /// Residual/Gate EVT epilogue (`gemm_fp8_gated_residual_tma` +
+    /// `gemm_fp8_gated_residual_tma_workspace_bytes`, cr-371).
     #[inline]
     pub fn has_cutlass_fp8_gemm_evt_sm120(&self) -> bool {
         self.sidecar.has_cutlass_fp8_gemm_evt_sm120()
     }
 
-    /// Whether the loaded sidecar exports TMA INT8 GEMM (`strassen_int8_tma_gemm` + rotate quantizer).
+    /// Whether the loaded sidecar exports TMA INT8 GEMM (`gemm_int8_tma` + rotate quantizer).
     #[inline]
     pub fn has_int8_tma_gemm(&self) -> bool {
         self.sidecar.has_int8_tma_gemm()
     }
 
-    /// Whether the loaded sidecar exports low-batch (`M <= 4`) INT8 GEMV (`strassen_int8_gemv` / `cozy_int8_gemv`).
+    /// Whether the loaded sidecar exports low-batch (`M <= 4`) INT8 GEMV (`gemv_int8_hadamard` / `gemv_int8_hadamard`).
     #[inline]
     pub fn has_int8_gemv(&self) -> bool {
         self.sidecar.has_int8_gemv()
     }
 
-    /// Whether the loaded sidecar exports Blackwell NVFP4 SVDQuant (`strassen_svdq_quantize` + `strassen_svdq_gemm`).
+    /// Whether the loaded sidecar exports Blackwell NVFP4 SVDQuant (`svdquant_quantize` + `svdquant_gemm`).
     #[inline]
     pub fn has_svdq(&self) -> bool {
         self.sidecar.has_svdq()
     }
 
-    /// Whether the loaded sidecar exports group-16 W4A8 ConvRot-256 (`strassen_w4a8_gemm` + rotate quantizer).
+    /// Whether the loaded sidecar exports group-16 W4A8 ConvRot-256 (`gemm_w4a8_mma` + rotate quantizer).
     #[inline]
     pub fn has_w4a8(&self) -> bool {
         self.sidecar.has_w4a8()
     }
 
-    /// Whether the loaded sidecar exports W4A8-to-INT8 weight unpack (`strassen_w4a8_unpack`).
+    /// Whether the loaded sidecar exports W4A8-to-INT8 weight unpack (`w4a8_unpack`).
     #[inline]
     pub fn has_w4a8_unpack(&self) -> bool {
         self.sidecar.has_w4a8_unpack()
     }
 
-    /// Whether the loaded sidecar exports plain block-scaled NVFP4 GEMM (`strassen_nvfp4_gemm`).
+    /// Whether the loaded sidecar exports plain block-scaled NVFP4 GEMM (`gemm_nvfp4`).
     #[inline]
     pub fn has_nvfp4(&self) -> bool {
         self.sidecar.has_nvfp4()
@@ -5891,25 +5891,25 @@ impl StrassenKernelOps {
         }
     }
 
-    /// Whether the loaded sidecar exports `strassen_lora_bake_fp8_rowwise`.
+    /// Whether the loaded sidecar exports `lora_bake_fp8_rowwise`.
     #[inline]
     pub fn has_lora_bake_fp8_rowwise(&self) -> bool {
         self.sidecar.has_lora_bake_fp8_rowwise()
     }
 
-    /// Whether the loaded sidecar exports `strassen_lora_bake_int8_convrot`.
+    /// Whether the loaded sidecar exports `lora_bake_int8_hadamard`.
     #[inline]
     pub fn has_lora_bake_int8_convrot(&self) -> bool {
         self.sidecar.has_lora_bake_int8_convrot()
     }
 
-    /// Whether the loaded sidecar exports `strassen_lora_bake_nvfp4`.
+    /// Whether the loaded sidecar exports `lora_bake_nvfp4`.
     #[inline]
     pub fn has_lora_bake_nvfp4(&self) -> bool {
         self.sidecar.has_lora_bake_nvfp4()
     }
 
-    /// Whether the loaded sidecar exports `strassen_lokr_expand_chunk`.
+    /// Whether the loaded sidecar exports `lokr_expand_chunk`.
     #[inline]
     pub fn has_lokr_expand_chunk(&self) -> bool {
         self.sidecar.has_lokr_expand_chunk()
@@ -5926,27 +5926,27 @@ impl StrassenKernelOps {
         )
     }
 
-    /// Whether the loaded sidecar exports NDHWC INT8 3D convolution (`strassen_conv8` + `strassen_conv8_quant`).
+    /// Whether the loaded sidecar exports NDHWC INT8 3D convolution (`conv3d_int8_mma` + `group_norm_silu_quantize_int8`).
     #[inline]
     pub fn has_conv8(&self) -> bool {
         self.sidecar.has_conv8()
     }
 
-    /// Whether the loaded sidecar exports fused Prologue INT8 rotate-quantize (`strassen_rotate_quantize_prologue`).
+    /// Whether the loaded sidecar exports fused Prologue INT8 rotate-quantize (`quantize_int8_hadamard`).
     #[inline]
     pub fn has_rotate_prologue(&self) -> bool {
         self.sidecar.has_rotate_prologue()
     }
 
     /// Query the cuDNN workspace / NHWC scratch reallocation generation for `device`, or `None`
-    /// if the loaded sidecar does not export `strassen_cudnn_scratch_generation`.
+    /// if the loaded sidecar does not export `cudnn_scratch_generation`.
     pub fn cudnn_scratch_generation(&self, device: i32) -> Option<u64> {
         let f = self.sidecar.cudnn().and_then(|c| c.scratch_generation)?;
         // SAFETY: Pure thread-safe C getter locking cuDNN global state for `device`.
         Some(unsafe { f(device) })
     }
 
-    /// Whether the loaded sidecar exports `strassen_cudnn_release_scratch`.
+    /// Whether the loaded sidecar exports `cudnn_release_scratch`.
     #[inline]
     pub fn has_cudnn_release_scratch(&self) -> bool {
         self.sidecar.has_cudnn_release_scratch()
@@ -5954,7 +5954,7 @@ impl StrassenKernelOps {
 
     /// Release persistent cuDNN workspace and NHWC scratch buffers on `device` (freeing VRAM
     /// under pressure and bumping `scratch_generation`), returning `true` when invoked on a
-    /// sidecar that exports `strassen_cudnn_release_scratch`.
+    /// sidecar that exports `cudnn_release_scratch`.
     pub fn cudnn_release_scratch(&self, device: i32) -> bool {
         let Some(f) = self.sidecar.cudnn().and_then(|c| c.release_scratch) else {
             return false;
@@ -6066,7 +6066,7 @@ impl StrassenKernelOps {
         })?;
         let func = cudnn.conv3d_ndhwc_f16.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_cudnn_conv3d_ndhwc_f16".into(),
+                "loaded sidecar does not export cudnn_conv3d_ndhwc_f16".into(),
             )
         })?;
         // SAFETY: Caller provides valid 5D NDHWC FP16 device buffers and scratch workspace on `stream`.
@@ -6160,10 +6160,10 @@ impl StrassenKernelOps {
         }
         if rc == 801 {
             return Err(Error::Unsupported(
-                "strassen_cudnn_conv3d_ndhwc_f16 declined shape".into(),
+                "cudnn_conv3d_ndhwc_f16 declined shape".into(),
             ));
         }
-        check_cu("strassen_cudnn_conv3d_ndhwc_f16", rc)
+        check_cu("cudnn_conv3d_ndhwc_f16", rc)
     }
 
     /// Execute native FP16 cuDNN 9 5D NCDHW Graph Conv3d with `varena`-backed workspace & scratch.
@@ -6199,7 +6199,7 @@ impl StrassenKernelOps {
             Error::Unsupported("loaded sidecar does not export cuDNN symbols".into())
         })?;
         let func = cudnn.conv3d_f16_ex.ok_or_else(|| {
-            Error::Unsupported("loaded sidecar does not export strassen_cudnn_conv3d_f16_ex".into())
+            Error::Unsupported("loaded sidecar does not export cudnn_conv3d_f16_ex".into())
         })?;
         // SAFETY: Caller supplies valid 5D NCDHW FP16 device buffers and workspace on `stream`.
         let mut rc = unsafe {
@@ -6698,11 +6698,11 @@ impl StrassenKernelOps {
                 return Ok(());
             }
             return Err(Error::Unsupported(format!(
-                "strassen_cudnn_sdpa_prepare declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
+                "cudnn_sdpa_prepare declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
             )));
         }
         // SAFETY: Validated positive shape/stride metadata for plan caching outside capture.
-        check_cu("strassen_cudnn_sdpa_prepare", unsafe {
+        check_cu("cudnn_sdpa_prepare", unsafe {
             (cudnn.sdpa_prepare)(
                 batch,
                 heads,
@@ -6718,7 +6718,7 @@ impl StrassenKernelOps {
     }
 
     /// Run cuDNN 9 Flash SDPA (`sm_90` WGMMA FA3 / `sm_100`/`sm_103` `tcgen05` UMMA),
-    /// falling back seamlessly to `strassen_flash_sdpa_bf16` whenever cuDNN 9 is unavailable
+    /// falling back seamlessly to `flash_attention_d128` whenever cuDNN 9 is unavailable
     /// or declines the shape.
     #[allow(clippy::too_many_arguments)]
     pub fn cudnn_sdpa_bf16(
@@ -6834,7 +6834,7 @@ impl StrassenKernelOps {
         )
     }
 
-    /// Run cuDNN 9 FP16 Flash SDPA, falling back cleanly to `strassen_flash_sdpa_f16_scalar`
+    /// Run cuDNN 9 FP16 Flash SDPA, falling back cleanly to `flash_attention_f16`
     /// whenever cuDNN 9 is unavailable or declines the shape.
     #[allow(clippy::too_many_arguments)]
     pub fn cudnn_sdpa_f16(
@@ -6966,7 +6966,7 @@ impl StrassenKernelOps {
             .and_then(|c| c.sdpa_causal_f16)
             .ok_or_else(|| {
                 Error::Unsupported(
-                    "loaded sidecar does not export strassen_cudnn_sdpa_causal_f16".into(),
+                    "loaded sidecar does not export cudnn_sdpa_causal_f16".into(),
                 )
             })?;
         // SAFETY: Caller supplies valid FP16 Q/K/V/O device buffers matching sequence lengths & strides.
@@ -7032,10 +7032,10 @@ impl StrassenKernelOps {
         }
         if rc == 801 {
             return Err(Error::Unsupported(format!(
-                "strassen_cudnn_sdpa_causal_f16 declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
+                "cudnn_sdpa_causal_f16 declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
             )));
         }
-        check_cu("strassen_cudnn_sdpa_causal_f16", rc)
+        check_cu("cudnn_sdpa_causal_f16", rc)
     }
 
     /// Pre-build and cache a cuDNN 9 bottom-right causal SDPA execution plan OUTSIDE CUDA Graph capture.
@@ -7054,12 +7054,12 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let cudnn = self.sidecar.cudnn().ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_cudnn_sdpa_causal_prepare".into(),
+                "loaded sidecar does not export cudnn_sdpa_causal_prepare".into(),
             )
         })?;
         let func = cudnn.sdpa_causal_prepare.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_cudnn_sdpa_causal_prepare".into(),
+                "loaded sidecar does not export cudnn_sdpa_causal_prepare".into(),
             )
         })?;
         if cudnn.sdpa_workspace_bytes.is_some() && cudnn.set_external_workspace.is_some() {
@@ -7080,7 +7080,7 @@ impl StrassenKernelOps {
                 return Ok(());
             }
             return Err(Error::Unsupported(format!(
-                "strassen_cudnn_sdpa_causal_prepare declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
+                "cudnn_sdpa_causal_prepare declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
             )));
         }
         // SAFETY: Validated positive shape/stride metadata for plan caching outside capture.
@@ -7099,10 +7099,10 @@ impl StrassenKernelOps {
         };
         if rc == 801 {
             return Err(Error::Unsupported(format!(
-                "strassen_cudnn_sdpa_causal_prepare declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
+                "cudnn_sdpa_causal_prepare declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
             )));
         }
-        check_cu("strassen_cudnn_sdpa_causal_prepare", rc)
+        check_cu("cudnn_sdpa_causal_prepare", rc)
     }
 
     /// Run cuDNN 9 bottom-right causal Flash SDPA (`row + (S_k - S_q) >= col`).
@@ -7134,7 +7134,7 @@ impl StrassenKernelOps {
             .and_then(|c| c.sdpa_causal_bf16)
             .ok_or_else(|| {
                 Error::Unsupported(
-                    "loaded sidecar does not export strassen_cudnn_sdpa_causal_bf16".into(),
+                    "loaded sidecar does not export cudnn_sdpa_causal_bf16".into(),
                 )
             })?;
         // SAFETY: Caller supplies valid Q/K/V/O device buffers matching sequence lengths & strides.
@@ -7200,14 +7200,14 @@ impl StrassenKernelOps {
         }
         if rc == 801 {
             return Err(Error::Unsupported(format!(
-                "strassen_cudnn_sdpa_causal_bf16 declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
+                "cudnn_sdpa_causal_bf16 declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
             )));
         }
-        check_cu("strassen_cudnn_sdpa_causal_bf16", rc)
+        check_cu("cudnn_sdpa_causal_bf16", rc)
     }
 
     /// Pre-build and cache a cuDNN 9 NHWC Graph Conv2d execution plan + NHWC scratch OUTSIDE
-    /// CUDA Graph capture for NCHW callers (`strassen_cudnn_conv2d_bf16`).
+    /// CUDA Graph capture for NCHW callers (`cudnn_conv2d_bf16`).
     #[allow(clippy::too_many_arguments)]
     pub fn cudnn_conv2d_prepare(
         &self,
@@ -7226,7 +7226,7 @@ impl StrassenKernelOps {
         dilation_w: i32,
     ) -> Result<()> {
         let cudnn = self.sidecar.cudnn().ok_or_else(|| {
-            Error::Kernel("loaded sidecar does not export strassen_cudnn_conv2d_prepare".into())
+            Error::Kernel("loaded sidecar does not export cudnn_conv2d_prepare".into())
         })?;
         if cudnn.conv2d_workspace_bytes.is_some() && cudnn.set_external_workspace.is_some() {
             if prepare_cudnn_conv2d_with_varena(
@@ -7252,14 +7252,14 @@ impl StrassenKernelOps {
                 return Ok(());
             }
             return Err(Error::Unsupported(
-                "strassen_cudnn_conv2d_prepare declined shape".into(),
+                "cudnn_conv2d_prepare declined shape".into(),
             ));
         }
         let func = cudnn.conv2d_prepare.ok_or_else(|| {
-            Error::Kernel("loaded sidecar does not export strassen_cudnn_conv2d_prepare".into())
+            Error::Kernel("loaded sidecar does not export cudnn_conv2d_prepare".into())
         })?;
         // SAFETY: Validated positive shape/kernel metadata for NHWC Graph plan caching outside capture.
-        check_cu("strassen_cudnn_conv2d_prepare", unsafe {
+        check_cu("cudnn_conv2d_prepare", unsafe {
             func(
                 n, c_in, h_in, w_in, c_out, kh, kw, stride_h, stride_w, pad_h, pad_w, dilation_h,
                 dilation_w,
@@ -7287,7 +7287,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let cudnn = self.sidecar.cudnn().ok_or_else(|| {
             Error::Kernel(
-                "loaded sidecar does not export strassen_cudnn_conv2d_nhwc_prepare".into(),
+                "loaded sidecar does not export cudnn_conv2d_nhwc_prepare".into(),
             )
         })?;
         if cudnn.conv2d_workspace_bytes.is_some() && cudnn.set_external_workspace.is_some() {
@@ -7314,16 +7314,16 @@ impl StrassenKernelOps {
                 return Ok(());
             }
             return Err(Error::Unsupported(
-                "strassen_cudnn_conv2d_nhwc_prepare declined shape".into(),
+                "cudnn_conv2d_nhwc_prepare declined shape".into(),
             ));
         }
         let func = cudnn.conv2d_nhwc_prepare.ok_or_else(|| {
             Error::Kernel(
-                "loaded sidecar does not export strassen_cudnn_conv2d_nhwc_prepare".into(),
+                "loaded sidecar does not export cudnn_conv2d_nhwc_prepare".into(),
             )
         })?;
         // SAFETY: Validated positive shape/kernel metadata for native NHWC Graph plan caching outside capture.
-        check_cu("strassen_cudnn_conv2d_nhwc_prepare", unsafe {
+        check_cu("cudnn_conv2d_nhwc_prepare", unsafe {
             func(
                 n, c_in, h_in, w_in, c_out, kh, kw, stride_h, stride_w, pad_h, pad_w, dilation_h,
                 dilation_w,
@@ -7360,7 +7360,7 @@ impl StrassenKernelOps {
             .cudnn()
             .and_then(|c| c.conv2d_nhwc_bf16)
             .ok_or_else(|| {
-                Error::Kernel("loaded sidecar does not export strassen_cudnn_conv2d_nhwc_bf16".into())
+                Error::Kernel("loaded sidecar does not export cudnn_conv2d_nhwc_bf16".into())
             })?;
         // SAFETY: Caller supplies valid NHWC BF16 `x_nhwc`, `w_nhwc`, `y_nhwc` and scratch `workspace` on `stream`.
         let mut rc = unsafe {
@@ -7432,7 +7432,7 @@ impl StrassenKernelOps {
                 )
             };
         }
-        check_cu("strassen_cudnn_conv2d_nhwc_bf16", rc)
+        check_cu("cudnn_conv2d_nhwc_bf16", rc)
     }
 
     /// Run cuDNN 9 Tensor Core BF16 NCHW Conv2d (NHWC Graph fast path + tiled transpose, falling
@@ -7462,10 +7462,10 @@ impl StrassenKernelOps {
         stream: StreamHandle,
     ) -> Result<()> {
         let cudnn = self.sidecar.cudnn().ok_or_else(|| {
-            Error::Kernel("loaded sidecar does not export strassen_cudnn_conv2d_bf16".into())
+            Error::Kernel("loaded sidecar does not export cudnn_conv2d_bf16".into())
         })?;
         let func = cudnn.conv2d_bf16.ok_or_else(|| {
-            Error::Kernel("loaded sidecar does not export strassen_cudnn_conv2d_bf16".into())
+            Error::Kernel("loaded sidecar does not export cudnn_conv2d_bf16".into())
         })?;
         // SAFETY: Caller supplies valid NCHW BF16 `x`, `w`, `y` and scratch `workspace` on `stream`.
         let mut rc = unsafe {
@@ -7572,7 +7572,7 @@ impl StrassenKernelOps {
                 };
             }
         }
-        check_cu("strassen_cudnn_conv2d_bf16", rc)
+        check_cu("cudnn_conv2d_bf16", rc)
     }
 
     /// Run cuDNN 9 NHWC Graph Tensor Core FP16 Conv2d directly on channels-last `[N, H, W, C]`
@@ -7605,7 +7605,7 @@ impl StrassenKernelOps {
             .and_then(|c| c.conv2d_nhwc_f16)
             .ok_or_else(|| {
                 Error::Unsupported(
-                    "loaded sidecar does not export strassen_cudnn_conv2d_nhwc_f16".into(),
+                    "loaded sidecar does not export cudnn_conv2d_nhwc_f16".into(),
                 )
             })?;
         // SAFETY: Caller supplies valid NHWC FP16 `x_nhwc`, `w_nhwc`, `y_nhwc` and scratch `workspace` on `stream`.
@@ -7678,7 +7678,7 @@ impl StrassenKernelOps {
                 )
             };
         }
-        check_cu("strassen_cudnn_conv2d_nhwc_f16", rc)
+        check_cu("cudnn_conv2d_nhwc_f16", rc)
     }
 
     /// Run cuDNN 9 Tensor Core FP16 NCHW Conv2d (NHWC Graph fast path + tiled transpose, falling
@@ -7706,10 +7706,10 @@ impl StrassenKernelOps {
         stream: StreamHandle,
     ) -> Result<()> {
         let cudnn = self.sidecar.cudnn().ok_or_else(|| {
-            Error::Unsupported("loaded sidecar does not export strassen_cudnn_conv2d_f16".into())
+            Error::Unsupported("loaded sidecar does not export cudnn_conv2d_f16".into())
         })?;
         let func = cudnn.conv2d_f16.ok_or_else(|| {
-            Error::Unsupported("loaded sidecar does not export strassen_cudnn_conv2d_f16".into())
+            Error::Unsupported("loaded sidecar does not export cudnn_conv2d_f16".into())
         })?;
         // SAFETY: Caller supplies valid NCHW FP16 `x`, `w`, `y` and scratch `workspace` on `stream`.
         let mut rc = unsafe {
@@ -7816,7 +7816,7 @@ impl StrassenKernelOps {
                 };
             }
         }
-        check_cu("strassen_cudnn_conv2d_f16", rc)
+        check_cu("cudnn_conv2d_f16", rc)
     }
 
     /// In-place row-broadcast FP16 bias add: `y[r, c] += bias[c]`.
@@ -7830,11 +7830,11 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.ew().add_bias_f16.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_add_bias_f16; rebuild sidecar".into(),
+                "loaded sidecar does not export add_bias_f16; rebuild sidecar".into(),
             )
         })?;
         // SAFETY: Caller supplies valid FP16 device buffers `y[rows, dim]` and `bias[dim]`.
-        check_cu("strassen_add_bias_f16", unsafe {
+        check_cu("add_bias_f16", unsafe {
             func(y as *mut c_void, bias as *const c_void, rows, dim, stream.raw())
         })
     }
@@ -7850,12 +7850,12 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.ew().add_bias_bf16.ok_or_else(|| {
             Error::Kernel(
-                "loaded sidecar does not export strassen_add_bias_bf16; rebuild with crates/kernels/scripts/build_sidecar.sh"
+                "loaded sidecar does not export add_bias_bf16; rebuild with crates/kernels/scripts/build_sidecar.sh"
                     .into(),
             )
         })?;
         // SAFETY: Caller supplies valid BF16 device buffers `y[rows, dim]` and `bias[dim]`.
-        check_cu("strassen_add_bias_bf16", unsafe {
+        check_cu("add_bias_bf16", unsafe {
             func(y as *mut c_void, bias as *const c_void, rows, dim, stream.raw())
         })
     }
@@ -7873,7 +7873,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid device pointers matching `(rows, dim)` on `stream`.
-        check_cu("strassen_rms_norm_bf16", unsafe {
+        check_cu("rms_norm_bf16", unsafe {
             (self.ew().rms_norm_bf16)(
                 x as *const c_void,
                 w_ptr,
@@ -7898,11 +7898,11 @@ impl StrassenKernelOps {
         stream: StreamHandle,
     ) -> Result<()> {
         let func = self.ew().rms_norm_f16.ok_or_else(|| {
-            Error::Unsupported("loaded sidecar does not export strassen_rms_norm_f16".into())
+            Error::Unsupported("loaded sidecar does not export rms_norm_f16".into())
         })?;
         let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid FP16 device pointers matching `(rows, dim)` on `stream`.
-        check_cu("strassen_rms_norm_f16", unsafe {
+        check_cu("rms_norm_f16", unsafe {
             func(
                 x as *const c_void,
                 w_ptr,
@@ -7929,7 +7929,7 @@ impl StrassenKernelOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid device pointers matching `(tokens, heads, head_dim)`.
-        check_cu("strassen_qk_rms_norm_bf16", unsafe {
+        check_cu("qk_rms_norm_bf16", unsafe {
             (self.ew().qk_rms_norm_bf16)(
                 x as *const c_void,
                 weight as *const c_void,
@@ -7957,20 +7957,21 @@ impl StrassenKernelOps {
         eps: f32,
         stream: StreamHandle,
     ) -> Result<()> {
-        // SAFETY: Caller supplies valid device buffers for `x`, `shift`, `scale`, `out`.
-        check_cu("strassen_adaln_modulate_bf16", unsafe {
-            (self.ew().adaln_modulate_bf16)(
-                x as *const c_void,
-                shift as *const c_void,
-                scale as *const c_void,
-                out as *mut c_void,
-                rows,
-                dim,
-                rows_per_batch,
-                eps,
-                stream.raw(),
-            )
-        })
+        let shift_opt = (shift != 0).then_some(shift);
+        let scale_opt = (scale != 0).then_some(scale);
+        self.fused_adaln_layernorm_bf16(
+            out,
+            x,
+            None,
+            None,
+            shift_opt,
+            scale_opt,
+            rows,
+            dim,
+            rows_per_batch,
+            eps,
+            stream,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7984,19 +7985,7 @@ impl StrassenKernelOps {
         rows_per_batch: i64,
         stream: StreamHandle,
     ) -> Result<()> {
-        let gate_ptr = gate.map_or(std::ptr::null(), |p| p as *const c_void);
-        // SAFETY: Caller supplies valid device buffers for `x`, `sub`, and optional `gate`.
-        check_cu("strassen_gated_residual_bf16", unsafe {
-            (self.ew().gated_residual_bf16)(
-                x as *mut c_void,
-                sub as *const c_void,
-                gate_ptr,
-                rows,
-                dim,
-                rows_per_batch,
-                stream.raw(),
-            )
-        })
+        self.fused_gate_residual_bf16(x, x, sub, gate, rows, dim, rows_per_batch, stream)
     }
 
     pub fn silu_bf16(
@@ -8007,7 +7996,7 @@ impl StrassenKernelOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid BF16 device buffers of `count` elements.
-        check_cu("strassen_silu_bf16", unsafe {
+        check_cu("silu_bf16", unsafe {
             (self.ew().silu_bf16)(x as *const c_void, out as *mut c_void, count, stream.raw())
         })
     }
@@ -8020,10 +8009,10 @@ impl StrassenKernelOps {
         stream: StreamHandle,
     ) -> Result<()> {
         let func = self.ew().silu_f16.ok_or_else(|| {
-            Error::Unsupported("loaded sidecar does not export strassen_silu_f16".into())
+            Error::Unsupported("loaded sidecar does not export silu_f16".into())
         })?;
         // SAFETY: Caller supplies valid FP16 device buffers of `count` elements.
-        check_cu("strassen_silu_f16", unsafe {
+        check_cu("silu_f16", unsafe {
             func(x as *const c_void, out as *mut c_void, count, stream.raw())
         })
     }
@@ -8039,24 +8028,7 @@ impl StrassenKernelOps {
         rows_per_batch: i64,
         stream: StreamHandle,
     ) -> Result<()> {
-        let func = self.ew().gated_residual_f16.ok_or_else(|| {
-            Error::Unsupported(
-                "loaded sidecar does not export strassen_gated_residual_f16".into(),
-            )
-        })?;
-        let gate_ptr = gate.map_or(std::ptr::null(), |p| p as *const c_void);
-        // SAFETY: Caller supplies valid FP16 device buffers for `x`, `sub`, and optional `gate`.
-        check_cu("strassen_gated_residual_f16", unsafe {
-            func(
-                x as *mut c_void,
-                sub as *const c_void,
-                gate_ptr,
-                rows,
-                dim,
-                rows_per_batch,
-                stream.raw(),
-            )
-        })
+        self.fused_gate_residual_f16(x, x, sub, gate, rows, dim, rows_per_batch, stream)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8074,7 +8046,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let up_ptr = up.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid device buffers matching row count and strides.
-        check_cu("strassen_silu_mul_bf16", unsafe {
+        check_cu("swiglu_bf16", unsafe {
             (self.ew().silu_mul_bf16)(
                 gate_up as *const c_void,
                 up_ptr,
@@ -8107,7 +8079,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let k_ptr = k.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
         // SAFETY: Caller supplies valid Q/K and precomputed f32 cos/sin tables.
-        check_cu("strassen_rope_4d_bf16", unsafe {
+        check_cu("rope_4d_bf16", unsafe {
             (self.ew().rope_4d_bf16)(
                 q as *mut c_void,
                 k_ptr,
@@ -8145,7 +8117,7 @@ impl StrassenKernelOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid Q/K/V/O device buffers matching sequence lengths & strides.
-        check_cu("strassen_flash_sdpa_bf16", unsafe {
+        check_cu("flash_attention_d128", unsafe {
             (self.ew().flash_sdpa_bf16)(
                 q as *const c_void,
                 k as *const c_void,
@@ -8192,7 +8164,7 @@ impl StrassenKernelOps {
             .flash_sdpa_bf16_scalar
             .unwrap_or(self.ew().flash_sdpa_bf16);
         // SAFETY: Caller supplies valid Q/K/V/O device buffers matching sequence lengths & strides.
-        check_cu("strassen_flash_sdpa_bf16_scalar", unsafe {
+        check_cu("flash_attention_bf16", unsafe {
             func(
                 q as *const c_void,
                 k as *const c_void,
@@ -8236,11 +8208,11 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.ew().flash_sdpa_f16_scalar.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_flash_sdpa_f16_scalar".into(),
+                "loaded sidecar does not export flash_attention_f16".into(),
             )
         })?;
         // SAFETY: Caller supplies valid FP16 Q/K/V/O device buffers matching sequence lengths & strides.
-        check_cu("strassen_flash_sdpa_f16_scalar", unsafe {
+        check_cu("flash_attention_f16", unsafe {
             func(
                 q as *const c_void,
                 k as *const c_void,
@@ -8264,13 +8236,13 @@ impl StrassenKernelOps {
     }
 
     /// Whether the loaded sidecar exports consumer GeForce FP16-accum FlashAttention-2
-    /// (`strassen_flash_sdpa_bf16_fp16acc` in `attn/flash_sdpa_fp16acc.cu`).
+    /// (`flash_attention_fp16acc` in `attn/flash_sdpa_fp16acc.cu`).
     #[inline]
     pub fn has_flash_sdpa_bf16_fp16acc(&self) -> bool {
         self.sidecar.has_flash_sdpa_bf16_fp16acc()
     }
 
-    /// Launch consumer GeForce FP16-accum FlashAttention-2 (`strassen_flash_sdpa_bf16_fp16acc`):
+    /// Launch consumer GeForce FP16-accum FlashAttention-2 (`flash_attention_fp16acc`):
     /// full-rate `mma.m16n8k16.f16.f16.f16.f16` on `sm_86`/`sm_89`/`sm_120`/`sm_121` accepting
     /// BF16 Q/K/V/O (`head_dim == 128`) directly with dynamic per-warp/per-tile scaling and exact
     /// FP32 online softmax + FP32 cross-tile output accumulation.
@@ -8295,12 +8267,12 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.ew().flash_sdpa_bf16_fp16acc.ok_or_else(|| {
             Error::Kernel(
-                "loaded sidecar does not export strassen_flash_sdpa_bf16_fp16acc; rebuild sidecar"
+                "loaded sidecar does not export flash_attention_fp16acc; rebuild sidecar"
                     .into(),
             )
         })?;
         // SAFETY: Caller supplies valid Q/K/V/O device buffers matching sequence lengths & strides.
-        check_cu("strassen_flash_sdpa_bf16_fp16acc", unsafe {
+        check_cu("flash_attention_fp16acc", unsafe {
             func(
                 q as *const c_void,
                 k as *const c_void,
@@ -8337,13 +8309,13 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.sidecar.quant().int8_rotate_quantize.ok_or_else(|| {
             Error::Kernel(
-                "loaded sidecar does not export cozy_int8_rotate_quantize; rebuild with COZY_RUNTIME_DIR + CUTLASS_DIR"
+                "loaded sidecar does not export quantize_int8_hadamard; rebuild with COZY_RUNTIME_DIR + CUTLASS_DIR"
                     .into(),
             )
         })?;
         let prologue_ptr = prologue.map_or(std::ptr::null(), |p| p as *const CozyInt8Prologue);
         // SAFETY: Caller supplies valid device pointers matching `(m, k)` on `stream`.
-        check_cu("cozy_int8_rotate_quantize", unsafe {
+        check_cu("quantize_int8_hadamard", unsafe {
             func(
                 x as *const c_void,
                 false,
@@ -8357,7 +8329,7 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Fused Prologue + Hadamard-256 rotation + INT8 rowwise quantization (`strassen_rotate_quantize_prologue`):
+    /// Fused Prologue + Hadamard-256 rotation + INT8 rowwise quantization (`quantize_int8_hadamard`):
     /// fuses LayerNorm/RMSNorm + AdaLN `(1 + scale) + shift` + GeLU/SwiGLU/SiTU + ConvRot-256 + INT8 quant
     /// into a single kernel launch.
     #[allow(clippy::too_many_arguments)]
@@ -8378,12 +8350,12 @@ impl StrassenKernelOps {
             .or(quant.int8_rotate_quantize)
             .ok_or_else(|| {
                 Error::Kernel(
-                    "loaded sidecar does not export strassen_rotate_quantize_prologue; rebuild with COZY_RUNTIME_DIR"
+                    "loaded sidecar does not export quantize_int8_hadamard; rebuild with COZY_RUNTIME_DIR"
                         .into(),
                 )
             })?;
         // SAFETY: Caller supplies valid device pointers matching `(m, k)` and `prologue` on `stream`.
-        check_cu("strassen_rotate_quantize_prologue", unsafe {
+        check_cu("quantize_int8_hadamard", unsafe {
             func(
                 x as *const c_void,
                 x_half,
@@ -8398,7 +8370,7 @@ impl StrassenKernelOps {
     }
 
     /// Quantize BF16/FP16 activations `[m, k]` (with optional fused [`CozyInt8Prologue`]) to per-row
-    /// FP8 E4M3 `q` + f32 `scales` (`strassen_fp8_quantize` / `cozy_fp8_quantize`).
+    /// FP8 E4M3 `q` + f32 `scales` (`quantize_fp8_rowwise` / `quantize_fp8_rowwise`).
     #[allow(clippy::too_many_arguments)]
     pub fn fp8_quantize(
         &self,
@@ -8413,13 +8385,13 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.sidecar.quant().fp8_quantize.ok_or_else(|| {
             Error::Kernel(
-                "loaded sidecar does not export strassen_fp8_quantize; rebuild with COZY_RUNTIME_DIR"
+                "loaded sidecar does not export quantize_fp8_rowwise; rebuild with COZY_RUNTIME_DIR"
                     .into(),
             )
         })?;
         let prologue_ptr = prologue.map_or(std::ptr::null(), |p| p as *const CozyInt8Prologue);
         // SAFETY: Caller supplies valid device pointers matching `(m, k)` on `stream`.
-        check_cu("strassen_fp8_quantize", unsafe {
+        check_cu("quantize_fp8_rowwise", unsafe {
             func(
                 x as *const c_void,
                 x_half,
@@ -8433,7 +8405,7 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Execute Cozy's zero-PyTorch FP8 E4M3 rowwise Tensor Core GEMM (`strassen_fp8_gemm`):
+    /// Execute Cozy's zero-PyTorch FP8 E4M3 rowwise Tensor Core GEMM (`gemm_fp8_tma`):
     /// `out[m, n] = (q[m, k] @ w[n, k]^T) * scales[m] * w_scale[n] + bias[n]?`.
     /// Dispatches `sm_90a` WGMMA, `sm_100a`/`sm_103a` `tcgen05`, or `sm_120a`/`sm_121a` TMA `mma.sync`.
     #[allow(clippy::too_many_arguments)]
@@ -8456,13 +8428,13 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.sidecar.quant().fp8_gemm.ok_or_else(|| {
             Error::Kernel(
-                "loaded sidecar does not export strassen_fp8_gemm; rebuild on Linux sm90/100/103/120 with COZY_RUNTIME_DIR + CUTLASS_DIR"
+                "loaded sidecar does not export gemm_fp8_tma; rebuild on Linux sm90/100/103/120 with COZY_RUNTIME_DIR + CUTLASS_DIR"
                     .into(),
             )
         })?;
         let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid FP8 E4M3 / F32 / BF16-or-FP16 device pointers and live stream.
-        check_cu("strassen_fp8_gemm", unsafe {
+        check_cu("gemm_fp8_tma", unsafe {
             func(
                 q as *const c_void,
                 w as *const c_void,
@@ -8499,20 +8471,20 @@ impl StrassenKernelOps {
             .cutlass_fp8_gemm_evt_workspace_bytes
             .ok_or_else(|| {
                 Error::Unsupported(
-                    "loaded sidecar does not export strassen_cutlass_fp8_gemm_evt_workspace_bytes; rebuild sm120/121 with CUTLASS_DIR"
+                    "loaded sidecar does not export gemm_fp8_gated_residual_tma_workspace_bytes; rebuild sm120/121 with CUTLASS_DIR"
                         .into(),
                 )
             })?;
         let mut out_bytes: usize = 0;
         // SAFETY: `out_bytes` is a valid local pointer matching the C-ABI out-parameter.
-        check_cu("strassen_cutlass_fp8_gemm_evt_workspace_bytes", unsafe {
+        check_cu("gemm_fp8_gated_residual_tma_workspace_bytes", unsafe {
             func(m, n, k, out_half, has_residual, tanh_gate, &mut out_bytes)
         })?;
         Ok(out_bytes)
     }
 
     /// Execute the native CUTLASS 4.x `sm_120a` TMA warp-specialized FP8 E4M3 rowwise GEMM with
-    /// fused `Sm90TreeVisitor` EVT residual + gate epilogue (`strassen_cutlass_fp8_gemm_evt_res_gate_sm120`, cr-371):
+    /// fused `Sm90TreeVisitor` EVT residual + gate epilogue (`gemm_fp8_gated_residual_tma`, cr-371):
     /// `D[m, n] = residual?[m, n] + gate_eff[n] * (scale_a?[m] * scale_b?[n] * (A_fp8[m, k] @ B_fp8[n, k]^T) + bias?[n])`.
     #[allow(clippy::too_many_arguments)]
     pub fn cutlass_fp8_gemm_evt_res_gate_sm120(
@@ -8546,7 +8518,7 @@ impl StrassenKernelOps {
             .cutlass_fp8_gemm_evt_res_gate_sm120
             .ok_or_else(|| {
                 Error::Unsupported(
-                    "loaded sidecar does not export strassen_cutlass_fp8_gemm_evt_res_gate_sm120; rebuild sm120/121 with CUTLASS_DIR"
+                    "loaded sidecar does not export gemm_fp8_gated_residual_tma; rebuild sm120/121 with CUTLASS_DIR"
                         .into(),
                 )
             })?;
@@ -8558,7 +8530,7 @@ impl StrassenKernelOps {
         let ws_ptr = workspace.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
         // SAFETY: Caller supplies valid 16B-aligned FP8 E4M3 / F32 / BF16-or-FP16 device buffers,
         // `varena` workspace >= `cutlass_fp8_gemm_evt_workspace_bytes`, and live stream.
-        check_cu("strassen_cutlass_fp8_gemm_evt_res_gate_sm120", unsafe {
+        check_cu("gemm_fp8_gated_residual_tma", unsafe {
             func(
                 a_fp8 as *const c_void,
                 b_fp8 as *const c_void,
@@ -8609,12 +8581,12 @@ impl StrassenKernelOps {
         let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         let func = self.sidecar.quant().int8_mma_sync_gemm.ok_or_else(|| {
             Error::Kernel(
-                "loaded sidecar does not export cozy_int8_mma_sync_gemm; rebuild with COZY_RUNTIME_DIR + CUTLASS_DIR"
+                "loaded sidecar does not export gemm_int8_mma; rebuild with COZY_RUNTIME_DIR + CUTLASS_DIR"
                     .into(),
             )
         })?;
         // SAFETY: Caller supplies valid INT8/F32/BF16 device pointers, workspace, and live stream.
-        check_cu("cozy_int8_mma_sync_gemm", unsafe {
+        check_cu("gemm_int8_mma", unsafe {
             func(
                 q as *const i8,
                 w as *const i8,
@@ -8636,7 +8608,7 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Execute Cozy's TMA INT8 GEMM (`strassen_int8_tma_gemm`, `sm_90a` WGMMA / `sm_100a` `tcgen05`):
+    /// Execute Cozy's TMA INT8 GEMM (`gemm_int8_tma`, `sm_90a` WGMMA / `sm_100a` `tcgen05`):
     /// `out[m, n] = (q[m, k] @ w[n, k]^T) * scales[m] * w_scale[n] + bias[n]?`.
     #[allow(clippy::too_many_arguments)]
     pub fn int8_tma_gemm(
@@ -8659,13 +8631,13 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.sidecar.quant().int8_tma_gemm.ok_or_else(|| {
             Error::Kernel(
-                "loaded sidecar does not export strassen_int8_tma_gemm; rebuild on Linux sm90/sm100 with COZY_RUNTIME_DIR + CUTLASS_DIR"
+                "loaded sidecar does not export gemm_int8_tma; rebuild on Linux sm90/sm100 with COZY_RUNTIME_DIR + CUTLASS_DIR"
                     .into(),
             )
         })?;
         let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid INT8/F32/BF16-or-FP16 device pointers, workspace, and stream.
-        check_cu("strassen_int8_tma_gemm", unsafe {
+        check_cu("gemm_int8_tma", unsafe {
             func(
                 q as *const i8,
                 w as *const i8,
@@ -8687,7 +8659,7 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Execute Cozy's single-launch rotate + quantize + INT8 GEMV (`strassen_int8_gemv`) for low-batch
+    /// Execute Cozy's single-launch rotate + quantize + INT8 GEMV (`gemv_int8_hadamard`) for low-batch
     /// `M <= 4` decode.
     #[allow(clippy::too_many_arguments)]
     pub fn int8_gemv(
@@ -8707,13 +8679,13 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.sidecar.quant().int8_gemv.ok_or_else(|| {
             Error::Kernel(
-                "loaded sidecar does not export strassen_int8_gemv; rebuild with COZY_RUNTIME_DIR"
+                "loaded sidecar does not export gemv_int8_hadamard; rebuild with COZY_RUNTIME_DIR"
                     .into(),
             )
         })?;
         let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid device pointers matching `(m, n, k)` on `stream`.
-        check_cu("strassen_int8_gemv", unsafe {
+        check_cu("gemv_int8_hadamard", unsafe {
             func(
                 x as *const c_void,
                 x_half,
@@ -8732,7 +8704,7 @@ impl StrassenKernelOps {
     }
 
     /// Quantize activations `[m, k]` to Blackwell NVFP4 + low-rank projection `la = x @ down^T`
-    /// (`strassen_svdq_quantize`, `sm_120a`/`sm_121a`).
+    /// (`svdquant_quantize`, `sm_120a`/`sm_121a`).
     #[allow(clippy::too_many_arguments)]
     pub fn svdq_quantize(
         &self,
@@ -8751,12 +8723,12 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.sidecar.quant().svdq_quantize.ok_or_else(|| {
             Error::Kernel(
-                "loaded sidecar does not export strassen_svdq_quantize; rebuild for sm120/sm121 with COZY_RUNTIME_DIR"
+                "loaded sidecar does not export svdquant_quantize; rebuild for sm120/sm121 with COZY_RUNTIME_DIR"
                     .into(),
             )
         })?;
         // SAFETY: Caller supplies valid device pointers matching `(m, k, r)` on `stream`.
-        check_cu("strassen_svdq_quantize", unsafe {
+        check_cu("svdquant_quantize", unsafe {
             func(
                 x as *const c_void,
                 x_half,
@@ -8774,7 +8746,7 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Execute Blackwell NVFP4 SVDQuant GEMM + low-rank residual (`strassen_svdq_gemm`, `sm_120a`/`sm_121a`):
+    /// Execute Blackwell NVFP4 SVDQuant GEMM + low-rank residual (`svdquant_gemm`, `sm_120a`/`sm_121a`):
     /// `out = (act @ w^T) * gx[0] * gw[0] * c[n]? + la @ up^T + bias[n]?`.
     #[allow(clippy::too_many_arguments)]
     pub fn svdq_gemm(
@@ -8799,14 +8771,14 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.sidecar.quant().svdq_gemm.ok_or_else(|| {
             Error::Kernel(
-                "loaded sidecar does not export strassen_svdq_gemm; rebuild for sm120/sm121 with COZY_RUNTIME_DIR"
+                "loaded sidecar does not export svdquant_gemm; rebuild for sm120/sm121 with COZY_RUNTIME_DIR"
                     .into(),
             )
         })?;
         let c_ptr = c.map_or(std::ptr::null(), |p| p as *const f32);
         let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid NVFP4/BF16/F32 device pointers matching `(m, n, k, r)` on `stream`.
-        check_cu("strassen_svdq_gemm", unsafe {
+        check_cu("svdquant_gemm", unsafe {
             func(
                 act as *const c_void,
                 ascales as *const c_void,
@@ -8829,7 +8801,7 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Execute group-16 W4A8 ConvRot-256 `mma.sync` GEMM (`strassen_w4a8_gemm` / `cozy_w4a8_gemm`):
+    /// Execute group-16 W4A8 ConvRot-256 `mma.sync` GEMM (`gemm_w4a8_mma` / `cozy_w4a8_gemm`):
     /// `out[m, n] = (q[m, k] @ unpack(w[n, k/2], group_scale[n, k/16], codebook?)^T) * scales[m] * w_scale[n] + bias[n]?`.
     #[allow(clippy::too_many_arguments)]
     pub fn w4a8_gemm(
@@ -8851,14 +8823,14 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.sidecar.quant().w4a8_gemm.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_w4a8_gemm/cozy_w4a8_gemm; rebuild with COZY_RUNTIME_DIR (sm80..sm121 except sm103)"
+                "loaded sidecar does not export gemm_w4a8_mma/cozy_w4a8_gemm; rebuild with COZY_RUNTIME_DIR (sm80..sm121 except sm103)"
                     .into(),
             )
         })?;
         let cb_ptr = codebook.map_or(std::ptr::null(), |p| p as *const f32);
         let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid I8/U8/F32/BF16/FP16 device pointers matching `(m, n, k)` on `stream`.
-        check_cu("strassen_w4a8_gemm", unsafe {
+        check_cu("gemm_w4a8_mma", unsafe {
             func(
                 q as *const i8,
                 w as *const u8,
@@ -8878,7 +8850,7 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Unpack group-16 W4A8 ConvRot-256 weights to INT8 `[n, k]` (`strassen_w4a8_unpack`) so
+    /// Unpack group-16 W4A8 ConvRot-256 weights to INT8 `[n, k]` (`w4a8_unpack`) so
     /// large-M projections can dispatch to the architecture's fastest INT8 Tensor Core GEMM.
     #[allow(clippy::too_many_arguments)]
     pub fn w4a8_unpack(
@@ -8894,13 +8866,13 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.sidecar.quant().w4a8_unpack.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_w4a8_unpack/cozy_w4a8_unpack; rebuild with COZY_RUNTIME_DIR"
+                "loaded sidecar does not export w4a8_unpack/cozy_w4a8_unpack; rebuild with COZY_RUNTIME_DIR"
                     .into(),
             )
         })?;
         let cb_ptr = codebook.map_or(std::ptr::null(), |p| p as *const f32);
         // SAFETY: Caller supplies valid U8/F32/I8 device pointers matching `(n, k)` on `stream`.
-        check_cu("strassen_w4a8_unpack", unsafe {
+        check_cu("w4a8_unpack", unsafe {
             func(
                 w as *const u8,
                 group_scale as *const u8,
@@ -8914,7 +8886,7 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Execute plain block-scaled NVFP4 GEMM (`strassen_nvfp4_gemm` / `cozy_nvfp4_gemm`):
+    /// Execute plain block-scaled NVFP4 GEMM (`gemm_nvfp4` / `cozy_nvfp4_gemm`):
     /// `out[m, n] = (x[m, k] @ dequant(w[n, k/2], w_scale[n, k/16], w_scale_2[1])^T) + bias[n]?`.
     #[allow(clippy::too_many_arguments)]
     pub fn nvfp4_gemm(
@@ -8934,13 +8906,13 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.sidecar.quant().nvfp4_gemm.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_nvfp4_gemm/cozy_nvfp4_gemm; plain NVFP4 linear kernel unavailable on this sidecar"
+                "loaded sidecar does not export gemm_nvfp4/cozy_nvfp4_gemm; plain NVFP4 linear kernel unavailable on this sidecar"
                     .into(),
             )
         })?;
         let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid NVFP4/BF16/FP16/F32 device pointers matching `(m, n, k)` on `stream`.
-        check_cu("strassen_nvfp4_gemm", unsafe {
+        check_cu("gemm_nvfp4", unsafe {
             func(
                 x as *const c_void,
                 x_half,
@@ -8966,20 +8938,20 @@ impl StrassenKernelOps {
             .nvfp4_sm100_workspace_bytes
             .ok_or_else(|| {
                 Error::Unsupported(
-                    "loaded sidecar does not export strassen_nvfp4_sm100_workspace_bytes; rebuild sm100/sm103 sidecar with CUTLASS_DIR"
+                    "loaded sidecar does not export gemm_nvfp4_tcgen05_workspace_bytes; rebuild sm100/sm103 sidecar with CUTLASS_DIR"
                         .into(),
                 )
             })?;
         let mut out_bytes: usize = 0;
         // SAFETY: Host-only workspace query writing a single `usize` out-parameter.
-        check_cu("strassen_nvfp4_sm100_workspace_bytes", unsafe {
+        check_cu("gemm_nvfp4_tcgen05_workspace_bytes", unsafe {
             func(m, n, k, &mut out_bytes)
         })?;
         Ok(out_bytes)
     }
 
     /// Query 256B-aligned byte size of a `128x4` `SfAtom` pre-swizzled UE4M3 scale-factor buffer
-    /// for `[rows, k / 16]` (`strassen_nvfp4_sm100_swizzled_scale_bytes`).
+    /// for `[rows, k / 16]` (`gemm_nvfp4_tcgen05_swizzled_scale_bytes`).
     pub fn nvfp4_sm100_swizzled_scale_bytes(&self, rows: i32, k: i32) -> Result<usize> {
         let func = self
             .sidecar
@@ -8987,20 +8959,20 @@ impl StrassenKernelOps {
             .nvfp4_sm100_swizzled_scale_bytes
             .ok_or_else(|| {
                 Error::Unsupported(
-                    "loaded sidecar does not export strassen_nvfp4_sm100_swizzled_scale_bytes; rebuild sm100/sm103 sidecar with CUTLASS_DIR"
+                    "loaded sidecar does not export gemm_nvfp4_tcgen05_swizzled_scale_bytes; rebuild sm100/sm103 sidecar with CUTLASS_DIR"
                         .into(),
                 )
             })?;
         let mut out_bytes: usize = 0;
         // SAFETY: Host-only size query writing a single `usize` out-parameter.
-        check_cu("strassen_nvfp4_sm100_swizzled_scale_bytes", unsafe {
+        check_cu("gemm_nvfp4_tcgen05_swizzled_scale_bytes", unsafe {
             func(rows, k, &mut out_bytes)
         })?;
         Ok(out_bytes)
     }
 
     /// Swizzle linear UE4M3 weight scales `[rows, k / 16]` into CUTLASS v4.9.0
-    /// `Sm1xxBlkScaledConfig::SfAtom` `128x4` layout (`strassen_nvfp4_sm100_swizzle_scales`).
+    /// `Sm1xxBlkScaledConfig::SfAtom` `128x4` layout (`gemm_nvfp4_tcgen05_swizzle_scales`).
     pub fn nvfp4_sm100_swizzle_scales(
         &self,
         src_linear: CuDevicePtr,
@@ -9015,13 +8987,13 @@ impl StrassenKernelOps {
             .nvfp4_sm100_swizzle_scales
             .ok_or_else(|| {
                 Error::Unsupported(
-                    "loaded sidecar does not export strassen_nvfp4_sm100_swizzle_scales; rebuild sm100/sm103 sidecar with CUTLASS_DIR"
+                    "loaded sidecar does not export gemm_nvfp4_tcgen05_swizzle_scales; rebuild sm100/sm103 sidecar with CUTLASS_DIR"
                         .into(),
                 )
             })?;
         // SAFETY: Caller supplies valid device buffers sized for `[rows, k / 16]` and
         // `nvfp4_sm100_swizzled_scale_bytes(rows, k)` on `stream`.
-        check_cu("strassen_nvfp4_sm100_swizzle_scales", unsafe {
+        check_cu("gemm_nvfp4_tcgen05_swizzle_scales", unsafe {
             func(
                 src_linear as *const u8,
                 dst_swizzled as *mut u8,
@@ -9033,7 +9005,7 @@ impl StrassenKernelOps {
     }
 
     /// Execute native CUTLASS v4.9.0 `sm_100a`/`sm_103a` `tcgen05` block-scaled NVFP4 GEMM
-    /// (`strassen_nvfp4_sm100_gemm`) using caller-provided `varena` scratch `workspace`:
+    /// (`gemm_nvfp4_tcgen05`) using caller-provided `varena` scratch `workspace`:
     /// `out[m, n] = (quant_nvfp4(x[m, k]) @ w_nvfp4[n, k]^T) * w_scale_2[0] + bias[n]?`.
     #[allow(clippy::too_many_arguments)]
     pub fn nvfp4_sm100_gemm(
@@ -9056,14 +9028,14 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.sidecar.quant().nvfp4_sm100_gemm.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_nvfp4_sm100_gemm; rebuild sm100/sm103 sidecar with CUTLASS_DIR"
+                "loaded sidecar does not export gemm_nvfp4_tcgen05; rebuild sm100/sm103 sidecar with CUTLASS_DIR"
                     .into(),
             )
         })?;
         let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid device pointers matching `(m, n, k)` and a `varena`
         // workspace sized via `nvfp4_sm100_workspace_bytes(m, n, k)` on `stream`.
-        check_cu("strassen_nvfp4_sm100_gemm", unsafe {
+        check_cu("gemm_nvfp4_tcgen05", unsafe {
             func(
                 x as *const c_void,
                 x_half,
@@ -9101,13 +9073,13 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.sidecar.quant().lora_bake_fp8_rowwise.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_lora_bake_fp8_rowwise; rebuild sidecar with strassen_lora_bake.cu"
+                "loaded sidecar does not export lora_bake_fp8_rowwise; rebuild sidecar with strassen_lora_bake.cu"
                     .into(),
             )
         })?;
         let c_delta = delta.to_abi();
         // SAFETY: Caller supplies valid device pointers matching `[rows, cols]` FP8 E4M3 and `[rows]` F32 scales.
-        check_cu("strassen_lora_bake_fp8_rowwise", unsafe {
+        check_cu("lora_bake_fp8_rowwise", unsafe {
             func(
                 src_weight as *const u8,
                 src_scale as *const f32,
@@ -9137,18 +9109,18 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         if cols < 0 || (cols & 255) != 0 {
             return Err(Error::Config(format!(
-                "strassen_lora_bake_int8_convrot requires cols ({cols}) >= 0 and divisible by 256"
+                "lora_bake_int8_hadamard requires cols ({cols}) >= 0 and divisible by 256"
             )));
         }
         let func = self.sidecar.quant().lora_bake_int8_convrot.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_lora_bake_int8_convrot; rebuild sidecar with strassen_lora_bake.cu"
+                "loaded sidecar does not export lora_bake_int8_hadamard; rebuild sidecar with strassen_lora_bake.cu"
                     .into(),
             )
         })?;
         let c_delta = delta.to_abi();
         // SAFETY: Caller supplies valid device pointers matching `[rows, cols]` INT8 and `[rows]` F32 scales.
-        check_cu("strassen_lora_bake_int8_convrot", unsafe {
+        check_cu("lora_bake_int8_hadamard", unsafe {
             func(
                 src_weight as *const i8,
                 src_scale as *const f32,
@@ -9181,19 +9153,19 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         if cols < 0 || (cols & 15) != 0 {
             return Err(Error::Config(format!(
-                "strassen_lora_bake_nvfp4 requires cols ({cols}) >= 0 and divisible by 16"
+                "lora_bake_nvfp4 requires cols ({cols}) >= 0 and divisible by 16"
             )));
         }
         let func = self.sidecar.quant().lora_bake_nvfp4.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_lora_bake_nvfp4; rebuild sidecar with strassen_lora_bake.cu"
+                "loaded sidecar does not export lora_bake_nvfp4; rebuild sidecar with strassen_lora_bake.cu"
                     .into(),
             )
         })?;
         let c_delta = delta.to_abi();
         let amax_ptr = global_amax_scratch.map_or(std::ptr::null_mut(), |p| p as *mut f32);
         // SAFETY: Caller supplies valid NVFP4 device pointers matching `[rows, cols/2]`, `[rows, cols/16]`, `[1]`.
-        check_cu("strassen_lora_bake_nvfp4", unsafe {
+        check_cu("lora_bake_nvfp4", unsafe {
             func(
                 src_weight as *const u8,
                 src_scale as *const u8,
@@ -9211,7 +9183,7 @@ impl StrassenKernelOps {
     }
 
     /// Expand a row chunk `[row_start, row_start + chunk_rows)` of `scale * kron(w1, w2)` into
-    /// a caller-provided BF16 or FP32 chunk buffer (`strassen_lokr_expand_chunk`).
+    /// a caller-provided BF16 or FP32 chunk buffer (`lokr_expand_chunk`).
     #[allow(clippy::too_many_arguments)]
     pub fn lokr_expand_chunk(
         &self,
@@ -9232,13 +9204,13 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.sidecar.quant().lokr_expand_chunk.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_lokr_expand_chunk; rebuild sidecar with strassen_lora_bake.cu"
+                "loaded sidecar does not export lokr_expand_chunk; rebuild sidecar with strassen_lora_bake.cu"
                     .into(),
             )
         })?;
         let idx_ptr = row_indices.map_or(std::ptr::null(), |p| p as *const i32);
         // SAFETY: Caller supplies valid device pointers matching `w1`, `w2`, optional `row_indices`, and `out`.
-        check_cu("strassen_lokr_expand_chunk", unsafe {
+        check_cu("lokr_expand_chunk", unsafe {
             func(
                 w1 as *const f32,
                 w2 as *const f32,
@@ -9295,7 +9267,7 @@ impl StrassenKernelOps {
     ) -> Result<bool> {
         let func = self.sidecar.quant().conv8.ok_or_else(|| {
             Error::Kernel(
-                "loaded sidecar does not export strassen_conv8; rebuild with COZY_RUNTIME_DIR (sm80..121 excl. sm103)"
+                "loaded sidecar does not export conv3d_int8_mma; rebuild with COZY_RUNTIME_DIR (sm80..121 excl. sm103)"
                     .into(),
             )
         })?;
@@ -9335,7 +9307,7 @@ impl StrassenKernelOps {
         if code == -1 {
             return Ok(false);
         }
-        check_cu("strassen_conv8", code)?;
+        check_cu("conv3d_int8_mma", code)?;
         Ok(true)
     }
 
@@ -9348,7 +9320,7 @@ impl StrassenKernelOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid BF16 device buffers of `count` elements.
-        check_cu("strassen_euler_step_bf16", unsafe {
+        check_cu("euler_step_bf16", unsafe {
             (self.ew().euler_step_bf16)(
                 x as *mut c_void,
                 pred as *const c_void,
@@ -9374,7 +9346,7 @@ impl StrassenKernelOps {
         let ltx = self.ltx()?;
         let temb_ptr = temb.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid BF16 device buffers for table/temb/out.
-        check_cu("strassen_add_table_mod_bf16", unsafe {
+        check_cu("add_scale_shift_table_bf16", unsafe {
             (ltx.add_table_mod_bf16)(
                 temb_ptr,
                 table as *const c_void,
@@ -9401,23 +9373,18 @@ impl StrassenKernelOps {
         eps: f32,
         stream: StreamHandle,
     ) -> Result<()> {
-        let ltx = self.ltx()?;
-        let shift_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
-        let scale_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
-        // SAFETY: Caller supplies valid BF16 device buffers for `x`, optional `shift`/`scale`, and `out`.
-        check_cu("strassen_rms_adaln_modulate_bf16", unsafe {
-            (ltx.rms_adaln_modulate_bf16)(
-                x as *const c_void,
-                shift_ptr,
-                scale_ptr,
-                out as *mut c_void,
-                rows,
-                dim,
-                rows_per_frame,
-                eps,
-                stream.raw(),
-            )
-        })
+        self.fused_adaln_rmsnorm_bf16(
+            out,
+            x,
+            None,
+            shift,
+            scale,
+            rows,
+            dim,
+            rows_per_frame,
+            eps,
+            stream,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9436,7 +9403,7 @@ impl StrassenKernelOps {
         let shift_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
         let scale_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid BF16 device buffers for `x`, optional `shift`/`scale`, and `out`.
-        check_cu("strassen_affine_modulate_bf16", unsafe {
+        check_cu("modulate_bf16", unsafe {
             (ltx.affine_modulate_bf16)(
                 x as *const c_void,
                 shift_ptr,
@@ -9468,7 +9435,7 @@ impl StrassenKernelOps {
         let ltx = self.ltx()?;
         let k_ptr = k.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
         // SAFETY: Caller supplies valid Q/K and precomputed per-head f32 cos/sin tables.
-        check_cu("strassen_rope_split_per_head_bf16", unsafe {
+        check_cu("rope_split_per_head_bf16", unsafe {
             (ltx.rope_split_per_head_bf16)(
                 q as *mut c_void,
                 k_ptr,
@@ -9496,7 +9463,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let ltx = self.ltx()?;
         // SAFETY: Caller supplies valid BF16 device buffers for `attn_out` and `gate_logits`.
-        check_cu("strassen_attn_head_gate_bf16", unsafe {
+        check_cu("attention_head_gate_bf16", unsafe {
             (ltx.attn_head_gate_bf16)(
                 attn_out as *mut c_void,
                 gate_logits as *const c_void,
@@ -9517,30 +9484,30 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let ltx = self.ltx()?;
         // SAFETY: Caller supplies valid BF16 device buffers of `count` elements.
-        check_cu("strassen_gelu_tanh_bf16", unsafe {
+        check_cu("gelu_tanh_bf16", unsafe {
             (ltx.gelu_tanh_bf16)(x as *const c_void, out as *mut c_void, count, stream.raw())
         })
     }
 
-    /// Whether the loaded sidecar exports `strassen_fused_adaln_rmsnorm_bf16`.
+    /// Whether the loaded sidecar exports `adaln_rms_norm_bf16`.
     #[inline]
     pub fn has_fused_adaln_rmsnorm(&self) -> bool {
         self.ew().fused_adaln_rmsnorm_bf16.is_some()
     }
 
-    /// Whether the loaded sidecar exports `strassen_fused_adaln_layernorm_bf16`.
+    /// Whether the loaded sidecar exports `adaln_layer_norm_bf16`.
     #[inline]
     pub fn has_fused_adaln_layernorm(&self) -> bool {
         self.ew().fused_adaln_layernorm_bf16.is_some()
     }
 
-    /// Whether the loaded sidecar exports `strassen_fused_gate_residual_bf16`.
+    /// Whether the loaded sidecar exports `gated_residual_bf16`.
     #[inline]
     pub fn has_fused_gate_residual(&self) -> bool {
         self.ew().fused_gate_residual_bf16.is_some()
     }
 
-    /// Whether the loaded sidecar exports `strassen_fused_tanh_gate_residual_bf16` (`GateMode::Tanh`).
+    /// Whether the loaded sidecar exports `tanh_gated_residual_bf16` (`GateMode::Tanh`).
     #[inline]
     pub fn has_fused_tanh_gate_residual(&self) -> bool {
         self.ew().fused_tanh_gate_residual_bf16.is_some()
@@ -9571,13 +9538,13 @@ impl StrassenKernelOps {
         self.ew().zero_center_rms_norm_bf16.is_some()
     }
 
-    /// Whether the loaded sidecar exports `strassen_cast_dtype`.
+    /// Whether the loaded sidecar exports `cast`.
     #[inline]
     pub fn has_cast_dtype(&self) -> bool {
         self.sidecar.has_cast_dtype()
     }
 
-    /// Whether the loaded sidecar exports `strassen_copy_strided`.
+    /// Whether the loaded sidecar exports `copy_strided`.
     #[inline]
     pub fn has_copy_strided(&self) -> bool {
         self.sidecar.has_copy_strided()
@@ -9589,25 +9556,25 @@ impl StrassenKernelOps {
         self.sidecar.has_conv3d_dense()
     }
 
-    /// Whether the loaded sidecar exports `strassen_row_softmax_bf16`.
+    /// Whether the loaded sidecar exports `softmax_bf16`.
     #[inline]
     pub fn has_row_softmax_bf16(&self) -> bool {
         self.ew().row_softmax_bf16.is_some()
     }
 
-    /// Whether the loaded sidecar exports `strassen_row_softmax_f16`.
+    /// Whether the loaded sidecar exports `softmax_f16`.
     #[inline]
     pub fn has_row_softmax_f16(&self) -> bool {
         self.ew().row_softmax_f16.is_some()
     }
 
-    /// Whether the loaded sidecar exports `strassen_zero_center_rms_norm_f16`.
+    /// Whether the loaded sidecar exports `rms_norm_zero_centered_f16`.
     #[inline]
     pub fn has_zero_center_rms_norm_f16(&self) -> bool {
         self.ew().zero_center_rms_norm_f16.is_some()
     }
 
-    /// Whether the loaded sidecar exports `strassen_fused_adaln_layernorm_f16`.
+    /// Whether the loaded sidecar exports `adaln_layer_norm_f16`.
     #[inline]
     pub fn has_fused_adaln_layernorm_f16(&self) -> bool {
         self.ew().fused_adaln_layernorm_f16.is_some()
@@ -9627,13 +9594,13 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.ew().affine_modulate_f16.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_affine_modulate_f16".into(),
+                "loaded sidecar does not export modulate_f16".into(),
             )
         })?;
         let shift_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
         let scale_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid FP16 device buffers for `x`, optional `shift`/`scale`, and `out`.
-        check_cu("strassen_affine_modulate_f16", unsafe {
+        check_cu("modulate_f16", unsafe {
             func(
                 x as *const c_void,
                 shift_ptr,
@@ -9657,10 +9624,10 @@ impl StrassenKernelOps {
         stream: StreamHandle,
     ) -> Result<()> {
         let func = self.ew().attn_head_gate_f16.ok_or_else(|| {
-            Error::Unsupported("loaded sidecar does not export strassen_attn_head_gate_f16".into())
+            Error::Unsupported("loaded sidecar does not export attention_head_gate_f16".into())
         })?;
         // SAFETY: Caller supplies valid FP16 device buffers for `attn_out` and `gate_logits`.
-        check_cu("strassen_attn_head_gate_f16", unsafe {
+        check_cu("attention_head_gate_f16", unsafe {
             func(
                 attn_out as *mut c_void,
                 gate_logits as *const c_void,
@@ -9685,11 +9652,11 @@ impl StrassenKernelOps {
         }
         let func = self.ew().row_softmax_f16.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_row_softmax_f16; rebuild sidecar".into(),
+                "loaded sidecar does not export softmax_f16; rebuild sidecar".into(),
             )
         })?;
         // SAFETY: Caller supplies a valid contiguous FP16 `[rows, cols]` device buffer on `stream`.
-        check_cu("strassen_row_softmax_f16", unsafe {
+        check_cu("softmax_f16", unsafe {
             func(data as *mut c_void, rows, cols, stream.raw())
         })
     }
@@ -9714,7 +9681,7 @@ impl StrassenKernelOps {
             let sh_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
             let sc_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
             // SAFETY: Caller supplies valid FP16 device buffers matching `(rows, cols)` and `rows_per_mod`.
-            return check_cu("strassen_fused_adaln_rmsnorm_f16", unsafe {
+            return check_cu("adaln_rms_norm_f16", unsafe {
                 func(
                     out as *mut c_void,
                     x as *const c_void,
@@ -9754,7 +9721,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.ew().fused_adaln_layernorm_f16.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_fused_adaln_layernorm_f16".into(),
+                "loaded sidecar does not export adaln_layer_norm_f16".into(),
             )
         })?;
         let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
@@ -9762,7 +9729,7 @@ impl StrassenKernelOps {
         let sh_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
         let sc_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid FP16 device buffers matching `(rows, cols)` and `rows_per_mod`.
-        check_cu("strassen_fused_adaln_layernorm_f16", unsafe {
+        check_cu("adaln_layer_norm_f16", unsafe {
             func(
                 out as *mut c_void,
                 x as *const c_void,
@@ -9795,7 +9762,7 @@ impl StrassenKernelOps {
         if let Some(func) = self.ew().fused_gate_residual_f16 {
             let gate_ptr = gate.map_or(std::ptr::null(), |p| p as *const c_void);
             // SAFETY: Caller supplies valid FP16 device buffers matching `(rows, cols)` and `rows_per_gate`.
-            return check_cu("strassen_fused_gate_residual_f16", unsafe {
+            return check_cu("gated_residual_f16", unsafe {
                 func(
                     out as *mut c_void,
                     residual as *const c_void,
@@ -9808,11 +9775,8 @@ impl StrassenKernelOps {
                 )
             });
         }
-        if out == residual {
-            return self.gated_residual_f16(residual, x, gate, rows, cols, rows_per_gate, stream);
-        }
         Err(Error::Unsupported(
-            "loaded sidecar does not export strassen_fused_gate_residual_f16".into(),
+            "loaded sidecar does not export gated_residual_f16".into(),
         ))
     }
 
@@ -9831,12 +9795,12 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.ew().fused_tanh_gate_residual_f16.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_fused_tanh_gate_residual_f16".into(),
+                "loaded sidecar does not export tanh_gated_residual_f16".into(),
             )
         })?;
         let gate_ptr = gate.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid FP16 device buffers matching `(rows, cols)` and `rows_per_gate`.
-        check_cu("strassen_fused_tanh_gate_residual_f16", unsafe {
+        check_cu("tanh_gated_residual_f16", unsafe {
             func(
                 out as *mut c_void,
                 residual as *const c_void,
@@ -9851,15 +9815,15 @@ impl StrassenKernelOps {
     }
 
     /// Whether the loaded sidecar exports single-launch MoE gather/combine kernels
-    /// (`strassen_gather_rows_bf16` and `strassen_moe_combine_bf16`).
+    /// (`gather_rows_bf16` and `moe_combine`).
     #[inline]
     pub fn has_moe_ops(&self) -> bool {
         self.ew().gather_rows_bf16.is_some() && self.ew().moe_combine_bf16.is_some()
     }
 
     /// Whether the loaded sidecar exports GPU-native MoE routing, permutation, and Grouped GEMM
-    /// kernels (`strassen_moe_route_topk_f32`, `strassen_moe_permute_indices_i32`,
-    /// `strassen_moe_grouped_gemm_bf16`).
+    /// kernels (`moe_topk_softmax`, `moe_permute`,
+    /// `moe_grouped_gemm`).
     #[inline]
     pub fn has_moe_gpu_routing(&self) -> bool {
         self.ew().moe_route_topk_f32.is_some()
@@ -9868,7 +9832,7 @@ impl StrassenKernelOps {
     }
 
     /// Whether the loaded sidecar exports the fused SwiGLU MoE Grouped GEMM
-    /// (`strassen_moe_grouped_gemm_swiglu_bf16`, cr-372).
+    /// (`moe_grouped_gemm_swiglu`, cr-372).
     #[inline]
     pub fn has_moe_grouped_gemm_swiglu(&self) -> bool {
         self.ew().moe_grouped_gemm_swiglu_bf16.is_some()
@@ -9889,12 +9853,12 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.ew().moe_route_topk_f32.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_moe_route_topk_f32; rebuild sidecar"
+                "loaded sidecar does not export moe_topk_softmax; rebuild sidecar"
                     .into(),
             )
         })?;
         // SAFETY: Caller supplies valid device buffers matching `[T, E]`, `[T*K]`, and `[E]`.
-        check_cu("strassen_moe_route_topk_f32", unsafe {
+        check_cu("moe_topk_softmax", unsafe {
             func(
                 logits as *const f32,
                 topk_indices as *mut i32,
@@ -9926,12 +9890,12 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.ew().moe_permute_indices_i32.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_moe_permute_indices_i32; rebuild sidecar"
+                "loaded sidecar does not export moe_permute; rebuild sidecar"
                     .into(),
             )
         })?;
         // SAFETY: Caller supplies valid device buffers matching `[T*K]`, `[E]`, and `[E+1]`.
-        check_cu("strassen_moe_permute_indices_i32", unsafe {
+        check_cu("moe_permute", unsafe {
             func(
                 topk_indices as *const i32,
                 topk_weights as *const f32,
@@ -9971,7 +9935,7 @@ impl StrassenKernelOps {
         }
         let func = self.ew().moe_grouped_gemm_bf16.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_moe_grouped_gemm_bf16; rebuild sidecar"
+                "loaded sidecar does not export moe_grouped_gemm; rebuild sidecar"
                     .into(),
             )
         })?;
@@ -9981,7 +9945,7 @@ impl StrassenKernelOps {
         let b_ptrs_ptr = bias_ptrs.map_or(std::ptr::null(), |p| p as *const *const c_void);
         // SAFETY: Caller supplies valid device buffers matching `[total_tokens, k_in]`, stacked
         // `[E, n_out, k_in]` weights (or device pointer array `[E]`), `[E+1]` offsets, and `[total_tokens, n_out]`.
-        check_cu("strassen_moe_grouped_gemm_bf16", unsafe {
+        check_cu("moe_grouped_gemm", unsafe {
             func(
                 x_sorted as *const c_void,
                 w_stacked_ptr,
@@ -10000,7 +9964,7 @@ impl StrassenKernelOps {
     }
 
     /// Persistent Tensor Core BF16 Grouped GEMM with fused exact IEEE FP32 SwiGLU epilogue
-    /// (`strassen_moe_grouped_gemm_swiglu_bf16`, cr-372): computes `[total_tokens, 2*inter_dim]`
+    /// (`moe_grouped_gemm_swiglu`, cr-372): computes `[total_tokens, 2*inter_dim]`
     /// expert projection and reduces directly to `[total_tokens, inter_dim]` in one launch.
     /// Set `gate_first = false` for Hunyuan Image 3 `[up | gate]` layout, or `true` for `[gate | up]`.
     #[allow(clippy::too_many_arguments)]
@@ -10025,7 +9989,7 @@ impl StrassenKernelOps {
         }
         let func = self.ew().moe_grouped_gemm_swiglu_bf16.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_moe_grouped_gemm_swiglu_bf16; rebuild sidecar"
+                "loaded sidecar does not export moe_grouped_gemm_swiglu; rebuild sidecar"
                     .into(),
             )
         })?;
@@ -10036,7 +10000,7 @@ impl StrassenKernelOps {
         // SAFETY: Caller supplies valid device buffers matching `[total_tokens, k_in]`, stacked
         // `[E, 2*inter_dim, k_in]` weights (or device pointer array `[E]`), `[E+1]` offsets, and
         // `[total_tokens, inter_dim]` output.
-        check_cu("strassen_moe_grouped_gemm_swiglu_bf16", unsafe {
+        check_cu("moe_grouped_gemm_swiglu", unsafe {
             func(
                 x_sorted as *const c_void,
                 w_stacked_ptr,
@@ -10070,11 +10034,11 @@ impl StrassenKernelOps {
         }
         let func = self.ew().gather_rows_bf16.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_gather_rows_bf16; rebuild sidecar".into(),
+                "loaded sidecar does not export gather_rows_bf16; rebuild sidecar".into(),
             )
         })?;
         // SAFETY: Caller supplies valid device buffers for `src`, `indices` (i32), and `out` (BF16).
-        check_cu("strassen_gather_rows_bf16", unsafe {
+        check_cu("gather_rows_bf16", unsafe {
             func(
                 src as *const c_void,
                 indices as *const i32,
@@ -10105,12 +10069,12 @@ impl StrassenKernelOps {
         }
         let func = self.ew().moe_combine_bf16.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_moe_combine_bf16; rebuild sidecar".into(),
+                "loaded sidecar does not export moe_combine; rebuild sidecar".into(),
             )
         })?;
         // SAFETY: Caller supplies valid device buffers for `expert_out` (BF16), `tok_pos` (i32),
         // `tok_weight` (f32), and `out` (BF16).
-        check_cu("strassen_moe_combine_bf16", unsafe {
+        check_cu("moe_combine", unsafe {
             func(
                 expert_out as *const c_void,
                 tok_pos as *const i32,
@@ -10137,22 +10101,22 @@ impl StrassenKernelOps {
         }
         let func = self.ew().row_softmax_bf16.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_row_softmax_bf16; rebuild sidecar".into(),
+                "loaded sidecar does not export softmax_bf16; rebuild sidecar".into(),
             )
         })?;
         // SAFETY: Caller supplies a valid contiguous BF16 `[rows, cols]` device buffer on `stream`.
-        check_cu("strassen_row_softmax_bf16", unsafe {
+        check_cu("softmax_bf16", unsafe {
             func(data as *mut c_void, rows, cols, stream.raw())
         })
     }
 
-    /// Whether the loaded sidecar exports `strassen_fused_qk_rmsnorm_rope_bf16`.
+    /// Whether the loaded sidecar exports `qk_norm_rope_bf16`.
     #[inline]
     pub fn has_fused_qk_rmsnorm_rope(&self) -> bool {
         self.ew().fused_qk_rmsnorm_rope_bf16.is_some()
     }
 
-    /// Whether the loaded sidecar exports `strassen_fused_rmsnorm_rope_split_per_head_bf16`.
+    /// Whether the loaded sidecar exports `qk_norm_rope_split_per_head_bf16`.
     #[inline]
     pub fn has_fused_rmsnorm_rope_split_per_head(&self) -> bool {
         self.ew().fused_rmsnorm_rope_split_per_head_bf16.is_some()
@@ -10181,7 +10145,7 @@ impl StrassenKernelOps {
             let sh_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
             let sc_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
             // SAFETY: Caller supplies valid BF16 device buffers matching `(rows, cols)` and `rows_per_mod`.
-            return check_cu("strassen_fused_adaln_rmsnorm_bf16", unsafe {
+            return check_cu("adaln_rms_norm_bf16", unsafe {
                 func(
                     out as *mut c_void,
                     x as *const c_void,
@@ -10196,20 +10160,6 @@ impl StrassenKernelOps {
                 )
             });
         }
-        // Graceful fallback for older sidecars without `strassen_fused_adaln_rmsnorm_bf16`.
-        if weight.is_none() && self.sidecar.has_ltx_ops() {
-            return self.rms_adaln_modulate_bf16(
-                x,
-                shift,
-                scale,
-                out,
-                rows,
-                cols,
-                rows_per_mod,
-                eps,
-                stream,
-            );
-        }
         self.rms_norm_bf16(x, weight, out, rows, cols, eps, stream)?;
         if shift.is_some() || scale.is_some() {
             self.affine_modulate_bf16(out, shift, scale, out, rows, cols, rows_per_mod, stream)?;
@@ -10219,8 +10169,6 @@ impl StrassenKernelOps {
 
     /// Single-pass fused LayerNorm (+ optional weight/bias) + AdaLN modulation:
     /// `out[r, c] = (LayerNorm(x[r], eps) * weight[c]? + bias[c]?) * (1 + scale[mod_r, c]?) + shift[mod_r, c]?`.
-    ///
-    /// Automatically falls back to `strassen_adaln_modulate_bf16` if an older sidecar lacks the fused symbol.
     #[allow(clippy::too_many_arguments)]
     pub fn fused_adaln_layernorm_bf16(
         &self,
@@ -10242,7 +10190,7 @@ impl StrassenKernelOps {
             let sh_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
             let sc_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
             // SAFETY: Caller supplies valid BF16 device buffers matching `(rows, cols)` and `rows_per_mod`.
-            return check_cu("strassen_fused_adaln_layernorm_bf16", unsafe {
+            return check_cu("adaln_layer_norm_bf16", unsafe {
                 func(
                     out as *mut c_void,
                     x as *const c_void,
@@ -10258,30 +10206,14 @@ impl StrassenKernelOps {
                 )
             });
         }
-        // Graceful fallback for older sidecars when elementwise_affine is false.
-        if weight.is_none() && bias.is_none() {
-            return self.adaln_modulate_bf16(
-                x,
-                shift.unwrap_or(0),
-                scale.unwrap_or(0),
-                out,
-                rows,
-                cols,
-                rows_per_mod,
-                eps,
-                stream,
-            );
-        }
         Err(Error::Kernel(
-            "loaded sidecar is missing strassen_fused_adaln_layernorm_bf16 for affine LayerNorm+AdaLN; rebuild with crates/strassen/scripts/build_sidecar.sh"
+            "loaded sidecar is missing adaln_layer_norm_bf16; rebuild with crates/strassen-kernels/scripts/build_sidecar.sh"
                 .into(),
         ))
     }
 
     /// Single-pass fused gated residual (`bf16x2` vectorized when aligned):
     /// `out[r, c] = residual[r, c] + gate[g_r, c]? * x[r, c]` (supports in-place `out == residual`).
-    ///
-    /// Automatically falls back to `strassen_gated_residual_bf16` for in-place updates on older sidecars.
     #[allow(clippy::too_many_arguments)]
     pub fn fused_gate_residual_bf16(
         &self,
@@ -10297,7 +10229,7 @@ impl StrassenKernelOps {
         if let Some(func) = self.ew().fused_gate_residual_bf16 {
             let gate_ptr = gate.map_or(std::ptr::null(), |p| p as *const c_void);
             // SAFETY: Caller supplies valid BF16 device buffers matching `(rows, cols)` and `rows_per_gate`.
-            return check_cu("strassen_fused_gate_residual_bf16", unsafe {
+            return check_cu("gated_residual_bf16", unsafe {
                 func(
                     out as *mut c_void,
                     residual as *const c_void,
@@ -10310,11 +10242,8 @@ impl StrassenKernelOps {
                 )
             });
         }
-        if out == residual {
-            return self.gated_residual_bf16(residual, x, gate, rows, cols, rows_per_gate, stream);
-        }
         Err(Error::Kernel(
-            "loaded sidecar is missing strassen_fused_gate_residual_bf16 for out-of-place gated residual; rebuild with crates/strassen/scripts/build_sidecar.sh"
+            "loaded sidecar is missing gated_residual_bf16; rebuild with crates/strassen-kernels/scripts/build_sidecar.sh"
                 .into(),
         ))
     }
@@ -10372,13 +10301,13 @@ impl StrassenKernelOps {
                 return Ok(());
             }
             if rotary_dim > 0 && rotary_dim < head_dim {
-                return check_cu("strassen_fused_qk_rmsnorm_rope_bf16", rc);
+                return check_cu("qk_norm_rope_bf16", rc);
             }
         }
         // Graceful fallback for older sidecars (or head_dim > 256) on full-head RoPE.
         if rotary_dim > 0 && rotary_dim < head_dim {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_fused_qk_rmsnorm_rope_bf16 for partial RoPE; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing qk_norm_rope_bf16 for partial RoPE; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         }
@@ -10450,7 +10379,7 @@ impl StrassenKernelOps {
             let qw_ptr = q_weight.map_or(std::ptr::null(), |p| p as *const c_void);
             let kw_ptr = k_weight.map_or(std::ptr::null(), |p| p as *const c_void);
             // SAFETY: Caller supplies valid Q/K, full-width weights, and per-head f32 cos/sin tables.
-            return check_cu("strassen_fused_rmsnorm_rope_split_per_head_bf16", unsafe {
+            return check_cu("qk_norm_rope_split_per_head_bf16", unsafe {
                 func(
                     q as *mut c_void,
                     k_ptr,
@@ -10507,13 +10436,13 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let Some(func) = self.ew().fused_tanh_gate_residual_bf16 else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_fused_tanh_gate_residual_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing tanh_gated_residual_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
         let gate_ptr = gate.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid BF16 device buffers matching `(rows, cols)` and `rows_per_gate`.
-        check_cu("strassen_fused_tanh_gate_residual_bf16", unsafe {
+        check_cu("tanh_gated_residual_bf16", unsafe {
             func(
                 out as *mut c_void,
                 residual as *const c_void,
@@ -10554,7 +10483,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let Some(func) = self.ew().fused_qkv_norm_rope_bf16 else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_fused_qkv_norm_rope_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing qkv_norm_rope_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
@@ -10564,7 +10493,7 @@ impl StrassenKernelOps {
         let sin_ptr = sin_table.map_or(std::ptr::null(), |p| p as *const f32);
         let v_ptr = v_out.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
         // SAFETY: Caller supplies valid BF16 QKV/output/weight buffers and F32 cos/sin tables.
-        check_cu("strassen_fused_qkv_norm_rope_bf16", unsafe {
+        check_cu("qkv_norm_rope_bf16", unsafe {
             func(
                 qkv as *const c_void,
                 qw_ptr,
@@ -10619,7 +10548,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let Some(func) = self.ew().fused_qkv_norm_rope_quant_int8 else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_fused_qkv_norm_rope_quant_int8; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing qkv_norm_rope_quantize_int8; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
@@ -10630,7 +10559,7 @@ impl StrassenKernelOps {
         let km_ptr = k_mean.map_or(std::ptr::null(), |p| p as *const f32);
         let v_ptr = v_out.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
         // SAFETY: Caller supplies valid QKV, INT8 Q/K outputs, FP32 scale buffers, and optional V/k_mean.
-        check_cu("strassen_fused_qkv_norm_rope_quant_int8", unsafe {
+        check_cu("qkv_norm_rope_quantize_int8", unsafe {
             func(
                 qkv as *const c_void,
                 qw_ptr,
@@ -10682,7 +10611,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let Some(func) = self.ew().fused_residual_rmsnorm_adaln_bf16 else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_fused_residual_rmsnorm_adaln_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing residual_rms_norm_adaln_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
@@ -10692,7 +10621,7 @@ impl StrassenKernelOps {
         let sh_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
         let sc_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid BF16 device buffers matching `(rows, cols)`.
-        check_cu("strassen_fused_residual_rmsnorm_adaln_bf16", unsafe {
+        check_cu("residual_rms_norm_adaln_bf16", unsafe {
             func(
                 upd_ptr,
                 out as *mut c_void,
@@ -10740,7 +10669,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let Some(func) = self.ew().fused_residual_rmsnorm_adaln_fp8 else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_fused_residual_rmsnorm_adaln_fp8; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing residual_rms_norm_adaln_quantize_fp8; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
@@ -10751,7 +10680,7 @@ impl StrassenKernelOps {
         let sh_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
         let sc_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid BF16 inputs, FP8 E4M3fn output `[rows, cols]`, and FP32 scales `[rows]`.
-        check_cu("strassen_fused_residual_rmsnorm_adaln_fp8", unsafe {
+        check_cu("residual_rms_norm_adaln_quantize_fp8", unsafe {
             func(
                 upd_ptr,
                 fp8_out as *mut c_void,
@@ -10797,7 +10726,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let vae = self.sidecar.require_vae_3d()?;
         // SAFETY: Caller supplies valid 5D `[N, C, T, H, W]` device buffers matching `is_fp32`.
-        check_cu("strassen_causal_pad3d_bf16_f32", unsafe {
+        check_cu("causal_pad3d", unsafe {
             (vae.causal_pad3d_bf16_f32)(
                 src as *const c_void,
                 dst as *mut c_void,
@@ -10833,7 +10762,7 @@ impl StrassenKernelOps {
         let vae = self.sidecar.require_vae_3d()?;
         let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const f32);
         // SAFETY: Caller supplies valid FP32 device buffers matching `(rows, dim)`.
-        check_cu("strassen_rmsnorm_fp32", unsafe {
+        check_cu("rms_norm_f32", unsafe {
             (vae.rmsnorm_fp32)(
                 x as *const f32,
                 w_ptr,
@@ -10860,7 +10789,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let vae = self.sidecar.require_vae_3d()?;
         // SAFETY: Caller supplies valid device buffers matching `(rows, dim)` and `act_is_fp32`.
-        check_cu("strassen_layerscale_residual_bf16_f32", unsafe {
+        check_cu("layer_scale_residual_bf16_f32", unsafe {
             (vae.layerscale_residual_bf16_f32)(
                 x as *mut c_void,
                 y as *const c_void,
@@ -10887,11 +10816,11 @@ impl StrassenKernelOps {
         let vae = self.sidecar.require_vae_3d()?;
         let func = vae.layerscale_residual_f16_f32.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_layerscale_residual_f16_f32".into(),
+                "loaded sidecar does not export layer_scale_residual_f16_f32".into(),
             )
         })?;
         // SAFETY: Caller supplies valid FP16 `x`/`y` and FP32 `scale` buffers matching `(rows, dim)`.
-        check_cu("strassen_layerscale_residual_f16_f32", unsafe {
+        check_cu("layer_scale_residual_f16_f32", unsafe {
             func(
                 x as *mut c_void,
                 y as *const c_void,
@@ -10927,7 +10856,7 @@ impl StrassenKernelOps {
         let vae = self.sidecar.require_vae_3d()?;
         let k_ptr = k.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
         // SAFETY: Caller supplies valid Q/K and FP32 cos/sin buffers matching geometry & strides.
-        check_cu("strassen_vit_rope_nd_f32_bf16", unsafe {
+        check_cu("rope_nd", unsafe {
             (vae.vit_rope_nd_f32_bf16)(
                 q as *mut c_void,
                 k_ptr,
@@ -10963,7 +10892,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let audio = self.sidecar.require_audio_f32()?;
         // SAFETY: Caller supplies valid FP32 device buffers matching `[batch, channels, length]`.
-        check_cu("strassen_snake1d_f32", unsafe {
+        check_cu("snake_f32", unsafe {
             (audio.snake1d_f32)(
                 x as *const f32,
                 alpha as *const f32,
@@ -10993,7 +10922,7 @@ impl StrassenKernelOps {
         let audio = self.sidecar.require_audio_f32()?;
         let beta_ptr = beta.map_or(std::ptr::null(), |p| p as *const f32);
         // SAFETY: Caller supplies valid FP32 device buffers matching `[batch, channels, length]`.
-        check_cu("strassen_snake_beta_f32", unsafe {
+        check_cu("snake_beta_f32", unsafe {
             (audio.snake_beta_f32)(
                 x as *const f32,
                 alpha as *const f32,
@@ -11033,7 +10962,7 @@ impl StrassenKernelOps {
         let audio = self.sidecar.require_audio_f32()?;
         let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const f32);
         // SAFETY: Caller supplies valid FP32 device buffers matching the validated 1D conv geometry.
-        check_cu("strassen_conv1d_f32", unsafe {
+        check_cu("conv1d_f32", unsafe {
             (audio.conv1d_f32)(
                 x as *const f32,
                 weight as *const f32,
@@ -11079,7 +11008,7 @@ impl StrassenKernelOps {
         let audio = self.sidecar.require_audio_f32()?;
         let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const f32);
         // SAFETY: Caller supplies valid FP32 device buffers matching the validated transpose-1D geometry.
-        check_cu("strassen_conv_transpose1d_f32", unsafe {
+        check_cu("conv_transpose1d_f32", unsafe {
             (audio.conv_transpose1d_f32)(
                 x as *const f32,
                 weight as *const f32,
@@ -11116,7 +11045,7 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Whether the loaded sidecar exports `strassen_add_bias_f32` and `strassen_add_nchw_bias_f32`.
+    /// Whether the loaded sidecar exports `add_bias_f32` and `add_bias_nchw_f32`.
     pub fn has_add_bias_f32(&self) -> bool {
         self.sidecar
             .audio_f32()
@@ -11146,9 +11075,9 @@ impl StrassenKernelOps {
             .sidecar
             .audio_f32()
             .and_then(|a| a.im2col_1d_f32)
-            .ok_or_else(|| Error::Unsupported("sidecar missing strassen_im2col_1d_f32".into()))?;
+            .ok_or_else(|| Error::Unsupported("sidecar missing im2col_1d_f32".into()))?;
         // SAFETY: Caller supplies valid FP32 device buffers matching the validated 1D strip geometry.
-        check_cu("strassen_im2col_1d_f32", unsafe {
+        check_cu("im2col_1d_f32", unsafe {
             func(
                 x as *const f32,
                 col as *mut f32,
@@ -11189,11 +11118,11 @@ impl StrassenKernelOps {
             .audio_f32()
             .and_then(|a| a.transpose_add_bias_1d_f32)
             .ok_or_else(|| {
-                Error::Unsupported("sidecar missing strassen_transpose_add_bias_1d_f32".into())
+                Error::Unsupported("sidecar missing nlc_to_ncl_add_bias_f32".into())
             })?;
         let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const f32);
         // SAFETY: Caller supplies valid FP32 device buffers matching `[l_tile, cout_g]` and `out`.
-        check_cu("strassen_transpose_add_bias_1d_f32", unsafe {
+        check_cu("nlc_to_ncl_add_bias_f32", unsafe {
             func(
                 y_t as *const f32,
                 bias_ptr,
@@ -11227,10 +11156,10 @@ impl StrassenKernelOps {
             .audio_f32()
             .and_then(|a| a.transpose_pack_1d_f32)
             .ok_or_else(|| {
-                Error::Unsupported("sidecar missing strassen_transpose_pack_1d_f32".into())
+                Error::Unsupported("sidecar missing ncl_to_nlc_f32".into())
             })?;
         // SAFETY: Caller supplies valid FP32 device buffers matching `[c_in, l_in]` and `[l_in, cin_g]`.
-        check_cu("strassen_transpose_pack_1d_f32", unsafe {
+        check_cu("ncl_to_nlc_f32", unsafe {
             func(
                 x as *const f32,
                 x_t as *mut f32,
@@ -11266,10 +11195,10 @@ impl StrassenKernelOps {
             .sidecar
             .audio_f32()
             .and_then(|a| a.col2im_1d_f32)
-            .ok_or_else(|| Error::Unsupported("sidecar missing strassen_col2im_1d_f32".into()))?;
+            .ok_or_else(|| Error::Unsupported("sidecar missing col2im_1d_f32".into()))?;
         let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const f32);
         // SAFETY: Caller supplies valid FP32 device buffers matching `[l_in, cout_g * kernel]` and `out`.
-        check_cu("strassen_col2im_1d_f32", unsafe {
+        check_cu("col2im_1d_f32", unsafe {
             func(
                 col as *const f32,
                 bias_ptr,
@@ -11312,11 +11241,11 @@ impl StrassenKernelOps {
             .audio_f32()
             .and_then(|a| a.conv1d_depthwise_f32)
             .ok_or_else(|| {
-                Error::Unsupported("sidecar missing strassen_conv1d_depthwise_f32".into())
+                Error::Unsupported("sidecar missing conv1d_depthwise_f32".into())
             })?;
         let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const f32);
         // SAFETY: Caller supplies valid FP32 device buffers matching depthwise 1D geometry.
-        check_cu("strassen_conv1d_depthwise_f32", unsafe {
+        check_cu("conv1d_depthwise_f32", unsafe {
             func(
                 x as *const f32,
                 weight as *const f32,
@@ -11348,9 +11277,9 @@ impl StrassenKernelOps {
             .sidecar
             .audio_f32()
             .and_then(|a| a.add_bias_f32)
-            .ok_or_else(|| Error::Unsupported("sidecar missing strassen_add_bias_f32".into()))?;
+            .ok_or_else(|| Error::Unsupported("sidecar missing add_bias_f32".into()))?;
         // SAFETY: Caller supplies valid FP32 device buffers for `[rows, cols]` and `[cols]`.
-        check_cu("strassen_add_bias_f32", unsafe {
+        check_cu("add_bias_f32", unsafe {
             func(y as *mut f32, bias as *const f32, rows, cols, stream.raw())
         })
     }
@@ -11369,10 +11298,10 @@ impl StrassenKernelOps {
             .audio_f32()
             .and_then(|a| a.add_nchw_bias_f32)
             .ok_or_else(|| {
-                Error::Unsupported("sidecar missing strassen_add_nchw_bias_f32".into())
+                Error::Unsupported("sidecar missing add_bias_nchw_f32".into())
             })?;
         // SAFETY: Caller supplies valid FP32 device buffers for `[batch, channels, spatial]` and `[channels]`.
-        check_cu("strassen_add_nchw_bias_f32", unsafe {
+        check_cu("add_bias_nchw_f32", unsafe {
             func(
                 y as *mut f32,
                 bias as *const f32,
@@ -11398,12 +11327,12 @@ impl StrassenKernelOps {
         let vae = self.sidecar.require_vae_3d()?;
         let Some(func) = vae.cast_dtype else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_cast_dtype; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing cast; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
         // SAFETY: Caller supplies valid device buffers matching `count`, `src_dtype`, and `dst_dtype`.
-        check_cu("strassen_cast_dtype", unsafe {
+        check_cu("cast", unsafe {
             func(
                 src as *const c_void,
                 dst as *mut c_void,
@@ -11436,7 +11365,7 @@ impl StrassenKernelOps {
         let vae = self.sidecar.require_vae_3d()?;
         let Some(func) = vae.copy_strided else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_copy_strided; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing copy_strided; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
@@ -11452,7 +11381,7 @@ impl StrassenKernelOps {
         };
         // SAFETY: `shape` and `strides` point to valid host slices of length `shape.len() <= 6`,
         // copied by value inside the C launcher before kernel launch; device buffers are validated by caller.
-        check_cu("strassen_copy_strided", unsafe {
+        check_cu("copy_strided", unsafe {
             func(
                 src as *const c_void,
                 dst as *mut c_void,
@@ -11494,13 +11423,13 @@ impl StrassenKernelOps {
         let vae = self.sidecar.require_vae_3d()?;
         let Some(func) = vae.conv3d_f32 else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_conv3d_f32; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing conv3d_f32; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
         let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const f32);
         // SAFETY: Caller supplies valid FP32 device buffers matching the validated NCDHW Conv3d geometry.
-        check_cu("strassen_conv3d_f32", unsafe {
+        check_cu("conv3d_f32", unsafe {
             func(
                 x as *const f32,
                 weight as *const f32,
@@ -11556,13 +11485,13 @@ impl StrassenKernelOps {
         let vae = self.sidecar.require_vae_3d()?;
         let Some(func) = vae.conv3d_bf16 else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_conv3d_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing conv3d_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
         let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid BF16 device buffers matching the validated NCDHW Conv3d geometry.
-        check_cu("strassen_conv3d_bf16", unsafe {
+        check_cu("conv3d_bf16", unsafe {
             func(
                 x as *const c_void,
                 weight as *const c_void,
@@ -11618,12 +11547,12 @@ impl StrassenKernelOps {
         let vae = self.sidecar.require_vae_3d()?;
         let func = vae.conv3d_f16.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_conv3d_f16; rebuild sidecar".into(),
+                "loaded sidecar does not export conv3d_f16; rebuild sidecar".into(),
             )
         })?;
         let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid FP16 device buffers matching the validated NCDHW Conv3d geometry.
-        check_cu("strassen_conv3d_f16", unsafe {
+        check_cu("conv3d_f16", unsafe {
             func(
                 x as *const c_void,
                 weight as *const c_void,
@@ -11665,13 +11594,13 @@ impl StrassenKernelOps {
         let vae = self.sidecar.require_vae_3d()?;
         let Some(func) = vae.zero_center_rms_norm_f32 else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_zero_center_rms_norm_f32; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing rms_norm_zero_centered_f32; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
         let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const f32);
         // SAFETY: Caller supplies valid FP32 device buffers matching `(rows, dim)`.
-        check_cu("strassen_zero_center_rms_norm_f32", unsafe {
+        check_cu("rms_norm_zero_centered_f32", unsafe {
             func(
                 x as *const f32,
                 w_ptr,
@@ -11698,13 +11627,13 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let Some(func) = self.ew().zero_center_rms_norm_bf16 else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_zero_center_rms_norm_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing rms_norm_zero_centered_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
         let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid BF16 device buffers matching `(rows, dim)`.
-        check_cu("strassen_zero_center_rms_norm_bf16", unsafe {
+        check_cu("rms_norm_zero_centered_bf16", unsafe {
             func(
                 x as *const c_void,
                 w_ptr,
@@ -11731,12 +11660,12 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.ew().zero_center_rms_norm_f16.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_zero_center_rms_norm_f16".into(),
+                "loaded sidecar does not export rms_norm_zero_centered_f16".into(),
             )
         })?;
         let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid FP16 device buffers matching `(rows, dim)`.
-        check_cu("strassen_zero_center_rms_norm_f16", unsafe {
+        check_cu("rms_norm_zero_centered_f16", unsafe {
             func(
                 x as *const c_void,
                 w_ptr,
@@ -11760,12 +11689,12 @@ impl StrassenKernelOps {
         let audio = self.sidecar.require_audio_f32()?;
         let Some(func) = audio.add_f32_inplace else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_add_f32_inplace; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing add_f32; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
         // SAFETY: Caller supplies valid FP32 device buffers of `count` elements.
-        check_cu("strassen_add_f32_inplace", unsafe {
+        check_cu("add_f32", unsafe {
             func(x as *mut f32, y as *const f32, count, stream.raw())
         })
     }
@@ -11781,12 +11710,12 @@ impl StrassenKernelOps {
         let audio = self.sidecar.require_audio_f32()?;
         let Some(func) = audio.scale_f32_inplace else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_scale_f32_inplace; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing scale_f32; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
         // SAFETY: Caller supplies a valid FP32 device buffer of `count` elements.
-        check_cu("strassen_scale_f32_inplace", unsafe {
+        check_cu("scale_f32", unsafe {
             func(x as *mut f32, scale, count, stream.raw())
         })
     }
@@ -11803,12 +11732,12 @@ impl StrassenKernelOps {
         let audio = self.sidecar.require_audio_f32()?;
         let Some(func) = audio.clamp_f32_inplace else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_clamp_f32_inplace; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing clamp_f32; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
         // SAFETY: Caller supplies a valid FP32 device buffer of `count` elements.
-        check_cu("strassen_clamp_f32_inplace", unsafe {
+        check_cu("clamp_f32", unsafe {
             func(x as *mut f32, min_val, max_val, count, stream.raw())
         })
     }
@@ -11824,12 +11753,12 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let Some(func) = self.ew().clamp_bf16_inplace else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_clamp_bf16_inplace; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing clamp_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
         // SAFETY: Caller supplies a valid BF16 device buffer of `count` elements.
-        check_cu("strassen_clamp_bf16_inplace", unsafe {
+        check_cu("clamp_bf16", unsafe {
             func(x as *mut c_void, min_val, max_val, count, stream.raw())
         })
     }
@@ -11845,11 +11774,11 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let func = self.ew().clamp_f16_inplace.ok_or_else(|| {
             Error::Unsupported(
-                "loaded sidecar does not export strassen_clamp_f16_inplace".into(),
+                "loaded sidecar does not export clamp_f16".into(),
             )
         })?;
         // SAFETY: Caller supplies a valid FP16 device buffer of `count` elements.
-        check_cu("strassen_clamp_f16_inplace", unsafe {
+        check_cu("clamp_f16", unsafe {
             func(x as *mut c_void, min_val, max_val, count, stream.raw())
         })
     }
@@ -11865,12 +11794,12 @@ impl StrassenKernelOps {
         let audio = self.sidecar.require_audio_f32()?;
         let Some(func) = audio.silu_f32 else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_silu_f32; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing silu_f32; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
         // SAFETY: Caller supplies valid FP32 device buffers of `count` elements.
-        check_cu("strassen_silu_f32", unsafe {
+        check_cu("silu_f32", unsafe {
             func(x as *const f32, out as *mut f32, count, stream.raw())
         })
     }
@@ -11892,12 +11821,12 @@ impl StrassenKernelOps {
         let audio = self.sidecar.require_audio_f32()?;
         let Some(func) = audio.pad_1d_replicate else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_pad_1d_replicate; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing pad_replicate_1d; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
         // SAFETY: Caller supplies valid `[batch, channels, l_in]` and `[batch, channels, l_in + pad_left + pad_right]` device buffers.
-        check_cu("strassen_pad_1d_replicate", unsafe {
+        check_cu("pad_replicate_1d", unsafe {
             func(
                 src as *const c_void,
                 dst as *mut c_void,
@@ -11930,12 +11859,12 @@ impl StrassenKernelOps {
         let audio = self.sidecar.require_audio_f32()?;
         let Some(func) = audio.kaiser_sinc_resample1d_f32 else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_kaiser_sinc_resample1d_f32; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing resample_1d_sinc_f32; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
         // SAFETY: Caller supplies valid FP32 input, filter, and output device buffers matching geometry.
-        check_cu("strassen_kaiser_sinc_resample1d_f32", unsafe {
+        check_cu("resample_1d_sinc_f32", unsafe {
             func(
                 x as *const f32,
                 filter as *const f32,
@@ -11967,13 +11896,13 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let Some(func) = self.ew().situ_bf16 else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_situ_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing situ_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
         let up_ptr = up.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid BF16 device buffers matching `(rows, inner_dim)` and strides.
-        check_cu("strassen_situ_bf16", unsafe {
+        check_cu("situ_bf16", unsafe {
             func(
                 gate_up as *const c_void,
                 up_ptr,
@@ -11999,12 +11928,12 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let Some(func) = self.ew().sigmoid_mul_bf16 else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_sigmoid_mul_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing sigmoid_gate_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
         // SAFETY: Caller supplies valid BF16 device buffers of `count` elements.
-        check_cu("strassen_sigmoid_mul_bf16", unsafe {
+        check_cu("sigmoid_gate_bf16", unsafe {
             func(
                 x as *const c_void,
                 gate as *const c_void,
@@ -12016,7 +11945,7 @@ impl StrassenKernelOps {
     }
 
     // ========================================================================
-    // Category B Opt-In Sol / INT8 / Attn4 Attention
+    // Category B Opt-In Block-Sparse / INT8 Attention
     // ========================================================================
 
     /// Whether the loaded sidecar exports unified `strassen_attn_{workspace_bytes,fwd}`.
@@ -12031,14 +11960,14 @@ impl StrassenKernelOps {
         self.sidecar.has_sol_attn()
     }
 
-    /// Whether the loaded sidecar exports Category B dense INT8 attention (`crates/strassen/csrc/attn/`).
+    /// Whether the loaded sidecar exports Category B dense INT8 attention (`csrc/custom/attention_int8_mma.cu`).
     #[inline]
     pub fn has_int8_attn(&self) -> bool {
         self.sidecar.has_int8_attn()
     }
 
     /// Whether the loaded sidecar exports `comfy-kitchen` SageAttention INT8 dense compact-GQA
-    /// (`strassen_comfy_kitchen_sage_{workspace_bytes,int8_bf16}`).
+    /// (`ck_attention_int8_workspace_bytes`, `ck_attention_int8_mma`).
     #[inline]
     pub fn has_ck_sage_int8_attn(&self) -> bool {
         self.sidecar.has_ck_sage_int8_attn()
@@ -12069,7 +11998,7 @@ impl StrassenKernelOps {
         if rc == 801 {
             return Ok(None);
         }
-        check_cu("strassen_comfy_kitchen_sage_workspace_bytes", rc)?;
+        check_cu("ck_attention_int8_workspace_bytes", rc)?;
         Ok(Some(out_bytes))
     }
 
@@ -12134,17 +12063,11 @@ impl StrassenKernelOps {
         if rc == 801 {
             return Ok(false);
         }
-        check_cu("strassen_comfy_kitchen_sage_int8_bf16", rc)?;
+        check_cu("ck_attention_int8_mma", rc)?;
         Ok(true)
     }
 
-    /// Whether the loaded sidecar exports optional `strassen_attn4_fwd` (`sm_80`/`sm_86`/`sm_89`).
-    #[inline]
-    pub fn has_attn4(&self) -> bool {
-        self.sidecar.has_attn4()
-    }
-
-    /// Compute deterministic scratch workspace bytes via unified `strassen_attn_workspace_bytes`.
+    /// Compute deterministic scratch workspace bytes via unified `attention_workspace_bytes`.
     #[allow(clippy::too_many_arguments)]
     pub fn attn_workspace_bytes(
         &self,
@@ -12157,7 +12080,7 @@ impl StrassenKernelOps {
     ) -> Result<usize> {
         let Some(func) = self.sidecar.attn_sol().attn_workspace_bytes else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_attn_workspace_bytes; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing attention_workspace_bytes; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
@@ -12190,16 +12113,16 @@ impl StrassenKernelOps {
         let rc = unsafe { func(&desc, &mut out_bytes) };
         if rc == 801 {
             return Err(Error::Unsupported(format!(
-                "strassen_attn_workspace_bytes declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim}, mode={mode})"
+                "attention_workspace_bytes declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim}, mode={mode})"
             )));
         }
-        check_cu("strassen_attn_workspace_bytes", rc)?;
+        check_cu("attention_workspace_bytes", rc)?;
         Ok(out_bytes)
     }
 
-    /// Execute unified quantized dense or Sol block-sparse attention via `strassen_attn_fwd`
-    /// (`Int8Dense`/`SolInt8` on SM80+, `Sage2Fp8`/`SolWgmma` on SM90a, `Fp8Dense`/`SolFp8` on
-    /// SM100a/103a) with explicit native `q_start_row` prefix-skip.
+    /// Execute unified quantized dense or block-sparse attention via `attention_forward`
+    /// (`Int8Mma`/`BlockSparseInt8Mma` on SM80+, `Int8Fp8Wgmma`/`BlockSparseInt8Fp8Wgmma` on SM90a,
+    /// `Fp8Tcgen05`/`BlockSparseFp8Tcgen05` on SM100a/103a) with explicit native `q_start_row` prefix-skip.
     #[allow(clippy::too_many_arguments)]
     pub fn attn_fwd(
         &self,
@@ -12231,7 +12154,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let Some(func) = self.sidecar.attn_sol().attn_fwd else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_attn_fwd; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing attention_forward; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
@@ -12263,10 +12186,10 @@ impl StrassenKernelOps {
         let rc = unsafe { func(&desc, workspace as *mut c_void, workspace_bytes, stream.raw()) };
         if rc == 801 {
             return Err(Error::Unsupported(format!(
-                "strassen_attn_fwd declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim}, mode={mode})"
+                "attention_forward declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim}, mode={mode})"
             )));
         }
-        check_cu("strassen_attn_fwd", rc)?;
+        check_cu("attention_forward", rc)?;
         match mode {
             crate::kernels::abi::StrassenAttnDesc::MODE_INT8_DENSE => {
                 crate::v1::telemetry::inc_attn_int8_dense();
@@ -12305,7 +12228,7 @@ impl StrassenKernelOps {
     ) -> Result<usize> {
         let Some(func) = self.sidecar.attn_sol().workspace_bytes else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_attn_sol_workspace_bytes; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing block_sparse_attention_workspace_bytes; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
@@ -12326,10 +12249,10 @@ impl StrassenKernelOps {
         };
         if rc == 801 {
             return Err(Error::Unsupported(format!(
-                "strassen_attn_sol_workspace_bytes declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim}, sparse={sparse_mode})"
+                "block_sparse_attention_workspace_bytes declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim}, sparse={sparse_mode})"
             )));
         }
-        check_cu("strassen_attn_sol_workspace_bytes", rc)?;
+        check_cu("block_sparse_attention_workspace_bytes", rc)?;
         Ok(out_bytes)
     }
 
@@ -12360,7 +12283,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let Some(func) = self.sidecar.attn_sol().int8_dense_bf16 else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_attn_int8_dense_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing attention_int8_mma; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
@@ -12395,10 +12318,10 @@ impl StrassenKernelOps {
         };
         if rc == 801 {
             return Err(Error::Unsupported(format!(
-                "strassen_attn_int8_dense_bf16 declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
+                "attention_int8_mma declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
             )));
         }
-        check_cu("strassen_attn_int8_dense_bf16", rc)?;
+        check_cu("attention_int8_mma", rc)?;
         crate::v1::telemetry::inc_attn_int8_dense();
         Ok(())
     }
@@ -12433,7 +12356,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let Some(func) = self.sidecar.attn_sol().sol_bf16 else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_attn_sol_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "loaded sidecar is missing block_sparse_attention_int8_mma; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             ));
         };
@@ -12441,7 +12364,7 @@ impl StrassenKernelOps {
         let prev_ptr = prev_k_mean.map_or(std::ptr::null(), |p| p as *const f32);
         let next_ptr = next_k_mean.map_or(std::ptr::null_mut(), |p| p as *mut f32);
         // SAFETY: Caller supplies valid BF16 Q/K/V/O and workspace buffers matching sizes & strides.
-        check_cu("strassen_attn_sol_bf16", unsafe {
+        check_cu("block_sparse_attention_int8_mma", unsafe {
             func(
                 q as *const c_void,
                 k as *const c_void,
@@ -12473,7 +12396,7 @@ impl StrassenKernelOps {
         Ok(())
     }
 
-    /// Returns `true` if the loaded per-SM sidecar exports `strassen_window_attention_na3d`
+    /// Returns `true` if the loaded per-SM sidecar exports `window_attention_3d`
     /// (`comfy-kitchen` `ops/na3d.cu` fused 3D windowed / local GQA attention).
     #[inline]
     pub fn has_window_attention_na3d(&self) -> bool {
@@ -12481,7 +12404,7 @@ impl StrassenKernelOps {
     }
 
     /// Execute fused windowed / local grouped-query attention over stacked key planes
-    /// (`comfy-kitchen` `ops/na3d.cu` via `strassen_window_attention_na3d`).
+    /// (`comfy-kitchen` `ops/na3d.cu` via `window_attention_3d`).
     ///
     /// Layout:
     /// - `q`, `out`: contiguous `(batch, tq, h_size, w_size, num_heads, head_dim)`
@@ -12513,13 +12436,13 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let Some(func) = self.sidecar.attn_sol().window_attention_na3d else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_window_attention_na3d; rebuild with crates/strassen/scripts/build_sidecar.sh --comfy-kitchen-dir ..."
+                "loaded sidecar is missing window_attention_3d; rebuild with crates/strassen/scripts/build_sidecar.sh --comfy-kitchen-dir ..."
                     .into(),
             ));
         };
         if kh.is_empty() || kh.len() != kw.len() || kh.len() > 8 {
             return Err(Error::Config(format!(
-                "strassen_window_attention_na3d invalid window table lengths: kh={}, kw={} (expected 1..=8 and equal)",
+                "window_attention_3d invalid window table lengths: kh={}, kw={} (expected 1..=8 and equal)",
                 kh.len(),
                 kw.len()
             )));
@@ -12527,7 +12450,7 @@ impl StrassenKernelOps {
         // SAFETY: Caller supplies valid contiguous FP16/BF16 Q/K/V/O device buffers matching
         // `(batch, tq/tk, h_size, w_size, num_heads/kv_heads, head_dim)`; `kh` and `kw` are
         // host slices copied synchronously into kernel-arg structs before launch returns.
-        check_cu("strassen_window_attention_na3d", unsafe {
+        check_cu("window_attention_3d", unsafe {
             func(
                 q as *const c_void,
                 k as *const c_void,
@@ -12554,7 +12477,7 @@ impl StrassenKernelOps {
     }
 
     /// Returns `true` if the loaded sidecar exports `comfy-kitchen v0.2.44` `ops/adaln.cu`
-    /// (`strassen_ck_adaln_bf16` and `strassen_ck_rms_adaln_bf16`).
+    /// (`ck_adaln_layer_norm_bf16` and `ck_adaln_rms_norm_bf16`).
     #[inline]
     pub fn has_ck_adaln_bf16(&self) -> bool {
         let ew = self.ew();
@@ -12579,12 +12502,12 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let Some(func) = self.ew().ck_adaln_bf16 else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_ck_adaln_bf16; rebuild with --comfy-kitchen-dir"
+                "loaded sidecar is missing ck_adaln_layer_norm_bf16; rebuild with --comfy-kitchen-dir"
                     .into(),
             ));
         };
         // SAFETY: Caller supplies valid contiguous BF16 device buffers matching `(n_rows, dim)` and groups.
-        check_cu("strassen_ck_adaln_bf16", unsafe {
+        check_cu("ck_adaln_layer_norm_bf16", unsafe {
             func(
                 x as *const c_void,
                 scale as *const c_void,
@@ -12618,12 +12541,12 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let Some(func) = self.ew().ck_rms_adaln_bf16 else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_ck_rms_adaln_bf16; rebuild with --comfy-kitchen-dir"
+                "loaded sidecar is missing ck_adaln_rms_norm_bf16; rebuild with --comfy-kitchen-dir"
                     .into(),
             ));
         };
         // SAFETY: Caller supplies valid contiguous BF16 device buffers matching `(n_rows, dim)` and groups.
-        check_cu("strassen_ck_rms_adaln_bf16", unsafe {
+        check_cu("ck_adaln_rms_norm_bf16", unsafe {
             func(
                 x as *const c_void,
                 scale as *const c_void,
@@ -12660,13 +12583,13 @@ impl StrassenKernelOps {
     ) -> Result<usize> {
         let Some(func) = self.sidecar.quant().ck_group_norm_pad3d_workspace_bytes else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_ck_group_norm_pad3d_workspace_bytes; rebuild with --comfy-kitchen-dir"
+                "loaded sidecar is missing group_norm_silu_pad3d_workspace_bytes; rebuild with --comfy-kitchen-dir"
                     .into(),
             ));
         };
         let mut bytes: usize = 0;
         // SAFETY: Pure host-side workspace calculation writing into stack `bytes`.
-        check_cu("strassen_ck_group_norm_pad3d_workspace_bytes", unsafe {
+        check_cu("group_norm_silu_pad3d_workspace_bytes", unsafe {
             func(batch, channels, t_in, h_in, w_in, groups, &mut bytes)
         })?;
         Ok(bytes)
@@ -12703,12 +12626,12 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let Some(func) = self.sidecar.quant().ck_group_norm_pad3d else {
             return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_ck_group_norm_pad3d; rebuild with --comfy-kitchen-dir"
+                "loaded sidecar is missing group_norm_silu_pad3d; rebuild with --comfy-kitchen-dir"
                     .into(),
             ));
         };
         // SAFETY: Caller supplies valid FP16/BF16 device buffers matching shape/padding and workspace sizing.
-        check_cu("strassen_ck_group_norm_pad3d", unsafe {
+        check_cu("group_norm_silu_pad3d", unsafe {
             func(
                 x as *const c_void,
                 gamma.map_or(std::ptr::null(), |p| p as *const c_void),
@@ -12736,76 +12659,6 @@ impl StrassenKernelOps {
                 stream.raw(),
             )
         })
-    }
-
-    /// Optional `cozy::attn4` INT4 QK^T attention (`sm_80`/`sm_86`/`sm_89`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn attn4_fwd(
-        &self,
-        device: i32,
-        q: CuDevicePtr,
-        k: CuDevicePtr,
-        v: CuDevicePtr,
-        out: CuDevicePtr,
-        q4: CuDevicePtr,
-        k4: CuDevicePtr,
-        v8: CuDevicePtr,
-        q_scale: CuDevicePtr,
-        k_scale: CuDevicePtr,
-        v_scale: CuDevicePtr,
-        k_sum: CuDevicePtr,
-        batch: i32,
-        heads: i32,
-        heads_k: i32,
-        len_q: i32,
-        len_k: i32,
-        cta_k: i32,
-        bf16: bool,
-        scale: f32,
-        q_strides: [i64; 3],
-        k_strides: [i64; 3],
-        v_strides: [i64; 3],
-        out_strides: [i64; 3],
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let Some(func) = self.sidecar.quant().attn4_fwd else {
-            return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_attn4_fwd; rebuild with COZY_RUNTIME_DIR on sm_80/86/89"
-                    .into(),
-            ));
-        };
-        // SAFETY: Caller supplies valid device buffers and 3-element stride arrays on `stream`.
-        check_cu("strassen_attn4_fwd", unsafe {
-            func(
-                device,
-                q as *const c_void,
-                k as *const c_void,
-                v as *const c_void,
-                out as *mut c_void,
-                q4 as *mut c_void,
-                k4 as *mut c_void,
-                v8 as *mut c_void,
-                q_scale as *mut f32,
-                k_scale as *mut f32,
-                v_scale as *mut f32,
-                k_sum as *mut i64,
-                batch,
-                heads,
-                heads_k,
-                len_q,
-                len_k,
-                cta_k,
-                bf16,
-                scale,
-                q_strides.as_ptr(),
-                k_strides.as_ptr(),
-                v_strides.as_ptr(),
-                out_strides.as_ptr(),
-                stream.raw(),
-            )
-        })?;
-        crate::v1::telemetry::inc_attn_attn4();
-        Ok(())
     }
 }
 
@@ -13983,11 +13836,11 @@ impl StrassenConvVaeOps {
             .cudnn()
             .and_then(|c| c.conv2d_available)
             .is_some_and(|avail| {
-                // SAFETY: `strassen_cudnn_conv2d_available` probes `libcudnn.so.9` readiness.
+                // SAFETY: `cudnn_conv2d_available` probes `libcudnn.so.9` readiness.
                 unsafe { avail() != 0 }
             });
         let cudnn_sdpa_ready = sidecar.cudnn().is_some_and(|c| {
-            // SAFETY: `strassen_cudnn_sdpa_available` probes `libcudnn.so.9` Graph API readiness.
+            // SAFETY: `cudnn_sdpa_available` probes `libcudnn.so.9` Graph API readiness.
             unsafe { (c.sdpa_available)() != 0 }
         });
         Ok(Self {
@@ -14172,7 +14025,7 @@ impl StrassenConvVaeOps {
         let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
         let b_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller provides valid BF16 device buffers sized for `(batch, channels, hw)`.
-        check_cu("strassen_group_norm_bf16", unsafe {
+        check_cu("group_norm_bf16", unsafe {
             (self.cv().group_norm_bf16)(
                 x as *const c_void,
                 w_ptr,
@@ -14208,11 +14061,11 @@ impl StrassenConvVaeOps {
         let f = self
             .cv()
             .group_norm_f16
-            .ok_or_else(|| Self::missing_sym("strassen_group_norm_f16"))?;
+            .ok_or_else(|| Self::missing_sym("group_norm_f16"))?;
         let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
         let b_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller provides valid FP16 device buffers sized for `(batch, channels, hw)`.
-        check_cu("strassen_group_norm_f16", unsafe {
+        check_cu("group_norm_f16", unsafe {
             f(
                 x as *const c_void,
                 w_ptr,
@@ -14380,11 +14233,11 @@ impl StrassenConvVaeOps {
         let im2col_fn = self
             .cv()
             .im2col_nchw_strip_f16
-            .ok_or_else(|| Self::missing_sym("strassen_im2col_nchw_strip_f16"))?;
+            .ok_or_else(|| Self::missing_sym("im2col_f16"))?;
         let scatter_fn = self
             .cv()
             .bias_nhwc_to_nchw_strip_f16
-            .ok_or_else(|| Self::missing_sym("strassen_bias_nhwc_to_nchw_strip_f16"))?;
+            .ok_or_else(|| Self::missing_sym("nhwc_to_nchw_add_bias_f16"))?;
 
         let plan = plan_conv2d_im2col_fallback(
             batch,
@@ -14430,7 +14283,7 @@ impl StrassenConvVaeOps {
             let m_rows = batch * strip_h * w_out;
 
             // SAFETY: Strip bounds verified against `im2col_buf.bytes()` in `plan_conv2d_im2col_fallback`.
-            check_cu("strassen_im2col_nchw_strip_f16", unsafe {
+            check_cu("im2col_f16", unsafe {
                 im2col_fn(
                     x as *const c_void,
                     raw_col_ptr as *mut c_void,
@@ -14497,7 +14350,7 @@ impl StrassenConvVaeOps {
             };
 
             // SAFETY: Strip bounds verified against `conv_out_buf.bytes()` and `out` above.
-            check_cu("strassen_bias_nhwc_to_nchw_strip_f16", unsafe {
+            check_cu("nhwc_to_nchw_add_bias_f16", unsafe {
                 scatter_fn(
                     bias_src_ptr as *const c_void,
                     b_ptr,
@@ -14709,7 +14562,7 @@ impl StrassenConvVaeOps {
             let m_rows = batch * strip_h * w_out;
 
             // SAFETY: Strip bounds verified against `im2col_buf.bytes()` in `plan_conv2d_im2col_fallback`.
-            check_cu("strassen_im2col_nchw_strip_bf16", unsafe {
+            check_cu("im2col_bf16", unsafe {
                 (self.cv().im2col_nchw_strip_bf16)(
                     x as *const c_void,
                     raw_col_ptr as *mut c_void,
@@ -14776,7 +14629,7 @@ impl StrassenConvVaeOps {
             };
 
             // SAFETY: Strip bounds verified against `conv_out_buf.bytes()` and `out` above.
-            check_cu("strassen_bias_nhwc_to_nchw_strip_bf16", unsafe {
+            check_cu("nhwc_to_nchw_add_bias_bf16", unsafe {
                 (self.cv().bias_nhwc_to_nchw_strip_bf16)(
                     bias_src_ptr as *const c_void,
                     b_ptr,
@@ -14805,7 +14658,7 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller provides valid BF16 device buffers for `x[rows, cols]` and `bias[cols]`.
-        check_cu("strassen_add_bias_bf16", unsafe {
+        check_cu("add_bias_bf16", unsafe {
             (self.cv().add_bias_bf16)(
                 x as *mut c_void,
                 bias as *const c_void,
@@ -14827,12 +14680,12 @@ impl StrassenConvVaeOps {
     ) -> Result<()> {
         let f = self.cv().add_nchw_bias_bf16.ok_or_else(|| {
             Error::Kernel(
-                "sidecar missing strassen_add_nchw_bias_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                "sidecar missing add_bias_nchw_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             )
         })?;
         // SAFETY: Caller provides valid BF16 device buffers for `y[batch, channels, hw]` and `bias[channels]`.
-        check_cu("strassen_add_nchw_bias_bf16", unsafe {
+        check_cu("add_bias_nchw_bf16", unsafe {
             f(
                 y as *mut c_void,
                 bias as *const c_void,
@@ -14855,9 +14708,9 @@ impl StrassenConvVaeOps {
         let f = self
             .cv()
             .add_bias_f16
-            .ok_or_else(|| Self::missing_sym("strassen_add_bias_f16"))?;
+            .ok_or_else(|| Self::missing_sym("add_bias_f16"))?;
         // SAFETY: Caller provides valid FP16 device buffers for `x[rows, cols]` and `bias[cols]`.
-        check_cu("strassen_add_bias_f16", unsafe {
+        check_cu("add_bias_f16", unsafe {
             f(
                 x as *mut c_void,
                 bias as *const c_void,
@@ -14880,9 +14733,9 @@ impl StrassenConvVaeOps {
         let f = self
             .cv()
             .add_nchw_bias_f16
-            .ok_or_else(|| Self::missing_sym("strassen_add_nchw_bias_f16"))?;
+            .ok_or_else(|| Self::missing_sym("add_bias_nchw_f16"))?;
         // SAFETY: Caller provides valid FP16 device buffers for `y[batch, channels, hw]` and `bias[channels]`.
-        check_cu("strassen_add_nchw_bias_f16", unsafe {
+        check_cu("add_bias_nchw_f16", unsafe {
             f(
                 y as *mut c_void,
                 bias as *const c_void,
@@ -14904,7 +14757,7 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid non-aliasing device buffers sized `batch * channels * hw`.
-        check_cu("strassen_nchw_to_nhwc_bf16", unsafe {
+        check_cu("nchw_to_nhwc_bf16", unsafe {
             (self.cv().nchw_to_nhwc_bf16)(
                 src as *const c_void,
                 dst as *mut c_void,
@@ -14926,7 +14779,7 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid non-aliasing device buffers sized `batch * channels * hw`.
-        check_cu("strassen_nhwc_to_nchw_bf16", unsafe {
+        check_cu("nhwc_to_nchw_bf16", unsafe {
             (self.cv().nhwc_to_nchw_bf16)(
                 src as *const c_void,
                 dst as *mut c_void,
@@ -14953,7 +14806,7 @@ impl StrassenConvVaeOps {
         let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
         let b_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller provides valid BF16 device buffers sized `[rows, dim]` and `[dim]`.
-        check_cu("strassen_layer_norm_affine_bf16", unsafe {
+        check_cu("layer_norm_bf16", unsafe {
             (self.cv().layer_norm_affine_bf16)(
                 x as *const c_void,
                 w_ptr,
@@ -14982,11 +14835,11 @@ impl StrassenConvVaeOps {
         let f = self
             .cv()
             .layer_norm_affine_f16
-            .ok_or_else(|| Self::missing_sym("strassen_layer_norm_affine_f16"))?;
+            .ok_or_else(|| Self::missing_sym("layer_norm_f16"))?;
         let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
         let b_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller provides valid FP16 device buffers sized `[rows, dim]` and `[dim]`.
-        check_cu("strassen_layer_norm_affine_f16", unsafe {
+        check_cu("layer_norm_f16", unsafe {
             f(
                 x as *const c_void,
                 w_ptr,
@@ -15009,7 +14862,7 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies `proj[rows, 2*inner_dim]` and `out[rows, inner_dim]`.
-        check_cu("strassen_geglu_bf16", unsafe {
+        check_cu("geglu_bf16", unsafe {
             (self.cv().geglu_bf16)(
                 proj as *const c_void,
                 out as *mut c_void,
@@ -15028,7 +14881,7 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid BF16 buffers of `count` elements.
-        check_cu("strassen_silu_bf16", unsafe {
+        check_cu("silu_bf16", unsafe {
             (self.ew().silu_bf16)(
                 x as *const c_void,
                 out as *mut c_void,
@@ -15048,7 +14901,7 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies `x[batch, channels, hw]` and `temb[batch, channels]`.
-        check_cu("strassen_broadcast_time_emb_add_bf16", unsafe {
+        check_cu("add_timestep_embedding_bf16", unsafe {
             (self.cv().broadcast_time_emb_add_bf16)(
                 x as *mut c_void,
                 temb as *const c_void,
@@ -15072,7 +14925,7 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies `src[B, C, H, W]` and `dst[B, C, 2H, 2W]`.
-        check_cu("strassen_upsample_nearest_2x_bf16", unsafe {
+        check_cu("upsample_nearest_2x_bf16", unsafe {
             (self.cv().upsample_nearest_2x_bf16)(
                 src as *const c_void,
                 dst as *mut c_void,
@@ -15098,7 +14951,7 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies `a[B, c_a, hw]`, `b[B, c_b, hw]`, `out[B, c_a+c_b, hw]`.
-        check_cu("strassen_channel_concat_bf16", unsafe {
+        check_cu("concat_channels_bf16", unsafe {
             (self.cv().channel_concat_bf16)(
                 a as *const c_void,
                 b as *const c_void,
@@ -15121,7 +14974,7 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid BF16 buffers of `count` elements.
-        check_cu("strassen_add_residual_bf16", unsafe {
+        check_cu("add_bf16", unsafe {
             (self.cv().add_residual_bf16)(
                 dst as *mut c_void,
                 a as *const c_void,
@@ -15143,9 +14996,9 @@ impl StrassenConvVaeOps {
         let f = self
             .cv()
             .add_residual_f16
-            .ok_or_else(|| Self::missing_sym("strassen_add_residual_f16"))?;
+            .ok_or_else(|| Self::missing_sym("add_f16"))?;
         // SAFETY: Caller supplies valid FP16 buffers of `count` elements.
-        check_cu("strassen_add_residual_f16", unsafe {
+        check_cu("add_f16", unsafe {
             f(
                 dst as *mut c_void,
                 a as *const c_void,
@@ -15165,7 +15018,7 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid BF16 buffers of `count` elements.
-        check_cu("strassen_scale_bf16", unsafe {
+        check_cu("scale_bf16", unsafe {
             (self.cv().scale_bf16)(
                 src as *const c_void,
                 dst as *mut c_void,
@@ -15187,9 +15040,9 @@ impl StrassenConvVaeOps {
         let f = self
             .cv()
             .scale_f16
-            .ok_or_else(|| Self::missing_sym("strassen_scale_f16"))?;
+            .ok_or_else(|| Self::missing_sym("scale_f16"))?;
         // SAFETY: Caller supplies valid FP16 buffers of `count` elements.
-        check_cu("strassen_scale_f16", unsafe {
+        check_cu("scale_f16", unsafe {
             f(
                 src as *const c_void,
                 dst as *mut c_void,
@@ -15210,7 +15063,7 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid BF16 buffers of `count` elements.
-        check_cu("strassen_cfg_blend_bf16", unsafe {
+        check_cu("cfg_blend_bf16", unsafe {
             (self.cv().cfg_blend_bf16)(
                 uncond as *const c_void,
                 cond as *const c_void,
@@ -15231,7 +15084,7 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid BF16 buffers of `count` elements.
-        check_cu("strassen_euler_step_bf16", unsafe {
+        check_cu("euler_step_bf16", unsafe {
             (self.ew().euler_step_bf16)(
                 x as *mut c_void,
                 pred as *const c_void,
@@ -15263,7 +15116,7 @@ impl StrassenConvVaeOps {
                 && let Some(cudnn) = self.sidecar.cudnn()
             {
                 // SAFETY: Caller supplies valid 16-byte-aligned `[batch, seq, heads * head_dim]`
-                // BF16 device buffers; falls back cleanly to `strassen_flash_sdpa_bf16` if unsupported.
+                // BF16 device buffers; falls back cleanly to `flash_attention_d128` if unsupported.
                 let mut rc = unsafe {
                     (cudnn.sdpa_bf16)(
                         q as *const c_void,
@@ -15326,7 +15179,7 @@ impl StrassenConvVaeOps {
                 }
             }
             // SAFETY: Caller supplies valid `[batch, seq, heads * head_dim]` BF16 buffers.
-            check_cu("strassen_flash_sdpa_bf16", unsafe {
+            check_cu("flash_attention_d128", unsafe {
                 (self.ew().flash_sdpa_bf16)(
                     q as *const c_void,
                     k as *const c_void,
@@ -15347,7 +15200,7 @@ impl StrassenConvVaeOps {
             })
         } else {
             // SAFETY: Caller supplies valid `[batch, seq, heads * head_dim]` BF16 buffers (hd <= 512).
-            check_cu("strassen_flash_sdpa_hd512_bf16", unsafe {
+            check_cu("flash_attention_d512_bf16", unsafe {
                 (self.cv().flash_sdpa_hd512_bf16)(
                     q as *const c_void,
                     k as *const c_void,
@@ -15397,7 +15250,7 @@ impl StrassenConvVaeOps {
                 && let Some(func) = cudnn.sdpa_f16
             {
                 // SAFETY: Caller supplies valid 16-byte-aligned `[batch, seq, heads * head_dim]`
-                // FP16 device buffers; falls back cleanly to `strassen_flash_sdpa_f16_scalar` if unsupported.
+                // FP16 device buffers; falls back cleanly to `flash_attention_f16` if unsupported.
                 let mut rc = unsafe {
                     func(
                         q as *const c_void,
@@ -15462,9 +15315,9 @@ impl StrassenConvVaeOps {
             let scalar_fn = self
                 .ew()
                 .flash_sdpa_f16_scalar
-                .ok_or_else(|| Self::missing_sym("strassen_flash_sdpa_f16_scalar"))?;
+                .ok_or_else(|| Self::missing_sym("flash_attention_f16"))?;
             // SAFETY: Caller supplies valid `[batch, seq, heads * head_dim]` FP16 buffers.
-            check_cu("strassen_flash_sdpa_f16_scalar", unsafe {
+            check_cu("flash_attention_f16", unsafe {
                 scalar_fn(
                     q as *const c_void,
                     k as *const c_void,
@@ -15487,9 +15340,9 @@ impl StrassenConvVaeOps {
             let hd512_fn = self
                 .cv()
                 .flash_sdpa_hd512_f16
-                .ok_or_else(|| Self::missing_sym("strassen_flash_sdpa_hd512_f16"))?;
+                .ok_or_else(|| Self::missing_sym("flash_attention_d512_f16"))?;
             // SAFETY: Caller supplies valid `[batch, seq, heads * head_dim]` FP16 buffers (hd <= 512).
-            check_cu("strassen_flash_sdpa_hd512_f16", unsafe {
+            check_cu("flash_attention_d512_f16", unsafe {
                 hd512_fn(
                     q as *const c_void,
                     k as *const c_void,
@@ -15563,9 +15416,9 @@ impl StrassenConvVaeOps {
         cols: usize,
         stream: StreamHandle,
     ) -> Result<()> {
-        let f = self.cv().add_bias_f32.ok_or_else(|| Self::missing_sym("strassen_add_bias_f32"))?;
+        let f = self.cv().add_bias_f32.ok_or_else(|| Self::missing_sym("add_bias_f32"))?;
         // SAFETY: Caller supplies valid F32 device buffers for `x[rows, cols]` and `bias[cols]`.
-        check_cu("strassen_add_bias_f32", unsafe {
+        check_cu("add_bias_f32", unsafe {
             f(x as *mut f32, bias as *const f32, rows as i64, cols as c_int, stream.raw())
         })
     }
@@ -15585,11 +15438,11 @@ impl StrassenConvVaeOps {
         let f = self
             .cv()
             .layer_norm_affine_f32
-            .ok_or_else(|| Self::missing_sym("strassen_layer_norm_affine_f32"))?;
+            .ok_or_else(|| Self::missing_sym("layer_norm_f32"))?;
         let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
         let b_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid F32 buffers for `[rows, dim]` and optional `[dim]` affine params.
-        check_cu("strassen_layer_norm_affine_f32", unsafe {
+        check_cu("layer_norm_f32", unsafe {
             f(
                 x as *const c_void,
                 w_ptr,
@@ -15634,11 +15487,11 @@ impl StrassenConvVaeOps {
         let im2col_fn = self
             .cv()
             .im2col_nchw_strip_f32
-            .ok_or_else(|| Self::missing_sym("strassen_im2col_nchw_strip_f32"))?;
+            .ok_or_else(|| Self::missing_sym("im2col_f32"))?;
         let scatter_fn = self
             .cv()
             .bias_nhwc_to_nchw_strip_f32
-            .ok_or_else(|| Self::missing_sym("strassen_bias_nhwc_to_nchw_strip_f32"))?;
+            .ok_or_else(|| Self::missing_sym("nhwc_to_nchw_add_bias_f32"))?;
         let eff_kh = dil_h * (k_h - 1) + 1;
         let eff_kw = dil_w * (k_w - 1) + 1;
         let h_out = (h_in + 2 * pad_h - eff_kh) / stride_h + 1;
@@ -15668,7 +15521,7 @@ impl StrassenConvVaeOps {
             let strip_h = (h_out - h_start).min(strip_cap);
             let m_rows = batch * strip_h * w_out;
             // SAFETY: Strip bounds verified against `im2col_buf.bytes()`.
-            check_cu("strassen_im2col_nchw_strip_f32", unsafe {
+            check_cu("im2col_f32", unsafe {
                 im2col_fn(
                     x as *const c_void,
                     col_ptr as *mut c_void,
@@ -15700,7 +15553,7 @@ impl StrassenConvVaeOps {
                 stream,
             )?;
             // SAFETY: Strip bounds verified against `conv_out_buf.bytes()` and `out`.
-            check_cu("strassen_bias_nhwc_to_nchw_strip_f32", unsafe {
+            check_cu("nhwc_to_nchw_add_bias_f32", unsafe {
                 scatter_fn(
                     out_nhwc_ptr as *const c_void,
                     b_ptr,
@@ -15743,22 +15596,22 @@ impl StrassenConvVaeOps {
     ) -> Result<()> {
         let (name, f) = match dtype {
             crate::tensor::DType::Bf16 => (
-                "strassen_depthwise_conv2d_bf16",
+                "conv2d_depthwise_bf16",
                 self.cv()
                     .depthwise_conv2d_bf16
-                    .ok_or_else(|| Self::missing_sym("strassen_depthwise_conv2d_bf16"))?,
+                    .ok_or_else(|| Self::missing_sym("conv2d_depthwise_bf16"))?,
             ),
             crate::tensor::DType::Fp16 => (
-                "strassen_depthwise_conv2d_f16",
+                "conv2d_depthwise_f16",
                 self.cv()
                     .depthwise_conv2d_f16
-                    .ok_or_else(|| Self::missing_sym("strassen_depthwise_conv2d_f16"))?,
+                    .ok_or_else(|| Self::missing_sym("conv2d_depthwise_f16"))?,
             ),
             crate::tensor::DType::F32 => (
-                "strassen_depthwise_conv2d_f32",
+                "conv2d_depthwise_f32",
                 self.cv()
                     .depthwise_conv2d_f32
-                    .ok_or_else(|| Self::missing_sym("strassen_depthwise_conv2d_f32"))?,
+                    .ok_or_else(|| Self::missing_sym("conv2d_depthwise_f32"))?,
             ),
             other => {
                 return Err(Error::Unsupported(format!(
@@ -15831,7 +15684,7 @@ impl StrassenConvVaeOps {
                 let deform_fn = self
                     .cv()
                     .deform_im2col_bf16
-                    .ok_or_else(|| Self::missing_sym("strassen_deform_im2col_bf16"))?;
+                    .ok_or_else(|| Self::missing_sym("deformable_im2col_bf16"))?;
                 let plan = plan_conv2d_im2col_fallback(
                     batch,
                     c_in,
@@ -15873,7 +15726,7 @@ impl StrassenConvVaeOps {
                     let strip_h = (h_out - h_start).min(plan.strip_cap);
                     let m_rows = batch * strip_h * w_out;
                     // SAFETY: Strip bounds verified against `im2col_buf.bytes()` in `plan_conv2d_im2col_fallback`.
-                    check_cu("strassen_deform_im2col_bf16", unsafe {
+                    check_cu("deformable_im2col_bf16", unsafe {
                         deform_fn(
                             input as *const c_void,
                             offset as *const c_void,
@@ -15943,7 +15796,7 @@ impl StrassenConvVaeOps {
                         matmul_out_ptr
                     };
                     // SAFETY: Strip bounds verified against `conv_out_buf.bytes()` and `out`.
-                    check_cu("strassen_bias_nhwc_to_nchw_strip_bf16", unsafe {
+                    check_cu("nhwc_to_nchw_add_bias_bf16", unsafe {
                         (self.cv().bias_nhwc_to_nchw_strip_bf16)(
                             bias_src_ptr as *const c_void,
                             b_ptr,
@@ -15965,11 +15818,11 @@ impl StrassenConvVaeOps {
                 let deform_fn = self
                     .cv()
                     .deform_im2col_f32
-                    .ok_or_else(|| Self::missing_sym("strassen_deform_im2col_f32"))?;
+                    .ok_or_else(|| Self::missing_sym("deformable_im2col_f32"))?;
                 let scatter_fn = self
                     .cv()
                     .bias_nhwc_to_nchw_strip_f32
-                    .ok_or_else(|| Self::missing_sym("strassen_bias_nhwc_to_nchw_strip_f32"))?;
+                    .ok_or_else(|| Self::missing_sym("nhwc_to_nchw_add_bias_f32"))?;
                 let k_dim = c_in
                     .checked_mul(k_h)
                     .and_then(|v| v.checked_mul(k_w))
@@ -15991,7 +15844,7 @@ impl StrassenConvVaeOps {
                     let strip_h = (h_out - h_start).min(strip_cap);
                     let m_rows = batch * strip_h * w_out;
                     // SAFETY: Strip bounds verified against `im2col_buf.bytes()`.
-                    check_cu("strassen_deform_im2col_f32", unsafe {
+                    check_cu("deformable_im2col_f32", unsafe {
                         deform_fn(
                             input as *const c_void,
                             offset as *const c_void,
@@ -16028,7 +15881,7 @@ impl StrassenConvVaeOps {
                         stream,
                     )?;
                     // SAFETY: Strip bounds verified against `conv_out_buf.bytes()` and `out`.
-                    check_cu("strassen_bias_nhwc_to_nchw_strip_f32", unsafe {
+                    check_cu("nhwc_to_nchw_add_bias_f32", unsafe {
                         scatter_fn(
                             out_nhwc_ptr as *const c_void,
                             b_ptr,
@@ -16073,16 +15926,16 @@ impl StrassenConvVaeOps {
     ) -> Result<()> {
         let (name, f) = match dtype {
             crate::tensor::DType::Bf16 => (
-                "strassen_window_attn_bf16",
+                "window_attention_bf16",
                 self.cv()
                     .window_attn_bf16
-                    .ok_or_else(|| Self::missing_sym("strassen_window_attn_bf16"))?,
+                    .ok_or_else(|| Self::missing_sym("window_attention_bf16"))?,
             ),
             crate::tensor::DType::F32 => (
-                "strassen_window_attn_f32",
+                "window_attention_f32",
                 self.cv()
                     .window_attn_f32
-                    .ok_or_else(|| Self::missing_sym("strassen_window_attn_f32"))?,
+                    .ok_or_else(|| Self::missing_sym("window_attention_f32"))?,
             ),
             other => {
                 return Err(Error::Unsupported(format!(
@@ -16132,16 +15985,16 @@ impl StrassenConvVaeOps {
     ) -> Result<()> {
         let (name, f) = match dtype {
             crate::tensor::DType::Bf16 => (
-                "strassen_window_partition_shift_bf16",
+                "window_partition_bf16",
                 self.cv()
                     .window_partition_shift_bf16
-                    .ok_or_else(|| Self::missing_sym("strassen_window_partition_shift_bf16"))?,
+                    .ok_or_else(|| Self::missing_sym("window_partition_bf16"))?,
             ),
             crate::tensor::DType::F32 => (
-                "strassen_window_partition_shift_f32",
+                "window_partition_f32",
                 self.cv()
                     .window_partition_shift_f32
-                    .ok_or_else(|| Self::missing_sym("strassen_window_partition_shift_f32"))?,
+                    .ok_or_else(|| Self::missing_sym("window_partition_f32"))?,
             ),
             other => {
                 return Err(Error::Unsupported(format!(
@@ -16189,16 +16042,16 @@ impl StrassenConvVaeOps {
     ) -> Result<()> {
         let (name, f) = match dtype {
             crate::tensor::DType::Bf16 => (
-                "strassen_window_unpartition_unshift_bf16",
+                "window_reverse_bf16",
                 self.cv()
                     .window_unpartition_unshift_bf16
-                    .ok_or_else(|| Self::missing_sym("strassen_window_unpartition_unshift_bf16"))?,
+                    .ok_or_else(|| Self::missing_sym("window_reverse_bf16"))?,
             ),
             crate::tensor::DType::F32 => (
-                "strassen_window_unpartition_unshift_f32",
+                "window_reverse_f32",
                 self.cv()
                     .window_unpartition_unshift_f32
-                    .ok_or_else(|| Self::missing_sym("strassen_window_unpartition_unshift_f32"))?,
+                    .ok_or_else(|| Self::missing_sym("window_reverse_f32"))?,
             ),
             other => {
                 return Err(Error::Unsupported(format!(
@@ -16239,22 +16092,22 @@ impl StrassenConvVaeOps {
     ) -> Result<()> {
         let (name, f) = match dtype {
             crate::tensor::DType::Bf16 => (
-                "strassen_unary_bf16",
+                "unary_activation_bf16",
                 self.cv()
                     .unary_bf16
-                    .ok_or_else(|| Self::missing_sym("strassen_unary_bf16"))?,
+                    .ok_or_else(|| Self::missing_sym("unary_activation_bf16"))?,
             ),
             crate::tensor::DType::Fp16 => (
-                "strassen_unary_f16",
+                "unary_activation_f16",
                 self.cv()
                     .unary_f16
-                    .ok_or_else(|| Self::missing_sym("strassen_unary_f16"))?,
+                    .ok_or_else(|| Self::missing_sym("unary_activation_f16"))?,
             ),
             crate::tensor::DType::F32 => (
-                "strassen_unary_f32",
+                "unary_activation_f32",
                 self.cv()
                     .unary_f32
-                    .ok_or_else(|| Self::missing_sym("strassen_unary_f32"))?,
+                    .ok_or_else(|| Self::missing_sym("unary_activation_f32"))?,
             ),
             other => {
                 return Err(Error::Unsupported(format!(
@@ -16287,22 +16140,22 @@ impl StrassenConvVaeOps {
     ) -> Result<()> {
         let (name, f) = match dtype {
             crate::tensor::DType::Bf16 => (
-                "strassen_batch_norm_eval_nchw_bf16",
+                "batch_norm_eval_bf16",
                 self.cv()
                     .batch_norm_eval_nchw_bf16
-                    .ok_or_else(|| Self::missing_sym("strassen_batch_norm_eval_nchw_bf16"))?,
+                    .ok_or_else(|| Self::missing_sym("batch_norm_eval_bf16"))?,
             ),
             crate::tensor::DType::Fp16 => (
-                "strassen_batch_norm_eval_nchw_f16",
+                "batch_norm_eval_f16",
                 self.cv()
                     .batch_norm_eval_nchw_f16
-                    .ok_or_else(|| Self::missing_sym("strassen_batch_norm_eval_nchw_f16"))?,
+                    .ok_or_else(|| Self::missing_sym("batch_norm_eval_f16"))?,
             ),
             crate::tensor::DType::F32 => (
-                "strassen_batch_norm_eval_nchw_f32",
+                "batch_norm_eval_f32",
                 self.cv()
                     .batch_norm_eval_nchw_f32
-                    .ok_or_else(|| Self::missing_sym("strassen_batch_norm_eval_nchw_f32"))?,
+                    .ok_or_else(|| Self::missing_sym("batch_norm_eval_f32"))?,
             ),
             other => {
                 return Err(Error::Unsupported(format!(
@@ -16346,22 +16199,22 @@ impl StrassenConvVaeOps {
     ) -> Result<()> {
         let (name, f) = match dtype {
             crate::tensor::DType::Bf16 => (
-                "strassen_bilinear_interpolate_nchw_bf16",
+                "interpolate_bilinear_bf16",
                 self.cv()
                     .bilinear_interpolate_nchw_bf16
-                    .ok_or_else(|| Self::missing_sym("strassen_bilinear_interpolate_nchw_bf16"))?,
+                    .ok_or_else(|| Self::missing_sym("interpolate_bilinear_bf16"))?,
             ),
             crate::tensor::DType::Fp16 => (
-                "strassen_bilinear_interpolate_nchw_f16",
+                "interpolate_bilinear_f16",
                 self.cv()
                     .bilinear_interpolate_nchw_f16
-                    .ok_or_else(|| Self::missing_sym("strassen_bilinear_interpolate_nchw_f16"))?,
+                    .ok_or_else(|| Self::missing_sym("interpolate_bilinear_f16"))?,
             ),
             crate::tensor::DType::F32 => (
-                "strassen_bilinear_interpolate_nchw_f32",
+                "interpolate_bilinear_f32",
                 self.cv()
                     .bilinear_interpolate_nchw_f32
-                    .ok_or_else(|| Self::missing_sym("strassen_bilinear_interpolate_nchw_f32"))?,
+                    .ok_or_else(|| Self::missing_sym("interpolate_bilinear_f32"))?,
             ),
             other => {
                 return Err(Error::Unsupported(format!(
@@ -16403,22 +16256,22 @@ impl StrassenConvVaeOps {
     ) -> Result<()> {
         let (name, f) = match dtype {
             crate::tensor::DType::Bf16 => (
-                "strassen_bicubic_interpolate_nchw_bf16",
+                "interpolate_bicubic_bf16",
                 self.cv()
                     .bicubic_interpolate_nchw_bf16
-                    .ok_or_else(|| Self::missing_sym("strassen_bicubic_interpolate_nchw_bf16"))?,
+                    .ok_or_else(|| Self::missing_sym("interpolate_bicubic_bf16"))?,
             ),
             crate::tensor::DType::Fp16 => (
-                "strassen_bicubic_interpolate_nchw_f16",
+                "interpolate_bicubic_f16",
                 self.cv()
                     .bicubic_interpolate_nchw_f16
-                    .ok_or_else(|| Self::missing_sym("strassen_bicubic_interpolate_nchw_f16"))?,
+                    .ok_or_else(|| Self::missing_sym("interpolate_bicubic_f16"))?,
             ),
             crate::tensor::DType::F32 => (
-                "strassen_bicubic_interpolate_nchw_f32",
+                "interpolate_bicubic_f32",
                 self.cv()
                     .bicubic_interpolate_nchw_f32
-                    .ok_or_else(|| Self::missing_sym("strassen_bicubic_interpolate_nchw_f32"))?,
+                    .ok_or_else(|| Self::missing_sym("interpolate_bicubic_f32"))?,
             ),
             other => {
                 return Err(Error::Unsupported(format!(
@@ -16454,22 +16307,22 @@ impl StrassenConvVaeOps {
     ) -> Result<()> {
         let (name, f) = match dtype {
             crate::tensor::DType::Bf16 => (
-                "strassen_nchw_to_rgb8_bf16",
+                "nchw_to_rgb8_bf16",
                 self.cv()
                     .nchw_to_rgb8_bf16
-                    .ok_or_else(|| Self::missing_sym("strassen_nchw_to_rgb8_bf16"))?,
+                    .ok_or_else(|| Self::missing_sym("nchw_to_rgb8_bf16"))?,
             ),
             crate::tensor::DType::Fp16 => (
-                "strassen_nchw_to_rgb8_f16",
+                "nchw_to_rgb8_f16",
                 self.cv()
                     .nchw_to_rgb8_f16
-                    .ok_or_else(|| Self::missing_sym("strassen_nchw_to_rgb8_f16"))?,
+                    .ok_or_else(|| Self::missing_sym("nchw_to_rgb8_f16"))?,
             ),
             crate::tensor::DType::F32 => (
-                "strassen_nchw_to_rgb8_f32",
+                "nchw_to_rgb8_f32",
                 self.cv()
                     .nchw_to_rgb8_f32
-                    .ok_or_else(|| Self::missing_sym("strassen_nchw_to_rgb8_f32"))?,
+                    .ok_or_else(|| Self::missing_sym("nchw_to_rgb8_f32"))?,
             ),
             other => {
                 return Err(Error::Unsupported(format!(
@@ -16503,22 +16356,22 @@ impl StrassenConvVaeOps {
     ) -> Result<()> {
         let (name, f) = match dtype {
             crate::tensor::DType::Bf16 => (
-                "strassen_mul_spatial_gate_nchw_bf16",
+                "spatial_gate_bf16",
                 self.cv()
                     .mul_spatial_gate_nchw_bf16
-                    .ok_or_else(|| Self::missing_sym("strassen_mul_spatial_gate_nchw_bf16"))?,
+                    .ok_or_else(|| Self::missing_sym("spatial_gate_bf16"))?,
             ),
             crate::tensor::DType::Fp16 => (
-                "strassen_mul_spatial_gate_nchw_f16",
+                "spatial_gate_f16",
                 self.cv()
                     .mul_spatial_gate_nchw_f16
-                    .ok_or_else(|| Self::missing_sym("strassen_mul_spatial_gate_nchw_f16"))?,
+                    .ok_or_else(|| Self::missing_sym("spatial_gate_f16"))?,
             ),
             crate::tensor::DType::F32 => (
-                "strassen_mul_spatial_gate_nchw_f32",
+                "spatial_gate_f32",
                 self.cv()
                     .mul_spatial_gate_nchw_f32
-                    .ok_or_else(|| Self::missing_sym("strassen_mul_spatial_gate_nchw_f32"))?,
+                    .ok_or_else(|| Self::missing_sym("spatial_gate_f32"))?,
             ),
             other => {
                 return Err(Error::Unsupported(format!(
@@ -16553,22 +16406,22 @@ impl StrassenConvVaeOps {
     ) -> Result<()> {
         let (name, f) = match dtype {
             crate::tensor::DType::Bf16 => (
-                "strassen_adaptive_avg_pool2d_1x1_bf16",
+                "global_avg_pool2d_bf16",
                 self.cv()
                     .adaptive_avg_pool2d_1x1_bf16
-                    .ok_or_else(|| Self::missing_sym("strassen_adaptive_avg_pool2d_1x1_bf16"))?,
+                    .ok_or_else(|| Self::missing_sym("global_avg_pool2d_bf16"))?,
             ),
             crate::tensor::DType::Fp16 => (
-                "strassen_adaptive_avg_pool2d_1x1_f16",
+                "global_avg_pool2d_f16",
                 self.cv()
                     .adaptive_avg_pool2d_1x1_f16
-                    .ok_or_else(|| Self::missing_sym("strassen_adaptive_avg_pool2d_1x1_f16"))?,
+                    .ok_or_else(|| Self::missing_sym("global_avg_pool2d_f16"))?,
             ),
             crate::tensor::DType::F32 => (
-                "strassen_adaptive_avg_pool2d_1x1_f32",
+                "global_avg_pool2d_f32",
                 self.cv()
                     .adaptive_avg_pool2d_1x1_f32
-                    .ok_or_else(|| Self::missing_sym("strassen_adaptive_avg_pool2d_1x1_f32"))?,
+                    .ok_or_else(|| Self::missing_sym("global_avg_pool2d_f32"))?,
             ),
             other => {
                 return Err(Error::Unsupported(format!(
@@ -16600,22 +16453,22 @@ impl StrassenConvVaeOps {
     ) -> Result<()> {
         let (name, f) = match dtype {
             crate::tensor::DType::Bf16 => (
-                "strassen_mul_bf16",
+                "mul_bf16",
                 self.cv()
                     .mul_bf16
-                    .ok_or_else(|| Self::missing_sym("strassen_mul_bf16"))?,
+                    .ok_or_else(|| Self::missing_sym("mul_bf16"))?,
             ),
             crate::tensor::DType::Fp16 => (
-                "strassen_mul_f16",
+                "mul_f16",
                 self.cv()
                     .mul_f16
-                    .ok_or_else(|| Self::missing_sym("strassen_mul_f16"))?,
+                    .ok_or_else(|| Self::missing_sym("mul_f16"))?,
             ),
             crate::tensor::DType::F32 => (
-                "strassen_mul_f32",
+                "mul_f32",
                 self.cv()
                     .mul_f32
-                    .ok_or_else(|| Self::missing_sym("strassen_mul_f32"))?,
+                    .ok_or_else(|| Self::missing_sym("mul_f32"))?,
             ),
             other => {
                 return Err(Error::Unsupported(format!(
@@ -16641,9 +16494,9 @@ impl StrassenConvVaeOps {
         let f = self
             .cv()
             .l2_normalize_rows_f32
-            .ok_or_else(|| Self::missing_sym("strassen_l2_normalize_rows_f32"))?;
+            .ok_or_else(|| Self::missing_sym("l2_normalize_f32"))?;
         // SAFETY: Caller supplies valid F32 device buffers of `[rows, cols]`.
-        check_cu("strassen_l2_normalize_rows_f32", unsafe {
+        check_cu("l2_normalize_f32", unsafe {
             f(src as *const c_void, dst as *mut c_void, rows as i64, cols as c_int, eps, stream.raw())
         })
     }
@@ -16662,10 +16515,10 @@ impl StrassenConvVaeOps {
         let f = self
             .cv()
             .scale_softmax_rows_f32
-            .ok_or_else(|| Self::missing_sym("strassen_scale_softmax_rows_f32"))?;
+            .ok_or_else(|| Self::missing_sym("scaled_softmax_f32"))?;
         let s_ptr = scales.map_or(std::ptr::null(), |p| p as *const f32);
         // SAFETY: Caller supplies valid F32 `[batch, num_heads, rows_per_head, cols]` and optional `[num_heads]` scales.
-        check_cu("strassen_scale_softmax_rows_f32", unsafe {
+        check_cu("scaled_softmax_f32", unsafe {
             f(
                 x as *mut c_void,
                 s_ptr,
@@ -16695,9 +16548,9 @@ impl StrassenConvVaeOps {
         let f = self
             .cv()
             .aim_gate_fuse_f32
-            .ok_or_else(|| Self::missing_sym("strassen_aim_gate_fuse_f32"))?;
+            .ok_or_else(|| Self::missing_sym("dat2_aim_gate_f32"))?;
         // SAFETY: Caller supplies valid F32 device buffers sized for DAT2 AIM fusion.
-        check_cu("strassen_aim_gate_fuse_f32", unsafe {
+        check_cu("dat2_aim_gate_f32", unsafe {
             f(
                 attened_blc as *const c_void,
                 conv_nchw as *const c_void,
@@ -17028,7 +16881,7 @@ pub(crate) fn validate_cudnn_gqa_alignment(
 
 impl StrassenKernelOps {
     /// Execute native cuDNN 9 GQA BF16 Flash SDPA (`H_q != H_kv`, `H_q % H_kv == 0`) through the
-    /// sidecar's single cuDNN handle (`strassen_cudnn_sdpa_bf16_ex`).
+    /// sidecar's single cuDNN handle (`cudnn_sdpa_bf16_ex`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_cudnn_gqa_sdpa_bf16(
         &self,
@@ -17087,7 +16940,7 @@ impl StrassenKernelOps {
     }
 
     /// Execute native cuDNN 9 GQA FP16 Flash SDPA (`H_q != H_kv`, `H_q % H_kv == 0`) through the
-    /// sidecar's single cuDNN handle (`strassen_cudnn_sdpa_f16_ex`).
+    /// sidecar's single cuDNN handle (`cudnn_sdpa_f16_ex`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_cudnn_gqa_sdpa_f16(
         &self,

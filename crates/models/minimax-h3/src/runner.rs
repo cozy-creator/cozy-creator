@@ -922,7 +922,7 @@ impl MinimaxH3Block {
             // - `dense_paths`: blocks 0 and 1 are always dense (never sparse Sol).
             // - `exact_paths`: outlier-key blocks (45, 48, 49 via `KEY_GAIN_CREST = 3.0`) AND
             //   BOTH block 0 and block 1 stay exact 16-bit whenever the active dense attention
-            //   kernel is quantized (including `Int8Dense`), because block 1 has activation key
+            //   kernel is quantized (including `Int8Mma`), because block 1 has activation key
             //   outliers invisible to `norm_k.weight`.
             let is_dense_layer = idx <= 1;
             let attn_policy = s.attn_policy();
@@ -4544,10 +4544,10 @@ mod tests {
             );
         }
 
-        // On Sm90 (H100), native Hopper WGMMA `SolWgmma` engages at `seq >= 16_384`
+        // On Sm90 (H100), native Hopper WGMMA `BlockSparseInt8Fp8Wgmma` engages at `seq >= 16_384`
         // (`H3_DATACENTER_MIN_SOL_SEQ_LEN`): short sequences (`< 16_384`) stay on dense
-        // `Cudnn9` BF16 (one StepGraph hash), while 5s–15s clips (`33k–99k`) invalidate StepGraph
-        // at the Step 3 (dense `Cudnn9`) -> Step 4 (sparse `SolWgmma`) boundary.
+        // `Cudnn` BF16 (one StepGraph hash), while 5s–15s clips (`33k–99k`) invalidate StepGraph
+        // at the Step 3 (dense `Cudnn`) -> Step 4 (sparse `BlockSparseInt8Fp8Wgmma`) boundary.
         let h100_policy =
             AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm90);
         let h100_gh = |pol: &AttentionPolicy, seq: usize, step_idx: usize| {
@@ -4573,11 +4573,11 @@ mod tests {
             assert_ne!(
                 h100_gh(&h100_policy, seq_len, 3),
                 h100_gh(&h100_policy, seq_len, 4),
-                "H100 native SolWgmma at seq={seq_len} must invalidate StepGraph at dense -> Sol boundary"
+                "H100 native BlockSparseInt8Fp8Wgmma at seq={seq_len} must invalidate StepGraph at dense -> sparse boundary"
             );
         }
         let h100_pinned = h100_policy
-            .with_validated_backend(AttentionBackend::SolWgmma, SmArch::Sm90)
+            .with_validated_backend(AttentionBackend::BlockSparseInt8Fp8Wgmma, SmArch::Sm90)
             .unwrap();
         assert_ne!(
             h100_gh(&h100_pinned, 8_192, 3),

@@ -2061,16 +2061,16 @@ mod tests {
             &serde_json::json!({
                 "prompt": "studio still life",
                 "profile": "fast",
-                "attention_backend": "int8-dense"
+                "attention_backend": "int8-mma"
             }),
             "generate",
             &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(req.profile, InferenceProfile::Fast);
-        assert_eq!(req.attention_backend, Some(AttentionBackend::Int8Dense));
+        assert_eq!(req.attention_backend, Some(AttentionBackend::Int8Mma));
         let pol = req.resolve_attention_policy(strassen::SmArch::Sm120).unwrap();
-        assert_eq!(pol.backend, AttentionBackend::Int8Dense);
+        assert_eq!(pol.backend, AttentionBackend::Int8Mma);
         let def_req = MinimaxH3ImageRequest::from_payload(
             &serde_json::json!({"prompt": "studio still life"}),
             "generate",
@@ -2084,7 +2084,7 @@ mod tests {
                 strassen::QuantLane::Int8ConvRot,
             )
             .unwrap();
-        assert_eq!(q_int8.backend, AttentionBackend::Int8Dense);
+        assert_eq!(q_int8.backend, AttentionBackend::Int8Mma);
         assert_eq!(q_int8.outlier_layers, vec![0]);
         let q_bf16 = def_req
             .resolve_attention_policy_for_lane(strassen::SmArch::Sm120, strassen::QuantLane::Bf16)

@@ -1500,7 +1500,7 @@ pub fn h3_block_attention_requires_exact(block_index: usize) -> bool {
 /// (`packages/p-h3-image/p_h3_image/model.py`, `packages/minimax-h3-image/minimax_h3_image/model.py`):
 /// - Keep all `norm_k` outlier-key blocks (`has_outlier_keys == true`) exact 16-bit.
 /// - Keep **BOTH Block 0 AND Block 1** (`block_index <= 1`) exact 16-bit whenever the active
-///   dense attention backend is quantized (including `Int8Dense`), because Block 1 has activation
+///   dense attention backend is quantized (including `Int8Mma`), because Block 1 has activation
 ///   key outliers invisible to `norm_k.weight`.
 #[inline]
 pub fn h3_block_is_exact_layer(
@@ -2567,22 +2567,22 @@ mod tests {
         use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, ModelWorkload};
         use strassen::SmArch;
 
-        // Consumer quantized ImageDiT (`p-h3-image` / `minimax-h3-image`): Int8Dense must keep
+        // Consumer quantized ImageDiT (`p-h3-image` / `minimax-h3-image`): Int8Mma must keep
         // BOTH Block 0 AND Block 1 exact 16-bit, while allowing Block 2+ (without outlier keys)
-        // to run Int8Dense, and always protecting outlier-key blocks (e.g. 45/48/49).
+        // to run Int8Mma, and always protecting outlier-key blocks (e.g. 45/48/49).
         let int8_img = AttentionPolicy::from_table_for_lane(
             ModelWorkload::ImageDit,
             InferenceProfile::Quality,
             SmArch::Sm120,
             QuantLane::Int8ConvRot,
         );
-        assert_eq!(int8_img.backend, AttentionBackend::Int8Dense);
+        assert_eq!(int8_img.backend, AttentionBackend::Int8Mma);
         assert!(h3_block_is_exact_layer(0, false, &int8_img));
         assert!(h3_block_is_exact_layer(1, false, &int8_img));
         assert!(!h3_block_is_exact_layer(2, false, &int8_img));
         assert!(h3_block_is_exact_layer(45, true, &int8_img));
 
-        // Consumer H3 Fast SolInt8 + Int8Dense dense warmup: BOTH Block 0 and Block 1 stay exact.
+        // Consumer H3 Fast BlockSparseInt8Mma + Int8Mma dense warmup: BOTH Block 0 and Block 1 stay exact.
         let sol_int8 = AttentionPolicy::from_table(
             ModelWorkload::H3Turbo,
             InferenceProfile::Fast,
@@ -2592,8 +2592,8 @@ mod tests {
         assert!(h3_block_is_exact_layer(1, false, &sol_int8));
         assert!(!h3_block_is_exact_layer(2, false, &sol_int8));
 
-        // Datacenter Blackwell default H3 Fast (`cr-387`: SolFp8 + Cudnn9 dense) already runs
-        // exact 16-bit BF16 on dense steps / blocks 0 & 1; an explicit Fp8Dense warmup still
+        // Datacenter Blackwell default H3 Fast (`cr-387`: BlockSparseFp8Tcgen05 + Cudnn dense) already runs
+        // exact 16-bit BF16 on dense steps / blocks 0 & 1; an explicit Fp8Tcgen05 warmup still
         // protects BOTH Block 0 and Block 1 as exact.
         let sol_fp8_default = AttentionPolicy::from_table(
             ModelWorkload::H3Turbo,
@@ -2604,7 +2604,7 @@ mod tests {
         assert!(!h3_block_is_exact_layer(1, false, &sol_fp8_default));
         assert!(h3_block_is_exact_layer(45, true, &sol_fp8_default));
         let sol_fp8_explicit_dense =
-            sol_fp8_default.with_dense_step_backend(AttentionBackend::Fp8Dense);
+            sol_fp8_default.with_dense_step_backend(AttentionBackend::Fp8Tcgen05);
         assert!(h3_block_is_exact_layer(0, false, &sol_fp8_explicit_dense));
         assert!(h3_block_is_exact_layer(1, false, &sol_fp8_explicit_dense));
         assert!(!h3_block_is_exact_layer(2, false, &sol_fp8_explicit_dense));

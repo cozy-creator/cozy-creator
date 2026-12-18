@@ -4264,7 +4264,7 @@ mod tests {
                 "pickup": { "take": { "file": "pickup.take.file" }, "out_frame": 120 },
                 "audio": false,
                 "profile": "fast",
-                "attention_backend": "int8-dense"
+                "attention_backend": "int8-mma"
             }),
             "generate",
             &staged,
@@ -4277,15 +4277,15 @@ mod tests {
         assert_eq!(pickup_req.profile, InferenceProfile::Fast);
         assert_eq!(
             pickup_req.attention_backend,
-            Some(AttentionBackend::Int8Dense)
+            Some(AttentionBackend::Int8Mma)
         );
         let pol = pickup_req.resolve_attention_policy(strassen::SmArch::Sm120).unwrap();
-        assert_eq!(pol.backend, AttentionBackend::Int8Dense);
+        assert_eq!(pol.backend, AttentionBackend::Int8Mma);
         assert_eq!(pickup_req.summary_features().get("mode"), Some(&json!("pickup")));
         assert_eq!(pickup_req.summary_features().get("audio"), Some(&json!(false)));
         assert_eq!(
             pickup_req.summary_features().get("attention_backend"),
-            Some(&json!("int8-dense"))
+            Some(&json!("int8-mma"))
         );
 
         // Raw filesystem path inside `pickup.take` must fail closed when staged inputs are active.

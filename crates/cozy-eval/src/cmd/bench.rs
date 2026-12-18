@@ -34,7 +34,7 @@ enum BenchCommand {
     Status(StatusArgs),
     /// Run cached benchmarks across `fal`, `regression` (Old Cozy + 3-arm PE), and `comfyui` (7 GPUs).
     Run(BenchRunArgs),
-    /// Sweep exact & lossy attention kernel settings for speed × quality (SSIM/MS-SSIM/PSNR + VIEScore vs `cudnn9`).
+    /// Sweep exact & lossy attention kernel settings for speed × quality (SSIM/MS-SSIM/PSNR + VIEScore vs `cudnn`).
     KernelSweep(KernelSweepArgs),
     /// Score cached outputs via `cozy-eval` and build a self-contained 5-tab interactive HTML report.
     Report(BenchReportArgs),

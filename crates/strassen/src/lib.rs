@@ -154,6 +154,15 @@ pub enum Error {
     Cancelled,
 }
 
+impl From<strassen_kernels::Error> for Error {
+    fn from(err: strassen_kernels::Error) -> Self {
+        match err {
+            strassen_kernels::Error::Config(msg) => Self::Config(msg),
+            strassen_kernels::Error::Kernel(msg) => Self::Kernel(msg),
+        }
+    }
+}
+
 impl Error {
     /// Returns `true` when this error is a typed sticky GPU or NCCL device fault (`cr-358`).
     #[inline]

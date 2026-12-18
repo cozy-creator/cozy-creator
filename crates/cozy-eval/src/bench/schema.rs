@@ -163,24 +163,24 @@ pub fn normalize_gpu_id(raw: &str) -> String {
 }
 
 /// Canonical reference exact attention kernel ID used as the quality & speedup baseline.
-pub const EXACT_REF_KERNEL_ID: &str = "cudnn9";
+pub const EXACT_REF_KERNEL_ID: &str = "cudnn";
 
 /// Minimum luminance SSIM expected when comparing an exact kernel (`is_lossy == false`) against
-/// the `cudnn9` reference baseline; lower values flag unexpected numerical drift.
+/// the `cudnn` reference baseline; lower values flag unexpected numerical drift.
 pub const EXACT_KERNEL_MIN_SSIM: f64 = 0.995;
 
-/// Minimum luminance SSIM vs exact `cudnn9` reference required for a lossy kernel to pass the
+/// Minimum luminance SSIM vs exact `cudnn` reference required for a lossy kernel to pass the
 /// quality floor for Data-Driven Winner selection.
 pub const LOSSY_QUALITY_FLOOR_SSIM: f64 = 0.85;
 
-/// Minimum VIEScore Overall delta (`candidate - cudnn9_ref`) required for a lossy kernel to pass
+/// Minimum VIEScore Overall delta (`candidate - cudnn_ref`) required for a lossy kernel to pass
 /// the quality floor when VLM judging is enabled.
 pub const LOSSY_QUALITY_FLOOR_VIE_DELTA: f64 = -0.3;
 
 /// Kernel setting specification swept across GPUs and models in `cozy-eval bench kernel-sweep`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct KernelSettingSpec {
-    /// Canonical kernel setting identifier (e.g. `"cudnn9"`, `"fa2"`, `"fp16-accum"`, `"int8-dense"`).
+    /// Canonical kernel setting identifier (e.g. `"cudnn"`, `"flash-attention"`, `"fp16-accum"`, `"int8-mma"`).
     pub id: &'static str,
     /// Human-readable display label shown in tables and reports.
     pub label: &'static str,
@@ -188,7 +188,7 @@ pub struct KernelSettingSpec {
     pub cli_attention_kernel: Option<&'static str>,
     /// Optional explicit CLI profile pin (`--attention-kernel profile=<profile>`).
     pub cli_profile: Option<&'static str>,
-    /// Whether this kernel performs lossy/quantized computation (must be quality-scored vs `cudnn9`).
+    /// Whether this kernel performs lossy/quantized computation (must be quality-scored vs `cudnn`).
     pub is_lossy: bool,
     /// Supported CUDA SM architectures (`"sm_80"`, `"sm_86"`, `"sm_89"`, `"sm_90"`, `"sm_100"`, `"sm_120"`).
     pub supported_arches: &'static [&'static str],
@@ -217,14 +217,15 @@ impl KernelSettingSpec {
     /// Strassen telemetry kernel names that satisfy this kernel setting pin.
     pub fn expected_observed_tokens(&self) -> &'static [&'static str] {
         match self.id {
-            "cudnn9" => &["cudnn9", "cudnn9-gqa", "cudnn9-causal", "cudnn"],
-            "fa2" => &["fa2", "fa2-mma", "fa2-scalar", "flash-attn2"],
-            "fp16-accum" => &["fp16-accum", "fa2-fp16-accum", "fa2-mma-fp16"],
-            "int8-dense" => &["int8-dense"],
-            "sol-int8" => &["sol-int8"],
-            "sage2-fp8" => &["sage2-fp8", "sage2", "sage-attn"],
-            "sol-wgmma" => &["sol-wgmma", "sol-sage2"],
-            "sol-tcgen05" => &["sol-tcgen05", "sol-fp8"],
+            "cudnn" => &["cudnn", "cudnn-gqa", "cudnn-causal"],
+            "flash-attention" => &["flash-attention", "flash-attention-scalar"],
+            "fp16-accum" => &["fp16-accum"],
+            "int8-mma" => &["int8-mma"],
+            "block-sparse-int8-mma" => &["block-sparse-int8-mma"],
+            "int8-fp8-wgmma" => &["int8-fp8-wgmma"],
+            "fp8-tcgen05" => &["fp8-tcgen05"],
+            "block-sparse-int8-fp8-wgmma" => &["block-sparse-int8-fp8-wgmma"],
+            "block-sparse-fp8-tcgen05" => &["block-sparse-fp8-tcgen05"],
             _ => &[],
         }
     }
@@ -234,18 +235,18 @@ impl KernelSettingSpec {
 pub const KERNEL_SETTINGS: &[KernelSettingSpec] = &[
     // Exact kernels (`is_lossy: false`)
     KernelSettingSpec {
-        id: "cudnn9",
+        id: "cudnn",
         label: "cuDNN 9 (Exact Ref)",
-        cli_attention_kernel: Some("cudnn9"),
+        cli_attention_kernel: Some("cudnn"),
         cli_profile: None,
         is_lossy: false,
         supported_arches: &["sm_80", "sm_86", "sm_89", "sm_90", "sm_100", "sm_120"],
         notes: "Reference exact BF16/FP16 cuDNN 9 attention baseline",
     },
     KernelSettingSpec {
-        id: "fa2",
+        id: "flash-attention",
         label: "FlashAttention-2 (Exact)",
-        cli_attention_kernel: Some("fa2"),
+        cli_attention_kernel: Some("flash-attention"),
         cli_profile: None,
         is_lossy: false,
         supported_arches: &["sm_80", "sm_86", "sm_89", "sm_120"],
@@ -260,51 +261,60 @@ pub const KERNEL_SETTINGS: &[KernelSettingSpec] = &[
         supported_arches: &["sm_86", "sm_89", "sm_120"],
         notes: "Exact GeForce FP16-accum FlashAttention",
     },
-    // Lossy / quantized kernels (`is_lossy: true` — quality-gated vs `cudnn9`)
+    // Lossy / quantized kernels (`is_lossy: true` — quality-gated vs `cudnn`)
     KernelSettingSpec {
-        id: "int8-dense",
-        label: "INT8 Dense (Lossy)",
-        cli_attention_kernel: Some("int8-dense"),
+        id: "int8-mma",
+        label: "INT8 MMA (Lossy)",
+        cli_attention_kernel: Some("int8-mma"),
         cli_profile: None,
         is_lossy: true,
         supported_arches: &["sm_80", "sm_86", "sm_89", "sm_120"],
-        notes: "Quantized INT8 dense attention (lossy; quality-scored vs cudnn9)",
+        notes: "Quantized INT8 dense attention (lossy; quality-scored vs cudnn)",
     },
     KernelSettingSpec {
-        id: "sol-int8",
-        label: "SOL INT8 (Lossy · H3 Video)",
-        cli_attention_kernel: Some("sol-int8"),
+        id: "block-sparse-int8-mma",
+        label: "Block-Sparse INT8 MMA (Lossy · H3 Video)",
+        cli_attention_kernel: Some("block-sparse-int8-mma"),
         cli_profile: None,
         is_lossy: true,
         supported_arches: &["sm_80", "sm_86", "sm_89", "sm_120"],
-        notes: "SOL INT8 attention for H3 video (lossy; quality-scored vs cudnn9)",
+        notes: "Block-sparse INT8 MMA attention for H3 video (lossy; quality-scored vs cudnn)",
     },
     KernelSettingSpec {
-        id: "sage2-fp8",
-        label: "SageAttention2 FP8 (Lossy)",
-        cli_attention_kernel: Some("sage2-fp8"),
-        cli_profile: None,
-        is_lossy: true,
-        supported_arches: &["sm_90", "sm_100"],
-        notes: "SageAttention2 FP8 quantized attention on Hopper/Blackwell DC (lossy)",
-    },
-    KernelSettingSpec {
-        id: "sol-wgmma",
-        label: "SOL WGMMA (Lossy · H3 Video)",
-        cli_attention_kernel: Some("sol-wgmma"),
+        id: "int8-fp8-wgmma",
+        label: "INT8+FP8 WGMMA (Lossy)",
+        cli_attention_kernel: Some("int8-fp8-wgmma"),
         cli_profile: None,
         is_lossy: true,
         supported_arches: &["sm_90"],
-        notes: "Hopper sm_90 WGMMA SOL attention for H3 video (lossy)",
+        notes: "Hopper sm_90 WGMMA INT8 QK^T + FP8 PV quantized attention (lossy)",
     },
     KernelSettingSpec {
-        id: "sol-tcgen05",
-        label: "SOL tcgen05 (Lossy · H3 Video)",
-        cli_attention_kernel: Some("sol-tcgen05"),
+        id: "fp8-tcgen05",
+        label: "FP8 tcgen05 (Lossy)",
+        cli_attention_kernel: Some("fp8-tcgen05"),
         cli_profile: None,
         is_lossy: true,
-        supported_arches: &["sm_100"],
-        notes: "Blackwell sm_100 tcgen05 SOL attention for H3 video (lossy)",
+        supported_arches: &["sm_100", "sm_103"],
+        notes: "Blackwell tcgen05 Hadamard-FP8 dense attention (lossy)",
+    },
+    KernelSettingSpec {
+        id: "block-sparse-int8-fp8-wgmma",
+        label: "Block-Sparse WGMMA (Lossy · H3 Video)",
+        cli_attention_kernel: Some("block-sparse-int8-fp8-wgmma"),
+        cli_profile: None,
+        is_lossy: true,
+        supported_arches: &["sm_90"],
+        notes: "Hopper sm_90 WGMMA block-sparse attention for H3 video (lossy)",
+    },
+    KernelSettingSpec {
+        id: "block-sparse-fp8-tcgen05",
+        label: "Block-Sparse FP8 tcgen05 (Lossy · H3 Video)",
+        cli_attention_kernel: Some("block-sparse-fp8-tcgen05"),
+        cli_profile: None,
+        is_lossy: true,
+        supported_arches: &["sm_100", "sm_103"],
+        notes: "Blackwell sm_100/sm_103 tcgen05 block-sparse FP8 attention for H3 video (lossy)",
     },
 ];
 
@@ -320,7 +330,7 @@ pub fn find_kernel_setting(id: &str) -> Option<&'static KernelSettingSpec> {
 }
 
 /// Return all [`KERNEL_SETTINGS`] supported on `arch` (e.g. `"sm_86"`, `"sm_89"`, `"sm_90"`,
-/// `"sm_100"`, `"sm_120"`), preserving canonical order (`cudnn9` exact reference first).
+/// `"sm_100"`, `"sm_120"`), preserving canonical order (`cudnn` exact reference first).
 pub fn kernel_settings_for_arch(arch: &str) -> Vec<&'static KernelSettingSpec> {
     KERNEL_SETTINGS
         .iter()
@@ -1773,8 +1783,8 @@ pub struct CacheRecord {
     /// Output image/video height in pixels.
     #[serde(default)]
     pub height: Option<u32>,
-    /// Optional explicit kernel setting pin ID (e.g. `"cudnn9"`, `"fa2"`, `"int8-dense"`,
-    /// `"sage2-fp8"`). `None` for default unpinned runs; `Some(...)` for kernel-sweep runs so
+    /// Optional explicit kernel setting pin ID (e.g. `"cudnn"`, `"flash-attention"`, `"int8-mma"`,
+    /// `"int8-fp8-wgmma"`). `None` for default unpinned runs; `Some(...)` for kernel-sweep runs so
     /// cached entries never overwrite default runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_setting: Option<String>,

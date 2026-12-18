@@ -2107,8 +2107,9 @@ pub mod gpu {
         /// `seq_q != seq_kv`) executing caller-supplied `local_sdpa(q, k, v, out, h_local)` on this
         /// rank's head-sharded buffers (`[1, S_q, h_local, D]` × `[1, S_kv, h_local, D]`).
         ///
-        /// Composes cleanly with any per-head `AttentionPolicy` backend (`Sol`, `SolInt8`,
-        /// `SolWgmma`, `SolFp8`, `Int8Dense`, `Sage2Fp8`, `Fp8Dense`, `Attn4`, `Cudnn9`, `Fa2`)
+        /// Composes cleanly with any per-head `AttentionPolicy` backend (`BlockSparseInt8Mma`,
+        /// `BlockSparseInt8Fp8Wgmma`, `BlockSparseFp8Tcgen05`, `Int8Mma`, `Int8Fp8Wgmma`,
+        /// `Fp8Tcgen05`, `Cudnn`, `FlashAttention`, `Fp16Accum`)
         /// across both single-stage All-to-All and `>= 4`-stage head-group pipelined schedules.
         #[allow(clippy::too_many_arguments)]
         pub fn ulysses_execute_with_local_sdpa<F>(

@@ -9,7 +9,7 @@ fn main() {
     // reads these same lists when building and checking sidecar archives.
     let mut targets = String::new();
     for os in ["linux", "windows"] {
-        let path = format!("../strassen/{os}-sm.txt");
+        let path = format!("../strassen-kernels/{os}-sm.txt");
         println!("cargo:rerun-if-changed={path}");
         let source = std::fs::read_to_string(path).expect("Strassen release SM list");
         let tags: Vec<_> = source.trim().split(',')

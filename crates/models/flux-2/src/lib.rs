@@ -1575,8 +1575,10 @@ mod noise_unit_tests {
 pub(crate) fn attn_backend_to_v1(b: runner::AttnBackend) -> AttentionBackend {
     match b {
         runner::AttnBackend::Auto => AttentionBackend::Auto,
-        runner::AttnBackend::Cudnn => AttentionBackend::Cudnn9,
-        runner::AttnBackend::Fa2 | runner::AttnBackend::Scalar => AttentionBackend::Fa2,
+        runner::AttnBackend::Cudnn => AttentionBackend::Cudnn,
+        runner::AttnBackend::FlashAttention | runner::AttnBackend::Scalar => {
+            AttentionBackend::FlashAttention
+        }
     }
 }
 

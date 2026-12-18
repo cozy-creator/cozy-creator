@@ -14,13 +14,14 @@ path = "src/lib.rs"
 [features]
 default = []
 # Dynamic CUDA Driver / cuBLASLt / NCCL / precompiled per-SM kernel sidecar FFI + varena VMM residency.
-cuda = ["varena/cuda", "dep:libloading"]
+cuda = ["strassen-kernels/cuda", "varena/cuda", "dep:libloading"]
 # Dynamic Apple Silicon Metal / MPS FFI + varena unified-memory buffer pool.
-metal = ["varena/metal", "dep:libloading"]
+metal = ["strassen-kernels/metal", "varena/metal", "dep:libloading"]
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+strassen-kernels = { workspace = true, default-features = false }
 tensorfs = { workspace = true, default-features = false }
 thiserror.workspace = true
 tracing.workspace = true

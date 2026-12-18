@@ -1,0 +1,25 @@
+# Upstream Provenance — `crates/strassen-kernels/csrc/{adapted,custom}/`
+
+- **Imported repository pin:** `cozy-creator/cozy-runtime` commit `b0aa48046191e42d6f70b10334f1e1b95dc15e3c`
+- **External upstreams:**
+  - `Comfy-Org/comfy-kitchen` `v0.2.37` (`cutlass_gemm_int8.cu`, Apache-2.0) + `v0.2.44` (`ab8e3cb3656344814806ef58622389ffbe0dbedf`, Apache-2.0)
+  - `vLLM` TMA INT8/FP8 tile dispatch (`scaled_mm_sm90_int8_dispatch.cuh`, `scaled_mm_sm120_fp8_dispatch.cuh`, Apache-2.0)
+  - `NVIDIA/cutlass` `v4.9.0` (BSD-3-Clause)
+  - `mit-han-lab/nunchaku` commit `302e0e9` (`gemm_w4a4.cuh`, Apache-2.0)
+- **Licenses:** Consolidated in `crates/strassen-kernels/{LICENSE,LICENSE-cutlass,NOTICE}`.
+- **Imported base digests (SHA-256 at `b0aa48046191e42d6f70b10334f1e1b95dc15e3c`):**
+  - `gemm_int8.h`: `cae1fe8c5ece6df26e8b9f3083eb4402085bc42cc575d9cfba85e502b340628e`
+  - `quantize_activations.cu`: `0c339b7cc4b9415848ba1f44aed69e362510502d1f0604157d2d40fbd9383d59`
+  - `gemm_int8_mma.cu`: `6838e9c486fecd07d2ba03fd3ca156b82893bc5e482b1cf42a7517381e404f47`
+  - `gemm_int8_tma.cu`: `fa69977e342b4cbbffa2f27151d0f6e892e885da23ef09e287cebe62e12e9127`
+  - `gemm_tma.cuh`: `f87f7aa939bd0b8f356521de367f1e6871bd34c3064d4a4602eba7247a8dc1e3`
+  - `gemm_fp8_tma.cu`: `f7817c9feb290ca604068ff44e7b32c6474163313bcd505c74904c79783aabf6`
+  - `svdquant.cu`: `a422979553fd8fd9c9ff5d512a3360fabd0919e513f14a1b4e5c87302871250b`
+  - `svdquant.h`: `3fd9a3b09672c2ecb11bf2c60755d53782aa287a52c0fcc437e453694956df73`
+  - `gemm_w4a8_mma.cu`: `df2cf9d4e233c5a044295be9b4a1f12bff026c6a61662aeac44be916377c0fc1`
+  - `conv3d_int8_mma.cu`: `d0a9b587f09f7a56e62e6876e8bfc6fa6164f5f488d6378ee6334c258126416a`
+  - `conv3d_int8_mma.cuh`: `6e82e98f66cb200ee57fb31e8791653cb8d53fc2350b04c538215b65481d69ce`
+- **Cozy deltas:**
+  - Direct zero-Python/zero-PyTorch `STRASSEN_EXPORT` C-ABI entrypoints (retiring `strassen_cozy_shim.cu`).
+  - Win64 MSVC C2719-safe 8-byte-aligned TMA parameter carrier (`gemm_fp8_tma_windows.cu`).
+  - `sm_103` (B300, no INT8 MMA) exclusions and varena-only scratch discipline.

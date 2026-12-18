@@ -33,7 +33,6 @@ pub struct DispatchSnapshot {
     pub attn_sol_int8: u64,
     pub attn_sol_wgmma: u64,
     pub attn_sol_fp8: u64,
-    pub attn_attn4: u64,
     pub attn_na3d: u64,
     // Attention policy & override metadata
     pub attn_exact_layer_overrides: u64,
@@ -85,7 +84,6 @@ pub(crate) struct CapturedKernelOps {
     pub attn_sol_int8: u64,
     pub attn_sol_wgmma: u64,
     pub attn_sol_fp8: u64,
-    pub attn_attn4: u64,
     pub attn_na3d: u64,
     pub attn_exact_layer_overrides: u64,
     pub attn_prefix_exact_calls: u64,
@@ -125,7 +123,6 @@ impl CapturedKernelOps {
             attn_sol_int8: d.attn_sol_int8,
             attn_sol_wgmma: d.attn_sol_wgmma,
             attn_sol_fp8: d.attn_sol_fp8,
-            attn_attn4: d.attn_attn4,
             attn_na3d: d.attn_na3d,
             attn_exact_layer_overrides: d.attn_exact_layer_overrides,
             attn_prefix_exact_calls: d.attn_prefix_exact_calls,
@@ -170,7 +167,6 @@ impl CapturedKernelOps {
         add_if_nz!(GLOBAL.attn_sol_int8, self.attn_sol_int8);
         add_if_nz!(GLOBAL.attn_sol_wgmma, self.attn_sol_wgmma);
         add_if_nz!(GLOBAL.attn_sol_fp8, self.attn_sol_fp8);
-        add_if_nz!(GLOBAL.attn_attn4, self.attn_attn4);
         add_if_nz!(GLOBAL.attn_na3d, self.attn_na3d);
         add_if_nz!(GLOBAL.attn_exact_layer_overrides, self.attn_exact_layer_overrides);
         add_if_nz!(GLOBAL.attn_prefix_exact_calls, self.attn_prefix_exact_calls);
@@ -208,7 +204,6 @@ struct AtomicCounters {
     attn_sol_int8: AtomicU64,
     attn_sol_wgmma: AtomicU64,
     attn_sol_fp8: AtomicU64,
-    attn_attn4: AtomicU64,
     attn_na3d: AtomicU64,
     attn_exact_layer_overrides: AtomicU64,
     attn_prefix_exact_calls: AtomicU64,
@@ -255,7 +250,6 @@ impl AtomicCounters {
             attn_sol_int8: AtomicU64::new(0),
             attn_sol_wgmma: AtomicU64::new(0),
             attn_sol_fp8: AtomicU64::new(0),
-            attn_attn4: AtomicU64::new(0),
             attn_na3d: AtomicU64::new(0),
             attn_exact_layer_overrides: AtomicU64::new(0),
             attn_prefix_exact_calls: AtomicU64::new(0),
@@ -306,7 +300,6 @@ pub fn snapshot() -> DispatchSnapshot {
         attn_sol_int8: GLOBAL.attn_sol_int8.load(Ordering::Relaxed),
         attn_sol_wgmma: GLOBAL.attn_sol_wgmma.load(Ordering::Relaxed),
         attn_sol_fp8: GLOBAL.attn_sol_fp8.load(Ordering::Relaxed),
-        attn_attn4: GLOBAL.attn_attn4.load(Ordering::Relaxed),
         attn_na3d: GLOBAL.attn_na3d.load(Ordering::Relaxed),
         attn_exact_layer_overrides: GLOBAL.attn_exact_layer_overrides.load(Ordering::Relaxed),
         attn_prefix_exact_calls: GLOBAL.attn_prefix_exact_calls.load(Ordering::Relaxed),
@@ -359,7 +352,6 @@ impl DispatchSnapshot {
             attn_sol_int8: self.attn_sol_int8.saturating_sub(before.attn_sol_int8),
             attn_sol_wgmma: self.attn_sol_wgmma.saturating_sub(before.attn_sol_wgmma),
             attn_sol_fp8: self.attn_sol_fp8.saturating_sub(before.attn_sol_fp8),
-            attn_attn4: self.attn_attn4.saturating_sub(before.attn_attn4),
             attn_na3d: self.attn_na3d.saturating_sub(before.attn_na3d),
             attn_exact_layer_overrides: self
                 .attn_exact_layer_overrides
@@ -414,21 +406,20 @@ impl DispatchSnapshot {
     /// Return all non-zero `(name, count)` attention kernel counts in canonical order.
     pub fn attention_counts(&self) -> Vec<(&'static str, u64)> {
         [
-            ("cudnn9", self.attn_cudnn9),
-            ("cudnn9-gqa", self.attn_cudnn9_gqa),
-            ("cudnn9-causal", self.attn_cudnn9_causal),
-            ("fa2-mma", self.attn_fa2_mma),
-            ("fa2-fp16", self.attn_fa2_fp16),
-            ("fa2-scalar", self.attn_fa2_scalar),
+            ("cudnn", self.attn_cudnn9),
+            ("cudnn-gqa", self.attn_cudnn9_gqa),
+            ("cudnn-causal", self.attn_cudnn9_causal),
+            ("flash-attention", self.attn_fa2_mma),
+            ("fp16-accum", self.attn_fa2_fp16),
+            ("flash-attention-scalar", self.attn_fa2_scalar),
             ("tiled-single-head", self.attn_tiled_single_head),
             ("conv-vae-sdpa", self.attn_conv_vae_sdpa),
-            ("int8-dense", self.attn_int8_dense),
-            ("sage2-fp8", self.attn_sage2_fp8),
-            ("fp8-dense", self.attn_fp8_dense),
-            ("sol-int8", self.attn_sol_int8),
-            ("sol-wgmma", self.attn_sol_wgmma),
-            ("sol-fp8", self.attn_sol_fp8),
-            ("attn4", self.attn_attn4),
+            ("int8-mma", self.attn_int8_dense),
+            ("int8-fp8-wgmma", self.attn_sage2_fp8),
+            ("fp8-tcgen05", self.attn_fp8_dense),
+            ("block-sparse-int8-mma", self.attn_sol_int8),
+            ("block-sparse-int8-fp8-wgmma", self.attn_sol_wgmma),
+            ("block-sparse-fp8-tcgen05", self.attn_sol_fp8),
             ("na3d", self.attn_na3d),
         ]
         .into_iter()
@@ -476,7 +467,6 @@ impl DispatchSnapshot {
             + self.attn_sol_int8
             + self.attn_sol_wgmma
             + self.attn_sol_fp8
-            + self.attn_attn4
             + self.attn_na3d
     }
 
@@ -506,16 +496,16 @@ impl DispatchSnapshot {
     }
 
     /// Verify whether an explicit `attention_kernel` pin string (e.g. `"profile=fast"`,
-    /// `"profile=quality"`, `"cudnn9"`, `"fa2"`, `"int8-dense"`, `"sol-int8"`, `"transformer=sol"`)
-    /// was actually served by at least one executed GPU attention call in this delta.
+    /// `"profile=quality"`, `"cudnn"`, `"flash-attention"`, `"int8-mma"`, `"block-sparse-int8-mma"`,
+    /// `"transformer=int8-mma"`) was actually served by at least one executed GPU attention call.
     pub fn pin_was_applied(&self, pin: &str) -> bool {
         let pin = pin.trim();
         if pin.is_empty() || self.total_attention_calls() == 0 {
             return false;
         }
         let (scope, val) = match pin.split_once('=') {
-            Some((s, v)) => (s.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase().replace('_', "-")),
-            None => (String::new(), pin.to_ascii_lowercase().replace('_', "-")),
+            Some((s, v)) => (s.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase()),
+            None => (String::new(), pin.to_ascii_lowercase()),
         };
         if scope == "profile" {
             return match val.as_str() {
@@ -528,19 +518,15 @@ impl DispatchSnapshot {
         }
         match val.as_str() {
             "auto" => self.total_attention_calls() > 0,
-            "cudnn9" | "cudnn" => {
-                (self.attn_cudnn9 + self.attn_cudnn9_gqa + self.attn_cudnn9_causal) > 0
-            }
-            "fa2" | "flash-attn2" => (self.attn_fa2_mma + self.attn_fa2_scalar) > 0,
-            "fp16-accum" | "fa2-fp16" | "fa2-fp16acc" | "fp16acc" => self.attn_fa2_fp16 > 0,
-            "int8-dense" | "int8" => self.attn_int8_dense > 0,
-            "sage2-fp8" | "sage2" | "sageattention" => self.attn_sage2_fp8 > 0,
-            "fp8-dense" | "fp8" => self.attn_fp8_dense > 0,
-            "sol" | "sol-attn" => (self.attn_sol_int8 + self.attn_sol_wgmma + self.attn_sol_fp8) > 0,
-            "sol-int8" => self.attn_sol_int8 > 0,
-            "sol-wgmma" | "sol-sage2" => self.attn_sol_wgmma > 0,
-            "sol-fp8" => self.attn_sol_fp8 > 0,
-            "attn4" | "int4" => self.attn_attn4 > 0,
+            "cudnn" => (self.attn_cudnn9 + self.attn_cudnn9_gqa + self.attn_cudnn9_causal) > 0,
+            "flash-attention" => (self.attn_fa2_mma + self.attn_fa2_scalar) > 0,
+            "fp16-accum" => self.attn_fa2_fp16 > 0,
+            "int8-mma" => self.attn_int8_dense > 0,
+            "int8-fp8-wgmma" => self.attn_sage2_fp8 > 0,
+            "fp8-tcgen05" => self.attn_fp8_dense > 0,
+            "block-sparse-int8-mma" => self.attn_sol_int8 > 0,
+            "block-sparse-int8-fp8-wgmma" => self.attn_sol_wgmma > 0,
+            "block-sparse-fp8-tcgen05" => self.attn_sol_fp8 > 0,
             "na3d" => self.attn_na3d > 0,
             _ => false,
         }
@@ -622,11 +608,6 @@ pub(crate) fn inc_attn_sol_wgmma() {
 #[inline]
 pub(crate) fn inc_attn_sol_fp8() {
     GLOBAL.attn_sol_fp8.fetch_add(1, Ordering::Relaxed);
-}
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[inline]
-pub(crate) fn inc_attn_attn4() {
-    GLOBAL.attn_attn4.fetch_add(1, Ordering::Relaxed);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]

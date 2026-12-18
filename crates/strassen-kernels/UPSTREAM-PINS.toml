@@ -1,0 +1,35 @@
+# Single source of truth for every pinned upstream kernel repository consumed by
+# `crates/strassen-kernels/csrc/shims/` and `csrc/adapted/`.
+# Audited at Step 0 of every RC release via `./scripts/check-upstream-kernels.sh --strict`.
+
+schema_version = 1
+
+[pins.cutlass]
+repo = "https://github.com/NVIDIA/cutlass"
+tag = "v4.9.0"
+license = "BSD-3-Clause"
+used_by = [
+    "csrc/custom/gemm_nvfp4_tcgen05.cu",
+    "csrc/custom/gemm_fp8_gated_residual_tma.cu",
+    "csrc/adapted/gemm_int8_mma.cu",
+    "csrc/adapted/gemm_int8_tma.cu",
+    "csrc/adapted/gemm_fp8_tma.cu",
+    "csrc/adapted/gemm_fp8_tma_windows.cu",
+]
+
+[pins.comfy_kitchen]
+repo = "https://github.com/Comfy-Org/comfy-kitchen"
+tag = "v0.2.44"
+commit = "ab8e3cb3656344814806ef58622389ffbe0dbedf"
+license = "Apache-2.0"
+used_by = [
+    "csrc/shims/comfy_kitchen.cu",
+]
+
+[pins.nunchaku]
+repo = "https://github.com/mit-han-lab/nunchaku"
+commit = "302e0e9"
+license = "Apache-2.0"
+used_by = [
+    "csrc/custom/svdquant.cu",
+]

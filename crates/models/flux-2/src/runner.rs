@@ -1191,22 +1191,40 @@ mod tests {
     #[test]
     fn attn_backend_and_weight_lane_resolve_per_sm_arch() {
         assert_eq!(AttnBackend::parse("auto").unwrap(), AttnBackend::Auto);
-        assert_eq!(AttnBackend::parse("fa2").unwrap(), AttnBackend::Fa2);
+        assert_eq!(
+            AttnBackend::parse("flash-attention").unwrap(),
+            AttnBackend::FlashAttention
+        );
         assert_eq!(AttnBackend::parse("cudnn").unwrap(), AttnBackend::Cudnn);
         assert_eq!(AttnBackend::parse("scalar").unwrap(), AttnBackend::Scalar);
+        // Legacy aliases must be refused (xs-257: one pin value each, no aliases).
+        assert!(AttnBackend::parse("fa2").is_err());
+        assert!(AttnBackend::parse("cudnn9").is_err());
         // Ada (sm_89), Hopper (sm_90), and Blackwell (sm_100/103/120/121) prefer cuDNN 9 Flash
         // SDPA in auto mode when available (live RTX 5090 / 4090 / PRO 6000 benchmark proof vs
-        // ComfyUI HEAD), falling back cleanly to SM80 PTX MMA FA2 if cuDNN 9 is unavailable.
+        // ComfyUI HEAD), falling back cleanly to SM80 PTX MMA FlashAttention-2 if cuDNN 9 is unavailable.
         for sm in [89, 90, 100, 103, 120, 121] {
             assert_eq!(AttnBackend::Auto.resolve(sm, true), AttnBackend::Cudnn);
-            assert_eq!(AttnBackend::Auto.resolve(sm, false), AttnBackend::Fa2);
+            assert_eq!(
+                AttnBackend::Auto.resolve(sm, false),
+                AttnBackend::FlashAttention
+            );
         }
         for sm in [80, 86] {
-            assert_eq!(AttnBackend::Auto.resolve(sm, true), AttnBackend::Fa2);
-            assert_eq!(AttnBackend::Auto.resolve(sm, false), AttnBackend::Fa2);
+            assert_eq!(
+                AttnBackend::Auto.resolve(sm, true),
+                AttnBackend::FlashAttention
+            );
+            assert_eq!(
+                AttnBackend::Auto.resolve(sm, false),
+                AttnBackend::FlashAttention
+            );
         }
         assert_eq!(AttnBackend::Cudnn.resolve(120, true), AttnBackend::Cudnn);
-        assert_eq!(AttnBackend::Cudnn.resolve(120, false), AttnBackend::Fa2);
+        assert_eq!(
+            AttnBackend::Cudnn.resolve(120, false),
+            AttnBackend::FlashAttention
+        );
         assert!(BenchWeightLane::Auto.resolve_allow_int8(100, true));
         assert!(!BenchWeightLane::Auto.resolve_allow_int8(103, true));
         assert!(BenchWeightLane::Int8.resolve_allow_int8(100, true));
