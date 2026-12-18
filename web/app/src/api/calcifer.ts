@@ -2233,7 +2233,11 @@ unnamed?: number,
 /**
  * The project whose runs wait on it, shown to its own views only; none for this computer's own work.
  */
-project?: string | null, };
+project?: string | null,
+/**
+ * True when every waiter is speculative (`cozy:prepare:*`: never counts as activity against the idle timer).
+ */
+speculative?: boolean, };
 
 /**
  * `POST /v1/orgs/{org}/claim` (`{hub}`): the org is the caller's once a handle it lists shows
@@ -2753,7 +2757,19 @@ export type ReadAssets = { names: Array<string>, };
  * A predicted request on a machine (cl-1123): its item's id there (`cozy:upcoming:<key>`, `cozy:prepare:<key>`), its run's state
  * (`succeeded` once its weights are there), and how ready the machine is for it.
  */
-export type Readied = { id: string, state: string, readiness?: Readiness | null, };
+export type Readied = { id: string, state: string, readiness?: Readiness | null,
+/**
+ * Human-readable label for what is being preloaded (e.g. `Qwen-4`, or a model/package name).
+ */
+label?: string,
+/**
+ * Model repository slug being preloaded, when known (e.g. `openuncensored/qwen4-35b-a3b-uncensored`).
+ */
+model?: string,
+/**
+ * True when this item is speculative (`cozy:prepare:*`: never counts as activity against the idle timer).
+ */
+speculative?: boolean, };
 
 /**
  * How ready a machine is for a predicted request (cl-1123): `planning` (its request not planned yet), `installing`, `downloading`,

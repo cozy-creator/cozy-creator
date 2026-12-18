@@ -9,7 +9,7 @@ import { Icon } from "../../ui/Icon"
 import { Bar, Section, useNow } from "../common"
 import { ordinal } from "../format"
 import { downloadWait, runName as runLabel, settled, waitWords, workWords } from "../runs/words"
-import { anchorOf, clientFraction, clientFrom, clientFunction, clientWords, fetchedWords, fetchesWords, fractionOf, namedOf, operationName, ownActivity, runName, showRow, waitersWords, waitingWords, waitsOnOf } from "./activity"
+import { activeActivity, anchorOf, clientFraction, clientFrom, clientFunction, clientWords, fetchedWords, fetchesWords, fractionOf, namedOf, operationName, runName, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeWords, waitersWords, waitingWords, waitsOnOf } from "./activity"
 
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 
@@ -114,6 +114,21 @@ function ClientRow({ other, now }: { other: ClientRun; now: number }) {
   )
 }
 
+function SpeculativeQueueRow({ item }: { item: SpeculativePreload }) {
+  const fraction = speculativeFraction(item)
+  return (
+    <li className="qrow speculative" data-queue="speculative" data-preload={item.key}>
+      <span className="mark preload">
+        <Icon name={item.stage === "installing" ? "package" : "download"} />
+      </span>
+      <b title={item.subject || item.label}>{item.label}</b>
+      <span className="kind">Speculative preload</span>
+      {fraction !== undefined && <Bar fraction={fraction} />}
+      <span className="said">{speculativeWords(item)}</span>
+    </li>
+  )
+}
+
 /** What it's doing and what waits (Paul 11-16, "it's run queue, list of jobs / operations queued up / in progress"): its downloads and
  *  installs with how far they are, then its runs in the order they go, each once. Kept by the machines' stream. */
 export function Queue({ machine, status }: { machine: Machine; status: MachineStatus }) {
@@ -125,10 +140,11 @@ export function Queue({ machine, status }: { machine: Machine; status: MachineSt
   const open = readable ? openData : undefined
   const activeProject = readable ? project : null
   const boxes = new Map((open?.assets ?? []).flatMap((asset) => (asset.making ?? []).map((number) => [number, asset.name] as const)))
-  const activity = ownActivity(machine, activeProject)
+  const activity = activeActivity(machine, activeProject)
   const operations = [...activity].sort((a, b) => Number(a.kind === "download") - Number(b.kind === "download"))
   const runs = [...(status.runs ?? [])].sort(order)
   const others = [...(status.others ?? [])].sort((a, b) => Number(Boolean(b.running)) - Number(Boolean(a.running)))
+  const speculative = speculativeOf(machine, activeProject, !readable)
   const now = useNow(runs.some((held) => held.run && !settled(held.run)) || others.length > 0)
   return (
     <Section title="Queue">
@@ -146,6 +162,13 @@ export function Queue({ machine, status }: { machine: Machine; status: MachineSt
         </ul>
       ) : (
         <p className="muted">Nothing running or queued.</p>
+      )}
+      {speculative.length > 0 && (
+        <ul className="queue queue-speculative" aria-label="Speculative preloads">
+          {speculative.map((item) => (
+            <SpeculativeQueueRow key={item.key} item={item} />
+          ))}
+        </ul>
       )}
       <p>
         <Link className="more" to={`${to("runs")}?all&machine=${encodeURIComponent(machine.name)}`}>

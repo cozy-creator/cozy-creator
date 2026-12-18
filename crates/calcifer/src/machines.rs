@@ -1757,6 +1757,12 @@ impl Machines {
             process.command.clear();
         }
         let mut status = status(&visible, &self.hubs);
+        for item in &mut status.ahead {
+            item.speculative = item.id.starts_with(crate::prefetch::PREPARE);
+            let (label, model) = self.lists.describe(name, &item.id, &frame.activity);
+            item.label = label;
+            item.model = model;
+        }
         if !self.dev {
             status.node.capabilities.retain(|cap| cap != v1::node_cap::REMOTE_BUILD);
         }
@@ -1826,18 +1832,31 @@ impl Machines {
         let mut project=None;
         let (mut runs,mut names,mut unnamed)=(vec![],vec![],operation.unnamed);
         let mut named=HashSet::new();
+        let mut has_speculative=false;
+        let mut has_non_speculative=operation.unnamed>0;
         for id in &operation.runs {
             // A box's guess, or a job fetched ahead (cl-1104): no run, said by its boxes, in its project's views as any install is.
             if crate::prefetch::listed(id) {
+                let is_prepare=id.starts_with(crate::prefetch::PREPARE);
+                if is_prepare {
+                    has_speculative=true;
+                } else {
+                    has_non_speculative=true;
+                }
                 match self.lists.owner(id).filter(|(of,_)| projects.contains(of)) {
                     Some((of,boxes)) => {
                         project=Some(of);
                         names.extend(boxes);
                     }
+                    None if is_prepare => {
+                        // Speculative machine-level preload (e.g. default Qwen-4 on rentals) or another
+                        // project's speculative guess: never count it as an active user job.
+                    }
                     None => unnamed+=1,
                 }
                 continue;
             }
+            has_non_speculative=true;
             let id=crate::store::calcifer_id(id);
             if let Some(row)=self.calcifer.maintenance_store().run(id).ok().flatten() {
                 runs.push(row.number);
@@ -1858,16 +1877,18 @@ impl Machines {
         // A run of `projects` whose record says it waits on this, which the Status read only counted, is named (cl-1230: `cozy machine
         // show` from a run's own project listed `"runs": []` while its `waiting_on` named this).
         for waiter in waiters.iter().filter(|waiter| waiter.on.contains(&operation.id) && !named.contains(&waiter.id)) {
+            has_non_speculative=true;
             project=Some(waiter.project.clone());
             runs.push(waiter.number);
             names.push(waiter.name.clone());
             unnamed=unnamed.saturating_sub(1);
         }
+        let speculative=has_speculative&&!has_non_speculative;
         Some(wire::Operation {
             id:operation.id.clone(),kind:operation.kind.clone(),subject:operation.subject.clone(),release:operation.release.clone(),
             components:operation.components.clone(),stage:operation.stage.clone(),bytes_done:operation.bytes_done,bytes_total:operation.bytes_total,
             bytes_here:operation.bytes_here,bytes_per_s:Some(operation.bytes_per_s).filter(|rate|*rate>=1.0),eta_s:operation.eta_s,
-            started_at_ms:operation.started_at_unix_ms,runs,names,unnamed,project,
+            started_at_ms:operation.started_at_unix_ms,runs,names,unnamed,project,speculative,
         })
     }
 
@@ -3333,7 +3354,13 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
             .collect(),
         busy_until_ms: None,
         ahead: (frame.ahead.iter())
-            .map(|item| wire::Readied { id: item.id.clone(), state: item.state.clone(), readiness: item.readiness.clone() })
+            .map(|item| wire::Readied {
+                id: item.id.clone(),
+                state: item.state.clone(),
+                readiness: item.readiness.clone(),
+                speculative: item.id.starts_with(crate::prefetch::PREPARE),
+                ..Default::default()
+            })
             .collect(),
         disk_total_bytes: frame.disk.as_ref().map_or(0, |d| d.total_bytes),
         disk_free_bytes: frame.disk.as_ref().map_or(0, |d| d.free_bytes),
