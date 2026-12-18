@@ -1351,6 +1351,56 @@ struct PreparedWasmCall {
     cancelled: Arc<AtomicBool>,
 }
 
+/// Per-lane prepared request state shared with [`NodeDaemonState`]'s `ForgetProject` hook so
+/// a `Command::ForgetProject` arriving on the daemon control stream immediately evicts queued
+/// or idle prepared requests belonging to that project across every live lane (`cl-1416` / RB-3).
+#[derive(Default)]
+struct PreparedState {
+    apps: BTreeMap<String, PreparedModelAppCall>,
+    quantize: BTreeMap<String, PreparedQuantize>,
+    wasm: BTreeMap<String, PreparedWasmCall>,
+    project_scopes: BTreeMap<String, String>,
+}
+
+impl PreparedState {
+    fn clear_all(&mut self) {
+        self.apps.clear();
+        self.quantize.clear();
+        self.wasm.clear();
+        self.project_scopes.clear();
+    }
+
+    fn remove_request(&mut self, request_id: &str) {
+        self.apps.remove(request_id);
+        self.quantize.remove(request_id);
+        self.wasm.remove(request_id);
+        self.project_scopes.remove(request_id);
+    }
+
+    fn retain_excluding_construction(&mut self, name: &str) {
+        self.apps.retain(|_, p| p.construction != name);
+        self.quantize.retain(|_, p| p.construction != name);
+        self.wasm.retain(|_, p| p.construction != name);
+        self.project_scopes.retain(|req_id, _| {
+            self.apps.contains_key(req_id)
+                || self.quantize.contains_key(req_id)
+                || self.wasm.contains_key(req_id)
+        });
+    }
+
+    fn forget_project(&mut self, project: &str) -> usize {
+        let doomed_reqs: Vec<String> = self
+            .project_scopes
+            .iter()
+            .filter_map(|(req_id, scope)| (scope == project).then_some(req_id.clone()))
+            .collect();
+        for req_id in &doomed_reqs {
+            self.remove_request(req_id);
+        }
+        doomed_reqs.len()
+    }
+}
+
 /// Metadata for a loaded weightless construction (e.g. `cozy model quantize` recipes) inside a
 /// unified multi-package `cozy-runtime` process.
 struct WeightlessConstruction {
@@ -2150,13 +2200,11 @@ pub struct ExecutorSession {
     shared_gpu: bool,
     constructions: BTreeMap<String, LoadedConstruction>,
     weightless_constructions: BTreeMap<String, WeightlessConstruction>,
-    prepared_apps: BTreeMap<String, PreparedModelAppCall>,
-    prepared_quantize: BTreeMap<String, PreparedQuantize>,
+    prepared: Arc<Mutex<PreparedState>>,
     requested_attention_pins: BTreeMap<String, String>,
     app_registry: AppRegistry,
     wasm_plugin: Option<Arc<CompiledWasmPlugin>>,
     wasm_constructions: BTreeSet<String>,
-    wasm_prepared: BTreeMap<String, PreparedWasmCall>,
     request_seq: Arc<AtomicU64>,
     child_call_index: AtomicU64,
     preview_deadlines: BTreeMap<String, Instant>,
@@ -2187,8 +2235,10 @@ pub struct ExecutorSession {
 
 impl Drop for ExecutorSession {
     fn drop(&mut self) {
-        let cuda_poisoned = self.node_state.is_cuda_poisoned();
-        // Unregister this lane's cross-lane demotion hooks and cooperative donors first.
+        let cuda_poisoned = self.is_cuda_poisoned();
+        let any_daemon_poisoned = self.node_state.is_cuda_poisoned();
+        // Unregister this lane's cross-lane demotion hooks, forget hooks, and cooperative donors first.
+        self.node_state.unregister_lane_forget_hook(self.lane_id);
         self.node_state.unregister_lane_models(self.lane_id);
         let session_devs: Vec<i32> = if self.devices.trim().is_empty() {
             Vec::new()
@@ -2237,11 +2287,11 @@ impl Drop for ExecutorSession {
             // Root/standalone session owns sidecar shutdown and shared VAE cache teardown.
             self.llm_client_cache.shutdown_and_terminate();
             self.node_state.shutdown_all_llm_clients();
-            if !cuda_poisoned {
+            if !any_daemon_poisoned {
                 self.node_state.ulysses_runtime().clear_all();
             }
             #[cfg(any(feature = "cuda", feature = "metal"))]
-            if !cuda_poisoned {
+            if !any_daemon_poisoned {
                 for dev in self.shared_flux2_vae.clear() {
                     reclaim_gpu_idle(dev);
                 }
@@ -2347,6 +2397,17 @@ impl ExecutorSession {
         let vram_authority = node_state.vram_authority();
         #[cfg(any(feature = "cuda", feature = "metal"))]
         let shared_flux2_vae = node_state.shared_flux2_vae();
+        let prepared = Arc::new(Mutex::new(PreparedState::default()));
+        let prepared_for_forget = Arc::clone(&prepared);
+        node_state.register_lane_forget_hook(
+            lane_id,
+            Arc::new(move |project: &str| {
+                prepared_for_forget
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .forget_project(project)
+            }),
+        );
         Self {
             config,
             started: false,
@@ -2360,13 +2421,11 @@ impl ExecutorSession {
             shared_gpu: false,
             constructions: BTreeMap::new(),
             weightless_constructions: BTreeMap::new(),
-            prepared_apps: BTreeMap::new(),
-            prepared_quantize: BTreeMap::new(),
+            prepared,
             requested_attention_pins: BTreeMap::new(),
             app_registry: AppRegistry::default_builtin(),
             wasm_plugin: None,
             wasm_constructions: BTreeSet::new(),
-            wasm_prepared: BTreeMap::new(),
             request_seq: Arc::new(AtomicU64::new(1)),
             child_call_index: AtomicU64::new(0),
             preview_deadlines: BTreeMap::new(),
@@ -2769,7 +2828,7 @@ impl ExecutorSession {
     }
 
     fn on_prewarm(&self, prewarm: executor_api::Prewarm) {
-        if self.node_state.is_cuda_poisoned() {
+        if self.is_cuda_poisoned() {
             return;
         }
         self.sync_prewarm_context();
@@ -2834,35 +2893,69 @@ impl ExecutorSession {
         Arc::clone(&self.cancelled_ids)
     }
 
-    /// Returns `true` once this process's CUDA context has been poisoned by a sticky fatal driver
-    /// fault and the worker must exit after flushing its terminal error reply.
-    pub fn is_cuda_poisoned(&self) -> bool {
-        self.node_state.is_cuda_poisoned()
+    fn session_devices(&self) -> Vec<i32> {
+        if self.devices.trim().is_empty() {
+            Vec::new()
+        } else {
+            parse_all_cuda_devices(&self.devices)
+        }
     }
 
-    /// Mark this worker/daemon process as CUDA-poisoned and clear host-only queued state without
-    /// running CUDA/NCCL `Drop` impls (`WarmRunner` / `SharedFlux2VaeCache`) BEFORE flushing the
-    /// terminal `cuda_context_poisoned` IPC reply frame (avoiding any `cuStreamSynchronize` /
-    /// `ncclCommDestroy` hang on a poisoned context).
-    fn poison_cuda_context(&mut self, reason: &str) {
-        self.node_state.mark_cuda_poisoned(reason);
-        self.prepared_apps.clear();
-        self.prepared_quantize.clear();
+    /// Returns `true` once any CUDA device bound to this session (or the whole process for an
+    /// unattributed/standalone fault) has been poisoned by a sticky fatal driver fault
+    /// (`cl-1415` / RB-1). Healthy sibling GPU lanes in the same daemon return `false` so they
+    /// can finish draining their active invokes cleanly.
+    pub fn is_cuda_poisoned(&self) -> bool {
+        let devs = self.session_devices();
+        if devs.is_empty() {
+            self.node_state.is_process_cuda_poisoned()
+        } else {
+            self.node_state.any_device_cuda_poisoned(&devs)
+        }
+    }
+
+    /// Mark the faulting device(s) (and any overlapping NCCL cliques) as CUDA-poisoned and clear
+    /// host-only queued state without running CUDA/NCCL `Drop` impls BEFORE flushing the terminal
+    /// `cuda_context_poisoned` IPC reply frame (`cl-1415` / RB-1).
+    fn poison_cuda_context_for(&mut self, devices: &[i32], reason: &str) {
+        self.node_state.mark_devices_cuda_poisoned(devices, reason);
+        self.prepared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_all();
         self.prewarm.stop_without_join();
         tracing::error!(
             lane_id = self.lane_id,
+            devices = ?devices,
             reason = %reason,
-            "sticky fatal CUDA context fault detected; latched process poison and retiring worker after flushing reply"
+            "sticky fatal CUDA context fault detected; latched per-device poison and retiring lane after flushing reply"
         );
     }
 
-    fn poisoned_command_refusal(&self, reply: &str, request_id: String) -> Option<Frame> {
-        if !self.node_state.is_cuda_poisoned() {
+    /// Convenience wrapper poisoning this session's bound devices (or process-wide when unbound).
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn poison_cuda_context(&mut self, reason: &str) {
+        let devs = self.session_devices();
+        self.poison_cuda_context_for(&devs, reason);
+    }
+
+    fn poisoned_command_refusal_for(
+        &self,
+        reply: &str,
+        request_id: String,
+        devices: &[i32],
+    ) -> Option<Frame> {
+        let poisoned = if devices.is_empty() {
+            self.is_cuda_poisoned()
+        } else {
+            self.node_state.any_device_cuda_poisoned(devices)
+        };
+        if !poisoned {
             return None;
         }
         let reason = self
             .node_state
-            .cuda_poisoned_reason()
+            .cuda_poisoned_reason_for(devices)
             .unwrap_or_else(|| "CUDA context poisoned by a prior sticky fatal driver fault".into());
         Some(Frame {
             reply: reply.into(),
@@ -2876,6 +2969,11 @@ impl ExecutorSession {
             poisoned: reason,
             ..Frame::default()
         })
+    }
+
+    fn poisoned_command_refusal(&self, reply: &str, request_id: String) -> Option<Frame> {
+        let devs = self.session_devices();
+        self.poisoned_command_refusal_for(reply, request_id, &devs)
     }
 
     /// Process a single decoded `executor_api::Command` (without streaming progress frames).
@@ -2952,11 +3050,44 @@ impl ExecutorSession {
                 Ok(Some(frame))
             }
             Command::OpenLane(open_lane) => Ok(Some(self.on_open_lane(open_lane))),
+            Command::ForgetProject(forget) => Ok(Some(self.on_forget_project(&forget.project))),
+        }
+    }
+
+    fn on_forget_project(&mut self, project: &str) -> Frame {
+        let (stage_memo_dropped, pre_encode_dropped, prepared_dropped) =
+            self.node_state.forget_project(project);
+        tracing::info!(
+            lane_id = self.lane_id,
+            project = %project,
+            stage_memo_dropped,
+            pre_encode_dropped,
+            prepared_dropped,
+            "evicted project-scoped daemon caches and lane preparations on ForgetProject"
+        );
+        Frame {
+            reply: "forget_project".into(),
+            ok: true,
+            quiescent: true,
+            fields: json!({
+                "project": project,
+                "stage_memo_dropped": stage_memo_dropped,
+                "pre_encode_dropped": pre_encode_dropped,
+                "prepared_dropped": prepared_dropped,
+            }),
+            ..Frame::default()
         }
     }
 
     fn on_open_lane(&mut self, open_lane: executor_api::OpenLane) -> Frame {
-        if let Some(frame) = self.poisoned_command_refusal("open_lane", String::new()) {
+        let requested_devs = if open_lane.devices.trim().is_empty() {
+            self.session_devices()
+        } else {
+            parse_all_cuda_devices(&open_lane.devices)
+        };
+        if let Some(frame) =
+            self.poisoned_command_refusal_for("open_lane", String::new(), &requested_devs)
+        {
             return frame;
         }
         if self.config.disable_multi_lane
@@ -3077,6 +3208,7 @@ impl ExecutorSession {
                 pid,
                 ppid,
                 pgid: pid,
+                tid: platform::process::current_tid(),
                 runtime_version,
                 tensorfs_version: tensorfs::VERSION.to_owned(),
                 sealed,
@@ -3098,7 +3230,14 @@ impl ExecutorSession {
     }
 
     fn on_start(&mut self, start: executor_api::Start) -> Frame {
-        if let Some(frame) = self.poisoned_command_refusal("start", String::new()) {
+        let requested_devs = if start.devices.trim().is_empty() {
+            self.session_devices()
+        } else {
+            parse_all_cuda_devices(&start.devices)
+        };
+        if let Some(frame) =
+            self.poisoned_command_refusal_for("start", String::new(), &requested_devs)
+        {
             return frame;
         }
         self.started = true;
@@ -3156,7 +3295,11 @@ impl ExecutorSession {
             .or_else(|| self.config.wasm_sha256.clone());
         self.wasm_plugin = None;
         self.wasm_constructions.clear();
-        self.wasm_prepared.clear();
+        self.prepared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wasm
+            .clear();
         if self.config.isolated_custom_gpu_kernel_worker && wasm_path.is_none() {
             self.started = false;
             return refusal(
@@ -3275,7 +3418,14 @@ impl ExecutorSession {
     }
 
     fn on_load(&mut self, load: executor_api::Load) -> Frame {
-        if let Some(frame) = self.poisoned_command_refusal("load", String::new()) {
+        let requested_devs = if load.devices.trim().is_empty() {
+            self.session_devices()
+        } else {
+            parse_all_cuda_devices(&load.devices)
+        };
+        if let Some(frame) =
+            self.poisoned_command_refusal_for("load", String::new(), &requested_devs)
+        {
             return frame;
         }
         let t0 = Instant::now();
@@ -3907,6 +4057,16 @@ impl ExecutorSession {
         {
             return frame;
         }
+        if let Some(scope) = prep.project_scope.as_deref().filter(|s| !s.is_empty()) {
+            self.node_state.record_project_scope(scope);
+            if !prep.request_id.is_empty() {
+                self.prepared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .project_scopes
+                    .insert(prep.request_id.clone(), scope.to_owned());
+            }
+        }
         Self::apply_attention_kernel_pin(&mut prep.payload.0, &prep.attention_kernel);
         let pin_trimmed = prep.attention_kernel.trim();
         if !pin_trimmed.is_empty() && !prep.request_id.is_empty() {
@@ -3935,19 +4095,23 @@ impl ExecutorSession {
             }
             let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
             let request_id = prep.request_id;
-            self.wasm_prepared.insert(
-                request_id.clone(),
-                PreparedWasmCall {
-                    construction: prep.construction,
-                    entrypoint: prep.entrypoint,
-                    payload: if prep.payload.0.is_null() {
-                        json!({})
-                    } else {
-                        prep.payload.0
+            self.prepared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .wasm
+                .insert(
+                    request_id.clone(),
+                    PreparedWasmCall {
+                        construction: prep.construction,
+                        entrypoint: prep.entrypoint,
+                        payload: if prep.payload.0.is_null() {
+                            json!({})
+                        } else {
+                            prep.payload.0
+                        },
+                        cancelled,
                     },
-                    cancelled,
-                },
-            );
+                );
             return Frame {
                 reply: "prepare_request".into(),
                 ok: true,
@@ -4016,14 +4180,18 @@ impl ExecutorSession {
             if !req.recipe.is_empty() {
                 features.insert("recipe".into(), Value::from(req.recipe.clone()));
             }
-            self.prepared_quantize.insert(
-                prep.request_id.clone(),
-                PreparedQuantize {
-                    construction: prep.construction,
-                    req,
-                    cancelled,
-                },
-            );
+            self.prepared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .quantize
+                .insert(
+                    prep.request_id.clone(),
+                    PreparedQuantize {
+                        construction: prep.construction,
+                        req,
+                        cancelled,
+                    },
+                );
             return Frame {
                 reply: "prepare_request".into(),
                 ok: true,
@@ -4111,18 +4279,22 @@ impl ExecutorSession {
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
             };
             let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
-            self.prepared_apps.insert(
-                prep.request_id.clone(),
-                PreparedModelAppCall {
-                    construction: prep.construction,
-                    request: prep_req.request,
-                    geometry: prep_req.geometry,
-                    adjustments: prep_req.adjustments,
-                    pre_encode_query: prep_req.pre_encode_query,
-                    variant_name: prep_req.variant_name,
-                    cancelled,
-                },
-            );
+            self.prepared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .apps
+                .insert(
+                    prep.request_id.clone(),
+                    PreparedModelAppCall {
+                        construction: prep.construction,
+                        request: prep_req.request,
+                        geometry: prep_req.geometry,
+                        adjustments: prep_req.adjustments,
+                        pre_encode_query: prep_req.pre_encode_query,
+                        variant_name: prep_req.variant_name,
+                        cancelled,
+                    },
+                );
             return make_prepare_ok(prep.request_id, prep_req.features);
         }
 
@@ -4143,7 +4315,12 @@ impl ExecutorSession {
     ) -> io::Result<Frame> {
         let t0 = Instant::now();
         let was_cancelled = is_cancelled(&self.cancelled_ids, &invoke.request_id);
-        let prepared = self.wasm_prepared.remove(&invoke.request_id);
+        let prepared = self
+            .prepared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wasm
+            .remove(&invoke.request_id);
         if was_cancelled {
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
@@ -4686,36 +4863,34 @@ impl ExecutorSession {
     /// set the live cancel flag, so a Cancel arriving mid-invoke never re-inserts a stale flag
     /// after `on_invoke` has cleared it).
     fn on_cancel_cleanup(&mut self, request_id: &str) {
-        let mut cancelled_construction = None;
-        if let Some(prep) = self.prepared_apps.remove(request_id) {
-            cancelled_construction = Some(prep.construction);
-        }
+        let clear_construction_handover = {
+            let mut prep = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cancelled_construction = None;
+            if let Some(p) = prep.apps.remove(request_id) {
+                cancelled_construction = Some(p.construction);
+            }
+            if let Some(p) = prep.quantize.remove(request_id) {
+                cancelled_construction.get_or_insert(p.construction);
+            }
+            if let Some(p) = prep.wasm.remove(request_id) {
+                cancelled_construction.get_or_insert(p.construction);
+            }
+            prep.project_scopes.remove(request_id);
+            cancelled_construction.filter(|construction| {
+                !prep.apps.values().any(|p| p.construction == *construction)
+                    && !prep
+                        .quantize
+                        .values()
+                        .any(|p| p.construction == *construction)
+                    && !prep.wasm.values().any(|p| p.construction == *construction)
+            })
+        };
         self.requested_attention_pins.remove(request_id);
-        if let Some(prep) = self.prepared_quantize.remove(request_id) {
-            cancelled_construction.get_or_insert(prep.construction);
-        }
-        if let Some(prep) = self.wasm_prepared.remove(request_id) {
-            cancelled_construction.get_or_insert(prep.construction);
-        }
         self.preview_deadlines.remove(request_id);
         self.prewarm.clear_handover_for_request(request_id);
-        if let Some(construction) = cancelled_construction {
-            let still_prepared = self
-                .prepared_apps
-                .values()
-                .any(|p| p.construction == construction)
-                || self
-                    .prepared_quantize
-                    .values()
-                    .any(|p| p.construction == construction)
-                || self
-                    .wasm_prepared
-                    .values()
-                    .any(|p| p.construction == construction);
-            if !still_prepared {
-                self.prewarm
-                    .clear_handover_for_request(&format!("construction:{construction}"));
-            }
+        if let Some(construction) = clear_construction_handover {
+            self.prewarm
+                .clear_handover_for_request(&format!("construction:{construction}"));
         }
     }
 
@@ -5600,9 +5775,10 @@ impl ExecutorSession {
             }
             self.weightless_constructions.remove(name);
             self.wasm_constructions.remove(name);
-            self.prepared_apps.retain(|_, p| p.construction != *name);
-            self.prepared_quantize.retain(|_, p| p.construction != *name);
-            self.wasm_prepared.retain(|_, p| p.construction != *name);
+            self.prepared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain_excluding_construction(name);
         }
         #[cfg(any(feature = "cuda", feature = "metal"))]
         if self.constructions.is_empty() {
@@ -5770,7 +5946,7 @@ impl ExecutorSession {
         }
         if map.level == Level::Ram {
             #[cfg(any(feature = "cuda", feature = "metal"))]
-            if !self.has_active_gpu_construction() && !self.node_state.is_cuda_poisoned() {
+            if !self.has_active_gpu_construction() && !self.is_cuda_poisoned() {
                 let candidate_devs: Vec<i32> =
                     if self.owns_node_state && self.devices.trim().is_empty() {
                         let mut devs: Vec<i32> = self
@@ -5896,10 +6072,14 @@ impl ExecutorSession {
         invoke: executor_api::Invoke,
         writer: &mut W,
     ) -> io::Result<Frame> {
-        if self.node_state.is_cuda_poisoned() {
-            let reason = self.node_state.cuda_poisoned_reason().unwrap_or_else(|| {
-                "CUDA context poisoned by a prior sticky fatal driver fault".into()
-            });
+        if self.is_cuda_poisoned() {
+            let devs = self.session_devices();
+            let reason = self
+                .node_state
+                .cuda_poisoned_reason_for(&devs)
+                .unwrap_or_else(|| {
+                    "CUDA context poisoned by a prior sticky fatal driver fault".into()
+                });
             return Ok(Frame {
                 reply: "invoke".into(),
                 ok: true,
@@ -5923,7 +6103,12 @@ impl ExecutorSession {
         // compiled-in Ulysses multi-rank pipeline (`unsupported_multi_gpu`, checking raw
         // `Start.devices` token count before collapsing against `CUDA_VISIBLE_DEVICES`).
         let is_quantize = invoke.entrypoint == api::interface::RECIPES
-            || self.prepared_quantize.contains_key(&invoke.request_id);
+            || self
+                .prepared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .quantize
+                .contains_key(&invoke.request_id);
         let target_family: Option<&str> = if self.wasm_plugin.is_some() || is_quantize {
             None
         } else {
@@ -5951,8 +6136,10 @@ impl ExecutorSession {
         ) {
             Ok(resolved) => resolved,
             Err(err) => {
-                self.prepared_apps.remove(&invoke.request_id);
-                self.prepared_quantize.remove(&invoke.request_id);
+                self.prepared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove_request(&invoke.request_id);
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                 let (code, message) = match err {
                     InvokeDeviceError::InvalidTargetDevices(msg) => ("invalid_target_devices", msg),
@@ -5978,13 +6165,60 @@ impl ExecutorSession {
                 });
             }
         };
+        let invoke_project_scope = invoke
+            .project_scope
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.prepared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .project_scopes
+                    .remove(&invoke.request_id)
+            });
+        if let Some(ref scope) = invoke_project_scope {
+            self.node_state.record_project_scope(scope);
+        }
+        if !target_devs.is_empty() && self.node_state.any_device_cuda_poisoned(&target_devs) {
+            self.prepared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove_request(&invoke.request_id);
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            let reason = self
+                .node_state
+                .cuda_poisoned_reason_for(&target_devs)
+                .unwrap_or_else(|| {
+                    "CUDA context poisoned by a prior sticky fatal driver fault".into()
+                });
+            return Ok(Frame {
+                reply: "invoke".into(),
+                ok: true,
+                request_id: invoke.request_id,
+                quiescent: false,
+                poisoned: reason.clone(),
+                outcome: Some(Outcome {
+                    terminal: "failed".into(),
+                    origin: "runtime".into(),
+                    code: CUDA_CONTEXT_POISONED_CODE.into(),
+                    message: reason,
+                    traceback: String::new(),
+                }),
+                ..Frame::default()
+            });
+        }
         self.apply_invoke_display_limit(&invoke.display_limit, &target_devs);
         if let Some(plugin) = self.wasm_plugin.clone() {
             return self.on_invoke_wasm(plugin, invoke, writer);
         }
         let was_cancelled = is_cancelled(&self.cancelled_ids, &invoke.request_id);
-        let prepared_app = self.prepared_apps.remove(&invoke.request_id);
-        let prepared_quantize = self.prepared_quantize.remove(&invoke.request_id);
+        let (prepared_app, prepared_quantize) = {
+            let mut prepared = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+            let app = prepared.apps.remove(&invoke.request_id);
+            let quantize = prepared.quantize.remove(&invoke.request_id);
+            prepared.project_scopes.remove(&invoke.request_id);
+            (app, quantize)
+        };
         if was_cancelled {
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
@@ -6248,6 +6482,7 @@ impl ExecutorSession {
                     {
                         pre_llm_cfg.model_name = loaded.text_encoder_model_name.clone();
                     }
+                    pre_llm_cfg.project_scope = invoke_project_scope.clone();
                     let dit_required_vram = loaded
                         .effective_verified_peak_vram_for_geometry(prepared_app.geometry.as_ref());
                     let dit_warm_vram =
@@ -6719,6 +6954,7 @@ impl ExecutorSession {
             llm_client_cfg.model_name = loaded.text_encoder_model_name.clone();
         }
         llm_client_cfg.cancel_flag = CancelFlag(Some(Arc::clone(&cancel_flag)));
+        llm_client_cfg.project_scope = invoke_project_scope.clone();
         let stage_memo_numerics = crate::stage_memo::llm_numerics_tag(
             &llm_client_cfg.devices,
             &format!("{:?}", self.config.target_arch),
@@ -6731,7 +6967,8 @@ impl ExecutorSession {
                 self.stage_memo_settings,
                 stage_memo_numerics,
                 Some(Arc::clone(&cancel_flag)),
-            ),
+            )
+            .with_project_scope(invoke_project_scope.clone()),
         )));
 
         // Unified `ModelApp` host invoke dispatch (`cr-362`): replaces all per-family invoke
@@ -6922,7 +7159,7 @@ impl ExecutorSession {
             if let Some(ref mut outcome) = frame.outcome {
                 outcome.code = CUDA_CONTEXT_POISONED_CODE.into();
             }
-            self.poison_cuda_context(&reason);
+            self.poison_cuda_context_for(&target_devs, &reason);
         }
         result
     }
@@ -10418,7 +10655,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                 // Execute out-of-band immediately while active Model A is denoising
                                 // so background CPU weight pre-packing + secondary-stream H2D
                                 // overlap without waiting for `on_invoke` to return — unless poisoned!
-                                if !reader_node_state.is_cuda_poisoned() {
+                                if !reader_node_state.is_process_cuda_poisoned() {
                                     prewarm_coord.submit(*prewarm);
                                 }
                             }
@@ -10499,6 +10736,19 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     }
     demux.close();
     drop(rx);
+    // RB-5: emit an explicit lane-quiescence acknowledgement on multi-lane daemon worker streams
+    // AFTER any active `handle_command_with_writer` / `on_invoke_inner` has returned and dropped
+    // its `GpuLaneScheduler` execution lease (`_lane_guard`), so Engine never releases a GPU
+    // permit while a zombie decode/GEMM is still executing on this lane.
+    if result.is_ok() && !session.owns_node_state && !session.is_cuda_poisoned() {
+        let quiesced = Frame {
+            event: Some(executor_api::Event::Quiesced),
+            quiescent: true,
+            ..Frame::default()
+        };
+        let _ = write_frame(&mut *writer, &quiesced);
+        let _ = writer.flush();
+    }
     if result.is_ok() && !session.is_cuda_poisoned() {
         let _ = reader_handle.join();
     }
@@ -11373,6 +11623,7 @@ mod tests {
             scratch: None,
             store: None,
             target_devices: Vec::new(),
+            project_scope: None,
         }))
     }
 
@@ -11435,6 +11686,7 @@ mod tests {
                 attention_kernel: String::new(),
                 bits: 8,
                 input_metadata: BTreeMap::new(),
+                project_scope: None,
             }),
             Command::Preview(Preview {
                 request_id: "req-1".into(),
@@ -11537,6 +11789,7 @@ mod tests {
                 attention_kernel: String::new(),
                 bits: 8,
                 input_metadata: BTreeMap::new(),
+                project_scope: None,
             }),
             // num_images=1 with max_output_bytes == 0 must succeed with Frame.max_output_bytes == None!
             Command::PrepareRequest(PrepareRequest {
@@ -11547,6 +11800,7 @@ mod tests {
                 attention_kernel: String::new(),
                 bits: 8,
                 input_metadata: BTreeMap::new(),
+                project_scope: None,
             }),
             Command::Invoke(Box::new(Invoke {
                 entrypoint: "generate".into(),
@@ -11885,6 +12139,7 @@ mod tests {
             attention_kernel: String::new(),
             bits: 8,
             input_metadata: BTreeMap::new(),
+            project_scope: None,
         })
     }
 
@@ -11918,6 +12173,7 @@ mod tests {
             scratch: None,
             store: None,
             target_devices: Vec::new(),
+            project_scope: None,
         }))
     }
 
@@ -12814,8 +13070,9 @@ mod tests {
             ))
             .unwrap();
         assert!(prep.ok, "prepare upscale failed: {prep:?}");
-        let prepared = session
-            .prepared_apps
+        let prepared_guard = session.prepared.lock().unwrap();
+        let prepared = prepared_guard
+            .apps
             .get("req-h3-up-1")
             .expect("prepared upscale entry");
         let up_req = match prepared
@@ -12838,6 +13095,7 @@ mod tests {
                 .len(),
             2
         );
+        drop(prepared_guard);
 
         // 2. PrepareRequest with entrypoint="upscale" rejects missing `video` loudly.
         let bad_prep = session
@@ -13756,6 +14014,7 @@ mod tests {
             scratch: None,
             store: None,
             target_devices: Vec::new(),
+            project_scope: None,
         };
         let (dit_t, vae_t) = select_active_dit_and_vae(&loaded, &invoke_turbo, true);
         assert_eq!(dit_t.id().sha256, model_ck.id().sha256);
@@ -14254,6 +14513,7 @@ mod tests {
                 scratch: None,
                 store: None,
                 target_devices: Vec::new(),
+                project_scope: None,
             })))
             .unwrap();
         assert!(inv.ok, "{inv:?}");
@@ -15197,6 +15457,7 @@ mod tests {
             scratch: None,
             store: None,
             target_devices: Vec::new(),
+            project_scope: None,
         };
 
         // 1. `Ref2va` selects `ref2va_segment_base_model` + `ref2va_segment_turbo_lora` and aligns
@@ -15504,6 +15765,7 @@ mod tests {
             scratch: None,
             store: None,
             target_devices: Vec::new(),
+            project_scope: None,
         };
 
         let source_slots = open_invoke_source_checkpoints(&invoke, &loaded_slots, None)
@@ -15833,6 +16095,7 @@ mod tests {
             scratch: None,
             store: Some(dir.path().to_path_buf()),
             target_devices: Vec::new(),
+            project_scope: None,
         };
 
         // 1. Missing `orb360` LoRA MUST fail loudly (P1-3).
@@ -17278,6 +17541,7 @@ mod tests {
                     attention_kernel: String::new(),
                     bits: 8,
                     input_metadata: BTreeMap::new(),
+                    project_scope: None,
                 }),
                 Command::Invoke(Box::new(invoke)),
             ],
@@ -17330,6 +17594,7 @@ mod tests {
                     attention_kernel: String::new(),
                     bits: 8,
                     input_metadata: BTreeMap::new(),
+                    project_scope: None,
                 }),
                 sample_invoke_command("req-multi-start", &spool),
             ],
@@ -17574,6 +17839,7 @@ mod tests {
                         attention_kernel: String::new(),
                         bits: 8,
                         input_metadata: BTreeMap::new(),
+                        project_scope: None,
                     }),
                     Command::Invoke(Box::new(Invoke {
                         entrypoint: "generate".into(),
@@ -17627,6 +17893,7 @@ mod tests {
                     attention_kernel: String::new(),
                     bits: 8,
                     input_metadata: BTreeMap::new(),
+                    project_scope: None,
                 }),
                 Command::Invoke(Box::new(Invoke {
                     entrypoint: "generate".into(),
@@ -17802,6 +18069,80 @@ mod tests {
             coord.retained_count(),
             0,
             "explicit VRAM-pressure cancellation must clear handover grace and drop retained slabs"
+        );
+    }
+
+    #[test]
+    fn forget_project_on_control_session_evicts_sibling_lane_prepared_requests() {
+        let node_state = crate::node_daemon::NodeDaemonState::new(&[0, 1]);
+        let mut control = ExecutorSession::new_in_daemon(
+            ServerConfig::default(),
+            Arc::clone(&node_state),
+            0,
+            None,
+        );
+        let child_lane_id = node_state.allocate_lane_id();
+        let child_lane = ExecutorSession::new_in_daemon(
+            ServerConfig::default(),
+            Arc::clone(&node_state),
+            child_lane_id,
+            Some("cuda:0".into()),
+        );
+        // Simulate two prepared requests queued on the idle child lane: one for `proj-secret`
+        // and one for `proj-keep`.
+        {
+            let mut prep = child_lane.prepared.lock().unwrap();
+            prep.project_scopes
+                .insert("req-secret".into(), "proj-secret".into());
+            prep.apps.insert(
+                "req-secret".into(),
+                PreparedModelAppCall {
+                    construction: "flux2".into(),
+                    request: Box::new(42u32),
+                    geometry: None,
+                    adjustments: Vec::new(),
+                    pre_encode_query: None,
+                    variant_name: None,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                },
+            );
+            prep.project_scopes
+                .insert("req-keep".into(), "proj-keep".into());
+            prep.apps.insert(
+                "req-keep".into(),
+                PreparedModelAppCall {
+                    construction: "flux2".into(),
+                    request: Box::new(99u32),
+                    geometry: None,
+                    adjustments: Vec::new(),
+                    pre_encode_query: None,
+                    variant_name: None,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                },
+            );
+        }
+        node_state.record_project_scope("proj-secret");
+        node_state.record_project_scope("proj-keep");
+
+        // Sending ForgetProject on the daemon CONTROL session must evict the child lane's
+        // `proj-secret` prepared state while preserving `proj-keep`.
+        let reply = control.on_forget_project("proj-secret");
+        assert!(reply.ok && reply.quiescent);
+        assert_eq!(reply.fields["prepared_dropped"], 1);
+
+        let prep = child_lane.prepared.lock().unwrap();
+        assert!(
+            !prep.apps.contains_key("req-secret"),
+            "proj-secret prepared_apps entry on child lane must be evicted"
+        );
+        assert!(!prep.project_scopes.contains_key("req-secret"));
+        assert!(
+            prep.apps.contains_key("req-keep"),
+            "unrelated project's prepared_apps entry must remain intact"
+        );
+        assert_eq!(
+            prep.project_scopes.get("req-keep").map(String::as_str),
+            Some("proj-keep")
         );
     }
 }

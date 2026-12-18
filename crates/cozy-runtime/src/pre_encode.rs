@@ -81,7 +81,11 @@ impl PreEncodeKey {
         let mut h = Sha256::new();
         h.update(b"cozy-pre-encode-v1\0llm-query\0");
         hash_llm_query_key(&mut h, config, query, true);
-        Self(h.finish())
+        let base = Self(h.finish());
+        match config.project_scope.as_deref() {
+            Some(scope) if !scope.is_empty() => base.with_scope(scope),
+            _ => base,
+        }
     }
 
     /// Compute a canonical [`PreEncodeKey`] directly from `(model, prompt, seed, refs)` digests
@@ -175,6 +179,7 @@ enum InFlightOutcome {
 struct InFlightSlot {
     flight_id: u64,
     request_id: Option<String>,
+    project_scope: Option<String>,
     te_gpu: Option<i32>,
     cancel_flag: Arc<AtomicBool>,
     cancelled: bool,
@@ -185,6 +190,7 @@ struct CachedEntry {
     value: ExtractedHiddenStates,
     bytes: usize,
     request_id: Option<String>,
+    project_scope: Option<String>,
     inserted_at: Instant,
     last_used_seq: u64,
 }
@@ -241,6 +247,7 @@ impl CacheState {
         key: PreEncodeKey,
         value: ExtractedHiddenStates,
         request_id: Option<String>,
+        project_scope: Option<String>,
         now: Instant,
     ) -> bool {
         self.evict_expired(cfg.ttl, now);
@@ -272,6 +279,7 @@ impl CacheState {
                 value,
                 bytes,
                 request_id,
+                project_scope,
                 inserted_at: now,
                 last_used_seq: seq,
             },
@@ -314,6 +322,7 @@ pub struct PreEncodeFlightGuard {
     key: PreEncodeKey,
     flight_id: u64,
     request_id: Option<String>,
+    project_scope: Option<String>,
     cancel_flag: Arc<AtomicBool>,
     done: Arc<(Mutex<InFlightOutcome>, Condvar)>,
     completed: bool,
@@ -358,6 +367,7 @@ impl PreEncodeFlightGuard {
                     self.key,
                     value,
                     self.request_id.take(),
+                    self.project_scope.take(),
                     Instant::now(),
                 );
                 stored = inserted;
@@ -519,7 +529,7 @@ impl PreEncodeCache {
         request_id: Option<String>,
     ) -> bool {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let inserted = st.insert_entry(&self.config, key, value, request_id, Instant::now());
+        let inserted = st.insert_entry(&self.config, key, value, request_id, None, Instant::now());
         self.sync_active_count(&st);
         inserted
     }
@@ -555,6 +565,20 @@ impl PreEncodeCache {
         te_gpu: Option<i32>,
         cancel_flag: Option<Arc<AtomicBool>>,
     ) -> PreEncodeStart {
+        self.begin_in_flight_scoped(key, request_id, None, te_gpu, cancel_flag)
+    }
+
+    /// Scoped variant of [`Self::begin_in_flight`] tagging the flight and resulting cached entry
+    /// with an optional encrypted/private project identifier (`cl-1416` / RB-3).
+    pub fn begin_in_flight_scoped(
+        self: &Arc<Self>,
+        key: PreEncodeKey,
+        request_id: Option<String>,
+        project_scope: Option<String>,
+        te_gpu: Option<i32>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> PreEncodeStart {
+        let project_scope = project_scope.filter(|s| !s.is_empty());
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.evict_expired(self.config.ttl, Instant::now());
         if st.entries.contains_key(&key) || st.in_flight.contains_key(&key) {
@@ -571,6 +595,7 @@ impl PreEncodeCache {
             InFlightSlot {
                 flight_id,
                 request_id: request_id.clone(),
+                project_scope: project_scope.clone(),
                 te_gpu,
                 cancel_flag: Arc::clone(&cancel_flag),
                 cancelled: false,
@@ -584,6 +609,7 @@ impl PreEncodeCache {
             key,
             flight_id,
             request_id,
+            project_scope,
             cancel_flag,
             done,
             completed: false,
@@ -686,6 +712,42 @@ impl PreEncodeCache {
 
         for slot in st.in_flight.values_mut() {
             if slot.request_id.as_deref() == Some(request_id) {
+                slot.cancelled = true;
+                slot.cancel_flag.store(true, Ordering::Release);
+                affected += 1;
+            }
+        }
+
+        if affected > 0 {
+            st.stats.cancellations = st.stats.cancellations.saturating_add(affected as u64);
+        }
+        self.sync_active_count(&st);
+        affected
+    }
+
+    /// Cancel any in-flight pre-encode AND evict any cached ready entry tagged with `project`
+    /// (`cl-1416` / RB-3). Returns the total number of in-flight + ready entries affected.
+    pub fn forget_project(&self, project: &str) -> usize {
+        if project.is_empty() || self.is_empty() {
+            return 0;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut affected = 0usize;
+
+        let doomed_keys: Vec<PreEncodeKey> = st
+            .entries
+            .iter()
+            .filter_map(|(&k, e)| (e.project_scope.as_deref() == Some(project)).then_some(k))
+            .collect();
+        for k in doomed_keys {
+            if let Some(entry) = st.entries.remove(&k) {
+                st.total_bytes = st.total_bytes.saturating_sub(entry.bytes);
+                affected += 1;
+            }
+        }
+
+        for slot in st.in_flight.values_mut() {
+            if slot.project_scope.as_deref() == Some(project) {
                 slot.cancelled = true;
                 slot.cancel_flag.store(true, Ordering::Release);
                 affected += 1;
@@ -923,9 +985,10 @@ pub fn spawn_opportunistic_pre_encode(
 
     let key = PreEncodeKey::from_llm_query(&eff, &query);
     let pre_encode_cancel = Arc::new(AtomicBool::new(false));
-    let flight_guard = match cache.begin_in_flight(
+    let flight_guard = match cache.begin_in_flight_scoped(
         key,
         Some(request_id.to_owned()),
+        eff.project_scope.clone(),
         Some(te_gpu),
         Some(Arc::clone(&pre_encode_cancel)),
     ) {

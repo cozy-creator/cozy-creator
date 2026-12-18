@@ -96,9 +96,19 @@ impl Line {
     }
 
     /// Shuts down ONLY this lane's IPC stream without killing the underlying OS process.
+    #[allow(dead_code)]
     pub(crate) fn shutdown(&self) {
         if let Some(writer) = self.0.upgrade() {
             let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// Half-closes ONLY the Engine -> executor write direction of this lane's IPC stream so the
+    /// daemon lane observes EOF, cancels any active work, and replies with `Event::Quiesced`/EOF
+    /// once its GPU execution lease is released (`cl-1415` / RB-5).
+    pub(crate) fn shutdown_write(&self) {
+        if let Some(writer) = self.0.upgrade() {
+            let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Write);
         }
     }
 }
@@ -115,6 +125,10 @@ struct LookaheadState {
     current: String,
     queued: Option<QueuedPreparation>,
     retire: bool,
+    /// Private project scopes ever sent to this executor via lookahead or direct
+    /// `PrepareRequest` so `close_project_namespace` closes any idle session holding them
+    /// (`cl-1416` / RB-3).
+    touched_projects: std::collections::BTreeSet<String>,
 }
 
 /// One actual next request on this exact executor. The existing exchange remains its only reader.
@@ -179,8 +193,16 @@ impl Lookahead {
         }
         let Some(command) = command.filter(|c| !state.current.is_empty() && c.request_id != state.current) else { return };
         let request = command.request_id.clone();
+        let scope = command
+            .project_scope
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         state.queued = Some(QueuedPreparation { command: command.clone(), reply: None, canceled: false, promoted: false });
         if self.line.send(&Command::PrepareRequest(command)) {
+            if let Some(scope) = scope {
+                state.touched_projects.insert(scope);
+            }
             tracing::info!(current = %state.current, request = %request, run = public_run.unwrap_or_default(), "request lookahead sent");
         } else {
             state.queued = None;
@@ -306,6 +328,30 @@ impl LaneStreamRegistry {
     fn len(&self) -> usize {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).streams.len()
     }
+
+    fn has_other(&self, exclude_token: Option<u64>) -> bool {
+        let inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match exclude_token {
+            Some(excluded) => inner.streams.keys().any(|&tok| tok != excluded),
+            None => !inner.streams.is_empty(),
+        }
+    }
+}
+
+/// Non-blocking read-only view of a shared node-wide daemon's attached lane registry so
+/// supervision (`reap_draining_node_daemons`, `retire_poisoned_node_daemon`) can inspect active
+/// lane counts without locking the daemon's control IPC mutex.
+#[derive(Clone)]
+pub(crate) struct LaneRegistryHandle(LaneStreamRegistry);
+
+impl LaneRegistryHandle {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn has_other(&self, exclude_token: Option<u64>) -> bool {
+        self.0.has_other(exclude_token)
+    }
 }
 
 pub(crate) struct DeviceExecutor {
@@ -376,6 +422,10 @@ pub(crate) struct Cancellation {
 const MAX_CANCEL_GRACE: Duration = Duration::from_secs(10);
 /// Default silence grace when an invocation has not yet measured a prior inter-frame gap.
 const DEFAULT_CANCEL_GRACE: Duration = Duration::from_secs(5);
+/// Bounded wall-clock grace for a `lane_attached` handle to acknowledge quiescence
+/// (`Event::Quiesced` or server-side EOF) after half-close before Engine declares the lane hung
+/// and escalates daemon retirement (`cl-1415` / RB-5).
+const LANE_QUIESCE_GRACE: Duration = Duration::from_secs(10);
 
 /// The invoke that may be asked to stop: whether it reported a step, whether it was asked and the
 /// steps it reported since, when it was last heard from and the longest it was silent.
@@ -452,7 +502,7 @@ impl Cancellation {
                 if !req.is_empty() {
                     let _ = line.send(&Command::Cancel(Cancel { request_id: req }));
                 }
-                line.shutdown();
+                line.shutdown_write();
             }
             return Ok(());
         }
@@ -1056,6 +1106,9 @@ impl DeviceExecutor {
         // Any executor may hold an encrypted project's call (cl-984): none writes a core.
         #[cfg(unix)]
         platform::private_exec::limit_cores(&mut command).map_err(io::Error::from)?;
+        // Prevent spawned executors from gaining privileges via setuid/setgid or file caps
+        // (`PR_SET_NO_NEW_PRIVS` on Linux; `cl-1416` / RB-12).
+        platform::private_exec::no_new_privs(&mut command).map_err(io::Error::from)?;
         // Its generation and kernel namespace stay held while it lives, past this machine's death.
         crate::launch_identity::inherit(
             &mut command,
@@ -1355,8 +1408,41 @@ impl DeviceExecutor {
         }
     }
 
-    pub(crate) fn registered_lane_stream_count(&self) -> usize {
-        self.lane_streams.len()
+    /// Non-blocking handle to this daemon's attached lane registry.
+    pub(crate) fn lane_registry(&self) -> LaneRegistryHandle {
+        LaneRegistryHandle(self.lane_streams.clone())
+    }
+
+    /// Clone of the exact process handle for lock-free liveness/kill supervision.
+    pub(crate) fn clone_exact(&self) -> io::Result<Exact> {
+        self.exact.try_clone().map_err(io::Error::from)
+    }
+
+    /// True if a private `PrepareRequest` (lookahead or direct) for `project` was sent on this
+    /// executor (`cl-1416` / RB-3).
+    pub(crate) fn touches_project(&self, project: &str) -> bool {
+        self.lookahead
+            .lock()
+            .unwrap()
+            .touched_projects
+            .contains(project)
+    }
+
+    /// Snapshot of all private project scopes ever prepared on this executor.
+    pub(crate) fn touched_projects(&self) -> Vec<String> {
+        self.lookahead
+            .lock()
+            .unwrap()
+            .touched_projects
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Registration token of this `lane_attached` handle inside its parent daemon's
+    /// [`LaneStreamRegistry`], if attached.
+    pub(crate) fn lane_stream_token(&self) -> Option<u64> {
+        self.lane_registration.as_ref().map(|(_, token)| *token)
     }
     pub(crate) fn line(&self) -> Line {
         Line(Arc::downgrade(&self.writer))
@@ -1546,6 +1632,9 @@ impl DeviceExecutor {
         let mut sent = false;
         if let Command::PrepareRequest(command) = command {
             let mut state = self.lookahead.lock().unwrap();
+            if let Some(scope) = command.project_scope.as_deref().filter(|s| !s.is_empty()) {
+                state.touched_projects.insert(scope.to_owned());
+            }
             if state.retire {
                 return Err(io::Error::other(AbandonedPreparation));
             }
@@ -1571,6 +1660,9 @@ impl DeviceExecutor {
         } else {
             platform::liveness::ProcessSampler::with_gpus(self.birth.clone(), gpu_entries)
         };
+        if self.lane_attached && self.hello.tid != 0 {
+            sampler = sampler.with_tid(self.hello.tid);
+        }
         let mut tracker = platform::liveness::Tracker::with_floor(Instant::now(), liveness_floor);
         if matches!(command, Command::Invoke(_)) {
             // Owner decision (2026-12-18, cl-1435): automatically kill invokes that sustain
@@ -1586,8 +1678,9 @@ impl DeviceExecutor {
         services.liveness(&initial_report);
         // Sample cadence is resolution for OS/GPU meter reads, never a timeout verdict.
         self.stream.set_read_timeout(Some(sample_interval))?;
+        let mut reader = seam::FrameReader::default();
         loop {
-            let frame = match read_frame(&mut self.stream) {
+            let frame = match read_frame_with(&mut reader, &mut self.stream) {
                 Ok(Some(frame)) => frame,
                 Ok(None) => {
                     return Err(io::Error::new(
@@ -1660,7 +1753,7 @@ impl DeviceExecutor {
                     noted_progress = true;
                     self.answer(&frame, services)?;
                 }
-                Some(Event::Unknown) => (),
+                Some(Event::Quiesced) | Some(Event::Unknown) => (),
                 None if frame.reply == command.name() && request.is_none_or(|id|
                     frame.request_id == id
                 ) => {
@@ -1736,7 +1829,14 @@ impl DeviceExecutor {
     }
 
     /// Kills the executor now; its reap follows (`terminate`), on this thread or another.
+    ///
+    /// For a `lane_attached` handle on a shared node-wide daemon (`cl-1415` / RB-10), NEVER
+    /// SIGKILLs `self.exact`; cancels and half-closes ONLY this lane stream so daemon-wide
+    /// retirement routes exclusively through `retire_poisoned_node_daemon`.
     pub(crate) fn kill(&self) -> io::Result<()> {
+        if self.lane_attached {
+            return self.cancellation.kill();
+        }
         self.exact.kill().map_err(io::Error::from)
     }
 
@@ -1759,17 +1859,29 @@ impl DeviceExecutor {
     }
 
     fn parts(&mut self) -> Ending {
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
-        if let Some((registry, token)) = self.lane_registration.take() {
-            registry.unregister(token);
-        }
+        let lane_quiesce = if self.lane_attached {
+            // Half-close Engine -> daemon write direction so the lane worker cancels any active
+            // invoke, releases its GPU lane lease, and emits `Event::Quiesced` / EOF before we
+            // release Engine's GPU permit (`cl-1415` / RB-5).
+            let _ = self.stream.shutdown(std::net::Shutdown::Write);
+            self.stream.try_clone().ok()
+        } else {
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+            None
+        };
+        let lane_registration = self.lane_registration.take();
         if !self.lane_attached {
+            if let Some((registry, token)) = lane_registration.as_ref() {
+                registry.unregister(*token);
+            }
             self.lane_streams.shutdown_all();
         }
         Ending {
             exact: self.exact.try_clone().map_err(io::Error::from),
             child: self.child.take(),
             lane_attached: std::mem::take(&mut self.lane_attached),
+            lane_quiesce,
+            lane_registration,
             retained: std::mem::take(&mut self.retained),
             socket: std::mem::take(&mut self.socket),
             ephemeral_root: self.ephemeral_logs.then(|| std::mem::take(&mut self.root)),
@@ -1895,17 +2007,102 @@ struct Ending {
     exact: io::Result<Exact>,
     child: Option<Child>,
     lane_attached: bool,
+    lane_quiesce: Option<LocalStream>,
+    lane_registration: Option<(LaneStreamRegistry, u64)>,
     retained: Vec<Box<dyn Send>>,
     socket: PathBuf,
     ephemeral_root: Option<PathBuf>,
 }
 impl Ending {
     fn end(self) -> io::Result<Ended> {
-        self.end_with_grace(Duration::ZERO)
+        let grace = if self.lane_attached {
+            LANE_QUIESCE_GRACE
+        } else {
+            Duration::ZERO
+        };
+        self.end_with_grace(grace)
     }
 
     fn end_with_grace(mut self, grace: Duration) -> io::Result<Ended> {
         if self.lane_attached {
+            // RB-5: await lane-quiescence acknowledgement (`Event::Quiesced` or server-side EOF
+            // after `_lane_guard` release), strictly bounded by `grace` and daemon death /
+            // kernel-stuck state so a hung userland/CUDA/NCCL lane worker never wedges Engine
+            // settlement forever.
+            let mut quiesced = false;
+            let mut got_quiesced_event = false;
+            let mut timed_out = false;
+            let mut kernel_stuck = false;
+            let mut stream_err: Option<io::Error> = None;
+            if let Some(mut stream) = self.lane_quiesce.take() {
+                let deadline = Instant::now() + grace;
+                let mut reader = seam::FrameReader::default();
+                loop {
+                    if let Ok(exact) = &self.exact {
+                        if exact.ended() {
+                            break;
+                        }
+                        if platform::contain::all_stuck(std::slice::from_ref(exact.birth())) {
+                            kernel_stuck = true;
+                            break;
+                        }
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        timed_out = true;
+                        break;
+                    }
+                    // Clamp to >= 1ms so `SO_RCVTIMEO` (microsecond `timeval`) never rounds down
+                    // to `0`, which Linux interprets as an infinite read timeout.
+                    let slice = deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(100))
+                        .max(Duration::from_millis(1));
+                    let _ = stream.set_read_timeout(Some(slice));
+                    match read_frame_with(&mut reader, &mut stream) {
+                        Ok(Some(frame)) => {
+                            if frame.event == Some(Event::Quiesced) {
+                                got_quiesced_event = true;
+                                quiesced = true;
+                                break;
+                            }
+                        }
+                        Ok(None) => {
+                            quiesced = true;
+                            break;
+                        }
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::Interrupted
+                                    | io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                            ) =>
+                        {
+                            quiesced = true;
+                            break;
+                        }
+                        Err(err) => {
+                            stream_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            } else {
+                quiesced = true;
+            }
+            if let Some((registry, token)) = self.lane_registration.take() {
+                registry.unregister(token);
+            }
             if !self.socket.as_os_str().is_empty() {
                 let _ = fs::remove_file(&self.socket);
             }
@@ -1915,9 +2112,21 @@ impl Ending {
             }
             // If the shared node-wide daemon OS process itself actually crashed/exited, preserve
             // its real exit status and cgroup `oom_killed` evidence for triage instead of
-            // fabricating a clean exit(0).
+            // fabricating a clean exit(0). On EOF/ConnectionReset without `Event::Quiesced`, the
+            // kernel often closes the daemon's lane FDs tens of milliseconds before the process
+            // finishes tearing down its address space; poll briefly so the real crash status is
+            // observed instead of falling through to `exit_status(0)`.
             if let Ok(exact) = &self.exact {
-                if exact.ended() {
+                let daemon_ended = if exact.ended() {
+                    true
+                } else if !got_quiesced_event {
+                    exact
+                        .wait_for(Duration::from_millis(250))
+                        .unwrap_or_else(|_| exact.ended())
+                } else {
+                    false
+                };
+                if daemon_ended {
                     let oom_killed = exact.scope().is_some_and(|scope| scope.oom_killed());
                     let status = zombie_status(exact.birth()).unwrap_or_else(|| exit_status(1));
                     return Ok(Ended {
@@ -1925,6 +2134,51 @@ impl Ending {
                         stragglers: 0,
                         oom_killed,
                     });
+                }
+            }
+            if !quiesced {
+                let pid = self
+                    .exact
+                    .as_ref()
+                    .map(|exact| exact.birth().pid)
+                    .unwrap_or(0);
+                if timed_out {
+                    tracing::warn!(
+                        pid,
+                        grace_ms = grace.as_millis() as u64,
+                        "shared node daemon lane failed to quiesce within grace; abandoning hung lane stream"
+                    );
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "shared node daemon lane (pid {pid}) failed to quiesce within {grace:?}"
+                        ),
+                    ));
+                }
+                if kernel_stuck {
+                    tracing::warn!(
+                        pid,
+                        "shared node daemon is stuck in kernel D-state during lane quiesce"
+                    );
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "shared node daemon (pid {pid}) stuck in kernel during lane quiesce"
+                        ),
+                    ));
+                }
+                if let Some(err) = stream_err {
+                    tracing::warn!(
+                        pid,
+                        error = %err,
+                        "shared node daemon lane stream errored before quiescing"
+                    );
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "shared node daemon lane (pid {pid}) errored before quiescing: {err}"
+                        ),
+                    ));
                 }
             }
             return Ok(Ended {
@@ -2045,9 +2299,11 @@ fn write_frame(
     scan(&value)?;
     seam::write_body(stream, &serde_json::to_vec(&value)?)
 }
-/// SDK control framing shared with the CPU source-qualification receiver.
-pub(crate) fn read_frame(stream: &mut LocalStream) -> io::Result<Option<Frame>> {
-    seam::read_body(stream)?.map(|bytes| decode_frame(&bytes)).transpose()
+fn read_frame_with(
+    reader: &mut seam::FrameReader,
+    stream: &mut LocalStream,
+) -> io::Result<Option<Frame>> {
+    reader.read_body(stream)?.map(|bytes| decode_frame(&bytes)).transpose()
 }
 
 /// Every field of a frame is optional, and the Runtime spells an absent one as null as often as
@@ -2834,5 +3090,91 @@ mod tests {
                 local_origins: false,
             }
         );
+    }
+
+    #[test]
+    fn lane_end_with_grace_bounds_hung_lane_and_unregisters() {
+        let (mut executor, _hung_peer) = lane_executor_for_exchange_test("req-hung-lane");
+        let registry = LaneStreamRegistry::default();
+        let token = registry.register(executor.stream.try_clone().expect("clone stream"));
+        executor.lane_registration = Some((registry.clone(), token));
+        assert_eq!(registry.len(), 1);
+
+        let started = Instant::now();
+        let err = executor
+            .terminate_gracefully(Duration::from_millis(150))
+            .expect_err("hung lane that never emits Event::Quiesced or EOF must time out");
+        let elapsed = started.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "end_with_grace must stay bounded by grace instead of looping forever (elapsed {elapsed:?})"
+        );
+        assert_eq!(
+            registry.len(),
+            0,
+            "lane_registration must still be unregistered when quiesce times out"
+        );
+    }
+
+    #[test]
+    fn lane_end_with_grace_reassembles_split_quiesced_frame_across_timeouts() {
+        let (mut executor, mut peer_stream) = lane_executor_for_exchange_test("req-split-quiesce");
+        let registry = LaneStreamRegistry::default();
+        let token = registry.register(executor.stream.try_clone().expect("clone stream"));
+        executor.lane_registration = Some((registry.clone(), token));
+
+        let peer = std::thread::spawn(move || {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "event": "quiesced",
+                "quiescent": true,
+            }))
+            .unwrap();
+            let header = (body.len() as u32).to_be_bytes();
+            // Send header byte 0, sleep past the 100ms read-timeout slice, then send remaining
+            // header bytes and body in two halves: `FrameReader` must reassemble without desync.
+            peer_stream.write_all(&header[..1]).unwrap();
+            peer_stream.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(130));
+            peer_stream.write_all(&header[1..]).unwrap();
+            peer_stream.write_all(&body[..body.len() / 2]).unwrap();
+            peer_stream.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(130));
+            peer_stream.write_all(&body[body.len() / 2..]).unwrap();
+            peer_stream.flush().unwrap();
+        });
+
+        let ended = executor
+            .terminate_gracefully(Duration::from_secs(2))
+            .expect("split Event::Quiesced frame across timeouts must reassemble cleanly");
+        peer.join().unwrap();
+        assert!(ended.status.success());
+        assert_eq!(registry.len(), 0);
+    }
+
+    #[test]
+    fn lookahead_offer_records_private_project_scope() {
+        let (executor, mut peer_stream) = lane_executor_for_exchange_test("req-public-active");
+        let lookahead = executor.lookahead();
+        let _invoking = lookahead.invoking("req-public-active");
+        let prep = PrepareRequest {
+            request_id: "req-private-lookahead".into(),
+            construction: "flux2".into(),
+            entrypoint: "generate".into(),
+            payload: executor_api::Json(serde_json::json!({})),
+            attention_kernel: String::new(),
+            bits: 0,
+            input_metadata: BTreeMap::new(),
+            project_scope: Some("proj-secret-alpha".into()),
+        };
+        lookahead.offer(Some(prep), "req-public-active", None);
+        assert!(
+            executor.touches_project("proj-secret-alpha"),
+            "lookahead PrepareRequest must record project_scope on DeviceExecutor"
+        );
+        assert!(!executor.touches_project("proj-unrelated"));
+        // Drain peer so the test cleans up immediately on drop.
+        let _ = executor_api::read_frame(&mut peer_stream);
+        drop(peer_stream);
     }
 }

@@ -628,6 +628,32 @@ fn wait_empty(path: &Path, sample: Option<Duration>) -> io::Result<bool> {
     }
 }
 
+/// Returns `true` when `pid` belongs to this machine's containment `namespace` — either inside a
+/// cgroup named `cozy-executor-{namespace}-*` / `/cozy-{namespace}/` or carrying
+/// `COZY_EXECUTOR_SCOPE={namespace}-*` in its environment (`cl-1416` / RB-9).
+pub fn pid_in_namespace(pid: u32, namespace: &str) -> bool {
+    if namespace.is_empty() {
+        return false;
+    }
+    let exec_prefix = format!("cozy-executor-{namespace}-");
+    let machine_seg = format!("/cozy-{namespace}/");
+    if let Ok(cgroup) = fs::read_to_string(format!("/proc/{pid}/cgroup")) {
+        if cgroup.contains(&exec_prefix) || cgroup.contains(&machine_seg) {
+            return true;
+        }
+    }
+    let token_prefix = format!("{TOKEN_ENV}={namespace}-");
+    if let Ok(env) = fs::read(format!("/proc/{pid}/environ")) {
+        if env
+            .split(|b| *b == 0)
+            .any(|entry| entry.starts_with(token_prefix.as_bytes()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Every process in the cgroup and its descendants.
 fn procs(path: &Path) -> io::Result<Vec<u32>> {
     let mut pids: Vec<u32> = fs::read_to_string(path.join("cgroup.procs"))?

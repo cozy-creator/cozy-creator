@@ -1014,6 +1014,7 @@ mod tests {
                     attention_kernel: String::new(),
                     bits: 0,
                     input_metadata: BTreeMap::new(),
+                    project_scope: None,
                 }),
             )
             .unwrap();
@@ -1052,6 +1053,7 @@ mod tests {
                     scratch: None,
                     store: Some(store_dir.clone()),
                     target_devices: Vec::new(),
+                    project_scope: None,
                 })),
             )
             .unwrap();

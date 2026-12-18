@@ -409,6 +409,12 @@ fn unwrap_entry<'a>(
 // Tier 0 Process-Wide Bounded Host-RAM LRU Cache
 // ============================================================================
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Tier0Key {
+    project_scope: Option<String>,
+    key: StageMemoKey,
+}
+
 struct LruEntry {
     bytes: Arc<Vec<u8>>,
     last_used: u64,
@@ -416,7 +422,7 @@ struct LruEntry {
 
 #[derive(Default)]
 struct LruInner {
-    entries: HashMap<StageMemoKey, LruEntry>,
+    entries: HashMap<Tier0Key, LruEntry>,
     total_bytes: usize,
     clock: u64,
     disputed: HashSet<(String, String)>,
@@ -457,33 +463,64 @@ impl StageMemoCache {
         evict_to_cap(&mut guard, cap);
     }
 
-    /// Look up a cached binary entry by `key`, refreshing its LRU timestamp on hit.
+    /// Look up a cached binary entry by `key` in the public (`None`) scope, refreshing its LRU
+    /// timestamp on hit.
     pub fn get(&self, key: &StageMemoKey) -> Option<Arc<Vec<u8>>> {
+        self.get_scoped(None, key)
+    }
+
+    /// Look up a cached binary entry by `(project_scope, key)`, isolating encrypted/private
+    /// project embeddings from public and other-project runs (`cl-1416` / RB-3).
+    pub fn get_scoped(
+        &self,
+        project_scope: Option<&str>,
+        key: &StageMemoKey,
+    ) -> Option<Arc<Vec<u8>>> {
         if self.max_bytes.load(Ordering::Acquire) == 0 {
             return None;
         }
+        let lookup = Tier0Key {
+            project_scope: project_scope.map(str::to_owned),
+            key: *key,
+        };
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.clock = guard.clock.saturating_add(1);
         let tick = guard.clock;
-        if let Some(entry) = guard.entries.get_mut(key) {
+        if let Some(entry) = guard.entries.get_mut(&lookup) {
             entry.last_used = tick;
             return Some(Arc::clone(&entry.bytes));
         }
         None
     }
 
-    /// Insert a verified binary entry into Tier 0, evicting LRU entries as needed.
+    /// Insert a verified binary entry into Tier 0 in the public (`None`) scope, evicting LRU
+    /// entries as needed.
     pub fn put(&self, key: StageMemoKey, bytes: Arc<Vec<u8>>) {
+        self.put_scoped(None, key, bytes);
+    }
+
+    /// Insert a verified binary entry into Tier 0 keyed by `(project_scope, key)`, evicting LRU
+    /// entries as needed (`cl-1416` / RB-3).
+    pub fn put_scoped(
+        &self,
+        project_scope: Option<&str>,
+        key: StageMemoKey,
+        bytes: Arc<Vec<u8>>,
+    ) {
         let cap = self.max_bytes.load(Ordering::Acquire);
         if cap == 0 || bytes.len() > cap {
             return;
         }
+        let scoped_key = Tier0Key {
+            project_scope: project_scope.map(str::to_owned),
+            key,
+        };
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.clock = guard.clock.saturating_add(1);
         let tick = guard.clock;
         let len = bytes.len();
         if let Some(prev) = guard.entries.insert(
-            key,
+            scoped_key,
             LruEntry {
                 bytes,
                 last_used: tick,
@@ -493,6 +530,29 @@ impl StageMemoCache {
         }
         guard.total_bytes = guard.total_bytes.saturating_add(len);
         evict_to_cap(&mut guard, cap);
+    }
+
+    /// Evict every Tier-0 entry belonging to `project` (`cl-1416` / RB-3), returning the number of
+    /// dropped entries.
+    pub fn forget_project(&self, project: &str) -> usize {
+        if project.is_empty() {
+            return 0;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let doomed: Vec<Tier0Key> = guard
+            .entries
+            .keys()
+            .filter(|k| k.project_scope.as_deref() == Some(project))
+            .cloned()
+            .collect();
+        let mut dropped = 0usize;
+        for k in doomed {
+            if let Some(removed) = guard.entries.remove(&k) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(removed.bytes.len());
+                dropped += 1;
+            }
+        }
+        dropped
     }
 
     /// Returns `true` if Engine previously marked `(stage, numerics)` disputed.
@@ -534,10 +594,11 @@ impl StageMemoCache {
 
 fn evict_to_cap(inner: &mut LruInner, cap: usize) {
     while inner.total_bytes > cap {
-        let Some((&victim, _)) = inner
+        let Some(victim) = inner
             .entries
             .iter()
             .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(k, _)| k.clone())
         else {
             inner.total_bytes = 0;
             break;
@@ -671,6 +732,7 @@ pub struct StageMemoClient {
     spool_dir: Option<PathBuf>,
     entry_bytes: u64,
     numerics: String,
+    project_scope: Option<String>,
     cancel_flag: Option<Arc<AtomicBool>>,
     spool_file_seq: AtomicU64,
 }
@@ -693,9 +755,16 @@ impl StageMemoClient {
             spool_dir,
             entry_bytes,
             numerics,
+            project_scope: None,
             cancel_flag,
             spool_file_seq: AtomicU64::new(1),
         }
+    }
+
+    /// Scope Tier-0 lookups and inserts to an encrypted/private project (`cl-1416` / RB-3).
+    pub(crate) fn with_project_scope(mut self, project_scope: Option<String>) -> Self {
+        self.project_scope = project_scope.filter(|s| !s.is_empty());
+        self
     }
 
     /// Construct a Tier 0–only client (no Engine IPC) useful in standalone/unit tests.
@@ -706,6 +775,7 @@ impl StageMemoClient {
             spool_dir: None,
             entry_bytes: 0,
             numerics: numerics.into(),
+            project_scope: None,
             cancel_flag: None,
             spool_file_seq: AtomicU64::new(1),
         }
@@ -774,8 +844,8 @@ impl StageMemoClient {
             return (None, StageMemoPendingStore::noop(key));
         }
 
-        // Tier 0: in-process host-RAM LRU (0 ms, zero IPC).
-        if let Some(bytes) = self.cache.get(&key) {
+        // Tier 0: in-process host-RAM LRU (0 ms, zero IPC), isolated by `project_scope`.
+        if let Some(bytes) = self.cache.get_scoped(self.project_scope.as_deref(), &key) {
             tracing::info!(
                 key = %key,
                 stage,
@@ -808,7 +878,8 @@ impl StageMemoClient {
                     let _ = fs::remove_file(&local_path);
                     if let Ok(raw) = read_res {
                         let arc = Arc::new(raw);
-                        self.cache.put(key, Arc::clone(&arc));
+                        self.cache
+                            .put_scoped(self.project_scope.as_deref(), key, Arc::clone(&arc));
                         tracing::info!(
                             key = %key,
                             stage,
@@ -954,7 +1025,11 @@ impl StageMemoPendingStore {
         match encode_hidden_states_bf16(&self.key, hs) {
             Ok(bytes) => {
                 let arc = Arc::new(bytes);
-                client.cache.put(self.key, Arc::clone(&arc));
+                client.cache.put_scoped(
+                    client.project_scope.as_deref(),
+                    self.key,
+                    Arc::clone(&arc),
+                );
                 if self.claimed || (client.entry_bytes > 0 && (arc.len() as u64) <= client.entry_bytes)
                 {
                     client.settle_store(&self.key, self.stage, Some(arc.as_slice()), cost_ms, "");
@@ -984,7 +1059,11 @@ impl StageMemoPendingStore {
         match encode_hidden_states_f32(&self.key, hs) {
             Ok(bytes) => {
                 let arc = Arc::new(bytes);
-                client.cache.put(self.key, Arc::clone(&arc));
+                client.cache.put_scoped(
+                    client.project_scope.as_deref(),
+                    self.key,
+                    Arc::clone(&arc),
+                );
                 if self.claimed || (client.entry_bytes > 0 && (arc.len() as u64) <= client.entry_bytes)
                 {
                     client.settle_store(&self.key, self.stage, Some(arc.as_slice()), cost_ms, "");

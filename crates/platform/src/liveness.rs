@@ -724,9 +724,12 @@ enum GpuSampleSource {
 }
 
 /// Collects OS-level process tree meters, thread states, and optional NVML GPU utilization for a
-/// process tree rooted at `leader`.
+/// process tree rooted at `leader`. When `scoped_tid` is set (Linux shared multi-lane daemon),
+/// samples ONLY that lane's OS thread (`/proc/<pid>/task/<tid>/stat`) plus its assigned GPUs so
+/// hang detection is never fooled by sibling GPU lanes or unrelated sidecars (`cl-1415` / RB-4).
 pub struct ProcessSampler {
     leader: Birth,
+    scoped_tid: Option<u32>,
     #[cfg(feature = "gpu")]
     gpu_devices: Vec<GpuSampleSource>,
 }
@@ -736,6 +739,7 @@ impl ProcessSampler {
     pub fn new(leader: Birth) -> Self {
         Self {
             leader,
+            scoped_tid: None,
             #[cfg(feature = "gpu")]
             gpu_devices: Vec::new(),
         }
@@ -760,11 +764,19 @@ impl ProcessSampler {
             .collect();
         Self {
             leader,
+            scoped_tid: None,
             gpu_devices,
         }
     }
 
-    /// Sample the current process tree into an [`Observation`].
+    /// Scope CPU/IO and thread-state sampling to a specific OS thread ID (`tid`, Linux `gettid`)
+    /// inside `leader` rather than the whole process tree (`cl-1415` / RB-4). Ignored when `tid == 0`.
+    pub fn with_tid(mut self, tid: u32) -> Self {
+        self.scoped_tid = (tid != 0).then_some(tid);
+        self
+    }
+
+    /// Sample the current process tree (or scoped lane thread) into an [`Observation`].
     pub fn sample(&mut self, progress: u64) -> Observation {
         let mut obs = Observation {
             progress,
@@ -780,20 +792,35 @@ impl ProcessSampler {
             return obs;
         }
 
-        let mut pids = BTreeSet::new();
-        pids.insert(self.leader.pid);
-        for member in process::group_members(&self.leader) {
-            pids.insert(member.pid);
-        }
-        for desc in process::descendants(self.leader.pid) {
-            pids.insert(desc);
-        }
+        if let Some(tid) = self.scoped_tid {
+            // Key by `leader.pid` so `GpuObservation::active_for(&pids)` still matches NVML
+            // per-PID utilization on this lane's assigned GPU(s), while CPU/IO/thread states
+            // reflect strictly this lane's OS thread on Linux.
+            let meter = if cfg!(target_os = "linux") {
+                process::thread_meter(self.leader.pid, tid)
+            } else {
+                process::meter(self.leader.pid)
+            };
+            obs.meters.insert(self.leader.pid, meter);
+            if let Some(thread) = process::thread_info(self.leader.pid, tid) {
+                obs.threads.insert(self.leader.pid, vec![thread]);
+            }
+        } else {
+            let mut pids = BTreeSet::new();
+            pids.insert(self.leader.pid);
+            for member in process::group_members(&self.leader) {
+                pids.insert(member.pid);
+            }
+            for desc in process::descendants(self.leader.pid) {
+                pids.insert(desc);
+            }
 
-        for pid in &pids {
-            obs.meters.insert(*pid, process::meter(*pid));
-            let threads = process::threads(*pid);
-            if !threads.is_empty() {
-                obs.threads.insert(*pid, threads);
+            for pid in &pids {
+                obs.meters.insert(*pid, process::meter(*pid));
+                let threads = process::threads(*pid);
+                if !threads.is_empty() {
+                    obs.threads.insert(*pid, threads);
+                }
             }
         }
 

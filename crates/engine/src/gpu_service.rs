@@ -618,6 +618,8 @@ impl Member {
 /// One executor process: its environment's App on a lane, with every construction it loaded.
 struct Session {
     private_project: Option<String>,
+    /// Encrypted/private project scopes served by this session (`cl-1416` / RB-3).
+    touched_projects: std::collections::BTreeSet<String>,
     /// The executors' key it serves (`Plan::executor`).
     env: String,
     /// Its lane's first GPU (envelope index), for groups as well as one-GPU replicas.
@@ -1176,7 +1178,7 @@ fn canonical_digest(value: serde_json::Value) -> io::Result<String> {
     Ok(tensorfs::sha256::hex_digest(&canonical))
 }
 
-fn prepare_request(record: &Execution, plan: &Plan) -> PrepareRequest {
+fn prepare_request(record: &Execution, plan: &Plan, project_scope: Option<String>) -> PrepareRequest {
     PrepareRequest {
         request_id: record.id.clone(),
         construction: plan.construction.clone(),
@@ -1188,6 +1190,7 @@ fn prepare_request(record: &Execution, plan: &Plan) -> PrepareRequest {
             input_id: i.input_id.clone(), media_type: i.media_type.clone(), digest: i.digest.clone(),
             length: i.length, order: i.order.into(),
         })).collect(),
+        project_scope,
     }
 }
 
@@ -1231,6 +1234,8 @@ impl Drop for ServingHold {
 #[derive(Default)]
 struct NodeDaemonEntry {
     state: Mutex<Option<NodeDaemonState>>,
+    /// Signaled whenever `state` leaves [`NodeDaemonState::Starting`] (`cl-1415` / RB-8).
+    ready: std::sync::Condvar,
     /// Truthful runtime-advertised multi-GPU capabilities from `Hello::parallel_capabilities`.
     capabilities: Mutex<Vec<executor_api::ParallelCapability>>,
     /// Dedicated multi-TE GPU ordinals from `Hello::dedicated_te_gpus`.
@@ -1243,8 +1248,13 @@ struct NodeDaemonEntry {
 const NODE_DAEMON_PROBE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
 
 enum NodeDaemonState {
+    /// A `spawn_owned` + `Hello` handshake is currently in flight off-lock (`cl-1415` / RB-8).
+    /// Non-blocking readers (`is_live_node_daemon`, `reap`, `idle_handles`) treat this as
+    /// not-yet-live without blocking unrelated dispatch/settle, while concurrent callers of
+    /// `ensure_node_daemon_for_binary` wait on `NodeDaemonEntry::ready`.
+    Starting,
     Active {
-        control: Box<DeviceExecutor>,
+        control: Arc<NodeDaemonControl>,
         seal: Seal,
         _dir: File,
         wake_attached: bool,
@@ -1258,6 +1268,131 @@ enum NodeDaemonState {
     ProbeFailed {
         at: Instant,
     },
+}
+
+/// Shared handle to a node-wide `cozy-runtime` daemon's control executor (`cl-1415` / `cl-1416`).
+/// Liveness, lane-count, pidfd, and kill queries never lock the control IPC mutex so
+/// `NodeDaemonEntry::state` and `Pool::draining_daemons` are never held across blocking IPC.
+struct NodeDaemonControl {
+    birth: Birth,
+    exact: platform::process::Exact,
+    lanes: device_executor::LaneRegistryHandle,
+    executor: Mutex<Option<DeviceExecutor>>,
+}
+
+impl NodeDaemonControl {
+    fn new(executor: DeviceExecutor) -> io::Result<Arc<Self>> {
+        let birth = executor.birth.clone();
+        let exact = executor.clone_exact()?;
+        let lanes = executor.lane_registry();
+        Ok(Arc::new(Self {
+            birth,
+            exact,
+            lanes,
+            executor: Mutex::new(Some(executor)),
+        }))
+    }
+
+    fn is_alive(&self) -> bool {
+        !self.exact.ended()
+    }
+
+    fn registered_lane_stream_count(&self) -> usize {
+        self.lanes.len()
+    }
+
+    fn has_other_registered_lanes(&self, exclude_token: Option<u64>) -> bool {
+        self.lanes.has_other(exclude_token)
+    }
+
+    fn observer_pidfd(&self) -> io::Result<File> {
+        Ok(self.exact.try_clone()?.into_file())
+    }
+
+    fn kill(&self) -> io::Result<()> {
+        self.exact.kill().map_err(io::Error::from)
+    }
+
+    fn retain_until_exit(&self, resource: impl Send + 'static) {
+        if let Some(exec) = self.executor.lock().unwrap().as_mut() {
+            exec.retain_until_exit(resource);
+        }
+    }
+
+    fn command(
+        &self,
+        cmd: &Command,
+        services: &mut impl device_executor::Services,
+    ) -> io::Result<device_executor::Frame> {
+        let mut guard = self.executor.lock().unwrap();
+        let Some(exec) = guard.as_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "node daemon control already terminated",
+            ));
+        };
+        if !exec.is_alive() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "node daemon already exited",
+            ));
+        }
+        exec.command(cmd, services)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_lane(
+        &self,
+        lane_root: PathBuf,
+        lane_socket: PathBuf,
+        lane_id: &str,
+        devices: &str,
+        seal: &Seal,
+        generation_hold: Option<Arc<File>>,
+        on_birth: &impl Fn(&Birth, &Cancellation) -> io::Result<()>,
+    ) -> io::Result<DeviceExecutor> {
+        let mut guard = self.executor.lock().unwrap();
+        let Some(exec) = guard.as_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "node daemon control already terminated",
+            ));
+        };
+        exec.open_lane(
+            lane_root,
+            lane_socket,
+            lane_id,
+            devices,
+            seal,
+            generation_hold,
+            on_birth,
+        )
+    }
+
+    /// Force-terminate the daemon, killing `exact` first so any concurrent off-lock control IPC
+    /// wakes immediately instead of blocking teardown.
+    fn terminate(&self) -> io::Result<Option<device_executor::Ended>> {
+        let _ = self.exact.kill();
+        let exec = self.executor.lock().unwrap().take();
+        exec.map(DeviceExecutor::terminate).transpose()
+    }
+
+    fn terminate_gracefully(
+        &self,
+        grace: std::time::Duration,
+    ) -> io::Result<Option<device_executor::Ended>> {
+        let exec = self.executor.lock().unwrap().take();
+        exec.map(|e| e.terminate_gracefully(grace)).transpose()
+    }
+}
+
+/// A retired node-wide daemon whose CUDA context was poisoned on one GPU, kept alive strictly
+/// while healthy sibling GPU lanes finish their in-flight invokes (`cl-1415` / RB-1; Owner
+/// decision 2026-12-18). Terminated as soon as active sibling lanes reach 0.
+struct DrainingNodeDaemon {
+    control: Arc<NodeDaemonControl>,
+    _dir: File,
+    fault_reason: String,
 }
 
 pub(crate) struct Pool {
@@ -1278,6 +1413,12 @@ pub(crate) struct Pool {
     /// Declared after `sessions` so attached lane sockets close before daemon control processes
     /// terminate during drop.
     node_daemons: Mutex<BTreeMap<String, Arc<NodeDaemonEntry>>>,
+    /// Retired node daemons draining active healthy sibling GPU lanes before termination
+    /// (`cl-1415` / RB-1).
+    draining_daemons: Mutex<Vec<DrainingNodeDaemon>>,
+    /// Recorded faulting cause/GPU for retired or crashed node daemons so sibling runs that die
+    /// from a shared-daemon crash/OOM carry the real fault cause instead of generic `signal: 9`.
+    daemon_faults: Mutex<std::collections::HashMap<Birth, String>>,
     /// Idle deviceless executors, least recently used first: any number per `env`, as many as
     /// ran at once. They end with their generation.
     deviceless: Mutex<Vec<Session>>,
@@ -1329,6 +1470,9 @@ pub(crate) struct Pool {
     unreported: Mutex<Vec<(usize, String)>>,
     /// GPUs out of service, by the killed executor stuck in the kernel that holds their memory (cl-935).
     lost: Mutex<BTreeMap<u32, Lost>>,
+    /// GPUs put out of service by hardware-fatal NVML faults (`GpuLost`, Xid 48/79/95/119/120;
+    /// `cl-1415` / RB-2), by envelope index.
+    hardware_faults: Mutex<BTreeMap<usize, String>>,
     /// GPUs out of service, by envelope index: in use at this run's start by processes it doesn't own (cl-935).
     foreign: Mutex<BTreeMap<usize, Foreign>>,
     /// Stop signal and join handle for the `gpu-foreign` watcher thread.
@@ -1513,9 +1657,11 @@ fn should_terminate_idle_node_daemon_for_vram(
     total < needed
 }
 
-/// Whether `pid`, as this machine sees it, is a Cozy executor of an earlier run of it: a native
-/// `cozy-runtime` / `cozy-llama` worker that doesn't descend from this run.
-fn earlier_executor(pid: u32) -> bool {
+/// Whether `pid`, as this machine sees it, is a Cozy executor of an earlier run of THIS machine:
+/// a native `cozy-runtime` / `cozy-llama` worker that doesn't descend from this run AND belongs
+/// to this machine's containment namespace or root directory (`cl-1416` / RB-9), so starting one
+/// Cozy engine never SIGKILLs another same-UID Cozy engine's live executors.
+fn earlier_executor(pid: u32, roots: &[&Path], namespace: &str) -> bool {
     let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).collect();
     let has_connect = args.iter().any(|arg| *arg == b"--connect");
@@ -1527,6 +1673,9 @@ fn earlier_executor(pid: u32) -> bool {
         .iter()
         .any(|arg| *arg == b"__cozy_runtime" || *arg == b"__cozy_wasm_gpu_worker")
         || (has_connect && (exe_name == b"cozy-runtime" || exe_name == b"cozy-llama"));
+    if !executor {
+        return false;
+    }
     let (own, mut at) = (std::process::id(), pid);
     for _ in 0..64 {
         if at == own {
@@ -1538,7 +1687,25 @@ fn earlier_executor(pid: u32) -> bool {
             _ => break,
         }
     }
-    executor
+    if platform::contain::pid_in_namespace(pid, namespace) {
+        return true;
+    }
+    // Fallback when cgroup/environ is unavailable: match `--root <dir>` or `--home <dir>` against
+    // this machine's own executor root / ephemeral root.
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if *arg == b"--root" || *arg == b"--home" {
+            if let Some(val) = iter.next() {
+                if let Ok(path_str) = std::str::from_utf8(val) {
+                    let arg_path = Path::new(path_str);
+                    if roots.iter().any(|root| arg_path.starts_with(root)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Life handle for the `gpu-foreign` watcher thread.
@@ -1785,6 +1952,8 @@ impl Pool {
                 notes,
                 sessions: Mutex::new(BTreeMap::new()),
                 node_daemons: Mutex::new(BTreeMap::new()),
+                draining_daemons: Mutex::new(Vec::new()),
+                daemon_faults: Mutex::new(std::collections::HashMap::new()),
                 deviceless: Mutex::new(Vec::new()),
                 stopped: Default::default(),
                 leaders: Mutex::default(),
@@ -1800,6 +1969,7 @@ impl Pool {
                 lanes: Mutex::default(),
                 unreported: Mutex::default(),
                 lost: Mutex::default(),
+                hardware_faults: Mutex::default(),
                 foreign: Mutex::default(),
                 foreign_watch: Mutex::default(),
                 #[cfg(target_os = "linux")]
@@ -2001,7 +2171,10 @@ impl Pool {
         let birth = session.executor.birth.clone();
         self.notes.note(serde_json::json!({"event": "end_idle", "plan": plan,
             "constructions": session.loaded.keys().collect::<Vec<_>>(), "gpus": start..start + degree as usize}));
-        if let Err(error) = session.executor.terminate() {
+        if let Err(error) = self.terminate_session_executor(
+            session.executor,
+            &format!("ending idle executor {key}"),
+        ) {
             tracing::warn!("memory: ending idle executor {key}: {error}");
         }
         if lane_attached {
@@ -2236,7 +2409,10 @@ impl Pool {
                         if let Some(stale) = leftover {
                             let lane_attached = stale.executor.is_lane_attached();
                             let birth = stale.executor.birth.clone();
-                            let _ = stale.executor.terminate();
+                            let _ = self.terminate_session_executor(
+                                stale.executor,
+                                &format!("ending leftover demoted executor {plan}"),
+                            );
                             self.retire_lane_session(&plan, stale.start, &birth, lane_attached);
                             self.idle_changed();
                             continue;
@@ -2264,7 +2440,10 @@ impl Pool {
             let lane_attached = previous.executor.is_lane_attached();
             let birth = previous.executor.birth.clone();
             let pid = birth.pid;
-            let ended = previous.executor.terminate();
+            let ended = self.terminate_session_executor(
+                previous.executor,
+                &format!("cross-executor eviction of {plan}"),
+            );
             self.retire_lane_session(&plan, start, &birth, lane_attached);
             self.idle_changed();
             if let Err(error) = ended {
@@ -2852,6 +3031,9 @@ impl Pool {
         if let Some(why) = &self.config.broken {
             out.extend((0..self.devices.len()).map(|d| (d, (why.clone(), true))));
         }
+        for (d, why) in self.hardware_faults.lock().unwrap().iter() {
+            out.insert(*d, (why.clone(), true));
+        }
         for lost in self.lost.lock().unwrap().values() {
             for (gpu, bytes) in &lost.gpus {
                 if let Some(d) = (0..self.devices.len()).find(|d| self.index(*d) == *gpu) {
@@ -2909,8 +3091,20 @@ impl Pool {
                 continue;
             }
             let pids: Vec<u32> = reading.processes.as_ref().map(|p| p.keys().copied().collect()).unwrap_or_default();
+            let namespace = platform::contain::namespace(self.root.parent().unwrap_or(&self.root));
+            let mut own_roots: Vec<&Path> = vec![self.root.as_path()];
+            if let Some(parent) = self.root.parent() {
+                own_roots.push(parent);
+            }
+            if let Some(ephemeral) = self.config.ephemeral_root.as_deref() {
+                own_roots.push(ephemeral);
+            }
             let mut ended = vec![];
-            for pid in pids.iter().copied().filter(|pid| earlier_executor(*pid)) {
+            for pid in pids
+                .iter()
+                .copied()
+                .filter(|pid| earlier_executor(*pid, &own_roots, &namespace))
+            {
                 let exact = Birth::of(pid).ok().and_then(|birth| Exact::open(&birth).ok().flatten());
                 if let Some(exact) = exact.filter(|exact| exact.kill().is_ok()) {
                     ended.push(pid);
@@ -3150,6 +3344,48 @@ impl Pool {
         if !fault.fails_work() {
             self.unreported.lock().unwrap().push((device, fault.to_string()));
             return tracing::info!("{fault}");
+        }
+        // RB-2: context-local Xids (13/31/43) carry no PID from NVML; do NOT blindly collateral-kill
+        // every co-resident run on this GPU — per-process sticky CUDA errors attribute the faulting
+        // process cleanly while healthy co-tenants / desktop apps remain undisturbed.
+        if fault.is_context_local() {
+            tracing::warn!(
+                device,
+                "{fault}: context-local Xid observed; relying on per-process CUDA fault attribution instead of failing co-resident runs"
+            );
+            self.unreported.lock().unwrap().push((device, fault.to_string()));
+            return;
+        }
+        // RB-2: hardware-fatal Xids (`GpuLost`, 48, 79, 95, 119, 120) take the GPU `out_of_service`
+        // immediately so `machine show` reports it, dispatch & `load_ahead` stop placing work on it,
+        // and idle executors on that GPU are ended.
+        if fault.is_hardware_fatal() {
+            let reason = fault.to_string();
+            tracing::error!(device, "{reason}: marking GPU out of service and ending idle executors");
+            self.hardware_faults
+                .lock()
+                .unwrap()
+                .insert(device, reason.clone());
+            self.notes.note(serde_json::json!({
+                "event": "gpu_hardware_fault",
+                "device": device,
+                "gpu_index": fault.index,
+                "xid": fault.xid,
+                "reason": reason,
+            }));
+            self.refresh_out();
+            // End idle executors whose lane touches `device`.
+            let idle_keys: Vec<String> = self
+                .sessions
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, s)| s.lane().contains(&device))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in idle_keys {
+                self.end_session(&key);
+            }
         }
         let runs: Vec<String> = self.lanes.lock().unwrap().iter()
             .filter(|(_, lane)| lane.contains(&device)).map(|(id, _)| id.clone()).collect();
@@ -3617,7 +3853,25 @@ impl Pool {
             }
         } else {
             if cuda_poisoned && session.executor.is_lane_attached() {
-                self.retire_poisoned_node_daemon(&session.executor.birth);
+                let cause = reply
+                    .as_ref()
+                    .ok()
+                    .map(|r| {
+                        if !r.poisoned.is_empty() {
+                            r.poisoned.clone()
+                        } else if !r.detail.is_empty() {
+                            r.detail.clone()
+                        } else {
+                            "sticky fatal CUDA fault during warm map".into()
+                        }
+                    })
+                    .unwrap_or_else(|| "sticky fatal CUDA fault during warm map".into());
+                let cause = format!("GPU {} {cause}", self.index(start));
+                self.retire_poisoned_node_daemon_with_context(
+                    &session.executor.birth,
+                    session.executor.lane_stream_token(),
+                    Some(cause),
+                );
             }
             // A command with no proven completion never returns its GPU permit while its
             // exact executor might still execute. retire_canceled joins every rank's exit.
@@ -3678,6 +3932,12 @@ impl Pool {
     fn keep_idle(&self, engine: &Arc<Engine>, mut session: Session) -> io::Result<Disposition> {
         // Idle, a shared executor holds no project's memo (cl-984).
         session.executor.keep_memo(self.memo.clone());
+        // Merge any private project scopes sent via lookahead or direct `PrepareRequest` so
+        // `close_project_namespace` always closes idle sessions that prepared private work
+        // (`cl-1416` / RB-3).
+        for scope in session.executor.touched_projects() {
+            session.touched_projects.insert(scope);
+        }
         let key = session_key(&session.env, session.start);
         let killed = !session.executor.idle() || session.executor.abandoned_lookahead();
         if session.degree == 0 {
@@ -3701,14 +3961,25 @@ impl Pool {
         self.released(&mut session);
         loop {
             let mut sessions = self.sessions.lock().unwrap();
-            if killed || self.stopped.load(Ordering::Acquire) {
+            // Check `is_draining_node_daemon` (and process liveness) UNDER `self.sessions` lock so
+            // there is zero TOCTOU window between `retire_poisoned_node_daemon_with_context`
+            // pushing to `draining_daemons` + sweeping `self.sessions` and a healthy sibling
+            // returning idle (`cl-1415` / RB-1).
+            let draining_or_dead = session.executor.is_lane_attached()
+                && (self.is_draining_node_daemon(&session.executor.birth)
+                    || !session.executor.is_alive());
+            if killed || draining_or_dead || self.stopped.load(Ordering::Acquire) {
                 drop(sessions);
                 let (plan, start) = (session.env.clone(), session.start);
                 let lane_attached = session.executor.is_lane_attached();
                 let birth = session.executor.birth.clone();
                 let births = session_exit_births(&session);
-                session.executor.terminate()?;
+                let term = self.terminate_session_executor(
+                    session.executor,
+                    &format!("ending uncacheable lane {key}"),
+                );
                 self.retire_lane_session(&plan, start, &birth, lane_attached);
+                term?;
                 return Ok(Disposition::ProvenEnded(births));
             }
             if let Some(replaced) = sessions.remove(&key) {
@@ -3717,7 +3988,10 @@ impl Pool {
                 let replaced_birth = replaced.executor.birth.clone();
                 let births = session_exit_births(&replaced);
                 let (plan, start) = (replaced.env.clone(), replaced.start);
-                if let Err(error) = replaced.executor.terminate() {
+                if let Err(error) = self.terminate_session_executor(
+                    replaced.executor,
+                    &format!("ending replaced executor {key}"),
+                ) {
                     tracing::warn!("ending replaced executor {key}: {error}");
                 }
                 self.await_non_daemon_exits(engine, &births);
@@ -3776,7 +4050,10 @@ impl Pool {
         let births = session_exit_births(&session);
         let (plan, start, began) = (session.env.clone(), session.start, Instant::now());
         let before = self.free(&lane);
-        let ended = session.executor.terminate();
+        let ended = self.terminate_session_executor(
+            session.executor,
+            &format!("retiring canceled run {id} on GPU {lane:?}"),
+        );
         self.await_non_daemon_exits(engine, &births);
         self.retire_lane_session(&plan, start, &birth, lane_attached);
         self.notes.note(serde_json::json!({"event": "canceled_executor_exit", "request": id,
@@ -3801,15 +4078,130 @@ impl Pool {
             self.levels.lock().unwrap().retain(|key, entry| {
                 !(entry.owner == *birth && parse_session_key(key).1 == start)
             });
+            self.reap_draining_node_daemons();
             self.idle_changed();
             return;
         }
         self.retire(env, start, std::slice::from_ref(birth));
+        self.reap_draining_node_daemons();
     }
 
-    /// True when `birth` belongs to an active, still-alive supervised node-wide `cozy-runtime`
-    /// daemon (which must never be waited on by single-lane `await_executor_exit` paths).
+    /// Record the faulting GPU/cause for a retired or crashed node daemon so sibling runs whose
+    /// IPC stream breaks on daemon death report the real fault cause (`cl-1415` / RB-1).
+    fn record_daemon_fault(&self, birth: &Birth, reason: String) {
+        let mut faults = self.daemon_faults.lock().unwrap();
+        if faults.len() >= 64 {
+            if let Some(oldest) = faults.keys().next().cloned() {
+                faults.remove(&oldest);
+            }
+        }
+        faults.entry(birth.clone()).or_insert(reason);
+    }
+
+    /// Look up any recorded faulting cause for `birth`.
+    fn daemon_fault_reason(&self, birth: &Birth) -> Option<String> {
+        self.daemon_faults.lock().unwrap().get(birth).cloned()
+    }
+
+    /// True when `birth` belongs to a retired node daemon that is currently draining active
+    /// healthy sibling GPU lanes (`cl-1415` / RB-1).
+    fn is_draining_node_daemon(&self, birth: &Birth) -> bool {
+        self.draining_daemons
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|d| d.control.birth == *birth)
+    }
+
+    /// Terminate `executor`, escalating to poisoned-daemon retirement if a `lane_attached` handle
+    /// refuses to quiesce within grace (`TimedOut`) so a hung lane thread never leaks its GPU lease
+    /// inside an active shared daemon (`cl-1415` / RB-5).
+    fn terminate_session_executor(
+        &self,
+        executor: DeviceExecutor,
+        context: &str,
+    ) -> io::Result<device_executor::Ended> {
+        let lane_attached = executor.is_lane_attached();
+        let lane_token = executor.lane_stream_token();
+        let birth = executor.birth.clone();
+        let result = executor.terminate();
+        if lane_attached
+            && result
+                .as_ref()
+                .is_err_and(|err| err.kind() == io::ErrorKind::TimedOut)
+        {
+            self.retire_poisoned_node_daemon_with_context(
+                &birth,
+                lane_token,
+                Some(format!("{context}: lane refused to quiesce within grace")),
+            );
+        }
+        result
+    }
+
+    /// Terminate any draining node daemon whose active sibling lanes have reached 0 (or whose
+    /// underlying OS process already exited; `cl-1415` / RB-1).
+    fn reap_draining_node_daemons(&self) {
+        self.reap_draining_node_daemons_excluding(None);
+    }
+
+    /// Like [`Self::reap_draining_node_daemons`], optionally excluding `faulting_lane_token` on
+    /// `poisoned_birth` when called synchronously from `retire_poisoned_node_daemon_with_context`
+    /// before the faulting lane itself has closed its socket.
+    fn reap_draining_node_daemons_excluding(
+        &self,
+        exclude: Option<(&Birth, Option<u64>)>,
+    ) {
+        let ready: Vec<DrainingNodeDaemon> = {
+            let mut draining = self.draining_daemons.lock().unwrap();
+            let mut finished = Vec::new();
+            let mut i = 0;
+            while i < draining.len() {
+                let no_other_lanes = match exclude {
+                    Some((birth, token)) if draining[i].control.birth == *birth => {
+                        !draining[i].control.has_other_registered_lanes(token)
+                    }
+                    _ => draining[i].control.registered_lane_stream_count() == 0,
+                };
+                if !draining[i].control.is_alive() || no_other_lanes {
+                    finished.push(draining.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            finished
+        };
+        for item in ready {
+            let birth = item.control.birth.clone();
+            tracing::info!(
+                pid = birth.pid,
+                fault = %item.fault_reason,
+                "all healthy sibling lanes drained from retired node daemon; terminating daemon"
+            );
+            if let Err(err) = item.control.terminate() {
+                tracing::warn!(
+                    pid = birth.pid,
+                    error = %err,
+                    "terminating drained node-wide cozy-runtime daemon failed"
+                );
+            }
+            self.purge_dead_node_daemon(&birth);
+        }
+    }
+
+    /// True when `birth` belongs to an active or draining, still-alive supervised node-wide
+    /// `cozy-runtime` daemon (which must never be waited on by single-lane `await_executor_exit`
+    /// paths). Non-blocking on [`NodeDaemonState::Starting`] (`cl-1415` / RB-8).
     fn is_live_node_daemon(&self, birth: &Birth) -> bool {
+        if self
+            .draining_daemons
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|d| d.control.birth == *birth && d.control.is_alive())
+        {
+            return true;
+        }
         let entries: Vec<Arc<NodeDaemonEntry>> = {
             self.node_daemons.lock().unwrap().values().cloned().collect()
         };
@@ -3942,6 +4334,11 @@ impl Pool {
                 }
             }
         }
+        for draining in self.draining_daemons.lock().unwrap().iter() {
+            if let Ok(fd) = draining.control.observer_pidfd() {
+                handles.push(fd);
+            }
+        }
         handles
     }
     /// Idle executors that exited leave the pool, and their processes are reaped as they go.
@@ -3987,6 +4384,7 @@ impl Pool {
                 self.purge_dead_node_daemon(&dead_birth);
             }
         }
+        self.reap_draining_node_daemons();
     }
     /// A call's degree as its declaration, this machine, and `generation`'s executor set it:
     /// 0 for `accelerator=False` or a machine with no GPU, else its constructed slots' group,
@@ -5507,8 +5905,18 @@ impl Pool {
                 continue;
             }
             let offered = next.filter(|_| selected);
-            ahead.offer(offered.map(|(record, plan)| prepare_request(record, plan)), &current,
-                offered.and_then(|(record, _)| record.submission.as_ref()).map(|submission| submission.request_id.as_str()));
+            ahead.offer(
+                offered.map(|(record, plan)| {
+                    let scope = engine
+                        .private_storage(&record.id)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.project_id);
+                    prepare_request(record, plan, scope)
+                }),
+                &current,
+                offered.and_then(|(record, _)| record.submission.as_ref()).map(|submission| submission.request_id.as_str()),
+            );
         }
     }
     /// Where `plan` runs now, with its lane's call slots: inside its root's `lane` when it has
@@ -6131,9 +6539,21 @@ impl Pool {
             }
             Err(error) => {
                 let lane_attached = session.executor.is_lane_attached();
+                let lane_token = session.executor.lane_stream_token();
                 let birth = session.executor.birth.clone();
                 let births = session_exit_births(&session);
-                let error = ended_with(engine, "", error, session.executor);
+                let daemon_fault = lane_attached
+                    .then(|| self.daemon_fault_reason(&birth))
+                    .flatten();
+                let (error, quiesce_timed_out) =
+                    ended_with(engine, "", error, session.executor, daemon_fault.as_deref());
+                if lane_attached && quiesce_timed_out {
+                    self.retire_poisoned_node_daemon_with_context(
+                        &birth,
+                        lane_token,
+                        Some(format!("warm load on GPU {start} refused to quiesce")),
+                    );
+                }
                 self.await_non_daemon_exits(engine, &births);
                 self.retire_lane_session(&key, start, &birth, lane_attached);
                 Err(error)
@@ -6232,7 +6652,10 @@ impl Pool {
             let lane_attached = session.executor.is_lane_attached();
             let birth = session.executor.birth.clone();
             let births = session_exit_births(&session);
-            let terminated = session.executor.terminate();
+            let terminated = self.terminate_session_executor(
+                session.executor,
+                &format!("retiring idle native executor {plan}"),
+            );
             self.retire_lane_session(&plan, start, &birth, lane_attached);
             if let Err(error) = terminated {
                 tracing::warn!("retiring idle native executor of {plan}: {error}");
@@ -6521,16 +6944,80 @@ impl Pool {
     }
 
     /// Project `id`'s executors and memo tier go: its storage closes, or its folder is gone (cl-1031).
+    /// Also sends `Command::ForgetProject` to every live shared node daemon so Tier-0 stage memo
+    /// and pre-encode caches for `id` are dropped before lock/seal completes (`cl-1416` / RB-3).
     pub(crate) fn close_project_namespace(&self, id: &str) -> io::Result<()> {
         let id = &id.to_owned();
-        let keys: Vec<_> = self.sessions.lock().unwrap().iter()
-            .filter(|(_, session)| session.private_project.as_ref() == Some(id)).map(|(key, _)| key.clone()).collect();
-        for key in keys { self.end_session(&key); }
-        let cpu: Vec<_> = self.deviceless.lock().unwrap().extract_if(.., |session| session.private_project.as_ref() == Some(id)).collect();
+        let keys: Vec<_> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, session)| {
+                session.private_project.as_ref() == Some(id)
+                    || session.touched_projects.contains(id.as_str())
+                    || session.executor.touches_project(id.as_str())
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            self.end_session(&key);
+        }
+        let cpu: Vec<_> = self
+            .deviceless
+            .lock()
+            .unwrap()
+            .extract_if(.., |session| {
+                session.private_project.as_ref() == Some(id)
+                    || session.touched_projects.contains(id.as_str())
+                    || session.executor.touches_project(id.as_str())
+            })
+            .collect();
         for session in cpu {
             let (plan, start) = (session.env.clone(), session.start);
             session.executor.terminate()?;
             self.ended(&plan, start);
+        }
+        // Evict all Tier-0 stage-memo, pre-encode, and prepared-request state for `id` inside
+        // every live shared multi-lane node daemon. Clone control handles under lock and perform
+        // blocking `Command::ForgetProject` IPC strictly OFF-LOCK so supervisor mutexes are never
+        // held across IPC (`cl-1416` / RB-3).
+        let forget_cmd = Command::ForgetProject(executor_api::ForgetProject {
+            project: id.clone(),
+        });
+        let entries: Vec<Arc<NodeDaemonEntry>> = {
+            self.node_daemons.lock().unwrap().values().cloned().collect()
+        };
+        let mut active_controls: Vec<Arc<NodeDaemonControl>> = Vec::new();
+        for entry in entries {
+            let guard = entry.state.lock().unwrap();
+            if let Some(NodeDaemonState::Active { control, .. }) = guard.as_ref() {
+                if control.is_alive() {
+                    active_controls.push(Arc::clone(control));
+                }
+            }
+        }
+        let draining_controls: Vec<Arc<NodeDaemonControl>> = {
+            self.draining_daemons
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|d| d.control.is_alive())
+                .map(|d| Arc::clone(&d.control))
+                .collect()
+        };
+        for control in active_controls {
+            if let Err(err) = control.command(&forget_cmd, &mut device_executor::Baseline) {
+                tracing::warn!(
+                    pid = control.birth.pid,
+                    project = %id,
+                    error = %err,
+                    "ForgetProject on live node daemon failed"
+                );
+            }
+        }
+        for control in draining_controls {
+            let _ = control.command(&forget_cmd, &mut device_executor::Baseline);
         }
         self.reap();
         if self.leaders.lock().unwrap().values().any(|leader| leader.private_project.as_ref() == Some(id) && !leader.birth.ended().unwrap_or(false)) {
@@ -6665,6 +7152,15 @@ impl Pool {
         // A shared executor's memoized stages are this run's project's, or the machine's for a run of none (cl-984).
         let mut session = session;
         let actor = engine.get(id).ok().and_then(|record| record.submission).map(|s| s.actor).unwrap_or_default();
+        if let Some(scope) = &private {
+            session.touched_projects.insert(scope.project_id.clone());
+            if !session.executor.is_lane_attached() {
+                session.private_project = Some(scope.project_id.clone());
+                if let Some(leader) = self.leaders.lock().unwrap().get_mut(&session.executor.birth.pid) {
+                    leader.private_project = Some(scope.project_id.clone());
+                }
+            }
+        }
         session.user.get_or_insert_default().scope = (actor, private.as_ref().map(|scope| scope.project_id.clone()));
         session.executor.keep_memo(match &private { Some(scope) => Some(self.memo_for_private(scope)?), None => self.memo.clone() });
         // A development Runtime build is named by its build, not only its version.
@@ -6721,6 +7217,7 @@ impl Pool {
                 }
                 Err(error) => {
                     let lane_attached = session.executor.is_lane_attached();
+                    let lane_token = session.executor.lane_stream_token();
                     let daemon_still_alive = lane_attached && session.executor.is_alive();
                     let birth = session.executor.birth.clone();
                     let births = session_exit_births(&session);
@@ -6729,14 +7226,38 @@ impl Pool {
                     } else {
                         *disposition = Disposition::Unknown(births);
                     }
+                    let daemon_fault = lane_attached
+                        .then(|| self.daemon_fault_reason(&birth))
+                        .flatten();
                     if undelivered(&error) {
-                        let err = ending(error, session.executor).0;
+                        let (err, _, quiesce_timed_out) =
+                            ending(error, session.executor, daemon_fault.as_deref());
+                        if lane_attached && quiesce_timed_out {
+                            self.retire_poisoned_node_daemon_with_context(
+                                &birth,
+                                lane_token,
+                                Some(format!("run {id}: lane on GPU {start} refused to quiesce")),
+                            );
+                        }
                         if daemon_still_alive {
                             self.retire_lane_session(&fresh.executor, start, &birth, true);
                         }
                         err
                     } else {
-                        let err = ended_with(engine, id, error, session.executor);
+                        let (err, quiesce_timed_out) = ended_with(
+                            engine,
+                            id,
+                            error,
+                            session.executor,
+                            daemon_fault.as_deref(),
+                        );
+                        if lane_attached && quiesce_timed_out {
+                            self.retire_poisoned_node_daemon_with_context(
+                                &birth,
+                                lane_token,
+                                Some(format!("run {id}: lane on GPU {start} refused to quiesce")),
+                            );
+                        }
                         if daemon_still_alive {
                             self.retire_lane_session(&fresh.executor, start, &birth, true);
                         }
@@ -6808,16 +7329,33 @@ impl Pool {
         self.idle_changed();
     }
 
-    /// Terminate and purge a supervised node-wide `cozy-runtime` daemon whose CUDA context has
-    /// been poisoned (or left unsettled), ensuring neither this lane nor any sibling lane can
-    /// reuse the poisoned OS process and the next queued run spawns a fresh healthy daemon.
+    /// Retire a supervised node-wide `cozy-runtime` daemon whose CUDA context has been poisoned
+    /// on a GPU lane (`cl-1415` / RB-1; Owner decision 2026-12-18: Harden Shape A):
+    /// - Marks the supervisor slot back to `MultiLaneKnown` so new lanes spawn a fresh daemon.
+    /// - Immediately closes all idle sessions attached to `poisoned_birth`.
+    /// - If healthy sibling lanes on OTHER GPUs are still actively executing, moves the daemon
+    ///   into `draining_daemons` so they finish their current invoke cleanly, terminating the
+    ///   daemon once active sibling lanes reach 0; otherwise terminates immediately.
     ///
-    /// Returns `true` when an active daemon matching `poisoned_birth` was found and terminated.
+    /// Returns `true` when an active daemon matching `poisoned_birth` was found and retired.
     fn retire_poisoned_node_daemon(&self, poisoned_birth: &Birth) -> bool {
+        self.retire_poisoned_node_daemon_with_context(poisoned_birth, None, None)
+    }
+
+    fn retire_poisoned_node_daemon_with_context(
+        &self,
+        poisoned_birth: &Birth,
+        faulting_lane_token: Option<u64>,
+        fault_reason: Option<String>,
+    ) -> bool {
+        let recorded_reason = fault_reason
+            .unwrap_or_else(|| "sticky fatal CUDA fault poisoned a GPU lane".into());
+        self.record_daemon_fault(poisoned_birth, recorded_reason.clone());
         let entries: Vec<Arc<NodeDaemonEntry>> = {
             self.node_daemons.lock().unwrap().values().cloned().collect()
         };
-        let mut terminated = false;
+        let mut retired = false;
+        let mut taken_daemons: Vec<(Arc<NodeDaemonControl>, File)> = Vec::new();
         for entry in entries {
             let taken = {
                 let mut guard = entry.state.lock().unwrap();
@@ -6830,23 +7368,61 @@ impl Pool {
                     _ => None,
                 }
             };
-            if let Some(NodeDaemonState::Active { control, .. }) = taken {
-                tracing::warn!(
-                    pid = poisoned_birth.pid,
-                    "retiring poisoned node-wide cozy-runtime daemon so the next run spawns a fresh CUDA context"
-                );
-                if let Err(err) = control.terminate() {
-                    tracing::warn!(
-                        pid = poisoned_birth.pid,
-                        error = %err,
-                        "terminating poisoned node-wide cozy-runtime daemon failed"
-                    );
-                }
-                terminated = true;
+            if let Some(NodeDaemonState::Active { control, _dir, .. }) = taken {
+                taken_daemons.push((control, _dir));
+                retired = true;
             }
         }
-        self.purge_dead_node_daemon(poisoned_birth);
-        terminated
+        // Register `poisoned_birth` in `draining_daemons` BEFORE sweeping `self.sessions` so no
+        // healthy sibling finishing `Ok` in `keep_idle` can observe `is_draining_node_daemon ==
+        // false` and strand an idle lane on the poisoned daemon (`cl-1415` / RB-1 TOCTOU fix).
+        if !taken_daemons.is_empty() {
+            let mut draining = self.draining_daemons.lock().unwrap();
+            for (control, dir) in taken_daemons {
+                draining.push(DrainingNodeDaemon {
+                    control,
+                    _dir: dir,
+                    fault_reason: recorded_reason.clone(),
+                });
+            }
+        }
+        // Close all idle sessions attached to `poisoned_birth` immediately so they cannot be
+        // reused and so only genuinely active in-flight sibling lanes remain registered.
+        let idle_sessions: Vec<Session> = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let keys: Vec<String> = sessions
+                .iter()
+                .filter(|(_, s)| s.executor.birth == *poisoned_birth)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| sessions.remove(&k))
+                .collect()
+        };
+        for session in idle_sessions {
+            let (env, start) = (session.env.clone(), session.start);
+            let _ = session.executor.terminate();
+            let lane_key = session_key(&env, start);
+            self.lane_leaders.lock().unwrap().remove(&lane_key);
+            self.levels.lock().unwrap().retain(|key, entry| {
+                !(entry.owner == *poisoned_birth && parse_session_key(key).1 == start)
+            });
+        }
+        // Reap immediately if no healthy sibling lanes remain (excluding `faulting_lane_token`),
+        // terminating the poisoned daemon and purging its metadata right away; otherwise leave it
+        // in `draining_daemons` until the remaining healthy sibling lanes finish.
+        self.reap_draining_node_daemons_excluding(Some((poisoned_birth, faulting_lane_token)));
+        if self.is_draining_node_daemon(poisoned_birth) {
+            tracing::warn!(
+                pid = poisoned_birth.pid,
+                fault = %recorded_reason,
+                "marking CUDA-poisoned node daemon as draining while healthy sibling GPU lanes finish"
+            );
+            self.idle_changed();
+        } else if !retired {
+            self.purge_dead_node_daemon(poisoned_birth);
+        }
+        retired
     }
 
     /// Gracefully terminate every active node-wide `cozy-runtime` daemon that has zero attached
@@ -6923,7 +7499,12 @@ impl Pool {
         let mut first_error = None;
         let mut terminated_births = Vec::new();
         for entry in entries {
-            let state = entry.state.lock().unwrap().take();
+            let state = {
+                let mut guard = entry.state.lock().unwrap();
+                let prev = guard.take();
+                entry.ready.notify_all();
+                prev
+            };
             if let Some(NodeDaemonState::Active { control, .. }) = state {
                 let birth = control.birth.clone();
                 terminated_births.push(birth.clone());
@@ -6934,6 +7515,17 @@ impl Pool {
                 }
                 self.purge_dead_node_daemon(&birth);
             }
+        }
+        let draining = std::mem::take(&mut *self.draining_daemons.lock().unwrap());
+        for item in draining {
+            let birth = item.control.birth.clone();
+            terminated_births.push(birth.clone());
+            if let Err(err) = item.control.terminate() {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+            self.purge_dead_node_daemon(&birth);
         }
         match first_error {
             Some(err) => Err(err),
@@ -6994,55 +7586,98 @@ impl Pool {
             }
         }
 
+        struct StartingGuard<'a> {
+            entry: &'a NodeDaemonEntry,
+            restore: Option<Option<NodeDaemonState>>,
+        }
+        impl Drop for StartingGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(prev) = self.restore.take() {
+                    let mut guard = self.entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if matches!(guard.as_ref(), Some(NodeDaemonState::Starting)) {
+                        *guard = prev;
+                    }
+                    self.entry.ready.notify_all();
+                }
+            }
+        }
+
         if self.stopped.load(Ordering::Acquire) || self.devices.is_empty() {
             return Ok(None);
         }
         let entry = self.node_daemon_entry(binary);
-        let mut guard = entry.state.lock().unwrap();
-        if self.stopped.load(Ordering::Acquire) {
-            return Ok(None);
-        }
-        match guard.as_mut() {
-            Some(NodeDaemonState::ProbeFailed { at })
-                if is_probe && at.elapsed() < NODE_DAEMON_PROBE_COOLDOWN =>
-            {
+        // RB-8: transition to `NodeDaemonState::Starting` and DROP `entry.state` before running
+        // `DeviceExecutor::spawn_owned` + `Hello` so non-blocking readers (`is_live_node_daemon`,
+        // `reap`, `idle_handles`) never stall on daemon startup.
+        let mut starting_guard = loop {
+            let mut guard = entry.state.lock().unwrap();
+            while matches!(guard.as_ref(), Some(NodeDaemonState::Starting)) {
+                if self.stopped.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                guard = entry.ready.wait(guard).unwrap();
+            }
+            if self.stopped.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            Some(NodeDaemonState::Active {
-                control,
-                wake_attached,
-                ..
-            }) if control.is_alive() => {
-                if !*wake_attached {
-                    if let Some(weak) = engine
-                        .map(Arc::downgrade)
-                        .or_else(|| self.engine.get().cloned())
-                    {
+            match guard.as_mut() {
+                Some(NodeDaemonState::ProbeFailed { at })
+                    if is_probe && at.elapsed() < NODE_DAEMON_PROBE_COOLDOWN =>
+                {
+                    return Ok(None);
+                }
+                Some(NodeDaemonState::Active {
+                    control,
+                    wake_attached,
+                    ..
+                }) if control.is_alive() => {
+                    let attach_wake = if !*wake_attached {
+                        engine
+                            .map(Arc::downgrade)
+                            .or_else(|| self.engine.get().cloned())
+                            .map(|weak| {
+                                *wake_attached = true;
+                                (Arc::clone(control), weak)
+                            })
+                    } else {
+                        None
+                    };
+                    drop(guard);
+                    if let Some((control, weak)) = attach_wake {
                         control.retain_until_exit(WakeOnExit(weak));
-                        *wake_attached = true;
+                    }
+                    return Ok(Some(entry));
+                }
+                Some(NodeDaemonState::Active { .. }) => {
+                    // Unexpected daemon crash: reap dead control handle off-lock, purge stale
+                    // lanes/levels, and retry loop cleanly.
+                    if let Some(NodeDaemonState::Active { control, .. }) =
+                        std::mem::replace(&mut *guard, Some(NodeDaemonState::MultiLaneKnown))
+                    {
+                        let dead_birth = control.birth.clone();
+                        drop(guard);
+                        tracing::warn!(
+                            pid = dead_birth.pid,
+                            binary = %binary,
+                            "node-wide cozy-runtime daemon exited unexpectedly; restarting cleanly"
+                        );
+                        let _ = control.terminate();
+                        self.purge_dead_node_daemon(&dead_birth);
+                        continue;
                     }
                 }
-                drop(guard);
-                return Ok(Some(entry));
+                Some(NodeDaemonState::MultiLaneKnown)
+                | Some(NodeDaemonState::ProbeFailed { .. })
+                | None => {}
+                Some(NodeDaemonState::Starting) => unreachable!(),
             }
-            Some(NodeDaemonState::Active { .. }) => {
-                // Unexpected daemon crash: reap dead control handle, purge all stale lanes/levels,
-                // and respawn a fresh node-wide daemon cleanly.
-                if let Some(NodeDaemonState::Active { control, .. }) =
-                    std::mem::replace(&mut *guard, Some(NodeDaemonState::MultiLaneKnown))
-                {
-                    let dead_birth = control.birth.clone();
-                    tracing::warn!(
-                        pid = dead_birth.pid,
-                        binary = %binary,
-                        "node-wide cozy-runtime daemon exited unexpectedly; restarting cleanly"
-                    );
-                    let _ = control.terminate();
-                    self.purge_dead_node_daemon(&dead_birth);
-                }
-            }
-            Some(NodeDaemonState::MultiLaneKnown) | Some(NodeDaemonState::ProbeFailed { .. }) | None => {}
-        }
+            let prev = std::mem::replace(&mut *guard, Some(NodeDaemonState::Starting));
+            drop(guard);
+            break StartingGuard {
+                entry: &entry,
+                restore: Some(prev),
+            };
+        };
 
         let spawned = (|| -> io::Result<(DeviceExecutor, Seal, File, PathBuf)> {
             let (root, socket, dir) = match held {
@@ -7121,7 +7756,10 @@ impl Pool {
             Ok(parts) => parts,
             Err(err) => {
                 if is_probe {
+                    let mut guard = entry.state.lock().unwrap();
                     *guard = Some(NodeDaemonState::ProbeFailed { at: Instant::now() });
+                    starting_guard.restore = None;
+                    entry.ready.notify_all();
                 }
                 return Err(err);
             }
@@ -7137,7 +7775,10 @@ impl Pool {
             drop(dir);
             let _ = fs::remove_dir_all(&root);
             if is_probe {
+                let mut guard = entry.state.lock().unwrap();
                 *guard = Some(NodeDaemonState::ProbeFailed { at: Instant::now() });
+                starting_guard.restore = None;
+                entry.ready.notify_all();
             }
             return Err(io::Error::other(format!(
                 "cozy-runtime ({binary}) does not advertise multi_lane in Hello"
@@ -7170,14 +7811,37 @@ impl Pool {
             dedicated_te_gpus = ?control.hello.dedicated_te_gpus,
             "started node-wide multi-lane cozy-runtime daemon (Phase 3 #4346)"
         );
-        *guard = Some(NodeDaemonState::Active {
-            control: Box::new(control),
-            seal,
-            _dir: dir,
-            wake_attached,
-        });
-        drop(guard);
+        let control = match NodeDaemonControl::new(control) {
+            Ok(control) => control,
+            Err(err) => {
+                drop(dir);
+                let _ = fs::remove_dir_all(&root);
+                return Err(err);
+            }
+        };
+        {
+            let mut guard = entry.state.lock().unwrap();
+            if self.stopped.load(Ordering::Acquire) {
+                *guard = None;
+                starting_guard.restore = None;
+                entry.ready.notify_all();
+                drop(guard);
+                let _ = control.terminate();
+                drop(dir);
+                let _ = fs::remove_dir_all(&root);
+                return Ok(None);
+            }
+            *guard = Some(NodeDaemonState::Active {
+                control,
+                seal,
+                _dir: dir,
+                wake_attached,
+            });
+            starting_guard.restore = None;
+            entry.ready.notify_all();
+        }
         self.idle_changed();
+        drop(starting_guard);
         Ok(Some(entry))
     }
 
@@ -7209,9 +7873,20 @@ impl Pool {
                 return Ok(None);
             };
             let (lane_root, lane_socket, lane_dir) = self.executor_endpoint(held)?;
-            let mut guard = entry.state.lock().unwrap();
-            let opened = match guard.as_mut() {
-                Some(NodeDaemonState::Active { control, seal, .. }) => control.open_lane(
+            let target = {
+                let guard = entry.state.lock().unwrap();
+                match guard.as_ref() {
+                    Some(NodeDaemonState::Active { control, seal, .. }) => {
+                        Some((Arc::clone(control), seal.clone()))
+                    }
+                    Some(NodeDaemonState::Starting)
+                    | Some(NodeDaemonState::MultiLaneKnown)
+                    | Some(NodeDaemonState::ProbeFailed { .. })
+                    | None => None,
+                }
+            };
+            let opened = match &target {
+                Some((control, seal)) => control.open_lane(
                     lane_root,
                     lane_socket,
                     &lane_id,
@@ -7220,9 +7895,7 @@ impl Pool {
                     Some(held.retention()),
                     &on_birth,
                 ),
-                Some(NodeDaemonState::MultiLaneKnown)
-                | Some(NodeDaemonState::ProbeFailed { .. })
-                | None => Err(io::Error::new(
+                None => Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "node daemon state cleared concurrently",
                 )),
@@ -7236,26 +7909,38 @@ impl Pool {
                     let err_text = err.to_string();
                     let daemon_poisoned = err_text.contains(CUDA_CONTEXT_POISONED_CODE)
                         || is_sticky_cuda_fault(&err_text);
-                    let daemon_dead = match guard.as_ref() {
-                        Some(NodeDaemonState::Active { control, .. }) => {
+                    let daemon_dead = match &target {
+                        Some((control, _)) => {
                             !control.is_alive() || channel_lost(&err) || daemon_poisoned
                         }
-                        _ => true,
+                        None => true,
                     };
                     if !daemon_dead {
                         return Err(err);
                     }
-                    if let Some(NodeDaemonState::Active { control, .. }) = guard.take() {
-                        let dead_birth = control.birth.clone();
-                        tracing::warn!(
-                            pid = dead_birth.pid,
-                            poisoned = daemon_poisoned,
-                            error = %err,
-                            "node daemon lost or CUDA-poisoned during open_lane; restarting daemon and retrying lane"
-                        );
-                        let _ = control.terminate();
-                        drop(guard);
-                        self.purge_dead_node_daemon(&dead_birth);
+                    if let Some((failed_control, _)) = target {
+                        let taken = {
+                            let mut guard = entry.state.lock().unwrap();
+                            match guard.as_ref() {
+                                Some(NodeDaemonState::Active { control, .. })
+                                    if control.birth == failed_control.birth =>
+                                {
+                                    guard.take()
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some(NodeDaemonState::Active { control, .. }) = taken {
+                            let dead_birth = control.birth.clone();
+                            tracing::warn!(
+                                pid = dead_birth.pid,
+                                poisoned = daemon_poisoned,
+                                error = %err,
+                                "node daemon lost or CUDA-poisoned during open_lane; restarting daemon and retrying lane"
+                            );
+                            let _ = control.terminate();
+                            self.purge_dead_node_daemon(&dead_birth);
+                        }
                     }
                     continue;
                 }
@@ -7419,6 +8104,7 @@ impl Pool {
         });
         Ok(Session {
             private_project: None,
+            touched_projects: Default::default(),
             env: plan.executor.clone(),
             start,
             generation: plan.generation.clone(),
@@ -7664,8 +8350,9 @@ impl Pool {
             return Ok(None);
         }
         let record = engine.get(id)?;
+        let project_scope = engine.private_storage(id)?.map(|scope| scope.project_id);
         let prepared = session.executor.command(
-            &Command::PrepareRequest(prepare_request(&record, &plan)),
+            &Command::PrepareRequest(prepare_request(&record, &plan, project_scope.clone())),
             &mut callbacks,
         );
         // A retained executor that went away while idle: PrepareRequest enters no handler,
@@ -7686,7 +8373,12 @@ impl Pool {
                 "sticky fatal CUDA driver fault poisoned the executor context".into()
             };
             if session.executor.is_lane_attached() {
-                if !self.retire_poisoned_node_daemon(&session.executor.birth) {
+                let cause = format!("GPU {lane} sticky CUDA fault during prepare_request: {detail}");
+                if !self.retire_poisoned_node_daemon_with_context(
+                    &session.executor.birth,
+                    session.executor.lane_stream_token(),
+                    Some(cause),
+                ) {
                     let _ = session.executor.kill();
                 }
             } else if let Err(error) = session.executor.kill() {
@@ -7829,6 +8521,7 @@ impl Pool {
             scratch: Some(scratch),
             store,
             target_devices,
+            project_scope,
         }));
         // Owner decision (2026-12-16, Q19): "We don't want a buggy kernel to bill forever, ideally
         // we have some safeguard. But I also don't like magic-number timeouts."
@@ -7915,16 +8608,21 @@ impl Pool {
                         "sticky fatal CUDA fault detected; retiring poisoned executor instead of keeping it idle"
                     );
                     if session.executor.is_lane_attached() {
-                        if !self.retire_poisoned_node_daemon(&session.executor.birth) {
+                        let cause = format!("GPU {lane} sticky CUDA fault: {}", reason.detail);
+                        if !self.retire_poisoned_node_daemon_with_context(
+                            &session.executor.birth,
+                            session.executor.lane_stream_token(),
+                            Some(cause),
+                        ) {
                             if let Err(error) = session.executor.kill() {
-                                tracing::warn!("run {id}: killing its CUDA-poisoned executor: {error}");
+                                tracing::warn!("run {id}: closing its CUDA-poisoned lane: {error}");
                             }
                         }
                     } else if let Err(error) = session.executor.kill() {
                         tracing::warn!("run {id}: killing its CUDA-poisoned executor: {error}");
                     }
                 } else if let Err(error) = session.executor.kill() {
-                    tracing::warn!("run {id}: killing its unsettled executor: {error}");
+                    tracing::warn!("run {id}: stopping its unsettled executor: {error}");
                 }
             }
             // The run ends once the executor is gone; its own reason travels with it, typed.
@@ -8125,9 +8823,17 @@ impl Drop for Dispatched<'_> {
 }
 
 /// An error ends its executor; exact exit is observed before settlement.
-fn ended_with(engine: &Engine, id: &str, error: io::Error, executor: DeviceExecutor) -> io::Error {
+/// Returns `(error, quiesce_timed_out)` so `run_on` can escalate poisoned-daemon retirement when
+/// a `lane_attached` handle refuses to quiesce within grace.
+fn ended_with(
+    engine: &Engine,
+    id: &str,
+    error: io::Error,
+    executor: DeviceExecutor,
+    daemon_fault: Option<&str>,
+) -> (io::Error, bool) {
     let pid = executor.birth.pid;
-    let (error, stderr_tail) = ending(error, executor);
+    let (error, stderr_tail, quiesce_timed_out) = ending(error, executor, daemon_fault);
     // The executor died mid-command (a signal, a GPU fault ending it): its reason names the signal,
     // and its stderr says why.
     let fault = error.to_string();
@@ -8145,30 +8851,45 @@ fn ended_with(engine: &Engine, id: &str, error: io::Error, executor: DeviceExecu
         None => "executor_ended",
     };
     keep_lifecycle_triage(engine, id, pid, code, &fault, &stderr_tail, &fault);
-    error
+    (error, quiesce_timed_out)
 }
 
 /// The executor ended, with the error that ends it and the stderr of the request it served.
-fn ending(error: io::Error, executor: DeviceExecutor) -> (io::Error, String) {
+/// Also returns whether `executor.terminate()` timed out awaiting lane quiescence.
+fn ending(
+    error: io::Error,
+    executor: DeviceExecutor,
+    daemon_fault: Option<&str>,
+) -> (io::Error, String, bool) {
     let stderr = executor.stderr_tail();
+    let mut quiesce_timed_out = false;
     let error = match executor.terminate() {
-        Ok(ended) => with_end(error, &ended, &stderr),
+        Ok(ended) => with_end(error, &ended, &stderr, daemon_fault),
         // The run's own reason keeps its type: a refusal stays the run's refusal (cl-935: 46907's
         // `model_asset_missing` became `executor_invalidated`).
-        Err(unproven) => match refused(&error) {
-            Some(refusal) => io::Error::other(Refused {
-                code: refusal.code.clone(),
-                detail: format!("{}; executor exit unproven: {unproven}", refusal.detail),
-            }),
-            None => io::Error::other(format!("{error}; executor exit unproven: {unproven}")),
-        },
+        Err(unproven) => {
+            quiesce_timed_out = unproven.kind() == io::ErrorKind::TimedOut;
+            match refused(&error) {
+                Some(refusal) => io::Error::other(Refused {
+                    code: refusal.code.clone(),
+                    detail: format!("{}; executor exit unproven: {unproven}", refusal.detail),
+                }),
+                None => io::Error::other(format!("{error}; executor exit unproven: {unproven}")),
+            }
+        }
     };
-    (error, stderr)
+    (error, stderr, quiesce_timed_out)
 }
 
 /// The exit of an executor that ended on its own mid-command joins the reason: its signal or
-/// exit code is then the only cause there is.
-fn with_end(error: io::Error, ended: &device_executor::Ended, stderr: &str) -> io::Error {
+/// exit code is then the only cause there is (plus any recorded sibling-lane/daemon fault cause
+/// when a shared node daemon crashed or was retired; `cl-1415` / RB-1).
+fn with_end(
+    error: io::Error,
+    ended: &device_executor::Ended,
+    stderr: &str,
+    daemon_fault: Option<&str>,
+) -> io::Error {
     if !channel_lost(&error) {
         return error;
     }
@@ -8184,10 +8905,15 @@ fn with_end(error: io::Error, ended: &device_executor::Ended, stderr: &str) -> i
     if crash.is_some() {
         crate::process::kept_core(&ended.status);
     }
-    let why = match (oom, &crash) {
-        (true, _) => host_out_of_memory(),
-        (false, Some(crash)) => crash.clone(),
-        (false, None) => format!("The process running this ended unexpectedly ({}).", ended.status),
+    let why = match (oom, &crash, daemon_fault) {
+        (true, _, _) => host_out_of_memory(),
+        (false, Some(crash), Some(cause)) => format!("{crash} (shared daemon fault: {cause})"),
+        (false, Some(crash), None) => crash.clone(),
+        (false, None, Some(cause)) => format!(
+            "The shared GPU worker running this ended ({}) after a daemon/sibling fault: {cause}.",
+            ended.status
+        ),
+        (false, None, None) => format!("The process running this ended unexpectedly ({}).", ended.status),
     };
     match refused(&error) {
         Some(_) => error,
@@ -9291,6 +10017,7 @@ mod gpu_affinity_tests {
         let executor = DeviceExecutor::stub_for_test(spawn_test_sleeper(), vec![]).expect("stub executor");
         Session {
             private_project: None,
+            touched_projects: Default::default(),
             env: env.into(),
             start,
             generation: "gen-1".into(),
