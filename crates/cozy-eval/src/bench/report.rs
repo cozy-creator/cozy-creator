@@ -793,8 +793,18 @@ pub fn generate_report(
             case_id,
             "raw",
             Some(&current_version),
-            None,
+            Some("h100-sxm5-80gb"),
         )
+        .or_else(|| {
+            pick_cozy_record(
+                &cozy_records,
+                model,
+                case_id,
+                "raw",
+                Some(&current_version),
+                None,
+            )
+        })
         .or_else(|| pick_cozy_record(&cozy_records, model, case_id, "raw", None, None));
 
         let speed_ratio = match (
@@ -835,14 +845,27 @@ pub fn generate_report(
     let mut reg_rows: Vec<Value> = Vec::new();
     for (model, case_id) in &reg_pairs {
         let old_raw = pick_cozy_record(&cozy_records, model, case_id, "raw", Some(&old_version), None);
+        let preferred_gpu = old_raw
+            .and_then(|r| r.gpu_sku.as_deref())
+            .or(Some("h100-sxm5-80gb"));
         let cur_raw = pick_cozy_record(
             &cozy_records,
             model,
             case_id,
             "raw",
             Some(&current_version),
-            None,
+            preferred_gpu,
         )
+        .or_else(|| {
+            pick_cozy_record(
+                &cozy_records,
+                model,
+                case_id,
+                "raw",
+                Some(&current_version),
+                None,
+            )
+        })
         .or(old_raw);
         let official_pe = pick_cozy_record(
             &cozy_records,
@@ -850,8 +873,18 @@ pub fn generate_report(
             case_id,
             "official",
             Some(&current_version),
-            None,
+            preferred_gpu,
         )
+        .or_else(|| {
+            pick_cozy_record(
+                &cozy_records,
+                model,
+                case_id,
+                "official",
+                Some(&current_version),
+                None,
+            )
+        })
         .or_else(|| pick_cozy_record(&cozy_records, model, case_id, "official", None, None));
         let qwen4_pe = pick_cozy_record(
             &cozy_records,
@@ -859,8 +892,18 @@ pub fn generate_report(
             case_id,
             "qwen4",
             Some(&current_version),
-            None,
+            preferred_gpu,
         )
+        .or_else(|| {
+            pick_cozy_record(
+                &cozy_records,
+                model,
+                case_id,
+                "qwen4",
+                Some(&current_version),
+                None,
+            )
+        })
         .or_else(|| pick_cozy_record(&cozy_records, model, case_id, "qwen4", None, None));
 
         let sample = cur_raw.or(old_raw).or(qwen4_pe).or(official_pe);
@@ -913,6 +956,9 @@ pub fn generate_report(
     let mut comfy_speed_losses = 0usize;
 
     for ((gpu_id, model, case_id), comfy_rec) in &comfy_cells_map {
+        // Never silently fall back to stale `v0.1.0-first` / `v0.1.0-perf` worker builds when
+        // comparing against `current_version` — mismatched old builds produced bogus losses and
+        // text-only placeholder cards on Tab 1 / Tab 4.
         let cozy_rec = pick_cozy_record(
             &cozy_records,
             model,
@@ -920,10 +966,7 @@ pub fn generate_report(
             "raw",
             Some(&current_version),
             Some(gpu_id),
-        )
-        .or_else(|| {
-            pick_cozy_record(&cozy_records, model, case_id, "raw", None, Some(gpu_id))
-        });
+        );
 
         let (speed_verdict, speedup_vs_comfy) = match (
             cozy_rec.and_then(CacheRecord::primary_time_s),

@@ -393,13 +393,34 @@ impl CozyRunner {
         arm: &str,
         rewriter: Option<&PromptRewriter>,
     ) -> Result<CacheRecord> {
+        let base_prompt = case.cozy_prompt.as_deref().unwrap_or(&case.prompt);
+        let requires_refs = matches!(
+            case.category.to_ascii_lowercase().as_str(),
+            "edit" | "ref" | "multi_ref" | "character_sheet"
+        ) || base_prompt.contains("<ref1>")
+            || base_prompt.contains("<edit:ref1>");
+        if requires_refs && case.ref_paths.is_empty() {
+            return Err(EvalError::Runner(format!(
+                "case `{}` (category `{}`) requires reference images, but `ref_paths` is empty — pass `--refs-dir <dir>` or `--suite <path>` so references are never silently dropped",
+                case.id, case.category
+            )));
+        }
+        for p in &case.ref_paths {
+            let abs = cache.blob_abs_path(p);
+            if !abs.exists() {
+                return Err(EvalError::Runner(format!(
+                    "case `{}` reference image missing on disk: `{}`",
+                    case.id,
+                    abs.display()
+                )));
+            }
+        }
         let ref_sha256s: Vec<String> = case
             .ref_paths
             .iter()
             .map(|p| BenchCache::file_sha256(&cache.blob_abs_path(p)))
             .collect();
 
-        let base_prompt = case.cozy_prompt.as_deref().unwrap_or(&case.prompt);
         let mut prompt_sent = base_prompt.to_owned();
         let mut rewrite_s: Option<f64> = None;
 
