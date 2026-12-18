@@ -1029,6 +1029,19 @@ impl Engine {
             }
             journal.accept_runs(actor, runs, synced)
         })?;
+        if let Some(vault) = &self.sealed_vault {
+            if let Some(scope_id) = crate::sealed_vault::current_scope() {
+                for (record, _) in accepted.iter().flatten() {
+                    if let Some(sub) = record.submission.as_ref() {
+                        let stored = crate::journal::stored_id(
+                            record.invocation.local_private.as_ref(),
+                            &sub.request_id,
+                        );
+                        vault.register_run(&scope_id, &sub.actor, &stored);
+                    }
+                }
+            }
+        }
         owned.extend(accepted.iter().flatten().filter(|(_, new)| *new).map(|(record, _)| record.id.clone()));
         drop(owned);
         self.notify_activity();
@@ -1409,6 +1422,17 @@ impl Engine {
                 })?;
                 Ok((record, halt, prior.id))
             })?;
+            if let Some(vault) = &self.sealed_vault {
+                if let Some(scope_id) = crate::sealed_vault::current_scope() {
+                    if let Some(sub) = record.submission.as_ref() {
+                        let stored = crate::journal::stored_id(
+                            record.invocation.local_private.as_ref(),
+                            &sub.request_id,
+                        );
+                        vault.register_run(&scope_id, &sub.actor, &stored);
+                    }
+                }
+            }
             progress.remove(&prior_id);
             overlay_observation(&mut record, &owned, &progress);
             (record, halt)
@@ -1947,6 +1971,13 @@ impl Engine {
         })?;
         if !purged.purged {
             return Ok(false);
+        }
+        if let Some(vault) = &self.sealed_vault {
+            if let Some(scope_id) = crate::sealed_vault::current_scope() {
+                let private = crate::private_io::current();
+                let stored = crate::journal::stored_id(private.as_ref(), request_id);
+                vault.unregister_run(&scope_id, actor, &stored);
+            }
         }
         if crate::private_io::current().is_none() && self.sealed_vault.is_some() {
             if let Ok(scope) = self.active_scope() {

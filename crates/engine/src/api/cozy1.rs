@@ -924,10 +924,26 @@ async fn serve_in(
             }
         }
     };
-    match get {
-        true => crate::private_io::request_optional(scope, serve_get(runs, actor, target, work)).await,
-        false => crate::private_io::request_optional(scope, serve_follow(runs, actor, target, work)).await,
-    }
+    crate::private_io::request_optional(scope, async move {
+        let vault_scope = match runs.resolve_vault_scope(actor, &target.run) {
+            Ok(vault_scope) => vault_scope,
+            Err(refusal) => {
+                let _ = work.send(Work::Stop {
+                    number: target.number,
+                    message: source_error(&target.id, &refusal),
+                });
+                return;
+            }
+        };
+        crate::sealed_vault::in_optional_scope(vault_scope, async move {
+            match get {
+                true => serve_get(runs, actor, target, work).await,
+                false => serve_follow(runs, actor, target, work).await,
+            }
+        })
+        .await
+    })
+    .await
 }
 
 async fn serve_get(

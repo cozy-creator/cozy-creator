@@ -944,6 +944,9 @@ pub(crate) struct SealedVaultManager {
     scratch_root: PathBuf,
     store: Arc<crate::storage::Store>,
     scopes: RwLock<HashMap<String, Arc<ScopeEntry>>>,
+    /// Maps stored public `request_id` -> `(run_actor_id, scope_id)` for currently unlocked
+    /// scopes, populated at run acceptance and on `unlock_scope`, and pruned on lock/purge.
+    run_scopes: RwLock<HashMap<String, Vec<(String, String)>>>,
     register_global: bool,
 }
 
@@ -1018,6 +1021,7 @@ impl SealedVaultManager {
             scratch_root,
             store,
             scopes: RwLock::new(loaded_scopes),
+            run_scopes: RwLock::new(HashMap::new()),
             register_global,
         });
         if register_global {
@@ -1063,6 +1067,123 @@ impl SealedVaultManager {
         state.unlocked.is_some()
             && !actor_id.is_empty()
             && state.authorized_actors.contains(actor_id)
+    }
+
+    /// Registers `(actor_id, stored_request_id)` as belonging to unlocked `scope_id`.
+    pub(crate) fn register_run(&self, scope_id: &str, actor_id: &str, stored_request_id: &str) {
+        if scope_id.is_empty() || actor_id.is_empty() || stored_request_id.is_empty() {
+            return;
+        }
+        let mut runs = self.run_scopes.write().unwrap();
+        let entries = runs.entry(stored_request_id.to_owned()).or_default();
+        if !entries
+            .iter()
+            .any(|(actor, scope)| actor == actor_id && scope == scope_id)
+        {
+            entries.push((actor_id.to_owned(), scope_id.to_owned()));
+        }
+    }
+
+    /// Registers a batch of `(actor_id, stored_request_id)` entries for `scope_id`.
+    fn register_runs(&self, scope_id: &str, pairs: Vec<(String, String)>) {
+        if scope_id.is_empty() || pairs.is_empty() {
+            return;
+        }
+        let mut runs = self.run_scopes.write().unwrap();
+        for (actor_id, stored_request_id) in pairs {
+            if actor_id.is_empty() || stored_request_id.is_empty() {
+                continue;
+            }
+            let entries = runs.entry(stored_request_id).or_default();
+            if !entries
+                .iter()
+                .any(|(actor, scope)| actor == &actor_id && scope == scope_id)
+            {
+                entries.push((actor_id, scope_id.to_owned()));
+            }
+        }
+    }
+
+    /// Removes a purged run mapping for `scope_id`.
+    pub(crate) fn unregister_run(
+        &self,
+        scope_id: &str,
+        actor_id: Option<&str>,
+        stored_request_id: &str,
+    ) {
+        let mut runs = self.run_scopes.write().unwrap();
+        let Some(entries) = runs.get_mut(stored_request_id) else {
+            return;
+        };
+        entries.retain(|(actor, scope)| {
+            !(scope == scope_id && actor_id.is_none_or(|a| actor == a))
+        });
+        if entries.is_empty() {
+            runs.remove(stored_request_id);
+        }
+    }
+
+    /// Removes all run mappings associated with `scope_id` (called when locking a scope).
+    fn unregister_scope_runs(&self, scope_id: &str) {
+        let mut runs = self.run_scopes.write().unwrap();
+        runs.retain(|_, entries| {
+            entries.retain(|(_, scope)| scope != scope_id);
+            !entries.is_empty()
+        });
+    }
+
+    /// Resolves the unlocked vault scope owning public run `stored_request_id` for `signer_actor`,
+    /// returning `Some(scope_id)` only if that scope is currently unlocked AND `signer_actor` is
+    /// in its `authorized_actors` set.
+    ///
+    /// Matches the caller's own runs first; if `is_owner` (rental owner), also matches another
+    /// actor's run in any scope that `signer_actor` has unlocked/proven `K_scope` for.
+    pub(crate) fn scope_for_run(
+        &self,
+        stored_request_id: &str,
+        signer_actor: &str,
+        is_owner: bool,
+    ) -> Option<String> {
+        if signer_actor.is_empty() {
+            return None;
+        }
+        let candidates = {
+            let runs = self.run_scopes.read().unwrap();
+            runs.get(stored_request_id)?.clone()
+        };
+        for (run_actor, scope_id) in &candidates {
+            if run_actor == signer_actor && self.is_scope_accessible(scope_id, signer_actor) {
+                return Some(scope_id.clone());
+            }
+        }
+        if is_owner {
+            for (_, scope_id) in &candidates {
+                if self.is_scope_accessible(scope_id, signer_actor) {
+                    return Some(scope_id.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns whether any known vault scope on this worker is currently locked or not accessible
+    /// to `actor_id`. Used when a run lookup misses unlocked accessible scopes to distinguish
+    /// `423 vault_locked` from `404 run_not_found` without leaking locked scope IDs.
+    pub(crate) fn has_inaccessible_scope(&self, actor_id: &str) -> bool {
+        let entries: Vec<Arc<ScopeEntry>> = {
+            self.scopes
+                .read()
+                .unwrap()
+                .values()
+                .cloned()
+                .collect()
+        };
+        entries.into_iter().any(|entry| {
+            let state = entry.state.lock().unwrap();
+            state.unlocked.is_none()
+                || actor_id.is_empty()
+                || !state.authorized_actors.contains(actor_id)
+        })
     }
 
     /// Returns the `UnlockedScope` handle for `scope_id`, or a typed `VaultLockedError` io::Error.
@@ -1167,6 +1288,11 @@ impl SealedVaultManager {
                     BlobKey::from_bytes(key_bytes),
                 )
                 .map_err(UnlockError::Io)?;
+                let existing_runs = {
+                    let journal = unlocked.journal.lock().unwrap();
+                    journal.public_run_ids().map_err(UnlockError::Io)?
+                };
+                self.register_runs(scope_id, existing_runs);
                 state.unlocked = Some(unlocked);
             }
             if !actor_id.is_empty() {
@@ -1191,6 +1317,11 @@ impl SealedVaultManager {
             BlobKey::from_bytes(key_bytes),
         )
         .map_err(UnlockError::Io)?;
+        let existing_runs = {
+            let journal = unlocked.journal.lock().unwrap();
+            journal.public_run_ids().map_err(UnlockError::Io)?
+        };
+        self.register_runs(scope_id, existing_runs);
         let mut authorized_actors = HashSet::new();
         if !actor_id.is_empty() {
             authorized_actors.insert(actor_id.to_owned());
@@ -1238,6 +1369,7 @@ impl SealedVaultManager {
             drop(journal);
             state.unlocked = None;
             state.authorized_actors.clear();
+            self.unregister_scope_runs(scope_id);
         }
         Ok(VaultScopeResponse {
             scope: scope_id.to_owned(),
@@ -1274,6 +1406,10 @@ impl SealedVaultManager {
                 }
             }
         }
+        self.run_scopes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         let _ = fs::remove_dir_all(&self.scratch_root);
         if self.register_global {
             let mut active = ACTIVE_VAULT
@@ -1306,6 +1442,10 @@ impl SealedVaultManager {
             // Drop unlocked scope BEFORE unlinking files (instant crypto-shredding).
             state.unlocked = None;
         }
+        self.run_scopes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         if let Err(err) = fs::remove_dir_all(&self.vault_root) {
             if err.kind() != io::ErrorKind::NotFound {
                 tracing::warn!("sealed vault cleanup failed: {err}");
