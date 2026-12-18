@@ -167,44 +167,29 @@ fn client(read_silence: Duration) -> Result<reqwest::Client, Error> {
 /// Fetches a rolling RC prerelease's `SHA256SUMS` (falling back to `SHA256SUMS.old` while
 /// `rc-dev.yaml` swaps the index) and verifies its Sigstore attestation bundle
 /// (`SHA256SUMS.sigstore.jsonl`, falling back to `.old`) signed by `rc-dev.yaml` on
-/// `refs/heads/rc/<rc>` (xs-248). One with neither index yet names nothing.
+/// `refs/heads/rc/<rc>` (xs-248, CL-9). One with neither index yet names nothing.
 async fn verified_rc_sums(base: &str, rc: &str) -> Result<String, Error> {
-    let sums = text_with_fallback(base, &["SHA256SUMS", "SHA256SUMS.old"]).await?;
-    if sums.is_empty() {
-        return Ok(String::new());
-    }
-    let (bundles_url, bundles_text) = text_with_fallback_url(
-        base,
-        &[prerelease::RC_SUMS_BUNDLES, prerelease::RC_SUMS_BUNDLES_OLD],
-    )
-    .await?
-    .ok_or_else(|| {
-        Error::new(
-            Kind::Validation,
-            "unattested",
-            format!("{base}/{}: missing Sigstore bundle for RC SHA256SUMS", prerelease::RC_SUMS_BUNDLES),
-        )
-    })?;
-    prerelease::verify_rc_sums(rc, &sums, &bundles_url, &bundles_text)?;
-    Ok(sums)
-}
-
-async fn text_with_fallback(base: &str, names: &[&str]) -> Result<String, Error> {
-    Ok(text_with_fallback_url(base, names).await?.map_or_else(String::new, |(_, body)| body))
-}
-
-async fn text_with_fallback_url(base: &str, names: &[&str]) -> Result<Option<(String, String)>, Error> {
-    for name in names {
-        let url = format!("{base}/{name}");
-        let failed = |e: reqwest::Error| Error::new(Kind::Unavailable, "rc_unreadable", format!("{url}: {e}"));
-        let answer = client(Duration::from_secs(30))?.get(&url).send().await.map_err(failed)?;
+    let resolved = prerelease::fetch_verified_rc_sums(base, rc, |url| async move {
+        let failed =
+            |e: reqwest::Error| Error::new(Kind::Unavailable, "rc_unreadable", format!("{url}: {e}"));
+        let answer = client(Duration::from_secs(30))?
+            .get(&url)
+            .send()
+            .await
+            .map_err(failed)?;
         if answer.status() == reqwest::StatusCode::NOT_FOUND {
-            continue;
+            return Ok(None);
         }
-        let body = answer.error_for_status().map_err(failed)?.text().await.map_err(failed)?;
-        return Ok(Some((url, body)));
-    }
-    Ok(None)
+        let body = answer
+            .error_for_status()
+            .map_err(failed)?
+            .text()
+            .await
+            .map_err(failed)?;
+        Ok(Some(body))
+    })
+    .await?;
+    Ok(resolved.map_or_else(String::new, |r| r.sums))
 }
 
 /// The RC's `cozy` for a machine, held here to stage with its update: fetched once, one fetch at a time,

@@ -156,19 +156,22 @@ fn sidecars_json_document(outcome: &api::sidecars::ProvisionOutcome) -> serde_js
 async fn update(ctx: &Context, wanted: Option<&str>) -> Result<Option<PathBuf>, Error> {
     // Completion is a convenience: one that can't be written is left out.
     let _ = crate::completion::install(&ctx.user_home);
-    let current = ::api::VERSION;
-    let binary = installed()?;
+    let binary = crate::calcifer_client::installed(&ctx.home)?;
+    let current = installed_version(&binary);
+    if !is_current_exe(&binary) {
+        crate::output::say(ctx, &format!("updating installed cozy at {}", binary.display()));
+    }
     let wanted = wanted.map(|v| v.trim_start_matches('v'));
     let download_url = ctx.config.download_url.as_ref().map(|url| url.as_str().to_owned());
     let dir = api::update::dir(download_url.as_deref(), wanted)?;
     let release = api::update::release(&dir, wanted).await?;
     let version = release.version.clone();
     if wanted.is_none() {
-        match moves(&version, current) {
+        match moves(&version, &current) {
             Move::Up => {}
             Move::Stay => {
                 if ctx.json {
-                    crate::output::json(&up_to_date_document(current, &version, &binary));
+                    crate::output::json(&up_to_date_document(&current, &version, &binary));
                 } else {
                     println!("cozy {current} is the newest release");
                 }
@@ -187,7 +190,7 @@ async fn update(ctx: &Context, wanted: Option<&str>) -> Result<Option<PathBuf>, 
     let installed = api::update::install(&dir, download_url.is_some(), &release, &binary, &mut moved).await;
     bar.finish_and_clear();
     let installed = installed?;
-    finish_install(ctx, current.to_owned(), installed, None).await
+    finish_install(ctx, current, installed, None).await
 }
 
 /// `cozy update --rc [TAG]`: dev-only rolling RC prerelease updater. Downloads the newest asset
@@ -219,8 +222,12 @@ async fn update_rc(ctx: &Context, wanted_tag: Option<&str>) -> Result<Option<Pat
     let release = api::update::rc_release(&dir, &rc_version).await?;
     let version = release.version.clone();
     let current = installed_version(&binary);
+    if !is_current_exe(&binary) {
+        crate::output::say(ctx, &format!("updating installed cozy at {}", binary.display()));
+    }
     if binary.exists() {
-        match rc_moves(&version, &current, explicit_tag) {
+        let from_old_index = release.index == api::prerelease::RC_SUMS_OLD;
+        match rc_moves(&version, &current, explicit_tag, &release.builds, from_old_index) {
             Move::Up => {}
             Move::Stay => {
                 if ctx.json {
@@ -353,10 +360,7 @@ pub(crate) async fn offer(ctx: &Context) {
         return;
     }
     let path = ctx.home.update_offer();
-    let legacy_path = ctx.home.root().join("update-offer.json");
-    let raw = std::fs::read(&path)
-        .ok()
-        .or_else(|| (legacy_path != path).then(|| std::fs::read(&legacy_path).ok()).flatten());
+    let raw = std::fs::read(&path).ok();
     let mut offered: Offered = raw.and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     if now.abs_diff(offered.read_s) >= 86_400 {
@@ -367,7 +371,7 @@ pub(crate) async fn offer(ctx: &Context) {
         if let Ok(Ok(release)) = tokio::time::timeout(Duration::from_secs(3), read).await {
             offered.latest = release.version;
         }
-        keep(&path, &legacy_path, &offered);
+        keep(&path, &offered);
     }
     let current = ::api::VERSION;
     let major = |version: &str| semver::Version::parse(version).map(|v| v.major).ok();
@@ -383,7 +387,7 @@ pub(crate) async fn offer(ctx: &Context) {
     }
     if !is_yes(&answer) {
         offered.declined = offered.latest.clone();
-        keep(&path, &legacy_path, &offered);
+        keep(&path, &offered);
         anstream::eprintln!("staying on cozy {current}; `cozy update` updates it later");
         return;
     }
@@ -394,14 +398,12 @@ pub(crate) async fn offer(ctx: &Context) {
     }
 }
 
-fn keep(path: &Path, legacy_path: &Path, offered: &Offered) {
+fn keep(path: &Path, offered: &Offered) {
     if let Ok(bytes) = serde_json::to_vec(offered) {
         if let Some(parent) = path.parent() {
             let _ = platform::durable::private_dir(parent);
         }
-        if platform::durable::replace(path, &bytes, 0o600).is_ok() && legacy_path != path {
-            let _ = std::fs::remove_file(legacy_path);
-        }
+        let _ = platform::durable::replace(path, &bytes, 0o600);
     }
 }
 
@@ -444,13 +446,11 @@ pub(crate) fn after_update(ctx: &Context, run: &api::calcifer::Run) -> Result<()
     // Calcifer restarts on it once nothing else is going: the new cozy then asks that one. One still busy is waited for by
     // the new cozy, which it refuses until then.
     let record = platform::lock::LockFile::new(ctx.home.calcifer_lock());
-    let legacy = platform::lock::LockFile::new(ctx.home.legacy_calcifer_lock());
     let moved = || {
         record
             .holder()
             .ok()
             .flatten()
-            .or_else(|| legacy.holder().ok().flatten())
             .and_then(|raw| serde_json::from_slice::<api::calcifer::Holder>(&raw).ok())
             .is_some_and(|holder| holder.version != ::api::VERSION)
     };
@@ -461,25 +461,17 @@ pub(crate) fn after_update(ctx: &Context, run: &api::calcifer::Run) -> Result<()
     Err(again(&binary).next("cozy run ls"))
 }
 
-/// This binary's own file, through any link to it.
-fn installed() -> Result<PathBuf, Error> {
-    let local = |e: std::io::Error| Error::new(Kind::Internal, "update_failed", format!("find this binary: {e}"));
-    let exe = std::env::current_exe().map_err(local)?;
-    // On Windows, canonicalize answers a `\\?\` path.
-    if cfg!(windows) {
-        return Ok(exe);
-    }
-    exe.canonicalize().map_err(local)
+fn is_current_exe(binary: &Path) -> bool {
+    std::env::current_exe()
+        .and_then(|exe| exe.canonicalize())
+        .ok()
+        .zip(binary.canonicalize().ok())
+        .is_some_and(|(exe, bin)| exe == bin)
 }
 
 /// Version currently installed at `binary`, avoiding a subprocess when `binary` is this process.
 fn installed_version(binary: &Path) -> String {
-    let same = std::env::current_exe()
-        .and_then(|exe| exe.canonicalize())
-        .ok()
-        .zip(binary.canonicalize().ok())
-        .is_some_and(|(exe, bin)| exe == bin);
-    if same {
+    if is_current_exe(binary) {
         return ::api::VERSION.to_owned();
     }
     std::process::Command::new(binary)
@@ -518,8 +510,15 @@ fn moves(version: &str, current: &str) -> Move {
 /// Whether rolling RC build `candidate` replaces `current`.
 /// Rolling RC builds share `X.Y.0-dev` and differ only by `+g<sha8>` build metadata:
 /// exact equality stays, an explicit `--rc <TAG>` always opts in, and an implicit `--rc`
-/// moves onto newer or same-minor RC commits while refusing downgrades.
-fn rc_moves(candidate: &str, current: &str, explicit_tag: bool) -> Move {
+/// orders same-minor builds by their position in the signed `SHA256SUMS` (newest first) so
+/// a fallback to `SHA256SUMS.old` or an older entry never downgrades `current` (CL-9).
+fn rc_moves(
+    candidate: &str,
+    current: &str,
+    explicit_tag: bool,
+    ordered_versions: &[String],
+    from_old_index: bool,
+) -> Move {
     if candidate == current {
         return Move::Stay;
     }
@@ -534,7 +533,18 @@ fn rc_moves(candidate: &str, current: &str, explicit_tag: bool) -> Move {
     };
     match cand.cmp_precedence(&curr) {
         std::cmp::Ordering::Less => Move::Down,
-        std::cmp::Ordering::Greater | std::cmp::Ordering::Equal => Move::Up,
+        std::cmp::Ordering::Greater => Move::Up,
+        std::cmp::Ordering::Equal => {
+            let cand_pos = ordered_versions.iter().position(|v| v == candidate);
+            let curr_pos = ordered_versions.iter().position(|v| v == current);
+            match (cand_pos, curr_pos) {
+                (Some(ci), Some(ui)) if ci < ui => Move::Up,
+                (Some(ci), Some(ui)) if ci > ui => Move::Down,
+                (Some(_), Some(_)) => Move::Stay,
+                (_, None) if from_old_index => Move::Down,
+                _ => Move::Up,
+            }
+        }
     }
 }
 
@@ -648,40 +658,54 @@ mod tests {
 
     #[test]
     fn rc_moves_handles_rolling_commits_same_commit_and_downgrade_guard() {
+        let ordered = vec![
+            "0.29.0-dev+g22222222".to_owned(),
+            "0.29.0-dev+g11111111".to_owned(),
+        ];
         // Exact same RC commit is a no-op whether explicit or implicit.
         assert_eq!(
-            rc_moves("0.29.0-dev+g11111111", "0.29.0-dev+g11111111", false),
+            rc_moves("0.29.0-dev+g11111111", "0.29.0-dev+g11111111", false, &ordered, false),
             Move::Stay
         );
         assert_eq!(
-            rc_moves("0.29.0-dev+g11111111", "0.29.0-dev+g11111111", true),
+            rc_moves("0.29.0-dev+g11111111", "0.29.0-dev+g11111111", true, &ordered, false),
             Move::Stay
         );
 
-        // Different commit on the same RC minor moves forward.
+        // Newer commit listed before current in signed SHA256SUMS moves forward.
         assert_eq!(
-            rc_moves("0.29.0-dev+g22222222", "0.29.0-dev+g11111111", false),
+            rc_moves("0.29.0-dev+g22222222", "0.29.0-dev+g11111111", false, &ordered, false),
             Move::Up
+        );
+
+        // Older commit listed after current or served from SHA256SUMS.old refuses implicit downgrade.
+        assert_eq!(
+            rc_moves("0.29.0-dev+g11111111", "0.29.0-dev+g22222222", false, &ordered, false),
+            Move::Down
+        );
+        assert_eq!(
+            rc_moves("0.29.0-dev+g11111111", "0.29.0-dev+g33333333", false, &ordered, true),
+            Move::Down
         );
 
         // Upgrading from a promoted release onto the open RC moves forward.
-        assert_eq!(rc_moves("0.29.0-dev+g22222222", "0.28.0", false), Move::Up);
-        assert_eq!(rc_moves("0.29.0-dev+g22222222", "0.28.3", false), Move::Up);
+        assert_eq!(rc_moves("0.29.0-dev+g22222222", "0.28.0", false, &ordered, false), Move::Up);
+        assert_eq!(rc_moves("0.29.0-dev+g22222222", "0.28.3", false, &ordered, false), Move::Up);
 
         // Implicit --rc refuses a downgrade; explicit --rc <TAG> allows switching.
         assert_eq!(
-            rc_moves("0.28.0-dev+g22222222", "0.29.0-dev+g11111111", false),
+            rc_moves("0.28.0-dev+g22222222", "0.29.0-dev+g11111111", false, &ordered, false),
             Move::Down
         );
         assert_eq!(
-            rc_moves("0.29.0-dev+g22222222", "0.29.0", false),
+            rc_moves("0.29.0-dev+g22222222", "0.29.0", false, &ordered, false),
             Move::Down
         );
         assert_eq!(
-            rc_moves("0.28.0-dev+g22222222", "0.29.0-dev+g11111111", true),
+            rc_moves("0.28.0-dev+g22222222", "0.29.0-dev+g11111111", true, &ordered, false),
             Move::Up
         );
-        assert_eq!(rc_moves("0.29.0-dev+g22222222", "0.29.0", true), Move::Up);
+        assert_eq!(rc_moves("0.29.0-dev+g22222222", "0.29.0", true, &ordered, false), Move::Up);
     }
 
     #[test]

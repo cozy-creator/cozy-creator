@@ -145,7 +145,7 @@ fn ask(action: &str) -> VaultAsk {
     VaultAsk { action: action.into(), passphrase: None, recovery_secret: None, idle_timeout_s: None, max_duration_s: None }
 }
 
-pub(super) fn credential(path: Option<&PathBuf>, prompt: &str, confirm: bool) -> Result<String, Error> {
+pub(crate) fn credential(path: Option<&PathBuf>, prompt: &str, confirm: bool) -> Result<String, Error> {
     let io = |e: std::io::Error| Error::new(Kind::Usage, "vault_credential", format!("cannot read the credential: {e}"));
     let value = if let Some(path) = path {
         let mut bytes = Vec::new();

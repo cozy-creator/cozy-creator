@@ -10,6 +10,7 @@ interface ProcessLike {
   pid?: number;
   platform?: string;
   kill?(pid: number, signal?: number | string): boolean;
+  geteuid?(): number;
 }
 
 interface FileHandleLike {
@@ -94,20 +95,14 @@ export async function defaultHolderPath(): Promise<string | undefined> {
   const cozyHome = getEnv("COZY_HOME");
   const candidates: string[] = [];
   if (cozyHome) {
-    candidates.push(
-      pathMod.join(cozyHome, "run", "calcifer.lock.holder"),
-      pathMod.join(cozyHome, "calcifer", "calcifer.lock.holder"),
-    );
+    candidates.push(pathMod.join(cozyHome, "run", "calcifer.lock.holder"));
   } else {
     const xdgRuntime = getEnv("XDG_RUNTIME_DIR");
     if (getProcess()?.platform === "linux" && xdgRuntime && pathMod.isAbsolute(xdgRuntime)) {
       candidates.push(pathMod.join(xdgRuntime, "cozy", "calcifer.lock.holder"));
     }
     const base = pathMod.join(osMod.homedir(), ".cozy");
-    candidates.push(
-      pathMod.join(base, "run", "calcifer.lock.holder"),
-      pathMod.join(base, "calcifer", "calcifer.lock.holder"),
-    );
+    candidates.push(pathMod.join(base, "run", "calcifer.lock.holder"));
   }
   if (fsMod) {
     for (const candidate of candidates) {
@@ -120,6 +115,36 @@ export async function defaultHolderPath(): Promise<string | undefined> {
     }
   }
   return candidates[0];
+}
+
+/**
+ * Returns this process's OS account identity matching Calcifer's `/v1/status` `os_user`
+ * (decimal euid on Unix, SID string on Windows), or `undefined` if unavailable.
+ */
+export async function currentOsUser(): Promise<string | undefined> {
+  const proc = getProcess();
+  if (typeof proc?.geteuid === "function") {
+    return String(proc.geteuid());
+  }
+  if (proc?.platform === "win32") {
+    const cp = await importBuiltin<ChildProcessLike>("node:child_process");
+    if (!cp) {
+      return undefined;
+    }
+    return new Promise((resolve) => {
+      cp.execFile("whoami", ["/user", "/fo", "csv", "/nh"], { timeout: 5000 }, (err, stdout) => {
+        if (err || typeof stdout !== "string") {
+          resolve(undefined);
+          return;
+        }
+        const line = stdout.trim().split(/\r?\n/)[0]?.trim() ?? "";
+        const match = /"[^"]*","([^"]+)"/.exec(line);
+        const sid = match?.[1]?.trim();
+        resolve(sid && sid.startsWith("S-1-") ? sid : undefined);
+      });
+    });
+  }
+  return undefined;
 }
 
 export async function readTextFile(filePath: string): Promise<string> {

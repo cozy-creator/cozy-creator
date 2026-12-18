@@ -285,7 +285,7 @@ pub(crate) fn record(ctx: &Context, m: &Machine, gpus: Option<&GpuUse>) -> outpu
     }
     if m.needs_pairing {
         record = record.note(format!(
-            "Pair again: on {} run `cozy machine share`, here `cozy machine join <token>`.",
+            "Pair again: on {} run `cozy machine share`, here `cozy machine join`.",
             m.name
         ));
     }

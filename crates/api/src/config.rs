@@ -398,20 +398,8 @@ pub fn set_calcifer_settings(
     if !send_changed && !dev_changed && !ssh_changed {
         return Ok(());
     }
-    let has_legacy_dev = document.contains_key("dev_mode")
-        || document
-            .get("calcifer")
-            .and_then(toml_edit::Item::as_table_like)
-            .is_some_and(|t| t.contains_key("dev_mode"));
-    if dev_changed || has_legacy_dev {
+    if dev_changed {
         document.insert("dev", toml_edit::value(dev));
-        document.remove("dev_mode");
-        if let Some(calcifer) = document
-            .get_mut("calcifer")
-            .and_then(toml_edit::Item::as_table_like_mut)
-        {
-            calcifer.remove("dev_mode");
-        }
     }
     if send_changed || ssh_changed {
         if !document.contains_key("calcifer") {
@@ -834,12 +822,6 @@ const RETIRED_CONFIG_KEYS: &[(&str, &str, &str)] = &[
         "legacy Python package checkouts (`pyproject.toml`/`uv.lock`) are retired; cozy-creator runs native Strassen runtimes and installed `.wasm` packages instead",
         "remove `packages` from `[calcifer]`",
     ),
-];
-
-/// Deprecated `config.toml` keys that are accepted on boot with a loud warning (so existing
-/// upgraded machines never crash on boot), while `cozy config set` still refuses writing them
-/// loudly (`config_retired`).
-const DEPRECATED_CONFIG_KEYS: &[(&str, &str, &str)] = &[
     (
         "calcifer.dev_mode",
         "`calcifer.dev_mode` is retired; use top-level `dev = true` instead",
@@ -857,13 +839,12 @@ const DEPRECATED_CONFIG_KEYS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Returns a `config_retired` refusal if `key` is a retired or deprecated config key that may not
-/// be set via `cozy config`.
+/// Returns a `config_retired` refusal if `key` is a retired config key that may not be set via
+/// `cozy config`.
 pub fn retired_key_error(key: &str) -> Option<Error> {
     let trimmed = key.trim();
     RETIRED_CONFIG_KEYS
         .iter()
-        .chain(DEPRECATED_CONFIG_KEYS.iter())
         .find(|(k, _, _)| *k == trimmed)
         .map(|&(retired, reason, remedy)| {
             Error::new(
@@ -1125,15 +1106,6 @@ pub fn set_key(home: &Home, key: &str, value: Option<&str>) -> Result<(Config, C
                 document.remove(spec.key);
             }
         }
-        if spec.key == "dev" {
-            document.remove("dev_mode");
-            if let Some(calcifer) = document
-                .get_mut("calcifer")
-                .and_then(toml_edit::Item::as_table_like_mut)
-            {
-                calcifer.remove("dev_mode");
-            }
-        }
     }
     let updated = document.to_string();
     let (parsed, _) = Config::parse(&updated, &shown)?;
@@ -1161,7 +1133,7 @@ fn parse_table(text: &str, file: &str) -> Result<toml::Table, Error> {
 
 /// The table as a Config, naming each key this build does not read. A value `env` set is refused
 /// by its variable's name.
-fn extract(mut table: toml::Table, file: &str, env: &[(&str, &str)]) -> Result<(Config, Vec<String>), Error> {
+fn extract(table: toml::Table, file: &str, env: &[(&str, &str)]) -> Result<(Config, Vec<String>), Error> {
     for &(retired, reason, remedy) in RETIRED_CONFIG_KEYS {
         if table_contains_dotted(&table, retired) {
             return Err(Error::new(
@@ -1173,79 +1145,6 @@ fn extract(mut table: toml::Table, file: &str, env: &[(&str, &str)]) -> Result<(
         }
     }
     let mut warnings = vec![];
-    // Deprecated `dev_mode` / `[calcifer] dev_mode` aliases: honor when unambiguous with a loud
-    // deprecation warning, and refuse loudly (`config_conflict`) if contradictory.
-    let explicit_dev = match table.get("dev") {
-        Some(toml::Value::Boolean(b)) => Some(*b),
-        _ => None,
-    };
-    let legacy_top_dev = match table.remove("dev_mode") {
-        Some(toml::Value::Boolean(b)) => {
-            warnings.push(format!(
-                "{file}: config key dev_mode is deprecated; use top-level dev = true"
-            ));
-            Some(("dev_mode", b))
-        }
-        Some(_) => return Err(invalid(file, "dev_mode", "expected a boolean")),
-        None => None,
-    };
-    let legacy_calcifer_dev = match table
-        .get_mut("calcifer")
-        .and_then(toml::Value::as_table_mut)
-        .and_then(|t| t.remove("dev_mode"))
-    {
-        Some(toml::Value::Boolean(b)) => {
-            warnings.push(format!(
-                "{file}: config key calcifer.dev_mode is deprecated; use top-level dev = true"
-            ));
-            Some(("calcifer.dev_mode", b))
-        }
-        Some(_) => return Err(invalid(file, "calcifer.dev_mode", "expected a boolean")),
-        None => None,
-    };
-    if let Some(d) = explicit_dev {
-        for (legacy_key, legacy_val) in [legacy_top_dev, legacy_calcifer_dev].into_iter().flatten() {
-            if legacy_val != d {
-                return Err(Error::new(
-                    Kind::Usage,
-                    "config_conflict",
-                    format!(
-                        "{file}: `dev = {d}` conflicts with deprecated `{legacy_key} = {legacy_val}`"
-                    ),
-                )
-                .remedy(format!(
-                    "remove `{legacy_key}` from {file} or run `cozy config set dev {d}`"
-                )));
-            }
-        }
-    } else if let (Some((_, top_val)), Some((_, calcifer_val))) = (legacy_top_dev, legacy_calcifer_dev)
-        && top_val != calcifer_val
-    {
-        return Err(Error::new(
-            Kind::Usage,
-            "config_conflict",
-            format!(
-                "{file}: deprecated `dev_mode = {top_val}` conflicts with `calcifer.dev_mode = {calcifer_val}`"
-            ),
-        )
-        .remedy(format!(
-            "remove `dev_mode` and `calcifer.dev_mode` from {file} and set top-level `dev`"
-        )));
-    } else if table.get("dev").is_none()
-        && let Some((_, legacy_val)) = legacy_calcifer_dev.or(legacy_top_dev)
-    {
-        table.insert("dev".into(), toml::Value::Boolean(legacy_val));
-    }
-    if table
-        .get_mut("machine")
-        .and_then(toml::Value::as_table_mut)
-        .and_then(|t| t.remove("exit_wait_s"))
-        .is_some()
-    {
-        warnings.push(format!(
-            "{file}: config key machine.exit_wait_s is deprecated and ignored; process teardown wait is fixed in code (remove `exit_wait_s` from `[machine]`)"
-        ));
-    }
     let mut ignored = |path: serde_ignored::Path<'_>| {
         warnings.push(format!("{file}: `{path}` is not a setting this cozy reads; ignored"))
     };
@@ -1358,80 +1257,29 @@ mod tests {
 
     #[test]
     fn retired_config_keys_fail_loudly() {
-        let err = Config::parse("[calcifer]\npackages = \"/tmp/packages\"\n", "config.toml").unwrap_err();
-        assert_eq!(err.kind, Kind::Usage);
-        assert_eq!(err.code, "config_retired");
-        assert!(
-            err.message.contains("calcifer.packages"),
-            "unexpected message: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn deprecated_dev_mode_aliases_warn_honor_dev_refuse_conflicts_and_self_heal() {
-        for (raw, expected_warning) in [
-            ("[calcifer]\ndev_mode = true\n", "config key calcifer.dev_mode is deprecated; use top-level dev = true"),
-            ("dev = true\n[calcifer]\ndev_mode = true\n", "config key calcifer.dev_mode is deprecated; use top-level dev = true"),
-            ("dev_mode = true\n", "config key dev_mode is deprecated; use top-level dev = true"),
-            ("dev = true\ndev_mode = true\n", "config key dev_mode is deprecated; use top-level dev = true"),
-        ] {
-            let (cfg, warnings) = Config::parse(raw, "config.toml").unwrap();
-            assert!(cfg.dev, "raw={raw}");
-            assert!(
-                warnings.iter().any(|w| w.contains(expected_warning)),
-                "raw={raw} expected deprecation warning, got {warnings:?}"
-            );
-        }
-
-        // Existing machines with `[machine] exit_wait_s` boot with a loud warning rather than crashing.
-        let (_, exit_warnings) = Config::parse("[machine]\nexit_wait_s = 10\n", "config.toml").unwrap();
-        assert!(
-            exit_warnings.iter().any(|w| w.contains("machine.exit_wait_s")),
-            "expected deprecation warning for machine.exit_wait_s, got {exit_warnings:?}"
-        );
-
-        // Contradictory `dev` vs legacy `dev_mode` fails loudly (`config_conflict`).
-        for raw in [
-            "dev = false\n[calcifer]\ndev_mode = true\n",
-            "dev = true\n[calcifer]\ndev_mode = false\n",
-            "dev = false\ndev_mode = true\n",
-            "dev_mode = true\n[calcifer]\ndev_mode = false\n",
+        for (raw, expected) in [
+            ("[calcifer]\npackages = \"/tmp/packages\"\n", "calcifer.packages"),
+            ("dev_mode = true\n", "dev_mode"),
+            ("[calcifer]\ndev_mode = true\n", "calcifer.dev_mode"),
+            ("[machine]\nexit_wait_s = 10\n", "machine.exit_wait_s"),
         ] {
             let err = Config::parse(raw, "config.toml").unwrap_err();
             assert_eq!(err.kind, Kind::Usage, "raw={raw}");
-            assert_eq!(err.code, "config_conflict", "raw={raw}");
+            assert_eq!(err.code, "config_retired", "raw={raw}");
+            assert!(
+                err.message.contains(expected),
+                "raw={raw} unexpected message: {}",
+                err.message
+            );
         }
 
-        // `cozy config set` still refuses writing deprecated/retired keys, while `set_key("dev", ...)`
-        // cleans up legacy `dev_mode` entries cleanly.
         let dir = tempfile::tempdir().unwrap();
         let home = Home::under(dir.path());
         home.open().unwrap();
-        std::fs::write(home.config(), "dev_mode = true\n[calcifer]\ndev_mode = true\nport = 8818\n").unwrap();
-
         for retired in ["calcifer.dev_mode", "dev_mode", "machine.exit_wait_s", "calcifer.packages"] {
             let err = set_key(&home, retired, Some("true")).unwrap_err();
             assert_eq!(err.code, "config_retired", "key={retired}");
         }
-
-        let (cfg, entry) = set_key(&home, "dev", Some("true")).unwrap();
-        assert!(cfg.dev);
-        assert_eq!(entry.key, "dev");
-        let saved = std::fs::read_to_string(home.config()).unwrap();
-        assert!(!saved.contains("dev_mode"), "legacy dev_mode should be removed: {saved:?}");
-        let (reparsed, warnings) = Config::parse(&saved, "config.toml").unwrap();
-        assert!(reparsed.dev);
-        assert!(warnings.is_empty(), "self-healed config should emit zero warnings: {warnings:?}");
-
-        // `set_calcifer_settings` also cleans up legacy `dev_mode` without conflict when toggling `dev`.
-        std::fs::write(home.config(), "[calcifer]\ndev_mode = true\n").unwrap();
-        set_calcifer_settings(&home, true, false, false).unwrap();
-        let after_toggle = std::fs::read_to_string(home.config()).unwrap();
-        assert!(!after_toggle.contains("dev_mode"), "legacy dev_mode should be cleaned: {after_toggle:?}");
-        let (parsed_off, warnings_off) = Config::parse(&after_toggle, "config.toml").unwrap();
-        assert!(!parsed_off.dev);
-        assert!(warnings_off.is_empty());
     }
 
     #[test]

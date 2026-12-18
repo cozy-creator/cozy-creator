@@ -773,9 +773,6 @@ pub mod job {
     /// `input`: [`super::PackageRemove`]. Calcifer's run: one remove run per package and Hub the machine `on` holds it from,
     /// summed in its result, a [`super::PackagesRemoved`].
     pub const PACKAGE_REMOVE: &str = "cozy/package_remove";
-    /// `input`: [`super::PackageLock`], of the request's `code`. Calcifer's run, with uv in its copy; its result is a
-    /// [`super::Locked`].
-    pub const PACKAGE_LOCK: &str = "cozy/package_lock";
     /// `input`: [`super::PackagePublish`], of the request's `code`. Calcifer's run; its result is a [`super::Published`].
     pub const PACKAGE_PUBLISH: &str = "cozy/package_publish";
 
@@ -784,7 +781,7 @@ pub mod job {
     pub const COZY_UPDATE: &str = "cozy/update";
 
     /// Every job a client asks, by its target.
-    pub const ALL: [&str; 7] = [MODEL_DOWNLOAD, MODEL_UPLOAD, MODEL_QUANTIZE, PACKAGE_INSTALL, PACKAGE_REMOVE, PACKAGE_LOCK, PACKAGE_PUBLISH];
+    pub const ALL: [&str; 6] = [MODEL_DOWNLOAD, MODEL_UPLOAD, MODEL_QUANTIZE, PACKAGE_INSTALL, PACKAGE_REMOVE, PACKAGE_PUBLISH];
 }
 
 /// `cozy/update`'s input: the release it updates to, and for what (`qwen-image-2 0.12.0`).
@@ -944,34 +941,12 @@ pub struct ModelQuantize {
     pub package: String,
 }
 
-/// `cozy/package_lock`'s input: the package the request's `code` is, locked for the Hub and the account it publishes to
-/// (`root`: the root namespace, Hub admins), with uv in Calcifer's copy.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PackageLock {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub root: bool,
-    /// Dependencies that may move to their newest compatible release.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub upgrade: Vec<String>,
-}
-
-/// `cozy/package_publish`'s input: the package the request's `code` is, published as `<account>/<name>@<version>` (`root`:
-/// `<name>@<version>`): staged, relocked for this Hub, built, described statically, uploaded and finalized. A version already
-/// published is answered as it is.
+/// `cozy/package_publish`'s input: the `cozy.package/1` package the request's `code` holds,
+/// validated, uploaded, and finalized on the Hub.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackagePublish {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub root: bool,
-}
-
-/// `cozy/package_lock`'s result: the new `uv.lock` and whether it changed.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Locked {
-    /// The new `uv.lock`, for the client to write into the package's folder.
-    pub lock: String,
-    pub account_index: Option<String>,
-    /// It differs from the `uv.lock` sent.
-    pub changed: bool,
 }
 
 /// `cozy/package_publish`'s result: the release, its status, bytes uploaded and the Hub's warnings.

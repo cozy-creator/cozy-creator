@@ -316,26 +316,7 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     crate::project::purge::set_window(loaded.config.calcifer.undo_seconds);
     let (began, mut steps) = (Instant::now(), Steps(Instant::now()));
     let failed = |error| refuse(home, error);
-    let primary_lock = home.calcifer_lock();
-    let legacy_lock = home.legacy_calcifer_lock();
-    if legacy_lock != primary_lock && legacy_lock.exists() {
-        // Respect a pre-upgrade Calcifer still holding the legacy lock; if free, clear any stale
-        // legacy holder record so upgraded CLI readers do not pick up dead metadata.
-        let legacy = LockFile::new(legacy_lock.as_path());
-        match legacy.try_lock(LockKind::Shared) {
-            Ok(None) => {
-                info!("another Calcifer holds this home (legacy lock)");
-                return Ok(Stopped::AnotherHolds);
-            }
-            Ok(Some(_guard)) => {
-                let mut stale_holder = legacy_lock.into_os_string();
-                stale_holder.push(".holder");
-                let _ = std::fs::remove_file(std::path::PathBuf::from(stale_holder));
-            }
-            Err(_) => {}
-        }
-    }
-    let lock = LockFile::new(primary_lock);
+    let lock = LockFile::new(home.calcifer_lock());
     let held = home
         .open()
         .and_then(|()| durable::private_dir(&home.calcifer()))

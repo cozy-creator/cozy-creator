@@ -39,10 +39,8 @@ enum LoraVerb {
     /// Update a LoRA's family, tags, trigger words or recommended strength.
     Edit(LoraEdit),
     /// Upload a LoRA as a private checkpoint.
-    #[command(hide = true)]
     Upload(LoraUpload),
     /// Publish checkpoints as a LoRA release.
-    #[command(hide = true)]
     Publish(Publish),
     /// Make a release private while keeping its checkpoints.
     Unpublish(Unpublish),
@@ -450,7 +448,7 @@ mod tests {
         cli.build();
         let names = |name: &str| cli.find_subcommand(name).unwrap().get_subcommands().filter(|command| !command.is_hide_set()).map(|command| command.get_name().to_owned()).collect::<Vec<_>>();
         assert_eq!(names("model"), ["ls", "show", "edit", "install", "uninstall", "upload", "quantize", "publish", "unpublish", "delete"]);
-        assert_eq!(names("lora"), ["ls", "show", "install", "uninstall", "edit", "unpublish", "delete"]);
+        assert_eq!(names("lora"), ["ls", "show", "install", "uninstall", "edit", "upload", "publish", "unpublish", "delete"]);
     }
 
     #[test]

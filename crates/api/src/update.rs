@@ -37,6 +37,8 @@ pub struct RcRelease {
     pub sha256: String,
     /// Checksum index file name that supplied this entry (`SHA256SUMS` or `SHA256SUMS.old`).
     pub index: String,
+    /// All `cozy` versions listed for this platform in `SHA256SUMS`, newest first.
+    pub builds: Vec<String>,
 }
 
 /// The open RC minor for a `cozy` version: the minor after a release (`0.28.0` -> `0.29.0`,
@@ -109,7 +111,8 @@ pub fn parse_rc_release(
     platform: &str,
 ) -> Result<RcRelease, Error> {
     let rc = normalize_rc_tag(rc_version)?;
-    let Some(build) = crate::prerelease::rc_build(sums, "cozy", platform) else {
+    let all_builds = crate::prerelease::rc_builds(sums, "cozy", platform);
+    let Some(build) = all_builds.first() else {
         return Err(Error::new(
             Kind::NotFound,
             "release_not_found",
@@ -124,25 +127,39 @@ pub fn parse_rc_release(
             format!("invalid sha256 for {} in {index}", build.file),
         ));
     }
+    let builds = all_builds.iter().map(|b| b.version.clone()).collect();
     Ok(RcRelease {
         rc,
-        version: build.version,
-        file: build.file,
+        version: build.version.clone(),
+        file: build.file.clone(),
         sha256: build.sha256.to_ascii_lowercase(),
         index: index.to_owned(),
+        builds,
     })
 }
 
 /// Reads the rolling RC prerelease `SHA256SUMS` (falling back to `SHA256SUMS.old` while CI swaps
 /// the index), verifies its Sigstore attestation bundle (`SHA256SUMS.sigstore.jsonl` signed by
 /// `rc-dev.yaml` on `refs/heads/rc/<rc>`), and returns the newest `cozy` build for this host
-/// platform (xs-248).
+/// platform (xs-248, CL-9).
 pub async fn rc_release(dir: &str, rc_version: &str) -> Result<RcRelease, Error> {
     let rc = normalize_rc_tag(rc_version)?;
-    let (index, sums) = rc_sums_text(dir).await?;
-    let (bundles_url, bundles_text) = rc_sums_bundles_text(dir).await?;
-    crate::prerelease::verify_rc_sums(&rc, &sums, &bundles_url, &bundles_text)?;
-    parse_rc_release(&rc, &sums, &index, &current_platform())
+    let resolved = crate::prerelease::fetch_verified_rc_sums(dir, &rc, |url| async move {
+        match text(&url).await {
+            Ok(body) => Ok(Some(body)),
+            Err(e) if e.code == "release_not_found" => Ok(None),
+            Err(e) => Err(e),
+        }
+    })
+    .await?
+    .ok_or_else(|| {
+        Error::new(
+            Kind::NotFound,
+            "release_not_found",
+            format!("Cozy couldn't find SHA256SUMS or SHA256SUMS.old at {dir}."),
+        )
+    })?;
+    parse_rc_release(&rc, &resolved.sums, &resolved.index, &current_platform())
 }
 
 /// Verifies the per-file Sigstore attestation bundle (`<file>.sigstore.jsonl`, signed by
@@ -447,45 +464,6 @@ fn verify_and_install_rc_file(
     })
 }
 
-/// Reads an RC prerelease's `SHA256SUMS`, falling back to `SHA256SUMS.old` on 404 while
-/// `rc-dev.yaml` atomically rotates the index.
-async fn rc_sums_text(dir: &str) -> Result<(String, String), Error> {
-    for name in ["SHA256SUMS", "SHA256SUMS.old"] {
-        let url = format!("{dir}/{name}");
-        match text(&url).await {
-            Ok(body) => return Ok((name.to_owned(), body)),
-            Err(e) if e.code == "release_not_found" => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(Error::new(
-        Kind::NotFound,
-        "release_not_found",
-        format!("Cozy couldn't find SHA256SUMS or SHA256SUMS.old at {dir}."),
-    ))
-}
-
-/// Reads an RC prerelease's `SHA256SUMS.sigstore.jsonl`, falling back to `.old` on 404 while
-/// `rc-dev.yaml` atomically rotates the bundle file. Missing bundles fail closed with `unattested`.
-async fn rc_sums_bundles_text(dir: &str) -> Result<(String, String), Error> {
-    for name in [
-        crate::prerelease::RC_SUMS_BUNDLES,
-        crate::prerelease::RC_SUMS_BUNDLES_OLD,
-    ] {
-        let url = format!("{dir}/{name}");
-        match text(&url).await {
-            Ok(body) => return Ok((url, body)),
-            Err(e) if e.code == "release_not_found" => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(Error::new(
-        Kind::Validation,
-        "unattested",
-        format!("Cozy couldn't find SHA256SUMS.sigstore.jsonl at {dir}."),
-    ))
-}
-
 /// A release document, read whole by TensorFS's one GET rule; the archive it names is held to its digest.
 async fn text(url: &str) -> Result<String, Error> {
     let mut body = Vec::new();
@@ -664,6 +642,7 @@ mod tests {
             file: "cozy-0.29.0-dev+gdeadbeef-linux-x86_64".into(),
             sha256: "a".repeat(64),
             index: "SHA256SUMS".into(),
+            builds: vec!["0.29.0-dev+gdeadbeef".into()],
         };
 
         let err = verify_and_install_rc_file(
@@ -702,6 +681,7 @@ mod tests {
             file: "cozy-0.29.0-dev+gdeadbeef-linux-x86_64".into(),
             sha256: wrong_sha.clone(),
             index: "SHA256SUMS".into(),
+            builds: vec!["0.29.0-dev+gdeadbeef".into()],
         };
         let err = verify_and_install_rc_file(
             &wrong_release,
@@ -728,6 +708,7 @@ mod tests {
             file: "cozy-0.29.0-dev+gdeadbeef-linux-x86_64".into(),
             sha256: good_sha.clone(),
             index: "SHA256SUMS.old".into(),
+            builds: vec!["0.29.0-dev+gdeadbeef".into()],
         };
         let installed = verify_and_install_rc_file(
             &good_release,

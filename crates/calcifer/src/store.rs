@@ -452,7 +452,6 @@ pub(crate) enum Task {
     Warm,
     Remove,
     Update,
-    Lock,
     Publish,
 }
 
@@ -467,7 +466,6 @@ impl Task {
             Task::Warm => "warm",
             Task::Remove => "remove",
             Task::Update => "update",
-            Task::Lock => "lock",
             Task::Publish => "publish",
         }
     }
@@ -481,7 +479,6 @@ impl Task {
             job::MODEL_QUANTIZE => Task::Quantize,
             job::PACKAGE_INSTALL => Task::Install,
             job::PACKAGE_REMOVE => Task::Remove,
-            job::PACKAGE_LOCK => Task::Lock,
             job::PACKAGE_PUBLISH => Task::Publish,
             job::COZY_UPDATE => Task::Update,
             _ => Task::None,

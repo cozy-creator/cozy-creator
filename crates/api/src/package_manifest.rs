@@ -445,7 +445,7 @@ pub type PromptProfileSet = BTreeMap<String, PromptDialectProfile>;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PackageManifest {
     /// Schema/format identifier (`"cozy.package/1"`).
-    #[serde(default = "default_format", alias = "schema")]
+    #[serde(default = "default_format")]
     pub format: String,
     /// Canonical Hub package path (`"_/flux-2"`, `"acme/my-tool"`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -463,13 +463,13 @@ pub struct PackageManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module: Option<ModuleArtifact>,
     /// Optional custom GPU kernel bundles (`.wasm` modules only); non-empty implies isolated GPU worker.
-    #[serde(default, alias = "custom_kernel_bundles", skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kernels: Vec<CustomKernelBundle>,
     /// One-line human-readable package summary.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
-    /// Declared functions (canonical `functions`, accepting `entrypoints` alias).
-    #[serde(default, alias = "entrypoints")]
+    /// Declared functions.
+    #[serde(default)]
     pub functions: Vec<Value>,
     /// Named prompting profile sets keyed by set name -> dialect (`"default"` required).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -683,6 +683,119 @@ impl PackageManifest {
             Err(errors)
         }
     }
+
+    /// Strict Hub publish validation matching TensorHub's `packagemanifest` rules (CL-4):
+    /// rejects retired/unknown top-level keys, retired function `invocable` keys, missing
+    /// `package`/`release`, and invalid or duplicate function identifiers (`^[A-Za-z_][A-Za-z0-9_]{0,127}$`).
+    pub fn validate_for_publish(doc: &Value) -> Result<(), Vec<String>> {
+        const ALLOWED_TOP_LEVEL: &[&str] = &[
+            "format",
+            "package",
+            "release",
+            "cozy",
+            "family",
+            "module",
+            "kernels",
+            "summary",
+            "functions",
+            "prompting",
+            "recipes",
+            "retired_fields",
+        ];
+        const RETIRED_TOP_LEVEL: &[&str] = &[
+            "application",
+            "entrypoints",
+            "schema",
+            "custom_kernel_bundles",
+            "uses_custom_gpu_kernels",
+            "python",
+            "runtime_build",
+            "sdk",
+            "sdk_fallback",
+            "dependencies",
+            "callees",
+            "closures",
+        ];
+
+        let mut errors = Vec::new();
+        let Some(obj) = doc.as_object() else {
+            return Err(vec!["manifest must be a JSON object".into()]);
+        };
+        for key in obj.keys() {
+            if RETIRED_TOP_LEVEL.contains(&key.as_str()) {
+                errors.push(format!("retired manifest key {key:?}"));
+            } else if !ALLOWED_TOP_LEVEL.contains(&key.as_str()) {
+                errors.push(format!("unknown manifest key {key:?}"));
+            }
+        }
+        if obj
+            .get("package")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            errors.push("manifest must declare `package` in canonical `org/name` form".into());
+        }
+        if obj
+            .get("release")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            errors.push("manifest must declare a canonical SemVer `release`".into());
+        }
+        if let Some(functions) = obj.get("functions").and_then(Value::as_array) {
+            let mut seen = std::collections::HashSet::new();
+            for (idx, func) in functions.iter().enumerate() {
+                let Some(fobj) = func.as_object() else {
+                    errors.push(format!("functions[{idx}] must be a JSON object"));
+                    continue;
+                };
+                if fobj.contains_key("invocable") {
+                    errors.push(format!(
+                        "functions[{idx}]: retired manifest key \"invocable\""
+                    ));
+                }
+                match fobj.get("name").and_then(Value::as_str) {
+                    Some(name) if is_valid_function_ident(name) => {
+                        if !seen.insert(name.to_owned()) {
+                            errors.push(format!("duplicate function name {name:?}"));
+                        }
+                    }
+                    Some(name) => errors.push(format!(
+                        "functions[{idx}]: invalid function name {name:?} (must match ^[A-Za-z_][A-Za-z0-9_]{{0,127}}$)"
+                    )),
+                    None => errors.push(format!("functions[{idx}]: missing string `name`")),
+                }
+            }
+        }
+        match Self::from_value(doc) {
+            Ok(parsed) => {
+                if let Err(static_errs) = parsed.validate_static() {
+                    errors.extend(static_errs);
+                }
+            }
+            Err(e) => errors.push(e),
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+/// Whether `name` matches the Hub's canonical function identifier grammar (`^[A-Za-z_][A-Za-z0-9_]{0,127}$`).
+pub fn is_valid_function_ident(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 fn validate_prompt_types_in_json(fn_name: &str, ty: &Value, errors: &mut Vec<String>) {

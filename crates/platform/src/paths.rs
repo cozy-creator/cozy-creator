@@ -107,11 +107,6 @@ impl Home {
         self.cache_dir().join("update-offer.json")
     }
 
-    /// Legacy `<root>/bin` directory used before unifying on `~/.local/bin/cozy`.
-    pub fn legacy_binary(&self) -> PathBuf {
-        self.root.join("bin").join(exe("cozy"))
-    }
-
     /// Canonical installer binary path: `<user_home>/.local/bin/cozy` for a standard `<user_home>/.cozy`
     /// home (matching `cargo-dist`), staying inside `<COZY_HOME>/bin/cozy` when `COZY_HOME` /
     /// [`Home::at`] overrides the home root.
@@ -121,7 +116,7 @@ impl Home {
         {
             return user_home.join(".local").join("bin").join(exe("cozy"));
         }
-        self.legacy_binary()
+        self.root.join("bin").join(exe("cozy"))
     }
 
     /// The path of the installed `cozy`, which Calcifer and the machine run, wherever its
@@ -130,23 +125,17 @@ impl Home {
         self.root.join("installed")
     }
 
-    /// The installed `cozy` as a file that is there: the one `installed` records (migrating a
-    /// legacy `~/.cozy/bin/cozy` recording to `~/.local/bin/cozy` once present), else the
-    /// canonical installer `binary`, else `legacy_binary`.
+    /// The installed `cozy` as a file that is there: the one `installed` records, else the
+    /// canonical installer `binary`.
     pub fn launcher(&self) -> Option<PathBuf> {
-        let canonical = self.binary();
-        let legacy = self.legacy_binary();
         let recorded = std::fs::read_to_string(self.installed())
             .ok()
             .map(|text| PathBuf::from(text.trim_end()))
             .filter(|path| path.is_file());
-        if let Some(path) = recorded {
-            if path == legacy && canonical != legacy && canonical.is_file() {
-                return Some(canonical);
-            }
-            return Some(path);
-        }
-        [canonical, legacy].into_iter().find(|path| path.is_file())
+        recorded.or_else(|| {
+            let canonical = self.binary();
+            canonical.is_file().then_some(canonical)
+        })
     }
 
     /// Directory reserved strictly for native GPU sidecars (`~/.cozy/sidecars`).
@@ -219,11 +208,6 @@ impl Home {
         self.logs_dir().join("health.log")
     }
 
-    /// Legacy `<home>/calcifer/health.log` location kept for upgrade fallback reads.
-    pub fn legacy_calcifer_health(&self) -> PathBuf {
-        self.calcifer().join("health.log")
-    }
-
     pub fn calcifer_log(&self) -> PathBuf {
         self.logs_dir().join("calcifer.log")
     }
@@ -232,11 +216,6 @@ impl Home {
     /// `<runtime_dir>/calcifer.lock.holder`).
     pub fn calcifer_lock(&self) -> PathBuf {
         self.runtime_dir().join("calcifer.lock")
-    }
-
-    /// Legacy `<home>/calcifer/calcifer.lock` path checked during upgrades.
-    pub fn legacy_calcifer_lock(&self) -> PathBuf {
-        self.calcifer().join("calcifer.lock")
     }
 
     /// Serializes concurrent CLI Calcifer starts (`<runtime_dir>/calcifer-start.lock`).
@@ -466,10 +445,6 @@ mod tests {
         assert_eq!(home.tmp_dir(), dir.join(".cozy/cache/tmp"));
         assert_eq!(home.calcifer_lock(), dir.join(".cozy/run/calcifer.lock"));
         assert_eq!(
-            home.legacy_calcifer_lock(),
-            dir.join(".cozy/calcifer/calcifer.lock")
-        );
-        assert_eq!(
             home.calcifer_start_lock(),
             dir.join(".cozy/run/calcifer-start.lock")
         );
@@ -488,10 +463,6 @@ mod tests {
         );
         assert_eq!(home.binary(), dir.join(".local/bin").join(exe("cozy")));
         assert_eq!(
-            home.legacy_binary(),
-            dir.join(".cozy/bin").join(exe("cozy"))
-        );
-        assert_eq!(
             home.sidecars_versioned("0.29.0"),
             dir.join(".cozy/sidecars/v0.29.0")
         );
@@ -507,18 +478,10 @@ mod tests {
     }
 
     #[test]
-    fn launcher_migrates_legacy_recording_to_canonical_local_bin() {
+    fn launcher_prefers_recorded_then_canonical_binary() {
         let dir = scratch_dir("launcher");
         let home = Home::under(&dir);
-        let legacy = home.legacy_binary();
         let canonical = home.binary();
-        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        std::fs::write(&legacy, b"old").unwrap();
-        std::fs::write(home.installed(), legacy.to_string_lossy().as_bytes()).unwrap();
-        // Before ~/.local/bin/cozy exists, launcher falls back to legacy ~/.cozy/bin/cozy.
-        assert_eq!(home.launcher().as_deref(), Some(legacy.as_path()));
-
-        // Once ~/.local/bin/cozy exists, launcher prefers it over legacy ~/.cozy/bin/cozy.
         std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
         std::fs::write(&canonical, b"new").unwrap();
         assert_eq!(home.launcher().as_deref(), Some(canonical.as_path()));

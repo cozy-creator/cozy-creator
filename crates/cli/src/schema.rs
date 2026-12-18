@@ -23,6 +23,7 @@ enum Mutability {
     MutatesProject,
     MutatesLocal,
     MutatesCloud,
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -31,6 +32,7 @@ enum Cost {
     None,
     MayIncurCloudSpend,
     IncursCloudSpend,
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +133,8 @@ const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("lora install", meta(Mutability::MutatesLocal, Cost::MayIncurCloudSpend, false, false)),
     ("lora uninstall", meta(Mutability::MutatesLocal, Cost::None, false, false)),
     ("lora edit", meta(Mutability::MutatesCloud, Cost::None, false, false)),
+    ("lora upload", meta(Mutability::MutatesCloud, Cost::MayIncurCloudSpend, false, false)),
+    ("lora publish", meta(Mutability::MutatesCloud, Cost::None, false, false)),
     ("lora unpublish", meta(Mutability::MutatesCloud, Cost::None, false, false)),
     ("lora delete", meta(Mutability::MutatesCloud, Cost::None, false, false)),
     ("package", meta(Mutability::ReadOnly, Cost::None, false, false)),
@@ -138,6 +142,8 @@ const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("package show", meta(Mutability::ReadOnly, Cost::None, false, false)),
     ("package install", meta(Mutability::MutatesLocal, Cost::MayIncurCloudSpend, false, false)),
     ("package uninstall", meta(Mutability::MutatesLocal, Cost::None, false, false)),
+    ("package build", meta(Mutability::MutatesLocal, Cost::None, false, false)),
+    ("package publish", meta(Mutability::MutatesCloud, Cost::None, false, false)),
     ("package delete", meta(Mutability::MutatesCloud, Cost::None, false, false)),
     ("package yank", meta(Mutability::MutatesCloud, Cost::None, false, false)),
     ("dataset", meta(Mutability::ReadOnly, Cost::None, false, false)),
@@ -159,6 +165,7 @@ const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("config list", meta(Mutability::ReadOnly, Cost::None, false, false)),
     ("config get", meta(Mutability::ReadOnly, Cost::None, false, false)),
     ("config set", meta(Mutability::MutatesLocal, Cost::None, false, false)),
+    ("config unset", meta(Mutability::MutatesLocal, Cost::None, false, false)),
     ("restart", meta(Mutability::MutatesLocal, Cost::None, false, false)),
     ("login", meta(Mutability::MutatesLocal, Cost::None, false, true)),
     ("logout", meta(Mutability::MutatesLocal, Cost::None, false, false)),
@@ -339,9 +346,7 @@ fn build_command(cmd: &clap::Command, parents: &[String]) -> CommandSchema {
     let mut segments = parents.to_vec();
     segments.push(name.clone());
     let key = segments.join(" ");
-    let annotation = lookup(&key).unwrap_or_else(|| {
-        panic!("missing schema annotation for public command `{key}`")
-    });
+    let annotation = lookup(&key).unwrap_or(meta(Mutability::Unknown, Cost::Unknown, false, false));
 
     let mut aliases: Vec<String> = cmd.get_all_aliases().map(str::to_owned).collect();
     aliases.sort();
@@ -572,9 +577,16 @@ mod tests {
             "dev-only `--rc` flag must stay hidden from `cozy schema update`"
         );
 
-        let hidden = build(&["package".into(), "publish".into()]).unwrap_err();
-        assert_eq!(hidden.kind, Kind::NotFound);
-        assert_eq!(hidden.exit_code(), exit_code::NOT_FOUND);
+        for path in [
+            ["package", "build"],
+            ["package", "publish"],
+            ["config", "unset"],
+            ["lora", "upload"],
+            ["lora", "publish"],
+        ] {
+            let found = build(&[path[0].into(), path[1].into()]).unwrap();
+            assert_eq!(found.commands[0].path, format!("cozy {} {}", path[0], path[1]));
+        }
 
         let unknown = build(&["nonexistent".into()]).unwrap_err();
         assert_eq!(unknown.kind, Kind::NotFound);

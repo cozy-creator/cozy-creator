@@ -1,6 +1,10 @@
 //! `cozy machine`: this computer's machine (`local`, started when used), machines rented on any
 //! Hub, and other computers' machines added by address. Every machine is reached through Calcifer.
-use std::process::ExitCode;
+use std::{
+    io::{IsTerminal as _, Read as _},
+    path::PathBuf,
+    process::ExitCode,
+};
 
 use clap::Subcommand;
 use api::{
@@ -136,9 +140,11 @@ enum Verb {
         ttl: u64,
     },
     /// Pair with another computer's machine using a single-use token from `cozy machine share`.
+    /// Reads the token from `--token-file <FILE|->`, piped stdin, or an interactive prompt (never argv).
     Join {
-        /// Pairing token (`cozy-pair://v1/...`) printed by `cozy machine share`.
-        token: String,
+        /// Read the pairing token from this file (`-` for stdin).
+        #[arg(long, value_name = "FILE")]
+        token_file: Option<PathBuf>,
         /// Local alias to use for this paired machine.
         #[arg(long, value_name = "ALIAS")]
         name: Option<String>,
@@ -185,7 +191,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             .await
         }
         Verb::Share { tier, ttl } => share(ctx, tier, ttl).await,
-        Verb::Join { token, name } => join(ctx, token, name).await,
+        Verb::Join { token_file, name } => join(ctx, token_file, name).await,
         Verb::Unshare { name } => unshare(ctx, &name).await,
         Verb::Use { machines } => use_machines(ctx, machines).await,
     }
@@ -308,18 +314,93 @@ async fn share(ctx: &Context, tier: PeerTier, ttl: u64) -> Result<ExitCode, Erro
         .field("expires in", expires)
         .field("addresses", addresses)
         .field("token", &shared.token)
-        .note(format!(
-            "on the other computer: cozy machine join {}",
-            shared.token
-        ))
+        .note("on the other computer: cozy machine join --token-file - (or paste at the `cozy machine join` prompt)")
         .print(ctx);
     Ok(ExitCode::SUCCESS)
 }
 
-async fn join(ctx: &Context, token: String, name: Option<String>) -> Result<ExitCode, Error> {
+fn read_pairing_token(token_file: Option<&PathBuf>) -> Result<String, Error> {
+    let io_err = |e: std::io::Error| {
+        Error::new(
+            Kind::Usage,
+            "pairing_token_unreadable",
+            format!("cannot read pairing token: {e}"),
+        )
+    };
+    let raw = if let Some(path) = token_file {
+        let mut bytes = Vec::new();
+        if path.as_os_str() == "-" {
+            std::io::stdin()
+                .take(4097)
+                .read_to_end(&mut bytes)
+                .map_err(io_err)?;
+        } else {
+            std::fs::File::open(path)
+                .map_err(io_err)?
+                .take(4097)
+                .read_to_end(&mut bytes)
+                .map_err(io_err)?;
+        }
+        if bytes.len() > 4096 {
+            return Err(Error::new(
+                Kind::Usage,
+                "pairing_token_invalid",
+                "pairing token exceeds 4096 bytes",
+            ));
+        }
+        String::from_utf8(bytes)
+            .map_err(|_| {
+                Error::new(
+                    Kind::Usage,
+                    "pairing_token_invalid",
+                    "pairing token must be UTF-8",
+                )
+            })?
+            .trim()
+            .to_owned()
+    } else if !std::io::stdin().is_terminal() {
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .take(4097)
+            .read_to_end(&mut bytes)
+            .map_err(io_err)?;
+        if bytes.len() > 4096 {
+            return Err(Error::new(
+                Kind::Usage,
+                "pairing_token_invalid",
+                "pairing token exceeds 4096 bytes",
+            ));
+        }
+        String::from_utf8(bytes)
+            .map_err(|_| {
+                Error::new(
+                    Kind::Usage,
+                    "pairing_token_invalid",
+                    "pairing token must be UTF-8",
+                )
+            })?
+            .trim()
+            .to_owned()
+    } else {
+        crate::project::vault::credential(None, "Pairing token: ", false)?
+            .trim()
+            .to_owned()
+    };
+    if raw.is_empty() {
+        return Err(Error::new(
+            Kind::Usage,
+            "pairing_token_invalid",
+            "an empty pairing token is not accepted",
+        ));
+    }
+    Ok(raw)
+}
+
+async fn join(ctx: &Context, token_file: Option<PathBuf>, name: Option<String>) -> Result<ExitCode, Error> {
     if let Some(ref alias) = name {
         route(alias)?;
     }
+    let token = read_pairing_token(token_file.as_ref())?;
     let ask = JoinMachine { token, name };
     let joined: Machine = ctx
         .calcifer()
@@ -540,25 +621,30 @@ mod tests {
             }
         ));
 
-        let join_default =
-            MachineCli::try_parse_from(["machine", "join", "cozy-pair://v1/abc"]).unwrap();
+        let join_default = MachineCli::try_parse_from(["machine", "join"]).unwrap();
         assert!(matches!(
             join_default.args.verb,
-            Verb::Join { ref token, name: None } if token == "cozy-pair://v1/abc"
+            Verb::Join {
+                token_file: None,
+                name: None
+            }
         ));
 
         let join_named = MachineCli::try_parse_from([
             "machine",
             "join",
-            "cozy-pair://v1/abc",
+            "--token-file",
+            "-",
             "--name",
             "studio",
         ])
         .unwrap();
         assert!(matches!(
             join_named.args.verb,
-            Verb::Join { ref token, name: Some(ref alias) }
-                if token == "cozy-pair://v1/abc" && alias == "studio"
+            Verb::Join { ref token_file, name: Some(ref alias) }
+                if token_file.as_deref() == Some(std::path::Path::new("-")) && alias == "studio"
         ));
+
+        assert!(MachineCli::try_parse_from(["machine", "join", "cozy-pair://v1/abc"]).is_err());
     }
 }
