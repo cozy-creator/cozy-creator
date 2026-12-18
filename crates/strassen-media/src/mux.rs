@@ -691,7 +691,7 @@ pub(crate) fn reject_if_symlink(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Atomically create a brand-new regular file with `O_NOFOLLOW` (Linux x86_64/aarch64 & macOS)
+/// Atomically create a brand-new regular file with `platform::durable::open_nofollow`
 /// and `create_new(true)`, refusing symlinks and pre-existing files.
 #[cfg(feature = "ffmpeg")]
 fn create_new_file_no_follow(path: &Path) -> Result<File> {
@@ -700,26 +700,8 @@ fn create_new_file_no_follow(path: &Path) -> Result<File> {
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // `O_NOFOLLOW` on Linux x86_64 (`0x20000`) atomically refuses symlink targets.
-        opts.custom_flags(0x20000);
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // `O_NOFOLLOW` on Linux aarch64 (`0x8000` / `0o100000`) atomically refuses symlink targets.
-        opts.custom_flags(0x8000);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // `O_NOFOLLOW` on macOS (`0x0100`) atomically refuses symlink targets.
-        opts.custom_flags(0x0100);
-    }
-
-    Ok(opts.open(path)?)
+    platform::durable::open_nofollow(path, &opts)
+        .map_err(|e| MediaError::Io(std::io::Error::from(e)))
 }
 
 /// Allowlisted `ffmpeg`/`ffprobe` demuxers for untrusted media files (cl-1365).

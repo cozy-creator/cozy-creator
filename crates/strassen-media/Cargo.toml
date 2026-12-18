@@ -14,10 +14,11 @@ path = "src/lib.rs"
 [features]
 default = ["ffmpeg"]
 # Subprocess-backed ffmpeg/ffprobe MP4 muxing, reading, packet-copy splicing, and image decoding.
-ffmpeg = ["dep:serde_json"]
+ffmpeg = ["dep:platform", "dep:serde_json"]
 
 [dependencies]
 flate2 = { workspace = true, default-features = false, features = ["zlib-rs"] }
+platform = { workspace = true, features = ["seams-core"], optional = true }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
