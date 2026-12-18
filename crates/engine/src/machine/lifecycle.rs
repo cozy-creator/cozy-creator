@@ -4,8 +4,10 @@
 //! is no use (cl-1203: an RC follower's updates every few minutes kept hougetsu up for hours): it
 //! holds the release while it runs and restarts nothing, unless a keepalive says someone waits on
 //! it (a run Calcifer holds for it, cl-1236): then its end restarts it. The clock is durable state, never a
-//! sample held in memory: the journal's last job end and the ledger's idle start (this rental's
-//! first boot, or a keepalive), so restarts and updates neither shorten nor lose it. This computer's machine counts the same clock from its start: after 5 minutes its
+//! sample held in memory: the journal's last job end, the ledger's persisted last job end
+//! (cl-1423, for restarts where sealed/encrypted journals are locked on boot), and the ledger's
+//! idle start (this rental's first boot, or a keepalive), so restarts and updates neither shorten
+//! nor lose it. This computer's machine counts the same clock from its start: after 5 minutes its
 //! executors outside the warm sets exit and give back every byte they held, after 15 it exits
 //! itself (Calcifer starts it again when something uses it), unless another computer's controller
 //! is authorized to use it or a warm set keeps a member in memory (a warming API request). A client following a run or a log, reading an output or uploading an object, holds either
@@ -51,6 +53,10 @@ pub(crate) struct Jobs {
 struct Ledger {
     /// When the idle clock last started without a job: first boot, or a keepalive.
     idle_since_ms: i64,
+    /// When the last real job ended (unix ms), persisted so restarts with sealed/locked journals
+    /// (where `engine.jobs(0)` cannot inspect encrypted scopes on boot) retain the true idle
+    /// baseline instead of falling back to `idle_since_ms` and releasing immediately (cl-1423).
+    last_job_ended_ms: i64,
     /// When the current consecutive streak of idle keepalive renewals (without a real job ending
     /// since) began (unix ms). Cleared once a real job runs or completes.
     keepalive_streak_start_ms: i64,
@@ -180,11 +186,18 @@ impl Lifecycle {
         if ledger.idle_since_ms == 0 {
             ledger.idle_since_ms = now_ms();
         }
+        let initial_ended_ms = ledger.last_job_ended_ms;
         let lifecycle = Arc::new(Self {
             rental,
             grace,
             path,
-            state: Mutex::new(State { ledger, jobs: Jobs::default(), sampled: 0, holding: false, activating: false }),
+            state: Mutex::new(State {
+                ledger,
+                jobs: Jobs { working: false, ended_ms: initial_ended_ms },
+                sampled: 0,
+                holding: false,
+                activating: false,
+            }),
             admissions: AtomicUsize::new(0),
             epoch: AtomicU64::new(0),
             following: AtomicUsize::new(0),
@@ -207,9 +220,13 @@ impl Lifecycle {
     }
 
     /// When the idle clock runs out: 15 minutes after the latest of its start, the last job's end
-    /// and the last bytes an output read or an upload moved.
+    /// (live or persisted in the ledger) and the last bytes an output read or an upload moved.
     fn idle_end(&self, state: &State) -> i64 {
-        let used = state.jobs.ended_ms.max(self.transferred.load(Ordering::Acquire));
+        let used = state
+            .jobs
+            .ended_ms
+            .max(state.ledger.last_job_ended_ms)
+            .max(self.transferred.load(Ordering::Acquire));
         state.ledger.idle_since_ms.max(used) + self.window()
     }
 
@@ -396,8 +413,27 @@ impl Lifecycle {
     /// The journal's jobs as read after admission epoch `epoch`.
     pub(crate) fn observe(&self, jobs: Jobs, epoch: u64) {
         let mut state = self.state.lock().unwrap();
-        state.jobs = jobs;
+        let ended_ms = jobs
+            .ended_ms
+            .max(state.jobs.ended_ms)
+            .max(state.ledger.last_job_ended_ms);
+        state.jobs = Jobs { working: jobs.working, ended_ms };
         state.sampled = epoch;
+        // Persist newly observed job completions (and clear any idle keepalive streak when real
+        // work ran) so restarts with sealed/locked journals retain the true idle baseline without
+        // storing any secret, prompt, or project metadata (cl-1423).
+        if ended_ms > state.ledger.last_job_ended_ms
+            || (jobs.working && state.ledger.keepalive_streak_start_ms != 0)
+        {
+            let mut ledger = state.ledger.clone();
+            ledger.last_job_ended_ms = ledger.last_job_ended_ms.max(ended_ms);
+            ledger.keepalive_streak_start_ms = 0;
+            if let Err(error) = self.save(&ledger) {
+                tracing::warn!("the idle ledger could not record job activity: {error}");
+            } else {
+                state.ledger = ledger;
+            }
+        }
     }
 
     /// The journal could not be read after admission epoch `epoch`: its last reading stands for it, so the idle clock runs on
@@ -406,9 +442,10 @@ impl Lifecycle {
         self.state.lock().unwrap().sampled = epoch;
     }
 
-    /// The last job end this lifecycle has read.
+    /// The last job end this lifecycle has read (or restored from the durable ledger).
     pub(crate) fn ended_ms(&self) -> i64 {
-        self.state.lock().unwrap().jobs.ended_ms
+        let state = self.state.lock().unwrap();
+        state.jobs.ended_ms.max(state.ledger.last_job_ended_ms)
     }
 
     /// `POST /v1/keepalive`: restarts the idle clock once; answers the new deadline.
@@ -490,13 +527,22 @@ impl Lifecycle {
         self.release(true)
     }
 
+    #[cfg(test)]
+    fn claim_at(&self, now: i64) -> io::Result<bool> {
+        self.release_at(true, now)
+    }
+
     /// Takes the release on a current reading with nothing working, its idle clock or not (`due`).
     fn release(&self, due: bool) -> io::Result<bool> {
+        self.release_at(due, now_ms())
+    }
+
+    fn release_at(&self, due: bool, now: i64) -> io::Result<bool> {
         let mut state = self.state.lock().unwrap();
         if state.ledger.released {
             return Ok(true);
         }
-        if state.activating || self.working(&state) || (due && !self.due(&state, now_ms())) {
+        if state.activating || self.working(&state) || (due && !self.due(&state, now)) {
             return Ok(false);
         }
         let mut ledger = state.ledger.clone();
@@ -930,5 +976,130 @@ mod tests {
             .renew_at(t0 + 12 * 600_000 + grace)
             .expect_err("idle release due after 15 min without keepalive");
         assert_eq!(err.code, "machine_released");
+    }
+
+    #[test]
+    fn sealed_boot_restart_preserves_last_job_ended_ms_and_does_not_release_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("idle.json");
+        let grace = IDLE_GRACE_MS; // 15 min
+        let lifecycle = Lifecycle::open(path.clone(), true, true, grace).unwrap();
+        let t0 = lifecycle.state.lock().unwrap().ledger.idle_since_ms;
+
+        // Real job runs and completes at t = 19 min (past t0 + 15 min).
+        let t_job = t0 + 19 * 60_000;
+        let epoch = lifecycle.epoch();
+        lifecycle.observe(Jobs { working: true, ended_ms: 0 }, epoch);
+        lifecycle.observe(Jobs { working: false, ended_ms: t_job }, epoch);
+
+        // Persisted ledger must record last_job_ended_ms cleanly.
+        let persisted: Ledger = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted.idle_since_ms, t0);
+        assert_eq!(persisted.last_job_ended_ms, t_job);
+        assert!(!persisted.released);
+
+        // Simulate RC-update restart 10s later with sealed_boot (journal locked -> jobs = (false, 0)).
+        let t_restart = t_job + 10_000;
+        let restarted = Lifecycle::open(path.clone(), true, false, grace).unwrap();
+        restarted.observe(Jobs { working: false, ended_ms: 0 }, restarted.epoch());
+
+        assert_eq!(restarted.ended_ms(), t_job);
+        assert_eq!(restarted.deadline_ms(), t_job + grace);
+        // Must NOT release on first tick after restart, nor 1ms before 15m after job ended.
+        assert!(!restarted.claim_at(t_restart).unwrap());
+        assert!(!restarted.claim_at(t_job + grace - 1).unwrap());
+        assert!(!restarted.released());
+
+        // Releases cleanly at t = 34 min (exactly 15 min after the last job ended).
+        assert!(restarted.claim_at(t_job + grace).unwrap());
+        assert!(restarted.released());
+    }
+
+    #[test]
+    fn cl1203_idle_update_restart_without_jobs_still_releases_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("idle.json");
+        let grace = IDLE_GRACE_MS; // 15 min
+        let lifecycle = Lifecycle::open(path.clone(), true, true, grace).unwrap();
+        let t0 = lifecycle.state.lock().unwrap().ledger.idle_since_ms;
+
+        // No real jobs ran before an update restart at t = 19 min.
+        lifecycle.observe(Jobs { working: false, ended_ms: 0 }, lifecycle.epoch());
+        let restarted = Lifecycle::open(path, true, false, grace).unwrap();
+        restarted.observe(Jobs { working: false, ended_ms: 0 }, restarted.epoch());
+
+        assert_eq!(restarted.ended_ms(), 0);
+        assert_eq!(restarted.deadline_ms(), t0 + grace);
+        // cl-1203 invariant: updates without real work never extend the idle clock.
+        assert!(restarted.claim_at(t0 + 19 * 60_000).unwrap());
+        assert!(restarted.released());
+    }
+
+    #[test]
+    fn cl1236_keepalive_during_update_still_restarts_clock_on_update_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("idle.json");
+        let grace = 60_000; // 1 min
+        let lifecycle = Lifecycle::open(path.clone(), true, true, grace).unwrap();
+
+        // Update holds the release while running.
+        let _updating = lifecycle.update().unwrap();
+        // Move idle_since_ms past the original deadline while the update runs.
+        let now = now_ms();
+        lifecycle.state.lock().unwrap().ledger.idle_since_ms = now - 2 * grace;
+
+        // Keepalive during update succeeds and marks `waited` (cl-1236).
+        let t_ka = now - 5_000;
+        let _ = lifecycle.renew_at(t_ka).expect("keepalive during update must succeed");
+        let before_end = now_ms();
+        lifecycle.update_ended();
+
+        // Restarted engine loads updated idle_since_ms and stays alive for a full grace window.
+        let restarted = Lifecycle::open(path, true, false, grace).unwrap();
+        restarted.observe(Jobs { working: false, ended_ms: 0 }, restarted.epoch());
+        let persisted_idle = restarted.state.lock().unwrap().ledger.idle_since_ms;
+        assert!(persisted_idle >= before_end);
+        assert!(!restarted.claim_at(persisted_idle + grace - 1).unwrap());
+        assert!(restarted.claim_at(persisted_idle + grace).unwrap());
+    }
+
+    #[test]
+    fn legacy_ledger_without_last_job_ended_ms_deserializes_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("idle.json");
+        std::fs::write(
+            &path,
+            br#"{"idle_since_ms":1000000,"keepalive_streak_start_ms":0,"released":false}"#,
+        )
+        .unwrap();
+
+        let grace = IDLE_GRACE_MS;
+        let lifecycle = Lifecycle::open(path, true, false, grace).unwrap();
+        lifecycle.observe(Jobs { working: false, ended_ms: 0 }, lifecycle.epoch());
+
+        assert_eq!(lifecycle.state.lock().unwrap().ledger.idle_since_ms, 1_000_000);
+        assert_eq!(lifecycle.state.lock().unwrap().ledger.last_job_ended_ms, 0);
+        assert_eq!(lifecycle.ended_ms(), 0);
+        assert_eq!(lifecycle.deadline_ms(), 1_000_000 + grace);
+        assert!(!lifecycle.claim_at(1_000_000 + grace - 1).unwrap());
+        assert!(lifecycle.claim_at(1_000_000 + grace).unwrap());
+    }
+
+    #[test]
+    fn keepalive_streak_cleared_when_real_job_observed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("idle.json");
+        std::fs::write(
+            &path,
+            br#"{"idle_since_ms":1000000,"keepalive_streak_start_ms":1000000,"released":false}"#,
+        )
+        .unwrap();
+
+        let lifecycle = Lifecycle::open(path.clone(), true, false, IDLE_GRACE_MS).unwrap();
+        lifecycle.observe(Jobs { working: false, ended_ms: 1_200_000 }, lifecycle.epoch());
+
+        let persisted: Ledger = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted.last_job_ended_ms, 1_200_000);
+        assert_eq!(persisted.keepalive_streak_start_ms, 0);
     }
 }

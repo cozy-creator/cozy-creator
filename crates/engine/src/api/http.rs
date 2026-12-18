@@ -1236,6 +1236,7 @@ async fn lock_vault_scope(
         return Err(Error::validation("invalid_project_scope", msg).into());
     }
     let actor = actor_id(caller.actor);
+    let lifecycle = m.identity.lifecycle.clone();
     let resp = m
         .call(move |runs| {
             let Some(vault) = runs.service.engine.sealed_vault() else {
@@ -1244,6 +1245,18 @@ async fn lock_vault_scope(
                     "this machine does not have an encrypted worker vault enabled",
                 ));
             };
+            // Flush completed job timestamps into the durable idle ledger before dropping this
+            // scope's in-memory journal so locking immediately after a job never loses job
+            // activity (cl-1423).
+            let epoch = lifecycle.epoch();
+            if let Ok((working, ended_ms)) = crate::sealed_vault::within_optional_scope(None, || {
+                runs.service.engine.jobs(lifecycle.ended_ms())
+            }) {
+                lifecycle.observe(
+                    crate::machine::lifecycle::Jobs { working, ended_ms },
+                    epoch,
+                );
+            }
             let resp = vault
                 .lock_scope_for_actor(&scope, &actor)
                 .map_err(|err| match err {
