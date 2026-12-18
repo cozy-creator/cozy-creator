@@ -2592,15 +2592,22 @@ mod tests {
         assert!(h3_block_is_exact_layer(1, false, &sol_int8));
         assert!(!h3_block_is_exact_layer(2, false, &sol_int8));
 
-        // Datacenter Blackwell SolFp8 + Fp8Dense: BOTH Block 0 and Block 1 stay exact.
-        let sol_fp8 = AttentionPolicy::from_table(
+        // Datacenter Blackwell default H3 Fast (`cr-387`: SolFp8 + Cudnn9 dense) already runs
+        // exact 16-bit BF16 on dense steps / blocks 0 & 1; an explicit Fp8Dense warmup still
+        // protects BOTH Block 0 and Block 1 as exact.
+        let sol_fp8_default = AttentionPolicy::from_table(
             ModelWorkload::H3Turbo,
             InferenceProfile::Fast,
             SmArch::Sm100,
         );
-        assert!(h3_block_is_exact_layer(0, false, &sol_fp8));
-        assert!(h3_block_is_exact_layer(1, false, &sol_fp8));
-        assert!(!h3_block_is_exact_layer(2, false, &sol_fp8));
+        assert!(!h3_block_is_exact_layer(0, false, &sol_fp8_default));
+        assert!(!h3_block_is_exact_layer(1, false, &sol_fp8_default));
+        assert!(h3_block_is_exact_layer(45, true, &sol_fp8_default));
+        let sol_fp8_explicit_dense =
+            sol_fp8_default.with_dense_step_backend(AttentionBackend::Fp8Dense);
+        assert!(h3_block_is_exact_layer(0, false, &sol_fp8_explicit_dense));
+        assert!(h3_block_is_exact_layer(1, false, &sol_fp8_explicit_dense));
+        assert!(!h3_block_is_exact_layer(2, false, &sol_fp8_explicit_dense));
 
         // Exact 16-bit Auto backend: non-outlier blocks don't need override; outlier blocks stay exact.
         let exact = AttentionPolicy::from_table(

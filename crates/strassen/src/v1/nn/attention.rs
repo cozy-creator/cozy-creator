@@ -1681,6 +1681,74 @@ impl Attention {
             )?;
         }
 
+        // Compact GQA INT8 dense attention (`cr-390`): dispatch `h_q : h_kv` directly to
+        // `comfy-kitchen` SageAttention INT8 before allocating and repeating K/V to `h_q` heads.
+        if !ran_native_gqa
+            && cuda.ops().has_ck_sage_int8_attn()
+            && ctx.engine().arch().spec().has_int8_tc
+            && resolved_backend == AttentionBackend::Int8Dense
+            && !spec.causal
+            && d == 128
+            && b > 0
+            && s_q > 0
+            && s_k > 0
+            && h_kv > 0
+            && h_q > h_kv
+            && h_q.is_multiple_of(h_kv)
+            && q.strides()[1] >= h_q * d
+            && k.strides()[1] >= h_kv * d
+            && v.strides()[1] >= h_kv * d
+            && out_target.strides()[1] >= h_q * d
+            && (b == 1
+                || (q.strides()[0] == s_q * q.strides()[1]
+                    && k.strides()[0] == s_k * k.strides()[1]
+                    && v.strides()[0] == s_k * v.strides()[1]
+                    && out_target.strides()[0] == s_q * out_target.strides()[1]))
+            && let (Ok(b_i), Ok(hq_i), Ok(hkv_i), Ok(sq_i), Ok(sk_i), Ok(d_i)) = (
+                i32::try_from(b),
+                i32::try_from(h_q),
+                i32::try_from(h_kv),
+                i32::try_from(s_q),
+                i32::try_from(s_k),
+                i32::try_from(d),
+            )
+        {
+            let q_stride = q.strides()[1] as i64;
+            let k_stride = k.strides()[1] as i64;
+            let v_stride = v.strides()[1] as i64;
+            let o_stride = out_target.strides()[1] as i64;
+            if let Some(ws_bytes) = cuda
+                .ops()
+                .try_ck_sage_int8_workspace_bytes(b_i, hq_i, hkv_i, sq_i, sk_i, d_i)?
+            {
+                ran_native_gqa = ctx.scope(|ws_ctx| {
+                    // Allocate workspace strictly BEFORE resolving any CUDA VA.
+                    let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
+                    cuda.ops().try_ck_sage_int8_bf16(
+                        cuda.resolve_va(q)?,
+                        cuda.resolve_va(k)?,
+                        cuda.resolve_va(v)?,
+                        cuda.resolve_va(&out_target)?,
+                        cuda.resolve_va(&ws)?,
+                        ws_bytes,
+                        b_i,
+                        hq_i,
+                        hkv_i,
+                        sq_i,
+                        sk_i,
+                        d_i,
+                        0,
+                        q_stride,
+                        k_stride,
+                        v_stride,
+                        o_stride,
+                        scale,
+                        cuda.compute_stream(),
+                    )
+                })?;
+            }
+        }
+
         if !ran_native_gqa {
             if spec.causal && !cuda.ops().cudnn_sdpa_causal_available() {
                 return Err(Error::Unsupported(
@@ -3458,9 +3526,10 @@ mod gqa_tests {
         static TEST_ONCE_ATTN4: Once = Once::new();
 
         // Profile-auto Fp8Dense / SolFp8 warn once and fall back cleanly if an older sidecar lacks symbols.
+        // Datacenter Blackwell ImageDit Fast routes dense attention to `Cudnn9` (`cr-387`).
         let b300_img =
             AttentionPolicy::from_table(ModelWorkload::ImageDit, InferenceProfile::Fast, SmArch::Sm103);
-        assert_eq!(b300_img.backend, AttentionBackend::Fp8Dense);
+        assert_eq!(b300_img.backend, AttentionBackend::Cudnn9);
         assert!(!b300_img.explicit_backend);
         assert!(
             handle_missing_attn_sidecar_symbol(

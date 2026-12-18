@@ -11001,7 +11001,7 @@ mod tests {
         }
         let default_pol_b300 = default_turbo_req.resolve_attention_policy(SmArch::Sm103).unwrap();
         assert_eq!(default_pol_b300.backend, AttentionBackend::SolFp8);
-        assert_eq!(default_pol_b300.dense_step_backend, AttentionBackend::Fp8Dense);
+        assert_eq!(default_pol_b300.dense_step_backend, AttentionBackend::Cudnn9);
 
         // Explicit `profile: "quality"` and `"exact"` opt into 100% lossless dense attention.
         for lossless in ["quality", "exact"] {

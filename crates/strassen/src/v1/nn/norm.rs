@@ -2355,6 +2355,74 @@ impl GroupNorm {
                         "CUDA GroupNorm currently requires BF16 or FP16 (got {dt})"
                     )));
                 }
+                if self.can_use_ck_group_norm_pad3d(ctx, dt)
+                    && batch > 0
+                    && h > 0
+                    && w > 0
+                    && (batch as i64) <= 65_535
+                    && let (Ok(b_i), Ok(c_i), Ok(h_i), Ok(w_i), Ok(g_i)) = (
+                        i32::try_from(batch),
+                        i32::try_from(channels),
+                        i32::try_from(h),
+                        i32::try_from(w),
+                        i32::try_from(self.groups),
+                    )
+                {
+                    let cuda = ctx.engine().cuda_inner()?;
+                    let ws_bytes = cuda
+                        .ops()
+                        .ck_group_norm_pad3d_workspace_bytes(b_i, c_i, 1, h_i, w_i, g_i)?;
+                    let row_stride = i64::from(w_i) * i64::from(c_i);
+                    let dtype_code: i32 = if dt == DType::Fp16 { 1 } else { 2 };
+                    return ctx
+                        .scoped_out([batch, h, w, channels], dt, |s, out| {
+                            // Allocate every scratch buffer strictly BEFORE resolving any CUDA VA.
+                            let x_c = contiguous(s, x)?;
+                            let ws = s.alloc([ws_bytes.max(128)], DType::U8)?;
+                            let gamma = if self.weight.dtype == dt {
+                                self.weight.as_tensor().clone()
+                            } else {
+                                to_dtype(s, self.weight.as_tensor(), dt)?
+                            };
+                            let beta = if self.bias.dtype == dt {
+                                self.bias.as_tensor().clone()
+                            } else {
+                                to_dtype(s, self.bias.as_tensor(), dt)?
+                            };
+                            let x_va = cuda.resolve_va(&x_c)?;
+                            let gamma_va = cuda.resolve_va(&gamma)?;
+                            let beta_va = cuda.resolve_va(&beta)?;
+                            let out_va = cuda.resolve_va(out)?;
+                            let ws_va = cuda.resolve_va(&ws)?;
+                            cuda.ops().ck_group_norm_pad3d(
+                                x_va,
+                                Some(gamma_va),
+                                Some(beta_va),
+                                out_va,
+                                Some(ws_va),
+                                ws_bytes,
+                                None,
+                                b_i,
+                                c_i,
+                                1,
+                                h_i,
+                                w_i,
+                                g_i,
+                                self.eps,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                apply_silu,
+                                true,
+                                row_stride,
+                                dtype_code,
+                                cuda.compute_stream(),
+                            )
+                        })
+                        .map(|t| t.with_layout(Layout::Nhwc));
+                }
                 return ctx
                     .scoped_out([batch, h, w, channels], dt, |s, out| {
                         let x_c = contiguous(s, x)?;
