@@ -929,13 +929,19 @@ async fn stream_calcifer_run(
         getrandom::fill(&mut nonce).expect("OS provides randomness");
         let key = format!("vlm-{}", hex::encode(nonce));
         // Owner decision (2026-12-17, xs-262; 2026-12-18, cl-1426): live user-blocked VLM requests
-        // run at `RequestPriority::Interactive`; speculative drafting prep runs at
-        // `RequestPriority::Speculative` strictly below active renders.
+        // run at `RequestPriority::Interactive`; speculative drafting prep is gated above to idle
+        // ready machines (no rentals, no busy GPUs) and sent on the wire as `Background` so
+        // pre-#4909 remote GPU engines accept the batch JSON without serde unknown-variant errors.
+        let wire_priority = if req.priority.is_speculative() {
+            ::api::machine::RequestPriority::Background
+        } else {
+            req.priority
+        };
         let submitted = crate::runs::request_vlm(
             api,
             &key,
             ask.clone(),
-            req.priority,
+            wire_priority,
         )
         .await?;
         match prepare_state.on_submitted(submitted.preparing) {

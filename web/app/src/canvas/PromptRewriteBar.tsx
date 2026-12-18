@@ -907,7 +907,7 @@ export function PromptRewriteField({
               <span className="prompt-prep-failure canvas-control" role="alert">
                 <span className="prompt-prep-pill failed" title={formatVlmError(lastError)}>
                   <Icon name="warning" />
-                  {formatVlmError(lastError)}
+                  <span className="prompt-prep-pill-text">{formatVlmError(lastError)}</span>
                 </span>
                 <button
                   type="button"
@@ -993,7 +993,7 @@ export function PromptRewriteField({
                 <span className="prompt-prep-failure" role="alert" data-prep-status="failed">
                   <span className="prompt-prep-pill failed" title={formatVlmError(lastError)}>
                     <Icon name="warning" />
-                    {formatVlmError(lastError)}
+                    <span className="prompt-prep-pill-text">{formatVlmError(lastError)}</span>
                   </span>
                   <button
                     type="button"
