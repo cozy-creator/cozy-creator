@@ -151,6 +151,14 @@ pub(crate) struct GpuAffinity {
     pub(crate) other_vram_lanes: Vec<Range<usize>>,
     /// Lanes that currently hold *another* construction warm in host RAM (`Level::Host`).
     pub(crate) other_ram_lanes: Vec<Range<usize>>,
+    /// Lanes that currently hold a warm model in a *conflicting* executor family (e.g. standalone
+    /// `cozy-llama` when incoming is `cozy-runtime`, or `cozy-runtime` when incoming is standalone
+    /// `cozy-llama`), where placing the incoming call would trigger cross-executor eviction/demotion.
+    pub(crate) conflicting_executor_lanes: Vec<Range<usize>>,
+    /// Prefer higher GPU indices (e.g. GPU `N-1`) over lower GPU indices when cold/tied on
+    /// multi-GPU machines (`true` for standalone `cozy-llama` interactive VLMs like `qwen4/ask`,
+    /// keeping them naturally separated from diffusion models that default to GPU `0`).
+    pub(crate) prefer_high_gpu: bool,
     /// Estimated remaining time (ms) until each currently busy GPU finishes its active run.
     /// Absent means unknown (work-conserving fallback to a free GPU; never stalls indefinitely).
     pub(crate) busy_remaining_ms: BTreeMap<usize, u64>,
@@ -199,35 +207,45 @@ impl GpuAffinity {
 
     /// Higher score wins among free contiguous lanes:
     /// 1. Target construction warm in GPU VRAM (exact lane match, then highest GPU overlap),
-    /// 2. Target construction warm in host RAM (exact lane match, then highest GPU overlap),
-    /// 3. Cold / empty lane (fewest GPUs holding another model's VRAM, then another model's RAM),
-    /// 4. Lowest starting GPU index (existing first-free fallback).
+    /// 2. Avoid lanes holding a warm model in a conflicting executor family (e.g. don't evict
+    ///    standalone `cozy-llama` on GPU 1 when GPU 0 hosts `cozy-runtime`, and vice versa),
+    /// 3. Target construction warm in host RAM (exact lane match, then highest GPU overlap),
+    /// 4. Cold / empty lane (fewest GPUs holding another model's VRAM, then another model's RAM),
+    /// 5. Highest GPU index when `prefer_high_gpu` (interactive LLM/VLM), else lowest GPU index.
     pub(crate) fn score(
         &self,
         lane: Range<usize>,
     ) -> (
         bool,
         usize,
+        std::cmp::Reverse<usize>,
         bool,
         usize,
         std::cmp::Reverse<usize>,
         std::cmp::Reverse<usize>,
-        std::cmp::Reverse<usize>,
+        isize,
     ) {
         let exact_vram = self.vram_lanes.iter().any(|existing| *existing == lane);
         let vram_hits = Self::count_overlap(&self.vram_lanes, &lane);
+        let conflict_hits = Self::count_overlap(&self.conflicting_executor_lanes, &lane);
         let exact_ram = self.ram_lanes.iter().any(|existing| *existing == lane);
         let ram_hits = Self::count_overlap(&self.ram_lanes, &lane);
         let other_vram = Self::count_overlap(&self.other_vram_lanes, &lane);
         let other_ram = Self::count_overlap(&self.other_ram_lanes, &lane);
+        let gpu_tie = if self.prefer_high_gpu {
+            lane.start as isize
+        } else {
+            -(lane.start as isize)
+        };
         (
             exact_vram,
             vram_hits,
+            std::cmp::Reverse(conflict_hits),
             exact_ram,
             ram_hits,
             std::cmp::Reverse(other_vram),
             std::cmp::Reverse(other_ram),
-            std::cmp::Reverse(lane.start),
+            gpu_tie,
         )
     }
 }
@@ -1534,5 +1552,68 @@ mod tests {
         assert!(!allocs.holds(50));
         assert!(allocs.holds(10), "background render must stay active after interactive co-tenant finishes");
         assert!(allocs.free_devices().is_empty(), "GPU 0 is still held by background render");
+    }
+
+    #[test]
+    fn multi_gpu_llm_prefers_high_gpu_and_diffusion_avoids_conflicting_llm_lane() {
+        // 1. Cold 2-GPU host: standalone LLM (`prefer_high_gpu = true`) lands on GPU 1, while
+        //    diffusion (`prefer_high_gpu = false`) lands on GPU 0.
+        let allocs = Allocations::new(2);
+        let _hold_llm = allocs.register(101, 1);
+        let mut claims = vec![None; 2];
+        let llm_cold = GpuAffinity {
+            prefer_high_gpu: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            allocs.lane_with_affinity(101, &mut claims, &llm_cold).0,
+            Lane::Held { lane: 1..2, new: true }
+        );
+        allocs.release(101);
+
+        let _hold_diff = allocs.register(102, 1);
+        let mut claims = vec![None; 2];
+        let diff_cold = GpuAffinity::default();
+        assert_eq!(
+            allocs.lane_with_affinity(102, &mut claims, &diff_cold).0,
+            Lane::Held { lane: 0..1, new: true }
+        );
+        allocs.release(102);
+
+        // 2. GPU 0 holds diffusion A (VRAM) + diffusion B (Host RAM) in `cozy-runtime`; GPU 1
+        //    holds `qwen4/ask` (VRAM) in conflicting standalone `cozy-llama`. A new diffusion model
+        //    C must stay on GPU 0 instead of evicting `qwen4/ask` on GPU 1 even though GPU 0 has
+        //    `other_ram_lanes`.
+        let _hold_diff_c = allocs.register(103, 1);
+        let mut claims = vec![None; 2];
+        let diff_c = GpuAffinity {
+            other_vram_lanes: vec![0..1, 1..2],
+            other_ram_lanes: vec![0..1],
+            conflicting_executor_lanes: vec![1..2],
+            ..Default::default()
+        };
+        assert_eq!(
+            allocs.lane_with_affinity(103, &mut claims, &diff_c).0,
+            Lane::Held { lane: 0..1, new: true }
+        );
+        allocs.release(103);
+
+        // 3. Ping-pong recovery: GPU 0 holds diffusion A (VRAM, conflicting for LLM) plus a
+        //    demoted LLM in Host RAM; GPU 1 is empty. Incoming LLM picks empty GPU 1 instead of
+        //    re-evicting diffusion A on GPU 0.
+        let _hold_llm_recover = allocs.register(104, 1);
+        let mut claims = vec![None; 2];
+        let llm_recover = GpuAffinity {
+            ram_lanes: vec![0..1],
+            other_vram_lanes: vec![0..1],
+            conflicting_executor_lanes: vec![0..1],
+            prefer_high_gpu: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            allocs.lane_with_affinity(104, &mut claims, &llm_recover).0,
+            Lane::Held { lane: 1..2, new: true }
+        );
+        allocs.release(104);
     }
 }
