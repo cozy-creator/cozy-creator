@@ -19,8 +19,10 @@ use crate::config::{
 };
 use crate::model::{
     MOSSImageTransformer, MossEndpoint, MossForwardMode, MossImagePipeline, MossRefKvCache,
-    build_moss_rope_table, moss_cfg_geometry_hash, moss_image_positions, moss_joint_positions,
-    moss_reference_positions, moss_step_geometry_hash, moss_text_positions, moss_vae_config,
+    build_moss_rope_table, moss_cfg_geometry_hash, moss_image_positions,
+    moss_image_positions_with_offset, moss_joint_positions, moss_joint_positions_with_offset,
+    moss_reference_positions, moss_step_geometry_hash, moss_text_positions,
+    moss_text_positions_with_offset, moss_vae_config, prepare_moss_control_rgb,
     prepare_moss_reference_rgb,
 };
 use crate::{
@@ -272,6 +274,18 @@ fn split_half_4d_rope_matches_upstream_phase_and_rotate_math() {
     assert_eq!(joint_pos.len(), 10);
     assert_eq!(&joint_pos[..6], img_pos.as_slice());
     assert_eq!(&joint_pos[6..], txt_pos.as_slice());
+
+    // Verify `ai-toolkit` shifted RoPE (`f_offset = -text_len`) places target image at `f = 0`
+    // and text at `-text_len..0`.
+    let ctrl_img_pos = moss_image_positions_with_offset(2, 3, 4, -4);
+    assert_eq!(ctrl_img_pos[0], [0.0, 0.0, -0.5, -1.0]);
+    assert_eq!(ctrl_img_pos[5], [0.0, 0.0, 0.5, 1.0]);
+    let ctrl_txt_pos = moss_text_positions_with_offset(4, -4);
+    assert_eq!(ctrl_txt_pos[0], [0.0, -4.0, 0.0, 0.0]);
+    assert_eq!(ctrl_txt_pos[3], [0.0, -1.0, 0.0, 0.0]);
+    let ctrl_joint_pos = moss_joint_positions_with_offset(2, 3, 4, -4);
+    assert_eq!(&ctrl_joint_pos[..6], ctrl_img_pos.as_slice());
+    assert_eq!(&ctrl_joint_pos[6..], ctrl_txt_pos.as_slice());
 
     let ref_pos = moss_reference_positions(&[(2, 2), (1, 2)]);
     assert_eq!(ref_pos.len(), 6);
@@ -681,6 +695,42 @@ fn prepare_moss_reference_rgb_scales_to_512_without_upscaling_or_cropping() {
     ));
     assert!(matches!(
         prepare_moss_reference_rgb(&[0u8; 10], 16, 16),
+        Err(strassen::Error::Config(_))
+    ));
+}
+
+#[test]
+fn prepare_moss_control_rgb_sizes_to_full_canvas_without_512_cap() {
+    // Full-canvas sizing > 512 px without clamping to 512.
+    let src = vec![99u8; 640 * 480 * 3];
+    let full = prepare_moss_control_rgb(&src, 640, 480, 1024, 768).expect("full canvas");
+    assert_eq!(full.len(), 1024 * 768 * 3);
+    assert!(full.iter().all(|&b| b.abs_diff(99) <= 1));
+
+    // Bit-identical fast path when input already matches output canvas.
+    let exact: Vec<u8> = (0..(32 * 16 * 3)).map(|i| (i % 251) as u8).collect();
+    assert_eq!(
+        prepare_moss_control_rgb(&exact, 32, 16, 32, 16).expect("identity"),
+        exact
+    );
+
+    // Odd/tiny source dimensions resize without panic.
+    let tiny = vec![42u8; 3 * 5 * 3];
+    let resized_tiny = prepare_moss_control_rgb(&tiny, 3, 5, 16, 16).expect("tiny odd");
+    assert_eq!(resized_tiny.len(), 16 * 16 * 3);
+    assert!(resized_tiny.iter().all(|&b| b.abs_diff(42) <= 1));
+
+    // Zero dims and wrong byte length rejected cleanly.
+    assert!(matches!(
+        prepare_moss_control_rgb(&[], 0, 16, 16, 16),
+        Err(strassen::Error::Config(_))
+    ));
+    assert!(matches!(
+        prepare_moss_control_rgb(&[0u8; 16 * 16 * 3], 16, 16, 0, 16),
+        Err(strassen::Error::Config(_))
+    ));
+    assert!(matches!(
+        prepare_moss_control_rgb(&[0u8; 10], 16, 16, 16, 16),
         Err(strassen::Error::Config(_))
     ));
 }

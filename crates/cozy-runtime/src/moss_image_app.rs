@@ -880,13 +880,20 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send + ?Sized>(
         media.weight = extras.denoise as f32;
         ref_media.push(media);
     }
+    let is_edit = extras.is_edit();
+    let is_control = extras.is_control();
     let mut first_ref_dims: Option<(u32, u32)> = None;
-    for (_, src) in &extras.references {
-        let (w, h, rgb) = src.decode_rgb()?;
-        if first_ref_dims.is_none() {
-            first_ref_dims = Some((w, h));
+    // Control adapters (thedeoxen's ai-toolkit LoRAs) lay out references differently from
+    // `edit_lora` and read control maps only — never push mentioned subject references ahead of
+    // control maps when a control map is active (`packages/moss-image` `control` vs `edit`).
+    if !is_control {
+        for (_, src) in &extras.references {
+            let (w, h, rgb) = src.decode_rgb()?;
+            if first_ref_dims.is_none() {
+                first_ref_dims = Some((w, h));
+            }
+            ref_media.push(ReferenceMedia::image(ReferenceRole::Subject, rgb, w, h));
         }
-        ref_media.push(ReferenceMedia::image(ReferenceRole::Subject, rgb, w, h));
     }
     let mut first_ctrl_dims: Option<(u32, u32)> = None;
     let mut decoded_controls: Vec<(&MossControlInput, u32, u32, Vec<u8>)> =
@@ -899,8 +906,6 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send + ?Sized>(
         decoded_controls.push((ctrl, w, h, rgb));
     }
 
-    let is_edit = extras.is_edit();
-    let is_control = extras.is_control();
     let (effective_width, effective_height) = extras.resolve_effective_dimensions(
         params.width,
         params.height,
@@ -2320,6 +2325,55 @@ mod tests {
         assert_eq!(extras.controls.len(), 1);
         assert_eq!(extras.controls[0].kind, MossControlKind::Depth);
         assert!((extras.controls[0].strength - 0.85).abs() < 1e-6);
+        assert_eq!(extras.resolved_default_steps(), MOSS_CONTROL_DEFAULT_STEPS);
+        assert!(
+            (extras.resolved_default_guidance() - MOSS_CONTROL_DEFAULT_GUIDANCE).abs() < 1e-6
+        );
+        assert_eq!(extras.resolved_negative_prompt(""), MOSS_CONTROL_NEGATIVE);
+        assert_eq!(extras.resolved_negative_prompt("   "), MOSS_CONTROL_NEGATIVE);
+        assert_eq!(extras.resolved_negative_prompt("blurry"), "blurry");
+
+        // Verify `MossImageApp::parse_request` populates control defaults (30 steps, CFG 4.0,
+        // `MOSS_CONTROL_NEGATIVE`) and honors explicit overrides.
+        let meta = PrepareMeta {
+            application: "moss_image:app",
+            variant_name: "moss-image",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let (ctrl_req, _, _) = MossImageApp::parse_request(
+            "generate",
+            &json!({
+                "prompt": "brutalist concrete gallery",
+                "control": [{ "kind": "pose", "image": "control.0.image" }]
+            }),
+            &staged,
+            &meta,
+        )
+        .unwrap();
+        assert_eq!(ctrl_req.params.steps, MOSS_CONTROL_DEFAULT_STEPS);
+        assert!(
+            (ctrl_req.params.guidance_scale - MOSS_CONTROL_DEFAULT_GUIDANCE).abs() < 1e-6
+        );
+        assert_eq!(ctrl_req.params.negative_prompt, MOSS_CONTROL_NEGATIVE);
+
+        let (ctrl_override_req, _, _) = MossImageApp::parse_request(
+            "generate",
+            &json!({
+                "prompt": "brutalist concrete gallery",
+                "steps": 24,
+                "guidance": 3.5,
+                "negative_prompt": "custom neg",
+                "control": [{ "kind": "pose", "image": "control.0.image" }]
+            }),
+            &staged,
+            &meta,
+        )
+        .unwrap();
+        assert_eq!(ctrl_override_req.params.steps, 24);
+        assert!((ctrl_override_req.params.guidance_scale - 3.5).abs() < 1e-6);
+        assert_eq!(ctrl_override_req.params.negative_prompt, "custom neg");
 
         // 2. Verify `MossImagePipeline::resolve_endpoint` chooses `MossEndpoint::Control`!
         let mut gen_req = MossImageGenerateRequest::text_to_image(1024, 1024, 30);

@@ -313,6 +313,12 @@ mod tests {
         assert_eq!(moss[0], [0.0, 3.0, -0.5, -0.5]);
         assert_eq!(moss[4], [0.0, 0.0, 0.0, 0.0]);
         assert_eq!(moss[6], [0.0, 2.0, 0.0, 0.0]);
+        let moss_ctrl = moss_4d_positions_with_offset(2, 2, 3, -3);
+        assert_eq!(moss_ctrl.len(), 7);
+        assert_eq!(moss_ctrl[0], [0.0, 0.0, -0.5, -0.5]);
+        assert_eq!(moss_ctrl[3], [0.0, 0.0, 0.5, 0.5]);
+        assert_eq!(moss_ctrl[4], [0.0, -3.0, 0.0, 0.0]);
+        assert_eq!(moss_ctrl[6], [0.0, -1.0, 0.0, 0.0]);
         let moss_ref = moss_reference_positions(&[(1, 3)]);
         assert_eq!(moss_ref[0], [1.0, 0.0, 0.0, -1.0]);
         assert_eq!(moss_ref[2], [1.0, 0.0, 0.0, 1.0]);

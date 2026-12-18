@@ -1530,9 +1530,14 @@ impl LlmHiddenStateQuery {
         for idx in 1..=images.len() {
             heads.push_str(&format!("Picture {idx}: <__media__>"));
         }
-        let prompt = prompt.into();
+        let raw_prompt = prompt.into();
+        let clean_prompt = if images.is_empty() {
+            raw_prompt
+        } else {
+            raw_prompt.replace("<__media__>", "")
+        };
         let formatted = format!(
-            "<|im_start|>user\n{heads}{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+            "<|im_start|>user\n{heads}{clean_prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n"
         );
         Self {
             prompt: formatted,
@@ -8159,9 +8164,21 @@ mod tests {
         assert!(!moss.add_special_tokens);
         assert!(moss.parse_special);
         assert_eq!(moss.max_length, Some(4096));
+        assert!(moss.images.is_empty());
         assert_eq!(
             moss.prompt,
             "<|im_start|>user\nceramic vase<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
+        let moss_ctrl = LlmHiddenStateQuery::moss_image_qwen35_with_pictures(
+            "ballet dancer <__media__> pose",
+            vec![LlmRgbImage::new(8, 8, vec![64; 8 * 8 * 3]).unwrap()],
+            Some(4096),
+        );
+        assert_eq!(moss_ctrl.images.len(), 1);
+        assert_eq!(moss_ctrl.max_length, Some(4096));
+        assert_eq!(
+            moss_ctrl.prompt,
+            "<|im_start|>user\nPicture 1: <__media__>ballet dancer  pose<|im_end|>\n<|im_start|>assistant\n<think>\n"
         );
 
         // 5. Zero silent fallback across all 4 resolvers when no endpoint / precomputed file is set.
