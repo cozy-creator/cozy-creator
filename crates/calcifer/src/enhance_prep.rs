@@ -373,25 +373,21 @@ async fn run_prep_task(
     let (merged_tx, merged_rx) = watch::channel(*flight_cancel.borrow());
     let mut caller_cancel = spec.cancel.clone();
     tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                () = merged_tx.closed() => break,
-                res = flight_cancel.wait_for(|v| *v) => {
-                    if res.is_ok() {
-                        let _ = merged_tx.send(true);
-                    }
-                    break;
+        tokio::select! {
+            () = merged_tx.closed() => {}
+            res = flight_cancel.wait_for(|v| *v) => {
+                if res.is_ok() {
+                    let _ = merged_tx.send(true);
                 }
-                res = async {
-                    match caller_cancel.as_mut() {
-                        Some(rx) => rx.wait_for(|v| *v).await.ok().map(|_| ()),
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    if res.is_some() {
-                        let _ = merged_tx.send(true);
-                    }
-                    break;
+            }
+            res = async {
+                match caller_cancel.as_mut() {
+                    Some(rx) => rx.wait_for(|v| *v).await.ok().map(|_| ()),
+                    None => std::future::pending().await,
+                }
+            } => {
+                if res.is_some() {
+                    let _ = merged_tx.send(true);
                 }
             }
         }

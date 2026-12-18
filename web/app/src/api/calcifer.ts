@@ -3352,7 +3352,15 @@ agreed?: Agreed | null,
 /**
  * Keep all outputs of this run on its executing machine without downloading them locally (`--stays`).
  */
-stays?: boolean, };
+stays?: boolean,
+/**
+ * Prompt enhancer choice (`"auto"`, `"native"`, `"qwen4"`, `"off"`, or explicit model ref; Owner decision 2026-12-18).
+ */
+rewriter?: string | null,
+/**
+ * Shorthand per-run opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
+ */
+no_enhance?: boolean, };
 
 /**
  * Where a run is: queued, in progress, or completed, failed or canceled.
@@ -3391,11 +3399,11 @@ takes?: Array<string>,
  */
 agreed?: Agreed | null,
 /**
- * Optional prompt rewriter override for this run (`"auto"`, `"native"`, `"qwen4"`, `"off"`, or native rewriter id).
+ * Per-render prompt enhancer override (`"auto"`, `"native"`, `"qwen4"`, `"off"`, or explicit model ref; Owner decision 2026-12-18).
  */
-rewriter?: string,
+rewriter?: string | null,
 /**
- * When `true`, skips automatic prompt enhancement for this run (used by explicit "Render Original" recovery).
+ * Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
 no_enhance?: boolean, };
 
