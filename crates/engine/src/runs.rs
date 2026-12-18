@@ -12,7 +12,6 @@ use crate::{
     gpu_service::{without_gpus, KeptMember, Level, Member, Plan, Pool},
     hub,
     journal::{CallMemo, Execution, Failure, InputFile, Installation, Outcome, ResultRecord},
-    local_source::LocalSources,
     objects::{Objects, Refused},
     published::{Providers, Publisher, Request},
     service::{Call, Service},
@@ -42,8 +41,6 @@ pub(crate) enum Source {
     Release { package: String, release: String, digest: String, card: String },
     /// An installation this machine already holds for the signer.
     Installation(String),
-    /// Unpublished code written with Write: its manifest's digest.
-    Local(String),
     /// No code: a warm run that only makes its model choices (`cozy model upload`).
     Models,
 }
@@ -118,7 +115,6 @@ pub(crate) struct Runs {
     pub objects: Arc<Objects>,
     /// The one resolver of a run's code and models.
     pub publisher: Arc<Publisher>,
-    pub local: Arc<LocalSources>,
     /// On a rental: its own Hub, where a run that names none reads anonymously.
     pub own_hub: Option<hub::Source>,
     /// Unfinished runs' preparation: their children prepare with it, and their weights are
@@ -880,11 +876,6 @@ impl Runs {
                 references.push(object);
             }
         }
-        // A local source is refused here, not accepted to fail: the run takes custody of its
-        // objects now, and a refused id is free for the client to write them and send again.
-        if let Source::Local(digest) = &spec.source {
-            references.extend(self.local.written(actor, digest)?);
-        }
         // A release's install card its controller sent, and the wheels it names (cl-1127).
         if let Source::Release { card, .. } = &spec.source {
             if !card.is_empty() {
@@ -918,7 +909,6 @@ impl Runs {
         let package = match &spec.source {
             Source::Release { package, .. } => package.clone(),
             Source::Installation(alias) => alias.clone(),
-            Source::Local(digest) => format!("local:{digest}"),
             Source::Models => "models".into(),
         };
         let draft = crate::journal::Invocation {
@@ -970,7 +960,7 @@ impl Runs {
                 }
                 Ok(api::builtins::find(package).map(|builtin| builtin.interface_value()))
             }
-            Source::Local(_) | Source::Models => Ok(None),
+            Source::Models => Ok(None),
         }
     }
 
@@ -1027,7 +1017,6 @@ impl Runs {
                     this.service.engine.end_preparation(&run, Outcome::Failed(failure)).map(drop)
                 }
             };
-            this.local.prepared(&run);
             // A list's item that ended wants nothing more: what its list dropped for it ends too (`ahead::put`).
             crate::ahead::ended(&this, &this.service.engine.caller_id(&run));
             if let Err(error) = ended {
@@ -1544,31 +1533,6 @@ impl Runs {
                         )
                     })?,
             ),
-            Source::Local(digest) => {
-                let local = &self.local;
-                let observer = Box::new({
-                    let observe = observe.clone();
-                    move |stage: &str, done: u64, total: u64| observe(stage, done, total)
-                });
-                // A list item whose caller said its interface: its slots resolve, and its needs come, while its code installs
-                // (cl-1123: one after the other, a package's first plan here took 2 s, its describe 0.5 s of it).
-                let read = (early.is_none() && !install_only && crate::ahead::hidden(&caller)).then(|| crate::ahead::interface(&caller)).flatten();
-                let (installed, ahead) = std::thread::scope(|scope| {
-                    // In the run's project, as this thread is.
-                    let (private, vault_scope, spec, stop, hub) = (crate::private_io::current(), crate::sealed_vault::current_scope(), &spec, &stoppable.stop, hub.clone());
-                    let ahead = read.map(|interface| scope.spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::private_io::within(private, || self.early_local(actor, id, spec, hub, digest, interface, stop)))));
-                    let installed = local.install(&self.service, actor, digest, Some(&stoppable.stop), id, self.order(id, &spec, 0), observer);
-                    (installed, ahead.and_then(|ahead| ahead.join().ok()).flatten())
-                });
-                if ahead.is_some() {
-                    early = ahead;
-                    crate::ahead::lined(self, &caller);
-                }
-                let installed = installed?;
-                self.supersede(actor, &installed)?;
-                local.collect(actor, &installed.package);
-                Some(installed)
-            }
         };
         let held = match held {
             Some(installed) => Some(self.callee_view(installed, &spec.application)?),
@@ -2020,34 +1984,6 @@ impl Runs {
     /// A release's weights from its card, its static reading, wanted before its environment builds (cl-966): what its
     /// function reads (`reads`) at its place in the download line. None when nothing installs (its release is held) or
     /// reads ahead (a child, a warm run of no function, a warm set), or its card doesn't answer: its plan wants them then.
-    /// `early` for local code (cl-1123): its slots resolved by `interface`, as its caller read it, and its needs wanted, while its code
-    /// installs. The plan after its install reads what this resolved (`Publisher::resolve`'s answers, the structures landed).
-    #[allow(clippy::too_many_arguments)]
-    fn early_local(&self, actor: &str, id: &str, spec: &Spec, hub: Option<hub::Source>, digest: &str, interface: Vec<u8>, stop: &Stop) -> Option<Arc<crate::access::Fetch>> {
-        let began = std::time::Instant::now();
-        let (package, release) = self.local.named(actor, digest)?;
-        let read: Value = serde_json::from_slice(&interface).ok()?;
-        let installation = Installation { actor: actor.to_owned(), package, release, interface, ..Default::default() };
-        let asker = self.asker(id, spec);
-        let fetch = crate::access::Fetch::new(self.publisher.machine().clone(), hub.clone(), u64::MAX);
-        let wanted = (|| -> Result<(), Refused> {
-            let reads = self.needs(id, &installation, &[], hub, &asker, &spec.entrypoint, &wants_of(&read, &[], spec), (&spec.models, &spec.lane), None, None, Some(stop))?;
-            self.want_reads(id, fetches_ahead(spec), &fetch, &reads, true)
-        })();
-        let caller = self.service.engine.caller_id(id);
-        match wanted {
-            Ok(()) => {
-                tracing::info!("{caller}: its needs are wanted by its caller's reading, {} ms in, while its code installs", began.elapsed().as_millis());
-                Some(fetch)
-            }
-            Err(_) if stop.is_cancelled() => None,
-            Err(refusal) => {
-                tracing::info!("{caller}: its needs aren't wanted before its code installs: {}", refusal.message);
-                None
-            }
-        }
-    }
-
     fn early(&self, actor: &str, id: &str, spec: &Spec, hub: Option<hub::Source>, stop: &Stop) -> Option<Arc<crate::access::Fetch>> {
         let Source::Release { package, release, digest, card } = &spec.source else { return None };
         if spec.entrypoint.is_empty() || !spec.parent.is_empty() || spec.set.is_some() || spec.remove {
@@ -2366,12 +2302,9 @@ impl Runs {
                     && (release.is_empty() || &installed.release == release)
                     && (package.starts_with("local/") || installed.hub.is_empty() || installed.hub == origin)
             }
-            Source::Local(_) | Source::Models => false,
+            Source::Models => false,
         };
         let (removed, reclaimed, retained) = self.service.uninstall(actor, named)?;
-        for gone in removed.iter().filter(|i| i.package.starts_with("local/")) {
-            self.local.collect(actor, &gone.package);
-        }
         let rows: Vec<Value> = removed
             .iter()
             .map(|i| json!({"package": i.package, "release": i.release, "installation": i.alias, "hub": i.hub}))
@@ -2382,28 +2315,6 @@ impl Runs {
             asset_bindings: vec![],
             adjustments: vec![],
         })
-    }
-
-    /// A local package is one installation: the state just installed replaces its earlier
-    /// ones, whose executors end and environments' records leave. One an unfinished run names
-    /// stays until a later install finds it idle. Private project bindings are immutable
-    /// history: a changed physical mount must not uninstall earlier source/interfaces.
-    /// Their rebuildable physical caches may grow until explicit rekey/reclaim.
-    fn supersede(&self, actor: &str, current: &Installation) -> Result<(), Refused> {
-        if let Some(scope) = crate::private_io::current() {
-            crate::private_io::resolve(&scope)?;
-            return Ok(());
-        }
-        let unsettled = self.service.engine.read_journal(|j| j.unsettled_generations())?;
-        let preparing = self.local.preparing();
-        self.service.uninstall(actor, |prior| {
-            prior.package == current.package
-                && prior.alias != current.alias
-                && prior.alias.starts_with("local-")
-                && !unsettled.contains(&prior.generation)
-                && !preparing.contains(&prior.generation)
-        })?;
-        Ok(())
     }
 
     /// The run's installation, model plan and precision warnings, from the one resolver

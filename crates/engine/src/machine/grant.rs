@@ -115,6 +115,18 @@ impl Layout {
     }
 }
 
+/// Whether a machine should bind a non-loopback listener: always on rentals, and on home
+/// machines whenever a peer is admitted or a pairing offer is open.
+pub(crate) fn should_bind_remote(rental: bool, home: &Home, offer_open: bool) -> bool {
+    rental || authorized(home) || offer_open
+}
+
+/// Bind address when a non-loopback listener is open: the explicit `machine.listen_host` if set,
+/// otherwise `0.0.0.0`.
+pub(crate) fn remote_listen_host(configured_listen_host: Option<IpAddr>) -> IpAddr {
+    configured_listen_host.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+}
+
 impl Grant {
     pub(crate) fn new(lifetime: Lifetime, raw: &MachineConfig, webrtc_reach: super::player::Reach, home: &Home, dev: bool) -> io::Result<Self> {
         fn get(text: &Option<String>) -> Option<&str> {
@@ -140,9 +152,9 @@ impl Grant {
             ),
             None => None,
         };
-        let open = rental || authorized(home);
+        let open = should_bind_remote(rental, home, false);
         let listen_host: IpAddr = if open {
-            configured_listen_host.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+            remote_listen_host(configured_listen_host)
         } else {
             IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
         };

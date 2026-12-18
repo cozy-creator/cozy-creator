@@ -12,10 +12,14 @@ use std::{
     collections::HashMap,
     future::Future,
     pin::Pin,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+/// Minimum interval between fallback disk reloads triggered by an unknown/invalid capability
+/// when the file stat stamp (`peers.json` / `owner.pem`) has not changed.
+const MISS_RELOAD_COOLDOWN: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub(crate) struct Authority {
@@ -78,6 +82,8 @@ pub(crate) struct Keys {
     /// When the home's files changed last, as `stamp` reads it, and as it was when read.
     stamp: Option<Arc<dyn Fn() -> Stamp + Send + Sync>>,
     stamped: Arc<RwLock<Stamp>>,
+    /// Cooldown timestamp bounding fallback disk reads on repeated invalid-capability attempts.
+    last_miss_reload: Arc<Mutex<Option<Instant>>>,
     /// The home's owner key (`keys/owner.pem`: this computer's Calcifer, a pod's own shell), as it reads now.
     home_owner: Option<Arc<dyn Fn() -> Option<MlDsa65VerifyingKey> + Send + Sync>>,
 }
@@ -92,6 +98,7 @@ impl Keys {
             source: None,
             stamp: None,
             stamped: Arc::default(),
+            last_miss_reload: Arc::default(),
             home_owner: None,
         }
     }
@@ -213,16 +220,29 @@ impl Keys {
     pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
         self.changes.subscribe()
     }
-    /// `check` over the admitted `ML-DSA-65` keys; when it refuses and the home has a source,
-    /// once more with the home's current keys.
+    /// `check` over the admitted `ML-DSA-65` keys; reloads on file stamp changes (`fresh`) and
+    /// rate-limits fallback disk reloads on repeated invalid capabilities so an unauthenticated
+    /// flood cannot trigger a disk read per request.
     pub(crate) fn check<T, E>(&self, check: impl Fn(&[MlDsa65VerifyingKey]) -> Result<T, E>) -> Result<T, E> {
         self.fresh();
-        let before_keys = self.home.read().unwrap().clone();
-        let before_tiers = self.tiers.read().unwrap().clone();
         let first = check(&self.admitted());
         let (Err(_), Some(source)) = (&first, &self.source) else {
             return first;
         };
+        let stamp_changed = self
+            .stamp
+            .as_ref()
+            .is_some_and(|stamp| stamp() != *self.stamped.read().unwrap());
+        if !stamp_changed {
+            let now = Instant::now();
+            let mut last = self.last_miss_reload.lock().unwrap();
+            if last.is_some_and(|prev| now.duration_since(prev) < MISS_RELOAD_COOLDOWN) {
+                return first;
+            }
+            *last = Some(now);
+        }
+        let before_keys = self.home.read().unwrap().clone();
+        let before_tiers = self.tiers.read().unwrap().clone();
         let at = self.stamp.as_ref().map(|stamp| stamp());
         match source() {
             Ok(home) if home.keys != before_keys || home.tiers != before_tiers => {

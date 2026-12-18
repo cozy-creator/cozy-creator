@@ -561,7 +561,6 @@ mod tests {
             accepted_at_ms: 0,
             finished_at_ms: 0,
             acceptance_boot_id: String::new(),
-            collected: false,
             revision_ceiling: 0,
             attempt: 0,
             waiting_reason: None,

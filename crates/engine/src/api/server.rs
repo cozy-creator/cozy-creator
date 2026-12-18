@@ -1,7 +1,7 @@
 use super::auth::Authority;
 use crate::machine::receipt::{self, Readiness};
 use hyper_util::{
-    rt::{TokioExecutor, TokioIo},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto,
     service::TowerToHyperService,
 };
@@ -9,7 +9,25 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::Semaphore;
 use tokio_rustls::{rustls, TlsAcceptor};
+
+/// Maximum duration allowed for an inbound TLS handshake before closing the socket.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum duration allowed for an HTTP/1.1 client to finish sending request headers.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Cap on simultaneous in-flight pre-auth TLS handshakes (prevents unauthenticated FD/task DoS).
+const MAX_PRE_AUTH_HANDSHAKES: usize = 64;
+/// Cap on simultaneous open TCP connections on the machine API listener.
+const MAX_CONCURRENT_CONNS: usize = 512;
+
+/// Lazily-bound LAN listener controller for standalone `cozy machine serve` on a local machine
+/// that initially bound loopback because no peers were admitted yet.
+pub(crate) struct RemotePairListener {
+    pub configured_listen_host: Option<std::net::IpAddr>,
+    pub worker_port: Option<u16>,
+    pub handle: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+}
 
 /// Who the machine is, from its first moment: what it answers with while it starts (`booting`).
 pub(crate) struct Leaf {
@@ -104,6 +122,8 @@ pub(crate) struct MachineIdentity {
     /// Persistent zero-knowledge encrypted project vault store (`<engine_root>/vaults/`).
     /// `Some` only on local machines with `machine.vault_enabled = true`; always `None` on rentals.
     pub vault_store: Option<Arc<crate::vault_store::VaultStore>>,
+    /// Lazily-bound LAN listener controller for first pairing under standalone `cozy machine serve`.
+    pub remote_pair_listener: Option<Arc<RemotePairListener>>,
 }
 
 impl MachineIdentity {
@@ -164,6 +184,27 @@ pub(crate) fn spawn_webrtc(
     Ok(tokio::spawn(super::cozy1::serve(media, listener)).abort_handle())
 }
 
+fn http_builders() -> (
+    Arc<auto::Builder<TokioExecutor>>,
+    Arc<auto::Builder<TokioExecutor>>,
+) {
+    // No HTTP/2 PING judges a client: one this busy machine answers late is not dead. TCP
+    // keepalive (`live`) keeps NAT mappings open through a quiet run and ends a connection whose
+    // client's host is gone (its runs go on; a client attaches again).
+    let mut http = auto::Builder::new(TokioExecutor::new());
+    http.http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT);
+    http.http2().timer(TokioTimer::new());
+
+    let mut http1 = auto::Builder::new(TokioExecutor::new()).http1_only();
+    http1
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT);
+    (Arc::new(http), Arc::new(http1))
+}
+
 /// Serves the pinned-TLS HTTP/2 + HTTP/1.1 machine API on `listener` using a shared
 /// `identity` and `runs` table.
 pub(crate) async fn serve_http(
@@ -173,10 +214,9 @@ pub(crate) async fn serve_http(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let tls = TlsAcceptor::from(Arc::new(tls(&identity.key_pem, &identity.cert_der)?));
     let service = TowerToHyperService::new(super::http::router(identity, runs));
-    // No HTTP/2 PING judges a client: one this busy machine answers late is not dead. TCP
-    // keepalive (`live`) keeps NAT mappings open through a quiet run and ends a connection whose
-    // client's host is gone (its runs go on; a client attaches again).
-    let http = Arc::new(auto::Builder::new(TokioExecutor::new()));
+    let (http, http1) = http_builders();
+    let conns = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
+    let handshakes = Arc::new(Semaphore::new(MAX_PRE_AUTH_HANDSHAKES));
     let mut failed = 0u64;
     loop {
         let stream = match listener.accept().await {
@@ -198,11 +238,28 @@ pub(crate) async fn serve_http(
                 continue;
             }
         };
+        let Ok(conn_permit) = conns.clone().try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let Ok(hs_permit) = handshakes.clone().try_acquire_owned() else {
+            drop(conn_permit);
+            drop(stream);
+            continue;
+        };
         live(&stream);
-        let (tls, http, service) = (tls.clone(), http.clone(), service.clone());
+        let (tls, http, http1, service) =
+            (tls.clone(), http.clone(), http1.clone(), service.clone());
         tokio::spawn(async move {
-            if let Ok(stream) = tls.accept(stream).await {
-                let _ = http.serve_connection(TokioIo::new(stream), service).await;
+            let _conn_permit = conn_permit;
+            let tls_res = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, tls.accept(stream)).await;
+            drop(hs_permit);
+            if let Ok(Ok(stream)) = tls_res {
+                if stream.get_ref().1.alpn_protocol() == Some(b"http/1.1".as_slice()) {
+                    let _ = http1.serve_connection(TokioIo::new(stream), service).await;
+                } else {
+                    let _ = http.serve_connection(TokioIo::new(stream), service).await;
+                }
             }
         });
     }
@@ -248,8 +305,14 @@ pub(crate) fn booting(
     identity: &Leaf,
     boot: Arc<Boot>,
 ) -> std::io::Result<impl std::future::Future<Output = std::io::Result<()>> + Send + 'static> {
-    use axum::{http::StatusCode, routing::get, Json, Router};
+    use axum::{
+        http::{header, HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::get,
+        Json, Router,
+    };
     let tls = TlsAcceptor::from(Arc::new(tls(&identity.key_pem, &identity.cert_der)?));
+    let authority = identity.authority.clone();
     let frame = super::v1::StatusFrame {
         node: super::v1::NodeStatus {
             protocol_version: super::v1::NODE_PROTOCOL_VERSION,
@@ -264,9 +327,38 @@ pub(crate) fn booting(
         ..Default::default()
     };
     let app = Router::new()
-        .route(super::v1::path::STATUS, get(move || {
+        .route(super::v1::path::STATUS, get(move |headers: HeaderMap| {
             let frame = super::v1::StatusFrame { booting: Some(boot.now()), ..frame.clone() };
-            async move { Json(frame) }
+            let authority = authority.clone();
+            async move {
+                if !authority.rental {
+                    let Some(token) = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.strip_prefix(super::capability::SCHEME))
+                    else {
+                        let error = api::error::Error::credential(
+                            "capability_absent",
+                            "the call carries no Cozy-Cap",
+                        );
+                        return (StatusCode::UNAUTHORIZED, Json(api::error::Envelope { error }))
+                            .into_response();
+                    };
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64);
+                    if let Err(refusal) = authority.verify(token, now, "") {
+                        let code = match refusal {
+                            super::capability::Refusal::Expired => "capability_expired",
+                            _ => "capability_invalid",
+                        };
+                        let error = api::error::Error::credential(code, refusal.to_string());
+                        return (StatusCode::UNAUTHORIZED, Json(api::error::Envelope { error }))
+                            .into_response();
+                    }
+                }
+                Json(frame).into_response()
+            }
         }))
         .fallback(|| async {
             let error = api::error::Error::unavailable("machine_booting", "the machine is starting; ask again once it serves");
@@ -274,7 +366,9 @@ pub(crate) fn booting(
         })
         .layer(axum::middleware::from_fn(super::http::date_header_middleware));
     let service = TowerToHyperService::new(app);
-    let http = Arc::new(auto::Builder::new(TokioExecutor::new()));
+    let (http, http1) = http_builders();
+    let conns = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
+    let handshakes = Arc::new(Semaphore::new(MAX_PRE_AUTH_HANDSHAKES));
     Ok(async move {
         let listener = tokio::net::TcpListener::from_std(listener)?;
         // Its connections end with it: one a client keeps open (Calcifer's HTTP/2) must not go on
@@ -286,11 +380,28 @@ pub(crate) fn booting(
                 continue;
             };
             while connections.try_join_next().is_some() {}
+            let Ok(conn_permit) = conns.clone().try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
+            let Ok(hs_permit) = handshakes.clone().try_acquire_owned() else {
+                drop(conn_permit);
+                drop(stream);
+                continue;
+            };
             live(&stream);
-            let (tls, http, service) = (tls.clone(), http.clone(), service.clone());
+            let (tls, http, http1, service) =
+                (tls.clone(), http.clone(), http1.clone(), service.clone());
             connections.spawn(async move {
-                if let Ok(stream) = tls.accept(stream).await {
-                    let _ = http.serve_connection(TokioIo::new(stream), service).await;
+                let _conn_permit = conn_permit;
+                let tls_res = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, tls.accept(stream)).await;
+                drop(hs_permit);
+                if let Ok(Ok(stream)) = tls_res {
+                    if stream.get_ref().1.alpn_protocol() == Some(b"http/1.1".as_slice()) {
+                        let _ = http1.serve_connection(TokioIo::new(stream), service).await;
+                    } else {
+                        let _ = http.serve_connection(TokioIo::new(stream), service).await;
+                    }
                 }
             });
         }

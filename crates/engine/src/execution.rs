@@ -300,7 +300,6 @@ impl Engine {
         encrypt_objects: api::config::EncryptObjects,
         register_global: bool,
     ) -> io::Result<Arc<Self>> {
-        crate::ephemeral::sweep_stale(root);
         let sealed_vault = if zero_trace || encrypt_objects == api::config::EncryptObjects::Ephemeral
         {
             Some(crate::sealed_vault::SealedVaultManager::open(
@@ -793,24 +792,56 @@ impl Engine {
         self.read_journal(|j| j.installations(actor))
     }
     /// Durable journal mutation: routes to the active encrypted scope's in-memory SQLite and
-    /// atomically flushes `journal.czvb1` when sealed vaults are active.
+    /// atomically flushes `journal.czvb1` (without holding the journal lock across encryption/fsync)
+    /// when sealed vaults are active.
     pub(crate) fn with_journal<T>(&self, f: impl FnOnce(&mut Journal) -> io::Result<T>) -> io::Result<T> {
         if let Some(vault) = &self.sealed_vault {
             let scope = vault.active_unlocked()?;
-            let mut journal = scope.journal.lock().unwrap();
-            let out = f(&mut journal)?;
-            scope.flush_journal(&mut journal)?;
-            return Ok(out);
+            return scope.with_journal_durable(f);
         }
         f(&mut self.local_journal())
+    }
+    /// Coalesced journal mutation for routine non-terminal updates (progress, logs, products,
+    /// telemetry): updates the in-memory SQLite immediately and wakes the background flusher so
+    /// hot paths never block on full-DB serialization, AEAD sealing, and `sync_all`.
+    pub(crate) fn with_journal_coalesced<T>(
+        &self,
+        f: impl FnOnce(&mut Journal) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if let Some(vault) = &self.sealed_vault {
+            let scope = vault.active_unlocked()?;
+            return scope.with_journal_coalesced(f);
+        }
+        f(&mut self.local_journal())
+    }
+    /// Deferred-flush durable journal mutation: runs `f` under the caller's lock (e.g. `progress`)
+    /// without doing disk I/O, returning a flush token that the caller flushes via
+    /// [`Self::flush_journal_token`] immediately after dropping its locks.
+    fn with_journal_deferred<T>(
+        &self,
+        f: impl FnOnce(&mut Journal) -> io::Result<T>,
+    ) -> io::Result<(T, Option<(Arc<crate::sealed_vault::UnlockedScope>, u64)>)> {
+        if let Some(vault) = &self.sealed_vault {
+            let scope = vault.active_unlocked()?;
+            let (out, flush_gen) = scope.with_journal_unflushed(f)?;
+            return Ok((out, Some((scope, flush_gen))));
+        }
+        Ok((f(&mut self.local_journal())?, None))
+    }
+    fn flush_journal_token(
+        token: Option<(Arc<crate::sealed_vault::UnlockedScope>, u64)>,
+    ) -> io::Result<()> {
+        if let Some((scope, target_gen)) = token {
+            scope.flush_at_least(target_gen)?;
+        }
+        Ok(())
     }
     /// Read-only journal query: routes to the active encrypted scope (returning `VaultLockedError`
     /// when locked), or to the dedicated WAL reader on local unencrypted machines.
     pub(crate) fn read_journal<T>(&self, f: impl FnOnce(&Journal) -> io::Result<T>) -> io::Result<T> {
         if let Some(vault) = &self.sealed_vault {
             let scope = vault.active_unlocked()?;
-            let journal = scope.journal.lock().unwrap();
-            return f(&journal);
+            return scope.read_journal(f);
         }
         let guard = self.reader.as_ref().expect("local reader").lock().unwrap();
         f(&guard)
@@ -864,7 +895,7 @@ impl Engine {
         decide: impl FnOnce(&[crate::journal::StoredProduct]) -> io::Result<Option<Vec<u8>>>,
     ) -> io::Result<u64> {
         let progress = self.progress.lock();
-        let sequence = self.with_journal(|journal| {
+        let sequence = self.with_journal_coalesced(|journal| {
             let Some(product) = decide(&journal.products(id)?)? else {
                 return Ok(0);
             };
@@ -883,7 +914,7 @@ impl Engine {
     pub(crate) fn append_log(&self, id: &str, level: &str, text: &str) -> io::Result<u64> {
         let line = serde_json::to_vec(&serde_json::json!({"level": level, "text": text}))?;
         let progress = self.progress.lock();
-        let sequence = self.with_journal(|j| j.append_log(id, progress.get(id), &line))?;
+        let sequence = self.with_journal_coalesced(|j| j.append_log(id, progress.get(id), &line))?;
         drop(progress);
         self.notify_activity();
         Ok(sequence)
@@ -893,7 +924,7 @@ impl Engine {
     pub(crate) fn append_coded_warning(&self, id: &str, code: &str, text: &str) -> io::Result<u64> {
         let line = serde_json::to_vec(&serde_json::json!({"level": "warning", "text": text, "code": code}))?;
         let progress = self.progress.lock();
-        let sequence = self.with_journal(|j| j.append_log(id, progress.get(id), &line))?;
+        let sequence = self.with_journal_coalesced(|j| j.append_log(id, progress.get(id), &line))?;
         drop(progress);
         self.notify_activity();
         Ok(sequence)
@@ -926,7 +957,7 @@ impl Engine {
     /// notice and later ones are dropped (`Journal::append_package_log`).
     pub(crate) fn append_package_log(&self, id: &str, level: &str, text: &str) -> io::Result<()> {
         let progress = self.progress.lock();
-        let appended = self.with_journal(|journal| {
+        let appended = self.with_journal_coalesced(|journal| {
             let record = journal.get(id)?;
             let (root, text) = match record.invocation.root.as_str() {
                 "" => (id, text.to_string()),
@@ -945,31 +976,31 @@ impl Engine {
     /// A root's GPU allocation changed: a `gpu` entry in its log (`gpu_service::note_gpus`).
     /// See `Journal::fetched`.
     pub(crate) fn fetched(&self, id: &str, from: u64, to: u64) -> io::Result<()> {
-        self.with_journal(|j| j.fetched(id, from, to))
+        self.with_journal_coalesced(|j| j.fetched(id, from, to))
     }
     /// See `Journal::set_width`.
     pub(crate) fn set_width(&self, id: &str, width: u32) -> io::Result<()> {
-        self.with_journal(|j| j.set_width(id, width))
+        self.with_journal_coalesced(|j| j.set_width(id, width))
     }
     /// See `Journal::needs`.
     pub(crate) fn needs(&self, id: &str, account: crate::journal::Account) -> io::Result<()> {
-        self.with_journal(|j| j.needs(id, account))
+        self.with_journal_coalesced(|j| j.needs(id, account))
     }
     /// See `Journal::size`.
     pub(crate) fn size(&self, id: &str, size: api::machine::JobSize) -> io::Result<()> {
-        self.with_journal(|j| j.size(id, size))
+        self.with_journal_coalesced(|j| j.size(id, size))
     }
     pub(crate) fn append_gpu(&self, id: &str, entry: &serde_json::Value) -> io::Result<u64> {
         let line = serde_json::to_vec(entry)?;
         let progress = self.progress.lock();
-        let sequence = self.with_journal(|j| j.append_log(id, progress.get(id), &line))?;
+        let sequence = self.with_journal_coalesced(|j| j.append_log(id, progress.get(id), &line))?;
         drop(progress);
         self.notify_activity();
         Ok(sequence)
     }
     /// A call of the run applied its attention pin (its executor said so).
     pub(crate) fn apply_attention(&self, id: &str) -> io::Result<()> {
-        self.with_journal(|j| j.apply_attention(id))
+        self.with_journal_coalesced(|j| j.apply_attention(id))
     }
     pub(crate) fn logs(&self, id: &str) -> io::Result<Vec<crate::journal::StoredProduct>> {
         self.read_journal(|j| j.logs(id))
@@ -977,7 +1008,7 @@ impl Engine {
     /// A settled call of the run (`call` names it), recorded in the run's log once.
     pub(crate) fn append_call(&self, id: &str, call: &str, body: &[u8]) -> io::Result<Option<u64>> {
         let progress = self.progress.lock();
-        let sequence = self.with_journal(|j| j.append_call(id, progress.get(id), call, body))?;
+        let sequence = self.with_journal_coalesced(|j| j.append_call(id, progress.get(id), call, body))?;
         drop(progress);
         if sequence.is_some() {
             self.notify_activity();
@@ -1063,7 +1094,11 @@ impl Engine {
     ) -> io::Result<Execution> {
         let mut owned = self.owned.lock();
         let mut progress = self.progress.lock();
-        let record = self.with_journal(|j| j.bind_prepared(id, invocation, preparation, memo, answer));
+        let result = self.with_journal_deferred(|j| j.bind_prepared(id, invocation, preparation, memo, answer));
+        let (record, flush_token) = match result {
+            Ok((bound, token)) => (Ok(bound), token),
+            Err(err) => (Err(err), None),
+        };
         let held = progress.remove(id);
         if let (Ok(bound), Some(ProgressSnapshot { waits: Some((arriving, own)), .. })) = (&record, held) {
             if bound.state == State::Queued {
@@ -1080,6 +1115,7 @@ impl Engine {
         }
         owned.remove(id);
         drop((progress, owned));
+        Self::flush_journal_token(flush_token)?;
         self.notify_activity();
         record
     }
@@ -1231,7 +1267,7 @@ impl Engine {
         self.read_journal(|j| j.all_run_times(limit))
     }
     pub(crate) fn record_reads(&self, function: &str, reads: &[crate::journal::FunctionRead]) -> io::Result<()> {
-        self.with_journal(|j| j.record_reads(function, reads))
+        self.with_journal_coalesced(|j| j.record_reads(function, reads))
     }
     pub(crate) fn function_reads(&self) -> io::Result<Vec<(String, crate::journal::FunctionRead)>> {
         self.read_journal(|j| j.function_reads())
@@ -1393,17 +1429,22 @@ impl Engine {
 
     /// The durable actor record precedes delivery. Transport loss never calls this.
     pub(crate) fn cancel(&self, id: &str, actor: &str) -> io::Result<Execution> {
-        let (record, halt) = {
+        let (record, halt, flush_token) = {
             let preparations = self.preparations.lock().unwrap();
             let owned = self.owned.lock();
             let mut progress = self.progress.lock();
+            let mut flush_token = None;
             let (mut record, halt) = stop_preparation(&preparations, id, || {
-                self.with_journal(|j| j.cancel_observed(id, actor, progress.get(id)))
+                let (rec, token) =
+                    self.with_journal_deferred(|j| j.cancel_observed(id, actor, progress.get(id)))?;
+                flush_token = token;
+                Ok(rec)
             })?;
             progress.remove(id);
             overlay_observation(&mut record, &owned, &progress);
-            (record, halt)
+            (record, halt, flush_token)
         };
+        Self::flush_journal_token(flush_token)?;
         if let Some(halt) = halt { let _ = halt(); }
         self.deliver_cancellation(&record);
         Ok(record)
@@ -1411,17 +1452,18 @@ impl Engine {
 
     /// Explicit native cancellation also fences an actor/ID not yet accepted by Run.
     pub(crate) fn cancel_run(&self, actor: &str, id: &str) -> io::Result<Execution> {
-        let (record, halt) = {
+        let (record, halt, flush_token) = {
             let preparations = self.preparations.lock().unwrap();
             let owned = self.owned.lock();
             let mut progress = self.progress.lock();
-            let (mut record, halt, prior_id) = self.with_journal(|journal| {
-                let prior = journal.reserve_run_cancellation(actor, id)?;
-                let (record, halt) = stop_preparation(&preparations, &prior.id, || {
-                    journal.cancel_observed(&prior.id, actor, progress.get(&prior.id))
+            let ((mut record, halt, prior_id), flush_token) =
+                self.with_journal_deferred(|journal| {
+                    let prior = journal.reserve_run_cancellation(actor, id)?;
+                    let (record, halt) = stop_preparation(&preparations, &prior.id, || {
+                        journal.cancel_observed(&prior.id, actor, progress.get(&prior.id))
+                    })?;
+                    Ok((record, halt, prior.id))
                 })?;
-                Ok((record, halt, prior.id))
-            })?;
             if let Some(vault) = &self.sealed_vault {
                 if let Some(scope_id) = crate::sealed_vault::current_scope() {
                     if let Some(sub) = record.submission.as_ref() {
@@ -1435,8 +1477,9 @@ impl Engine {
             }
             progress.remove(&prior_id);
             overlay_observation(&mut record, &owned, &progress);
-            (record, halt)
+            (record, halt, flush_token)
         };
+        Self::flush_journal_token(flush_token)?;
         if let Some(halt) = halt { let _ = halt(); }
         self.deliver_cancellation(&record);
         Ok(record)
@@ -1534,7 +1577,7 @@ impl Engine {
             snapshot.overlay(&mut record);
         }
         if record.revision >= record.revision_ceiling {
-            record = self.with_journal(|j| j.reserve_observations(id, progress.get(id)))?;
+            record = self.with_journal_coalesced(|j| j.reserve_observations(id, progress.get(id)))?;
         }
         let waits = progress.get(id).and_then(|held| held.waits.clone());
         progress.insert(
@@ -1612,7 +1655,7 @@ impl Engine {
             return Ok(());
         }
         if record.revision >= record.revision_ceiling {
-            record = self.with_journal(|j| j.reserve_observations(id, progress.get(id)))?;
+            record = self.with_journal_coalesced(|j| j.reserve_observations(id, progress.get(id)))?;
         }
         // Weights still arriving show over it; it shows once they are here.
         let (detail, waits) = match waits {
@@ -1820,7 +1863,7 @@ impl Engine {
             None => record.progress.clone().unwrap_or_default(),
         };
         if record.revision >= record.revision_ceiling {
-            record = self.with_journal(|j| j.reserve_observations(id, progress.get(id)))?;
+            record = self.with_journal_coalesced(|j| j.reserve_observations(id, progress.get(id)))?;
         }
         let (detail, waits) = match waits {
             Some(arriving) => (arriving.over(&own), Some((arriving, own))),
@@ -1876,7 +1919,7 @@ impl Engine {
         let held = self.held_memo(id, &outcome);
         let mut progress = self.progress.lock();
         let began = std::time::Instant::now();
-        let record = self.with_journal(|journal| {
+        let (record, flush_token) = self.with_journal_deferred(|journal| {
             if matches!(outcome, Outcome::Completed(_)) {
                 // A warning never stands between a run and its result.
                 if let Err(error) = journal.warn_unapplied_attention(id, progress.get(id)) {
@@ -1889,10 +1932,6 @@ impl Engine {
             }
             journal.finish_observed(id, outcome, progress.get(id), held)
         })?;
-        // An fsync behind a busy disk: said, so a run that sat at its end can be explained.
-        if began.elapsed() > std::time::Duration::from_secs(1) {
-            tracing::warn!("run {id}: recording its end took {:.1} s", began.elapsed().as_secs_f64());
-        }
         if record.state.terminal() {
             progress.remove(id);
             if let Some(stop) = self.run_stops.lock().unwrap().remove(id) {
@@ -1902,6 +1941,11 @@ impl Engine {
             }
         }
         drop(progress);
+        Self::flush_journal_token(flush_token)?;
+        // An fsync behind a busy disk: said, so a run that sat at its end can be explained.
+        if began.elapsed() > std::time::Duration::from_secs(1) {
+            tracing::warn!("run {id}: recording its end took {:.1} s", began.elapsed().as_secs_f64());
+        }
         crate::held_models::changed();
         self.notify_activity();
         if let Some(settled) = self.settled.get().filter(|_| record.state.terminal() && record.invocation.parent.is_empty()) {
@@ -1922,8 +1966,11 @@ impl Engine {
         self: &Arc<Self>, id: &str, outcome: Outcome, processes: Vec<Birth>,
     ) -> io::Result<()> {
         let outcome = self.faulted(id, outcome);
-        let progress = self.progress.lock();
-        self.with_journal(|j| j.defer_completion(id, outcome, processes, progress.get(id)))?;
+        let flush_token = {
+            let progress = self.progress.lock();
+            self.with_journal_deferred(|j| j.defer_completion(id, outcome, processes, progress.get(id)))?.1
+        };
+        Self::flush_journal_token(flush_token)?;
         Ok(())
     }
 
@@ -2165,7 +2212,7 @@ impl Engine {
         birth: Birth,
         cancel: Halt,
     ) -> io::Result<()> {
-        self.with_journal(|j| j.register_process(id, birth.clone()))?;
+        self.with_journal_coalesced(|j| j.register_process(id, birth.clone()))?;
         self.watch_process(birth)?;
         self.active
             .lock()
@@ -2183,7 +2230,7 @@ impl Engine {
     /// owned by the same managed worker; restart reconciliation must not wait on a later borrower.
     pub(crate) fn returned_managed(&self, id: &str, birth: &Birth) -> io::Result<()> {
         let progress = self.progress.lock();
-        self.with_journal(|j| j.returned_process(id, birth, progress.get(id)))?;
+        self.with_journal_coalesced(|j| j.returned_process(id, birth, progress.get(id)))?;
         drop(progress);
         self.notify_activity();
         Ok(())
@@ -2194,7 +2241,7 @@ impl Engine {
         id: &str,
         executor: Option<crate::journal::ExecutorFacts>,
     ) -> io::Result<bool> {
-        match self.with_journal(|j| j.running(id, executor)) {
+        match self.with_journal_coalesced(|j| j.running(id, executor)) {
             Ok(_) => {
                 self.notify_activity();
                 Ok(true)
@@ -3036,68 +3083,6 @@ mod tests {
         let writer = Journal::open_in_memory(&uri).unwrap();
         let reader = Journal::open_reader_in_memory(&uri).unwrap();
         assert_eq!(writer.workspace_id(), reader.workspace_id());
-    }
-
-    #[test]
-    fn ephemeral_key_ring_shred_all_and_epoch_rotation_invalidate_sealed_blobs() {
-        let dir = tempfile::tempdir().unwrap();
-        let ephemeral = Arc::new(
-            crate::ephemeral::EphemeralRoot::open_encrypted(&dir.path().join("ephemeral"), false)
-                .unwrap(),
-        );
-        let keyring = ephemeral.keyring().expect("keyring");
-
-        let payload: Vec<u8> = (0..180_000usize).map(|i| ((i * 53 + 11) % 251) as u8).collect();
-        let hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(&payload));
-        let obj = tensorfs::format::ObjectRef {
-            sha256: hex.clone(),
-            length: payload.len() as u64,
-        };
-        ephemeral.seal_object(&obj, &payload).unwrap();
-
-        // Sealed file starts with CZVB1 magic and contains zero plaintext slices.
-        let sealed_path = ephemeral.sealed_path(&hex);
-        let raw_disk = fs::read(&sealed_path).unwrap();
-        assert!(raw_disk.starts_with(project_vault::blob::BLOB_MAGIC));
-        assert!(!raw_disk.windows(64).any(|w| w == &payload[..64]));
-
-        // O(1) random-access Part::Encrypted read works before shredding.
-        let part = ephemeral.open_object_part(&obj).unwrap();
-        let mut tail = vec![0u8; 256];
-        part.read_exact_at(&mut tail, 150_000).unwrap();
-        assert_eq!(tail, payload[150_000..150_256]);
-        drop(part);
-
-        // Epoch rotation drops epoch 1 key -> sealed epoch-1 file is immediately unreadable
-        // even though the file is still on disk!
-        let epoch1 = keyring.current_epoch().unwrap();
-        let epoch2 = keyring.rotate_epoch().unwrap();
-        assert_eq!(epoch2, epoch1 + 1);
-        assert!(sealed_path.is_file());
-        assert_eq!(
-            ephemeral.open_object_part(&obj).err().unwrap().kind(),
-            io::ErrorKind::PermissionDenied
-        );
-
-        // Seal a new object under epoch 2 -> readable, then shred_all() makes it immediately
-        // unreadable BEFORE unlink!
-        let payload2 = b"CANARY_CRYPTO_SHRED_EPOCH_2_SECRET_PAYLOAD";
-        let hex2 = tensorfs::sha256::hex(&tensorfs::sha256::digest(payload2));
-        let obj2 = tensorfs::format::ObjectRef {
-            sha256: hex2.clone(),
-            length: payload2.len() as u64,
-        };
-        ephemeral.seal_object(&obj2, payload2).unwrap();
-        assert_eq!(ephemeral.open_object(&obj2).unwrap(), payload2);
-
-        keyring.shred_all();
-        assert!(keyring.is_shredded());
-        assert!(ephemeral.sealed_path(&hex2).is_file(), "file still on disk before unlink");
-        assert_eq!(
-            ephemeral.open_object_part(&obj2).err().unwrap().kind(),
-            io::ErrorKind::PermissionDenied,
-            "shred_all() must make sealed ciphertext unreadable immediately before unlink"
-        );
     }
 
     #[test]

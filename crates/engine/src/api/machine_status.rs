@@ -254,16 +254,18 @@ struct Held {
     unsaved_outputs: u64,
 }
 
-fn accessible_unsaved_outputs(runs: &Runs, reader: &str) -> u64 {
+fn accessible_unsaved_outputs(runs: &Runs, actor: VerifiedActor) -> u64 {
+    let reader = crate::runs::actor_id(actor);
+    let filter = (!actor.owner).then_some(reader.as_str());
     if let Some(vault) = runs.service.engine.sealed_vault() {
         vault
             .unlocked_scopes()
             .into_iter()
-            .filter(|scope| vault.is_scope_accessible(scope, reader))
+            .filter(|scope| vault.is_scope_accessible(scope, &reader))
             .map(|scope| {
                 crate::sealed_vault::within_scope(scope, || {
                     runs.objects
-                        .unsaved_outputs()
+                        .unsaved_outputs(filter)
                         .map(|v| v.len() as u64)
                         .unwrap_or(0)
                 })
@@ -271,7 +273,7 @@ fn accessible_unsaved_outputs(runs: &Runs, reader: &str) -> u64 {
             .sum()
     } else {
         runs.objects
-            .unsaved_outputs()
+            .unsaved_outputs(filter)
             .map(|v| v.len() as u64)
             .unwrap_or(0)
     }
@@ -305,7 +307,7 @@ async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: Veri
                 memory: runs.memory(),
                 lost: runs.lost(),
                 out: runs.out_of_service(),
-                unsaved_outputs: accessible_unsaved_outputs(runs, &reader),
+                unsaved_outputs: accessible_unsaved_outputs(runs, actor),
             });
         }
         let problem = |error: std::io::Error| Error::internal("status_unreadable", error.to_string());
@@ -359,7 +361,7 @@ async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: Veri
             memory: runs.memory(),
             lost: runs.lost(),
             out: runs.out_of_service(),
-            unsaved_outputs: accessible_unsaved_outputs(runs, &reader),
+            unsaved_outputs: accessible_unsaved_outputs(runs, actor),
         })
     })
     .await

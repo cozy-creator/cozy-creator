@@ -44,7 +44,6 @@ pub(crate) fn leave(code: i32) -> ! {
     // Normal restart/update exit flushes sealed journals and zeroizes RAM keys while preserving
     // encrypted ciphertext on disk; true rental teardown calls `engine.wipe_ephemeral()` beforehand.
     crate::sealed_vault::flush_and_lock_active();
-    crate::ephemeral::wipe_active();
     if let Some(mut pipe) = PARENT.get() {
         let said = pipe.write_all(&[b'x', code as u8]).is_ok();
         #[cfg(unix)]

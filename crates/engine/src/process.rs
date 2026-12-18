@@ -1,8 +1,7 @@
-//! Executor process lifetimes: groups, reaping and supervised helpers. The OS half (births,
-//! exact handles, groups) is `platform::process`. Nothing here judges progress: a process ends
-//! when it exits, or when its caller kills it (a cancel, an owner restart, a launch that never
-//! reached authored code).
-use platform::process::{Birth, Exact, State, gone, group_members, written_bytes};
+//! Executor process lifetimes: groups and reaping. The OS half (births, exact handles, groups)
+//! is `platform::process`. Nothing here judges progress: a process ends when it exits, or when
+//! its caller kills it (a cancel, an owner restart, a launch that never reached authored code).
+use platform::process::{Birth, Exact, State, group_members};
 use std::{
     fs::File,
     io,
@@ -39,6 +38,7 @@ impl std::error::Error for Stuck {}
 /// scope is removed. A killed one stuck in the kernel ends the wait with [`Stuck`]; one leaving
 /// slowly (a CUDA process's driver teardown) is waited on, its time logged.
 pub(crate) fn reap(exact: &Exact, child: Option<Child>, killed: bool) -> io::Result<Reaped> {
+    record_executor_pid(exact.birth().pid);
     if !killed {
         exact.wait()?;
     }
@@ -95,133 +95,6 @@ pub(crate) fn reap_group(exact: &Exact, child: Option<Child>) -> io::Result<Reap
     Ok(reaped)
 }
 
-/// How a supervised process ended (`supervise`).
-#[derive(Debug)]
-pub(crate) enum Supervised {
-    Exited(ExitStatus),
-    /// Its run was canceled: its group was killed.
-    Canceled,
-}
-
-/// Waits for `child`, the leader of its own process group, reading it once a second: `wrote`
-/// sees the bytes its group has written (downloads landing, wheels unpacked; a network read or a
-/// linked file counts no byte), and its group is killed when `stop` is canceled. The second is
-/// resolution, never a verdict.
-pub(crate) fn supervise(child: &mut Child, stop: Option<&crate::stop::Stop>, wrote: &dyn Fn(u64)) -> io::Result<Supervised> {
-    watch(child, stop, wrote, false)
-}
-
-/// `supervise` for an install's step (uv): each second, what its group's own sockets received goes to TensorFS
-/// (`tensorfs::fetch::install_received`), whose weights leave the link to it while it downloads (cl-1007).
-pub(crate) fn supervise_install(child: &mut Child, stop: Option<&crate::stop::Stop>, wrote: &dyn Fn(u64)) -> io::Result<Supervised> {
-    watch(child, stop, wrote, true)
-}
-
-/// `supervise` for work no run waits on, an update's staging or binary probe (cl-977, xs-254):
-/// delegates to [`platform::liveness::supervise_progressing`] so the child is killed only on
-/// cancellation or named stall evidence (never a magic wall-clock deadline).
-pub(crate) fn supervise_progressing(child: &mut Child, stop: Option<&crate::stop::Stop>) -> io::Result<Supervised> {
-    let canceled = std::sync::atomic::AtomicBool::new(false);
-    let _watcher = stop.map(|stop| {
-        let stop = stop.clone();
-        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        (stop, flag)
-    });
-    // Use `watch` when a tokio CancellationToken `stop` is supplied so stop cancellation is
-    // checked on every sample tick, backed by `platform::liveness::Tracker`.
-    if stop.is_some() {
-        return watch_liveness(child, stop, platform::liveness::DEFAULT_FLOOR);
-    }
-    let _ = canceled;
-    match platform::liveness::supervise_progressing(child, None, None, platform::liveness::DEFAULT_FLOOR)? {
-        platform::liveness::Supervised::Exited(status) => Ok(Supervised::Exited(status)),
-        platform::liveness::Supervised::Canceled => Ok(Supervised::Canceled),
-        platform::liveness::Supervised::Stalled(report) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!(
-                "Stalled ({}): {}",
-                report.evidence.map_or("flat", |e| e.as_str()),
-                report.summary()
-            ),
-        )),
-    }
-}
-
-fn watch_liveness(child: &mut Child, stop: Option<&crate::stop::Stop>, floor: Duration) -> io::Result<Supervised> {
-    let birth = match Birth::of(child.id()).map_err(io::Error::from) {
-        Ok(birth) => birth,
-        Err(error) if gone(&error) => return child.wait().map(Supervised::Exited),
-        Err(error) => return Err(error),
-    };
-    let Some(exact) = Exact::open(&birth)? else {
-        return child.wait().map(Supervised::Exited);
-    };
-    let mut sampler = platform::liveness::ProcessSampler::new(birth);
-    let mut tracker = platform::liveness::Tracker::with_floor(std::time::Instant::now(), floor);
-    let initial = sampler.sample(0);
-    let _ = tracker.observe(&initial, std::time::Instant::now());
-    while !exact.wait_for(platform::liveness::SAMPLE_INTERVAL)? {
-        if stop.is_some_and(|stop| stop.is_cancelled()) {
-            let _ = exact.kill();
-            let _ = child.wait();
-            return Ok(Supervised::Canceled);
-        }
-        let obs = sampler.sample(0);
-        let report = tracker.observe(&obs, std::time::Instant::now());
-        if report.is_stalled() {
-            if report.evidence == Some(platform::liveness::Evidence::Exited) {
-                return child.wait().map(Supervised::Exited);
-            }
-            let _ = exact.kill();
-            let _ = child.wait();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "Stalled ({}): {}",
-                    report.evidence.map_or("flat", |e| e.as_str()),
-                    report.summary()
-                ),
-            ));
-        }
-    }
-    child.wait().map(Supervised::Exited)
-}
-
-fn watch(child: &mut Child, stop: Option<&crate::stop::Stop>, wrote: &dyn Fn(u64), install: bool) -> io::Result<Supervised> {
-    let exact = match Birth::of(child.id()).map_err(io::Error::from) {
-        Ok(birth) => Exact::open(&birth)?,
-        Err(error) if gone(&error) => None,
-        Err(error) => return Err(error),
-    };
-    let Some(exact) = exact else {
-        return child.wait().map(Supervised::Exited);
-    };
-    let mut canceled = false;
-    // What each process of the group wrote so far: a gone member keeps what it wrote.
-    let mut writes = std::collections::HashMap::new();
-    let mut received = platform::net::Received::default();
-    while !exact.wait_for(Duration::from_secs(1))? {
-        if canceled {
-            continue;
-        }
-        let group: Vec<u32> = std::iter::once(exact.birth().pid).chain(group_members(exact.birth()).into_iter().map(|m| m.pid)).collect();
-        for (pid, bytes) in group.iter().filter_map(|pid| Some((*pid, written_bytes(*pid)?))) {
-            let held: &mut u64 = writes.entry(pid).or_default();
-            *held = (*held).max(bytes);
-        }
-        wrote(writes.values().sum());
-        if install {
-            tensorfs::fetch::install_received(received.read(&group));
-        }
-        if stop.is_some_and(|stop| stop.is_cancelled()) {
-            exact.kill()?;
-            canceled = true;
-        }
-    }
-    let status = child.wait()?;
-    Ok(if canceled { Supervised::Canceled } else { Supervised::Exited(status) })
-}
-
 /// The last bytes of a log, for a failure reason.
 pub(crate) fn tail(path: &std::path::Path) -> String {
     tail_from(path, 0, MESSAGE_TAIL)
@@ -243,14 +116,140 @@ pub(crate) fn tail_from(path: &std::path::Path, from: u64, limit: u64) -> String
     String::from_utf8_lossy(&bytes).trim().to_string()
 }
 
-/// Where executor cores land (cr-275): `core_pattern`'s directory and the name each core starts with.
+/// Where executor cores land (cr-275): `core_pattern`'s existing directory and filename template.
 #[cfg(target_os = "linux")]
 static CORES: std::sync::OnceLock<(std::path::PathBuf, String)> = std::sync::OnceLock::new();
 
-/// Executor cores kept, once at start. A pod's `core_pattern` may name a directory its container lacks
-/// (vast's /var/lib/vastai_kaalia/data/), which loses every core: it is made. Each core is capped at
-/// half the disk free now, at most 32 GiB: the soft RLIMIT_CORE, which every executor inherits, is only
-/// ever lowered, so a computer that keeps no cores keeps none.
+#[cfg(target_os = "linux")]
+const MAX_TRACKED_EXECUTOR_PIDS: usize = 1024;
+
+#[cfg(target_os = "linux")]
+static SPAWNED_EXECUTOR_PIDS: std::sync::LazyLock<
+    std::sync::Mutex<(std::collections::VecDeque<u32>, std::collections::HashSet<u32>)>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new((
+        std::collections::VecDeque::with_capacity(64),
+        std::collections::HashSet::with_capacity(64),
+    ))
+});
+
+/// Records an executor PID spawned by this machine so [`kept_core`] only prunes core files
+/// produced by our own executors and never touches another program's core files.
+pub(crate) fn record_executor_pid(pid: u32) {
+    #[cfg(target_os = "linux")]
+    {
+        let mut guard = SPAWNED_EXECUTOR_PIDS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.1.insert(pid) {
+            guard.0.push_back(pid);
+            while guard.0.len() > MAX_TRACKED_EXECUTOR_PIDS {
+                if let Some(evicted) = guard.0.pop_front() {
+                    guard.1.remove(&evicted);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pid;
+}
+
+#[cfg(target_os = "linux")]
+enum CoreToken {
+    Literal(String),
+    Pid,
+    Wildcard,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_core_template(template: &str) -> Vec<CoreToken> {
+    let mut tokens = Vec::new();
+    let mut lit = String::new();
+    let mut chars = template.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            match chars.next() {
+                Some('%') => lit.push('%'),
+                Some('p' | 'P') => {
+                    if !lit.is_empty() {
+                        tokens.push(CoreToken::Literal(std::mem::take(&mut lit)));
+                    }
+                    tokens.push(CoreToken::Pid);
+                }
+                Some(_) => {
+                    if !lit.is_empty() {
+                        tokens.push(CoreToken::Literal(std::mem::take(&mut lit)));
+                    }
+                    tokens.push(CoreToken::Wildcard);
+                }
+                None => lit.push('%'),
+            }
+        } else {
+            lit.push(ch);
+        }
+    }
+    if !lit.is_empty() {
+        tokens.push(CoreToken::Literal(lit));
+    }
+    tokens
+}
+
+#[cfg(target_os = "linux")]
+fn match_core_tokens(tokens: &[CoreToken], s: &str, captured_pid: Option<u32>) -> Option<u32> {
+    let Some((first, rest)) = tokens.split_first() else {
+        return s.is_empty().then_some(captured_pid).flatten();
+    };
+    match first {
+        CoreToken::Literal(lit) => {
+            let tail = s.strip_prefix(lit.as_str())?;
+            match_core_tokens(rest, tail, captured_pid)
+        }
+        CoreToken::Pid => {
+            let digits_end = s.bytes().take_while(u8::is_ascii_digit).count();
+            if digits_end == 0 {
+                return None;
+            }
+            for len in (1..=digits_end).rev() {
+                if let Ok(pid) = s[..len].parse::<u32>() {
+                    if captured_pid.is_none_or(|prev| prev == pid) {
+                        if let Some(found) = match_core_tokens(rest, &s[len..], Some(pid)) {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        CoreToken::Wildcard => {
+            for (idx, _) in s.char_indices().chain(std::iter::once((s.len(), '\0'))) {
+                if let Some(found) = match_core_tokens(rest, &s[idx..], captured_pid) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn core_filename_pid(template: &str, filename: &str) -> Option<u32> {
+    let tokens = parse_core_template(template);
+    if tokens.iter().any(|t| matches!(t, CoreToken::Pid)) {
+        return match_core_tokens(&tokens, filename, None);
+    }
+    // Linux `core_uses_pid = 1` appends `.<pid>` to a literal template with no `%` specifiers.
+    if !template.contains('%') {
+        let tail = filename.strip_prefix(template)?.strip_prefix('.')?;
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            return tail.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+/// Executor cores kept, once at start. Never creates system `core_pattern` directories; caps
+/// `RLIMIT_CORE` at half the free space on an existing `core_pattern` directory (at most 32 GiB),
+/// only ever lowering the soft limit so a host that disables cores keeps them disabled.
 pub(crate) fn keep_cores() {
     #[cfg(target_os = "linux")]
     {
@@ -262,13 +261,11 @@ pub(crate) fn keep_cores() {
         });
         let mut free = None;
         if let Some((dir, name)) = place {
-            match std::fs::create_dir_all(dir) {
-                Ok(()) => {
-                    free = rustix::fs::statvfs(dir).ok().map(|disk| disk.f_bavail * disk.f_frsize);
-                    let prefix = name.to_string_lossy().split('%').next().unwrap_or_default().to_string();
-                    let _ = CORES.set((dir.to_path_buf(), prefix));
-                }
-                Err(error) => tracing::info!(target: crate::config::MACHINE, "executor cores: {} not made: {error}", dir.display()),
+            if dir.is_dir() {
+                free = rustix::fs::statvfs(dir)
+                    .ok()
+                    .map(|disk| disk.f_bavail * disk.f_frsize);
+                let _ = CORES.set((dir.to_path_buf(), name.to_string_lossy().into_owned()));
             }
         }
         let cap: u64 = free.map_or(32 << 30, |free| (free / 2).min(32 << 30));
@@ -285,8 +282,9 @@ pub(crate) fn keep_cores() {
     }
 }
 
-/// After an executor died by a fatal signal: when it left a core, the older ones go and the machine's
-/// log names the one kept.
+/// After an executor died by a fatal signal: when it left a core, older cores matching PIDs
+/// spawned by this machine are pruned (leaving other services' cores untouched) and the newest
+/// executor core is logged.
 pub(crate) fn kept_core(status: &ExitStatus) {
     #[cfg(target_os = "linux")]
     {
@@ -294,18 +292,29 @@ pub(crate) fn kept_core(status: &ExitStatus) {
         if !status.core_dumped() {
             return;
         }
-        let Some((dir, prefix)) = CORES.get().filter(|(_, prefix)| !prefix.is_empty()) else {
+        let Some((dir, template)) = CORES.get().filter(|(_, template)| !template.is_empty()) else {
             return tracing::warn!(target: crate::config::MACHINE, "an executor left a core where core_pattern sends it");
         };
+        let spawned = SPAWNED_EXECUTOR_PIDS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1
+            .clone();
         let mut cores: Vec<(std::time::SystemTime, std::path::PathBuf)> = std::fs::read_dir(dir)
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with(prefix.as_str()))
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                core_filename_pid(template, &name).is_some_and(|pid| spawned.contains(&pid))
+            })
             .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
             .collect();
         cores.sort();
-        let Some((_, newest)) = cores.pop() else { return };
+        let Some((_, newest)) = cores.pop() else {
+            return tracing::warn!(target: crate::config::MACHINE, "an executor left a core where core_pattern sends it");
+        };
         for (_, old) in cores {
             let _ = std::fs::remove_file(old);
         }
