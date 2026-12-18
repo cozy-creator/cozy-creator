@@ -19,8 +19,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use crate::{Error, Result};
 
@@ -71,11 +72,23 @@ struct YieldState {
     cancelled: bool,
     yield_count: u64,
     active_loops: usize,
+    /// Multi-rank gang coordination fields (only used when `world_size > 1`, `xs-262`).
+    gang_round: u64,
+    gang_arrived: usize,
+    gang_should_yield: bool,
+    gang_suspended: usize,
+    gang_freed_bytes: u64,
+    gang_resumed: usize,
 }
 
 /// Lock-free-fast-path step-boundary yield gate coordinating Tier 2 `varena` VMM slab
 /// suspend/resume between a Strassen denoising loop and interactive preemption requesters.
+///
+/// Supports both single-GPU (`world_size == 1`, 0 ns atomic fast path) and multi-GPU Ulysses
+/// gangs (`StepYieldGate::new_gang(world_size)`), where all ranks reach consensus at the exact
+/// same completed step boundary before suspending together (`xs-262`, Owner decision 2026-12-18).
 pub struct StepYieldGate {
+    world_size: AtomicUsize,
     yield_requested: AtomicBool,
     state: Mutex<YieldState>,
     cv: Condvar,
@@ -101,9 +114,15 @@ impl Default for StepYieldGate {
 }
 
 impl StepYieldGate {
-    /// Construct a fresh [`StepYieldGate`] in the unrequested `Running` state.
+    /// Construct a fresh single-GPU [`StepYieldGate`] in the unrequested `Running` state.
     pub fn new() -> Self {
+        Self::with_world_size(1)
+    }
+
+    /// Construct a fresh [`StepYieldGate`] coordinating `world_size` lockstep ranks (`>= 1`).
+    pub fn with_world_size(world_size: usize) -> Self {
         Self {
+            world_size: AtomicUsize::new(world_size.max(1)),
             yield_requested: AtomicBool::new(false),
             state: Mutex::new(YieldState {
                 phase: WorkerPhase::Running,
@@ -111,6 +130,12 @@ impl StepYieldGate {
                 cancelled: false,
                 yield_count: 0,
                 active_loops: 0,
+                gang_round: 0,
+                gang_arrived: 0,
+                gang_should_yield: false,
+                gang_suspended: 0,
+                gang_freed_bytes: 0,
+                gang_resumed: 0,
             }),
             cv: Condvar::new(),
         }
@@ -119,6 +144,45 @@ impl StepYieldGate {
     /// Construct an `Arc<StepYieldGate>` ready to share between the scheduler and a pipeline.
     pub fn new_arc() -> Arc<Self> {
         Arc::new(Self::new())
+    }
+
+    /// Construct an `Arc<StepYieldGate>` for a `world_size`-rank multi-GPU Ulysses gang.
+    pub fn new_gang(world_size: usize) -> Arc<Self> {
+        Arc::new(Self::with_world_size(world_size))
+    }
+
+    /// Number of lockstep ranks currently coordinated by this gate (`1` for single-GPU).
+    #[inline]
+    pub fn world_size(&self) -> usize {
+        self.world_size.load(Ordering::Acquire)
+    }
+
+    /// Scoped RAII helper that elevates this gate to `world_size` lockstep ranks ONLY while a
+    /// multi-GPU gang loop is actively running, restoring the previous `world_size` on drop.
+    ///
+    /// Keeps the 0-ns `AtomicBool` fast path for single-GPU runs and single-rank fallbacks while
+    /// preventing Step-0 deadlocks when a multi-GPU invoke runs single-rank stages.
+    pub fn bind_gang(self: &Arc<Self>, world_size: usize) -> StepYieldGangGuard {
+        let target = world_size.max(1);
+        let prev_world_size = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = self.world_size.swap(target, Ordering::AcqRel);
+            state.gang_round = 0;
+            state.gang_arrived = 0;
+            state.gang_should_yield = false;
+            state.gang_suspended = 0;
+            state.gang_freed_bytes = 0;
+            state.gang_resumed = 0;
+            if state.phase == WorkerPhase::Finished && !state.cancelled && state.active_loops == 0 {
+                state.phase = WorkerPhase::Running;
+            }
+            self.cv.notify_all();
+            prev
+        };
+        StepYieldGangGuard {
+            gate: Arc::clone(self),
+            prev_world_size,
+        }
     }
 
     /// Lock-free check (`1` atomic load) whether any interactive requester is asking to yield.
@@ -191,14 +255,14 @@ impl StepYieldGate {
         if state.cancelled {
             return YieldHandle {
                 gate: Arc::clone(self),
-                released: true,
+                released: AtomicBool::new(true),
             };
         }
         state.pending_requests = state.pending_requests.saturating_add(1);
         self.yield_requested.store(true, Ordering::Release);
         YieldHandle {
             gate: Arc::clone(self),
-            released: false,
+            released: AtomicBool::new(false),
         }
     }
 
@@ -221,7 +285,9 @@ impl StepYieldGate {
         on_suspend: impl FnOnce() -> Result<u64>,
         on_resume: impl FnOnce() -> Result<()>,
     ) -> Result<bool> {
-        if !self.yield_requested.load(Ordering::Acquire) {
+        if self.world_size.load(Ordering::Acquire) == 1
+            && !self.yield_requested.load(Ordering::Acquire)
+        {
             return Ok(false);
         }
         self.maybe_yield_at_step_boundary_slow(
@@ -245,7 +311,9 @@ impl StepYieldGate {
         on_suspend: impl FnOnce(&mut C) -> Result<u64>,
         on_resume: impl FnOnce(&mut C) -> Result<()>,
     ) -> Result<bool> {
-        if !self.yield_requested.load(Ordering::Acquire) {
+        if self.world_size.load(Ordering::Acquire) == 1
+            && !self.yield_requested.load(Ordering::Acquire)
+        {
             return Ok(false);
         }
         self.maybe_yield_at_step_boundary_slow(step_idx, cancel, ctx, on_suspend, on_resume)
@@ -261,6 +329,17 @@ impl StepYieldGate {
         on_suspend: impl FnOnce(&mut C) -> Result<u64>,
         on_resume: impl FnOnce(&mut C) -> Result<()>,
     ) -> Result<bool> {
+        let ws = self.world_size.load(Ordering::Acquire);
+        if ws > 1 {
+            return self.maybe_yield_at_step_boundary_gang(
+                ws,
+                step_idx,
+                cancel,
+                ctx,
+                on_suspend,
+                on_resume,
+            );
+        }
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             self.cancel();
             return Err(Error::Cancelled);
@@ -306,7 +385,11 @@ impl StepYieldGate {
                 && !state.cancelled
                 && !cancel.is_some_and(|c| c.load(Ordering::Acquire))
             {
-                state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                let (next, _) = self
+                    .cv
+                    .wait_timeout(state, Duration::from_millis(50))
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
             }
 
             if state.cancelled || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -343,13 +426,192 @@ impl StepYieldGate {
         Ok(true)
     }
 
+    /// Multi-rank gang step-boundary consensus + synchronized VMM suspend/resume (`xs-262`).
+    ///
+    /// Guarantees all `world_size` ranks reach the exact same decision at `step_idx` so no rank
+    /// can ever enter step `step_idx + 1`'s NCCL collective while a peer rank pauses at `step_idx`.
+    fn maybe_yield_at_step_boundary_gang<C>(
+        &self,
+        ws: usize,
+        step_idx: usize,
+        cancel: Option<&AtomicBool>,
+        ctx: &mut C,
+        on_suspend: impl FnOnce(&mut C) -> Result<u64>,
+        on_resume: impl FnOnce(&mut C) -> Result<()>,
+    ) -> Result<bool> {
+        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+        if is_cancelled() {
+            self.cancel();
+            return Err(Error::Cancelled);
+        }
+
+        // Phase 1: lockstep consensus across all `ws` ranks at this step boundary.
+        let do_yield = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            while state.phase == WorkerPhase::Resuming
+                && !state.cancelled
+                && !is_cancelled()
+            {
+                let (next, _) = self
+                    .cv
+                    .wait_timeout(state, Duration::from_millis(50))
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
+            }
+            if state.cancelled || state.phase == WorkerPhase::Finished || is_cancelled() {
+                state.cancelled = true;
+                state.phase = WorkerPhase::Finished;
+                self.yield_requested.store(false, Ordering::Release);
+                self.cv.notify_all();
+                return Err(Error::Cancelled);
+            }
+            let my_round = state.gang_round;
+            state.gang_arrived = state.gang_arrived.saturating_add(1);
+            if state.gang_arrived >= ws {
+                let should_yield = state.pending_requests > 0 && !state.cancelled;
+                state.gang_should_yield = should_yield;
+                state.gang_arrived = 0;
+                state.gang_round = state.gang_round.wrapping_add(1);
+                if should_yield {
+                    state.phase = WorkerPhase::Suspending;
+                    state.gang_suspended = 0;
+                    state.gang_freed_bytes = 0;
+                    state.gang_resumed = 0;
+                }
+                self.cv.notify_all();
+            } else {
+                while state.gang_round == my_round
+                    && !state.cancelled
+                    && state.phase != WorkerPhase::Finished
+                    && !is_cancelled()
+                {
+                    let (next, _) = self
+                        .cv
+                        .wait_timeout(state, Duration::from_millis(20))
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = next;
+                }
+            }
+            if state.cancelled || state.phase == WorkerPhase::Finished || is_cancelled() {
+                state.cancelled = true;
+                state.phase = WorkerPhase::Finished;
+                self.yield_requested.store(false, Ordering::Release);
+                self.cv.notify_all();
+                return Err(Error::Cancelled);
+            }
+            state.gang_should_yield
+        };
+
+        if !do_yield {
+            return Ok(false);
+        }
+
+        // Phase 2: every rank unmaps its own GPU's VMM slabs concurrently.
+        let mut suspend_guard = PhaseResetOnUnwind {
+            gate: self,
+            armed: true,
+        };
+        let freed_bytes = on_suspend(ctx)?;
+        suspend_guard.armed = false;
+
+        // Phase 3: wait until ALL ranks have unmapped before signaling `Yielded`, then wait for
+        // `Command::Resume` (all `YieldHandle`s dropped).
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.cancelled || state.phase == WorkerPhase::Finished || is_cancelled() {
+                state.cancelled = true;
+                state.phase = WorkerPhase::Finished;
+                self.yield_requested.store(false, Ordering::Release);
+                self.cv.notify_all();
+                return Err(Error::Cancelled);
+            }
+            state.gang_suspended = state.gang_suspended.saturating_add(1);
+            state.gang_freed_bytes = state.gang_freed_bytes.saturating_add(freed_bytes);
+            if state.gang_suspended >= ws {
+                if state.pending_requests > 0 {
+                    state.phase = WorkerPhase::Yielded {
+                        step_idx,
+                        freed_vram_bytes: state.gang_freed_bytes,
+                    };
+                    state.yield_count = state.yield_count.saturating_add(1);
+                } else {
+                    state.phase = WorkerPhase::Resuming;
+                }
+                self.cv.notify_all();
+            }
+            while (state.gang_suspended < ws || state.pending_requests > 0)
+                && !state.cancelled
+                && state.phase != WorkerPhase::Finished
+                && !is_cancelled()
+            {
+                let (next, _) = self
+                    .cv
+                    .wait_timeout(state, Duration::from_millis(20))
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
+            }
+            if state.cancelled || state.phase == WorkerPhase::Finished || is_cancelled() {
+                state.cancelled = true;
+                state.phase = WorkerPhase::Finished;
+                self.yield_requested.store(false, Ordering::Release);
+                self.cv.notify_all();
+                return Err(Error::Cancelled);
+            }
+            state.phase = WorkerPhase::Resuming;
+        }
+
+        // Phase 4: every rank remaps its own GPU's VMM slabs concurrently, then syncs back to Running.
+        let mut resume_guard = PhaseResetOnUnwind {
+            gate: self,
+            armed: true,
+        };
+        on_resume(ctx)?;
+        resume_guard.armed = false;
+
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.cancelled || state.phase == WorkerPhase::Finished || is_cancelled() {
+                state.cancelled = true;
+                state.phase = WorkerPhase::Finished;
+                self.yield_requested.store(false, Ordering::Release);
+                self.cv.notify_all();
+                return Err(Error::Cancelled);
+            }
+            state.gang_resumed = state.gang_resumed.saturating_add(1);
+            if state.gang_resumed >= ws {
+                state.phase = WorkerPhase::Running;
+                self.cv.notify_all();
+            } else {
+                while state.phase == WorkerPhase::Resuming
+                    && !state.cancelled
+                    && !is_cancelled()
+                {
+                    let (next, _) = self
+                        .cv
+                        .wait_timeout(state, Duration::from_millis(20))
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = next;
+                }
+            }
+            if state.cancelled || state.phase == WorkerPhase::Finished || is_cancelled() {
+                state.cancelled = true;
+                state.phase = WorkerPhase::Finished;
+                self.yield_requested.store(false, Ordering::Release);
+                self.cv.notify_all();
+                return Err(Error::Cancelled);
+            }
+        }
+
+        Ok(true)
+    }
+
     fn release_one_request(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.pending_requests = state.pending_requests.saturating_sub(1);
         if state.pending_requests == 0 {
             self.yield_requested.store(false, Ordering::Release);
-            self.cv.notify_all();
         }
+        self.cv.notify_all();
     }
 }
 
@@ -368,10 +630,36 @@ impl Drop for PhaseResetOnUnwind<'_> {
     }
 }
 
+/// RAII gang-scope guard returned by [`StepYieldGate::bind_gang`].
+///
+/// Restores the gate's previous `world_size` (typically `1`) when the multi-GPU gang exits.
+pub struct StepYieldGangGuard {
+    gate: Arc<StepYieldGate>,
+    prev_world_size: usize,
+}
+
+impl Drop for StepYieldGangGuard {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.gate
+            .world_size
+            .store(self.prev_world_size.max(1), Ordering::Release);
+        state.gang_round = 0;
+        state.gang_arrived = 0;
+        state.gang_should_yield = false;
+        state.gang_suspended = 0;
+        state.gang_freed_bytes = 0;
+        state.gang_resumed = 0;
+        self.gate.cv.notify_all();
+    }
+}
+
 /// RAII loop-scope guard returned by [`StepYieldGate::enter_loop`].
 ///
 /// Dropping this guard notifies any requester waiting in [`YieldHandle::wait_until_yielded`] with
-/// [`YieldWaitOutcome::Completed`].
+/// [`YieldWaitOutcome::Completed`]. In multi-rank gang mode (`world_size > 1`), any rank exiting
+/// early while `active_loops < world_size` immediately marks the gate `Finished` so no surviving
+/// peer can block waiting for a dead rank.
 pub struct StepYieldLoopGuard {
     gate: Arc<StepYieldGate>,
 }
@@ -380,7 +668,8 @@ impl Drop for StepYieldLoopGuard {
     fn drop(&mut self) {
         let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active_loops = state.active_loops.saturating_sub(1);
-        if state.active_loops == 0 {
+        let ws = self.gate.world_size.load(Ordering::Acquire);
+        if state.active_loops == 0 || (ws > 1 && state.active_loops < ws) {
             state.phase = WorkerPhase::Finished;
             self.gate.cv.notify_all();
         }
@@ -394,7 +683,7 @@ impl Drop for StepYieldLoopGuard {
 /// worker and resume denoising bit-identically.
 pub struct YieldHandle {
     gate: Arc<StepYieldGate>,
-    released: bool,
+    released: AtomicBool,
 }
 
 impl YieldHandle {
@@ -403,7 +692,7 @@ impl YieldHandle {
     pub fn wait_until_yielded(&self) -> YieldWaitOutcome {
         let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if state.cancelled || self.released {
+            if state.cancelled || self.released.load(Ordering::Acquire) {
                 return YieldWaitOutcome::Cancelled;
             }
             match state.phase {
@@ -424,22 +713,24 @@ impl YieldHandle {
         }
     }
 
-    /// Release this yield lease and wake the paused worker once no other coalesced yield leases
-    /// remain active.
-    pub fn release_yield(mut self) {
-        if !self.released {
-            self.released = true;
+    /// Release this yield lease in-place (idempotent), immediately waking both any paused worker
+    /// and any thread blocked in [`Self::wait_until_yielded`] with [`YieldWaitOutcome::Cancelled`].
+    pub fn release_now(&self) {
+        if !self.released.swap(true, Ordering::AcqRel) {
             self.gate.release_one_request();
         }
+    }
+
+    /// Release this yield lease and wake the paused worker once no other coalesced yield leases
+    /// remain active.
+    pub fn release_yield(self) {
+        self.release_now();
     }
 }
 
 impl Drop for YieldHandle {
     fn drop(&mut self) {
-        if !self.released {
-            self.released = true;
-            self.gate.release_one_request();
-        }
+        self.release_now();
     }
 }
 
@@ -660,5 +951,103 @@ mod tests {
         let _loop_guard = gate.enter_loop();
         assert!(!gate.is_yield_requested());
         assert!(!gate.stats().is_cancelled);
+    }
+
+    #[test]
+    fn bind_gang_yields_all_ranks_and_restores_world_size() {
+        let gate = StepYieldGate::new_arc();
+        assert_eq!(gate.world_size(), 1);
+        {
+            let _gang = gate.bind_gang(2);
+            assert_eq!(gate.world_size(), 2);
+            let handle = gate.request_yield();
+            let g0 = Arc::clone(&gate);
+            let g1 = Arc::clone(&gate);
+            let t0 = std::thread::spawn(move || {
+                let _lg = g0.enter_loop();
+                g0.maybe_yield_at_step_boundary(4, None, || Ok(1000), || Ok(()))
+            });
+            let t1 = std::thread::spawn(move || {
+                let _lg = g1.enter_loop();
+                g1.maybe_yield_at_step_boundary(4, None, || Ok(2000), || Ok(()))
+            });
+            assert_eq!(
+                handle.wait_until_yielded(),
+                YieldWaitOutcome::Yielded {
+                    step_idx: 4,
+                    freed_vram_bytes: 3000,
+                }
+            );
+            handle.release_yield();
+            assert_eq!(t0.join().unwrap().unwrap(), true);
+            assert_eq!(t1.join().unwrap().unwrap(), true);
+        }
+        assert_eq!(gate.world_size(), 1);
+    }
+
+    #[test]
+    fn gang_rank_early_drop_or_resume_error_cancels_peer_never_continues() {
+        // Case 1: rank 1 drops its loop guard before barrier -> rank 0 gets Err(Cancelled), never Ok(false).
+        let gate = StepYieldGate::new_arc();
+        let _gang = gate.bind_gang(2);
+        let g0 = Arc::clone(&gate);
+        let g1 = Arc::clone(&gate);
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let e0 = Arc::clone(&entered);
+        let e1 = Arc::clone(&entered);
+        let t0 = std::thread::spawn(move || {
+            let _lg = g0.enter_loop();
+            e0.wait();
+            g0.maybe_yield_at_step_boundary(0, None, || Ok(0), || Ok(()))
+        });
+        let t1 = std::thread::spawn(move || {
+            let lg = g1.enter_loop();
+            e1.wait();
+            drop(lg); // early exit on error without reaching barrier
+        });
+        t1.join().unwrap();
+        assert!(matches!(t0.join().unwrap(), Err(Error::Cancelled)));
+
+        // Case 2: rank 1 errors in on_resume -> rank 0 gets Err(Cancelled), never Ok(true).
+        let gate2 = StepYieldGate::new_arc();
+        let _gang2 = gate2.bind_gang(2);
+        let handle = gate2.request_yield();
+        let g0 = Arc::clone(&gate2);
+        let g1 = Arc::clone(&gate2);
+        let t0 = std::thread::spawn(move || {
+            let _lg = g0.enter_loop();
+            g0.maybe_yield_at_step_boundary(1, None, || Ok(512), || Ok(()))
+        });
+        let t1 = std::thread::spawn(move || {
+            let _lg = g1.enter_loop();
+            g1.maybe_yield_at_step_boundary(
+                1,
+                None,
+                || Ok(512),
+                || Err(Error::Schedule("simulated resume error".into())),
+            )
+        });
+        assert_eq!(
+            handle.wait_until_yielded(),
+            YieldWaitOutcome::Yielded {
+                step_idx: 1,
+                freed_vram_bytes: 1024,
+            }
+        );
+        handle.release_yield();
+        assert!(t1.join().unwrap().is_err());
+        assert!(matches!(t0.join().unwrap(), Err(Error::Cancelled)));
+    }
+
+    #[test]
+    fn yield_handle_release_now_unblocks_waiter_immediately() {
+        let gate = StepYieldGate::new_arc();
+        let handle = Arc::new(gate.request_yield());
+        let h_wait = Arc::clone(&handle);
+        let waiter = std::thread::spawn(move || h_wait.wait_until_yielded());
+        std::thread::sleep(Duration::from_millis(20));
+        handle.release_now();
+        assert_eq!(waiter.join().unwrap(), YieldWaitOutcome::Cancelled);
+        assert!(!gate.is_yield_requested());
     }
 }

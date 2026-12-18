@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -201,6 +201,7 @@ pub struct CachedClique {
     groups: Vec<Arc<ProcessGroup>>,
     poisoned: AtomicBool,
     active_runs: AtomicUsize,
+    last_used: AtomicU64,
 }
 
 struct CliqueRunGuard<'a>(&'a CachedClique);
@@ -248,21 +249,45 @@ impl CachedClique {
             groups: vec![ProcessGroup::single()],
             poisoned: AtomicBool::new(false),
             active_runs: AtomicUsize::new(0),
+            last_used: AtomicU64::new(0),
         }
     }
 }
 
-/// Process-wide cache of live NCCL cliques keyed by sorted logical device ordinals.
+/// Hard LRU upper bound on live cached NCCL cliques per process (`cr-396` UL-6) so mixed-width
+/// multi-GPU jobs on 4–8 GPU boxes never accumulate unbounded NCCL peer buffers & proxy threads.
+const MAX_CACHED_CLIQUES: usize = 4;
+
+/// Process-wide LRU-bounded cache of live NCCL cliques keyed by sorted logical device ordinals.
+///
+/// Enforces at most one idle cached clique per GPU ordinal (evicting any idle overlapping clique
+/// when a GPU joins a different width) and a global cap of [`MAX_CACHED_CLIQUES`] (`cr-396` UL-6).
 #[derive(Default)]
 pub struct NcclCliqueCache {
     cliques: Mutex<BTreeMap<Vec<i32>, Arc<CachedClique>>>,
+    lru_clock: AtomicU64,
 }
 
 impl NcclCliqueCache {
     pub fn new() -> Self {
         Self {
             cliques: Mutex::new(BTreeMap::new()),
+            lru_clock: AtomicU64::new(1),
         }
+    }
+
+    fn next_tick(&self) -> u64 {
+        self.lru_clock.fetch_add(1, Ordering::AcqRel)
+    }
+
+    /// Return the linked NCCL version integer for a cached clique matching `devices`, if warm.
+    pub fn nccl_version_for(&self, devices: &[i32]) -> Option<i32> {
+        let mut sorted = devices.to_vec();
+        sorted.sort_unstable();
+        let map = self.cliques.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&sorted)
+            .and_then(|c| c.groups.first())
+            .and_then(|pg| pg.nccl_version())
     }
 
     /// Acquire or initialize an intra-process NCCL clique for `devices`.
@@ -288,13 +313,53 @@ impl NcclCliqueCache {
             return Ok(Arc::new(CachedClique::single(sorted[0])));
         }
 
-        {
-            let map = self.cliques.lock().unwrap_or_else(|e| e.into_inner());
+        let evicted_before_init: Vec<Arc<CachedClique>> = {
+            let mut map = self.cliques.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&sorted)
                 && !existing.is_poisoned()
             {
+                existing.last_used.store(self.next_tick(), Ordering::Release);
                 return Ok(Arc::clone(existing));
             }
+            // Evict any idle cached clique overlapping any GPU in `sorted` BEFORE calling
+            // `ProcessGroup::init_all` so at most 1 clique per GPU ordinal stays resident and
+            // old NCCL peer buffers are freed before initializing the new width (`cr-396` UL-6).
+            let mut evicted = Vec::new();
+            let overlapping_keys: Vec<Vec<i32>> = map
+                .iter()
+                .filter(|(k, c)| {
+                    *k != &sorted
+                        && c.active_runs.load(Ordering::Acquire) == 0
+                        && k.iter().any(|d| sorted.contains(d))
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in overlapping_keys {
+                if let Some(old) = map.remove(&k) {
+                    evicted.push(old);
+                }
+            }
+            // Enforce global LRU cap across idle cliques.
+            while map.len() >= MAX_CACHED_CLIQUES {
+                let lru_key = map
+                    .iter()
+                    .filter(|(_, c)| c.active_runs.load(Ordering::Acquire) == 0)
+                    .min_by_key(|(_, c)| c.last_used.load(Ordering::Acquire))
+                    .map(|(k, _)| k.clone());
+                match lru_key {
+                    Some(k) => {
+                        if let Some(old) = map.remove(&k) {
+                            evicted.push(old);
+                        }
+                    }
+                    None => break,
+                }
+            }
+            evicted
+        };
+        for old in evicted_before_init {
+            old.clear_workspaces();
+            drop(old);
         }
 
         let groups = ProcessGroup::init_all(&sorted)?;
@@ -303,10 +368,36 @@ impl NcclCliqueCache {
             groups,
             poisoned: AtomicBool::new(false),
             active_runs: AtomicUsize::new(0),
+            last_used: AtomicU64::new(self.next_tick()),
         });
         let mut map = self.cliques.lock().unwrap_or_else(|e| e.into_inner());
         map.insert(sorted, Arc::clone(&clique));
         Ok(clique)
+    }
+
+    /// Evict idle cached NCCL cliques overlapping `devices` (`active_runs == 0`), releasing both
+    /// cached All-to-All workspaces AND NCCL peer buffers/proxy threads under device demotion
+    /// pressure (`cr-396` UL-6). Never disturbs actively running gangs.
+    pub fn evict_idle_cliques_for_devices(&self, devices: &[i32]) {
+        if devices.is_empty() {
+            return;
+        }
+        let evicted: Vec<Arc<CachedClique>> = {
+            let mut map = self.cliques.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<Vec<i32>> = map
+                .iter()
+                .filter(|(_, clique)| {
+                    clique.active_runs.load(Ordering::Acquire) == 0
+                        && clique.devices().iter().any(|d| devices.contains(d))
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        };
+        for clique in evicted {
+            clique.clear_workspaces();
+            drop(clique);
+        }
     }
 
     /// Poison and revoke the shared NCCL clique (`ncclCommRevoke` + poll `ncclCommGetAsyncError`,
@@ -578,6 +669,38 @@ impl Drop for RankWorker {
     }
 }
 
+/// RAII guard returned by [`RankPool::kickoff_follower_warmup`] and
+/// [`UlyssesRuntime::kickoff_follower_warmup`] (`cr-396` UL-7).
+///
+/// Dropping this guard (including on early error or cancellation before `run_rank0_and_followers`)
+/// signals the warmup cancellation flag and joins every dispatched follower warmup task so no
+/// background weight load can leak past `on_invoke` exit or race with `demote_follower_device` or
+/// the next job on GPU `N`.
+#[must_use = "keep FollowerWarmupGuard alive across encoding so warmup joins cleanly on exit"]
+pub struct FollowerWarmupGuard {
+    cancel: Arc<AtomicBool>,
+    receivers: Vec<mpsc::Receiver<()>>,
+}
+
+impl FollowerWarmupGuard {
+    /// Construct an empty no-op guard (used when running single-GPU).
+    pub fn empty() -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            receivers: Vec::new(),
+        }
+    }
+}
+
+impl Drop for FollowerWarmupGuard {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        for rx in self.receivers.drain(..) {
+            let _ = rx.recv();
+        }
+    }
+}
+
 /// Persistent per-GPU OS thread pool (1 pinned thread per logical GPU ordinal).
 #[derive(Default)]
 pub struct RankPool {
@@ -599,6 +722,45 @@ impl RankPool {
         let worker = Arc::new(RankWorker::spawn(device)?);
         map.insert(device, Arc::clone(&worker));
         Ok(worker)
+    }
+
+    /// Submit a non-blocking pre-warmup task onto each follower GPU's persistent FIFO `RankWorker`
+    /// thread (`devices[1..]`) so follower DiT loading overlaps rank-0 text/reference encoding
+    /// (`cr-396` UL-7).
+    ///
+    /// Returns an RAII [`FollowerWarmupGuard`] that MUST be kept alive through encoding and
+    /// guarantees every dispatched warmup task is cancelled and joined before `on_invoke` exits.
+    pub fn kickoff_follower_warmup<F>(&self, devices: &[i32], warmup_fn: F) -> FollowerWarmupGuard
+    where
+        F: Fn(i32, &AtomicBool) + Send + Sync + 'static,
+    {
+        if devices.len() <= 1 {
+            return FollowerWarmupGuard::empty();
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut receivers = Vec::with_capacity(devices.len() - 1);
+        let f_arc = Arc::new(warmup_fn);
+        for &dev in &devices[1..] {
+            if let Ok(worker) = self.worker_for(dev)
+                && let Ok(reservation) = worker.try_reserve()
+            {
+                let f = Arc::clone(&f_arc);
+                let cancel_w = Arc::clone(&cancel);
+                let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+                if worker
+                    .send_reserved(reservation, move |_busy_guard| {
+                        if !cancel_w.load(Ordering::Acquire) {
+                            let _ = catch_unwind(AssertUnwindSafe(|| f(dev, &cancel_w)));
+                        }
+                        let _ = done_tx.send(());
+                    })
+                    .is_ok()
+                {
+                    receivers.push(done_rx);
+                }
+            }
+        }
+        FollowerWarmupGuard { cancel, receivers }
     }
 
     /// Execute `f(rank, device, pg)` concurrently across `devices` (1 pinned thread per rank)
@@ -862,13 +1024,40 @@ impl RankPool {
     /// follower ranks `1..P-1` onto persistent per-GPU `RankPool` threads (`1 thread per GPU`).
     ///
     /// Guarantees zero NCCL deadlocks: any error, panic, or `cancel_flag` on rank 0 OR any
-    /// follower immediately revokes the NCCL clique so every peer unblocks in milliseconds, and
-    /// all follower threads complete before this method returns.
+    /// follower immediately revokes the NCCL clique (and cancels any bound `StepYieldGate`) so
+    /// every peer unblocks in milliseconds, and all follower threads complete before this method
+    /// returns.
     pub fn run_rank0_and_followers<R0, F0, FF>(
         &self,
         clique_cache: &Arc<NcclCliqueCache>,
         clique: &Arc<CachedClique>,
         cancel_flag: &Arc<AtomicBool>,
+        rank0_fn: F0,
+        follower_fn: FF,
+    ) -> Result<R0>
+    where
+        F0: FnOnce(i32, Arc<ProcessGroup>) -> Result<R0>,
+        FF: Fn(usize, i32, Arc<ProcessGroup>) -> Result<()> + Send + Sync + 'static,
+    {
+        self.run_rank0_and_followers_with_yield_gate(
+            clique_cache,
+            clique,
+            cancel_flag,
+            None,
+            rank0_fn,
+            follower_fn,
+        )
+    }
+
+    /// Variant of [`Self::run_rank0_and_followers`] that scopes a [`strassen::yield_gate::StepYieldGate`]
+    /// to `world_size` lockstep ranks strictly for the lifetime of this multi-rank gang and
+    /// immediately cancels the gate whenever any rank errors, panics, or cancels (`xs-262`).
+    pub fn run_rank0_and_followers_with_yield_gate<R0, F0, FF>(
+        &self,
+        clique_cache: &Arc<NcclCliqueCache>,
+        clique: &Arc<CachedClique>,
+        cancel_flag: &Arc<AtomicBool>,
+        yield_gate: Option<Arc<strassen::yield_gate::StepYieldGate>>,
         rank0_fn: F0,
         follower_fn: FF,
     ) -> Result<R0>
@@ -899,6 +1088,7 @@ impl RankPool {
             follower_workers.push((worker, reservation));
         }
 
+        let _gang_yield_guard = yield_gate.as_ref().map(|g| g.bind_gang(world_size));
         let guard = Arc::new(CliqueCancelGuard::new(
             Arc::clone(clique_cache),
             Arc::clone(clique),
@@ -921,6 +1111,7 @@ impl RankPool {
             let abort_cloned = Arc::clone(&abort_triggered);
             let cancel_cloned = Arc::clone(cancel_flag);
             let initiating_cloned = Arc::clone(&initiating_err);
+            let gate_cloned = yield_gate.clone();
             let (res_tx, res_rx) = mpsc::sync_channel::<RankOutcome<()>>(1);
 
             if let Err(err) = worker.send_reserved(reservation, move |busy_guard| {
@@ -966,6 +1157,9 @@ impl RankPool {
                                 error: err,
                                 cancelled_before,
                             });
+                            if let Some(ref gate) = gate_cloned {
+                                gate.cancel();
+                            }
                             guard_cloned.revoke_now();
                             RankOutcome::InitiatingErrRecorded
                         } else {
@@ -983,6 +1177,9 @@ impl RankPool {
                 let _ = res_tx.send(outcome);
             }) {
                 if !abort_triggered.swap(true, Ordering::AcqRel) {
+                    if let Some(ref gate) = yield_gate {
+                        gate.cancel();
+                    }
                     guard.revoke_now();
                 }
                 dispatch_err = Some(err);
@@ -1010,6 +1207,7 @@ impl RankPool {
             let guard_w = Arc::clone(&guard);
             let abort_w = Arc::clone(&abort_triggered);
             let initiating_w = Arc::clone(&initiating_err);
+            let gate_w = yield_gate.clone();
             let watcher = s.spawn(move || {
                 let (lock, cv) = &*done_w;
                 let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1021,6 +1219,9 @@ impl RankPool {
                                     error: Error::Cancelled,
                                     cancelled_before: true,
                                 });
+                            if let Some(ref gate) = gate_w {
+                                gate.cancel();
+                            }
                             guard_w.revoke_now();
                         }
                         break;
@@ -1074,6 +1275,9 @@ impl RankPool {
                                 error: err,
                                 cancelled_before,
                             });
+                        if let Some(ref gate) = yield_gate {
+                            gate.cancel();
+                        }
                         guard.revoke_now();
                         RankOutcome::InitiatingErrRecorded
                     } else {
@@ -1108,6 +1312,9 @@ impl RankPool {
                                     error: closed_err,
                                     cancelled_before,
                                 });
+                            if let Some(ref gate) = yield_gate {
+                                gate.cancel();
+                            }
                             guard.revoke_now();
                         } else if follower_err.is_none() {
                             follower_err = Some(closed_err);
@@ -1205,6 +1412,7 @@ impl FollowerDitRunner {
             Self::MinimaxH3 {
                 engine, pipeline, ..
             } => {
+                pipeline.set_dist(None);
                 pipeline.clear_cached_ctx();
                 engine.release_ephemeral_buffers();
             }
@@ -1369,6 +1577,25 @@ impl MultiRankWarmCache {
         self.demote_device(device)
     }
 
+    /// Release scratch and clear any cached `ProcessGroup` handles on idle follower runners across
+    /// `devices` (used after a multi-GPU gang errors or cancels so no poisoned NCCL handle lingers
+    /// in a follower slot, `cr-396` UL-5).
+    pub fn release_scratch_on_devices(&self, devices: &[i32]) {
+        if devices.is_empty() {
+            return;
+        }
+        let slots: Vec<Arc<WarmRunnerCache<FollowerDitRunner>>> = {
+            let map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            map.iter()
+                .filter(|((dev, _), _)| devices.contains(dev))
+                .map(|(_, c)| Arc::clone(c))
+                .collect()
+        };
+        for cache in slots {
+            let _ = cache.with_runner_mut(|runner| runner.release_scratch());
+        }
+    }
+
     /// Clear and drop every cached follower DiT runner outside locks.
     pub fn clear(&self) {
         let slots: Vec<Arc<WarmRunnerCache<FollowerDitRunner>>> = {
@@ -1448,6 +1675,29 @@ impl UlyssesRuntime {
         F0: FnOnce(i32, Arc<ProcessGroup>) -> Result<R0>,
         FF: Fn(usize, i32, Arc<ProcessGroup>) -> Result<()> + Send + Sync + 'static,
     {
+        self.run_rank0_and_followers_with_yield_gate(
+            devices,
+            cancel_flag,
+            None,
+            rank0_fn,
+            follower_fn,
+        )
+    }
+
+    /// Variant of [`Self::run_rank0_and_followers`] that binds `yield_gate` to `devices.len()`
+    /// lockstep ranks strictly while the multi-GPU gang runs and cancels it on any rank failure.
+    pub fn run_rank0_and_followers_with_yield_gate<R0, F0, FF>(
+        &self,
+        devices: &[i32],
+        cancel_flag: Arc<AtomicBool>,
+        yield_gate: Option<Arc<strassen::yield_gate::StepYieldGate>>,
+        rank0_fn: F0,
+        follower_fn: FF,
+    ) -> Result<R0>
+    where
+        F0: FnOnce(i32, Arc<ProcessGroup>) -> Result<R0>,
+        FF: Fn(usize, i32, Arc<ProcessGroup>) -> Result<()> + Send + Sync + 'static,
+    {
         if devices.is_empty() {
             return Err(Error::Config(
                 "UlyssesRuntime::run_rank0_and_followers requires at least 1 device".into(),
@@ -1457,10 +1707,11 @@ impl UlyssesRuntime {
             return rank0_fn(devices[0], ProcessGroup::single());
         }
         let clique = self.clique_cache.acquire(devices)?;
-        self.rank_pool.run_rank0_and_followers(
+        self.rank_pool.run_rank0_and_followers_with_yield_gate(
             &self.clique_cache,
             &clique,
             &cancel_flag,
+            yield_gate,
             rank0_fn,
             follower_fn,
         )
@@ -1476,8 +1727,8 @@ impl UlyssesRuntime {
         self.follower_warm_cache.slot(device, family)
     }
 
-    /// Demote follower warm runners on `device` to host RAM and release idle clique workspaces
-    /// overlapping `device` (never disturbing active runs on other GPUs).
+    /// Clear cached `ProcessGroup` and ephemeral buffers on idle follower runners across `devices`
+    /// without evicting their warm DiT weights (`cr-396` UL-5).
     #[cfg(feature = "cuda")]
     pub fn demote_follower_device(&self, device: i32) -> bool {
         self.clique_cache
@@ -1485,7 +1736,28 @@ impl UlyssesRuntime {
         self.follower_warm_cache.demote_device(device)
     }
 
-    /// No-op on non-CUDA builds (still releases idle simulated workspace metadata for `device`).
+    /// Clear cached `ProcessGroup` and ephemeral buffers on idle follower runners across `devices`
+    /// without evicting their warm DiT weights (`cr-396` UL-5).
+    #[cfg(feature = "cuda")]
+    pub fn release_follower_scratch_on_devices(&self, devices: &[i32]) {
+        self.follower_warm_cache.release_scratch_on_devices(devices);
+    }
+
+    /// Kick off asynchronous follower DiT warmup on `devices[1..]` over the persistent per-GPU
+    /// `RankPool` threads so follower loading overlaps rank-0 text/reference encoding (`cr-396` UL-7).
+    pub fn kickoff_follower_warmup<F>(&self, devices: &[i32], warmup_fn: F) -> FollowerWarmupGuard
+    where
+        F: Fn(i32, &AtomicBool) + Send + Sync + 'static,
+    {
+        self.rank_pool.kickoff_follower_warmup(devices, warmup_fn)
+    }
+
+    /// Return the linked NCCL version integer for the warm clique on `devices`, if any (`cr-396` UL-13).
+    pub fn nccl_version_for(&self, devices: &[i32]) -> Option<i32> {
+        self.clique_cache.nccl_version_for(devices)
+    }
+
+    /// No-op on non-CUDA builds (still evicts idle simulated clique metadata for `device`).
     #[cfg(not(feature = "cuda"))]
     pub fn demote_follower_device(&self, device: i32) -> bool {
         self.clique_cache
@@ -1583,6 +1855,7 @@ mod tests {
             ],
             poisoned: AtomicBool::new(false),
             active_runs: AtomicUsize::new(0),
+            last_used: AtomicU64::new(0),
         });
         let cancel = Arc::new(AtomicBool::new(false));
 
@@ -1619,6 +1892,7 @@ mod tests {
             ],
             poisoned: AtomicBool::new(false),
             active_runs: AtomicUsize::new(0),
+            last_used: AtomicU64::new(0),
         });
         let panic_err = pool
             .run_on_ranks(&cache, &clique2, &cancel, |rank, _dev, _pg| -> Result<usize> {
@@ -1630,5 +1904,29 @@ mod tests {
             .unwrap_err();
         assert!(panic_err.to_string().contains("simulated rank 0 panic"));
         assert!(clique2.is_poisoned());
+    }
+
+    #[test]
+    fn follower_warmup_guard_cancels_and_joins_on_drop() {
+        let pool = RankPool::new();
+        let finished = Arc::new(AtomicUsize::new(0));
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(std::sync::Barrier::new(2));
+
+        let fin_w = Arc::clone(&finished);
+        let cancel_w = Arc::clone(&saw_cancel);
+        let start_w = Arc::clone(&started);
+        let guard = pool.kickoff_follower_warmup(&[0, 1], move |_dev, abort| {
+            start_w.wait();
+            while !abort.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            cancel_w.store(true, Ordering::Release);
+            fin_w.fetch_add(1, Ordering::AcqRel);
+        });
+        started.wait();
+        drop(guard);
+        assert!(saw_cancel.load(Ordering::Acquire));
+        assert_eq!(finished.load(Ordering::Acquire), 1);
     }
 }

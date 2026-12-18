@@ -86,6 +86,9 @@ pub struct LaneSchedulerSnapshot {
 struct LaneSchedulerState {
     managed_gpus: BTreeSet<i32>,
     busy: BTreeMap<i32, ActiveLaneHolder>,
+    /// Logical GPU ordinals currently owned by Engine for external executors (e.g. standalone
+    /// `cozy-llama`, `cl-1414` SC-8); never eligible for non-blocking peer stage leases.
+    external_busy: BTreeSet<i32>,
     next_ticket: u64,
     next_lease_id: u64,
     pending_gangs: VecDeque<PendingGang>,
@@ -104,6 +107,7 @@ impl LaneSchedulerState {
         Self {
             managed_gpus,
             busy: BTreeMap::new(),
+            external_busy: BTreeSet::new(),
             next_ticket: 1,
             next_lease_id: 1,
             pending_gangs: VecDeque::new(),
@@ -207,9 +211,26 @@ impl GpuLaneScheduler {
             .collect()
     }
 
+    /// Update the set of logical GPU ordinals currently owned by Engine for external executors
+    /// (`cl-1414` SC-8).
+    pub fn set_external_busy_gpus(&self, gpu_ids: &[i32]) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.external_busy = gpu_ids.iter().copied().collect();
+    }
+
+    /// Returns `true` if `gpu_id` is currently marked busy externally by Engine (`cl-1414` SC-8).
+    pub fn is_external_busy(&self, gpu_id: i32) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .external_busy
+            .contains(&gpu_id)
+    }
+
     /// Strictly non-blocking stage lease acquisition on a single peer GPU `gpu_id`.
     ///
-    /// Succeeds iff `gpu_id` is currently idle (`!busy.contains_key(&gpu_id)`) AND has no pending
+    /// Succeeds iff `gpu_id` is currently idle (`!busy.contains_key(&gpu_id)`), NOT marked
+    /// busy externally by Engine (`!external_busy.contains(&gpu_id)`), AND has no pending
     /// multi-GPU Ulysses gang overlapping `gpu_id`. Never blocks on `condvar`, guaranteeing zero
     /// hold-and-wait deadlock cycles when called by a thread already holding a
     /// [`LaneExecutionGuard`] on another GPU.
@@ -221,7 +242,10 @@ impl GpuLaneScheduler {
         let gpus = [gpu_id];
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.managed_gpus.insert(gpu_id);
-        if !st.all_idle(&gpus) || st.has_pending_gang_overlapping(&gpus) {
+        if st.external_busy.contains(&gpu_id)
+            || !st.all_idle(&gpus)
+            || st.has_pending_gang_overlapping(&gpus)
+        {
             return None;
         }
         let lease_id = st.next_lease_id;
@@ -597,8 +621,8 @@ impl NodeDaemonState {
             let te_placement_router = TePlacementRouter::with_llm_lookup_and_policy(
                 Arc::clone(&scheduler),
                 Arc::clone(&vram_authority),
-                TePlacementMode::from_env(),
-                TeGpuTopologyPolicy::from_env(),
+                TePlacementMode::Opportunistic,
+                TeGpuTopologyPolicy::Auto,
                 Arc::new(move |gpu_id| {
                     let mut map = llm_clients_lookup
                         .lock()

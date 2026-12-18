@@ -65,6 +65,9 @@ pub struct DispatchSnapshot {
     // StepCache (FirstBlockCache / EasyCache) hit/miss counters
     pub stepcache_hits: u64,
     pub stepcache_misses: u64,
+    // Ulysses multi-GPU exchange counters (rank 0, `cr-396` UL-13)
+    pub ulysses_exchanges: u64,
+    pub ulysses_exchange_us: u64,
 }
 
 /// Subset of `DispatchSnapshot` representing GPU kernels inside a captured `StepGraph`
@@ -244,6 +247,8 @@ struct AtomicCounters {
     graph_capture_fallbacks: AtomicU64,
     stepcache_hits: AtomicU64,
     stepcache_misses: AtomicU64,
+    ulysses_exchanges: AtomicU64,
+    ulysses_exchange_us: AtomicU64,
 }
 
 impl AtomicCounters {
@@ -290,6 +295,8 @@ impl AtomicCounters {
             graph_capture_fallbacks: AtomicU64::new(0),
             stepcache_hits: AtomicU64::new(0),
             stepcache_misses: AtomicU64::new(0),
+            ulysses_exchanges: AtomicU64::new(0),
+            ulysses_exchange_us: AtomicU64::new(0),
         }
     }
     fn snapshot(&self) -> DispatchSnapshot {
@@ -335,6 +342,8 @@ impl AtomicCounters {
             graph_capture_fallbacks: self.graph_capture_fallbacks.load(Ordering::Relaxed),
             stepcache_hits: self.stepcache_hits.load(Ordering::Relaxed),
             stepcache_misses: self.stepcache_misses.load(Ordering::Relaxed),
+            ulysses_exchanges: self.ulysses_exchanges.load(Ordering::Relaxed),
+            ulysses_exchange_us: self.ulysses_exchange_us.load(Ordering::Relaxed),
         }
     }
 }
@@ -521,6 +530,10 @@ impl DispatchSnapshot {
                 .saturating_sub(before.graph_capture_fallbacks),
             stepcache_hits: self.stepcache_hits.saturating_sub(before.stepcache_hits),
             stepcache_misses: self.stepcache_misses.saturating_sub(before.stepcache_misses),
+            ulysses_exchanges: self.ulysses_exchanges.saturating_sub(before.ulysses_exchanges),
+            ulysses_exchange_us: self
+                .ulysses_exchange_us
+                .saturating_sub(before.ulysses_exchange_us),
         }
     }
 
@@ -864,4 +877,10 @@ pub(crate) fn inc_stepcache_hit() {
 #[inline]
 pub(crate) fn inc_stepcache_miss() {
     bump_counter(|c| &c.stepcache_misses, 1);
+}
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[inline]
+pub(crate) fn record_ulysses_exchange_us(us: u64) {
+    bump_counter(|c| &c.ulysses_exchanges, 1);
+    bump_counter(|c| &c.ulysses_exchange_us, us);
 }

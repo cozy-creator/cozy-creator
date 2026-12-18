@@ -6431,7 +6431,8 @@ impl ProcessGroup {
             rank_state.workspaces.len() - 1
         };
         let (_, ref ws) = rank_state.workspaces[ws_idx];
-        ws.ulysses_execute_with_local_sdpa(
+        let t0 = (self.rank == 0).then(std::time::Instant::now);
+        let res = ws.ulysses_execute_with_local_sdpa(
             &rt,
             Some(&comm),
             q_seq_va,
@@ -6439,7 +6440,11 @@ impl ProcessGroup {
             v_seq_va,
             o_seq_va,
             local_sdpa,
-        )
+        );
+        if let Some(t0) = t0 {
+            crate::v1::telemetry::record_ulysses_exchange_us(t0.elapsed().as_micros() as u64);
+        }
+        res
     }
 
     /// Run `f(comm_stream)` on this rank's single clique-wide NCCL stream, strictly ordered with

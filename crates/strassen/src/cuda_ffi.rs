@@ -312,6 +312,7 @@ type FnCuGraphLaunch = unsafe extern "system" fn(CuGraphExec, CuStream) -> CuRes
 type FnCuGraphExecDestroy = unsafe extern "system" fn(CuGraphExec) -> CuResult;
 type FnCuGraphDestroy = unsafe extern "system" fn(CuGraph) -> CuResult;
 type FnCuDeviceTotalMem = unsafe extern "system" fn(*mut usize, CuDevice) -> CuResult;
+type FnCuDeviceGetUuid = unsafe extern "system" fn(*mut [u8; 16], CuDevice) -> CuResult;
 type FnCuCtxGetDevice = unsafe extern "system" fn(*mut CuDevice) -> CuResult;
 type FnCuDeviceGraphMemTrim = unsafe extern "system" fn(CuDevice) -> CuResult;
 
@@ -323,6 +324,7 @@ pub struct CudaDriver {
     cu_device_get: FnCuDeviceGet,
     cu_device_get_attribute: FnCuDeviceGetAttribute,
     cu_device_total_mem: FnCuDeviceTotalMem,
+    cu_device_get_uuid: Option<FnCuDeviceGetUuid>,
     cu_device_primary_ctx_retain: FnCuDevicePrimaryCtxRetain,
     cu_device_primary_ctx_release: FnCuDevicePrimaryCtxRelease,
     cu_ctx_set_current: FnCuCtxSetCurrent,
@@ -438,6 +440,8 @@ impl CudaDriver {
             cu_device_get: sym!(b"cuDeviceGet\0", FnCuDeviceGet),
             cu_device_get_attribute: sym!(b"cuDeviceGetAttribute\0", FnCuDeviceGetAttribute),
             cu_device_total_mem: sym!(b"cuDeviceTotalMem_v2\0", FnCuDeviceTotalMem),
+            cu_device_get_uuid: opt_sym!(b"cuDeviceGetUuid_v2\0", FnCuDeviceGetUuid)
+                .or_else(|| opt_sym!(b"cuDeviceGetUuid\0", FnCuDeviceGetUuid)),
             cu_device_primary_ctx_retain: sym!(
                 b"cuDevicePrimaryCtxRetain\0",
                 FnCuDevicePrimaryCtxRetain
@@ -586,6 +590,22 @@ impl CudaDriver {
             (self.cu_device_total_mem)(&mut bytes, device)
         })?;
         Ok(bytes as u64)
+    }
+
+    /// Query canonical NVIDIA GPU UUID string (`GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`)
+    /// via `cuDeviceGetUuid_v2`/`cuDeviceGetUuid` without creating a primary CUDA context (`cr-396` UL-13).
+    pub fn device_uuid(&self, device: CuDevice) -> Result<String> {
+        let f = self.cu_device_get_uuid.ok_or_else(|| {
+            Error::Unsupported("cuDeviceGetUuid not available in CUDA driver".into())
+        })?;
+        let mut b = [0u8; 16];
+        // SAFETY: `b` is a valid 16-byte `CUuuid` out-pointer and `device` came from `cuDeviceGet`.
+        check_cu("cuDeviceGetUuid", unsafe { f(&mut b, device) })?;
+        Ok(format!(
+            "GPU-{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+        ))
     }
 
     /// Retain the primary CUDA context for `device` (must be paired with `device_primary_ctx_release`).

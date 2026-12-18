@@ -66,6 +66,13 @@ fn spool(command: &Command) -> Option<(&str, &Path)> {
 
 pub(crate) trait Services {
     fn progress(&mut self, _: &Frame) {}
+    /// Tier 2 cooperative step-boundary yield status (`xs-262`).
+    fn yielded(&mut self, _: &Frame) {}
+    /// Returns `true` while this call is legitimately paused at a Tier 2 step boundary waiting
+    /// for `Command::Resume`, suppressing liveness stall false-positives (`xs-262`).
+    fn is_yielded(&self) -> bool {
+        false
+    }
     /// Evidence-based liveness verdict for the active command (`design/liveness.md` §2, xs-254).
     fn liveness(&mut self, _: &platform::liveness::Report) {}
     fn request(
@@ -1721,6 +1728,11 @@ impl DeviceExecutor {
                             "The run was canceled and its model worker stopped.",
                         ));
                     }
+                    if services.is_yielded() {
+                        // A legitimately yielded Tier 2 background render is paused waiting for
+                        // `Command::Resume`; count as active so liveness never stall-kills it.
+                        progress_count = progress_count.saturating_add(1);
+                    }
                     let obs = sampler.sample(progress_count);
                     let report = tracker.observe(&obs, Instant::now());
                     services.liveness(&report);
@@ -1753,6 +1765,12 @@ impl DeviceExecutor {
                 Some(Event::Progress) => {
                     noted_progress = true;
                     services.progress(&frame);
+                }
+                Some(Event::Yielded) if !frame.malformed.is_empty() => (),
+                Some(Event::Yielded) if outside => (),
+                Some(Event::Yielded) => {
+                    noted_progress = true;
+                    services.yielded(&frame);
                 }
                 Some(Event::Request) if outside => {
                     // A queued preflight has no current attempt's spool or child-call grants.
@@ -2335,6 +2353,7 @@ fn decode_frame(bytes: &[u8]) -> io::Result<Frame> {
     let event = match fields.get("event").and_then(Value::as_str) {
         Some("request") => Some(Event::Request),
         Some("progress") => Some(Event::Progress),
+        Some("yielded") => Some(Event::Yielded),
         _ => None,
     };
     let seq = fields.get("seq").and_then(Value::as_u64);
@@ -2355,7 +2374,7 @@ fn decode_frame(bytes: &[u8]) -> io::Result<Frame> {
             malformed: error.clone(),
             ..Frame::default()
         }),
-        (Some(Event::Progress), _) => Ok(Frame {
+        (Some(Event::Progress), _) | (Some(Event::Yielded), _) => Ok(Frame {
             event,
             malformed: error,
             ..Frame::default()

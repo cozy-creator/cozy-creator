@@ -1043,6 +1043,7 @@ pub(crate) struct IpcStepCallbacks<'a, W: Write + Send + ?Sized> {
     step_offset: u64,
     total_override: Option<u64>,
     cancel: Arc<AtomicBool>,
+    yield_gate: Option<Arc<strassen::yield_gate::StepYieldGate>>,
     writer: &'a mut W,
     last_step_at: Instant,
     io_error: Option<std::io::Error>,
@@ -1057,12 +1058,15 @@ impl<'a, W: Write + Send + ?Sized> IpcStepCallbacks<'a, W> {
         cancel: Arc<AtomicBool>,
         writer: &'a mut W,
     ) -> Self {
+        let request_id = request_id.into();
+        let yield_gate = crate::server::active_yield_gate(&request_id);
         Self {
-            request_id: request_id.into(),
+            request_id,
             stage,
             step_offset,
             total_override,
             cancel,
+            yield_gate,
             writer,
             last_step_at: Instant::now(),
             io_error: None,
@@ -1099,6 +1103,10 @@ impl<W: Write + Send + ?Sized> RunCallbacks for IpcStepCallbacks<'_, W> {
 
     fn cancel_token(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancel)
+    }
+
+    fn yield_gate(&self) -> Option<Arc<strassen::yield_gate::StepYieldGate>> {
+        self.yield_gate.clone()
     }
 }
 

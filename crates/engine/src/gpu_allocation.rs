@@ -113,14 +113,19 @@ struct Gpu {
     root: Option<RootKey>,
     /// Calls running there, all of one family.
     calling: usize,
+    /// Width of the active call's lane (`> 1` for a multi-GPU gang, `0` when idle; `cl-1414` SC-7).
+    calling_lane_len: usize,
     /// The family of the calls running there, if any, and their root.
     caller: Option<RunKey>,
     running: Option<RootKey>,
     /// How many of its calls are prefetch prewarms, which end with their owner (`GpuPool::prefetch`).
     hints: usize,
     /// Active Tier 1 shared-GPU interactive VLM co-tenant (at most 1 per GPU, `xs-262`).
-    /// Runs alongside a busy background render without evicting or aborting `root`/`calling`.
+    /// Runs alongside a busy 1-GPU background render without evicting or aborting `root`/`calling`.
     shared_interactive: Option<RootKey>,
+    /// Active Tier 2 step-boundary yielded interactive VLM tenant (at most 1 per GPU, `xs-262`).
+    /// Runs while the background render holding this GPU has paused and unmapped its VMM weights.
+    yielded_interactive: Option<RootKey>,
     /// Out of service: a killed executor stuck in the kernel holds its memory (cl-935).
     out: bool,
 }
@@ -277,6 +282,7 @@ pub(crate) struct Permit {
     devices: Range<usize>,
     hint: bool,
     shared_interactive: bool,
+    yielded_interactive: bool,
 }
 
 /// A wait in whole minutes, nearest, as a person is told it.
@@ -322,6 +328,7 @@ impl Table {
             && gpu.root.is_none()
             && gpu.calling == 0
             && gpu.shared_interactive.is_none()
+            && gpu.yielded_interactive.is_none()
             && claims
                 .get(device)
                 .and_then(Option::as_ref)
@@ -351,6 +358,7 @@ impl Table {
                 self.gpus[d].root.as_ref(),
                 self.gpus[d].running.as_ref(),
                 self.gpus[d].shared_interactive.as_ref(),
+                self.gpus[d].yielded_interactive.as_ref(),
             ]
         })
         .flatten()
@@ -379,12 +387,16 @@ impl Table {
             None => Blocker::Machine,
         }
     }
-    /// No call (and no shared interactive co-tenant) runs on `root`'s lane.
+    /// No call (and no shared/yielded interactive co-tenant) runs on `root`'s lane.
     fn between_steps(&self, root: &RootKey) -> bool {
         self.gpus
             .iter()
             .filter(|gpu| gpu.root.as_ref() == Some(root))
-            .all(|gpu| gpu.calling == 0 && gpu.shared_interactive.is_none())
+            .all(|gpu| {
+                gpu.calling == 0
+                    && gpu.shared_interactive.is_none()
+                    && gpu.yielded_interactive.is_none()
+            })
     }
     /// A higher-ranked root (or `Interactive` waiter) waits for `root`'s lane: it starts no new step.
     fn yielding(&self, root: &RootKey, claims: &Claims) -> bool {
@@ -596,6 +608,7 @@ impl Allocations {
                     && gpu.root.is_none()
                     && gpu.calling == 0
                     && gpu.shared_interactive.is_none()
+                    && gpu.yielded_interactive.is_none()
             })
             .map(|(idx, _)| idx)
             .collect()
@@ -873,7 +886,11 @@ impl Allocations {
                     .and_then(Option::as_ref)
                     .is_none_or(|c| Some(c) == root);
                 let free_or_yieldable = match &gpu.root {
-                    None => gpu.calling == 0 && gpu.shared_interactive.is_none(),
+                    None => {
+                        gpu.calling == 0
+                            && gpu.shared_interactive.is_none()
+                            && gpu.yielded_interactive.is_none()
+                    }
                     Some(holder) => {
                         table.priority_of(holder) < priority && table.between_steps(holder)
                     }
@@ -902,7 +919,11 @@ impl Allocations {
                 false => gpu.root.is_none() && claims.get(d).and_then(Option::as_ref).is_none_or(|c| Some(c) == root),
             };
             let shared = family.is_some() && gpu.caller.as_ref() == family;
-            !gpu.out && placed && gpu.shared_interactive.is_none() && (gpu.calling == 0 || shared)
+            !gpu.out
+                && placed
+                && gpu.shared_interactive.is_none()
+                && gpu.yielded_interactive.is_none()
+                && (gpu.calling == 0 || shared)
         }) && !(registered && root.is_some_and(|root| table.yielding(root, claims)) && !table.continuing(family));
         if !usable {
             drop(table);
@@ -914,9 +935,11 @@ impl Allocations {
         if let Some(root) = root {
             table.interactive_waiters.remove(root);
         }
+        let lane_len = devices.len();
         for d in devices.clone() {
             let gpu = &mut table.gpus[d];
             (gpu.calling, gpu.caller, gpu.running) = (gpu.calling + 1, family.cloned(), root.cloned());
+            gpu.calling_lane_len = gpu.calling_lane_len.max(lane_len);
         }
         drop(table);
         if !yielded.is_empty() {
@@ -928,15 +951,16 @@ impl Allocations {
                 devices,
                 hint: false,
                 shared_interactive: false,
+                yielded_interactive: false,
             }),
             yielded,
         )
     }
-    /// Tier 1 shared-GPU interactive VLM admission (`xs-262`, Owner decision 2026-12-17):
-    /// admits a single concurrent interactive co-tenant (`root`) onto an already-busy GPU
-    /// (`device..device+1`) without evicting or aborting the active background render,
-    /// strictly gated by [`SharedVramHeadroom::sufficient`] and capped at 1 interactive
-    /// co-tenant per GPU.
+    /// Tier 1 shared-GPU interactive VLM admission (`xs-262`, Owner decision 2026-12-18):
+    /// admits a single concurrent interactive co-tenant (`root`) onto an already-busy **1-GPU**
+    /// background render (`device..device+1`) without evicting or aborting it, strictly gated by
+    /// [`SharedVramHeadroom::sufficient`], capped at 1 interactive co-tenant per GPU, and NEVER
+    /// admitted onto any GPU participating in a multi-GPU gang (`cl-1414` SC-7).
     pub(crate) fn call_shared_interactive(
         self: &Arc<Self>,
         root: &RootKey,
@@ -947,11 +971,24 @@ impl Allocations {
             return None;
         }
         let mut table = self.table.lock().unwrap();
-        let gpu = table.gpus.get_mut(device)?;
-        if gpu.out || gpu.shared_interactive.is_some() {
+        let is_multi_gpu_gang = {
+            let gpu = table.gpus.get(device)?;
+            let root_is_gang = gpu
+                .root
+                .as_ref()
+                .and_then(|r| table.roots.get(r))
+                .and_then(|entry| entry.lane.as_ref())
+                .is_some_and(|lane| lane.len() > 1);
+            gpu.calling_lane_len > 1 || root_is_gang
+        };
+        if is_multi_gpu_gang {
             return None;
         }
-        // Tier 1 is only for sharing a busy GPU; an idle GPU uses Tier 0 exclusive placement.
+        let gpu = table.gpus.get_mut(device)?;
+        if gpu.out || gpu.shared_interactive.is_some() || gpu.yielded_interactive.is_some() {
+            return None;
+        }
+        // Tier 1 is only for sharing a busy 1-GPU render; an idle GPU uses Tier 0 exclusive placement.
         if gpu.root.is_none() && gpu.calling == 0 {
             return None;
         }
@@ -962,7 +999,39 @@ impl Allocations {
             devices: device..device + 1,
             hint: false,
             shared_interactive: true,
+            yielded_interactive: false,
         })
+    }
+    /// Tier 2 step-boundary yielded interactive VLM admission (`xs-262`, Owner decision 2026-12-18):
+    /// admits a single interactive tenant (`root`) onto `device..device+1` while the background
+    /// render (1-GPU `<44 GiB` OR multi-GPU gang) has paused at a step boundary and unmapped its
+    /// `varena` VMM weights to pinned host RAM.
+    pub(crate) fn call_yielded_interactive(
+        self: &Arc<Self>,
+        root: &RootKey,
+        device: usize,
+    ) -> Option<Permit> {
+        let mut table = self.table.lock().unwrap();
+        let gpu = table.gpus.get_mut(device)?;
+        if gpu.out || gpu.shared_interactive.is_some() || gpu.yielded_interactive.is_some() {
+            return None;
+        }
+        if gpu.root.is_none() && gpu.calling == 0 {
+            return None;
+        }
+        gpu.yielded_interactive = Some(root.clone());
+        table.interactive_waiters.remove(root);
+        Some(Permit {
+            table: self.clone(),
+            devices: device..device + 1,
+            hint: false,
+            shared_interactive: false,
+            yielded_interactive: true,
+        })
+    }
+    /// Wake dispatch after an external state change (e.g. Tier 2 `Event::Yielded` received).
+    pub(crate) fn notify_freed(&self) {
+        self.freed();
     }
     /// Takes `devices` out of service (`out`) or puts them back (cl-935); back, dispatch wakes.
     pub(crate) fn set_out(&self, devices: &[usize], out: bool) {
@@ -995,11 +1064,12 @@ impl Allocations {
                 gpu.root.as_ref() == Some(root)
                     || gpu.running.as_ref() == Some(root)
                     || gpu.shared_interactive.as_ref() == Some(root)
+                    || gpu.yielded_interactive.as_ref() == Some(root)
             })
     }
-    /// Envelope indices of GPUs currently held by request `seq` (its lane, active call slot,
-    /// or Tier 1 shared interactive slot), in ascending index order.
-    pub(crate) fn devices_held(&self, seq: u64) -> Vec<usize> {
+    /// Envelope indices of GPUs currently held by request `root` (its lane, active call slot,
+    /// Tier 1 shared interactive slot, or Tier 2 yielded interactive slot), in ascending index order.
+    pub(crate) fn devices_held(&self, root: &RootKey) -> Vec<usize> {
         self.table
             .lock()
             .unwrap()
@@ -1007,26 +1077,38 @@ impl Allocations {
             .iter()
             .enumerate()
             .filter(|(_, gpu)| {
-                gpu.root == Some(seq)
-                    || gpu.running == Some(seq)
-                    || gpu.shared_interactive == Some(seq)
+                gpu.root.as_ref() == Some(root)
+                    || gpu.running.as_ref() == Some(root)
+                    || gpu.shared_interactive.as_ref() == Some(root)
+                    || gpu.yielded_interactive.as_ref() == Some(root)
             })
             .map(|(idx, _)| idx)
             .collect()
     }
-    /// Machine upkeep on `devices` (ending idle executors): no call or shared interactive co-tenant there.
+    /// Machine upkeep on `devices` (ending idle executors): no call or interactive co-tenant there.
     pub(crate) fn upkeep(self: &Arc<Self>, devices: Range<usize>) -> Option<Permit> {
         let mut table = self.table.lock().unwrap();
         if devices.clone().any(|d| {
-            table
-                .gpus
-                .get(d)
-                .is_none_or(|gpu| gpu.calling > 0 || gpu.shared_interactive.is_some())
+            table.gpus.get(d).is_none_or(|gpu| {
+                gpu.calling > 0
+                    || gpu.shared_interactive.is_some()
+                    || gpu.yielded_interactive.is_some()
+            })
         }) {
             return None;
         }
-        devices.clone().for_each(|d| table.gpus[d].calling += 1);
-        Some(Permit { table: self.clone(), devices, hint: false, shared_interactive: false })
+        let lane_len = devices.len();
+        devices.clone().for_each(|d| {
+            table.gpus[d].calling += 1;
+            table.gpus[d].calling_lane_len = table.gpus[d].calling_lane_len.max(lane_len);
+        });
+        Some(Permit {
+            table: self.clone(),
+            devices,
+            hint: false,
+            shared_interactive: false,
+            yielded_interactive: false,
+        })
     }
 }
 impl Drop for Permit {
@@ -1036,12 +1118,16 @@ impl Drop for Permit {
             for gpu in &mut table.gpus[self.devices.clone()] {
                 gpu.shared_interactive = None;
             }
+        } else if self.yielded_interactive {
+            for gpu in &mut table.gpus[self.devices.clone()] {
+                gpu.yielded_interactive = None;
+            }
         } else {
             for gpu in &mut table.gpus[self.devices.clone()] {
                 gpu.calling -= 1;
                 gpu.hints -= usize::from(self.hint);
                 if gpu.calling == 0 {
-                    (gpu.caller, gpu.running) = (None, None);
+                    (gpu.caller, gpu.running, gpu.calling_lane_len) = (None, None, 0);
                 }
             }
         }
@@ -1719,7 +1805,9 @@ mod tests {
         assert!(permit_standalone.is_some());
         assert_eq!(allocs.devices_held(2), vec![2]);
 
-        // Tier 1 shared interactive co-tenant on busy GPU 0.
+        // Tier 1 shared interactive co-tenant on busy 1-GPU render (GPU 2) is admitted, while
+        // multi-GPU gang GPU 0 rejects Tier 1 (SC-7, Owner decision 2026-12-18) and accepts Tier 2
+        // step-boundary yielded co-tenancy instead.
         let spacious = SharedVramHeadroom {
             gpu_total_bytes: Some(80 * GIB),
             live_free_bytes: Some(32 * GIB),
@@ -1727,14 +1815,21 @@ mod tests {
             vlm_footprint_bytes: 20 * GIB,
             vlm_already_warm: false,
         };
-        let permit_shared = allocs.call_shared_interactive(3, 0, spacious);
+        assert!(allocs.call_shared_interactive(3, 0, spacious).is_none());
+        let permit_shared = allocs.call_shared_interactive(3, 2, spacious);
         assert!(permit_shared.is_some());
-        assert_eq!(allocs.devices_held(3), vec![0]);
+        assert_eq!(allocs.devices_held(3), vec![2]);
+
+        let permit_yielded = allocs.call_yielded_interactive(4, 0);
+        assert!(permit_yielded.is_some());
+        assert_eq!(allocs.devices_held(4), vec![0]);
 
         // Unassigned queued request holds no GPUs.
         assert!(allocs.devices_held(99).is_empty());
 
         // Dropping permits and releasing the root clears held devices.
+        drop(permit_yielded);
+        assert!(allocs.devices_held(4).is_empty());
         drop(permit_shared);
         assert!(allocs.devices_held(3).is_empty());
         drop(permit_standalone);

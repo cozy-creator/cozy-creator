@@ -2112,7 +2112,11 @@ impl ExecutorServer {
                 self.on_release(release);
                 Ok(None)
             }
-            Command::Preview(_) | Command::Prewarm(_) => Ok(None),
+            Command::Preview(_)
+            | Command::Prewarm(_)
+            | Command::Yield(_)
+            | Command::Resume(_)
+            | Command::ExternalGpus(_) => Ok(None),
             Command::OpenLane(_) => Ok(Some(json!({
                 "reply": "open_lane",
                 "ok": false,
