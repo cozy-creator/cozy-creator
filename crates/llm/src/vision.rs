@@ -572,11 +572,14 @@ pub fn build_qwen3vl_multimodal_prompt(
                 }
             }
             let image_count = references.len();
+            // Upstream `pipeline_qwenimage21.py:248-249`: Qwen has no BOS token, so an empty
+            // prompt is normalized to `" "` for both T2I and TI2I / `upscale` (QC-4 / QP-12).
+            let prompt_body = if prompt.is_empty() { " " } else { prompt };
             let mut prompt_text = String::new();
             let mut segments = Vec::new();
             if image_count == 0 {
                 prompt_text = format!(
-                    "{QWEN_IMAGE_2_SYS_PREFIX}<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+                    "{QWEN_IMAGE_2_SYS_PREFIX}<|im_start|>user\n{prompt_body}<|im_end|>\n<|im_start|>assistant\n"
                 );
                 segments.push(PromptSegment::Text {
                     text: prompt_text.clone(),
@@ -609,7 +612,7 @@ pub fn build_qwen3vl_multimodal_prompt(
                         tag: TOKEN_TAG_VISION,
                     });
                 }
-                let tail = format!("{prompt}<|im_end|>\n<|im_start|>assistant\n");
+                let tail = format!("{prompt_body}<|im_end|>\n<|im_start|>assistant\n");
                 prompt_text.push_str(&tail);
                 segments.push(PromptSegment::Text {
                     text: tail,
@@ -820,50 +823,6 @@ pub fn build_token_tags_from_mtmd_chunks(
     }
 
     tags
-}
-
-/// Build the Qwen-Image-2 TI2I reference-image prefix (`<image1><__media__> <image2><__media__> ...`)
-/// matching `qwen-image-2/qwen_image_2/model.py::_fit_prompt` (`<image{n}><|vision_start|><|image_pad|><|vision_end|>`
-/// with each vision span replaced by `libmtmd`'s `media_marker`).
-///
-/// Returns an empty string when `image_count == 0`.
-pub fn build_qwen_image2_ti2i_prefix(image_count: usize, media_marker: &str) -> Result<String, VisionError> {
-    if media_marker.is_empty() {
-        return Err(VisionError::InvalidPrompt(
-            "media_marker must not be empty".into(),
-        ));
-    }
-    if image_count == 0 {
-        return Ok(String::new());
-    }
-    let mut out = String::new();
-    for i in 1..=image_count {
-        if i > 1 {
-            out.push(' ');
-        }
-        out.push_str(&format!("<image{i}>{media_marker}"));
-    }
-    Ok(out)
-}
-
-/// Format a Qwen-Image-2 chat-template prompt (`<|im_start|>system\n...<|im_end|>\n<|im_start|>user\n...<|im_end|>\n<|im_start|>assistant\n`)
-/// for either T2I (`image_count == 0`) or TI2I (`image_count > 0`) conditioning.
-///
-/// Matches Diffusers `QwenImage21Pipeline` / `qwen-image-2`:
-/// - An empty `user_prompt` is rendered as `" "` so tokenization never collapses the user turn.
-/// - When `image_count > 0`, prepends `<image1>{media_marker} ... <imageN>{media_marker}` before
-///   the user prompt inside the user turn.
-pub fn format_qwen_image2_prompt(
-    system_prompt: &str,
-    user_prompt: &str,
-    image_count: usize,
-    media_marker: &str,
-) -> Result<String, VisionError> {
-    let prefix = build_qwen_image2_ti2i_prefix(image_count, media_marker)?;
-    let body = if user_prompt.is_empty() { " " } else { user_prompt };
-    Ok(format!(
-        "<|im_start|>system\n{system_prompt}<|im_end|>\n<|im_start|>user\n{prefix}{body}<|im_end|>\n<|im_start|>assistant\n"
-    ))
 }
 
 /// Derive a boolean `image_pad_mask` (`true` for `<|image_pad|>` vision tokens, `false` for all
@@ -1546,34 +1505,29 @@ mod tests {
     }
 
     #[test]
-    fn qwen_image2_prompt_templates_and_image_pad_mask_match_spec() {
-        assert_eq!(
-            build_qwen_image2_ti2i_prefix(0, DEFAULT_MEDIA_MARKER).unwrap(),
-            ""
-        );
-        assert_eq!(
-            build_qwen_image2_ti2i_prefix(2, DEFAULT_MEDIA_MARKER).unwrap(),
-            "<image1><__media__> <image2><__media__>"
-        );
-        assert!(build_qwen_image2_ti2i_prefix(1, "").is_err());
-
-        let t2i = format_qwen_image2_prompt("Describe the image.", "", 0, DEFAULT_MEDIA_MARKER)
-            .expect("t2i");
-        assert_eq!(
-            t2i,
-            "<|im_start|>system\nDescribe the image.<|im_end|>\n<|im_start|>user\n <|im_end|>\n<|im_start|>assistant\n"
-        );
-
-        let ti2i = format_qwen_image2_prompt(
-            "Edit the image.",
-            "Make the sky sunset orange.",
-            2,
+    fn qwen_image2_empty_prompt_and_image_pad_mask_match_spec() {
+        let empty_t2i = build_qwen3vl_multimodal_prompt(
+            Qwen3VlPromptMode::QwenImage2,
+            "",
+            &[],
             DEFAULT_MEDIA_MARKER,
         )
-        .expect("ti2i");
+        .expect("empty t2i");
         assert_eq!(
-            ti2i,
-            "<|im_start|>system\nEdit the image.<|im_end|>\n<|im_start|>user\n<image1><__media__> <image2><__media__>Make the sky sunset orange.<|im_end|>\n<|im_start|>assistant\n"
+            empty_t2i.prompt_text,
+            "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n<|im_start|>user\n <|im_end|>\n<|im_start|>assistant\n"
+        );
+
+        let empty_upscale = build_qwen3vl_multimodal_prompt(
+            Qwen3VlPromptMode::QwenImage2,
+            "",
+            &[Qwen3VlReferenceSpec::Image],
+            DEFAULT_MEDIA_MARKER,
+        )
+        .expect("empty upscale ti2i");
+        assert_eq!(
+            empty_upscale.prompt_text,
+            "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n<|im_start|>user\n<image1><__media__> <|im_end|>\n<|im_start|>assistant\n"
         );
 
         // Literal `<|image_pad|>` tokens inside a text span are also marked `true`.

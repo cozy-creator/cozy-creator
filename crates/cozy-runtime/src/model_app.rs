@@ -2189,7 +2189,15 @@ mod tests {
             ("fibo-2", "fibo_2:app", "fibo-2-dev", "generate", flux_2::FLUX2_MAX_TEXT_TOKENS),
             ("flux3-klein", "flux_3_klein:app", "flux-3-klein-4b", "generate", flux_2::FLUX2_MAX_TEXT_TOKENS),
             ("hidream-o1", "hidream_o1:app", "hidream-o1", "generate", flux_2::FLUX2_MAX_TEXT_TOKENS),
-            ("qwen-image-2", "qwen_image_2:app", "qwen-image-2.1", "generate", flux_2::FLUX2_MAX_TEXT_TOKENS),
+            (
+                "qwen-image-2",
+                "qwen_image_2:app",
+                "qwen-image-2.1",
+                "generate",
+                crate::qwen_image_2_app::estimate_qwen2_text_tokens(
+                    "a ceramic teapot on a wooden desk",
+                ),
+            ),
         ];
         for &(family, app_name, variant, ep, expected_txt_tokens) in cases {
             let app = reg.get(family).unwrap_or_else(|| panic!("{family} registered"));

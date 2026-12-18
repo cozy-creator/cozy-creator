@@ -1,12 +1,9 @@
 //! Strassen v1 Qwen-Image 2.1 (`QwenImage21Transformer2DModel`) model weights, 32-block MMDiT
 //! forward pass, `strassen::model::Pipeline`, and unified CPU/CUDA benchmark runner.
 
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use serde::Deserialize;
 use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
@@ -18,12 +15,11 @@ use strassen::nn::{
     to_dtype,
 };
 use strassen::scheduler::f32_to_bf16_bits;
-use strassen::internal::tensor::{LatentStats, summarize_bf16_latent};
 use strassen::graph::{StepGraph, geometry_hash};
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader};
 
-use crate::keep::{KeepUnchangedConfig, Kept, SourceImage, keep_unchanged_with_config};
+use crate::SourceImage;
 use crate::pdd::{
     BoundPddOutputHeads, PddOutputHeads, Qwen2AdapterStack, pdd_euler_step_f32_in_place,
 };
@@ -34,11 +30,13 @@ use crate::vae::{
 use crate::{
     PrefixKvCacheSpec, PrefixKvPlacement, PrefixScatterRun, PrefixSegment, QWEN2_SIZE_MULTIPLE,
     QWEN2_VAE_SCALE_FACTOR, QwenImage2Config, QwenImage2Error, QwenImage2Model, Result,
-    blend_img2img_start_bf16, block_causal_sdpa_segment_bf16, build_joint_layout,
-    qwen2_model_timestep, timestep_sinusoidal_bf16, truncate_img2img_schedule,
+    block_causal_sdpa_segment_bf16, build_joint_layout, qwen2_model_timestep,
+    timestep_sinusoidal_bf16,
 };
 #[cfg(test)]
 use crate::{QWEN2_FUN_ACC_SIGMAS, QwenImage2SchedulerConfig, build_qwen2_schedule};
+#[cfg(test)]
+use strassen_components::fixture::deterministic_bf16_vec_xor as deterministic_bf16_vec;
 
 // ============================================================================
 // Declarative v1 Model Weights & 32-Block MMDiT Forward Pass
@@ -158,10 +156,8 @@ struct StepModulation {
 
 impl QwenImage2Block {
     /// Compute exact block-causal prefix attention over `prefix_segments`:
-    /// - Reference image segments (`!seg.is_text`) attend **bidirectionally** to `0..seg.end`
-    ///   (running natively via `self.attn.forward` on GPU/CPU whenever `key_valid` is `None`).
+    /// - Reference image segments (`!seg.is_text`) attend **bidirectionally** to `0..seg.end`.
     /// - Text segments (`seg.is_text`) attend **causally** (`pos -> 0..=pos`).
-    /// - When `key_valid` is `Some`, masked-out padded text keys receive `-inf` attention logit.
     #[allow(clippy::too_many_arguments)]
     fn forward_prefix_segments(
         &self,
@@ -173,81 +169,13 @@ impl QwenImage2Block {
         k: &Tensor,
         v: &Tensor,
         prefix_segments: &[PrefixSegment],
-        key_valid: Option<&[bool]>,
     ) -> strassen::Result<Tensor> {
         let p_len = prefix_segments.last().map_or(0, |seg| seg.end);
         let native_causal_avail = !s.engine().is_cuda() || s.engine().has_cudnn_sdpa_causal();
         let mut host_qkv: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
 
-        let mut seg_outs = Vec::with_capacity(prefix_segments.len());
-        for &seg in prefix_segments {
-            let seg_len = seg.end - seg.start;
-            if seg_len == 0 {
-                continue;
-            }
-            let out_seg = if key_valid.is_none() && !seg.is_text {
-                // Bidirectional reference-image segment over `0..seg.end` (100% GPU-native on CUDA & CPU!).
-                let q_seg = q.narrow(1, seg.start, seg_len)?;
-                let k_seg = k.narrow(1, 0, seg.end)?;
-                let v_seg = v.narrow(1, 0, seg.end)?;
-                self.attn.forward(
-                    s,
-                    &q_seg,
-                    &k_seg,
-                    &v_seg,
-                    AttnSpec::new()
-                        .with_layer(idx)
-                        .with_step(step_idx)
-                        .with_total_steps(total_steps),
-                )?
-            } else if key_valid.is_none() && seg.is_text && native_causal_avail {
-                // Bottom-right causal text segment over `0..seg.end` (handles both `seg.start == 0`
-                // and offset `seg.start > 0` natively on cuDNN 9 GPU & CPU without host D2H!).
-                let q_seg = q.narrow(1, seg.start, seg_len)?;
-                let k_seg = k.narrow(1, 0, seg.end)?;
-                let v_seg = v.narrow(1, 0, seg.end)?;
-                match self.attn.forward(
-                    s,
-                    &q_seg,
-                    &k_seg,
-                    &v_seg,
-                    AttnSpec::new()
-                        .with_layer(idx)
-                        .with_step(step_idx)
-                        .with_total_steps(total_steps)
-                        .with_causal(true),
-                ) {
-                    Ok(t) => t,
-                    Err(strassen::Error::Unsupported(_)) => {
-                        if host_qkv.is_none() {
-                            let q_p = q.narrow(1, 0, p_len)?;
-                            let k_p = k.narrow(1, 0, p_len)?;
-                            let v_p = v.narrow(1, 0, p_len)?;
-                            host_qkv = Some((
-                                q_p.contiguous(s)?.to_host_bytes(s)?,
-                                k_p.contiguous(s)?.to_host_bytes(s)?,
-                                v_p.contiguous(s)?.to_host_bytes(s)?,
-                            ));
-                        }
-                        let (q_b, k_b, v_b) = host_qkv.as_ref().expect("host_qkv initialized");
-                        let out_b = block_causal_sdpa_segment_bf16(
-                            q_b,
-                            k_b,
-                            v_b,
-                            seg.start,
-                            seg.end,
-                            seg.end,
-                            self.attn.heads,
-                            self.attn.head_dim,
-                            seg.is_text,
-                            key_valid,
-                        );
-                        s.from_host_bf16(&out_b, [1, seg_len, self.attn.heads, self.attn.head_dim])?
-                    }
-                    Err(err) => return Err(err),
-                }
-            } else {
-                // Older CUDA sidecar without causal cuDNN SDPA, or padded-prompt `key_valid`.
+        let mut run_host_causal_fallback =
+            |seg: PrefixSegment, seg_len: usize| -> strassen::Result<Tensor> {
                 if host_qkv.is_none() {
                     let q_p = q.narrow(1, 0, p_len)?;
                     let k_p = k.narrow(1, 0, p_len)?;
@@ -269,9 +197,53 @@ impl QwenImage2Block {
                     self.attn.heads,
                     self.attn.head_dim,
                     seg.is_text,
-                    key_valid,
                 );
-                s.from_host_bf16(&out_b, [1, seg_len, self.attn.heads, self.attn.head_dim])?
+                s.from_host_bf16(&out_b, [1, seg_len, self.attn.heads, self.attn.head_dim])
+            };
+
+        let mut seg_outs = Vec::with_capacity(prefix_segments.len());
+        for &seg in prefix_segments {
+            let seg_len = seg.end - seg.start;
+            if seg_len == 0 {
+                continue;
+            }
+            let out_seg = if !seg.is_text {
+                // Bidirectional reference-image segment over `0..seg.end` (100% GPU-native on CUDA & CPU).
+                let q_seg = q.narrow(1, seg.start, seg_len)?;
+                let k_seg = k.narrow(1, 0, seg.end)?;
+                let v_seg = v.narrow(1, 0, seg.end)?;
+                self.attn.forward(
+                    s,
+                    &q_seg,
+                    &k_seg,
+                    &v_seg,
+                    AttnSpec::new()
+                        .with_layer(idx)
+                        .with_step(step_idx)
+                        .with_total_steps(total_steps),
+                )?
+            } else if native_causal_avail {
+                // Bottom-right causal text segment over `0..seg.end` (cuDNN 9 GPU & CPU).
+                let q_seg = q.narrow(1, seg.start, seg_len)?;
+                let k_seg = k.narrow(1, 0, seg.end)?;
+                let v_seg = v.narrow(1, 0, seg.end)?;
+                match self.attn.forward(
+                    s,
+                    &q_seg,
+                    &k_seg,
+                    &v_seg,
+                    AttnSpec::new()
+                        .with_layer(idx)
+                        .with_step(step_idx)
+                        .with_total_steps(total_steps)
+                        .with_causal(true),
+                ) {
+                    Ok(t) => t,
+                    Err(strassen::Error::Unsupported(_)) => run_host_causal_fallback(seg, seg_len)?,
+                    Err(err) => return Err(err),
+                }
+            } else {
+                run_host_causal_fallback(seg, seg_len)?
             };
             seg_outs.push(out_seg);
         }
@@ -342,7 +314,6 @@ impl QwenImage2Block {
                 &k,
                 &v,
                 prefix_segments,
-                None,
             )?;
 
             // Target attends bidirectionally to full `[prefix; target]` sequence.
@@ -376,122 +347,6 @@ impl QwenImage2Block {
             )?;
 
             // SwiGLU MLP branch (separate gate_layer & proj -> zero-copy swiglu_split).
-            let m_p = ln.forward_adaln_opt(s, h_prefix, None, &m.scale2_p)?;
-            let m_t = ln.forward_adaln_opt(s, h_target, None, &m.scale2_t)?;
-            let m_all = cat(s, &[&m_p, &m_t], 0)?;
-            let prep_mlp =
-                Linear::prepare_int8_input(s, &m_all, &[&self.gate_layer, &self.mlp_proj])?;
-            let gate = self.gate_layer.forward_prepared(s, &prep_mlp)?;
-            let up = self.mlp_proj.forward_prepared(s, &prep_mlp)?;
-            let mlp = self.mlp_out.forward_swiglu_split(s, &gate, &up)?;
-
-            gate_residual_in_place_with_mode(
-                s,
-                h_prefix,
-                &mlp.narrow(0, 0, p_len)?,
-                Some(&m.gate2_p),
-                GateMode::Tanh,
-            )?;
-            gate_residual_in_place_with_mode(
-                s,
-                h_target,
-                &mlp.narrow(0, p_len, t_len)?,
-                Some(&m.gate2_t),
-                GateMode::Tanh,
-            )
-        })
-    }
-
-    /// Full joint `[prefix; target]` pass with `key_valid` padding mask (padded-prompt fallback,
-    /// executed every step with NO prefix KV-cache, matching `_prepared.py::Transformer::_joint`).
-    #[allow(clippy::too_many_arguments)]
-    fn forward_joint(
-        &self,
-        ctx: &StepCtx,
-        idx: usize,
-        step_idx: usize,
-        total_steps: usize,
-        h_prefix: &mut Tensor,
-        h_target: &mut Tensor,
-        m: &StepModulation,
-        rope_full: &RopeTable,
-        prefix_segments: &[PrefixSegment],
-        key_valid: &[bool],
-    ) -> strassen::Result<()> {
-        let p_len = h_prefix.dim(0)?;
-        let t_len = h_target.dim(0)?;
-        let s_total = p_len + t_len;
-        let ln = LayerNorm::no_affine(self.hidden_dim, self.eps);
-
-        ctx.scope(|s| {
-            let n_p = ln.forward_adaln_opt(s, h_prefix, None, &m.scale1_p)?;
-            let n_t = ln.forward_adaln_opt(s, h_target, None, &m.scale1_t)?;
-            let n_all = cat(s, &[&n_p, &n_t], 0)?;
-
-            let prep_qkv =
-                Linear::prepare_int8_input(s, &n_all, &[&self.to_q, &self.to_k, &self.to_v])?;
-            let mut q = self
-                .to_q
-                .forward_prepared(s, &prep_qkv)?
-                .view([1, s_total, self.attn.heads, self.attn.head_dim])?;
-            let mut k = self
-                .to_k
-                .forward_prepared(s, &prep_qkv)?
-                .view([1, s_total, self.attn.heads, self.attn.head_dim])?;
-            let v = self
-                .to_v
-                .forward_prepared(s, &prep_qkv)?
-                .view([1, s_total, self.attn.heads, self.attn.head_dim])?;
-            rope_full.apply_qk_in_place(s, &mut q, &mut k, Some(&self.norm_q), Some(&self.norm_k))?;
-
-            let attn_p = self.forward_prefix_segments(
-                s,
-                idx,
-                step_idx,
-                total_steps,
-                &q,
-                &k,
-                &v,
-                prefix_segments,
-                Some(key_valid),
-            )?;
-
-            let q_b = q.contiguous(s)?.to_host_bytes(s)?;
-            let k_b = k.contiguous(s)?.to_host_bytes(s)?;
-            let v_b = v.contiguous(s)?.to_host_bytes(s)?;
-            let attn_t_bytes = block_causal_sdpa_segment_bf16(
-                &q_b,
-                &k_b,
-                &v_b,
-                p_len,
-                s_total,
-                s_total,
-                self.attn.heads,
-                self.attn.head_dim,
-                false,
-                Some(key_valid),
-            );
-            let attn_t =
-                s.from_host_bf16(&attn_t_bytes, [1, t_len, self.attn.heads, self.attn.head_dim])?;
-
-            let attn_all = cat(s, &[&attn_p, &attn_t], 1)?.view([s_total, self.hidden_dim])?;
-            let proj = self.to_out.forward(s, &attn_all)?;
-
-            gate_residual_in_place_with_mode(
-                s,
-                h_prefix,
-                &proj.narrow(0, 0, p_len)?,
-                Some(&m.gate1_p),
-                GateMode::Tanh,
-            )?;
-            gate_residual_in_place_with_mode(
-                s,
-                h_target,
-                &proj.narrow(0, p_len, t_len)?,
-                Some(&m.gate1_t),
-                GateMode::Tanh,
-            )?;
-
             let m_p = ln.forward_adaln_opt(s, h_prefix, None, &m.scale2_p)?;
             let m_t = ln.forward_adaln_opt(s, h_target, None, &m.scale2_t)?;
             let m_all = cat(s, &[&m_p, &m_t], 0)?;
@@ -602,8 +457,8 @@ impl QwenImage2Block {
 // Standard `strassen::model::Pipeline` Implementation (`QwenImage2Pipeline`)
 // ============================================================================
 
-/// Optional I2I reference-image, padded-prompt, img2img, Fun Acc PDD, and stacked-LoRA options
-/// for [`QwenImage2Pipeline::denoise_with_options`].
+/// Optional I2I reference-image, Fun Acc PDD, and stacked-LoRA options for
+/// [`QwenImage2Pipeline::denoise_with_options`].
 #[derive(Debug, Clone)]
 pub struct Qwen2DenoiseOptions<'a> {
     /// Concatenated reference image latents (`[sum(ref_h * ref_w), in_channels]` BF16).
@@ -612,13 +467,8 @@ pub struct Qwen2DenoiseOptions<'a> {
     pub reference_grids: &'a [(u32, u32)],
     /// Vision-language `image_pad_mask` aligned to `prompt_embeds` (`true` per 2×2 reference slot).
     pub image_pad_mask: Option<&'a [bool]>,
-    /// Optional prompt key-validity mask (`true` = real token, `false` = padding). When `Some`,
-    /// disables prefix KV-cache and executes the full joint pass every step.
+    /// Optional prompt key-validity mask (`true` = real token; padded `false` entries are refused).
     pub encoder_hidden_states_mask: Option<&'a [bool]>,
-    /// Optional clean canvas latents for img2img (`[img_tokens, in_channels]` BF16).
-    pub start_latents_bf16: Option<&'a [u8]>,
-    /// Img2img denoising strength in `0.0..=1.0` (only used when `start_latents_bf16` is `Some`).
-    pub strength: f64,
     /// Optional per-step PDD output heads override (defaults to pipeline's attached `turbo_lora`).
     pub pdd_heads: Option<&'a PddOutputHeads>,
     /// Optional stacked `LoraSet` override (defaults to pipeline's `adapters.compose_lora_set()`).
@@ -626,8 +476,7 @@ pub struct Qwen2DenoiseOptions<'a> {
     /// Force host-offloaded prefix KV-cache even on high-VRAM GPUs (useful for testing/low-VRAM).
     pub force_host_kv_offload: bool,
     /// Synchronize the compute stream at the end of every denoising step for exact per-step GPU
-    /// timing telemetry (used by `bench_qwen2`; production defaults to `false` to avoid per-step
-    /// host-device pipeline stalls, syncing once at the end of the denoising loop instead).
+    /// timing telemetry (production defaults to `false` to avoid per-step host-device stalls).
     pub sync_per_step: bool,
 }
 
@@ -638,8 +487,6 @@ impl Default for Qwen2DenoiseOptions<'_> {
             reference_grids: &[],
             image_pad_mask: None,
             encoder_hidden_states_mask: None,
-            start_latents_bf16: None,
-            strength: 1.0,
             pdd_heads: None,
             loras: None,
             force_host_kv_offload: false,
@@ -666,8 +513,8 @@ enum PrefixKvStore {
 }
 
 /// End-to-end Qwen-Image 2.1 pipeline built cleanly on `strassen::v1` (CPU & CUDA), supporting
-/// T2I, multi-reference I2I editing, img2img, Fun Acc 4-step PDD FP32 heads, stacked LoRAs,
-/// wired `QwenImage21Vae`, and `keep_unchanged` post-processing.
+/// T2I, multi-reference I2I editing, Fun Acc 4-step PDD FP32 heads, stacked LoRAs, and wired
+/// `QwenImage21Vae` row-strip encoding & decoding.
 pub struct QwenImage2Pipeline {
     engine: Arc<Engine>,
     weights: QwenImage2Weights,
@@ -768,10 +615,12 @@ impl QwenImage2Pipeline {
     }
 
     /// Encode one or more reference images via the wired [`QwenImage21Vae`] into DiT-ready
-    /// concatenated BF16 latents and per-reference latent grids `[(H/16, W/16), ...]`.
-    pub fn encode_reference_images(
+    /// concatenated BF16 latents and per-reference latent grids `[(H/16, W/16), ...]`, using
+    /// exact halo row-strip encoding when `strip_cfg` is `Some` (`QV-7`).
+    pub fn encode_reference_images_with_strip_cfg(
         &self,
         images: &[&SourceImage],
+        strip_cfg: Option<&RowStripConfig>,
     ) -> Result<EncodedReferences> {
         let vae = self.vae.as_ref().ok_or_else(|| {
             QwenImage2Error::Config("QwenImage2Pipeline has no wired QwenImage21Vae".into())
@@ -794,10 +643,11 @@ impl QwenImage2Pipeline {
                 .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
                 .collect();
             let bytes = ctx.scope(|s| {
-                let pixels = s.from_host_bf16(&nchw_bf16, [1, 4, img.height, img.width])?;
-                let packed = vae
-                    .encode_and_pack(s, &pixels)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                let pixels = s.from_host_bf16(
+                    &nchw_bf16,
+                    [1, vae.config.in_channels, img.height, img.width],
+                )?;
+                let packed = vae.encode_and_pack_with_strip_cfg(s, &pixels, strip_cfg)?;
                 packed.to_host_bytes(s)
             })?;
             concat_bf16.extend_from_slice(&bytes);
@@ -806,11 +656,13 @@ impl QwenImage2Pipeline {
         Ok((grids, concat_bf16))
     }
 
-    /// Encode a canvas-sized [`SourceImage`] via the wired [`QwenImage21Vae`] as img2img `start`
-    /// BF16 latents.
-    pub fn encode_canvas(&self, image: &SourceImage) -> Result<Vec<u8>> {
-        let (_grids, bytes) = self.encode_reference_images(&[image])?;
-        Ok(bytes)
+    /// Encode one or more reference images via the wired [`QwenImage21Vae`] (untiled) into
+    /// DiT-ready concatenated BF16 latents and per-reference latent grids `[(H/16, W/16), ...]`.
+    pub fn encode_reference_images(
+        &self,
+        images: &[&SourceImage],
+    ) -> Result<EncodedReferences> {
+        self.encode_reference_images_with_strip_cfg(images, None)
     }
 
     fn decode_latents_raw_f32(
@@ -837,8 +689,8 @@ impl QwenImage2Pipeline {
     }
 
     /// Decode packed DiT latents (`[tokens, z_dim]` or `[1, tokens, z_dim]`, BF16 or F32) via the
-    /// wired [`QwenImage21Vae`], returning the raw `[out_c, H, W]` F32 canvas and post-processed
-    /// [`DecodedImage`] (with NaN integrity gate & RGBA alpha snap).
+    /// wired [`QwenImage21Vae`], returning the post-processed [`DecodedImage`] (with NaN integrity
+    /// gate & RGBA alpha snap) and raw `[out_c, H, W]` F32 canvas.
     pub fn decode_latents(
         &self,
         latents: &Tensor,
@@ -849,37 +701,6 @@ impl QwenImage2Pipeline {
         let (raw_f32, out_c) = self.decode_latents_raw_f32(latents, width, height, strip_cfg)?;
         let image = postprocess_decoded_nchw_f32(&raw_f32, out_c, height as usize, width as usize)?;
         Ok((image, raw_f32))
-    }
-
-    /// Decode packed DiT latents via the wired [`QwenImage21Vae`] and optionally run
-    /// [`keep_unchanged_with_config`] against `source_picture` before final RGBA/RGB quantization.
-    pub fn decode_with_keep_unchanged(
-        &self,
-        latents: &Tensor,
-        width: u32,
-        height: u32,
-        source_picture: Option<&SourceImage>,
-        keep_cfg: Option<&KeepUnchangedConfig>,
-        strip_cfg: Option<&RowStripConfig>,
-    ) -> Result<(DecodedImage, Option<Kept>)> {
-        let (raw_f32, out_c) = self.decode_latents_raw_f32(latents, width, height, strip_cfg)?;
-        let Some(src) = source_picture else {
-            let decoded_img =
-                postprocess_decoded_nchw_f32(&raw_f32, out_c, height as usize, width as usize)?;
-            return Ok((decoded_img, None));
-        };
-        let default_cfg = KeepUnchangedConfig::default();
-        let cfg = keep_cfg.unwrap_or(&default_cfg);
-        let (blended, kept) = keep_unchanged_with_config(
-            src,
-            &raw_f32,
-            out_c,
-            height as usize,
-            width as usize,
-            cfg,
-        )?;
-        let final_img = postprocess_decoded_nchw_f32(&blended, out_c, height as usize, width as usize)?;
-        Ok((final_img, Some(kept)))
     }
 
     /// Run a complete multi-step T2I denoising pass with explicit initial latents, prompt
@@ -944,23 +765,13 @@ impl QwenImage2Pipeline {
         let heads = cfg.num_attention_heads as usize;
         let hd = cfg.attention_head_dim as usize;
 
-        // 1. Resolve img2img schedule truncation & initial latent blending.
-        let (first_step, active_sigmas, init_latents_bf16): (usize, Vec<f64>, Vec<u8>) =
-            if let Some(start_bf16) = opts.start_latents_bf16 {
-                let (first, trunc) = truncate_img2img_schedule(sigmas, opts.strength)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                let blended = blend_img2img_start_bf16(start_bf16, latents_bf16, trunc[0])
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                (first, trunc, blended)
-            } else {
-                if sigmas.len() < 2 {
-                    return Err(strassen::Error::Config(format!(
-                        "sigma schedule must have at least 2 entries, got {}",
-                        sigmas.len()
-                    )));
-                }
-                (0, sigmas.to_vec(), latents_bf16.to_vec())
-            };
+        // 1. Validate sigma schedule.
+        if sigmas.len() < 2 {
+            return Err(strassen::Error::Config(format!(
+                "sigma schedule must have at least 2 entries, got {}",
+                sigmas.len()
+            )));
+        }
 
         // 2. Resolve active stacked LoraSet & optional PDD output heads (O(1) Arc clone).
         let active_loras = opts
@@ -970,7 +781,7 @@ impl QwenImage2Pipeline {
         let pdd_heads_opt = opts.pdd_heads.or_else(|| self.adapters.pdd_heads());
         let bound_pdd: Option<BoundPddOutputHeads> = match pdd_heads_opt {
             Some(h) => {
-                let needed = first_step + active_sigmas.len().saturating_sub(1);
+                let needed = sigmas.len().saturating_sub(1);
                 if h.steps < needed {
                     return Err(strassen::Error::Config(format!(
                         "PDD output heads provide {} steps, but schedule needs index up to {}",
@@ -1028,7 +839,7 @@ impl QwenImage2Pipeline {
         // Keep authoritative latent state in FP32 across all schedules (both PDD and standard) to
         // prevent BF16 Euler drift; cast to BF16 only at `img_in` for the DiT trunk.
         let mut latents = {
-            let init_bf16 = ctx.from_host_bf16(&init_latents_bf16, [img_tokens, in_c])?;
+            let init_bf16 = ctx.from_host_bf16(latents_bf16, [img_tokens, in_c])?;
             let mut f32_buf = ctx.alloc_persistent([img_tokens, in_c], DType::F32)?;
             ctx.scope(|s| {
                 let cast = to_dtype(s, &init_bf16, DType::F32)?;
@@ -1094,16 +905,6 @@ impl QwenImage2Pipeline {
             })?;
         }
 
-        // For padded prompts (`key_valid.is_some()`), keep a clean copy of initial `h_prefix` so
-        // every joint step starts from identical projected prefix embeddings.
-        let h_prefix_init = if layout.key_valid.is_some() {
-            let mut saved = ctx.alloc_persistent([prefix_len, d], DType::Bf16)?;
-            copy_into(&ctx, &h_prefix, &mut saved)?;
-            Some(saved)
-        } else {
-            None
-        };
-
         let mut h_target = ctx.alloc_persistent([img_tokens, d], DType::Bf16)?;
         let mut mod_buf = ctx.alloc_persistent([2, 4 * d], DType::Bf16)?;
         let mut norm_out_all = ctx.alloc_persistent([2, d], DType::Bf16)?;
@@ -1126,36 +927,31 @@ impl QwenImage2Pipeline {
             PrefixKvPlacement::GpuResident
         };
 
-        let mut kv_store = if layout.key_valid.is_some() {
-            None
-        } else {
-            let store = match kv_spec.placement {
-                PrefixKvPlacement::GpuResident => {
-                    let k = (0..cfg.num_layers)
-                        .map(|_| ctx.alloc_persistent([1, prefix_len, heads, hd], DType::Bf16))
-                        .collect::<strassen::Result<_>>()?;
-                    let v = (0..cfg.num_layers)
-                        .map(|_| ctx.alloc_persistent([1, prefix_len, heads, hd], DType::Bf16))
-                        .collect::<strassen::Result<_>>()?;
-                    PrefixKvStore::GpuResident { k, v }
-                }
-                PrefixKvPlacement::HostOffloaded => PrefixKvStore::HostOffloaded {
-                    k_host: vec![Vec::new(); cfg.num_layers],
-                    v_host: vec![Vec::new(); cfg.num_layers],
-                    k_staging: Box::new(ctx.alloc_persistent([1, prefix_len, heads, hd], DType::Bf16)?),
-                    v_staging: Box::new(ctx.alloc_persistent([1, prefix_len, heads, hd], DType::Bf16)?),
-                },
-            };
-            Some(store)
+        let mut kv_store = match kv_spec.placement {
+            PrefixKvPlacement::GpuResident => {
+                let k = (0..cfg.num_layers)
+                    .map(|_| ctx.alloc_persistent([1, prefix_len, heads, hd], DType::Bf16))
+                    .collect::<strassen::Result<_>>()?;
+                let v = (0..cfg.num_layers)
+                    .map(|_| ctx.alloc_persistent([1, prefix_len, heads, hd], DType::Bf16))
+                    .collect::<strassen::Result<_>>()?;
+                PrefixKvStore::GpuResident { k, v }
+            }
+            PrefixKvPlacement::HostOffloaded => PrefixKvStore::HostOffloaded {
+                k_host: vec![Vec::new(); cfg.num_layers],
+                v_host: vec![Vec::new(); cfg.num_layers],
+                k_staging: Box::new(ctx.alloc_persistent([1, prefix_len, heads, hd], DType::Bf16)?),
+                v_staging: Box::new(ctx.alloc_persistent([1, prefix_len, heads, hd], DType::Bf16)?),
+            },
         };
 
         let mut step_graph = StepGraph::new(self.use_graphs);
         let _plan_guard = self.engine.denoise_plan_guard();
         let gh = geometry_hash(&[1, img_tokens, prefix_len, d]);
-        let num_steps = active_sigmas.len().saturating_sub(1);
+        let num_steps = sigmas.len().saturating_sub(1);
         let t_sin_table = if num_steps > 0 {
             let mut all_t_sin = Vec::with_capacity(num_steps * 2 * t_c * 2);
-            for win in active_sigmas.windows(2) {
+            for win in sigmas.windows(2) {
                 let t_model = qwen2_model_timestep(win[0]);
                 all_t_sin.extend_from_slice(&timestep_sinusoidal_bf16(&[t_model, 0.0], t_c));
             }
@@ -1168,7 +964,7 @@ impl QwenImage2Pipeline {
         let mut per_step_ms = Vec::with_capacity(num_steps);
         let prefix_segments = &layout.token_metadata.prefix_segments;
 
-        for (step_idx, win) in active_sigmas.windows(2).enumerate() {
+        for (step_idx, win) in sigmas.windows(2).enumerate() {
             ctx.check_cancelled()?;
             let step_t0 = Instant::now();
             ctx.begin_step();
@@ -1223,28 +1019,9 @@ impl QwenImage2Pipeline {
                 }
             };
 
-            if let Some(ref kv_valid) = layout.key_valid {
-                // Padded-prompt fallback: full joint pass every step, NO KV cache.
-                let saved = h_prefix_init.as_ref().expect("h_prefix_init saved");
-                copy_into(&ctx, saved, &mut h_prefix)?;
-                self.weights.blocks.for_each(&mut ctx, None, |c, idx, blk| {
-                    blk.forward_joint(
-                        c,
-                        idx,
-                        step_idx,
-                        num_steps,
-                        &mut h_prefix,
-                        &mut h_target,
-                        &step_mod,
-                        &rope_full,
-                        prefix_segments,
-                        kv_valid,
-                    )
-                })?;
-            } else if step_idx == 0 {
+            if step_idx == 0 {
                 // Step 0: extract per-layer prefix K/V into GPU-resident or host-offloaded store.
-                let store = kv_store.as_mut().expect("kv_store initialized");
-                self.weights.blocks.for_each(&mut ctx, None, |c, idx, blk| match store {
+                self.weights.blocks.for_each(&mut ctx, None, |c, idx, blk| match &mut kv_store {
                     PrefixKvStore::GpuResident { k, v } => blk.forward_extract(
                         c,
                         idx,
@@ -1282,8 +1059,7 @@ impl QwenImage2Pipeline {
                 })?;
             } else {
                 // Steps 1..N-1: target-only cached pass.
-                let store = kv_store.as_mut().expect("kv_store initialized");
-                match store {
+                match &mut kv_store {
                     PrefixKvStore::GpuResident { k, v } => {
                         self.weights.blocks.for_each_with_geometry(
                             &mut ctx,
@@ -1335,13 +1111,12 @@ impl QwenImage2Pipeline {
             {
                 #[cfg(feature = "cuda")]
                 let _pin = self.weights.pinned.acquire_pin(&ctx)?;
-                let head_step = first_step + step_idx;
                 ctx.scope(|s| {
                     let ln_out = LayerNorm::no_affine(d, cfg.eps);
                     let normed =
                         ln_out.forward_adaln_opt(s, &h_target, None, &step_mod.norm_out_scale)?;
                     let pred_f32 = if let Some(ref pdd) = bound_pdd {
-                        pdd.project_step_f32(s, head_step, &normed)
+                        pdd.project_step_f32(s, step_idx, &normed)
                             .map_err(|e| strassen::Error::Config(e.to_string()))?
                     } else {
                         let pred_bf16 = self.weights.pinned.proj_out.forward(s, &normed)?;
@@ -1383,147 +1158,6 @@ fn source_to_rgba8_bytes(img: &SourceImage) -> Vec<u8> {
     out
 }
 
-// ============================================================================
-// Benchmark & Parity Configuration, Input Loader, and Report
-// ============================================================================
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct ParityInputMeta {
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    pub txt_tokens: Option<usize>,
-    pub dtype: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct LoadedParityInputs {
-    pub latents_bf16: Vec<u8>,
-    pub prompt_embeds_bf16: Vec<u8>,
-    pub txt_tokens: usize,
-    pub sigmas_override: Option<Vec<f64>>,
-}
-
-pub fn load_parity_inputs(
-    dir: &Path,
-    img_tokens: usize,
-    in_channels: usize,
-    context_in_dim: usize,
-    default_txt_tokens: usize,
-) -> Result<LoadedParityInputs> {
-    let meta: ParityInputMeta = {
-        let p = dir.join("meta.json");
-        if p.exists() {
-            serde_json::from_slice(&fs::read(&p)?)?
-        } else {
-            ParityInputMeta::default()
-        }
-    };
-    let find = |stems: &[&str]| -> Result<PathBuf> {
-        stems
-            .iter()
-            .map(|s| dir.join(s))
-            .find(|p| p.exists())
-            .ok_or_else(|| {
-                QwenImage2Error::Config(format!("missing tensor in {}: {stems:?}", dir.display()))
-            })
-    };
-    let lat_path = find(&["latents.bf16", "latents.f32", "latents.bin"])?;
-    let lat_raw = fs::read(&lat_path)?;
-    let latents_bf16 = decode_tensor_to_bf16(
-        &lat_raw,
-        img_tokens * in_channels,
-        &lat_path,
-        meta.dtype.as_deref(),
-    )?;
-
-    let txt_path = find(&["prompt_embeds.bf16", "prompt_embeds.f32", "prompt_embeds.bin"])?;
-    let txt_raw = fs::read(&txt_path)?;
-    let eb = infer_elem_bytes(&txt_path, meta.dtype.as_deref(), &txt_raw, context_in_dim)?;
-    let txt_tokens = meta.txt_tokens.unwrap_or_else(|| {
-        let rb = context_in_dim * eb;
-        if rb == 0 || !txt_raw.len().is_multiple_of(rb) {
-            default_txt_tokens
-        } else {
-            (txt_raw.len() / rb).max(1)
-        }
-    });
-    let prompt_embeds_bf16 = decode_tensor_to_bf16(
-        &txt_raw,
-        txt_tokens * context_in_dim,
-        &txt_path,
-        meta.dtype.as_deref(),
-    )?;
-
-    let sigmas_path = dir.join("sigmas.json");
-    let sigmas_override = if sigmas_path.exists() {
-        let s: Vec<f64> = serde_json::from_slice(&fs::read(&sigmas_path)?)?;
-        if s.len() < 2 {
-            return Err(QwenImage2Error::Config(
-                "sigmas.json must contain at least 2 entries".into(),
-            ));
-        }
-        Some(s)
-    } else {
-        None
-    };
-    Ok(LoadedParityInputs {
-        latents_bf16,
-        prompt_embeds_bf16,
-        txt_tokens,
-        sigmas_override,
-    })
-}
-
-fn infer_elem_bytes(path: &Path, hint: Option<&str>, raw: &[u8], row_elems: usize) -> Result<usize> {
-    if let Some(d) = hint {
-        return match d.to_ascii_lowercase().as_str() {
-            "bf16" | "bfloat16" => Ok(2),
-            "f32" | "float32" => Ok(4),
-            other => Err(QwenImage2Error::Config(format!("unsupported dtype {other:?}"))),
-        };
-    }
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        if ext.eq_ignore_ascii_case("bf16") {
-            return Ok(2);
-        }
-        if ext.eq_ignore_ascii_case("f32") {
-            return Ok(4);
-        }
-    }
-    Ok(if row_elems > 0 && raw.len().is_multiple_of(row_elems * 4) { 4 } else { 2 })
-}
-
-fn decode_tensor_to_bf16(
-    raw: &[u8],
-    expected_elems: usize,
-    path: &Path,
-    hint: Option<&str>,
-) -> Result<Vec<u8>> {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    if raw.len() == expected_elems * 2
-        && !ext.eq_ignore_ascii_case("f32")
-        && !matches!(hint, Some("f32" | "float32"))
-    {
-        return Ok(raw.to_vec());
-    }
-    if raw.len() == expected_elems * 4
-        && !ext.eq_ignore_ascii_case("bf16")
-        && !matches!(hint, Some("bf16" | "bfloat16"))
-    {
-        let mut out = Vec::with_capacity(expected_elems * 2);
-        for chunk in raw.as_chunks::<4>().0 {
-            out.extend_from_slice(&f32_to_bf16_bits(f32::from_le_bytes(*chunk)).to_le_bytes());
-        }
-        return Ok(out);
-    }
-    Err(QwenImage2Error::Config(format!(
-        "{}: unexpected byte length {} for {} elements",
-        path.display(),
-        raw.len(),
-        expected_elems
-    )))
-}
-
 pub fn validate_canvas_dimensions(width: u32, height: u32) -> Result<(u32, u32)> {
     if width == 0
         || height == 0
@@ -1536,12 +1170,6 @@ pub fn validate_canvas_dimensions(width: u32, height: u32) -> Result<(u32, u32)>
     }
     Ok((height / QWEN2_VAE_SCALE_FACTOR, width / QWEN2_VAE_SCALE_FACTOR))
 }
-
-pub fn summarize_qwen2_latent(raw: &[u8]) -> (Vec<f32>, LatentStats) {
-    summarize_bf16_latent(raw)
-}
-
-pub use strassen_components::fixture::deterministic_bf16_vec_xor as deterministic_bf16_vec;
 
 #[cfg(test)]
 mod tests {
@@ -1577,32 +1205,6 @@ mod tests {
         assert_eq!(validate_canvas_dimensions(2048, 2048).unwrap(), (128, 128));
         assert!(validate_canvas_dimensions(1008, 1024).is_err());
         assert!(validate_canvas_dimensions(0, 1024).is_err());
-    }
-
-    #[test]
-    fn load_parity_inputs_handles_f32_and_bf16_and_sigmas() {
-        let dir = std::env::temp_dir().join(format!("qwen2_parity_input_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        let (img_tokens, in_c, txt_tokens, txt_c) = (4usize, 64usize, 3usize, 16usize);
-        let lat_f32: Vec<u8> = (0..(img_tokens * in_c))
-            .flat_map(|i| ((i as f32) * 0.01).to_le_bytes())
-            .collect();
-        fs::write(dir.join("latents.f32"), &lat_f32).unwrap();
-
-        let txt_bf16: Vec<u8> = (0..(txt_tokens * txt_c))
-            .flat_map(|i| f32_to_bf16_bits((i as f32) * -0.02).to_le_bytes())
-            .collect();
-        fs::write(dir.join("prompt_embeds.bf16"), &txt_bf16).unwrap();
-        fs::write(dir.join("sigmas.json"), b"[1.0, 0.5, 0.0]").unwrap();
-
-        let loaded = load_parity_inputs(&dir, img_tokens, in_c, txt_c, 8).unwrap();
-        assert_eq!(loaded.latents_bf16.len(), img_tokens * in_c * 2);
-        assert_eq!(loaded.txt_tokens, txt_tokens);
-        assert_eq!(loaded.prompt_embeds_bf16, txt_bf16);
-        assert_eq!(loaded.sigmas_override.as_deref(), Some(&[1.0, 0.5, 0.0][..]));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1795,99 +1397,37 @@ mod tests {
             .unwrap();
         assert_eq!(kv_off.placement, PrefixKvPlacement::HostOffloaded);
 
-        // 3. Padded-prompt fallback (`encoder_hidden_states_mask = all true`) runs full joint pass
-        //    every step and must match unpadded KV-cache within BF16 rounding!
-        let all_valid = [true; 6];
-        let mut p_joint = QwenImage2Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 42, true)
-            .unwrap()
-            .with_scratch_bytes(4 * 1024 * 1024);
-        let (out_joint, _, tel_joint, _) = p_joint
-            .denoise_with_options(
-                &lat_bf16,
-                &prompt_bf16,
-                32,
-                32,
-                prompt_tokens,
-                &sigmas,
-                QuantPolicy::force_bf16(),
-                AttentionPolicy::auto(),
-                &Qwen2DenoiseOptions {
-                    reference_latents_bf16: Some(&refs_bf16),
-                    reference_grids: &ref_grids,
-                    image_pad_mask: Some(&image_pad_mask),
-                    encoder_hidden_states_mask: Some(&all_valid),
-                    ..Qwen2DenoiseOptions::default()
-                },
-                &mut cb,
-            )
-            .unwrap();
-        assert_eq!(tel_joint.graph_captures, 0);
-
         let ctx_read = StepCtx::with_engine(Arc::clone(&engine), 4096).unwrap();
         let v_gpu = out_gpu.to_host_f32(&ctx_read).unwrap();
         let v_off = out_off.to_host_f32(&ctx_read).unwrap();
-        let v_joint = out_joint.to_host_f32(&ctx_read).unwrap();
         assert_eq!(v_gpu, v_off);
-        for (a, b) in v_gpu.iter().zip(v_joint.iter()) {
-            assert!((a - b).abs() < 1e-2, "KV-cache vs full joint mismatch: {a} vs {b}");
-        }
 
-        // 4. Masking out a padded text slot (`text5` -> false) must make target output invariant
-        //    to arbitrary garbage placed in `prompt_embeds[5]`!
+        // 3. Padded prompt mask (any `false` entry) is refused loudly (QD-8).
         let masked_valid = [true, true, true, true, true, false];
-        let mut prompt_mutated = prompt_bf16.clone();
-        let row5_start = 5 * ctx_c * 2;
-        for byte_pair in prompt_mutated[row5_start..row5_start + ctx_c * 2]
-            .as_chunks_mut::<2>()
-            .0
-        {
-            *byte_pair = f32_to_bf16_bits(42.0).to_le_bytes();
-        }
-        let (out_m1, _, _, _) = p_joint
-            .denoise_with_options(
-                &lat_bf16,
-                &prompt_bf16,
-                32,
-                32,
-                prompt_tokens,
-                &sigmas,
-                QuantPolicy::force_bf16(),
-                AttentionPolicy::auto(),
-                &Qwen2DenoiseOptions {
-                    reference_latents_bf16: Some(&refs_bf16),
-                    reference_grids: &ref_grids,
-                    image_pad_mask: Some(&image_pad_mask),
-                    encoder_hidden_states_mask: Some(&masked_valid),
-                    ..Qwen2DenoiseOptions::default()
-                },
-                &mut cb,
-            )
-            .unwrap();
-        let (out_m2, _, _, _) = p_joint
-            .denoise_with_options(
-                &lat_bf16,
-                &prompt_mutated,
-                32,
-                32,
-                prompt_tokens,
-                &sigmas,
-                QuantPolicy::force_bf16(),
-                AttentionPolicy::auto(),
-                &Qwen2DenoiseOptions {
-                    reference_latents_bf16: Some(&refs_bf16),
-                    reference_grids: &ref_grids,
-                    image_pad_mask: Some(&image_pad_mask),
-                    encoder_hidden_states_mask: Some(&masked_valid),
-                    ..Qwen2DenoiseOptions::default()
-                },
-                &mut cb,
-            )
-            .unwrap();
-        let vm1 = out_m1.to_host_f32(&ctx_read).unwrap();
-        let vm2 = out_m2.to_host_f32(&ctx_read).unwrap();
-        assert_eq!(vm1, vm2, "masked padded text token leaked into target prediction");
+        assert!(
+            p_gpu
+                .denoise_with_options(
+                    &lat_bf16,
+                    &prompt_bf16,
+                    32,
+                    32,
+                    prompt_tokens,
+                    &sigmas,
+                    QuantPolicy::force_bf16(),
+                    AttentionPolicy::auto(),
+                    &Qwen2DenoiseOptions {
+                        reference_latents_bf16: Some(&refs_bf16),
+                        reference_grids: &ref_grids,
+                        image_pad_mask: Some(&image_pad_mask),
+                        encoder_hidden_states_mask: Some(&masked_valid),
+                        ..Qwen2DenoiseOptions::default()
+                    },
+                    &mut cb,
+                )
+                .is_err()
+        );
 
-        // 5. Verify reference image segment is bidirectional (token 2 attends to token 5), while
+        // 4. Verify reference image segment is bidirectional (token 2 attends to token 5), while
         //    text segment is strictly causal (token 0 does NOT attend to token 1).
         let to_bf16 = |vals: &[f32]| -> Vec<u8> {
             vals.iter().flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes()).collect()
@@ -1899,43 +1439,24 @@ mod tests {
                 .map(|&c| strassen::scheduler::bf16_bits_to_f32(u16::from_le_bytes(c)))
                 .collect()
         };
-        // 4 tokens, 1 head, head_dim=2: [tok0, tok1, tok2, tok3].
-        // Query at tok0 and tok2 is [1, 0]; keys strongly prefer later token [10, 0] with value [99, 0].
         let q = to_bf16(&[1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0]);
         let k = to_bf16(&[0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0, 0.0]);
         let v = to_bf16(&[1.0, 0.0, 99.0, 0.0, 2.0, 0.0, 77.0, 0.0]);
-        // Text segment [0..2] (causal): tok0 cannot see tok1 -> value must be 1.0!
-        let text_out = from_bf16(&block_causal_sdpa_segment_bf16(&q, &k, &v, 0, 2, 2, 1, 2, true, None));
+        let text_out = from_bf16(&block_causal_sdpa_segment_bf16(&q, &k, &v, 0, 2, 2, 1, 2, true));
         assert!((text_out[0] - 1.0).abs() < 0.05);
-        // Reference image segment [2..4] (bidirectional over 0..4): tok2 CAN see tok3 (and tok1)!
-        let ref_out = from_bf16(&block_causal_sdpa_segment_bf16(&q, &k, &v, 2, 4, 4, 1, 2, false, None));
+        let ref_out = from_bf16(&block_causal_sdpa_segment_bf16(&q, &k, &v, 2, 4, 4, 1, 2, false));
         assert!(ref_out[0] > 50.0, "reference image token failed to attend bidirectionally: {}", ref_out[0]);
     }
 
     #[test]
-    fn img2img_start_strength_truncation_and_fun_acc_pdd_stacked_loras_e2e() {
+    fn fun_acc_pdd_stacked_loras_e2e() {
         let cfg = mini_qwen2_config();
         let engine = Engine::cpu(SmArch::Sm89);
         let in_c = cfg.packed_in_channels() as usize;
         let ctx_c = cfg.context_in_dim as usize;
         let d = cfg.hidden_dim() as usize;
 
-        // 1. Verify exact img2img schedule truncation rules.
-        let base_sigmas = [1.0, 0.75, 0.5, 0.25, 0.0];
-        let (first_full, s_full) = truncate_img2img_schedule(&base_sigmas, 1.0).unwrap();
-        assert_eq!(first_full, 0);
-        assert_eq!(s_full, base_sigmas);
-
-        let (first_mid, s_mid) = truncate_img2img_schedule(&base_sigmas, 0.6).unwrap();
-        assert_eq!(first_mid, 1);
-        assert_eq!(s_mid, vec![0.6, 0.5, 0.25, 0.0]);
-
-        let (first_zero, s_zero) = truncate_img2img_schedule(&base_sigmas, 0.0).unwrap();
-        assert_eq!(first_zero, 3);
-        assert_eq!(s_zero, vec![0.0, 0.0]);
-        assert!(truncate_img2img_schedule(&base_sigmas, 1.5).is_err());
-
-        // 2. Build Fun Acc 4-step PDD overlay + Restore LoRA (with unfit `proj_out`) + caller LoRA!
+        // Build Fun Acc 4-step PDD overlay + Restore LoRA (with unfit `proj_out`) + caller LoRA.
         let fun_acc = crate::pdd::FunAccPddOverlay::synthetic(&cfg, 2, 2.0, 1.0, 901).unwrap();
         let restore_raw = strassen::adapter::LoraAdapter::from_layers(
             "restore",
@@ -2012,7 +1533,6 @@ mod tests {
             .with_scratch_bytes(4 * 1024 * 1024);
 
         let noise_bf16 = deterministic_bf16_vec(701, 4 * in_c, 0.8);
-        let start_bf16 = deterministic_bf16_vec(702, 4 * in_c, 0.4);
         let prompt_bf16 = deterministic_bf16_vec(703, 6 * ctx_c, 0.25);
         let mut cb = NoopCallbacks::new();
 
@@ -2054,34 +1574,10 @@ mod tests {
         let v_base = base_lat.to_host_f32(&ctx_read).unwrap();
         assert!(v_pdd.iter().all(|v| v.is_finite()));
         assert_ne!(v_pdd, v_base, "PDD heads + stacked LoRAs must alter output");
-
-        // Img2Img with `strength = 0.8` on Fun Acc sigmas skips step 0 (`1.0 > 0.8`), runs 3 steps
-        // starting at head index `first = 0` or `1` (`first = max(2 - 1, 0) = 1` for 0.8 since 1.0 & 0.917 > 0.8!).
-        let (img2img_lat, img2img_ms, _, _) = pipe_pdd
-            .denoise_with_options(
-                &noise_bf16,
-                &prompt_bf16,
-                32,
-                32,
-                6,
-                &QWEN2_FUN_ACC_SIGMAS,
-                QuantPolicy::force_bf16(),
-                AttentionPolicy::auto(),
-                &Qwen2DenoiseOptions {
-                    start_latents_bf16: Some(&start_bf16),
-                    strength: 0.8,
-                    ..Qwen2DenoiseOptions::default()
-                },
-                &mut cb,
-            )
-            .unwrap();
-        assert_eq!(img2img_lat.dtype(), DType::F32);
-        assert_eq!(img2img_ms.len(), 3);
-        assert!(img2img_lat.to_host_f32(&ctx_read).unwrap().iter().all(|v| v.is_finite()));
     }
 
     #[test]
-    fn wired_qwen_image_21_vae_encode_denoise_decode_and_keep_unchanged() {
+    fn wired_qwen_image_21_vae_encode_row_strips_denoise_and_decode() {
         use crate::vae::{QwenImage21VaeConfig, QwenImageVaeVariant};
 
         let engine = Engine::cpu(SmArch::Sm89);
@@ -2113,13 +1609,21 @@ mod tests {
             .with_vae(vae);
 
         // 8x8 RGBA reference image (VAE scale=4 -> 2x2=4 latent tokens, matching 32x32 DiT canvas 2x2=4 tokens!).
-        let src = SourceImage::rgb8(8, 8, vec![180u8; 8 * 8 * 3]).unwrap();
+        let src = SourceImage::rgb8(8, 8, (0..8 * 8 * 3).map(|i| ((i * 37) % 251) as u8).collect()).unwrap();
         let (ref_grids, ref_latents) = pipe.encode_reference_images(&[&src]).unwrap();
         assert_eq!(ref_grids, vec![(2, 2)]);
         assert_eq!(ref_latents.len(), 4 * 8 * 2);
 
-        let start_lat = pipe.encode_canvas(&src).unwrap();
-        assert_eq!(start_lat, ref_latents);
+        // Row-strip VAE encoding (QV-7) must match untiled encoding bit-for-bit across strip boundaries.
+        let strip_cfg = RowStripConfig {
+            max_strip_rows: Some(2),
+            ..RowStripConfig::default()
+        };
+        let (strip_grids, strip_latents) = pipe
+            .encode_reference_images_with_strip_cfg(&[&src], Some(&strip_cfg))
+            .unwrap();
+        assert_eq!(strip_grids, ref_grids);
+        assert_eq!(strip_latents, ref_latents);
 
         let noise = deterministic_bf16_vec(55, 4 * 8, 0.5);
         let prompt = deterministic_bf16_vec(56, 3 * 32, 0.2);
@@ -2138,29 +1642,14 @@ mod tests {
                     reference_latents_bf16: Some(&ref_latents),
                     reference_grids: &ref_grids,
                     image_pad_mask: Some(&[false, true, false]),
-                    start_latents_bf16: Some(&start_lat),
-                    strength: 0.7,
                     ..Qwen2DenoiseOptions::default()
                 },
                 &mut cb,
             )
             .unwrap();
 
-        let (decoded, kept) = pipe
-            .decode_with_keep_unchanged(
-                &lat,
-                8,
-                8,
-                Some(&src),
-                Some(&KeepUnchangedConfig {
-                    measure_side: 16,
-                    ..KeepUnchangedConfig::default()
-                }),
-                None,
-            )
-            .unwrap();
+        let (decoded, _raw) = pipe.decode_latents(&lat, 8, 8, None).unwrap();
         assert_eq!((decoded.width, decoded.height), (8, 8));
-        assert!(kept.is_some());
     }
 
     #[test]

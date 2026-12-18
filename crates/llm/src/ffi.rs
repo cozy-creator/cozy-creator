@@ -688,6 +688,7 @@ pub mod mtmd_bridge {
             n_threads: i32,
             flash_attn: LlamaFlashAttnType,
             media_marker: Option<&str>,
+            image_max_tokens: Option<i32>,
         ) -> Result<Self, String> {
             #[cfg(cozy_llama_mtmd)]
             {
@@ -712,6 +713,11 @@ pub mod mtmd_bridge {
                 }
                 params.flash_attn_type = flash_attn.to_raw();
                 params.warmup = false;
+                if let Some(max_tok) = image_max_tokens
+                    && max_tok > 0
+                {
+                    params.image_max_tokens = max_tok as c_int;
+                }
                 if let Some(cm) = &cmarker {
                     params.media_marker = cm.as_ptr();
                 }
@@ -753,7 +759,15 @@ pub mod mtmd_bridge {
 
             #[cfg(not(cozy_llama_mtmd))]
             {
-                let _ = (mmproj_path, text_model, use_gpu, n_threads, flash_attn, media_marker);
+                let _ = (
+                    mmproj_path,
+                    text_model,
+                    use_gpu,
+                    n_threads,
+                    flash_attn,
+                    media_marker,
+                    image_max_tokens,
+                );
                 Err("cozy-llama was built without `libmtmd` (libmtmd not found in LLAMA_LIB_DIR)".into())
             }
         }

@@ -2,12 +2,12 @@
 //!
 //! Wires `cozy-runtime`'s `ModelFamily::QwenImage2` execution to:
 //! - Live `cozy-llama` IPC Qwen3-VL hidden-state extraction via [`crate::llm_client`]
-//!   (with optional `drop_idx`, `return_image_pad_mask`, and multimodal reference images) or
+//!   (dynamic system-turn `drop_idx`, `return_image_pad_mask`, and multimodal reference images) or
 //!   precomputed `.safetensors` override (refusing silent fallback!).
 //! - [`qwen_image_2::runner::QwenImage2Pipeline`] (32-layer MMDiT with prefix KV-cache, multi-ref
-//!   I2I edit, img2img canvas blending, Fun Acc 4-step PDD, and stacked LoRAs).
-//! - [`qwen_image_2::QwenImage21Vae`] row-strip tiled decode + automatic `<edit:name>` smart
-//!   pixel preservation + RGB/RGBA PNG or lossless WebP output encoding.
+//!   I2I edit, Fun Acc 4-step PDD, and stacked LoRAs).
+//! - [`qwen_image_2::QwenImage21Vae`] exact halo row-strip encode/decode + RGB/RGBA PNG or
+//!   lossless WebP output encoding (keeping raw model output, Owner decision 2026-12-18).
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -20,8 +20,8 @@ use std::time::Instant;
 use qwen_image_2::runner::{Qwen2DenoiseOptions, QwenImage2Pipeline};
 use qwen_image_2::{
     FunAccPddOverlay, QWEN2_DEFAULT_STEPS, QWEN2_FUN_ACC_SIGMAS, QWEN2_PDD_HEADS_KEY,
-    QWEN2_SIZE_MULTIPLE, QWEN2_VAE_SCALE_FACTOR, Qwen2AdapterStack, QwenImage2Error,
-    QwenImage2SchedulerConfig, RowStripConfig, SourceImage, build_qwen2_schedule,
+    QWEN2_SIZE_MULTIPLE, QWEN2_VAE_SCALE_FACTOR, Qwen2AdapterStack, QwenImage21Vae,
+    QwenImage2Error, QwenImage2SchedulerConfig, RowStripConfig, SourceImage, build_qwen2_schedule,
     load_composed_view_adapters, load_qwen2_lora_from_checkpoint,
 };
 use serde::Deserialize;
@@ -37,7 +37,7 @@ use tensorfs::store::Checkpoint;
 
 use crate::edit_frame::{
     EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
-    resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
+    prepare_edit_frame_rgba8, resolve_inherited_canvas_aspect,
 };
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia, LlmRgbImage,
@@ -62,7 +62,7 @@ use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
 #[cfg(feature = "cuda")]
 use qwen_image_2::runner::QwenImage2Weights;
 #[cfg(feature = "cuda")]
-use qwen_image_2::{QwenImage21Vae, QwenImage21VaeConfig, QwenImage2Config};
+use qwen_image_2::{QwenImage21VaeConfig, QwenImage2Config};
 #[cfg(feature = "cuda")]
 use strassen::engine::EngineConfig;
 #[cfg(feature = "cuda")]
@@ -70,18 +70,18 @@ use strassen::weights::WeightLoader;
 
 /// Maximum number of reference images supported by Qwen-Image 2.1
 /// (`packages/qwen-image-2/qwen_image_2/__init__.py:56`).
-/// Estimate the untiled GPU working set (bytes) required by [`qwen_image_2::QwenImage21Vae`]
-/// for a `(width, height)` canvas (~4 GiB at 4 MP `2048×2048`, scaling cleanly up to 6 GiB).
-fn estimate_qwen2_vae_decode_bytes(width: u32, height: u32) -> u64 {
-    let pixels = u64::from(width.max(1)).saturating_mul(u64::from(height.max(1)));
-    pixels
-        .saturating_mul(768)
-        .saturating_add(768 * 1024 * 1024)
-        .clamp(1024 * 1024 * 1024, 6 * 1024 * 1024 * 1024)
-}
+pub const QWEN2_MAX_REFERENCES: usize = 10;
+
+/// Maximum number of extra prompt references on `qwen-image-2/upscale` (reserving slot 0 for
+/// the primary restoration `image`, `QP-10`).
+pub const QWEN2_UPSCALE_MAX_EXTRA_REFERENCES: usize = QWEN2_MAX_REFERENCES - 1;
+
+/// Actionable Rule #2 refusal message for retired `keep_unchanged` (`QS-5`).
+const QWEN2_RETIRED_KEEP_UNCHANGED_MSG: &str = "The `keep_unchanged` option is retired; \
+    use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.";
 
 /// Normalize an extracted byte attention mask (`0` = padding, non-zero = valid) to `None` when
-/// every token is valid, avoiding unnecessary padded-prompt CPU SDPA fallbacks in `qwen-image-2`.
+/// every token is valid.
 fn normalize_qwen2_attention_mask(mask: Option<&[u8]>) -> Option<Vec<bool>> {
     mask.and_then(|m| {
         if m.iter().all(|&b| b != 0) {
@@ -92,16 +92,20 @@ fn normalize_qwen2_attention_mask(mask: Option<&[u8]>) -> Option<Vec<bool>> {
     })
 }
 
-fn map_qwen2_vae_decode_err(err: QwenImage2Error) -> Error {
+fn map_qwen2_vae_err(stage: &str, err: QwenImage2Error) -> Error {
     match err {
         QwenImage2Error::Executor(Error::OutOfMemory(msg)) => {
-            Error::OutOfMemory(format!("Qwen-Image 2.1 VAE decode: {msg}"))
+            Error::OutOfMemory(format!("Qwen-Image 2.1 VAE {stage}: {msg}"))
         }
-        other => Error::Kernel(format!("Qwen-Image 2.1 VAE decode: {other}")),
+        other => Error::Kernel(format!("Qwen-Image 2.1 VAE {stage}: {other}")),
     }
 }
 
-pub const QWEN2_MAX_REFERENCES: usize = 10;
+/// Estimate Qwen-Image 2.1 Qwen3-VL text-token budget for VRAM/eviction planning (`QP-11`).
+pub(crate) fn estimate_qwen2_text_tokens(prompt: &str) -> u32 {
+    let approx = prompt.len().div_ceil(3).saturating_add(64);
+    (approx as u32).clamp(256, 8192)
+}
 
 /// Fit an aspect ratio `(aspect_w, aspect_h)` to `target_megapixels` (in `1024²` binary MiP units)
 /// on Qwen-Image 2.1's `QWEN2_SIZE_MULTIPLE` (32 px) grid within `64..=8192` px sides and `<= 16 MiP`.
@@ -188,17 +192,13 @@ pub fn resolve_qwen_image_2_size(
 pub struct QwenImage2RequestExtras {
     pub reference_images: Vec<ImageInputSource>,
     pub reference_keys: Vec<String>,
-    pub init_image: Option<ImageInputSource>,
-    pub strength: f64,
     /// `true` strictly when an `<edit:name>` (`role == "edit"`) image reference is present on a
-    /// non-`upscale` run. Drives automatic smart pixel preservation and disables reference-only
-    /// scene-reframing instructions.
+    /// non-`upscale` run. Drives canvas aspect inheritance and explicit outpaint framing.
     pub has_edit_target: bool,
-    /// `true` when the edit target came from top-level `init_image`/`image` (`role == "edit"`)
-    /// rather than `reference_images[0]`, so pixel preservation uses `init_image` even if plain
-    /// `reference_images` are also present.
-    pub edit_from_init_image: bool,
-    pub drop_idx: usize,
+    /// Original 0-based index (`> 0`) of an `edit` reference promoted to slot `0` during request
+    /// parsing (`cl-1431` `QP-5`/`QC-6`), so prompt `<imageN>` / `Picture N` labels are renumbered
+    /// to match the promoted order.
+    pub promoted_edit_from_index: Option<usize>,
     pub output_format: ImageFormat,
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
@@ -222,11 +222,8 @@ impl Default for QwenImage2RequestExtras {
         Self {
             reference_images: Vec::new(),
             reference_keys: Vec::new(),
-            init_image: None,
-            strength: 0.75,
             has_edit_target: false,
-            edit_from_init_image: false,
-            drop_idx: 0,
+            promoted_edit_from_index: None,
             output_format: ImageFormat::Webp,
             profile: InferenceProfile::Quality,
             attention_backend: None,
@@ -307,17 +304,129 @@ pub fn wrap_qwen_image_2_transparent_prompt(prompt: &str, transparent: bool) -> 
 }
 
 /// Parse a numbered Qwen-Image 2.1 reference token inside `<...>` (e.g. `image1`, `image_2`,
-/// `image 3`, `Picture 1`), returning its 1-based index.
-fn parse_qwen2_angle_ref_index(inner: &str) -> Option<usize> {
-    let lower = inner.trim().to_ascii_lowercase();
-    let digits = lower
-        .strip_prefix("image")
-        .or_else(|| lower.strip_prefix("picture"))?
-        .trim_start_matches([' ', '_']);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+/// `image 3`, `Picture 1`), returning `(digit_start_offset, digit_end_offset, 1-based index)`
+/// relative to `inner`.
+fn parse_qwen2_angle_ref_parts(inner: &str) -> Option<(usize, usize, usize)> {
+    let bytes = inner.as_bytes();
+    let mut start = 0usize;
+    while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    let mut end = bytes.len();
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let trimmed = &inner[start..end];
+    let lower = trimmed.to_ascii_lowercase();
+    let prefix_len = if lower.starts_with("image") {
+        "image".len()
+    } else if lower.starts_with("picture") {
+        "picture".len()
+    } else {
+        return None;
+    };
+    let mut digit_start = start + prefix_len;
+    while digit_start < end && matches!(bytes[digit_start], b' ' | b'_') {
+        digit_start += 1;
+    }
+    if digit_start >= end || !bytes[digit_start..end].iter().all(u8::is_ascii_digit) {
         return None;
     }
-    digits.parse::<usize>().ok().filter(|&n| n >= 1)
+    let n = inner[digit_start..end].parse::<usize>().ok().filter(|&v| v >= 1)?;
+    Some((digit_start, end, n))
+}
+
+fn parse_qwen2_angle_ref_index(inner: &str) -> Option<usize> {
+    parse_qwen2_angle_ref_parts(inner).map(|(_, _, n)| n)
+}
+
+/// Renumber 1-based `<imageN>`, `<Picture N>`, and bare `Picture N` labels in `prompt` when the
+/// runtime promoted an `edit` reference from 0-based `orig_edit_idx > 0` to slot `0` (`cl-1431`
+/// `QP-5`/`QC-6`).
+///
+/// Permutation on `1..=ref_count` (where `orig_1 = orig_edit_idx + 1`):
+/// - `orig_1` -> `1`
+/// - `1..orig_1` -> `n + 1`
+/// - `(orig_1 + 1)..=ref_count` -> `n` (unchanged)
+///
+/// Performs a single left-to-right pass so mutual swaps (e.g. `<image1>` <-> `<image2>`) never
+/// collide.
+fn renumber_qwen_image_2_promoted_edit_labels(
+    prompt: &str,
+    orig_edit_idx: usize,
+    ref_count: usize,
+) -> String {
+    if orig_edit_idx == 0 || orig_edit_idx >= ref_count || prompt.is_empty() {
+        return prompt.to_owned();
+    }
+    let orig_1 = orig_edit_idx + 1;
+    let remap = |n: usize| -> usize {
+        if n == orig_1 {
+            1
+        } else if n < orig_1 {
+            n + 1
+        } else {
+            n
+        }
+    };
+
+    let bytes = prompt.as_bytes();
+    let mut out = String::with_capacity(prompt.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let after_open = i + 1;
+            if let Some(rel_close) = prompt[after_open..].find('>') {
+                let close = after_open + rel_close;
+                let inner = &prompt[after_open..close];
+                if !inner.contains('<')
+                    && let Some((d_start, d_end, n)) = parse_qwen2_angle_ref_parts(inner)
+                    && n <= ref_count
+                {
+                    out.push('<');
+                    out.push_str(&inner[..d_start]);
+                    out.push_str(&remap(n).to_string());
+                    out.push_str(&inner[d_end..]);
+                    out.push('>');
+                    i = close + 1;
+                    continue;
+                }
+            }
+        } else {
+            let at_word_start =
+                i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+            if at_word_start
+                && bytes.len() - i > "picture ".len()
+                && bytes[i..i + 7].eq_ignore_ascii_case(b"picture")
+                && bytes[i + 7] == b' '
+            {
+                let mut d_start = i + 7;
+                while d_start < bytes.len() && bytes[d_start] == b' ' {
+                    d_start += 1;
+                }
+                let mut d_end = d_start;
+                while d_end < bytes.len() && bytes[d_end].is_ascii_digit() {
+                    d_end += 1;
+                }
+                let at_word_end =
+                    d_end == bytes.len() || !bytes[d_end].is_ascii_alphanumeric();
+                if d_end > d_start
+                    && at_word_end
+                    && let Ok(n) = prompt[d_start..d_end].parse::<usize>()
+                    && (1..=ref_count).contains(&n)
+                {
+                    out.push_str(&prompt[i..d_start]);
+                    out.push_str(&remap(n).to_string());
+                    i = d_end;
+                    continue;
+                }
+            }
+        }
+        let ch = prompt[i..].chars().next().expect("valid utf-8 char");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Shift 1-based `<imageN>` prompt reference labels by `+1` when `qwen-image-2/upscale`
@@ -362,17 +471,30 @@ fn shift_qwen_image_2_upscale_ref_labels(prompt: &str, extra_refs: usize) -> Str
     out
 }
 
-/// The text Qwen3-VL reads: the prompt with any `upscale` extra-reference labels shifted past the
-/// prepended restoration source (`<image1>` -> `<image2>`), wrapped with Qwen-Image 2.1's official
-/// transparency wrapper only when `extras.transparent`.
+/// The text Qwen3-VL reads:
+/// 1. If the runtime promoted a non-slot-0 `edit` reference to slot 0 (`cl-1431`), renumbers
+///    `<imageN>` / `Picture N` labels to match the promoted picture order.
+/// 2. Shifts any `upscale` extra-reference labels past the prepended restoration source
+///    (`<image1>` -> `<image2>`).
+/// 3. Wraps with Qwen-Image 2.1's official transparency wrapper strictly when `extras.transparent`.
 pub fn format_qwen_image_2_effective_prompt(
     prompt: &str,
     extras: &QwenImage2RequestExtras,
 ) -> String {
+    let prompt_ref_count = extras
+        .reference_images
+        .len()
+        .saturating_sub(usize::from(extras.upscale_source_prepended));
+    let renumbered = match extras.promoted_edit_from_index {
+        Some(orig_idx) => {
+            renumber_qwen_image_2_promoted_edit_labels(prompt, orig_idx, prompt_ref_count)
+        }
+        None => prompt.to_owned(),
+    };
     let aligned = if extras.upscale_source_prepended && extras.reference_images.len() > 1 {
-        shift_qwen_image_2_upscale_ref_labels(prompt, extras.reference_images.len() - 1)
+        shift_qwen_image_2_upscale_ref_labels(&renumbered, extras.reference_images.len() - 1)
     } else {
-        prompt.to_owned()
+        renumbered
     };
     wrap_qwen_image_2_transparent_prompt(&aligned, extras.transparent)
 }
@@ -405,21 +527,13 @@ impl QwenImage2RequestExtras {
         };
         // Rule 2 & Owner decision (2026-12-13): hard-cut raw `keep_unchanged` toggle with loud refusal.
         if obj.contains_key("keep_unchanged") {
-            return Err(
-                "The `keep_unchanged` option is no longer needed on Qwen-Image 2.1. \
-                 Use `<edit:name>` in your prompt to edit an image in place with automatic detail \
-                 preservation, or `<name>` to use it as a reference."
-                    .to_owned(),
-            );
+            return Err(QWEN2_RETIRED_KEEP_UNCHANGED_MSG.to_owned());
         }
-        let upscale = ep_upscale
-            || obj
-                .get("upscale")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+        let upscale = ep_upscale;
         let mut reference_images = Vec::new();
         let mut reference_keys = Vec::new();
         let mut edit_ref_index: Option<usize> = None;
+        let mut promoted_edit_from_index: Option<usize> = None;
         if let Some(arr_val) = obj
             .get("reference_images")
             .or_else(|| obj.get("references"))
@@ -464,6 +578,7 @@ impl QwenImage2RequestExtras {
                 reference_images.insert(0, img);
                 reference_keys.insert(0, key);
                 edit_ref_index = Some(0);
+                promoted_edit_from_index = Some(idx);
             }
         }
         if reference_images.is_empty() {
@@ -474,8 +589,14 @@ impl QwenImage2RequestExtras {
                     extracted.image_references.len()
                 ));
             }
+            let orig_edit_idx = extracted.edit_reference_index;
             if extracted.promote_edit_to_front() {
                 edit_ref_index = Some(0);
+                if let Some(idx) = orig_edit_idx
+                    && idx > 0
+                {
+                    promoted_edit_from_index = Some(idx);
+                }
             }
             for (key, src) in extracted.image_references {
                 reference_keys.push(key);
@@ -484,70 +605,32 @@ impl QwenImage2RequestExtras {
         }
 
         // On `entrypoint == "upscale"`, `image` is the primary restoration reference (edited from
-        // pure noise under `turbo_lora` + `restore_lora` per `builtins/qwen-image-2.json`), NOT an
-        // img2img `init_image` at `strength = 0.75`.
-        let mut init_image_has_edit_role = false;
+        // pure noise under `turbo_lora` + `restore_lora` per `builtins/qwen-image-2.json`).
+        // Non-upscale entrypoints do not accept a top-level `image` field (`QS-3`/`QC-9`).
         let mut upscale_source_prepended = false;
-        let init_image = if ep_upscale {
+        if ep_upscale {
             if let Some(img_val) = obj.get("image").filter(|v| !v.is_null()) {
+                if reference_images.len() > QWEN2_UPSCALE_MAX_EXTRA_REFERENCES {
+                    return Err(format!(
+                        "qwen-image-2/upscale accepts at most {QWEN2_UPSCALE_MAX_EXTRA_REFERENCES} \
+                         extra reference images in addition to `image` (got {} total)",
+                        reference_images.len() + 1
+                    ));
+                }
                 let src = ImageInputSource::from_json(img_val, staged, "image")?;
                 reference_images.insert(0, src);
                 reference_keys.insert(0, String::new());
                 upscale_source_prepended = true;
-                if reference_images.len() > QWEN2_MAX_REFERENCES {
-                    return Err(format!(
-                        "Qwen-Image 2.1 supports at most {QWEN2_MAX_REFERENCES} reference images (got {})",
-                        reference_images.len()
-                    ));
-                }
             }
-            obj.get("init_image")
-                .filter(|v| !v.is_null())
-                .map(|v| ImageInputSource::from_json(v, staged, "init_image"))
-                .transpose()?
-        } else if let Some(v) = obj
-            .get("init_image")
-            .or_else(|| obj.get("image"))
-            .filter(|v| !v.is_null())
-        {
-            let role = parse_reference_role_field(v)?;
-            if role == crate::media_io::ReferenceRole::Edit {
-                if edit_ref_index.is_some() {
-                    return Err(
-                        "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references"
-                            .to_owned(),
-                    );
-                }
-                init_image_has_edit_role = true;
-            }
-            Some(ImageInputSource::from_json(v, staged, "init_image")?)
-        } else {
-            None
-        };
+        } else if obj.get("image").is_some_and(|v| !v.is_null()) {
+            return Err(
+                "`image` is only accepted by `qwen-image-2/upscale`; use `<edit:name>` or \
+                 `reference_images` on `generate`/`image`"
+                    .to_owned(),
+            );
+        }
 
-        let strength = match obj.get("strength").filter(|v| !v.is_null()) {
-            None => 0.75,
-            Some(v) => {
-                let s = v
-                    .as_f64()
-                    .ok_or_else(|| "`strength` must be a number in (0.0, 1.0]".to_owned())?;
-                if !s.is_finite() || s <= 0.0 || s > 1.0 {
-                    return Err(format!("`strength` ({s}) must be finite and in (0.0, 1.0]"));
-                }
-                s
-            }
-        };
-
-        let edit_from_init_image = !upscale && init_image_has_edit_role;
-        let has_edit_target = !upscale && (edit_ref_index.is_some() || init_image_has_edit_role);
-
-        let drop_idx = match obj.get("drop_idx").filter(|v| !v.is_null()) {
-            None => 0usize,
-            Some(v) => v
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .ok_or_else(|| "`drop_idx` must be a non-negative integer".to_owned())?,
-        };
+        let has_edit_target = !upscale && edit_ref_index.is_some();
 
         let output_format = match obj.get("output_format").and_then(Value::as_str) {
             Some(s) => ImageFormat::parse(s)?,
@@ -586,11 +669,8 @@ impl QwenImage2RequestExtras {
         Ok(Self {
             reference_images,
             reference_keys,
-            init_image,
-            strength,
             has_edit_target,
-            edit_from_init_image,
-            drop_idx,
+            promoted_edit_from_index,
             output_format,
             profile,
             attention_backend,
@@ -609,9 +689,6 @@ impl QwenImage2RequestExtras {
     ) -> std::result::Result<(), StagedInputError> {
         for r in &mut self.reference_images {
             r.resolve_inputs(staged)?;
-        }
-        if let Some(ref mut src) = self.init_image {
-            src.resolve_inputs(staged)?;
         }
         Ok(())
     }
@@ -789,11 +866,9 @@ pub(crate) fn load_qwen_image_2_adapter_stack(
 
 /// Fetch and validate real Qwen-Image 2.1 Qwen3-VL conditioning via `cozy-llama` IPC or
 /// precomputed `.safetensors` override (refusing silent fallback!).
-#[allow(clippy::too_many_arguments)]
 pub fn prepare_qwen_image_2_conditioning_cached(
     prompt: &str,
     ref_images_rgb: &[(u32, u32, Vec<u8>)],
-    drop_idx: usize,
     expected_hidden_dim: usize,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
@@ -807,7 +882,7 @@ pub fn prepare_qwen_image_2_conditioning_cached(
         llm_cfg,
         llm_cache,
         precomputed_override,
-        &LlmHiddenStateQuery::qwen_image_2(prompt, llm_refs, drop_idx, Some(expected_hidden_dim)),
+        &LlmHiddenStateQuery::qwen_image_2(prompt, llm_refs, 0, Some(expected_hidden_dim)),
         "Qwen-Image 2.1 Qwen3-VL hidden states",
     )?;
     if hs.hidden_dim != expected_hidden_dim {
@@ -822,8 +897,8 @@ pub fn prepare_qwen_image_2_conditioning_cached(
 /// Execute Qwen-Image 2.1 end-to-end against an already-constructed [`QwenImage2Pipeline`]
 /// (with wired [`qwen_image_2::QwenImage21Vae`]). Works identically on both CPU and CUDA engines.
 ///
-/// Returns `(images, encoded_prompt, cancelled, peak_vram_bytes)`: `encoded_prompt` is the text
-/// the text encoder received.
+/// Returns `(images, encoded_prompt, actual_steps, cancelled, peak_vram_bytes)`: `encoded_prompt`
+/// is the text the text encoder received and `actual_steps` is the executed sigma step count.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
@@ -836,33 +911,31 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
     llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, String, bool, u64)> {
+) -> Result<(Vec<GeneratedImage>, String, usize, bool, u64)> {
     let cfg = pipeline.config().clone();
     let vae_scale = pipeline
         .vae()
         .map(|v| v.config.spatial_scale_factor())
         .unwrap_or(QWEN2_VAE_SCALE_FACTOR);
     let align = vae_scale.max(QWEN2_SIZE_MULTIPLE.min(vae_scale * 2));
-    // 1. Decode optional reference images & img2img init canvas upfront to resolve the target
-    //    canvas (`edit_frame`, or Picture 1's ratio when no size was asked) and prepare edit inputs
-    //    with zero aspect distortion via `prepare_edit_frame`.
+
+    // Validate Turbo adapter presence BEFORE decoding/encoding any media (`cm-014` `QS-4`).
+    if params.turbo && pipeline.adapters().pdd_plan().is_none() {
+        return Err(Error::Config(
+            "Qwen-Image 2.1 `turbo: true` requires a bound Fun Acc PDD turbo adapter (`turbo_lora`), \
+             but none is loaded; bind `turbo_lora` or set `turbo: false` to run the 40-step base model"
+                .into(),
+        ));
+    }
+
+    // 1. Decode optional reference images upfront to resolve the target canvas (`edit_frame`,
+    //    or Picture 1's ratio when no size was asked) and prepare edit inputs with zero stretch.
     let mut ref_decoded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(extras.reference_images.len());
     for src in &extras.reference_images {
         ref_decoded.push(src.decode_rgba()?);
     }
-    let init_decoded: Option<(u32, u32, Vec<u8>)> = match extras.init_image.as_ref() {
-        Some(src) => Some(src.decode_rgba()?),
-        None => None,
-    };
 
-    let edit_src_raw_dims: Option<(u32, u32)> = if extras.edit_from_init_image {
-        init_decoded.as_ref().map(|(w, h, _)| (*w, *h))
-    } else {
-        ref_decoded
-            .first()
-            .map(|(w, h, _)| (*w, *h))
-            .or_else(|| init_decoded.as_ref().map(|(w, h, _)| (*w, *h)))
-    };
+    let edit_src_raw_dims: Option<(u32, u32)> = ref_decoded.first().map(|(w, h, _)| (*w, *h));
 
     let mut effective_params = params.clone();
     let (eff_w, eff_h) = resolve_qwen_image_2_upscale_dimensions(
@@ -887,10 +960,8 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
     let mut raw_edit_source: Option<SourceImage> = None;
     let mut outpaint_mask: Option<Vec<u8>> = None;
     for (idx, (w, h, rgba)) in ref_decoded.into_iter().enumerate() {
-        let is_primary_edit = idx == 0
-            && !extras.upscale
-            && !extras.edit_from_init_image
-            && (extras.has_edit_target || extras.edit_frame.is_some());
+        let is_primary_edit =
+            idx == 0 && !extras.upscale && (extras.has_edit_target || extras.edit_frame.is_some());
         // Only an explicit `edit_frame` crops or outpaints Picture 1; an `<edit:>` picture whose
         // shape differs from an asked canvas goes to the model as it is.
         if is_primary_edit && let Some(effective_frame) = extras.edit_frame {
@@ -918,11 +989,20 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
                         params.height,
                     )
                 {
+                    let full_rgba = prepare_edit_frame_rgba8(
+                        &rgba,
+                        w,
+                        h,
+                        &effective_frame,
+                        params.width,
+                        params.height,
+                    )
+                    .map_err(Error::Config)?;
                     raw_edit_source = Some(
-                        SourceImage::from_rgb8(
+                        SourceImage::rgba8(
                             params.width as usize,
                             params.height as usize,
-                            prepared_full.rgb,
+                            full_rgba,
                         )
                         .map_err(|e| Error::Config(e.to_string()))?,
                     );
@@ -938,7 +1018,11 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
                     ref_h,
                 )
                 .map_err(Error::Config)?;
-                let ref_rgba = rgb8_to_opaque_rgba8(&prepared_ref.rgb);
+                // QC-7: frame premultiplied RGBA for the 4-channel VAE while keeping the
+                // composited-over-white RGB copy for Qwen3-VL.
+                let ref_rgba =
+                    prepare_edit_frame_rgba8(&rgba, w, h, &effective_frame, ref_w, ref_h)
+                        .map_err(Error::Config)?;
                 ref_rgb_for_llm.push((ref_w, ref_h, prepared_ref.rgb));
                 ref_sources.push(
                     SourceImage::rgba8(ref_w as usize, ref_h as usize, ref_rgba)
@@ -948,28 +1032,12 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
             }
         }
         if extras.upscale && idx == 0 {
-            // On `qwen-image-2/upscale`, encode the primary restoration source at the target
-            // canvas size `(params.width, params.height)` (matching `builtins/qwen-image-2.json`)
-            // so a high-res photo is not downscaled to 1 MP before restoration, while keeping the
-            // Qwen3-VL vision input at ~1 MP (`calculate_qwen2_reference_dimensions`).
+            // cr-399: pass the exact same canvas-size picture (`params.width × params.height`)
+            // to BOTH Qwen3-VL and the VAE (matching upstream `pipeline_qwenimage21.py:665-672`)
+            // so Qwen3-VL `<|image_pad|>` slots align 1:4 with the VAE latent grid.
             let (resized_rgba, canvas_rgb_over_white) =
                 resize_rgba8_and_rgb8(&rgba, w, h, params.width, params.height)?;
-            let (vlm_w, vlm_h) = calculate_qwen2_reference_dimensions(params.width, params.height)?;
-            let vlm_rgb = if (vlm_w, vlm_h) == (params.width, params.height) {
-                canvas_rgb_over_white
-            } else {
-                let rgb_over_white = strassen_media::image::composite_rgba8_over_white(&rgba);
-                strassen_media::resize::resize_cover_crop_rgb8(
-                    &rgb_over_white,
-                    w as usize,
-                    h as usize,
-                    vlm_w as usize,
-                    vlm_h as usize,
-                    strassen_media::resize::RoundingMode::TiesToEven,
-                )
-                .map_err(|e| Error::Config(format!("Qwen-Image 2.1 VLM RGB resize failed: {e}")))?
-            };
-            ref_rgb_for_llm.push((vlm_w, vlm_h, vlm_rgb));
+            ref_rgb_for_llm.push((params.width, params.height, canvas_rgb_over_white));
             ref_sources.push(
                 SourceImage::rgba8(params.width as usize, params.height as usize, resized_rgba)
                     .map_err(|e| Error::Config(e.to_string()))?,
@@ -985,96 +1053,51 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
         );
     }
 
-    let init_source = match init_decoded {
-        Some((w, h, rgba)) => {
-            let effective_frame =
-                resolve_effective_edit_frame(extras.edit_frame, w, h, params.width, params.height);
-            let needs_framing = !effective_frame.is_identity()
-                || aspect_ratio_mismatches(w, h, params.width, params.height);
-            if needs_framing {
-                let rgb_over_white = strassen_media::image::composite_rgba8_over_white(&rgba);
-                let prepared = prepare_edit_frame(
-                    &rgb_over_white,
-                    w,
-                    h,
-                    &effective_frame,
-                    params.width,
-                    params.height,
-                )
-                .map_err(Error::Config)?;
-                if extras.edit_from_init_image && !extras.upscale {
-                    outpaint_mask = prepared.mask_gray;
-                }
-                if extras.edit_from_init_image
-                    && !extras.upscale
-                    && extras.edit_frame.is_some()
-                    && outpaint_paste_allowed(
-                        outpaint_mask.as_deref(),
-                        &effective_frame,
-                        w,
-                        h,
-                        params.width,
-                        params.height,
-                    )
-                {
-                    raw_edit_source = Some(
-                        SourceImage::from_rgb8(
-                            params.width as usize,
-                            params.height as usize,
-                            prepared.rgb.clone(),
-                        )
-                        .map_err(|e| Error::Config(e.to_string()))?,
-                    );
-                }
-                let final_rgba = rgb8_to_opaque_rgba8(&prepared.rgb);
-                Some(
-                    SourceImage::rgba8(params.width as usize, params.height as usize, final_rgba)
-                        .map_err(|e| Error::Config(e.to_string()))?,
-                )
-            } else {
-                let final_rgba = if (w, h) != (params.width, params.height) {
-                    resize_rgba8_and_rgb8(&rgba, w, h, params.width, params.height)?.0
-                } else {
-                    rgba
-                };
-                Some(
-                    SourceImage::rgba8(params.width as usize, params.height as usize, final_rgba)
-                        .map_err(|e| Error::Config(e.to_string()))?,
-                )
-            }
-        }
-        None => None,
-    };
-
-    // 2. Encode the prompt as written.
+    // 2. Encode the prompt (with cl-1431 renumbered labels / upscale shift / transparent wrapper).
     let effective_prompt = format_qwen_image_2_effective_prompt(&params.prompt, extras);
     let text_hs = prepare_qwen_image_2_conditioning_cached(
         &effective_prompt,
         &ref_rgb_for_llm,
-        extras.drop_idx,
         cfg.context_in_dim as usize,
         llm_cfg,
         llm_cache,
         None,
     )?;
 
-    // 3. Encode optional reference images & img2img start canvas via wired QwenImage21Vae.
+    // 3. Encode optional reference images via wired QwenImage21Vae with VRAM guard + exact halo
+    //    row-strip OOM fallback (`QV-7`, keeping 4 MP `upscale` under 6 GiB VRAM).
     let (ref_grids, ref_latents_bf16) = if !ref_sources.is_empty() {
         let refs: Vec<&SourceImage> = ref_sources.iter().collect();
-        let (grids, bytes) = pipeline
-            .encode_reference_images(&refs)
-            .map_err(|e| Error::Config(e.to_string()))?;
+        let engine_for_encode = Arc::clone(pipeline.engine());
+        let max_ref_w = ref_sources.iter().map(|s| s.width as u32).max().unwrap_or(0);
+        let max_ref_h = ref_sources.iter().map(|s| s.height as u32).max().unwrap_or(0);
+        let needed_encode_bytes =
+            QwenImage21Vae::estimate_untiled_encode_vram_bytes(max_ref_w, max_ref_h);
+        let (grids, bytes) = decode_with_vram_guard_and_retry(
+            "qwen-image-2-vae-encode",
+            needed_encode_bytes,
+            || query_engine_free_vram(&engine_for_encode),
+            |force_llm| {
+                reclaim_vram_for_vae_decode(
+                    &engine_for_encode,
+                    needed_encode_bytes,
+                    llm_cache,
+                    force_llm,
+                );
+            },
+            |is_retry| {
+                let use_strips = is_retry
+                    || query_engine_free_vram(&engine_for_encode)
+                        .is_some_and(|free| free < needed_encode_bytes);
+                let strip_cfg = use_strips.then(RowStripConfig::default);
+                pipeline
+                    .encode_reference_images_with_strip_cfg(&refs, strip_cfg.as_ref())
+                    .map_err(|e| map_qwen2_vae_err("encode", e))
+            },
+        )?;
         (grids, Some(bytes))
     } else {
         (Vec::new(), None)
-    };
-    let start_latents_bf16 = match init_source {
-        Some(ref img) => Some(
-            pipeline
-                .encode_canvas(img)
-                .map_err(|e| Error::Config(e.to_string()))?,
-        ),
-        None => None,
     };
 
     let h_lat = (params.height / vae_scale) as usize;
@@ -1084,8 +1107,6 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
 
     let sigmas = if let Some(plan) = pipeline.adapters().pdd_plan() {
         plan.sigmas.clone()
-    } else if params.turbo {
-        QWEN2_FUN_ACC_SIGMAS.to_vec()
     } else {
         build_qwen2_schedule(
             &QwenImage2SchedulerConfig::base_21(),
@@ -1094,8 +1115,9 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
         )
     };
     let steps_per_img = sigmas.len().saturating_sub(1).max(1) as u64;
+    let actual_steps = steps_per_img as usize;
     // LoRA execution mode follows the real step count (#4812).
-    pipeline.engine().set_planned_denoise_steps(Some(steps_per_img as usize));
+    pipeline.engine().set_planned_denoise_steps(Some(actual_steps));
     let num_images = params.num_images.max(1);
     let total_steps_all = steps_per_img * u64::from(num_images);
 
@@ -1106,7 +1128,7 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
 
     for img_idx in 0..num_images {
         if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), String::new(), true, peak_vram_bytes));
+            return Ok((Vec::new(), String::new(), actual_steps, true, peak_vram_bytes));
         }
         let img_seed = params.seed.wrapping_add(u64::from(img_idx));
         let noise_f32 = deterministic_gaussian_f32(img_seed ^ 0x5157_454e_3200_0001, img_tokens * in_c);
@@ -1120,8 +1142,6 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
             reference_grids: &ref_grids,
             image_pad_mask: text_hs.image_pad_mask.as_deref(),
             encoder_hidden_states_mask: attn_mask_bool.as_deref(),
-            start_latents_bf16: start_latents_bf16.as_deref(),
-            strength: extras.strength,
             ..Qwen2DenoiseOptions::default()
         };
 
@@ -1156,26 +1176,27 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
             return Err(Error::Io(io_err));
         }
         if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), String::new(), true, peak_vram_bytes));
+            return Ok((Vec::new(), String::new(), actual_steps, true, peak_vram_bytes));
         }
         let (denoised_latents, _step_ms, telemetry, _kv_spec) = denoise_res?;
         peak_vram_bytes = peak_vram_bytes.max(telemetry.scratch_high_water_bytes as u64);
 
         if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), String::new(), true, peak_vram_bytes));
+            return Ok((Vec::new(), String::new(), actual_steps, true, peak_vram_bytes));
         }
 
         let decode_t0 = Instant::now();
-        // The original goes back only inside an explicit outpaint's own region (`raw_edit_source`
-        // is set only then); every other edit keeps the decoded pixels.
+        // Owner decision (2026-12-18): keep raw model output (no paste-back); the original goes
+        // back only inside an explicit outpaint's own region (`raw_edit_source` is set only then).
         let keep_src = if extras.has_edit_target && !extras.upscale {
             raw_edit_source.as_ref()
         } else {
             None
         };
         let engine_for_decode = Arc::clone(pipeline.engine());
-        let needed_decode_bytes = estimate_qwen2_vae_decode_bytes(params.width, params.height);
-        let (decoded, kept) = decode_with_vram_guard_and_retry(
+        let needed_decode_bytes =
+            QwenImage21Vae::estimate_untiled_decode_vram_bytes(params.width, params.height);
+        let (decoded, _raw_f32) = decode_with_vram_guard_and_retry(
             "qwen-image-2",
             needed_decode_bytes,
             || query_engine_free_vram(&engine_for_decode),
@@ -1190,15 +1211,13 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
             |is_retry| {
                 let strip_cfg = is_retry.then(RowStripConfig::default);
                 pipeline
-                    .decode_with_keep_unchanged(
+                    .decode_latents(
                         &denoised_latents,
                         params.width,
                         params.height,
-                        None,
-                        None,
                         strip_cfg.as_ref(),
                     )
-                    .map_err(map_qwen2_vae_decode_err)
+                    .map_err(|e| map_qwen2_vae_err("decode", e))
             },
         )?;
         let out_w = decoded.width;
@@ -1216,24 +1235,11 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
                 "qwen-image-2",
             )?;
         }
-        if let Some(kept) = kept {
-            tracing::info!(
-                model = "qwen-image-2",
-                width = out_w,
-                height = out_h,
-                kept_fraction = kept.fraction,
-                scale = kept.scale,
-                shift_x = kept.shift.0,
-                shift_y = kept.shift.1,
-                skipped = kept.skipped.as_deref(),
-                "edit_preserve post-processing complete"
-            );
-        }
 
         let encoded_bytes = encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?;
         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
         if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), String::new(), true, peak_vram_bytes));
+            return Ok((Vec::new(), String::new(), actual_steps, true, peak_vram_bytes));
         }
         send_progress_frame(
             writer,
@@ -1252,7 +1258,7 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
         });
     }
 
-    Ok((images, effective_prompt, false, peak_vram_bytes))
+    Ok((images, effective_prompt, actual_steps, false, peak_vram_bytes))
 }
 
 /// Build the deterministic runtime adapter fingerprint list for hot-swapping
@@ -1465,8 +1471,6 @@ struct QwenImage2WireRequest {
     #[serde(default)]
     instructions: Option<Value>,
     #[serde(default)]
-    negative_prompt: Option<Value>,
-    #[serde(default)]
     aspect_ratio: Option<Value>,
     #[serde(default)]
     megapixels: Option<Value>,
@@ -1481,10 +1485,6 @@ struct QwenImage2WireRequest {
     #[serde(default)]
     num_inference_steps: Option<Value>,
     #[serde(default)]
-    guidance: Option<Value>,
-    #[serde(default)]
-    guidance_scale: Option<Value>,
-    #[serde(default)]
     turbo: Option<Value>,
     #[serde(default)]
     num_images: Option<Value>,
@@ -1497,19 +1497,11 @@ struct QwenImage2WireRequest {
     #[serde(default)]
     image: Option<Value>,
     #[serde(default)]
-    init_image: Option<Value>,
-    #[serde(default)]
     reference_images: Option<Value>,
     #[serde(default)]
     references: Option<Value>,
     #[serde(default)]
     pictures: Option<Value>,
-    #[serde(default)]
-    strength: Option<Value>,
-    #[serde(default)]
-    upscale: Option<Value>,
-    #[serde(default)]
-    drop_idx: Option<Value>,
     #[serde(default)]
     output_format: Option<Value>,
     #[serde(default)]
@@ -1518,10 +1510,6 @@ struct QwenImage2WireRequest {
     attention_backend: Option<Value>,
     #[serde(default)]
     attention_kernel: Option<Value>,
-    #[serde(default)]
-    lora_mode: Option<Value>,
-    #[serde(default)]
-    face_identity: Option<Value>,
 }
 
 /// Strongly-typed `qwen-image-2` request parsed and validated by [`QwenImage2App`].
@@ -1546,11 +1534,7 @@ impl<'de> Deserialize<'de> for QwenImage2AppRequest {
             .as_object()
             .is_some_and(|o| o.contains_key("keep_unchanged"))
         {
-            return Err(serde::de::Error::custom(
-                "The `keep_unchanged` option is no longer needed on Qwen-Image 2.1. \
-                 Use `<edit:name>` in your prompt to edit an image in place with automatic detail \
-                 preservation, or `<name>` to use it as a reference.",
-            ));
+            return Err(serde::de::Error::custom(QWEN2_RETIRED_KEEP_UNCHANGED_MSG));
         }
         let _wire: QwenImage2WireRequest = serde_json::from_value(sanitized.clone())
             .map_err(serde::de::Error::custom)?;
@@ -1577,7 +1561,6 @@ pub struct QwenImage2App;
 const QWEN_IMAGE_2_COMMON_FIELDS: &[&str] = &[
     "prompt",
     "instructions",
-    "negative_prompt",
     "aspect_ratio",
     "megapixels",
     "width",
@@ -1585,21 +1568,39 @@ const QWEN_IMAGE_2_COMMON_FIELDS: &[&str] = &[
     "seed",
     "steps",
     "num_inference_steps",
-    "guidance",
-    "guidance_scale",
+    "turbo",
+    "num_images",
+    "batch_size",
+    "edit_frame",
+    "transparent",
+    "reference_images",
+    "references",
+    "pictures",
+    "output_format",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
+];
+
+const QWEN_IMAGE_2_UPSCALE_FIELDS: &[&str] = &[
+    "prompt",
+    "instructions",
+    "aspect_ratio",
+    "megapixels",
+    "width",
+    "height",
+    "seed",
+    "steps",
+    "num_inference_steps",
     "turbo",
     "num_images",
     "batch_size",
     "edit_frame",
     "transparent",
     "image",
-    "init_image",
     "reference_images",
     "references",
     "pictures",
-    "strength",
-    "upscale",
-    "drop_idx",
     "output_format",
     "profile",
     "attention_backend",
@@ -1625,7 +1626,7 @@ const QWEN_IMAGE_2_ENTRYPOINTS: &[EntrypointSchema] = &[
     EntrypointSchema {
         name: "upscale",
         aliases: &[],
-        fields: QWEN_IMAGE_2_COMMON_FIELDS,
+        fields: QWEN_IMAGE_2_UPSCALE_FIELDS,
     },
 ];
 
@@ -1661,12 +1662,7 @@ impl ModelApp for QwenImage2App {
             .as_object()
             .is_some_and(|o| o.contains_key("keep_unchanged"))
         {
-            return Err(
-                "The `keep_unchanged` option is no longer needed on Qwen-Image 2.1. \
-                 Use `<edit:name>` in your prompt to edit an image in place with automatic detail \
-                 preservation, or `<name>` to use it as a reference."
-                    .to_owned(),
-            );
+            return Err(QWEN2_RETIRED_KEEP_UNCHANGED_MSG.to_owned());
         }
         let _wire: QwenImage2WireRequest = serde_json::from_value(normalized.clone())
             .map_err(|e| format!("invalid qwen-image-2 request: {e}"))?;
@@ -1691,7 +1687,7 @@ impl ModelApp for QwenImage2App {
             Some(LlmHiddenStateQuery::qwen_image_2(
                 &effective_prompt,
                 Vec::new(),
-                extras.drop_idx,
+                0,
                 None,
             ))
         };
@@ -1711,14 +1707,45 @@ impl ModelApp for QwenImage2App {
     }
 
     fn denoise_geometry(req: &Self::Request) -> Option<DenoiseGeometry> {
+        // QP-11: plan memory using Qwen-Image 2.1's actual resolved canvas dimensions, real
+        // per-picture token counts (canvas size for `upscale` slot 0; ~1 MP per other reference),
+        // and actual prompt text budget rather than FLUX.2's placeholder.
+        let src_dims = req
+            .extras
+            .reference_images
+            .first()
+            .and_then(ImageInputSource::probe_dimensions);
+        let (eff_w, eff_h) = resolve_qwen_image_2_upscale_dimensions(
+            req.params.width,
+            req.params.height,
+            &req.extras,
+            src_dims,
+        )
+        .unwrap_or((req.params.width, req.params.height));
+        let mut ref_tokens = 0u32;
+        for (idx, src) in req.extras.reference_images.iter().enumerate() {
+            let pic_tokens = if req.extras.upscale && idx == 0 {
+                (eff_w / QWEN2_VAE_SCALE_FACTOR)
+                    .max(1)
+                    .saturating_mul((eff_h / QWEN2_VAE_SCALE_FACTOR).max(1))
+            } else if let Some((rw, rh)) = src.probe_dimensions()
+                && let Ok((tw, th)) = calculate_qwen2_reference_dimensions(rw, rh)
+            {
+                (tw / QWEN2_VAE_SCALE_FACTOR)
+                    .max(1)
+                    .saturating_mul((th / QWEN2_VAE_SCALE_FACTOR).max(1))
+            } else {
+                // Default 1 MP reference (`1024×1024 / 16² = 4,096` latent tokens).
+                4096
+            };
+            ref_tokens = ref_tokens.saturating_add(pic_tokens);
+        }
+        let effective_prompt =
+            format_qwen_image_2_effective_prompt(&req.params.prompt, &req.extras);
         Some(
-            DenoiseGeometry::image(req.params.width, req.params.height)
-                .with_text_tokens(flux_2::FLUX2_MAX_TEXT_TOKENS)
-                .with_reference_tokens(crate::server::estimate_reference_tokens(
-                    req.params.width,
-                    req.params.height,
-                    req.extras.reference_images.len() as u32,
-                )),
+            DenoiseGeometry::image(eff_w, eff_h)
+                .with_text_tokens(estimate_qwen2_text_tokens(&effective_prompt))
+                .with_reference_tokens(ref_tokens),
         )
     }
 
@@ -1727,10 +1754,6 @@ impl ModelApp for QwenImage2App {
         features.insert("width".into(), Value::from(req.params.width));
         features.insert("height".into(), Value::from(req.params.height));
         features.insert("steps".into(), Value::from(req.params.steps));
-        features.insert(
-            "guidance_scale".into(),
-            Value::from(req.params.guidance_scale),
-        );
         features.insert("seed".into(), Value::from(req.params.seed));
         features.insert("num_images".into(), Value::from(req.params.num_images));
         features.insert("turbo".into(), Value::from(req.params.turbo));
@@ -1749,11 +1772,9 @@ impl ModelApp for QwenImage2App {
             "reference_count".into(),
             Value::from(req.extras.reference_images.len()),
         );
-        if req.extras.init_image.is_some() {
-            features.insert("img2img".into(), Value::from(true));
-            features.insert("strength".into(), Value::from(req.extras.strength));
-        }
-        if req.extras.has_edit_target {
+        if req.extras.has_edit_target
+            && req.extras.edit_frame.is_some_and(|f| f.has_outpaint())
+        {
             features.insert("edit_preserve".into(), Value::from(true));
         }
         if req.extras.transparent {
@@ -1910,7 +1931,7 @@ impl ModelApp for QwenImage2App {
 
             let request_id = ctx.request_id().to_owned();
             let cancel = ctx.cancel_token();
-            let (images, encoded_prompt, cancelled, peak_vram_bytes) =
+            let (images, encoded_prompt, actual_steps, cancelled, peak_vram_bytes) =
                 execute_qwen_image_2_with_pipeline(
                     &request_id,
                     &mut runner.pipeline,
@@ -1927,15 +1948,16 @@ impl ModelApp for QwenImage2App {
             }
             let out_w = images.first().map_or(req.params.width, |i| i.width);
             let out_h = images.first().map_or(req.params.height, |i| i.height);
-            let references = crate::media_io::bound_references(&req.extras.reference_images, req.extras.has_edit_target && !req.extras.edit_from_init_image)?;
+            let references =
+                crate::media_io::bound_references(&req.extras.reference_images, req.extras.has_edit_target)?;
             Ok(AppOutputs::GeneratedImages {
                 images,
                 format: req.extras.output_format,
                 prompt: encoded_prompt,
                 width: out_w,
                 height: out_h,
-                steps: req.params.steps,
-                guidance_scale: req.params.guidance_scale,
+                steps: actual_steps,
+                guidance_scale: 1.0,
                 seed: req.params.seed,
                 references,
                 peak_vram_bytes,
@@ -1981,11 +2003,9 @@ fn resize_rgba8_and_rgb8(
     dst_w: u32,
     dst_h: u32,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
-    let pixels = (src_w as usize)
+    let expected_rgba = (src_w as usize)
         .checked_mul(src_h as usize)
-        .ok_or_else(|| Error::Config("Qwen-Image 2.1 image pixel count overflow".into()))?;
-    let expected_rgba = pixels
-        .checked_mul(4)
+        .and_then(|px| px.checked_mul(4))
         .ok_or_else(|| Error::Config("Qwen-Image 2.1 RGBA byte length overflow".into()))?;
     if rgba.len() != expected_rgba {
         return Err(Error::Config(format!(
@@ -1997,21 +2017,13 @@ fn resize_rgba8_and_rgb8(
     if src_w == dst_w && src_h == dst_h {
         return Ok((rgba.to_vec(), rgb_over_white));
     }
-    let mut premul_chw = vec![0.0_f32; pixels * 4];
-    for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
-        let a = f32::from(px[3]) / 255.0;
-        premul_chw[i] = (f32::from(px[0]) / 255.0) * a;
-        premul_chw[pixels + i] = (f32::from(px[1]) / 255.0) * a;
-        premul_chw[pixels * 2 + i] = (f32::from(px[2]) / 255.0) * a;
-        premul_chw[pixels * 3 + i] = a;
-    }
-    let resized_chw = strassen_media::resize::resize_cover_crop_lanczos3_chw_f32(
-        &premul_chw,
-        4,
-        src_h as usize,
+    let resized_rgba = strassen_media::resize::resize_cover_crop_rgba8(
+        rgba,
         src_w as usize,
-        dst_h as usize,
+        src_h as usize,
         dst_w as usize,
+        dst_h as usize,
+        strassen_media::resize::RoundingMode::TiesToEven,
     )
     .map_err(|e| Error::Config(format!("Qwen-Image 2.1 premultiplied RGBA resize failed: {e}")))?;
     let resized_rgb_over_white = strassen_media::resize::resize_cover_crop_rgb8(
@@ -2023,40 +2035,7 @@ fn resize_rgba8_and_rgb8(
         strassen_media::resize::RoundingMode::TiesToEven,
     )
     .map_err(|e| Error::Config(format!("Qwen-Image 2.1 VLM RGB resize failed: {e}")))?;
-    let dst_pixels = (dst_w as usize)
-        .checked_mul(dst_h as usize)
-        .ok_or_else(|| Error::Config("Qwen-Image 2.1 resized pixel count overflow".into()))?;
-    let mut resized_rgba = Vec::with_capacity(dst_pixels * 4);
-    for i in 0..dst_pixels {
-        let a = resized_chw[dst_pixels * 3 + i].clamp(0.0, 1.0);
-        let a_u8 = strassen_media::resize::RoundingMode::TiesToEven.round_f32_to_u8(a * 255.0);
-        // Guard on `a_u8 > 0` (`a >= 0.5 / 255.0`) so sub-LSB Lanczos ringing on transparent
-        // pixels (`a_u8 == 0`) outputs clean `(0, 0, 0, 0)` instead of amplified RGB noise.
-        let (r_u8, g_u8, b_u8) = if a_u8 > 0 {
-            let inv_a = 1.0 / a;
-            (
-                strassen_media::resize::RoundingMode::TiesToEven
-                    .round_f32_to_u8((resized_chw[i] * inv_a).clamp(0.0, 1.0) * 255.0),
-                strassen_media::resize::RoundingMode::TiesToEven
-                    .round_f32_to_u8((resized_chw[dst_pixels + i] * inv_a).clamp(0.0, 1.0) * 255.0),
-                strassen_media::resize::RoundingMode::TiesToEven.round_f32_to_u8(
-                    (resized_chw[dst_pixels * 2 + i] * inv_a).clamp(0.0, 1.0) * 255.0,
-                ),
-            )
-        } else {
-            (0, 0, 0)
-        };
-        resized_rgba.extend_from_slice(&[r_u8, g_u8, b_u8, a_u8]);
-    }
     Ok((resized_rgba, resized_rgb_over_white))
-}
-
-fn rgb8_to_opaque_rgba8(rgb: &[u8]) -> Vec<u8> {
-    let mut rgba = Vec::with_capacity((rgb.len() / 3) * 4);
-    for px in rgb.as_chunks::<3>().0 {
-        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-    }
-    rgba
 }
 
 #[cfg(test)]
@@ -2078,7 +2057,6 @@ mod tests {
             prepare_qwen_image_2_conditioning_cached(
                 "missing llm",
                 &[],
-                0,
                 32,
                 &LlmClientConfig::default(),
                 None,
@@ -2170,11 +2148,12 @@ mod tests {
         assert_eq!(framed, "place <image1> in a sunlit alpine meadow");
 
         // 3. `<edit:name>` run (`role == "edit"`) at index 1 promotes to index 0, sets
-        //    `has_edit_target == true`, and keeps already-rendered prompt untouched (xs-253).
+        //    `has_edit_target == true`, and renumbers `<imageN>` / `Picture N` labels so words
+        //    still point at the exact same pictures (`cl-1431` `QP-5`/`QC-6`).
         let edit_req = QwenImage2RequestExtras::from_payload(
             &serde_json::json!({
                 "prompt": {
-                    "text": "add <image2> onto <image1>",
+                    "text": "add <image1> onto <image2>",
                     "references": [
                         { "key": "hat", "type": "image", "file": "hat.png", "role": "reference", "description": "felt hat" },
                         { "key": "scene", "type": "image", "file": "scene.png", "role": "edit" }
@@ -2185,10 +2164,36 @@ mod tests {
         )
         .unwrap();
         assert!(edit_req.has_edit_target);
+        assert_eq!(edit_req.promoted_edit_from_index, Some(1));
         assert_eq!(edit_req.reference_keys, vec!["scene", "hat"]);
-        let edit_prompt =
-            format_qwen_image_2_effective_prompt("add <image2> onto <image1>", &edit_req);
-        assert_eq!(edit_prompt, "add <image2> onto <image1>");
+        assert_eq!(
+            format_qwen_image_2_effective_prompt("add <image1> onto <image2>", &edit_req),
+            "add <image2> onto <image1>"
+        );
+        assert_eq!(
+            format_qwen_image_2_effective_prompt("Keep Picture 1's hat on Picture 2", &edit_req),
+            "Keep Picture 2's hat on Picture 1"
+        );
+
+        // When `edit` is already at slot 0, labels stay untouched.
+        let edit_slot0 = QwenImage2RequestExtras::from_payload(
+            &serde_json::json!({
+                "prompt": {
+                    "text": "add <image2> onto <image1>",
+                    "references": [
+                        { "key": "scene", "type": "image", "file": "scene.png", "role": "edit" },
+                        { "key": "hat", "type": "image", "file": "hat.png", "role": "reference" }
+                    ]
+                }
+            }),
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(edit_slot0.promoted_edit_from_index, None);
+        assert_eq!(
+            format_qwen_image_2_effective_prompt("add <image2> onto <image1>", &edit_slot0),
+            "add <image2> onto <image1>"
+        );
 
         // 4. Rule-2 retired-key refusal: `keep_unchanged` fails loudly even when `false` or `null`!
         for retired_val in [
@@ -2203,20 +2208,19 @@ mod tests {
             .unwrap_err();
             assert!(err.contains("keep_unchanged"), "{err}");
             assert!(err.contains("<edit:name>"), "{err}");
+            assert!(!err.contains("automatic detail preservation"), "{err}");
             assert!(!err.contains("Owner decision"), "{err}");
             assert!(!err.contains("2026-"), "{err}");
         }
 
-        // 5. Direct JSON top-level `image` with `role: "edit"` also sets `has_edit_target == true`
-        let top_img_edit = QwenImage2RequestExtras::from_payload(
-            &serde_json::json!({
-                "image": { "file": "plate.png", "role": "edit" }
-            }),
-            &inputs,
-        )
-        .unwrap();
-        assert!(top_img_edit.has_edit_target);
-        assert!(top_img_edit.init_image.is_some());
+        // 5. Top-level `image` is rejected on non-upscale entrypoints (`QS-3`/`QC-9`).
+        assert!(
+            QwenImage2RequestExtras::from_payload(
+                &serde_json::json!({ "image": { "file": "plate.png", "role": "edit" } }),
+                &inputs,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2717,8 +2721,8 @@ mod tests {
         inputs.insert("in0", PathBuf::from("/tmp/src.png"));
         inputs.insert("in1", PathBuf::from("/tmp/detail.png"));
 
-        // 1. `upscale` routes `image` to `reference_images[0]` (leaving `init_image == None`)
-        //    and keeps prompt references right after it.
+        // 1. `upscale` routes `image` to `reference_images[0]` and keeps prompt references right
+        //    after it; 10 extra prompt references + `image` (= 11) is rejected early (`QP-10`).
         let up = QwenImage2RequestExtras::from_payload_with_entrypoint(
             &serde_json::json!({
                 "image": {"file": "in0"},
@@ -2731,12 +2735,22 @@ mod tests {
             &inputs,
         )
         .unwrap();
-        assert!(
-            up.init_image.is_none(),
-            "qwen-image-2/upscale must edit from pure noise, not img2img init_image"
-        );
         assert_eq!(up.reference_images.len(), 2);
         assert!(!up.has_edit_target);
+
+        let ten_extra: Vec<Value> = (0..10)
+            .map(|i| serde_json::json!({"key": format!("r{i}"), "type": "image", "file": format!("r{i}.png")}))
+            .collect();
+        let err_upscale_11 = QwenImage2RequestExtras::from_payload_with_entrypoint(
+            &serde_json::json!({
+                "image": {"file": "in0"},
+                "prompt": { "text": "restore", "references": ten_extra }
+            }),
+            "upscale",
+            &inputs,
+        )
+        .unwrap_err();
+        assert!(err_upscale_11.contains("at most 9"), "{err_upscale_11}");
 
         // 2. Up to 10 reference images are accepted (matching `packages/qwen-image-2/__init__.py:56`);
         //    11 are rejected loudly.
@@ -2841,8 +2855,8 @@ mod tests {
     #[test]
     fn qwen2_vae_decode_vram_guard_and_row_strip_oom_retry() {
         let gib = 1024u64 * 1024 * 1024;
-        let est_1mp = estimate_qwen2_vae_decode_bytes(1024, 1024);
-        let est_4mp = estimate_qwen2_vae_decode_bytes(2048, 2048);
+        let est_1mp = QwenImage21Vae::estimate_untiled_decode_vram_bytes(1024, 1024);
+        let est_4mp = QwenImage21Vae::estimate_untiled_decode_vram_bytes(2048, 2048);
         assert!(est_1mp >= gib && est_1mp < 2 * gib);
         assert!(est_4mp >= 3 * gib + 512 * 1024 * 1024 && est_4mp <= 5 * gib);
 
@@ -2857,9 +2871,12 @@ mod tests {
                 let strip = is_retry.then(RowStripConfig::default);
                 retry_strip_configs.push(strip.is_some());
                 if !is_retry {
-                    Err(map_qwen2_vae_decode_err(QwenImage2Error::Executor(
-                        Error::OutOfMemory("cuMemAlloc_v2 failed: out of memory".into()),
-                    )))
+                    Err(map_qwen2_vae_err(
+                        "decode",
+                        QwenImage2Error::Executor(Error::OutOfMemory(
+                            "cuMemAlloc_v2 failed: out of memory".into(),
+                        )),
+                    ))
                 } else {
                     Ok("decoded-row-strip")
                 }

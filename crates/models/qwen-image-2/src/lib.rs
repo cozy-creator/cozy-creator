@@ -11,18 +11,11 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-pub mod keep;
 pub mod pdd;
 pub mod runner;
 pub mod vae;
 
-pub use keep::{
-    KEEP_ALIGNED_GAIN, KEEP_BLUR_SIGMA, KEEP_CHANGED_DELTA_E, KEEP_GLOBAL_FRACTION,
-    KEEP_GLOBAL_SHIFT, KEEP_GROW_FRACTION, KEEP_MAX_UPSCALE, KEEP_MEASURE_SIDE, KEEP_MIN_STILL,
-    KEEP_RATIO_TOLERANCE, KEEP_STILL_DELTA_E, KEEP_TRANSPARENT_THRESHOLD, KeepUnchangedConfig,
-    Kept, SourceImage, is_transparent, keep_unchanged, keep_unchanged_and_postprocess,
-    keep_unchanged_with_config, preserve_unchanged_rgb8,
-};
+pub use strassen_media::edit_preserve::SourceImage;
 pub use pdd::{
     BoundPddOutputHeads, FunAccPddOverlay, PddOutputHeads, PeftLoraConfig, QWEN2_FUN_ACC_DEFAULT_REF,
     QWEN2_FUN_ACC_LORA_RANK, QWEN2_FUN_ACC_SITE_COUNT, QWEN2_PDD_HEADS_KEY,
@@ -41,13 +34,8 @@ pub use vae::{
     unpack_latents, validate_vae_dtype,
 };
 
-use std::f64::consts::PI;
-
 use serde::{Deserialize, Serialize};
-use strassen::internal::graph::{
-    BlockGraphSpec, ResidencyMode, ScheduleVerification, StreamingPlanSummary, VmmBudget,
-    build_block_stream_schedule, verify_multi_step_schedule,
-};
+use strassen::internal::graph::BlockGraphSpec;
 use strassen::internal::kernels::{BlockKernelOp, QuantLane};
 use strassen::internal::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits, quantize_bf16};
@@ -80,7 +68,6 @@ pub const QWEN2_FUN_ACC_SIGMAS: [f64; 5] = [
     0.549_490_988_254_547_1,
     0.0,
 ];
-pub const QWEN2_TARGET_GPU_TIERS_GIB: [f64; 6] = [6.0, 8.0, 24.0, 32.0, 141.0, 180.0];
 
 #[derive(Debug, thiserror::Error)]
 pub enum QwenImage2Error {
@@ -283,6 +270,12 @@ impl QwenImage2Config {
         }
         if let Some(cc) = get_bool("causal_condition") {
             cfg.causal_condition = cc;
+        }
+        if !cfg.causal_condition {
+            return Err(QwenImage2Error::Config(
+                "Qwen-Image 2.1 requires `causal_condition: true` (non-causal checkpoints are unsupported)"
+                    .into(),
+            ));
         }
         if cfg.num_layers == 0 || cfg.hidden_dim() == 0 || cfg.attention_head_dim == 0 {
             return Err(QwenImage2Error::Config(
@@ -725,15 +718,12 @@ pub struct Qwen2JointLayout {
     pub prefix_len: usize,
     pub target_len: usize,
     pub reference_tokens: usize,
-    /// Per-token key validity mask over `0..total_len` when `encoder_hidden_states_mask` is
-    /// provided (`true` for all image tokens and valid text tokens, `false` for padded text).
-    pub key_valid: Option<Vec<bool>>,
     pub rope_cos: Vec<f32>,
     pub rope_sin: Vec<f32>,
 }
 
-/// Derive the interleaved `[prefix; target]` sequence layout, scatter runs, optional padded-prompt
-/// `key_valid` mask, and 3-axis M-RoPE tables once per request.
+/// Derive the interleaved `[prefix; target]` sequence layout, scatter runs, and 3-axis M-RoPE
+/// tables once per request, validating each picture's vision-slot run against its VAE latent grid.
 pub fn build_joint_layout(
     prompt_len: usize,
     target_grid: (u32, u32),
@@ -770,12 +760,40 @@ pub fn build_joint_layout(
                     mask.len()
                 )));
             }
-            let ref_slots = mask.iter().filter(|&&b| b).count();
-            if ref_slots * QWEN2_IMG_TOKENS_PER_SLOT != reference_tokens {
+            // QD-4: validate each picture's contiguous `<|image_pad|>` run against its own VAE grid,
+            // not only the sum across all pictures.
+            let mut slot_runs: Vec<usize> = Vec::new();
+            let mut cursor = 0usize;
+            while cursor < mask.len() {
+                if mask[cursor] {
+                    let start = cursor;
+                    while cursor < mask.len() && mask[cursor] {
+                        cursor += 1;
+                    }
+                    slot_runs.push(cursor - start);
+                } else {
+                    cursor += 1;
+                }
+            }
+            if slot_runs.len() != reference_grids.len() {
                 return Err(QwenImage2Error::Layout(format!(
-                    "image_pad_mask marks {} reference image tokens ({ref_slots} slots × {QWEN2_IMG_TOKENS_PER_SLOT}), but reference_grids has {reference_tokens} tokens",
-                    ref_slots * QWEN2_IMG_TOKENS_PER_SLOT
+                    "image_pad_mask has {} picture slot runs, but reference_grids has {} pictures",
+                    slot_runs.len(),
+                    reference_grids.len()
                 )));
+            }
+            for (pic_idx, (&run_slots, &(rh, rw))) in
+                slot_runs.iter().zip(reference_grids.iter()).enumerate()
+            {
+                let vlm_tokens = run_slots * QWEN2_IMG_TOKENS_PER_SLOT;
+                let vae_tokens = (rh as usize) * (rw as usize);
+                if vlm_tokens != vae_tokens {
+                    return Err(QwenImage2Error::Layout(format!(
+                        "picture {}: image_pad_mask has {run_slots} vision slots ({vlm_tokens} tokens), \
+                         but VAE latent grid is {rh}×{rw} ({vae_tokens} tokens)",
+                        pic_idx + 1
+                    )));
+                }
             }
             mask.to_vec()
         }
@@ -789,13 +807,19 @@ pub fn build_joint_layout(
         }
     };
 
-    if let Some(txt_mask) = encoder_hidden_states_mask
-        && txt_mask.len() != prompt_len
-    {
-        return Err(QwenImage2Error::Layout(format!(
-            "encoder_hidden_states_mask length ({}) != prompt_embeds length ({prompt_len})",
-            txt_mask.len()
-        )));
+    if let Some(txt_mask) = encoder_hidden_states_mask {
+        if txt_mask.len() != prompt_len {
+            return Err(QwenImage2Error::Layout(format!(
+                "encoder_hidden_states_mask length ({}) != prompt_embeds length ({prompt_len})",
+                txt_mask.len()
+            )));
+        }
+        if txt_mask.iter().any(|&valid| !valid) {
+            return Err(QwenImage2Error::Layout(
+                "padded prompt masks (`encoder_hidden_states_mask` containing false entries) are not supported"
+                    .into(),
+            ));
+        }
     }
 
     let mut img_mask = Vec::with_capacity(slots.len() + target_len / QWEN2_IMG_TOKENS_PER_SLOT);
@@ -848,23 +872,6 @@ pub fn build_joint_layout(
     }
     debug_assert_eq!(ref_cursor, reference_tokens);
 
-    let key_valid = encoder_hidden_states_mask.and_then(|text_mask| {
-        let mut kv = vec![true; total_len];
-        let mut any_masked = false;
-        let mut exp_pos = 0usize;
-        for (slot_idx, &is_img) in slots.iter().enumerate() {
-            if is_img {
-                exp_pos += QWEN2_IMG_TOKENS_PER_SLOT;
-            } else {
-                let valid = text_mask[slot_idx];
-                kv[exp_pos] = valid;
-                any_masked |= !valid;
-                exp_pos += 1;
-            }
-        }
-        any_masked.then_some(kv)
-    });
-
     let coords = build_qwen2_rope_ids(&img_shapes, &expanded)?;
     let (rope_cos, rope_sin) = build_qwen2_rope_tables(&coords, axes_dims, QWEN2_ROPE_THETA);
 
@@ -876,69 +883,9 @@ pub fn build_joint_layout(
         prefix_len,
         target_len,
         reference_tokens,
-        key_valid,
         rope_cos,
         rope_sin,
     })
-}
-
-/// Truncate a flow-matching sigma schedule `[s_0, ..., s_{N-1}, 0.0]` for img2img `strength` in
-/// `0.0..=1.0`, returning `(first_step_index, truncated_sigmas)`.
-///
-/// Matches `packages/qwen-image-2/qwen_image_2/model.py`:
-/// - `first = max((sigmas[:-1] > strength).sum() - 1, 0)`
-/// - `sigmas[first] = min(sigmas[first], strength)`
-pub fn truncate_img2img_schedule(sigmas: &[f64], strength: f64) -> Result<(usize, Vec<f64>)> {
-    if sigmas.len() < 2 {
-        return Err(QwenImage2Error::Config(format!(
-            "sigma schedule must have at least 2 entries, got {}",
-            sigmas.len()
-        )));
-    }
-    if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
-        return Err(QwenImage2Error::Config(format!(
-            "img2img strength must be finite and in [0.0, 1.0], got {strength}"
-        )));
-    }
-    let above = sigmas[..sigmas.len() - 1]
-        .iter()
-        .filter(|&&s| s > strength)
-        .count();
-    let first = above.saturating_sub(1);
-    let mut out = sigmas[first..].to_vec();
-    out[0] = out[0].min(strength);
-    Ok((first, out))
-}
-
-/// Blend clean VAE `start` latents with initial noise at `sigma` in FP32 and round back to BF16:
-/// `((1 - sigma) * start.float() + sigma * noise.float()).to(bf16)`.
-pub fn blend_img2img_start_bf16(
-    start_bf16: &[u8],
-    noise_bf16: &[u8],
-    sigma: f64,
-) -> Result<Vec<u8>> {
-    if start_bf16.len() != noise_bf16.len() || !start_bf16.len().is_multiple_of(2) {
-        return Err(QwenImage2Error::Config(format!(
-            "img2img start ({} B) and noise ({} B) must have equal even BF16 byte lengths",
-            start_bf16.len(),
-            noise_bf16.len()
-        )));
-    }
-    let s = sigma as f32;
-    let inv = 1.0 - s;
-    let mut out = Vec::with_capacity(start_bf16.len());
-    for (&sb, &nb) in start_bf16
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .zip(noise_bf16.as_chunks::<2>().0.iter())
-    {
-        let sv = bf16_bits_to_f32(u16::from_le_bytes(sb));
-        let nv = bf16_bits_to_f32(u16::from_le_bytes(nb));
-        let mixed = inv * sv + s * nv;
-        out.extend_from_slice(&f32_to_bf16_bits(mixed).to_le_bytes());
-    }
-    Ok(out)
 }
 
 // ============================================================================
@@ -979,15 +926,6 @@ impl QwenImage2SchedulerConfig {
             time_shift_type: TimeShiftType::Exponential,
         }
     }
-
-    pub fn fun_acc_turbo() -> Self {
-        Self {
-            use_dynamic_shifting: false,
-            shift: 1.0,
-            shift_terminal: None,
-            ..Self::base_21()
-        }
-    }
 }
 
 pub fn build_qwen2_schedule(
@@ -1023,16 +961,6 @@ pub struct PddPlan {
     pub steps: usize,
     pub sigmas: Vec<f64>,
     pub heads_shape: [usize; 3],
-}
-
-impl PddPlan {
-    pub fn fun_acc_default() -> Self {
-        Self {
-            steps: 4,
-            sigmas: QWEN2_FUN_ACC_SIGMAS.to_vec(),
-            heads_shape: [4, 64, 4096],
-        }
-    }
 }
 
 pub fn read_pdd_plan(raw_json: &[u8]) -> Result<PddPlan> {
@@ -1135,65 +1063,8 @@ impl PrefixKvCacheSpec {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VmmTierPlan {
-    pub vram_gib: f64,
-    pub lane: QuantLane,
-    pub width: u32,
-    pub height: u32,
-    pub mode: ResidencyMode,
-    pub pinned_bytes: u64,
-    pub activation_bytes: u64,
-    pub max_block_bytes: u64,
-    pub budget: VmmBudget,
-    pub summary: StreamingPlanSummary,
-    pub verification: ScheduleVerification,
-}
-
-pub fn plan_vmm_for_vram_gib(
-    model: &QwenImage2Model,
-    vram_gib: f64,
-    geom: &DenoiseGeometry,
-    lane: QuantLane,
-) -> Result<VmmTierPlan> {
-    let cap_bytes = (vram_gib * 1024.0 * 1024.0 * 1024.0) as u64;
-    let pinned_bytes = model.pinned_bf16_bytes();
-    let activation_bytes = model.estimate_activation_bytes(geom);
-    let budget = VmmBudget::new(cap_bytes, pinned_bytes, activation_bytes)?;
-    let block_specs: Vec<BlockGraphSpec> = (0..model.config.num_layers)
-        .map(|i| model.block_graph_spec(i, geom, lane))
-        .collect();
-    let max_block_bytes = block_specs.iter().map(|b| b.region_bytes).max().unwrap_or(0);
-    let schedule = build_block_stream_schedule(&block_specs, &budget)?;
-    let verification = verify_multi_step_schedule(&schedule, &block_specs, &budget, 3)?;
-    Ok(VmmTierPlan {
-        vram_gib,
-        lane,
-        width: geom.width,
-        height: geom.height,
-        mode: schedule.mode,
-        pinned_bytes,
-        activation_bytes,
-        max_block_bytes,
-        budget,
-        summary: schedule.summary(),
-        verification,
-    })
-}
-
-pub fn plan_vmm_matrix(
-    model: &QwenImage2Model,
-    geom: &DenoiseGeometry,
-    lane: QuantLane,
-) -> Result<Vec<VmmTierPlan>> {
-    QWEN2_TARGET_GPU_TIERS_GIB
-        .iter()
-        .map(|&gib| plan_vmm_for_vram_gib(model, gib, geom, lane))
-        .collect()
-}
-
 // ============================================================================
-// Exact Host Reference Helpers (Timesteps, ZeroCenterRMSNorm, GELU, Tanh, Causal SDPA)
+// Exact Host Helpers (Timesteps & Causal Prefix SDPA Fallback)
 // ============================================================================
 
 pub fn timestep_sinusoidal_bf16(values: &[f32], dim: usize) -> Vec<u8> {
@@ -1205,55 +1076,11 @@ pub fn timestep_sinusoidal_bf16(values: &[f32], dim: usize) -> Vec<u8> {
     .expect("qwen-image-2 timestep_sinusoidal_bf16 requires finite timesteps and non-zero dim")
 }
 
-pub fn zero_center_rms_norm_bf16(
-    x_bf16: &[u8],
-    weight_bf16: &[u8],
-    rows: usize,
-    dim: usize,
-    eps: f32,
-) -> Vec<u8> {
-    assert_eq!(x_bf16.len(), rows * dim * 2);
-    assert_eq!(weight_bf16.len(), dim * 2);
-    let w1: Vec<f32> = weight_bf16
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| bf16_bits_to_f32(u16::from_le_bytes(c)) + 1.0)
-        .collect();
-    let mut out = Vec::with_capacity(x_bf16.len());
-    let x_chunks = x_bf16.as_chunks::<2>().0;
-    for r in 0..rows {
-        let row = &x_chunks[r * dim..(r + 1) * dim];
-        let sum_sq: f32 = row
-            .iter()
-            .map(|&c| {
-                let v = bf16_bits_to_f32(u16::from_le_bytes(c));
-                v * v
-            })
-            .sum();
-        let rrms = 1.0 / (sum_sq / (dim as f32) + eps).sqrt();
-        for (c, &b) in row.iter().enumerate() {
-            let v = bf16_bits_to_f32(u16::from_le_bytes(b));
-            out.extend_from_slice(&f32_to_bf16_bits(v * rrms * w1[c]).to_le_bytes());
-        }
-    }
-    out
-}
-
-pub fn gelu_tanh_bf16(buf: &mut [u8]) {
-    let k = (2.0_f64 / PI).sqrt() as f32;
-    for chunk in buf.as_chunks_mut::<2>().0 {
-        let x = bf16_bits_to_f32(u16::from_le_bytes(*chunk));
-        let y = 0.5 * x * (1.0 + (k * (x + 0.044_715 * x * x * x)).tanh());
-        *chunk = f32_to_bf16_bits(y).to_le_bytes();
-    }
-}
-
 /// Exact BF16 segment SDPA (accumulated in F32) supporting:
 /// - **Causal text segments** (`is_causal = true`): query `start + q_rel` attends to keys
-///   `0..=(start + q_rel)` (masked by `key_valid` when present).
+///   `0..=(start + q_rel)`.
 /// - **Bidirectional image / target segments** (`is_causal = false`): every query in
-///   `start..end` attends to keys `0..key_end` (masked by `key_valid` when present).
+///   `start..end` attends to keys `0..key_end`.
 #[allow(clippy::too_many_arguments)]
 pub fn block_causal_sdpa_segment_bf16(
     q_bf16: &[u8],
@@ -1265,7 +1092,6 @@ pub fn block_causal_sdpa_segment_bf16(
     heads: usize,
     head_dim: usize,
     is_causal: bool,
-    key_valid: Option<&[bool]>,
 ) -> Vec<u8> {
     let seg_len = end.saturating_sub(start);
     let stride = heads * head_dim;
@@ -1295,12 +1121,6 @@ pub fn block_causal_sdpa_segment_bf16(
             let qr = &qf[(start + q_rel) * stride + h * head_dim..][..head_dim];
             let mut max_s = f32::NEG_INFINITY;
             for (kp, slot) in scores.iter_mut().enumerate().take(k_limit) {
-                if let Some(kv) = key_valid
-                    && !kv[kp]
-                {
-                    *slot = f32::NEG_INFINITY;
-                    continue;
-                }
                 let kr = &kf[kp * stride + h * head_dim..][..head_dim];
                 let s: f32 = qr.iter().zip(kr).map(|(a, b)| a * b).sum::<f32>() * scale;
                 *slot = s;
@@ -1619,34 +1439,7 @@ mod tests {
     }
 
     #[test]
-    fn vmm_decomposition_passes_across_6g_to_180g_for_1mp_and_4mp() {
-        let model = QwenImage2Model::base_21();
-        let geom_1mp = DenoiseGeometry::image(1024, 1024).with_text_tokens(128);
-        let geom_4mp = DenoiseGeometry::image(2048, 2048).with_text_tokens(128);
-        for (label, geom) in [("1MP", &geom_1mp), ("4MP", &geom_4mp)] {
-            for lane in [QuantLane::Bf16, QuantLane::Int8ConvRot, QuantLane::Nvfp4] {
-                let plans = plan_vmm_matrix(&model, geom, lane).unwrap();
-                assert_eq!(plans.len(), 6);
-                for p in &plans {
-                    assert!(
-                        p.verification.zero_budget_overflow
-                            && p.verification.zero_use_before_ready
-                            && p.verification.wddm_safe,
-                        "{label} {lane:?} @ {:.0} GiB failed: {:?}",
-                        p.vram_gib,
-                        p.verification
-                    );
-                }
-                assert_eq!(plans[2].mode, ResidencyMode::FullResident);
-                if lane == QuantLane::Bf16 {
-                    assert_eq!(plans[0].mode, ResidencyMode::DoubleBufferedStreaming);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn zero_center_rmsnorm_gelu_tanh_and_causal_sdpa_are_exact() {
+    fn causal_sdpa_and_per_picture_layout_validation() {
         let to_bf16 = |vals: &[f32]| -> Vec<u8> {
             vals.iter()
                 .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
@@ -1659,64 +1452,32 @@ mod tests {
                 .map(|&c| bf16_bits_to_f32(u16::from_le_bytes(c)))
                 .collect()
         };
-        let x = to_bf16(&[3.0, 4.0, 0.0, 0.0]);
-        let w = to_bf16(&[0.0, 0.0, 0.0, 0.0]);
-        let y = from_bf16(&zero_center_rms_norm_bf16(&x, &w, 1, 4, 1e-6));
-        assert!((y[0] - 1.2).abs() < 0.02);
-        assert!((y[1] - 1.6).abs() < 0.02);
-
-        let mut g = to_bf16(&[0.0, 1.0, -1.0]);
-        gelu_tanh_bf16(&mut g);
-        let gv = from_bf16(&g);
-        assert_eq!(gv[0], 0.0);
-        assert!((gv[1] - 0.8412).abs() < 0.01);
-        assert!((gv[2] - (-0.1588)).abs() < 0.01);
-
         let q = to_bf16(&[1.0, 0.0, 1.0, 0.0]);
         let k = to_bf16(&[1.0, 0.0, 10.0, 0.0]);
         let v = to_bf16(&[2.0, -3.0, 100.0, 100.0]);
-        let out = from_bf16(&block_causal_sdpa_segment_bf16(&q, &k, &v, 0, 2, 2, 1, 2, true, None));
+        let out = from_bf16(&block_causal_sdpa_segment_bf16(&q, &k, &v, 0, 2, 2, 1, 2, true));
         assert!((out[0] - 2.0).abs() < 0.02);
         assert!((out[1] - (-3.0)).abs() < 0.02);
         assert!(out[2] > 50.0);
-    }
 
-    #[test]
-    fn build_joint_layout_normalizes_all_true_mask_to_none() {
         let axes = [16, 56, 56];
         let all_true = [true; 6];
         let img_pad = [false, false, true, false, false, false];
-        let layout_unmasked = build_joint_layout(
-            6,
-            (2, 2),
-            &[(2, 2)],
-            Some(&img_pad),
-            Some(&all_true),
-            axes,
-        )
-        .unwrap();
         assert!(
-            layout_unmasked.key_valid.is_none(),
-            "all-true encoder_hidden_states_mask must normalize to None so GPU KV-cache/SDPA stays active"
+            build_joint_layout(6, (2, 2), &[(2, 2)], Some(&img_pad), Some(&all_true), axes).is_ok()
         );
 
+        // Padded prompt masks (`false` entries) are refused loudly (QD-8).
         let with_pad = [true, true, true, true, true, false];
-        let layout_masked = build_joint_layout(
-            6,
-            (2, 2),
-            &[(2, 2)],
-            Some(&img_pad),
-            Some(&with_pad),
-            axes,
-        )
-        .unwrap();
-        let kv = layout_masked
-            .key_valid
-            .expect("mask containing a false entry must preserve key_valid");
-        assert_eq!(kv.len(), layout_masked.total_len);
-        // Slot 2 expands to 4 image tokens (indices 2..6), so text slots 3, 4, 5 land at 6, 7, 8.
-        assert!(!kv[8]);
-        assert!(kv[..8].iter().all(|&v| v));
-        assert!(kv[9..].iter().all(|&v| v));
+        assert!(
+            build_joint_layout(6, (2, 2), &[(2, 2)], Some(&img_pad), Some(&with_pad), axes).is_err()
+        );
+
+        // Per-picture mismatch with equal total tokens is refused loudly (QD-4).
+        let two_pics = [false, true, true, false, true, false];
+        let err = build_joint_layout(6, (2, 2), &[(2, 2), (2, 4)], Some(&two_pics), None, axes)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("picture 1"), "expected picture 1 error, got: {err}");
     }
 }

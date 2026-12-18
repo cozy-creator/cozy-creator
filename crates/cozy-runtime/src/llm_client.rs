@@ -1233,7 +1233,7 @@ impl LlmHiddenStateQuery {
             qwen3vl_mode: Some(Qwen3VlMode::QwenImage2),
             references,
             pad_multiple: None,
-            max_length: Some(4096),
+            max_length: None,
             drop_idx,
             return_image_pad_mask: true,
             dtype: None,

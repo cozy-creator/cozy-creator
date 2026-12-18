@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
@@ -99,6 +99,182 @@ impl MmprojCacheConfig {
 
 /// Summary returned by [`prune_mmproj_cache`].
 pub type MmprojCachePruneResult = DiskCachePruneResult;
+
+/// Inspect a cached `mmproj` GGUF header (streaming only the small KV table, never loading weights)
+/// and return the `libmtmd` `image_max_tokens` override needed for Qwen-VL projectors (`cr-399`).
+///
+/// Upstream `libmtmd` (`tools/mtmd/mtmd-model.cpp:693-701`) clamps Qwen3-VL / Qwen2.5-VL / Qwen2-VL
+/// pictures to `46×46 = 2,116` merged tokens (~2.17 MP) via `set_default_max_tokens(46*46)` unless
+/// `mtmd_context_params.image_max_tokens > 0`, silently overriding `clip.vision.image_max_pixels`.
+/// Returning the projector's own `image_max_pixels / (patch_size * spatial_merge_size)^2` cap
+/// (clamped to `4096..=16384`, covering 4 MP `2048×2048` up to 16 MP `4096×4096`) keeps Qwen3-VL
+/// visual tokens aligned 1:4 with `QwenImage21Vae` latents on `qwen-image-2/upscale`, while leaving
+/// non-Qwen-VL projectors on `libmtmd`'s default (`None`).
+#[cfg_attr(not(feature = "llama"), allow(dead_code))]
+pub(crate) fn read_mmproj_qwen_vl_image_max_tokens(mmproj_path: &Path) -> Option<i32> {
+    use crate::ffi::gguf_type;
+
+    const MAX_GGUF_STR_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_GGUF_ARRAY_ELEMS: u64 = 1_000_000;
+
+    fn read_u32_le<R: Read>(r: &mut R) -> Option<u32> {
+        let mut b = [0u8; 4];
+        r.read_exact(&mut b).ok()?;
+        Some(u32::from_le_bytes(b))
+    }
+
+    fn read_u64_le<R: Read>(r: &mut R) -> Option<u64> {
+        let mut b = [0u8; 8];
+        r.read_exact(&mut b).ok()?;
+        Some(u64::from_le_bytes(b))
+    }
+
+    fn skip_bytes<R: Read>(r: &mut R, mut n: u64) -> Option<()> {
+        let mut sink = [0u8; 1024];
+        while n > 0 {
+            let chunk = (n as usize).min(sink.len());
+            r.read_exact(&mut sink[..chunk]).ok()?;
+            n -= chunk as u64;
+        }
+        Some(())
+    }
+
+    fn read_gguf_string<R: Read>(r: &mut R) -> Option<String> {
+        let len = read_u64_le(r)?;
+        if len > MAX_GGUF_STR_BYTES {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        r.read_exact(&mut buf).ok()?;
+        String::from_utf8(buf).ok()
+    }
+
+    fn read_gguf_u64_scalar<R: Read>(r: &mut R, tag: u32) -> Option<u64> {
+        match tag {
+            gguf_type::UINT32 => Some(u64::from(read_u32_le(r)?)),
+            gguf_type::INT32 => u64::try_from(read_u32_le(r)? as i32).ok(),
+            gguf_type::UINT64 => read_u64_le(r),
+            gguf_type::INT64 => u64::try_from(read_u64_le(r)? as i64).ok(),
+            _ => None,
+        }
+    }
+
+    fn skip_gguf_value<R: Read>(r: &mut R, tag: u32, depth: u8) -> Option<()> {
+        if depth > 4 {
+            return None;
+        }
+        match tag {
+            gguf_type::UINT8 | gguf_type::INT8 | gguf_type::BOOL => skip_bytes(r, 1),
+            gguf_type::UINT16 | gguf_type::INT16 => skip_bytes(r, 2),
+            gguf_type::UINT32 | gguf_type::INT32 | gguf_type::FLOAT32 => skip_bytes(r, 4),
+            gguf_type::UINT64 | gguf_type::INT64 | gguf_type::FLOAT64 => skip_bytes(r, 8),
+            gguf_type::STRING => {
+                let len = read_u64_le(r)?;
+                if len > MAX_GGUF_STR_BYTES {
+                    return None;
+                }
+                skip_bytes(r, len)
+            }
+            gguf_type::ARRAY => {
+                let elem_tag = read_u32_le(r)?;
+                let count = read_u64_le(r)?;
+                if count > MAX_GGUF_ARRAY_ELEMS {
+                    return None;
+                }
+                let fixed_elem_bytes: Option<u64> = match elem_tag {
+                    gguf_type::UINT8 | gguf_type::INT8 | gguf_type::BOOL => Some(1),
+                    gguf_type::UINT16 | gguf_type::INT16 => Some(2),
+                    gguf_type::UINT32 | gguf_type::INT32 | gguf_type::FLOAT32 => Some(4),
+                    gguf_type::UINT64 | gguf_type::INT64 | gguf_type::FLOAT64 => Some(8),
+                    _ => None,
+                };
+                if let Some(elem_bytes) = fixed_elem_bytes {
+                    skip_bytes(r, count.checked_mul(elem_bytes)?)
+                } else {
+                    for _ in 0..count {
+                        skip_gguf_value(r, elem_tag, depth + 1)?;
+                    }
+                    Some(())
+                }
+            }
+            _ => None,
+        }
+    }
+
+    let file = File::open(mmproj_path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut magic = [0u8; 4];
+    reader.read_exact(&mut magic).ok()?;
+    if magic != *b"GGUF" {
+        return None;
+    }
+    let version = read_u32_le(&mut reader)?;
+    if !(2..=3).contains(&version) {
+        return None;
+    }
+    let _n_tensors = read_u64_le(&mut reader)?;
+    let n_kv = read_u64_le(&mut reader)?;
+    if n_kv > 65_536 {
+        return None;
+    }
+
+    let mut projector_type: Option<String> = None;
+    let mut patch_size: Option<u64> = None;
+    let mut spatial_merge_size: Option<u64> = None;
+    let mut image_max_pixels: Option<u64> = None;
+
+    for _ in 0..n_kv {
+        let key = read_gguf_string(&mut reader)?;
+        let tag = read_u32_le(&mut reader)?;
+        match key.as_str() {
+            "clip.projector_type" if tag == gguf_type::STRING => {
+                projector_type = Some(read_gguf_string(&mut reader)?);
+            }
+            "clip.vision.patch_size"
+                if matches!(
+                    tag,
+                    gguf_type::UINT32 | gguf_type::INT32 | gguf_type::UINT64 | gguf_type::INT64
+                ) =>
+            {
+                patch_size = read_gguf_u64_scalar(&mut reader, tag);
+            }
+            "clip.vision.spatial_merge_size"
+                if matches!(
+                    tag,
+                    gguf_type::UINT32 | gguf_type::INT32 | gguf_type::UINT64 | gguf_type::INT64
+                ) =>
+            {
+                spatial_merge_size = read_gguf_u64_scalar(&mut reader, tag);
+            }
+            "clip.vision.image_max_pixels"
+                if matches!(
+                    tag,
+                    gguf_type::UINT32 | gguf_type::INT32 | gguf_type::UINT64 | gguf_type::INT64
+                ) =>
+            {
+                image_max_pixels = read_gguf_u64_scalar(&mut reader, tag);
+            }
+            _ => skip_gguf_value(&mut reader, tag, 0)?,
+        }
+    }
+
+    match projector_type.as_deref() {
+        Some("qwen3vl_merger" | "qwen2.5vl_merger" | "qwen2vl_merger") => {
+            let ps = patch_size.unwrap_or(16).max(1);
+            let merge = spatial_merge_size.unwrap_or(2).max(1);
+            let patch_area = ps
+                .saturating_mul(ps)
+                .saturating_mul(merge)
+                .saturating_mul(merge)
+                .max(1);
+            let tokens = image_max_pixels
+                .filter(|&px| px > 0)
+                .map_or(4096, |px| (px / patch_area).clamp(4096, 16_384));
+            Some(tokens as i32)
+        }
+        _ => None,
+    }
+}
 
 /// GGUF binary version emitted by the synthesizer.
 const GGUF_VERSION: u32 = 3;

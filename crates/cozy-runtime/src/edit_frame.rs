@@ -16,7 +16,10 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use strassen_media::{RoundingMode, resize_cover_crop_rgb8, resize_lanczos3_rgb8};
+use strassen_media::{
+    RoundingMode, resize_cover_crop_rgb8, resize_cover_crop_rgba8, resize_lanczos3_rgb8,
+    resize_lanczos_rgba8_premultiplied,
+};
 
 /// Floating-point tolerance used for identity, crop/outpaint boundary, and overlap checks.
 const FRAME_EPS: f64 = 1e-6;
@@ -193,7 +196,7 @@ pub fn resolve_inherited_canvas_aspect(
 
 /// Whether an explicit outpaint may paste the original back inside its region: only with an
 /// outpaint mask, and only when the canvas holds the picture at no more than
-/// [`qwen_image_2::KEEP_MAX_UPSCALE`] its own size. An enlarged copy is softer than the model's
+/// [`strassen_media::KEEP_MAX_UPSCALE`] its own size. An enlarged copy is softer than the model's
 /// pixels (quality audit ED-1). Every other edit keeps the model's output as decoded.
 pub fn outpaint_paste_allowed(
     outpaint_mask: Option<&[u8]>,
@@ -208,7 +211,7 @@ pub fn outpaint_paste_allowed(
     }
     let sx = f64::from(target_w) / (frame.w * f64::from(src_w));
     let sy = f64::from(target_h) / (frame.h * f64::from(src_h));
-    sx.max(sy) <= qwen_image_2::KEEP_MAX_UPSCALE
+    sx.max(sy) <= strassen_media::KEEP_MAX_UPSCALE
 }
 
 /// Returns `true` when `(src_w, src_h)` and `(dst_w, dst_h)` differ in aspect ratio by more than
@@ -303,18 +306,35 @@ pub fn prepare_edit_frame(
     )
 }
 
-/// Prepare `src_rgb` (`src_w x src_h`, interleaved RGB8) for `frame` at `(target_w, target_h)`
-/// with zero aspect distortion and an explicit `feather_px` internal-boundary mask feather (`0` for
-/// a hard binary mask).
-pub fn prepare_edit_frame_with_feather(
-    src_rgb: &[u8],
+enum FrameOp {
+    Identity,
+    PureCrop {
+        crop_x: u32,
+        crop_y: u32,
+        crop_w: u32,
+        crop_h: u32,
+    },
+    Outpaint {
+        crop_x: u32,
+        crop_y: u32,
+        crop_w: u32,
+        crop_h: u32,
+        dst_x: u32,
+        dst_y: u32,
+        dst_w: u32,
+        dst_h: u32,
+    },
+}
+
+fn plan_edit_frame_op(
+    src_len: usize,
     src_w: u32,
     src_h: u32,
+    channels: usize,
     frame: &EditFrame,
     target_w: u32,
     target_h: u32,
-    feather_px: u32,
-) -> Result<PreparedEditFrame, String> {
+) -> Result<(FrameOp, usize), String> {
     if src_w == 0 || src_h == 0 {
         return Err("source image dimensions must be positive".to_owned());
     }
@@ -323,20 +343,17 @@ pub fn prepare_edit_frame_with_feather(
     }
     let expected_src = (src_w as usize)
         .checked_mul(src_h as usize)
-        .and_then(|px| px.checked_mul(3))
-        .ok_or_else(|| "source RGB buffer dimensions overflow".to_owned())?;
-    if src_rgb.len() != expected_src {
+        .and_then(|px| px.checked_mul(channels))
+        .ok_or_else(|| "source buffer dimensions overflow".to_owned())?;
+    if src_len != expected_src {
         return Err(format!(
-            "source RGB buffer length {} does not match {src_w}x{src_h}x3 ({expected_src})",
-            src_rgb.len()
+            "source buffer length {src_len} does not match {src_w}x{src_h}x{channels} ({expected_src})"
         ));
     }
-    let out_pixels = (target_w as usize)
+    let out_bytes = (target_w as usize)
         .checked_mul(target_h as usize)
-        .ok_or_else(|| "target image dimensions overflow".to_owned())?;
-    let out_bytes = out_pixels
-        .checked_mul(3)
-        .ok_or_else(|| "target RGB byte count overflow".to_owned())?;
+        .and_then(|px| px.checked_mul(channels))
+        .ok_or_else(|| "target byte count overflow".to_owned())?;
 
     frame.validate()?;
 
@@ -349,27 +366,8 @@ pub fn prepare_edit_frame_with_feather(
 
     if !frame.has_outpaint() {
         if frame.is_identity() {
-            // Identity frame: delegate directly to the shared zero-stretch cover-crop resizer
-            // so even sub-tolerance grid-snapping deltas use uniform scale + minimal center crop.
-            let resized = resize_cover_crop_rgb8(
-                src_rgb,
-                src_w as usize,
-                src_h as usize,
-                target_w as usize,
-                target_h as usize,
-                RoundingMode::HalfAwayFromZero,
-            )
-            .map_err(|e| e.to_string())?;
-            return Ok(PreparedEditFrame {
-                rgb: resized,
-                mask_gray: None,
-                width: target_w,
-                height: target_h,
-                overlap_rect: (0, 0, target_w, target_h),
-            });
+            return Ok((FrameOp::Identity, out_bytes));
         }
-        // Pure crop: cover-fit at a single uniform scale `s` so pixels are NEVER
-        // stretched even if `(target_w, target_h)` was snapped to a model grid multiple.
         let sx = f64::from(target_w) / frame_w_px;
         let sy = f64::from(target_h) / frame_h_px;
         let s = sx.max(sy);
@@ -385,29 +383,17 @@ pub fn prepare_edit_frame_with_feather(
         let crop_y = vy0.round().clamp(0.0, f64::from(src_h - 1)) as u32;
         let crop_w = vis_w.round().clamp(1.0, f64::from(src_w - crop_x)) as u32;
         let crop_h = vis_h.round().clamp(1.0, f64::from(src_h - crop_y)) as u32;
-
-        let cropped = crop_rgb_slice(src_rgb, src_w, src_h, crop_x, crop_y, crop_w, crop_h);
-        let resized = resize_lanczos3_rgb8(
-            &cropped,
-            crop_w as usize,
-            crop_h as usize,
-            target_w as usize,
-            target_h as usize,
-            RoundingMode::HalfAwayFromZero,
-        )
-        .map_err(|e| e.to_string())?;
-
-        return Ok(PreparedEditFrame {
-            rgb: resized,
-            mask_gray: None,
-            width: target_w,
-            height: target_h,
-            overlap_rect: (0, 0, target_w, target_h),
-        });
+        return Ok((
+            FrameOp::PureCrop {
+                crop_x,
+                crop_y,
+                crop_w,
+                crop_h,
+            },
+            out_bytes,
+        ));
     }
 
-    // Outpaint or combined crop + outpaint: fit the entire frame inside `(target_w, target_h)` at
-    // a single uniform scale `s = min(sx, sy)` so the source overlap has ZERO aspect distortion.
     let ov_x0 = frame_x0.max(0.0);
     let ov_y0 = frame_y0.max(0.0);
     let ov_x1 = (frame_x0 + frame_w_px).min(src_wf);
@@ -439,69 +425,308 @@ pub fn prepare_edit_frame_with_feather(
         .round()
         .clamp(0.0, f64::from(target_h - dst_h)) as u32;
 
-    let cropped = crop_rgb_slice(src_rgb, src_w, src_h, crop_x, crop_y, crop_w, crop_h);
-    let overlap_rgb = resize_lanczos3_rgb8(
-        &cropped,
-        crop_w as usize,
-        crop_h as usize,
-        dst_w as usize,
-        dst_h as usize,
-        RoundingMode::HalfAwayFromZero,
-    )
-    .map_err(|e| e.to_string())?;
-
-    let mut out_rgb = vec![128u8; out_bytes];
-    let dst_stride = (target_w as usize) * 3;
-    let ov_stride = (dst_w as usize) * 3;
-    let x_off = (dst_x as usize) * 3;
-    for row in 0..(dst_h as usize) {
-        let dst_start = ((dst_y as usize) + row) * dst_stride + x_off;
-        let src_start = row * ov_stride;
-        out_rgb[dst_start..dst_start + ov_stride]
-            .copy_from_slice(&overlap_rgb[src_start..src_start + ov_stride]);
-    }
-
-    fill_outpaint_margins(
-        &mut out_rgb,
-        target_w,
-        target_h,
-        (dst_x, dst_y, dst_w, dst_h),
-    );
-    let mask_gray =
-        build_outpaint_mask(target_w, target_h, (dst_x, dst_y, dst_w, dst_h), feather_px);
-
-    Ok(PreparedEditFrame {
-        rgb: out_rgb,
-        mask_gray: Some(mask_gray),
-        width: target_w,
-        height: target_h,
-        overlap_rect: (dst_x, dst_y, dst_w, dst_h),
-    })
+    Ok((
+        FrameOp::Outpaint {
+            crop_x,
+            crop_y,
+            crop_w,
+            crop_h,
+            dst_x,
+            dst_y,
+            dst_w,
+            dst_h,
+        },
+        out_bytes,
+    ))
 }
 
-fn crop_rgb_slice(
-    src_rgb: &[u8],
+#[allow(clippy::too_many_arguments)]
+fn crop_interleaved_slice(
+    src: &[u8],
     src_w: u32,
     src_h: u32,
+    channels: usize,
     px_x: u32,
     px_y: u32,
     px_w: u32,
     px_h: u32,
 ) -> Vec<u8> {
-    debug_assert_eq!(src_rgb.len(), (src_w as usize) * (src_h as usize) * 3);
+    debug_assert_eq!(src.len(), (src_w as usize) * (src_h as usize) * channels);
     debug_assert!(px_x + px_w <= src_w && px_y + px_h <= src_h);
     if px_x == 0 && px_y == 0 && px_w == src_w && px_h == src_h {
-        return src_rgb.to_vec();
+        return src.to_vec();
     }
-    let src_stride = (src_w as usize) * 3;
-    let dst_stride = (px_w as usize) * 3;
-    let x_off = (px_x as usize) * 3;
+    let src_stride = (src_w as usize) * channels;
+    let dst_stride = (px_w as usize) * channels;
+    let x_off = (px_x as usize) * channels;
     let mut out = Vec::with_capacity(dst_stride * (px_h as usize));
     for row in 0..(px_h as usize) {
         let start = ((px_y as usize) + row) * src_stride + x_off;
-        out.extend_from_slice(&src_rgb[start..start + dst_stride]);
+        out.extend_from_slice(&src[start..start + dst_stride]);
     }
     out
+}
+
+/// Prepare `src_rgb` (`src_w x src_h`, interleaved RGB8) for `frame` at `(target_w, target_h)`
+/// with zero aspect distortion and an explicit `feather_px` internal-boundary mask feather (`0` for
+/// a hard binary mask).
+pub fn prepare_edit_frame_with_feather(
+    src_rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    frame: &EditFrame,
+    target_w: u32,
+    target_h: u32,
+    feather_px: u32,
+) -> Result<PreparedEditFrame, String> {
+    let (op, out_bytes) = plan_edit_frame_op(src_rgb.len(), src_w, src_h, 3, frame, target_w, target_h)?;
+    match op {
+        FrameOp::Identity => {
+            let resized = resize_cover_crop_rgb8(
+                src_rgb,
+                src_w as usize,
+                src_h as usize,
+                target_w as usize,
+                target_h as usize,
+                RoundingMode::HalfAwayFromZero,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(PreparedEditFrame {
+                rgb: resized,
+                mask_gray: None,
+                width: target_w,
+                height: target_h,
+                overlap_rect: (0, 0, target_w, target_h),
+            })
+        }
+        FrameOp::PureCrop {
+            crop_x,
+            crop_y,
+            crop_w,
+            crop_h,
+        } => {
+            let cropped = crop_interleaved_slice(src_rgb, src_w, src_h, 3, crop_x, crop_y, crop_w, crop_h);
+            let resized = resize_lanczos3_rgb8(
+                &cropped,
+                crop_w as usize,
+                crop_h as usize,
+                target_w as usize,
+                target_h as usize,
+                RoundingMode::HalfAwayFromZero,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(PreparedEditFrame {
+                rgb: resized,
+                mask_gray: None,
+                width: target_w,
+                height: target_h,
+                overlap_rect: (0, 0, target_w, target_h),
+            })
+        }
+        FrameOp::Outpaint {
+            crop_x,
+            crop_y,
+            crop_w,
+            crop_h,
+            dst_x,
+            dst_y,
+            dst_w,
+            dst_h,
+        } => {
+            let cropped = crop_interleaved_slice(src_rgb, src_w, src_h, 3, crop_x, crop_y, crop_w, crop_h);
+            let overlap_rgb = resize_lanczos3_rgb8(
+                &cropped,
+                crop_w as usize,
+                crop_h as usize,
+                dst_w as usize,
+                dst_h as usize,
+                RoundingMode::HalfAwayFromZero,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut out_rgb = vec![128u8; out_bytes];
+            let dst_stride = (target_w as usize) * 3;
+            let ov_stride = (dst_w as usize) * 3;
+            let x_off = (dst_x as usize) * 3;
+            for row in 0..(dst_h as usize) {
+                let dst_start = ((dst_y as usize) + row) * dst_stride + x_off;
+                let src_start = row * ov_stride;
+                out_rgb[dst_start..dst_start + ov_stride]
+                    .copy_from_slice(&overlap_rgb[src_start..src_start + ov_stride]);
+            }
+            fill_outpaint_margins(&mut out_rgb, target_w, target_h, (dst_x, dst_y, dst_w, dst_h));
+            let mask_gray =
+                build_outpaint_mask(target_w, target_h, (dst_x, dst_y, dst_w, dst_h), feather_px);
+            Ok(PreparedEditFrame {
+                rgb: out_rgb,
+                mask_gray: Some(mask_gray),
+                width: target_w,
+                height: target_h,
+                overlap_rect: (dst_x, dst_y, dst_w, dst_h),
+            })
+        }
+    }
+}
+
+/// Prepare `src_rgba` (`src_w x src_h`, interleaved RGBA8) for `frame` at `(target_w, target_h)`
+/// using the exact same zero-stretch crop/outpaint geometry as [`prepare_edit_frame`] while
+/// preserving all 4 premultiplied RGBA channels (needed by RGBA VAEs such as Qwen-Image 2.1,
+/// `QC-7`).
+pub fn prepare_edit_frame_rgba8(
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    frame: &EditFrame,
+    target_w: u32,
+    target_h: u32,
+) -> Result<Vec<u8>, String> {
+    let (op, out_bytes) = plan_edit_frame_op(src_rgba.len(), src_w, src_h, 4, frame, target_w, target_h)?;
+    match op {
+        FrameOp::Identity => resize_cover_crop_rgba8(
+            src_rgba,
+            src_w as usize,
+            src_h as usize,
+            target_w as usize,
+            target_h as usize,
+            RoundingMode::TiesToEven,
+        )
+        .map_err(|e| e.to_string()),
+        FrameOp::PureCrop {
+            crop_x,
+            crop_y,
+            crop_w,
+            crop_h,
+        } => {
+            let cropped = crop_interleaved_slice(src_rgba, src_w, src_h, 4, crop_x, crop_y, crop_w, crop_h);
+            resize_lanczos_rgba8_premultiplied(
+                &cropped,
+                crop_w as usize,
+                crop_h as usize,
+                target_w as usize,
+                target_h as usize,
+                RoundingMode::TiesToEven,
+            )
+            .map_err(|e| e.to_string())
+        }
+        FrameOp::Outpaint {
+            crop_x,
+            crop_y,
+            crop_w,
+            crop_h,
+            dst_x,
+            dst_y,
+            dst_w,
+            dst_h,
+        } => {
+            let cropped = crop_interleaved_slice(src_rgba, src_w, src_h, 4, crop_x, crop_y, crop_w, crop_h);
+            let overlap_rgba = resize_lanczos_rgba8_premultiplied(
+                &cropped,
+                crop_w as usize,
+                crop_h as usize,
+                dst_w as usize,
+                dst_h as usize,
+                RoundingMode::TiesToEven,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut out_rgba = vec![0u8; out_bytes];
+            let dst_stride = (target_w as usize) * 4;
+            let ov_stride = (dst_w as usize) * 4;
+            let x_off = (dst_x as usize) * 4;
+            for row in 0..(dst_h as usize) {
+                let dst_start = ((dst_y as usize) + row) * dst_stride + x_off;
+                let src_start = row * ov_stride;
+                out_rgba[dst_start..dst_start + ov_stride]
+                    .copy_from_slice(&overlap_rgba[src_start..src_start + ov_stride]);
+            }
+            fill_outpaint_margins_rgba8(
+                &mut out_rgba,
+                target_w,
+                target_h,
+                (dst_x, dst_y, dst_w, dst_h),
+            );
+            Ok(out_rgba)
+        }
+    }
+}
+
+fn fill_outpaint_margins_rgba8(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    overlap_rect: (u32, u32, u32, u32),
+) {
+    let (ox, oy, ow, oh) = overlap_rect;
+    let ox_end = ox + ow;
+    let oy_end = oy + oh;
+    if ox == 0 && oy == 0 && ox_end == width && oy_end == height {
+        return;
+    }
+
+    let w_usize = width as usize;
+    let mut sum = [0.0_f64; 3];
+    let mut alpha_weight = 0.0_f64;
+    let mut sample = |x: u32, y: u32| {
+        let base = ((y as usize) * w_usize + (x as usize)) * 4;
+        let a = f64::from(rgba[base + 3]) / 255.0;
+        if a > 0.0 {
+            sum[0] += f64::from(rgba[base]) * a;
+            sum[1] += f64::from(rgba[base + 1]) * a;
+            sum[2] += f64::from(rgba[base + 2]) * a;
+            alpha_weight += a;
+        }
+    };
+    for x in ox..ox_end {
+        sample(x, oy);
+        if oh > 1 {
+            sample(x, oy_end - 1);
+        }
+    }
+    if oh > 2 {
+        for y in (oy + 1)..(oy_end - 1) {
+            sample(ox, y);
+            if ow > 1 {
+                sample(ox_end - 1, y);
+            }
+        }
+    }
+    let ambient = if alpha_weight > 0.0 {
+        [
+            (sum[0] / alpha_weight) * 0.7 + 128.0 * 0.3,
+            (sum[1] / alpha_weight) * 0.7 + 128.0 * 0.3,
+            (sum[2] / alpha_weight) * 0.7 + 128.0 * 0.3,
+        ]
+    } else {
+        [128.0, 128.0, 128.0]
+    };
+
+    let max_ox = ox_end - 1;
+    let max_oy = oy_end - 1;
+    for y in 0..height {
+        let cy = y.clamp(oy, max_oy);
+        let dy = f64::from(y.abs_diff(cy));
+        let row_base = (y as usize) * w_usize;
+        for x in 0..width {
+            if (ox..ox_end).contains(&x) && (oy..oy_end).contains(&y) {
+                continue;
+            }
+            let cx = x.clamp(ox, max_ox);
+            let edge_base = ((cy as usize) * w_usize + (cx as usize)) * 4;
+            let dst_base = (row_base + (x as usize)) * 4;
+            let edge_a = rgba[edge_base + 3];
+            if edge_a == 0 {
+                rgba[dst_base..dst_base + 4].copy_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let dx = f64::from(x.abs_diff(cx));
+            let dist = dx.hypot(dy);
+            let relax = (dist / OUTPAINT_FILL_RELAX_PX).min(1.0) * 0.35;
+            let keep = 1.0 - relax;
+            for c in 0..3 {
+                let v = f64::from(rgba[edge_base + c]) * keep + ambient[c] * relax;
+                rgba[dst_base + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+            rgba[dst_base + 3] = edge_a;
+        }
+    }
 }
 
 /// Fills pixels outside `overlap_rect` with nearest-edge pixels softly relaxed toward a blended
@@ -744,7 +969,7 @@ mod tests {
         assert_eq!(prepared.overlap_rect, (0, 0, 32, 32));
         assert!(prepared.mask_gray.is_none());
 
-        let expected = crop_rgb_slice(&src, 64, 64, 16, 16, 32, 32);
+        let expected = crop_interleaved_slice(&src, 64, 64, 3, 16, 16, 32, 32);
         assert_eq!(prepared.rgb, expected);
     }
 
