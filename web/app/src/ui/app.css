@@ -3393,6 +3393,10 @@ a.tab:hover {
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
 }
+::highlight(mention-editing) {
+  color: var(--ember2);
+  background-color: color-mix(in srgb, var(--ember) 14%, transparent);
+}
 /* What's dragged over a box that can't take it, and why. */
 .card.hot:has(> .refused-line) .media {
   outline-color: var(--bad);
