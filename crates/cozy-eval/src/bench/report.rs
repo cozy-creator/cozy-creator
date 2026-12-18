@@ -28,8 +28,9 @@ use super::cache::{BenchCache, CacheStatus, eval_cache_key, kernel_ref_cache_key
 use super::schema::{
     BenchEvalScore, CacheRecord, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID, GPU_PROFILES,
     KERNEL_SETTINGS, KernelRefComparison, KernelSettingSpec, LOSSY_QUALITY_FLOOR_SSIM,
-    LOSSY_QUALITY_FLOOR_VIE_DELTA, ModelBenchSpec, PromptCase, default_model_specs,
-    find_kernel_setting, gpu_profile, normalize_gpu_id, normalize_kernel_setting_id,
+    LOSSY_QUALITY_FLOOR_VIE_DELTA, ModelBenchSpec, PromptCase, compare_semver_versions,
+    default_model_specs, find_kernel_setting, gpu_profile, normalize_gpu_id,
+    normalize_kernel_setting_id,
 };
 use crate::metrics::clip::{NativeClipScorer, clip_cosine_similarity};
 use crate::metrics::dinov2::NativeDinov2Scorer;
@@ -880,6 +881,8 @@ pub fn generate_report(
 
     let mut fal_rows: Vec<Value> = Vec::new();
     for ((model, case_id), fal_rec) in &fal_by_pair {
+        // Match `current_version` ONLY — never substitute an older Cozy version into a
+        // `current_version` card when a model was not run on `current_version`.
         let cozy_rec = pick_cozy_record(
             &card_cozy_records,
             model,
@@ -897,8 +900,7 @@ pub fn generate_report(
                 Some(&current_version),
                 None,
             )
-        })
-        .or_else(|| pick_cozy_record(&card_cozy_records, model, case_id, "raw", None, None));
+        });
 
         let speed_ratio = match (
             fal_rec.primary_time_s(),
@@ -937,17 +939,23 @@ pub fn generate_report(
     }
     let mut reg_rows: Vec<Value> = Vec::new();
     for (model, case_id) in &reg_pairs {
-        let old_raw = pick_cozy_record(
-            &card_cozy_records,
-            model,
-            case_id,
-            "raw",
-            Some(&old_version),
-            None,
-        );
+        let old_raw = if old_version.is_empty() || old_version == "none" {
+            None
+        } else {
+            pick_cozy_record(
+                &card_cozy_records,
+                model,
+                case_id,
+                "raw",
+                Some(&old_version),
+                None,
+            )
+        };
         let preferred_gpu = old_raw
             .and_then(|r| r.gpu_sku.as_deref())
             .or(Some("h100-sxm5-80gb"));
+        // Match `current_version` ONLY for `cur_raw`, `official_pe`, and `qwen4_pe` — never
+        // fall back to `old_raw` or any older version when a model was not run on `current_version`.
         let cur_raw = pick_cozy_record(
             &card_cozy_records,
             model,
@@ -965,8 +973,7 @@ pub fn generate_report(
                 Some(&current_version),
                 None,
             )
-        })
-        .or(old_raw);
+        });
         let official_pe = pick_cozy_record(
             &card_cozy_records,
             model,
@@ -984,8 +991,7 @@ pub fn generate_report(
                 Some(&current_version),
                 None,
             )
-        })
-        .or_else(|| pick_cozy_record(&card_cozy_records, model, case_id, "official", None, None));
+        });
         let qwen4_pe = pick_cozy_record(
             &card_cozy_records,
             model,
@@ -1003,17 +1009,16 @@ pub fn generate_report(
                 Some(&current_version),
                 None,
             )
-        })
-        .or_else(|| pick_cozy_record(&card_cozy_records, model, case_id, "qwen4", None, None));
+        });
 
-        let sample = cur_raw.or(old_raw).or(qwen4_pe).or(official_pe);
+        let Some(sample) = cur_raw.or(old_raw).or(qwen4_pe).or(official_pe) else {
+            continue;
+        };
         let case = case_map.get(case_id);
-        let refs = sample
-            .map(|r| {
-                let resolved_refs = resolve_record_ref_paths(cache, r, case);
-                copy_refs_to_assets(&assets_dir, &resolved_refs, &mut copied_assets)
-            })
-            .unwrap_or_default();
+        let refs = {
+            let resolved_refs = resolve_record_ref_paths(cache, sample, case);
+            copy_refs_to_assets(&assets_dir, &resolved_refs, &mut copied_assets)
+        };
         let old_asset =
             old_raw.and_then(|r| copy_blob_to_assets(cache, &assets_dir, r, &mut copied_assets));
         let cur_asset =
@@ -1029,7 +1034,7 @@ pub fn generate_report(
             "case_id": case_id,
             "case_title": case_display_title(case_id, case),
             "category": case.map(|c| c.category.as_str()).unwrap_or("t2i"),
-            "prompt": sample.map(|r| r.prompt_original.as_str()).filter(|s| !s.is_empty()).unwrap_or_else(|| case.map(|c| c.prompt.as_str()).unwrap_or("")),
+            "prompt": Some(sample.prompt_original.as_str()).filter(|s| !s.is_empty()).unwrap_or_else(|| case.map(|c| c.prompt.as_str()).unwrap_or("")),
             "refs": refs,
             "old_raw": old_raw.map(|r| record_to_report_json(r, old_asset, eval_by_record_key.get(&r.cache_key))),
             "cur_raw": cur_raw.map(|r| record_to_report_json(r, cur_asset, eval_by_record_key.get(&r.cache_key))),
@@ -1518,20 +1523,33 @@ fn resolve_versions(
     current_opt: Option<&str>,
     old_opt: Option<&str>,
 ) -> (String, String) {
+    let mut sorted: Vec<String> = available
+        .iter()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .collect();
+    sorted.sort_by(|a, b| compare_semver_versions(a, b));
+    sorted.dedup();
+
     let cur = current_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or_else(|| available.last().cloned())
+        .or_else(|| sorted.last().cloned())
         .unwrap_or_else(|| "current".to_owned());
+
     let old = old_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(|| {
-            if available.iter().any(|v| v == "v0.1.0") {
-                Some("v0.1.0".to_owned())
-            } else {
-                available.first().cloned()
-            }
+            sorted
+                .iter()
+                .rev()
+                .find(|v| compare_semver_versions(v, &cur).is_lt())
+                .cloned()
         })
-        .unwrap_or_else(|| "v0.1.0".to_owned());
+        .unwrap_or_else(|| "none".to_owned());
     (cur, old)
 }
 
@@ -1881,7 +1899,7 @@ function renderArmCard(label, rec) {
         <div class="prompt-box">${esc(r.prompt)}</div>
         ${r.refs.length ? `<div class="refs">${r.refs.map(u => `<img src="${esc(u)}" data-zoom-src="${esc(u)}">`).join('')}</div>` : ''}
         <div class="arm-grid">
-          ${renderArmCard('Cozy (' + (r.cozy?.cozy_version || 'current') + ')', r.cozy)}
+          ${renderArmCard('Cozy (' + (r.cozy?.cozy_version || DATA.current_version || 'current') + ')', r.cozy)}
           ${renderArmCard('fal.ai (' + (r.fal?.fal_endpoint || 'oracle') + ')', r.fal)}
         </div>
       </div>`).join('') : `<div class="empty">No fal.ai comparison records found.</div>`;
@@ -1939,7 +1957,7 @@ function renderArmCard(label, rec) {
           </div>
         </div>
         <div class="arm-grid">
-          ${renderArmCard('Cozy (' + (r.cozy?.worker_sha || r.cozy?.cozy_version || 'current') + ')', r.cozy)}
+          ${renderArmCard('Cozy (' + (r.cozy?.worker_sha || r.cozy?.cozy_version || DATA.current_version || 'current') + ')', r.cozy)}
           ${renderArmCard('ComfyUI (' + (r.comfyui?.comfy_fingerprint?.comfyui_sha || 'cached') + ')', r.comfyui)}
         </div>
       </div>`).join('') : `<div class="empty">No Cozy vs ComfyUI records match this filter.</div>`;
@@ -2267,5 +2285,165 @@ mod tests {
             "target_ms_ssim={target_ms_ssim}"
         );
         assert!(target_psnr >= 40.0, "target_psnr={target_psnr}");
+    }
+
+    #[test]
+    fn resolve_versions_orders_by_semver_and_pairs_monotonic_rcs() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+
+        // Monotonic RCs pair `rc.2` vs `rc.1` (and `rc.10` > `rc.2`), ignoring legacy `v0.1.0`.
+        assert_eq!(
+            resolve_versions(&s(&["v0.1.0", "0.29.0-rc.2", "0.29.0-rc.1"]), None, None),
+            ("0.29.0-rc.2".to_owned(), "0.29.0-rc.1".to_owned())
+        );
+        assert_eq!(
+            resolve_versions(
+                &s(&["v0.1.0", "0.29.0-rc.10", "0.29.0-rc.2", "0.29.0-rc.1"]),
+                None,
+                None
+            ),
+            ("0.29.0-rc.10".to_owned(), "0.29.0-rc.2".to_owned())
+        );
+        // `0.29.0-rc.1` compares against `0.28.0`.
+        assert_eq!(
+            resolve_versions(&s(&["0.29.0-rc.1", "0.28.0"]), None, None),
+            ("0.29.0-rc.1".to_owned(), "0.28.0".to_owned())
+        );
+        // Owner refinement: `0.29.0-dev+edbeb60e` -> `0.29.0-rc.1+d3a30e9e` auto-pairs cleanly.
+        assert_eq!(
+            resolve_versions(
+                &s(&["0.29.0-rc.1+d3a30e9e", "0.29.0-dev+edbeb60e"]),
+                None,
+                None
+            ),
+            (
+                "0.29.0-rc.1+d3a30e9e".to_owned(),
+                "0.29.0-dev+edbeb60e".to_owned()
+            )
+        );
+        // Explicit `current_version` picks immediately preceding SemVer version.
+        assert_eq!(
+            resolve_versions(
+                &s(&["0.28.0", "0.29.0-rc.1", "0.29.0-rc.2", "0.29.0-rc.3"]),
+                Some("0.29.0-rc.2"),
+                None
+            ),
+            ("0.29.0-rc.2".to_owned(), "0.29.0-rc.1".to_owned())
+        );
+        // Single cached version falls back to `"none"` (never hardcoded `"v0.1.0"`).
+        assert_eq!(
+            resolve_versions(&s(&["0.29.0-rc.1+d3a30e9e"]), None, None),
+            ("0.29.0-rc.1+d3a30e9e".to_owned(), "none".to_owned())
+        );
+    }
+
+    #[test]
+    fn report_never_falls_back_to_stale_version_on_tab2_or_tab3() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BenchCache::open(tmp.path().join("cache")).unwrap();
+        let out_dir = tmp.path().join("report");
+
+        let img_bytes = make_test_png(33);
+        let (sha, blob) = cache.put_blob_bytes(&img_bytes, "png").unwrap();
+
+        let make_rec = |key: &str, track: &str, model: &str, arm: &str, ver: Option<&str>| {
+            let mut r = base_record(key, "t2i", ver.unwrap_or(""));
+            r.track = track.to_owned();
+            r.model = model.to_owned();
+            r.arm = arm.to_owned();
+            r.cozy_version = ver.map(str::to_owned);
+            r.output_blob = Some(blob.clone());
+            r.output_sha256 = Some(sha.clone());
+            r
+        };
+
+        // fal.ai oracle records for both models.
+        cache
+            .put_record(&make_rec("fal-flux2-t2i", "fal", "flux-2", "fal", None))
+            .unwrap();
+        cache
+            .put_record(&make_rec("fal-qwen-t2i", "fal", "qwen-image-2", "fal", None))
+            .unwrap();
+
+        // Older `0.29.0-rc.1` has raw + official + qwen4 for BOTH models.
+        for model in ["flux-2", "qwen-image-2"] {
+            for arm in ["raw", "official", "qwen4"] {
+                cache
+                    .put_record(&make_rec(
+                        &format!("cozy-rc1-{model}-{arm}"),
+                        "cozy",
+                        model,
+                        arm,
+                        Some("0.29.0-rc.1"),
+                    ))
+                    .unwrap();
+            }
+        }
+
+        // Newer `0.29.0-rc.2` only ran `flux-2` raw (NOT `qwen-image-2`, and NO PE arms).
+        cache
+            .put_record(&make_rec(
+                "cozy-rc2-flux2-raw",
+                "cozy",
+                "flux-2",
+                "raw",
+                Some("0.29.0-rc.2"),
+            ))
+            .unwrap();
+
+        let cfg = BenchReportConfig {
+            title: "No Stale Fallback Test".to_owned(),
+            current_version: None,
+            old_version: None,
+            skip_eval: true,
+            rescore: false,
+            cases: Vec::new(),
+        };
+        let summary = generate_report(&cache, &out_dir, &cfg, &BenchScorers::none()).unwrap();
+        let data: Value =
+            serde_json::from_str(&fs::read_to_string(&summary.data_json).unwrap()).unwrap();
+
+        assert_eq!(data["current_version"], "0.29.0-rc.2");
+        assert_eq!(data["old_version"], "0.29.0-rc.1");
+
+        // Tab 2 (`fal_rows`): `flux-2` matches `0.29.0-rc.2`, `qwen-image-2` must have `cozy: null`.
+        let fal_rows = data["fal_rows"].as_array().unwrap();
+        let fal_flux = fal_rows.iter().find(|r| r["model"] == "flux-2").unwrap();
+        assert_eq!(fal_flux["cozy"]["cozy_version"], "0.29.0-rc.2");
+        let fal_qwen = fal_rows
+            .iter()
+            .find(|r| r["model"] == "qwen-image-2")
+            .unwrap();
+        assert!(
+            fal_qwen["cozy"].is_null(),
+            "Tab 2 must not fall back to stale 0.29.0-rc.1 for qwen-image-2: {fal_qwen}"
+        );
+        assert!(fal_qwen["speed_ratio"].is_null());
+
+        // Tab 3 (`reg_rows`): `cur_raw`, `official_pe`, `qwen4_pe` must strictly match `0.29.0-rc.2`.
+        let reg_rows = data["reg_rows"].as_array().unwrap();
+        let reg_flux = reg_rows.iter().find(|r| r["model"] == "flux-2").unwrap();
+        assert_eq!(reg_flux["old_raw"]["cozy_version"], "0.29.0-rc.1");
+        assert_eq!(reg_flux["cur_raw"]["cozy_version"], "0.29.0-rc.2");
+        assert!(
+            reg_flux["official_pe"].is_null(),
+            "Tab 3 official_pe must not fall back to 0.29.0-rc.1"
+        );
+        assert!(
+            reg_flux["qwen4_pe"].is_null(),
+            "Tab 3 qwen4_pe must not fall back to 0.29.0-rc.1"
+        );
+
+        let reg_qwen = reg_rows
+            .iter()
+            .find(|r| r["model"] == "qwen-image-2")
+            .unwrap();
+        assert_eq!(reg_qwen["old_raw"]["cozy_version"], "0.29.0-rc.1");
+        assert!(
+            reg_qwen["cur_raw"].is_null(),
+            "Tab 3 cur_raw must not substitute old_raw for qwen-image-2"
+        );
+        assert!(reg_qwen["official_pe"].is_null());
+        assert!(reg_qwen["qwen4_pe"].is_null());
     }
 }

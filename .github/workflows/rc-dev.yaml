@@ -384,3 +384,47 @@ jobs:
           done
           gh release edit "$tag" -R "$REPO" --notes "$BRANCH at $SHA (built: $BUILD) and the newest earlier builds (up to $KEEP of each), for dev homes (cl-922)."
           echo "$tag: $BRANCH at $SHA, built $BUILD" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Tag monotonic SemVer RC build (v<x.y.z>-rc.<N>)
+        run: |
+          set -euo pipefail
+          case "$BRANCH" in rc/*) ;; *) echo "::error::$BRANCH is no RC branch"; exit 1 ;; esac
+          VER="${BRANCH#rc/}"
+          ver_re="${VER//./\\.}"
+          tag_re="^v${ver_re}-rc\\.([0-9]+)$"
+
+          refs_tsv="$(gh api --paginate "repos/$REPO/git/matching-refs/tags/v${VER}-rc." \
+            --jq '.[] | [.object.sha, .object.type, .ref] | @tsv')"
+
+          existing_tag=""
+          max_n=0
+          while IFS=$'\t' read -r obj_sha obj_type ref_name; do
+            [ -n "$ref_name" ] || continue
+            tag_name="${ref_name#refs/tags/}"
+            if [[ "$tag_name" =~ $tag_re ]]; then
+              n_dec=$((10#${BASH_REMATCH[1]}))
+              if [ "$n_dec" -gt "$max_n" ]; then
+                max_n="$n_dec"
+              fi
+              target_sha="$obj_sha"
+              if [ "$obj_type" = "tag" ]; then
+                target_sha="$(gh api "repos/$REPO/git/tags/$obj_sha" --jq '.object.sha' 2>/dev/null || echo "$obj_sha")"
+              fi
+              if [ "$target_sha" = "$SHA" ] && [ -z "$existing_tag" ]; then
+                existing_tag="$tag_name"
+              fi
+            fi
+          done <<< "$refs_tsv"
+
+          if [ -n "$existing_tag" ]; then
+            echo "Commit $SHA already has SemVer RC tag $existing_tag; reusing idempotently."
+            rc_tag="$existing_tag"
+          else
+            NEXT=$((max_n + 1))
+            rc_tag="v${VER}-rc.${NEXT}"
+            gh api -X POST "repos/$REPO/git/refs" \
+              -f ref="refs/tags/$rc_tag" \
+              -f sha="$SHA" > /dev/null
+            echo "Created immutable SemVer RC tag $rc_tag -> $SHA"
+          fi
+          echo "SemVer RC tag: ${rc_tag} (${SHA:0:8})" | tee -a "$GITHUB_STEP_SUMMARY"
