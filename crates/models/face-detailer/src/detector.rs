@@ -130,10 +130,12 @@ pub trait FaceDetector {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum YuNetVariant {
-    /// `yunet_n` (~75.9k params, matches OpenCV Zoo `face_detection_yunet_2023mar`).
+    /// `yunet_n` (~75.9k params, `ShiqiYu/libfacedetection.train` `weights/yunet_n.pth`,
+    /// `stage1: 16->64`, `shared_stacked_convs = 1`).
     #[default]
     Nano,
-    /// `yunet_s` (~54k params, lighter variant with `shared_stacked_convs = 0`).
+    /// `yunet_s` (~54k params, matches OpenCV Zoo `face_detection_yunet_2023mar.onnx`,
+    /// `stage1: 16->32`, `shared_stacked_convs = 0`).
     Small,
 }
 
@@ -190,7 +192,8 @@ impl Default for YuNetConfig {
 }
 
 impl YuNetConfig {
-    /// Canonical `yunet_n` config matching OpenCV Zoo `face_detection_yunet_2023mar` (~75.9k params).
+    /// Canonical `yunet_n` config matching `ShiqiYu/libfacedetection.train` `weights/yunet_n.pth`
+    /// (`stage1: 16->64`, `shared_stacked_convs = 1`, 190 FP32 tensors).
     pub fn yunet_n() -> Self {
         Self {
             variant: YuNetVariant::Nano,
@@ -215,7 +218,8 @@ impl YuNetConfig {
         }
     }
 
-    /// Lighter `yunet_s` config (`stage1: 16->32`, `stage2: 32->64`, `shared_stacked_convs = 0`).
+    /// Lighter `yunet_s` config matching OpenCV Zoo `face_detection_yunet_2023mar.onnx`
+    /// (`stage1: 16->32`, `stage2: 32->64`, `shared_stacked_convs = 0`, 166 FP32 tensors).
     pub fn yunet_s() -> Self {
         Self {
             variant: YuNetVariant::Small,

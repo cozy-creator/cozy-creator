@@ -1,6 +1,6 @@
-//! Native Strassen 512-D Face Identity Encoder (**IR-SE50 / ArcFace-50**, ResNet-18, and tiny
-//! test config) implementing [`face_detailer::FaceEmbedder`], plus outlier-rejecting
-//! [`MultiRefIdentity`] multi-angle identity aggregation.
+//! Native Strassen 512-D Face Identity Encoder (**IResNet-100 / AuraFace-v1**, IR-SE50 /
+//! ArcFace-50, ResNet-18, and tiny test config) implementing [`face_detailer::FaceEmbedder`],
+//! plus outlier-rejecting [`MultiRefIdentity`] multi-angle identity aggregation.
 
 use std::sync::Arc;
 
@@ -111,7 +111,7 @@ pub(crate) fn load_linear_f32(
 /// Configuration for the native Strassen [`ArcFaceResNet`] face identity encoder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArcFaceConfig {
-    /// Human-readable checkpoint identifier (e.g. `"arcface-ir-se50"`).
+    /// Human-readable checkpoint identifier (e.g. `"arcface-ir100"`, `"arcface-ir-se50"`).
     pub model_name: String,
     /// Square aligned input resolution (`112` for standard ArcFace; must be divisible by `16`).
     pub input_size: usize,
@@ -119,7 +119,8 @@ pub struct ArcFaceConfig {
     pub stem_channels: usize,
     /// Output channels for stages 1..=4 (standard `[64, 128, 256, 512]`).
     pub stage_channels: [usize; 4],
-    /// Residual block counts per stage (IR-SE50: `[3, 4, 14, 3]`, ResNet-18: `[2, 2, 2, 2]`).
+    /// Residual block counts per stage (IResNet-100: `[3, 13, 30, 3]`, IR-SE50: `[3, 4, 14, 3]`,
+    /// ResNet-18: `[2, 2, 2, 2]`).
     pub stage_blocks: [usize; 4],
     /// Enable Squeeze-and-Excitation channel attention inside each residual block (`IR-SE`).
     pub use_se: bool,
@@ -136,6 +137,30 @@ impl Default for ArcFaceConfig {
 }
 
 impl ArcFaceConfig {
+    /// Standard **IResNet-100** (`112×112 -> 512-D`, `[3, 13, 30, 3]`, SE disabled), matching
+    /// Apache-2.0 `fal/AuraFace-v1` (`glintr100.onnx`, 771 FP32 tensors).
+    pub fn iresnet100() -> Self {
+        Self {
+            model_name: "arcface-ir100".to_owned(),
+            input_size: 112,
+            stem_channels: 64,
+            stage_channels: [64, 128, 256, 512],
+            stage_blocks: [3, 13, 30, 3],
+            use_se: false,
+            se_reduction: 16,
+            embedding_dim: 512,
+        }
+    }
+
+    /// Standard **IR-SE100** (`112×112 -> 512-D`, `[3, 13, 30, 3]`, SE enabled).
+    pub fn ir_se100() -> Self {
+        Self {
+            model_name: "arcface-ir-se100".to_owned(),
+            use_se: true,
+            ..Self::iresnet100()
+        }
+    }
+
     /// Standard **IR-SE50 / ArcFace-50** (`112×112 -> 512-D`, `[3, 4, 14, 3]`, SE enabled).
     pub fn ir_se50() -> Self {
         Self {

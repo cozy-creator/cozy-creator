@@ -520,12 +520,15 @@ pub fn infer_yunet_config_from_component(
     } else {
         face_detailer::YuNetConfig::yunet_n()
     };
-    cfg.shared_stacked_convs = if get("bbox_head.multi_level_share_convs.0.0.conv1.weight").is_some()
+    let mut shared = 0usize;
+    while get(&format!(
+        "bbox_head.multi_level_share_convs.0.{shared}.conv1.weight"
+    ))
+    .is_some()
     {
-        1
-    } else {
-        0
-    };
+        shared += 1;
+    }
+    cfg.shared_stacked_convs = shared;
     cfg.validate().map_err(|e| Error::Config(e.to_string()))?;
     Ok((cfg, key_prefix))
 }
@@ -620,6 +623,15 @@ pub fn infer_arcface_config_from_component(
             cfg.input_size = side * 16;
         }
     }
+    cfg.model_name = match (cfg.stage_blocks, cfg.use_se) {
+        ([3, 13, 30, 3], false) => "arcface-ir100".to_owned(),
+        ([3, 13, 30, 3], true) => "arcface-ir-se100".to_owned(),
+        ([3, 4, 14, 3], false) => "arcface-ir50".to_owned(),
+        ([3, 4, 14, 3], true) => "arcface-ir-se50".to_owned(),
+        ([2, 2, 2, 2], false) => "arcface-r18".to_owned(),
+        ([1, 1, 1, 1], true) if cfg.stem_channels == 8 => "arcface-ir-se-tiny".to_owned(),
+        _ => cfg.model_name,
+    };
     if let Some(name) = component
         .config
         .get("model_name")
@@ -1235,6 +1247,68 @@ mod tests {
         let swap_header = header_from_manifest("face_swapper", "AdaInSwapperNet", &swap_manifest);
         let swap_resolved = resolve_model(&swap_header).unwrap();
         assert_eq!(swap_resolved.family(), ModelFamily::FaceIdentity);
+    }
+
+    #[test]
+    fn infers_yunet_s_and_arcface_iresnet100_cleanly() {
+        for expected_yunet in [
+            face_detailer::YuNetConfig::yunet_s(),
+            face_detailer::YuNetConfig::yunet_n(),
+        ] {
+            let manifest = expected_yunet.canonical_manifest().unwrap();
+            let header = header_from_manifest(
+                face_detailer::YUNET_COMPONENT_NAME,
+                "YuNet",
+                &manifest,
+            );
+            let (inferred, prefix) =
+                infer_yunet_config_from_component(&header.components()[0]).unwrap();
+            assert_eq!(inferred, expected_yunet);
+            assert!(prefix.is_empty());
+        }
+
+        for (expected_arc, expected_variant) in [
+            (
+                face_swap::ArcFaceConfig::iresnet100(),
+                "face-identity-arcface-ir100",
+            ),
+            (
+                face_swap::ArcFaceConfig::ir_se100(),
+                "face-identity-arcface-ir-se100",
+            ),
+            (
+                face_swap::ArcFaceConfig::ir_50(),
+                "face-identity-arcface-ir50",
+            ),
+            (
+                face_swap::ArcFaceConfig::ir_se50(),
+                "face-identity-arcface-ir-se50",
+            ),
+        ] {
+            let manifest = expected_arc.canonical_manifest().unwrap();
+            let header = header_from_manifest(
+                face_swap::ARCFACE_COMPONENT_NAME,
+                "ArcFaceResNet",
+                &manifest,
+            );
+            let resolved = resolve_model(&header).unwrap();
+            match resolved {
+                ResolvedModel::FaceIdentity {
+                    arcface: Some((inferred, prefix)),
+                    variant,
+                    ..
+                } => {
+                    assert_eq!(inferred, expected_arc);
+                    assert!(prefix.is_empty());
+                    assert_eq!(variant, expected_variant);
+                }
+                other => panic!(
+                    "expected FaceIdentity arcface resolution, got family={:?} variant={}",
+                    other.family(),
+                    other.variant_name()
+                ),
+            }
+        }
     }
 
     #[test]
