@@ -21,7 +21,6 @@ import { Answer, Thumb, useWords } from "./Media"
 import { partitionAssetEditFields } from "./megapixelsBar"
 import { MentionText } from "./MentionText"
 import { PromptRewriteField } from "./PromptRewriteBar"
-import { promptPlaceholder } from "./promptTemplates"
 import { effectivePromptText, toolSupportsNegativePrompt } from "./enhancedPrompts"
 import { enhancedModelKey, isRewritablePromptField } from "./rewrite"
 import { angleOf, baseOf, degrees, FPS, framesIn, rangeOf, ranged, timecode } from "./ranges"
@@ -106,7 +105,6 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
   const sections = Boolean(useContext(Sections))
   const inFrame = sections || Boolean(framed)
   const value = said(bound.value)
-  const placeholder = promptPlaceholder(view.asset?.tool, place, field.placeholder) ?? (named ? "" : undefined)
   const missing = view.asset?.missing ?? []
   const allFields = view.asset ? fieldsOf(view.asset, tools) : []
   const mainField = place === field.field && view.asset ? mainText(allFields)?.field : undefined
@@ -137,7 +135,7 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
           field={field}
           value={activeValue}
           label={activeLabel}
-          placeholder={activePlaceholder ?? placeholder}
+          placeholder={activePlaceholder}
           missing={missing}
           focus={focus}
           thumbs={!inFrame}
@@ -154,7 +152,6 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
       field={field}
       value={value}
       label={label}
-      placeholder={placeholder}
       missing={missing}
       focus={focus}
       thumbs={!inFrame}

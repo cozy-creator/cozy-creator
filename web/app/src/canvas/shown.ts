@@ -89,7 +89,7 @@ export const selectedOf = (node: NodeRecord): Shown | null => shownOf(node, true
 export const HEAD = 32
 export const BODY = 12.5 * 1.35
 export const TITLE = 15.5 * 1.35
-export const SMALL = BODY * 0.9
+export const SMALL = BODY
 export const FAR = 0.45
 export const bandOf = (zoom: number): 0 | 1 | 2 => (zoom < 0.2 ? 2 : zoom < FAR ? 1 : 0)
 export const nameTopOf = (size: number) => HEAD - 10 - size * 1.2
@@ -100,7 +100,7 @@ export const nameZoomOf = (zoom: number) =>
   Math.min(2 ** Math.max(0, Math.ceil(-Math.log2(zoom || 1) * 4) / 4), NAME_MOST / BODY)
 
 export const UNDER = { gap: 6, line: SMALL * 1.35 + 2, machine: SMALL * 1.35 + 4, cancel: 28 }
-export const UNTOOL = { glyph: 8, hit: 18, gap: 3, middle: SMALL * 0.68 }
+export const UNTOOL = { glyph: 10, hit: 28, gap: 4, middle: SMALL * 0.68 }
 
 function hangOf(node: NodeRecord): number {
   if (makes(node)) return UNDER.gap + UNDER.line + UNDER.machine + UNDER.cancel

@@ -86,8 +86,8 @@
   --t-title: 15.5px;
   --t-heading: 12.5px;
   --t-body: 12.5px;
-  --t-small: 10.5px;
-  --t-tiny: 9px;
+  --t-small: var(--t-body);
+  --t-tiny: var(--t-body);
   --w-title: 700;
   --w-heading: 600;
   --m: var(--ui);

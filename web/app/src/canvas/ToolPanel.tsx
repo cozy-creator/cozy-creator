@@ -141,7 +141,7 @@ export function ToolPanel({ project, shut, setShut, onPlace }: { project: string
         </div>
         <div className="tool-panel-footer">
           <Link className="tool-install-link" to={`${to("packages")}?tab=browse`}>
-            Install packages…
+            More tools
           </Link>
         </div>
       </div>

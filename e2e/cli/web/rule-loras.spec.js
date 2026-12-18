@@ -138,7 +138,7 @@ test('rule-loras', async ({ page, project, api, guards }) => {
     await open('scene');
     await region.getByRole('button', { name: 'Models and LoRAs', exact: true }).click();
     const picker = page.getByRole('dialog', { name: 'Models and LoRAs', exact: true });
-    await picker.locator('button[data-model-slot]', { hasText: /^Base Model$/ }).click();
+    await picker.locator('button[data-model-slot]', { hasText: /^Model$/ }).click();
     await picker.getByRole('button', { name: 'LoRAs', exact: true }).click();
     await picker.locator('.model-picker-lora-option', { hasText: /BFS Body Swap/i }).click();
     await expect.poll(async () => (await asset('scene'))?.fields?.models?.base_model?.lora?.[0]?.ref, { message: 'a LoRA added' }).toMatch(new RegExp(`^${SWAP}`));

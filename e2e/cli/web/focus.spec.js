@@ -18,7 +18,7 @@ async function inFocus(page, project, name) {
   const region = page.getByRole('region', { name: 'Focused asset' });
   await expect(region).toHaveAttribute('data-focused-asset', name);
   await canvasIdle(page);
-  await expect.soft(page, `Focus is at ${name}'s address`).toHaveURL(project.url(`assets/${encodeURIComponent(name)}`));
+  await expect.soft(page, `Focus is at ${name}'s address`).toHaveURL(project.url(`nodes/${encodeURIComponent(name)}`));
   return region;
 }
 

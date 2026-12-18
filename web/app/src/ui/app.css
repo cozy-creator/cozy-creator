@@ -292,6 +292,36 @@ code {
 .sum.ood {
   color: var(--ood);
 }
+.project-warnings {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.project-warnings-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 40;
+  min-width: 220px;
+  max-width: min(420px, 85vw);
+  max-height: min(50vh, 320px);
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--line2);
+  border-radius: var(--round2);
+  background: var(--float);
+  box-shadow: 0 10px 32px var(--shadow);
+  color: var(--ink);
+  font-size: var(--body);
+  line-height: 1.4;
+}
+.project-warnings-panel ul {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
 .tb {
   display: inline-flex;
   align-items: center;
@@ -552,8 +582,8 @@ code {
   }
 }
 .iconb {
-  width: 22px;
-  height: 22px;
+  width: 28px;
+  height: 28px;
   border-radius: 5px;
   color: var(--mute);
   display: inline-flex;
@@ -1158,16 +1188,26 @@ code {
   box-shadow: 0 0 0 2px var(--card), 0 1px 3px #0006;
   pointer-events: none;
 }
-/* At rest, one line, so nothing hangs under it but what its box keeps room for. */
+/* At rest, one line, so nothing hangs under it but what its box keeps room for; never ellipsize the number. */
 .card:not(.here) .prog > b {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.35em;
   left: var(--s3);
   bottom: var(--s3);
   max-width: calc(100% - 2 * var(--s3));
   padding: 1px var(--s3);
-  overflow: hidden;
-  font: calc(var(--t-small) * var(--ui)) / 1.4 var(--sans);
-  text-overflow: ellipsis;
+  font: calc(var(--t-body) * var(--ui)) / 1.4 var(--sans);
   white-space: nowrap;
+}
+.card:not(.here) .prog > b .prog-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.card:not(.here) .prog > b .prog-num {
+  flex: none;
+  font-variant-numeric: tabular-nums;
 }
 .media img.strip {
   width: 800%;
@@ -3561,7 +3601,7 @@ input[type="checkbox"][role="switch"]:focus-visible {
   max-height: none;
 }
 .beat.can-go .mention-text {
-  padding-right: 22px;
+  padding-right: 32px;
 }
 .beat > .iconb {
   position: absolute;
@@ -3706,11 +3746,27 @@ input[type="checkbox"][role="switch"]:focus-visible {
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 8px;
-  margin-left: -4px;
+  width: 28px;
+  margin-left: 0;
+  background: transparent;
+  cursor: ew-resize;
+}
+.clip-handle::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 6px;
   border-radius: 3px;
   background: var(--ember);
-  cursor: ew-resize;
+}
+.clip-handle.out {
+  margin-left: -28px;
+}
+.clip-handle.out::after {
+  left: auto;
+  right: 0;
 }
 .clip-handle:focus-visible {
   outline: 2px solid var(--ink);
@@ -3722,7 +3778,8 @@ input[type="checkbox"][role="switch"]:focus-visible {
   padding: 0 3px;
   border-radius: 3px;
   background: color-mix(in srgb, var(--bg) 70%, transparent);
-  font: 10px var(--mono);
+  font: var(--small) var(--mono);
+  font-variant-numeric: tabular-nums;
   color: var(--ink);
   pointer-events: none;
 }
@@ -3742,10 +3799,11 @@ input[type="checkbox"][role="switch"]:focus-visible {
   border-radius: 8px;
 }
 .seg {
+  min-height: 28px;
   padding: 3px 10px;
   border: 1px solid transparent;
   border-radius: 6px;
-  font-size: 11px;
+  font-size: var(--body);
   font-weight: 500;
   color: var(--mute);
   cursor: pointer;
@@ -3789,7 +3847,7 @@ input[type="checkbox"][role="switch"]:focus-visible {
   min-height: 28px;
   padding: 0 4px;
   border-radius: 6px;
-  font-size: 13px;
+  font-size: var(--body);
   color: var(--faint);
   cursor: pointer;
   transition: background 120ms ease, color 120ms ease;
@@ -3799,7 +3857,9 @@ input[type="checkbox"][role="switch"]:focus-visible {
   background: var(--tint);
 }
 .slide .num {
-  font: 11px var(--mono);
+  font: var(--body) var(--mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   color: var(--mute);
 }
 .slide.auto input[type="range"] {
@@ -3818,7 +3878,7 @@ input[type="checkbox"][role="switch"]:focus-visible {
 }
 .described-says {
   flex-basis: 100%;
-  font-size: 11px;
+  font-size: var(--small);
   line-height: 1.35;
 }
 /* Groups: a block of fields, rows dragged by their grip, and the sum of what adds up. */
@@ -3837,7 +3897,7 @@ input[type="checkbox"][role="switch"]:focus-visible {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  font-size: 11px;
+  font-size: var(--small);
   color: var(--mute);
 }
 .beat {
@@ -3860,8 +3920,12 @@ input[type="checkbox"][role="switch"]:focus-visible {
 .grip {
   flex: none;
   align-self: flex-start;
-  padding-top: 6px;
-  font-size: 10px;
+  min-width: 28px;
+  min-height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--small);
   letter-spacing: -2px;
   color: var(--faint);
   cursor: grab;
@@ -4347,8 +4411,8 @@ p.warn.slow {
   gap: 6px;
 }
 .activity .doing .row-cancel {
-  width: 20px;
-  height: 20px;
+  width: 28px;
+  height: 28px;
   padding: 0;
   border: 0;
   border-radius: 5px;
@@ -4357,7 +4421,7 @@ p.warn.slow {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 14px;
+  font-size: var(--body);
   line-height: 1;
   cursor: pointer;
   flex: none;

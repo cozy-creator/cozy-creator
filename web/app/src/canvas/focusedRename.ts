@@ -1,6 +1,6 @@
-/** Relative route path for a focused asset (`assets/<encoded>`). */
+/** Relative route path for a focused node (`nodes/<encoded>`). */
 export function focusedAssetPath(name: string): string {
-  return `assets/${encodeURIComponent(name)}`
+  return `nodes/${encodeURIComponent(name)}`
 }
 
 /** Plain F2 starts inline rename for the focused node. */

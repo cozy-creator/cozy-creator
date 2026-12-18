@@ -450,7 +450,7 @@ export function PromptRewriteField({
             editorKey: `enhanced:${modelKey}`,
             value: displayedEnhancedPrompt,
             label: `Enhanced ${label}`,
-            placeholder: streaming ? "Enhancing…" : "Enhanced prompt…",
+            placeholder: streaming ? "Enhancing…" : undefined,
             onUserDraft: onEnhancedPromptDraft,
             onUserSave: onEnhancedSave,
             onUserSubmit,
@@ -470,11 +470,7 @@ export function PromptRewriteField({
                 className="prompt-negative-input canvas-control"
                 rows={2}
                 aria-label={`Enhanced negative prompt for ${label}`}
-                placeholder={
-                  streaming
-                    ? "Generating negative prompt…"
-                    : "Things to avoid (e.g. blurry, watermark, distorted hands)"
-                }
+                placeholder={streaming ? "Generating negative prompt…" : undefined}
                 value={displayedEnhancedNegative}
                 onChange={(event) => onEnhancedNegativeDraft(event.target.value)}
                 onBlur={onEnhancedSave}

@@ -1,5 +1,6 @@
 import { AnimatePresence, m } from "framer-motion"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useConnection } from "../app/Connection"
 import { useCanvasStore, useElement } from "./context"
 import { FocusedCard } from "./Card"
 import { CompareButton } from "./CompareTakes"
@@ -7,6 +8,7 @@ import { Icon } from "../ui/Icon"
 import { ACCORDION_TRANSITION } from "../ui/motion"
 import { LET_GO, type LetGo } from "./carry"
 import type { CarriedFile } from "./CanvasStore"
+import { downloadable } from "./Media"
 import { isRenderAsked } from "./state"
 import { caretToEnd } from "./MentionText"
 import { NameField } from "./NameField"
@@ -23,6 +25,7 @@ const own = (element: Element) => Boolean(element.closest(OWN))
 
 /** A workspace for one item. The Wander camera stays behind it, unchanged. */
 export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string; onClose(): void; onCopyVersion(file: CarriedFile, x: number, y: number): void }) {
+  const { client } = useConnection()
   const store = useCanvasStore()
   const view = useElement(name)
   const element = useRef<HTMLElement>(null)
@@ -101,10 +104,13 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
     if (going !== undefined) setSpoke({ name, run: going })
   }, [going, name])
   if (!view?.asset && !view?.entity) return null
+  const viewedFile = shownOf(view)
   const failedTake = viewedFailedVersion(view)
-  const version = shownOf(view)?.number ?? failedTake?.number
+  const version = viewedFile?.number ?? failedTake?.number
   // An Edit is never written as a take: what it shows is its cut, its versions joined from it (cl-957).
   const writing = Boolean(view.ui.hereWords) && !watched(view) && !view.asset?.timeline
+  const canDownload = Boolean(!writing && !failedTake && viewedFile && downloadable(viewedFile) && store.projectId)
+  const downloadFilename = version !== undefined ? `${view.localName}.${version}` : view.localName
   // A render on its way says how between its name and its picture, large, and covers none of it (Paul, 11-12).
   const onItsWay = view.asset?.standing === "making" || Boolean(view.ui.queued) || isRenderAsked(view)
   // What its runs said (a slow run, a hot GPU: cl-913), as an open box's head says it: a compact warning pill that shows the lines.
@@ -163,6 +169,17 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
             </button>
           )}
         </div>
+        {canDownload && viewedFile && store.projectId && (
+          <button
+            type="button"
+            className="tb"
+            aria-label="Download"
+            onClick={() => client.download(client.file(store.projectId!, viewedFile.path), downloadFilename)}
+          >
+            <Icon name="download" />
+            Download
+          </button>
+        )}
         {!writing && !failedTake && version !== undefined && view.asset && !view.asset.timeline && <CompareButton asset={view.asset} number={version} />}
         <div className="focus-heading-actions" ref={setActionsSlot} />
       </header>

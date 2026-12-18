@@ -510,7 +510,7 @@ export function Player({ field, path, machine, sound, seek, auto, from, onTime, 
 const GLYPHS: Record<string, IconName> = { image: "picture", video: "video", audio: "sound" }
 
 /** How far it's got, on the picture: a veil that moves and never reflows, and the one line it says. An Edit rendered here is a progress bar. */
-function Progress({ veil = true, fraction, says, phase, rendering }: Way) {
+function Progress({ veil = true, fraction, says, count, phase, rendering }: Way) {
   const percent = fraction === undefined ? undefined : percentOf(fraction)
   return (
     <div
@@ -518,7 +518,13 @@ function Progress({ veil = true, fraction, says, phase, rendering }: Way) {
       {...(rendering ? { role: "progressbar", "aria-label": "Rendering", "aria-valuenow": percent ?? 0 } : {})}
     >
       {veil && <i style={percent === undefined ? undefined : { transform: `translateX(${percent - 100}%)` }} />}
-      {says && <b>{says}</b>}
+      {(says || count) && (
+        <b>
+          {says && <span className="prog-label">{says}</span>}
+          {says && count ? " " : null}
+          {count && <span className="prog-num">{count}</span>}
+        </b>
+      )}
     </div>
   )
 }
@@ -529,6 +535,8 @@ interface Way {
   fraction?: number
   phase?: string
   says?: string
+  /** Numeric readout (e.g. "42%") kept whole beside `says`, never ellipsized. */
+  count?: string
   rendering?: boolean
 }
 
@@ -946,7 +954,7 @@ export function Media({ view, name, cardWidth, restWidth = cardWidth, children }
       {makingMedia && <Making view={view} name={name} run={run} cardWidth={cardWidth} />}
       {/* At rest it keeps its size (cl-936): what's being made fades in over it, unless what it shows is approved; an image's covers its references (cl-940). */}
       {(busy || (!view.ui.here && making && (!asset?.pinned || makingMedia))) && run !== undefined && view.ui.viewed === undefined && !glimpse && field !== "text" && <LatentPreview view={view} number={run} />}
-      {busy && asset?.rendering != null && <Progress fraction={asset.rendering} says={`Rendering ${percentOf(asset.rendering)}%`} rendering />}
+      {busy && asset?.rendering != null && <Progress fraction={asset.rendering} says="Rendering" count={`${percentOf(asset.rendering)}%`} rendering />}
       {/* What it can do is in Focus: at rest a box is its name, its picture, its tool and shape, and how its render goes (cl-932). */}
       {/* Over the frame in Focus, never zoomed with the picture (cl-1190). */}
       {view.ui.here && asset?.kind === "image" && asset.tool && !view.ui.hereWords && !pendingImage && shown && onTop(<button type="button" className="image-edit-action canvas-control" aria-label="Edit image" onClick={(event) => { event.stopPropagation(); store.beginImageEdit(name) }}>Edit</button>)}

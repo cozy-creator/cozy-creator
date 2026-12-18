@@ -296,7 +296,7 @@
   align-items: center;
   padding: 2px 8px;
   border-radius: 999px;
-  font: 600 12px / 1.3 var(--mono);
+  font: 600 var(--small) / 1.3 var(--mono);
   background: var(--card);
   border: 1px solid var(--line);
   color: var(--ink);
@@ -312,13 +312,13 @@
 }
 .failed-take-headline {
   margin: 0;
-  font: 600 18px / 1.35 var(--sans);
+  font: 600 var(--heading) / 1.35 var(--sans);
   color: var(--ink);
   overflow-wrap: anywhere;
 }
 .failed-take-remedy {
   margin: 0;
-  font: 14px / 1.45 var(--sans);
+  font: var(--body) / 1.45 var(--sans);
   color: var(--mute);
 }
 .failed-take-facts {
@@ -337,14 +337,14 @@
   gap: 6px;
 }
 .failed-take-fact dt {
-  font: 600 11px / 1.3 var(--sans);
+  font: 600 var(--small) / 1.3 var(--sans);
   text-transform: uppercase;
   letter-spacing: 0.04em;
   color: var(--mute);
 }
 .failed-take-fact dd {
   margin: 0;
-  font: 12px / 1.3 var(--mono);
+  font: var(--small) / 1.3 var(--mono);
   color: var(--ink);
 }
 .failed-take-actions {
@@ -371,11 +371,12 @@
 }
 .failed-take-details-toggle {
   align-self: flex-start;
+  min-height: 28px;
   padding: 0;
   border: 0;
   background: none;
   color: var(--mute);
-  font: 500 12.5px / 1.3 var(--sans);
+  font: 500 var(--small) / 1.3 var(--sans);
   cursor: pointer;
   text-decoration: underline;
   text-underline-offset: 2px;
@@ -392,7 +393,7 @@
   border: 1px solid var(--line);
   background: var(--card);
   color: var(--ink);
-  font: 12px / 1.45 var(--mono);
+  font: var(--small) / 1.45 var(--mono);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   user-select: text;

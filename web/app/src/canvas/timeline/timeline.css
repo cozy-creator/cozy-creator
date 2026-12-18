@@ -225,7 +225,7 @@
     min-width: 34px;
   }
   .tl-time {
-    font-size: 14px;
+    font-size: var(--body);
   }
   .tl-scrub {
     min-width: 44px;
@@ -498,13 +498,14 @@
 .tl-clip.offline.on::after {
   box-shadow: 0 0 0 3px var(--select);
 }
-/* An end you pull: a wide target, a grip once it's wanted. */
+/* An end you pull: a 28px target around a thin grip once it's wanted. */
 .tl-handle {
   position: absolute;
   top: 0;
   bottom: 0;
   z-index: 2;
-  width: 12px;
+  width: 28px;
+  max-width: 50%;
   cursor: ew-resize;
   touch-action: none;
 }

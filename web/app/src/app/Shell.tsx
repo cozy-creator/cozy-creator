@@ -83,6 +83,63 @@ function tabsOf(order: KnownProject[], id: string | null, count: number): KnownP
   return shown
 }
 
+/** Project-level warnings in the top bar: focusable button that opens a readable panel on click, keyboard, or touch (B5). */
+function ProjectWarnings({ warnings }: { warnings: string[] }) {
+  const [open, setOpen] = useState(false)
+  const wrap = useRef<HTMLDivElement>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    if (!warnings.length) setOpen(false)
+  }, [warnings.length])
+  useEffect(() => {
+    if (!open) return
+    const away = (event: Event) => {
+      if (!wrap.current?.contains(event.target as globalThis.Node)) setOpen(false)
+    }
+    const key = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return
+      event.preventDefault()
+      event.stopPropagation()
+      setOpen(false)
+      trigger.current?.focus({ preventScroll: true })
+    }
+    window.addEventListener("pointerdown", away)
+    window.addEventListener("keydown", key, true)
+    return () => {
+      window.removeEventListener("pointerdown", away)
+      window.removeEventListener("keydown", key, true)
+    }
+  }, [open])
+  if (!warnings.length) return null
+  const summary = noHash(warnings.join("\n"))
+  const label = `${warnings.length} project ${warnings.length === 1 ? "warning" : "warnings"}`
+  return (
+    <div className="project-warnings" ref={wrap}>
+      <button
+        ref={trigger}
+        type="button"
+        className="iconb warned project-warnings-btn"
+        aria-label={label}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        title={summary}
+        onClick={() => setOpen((was) => !was)}
+      >
+        <Icon name="warning" />
+      </button>
+      {open && (
+        <div className="project-warnings-panel" role="dialog" aria-label="Project warnings">
+          <ul>
+            {warnings.map((warning) => (
+              <li key={warning}>{noHash(warning)}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  )
+}
+
 /** As many tabs as fit their room, the rest behind "N more", and what's said beside them. The room is the bar's free space, whatever its
  *  tabs, so a refit moves nothing it watches. What it holds changing refits it in that frame; its room changing, by the next. A hidden copy
  *  of every tab says what each takes. */
@@ -199,11 +256,7 @@ function ProjectTabs({ id, folder, readable, children }: { id: string | null; fo
         </nav>
       )}
       <span className="ptabs-said" ref={beside}>
-        {saidOfFile.length > 0 && (
-          <span className="sum ood" title={noHash(saidOfFile.join("\n"))}>
-            !
-          </span>
-        )}
+        <ProjectWarnings warnings={saidOfFile} />
         {children}
       </span>
       <div className="ptabs-ghost" aria-hidden>
