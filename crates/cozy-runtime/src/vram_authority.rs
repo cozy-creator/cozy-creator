@@ -163,11 +163,6 @@ impl VmmScratchPoolHandle {
             in_use: Arc::new(AtomicU32::new(0)),
         }
     }
-
-    /// Share the active-use counter so callers can mark the scratch pool busy during execution.
-    pub fn in_use_counter(&self) -> Arc<AtomicU32> {
-        Arc::clone(&self.in_use)
-    }
 }
 
 impl EphemeralVramPool for VmmScratchPoolHandle {
@@ -225,11 +220,6 @@ impl CudnnAndGraphPool {
             gpu_id,
             estimated_bytes: AtomicU64::new(0),
         }
-    }
-
-    /// Record an observed or estimated cuDNN / CUDA-graph mempool footprint (bytes).
-    pub fn set_estimated_bytes(&self, bytes: u64) {
-        self.estimated_bytes.store(bytes, Ordering::Release);
     }
 }
 
@@ -358,7 +348,6 @@ pub struct TrackedEphemeralPool {
     live_bytes: AtomicU64,
     idle: AtomicBool,
     trim_count: AtomicU64,
-    on_trim: Option<Box<dyn Fn(u64) -> u64 + Send + Sync>>,
 }
 
 impl TrackedEphemeralPool {
@@ -375,17 +364,7 @@ impl TrackedEphemeralPool {
             live_bytes: AtomicU64::new(initial_bytes),
             idle: AtomicBool::new(true),
             trim_count: AtomicU64::new(0),
-            on_trim: None,
         }
-    }
-
-    pub fn with_on_trim(mut self, f: impl Fn(u64) -> u64 + Send + Sync + 'static) -> Self {
-        self.on_trim = Some(Box::new(f));
-        self
-    }
-
-    pub fn set_live_bytes(&self, bytes: u64) {
-        self.live_bytes.store(bytes, Ordering::Release);
     }
 
     pub fn set_idle(&self, idle: bool) {
@@ -424,13 +403,8 @@ impl EphemeralVramPool for TrackedEphemeralPool {
         }
         let current = self.live_bytes.load(Ordering::Acquire);
         self.trim_count.fetch_add(1, Ordering::AcqRel);
-        let freed = match &self.on_trim {
-            Some(cb) => cb(current).min(current),
-            None => current,
-        };
-        self.live_bytes
-            .store(current.saturating_sub(freed), Ordering::Release);
-        freed
+        self.live_bytes.store(0, Ordering::Release);
+        current
     }
 }
 
@@ -558,13 +532,6 @@ pub struct AdmissionPlan {
     pub current_free_bytes: u64,
     pub projected_free_bytes: u64,
     pub actions: Vec<AdmissionAction>,
-}
-
-impl AdmissionPlan {
-    /// Returns `true` when free VRAM already satisfies `needed_bytes` with zero reclaim actions.
-    pub fn is_immediate(&self) -> bool {
-        self.actions.is_empty() && self.current_free_bytes >= self.needed_bytes
-    }
 }
 
 /// Typed, actionable Tier-4 refusal returned when a request's verified VRAM requirement cannot fit
@@ -762,14 +729,6 @@ impl GpuDeviceContext {
         let name = pool.name().to_owned();
         st.ephemeral_pools.retain(|p| p.name() != name);
         st.ephemeral_pools.push(pool);
-    }
-
-    /// Unregister an ephemeral pool by name. Returns `true` if a matching pool was removed.
-    pub fn unregister_ephemeral_pool(&self, name: &str) -> bool {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let before = st.ephemeral_pools.len();
-        st.ephemeral_pools.retain(|p| p.name() != name);
-        st.ephemeral_pools.len() < before
     }
 
     /// Trim a specific registered ephemeral pool by name outside the device lock, returning freed
@@ -1409,13 +1368,6 @@ impl GpuMemoryAuthority {
         }
     }
 
-    /// Override the default driver overhead reserve applied to newly registered GPUs.
-    pub fn with_driver_overhead_bytes(self, driver_overhead_bytes: u64) -> Self {
-        self.driver_overhead_bytes
-            .store(driver_overhead_bytes, Ordering::Release);
-        self
-    }
-
     /// Current global host-RAM budget used by Tier-3 demotion vs. NVMe eviction planning.
     pub fn host_ram_budget_bytes(&self) -> u64 {
         self.host_ram_budget_bytes.load(Ordering::Acquire)
@@ -1475,14 +1427,6 @@ impl GpuMemoryAuthority {
             .unwrap_or_else(|e| e.into_inner())
             .values()
             .cloned()
-            .collect()
-    }
-
-    /// Snapshot residency across all registered GPUs in ascending physical GPU order.
-    pub fn snapshot_all(&self) -> Vec<GpuResidencySnapshot> {
-        self.device_contexts()
-            .into_iter()
-            .map(|ctx| ctx.snapshot())
             .collect()
     }
 

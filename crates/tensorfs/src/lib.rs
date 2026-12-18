@@ -62,6 +62,8 @@ pub use session::{
     Read, ReadInto, Ref, Request, TokenProvider, Writer, WriterOptions,
 };
 #[cfg(all(feature = "net", feature = "quantize"))]
+pub mod quantize;
+#[cfg(all(feature = "net", feature = "quantize"))]
 pub use session::{
     FitDetails, Normalization, NormalizationResult, NormalizeBf16Tensor, Quantization, QuantizationResult,
     QuantizedTensor, QuantizeFit, QuantizeTensor, quantization_implementation,

@@ -696,14 +696,6 @@ pub fn encode_rgba_with_format(
     }
 }
 
-/// Encode a uniform [`strassen_media::image::RgbaImage`] in the requested [`ImageFormat`].
-pub fn encode_uniform_rgba(
-    image: &strassen_media::image::RgbaImage,
-    format: ImageFormat,
-) -> Result<Vec<u8>> {
-    encode_rgba_with_format(&image.data, image.width as u32, image.height as u32, format)
-}
-
 /// Run an RGB8 pixel post-processor (`f`) over a uniform RGBA8 buffer while preserving every
 /// pixel's exact 8-bit alpha value (`0..=255`).
 pub fn apply_rgb_postprocess_to_rgba8<F>(mut rgba: Vec<u8>, f: F) -> Result<Vec<u8>>

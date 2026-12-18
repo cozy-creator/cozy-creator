@@ -1304,7 +1304,7 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send + ?Sized>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_p_h3_image_warm_key(
     device: i32,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
     primary_sha256: &str,
     vae_sha256: &str,
     vae_comp_name: &str,
@@ -1315,7 +1315,6 @@ pub(crate) fn build_p_h3_image_warm_key(
     WarmRunnerKey::new(
         ModelFamily::PH3Image,
         device,
-        vram_budget_bytes,
         primary_sha256,
         vae_sha256,
         quant_policy,
@@ -1375,13 +1374,12 @@ impl Runner for WarmPH3ImageRunner {
         Ok(())
     }
 
-    fn release_ephemera(&mut self) {
+    fn release_scratch(&mut self) {
         #[cfg(feature = "cuda")]
         {
             self.vae_bridge.clear_graph_state();
             self.pipeline.clear_cached_ctx();
             self.pipeline.engine().release_ephemeral_buffers();
-            self.pipeline.engine().reclaim_own_vmm_weights();
         }
     }
 

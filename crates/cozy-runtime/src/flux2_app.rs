@@ -15,13 +15,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
-use strassen_media::image::{encode_png_rgba_auto, f32_chw_to_rgba_u8};
 #[cfg(any(feature = "cuda", feature = "metal"))]
-use sdxl::vae::VaeConfig;
-use sdxl::vae::{VaeDecoder, VaeTileConfig, check_finite_rgb, flux2_unpatchify_bn_f32};
+use sdxl::vae::{VaeConfig, VaeTileConfig};
+#[cfg(any(feature = "cuda", feature = "metal", test))]
+use sdxl::vae::check_finite_rgb;
 use strassen::adapter::{
     AttentionBackend, InferenceProfile, LoraSet, QuantPolicy, parse_lora_key,
 };
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
@@ -47,7 +48,6 @@ use crate::model_app::{
     AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
     Runner,
 };
-use crate::sdxl_app::upload_nchw_for_vae;
 use crate::server::{GenerationParams, OutputSchema, parse_generation_params};
 use crate::warm_cache::{SharedVaeKey, WarmAdapterKey, WarmRunnerKey};
 
@@ -575,7 +575,7 @@ pub(crate) fn flux2_adapter_keys(loras: &[Flux2LoraSlot]) -> Vec<WarmAdapterKey>
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_flux2_warm_key(
     device: i32,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
     variant_name: &str,
     primary_sha256: &str,
     vae_weights_fp: &str,
@@ -589,7 +589,6 @@ pub(crate) fn build_flux2_warm_key(
     WarmRunnerKey::new(
         ModelFamily::Flux2,
         device,
-        vram_budget_bytes,
         primary_sha256,
         vae_weights_fp,
         quant_policy,
@@ -616,7 +615,21 @@ pub struct WarmFlux2Runner {
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
 impl WarmFlux2Runner {
-    pub(crate) fn release_gpu_ephemera(&mut self) {
+    pub(crate) fn release_scratch_only(&mut self) {
+        self.runner.clear_step_state();
+        self.runner.engine().release_ephemeral_buffers();
+        if let Some(vae_engine) = &self.vae_engine {
+            vae_engine.release_ephemeral_buffers();
+        }
+        self.vae_decoder = None;
+        self.vae_engine = None;
+        if let Some(shared) = self.shared_vae.take() {
+            shared.engine.release_ephemeral_buffers();
+            drop(shared);
+        }
+    }
+
+    pub(crate) fn demote_to_host_ram(&mut self) {
         // Destroy captured StepGraph + non-VMM persistent Flux2StepState DeviceBufs before
         // releasing ephemeral scratch and VMM weight pages.
         self.runner.clear_step_state();
@@ -684,10 +697,17 @@ impl Runner for WarmFlux2Runner {
         Ok(())
     }
 
-    fn release_ephemera(&mut self) {
+    fn release_scratch(&mut self) {
         #[cfg(any(feature = "cuda", feature = "metal"))]
         {
-            self.release_gpu_ephemera();
+            self.release_scratch_only();
+        }
+    }
+
+    fn demote(&mut self) {
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        {
+            self.demote_to_host_ram();
         }
     }
 
@@ -1250,46 +1270,6 @@ pub(crate) fn load_flux2_lora_set(loras: &[Flux2LoraSlot]) -> Result<Option<Arc<
     } else {
         Ok(Some(Arc::new(set)))
     }
-}
-
-/// Decode unpacked or packed FLUX.2 latents through `AutoencoderKLFlux2` (`sdxl::vae::VaeDecoder`)
-/// with the [`check_finite_rgb`] NaN/Inf gate and encode PNG RGB bytes.
-#[allow(clippy::too_many_arguments)]
-pub fn decode_flux2_latent_with_check_finite_rgb(
-    vae_decoder: &VaeDecoder,
-    ctx: &StepCtx,
-    packed_latent_f32: &[f32],
-    width: u32,
-    height: u32,
-    bn_mean: &[f32],
-    bn_var: &[f32],
-    bn_eps: f32,
-    tile: VaeTileConfig,
-) -> Result<Vec<u8>> {
-    let patch_px = flux_2::FLUX2_PATCH_PX as usize;
-    let h_p = (height as usize) / patch_px;
-    let w_p = (width as usize) / patch_px;
-    let unpacked = flux2_unpatchify_bn_f32(
-        packed_latent_f32,
-        Some(bn_mean),
-        Some(bn_var),
-        h_p,
-        w_p,
-        vae_decoder.config.latent_channels as usize,
-        bn_eps,
-    );
-    let h_lat = h_p * 2;
-    let w_lat = w_p * 2;
-    let z = upload_nchw_for_vae(
-        ctx,
-        &unpacked,
-        [1, vae_decoder.config.latent_channels as usize, h_lat, w_lat],
-    )?;
-    let decoded_chw_f32 = vae_decoder.decode_tiled_to_host_f32(ctx, &z, false, tile)?;
-    let out_c = vae_decoder.config.out_channels as usize;
-    let (rgba_u8, _stats) = f32_chw_to_rgba_u8(&decoded_chw_f32, out_c, width, height)
-        .map_err(|e| Error::Kernel(e.to_string()))?;
-    encode_png_rgba_auto(&rgba_u8, width, height).map_err(|e| Error::Kernel(e.to_string()))
 }
 
 /// Minimum usable GPU VRAM required to keep the `FLUX.2` `AutoencoderKLFlux2` decoder co-resident

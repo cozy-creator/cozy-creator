@@ -667,7 +667,7 @@ pub(crate) fn load_hunyuan_image_3_lora_set(
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn build_hunyuan_image_3_warm_key(
     device: i32,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
     primary_sha256: &str,
     _lora_digests: &[(String, String)],
     quant_policy: QuantPolicy,
@@ -675,7 +675,6 @@ pub(crate) fn build_hunyuan_image_3_warm_key(
     WarmRunnerKey::new(
         ModelFamily::HunyuanImage3,
         device,
-        vram_budget_bytes,
         primary_sha256,
         primary_sha256,
         quant_policy,
@@ -733,11 +732,10 @@ impl Runner for WarmHunyuanImage3Runner {
         Ok(())
     }
 
-    fn release_ephemera(&mut self) {
+    fn release_scratch(&mut self) {
         #[cfg(feature = "cuda")]
         {
             self.engine.release_ephemeral_buffers();
-            self.engine.reclaim_own_vmm_weights();
         }
     }
 

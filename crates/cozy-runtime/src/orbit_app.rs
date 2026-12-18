@@ -24,7 +24,6 @@ use std::sync::atomic::AtomicBool;
 #[cfg(feature = "cuda")]
 use std::time::Instant;
 
-use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
 #[cfg(feature = "cuda")]
 use strassen_media::mux::Mp4Reader;
 use strassen_media::mux::Mp4StreamWriter;
@@ -41,14 +40,12 @@ use minimax_h3::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use strassen::{Error, Result};
-use tensorfs::sha256::hex_digest;
 
 #[cfg(feature = "cuda")]
 use crate::llm_client::{LlmClientConfig, SharedLlmClientCache};
 use crate::media_io::{ImageInputSource, StagedInputError, StagedInputs};
 use crate::minimax_h3_app::{MinimaxH3Request, fit_cover_center_crop_rgb8};
 use crate::model_app::{AppBinding, AppOutputs, strip_unconsumed_host_fields};
-use crate::server::{validate_spool_dir_pub, write_spool_file_checked_pub};
 #[cfg(feature = "cuda")]
 use crate::server::send_progress_frame;
 
@@ -769,77 +766,6 @@ pub(crate) fn run_orbit_on_warm_runner<W: Write + Send + ?Sized>(
         cancelled: false,
         peak_vram_bytes: h3_out.peak_vram_bytes,
     })
-}
-
-/// Write `orbit` silent all-intra MP4 artifact into `<spool>/video-0` and canonical
-/// `result.canonical` carrying exact `{"orbit": {"degrees": 360, "direction": "cw", "loops": true}}`.
-pub fn write_orbit_spool_outputs(
-    invoke: &executor_api::Invoke,
-    variant_name: &str,
-    out: &OrbitOutput,
-) -> io::Result<(ResultRef, Vec<Output>)> {
-    validate_spool_dir_pub(&invoke.spool)?;
-    let size_bytes = out.mp4_bytes.len() as u64;
-    if invoke.max_output_bytes > 0 && size_bytes > invoke.max_output_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "orbit MP4 bytes ({size_bytes}) exceed max_output_bytes ({})",
-                invoke.max_output_bytes
-            ),
-        ));
-    }
-
-    let asset_ref = format!("attempt:{}/video/0", invoke.request_id);
-    let spool_file = invoke.spool.join("video-0");
-    write_spool_file_checked_pub(&spool_file, &out.mp4_bytes)?;
-
-    let mp4_digest = format!("sha256:{}", hex_digest(&out.mp4_bytes));
-    let orbit_meta = orbit_metadata_json();
-    let outputs = vec![Output {
-        output_id: "video".into(),
-        asset_ref: asset_ref.clone(),
-        kind: "video".into(),
-        media_type: "video/mp4".into(),
-        size_bytes: Some(size_bytes),
-    }];
-
-    let doc = json!({
-        "video": {
-            "asset_ref": asset_ref,
-            "kind": "video",
-            "media_type": "video/mp4",
-            "width": out.width,
-            "height": out.height,
-            "num_frames": out.loop_frames,
-            "fps": 24,
-            "has_audio": false,
-            "keyframe_interval": 1,
-            "digest": mp4_digest,
-            "length": size_bytes,
-            "seed": out.seed,
-            "metadata": orbit_meta,
-        },
-        "orbit": orbit_meta["orbit"],
-        "model": variant_name,
-        "backdrop": out.backdrop.as_str(),
-        "loop_mode": match out.loop_mode {
-            OrbitLoopMode::Pinned => "pinned",
-            OrbitLoopMode::Bridged => "bridged",
-        },
-        "seam_psnr_db": out.seam_psnr_db,
-        "caption": out.caption,
-        "seed": out.seed,
-    });
-    let doc_bytes = serde_json::to_vec(&doc)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    write_spool_file_checked_pub(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
-
-    let result_ref = ResultRef {
-        digest: format!("sha256:{}", hex_digest(&doc_bytes)),
-        length: doc_bytes.len() as u64,
-    };
-    Ok((result_ref, outputs))
 }
 
 #[cfg(test)]

@@ -12,13 +12,12 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
 use face_detailer::{
     CompositeConfig, DetailerConfig, DetectedFace, FaceDetailerPipeline, FaceDetector,
     FaceEmbedder, FaceRefineRequest, FaceRefiner, FeatheredMask, HistogramGeometryEmbedder,
@@ -42,7 +41,6 @@ use strassen::engine::Engine;
 use crate::dispatch::{ModelFamily, ResolvedModel};
 use strassen::{Error, Result};
 use strassen_media::{RgbImage, RoundingMode, resize_bilinear_rgb8};
-use tensorfs::sha256::hex_digest;
 use tensorfs::store::Checkpoint;
 
 use crate::dispatch::{
@@ -61,9 +59,7 @@ use crate::model_app::{
     AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
     Runner, strip_unconsumed_host_fields,
 };
-use crate::server::{
-    send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
-};
+use crate::server::send_progress_frame;
 use crate::warm_cache::WarmRunnerKey;
 
 #[cfg(feature = "cuda")]
@@ -707,89 +703,6 @@ impl LoadedFaceIdentityModels {
             }
         }
     }
-
-    /// Execute either Phase 1 (`Refine`, per-frame) or Phase 2 (`Lock`, temporally smoothed EMA
-    /// video sequence via [`run_face_lock_video_pass`]) across contiguous RGB8 video frames.
-    ///
-    /// Returns `(processed_frames, total_faces_detected, total_faces_processed)`.
-    pub fn apply_video_post_pass(
-        &self,
-        frames: &[RgbImage],
-        references: &[RgbImage],
-        opts: &FaceIdentityPostPassOptions,
-    ) -> std::result::Result<(Vec<RgbImage>, usize, usize), String> {
-        if !opts.mode.is_enabled() || frames.is_empty() || references.is_empty() {
-            return Ok((frames.to_vec(), 0, 0));
-        }
-        let fallback_embedder = HistogramGeometryEmbedder::default();
-        let embedder_ref: &dyn FaceEmbedder = match self.embedder.as_ref() {
-            Some(arc) => arc,
-            None => &fallback_embedder,
-        };
-
-        match opts.mode {
-            FaceIdentityMode::Off => Ok((frames.to_vec(), 0, 0)),
-            FaceIdentityMode::Refine => {
-                let mut refiner = ReferenceGuidedTileRefiner::new(opts.strength);
-                let mut out_frames = Vec::with_capacity(frames.len());
-                let mut detected = 0usize;
-                let mut processed = 0usize;
-                for frame in frames {
-                    let res = run_face_refine_pass(
-                        frame,
-                        references,
-                        &self.detector,
-                        embedder_ref,
-                        &mut refiner,
-                        opts,
-                    )?;
-                    detected = detected.saturating_add(res.faces_detected);
-                    processed = processed.saturating_add(res.faces_processed);
-                    out_frames.push(res.image);
-                }
-                Ok((out_frames, detected, processed))
-            }
-            FaceIdentityMode::Lock => {
-                let seq = if let Some(ref swapper) = self.swapper {
-                    run_face_lock_video_pass(
-                        frames,
-                        references,
-                        &self.detector,
-                        embedder_ref,
-                        swapper,
-                        None,
-                        opts,
-                    )?
-                } else {
-                    let refiner = ReferenceGuidedTileRefiner::new(opts.strength);
-                    let backend = DiffusionFaceSwapBackend::new(
-                        "cozy-reference-diffusion-swap",
-                        256,
-                        refiner,
-                    )
-                    .map_err(calm_face_swap_error)?;
-                    run_face_lock_video_pass(
-                        frames,
-                        references,
-                        &self.detector,
-                        embedder_ref,
-                        &backend,
-                        None,
-                        opts,
-                    )?
-                };
-                let mut detected = 0usize;
-                let mut processed = 0usize;
-                let mut out_frames = Vec::with_capacity(seq.len());
-                for frame_out in seq {
-                    detected = detected.saturating_add(frame_out.tracked_detections.len());
-                    processed = processed.saturating_add(frame_out.swapped_faces.len());
-                    out_frames.push(frame_out.image);
-                }
-                Ok((out_frames, detected, processed))
-            }
-        }
-    }
 }
 
 #[cfg(feature = "cuda")]
@@ -1381,7 +1294,7 @@ pub fn execute_face_identity_with_models<W: Write + ?Sized>(
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn build_face_identity_warm_key(
     device: i32,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
     primary_sha256: &str,
     bindings: &FaceIdentityBindings,
     sidecar_path: &Path,
@@ -1390,7 +1303,6 @@ pub(crate) fn build_face_identity_warm_key(
     let mut key = WarmRunnerKey::new(
         ModelFamily::FaceIdentity,
         device,
-        vram_budget_bytes,
         primary_sha256,
         "",
         quant_policy,
@@ -1439,11 +1351,10 @@ impl Runner for WarmFaceIdentityRunner {
         false
     }
 
-    fn release_ephemera(&mut self) {
+    fn release_scratch(&mut self) {
         #[cfg(feature = "cuda")]
         {
             self.engine.release_ephemeral_buffers();
-            self.engine.reclaim_own_vmm_weights();
         }
     }
 
@@ -1673,138 +1584,6 @@ impl ModelApp for FaceIdentityApp {
     }
 }
 
-/// Write standalone `face-identity` output artifact(s) into `<spool>/image-{i}` and `result.canonical`.
-pub fn write_face_identity_spool_outputs(
-    invoke: &executor_api::Invoke,
-    variant_name: &str,
-    req: &FaceIdentityRequest,
-    out: &FaceIdentityOutput,
-) -> io::Result<(ResultRef, Vec<Output>)> {
-    validate_spool_dir_pub(&invoke.spool)?;
-
-    if req.entrypoint == FaceIdentityEntrypoint::ExtractFaces {
-        let mut total_bytes = 0u64;
-        let mut outputs = Vec::with_capacity(out.extracted_images.len());
-        let mut asset_objects = Vec::with_capacity(out.extracted_images.len());
-        let mut source_ref_indices = Vec::with_capacity(out.extracted_images.len());
-
-        for (idx, crop) in out.extracted_images.iter().enumerate() {
-            let size_bytes = crop.bytes.len() as u64;
-            total_bytes = total_bytes.saturating_add(size_bytes);
-            if invoke.max_output_bytes > 0 && total_bytes > invoke.max_output_bytes {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "Output image bytes ({total_bytes}) exceed the maximum allowed size ({} bytes).",
-                        invoke.max_output_bytes
-                    ),
-                ));
-            }
-            let asset_ref = format!("attempt:{}/image/{idx}", invoke.request_id);
-            let spool_file = invoke.spool.join(format!("image-{idx}"));
-            write_spool_file_checked_pub(&spool_file, &crop.bytes)?;
-
-            let digest = format!("sha256:{}", hex_digest(&crop.bytes));
-            outputs.push(Output {
-                output_id: format!("images[{idx}]"),
-                asset_ref: asset_ref.clone(),
-                kind: "image".into(),
-                media_type: out.media_type.into(),
-                size_bytes: Some(size_bytes),
-            });
-            asset_objects.push(json!({
-                "asset_ref": asset_ref,
-                "kind": "image",
-                "media_type": out.media_type,
-                "width": crop.width,
-                "height": crop.height,
-                "digest": digest,
-                "length": size_bytes,
-                "source_ref_index": crop.source_ref_index,
-            }));
-            source_ref_indices.push(crop.source_ref_index);
-        }
-
-        let mut doc = serde_json::Map::new();
-        doc.insert("images".into(), Value::Array(asset_objects));
-        doc.insert("model".into(), json!(variant_name));
-        doc.insert("entrypoint".into(), json!(req.entrypoint.as_str()));
-        doc.insert("faces_detected".into(), json!(out.faces_detected));
-        doc.insert(
-            req.entrypoint.processed_field_name().into(),
-            json!(out.faces_processed),
-        );
-        doc.insert("source_ref_indices".into(), json!(source_ref_indices));
-
-        let doc_bytes = serde_json::to_vec(&Value::Object(doc))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        write_spool_file_checked_pub(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
-
-        let result_ref = ResultRef {
-            digest: format!("sha256:{}", hex_digest(&doc_bytes)),
-            length: doc_bytes.len() as u64,
-        };
-        return Ok((result_ref, outputs));
-    }
-
-    let size_bytes = out.bytes.len() as u64;
-    if invoke.max_output_bytes > 0 && size_bytes > invoke.max_output_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "Output image size ({size_bytes} bytes) exceeds the maximum allowed size ({} bytes).",
-                invoke.max_output_bytes
-            ),
-        ));
-    }
-
-    let asset_ref = format!("attempt:{}/image/0", invoke.request_id);
-    let spool_file = invoke.spool.join("image-0");
-    write_spool_file_checked_pub(&spool_file, &out.bytes)?;
-
-    let digest = format!("sha256:{}", hex_digest(&out.bytes));
-    let outputs = vec![Output {
-        output_id: "image".into(),
-        asset_ref: asset_ref.clone(),
-        kind: "image".into(),
-        media_type: out.media_type.into(),
-        size_bytes: Some(size_bytes),
-    }];
-
-    let mut doc = serde_json::Map::new();
-    doc.insert(
-        "image".into(),
-        json!({
-            "asset_ref": asset_ref,
-            "kind": "image",
-            "media_type": out.media_type,
-            "width": out.width,
-            "height": out.height,
-            "digest": digest,
-            "length": size_bytes,
-        }),
-    );
-    doc.insert("model".into(), json!(variant_name));
-    doc.insert("entrypoint".into(), json!(req.entrypoint.as_str()));
-    doc.insert("width".into(), json!(out.width));
-    doc.insert("height".into(), json!(out.height));
-    doc.insert("faces_detected".into(), json!(out.faces_detected));
-    doc.insert(
-        req.entrypoint.processed_field_name().into(),
-        json!(out.faces_processed),
-    );
-
-    let doc_bytes = serde_json::to_vec(&Value::Object(doc))
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    write_spool_file_checked_pub(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
-
-    let result_ref = ResultRef {
-        digest: format!("sha256:{}", hex_digest(&doc_bytes)),
-        length: doc_bytes.len() as u64,
-    };
-    Ok((result_ref, outputs))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1954,35 +1733,9 @@ mod tests {
             cancelled: false,
             peak_vram_bytes: 0,
         };
-        let dir = tempfile::tempdir().unwrap();
-        let invoke: executor_api::Invoke = serde_json::from_value(json!({
-            "request_id": "req-extract-2",
-            "construction": "face-identity",
-            "entrypoint": "extract_faces",
-            "spool": dir.path(),
-            "max_output_bytes": 0
-        }))
-        .unwrap();
-        let (res_ref, outputs) = write_face_identity_spool_outputs(
-            &invoke,
-            "face-identity",
-            &extract_req,
-            &out_with_crops,
-        )
-        .unwrap();
-        assert_eq!(outputs.len(), 1);
-        assert_eq!(outputs[0].output_id, "images[0]");
-        assert_eq!(outputs[0].asset_ref, "attempt:req-extract-2/image/0");
-        assert!(dir.path().join("image-0").is_file());
-        assert!(res_ref.length > 0);
-        let doc: Value = serde_json::from_slice(
-            &std::fs::read(dir.path().join(RESULT_DOCUMENT)).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(doc["entrypoint"], "extract_faces");
-        assert_eq!(doc["crops_extracted"], 1);
-        assert_eq!(doc["source_ref_indices"], json!([0]));
-        assert_eq!(doc["images"].as_array().unwrap().len(), 1);
+        assert_eq!(out_with_crops.extracted_images.len(), 1);
+        assert_eq!(out_with_crops.extracted_images[0].source_ref_index, 0);
+        assert_eq!(extract_req.entrypoint.processed_field_name(), "crops_extracted");
     }
 
     #[test]
@@ -2194,29 +1947,9 @@ mod tests {
         assert_eq!(swap_out.media_type, "image/webp");
         assert_eq!(&swap_out.bytes[..4], b"RIFF");
         assert_eq!(&swap_out.bytes[8..12], b"WEBP");
-
-        let dir = tempfile::tempdir().unwrap();
-        let invoke: executor_api::Invoke = serde_json::from_value(json!({
-            "request_id": "req-face-2",
-            "construction": "face-identity",
-            "entrypoint": "swap_face",
-            "spool": dir.path(),
-            "max_output_bytes": 0
-        }))
-        .unwrap();
-        let (res_ref, outputs) =
-            write_face_identity_spool_outputs(&invoke, "face-identity", &swap_req, &swap_out)
-                .unwrap();
-        assert_eq!(outputs.len(), 1);
-        assert_eq!(outputs[0].output_id, "image");
-        assert!(res_ref.length > 0);
-        let doc: Value = serde_json::from_slice(
-            &std::fs::read(dir.path().join(RESULT_DOCUMENT)).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(doc["entrypoint"], "swap_face");
-        assert_eq!(doc["faces_swapped"], 0);
-        assert_eq!(doc["faces_detected"], 0);
+        assert_eq!(swap_req.entrypoint.processed_field_name(), "faces_swapped");
+        assert_eq!(swap_out.faces_processed, 0);
+        assert_eq!(swap_out.faces_detected, 0);
     }
 
     #[test]

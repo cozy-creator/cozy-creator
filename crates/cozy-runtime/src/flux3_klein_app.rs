@@ -1113,7 +1113,7 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send + ?Sized>(
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn build_flux3_klein_warm_key(
     device: i32,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
     primary_sha256: &str,
     vae_sha256: &str,
     quant_policy: QuantPolicy,
@@ -1121,7 +1121,6 @@ pub(crate) fn build_flux3_klein_warm_key(
     WarmRunnerKey::new(
         ModelFamily::Flux3Klein,
         device,
-        vram_budget_bytes,
         primary_sha256,
         vae_sha256,
         quant_policy,
@@ -1184,13 +1183,20 @@ impl Runner for WarmFlux3KleinRunner {
         Ok(())
     }
 
-    fn release_ephemera(&mut self) {
+    fn release_scratch(&mut self) {
         #[cfg(feature = "cuda")]
         {
             self.pipeline.clear_cached_ctx();
             self.pipeline.detach_shared_vae();
             self.engine.release_ephemeral_buffers();
-            self.engine.reclaim_own_vmm_weights();
+        }
+    }
+
+    fn demote(&mut self) {
+        self.release_scratch();
+        #[cfg(feature = "cuda")]
+        {
+            let _ = self.engine.reclaim_own_vmm_weights();
         }
     }
 

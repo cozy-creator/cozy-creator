@@ -1279,7 +1279,7 @@ pub(crate) fn fibo2_adapter_keys(lora_digests: &[(String, String)]) -> Vec<WarmA
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn build_fibo2_warm_key(
     device: i32,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
     primary_sha256: &str,
     vae_weights_fp: &str,
     _lora_digests: &[(String, String)],
@@ -1288,11 +1288,23 @@ pub(crate) fn build_fibo2_warm_key(
     WarmRunnerKey::new(
         ModelFamily::Fibo2,
         device,
-        vram_budget_bytes,
         primary_sha256,
         vae_weights_fp,
         quant_policy,
     )
+}
+
+/// Release cached `StepGraph` + persistent non-VMM `DeviceBuf` staging states (`warm_states`),
+/// detach the strong shared `Flux2Vae` reference, and release ephemeral GPU scratch buffers
+/// WITHOUT unmapping resident VMM weight pages (`cr-378` RT-4).
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+pub(crate) fn release_fibo2_gpu_scratch(
+    pipeline: &mut Fibo2Pipeline,
+    engine: &strassen::engine::Engine,
+) {
+    pipeline.clear_graph_cache();
+    pipeline.detach_shared_vae();
+    engine.release_ephemeral_buffers();
 }
 
 /// Release cached `StepGraph` + persistent non-VMM `DeviceBuf` staging states (`warm_states`),
@@ -1304,9 +1316,7 @@ pub(crate) fn release_fibo2_gpu_ephemera(
     pipeline: &mut Fibo2Pipeline,
     engine: &strassen::engine::Engine,
 ) -> usize {
-    pipeline.clear_graph_cache();
-    pipeline.detach_shared_vae();
-    engine.release_ephemeral_buffers();
+    release_fibo2_gpu_scratch(pipeline, engine);
     engine.reclaim_own_vmm_weights()
 }
 
@@ -1367,7 +1377,15 @@ impl Runner for WarmFibo2Runner {
         Ok(())
     }
 
-    fn release_ephemera(&mut self) {
+    fn release_scratch(&mut self) {
+        #[cfg(feature = "cuda")]
+        {
+            self.bundle_cache.clear();
+            release_fibo2_gpu_scratch(&mut self.pipeline, &self.engine);
+        }
+    }
+
+    fn demote(&mut self) {
         #[cfg(feature = "cuda")]
         {
             self.bundle_cache.clear();

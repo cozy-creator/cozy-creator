@@ -52,19 +52,18 @@ use sdxl::ip_adapter::{
     ClipVisionConfig, ClipVisionEncoder, IpAdapterAttnWeights, IpAdapterScale, IpAdapterSteering,
     PerceiverResampler, PerceiverResamplerConfig,
 };
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use strassen_media::image::{f32_chw_to_rgba_u8, rgb8_to_rgba8, rgba8_to_nchw_neg1_1};
 use sdxl::scheduler::{
-    DpmSolverMultistepScheduler, PredictionType, SDXL_DPMPP_DEFAULT_STEPS,
-    sdxl_pack_add_embedding_input_bf16, sdxl_time_ids,
+    PredictionType, SDXL_DPMPP_DEFAULT_STEPS, sdxl_pack_add_embedding_input_bf16, sdxl_time_ids,
 };
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::scheduler::{
-    DdimScheduler, DdimSchedulerConfig, DpmSolverMultistepConfig, SdxlSchedulerConfig,
-    build_sdxl_schedule, euler_discrete_step_f32, scale_model_input_factor,
+    DdimScheduler, DdimSchedulerConfig, DpmSolverMultistepConfig, DpmSolverMultistepScheduler,
+    SdxlSchedulerConfig, build_sdxl_schedule, euler_discrete_step_f32, scale_model_input_factor,
 };
 #[cfg(any(feature = "cuda", feature = "metal"))]
-use sdxl::vae::VaeConfig;
-use sdxl::vae::{VaeDecoder, VaeEncoder, VaeTileConfig};
+use sdxl::vae::{VaeConfig, VaeDecoder, VaeEncoder, VaeTileConfig};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::SDXL_DEFAULT_TEXT_TOKENS;
 use sdxl::SDXL_LATENT_SCALE;
@@ -88,9 +87,11 @@ use crate::edit_frame::EditFrame;
 use crate::edit_frame::{PreparedEditFrame, prepare_edit_frame};
 use crate::llm_client::LlmHiddenStateQuery;
 use crate::media_io::{
-    ImageFormat, ImageInputSource, StagedInputError, StagedInputs, apply_rgb_postprocess_to_rgba8,
-    encode_rgba_with_format, parse_reference_role_field, record_edit_reference_index,
+    ImageFormat, ImageInputSource, StagedInputError, StagedInputs, parse_reference_role_field,
+    record_edit_reference_index,
 };
+#[cfg(any(feature = "cuda", feature = "metal"))]
+use crate::media_io::{apply_rgb_postprocess_to_rgba8, encode_rgba_with_format};
 use crate::minimax_h3_app::MediaSource;
 use crate::model_app::{
     AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
@@ -1173,6 +1174,7 @@ pub fn rgb8_to_nchw_neg1_1(rgb: &[u8], width: u32, height: u32) -> Result<Vec<f3
 
 /// Upload a 4D NCHW FP32 host tensor to the VAE's device using BF16 on CUDA (matching Strassen
 /// CUDA `Conv2d`'s BF16 requirement) and F32 on CPU.
+#[cfg(any(feature = "cuda", feature = "metal"))]
 pub(crate) fn upload_nchw_for_vae(
     ctx: &StepCtx,
     data: &[f32],
@@ -1241,6 +1243,7 @@ pub fn center_crop_and_resize_rgb8(
     .map_err(|e| Error::Config(format!("SDXL init_image resize failed: {e}")))
 }
 
+#[cfg(any(feature = "cuda", feature = "metal"))]
 fn validate_and_log_encoded_latent(clean_f32: &[f32], width: u32, height: u32) -> Result<()> {
     strassen_media::image::check_finite_rgb(clean_f32)
         .map_err(|e| Error::Kernel(format!("SDXL img2img encoded latent: {e}")))?;
@@ -1265,36 +1268,6 @@ fn validate_and_log_encoded_latent(clean_f32: &[f32], width: u32, height: u32) -
         "SDXL img2img VAE encoded latent stats"
     );
     Ok(())
-}
-
-/// Encode an RGB8 `init_image` through [`VaeEncoder`] (`scaling_factor = 0.13025`) and forward-noise
-/// to `start_step = sched.img2img_start_step(strength)` using [`DpmSolverMultistepScheduler::add_noise`].
-#[allow(clippy::too_many_arguments)]
-pub fn prepare_sdxl_img2img_latent(
-    vae_encoder: &VaeEncoder,
-    ctx: &StepCtx,
-    init_rgb: &[u8],
-    init_w: u32,
-    init_h: u32,
-    target_w: u32,
-    target_h: u32,
-    noise_f32: &[f32],
-    sched: &DpmSolverMultistepScheduler,
-    strength: f64,
-) -> Result<(Vec<f32>, usize)> {
-    let resized = center_crop_and_resize_rgb8(init_rgb, init_w, init_h, target_w, target_h)?;
-    let in_c = vae_encoder.config.in_channels as usize;
-    let rgba = rgb8_to_rgba8(&resized);
-    let nchw = rgba8_to_nchw_neg1_1(&rgba, in_c, target_w, target_h)
-        .map_err(|e| Error::Config(e.to_string()))?;
-    let img_tensor =
-        upload_nchw_for_vae(ctx, &nchw, [1, in_c, target_h as usize, target_w as usize])?;
-    let clean_t = vae_encoder.encode_nchw(ctx, &img_tensor, true)?;
-    let clean_f32 = ctx.to_host_f32(&clean_t)?;
-    validate_and_log_encoded_latent(&clean_f32, target_w, target_h)?;
-    let start_step = sched.img2img_start_step(strength);
-    let noisy = sched.add_noise(&clean_f32, noise_f32, start_step);
-    Ok((noisy, start_step))
 }
 
 /// Convert an `edit_frame` grayscale outpaint mask (`0` = keep original overlap, `255` = generate
@@ -1352,6 +1325,7 @@ fn image_input_source_to_media_source(src: ImageInputSource) -> MediaSource {
 /// optionally apply pixel-space feathered inpaint/outpaint compositing, and encode RGB bytes in
 /// `output_format`!
 #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 #[allow(clippy::too_many_arguments)]
 fn decode_sdxl_latent_tiled_to_png_with_inpaint(
     vae_decoder: &VaeDecoder,
@@ -1394,28 +1368,6 @@ fn decode_sdxl_latent_tiled_to_png_with_inpaint(
         })?;
     }
     encode_rgba_with_format(&rgba_u8, width, height, output_format)
-}
-
-/// Decode `[1, 4, H/8, W/8]` SDXL latents via [`VaeDecoder::decode_tiled`], run [`check_finite_rgb`],
-/// and encode PNG RGB bytes!
-pub fn decode_sdxl_latent_tiled_to_png(
-    vae_decoder: &VaeDecoder,
-    ctx: &StepCtx,
-    latent_f32: &[f32],
-    width: u32,
-    height: u32,
-    tile: VaeTileConfig,
-) -> Result<Vec<u8>> {
-    decode_sdxl_latent_tiled_to_png_with_inpaint(
-        vae_decoder,
-        ctx,
-        latent_f32,
-        width,
-        height,
-        tile,
-        None,
-        ImageFormat::Png,
-    )
 }
 
 /// Deterministic Box-Muller standard Gaussian `N(0, 1)` F32 noise vector.
@@ -1462,7 +1414,7 @@ struct WarmSdxlStepCache {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_sdxl_warm_key(
     device: i32,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
     primary_sha256: &str,
     vae_sha256: &str,
     text_encoder_1_sha256: Option<&str>,
@@ -1473,7 +1425,6 @@ pub(crate) fn build_sdxl_warm_key(
     let mut key = WarmRunnerKey::new(
         ModelFamily::Sdxl,
         device,
-        vram_budget_bytes,
         primary_sha256,
         vae_sha256,
         quant_policy,
@@ -1517,11 +1468,10 @@ struct WarmSdxlCoresident {
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
 impl WarmSdxlCoresident {
-    fn release_gpu_ephemera(&mut self) {
+    fn release_scratch_only(&mut self) {
         self.step_cache = None;
         self.vae_ctx = None;
         self.engine.release_ephemeral_buffers();
-        self.engine.reclaim_own_vmm_weights();
     }
 }
 
@@ -1564,11 +1514,11 @@ impl Runner for WarmSdxlRunner {
         }
     }
 
-    fn release_ephemera(&mut self) {
+    fn release_scratch(&mut self) {
         #[cfg(any(feature = "cuda", feature = "metal"))]
         {
             if let Some(c) = self.coresident.as_mut() {
-                c.release_gpu_ephemera();
+                c.release_scratch_only();
             }
         }
     }

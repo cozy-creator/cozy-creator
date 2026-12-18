@@ -14,7 +14,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::Path;
 #[cfg(any(feature = "cuda", test))]
 use std::path::PathBuf;
@@ -23,7 +23,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
 use ltx_2_5::runner::Ltx25Pipeline;
 #[cfg(feature = "cuda")]
 use ltx_2_5::DFR_DETAILING_LORA_STRENGTH;
@@ -53,7 +52,6 @@ use strassen::{DenoiseGeometry, Error, Result};
 use strassen_media::mux::{
     Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, try_decode_wav_stereo_f32,
 };
-use tensorfs::sha256::hex_digest;
 use tensorfs::store::Checkpoint;
 
 use crate::dispatch::ModelFamily;
@@ -68,9 +66,7 @@ use crate::model_app::{
     AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
     Runner, strip_unconsumed_host_fields,
 };
-use crate::server::{
-    send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
-};
+use crate::server::send_progress_frame;
 #[cfg(feature = "cuda")]
 use crate::warm_cache::WarmAdapterKey;
 use crate::warm_cache::WarmRunnerKey;
@@ -1380,45 +1376,6 @@ fn mux_ltx25_mp4(
     Ok(bytes)
 }
 
-/// Execute LTX-2.5 two-stage Audio+Video end-to-end against pre-built Strassen v1 components
-/// (works identically on both CPU and CUDA engines!).
-#[allow(clippy::too_many_arguments)]
-pub fn execute_ltx25_with_components<W: Write + Send>(
-    request_id: &str,
-    req: &Ltx25Request,
-    connectors: &mut Ltx25TextConnectors,
-    pipeline: &mut Ltx25Pipeline,
-    upsampler: &LTX2LatentUpsamplerModel,
-    video_vae: &AutoencoderKLLTX2Video,
-    audio_vae: &AutoencoderKLLTX2Audio,
-    vocoder: &LTX2VocoderWithBWE,
-    llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&SharedLlmClientCache>,
-    work_dir: &Path,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> Result<Ltx25Output> {
-    execute_ltx25_with_components_extended(
-        request_id,
-        req,
-        connectors,
-        pipeline,
-        upsampler,
-        video_vae,
-        audio_vae,
-        vocoder,
-        Ltx25IcLoraMetadata::default(),
-        None,
-        None,
-        Ltx25IcLoraMetadata::default(),
-        llm_cfg,
-        llm_cache,
-        work_dir,
-        cancel_flag,
-        writer,
-    )
-}
-
 struct OwnedKeyframeTensors {
     frame_idx: i32,
     strength: f32,
@@ -2629,7 +2586,7 @@ fn execute_ltx25_pickup<W: Write + Send + ?Sized>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_ltx25_warm_key(
     device: i32,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
     primary_sha256: &str,
     connectors_sha256: &str,
     connectors_comp: &str,
@@ -2646,7 +2603,6 @@ pub(crate) fn build_ltx25_warm_key(
     WarmRunnerKey::new(
         ModelFamily::Ltx25,
         device,
-        vram_budget_bytes,
         primary_sha256,
         video_vae_sha256,
         quant_policy,
@@ -2715,12 +2671,11 @@ impl Runner for WarmLtx25Runner {
         Ok(())
     }
 
-    fn release_ephemera(&mut self) {
+    fn release_scratch(&mut self) {
         #[cfg(feature = "cuda")]
         {
             self.pipeline.deactivate_plan();
             self.pipeline.engine().release_ephemeral_buffers();
-            self.pipeline.engine().reclaim_own_vmm_weights();
         }
     }
 
@@ -2736,14 +2691,13 @@ impl Runner for WarmLtx25Runner {
 #[cfg(feature = "cuda")]
 fn build_ltx25_follower_warm_key(
     device: i32,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
     primary_sha256: &str,
     quant_policy: QuantPolicy,
 ) -> WarmRunnerKey {
     WarmRunnerKey::new(
         ModelFamily::Ltx25,
         device,
-        vram_budget_bytes,
         primary_sha256,
         "dit-only",
         quant_policy,
@@ -3691,77 +3645,6 @@ impl ModelApp for Ltx25App {
             ))
         }
     }
-}
-
-/// Write LTX-2.5 MP4 artifact into `<spool>/video-0` and canonical `result.canonical`,
-/// returning `(ResultRef, Vec<Output>)` matching Engine's wire contract.
-pub fn write_ltx25_spool_outputs(
-    invoke: &executor_api::Invoke,
-    variant_name: &str,
-    out: &Ltx25Output,
-) -> io::Result<(ResultRef, Vec<Output>)> {
-    validate_spool_dir_pub(&invoke.spool)?;
-    let size_bytes = out.mp4_bytes.len() as u64;
-    if invoke.max_output_bytes > 0 && size_bytes > invoke.max_output_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "LTX-2.5 MP4 bytes ({size_bytes}) exceed max_output_bytes ({})",
-                invoke.max_output_bytes
-            ),
-        ));
-    }
-
-    let asset_ref = format!("attempt:{}/video/0", invoke.request_id);
-    let spool_file = invoke.spool.join("video-0");
-    write_spool_file_checked_pub(&spool_file, &out.mp4_bytes)?;
-
-    let mp4_digest = format!("sha256:{}", hex_digest(&out.mp4_bytes));
-    let outputs = vec![Output {
-        output_id: "video".into(),
-        asset_ref: asset_ref.clone(),
-        kind: "video".into(),
-        media_type: "video/mp4".into(),
-        size_bytes: Some(size_bytes),
-    }];
-
-    let mut doc = json!({
-        "video": {
-            "asset_ref": asset_ref,
-            "kind": "video",
-            "media_type": "video/mp4",
-            "width": out.width,
-            "height": out.height,
-            "num_frames": out.num_frames,
-            "fps": out.fps,
-            "has_audio": out.has_audio,
-            "audio_sample_rate": out.audio_sample_rate,
-            "digest": mp4_digest,
-            "length": size_bytes,
-            "seed": out.seed,
-        },
-        "model": variant_name,
-        "width": out.width,
-        "height": out.height,
-        "num_frames": out.num_frames,
-        "fps": out.fps,
-        "has_audio": out.has_audio,
-        "seed": out.seed,
-    });
-    if let Some(ref prompt) = out.effective_prompt
-        && let Some(obj) = doc.as_object_mut()
-    {
-        obj.insert("prompt".into(), json!(prompt));
-    }
-    let doc_bytes = serde_json::to_vec(&doc)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    write_spool_file_checked_pub(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
-
-    let result_ref = ResultRef {
-        digest: format!("sha256:{}", hex_digest(&doc_bytes)),
-        length: doc_bytes.len() as u64,
-    };
-    Ok((result_ref, outputs))
 }
 
 #[cfg(test)]

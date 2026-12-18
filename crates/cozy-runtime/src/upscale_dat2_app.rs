@@ -9,13 +9,12 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use strassen::adapter::QuantPolicy;
@@ -25,7 +24,6 @@ use strassen::engine::Engine;
 #[cfg(feature = "cuda")]
 use strassen::engine::EngineConfig;
 use strassen::{Error, Result};
-use tensorfs::sha256::hex_digest;
 use upscale_dat2::{Dat2Model, Resolution, RgbaImage};
 
 use crate::llm_client::LlmHiddenStateQuery;
@@ -37,9 +35,7 @@ use crate::model_app::{
     AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
     Runner, strip_unconsumed_host_fields,
 };
-use crate::server::{
-    send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
-};
+use crate::server::send_progress_frame;
 use crate::warm_cache::WarmRunnerKey;
 
 #[cfg(feature = "cuda")]
@@ -232,7 +228,7 @@ pub fn execute_upscale_dat2_with_model<W: Write + ?Sized>(
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn build_upscale_dat2_warm_key(
     device: i32,
-    vram_budget_bytes: u64,
+    _vram_budget_bytes: u64,
     primary_sha256: &str,
     component_name: &str,
     key_prefix: &str,
@@ -242,7 +238,6 @@ pub(crate) fn build_upscale_dat2_warm_key(
     WarmRunnerKey::new(
         ModelFamily::UpscaleDat2,
         device,
-        vram_budget_bytes,
         primary_sha256,
         "",
         quant_policy,
@@ -271,9 +266,8 @@ impl Runner for WarmUpscaleDat2Runner {
         false
     }
 
-    fn release_ephemera(&mut self) {
+    fn release_scratch(&mut self) {
         self.engine.release_ephemeral_buffers();
-        self.engine.reclaim_own_vmm_weights();
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -429,67 +423,6 @@ impl ModelApp for UpscaleDat2App {
             peak_vram_bytes: out.peak_vram_bytes,
         })
     }
-}
-
-/// Write `upscale-dat2` image artifact into `<spool>/image-0` and canonical `result.canonical`.
-pub fn write_upscale_dat2_spool_outputs(
-    invoke: &executor_api::Invoke,
-    variant_name: &str,
-    req: &UpscaleDat2Request,
-    out: &UpscaleDat2Output,
-) -> io::Result<(ResultRef, Vec<Output>)> {
-    validate_spool_dir_pub(&invoke.spool)?;
-    let size_bytes = out.bytes.len() as u64;
-    if invoke.max_output_bytes > 0 && size_bytes > invoke.max_output_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "upscale-dat2 output bytes ({size_bytes}) exceed max_output_bytes ({})",
-                invoke.max_output_bytes
-            ),
-        ));
-    }
-
-    let asset_ref = format!("attempt:{}/image/0", invoke.request_id);
-    let spool_file = invoke.spool.join("image-0");
-    write_spool_file_checked_pub(&spool_file, &out.bytes)?;
-
-    let digest = format!("sha256:{}", hex_digest(&out.bytes));
-    let outputs = vec![Output {
-        output_id: "image".into(),
-        asset_ref: asset_ref.clone(),
-        kind: "image".into(),
-        media_type: out.media_type.into(),
-        size_bytes: Some(size_bytes),
-    }];
-
-    let doc = json!({
-        "image": {
-            "asset_ref": asset_ref,
-            "kind": "image",
-            "media_type": out.media_type,
-            "width": out.width,
-            "height": out.height,
-            "has_alpha": out.has_alpha,
-            "digest": digest,
-            "length": size_bytes,
-        },
-        "model": variant_name,
-        "resolution": req.resolution_str(),
-        "passes": out.passes,
-        "width": out.width,
-        "height": out.height,
-        "has_alpha": out.has_alpha,
-    });
-    let doc_bytes = serde_json::to_vec(&doc)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    write_spool_file_checked_pub(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
-
-    let result_ref = ResultRef {
-        digest: format!("sha256:{}", hex_digest(&doc_bytes)),
-        length: doc_bytes.len() as u64,
-    };
-    Ok((result_ref, outputs))
 }
 
 #[cfg(test)]
