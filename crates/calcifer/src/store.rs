@@ -509,7 +509,7 @@ impl Trust {
     pub const fn for_kind(kind: MachineKind) -> Self {
         match kind {
             MachineKind::Local | MachineKind::Rental => Self::Own,
-            MachineKind::Peer => Self::Peer,
+            MachineKind::Peer | MachineKind::Unknown => Self::Peer,
         }
     }
 

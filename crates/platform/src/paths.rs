@@ -490,6 +490,7 @@ mod tests {
         let custom = dir.join("homebrew/bin").join(exe("cozy"));
         std::fs::create_dir_all(custom.parent().unwrap()).unwrap();
         std::fs::write(&custom, b"brew").unwrap();
+        std::fs::create_dir_all(home.installed().parent().unwrap()).unwrap();
         std::fs::write(home.installed(), custom.to_string_lossy().as_bytes()).unwrap();
         assert_eq!(home.launcher().as_deref(), Some(custom.as_path()));
 
