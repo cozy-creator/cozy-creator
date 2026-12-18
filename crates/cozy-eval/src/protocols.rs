@@ -778,6 +778,16 @@ pub fn normalize_ocr_text(s: &str) -> String {
     for (idx, &ch) in chars.iter().enumerate() {
         let prev = idx.checked_sub(1).map(|i| chars[i]);
         let next = chars.get(idx + 1).copied();
+        if matches!(ch, '·' | '•' | '・') {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            out.push('·');
+            if next.is_some_and(|n| !n.is_whitespace()) {
+                out.push(' ');
+            }
+            continue;
+        }
         let is_clause_punct = match ch {
             ',' | ':' => !(prev.is_some_and(|p| p.is_ascii_digit())
                 && next.is_some_and(|n| n.is_ascii_digit())),
