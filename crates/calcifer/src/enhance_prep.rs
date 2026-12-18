@@ -406,7 +406,7 @@ pub(crate) fn format_multibeat_user_prompt(
 ) -> String {
     let mut out = String::new();
     out.push_str(
-        "Enhance this multi-beat video prompt. Return the enhanced result using the EXACT section headers below (`SUMMARY:` followed by `BEAT 1:`, `BEAT 2:`, ... with the EXACT same number of beats in the same order). Preserve every beat's timing/duration, exact spoken dialogue in quotes, audio/soundscape intent, camera/motion cues, character continuity, and every reference label verbatim. Output ONLY the sections with no preamble or commentary.\n\n",
+        "Enhance this multi-beat video prompt. Return the enhanced result using the EXACT section headers below (`SUMMARY:` followed by `BEAT 1:`, `BEAT 2:`, ... with the EXACT same number of beats in the same order). Preserve every beat's timing/duration, exact spoken dialogue in quotes, audio/soundscape intent, camera/motion cues, character continuity, and every reference label verbatim. Output ONLY the `SUMMARY:` and `BEAT N:` sections with no preamble, commentary, or extra trailing sections (`overall_soundscape:`, `soundscape:`, `non_diegetic_music:`, `music:`).\n\n",
     );
     if let Some(ctx) = extra_video_context.filter(|s| !s.trim().is_empty()) {
         out.push_str(ctx.trim());
@@ -442,6 +442,7 @@ pub(crate) fn parse_multibeat_output(
         None,
         Summary,
         Beat(usize),
+        Ignore,
     }
     let mut current = Target::None;
 
@@ -471,6 +472,10 @@ pub(crate) fn parse_multibeat_output(
             }
             continue;
         }
+        if is_trailing_non_beat_header(&upper, trimmed) {
+            current = Target::Ignore;
+            continue;
+        }
         match current {
             Target::None => {
                 if !trimmed.is_empty() {
@@ -496,6 +501,7 @@ pub(crate) fn parse_multibeat_output(
                     beats[i].push_str(line);
                 }
             }
+            Target::Ignore => {}
         }
     }
 
@@ -509,6 +515,28 @@ pub(crate) fn parse_multibeat_output(
     } else {
         None
     }
+}
+
+/// Detects trailing non-beat section headers that Qwen-4 occasionally appends after the last beat
+/// (e.g., `overall_soundscape:`, `soundscape:`, `non_diegetic_music:`, `music:`), so they never
+/// leak into the final beat's description (`cl-1428`, observed on H100 `GEP-47`).
+fn is_trailing_non_beat_header(upper: &str, orig: &str) -> bool {
+    const NON_BEAT_HEADERS: &[&str] = &[
+        "OVERALL_SOUNDSCAPE",
+        "OVERALL SOUNDSCAPE",
+        "SOUNDSCAPE",
+        "NON_DIEGETIC_MUSIC",
+        "NON-DIEGETIC MUSIC",
+        "NON DIEGETIC MUSIC",
+        "MUSIC",
+        "AUDIO",
+        "NEGATIVE",
+        "NEGATIVE_PROMPT",
+        "NOTES",
+    ];
+    NON_BEAT_HEADERS
+        .iter()
+        .any(|name| strip_header_prefix(upper, orig, name).is_some())
 }
 
 fn strip_header_prefix<'a>(upper: &str, orig: &'a str, name: &str) -> Option<&'a str> {
@@ -880,6 +908,39 @@ Macro close-up of rainwater streaming off a rusted iron latch as the heavy oak d
         assert!(parsed[0].contains("<hero>"));
         assert!(parsed[1].contains("brass lantern"));
         assert!(parsed[2].contains("rusted iron latch"));
+    }
+
+    #[test]
+    fn multibeat_parse_strips_trailing_soundscape_and_music_sections() {
+        let reply = r#"SUMMARY:
+Storm-swept lighthouse keeper races up the tower.
+
+BEAT 1 (5s):
+Wide tracking shot along the wet stone jetty, shouting "Hold the lantern steady!"
+
+BEAT 2 (5s):
+Handheld follow shot ascending the spiral iron staircase.
+
+BEAT 3 (5s):
+Slow push-in as the Fresnel lens blazes to life and he exhales "There she burns."
+
+overall_soundscape:
+Howling gale and crashing waves against basalt cliffs.
+
+non_diegetic_music:
+Sparse low strings rising with the beacon."#;
+
+        let (sum, parsed) = parse_multibeat_output(reply, 3).expect("must parse 3 beats");
+        assert!(sum.contains("lighthouse keeper"));
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed[2].contains("There she burns."));
+        assert!(
+            !parsed[2].contains("overall_soundscape")
+                && !parsed[2].contains("non_diegetic_music")
+                && !parsed[2].contains("Sparse low strings"),
+            "trailing soundscape/music must not bleed into final beat: {:?}",
+            parsed[2]
+        );
     }
 
     #[test]
