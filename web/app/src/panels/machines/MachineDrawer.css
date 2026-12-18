@@ -35,25 +35,42 @@
 }
 .gpu-line {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 2px 10px;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 .gpu-line b {
+  flex: none;
   font: var(--w-heading) var(--body) var(--mono);
+  white-space: nowrap;
 }
 .gpu-name {
+  min-width: 0;
+  overflow: hidden;
   color: var(--ink);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .gpu-mem {
+  flex: none;
   color: var(--mute);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.gpu-badges {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
 }
 .gpu-state {
-  margin-left: auto;
+  flex: none;
   padding: 1px 9px;
   border-radius: 999px;
   font-weight: 600;
+  white-space: nowrap;
 }
 .gpu-state.ok {
   color: var(--cur);

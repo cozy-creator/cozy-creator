@@ -200,10 +200,12 @@ function Line({
       <span ref={words} className="line">
         {note.message}
       </span>
-      {opens && (
+      {opens ? (
         <button type="button" className="iconb note-more" aria-label="Show all" title="Show all" onClick={open}>
           <Glyph d={MORE} />
         </button>
+      ) : (
+        <span className="note-more-spacer" aria-hidden="true" />
       )}
       {live && note.action && (
         <button

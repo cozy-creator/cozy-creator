@@ -88,7 +88,7 @@ export const modelChoiceLabel = (ref: string) => {
   const owner = parts.length > 1 ? parts.at(-2) : undefined
   return owner ? `${owner} / ${modelName(ref)}` : modelName(ref)
 }
-const descriptionOf = (model: PickerModel) => model.description?.trim().replace(/\s+/g, " ") || "No description provided."
+const descriptionOf = (model: PickerModel) => model.description?.trim().replace(/\s+/g, " ") ?? ""
 /** What a tool's models and LoRAs are set by, the one list every model control reads: each slot it declares, and its child calls'
  *  slots of one parameter and one default as one (H3's segments each take `base_model`: one Base Model). A parameter only one of them
  *  fills is written by its name, which the binder takes to each call's slot of it (choices.rs `slots`); else by its path. */
@@ -406,10 +406,13 @@ function Slot({ name, slot, funAcc, showNsfw, legacy }: { name: string; slot: Pi
   // The tab on screen asks the Hub only when it can list something: a slot with no family lists its default alone, and one that takes
   // no LoRAs has none to find.
   const asks = Boolean(slot.family) && (tab === "models" || takesLoras(slot))
-  const { data, error, isPending } = useQuery({
+  const { data, error, isPending, isPlaceholderData } = useQuery({
     queryKey: ["models", "picker", slot.family, role, q, limit, showNsfw],
     queryFn: ({ signal }) => client.models(q, limit, signal, { family: slot.family ?? undefined, role, noTag: showNsfw ? undefined : NSFW }),
-    enabled: asks, staleTime: 60_000,
+    enabled: asks,
+    staleTime: 60_000,
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[2] === slot.family && previousQuery?.queryKey[3] === role ? previousData : undefined,
   })
   const found: PickerModel[] = data?.models.filter((model) => model.family === slot.family && (showNsfw || !isNsfw(model.tags))) ?? []
   const listed = found.find((model) => model.model === identityOf(selected))
@@ -455,7 +458,7 @@ function Slot({ name, slot, funAcc, showNsfw, legacy }: { name: string; slot: Pi
     {status && <p className={`${status.warn ? "warn" : "muted"} model-picker-note`}>{status.text}</p>}
     <m.div key={tab} className="model-picker-tab-panel" initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={PAGE_TRANSITION}>
       {tab === "models" ? <>
-        <ul className="model-picker-choices" role="radiogroup" aria-label={`Base model for ${slot.slot}`}>
+        <ul className={isPlaceholderData ? "model-picker-choices is-updating" : "model-picker-choices"} role="radiogroup" aria-label={`Base model for ${slot.slot}`}>
           <li><button type="button" role="radio" aria-checked={!selected && !malformed} disabled={!defaultVisible} onClick={clearBase}>
             <span>{defaultVisible ? slot.default ? modelChoiceLabel(slot.default) : "No model selected" : defaultModel ? "Default model hidden" : "Default model"}<small>Default</small></span><span className="model-picker-choice-mark" aria-hidden="true" />
           </button></li>
@@ -473,8 +476,24 @@ function Slot({ name, slot, funAcc, showNsfw, legacy }: { name: string; slot: Pi
         {adapters.length > 0 && <><h4>Added LoRAs</h4><AdapterList name={name} slot={slot} families={slot.family ? [slot.family] : []} adapters={adapters} /></>}
         {legacy.length > 0 && <div className="model-picker-legacy"><h4>Existing LoRAs</h4><AdapterList name={name} slot={null} families={slot.family ? [slot.family] : []} adapters={legacy} /></div>}
         {availableLoras.length > 0 && <><h4>Available LoRAs</h4>
-        <ul className="model-picker-choices" aria-label={`Add LoRA for ${slot.slot}`}>
-          {availableLoras.map((model) => <li key={model.model}><button type="button" className="model-picker-lora-option" onClick={() => void addLora(model)}><span><span>{modelChoiceLabel(model.model)}</span><small className="model-picker-lora-description" title={descriptionOf(model)}>{descriptionOf(model)}</small></span></button></li>)}
+        <ul className={isPlaceholderData ? "model-picker-choices is-updating" : "model-picker-choices"} aria-label={`Add LoRA for ${slot.slot}`}>
+          {availableLoras.map((model) => {
+            const description = descriptionOf(model)
+            return (
+              <li key={model.model}>
+                <button type="button" className="model-picker-lora-option" onClick={() => void addLora(model)}>
+                  <span>
+                    <span>{modelChoiceLabel(model.model)}</span>
+                    {description && (
+                      <small className="model-picker-lora-description" title={description}>
+                        {description}
+                      </small>
+                    )}
+                  </span>
+                </button>
+              </li>
+            )
+          })}
         </ul></>}
         {empty && <p className="muted model-picker-empty model-picker-note">{empty}</p>}
       </>}

@@ -1,4 +1,4 @@
-import { useInfiniteQuery, type QueryKey } from "@tanstack/react-query"
+import { keepPreviousData, useInfiniteQuery, type QueryKey } from "@tanstack/react-query"
 import { useMemo } from "react"
 
 export interface OffsetListOptions<TPage, TItem> {
@@ -37,6 +37,7 @@ export function useOffsetList<TPage, TItem>({
       return step > 0 ? lastPageParam + step : undefined
     },
     staleTime,
+    placeholderData: keepPreviousData,
   })
 
   const items = useMemo(() => {
@@ -61,6 +62,7 @@ export function useOffsetList<TPage, TItem>({
   return {
     items,
     loaded: Boolean(query.data),
+    updating: query.isPlaceholderData,
     error: query.error,
     remaining,
     hasMore,

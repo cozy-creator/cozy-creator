@@ -69,6 +69,29 @@ export function canHaveTakeDetails(
   return Boolean(asset.tool || prefix?.run != null || prefix?.failure != null)
 }
 
+/**
+ * Keeps the previously loaded take snapshot as placeholder data ONLY when switching takes
+ * on the same `(projectId, servedName)` node (cl-1429). Prevents Focus mode's ~220px left
+ * References column from collapsing and jerking the image horizontally while the newly
+ * selected take fetches, without ever bleeding references across two different nodes.
+ */
+export function sameNodeTakePlaceholder<T>(
+  projectId: string | null | undefined,
+  servedName: string,
+  previousData: T | undefined,
+  previousQueryKey: readonly unknown[] | undefined,
+): T | undefined {
+  if (previousData === undefined || !previousQueryKey) return undefined
+  if (
+    previousQueryKey[0] === "node-take-details" &&
+    previousQueryKey[1] === projectId &&
+    previousQueryKey[2] === servedName
+  ) {
+    return previousData
+  }
+  return undefined
+}
+
 /** Human-friendly label for a model or LoRA ref (strips `@release` and leading `_/`). */
 export function formatModelRefLabel(ref: string): string {
   const withoutRelease = stripRelease(ref)

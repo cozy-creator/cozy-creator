@@ -27,7 +27,7 @@ export function Models() {
   const [typed, setTyped] = useState("")
   const q = useDeferredValue(typed.trim())
   const [showNsfw] = useShowNsfw()
-  const { items: models, loaded, error, remaining, hasMore, loadingMore, loadMore } = useOffsetList({
+  const { items: models, loaded, updating, error, remaining, hasMore, loadingMore, loadMore } = useOffsetList({
     queryKey: ["models", q, showNsfw],
     pageSize: MODELS_PAGE,
     fetchPage: (offset, signal) => client.models(q, MODELS_PAGE, signal, { noTag: showNsfw ? undefined : NSFW, offset }),
@@ -41,7 +41,7 @@ export function Models() {
         <input className="field wide" aria-label="Search models" placeholder="Search models, tags, or org/name" spellCheck={false} value={typed} onChange={(event) => setTyped(event.target.value)} />
       </div>
       <Failure error={error} lead="Couldn't search models" />
-      <ul className="list">
+      <ul className={updating ? "list is-updating" : "list"}>
         {models
           .filter((found) => showNsfw || !isNsfw(found.tags))
           .map((found) => (
@@ -56,7 +56,7 @@ export function Models() {
             </li>
           ))}
       </ul>
-      {loaded && !models.length && <p className="muted">{q ? `No models match “${q}”.` : "No models to show."}</p>}
+      {loaded && !updating && !models.length && <p className="muted">{q ? `No models match “${q}”.` : "No models to show."}</p>}
       {hasMore && (
         <button type="button" className="tb" disabled={loadingMore} onClick={loadMore}>
           {loadingMore ? "Loading…" : `Show ${remaining} more`}

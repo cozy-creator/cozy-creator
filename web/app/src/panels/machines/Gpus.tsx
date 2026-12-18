@@ -3,7 +3,7 @@ import { useGpuTrace } from "../../api/gpus"
 import { useConnection } from "../../app/Connection"
 import { Section } from "../common"
 import { bytes } from "../format"
-import { GpuGauges, useLive } from "./GpuGauges"
+import { GpuGauges, limitsOf, useLive } from "./GpuGauges"
 import { heatWords } from "./words"
 
 /** Whether it takes runs, at a glance: out of service (cl-935), held back for heat (cl-913) or by its host's power limit (cl-1161) on
@@ -24,9 +24,10 @@ function stateOf(gpu: Gpu, status: MachineStatus): { word: string; tone: "ok" | 
 export function Gpus({ machine, status }: { machine: Machine; status: MachineStatus }) {
   const { stream } = useConnection()
   const trace = useGpuTrace(stream, machine.name)
-  const live = useLive(trace)
+  const latest = useLive(trace)
   const gpus = status.gpus ?? []
-  const readings = live?.gpus ?? []
+  const readings = latest?.sample.gpus ?? []
+  const stale = Boolean(latest?.stale)
   // Read but not listed: recorded readings a test replays on a machine with none.
   const unlisted = readings.filter((reading) => !gpus.some((gpu) => gpu.index === reading.index))
   return (
@@ -36,29 +37,49 @@ export function Gpus({ machine, status }: { machine: Machine; status: MachineSta
           {gpus.map((gpu) => {
             const state = stateOf(gpu, status)
             const reading = readings.find((one) => one.index === gpu.index)
+            const limits = reading ? limitsOf(reading).filter((limit) => limit.word !== state.word) : []
             return (
               <li key={gpu.index} className="gpu" data-gpu={gpu.index}>
                 <div className="gpu-line">
                   <b>GPU {gpu.index}</b>
-                  <span className="gpu-name">{gpu.name}</span>
+                  <span className="gpu-name" title={gpu.name}>{gpu.name}</span>
                   {gpu.memory_bytes > 0 && <span className="gpu-mem">{bytes(gpu.memory_bytes)}</span>}
-                  <span className={`gpu-state ${state.tone}`}>{state.word}</span>
+                  <span className="gpu-badges">
+                    {limits.map((limit) => (
+                      <span className={`gauge-limit gpu-limit${stale ? " stale" : ""}`} key={limit.word} title={`${limit.word}: ${limit.why}`}>
+                        {limit.word}
+                      </span>
+                    ))}
+                    <span className={`gpu-state ${state.tone}`}>{state.word}</span>
+                  </span>
                 </div>
-                {reading && <GpuGauges trace={trace} reading={reading} total={gpu.memory_bytes} />}
+                {reading && <GpuGauges trace={trace} reading={reading} total={gpu.memory_bytes} stale={stale} />}
                 {state.why && <p className={state.tone === "bad" ? "gpu-why bad" : "gpu-why hot"}>{state.why}</p>}
                 {gpu.display && <p className="gpu-why muted">It also drives a screen, so renders on it make the screen lag.</p>}
                 {gpu.driver && <p className="gpu-why faint">Driver {gpu.driver}</p>}
               </li>
             )
           })}
-          {unlisted.map((reading) => (
-            <li key={reading.index} className="gpu" data-gpu={reading.index}>
-              <div className="gpu-line">
-                <b>GPU {reading.index}</b>
-              </div>
-              <GpuGauges trace={trace} reading={reading} total={0} />
-            </li>
-          ))}
+          {unlisted.map((reading) => {
+            const limits = limitsOf(reading)
+            return (
+              <li key={reading.index} className="gpu" data-gpu={reading.index}>
+                <div className="gpu-line">
+                  <b>GPU {reading.index}</b>
+                  {limits.length > 0 && (
+                    <span className="gpu-badges">
+                      {limits.map((limit) => (
+                        <span className={`gauge-limit gpu-limit${stale ? " stale" : ""}`} key={limit.word} title={`${limit.word}: ${limit.why}`}>
+                          {limit.word}
+                        </span>
+                      ))}
+                    </span>
+                  )}
+                </div>
+                <GpuGauges trace={trace} reading={reading} total={0} stale={stale} />
+              </li>
+            )
+          })}
         </ul>
       ) : (
         <p className="muted">No GPUs. Runs here use the CPU.</p>

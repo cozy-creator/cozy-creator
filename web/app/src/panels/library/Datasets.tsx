@@ -16,7 +16,7 @@ export function Datasets() {
   const to = useTo()
   const [typed, setTyped] = useState("")
   const q = useDeferredValue(typed.trim())
-  const { items: datasets, loaded, error, remaining, hasMore, loadingMore, loadMore } = useOffsetList({
+  const { items: datasets, loaded, updating, error, remaining, hasMore, loadingMore, loadMore } = useOffsetList({
     queryKey: ["datasets", q],
     pageSize: DATASETS_PAGE,
     fetchPage: (offset, signal) => client.datasets(q, DATASETS_PAGE, signal, offset),
@@ -37,7 +37,7 @@ export function Datasets() {
         />
       </div>
       <Failure error={error} lead="Couldn't load datasets" />
-      <ul className="list">
+      <ul className={updating ? "list is-updating" : "list"}>
         {datasets.map((ds) => {
           const id = `${ds.org}/${ds.name}`
           return (
@@ -60,7 +60,7 @@ export function Datasets() {
           )
         })}
       </ul>
-      {loaded && !datasets.length && <p className="muted">{q ? `No datasets match “${q}”.` : "No datasets to show."}</p>}
+      {loaded && !updating && !datasets.length && <p className="muted">{q ? `No datasets match “${q}”.` : "No datasets to show."}</p>}
       {hasMore && (
         <button type="button" className="tb" disabled={loadingMore} onClick={loadMore}>
           {loadingMore ? "Loading…" : `Show ${remaining} more`}

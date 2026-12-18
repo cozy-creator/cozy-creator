@@ -53,11 +53,17 @@
 .note:not([data-opens]) .line {
   cursor: text;
 }
-/* ⌃ and × as icons big enough to hit, what it offers in words. */
+/* ⌃ and × as icons big enough to hit, what it offers in words. Reserve the 28px slot so ResizeObserver never oscillates (cl-1429). */
 .note > .iconb,
-.note-row > .iconb {
+.note-row > .iconb,
+.note > .note-more-spacer {
+  flex: none;
   width: 28px;
   height: 28px;
+}
+.note > .note-more-spacer {
+  visibility: hidden;
+  pointer-events: none;
 }
 .note > .iconb .icon,
 .note-row > .iconb .icon {

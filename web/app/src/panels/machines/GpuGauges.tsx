@@ -5,8 +5,20 @@ import { useNow } from "../common"
 import "./GpuGauges.css"
 import { bytes } from "../format"
 
-/** A reading not followed by another this long is no longer live: the machine stopped saying (unreachable, ended). */
-const STALE_MS = 5_000
+/** A reading not followed by another this long is dimmed as stale rather than unmounted, so live gauges never collapse and bounce (cl-1429). */
+export const STALE_MS = 5_000
+
+export interface LatestGpuSample {
+  sample: GpuTrace[number]
+  stale: boolean
+}
+
+/** A machine's newest reading, retained with `stale: true` once telemetry pauses past `STALE_MS`. */
+export function latestSample(trace: GpuTrace, now: number): LatestGpuSample | undefined {
+  const last = trace.at(-1)
+  if (!last) return undefined
+  return { sample: last, stale: now - last.heard >= STALE_MS }
+}
 
 /** What holds a GPU back now (cl-1191), in plain words, each once. */
 export function limitsOf(reading: GpuReading): { word: string; why: string }[] {
@@ -28,11 +40,11 @@ function share(used: number, total: number, between = "/"): string {
   return `${value < 10 ? value.toFixed(1).replace(/\.0$/, "") : value.toFixed(0)}${between}${bytes(total)}`
 }
 
-/** A machine's newest reading, while it's live. */
-export function useLive(trace: GpuTrace) {
+/** A machine's newest reading; stays rendered (dimmed as `stale`) across telemetry pauses so gauges never unmount and collapse. */
+export function useLive(trace: GpuTrace): LatestGpuSample | undefined {
   const last = trace.at(-1)
   const now = useNow(Boolean(last), 1000)
-  return last && now - last.heard < STALE_MS ? last : undefined
+  return latestSample(trace, now)
 }
 
 /** The last minute of one GPU's busy share, a line over its area, newest at the right; hovered, the reading under the pointer. */
@@ -95,11 +107,12 @@ function Meter({ kind, label, share: fill }: { kind: string; label: string; shar
  *  one's busy share as a bar, the figure and its last minute beside it, and under the bar its memory, power against its limit,
  *  temperature and what holds it back now. */
 export function GpuStrip({ trace, gpus }: { trace: GpuTrace; gpus: Gpu[] }) {
-  const live = useLive(trace)
-  if (!live?.gpus.length) return null
+  const latest = useLive(trace)
+  if (!latest?.sample.gpus.length) return null
+  const { sample: live, stale } = latest
   const many = live.gpus.length > 1
   return (
-    <div className={`gpu-strip ${many ? "many" : ""}`}>
+    <div className={`gpu-strip ${many ? "many" : ""} ${stale ? "stale" : ""}`}>
       {live.gpus.map((reading) => {
         const total = reading.memory_total_bytes || gpus.find((gpu) => gpu.index === reading.index)?.memory_bytes || 0
         const limits = limitsOf(reading)
@@ -136,45 +149,37 @@ export function GpuStrip({ trace, gpus }: { trace: GpuTrace; gpus: Gpu[] }) {
   )
 }
 
-/** One GPU in its machine's drawer: busy share and its last minute, memory, power against its limit, temperature and clock, each a row,
- *  and what holds it back now, said. */
-export function GpuGauges({ trace, reading, total }: { trace: GpuTrace; reading: GpuReading; total: number }) {
+/** One GPU in its machine's drawer: busy share and its last minute, memory, power against its limit, temperature and clock, each a row.
+ *  Live throttle badges render inline in `.gpu-line` (`Gpus.tsx`) so 1-second power-cap oscillation never bounces drawer height (cl-1429). */
+export function GpuGauges({ trace, reading, total, stale = false }: { trace: GpuTrace; reading: GpuReading; total: number; stale?: boolean }) {
   const memory = reading.memory_total_bytes || total
-  const limits = limitsOf(reading)
   const clock = reading.sm_mhz != null && `clock ${reading.sm_mhz.toLocaleString()}${reading.sm_mhz_max ? ` of ${reading.sm_mhz_max.toLocaleString()}` : ""} MHz`
   const heat = [reading.temperature_c != null && `${reading.temperature_c}°C`, clock].filter(Boolean).join(" · ")
   return (
-    <>
-      <div className="gpu-use">
-        <span>Busy</span>
-        <Meter kind="busy" label={`GPU ${reading.index} busy`} share={reading.busy_percent / 100} />
-        <b>{reading.busy_percent}%</b>
-        <Trace trace={trace} index={reading.index} wide />
-        <span>Memory</span>
-        <Meter kind="memory" label={`GPU ${reading.index} memory in use`} share={memory ? reading.memory_used_bytes / memory : 0} />
-        <b>{memory ? `${bytes(reading.memory_used_bytes)} of ${bytes(memory)}` : bytes(reading.memory_used_bytes)}</b>
-        {reading.power_w != null && (
-          <>
-            <span>Power</span>
-            {reading.power_limit_w ? <Meter kind="power" label={`GPU ${reading.index} power of its limit`} share={reading.power_w / reading.power_limit_w} /> : <span />}
-            <b>
-              {reading.power_w}
-              {reading.power_limit_w ? ` of ${reading.power_limit_w}` : ""}W
-            </b>
-          </>
-        )}
-        {heat && (
-          <>
-            <span>Temp</span>
-            <span className="gpu-heat">{heat}</span>
-          </>
-        )}
-      </div>
-      {limits.map((limit) => (
-        <p className="gpu-why hot gpu-limit" key={limit.word}>
-          <b>{limit.word} now:</b> {limit.why}.
-        </p>
-      ))}
-    </>
+    <div className={`gpu-use ${stale ? "stale" : ""}`}>
+      <span>Busy</span>
+      <Meter kind="busy" label={`GPU ${reading.index} busy`} share={reading.busy_percent / 100} />
+      <b>{reading.busy_percent}%</b>
+      <Trace trace={trace} index={reading.index} wide />
+      <span>Memory</span>
+      <Meter kind="memory" label={`GPU ${reading.index} memory in use`} share={memory ? reading.memory_used_bytes / memory : 0} />
+      <b>{memory ? `${bytes(reading.memory_used_bytes)} of ${bytes(memory)}` : bytes(reading.memory_used_bytes)}</b>
+      {reading.power_w != null && (
+        <>
+          <span>Power</span>
+          {reading.power_limit_w ? <Meter kind="power" label={`GPU ${reading.index} power of its limit`} share={reading.power_w / reading.power_limit_w} /> : <span />}
+          <b>
+            {reading.power_w}
+            {reading.power_limit_w ? ` of ${reading.power_limit_w}` : ""}W
+          </b>
+        </>
+      )}
+      {heat && (
+        <>
+          <span>Temp</span>
+          <span className="gpu-heat">{heat}</span>
+        </>
+      )}
+    </div>
   )
 }
