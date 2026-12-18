@@ -1033,6 +1033,21 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send + ?Sized>(
                                     .map_err(|e| Error::Weights(e.to_string()))?;
                                 let f_cfg = MinimaxH3ImageConfig::from_component(dit_comp)
                                     .map_err(|e| Error::Config(e.to_string()))?;
+                                let side_file_tables = if let Some(needs) =
+                                    crate::minimax_h3_app::h3_trunk_need_set(
+                                        &follower_ck,
+                                        "transformer",
+                                    )? {
+                                    WeightLoader::prefetch_needed(&follower_ck, &needs)?;
+                                    crate::minimax_h3_app::load_side_file_adaln_tables(
+                                        &follower_ck,
+                                        "transformer",
+                                        "default",
+                                        &f_cfg.dit,
+                                    )?
+                                } else {
+                                    None
+                                };
                                 let dit_loader = WeightLoader::from_checkpoint_live(
                                     Arc::clone(&f_eng),
                                     Arc::clone(&follower_ck),
@@ -1040,7 +1055,11 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send + ?Sized>(
                                     follower_quant.clone(),
                                 )?
                                 .with_vram_budget(f_eng.vram_budget_bytes(), 512 * 1024 * 1024);
-                                let weights = MinimaxH3ImageWeights::load(&f_cfg, &dit_loader)?;
+                                let weights = MinimaxH3ImageWeights::load_with_adaln_tables(
+                                    &f_cfg,
+                                    &dit_loader,
+                                    side_file_tables,
+                                )?;
                                 let lora_set = crate::lora_slots::load_transformer_lora_set(
                                     "minimax-h3-image",
                                     &follower_loras,
@@ -1679,6 +1698,20 @@ impl ModelApp for MinimaxH3ImageApp {
                 .map_err(|e| Error::Weights(e.to_string()))?;
             let cfg = MinimaxH3ImageConfig::from_component(dit_comp)
                 .map_err(|e| Error::Config(e.to_string()))?;
+            let side_file_tables = if let Some(needs) = crate::minimax_h3_app::h3_trunk_need_set(
+                &bind.primary_checkpoint,
+                "transformer",
+            )? {
+                WeightLoader::prefetch_needed(&bind.primary_checkpoint, &needs)?;
+                crate::minimax_h3_app::load_side_file_adaln_tables(
+                    &bind.primary_checkpoint,
+                    "transformer",
+                    "default",
+                    &cfg.dit,
+                )?
+            } else {
+                None
+            };
             let dec_comp = dec_ck
                 .component(&dec_comp_name)
                 .map_err(|e| Error::Weights(e.to_string()))?;
@@ -1701,7 +1734,8 @@ impl ModelApp for MinimaxH3ImageApp {
                 quant_policy.clone(),
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-            let weights = MinimaxH3ImageWeights::load(&cfg, &dit_loader)?;
+            let weights =
+                MinimaxH3ImageWeights::load_with_adaln_tables(&cfg, &dit_loader, side_file_tables)?;
             let dit_lane = dit_loader.dominant_lane();
             let pipeline = MinimaxH3ImagePipeline::new(Arc::clone(&engine), weights);
 

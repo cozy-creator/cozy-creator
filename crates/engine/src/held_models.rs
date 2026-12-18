@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},
     time::SystemTime,
 };
-use tensorfs::format::{ObjectRef, Model};
+use tensorfs::format::{newest_first, Model, ObjectRef, TABLE_INDEX_PATH};
 
 #[derive(Clone, Default, PartialEq, Debug)]
 pub(crate) struct Listing {
@@ -53,24 +53,48 @@ impl Pulled {
     }
 
     /// The Hub checkpoint whose header is `header`, as this machine pulled it; None for one never
-    /// pulled.
+    /// pulled. Prefers the newest release / commit attaching `tables/index.json` when multiple
+    /// commits share the same immutable `.cozytensors` header.
     pub(crate) fn of(store: &Store, header: &ObjectRef) -> io::Result<Option<Pulled>> {
+        let mut fallback: Option<Pulled> = None;
         for model in store.refs_best_effort().map_err(storage::io_error)? {
             if model.name.starts_with("local/") {
                 continue;
             }
-            for (release, lane, tree) in entries(&model) {
+            let releases = newest_first(model.releases.iter(), |r| r.version.as_str());
+            let candidates = releases
+                .into_iter()
+                .flat_map(|r| {
+                    r.lanes
+                        .iter()
+                        .map(move |(lane, tree)| (r.version.as_str(), Some(lane.as_str()), tree))
+                })
+                .chain(model.checkpoints.iter().rev().map(|tree| ("", None, tree)));
+            for (release, lane, tree) in candidates {
                 let Ok(parsed) = store.tree(tree) else {
                     continue;
                 };
                 if parsed.header().is_ok_and(|(_, h)| h == header) {
+                    let has_tables = parsed
+                        .repo_files()
+                        .any(|(path, _)| path == TABLE_INDEX_PATH);
                     let lane = lane.map_or(parsed.lane, str::to_owned);
-                    let (model, release) = (model.name.clone(), release.to_string());
-                    return Ok(Some(Pulled { model, release, lane, tree: tree.clone() }));
+                    let found = Pulled {
+                        model: model.name.clone(),
+                        release: release.to_string(),
+                        lane,
+                        tree: tree.clone(),
+                    };
+                    if has_tables {
+                        return Ok(Some(found));
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(found);
+                    }
                 }
             }
         }
-        Ok(None)
+        Ok(fallback)
     }
 }
 

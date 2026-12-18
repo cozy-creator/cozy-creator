@@ -7,7 +7,7 @@
 //! - An adapter view (`adapter::compose`) lives only in this process's memory ([`keep_view`]):
 //!   its id resolves here like a stored header's, and its executor is sent its bytes at Load.
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::{self, Write as _},
     path::Path,
     sync::{Arc, Mutex},
@@ -15,7 +15,7 @@ use std::{
 };
 
 pub(crate) use tensorfs::store::Store;
-use tensorfs::format::{ObjectRef, Model, Tree};
+use tensorfs::format::{Model, ObjectRef, TableIndex, Tree, TABLE_INDEX_PATH};
 use tensorfs::store::retention::Hold;
 
 /// Opens (or creates) the machine store at `root`; one in an older format is refused.
@@ -436,6 +436,241 @@ pub(crate) fn chunks(checkpoint: &tensorfs::store::Checkpoint, components: &[Str
     chunks_of(&checkpoint.id().sha256, checkpoint.header(), components)
 }
 
+/// Resolved objects for a checkpoint component selection, noting whether `tables/index.json`
+/// (`cozy.tables/1`) side-file tables actively replaced weight tensors and added commit
+/// `repo_files`.
+pub(crate) struct ComponentObjects {
+    pub objects: Vec<ObjectRef>,
+    pub uses_side_file_tables: bool,
+}
+
+/// Read a checkpoint's locally-held `tables/index.json` (`cozy.tables/1`) off disk without
+/// taking a hold or hitting the network (safe for Status/quote readers per `cl-1202`).
+pub(crate) fn table_index_of(
+    store: &Store,
+    repo_files: &BTreeMap<String, ObjectRef>,
+) -> Option<(ObjectRef, TableIndex)> {
+    let obj = repo_files.get(TABLE_INDEX_PATH)?;
+    if !store.holds(obj) {
+        return None;
+    }
+    let path = store.path(obj).ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    let index = TableIndex::parse(&bytes).ok()?;
+    (!index.tables.is_empty()).then_some((obj.clone(), index))
+}
+
+/// Read commit-level `repo_files` for checkpoint `id` (commit tree or header digest) off disk
+/// without taking a hold (safe for Status/quote readers per `cl-1202`).
+pub(crate) fn repo_files_of_id(
+    store: &Store,
+    id: &str,
+    header: &ObjectRef,
+) -> Option<BTreeMap<String, ObjectRef>> {
+    if view(id).is_some() {
+        return None;
+    }
+    if let Ok(object) = held(store, id) {
+        if let Ok(path) = store.path(&object) {
+            if let Ok(bytes) = std::fs::read(&path) {
+                if let Ok(tree) = Tree::from_json(&bytes) {
+                    let files: BTreeMap<String, ObjectRef> = tree
+                        .repo_files()
+                        .map(|(p, r)| (p.to_owned(), r.clone()))
+                        .collect();
+                    if !files.is_empty() {
+                        return Some(files);
+                    }
+                }
+            }
+        }
+    }
+    let models = store.refs_best_effort().ok()?;
+    let mut fallback: Option<BTreeMap<String, ObjectRef>> = None;
+    for model in models {
+        let releases = tensorfs::format::newest_first(model.releases.iter(), |r| r.version.as_str());
+        let candidates = releases
+            .into_iter()
+            .flat_map(|r| r.lanes.values())
+            .chain(model.checkpoints.iter().rev());
+        for tree_ref in candidates {
+            let Ok(path) = store.path(tree_ref) else { continue };
+            let Ok(bytes) = std::fs::read(path) else { continue };
+            let Ok(parsed) = Tree::from_json(&bytes) else { continue };
+            if parsed.header().is_ok_and(|(_, h)| h == header) {
+                let files: BTreeMap<String, ObjectRef> = parsed
+                    .repo_files()
+                    .map(|(p, r)| (p.to_owned(), r.clone()))
+                    .collect();
+                if files.contains_key(TABLE_INDEX_PATH) {
+                    return Some(files);
+                }
+                if !files.is_empty() && fallback.is_none() {
+                    fallback = Some(files);
+                }
+            }
+        }
+    }
+    fallback
+}
+
+/// Resolve the chunks, component assets, and any active `cozy.tables/1` side-file tables needed
+/// for `components` (all components when empty).
+///
+/// When `repo_files` attaches a locally-held `tables/index.json` with valid replacing table
+/// entries for one or more requested components, excluded weight tensors (such as MiniMax-H3's
+/// 26.11 GB BF16 `adaln_proj`) are pruned via `wanted_filtered` and the corresponding side-file
+/// table objects are included instead. Otherwise falls back 1-to-1 to [`chunks_of`].
+pub(crate) fn chunks_with_tables(
+    store: &Store,
+    id: &str,
+    header: &tensorfs::format::Header,
+    repo_files: Option<&BTreeMap<String, ObjectRef>>,
+    components: &[String],
+) -> ComponentObjects {
+    let Some(repo_files) = repo_files else {
+        return ComponentObjects {
+            objects: chunks_of(id, header, components),
+            uses_side_file_tables: false,
+        };
+    };
+    let Some((_, index)) = table_index_of(store, repo_files) else {
+        return ComponentObjects {
+            objects: chunks_of(id, header, components),
+            uses_side_file_tables: false,
+        };
+    };
+
+    let target_components: Vec<String> = if components.is_empty() {
+        header.components().iter().map(|c| c.name.clone()).collect()
+    } else {
+        let mut found = Vec::with_capacity(components.len());
+        let mut missing = Vec::new();
+        for name in components {
+            if header.component(name).is_some() {
+                found.push(name.clone());
+            } else {
+                missing.push(name.as_str());
+            }
+        }
+        if !missing.is_empty() {
+            let has: Vec<&str> = header.components().iter().map(|c| c.name.as_str()).collect();
+            tracing::warn!(
+                checkpoint = id,
+                ?missing,
+                ?has,
+                "ignoring absent component(s) in checkpoint chunk selection"
+            );
+        }
+        if found.is_empty() {
+            return ComponentObjects {
+                objects: Vec::new(),
+                uses_side_file_tables: false,
+            };
+        }
+        found
+    };
+
+    let mut selections = Vec::new();
+    let mut side_files: BTreeSet<String> = BTreeSet::new();
+    let mut declared: BTreeSet<&str> = BTreeSet::new();
+    let mut any_replaced = false;
+
+    for comp_name in &target_components {
+        if !declared.insert(comp_name.as_str()) {
+            continue;
+        }
+        let mut exclude_set: BTreeSet<String> = BTreeSet::new();
+        for (_, entry) in index.for_component(comp_name) {
+            if entry.replaces.is_empty() {
+                continue;
+            }
+            if !repo_files.contains_key(&entry.file) {
+                continue;
+            }
+            if let Some(ref meta) = entry.meta {
+                if !repo_files.contains_key(meta) {
+                    continue;
+                }
+            }
+            any_replaced = true;
+            exclude_set.extend(entry.replaces.iter().cloned());
+            side_files.insert(TABLE_INDEX_PATH.to_owned());
+            side_files.insert(entry.file.clone());
+            if let Some(ref meta) = entry.meta {
+                side_files.insert(meta.clone());
+            }
+        }
+        selections.push(tensorfs::Selection::ComponentFilter {
+            component: comp_name.clone(),
+            include: None,
+            exclude: exclude_set.into_iter().collect(),
+            include_assets: true,
+        });
+    }
+
+    if !any_replaced {
+        return ComponentObjects {
+            objects: chunks_of(id, header, components),
+            uses_side_file_tables: false,
+        };
+    }
+
+    if !components.is_empty() {
+        for companion in tensorfs::store::wanted_components(header, &target_components) {
+            if !declared.contains(companion.as_str()) {
+                selections.push(tensorfs::Selection::Assets {
+                    component: companion,
+                    names: None,
+                });
+            }
+        }
+    }
+
+    if !side_files.is_empty() {
+        selections.push(tensorfs::Selection::RepoFiles {
+            paths: side_files.into_iter().collect(),
+        });
+    }
+
+    let own: Vec<String> = view(id)
+        .map(|v| v.own.iter().map(|o| ObjectRef::of(o).sha256).collect())
+        .unwrap_or_default();
+    match tensorfs::store::checkpoint::wanted_filtered(header, Some(repo_files), &selections) {
+        Ok(objects) => ComponentObjects {
+            objects: objects.into_iter().filter(|o| !own.contains(&o.sha256)).collect(),
+            uses_side_file_tables: true,
+        },
+        Err(error) => {
+            tracing::warn!(
+                checkpoint = id,
+                ?components,
+                %error,
+                "failed to resolve table-filtered checkpoint objects; falling back to full component chunks"
+            );
+            ComponentObjects {
+                objects: chunks_of(id, header, components),
+                uses_side_file_tables: false,
+            }
+        }
+    }
+}
+
+/// Table-aware equivalent of [`chunks`] for an already-opened checkpoint.
+pub(crate) fn chunks_for_checkpoint(
+    store: &Store,
+    checkpoint: &tensorfs::store::Checkpoint,
+    components: &[String],
+) -> ComponentObjects {
+    chunks_with_tables(
+        store,
+        &checkpoint.id().sha256,
+        checkpoint.header(),
+        Some(checkpoint.repo_files()),
+        components,
+    )
+}
+
 /// `text` is 64 lowercase hex digits (a bare sha256), or `sha256:` and them when `prefixed`.
 pub(crate) fn check_digest(what: &str, text: &str, prefixed: bool) -> io::Result<()> {
     let hex = match prefixed {
@@ -646,6 +881,136 @@ mod tests {
         assert!(
             open(dir.path()).is_err(),
             "unknown future store format must remain refused"
+        );
+    }
+
+    #[test]
+    fn chunks_with_tables_excludes_replaced_adaln_chunks_and_selects_side_files() {
+        use tensorfs::format::TableEntry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path()).unwrap();
+
+        let core_chunk = store.put_bytes(&vec![0x11u8; 64]).unwrap();
+        let adaln_chunk = fake_obj(0xAA, 520_224_768); // Intentionally ABSENT from local store!
+        let vae_chunk = store.put_bytes(&vec![0x22u8; 64]).unwrap();
+
+        let header = Header::new(
+            vec![core_chunk.clone(), adaln_chunk.clone(), vae_chunk.clone()],
+            None,
+            vec![
+                Component {
+                    name: "transformer".into(),
+                    class: ClassRef::new("diffusers", "0", "MiniMaxH3Transformer3DModel"),
+                    config: Config::new(),
+                    tensors: vec![
+                        Tensor {
+                            key: "transformer_blocks.0.attn.to_q.weight".into(),
+                            dtype: Dtype::BF16,
+                            shape: vec![4, 8],
+                            body: Body::Data(Location { chunk: 0, offset: 0, length: 64 }),
+                        },
+                        Tensor {
+                            key: "transformer_blocks.0.adaln_proj.linear.weight".into(),
+                            dtype: Dtype::BF16,
+                            shape: vec![4, 8],
+                            body: Body::Data(Location { chunk: 1, offset: 0, length: 64 }),
+                        },
+                    ],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "vae".into(),
+                    class: ClassRef::new("diffusers", "0", "AutoencoderKLMiniMaxH3"),
+                    config: Config::new(),
+                    tensors: vec![Tensor {
+                        key: "decoder.conv_out.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![4, 8],
+                        body: Body::Data(Location { chunk: 2, offset: 0, length: 64 }),
+                    }],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+            ],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+
+        let table_obj = store.put_bytes(b"fake-adaln-table-safetensors").unwrap();
+        let meta_obj = store.put_bytes(br#"{"format":"cozy.tables/1"}"#).unwrap();
+        let mut idx = TableIndex::new();
+        idx.tables.insert(
+            "adaln/transformer/default".into(),
+            TableEntry {
+                file: "tables/adaln_fl2va_default.safetensors".into(),
+                meta: Some("tables/adaln_fl2va_default.json".into()),
+                component: "transformer".into(),
+                replaces: vec!["transformer_blocks.*.adaln_proj.*".into()],
+                kind: "adaln_table".into(),
+                schedule_fingerprint: None,
+            },
+        );
+        let idx_obj = store.put_bytes(&idx.to_bytes().unwrap()).unwrap();
+
+        let mut repo_files = BTreeMap::new();
+        repo_files.insert(TABLE_INDEX_PATH.to_owned(), idx_obj.clone());
+        repo_files.insert("tables/adaln_fl2va_default.safetensors".to_owned(), table_obj.clone());
+        repo_files.insert("tables/adaln_fl2va_default.json".to_owned(), meta_obj.clone());
+
+        // Record an older release WITHOUT tables/index.json and a newer release WITH tables/index.json
+        // sharing the exact same immutable header SHA-256.
+        let old_tree = store
+            .put_tree(&Tree::of("bf16-full", header_ref.clone(), &BTreeMap::new()).unwrap())
+            .unwrap();
+        let new_tree = store
+            .put_tree(&Tree::of("bf16-full", header_ref.clone(), &repo_files).unwrap())
+            .unwrap();
+        crate::held_models::Pulled {
+            model: "minimaxai/minimax-h3".into(),
+            release: "1.0.0-rc.8".into(),
+            lane: "bf16-full".into(),
+            tree: old_tree,
+        }
+        .record(&store)
+        .unwrap();
+        crate::held_models::Pulled {
+            model: "minimaxai/minimax-h3".into(),
+            release: "1.0.0-rc.9".into(),
+            lane: "bf16-full".into(),
+            tree: new_tree.clone(),
+        }
+        .record(&store)
+        .unwrap();
+
+        let pulled = crate::held_models::Pulled::of(&store, &header_ref)
+            .unwrap()
+            .expect("pulled record");
+        assert_eq!(
+            pulled.tree, new_tree,
+            "Pulled::of must prefer the commit tree attaching tables/index.json"
+        );
+
+        let ck = checkpoint(&store, &header_ref.id()).unwrap();
+        let tr = chunks_for_checkpoint(&store, &ck, &["transformer".to_string()]);
+        assert!(tr.uses_side_file_tables);
+        assert!(tr.objects.contains(&core_chunk), "core DiT chunk must be kept");
+        assert!(!tr.objects.contains(&adaln_chunk), "replaced adaln_proj chunk must be skipped");
+        assert!(tr.objects.contains(&idx_obj), "tables/index.json must be included");
+        assert!(tr.objects.contains(&table_obj), "side-file safetensors must be included");
+        assert!(tr.objects.contains(&meta_obj), "side-file meta json must be included");
+
+        let vae = chunks_for_checkpoint(&store, &ck, &["vae".to_string()]);
+        assert!(!vae.uses_side_file_tables, "components without side-file tables stay unfiltered");
+        assert_eq!(vae.objects, vec![vae_chunk]);
+
+        // Even though `adaln_chunk` is completely ABSENT on disk, `access::whole` must report
+        // `transformer` as complete once core chunks + side-file tables are local.
+        assert!(
+            crate::access::whole(&store, &header_ref.id(), &["transformer".to_string()]),
+            "access::whole must treat table-pruned transformer as complete without absent adaln_proj chunks"
         );
     }
 }
