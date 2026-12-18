@@ -540,7 +540,8 @@ impl PrecomputedAdalnHostBf16 {
     fn populate_step(
         &self,
         ctx: &StepCtx,
-        unique_timesteps: &[f32],
+        norm_out_timesteps: &[f32],
+        slot_timesteps: &[f32],
         segments: &[PackedSegment],
         max_block_rows: usize,
         norm_out_mod: &mut Tensor,
@@ -549,8 +550,8 @@ impl PrecomputedAdalnHostBf16 {
     ) -> strassen::Result<()> {
         let h = self.hidden_size;
         let norm_row_bytes = 2 * h * 2;
-        let mut norm_out_host = vec![0u8; unique_timesteps.len() * norm_row_bytes];
-        for (slot_idx, &tv) in unique_timesteps.iter().enumerate() {
+        let mut norm_out_host = vec![0u8; norm_out_timesteps.len() * norm_row_bytes];
+        for (slot_idx, &tv) in norm_out_timesteps.iter().enumerate() {
             let t_idx = *self
                 .timestep_to_idx
                 .get(&canonical_f32_bits(tv))
@@ -576,10 +577,10 @@ impl PrecomputedAdalnHostBf16 {
         let row_bytes = 6 * h * 2;
         let layer_bytes = max_block_rows * row_bytes;
         for &(t_slot, tag) in &active_pairs {
-            let tv = *unique_timesteps.get(t_slot).ok_or_else(|| {
+            let tv = *slot_timesteps.get(t_slot).ok_or_else(|| {
                 strassen::Error::Schedule(format!(
-                    "segment t_slot {t_slot} out of bounds for {} unique timesteps",
-                    unique_timesteps.len()
+                    "segment t_slot {t_slot} out of bounds for {} slot timesteps",
+                    slot_timesteps.len()
                 ))
             })?;
             let t_idx = *self
@@ -612,14 +613,16 @@ impl PrecomputedAdalnHostBf16 {
     }
 }
 
-/// Populate persistent `norm_out_mod` (`[num_slots, 2 * h]`) and `adaln_block_backing`
-/// (`[num_layers, max_block_rows, 6, h]`) in-place from `AdalnPrunedHostTables` outside
-/// `for_each_with_geometry` so captured CUDA graphs keep 100% step-invariant device VAs.
+/// Populate persistent `norm_out_mod` (`[norm_out_timesteps.len(), 2 * h]`) and
+/// `adaln_block_backing` (`[num_layers, max_block_rows, 6, h]`) in-place from
+/// `AdalnPrunedHostTables` outside `for_each_with_geometry` so captured CUDA graphs keep 100%
+/// step-invariant device VAs.
 #[allow(clippy::too_many_arguments)]
 fn populate_adaln_tables_for_step(
     ctx: &StepCtx,
     tbls: &AdalnPrunedHostTables,
-    unique_timesteps: &[f32],
+    norm_out_timesteps: &[f32],
+    slot_timesteps: &[f32],
     segments: &[PackedSegment],
     max_block_rows: usize,
     num_layers: usize,
@@ -628,8 +631,8 @@ fn populate_adaln_tables_for_step(
     adaln_block_backing: &mut Tensor,
     adaln_host_bf16: &mut [u8],
 ) -> strassen::Result<()> {
-    let mut norm_out_host = vec![0.0f32; unique_timesteps.len() * 2 * h];
-    for (slot_idx, &tv) in unique_timesteps.iter().enumerate() {
+    let mut norm_out_host = vec![0.0f32; norm_out_timesteps.len() * 2 * h];
+    for (slot_idx, &tv) in norm_out_timesteps.iter().enumerate() {
         let row = tbls
             .lookup_norm_out_row(tv)
             .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
@@ -647,10 +650,10 @@ fn populate_adaln_tables_for_step(
     let row_elems = 6 * h;
     let layer_elems = max_block_rows * row_elems;
     for &(t_slot, tag) in &active_pairs {
-        let tv = *unique_timesteps.get(t_slot).ok_or_else(|| {
+        let tv = *slot_timesteps.get(t_slot).ok_or_else(|| {
             strassen::Error::Schedule(format!(
-                "segment t_slot {t_slot} out of bounds for {} unique timesteps",
-                unique_timesteps.len()
+                "segment t_slot {t_slot} out of bounds for {} slot timesteps",
+                slot_timesteps.len()
             ))
         })?;
         let row_idx = t_slot * 3 + usize::from(tag);
@@ -1628,6 +1631,44 @@ impl MinimaxH3Pipeline {
         self.cached_ctx = None;
     }
 
+    /// Current byte capacity of the idle cached `StepCtx` scratch slab, or `0` if none is cached.
+    #[inline]
+    pub fn cached_scratch_capacity_bytes(&self) -> u64 {
+        self.cached_ctx
+            .as_ref()
+            .filter(|c| c.world_size() == 1)
+            .map_or(0, |c| c.scratch().capacity_bytes() as u64)
+    }
+
+    /// Temporarily borrow the idle single-GPU cached `StepCtx` so a downstream stage on the same
+    /// `Engine` (such as `H3ViTDecoder` streaming decode) can reuse the already-mapped
+    /// `VmmScratchSlab` without allocating a duplicate multi-GiB slab or invalidating
+    /// `warm_ref2va_graph` / `lora_cache`.
+    ///
+    /// Swaps `loras` to an empty `LoraSet` while borrowed and restores `quant_policy`,
+    /// `attn_policy`, `loras`, and scratch cursor (`begin_step()`) on exit (both `Ok` and `Err`).
+    /// Returns `None` when no single-GPU `cached_ctx` is present.
+    pub fn with_cached_ctx_mut<T>(
+        &mut self,
+        f: impl FnOnce(&mut StepCtx) -> strassen::Result<T>,
+    ) -> Option<strassen::Result<T>> {
+        let ctx = self.cached_ctx.as_mut()?;
+        if ctx.world_size() != 1 {
+            return None;
+        }
+        let prev_quant = ctx.quant_policy().clone();
+        let prev_attn = ctx.attn_policy().clone();
+        let prev_loras = Arc::clone(ctx.loras());
+        ctx.set_loras(LoraSet::empty_arc());
+        ctx.begin_step();
+        let res = f(ctx);
+        ctx.replace_quant_policy(prev_quant);
+        ctx.replace_attn_policy(prev_attn);
+        ctx.set_loras(prev_loras);
+        ctx.begin_step();
+        Some(res)
+    }
+
     /// Whether a warm fixed-VA `StepGraph` state is currently cached for `denoise_ref2va`.
     pub fn has_cached_ref2va_graph(&self) -> bool {
         self.warm_ref2va_graph.is_some()
@@ -2048,6 +2089,7 @@ impl MinimaxH3Pipeline {
                             &ctx,
                             tbls,
                             &t_slots,
+                            &t_slots,
                             &segments,
                             num_t_slots * 3,
                             cfg.num_layers,
@@ -2059,6 +2101,7 @@ impl MinimaxH3Pipeline {
                     } else if let Some(ref pre) = precomputed_adaln {
                         pre.populate_step(
                             &ctx,
+                            &t_slots,
                             &t_slots,
                             &segments,
                             num_t_slots * 3,
@@ -2107,10 +2150,14 @@ impl MinimaxH3Pipeline {
 
             // 3. Execute all 50 main DiT blocks via StreamedBlocks + dual-regime StepGraph + StepCtx::chunked!
             let regime = H3GraphRegime::from_sparse_flag(sparse_regime);
-            let free_vram = self
-                .engine
-                .mem_info()
-                .map(|(used, total)| total.saturating_sub(used));
+            let free_vram = self.engine.mem_info().map(|(used, total)| {
+                let raw_free = total.saturating_sub(used);
+                if self.engine.use_vmm_streaming() {
+                    raw_free.saturating_add(self.engine.vmm_weight_vram_bytes())
+                } else {
+                    raw_free
+                }
+            });
             let allow_dual = should_retain_dual_regime_graphs(self.engine.is_cuda(), free_vram);
             step_graphs.prepare_for_regime(regime, allow_dual, || {
                 if self.engine.is_cuda() {
@@ -2702,12 +2749,60 @@ impl MinimaxH3Pipeline {
                 seq_len_per_step.push(plan.total_tokens());
                 unique_slots_per_step.push(num_slots);
 
-                let segments = build_step_segments(
-                    step_plan,
-                    &plan.token_tags,
-                    stage.s_start,
-                    stage.s_len,
-                );
+                // Use canonical fixed semantic role slots (`0=text/target_video`, `1=target_audio`,
+                // `2=cond_video`, `3=cond_audio`) whenever `step_plan` matches them so Step 0
+                // (where `t_video == t_audio == 0.0`) produces the EXACT same `segments` and
+                // `geometry_hash` as Steps 1..N-1 — eliminating the 50-block Step 0 -> Step 1
+                // `StepGraph` invalidation on every H3 run with bit-identical AdaLN modulation!
+                let role_ts = [
+                    t_video,
+                    t_audio,
+                    t_video.max(H3_KEYFRAME_NOISE_AUG),
+                    1.0_f32,
+                ];
+                let use_canonical_slots = step_plan.slot_for(t_video).is_some()
+                    && step_plan.slot_for(t_audio).is_some()
+                    && stage.matches_canonical_role_timesteps(step_plan, &role_ts);
+                let fallback_segments;
+                let (segments_ref, norm_out_ts, slot_ts, v_slot, a_slot): (
+                    &[PackedSegment],
+                    &[f32],
+                    &[f32],
+                    usize,
+                    usize,
+                ) = if use_canonical_slots {
+                    (
+                        &stage.canonical_segments,
+                        &role_ts[..2],
+                        &role_ts[..],
+                        0,
+                        1,
+                    )
+                } else {
+                    fallback_segments = build_step_segments(
+                        step_plan,
+                        &plan.token_tags,
+                        stage.s_start,
+                        stage.s_len,
+                    );
+                    let vs = step_plan.slot_for(t_video).ok_or_else(|| {
+                        strassen::Error::Schedule(format!(
+                            "t_video ({t_video}) missing from step {step_idx} unique_timesteps"
+                        ))
+                    })?;
+                    let aslot = step_plan.slot_for(t_audio).ok_or_else(|| {
+                        strassen::Error::Schedule(format!(
+                            "t_audio ({t_audio}) missing from step {step_idx} unique_timesteps"
+                        ))
+                    })?;
+                    (
+                        &fallback_segments,
+                        &step_plan.unique_timesteps,
+                        &step_plan.unique_timesteps,
+                        vs,
+                        aslot,
+                    )
+                };
                 // Keep fixed 4-slot AdaLN/timestep tensor shapes across all steps (`temb_silu [4, te_dim]`
                 // and `adaln_row [12, 6, h]`) so CUDA Graph geometry only varies if segment boundaries
                 // or the dense↔sparse attention regime actually shift, enabling StepGraph replay cleanly
@@ -2731,7 +2826,7 @@ impl MinimaxH3Pipeline {
                     world_size,
                     FIXED_TIMESTEP_SLOTS,
                     protected_prefix,
-                    &segments,
+                    segments_ref,
                     sparse_regime,
                     dense_step,
                 );
@@ -2751,13 +2846,14 @@ impl MinimaxH3Pipeline {
                     if let (Some(backing), Some(host_bf16)) =
                         (&mut warm.adaln_block_backing, &mut warm.adaln_host_bf16)
                     {
-                        let mut norm_out_active = norm_out_mod.narrow(0, 0, num_slots)?;
+                        let mut norm_out_active = norm_out_mod.narrow(0, 0, norm_out_ts.len())?;
                         if let Some(ref tbls) = self.adaln_tables {
                             populate_adaln_tables_for_step(
                                 &ctx,
                                 tbls,
-                                &step_plan.unique_timesteps,
-                                &segments,
+                                norm_out_ts,
+                                slot_ts,
+                                segments_ref,
                                 12,
                                 cfg.num_layers,
                                 h,
@@ -2768,8 +2864,9 @@ impl MinimaxH3Pipeline {
                         } else if let Some(ref pre) = precomputed_adaln {
                             pre.populate_step(
                                 &ctx,
-                                &step_plan.unique_timesteps,
-                                &segments,
+                                norm_out_ts,
+                                slot_ts,
+                                segments_ref,
                                 12,
                                 &mut norm_out_active,
                                 backing,
@@ -2839,10 +2936,14 @@ impl MinimaxH3Pipeline {
 
                 // 3. Execute all 50 main DiT blocks via StreamedBlocks + dual-regime cached StepGraph + StepCtx::chunked!
                 let regime = H3GraphRegime::from_sparse_flag(sparse_regime);
-                let free_vram = self
-                    .engine
-                    .mem_info()
-                    .map(|(used, total)| total.saturating_sub(used));
+                let free_vram = self.engine.mem_info().map(|(used, total)| {
+                    let raw_free = total.saturating_sub(used);
+                    if self.engine.use_vmm_streaming() {
+                        raw_free.saturating_add(self.engine.vmm_weight_vram_bytes())
+                    } else {
+                        raw_free
+                    }
+                });
                 let allow_dual =
                     should_retain_dual_regime_graphs(self.engine.is_cuda(), free_vram);
                 warm.graphs.prepare_for_regime(regime, allow_dual, || {
@@ -2874,7 +2975,7 @@ impl MinimaxH3Pipeline {
                             &mut active_hidden,
                             adaln_row.as_ref(),
                             rope_local_ref,
-                            &segments,
+                            segments_ref,
                             stage.eff_chunk,
                             ulysses_bufs_ref,
                         )
@@ -2898,17 +2999,6 @@ impl MinimaxH3Pipeline {
                         schedule.audio.sigmas[step_idx + 1],
                         t_audio,
                     );
-
-                    let v_slot = step_plan.slot_for(t_video).ok_or_else(|| {
-                        strassen::Error::Schedule(format!(
-                            "t_video ({t_video}) missing from step {step_idx} unique_timesteps"
-                        ))
-                    })?;
-                    let a_slot = step_plan.slot_for(t_audio).ok_or_else(|| {
-                        strassen::Error::Schedule(format!(
-                            "t_audio ({t_audio}) missing from step {step_idx} unique_timesteps"
-                        ))
-                    })?;
 
                     if v_dt != 0.0
                         && let Some(ref mut vl) = target_video
@@ -3338,6 +3428,34 @@ struct Ref2VaStageRuns {
     cond_audio_len: usize,
     target_audio_runs: Vec<PackedRun>,
     target_audio_len: usize,
+    /// Fixed per-local-row semantic role slot (`0=text/target_video`, `1=target_audio`,
+    /// `2=cond_video`, `3=cond_audio`) so Step 0 (`t_video == t_audio == 0.0`) shares identical
+    /// segment layout & `StepGraph` geometry hash with Steps 1..N-1.
+    role_slots: Vec<u8>,
+    /// Pre-built step-invariant `PackedSegment`s indexed by `role_slots`.
+    canonical_segments: Vec<PackedSegment>,
+}
+
+impl Ref2VaStageRuns {
+    fn matches_canonical_role_timesteps(
+        &self,
+        step_plan: &StepTimestepPlan,
+        role_ts: &[f32; 4],
+    ) -> bool {
+        if step_plan.timestep_indices.len() < self.s_start + self.s_len {
+            return false;
+        }
+        for (r, &role) in self.role_slots.iter().enumerate() {
+            let slot = step_plan.timestep_indices[self.s_start + r];
+            let Some(&actual_t) = step_plan.unique_timesteps.get(slot) else {
+                return false;
+            };
+            if canonical_f32_bits(actual_t) != canonical_f32_bits(role_ts[usize::from(role)]) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3388,6 +3506,41 @@ fn build_ref2va_runs(
         s_end,
     );
 
+    let mut role_slots = vec![0u8; s_len];
+    for run in &target_audio_runs {
+        for r in run.local_packed_offset..run.local_packed_offset + run.len {
+            role_slots[r] = 1;
+        }
+    }
+    for run in &cond_video_runs {
+        for r in run.local_packed_offset..run.local_packed_offset + run.len {
+            role_slots[r] = 2;
+        }
+    }
+    for run in &cond_audio_runs {
+        for r in run.local_packed_offset..run.local_packed_offset + run.len {
+            role_slots[r] = 3;
+        }
+    }
+    let mut canonical_segments: Vec<PackedSegment> = Vec::new();
+    for (r, &role) in role_slots.iter().enumerate() {
+        let t_slot = usize::from(role);
+        let tag = plan.token_tags[s_start + r];
+        if let Some(last) = canonical_segments.last_mut()
+            && last.t_slot == t_slot
+            && last.tag == tag
+        {
+            last.len += 1;
+        } else {
+            canonical_segments.push(PackedSegment {
+                start: r,
+                len: 1,
+                t_slot,
+                tag,
+            });
+        }
+    }
+
     Ok(Ref2VaStageRuns {
         s_start,
         s_len,
@@ -3401,6 +3554,8 @@ fn build_ref2va_runs(
         cond_audio_len,
         target_audio_runs,
         target_audio_len,
+        role_slots,
+        canonical_segments,
     })
 }
 
@@ -4823,5 +4978,112 @@ mod tests {
         // a second sparse slot.
         run_regime_step(&mut graphs, &mut ctx, H3GraphRegime::Sparse, sparse_gh, false, &mut syncs);
         assert!(!graphs.has_sparse_slot());
+    }
+
+    #[test]
+    fn canonical_role_slots_eliminate_step0_to_step1_graph_invalidation() {
+        let engine = Engine::cpu(SmArch::Sm120);
+        let cfg = mini_h3_config();
+        let text_tags = vec![H3_TEXT_TAG; 4];
+        let mut plan = Ref2VaPackedPlan::build(
+            &text_tags,
+            &[],
+            32,
+            32,
+            22,
+            [1, 2, 2],
+            cfg.video_patch_dim() as usize,
+            cfg.audio_in_channels as usize,
+        )
+        .unwrap();
+        let schedule = H3DualSchedule::pdd8_turbo().unwrap();
+        plan.build_timestep_plan(&schedule).unwrap();
+
+        // Step 0 has t_video == t_audio == 0.0 -> only 1 deduplicated timestep, whereas Step 1 has 2.
+        assert_eq!(plan.row_timestep_plan[0].unique_timesteps.len(), 1);
+        assert_eq!(plan.row_timestep_plan[1].unique_timesteps.len(), 2);
+
+        let stage = build_ref2va_runs(
+            &engine,
+            &plan,
+            None,
+            1,
+            0,
+            cfg.num_attention_heads as usize,
+            cfg.attention_head_dim as usize,
+        )
+        .unwrap();
+
+        for step_idx in 0..schedule.num_evaluations() {
+            let tv = schedule.video.timesteps[step_idx];
+            let ta = schedule.audio.timesteps[step_idx];
+            let role_ts = [tv, ta, tv.max(H3_KEYFRAME_NOISE_AUG), 1.0_f32];
+            assert!(
+                stage.matches_canonical_role_timesteps(&plan.row_timestep_plan[step_idx], &role_ts),
+                "step {step_idx} must match canonical semantic role slots"
+            );
+        }
+
+        // Dense steps 0..4 share one canonical segment layout -> identical geometry hash!
+        let gh0 = ref2va_step_geometry_hash(
+            plan.total_tokens(),
+            stage.s_len,
+            cfg.hidden_size as usize,
+            stage.eff_chunk,
+            1,
+            4,
+            plan.protected_prefix(),
+            &stage.canonical_segments,
+            0,
+            1,
+        );
+        let gh1 = ref2va_step_geometry_hash(
+            plan.total_tokens(),
+            stage.s_len,
+            cfg.hidden_size as usize,
+            stage.eff_chunk,
+            1,
+            4,
+            plan.protected_prefix(),
+            &stage.canonical_segments,
+            0,
+            1,
+        );
+        assert_eq!(gh0, gh1);
+        assert_eq!(stage.canonical_segments.len(), 3);
+        assert_eq!(stage.canonical_segments[0].t_slot, 0); // text
+        assert_eq!(stage.canonical_segments[1].t_slot, 1); // audio (fixed slot 1 on step 0 too!)
+        assert_eq!(stage.canonical_segments[2].t_slot, 0); // target video
+    }
+
+    #[test]
+    fn with_cached_ctx_mut_borrows_and_restores_policies_and_loras() {
+        let engine = Engine::cpu(SmArch::Sm120);
+        let cfg = mini_h3_config();
+        let mut pipe =
+            MinimaxH3Pipeline::synthetic(Arc::clone(&engine), cfg, QuantLane::Bf16, 42, true)
+                .unwrap();
+        assert_eq!(pipe.cached_scratch_capacity_bytes(), 0);
+        assert!(pipe.with_cached_ctx_mut(|_| Ok(())).is_none());
+
+        let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024).unwrap();
+        let orig_quant = QuantPolicy::force_bf16();
+        let orig_attn = AttentionPolicy::auto();
+        ctx.replace_quant_policy(orig_quant.clone());
+        ctx.replace_attn_policy(orig_attn.clone());
+        pipe.cached_ctx = Some(ctx);
+        assert!(pipe.cached_scratch_capacity_bytes() >= 64 * 1024);
+
+        let borrowed_ok = pipe
+            .with_cached_ctx_mut(|c| {
+                assert!(c.loras().is_empty());
+                c.replace_quant_policy(QuantPolicy::auto());
+                Ok(c.scratch().capacity_bytes())
+            })
+            .expect("cached_ctx must be borrowable")
+            .unwrap();
+        assert!(borrowed_ok >= 64 * 1024);
+        assert_eq!(pipe.cached_ctx.as_ref().unwrap().quant_policy(), &orig_quant);
+        assert_eq!(pipe.cached_ctx.as_ref().unwrap().attn_policy(), &orig_attn);
     }
 }
