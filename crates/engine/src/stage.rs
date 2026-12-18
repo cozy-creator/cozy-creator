@@ -105,8 +105,11 @@ pub(crate) fn ordered(store: &Store, selected: &[(String, Vec<String>)]) -> Vec<
         .filter_map(|(header, components)| Some((storage::checkpoint(store, header).ok()?, components)))
         .flat_map(|(checkpoint, components)| {
             let each: Vec<Vec<ObjectRef>> = match components.is_empty() {
-                true => vec![storage::chunks(&checkpoint, &[])],
-                false => components.iter().map(|component| storage::chunks(&checkpoint, std::slice::from_ref(component))).collect(),
+                true => vec![storage::chunks_for_checkpoint(store, &checkpoint, &[]).objects],
+                false => components
+                    .iter()
+                    .map(|component| storage::chunks_for_checkpoint(store, &checkpoint, std::slice::from_ref(component)).objects)
+                    .collect(),
             };
             each.into_iter().map(|objects| (objects.iter().map(|o| o.length).sum(), objects)).collect::<Vec<_>>()
         })

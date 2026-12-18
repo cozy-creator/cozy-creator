@@ -62,25 +62,48 @@ pub(crate) fn reads(store: &Store, selected: &[(String, Vec<String>)]) -> Vec<cr
         .filter_map(|(header, components)| {
             let (object, parsed) = storage::structure(store, header).ok()?;
             let model = Pulled::of(store, &object).ok().flatten()?.model;
-            let bytes = chunks_in(header, &object, components, &parsed).iter().map(|o| o.length).sum();
+            let bytes = chunks_in(store, header, &object, components, &parsed).iter().map(|o| o.length).sum();
             Some(crate::journal::FunctionRead { checkpoint: header.clone(), model, components: components.clone(), bytes })
         })
         .collect()
 }
 
-/// The chunks `components` of checkpoint `header` read (all, when none), by header and components: read once from its structure,
-/// then known for good, as a header names its chunks for good. So they are known once the header went with its model too, while
-/// other models still hold some of them (two fine-tunes share a base's VAE; 44185604891: pre-a's VAE stayed under pre-b).
-static CHUNKS: Mutex<BTreeMap<(String, Vec<String>), Arc<[ObjectRef]>>> = Mutex::new(BTreeMap::new());
+/// The chunks `components` of checkpoint `header` read (all, when none), by header, active
+/// `tables/index.json` digest (when present and locally held), and components: read once from its
+/// structure, then known for good, as a header and its `cozy.tables/1` index name their objects
+/// for good. So they are known once the header went with its model too, while other models still
+/// hold some of them (two fine-tunes share a base's VAE; 44185604891: pre-a's VAE stayed under
+/// pre-b).
+static CHUNKS: Mutex<BTreeMap<(String, Option<String>, Vec<String>), Arc<[ObjectRef]>>> = Mutex::new(BTreeMap::new());
 
-/// The chunks `components` of `header` read, from its structure here (`object` and `parsed`, `storage::structure`), and known from
-/// now on (`CHUNKS`).
-fn chunks_in(header: &str, object: &ObjectRef, components: &[String], parsed: &tensorfs::format::Header) -> Arc<[ObjectRef]> {
-    let key = (header.to_owned(), components.to_vec());
+/// The chunks `components` of `header` read, from its structure here (`object` and `parsed`,
+/// `storage::structure`), applying any locally-held `tables/index.json` side-file table
+/// exclusions, and known from now on (`CHUNKS`).
+fn chunks_in(
+    store: &Store,
+    header: &str,
+    object: &ObjectRef,
+    components: &[String],
+    parsed: &tensorfs::format::Header,
+) -> Arc<[ObjectRef]> {
+    let repo_files = storage::repo_files_of_id(store, header, object);
+    let table_index_sha = repo_files
+        .as_ref()
+        .and_then(|files| storage::table_index_of(store, files))
+        .map(|(obj, _)| obj.sha256);
+    let key = (header.to_owned(), table_index_sha, components.to_vec());
     if let Some(known) = CHUNKS.lock().unwrap().get(&key) {
         return known.clone();
     }
-    let chunks: Arc<[ObjectRef]> = storage::chunks_of(&object.sha256, parsed, components).into();
+    let chunks: Arc<[ObjectRef]> = storage::chunks_with_tables(
+        store,
+        &object.sha256,
+        parsed,
+        repo_files.as_ref(),
+        components,
+    )
+    .objects
+    .into();
     CHUNKS.lock().unwrap().entry(key).or_insert(chunks).clone()
 }
 
@@ -88,14 +111,23 @@ fn chunks_in(header: &str, object: &ObjectRef, components: &[String], parsed: &t
 /// last here, else as `drive`'s copy of its header says (cl-1282: known again past a restart). None: none of these knows it yet.
 /// Read off disk alone: a reader opens no checkpoint (cl-1202).
 fn chunks_of(store: &Store, header: &str, components: &[String], drive: Option<&Arc<Machine>>) -> Option<Arc<[ObjectRef]>> {
-    if let Some(known) = CHUNKS.lock().unwrap().get(&(header.to_owned(), components.to_vec())) {
-        return Some(known.clone());
-    }
     if let Ok((object, parsed)) = storage::structure(store, header) {
-        return Some(chunks_in(header, &object, components, &parsed));
+        return Some(chunks_in(store, header, &object, components, &parsed));
+    }
+    {
+        let cache = CHUNKS.lock().unwrap();
+        if let Some(known) = cache
+            .iter()
+            .find_map(|((h, table_sha, c), v)| {
+                (h == header && table_sha.is_some() && c.as_slice() == components).then_some(v)
+            })
+            .or_else(|| cache.get(&(header.to_owned(), None, components.to_vec())))
+        {
+            return Some(known.clone());
+        }
     }
     let held = drive?.header(header)?;
-    Some(chunks_in(header, &held.0, components, &held.1))
+    Some(chunks_in(store, header, &held.0, components, &held.1))
 }
 
 /// Of what `read` names, the bytes not here now: of its chunks, those the store doesn't hold, though its header went with its model
@@ -140,7 +172,13 @@ pub(crate) fn said(store: &Store, read: &crate::journal::FunctionRead, drive: Op
 /// the dispatcher ask it, and a reader opens no checkpoint (cl-1202).
 pub(crate) fn whole(store: &Store, header: &str, components: &[String]) -> bool {
     static WHOLE: Mutex<BTreeMap<String, Option<std::time::SystemTime>>> = Mutex::new(BTreeMap::new());
-    let key = format!("{}\0{header}\0{components:?}", store.root().display());
+    let table_sha = storage::structure(store, header)
+        .ok()
+        .and_then(|(obj, _)| storage::repo_files_of_id(store, header, &obj))
+        .and_then(|files| storage::table_index_of(store, &files))
+        .map(|(obj, _)| obj.sha256)
+        .unwrap_or_default();
+    let key = format!("{}\0{header}\0{table_sha}\0{components:?}", store.root().display());
     let evicted = store.evicted_at();
     if WHOLE.lock().unwrap().get(&key).is_some_and(|known| *known == evicted) {
         return true;
@@ -670,9 +708,14 @@ impl Fetch {
         }
         for (header, components) in selected {
             let checkpoint = checkpoint(self.store(), header)?;
-            if let Some(remote) = self.source(checkpoint.id(), components)? {
-                let objects = storage::chunks(&checkpoint, components);
-                kept.push(self.machine.want(&remote, objects, priority::BEHIND).map_err(failed)?);
+            let resolved = storage::chunks_for_checkpoint(self.store(), &checkpoint, components);
+            let grant_components: &[String] = if resolved.uses_side_file_tables {
+                &[]
+            } else {
+                components
+            };
+            if let Some(remote) = self.source(checkpoint.id(), grant_components)? {
+                kept.push(self.machine.want(&remote, resolved.objects, priority::BEHIND).map_err(failed)?);
             }
             self.held.lock().unwrap().push(checkpoint);
         }
@@ -698,7 +741,13 @@ impl Fetch {
             let (mut parts, mut held) = (vec![], vec![]);
             for (header, components) in set {
                 let checkpoint = checkpoint(self.store(), header)?;
-                match self.source(checkpoint.id(), components)? {
+                let whole_resolved = storage::chunks_for_checkpoint(self.store(), &checkpoint, components);
+                let grant_components: &[String] = if whole_resolved.uses_side_file_tables {
+                    &[]
+                } else {
+                    components
+                };
+                match self.source(checkpoint.id(), grant_components)? {
                     Some(remote) => {
                         let (model, release) = hub_pull(self.store(), checkpoint.id())?.map_or_else(|| (header.clone(), String::new()), |p| (p.model, p.release));
                         let each: Vec<Vec<String>> = match components.is_empty() {
@@ -706,7 +755,7 @@ impl Fetch {
                             false => components.iter().map(|component| vec![component.clone()]).collect(),
                         };
                         for component in each.into_iter().filter(|component| seen.insert((header.clone(), component.clone()))) {
-                            let objects = storage::chunks(&checkpoint, &component);
+                            let objects = storage::chunks_for_checkpoint(self.store(), &checkpoint, &component).objects;
                             let absent = objects.iter().filter(|o| !self.store().holds(o)).cloned().collect();
                             let bytes = objects.iter().map(|o| o.length).sum();
                             let label = match component.first() {
@@ -719,7 +768,7 @@ impl Fetch {
                         }
                     }
                     // One no Hub brings is all here, or its call can't run.
-                    None if guessed.is_none() && storage::chunks(&checkpoint, components).iter().any(|o| !self.store().holds(o)) => {
+                    None if guessed.is_none() && whole_resolved.objects.iter().any(|o| !self.store().holds(o)) => {
                         lined.unsourced.get_or_insert_with(|| "required local checkpoint input is missing and has no fetch source".to_owned());
                     }
                     None => {}

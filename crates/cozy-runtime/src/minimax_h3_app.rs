@@ -2134,7 +2134,7 @@ pub fn h3_trunk_need_set(
     }))
 }
 
-fn load_side_file_adaln_tables(
+pub(crate) fn load_side_file_adaln_tables(
     checkpoint: &Checkpoint,
     comp_name: &str,
     schedule_tag: &str,

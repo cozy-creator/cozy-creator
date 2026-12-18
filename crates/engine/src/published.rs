@@ -721,6 +721,36 @@ impl Publisher {
                 storage::transport(&self.store, "pull", &subject, &detail);
             };
             if components == Some(&[]) && filter.is_empty() {
+                let mut structure = structure;
+                if let Some(index_obj) = held.repo_files().get(tensorfs::TABLE_INDEX_PATH).cloned() {
+                    if !self.store.holds(&index_obj) {
+                        let fetched = if listing.objects.iter().any(|l| l.object == index_obj) {
+                            self.machine.objects(&remote, std::slice::from_ref(&index_obj), origin::priority::metadata(order), &stop)
+                        } else {
+                            let want = Wanted::Commit { tree: tree.clone(), components: Vec::new(), structure: false };
+                            match origin::remote(&self.machine, source, Some(want)) {
+                                Ok(commit_remote) => self.machine.objects(&commit_remote, std::slice::from_ref(&index_obj), origin::priority::metadata(order), &stop),
+                                Err(e) => Err(e),
+                            }
+                        };
+                        match fetched {
+                            Ok(extra) => {
+                                structure.origin += extra.origin;
+                                structure.volume += extra.volume;
+                                structure.local += extra.local;
+                            }
+                            Err(e) if stop.is_cancelled() => return Err(failed(e)),
+                            Err(e) => {
+                                tracing::warn!(
+                                    tree = %tree.id(),
+                                    error = %e,
+                                    "optional {} side-file table index not fetched during structure pull; falling back to full component weights",
+                                    tensorfs::TABLE_INDEX_PATH,
+                                );
+                            }
+                        }
+                    }
+                }
                 logged(&structure);
                 return Ok((structure, held));
             }
@@ -838,6 +868,26 @@ impl Publisher {
         // Held open while it lands: the store never evicts a checkpoint a pull is fetching.
         let held = self.store.at_checkpoint(&tree).map_err(|e| io_failure(storage::io_error(e)))?;
         if components == Some(&[]) && filter.is_empty() {
+            if let Some(index_obj) = held.repo_files().get(tensorfs::TABLE_INDEX_PATH).cloned() {
+                if !self.store.holds(&index_obj) {
+                    match self.machine.objects(&remote, std::slice::from_ref(&index_obj), origin::priority::metadata(order), &stop) {
+                        Ok(extra) => {
+                            structure.landed.origin += extra.origin;
+                            structure.landed.volume += extra.volume;
+                            structure.landed.local += extra.local;
+                        }
+                        Err(e) if stop.is_cancelled() => return Err(failed(e)),
+                        Err(e) => {
+                            tracing::warn!(
+                                tree = %tree.id(),
+                                error = %e,
+                                "optional {} side-file table index not fetched during structure pull; falling back to full component weights",
+                                tensorfs::TABLE_INDEX_PATH,
+                            );
+                        }
+                    }
+                }
+            }
             logged(&structure);
             return Ok((structure.landed, held));
         }

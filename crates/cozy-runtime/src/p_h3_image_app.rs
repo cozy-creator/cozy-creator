@@ -1769,8 +1769,15 @@ impl ModelApp for PH3ImageApp {
                 .primary_checkpoint
                 .component("transformer")
                 .map_err(|e| Error::Weights(e.to_string()))?;
-            let dit_cfg = MinimaxH3Config::from_component(dit_comp)
+            let mut dit_cfg = MinimaxH3Config::from_component(dit_comp)
                 .map_err(|e| Error::Config(e.to_string()))?;
+            if let Some(needs) = crate::minimax_h3_app::h3_trunk_need_set(
+                &bind.primary_checkpoint,
+                "transformer",
+            )? {
+                WeightLoader::prefetch_needed(&bind.primary_checkpoint, &needs)?;
+                dit_cfg.modulation = MinimaxH3Modulation::AdalnPruned;
+            }
             let adaln_tables = crate::minimax_h3_app::load_base_adaln_tables_from_checkpoint(
                 &bind.primary_checkpoint,
                 "transformer",

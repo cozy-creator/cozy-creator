@@ -42,7 +42,7 @@ use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor};
 use tensorfs::format::Component;
 
-use crate::pdd::{AdalnTableLayout, H3_PDD8_HEAD_ROW_CHUNK, PddOutputHeadBank};
+use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout, H3_PDD8_HEAD_ROW_CHUNK, PddOutputHeadBank};
 use crate::ref2va::{GaussianRng, StepTimestepPlan, frame_position_grid};
 use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoder, H3ViTDecoderConfig, Rgb8FrameChunk};
 use crate::video_vae::encoder::{H3VaeEncoder, H3VaeEncoderConfig};
@@ -1637,6 +1637,7 @@ enum H3ImagePinnedModulation {
         norm_out_table: Box<AdalnTable>,
         block_tables: Vec<AdalnTable>,
     },
+    SideFile(Arc<AdalnPrunedHostTables>),
 }
 
 /// Per-block AdaLN modulation weights: either live `adaln_proj.linear` (`Full`) or staged from
@@ -1990,6 +1991,17 @@ impl MinimaxH3ImageWeights {
     /// Load `MiniMaxH3ImageTransformer2DModel` weights from `loader`, matching
     /// [`h3_image_dit_weight_manifest`] 1-to-1 for both `Full` and `AdalnPruned` checkpoints.
     pub fn load(config: &MinimaxH3ImageConfig, loader: &WeightLoader) -> strassen::Result<Self> {
+        Self::load_with_adaln_tables(config, loader, None)
+    }
+
+    /// Load `MiniMaxH3ImageTransformer2DModel` weights from `loader`, optionally binding
+    /// precomputed `cozy.tables/1` side-file AdaLN tables (`side_file_tables`) so `bf16-full`
+    /// checkpoints skip loading all 50 `adaln_proj.linear` weights (~26.1 GB).
+    pub fn load_with_adaln_tables(
+        config: &MinimaxH3ImageConfig,
+        loader: &WeightLoader,
+        side_file_tables: Option<Arc<AdalnPrunedHostTables>>,
+    ) -> strassen::Result<Self> {
         config
             .validate()
             .map_err(|e| strassen::Error::Config(e.to_string()))?;
@@ -2005,8 +2017,19 @@ impl MinimaxH3ImageWeights {
         let t_hid = dit.time_embed_hidden_dim as usize;
         let t_dim = dit.time_embed_dim as usize;
         let adaln_out = (6 * dit.hidden_size * H3_MODALITY_NUM) as usize;
-        let is_pruned = dit.modulation == MinimaxH3Modulation::AdalnPruned;
-        let table_layout = if is_pruned {
+        if let Some(ref tbls) = side_file_tables
+            && (tbls.block_tables.len() != dit.num_layers || tbls.hidden_size != hidden)
+        {
+            return Err(strassen::Error::Config(format!(
+                "side-file AdalnPrunedHostTables ({} layers, hidden={}) do not match minimax-h3-image ({} layers, hidden={hidden})",
+                tbls.block_tables.len(),
+                tbls.hidden_size,
+                dit.num_layers,
+            )));
+        }
+        let use_side_file = side_file_tables.is_some();
+        let is_pruned = use_side_file || dit.modulation == MinimaxH3Modulation::AdalnPruned;
+        let table_layout = if !use_side_file && dit.modulation == MinimaxH3Modulation::AdalnPruned {
             Some(
                 config
                     .effective_adaln_table_layout()
@@ -2044,34 +2067,38 @@ impl MinimaxH3ImageWeights {
             let refiner_final_norm = g
                 .pp("token_refiner")
                 .rms_norm("final_norm", hidden, dit.norm_eps)?;
-            let modulation = match table_layout.clone() {
-                None => {
-                    let time_linear_1 =
-                        load_linear_f32(g, "time_embedder.linear_1", freq_dim, t_hid)?;
-                    let time_linear_2 =
-                        load_linear_f32(g, "time_embedder.linear_2", t_hid, t_dim)?;
-                    let norm_out_linear = g.linear_bias("norm_out.linear", t_dim, 2 * hidden)?;
-                    H3ImagePinnedModulation::Full(Box::new(H3ImageFullModulation {
-                        time_linear_1,
-                        time_linear_2,
-                        norm_out_linear,
-                    }))
-                }
-                Some(layout) => {
-                    let norm_out_table =
-                        g.adaln_table("norm_out.table", layout.num_timesteps(), 2, hidden)?;
-                    let rows = layout.num_block_rows();
-                    let mut block_tables = Vec::with_capacity(dit.num_layers);
-                    for i in 0..dit.num_layers {
-                        let tbl = g
-                            .pp(format!("transformer_blocks.{i}.adaln_proj"))
-                            .adaln_table("table", rows, 6, hidden)?;
-                        block_tables.push(tbl);
+            let modulation = if let Some(ref tbls) = side_file_tables {
+                H3ImagePinnedModulation::SideFile(Arc::clone(tbls))
+            } else {
+                match table_layout.clone() {
+                    None => {
+                        let time_linear_1 =
+                            load_linear_f32(g, "time_embedder.linear_1", freq_dim, t_hid)?;
+                        let time_linear_2 =
+                            load_linear_f32(g, "time_embedder.linear_2", t_hid, t_dim)?;
+                        let norm_out_linear = g.linear_bias("norm_out.linear", t_dim, 2 * hidden)?;
+                        H3ImagePinnedModulation::Full(Box::new(H3ImageFullModulation {
+                            time_linear_1,
+                            time_linear_2,
+                            norm_out_linear,
+                        }))
                     }
-                    H3ImagePinnedModulation::AdalnPruned {
-                        layout,
-                        norm_out_table: Box::new(norm_out_table),
-                        block_tables,
+                    Some(layout) => {
+                        let norm_out_table =
+                            g.adaln_table("norm_out.table", layout.num_timesteps(), 2, hidden)?;
+                        let rows = layout.num_block_rows();
+                        let mut block_tables = Vec::with_capacity(dit.num_layers);
+                        for i in 0..dit.num_layers {
+                            let tbl = g
+                                .pp(format!("transformer_blocks.{i}.adaln_proj"))
+                                .adaln_table("table", rows, 6, hidden)?;
+                            block_tables.push(tbl);
+                        }
+                        H3ImagePinnedModulation::AdalnPruned {
+                            layout,
+                            norm_out_table: Box::new(norm_out_table),
+                            block_tables,
+                        }
                     }
                 }
             };
@@ -2095,7 +2122,7 @@ impl MinimaxH3ImageWeights {
             })
         })?;
 
-        let has_table = table_layout.is_some();
+        let has_table = is_pruned;
         let norm_k_keys: Vec<String> = (0..dit.num_layers)
             .map(|i| format!("transformer_blocks.{i}.attn.norm_k.weight"))
             .collect();
@@ -2144,8 +2171,12 @@ impl MinimaxH3ImageWeights {
             },
         )?;
 
+        let mut effective_config = config.clone();
+        if use_side_file {
+            effective_config.dit.modulation = MinimaxH3Modulation::AdalnPruned;
+        }
         Ok(Self {
-            config: config.clone(),
+            config: effective_config,
             pinned,
             blocks,
         })
@@ -2183,6 +2214,21 @@ fn copy_adaln_row_into(
             copy_into(s, chunk, &mut dst_slot)?;
         }
         Ok(())
+    })
+}
+
+/// Copy one `[6, hidden]` FP32 host AdaLN row from a `cozy.tables/1` side-file table into a
+/// contiguous persistent BF16 `[6, hidden]` destination slice.
+fn copy_host_adaln_row_into(
+    ctx: &StepCtx,
+    row_f32: &[f32],
+    hidden: usize,
+    dst_row: &mut Tensor,
+) -> strassen::Result<()> {
+    ctx.scope(|s| {
+        let row_t = s.from_host_f32(row_f32, [6, hidden])?;
+        let row_bf16 = to_dtype(s, &row_t, DType::Bf16)?;
+        copy_into(s, &row_bf16, dst_row)
     })
 }
 
@@ -2570,25 +2616,40 @@ impl MinimaxH3ImagePipeline {
             }
 
             if ref_rows > 0
-                && let (
+                && let Some(buf) = adaln_step_buf.as_mut()
+            {
+                match &pinned.modulation {
                     H3ImagePinnedModulation::AdalnPruned {
                         layout: tbl_layout,
                         block_tables,
                         ..
-                    },
-                    Some(buf),
-                ) = (&pinned.modulation, adaln_step_buf.as_mut())
-            {
-                let ref_row = tbl_layout
-                    .lookup_block_row(H3_IMAGE_NOISE_AUG, H3_IMAGE_TAG)
-                    .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
-                for (blk_idx, tbl) in block_tables.iter().enumerate() {
-                    let mut dst_row = buf
-                        .narrow(0, blk_idx, 1)?
-                        .squeeze(0)?
-                        .narrow(0, 1, 1)?
-                        .squeeze(0)?;
-                    copy_adaln_row_into(&ctx, tbl, ref_row, &mut dst_row)?;
+                    } => {
+                        let ref_row = tbl_layout
+                            .lookup_block_row(H3_IMAGE_NOISE_AUG, H3_IMAGE_TAG)
+                            .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
+                        for (blk_idx, tbl) in block_tables.iter().enumerate() {
+                            let mut dst_row = buf
+                                .narrow(0, blk_idx, 1)?
+                                .squeeze(0)?
+                                .narrow(0, 1, 1)?
+                                .squeeze(0)?;
+                            copy_adaln_row_into(&ctx, tbl, ref_row, &mut dst_row)?;
+                        }
+                    }
+                    H3ImagePinnedModulation::SideFile(tbls) => {
+                        for blk_idx in 0..dit.num_layers {
+                            let row_f32 = tbls
+                                .lookup_block_row(blk_idx, H3_IMAGE_NOISE_AUG, H3_IMAGE_TAG)
+                                .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
+                            let mut dst_row = buf
+                                .narrow(0, blk_idx, 1)?
+                                .squeeze(0)?
+                                .narrow(0, 1, 1)?
+                                .squeeze(0)?;
+                            copy_host_adaln_row_into(&ctx, row_f32, hidden, &mut dst_row)?;
+                        }
+                    }
+                    H3ImagePinnedModulation::Full(_) => {}
                 }
             }
             Ok(())
@@ -2748,6 +2809,30 @@ impl MinimaxH3ImagePipeline {
                             }
                             Ok(Some(out_row))
                         }
+                        H3ImagePinnedModulation::SideFile(tbls) => {
+                            let out_row = tbls
+                                .layout
+                                .lookup_timestep_row(t_step)
+                                .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
+                            let buf = adaln_step_buf
+                                .as_mut()
+                                .expect("SideFile adaln_step_buf");
+                            let tgt_seg_idx = if ref_rows > 0 { 2 } else { 1 };
+                            for blk_idx in 0..dit.num_layers {
+                                let txt_f32 = tbls
+                                    .lookup_block_row(blk_idx, t_step, H3_IMAGE_TEXT_TAG)
+                                    .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
+                                let tgt_f32 = tbls
+                                    .lookup_block_row(blk_idx, t_step, H3_IMAGE_TAG)
+                                    .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
+                                let blk_view = buf.narrow(0, blk_idx, 1)?.squeeze(0)?;
+                                let mut dst_txt = blk_view.narrow(0, 0, 1)?.squeeze(0)?;
+                                copy_host_adaln_row_into(step_ctx, txt_f32, hidden, &mut dst_txt)?;
+                                let mut dst_tgt = blk_view.narrow(0, tgt_seg_idx, 1)?.squeeze(0)?;
+                                copy_host_adaln_row_into(step_ctx, tgt_f32, hidden, &mut dst_tgt)?;
+                            }
+                            Ok(Some(out_row))
+                        }
                     }
                 })?;
 
@@ -2826,6 +2911,17 @@ impl MinimaxH3ImagePipeline {
                                     let scale = chunks.pop().expect("scale chunk");
                                     let shift = chunks.pop().expect("shift chunk");
                                     (shift, scale)
+                                }
+                                (H3ImagePinnedModulation::SideFile(tbls), _, Some(_)) => {
+                                    let row_f32 = tbls
+                                        .lookup_norm_out_row(t_step)
+                                        .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
+                                    let row_t = out_ctx.from_host_f32(row_f32, [2 * hidden])?;
+                                    let row_bf16 = to_dtype(out_ctx, &row_t, DType::Bf16)?;
+                                    (
+                                        row_bf16.narrow(0, 0, hidden)?,
+                                        row_bf16.narrow(0, hidden, hidden)?,
+                                    )
                                 }
                                 _ => {
                                     return Err(strassen::Error::Config(
