@@ -2030,6 +2030,7 @@ impl Ending {
             // kernel-stuck state so a hung userland/CUDA/NCCL lane worker never wedges Engine
             // settlement forever.
             let mut quiesced = false;
+            let mut got_quiesced_event = false;
             let mut timed_out = false;
             let mut kernel_stuck = false;
             let mut stream_err: Option<io::Error> = None;
@@ -2061,6 +2062,7 @@ impl Ending {
                     match read_frame_with(&mut reader, &mut stream) {
                         Ok(Some(frame)) => {
                             if frame.event == Some(Event::Quiesced) {
+                                got_quiesced_event = true;
                                 quiesced = true;
                                 break;
                             }
@@ -2110,9 +2112,21 @@ impl Ending {
             }
             // If the shared node-wide daemon OS process itself actually crashed/exited, preserve
             // its real exit status and cgroup `oom_killed` evidence for triage instead of
-            // fabricating a clean exit(0).
+            // fabricating a clean exit(0). On EOF/ConnectionReset without `Event::Quiesced`, the
+            // kernel often closes the daemon's lane FDs tens of milliseconds before the process
+            // finishes tearing down its address space; poll briefly so the real crash status is
+            // observed instead of falling through to `exit_status(0)`.
             if let Ok(exact) = &self.exact {
-                if exact.ended() {
+                let daemon_ended = if exact.ended() {
+                    true
+                } else if !got_quiesced_event {
+                    exact
+                        .wait_for(Duration::from_millis(250))
+                        .unwrap_or_else(|_| exact.ended())
+                } else {
+                    false
+                };
+                if daemon_ended {
                     let oom_killed = exact.scope().is_some_and(|scope| scope.oom_killed());
                     let status = zombie_status(exact.birth()).unwrap_or_else(|| exit_status(1));
                     return Ok(Ended {
