@@ -1,7 +1,9 @@
 import { ApiError, type Client } from "../../api/client"
-import type { Rent } from "../../types"
 import type { Quote, Rented } from "../../api/calcifer"
+import type { Rent } from "../../types"
 import { signal } from "../../ui/signal"
+
+export type RefusalKind = "price_rose" | "stale_quote" | "hub_unavailable" | "other"
 
 /**
  * The one paid order this tab is asking, outside any component: closing the drawer doesn't forget it, and clicking twice can't place two.
@@ -16,12 +18,93 @@ export type Order =
   /** The answer was lost, so it may stand: it asks again under its key, or the list shows it. */
   | { state: "uncertain"; order: Rent; quote: Quote; key: string; error: unknown }
   /** Definitely nothing was rented. */
-  | { state: "refused"; order: Rent; error: unknown; rose: boolean }
+  | { state: "refused"; order: Rent; error: unknown; reason: RefusalKind }
 
 export const order = signal<Order>({ state: "idle" })
 
+const PRICE_ROSE_CODES = new Set(["rental.price_rose", "price_rose"])
+
+const STALE_QUOTE_CODES = new Set([
+  "quote_expired",
+  "rental.quote_expired",
+  "offer_unavailable",
+  "rental.offer_unavailable",
+  "offer_taken",
+  "rental.offer_taken",
+  "quote_stale",
+  "rental.quote_stale",
+  "quote_unagreed",
+  "price_changed",
+  "rental.price_changed",
+])
+
+const HUB_UNAVAILABLE_CODES = new Set([
+  "hub_unavailable",
+  "hub_unreachable",
+  "hub_slow",
+  "hub_answer",
+  "service_unavailable",
+  "bad_gateway",
+  "gateway_timeout",
+  "internal_error",
+  "network_error",
+  "timeout",
+])
+
+const LOCAL_UNAVAILABLE_CODES = new Set(["calcifer_stopping", "rental_order_pending"])
+
+const HUB_5XX_CODE_RE = /^http_5\d\d$/
+const HUB_UNAVAILABLE_MESSAGE_RE =
+  /something went wrong on our side|couldn't reach |bad gateway|service unavailable|gateway timeout/i
+
+function errorCodes(error: ApiError): string[] {
+  const codes: string[] = []
+  if (error.body.code) codes.push(error.body.code.toLowerCase())
+  if (error.body.cause) codes.push(error.body.cause.toLowerCase())
+  return codes
+}
+
 /** Whether the answer says nothing about the order: it may have been placed. A refusal said by Calcifer rented nothing. */
-export const lost = (error: unknown) => error instanceof TypeError || (error instanceof ApiError && (error.body.kind === "unavailable" || error.body.kind === "internal"))
+export const lost = (error: unknown) =>
+  error instanceof TypeError ||
+  (error instanceof ApiError && (error.body.kind === "unavailable" || error.body.kind === "internal"))
+
+/** Whether an error is a Hub 5xx / communication / unavailability failure rather than a stale quote or account/stock refusal. */
+export function isHubUnavailable(error: unknown): boolean {
+  if (error instanceof TypeError) return true
+  if (!(error instanceof ApiError)) return false
+  const codes = errorCodes(error)
+  if (codes.some((code) => LOCAL_UNAVAILABLE_CODES.has(code))) return false
+  if (codes.some((code) => PRICE_ROSE_CODES.has(code) || STALE_QUOTE_CODES.has(code))) return false
+  if (error.body.kind === "unavailable" || error.body.kind === "internal") return true
+  if (error.status === 408 || error.status === 429) return true
+  if (error.status >= 500 && error.status !== 501 && error.status !== 505 && error.status !== 507) return true
+  if (
+    codes.some(
+      (code) =>
+        HUB_UNAVAILABLE_CODES.has(code) ||
+        (HUB_5XX_CODE_RE.test(code) && code !== "http_501" && code !== "http_505" && code !== "http_507"),
+    )
+  ) {
+    return true
+  }
+  return (
+    error.body.kind !== "capacity" &&
+    error.body.kind !== "credential" &&
+    error.body.kind !== "forbidden" &&
+    HUB_UNAVAILABLE_MESSAGE_RE.test(error.body.message)
+  )
+}
+
+export function classifyRefusal(error: unknown): RefusalKind {
+  if (error instanceof ApiError) {
+    const codes = errorCodes(error)
+    if (codes.some((code) => PRICE_ROSE_CODES.has(code))) return "price_rose"
+    if (codes.some((code) => STALE_QUOTE_CODES.has(code))) return "stale_quote"
+  }
+  if (isHubUnavailable(error)) return "hub_unavailable"
+  return "other"
+}
 
 export async function quote(client: Client, asked: Rent) {
   const now = order.get()
@@ -37,7 +120,7 @@ export async function quote(client: Client, asked: Rent) {
   } catch (error) {
     const current = order.get()
     if (current.state === "quoting" && current.order === asked) {
-      order.set({ state: "refused", order: asked, error, rose: false })
+      order.set({ state: "refused", order: asked, error, reason: classifyRefusal(error) })
     }
   }
 }
@@ -57,7 +140,7 @@ export async function place(client: Client): Promise<Rented | undefined> {
     return rented
   } catch (error) {
     if (lost(error)) order.set({ state: "uncertain", order: asked, quote: stated, key, error })
-    else order.set({ state: "refused", order: asked, error, rose: error instanceof ApiError && error.body.code === "rental.price_rose" })
+    else order.set({ state: "refused", order: asked, error, reason: classifyRefusal(error) })
     return undefined
   }
 }
