@@ -414,6 +414,22 @@ impl Checkpoint {
         crate::export::safetensors(&self.data.raw, &repo, dir, decode)
     }
 
+    /// Export selected tensor `keys` from `component` into a single canonical `.safetensors` file
+    /// at `dest` (atomically replaced), verifying the written bytes with
+    /// [`crate::tables::inspect_side_file_bytes`] before publishing.
+    ///
+    /// Requires the chunks spanning `keys` to already be resident locally (call
+    /// [`Checkpoint::download`] with [`Selection::Tensors`] first).
+    pub fn export_safetensors_selected(
+        &self,
+        component: &str,
+        keys: &[String],
+        dest: &Path,
+        decode: bool,
+    ) -> Result<crate::tables::SideFileSummary> {
+        crate::export::safetensors_selected(&self.data.raw, component, keys, dest, decode)
+    }
+
     pub(super) fn fetch_exact_blocking(&self, objects: &[ObjectRef]) -> Result<()> {
         let want = Download::default();
         blocking_fetch(self.data.remote.as_ref(), self.fetch_objects_exact(objects, &want)).map(drop)

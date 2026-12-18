@@ -1,6 +1,7 @@
-//! `tfs table list` / `verify` / `inspect-savings` / `attach`: inspect, verify, analyze savings,
-//! and attach precomputed side-file tables (`tables/index.json`, `cozy.tables/1`) to any commit
-//! `Tree` or plain repository directory without touching `model.cozytensors`.
+//! `tfs table list` / `verify` / `inspect-savings` / `extract` / `attach`: inspect, verify,
+//! analyze savings, selectively extract, and attach precomputed side-file tables
+//! (`tables/index.json`, `cozy.tables/1`) to any commit `Tree` or plain repository directory
+//! without touching `model.cozytensors`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -9,14 +10,14 @@ use std::path::Path;
 use serde_json::json;
 use tensorfs::failure::fail;
 use tensorfs::format::{
-    check_file, label, ObjectRef, TableEntry, TableIndex, Tree, TABLE_INDEX_FORMAT,
-    TABLE_INDEX_PATH,
+    check_file, config_json, label, tensor_key_matches_pattern, Config as ComponentConfig,
+    ObjectRef, TableEntry, TableIndex, Tree, TABLE_INDEX_FORMAT, TABLE_INDEX_PATH,
 };
 use tensorfs::store::Store;
 use tensorfs::tables::{
     attach_side_file_to_dir, format_bytes_human, inspect_savings_header, inspect_savings_repo_dir,
     inspect_side_file_bytes, repo_files_side_file_bytes, verify_repo_dir,
-    verify_session_checkpoint,
+    verify_session_checkpoint, write_file_atomic,
 };
 use tensorfs::{Client, Download, Failure, Kind, Ref, Result, Selection};
 
@@ -543,6 +544,171 @@ pub(crate) async fn attach(
     Ok(Some((doc, human)))
 }
 
+pub(crate) async fn extract(client: &Client, args: &Args, src_ref: &str) -> Done {
+    let Some(component) = args.get("component").filter(|s| !s.trim().is_empty()) else {
+        return fail(Kind::Invalid, "table extract requires --component <component>");
+    };
+    let includes: Vec<String> = args
+        .all("include")
+        .into_iter()
+        .flat_map(|raw| raw.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if includes.is_empty() {
+        return fail(Kind::Invalid, "table extract requires --include <glob>");
+    }
+    let Some(out_arg) = args.get("out").filter(|s| !s.trim().is_empty()) else {
+        return fail(
+            Kind::Invalid,
+            "table extract requires --out <path.safetensors>",
+        );
+    };
+    if out_arg.ends_with(".cozytensors") {
+        return fail(
+            Kind::Invalid,
+            format!("--out {out_arg:?} must be a .safetensors path, not .cozytensors"),
+        );
+    }
+    let meta_key = match args.get("meta-key") {
+        Some(k) if k.trim().is_empty() => {
+            return fail(Kind::Invalid, "--meta-key must be non-empty");
+        }
+        Some(k) => Some(k),
+        None => None,
+    };
+    let meta_out_arg = match args.get("meta-out") {
+        Some(p) if p.trim().is_empty() => {
+            return fail(Kind::Invalid, "--meta-out must be non-empty");
+        }
+        Some(p) => Some(p),
+        None => None,
+    };
+    if meta_key.is_some() && meta_out_arg.is_none() {
+        return fail(Kind::Invalid, "--meta-key requires --meta-out <path.json>");
+    }
+
+    let src = open(client, args, src_ref).await?;
+    let Some(comp) = src.header().component(component) else {
+        let has: Vec<&str> = src
+            .header()
+            .components()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        return fail(
+            Kind::Invalid,
+            format!("component {component:?} not found in checkpoint (has {has:?})"),
+        );
+    };
+
+    let matched_keys: Vec<String> = comp
+        .tensors
+        .iter()
+        .filter(|t| {
+            includes
+                .iter()
+                .any(|pat| tensor_key_matches_pattern(&t.key, pat))
+        })
+        .map(|t| t.key.clone())
+        .collect();
+    if matched_keys.is_empty() {
+        return fail(
+            Kind::NotFound,
+            format!(
+                "no tensors in component {component:?} matched --include {includes:?} (component has {} tensor(s))",
+                comp.tensors.len()
+            ),
+        );
+    }
+
+    // Validate and serialize optional companion metadata before downloading payload bytes.
+    let meta_bytes = match meta_out_arg {
+        Some(_) => Some(extract_meta_json(component, &comp.config, meta_key)?),
+        None => None,
+    };
+
+    let fetched = src
+        .download(&Download {
+            selection: Selection::Tensors {
+                component: component.to_owned(),
+                keys: matched_keys.clone(),
+            },
+            ..Download::default()
+        })
+        .await?;
+
+    let out_path = Path::new(out_arg);
+    let summary = src.export_safetensors_selected(component, &matched_keys, out_path, false)?;
+
+    let meta_object = match (meta_out_arg, meta_bytes.as_ref()) {
+        (Some(meta_path_str), Some(bytes)) => {
+            write_file_atomic(Path::new(meta_path_str), bytes)?;
+            Some(ObjectRef::of(bytes))
+        }
+        _ => None,
+    };
+
+    let doc = json!({
+        "header": object(src.id()),
+        "tree": src.tree().map(object),
+        "lane": src.lane(),
+        "component": component,
+        "include": includes,
+        "out": out_arg,
+        "sha256": summary.sha256,
+        "tensor_count": summary.tensor_count,
+        "payload_bytes": summary.payload_bytes,
+        "total_bytes": summary.total_bytes,
+        "fetched_bytes": fetched.origin.saturating_add(fetched.volume),
+        "local_bytes": fetched.local,
+        "meta_out": meta_out_arg,
+        "meta_key": meta_key,
+        "meta_object": meta_object.as_ref().map(object),
+    });
+    let meta_line = match (meta_out_arg, meta_object.as_ref()) {
+        (Some(path), Some(obj)) => format!(
+            "\n  meta={path} ({}, sha256:{})",
+            format_bytes_human(obj.length),
+            obj.sha256
+        ),
+        _ => String::new(),
+    };
+    let human = format!(
+        "extracted {} tensor(s) from {component} -> {out_arg}\n  file={out_arg} ({}, payload {}, sha256:{}){meta_line}",
+        summary.tensor_count,
+        format_bytes_human(summary.total_bytes),
+        format_bytes_human(summary.payload_bytes),
+        summary.sha256,
+    );
+    Ok(Some((doc, human)))
+}
+
+fn extract_meta_json(
+    component: &str,
+    config: &ComponentConfig,
+    meta_key: Option<&str>,
+) -> Result<Vec<u8>> {
+    match meta_key {
+        Some(key) => {
+            let Some(val) = config.get(key) else {
+                let has: Vec<&str> = config.keys().map(String::as_str).collect();
+                return fail(
+                    Kind::NotFound,
+                    format!(
+                        "component {component:?} config missing --meta-key {key:?} (has {has:?})"
+                    ),
+                );
+            };
+            let mut wrapped = ComponentConfig::new();
+            wrapped.insert(key.to_owned(), val.clone());
+            Ok(config_json(&wrapped))
+        }
+        None => Ok(config_json(config)),
+    }
+}
+
 fn default_repo_path(path: &Path, label_kind: &str) -> Result<String> {
     let Some(name) = path.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()) else {
         return fail(
@@ -551,4 +717,81 @@ fn default_repo_path(path: &Path, label_kind: &str) -> Result<String> {
         );
     };
     Ok(format!("tables/{name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_meta_json_wraps_selected_key_or_writes_full_config() {
+        let mut cfg = ComponentConfig::new();
+        cfg.insert("hidden_size".into(), json!(5376));
+        cfg.insert(
+            "adaln_tables".into(),
+            json!({
+                "steps": 8,
+                "shift": 3.0,
+                "sigmas": [1.0, 0.5],
+            }),
+        );
+
+        let wrapped_bytes = extract_meta_json("transformer", &cfg, Some("adaln_tables")).unwrap();
+        let wrapped: serde_json::Value = serde_json::from_slice(&wrapped_bytes).unwrap();
+        assert_eq!(
+            wrapped,
+            json!({
+                "adaln_tables": {
+                    "steps": 8,
+                    "shift": 3.0,
+                    "sigmas": [1.0, 0.5],
+                }
+            })
+        );
+
+        let full_bytes = extract_meta_json("transformer", &cfg, None).unwrap();
+        let full: serde_json::Value = serde_json::from_slice(&full_bytes).unwrap();
+        assert_eq!(full["hidden_size"], json!(5376));
+        assert_eq!(full["adaln_tables"]["steps"], json!(8));
+
+        let err = extract_meta_json("transformer", &cfg, Some("missing_key")).unwrap_err();
+        assert_eq!(err.kind, Kind::NotFound);
+    }
+
+    #[test]
+    fn args_parse_accepts_table_extract_flags() {
+        let argv: Vec<String> = [
+            "table",
+            "extract",
+            "minimaxai/minimax-h3@1.0.0-rc.8",
+            "--component",
+            "transformer",
+            "--include",
+            "*.table",
+            "--include",
+            "norm_out.table",
+            "--out",
+            "/tmp/adaln.safetensors",
+            "--meta-key",
+            "adaln_tables",
+            "--meta-out",
+            "/tmp/adaln.json",
+            "--lane",
+            "bf16",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let parsed = Args::parse(&argv).unwrap();
+        assert_eq!(
+            parsed.pos,
+            vec!["table", "extract", "minimaxai/minimax-h3@1.0.0-rc.8"]
+        );
+        assert_eq!(parsed.get("component"), Some("transformer"));
+        assert_eq!(parsed.all("include"), vec!["*.table", "norm_out.table"]);
+        assert_eq!(parsed.get("out"), Some("/tmp/adaln.safetensors"));
+        assert_eq!(parsed.get("meta-key"), Some("adaln_tables"));
+        assert_eq!(parsed.get("meta-out"), Some("/tmp/adaln.json"));
+        assert_eq!(parsed.get("lane"), Some("bf16"));
+    }
 }

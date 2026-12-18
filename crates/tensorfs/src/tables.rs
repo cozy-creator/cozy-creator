@@ -1137,7 +1137,8 @@ fn read_repo_dir_header(repo_dir: &Path) -> Result<(ObjectRef, Header)> {
     Ok((ObjectRef::of(&header_bytes), header))
 }
 
-fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+/// Atomically write `bytes` to `dest`, creating parent directories as needed.
+pub fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| Failure {

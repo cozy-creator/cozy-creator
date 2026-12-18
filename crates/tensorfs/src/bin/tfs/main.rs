@@ -31,6 +31,7 @@ const VERBS: &[&str] = &[
     "table list <repo-dir|ref> [--lane <lane>]   list side-file precomputed tables in tables/index.json",
     "table verify <repo-dir|ref> [--lane <lane>] verify tables/index.json (cozy.tables/1), side-file SHA-256/tensors, and chunk isolation",
     "table inspect-savings <repo-dir|ref> --exclude <components> [--component <c>] [--lane <lane>]  report total vs selective download vs side-file bytes",
+    "table extract <src-ref> --component <c> --include <glob>... --out <path.safetensors> [--meta-key <key> --meta-out <path.json>] [--lane <lane>]  selectively download matching tensors into a verified .safetensors side-file",
     "table attach <repo-dir> --id <id> --component <c> --kind <k> --file <path> [--meta <path>] [--replaces <glob>]... [--schedule-fingerprint <fp>] [--table-path <repo-path>] [--meta-path <repo-path>]",
     "table attach <src-ref> <dst-ref> --id <id> --component <c> --kind <k> --file <path> [--meta <path>] [--replaces <glob>]... [--schedule-fingerprint <fp>] [--table-path <repo-path>] [--meta-path <repo-path>] [--lane <lane>]",
     "quantize <ref> [--scheme <int8.convrot|fp8.rowwise|nvfp4|w4a8.convrot|ggml.q8_0|ggml.q4_k|ggml.q5_k|ggml.q6_k>] [--component <c>]... [--include <glob>]... [--exclude <glob>]... [--lane <lane>] (--upload <org/name> | --name local/<name> | --dest <path.cozytensors>) [--max-buffer-mib <n>] [--max-relative-frobenius <f>] [--resume <key>]",
@@ -65,7 +66,7 @@ const VALUED: &[&str] = &[
     "store", "endpoint", "name", "converter", "lane", "source-variant", "blocks", "scale",
     "token-env", "dir", "gpu", "scheme", "component", "include", "exclude", "upload", "dest",
     "max-buffer-mib", "max-relative-frobenius", "resume", "id", "kind", "file", "meta",
-    "replaces", "schedule-fingerprint", "table-path", "meta-path",
+    "replaces", "schedule-fingerprint", "table-path", "meta-path", "out", "meta-key", "meta-out",
 ];
 
 pub(crate) struct Args {
@@ -331,6 +332,7 @@ async fn run(args: &Args) -> Done {
         ["table", "list", reference] => table::list(&client, args, reference).await,
         ["table", "verify", target] => table::verify(&client, args, target).await,
         ["table", "inspect-savings", target] => table::inspect_savings(&client, args, target).await,
+        ["table", "extract", src_ref] => table::extract(&client, args, src_ref).await,
         ["table", "attach", repo_dir] => table::attach_dir(args, repo_dir),
         ["table", "attach", src_ref, dst_ref] => table::attach(&client, &root, args, src_ref, dst_ref).await,
         ["quantize", _] => quantize::run(&client, &root, args).await,
