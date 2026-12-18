@@ -370,6 +370,10 @@
   height: 18px;
   flex: none;
 }
+.prompt-stale-cue > span {
+  flex: 1 1 12em;
+  min-width: 0;
+}
 .prompt-field:not(.framed) .prompt-stale-cue {
   padding: 2px 2px;
 }
