@@ -1093,42 +1093,6 @@ pub(super) async fn load_vlm_images(
         .collect())
 }
 
-/// Persists a compiled `{ prompt, negative_prompt }` into the node's per-model Automerge CRDT
-/// `enhanced[model_key]` slot without ever overwriting the user's Original prompt.
-pub(super) fn persist_enhanced_prompt(
-    folder: &folder::Folder,
-    name: &str,
-    model_key: &str,
-    prompt: &str,
-    negative_prompt: Option<&str>,
-) -> Result<(), Error> {
-    let key = model_key.trim();
-    if key.is_empty() || prompt.trim().is_empty() {
-        return Ok(());
-    }
-    let next_entry = format::EnhancedPrompt {
-        prompt: Some(prompt.trim_end().to_owned()),
-        negative_prompt: negative_prompt
-            .map(str::trim_end)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        ..Default::default()
-    };
-    folder.act(|| {
-        folder.edit(|written| {
-            let Some(boxed) = written.get(name) else {
-                return Ok(());
-            };
-            let mut map = format::enhanced_map(boxed.get(format::ENHANCED))?;
-            map.insert(key.to_owned(), next_entry.clone());
-            let val = format::enhanced_to_value(&map);
-            written
-                .set(name, &Map::from_iter([(format::ENHANCED.to_owned(), val)]))
-                .map(drop)
-        })
-    })
-}
-
 /// Extracts a box's Original prompt text from its inputs (`instructions`, `prompt`, or `summary`).
 pub(super) fn original_prompt_of(inputs: &Map<String, Value>) -> Option<String> {
     for field in [format::INSTRUCTIONS, "prompt", "summary"] {

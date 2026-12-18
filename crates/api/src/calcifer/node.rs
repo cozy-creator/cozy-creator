@@ -500,6 +500,26 @@ pub fn explain_tool(tool: &Tool, path: &[&str]) -> Result<Vec<String>, String> {
     }
     let mut lines = vec![format!("{at}: {}", words(field))];
     let mut rows = vec![];
+    if field.ty == FieldType::Prompt {
+        let kind_hint = match &field.takes {
+            Some(kinds) => or_list(kinds),
+            None => "image, video, audio or text".to_owned(),
+        };
+        lines.push(format!(
+            "structured: {{\"text\": \"...\", \"references\": [{{\"key\": \"<name>\", \"type\": \"{kind_hint}\", \"file\": \"<name or sha256:...>\", \"role\": \"edit|reference\"}}]}}"
+        ));
+        rows.push((1, "key".to_owned(), "reference name mentioned as <key> in text".to_owned()));
+        rows.push((1, "type".to_owned(), kind_hint));
+        rows.push((
+            1,
+            "file".to_owned(),
+            format!(
+                "attached file name (--file NAME=FILE), field path (--file {}.references.0.file=FILE), or sha256:<hex>",
+                field.field
+            ),
+        ));
+        rows.push((1, "role".to_owned(), "\"reference\" (default) or \"edit\"".to_owned()));
+    }
     fields(&field.members, 0, &mut rows);
     lines.extend(aligned(&rows));
     Ok(lines)

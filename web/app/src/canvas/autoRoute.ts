@@ -5,9 +5,9 @@ export const AUTO_TOOL = "cozy/auto"
 /** Short display label for the Auto router in selectors and chips. */
 export const AUTO_TOOL_LABEL = "Auto"
 /** Subtitle shown under the Auto option in the model selector dropdown. */
-export const AUTO_TOOL_HINT = "Picks best model, checkpoint, LoRAs & prompt"
+export const AUTO_TOOL_HINT = "Picks best model, checkpoint & LoRAs"
 /** Tooltip shown on the active Auto chip in the Focus tool bar. */
-export const AUTO_TOOL_TOOLTIP = "Auto — picks best model, checkpoint, LoRAs & prompt"
+export const AUTO_TOOL_TOOLTIP = "Auto — picks best model, checkpoint & LoRAs (sends box text verbatim)"
 
 export const PRIMARY_MODEL_SLOTS = [
   "checkpoint",

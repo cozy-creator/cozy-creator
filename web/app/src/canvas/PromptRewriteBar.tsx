@@ -3,7 +3,6 @@ import type { ToolRewriter } from "../api/calcifer"
 import { useConnection } from "../app/Connection"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
-import { isAutoTool } from "./autoRoute"
 import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { CopyPromptButton } from "./CopyPromptButton"
@@ -246,8 +245,7 @@ export function PromptRewriteField({
   const nativeRewriter = activeTool?.native_rewriter ?? null
   const activeRewriter = activeRewriterOverride(store.valueOf(name, "rewriter"), activeTool)
   const enhancerLabel = activeRewriter?.label ?? DEFAULT_REWRITER_LABEL
-  const autoTool = isAutoTool(view.asset?.tool)
-  const modelKey = isPrimary && !autoTool ? (enhancedModelKey(view.asset?.tool, modelsField) ?? "") : ""
+  const modelKey = isPrimary ? (enhancedModelKey(view.asset?.tool, modelsField) ?? "") : ""
   const accordionEnabled = Boolean(isPrimary && modelKey)
   const enhancedRaw = accordionEnabled ? store.valueOf(name, "enhanced") : undefined
   const savedEntry = accordionEnabled ? getEnhancedEntry(enhancedRaw, modelKey) : undefined
@@ -481,7 +479,7 @@ export function PromptRewriteField({
     event.stopPropagation()
     if (accordionEnabled) {
       void startAccordionRewrite()
-    } else if (!autoTool) {
+    } else {
       void startInlineRewrite()
     }
   }
@@ -531,22 +529,6 @@ export function PromptRewriteField({
           ...(streamPreview.negative_prompt ? { negative_prompt: streamPreview.negative_prompt } : {}),
         }
       : savedEntry
-
-  if (autoTool) {
-    return (
-      <div className={`prompt-field ${framed ? "framed" : ""} ${!empty ? "has-copy-corner" : ""}`}>
-        {children({
-          editorKey: `original:${draftScope}`,
-          value,
-          label,
-          onUserDraft: onDraft,
-          onUserSave: onSave,
-          onUserSubmit,
-        })}
-        {!empty && <CopyPromptButton text={value} label={label} className="prompt-copy-corner" />}
-      </div>
-    )
-  }
 
   if (accordionEnabled) {
     // State 2: Viewing Enhanced (positive + optional negative), Original collapsed at top.

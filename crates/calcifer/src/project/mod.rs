@@ -3100,6 +3100,7 @@ fn build_auto_effective_fields(
     callable: &api::interface::Callable,
     plan: &crate::router::AutoRoutePlan,
     original_prompt: &str,
+    visible_prompt: &str,
 ) -> Map<String, Value> {
     let declared: HashSet<&str> = callable
         .request
@@ -3121,6 +3122,18 @@ fn build_auto_effective_fields(
             fields.insert(k.clone(), v.clone());
         }
     }
+    // Map cozy/auto's prompt text onto the routed tool's declared primary prompt field verbatim
+    // when the tool uses a different field name (e.g. `instructions` or `summary` vs `prompt`).
+    if !plan.prompt_field.trim().is_empty()
+        && declared.contains(plan.prompt_field.as_str())
+        && !fields.contains_key(plan.prompt_field.as_str())
+        && !original_prompt.trim().is_empty()
+    {
+        fields.insert(
+            plan.prompt_field.clone(),
+            Value::String(original_prompt.to_owned()),
+        );
+    }
     if let Some(beats_field) = callable
         .request
         .fields
@@ -3137,7 +3150,7 @@ fn build_auto_effective_fields(
             .unwrap_or(6);
         fields.insert(
             "beats".to_owned(),
-            json!([{ "duration": dur, "description": plan.prompt }]),
+            json!([{ "duration": dur, "description": visible_prompt }]),
         );
     }
     let missing_req_slots: Vec<String> = callable
@@ -6154,8 +6167,10 @@ impl Walk {
             }
             let with = doc.target(i);
             let is_auto = api::calcifer::tool::is_auto(&with);
+            let box_enhanced = doc.enhanced_in_force(i, stand);
             let mut auto_plan: Option<crate::router::AutoRoutePlan> = None;
             let mut auto_original_prompt = String::new();
+            let mut auto_visible_prompt = String::new();
             let effective_with = if is_auto {
                 let raw_inputs = doc.inputs_of(i);
                 let original_prompt = vlm_routes::original_prompt_of(&raw_inputs).ok_or_else(|| {
@@ -6165,6 +6180,12 @@ impl Walk {
                         format!("{name}: write a prompt before rendering with cozy/auto."),
                     )
                 })?;
+                let visible_prompt = box_enhanced
+                    .and_then(|e| e.prompt.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&original_prompt)
+                    .to_owned();
                 let api = self.host.api();
                 let backend = crate::vlm::VlmBackend::resolve(&api, Some(&self.project.id))?;
                 let (mentions, image_targets) = vlm_routes::collect_rewrite_context(
@@ -6179,7 +6200,7 @@ impl Walk {
                 let user_params = vlm_routes::user_params_of(&raw_inputs);
                 let route_input = crate::router::RouteInput {
                     node_kind: asset.kind.clone(),
-                    original_prompt: original_prompt.clone(),
+                    original_prompt: visible_prompt.clone(),
                     mentions,
                     user_params,
                     images,
@@ -6222,6 +6243,7 @@ impl Walk {
                 }
                 let routed_tool = plan.tool.clone();
                 auto_original_prompt = original_prompt;
+                auto_visible_prompt = visible_prompt;
                 auto_plan = Some(plan);
                 routed_tool
             } else {
@@ -6267,23 +6289,25 @@ impl Walk {
             let unknown = || Error::new(Kind::NotFound, "callable_unknown", format!("{} has no function called {}.", package.name, maker.function));
             let callable = package.callable(&maker.function).ok_or_else(unknown)?;
             let base_fields = doc.inputs_of(i);
-            let (fields, routed_enhanced) = match &auto_plan {
-                Some(plan) => (
-                    build_auto_effective_fields(&base_fields, &callable, plan, &auto_original_prompt),
-                    Some(format::EnhancedPrompt {
-                        prompt: Some(plan.prompt.clone()),
-                        negative_prompt: plan.negative_prompt.clone(),
-                        ..Default::default()
-                    }),
+            let fields = match &auto_plan {
+                Some(plan) => build_auto_effective_fields(
+                    &base_fields,
+                    &callable,
+                    plan,
+                    &auto_original_prompt,
+                    &auto_visible_prompt,
                 ),
-                None => (base_fields, None),
+                None => base_fields,
             };
-            let effective_enhanced = routed_enhanced.as_ref().or_else(|| doc.enhanced_in_force(i, stand));
+            // Owner decision (2026-12-18, xs-261 A8): enforce the 12-17 verbatim rule on cozy/auto —
+            // Render sends the exact box text (Original, or Enhanced only if the user explicitly clicked
+            // Enhance and is viewing Enhanced); never silently rewrite prompts at render time.
+            let effective_enhanced = box_enhanced;
             let (reserved, title) = (package.reserved(), package.title());
             let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: effective_enhanced };
             let mut bound = binder::bind(&call)?;
             self.cut(&mut bound, lock).await.map_err(|why| cannot(&name, why))?;
-            if routed_enhanced.is_none() && doc.enhanced_stale(i, stand) {
+            if doc.enhanced_stale(i, stand) {
                 bound.warnings.push(format!("{name}: its Enhanced prompt was written for an earlier Original or other references, so Cozy sent the Original."));
             }
             let (input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);
@@ -6329,18 +6353,6 @@ impl Walk {
             unused.iter().for_each(|unused| self.say(Told::Said { message: unused.line(&name), name: Some(name.clone()) }));
             let (effective_made, routed_provenance) = match auto_plan {
                 Some(plan) => {
-                    // Persist compiled prompt into `#4502`'s per-model Automerge `enhanced[model_key]`
-                    // slot only after cancel/digest/machine checks pass, so a canceled render leaves
-                    // zero side effects and the user's Original prompt is never overwritten.
-                    if let Err(err) = vlm_routes::persist_enhanced_prompt(
-                        self.folder(),
-                        &name,
-                        &plan.model_key,
-                        &plan.prompt,
-                        plan.negative_prompt.as_deref(),
-                    ) {
-                        warn!("{name}: could not persist Auto enhanced prompt for {}: {}", plan.model_key, err.message);
-                    }
                     let mut made = Map::new();
                     if let Some(models_val) = plan.models_override {
                         made.insert("models".to_owned(), models_val);

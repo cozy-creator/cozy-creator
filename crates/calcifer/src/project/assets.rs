@@ -326,7 +326,7 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
         let (call, call_warnings) = match asked.call && doc.makes(i) && doc.tool(i).is_none() {
             true if tool::is_auto(&doc.target(i)) => (
                 None,
-                vec!["cozy/auto selects its concrete tool, checkpoint, LoRAs, and prompt at render time.".to_owned()],
+                vec!["cozy/auto selects its concrete tool, checkpoint, and LoRAs at render time; your prompt is sent verbatim.".to_owned()],
             ),
             true => {
                 let bound = async {

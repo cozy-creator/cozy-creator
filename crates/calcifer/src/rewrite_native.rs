@@ -759,6 +759,45 @@ pub(crate) fn resolve_rewriter_override(
                 unwrap_kind: NativeOutputUnwrap::None,
             }
         }
+        "hunyuan-image-3" => {
+            // Owner decision (2026-12-18): expose HunyuanImage 3.0's official think/recaption
+            // strictly as a selectable UI Enhance option (never runs silently at render time).
+            let checkpoint = resolve_slot_checkpoint(
+                &pkg,
+                "model",
+                asset_models,
+                resolved_tool,
+                builtin_tool.as_ref(),
+            )
+            .or_else(|| {
+                resolve_slot_checkpoint(
+                    &pkg,
+                    "full",
+                    asset_models,
+                    resolved_tool,
+                    builtin_tool.as_ref(),
+                )
+            })
+            .ok_or_else(|| missing_checkpoint("model"))?;
+            let clean = clean_draft();
+            NativeRewriterPlan {
+                rewriter_id: native_meta.id.clone(),
+                rewriter_label: native_meta.label.clone(),
+                target: "hunyuan-image-3/think".to_owned(),
+                checkpoint,
+                loras: Vec::new(),
+                system: String::new(),
+                user: clean,
+                thinking: true,
+                temperature: 0.7,
+                top_p: Some(0.95),
+                presence_penalty: None,
+                max_tokens: 2048,
+                stop: Vec::new(),
+                supports_negative: false,
+                unwrap_kind: NativeOutputUnwrap::JsonField(&["recaption", "prompt"]),
+            }
+        }
         _ => {
             // Generic custom/WASM tool declaring an expander slot.
             let slot = native_meta
@@ -1357,5 +1396,36 @@ mod tests {
         assert_eq!(normalize_recommended_aspect_ratio("0:9"), None);
         assert_eq!(normalize_recommended_aspect_ratio("10:1"), None);
         assert_eq!(normalize_recommended_aspect_ratio("16:9."), Some("16:9".to_owned()));
+
+        // HunyuanImage 3.0 official think/recaption resolves to `hunyuan-image-3/think` and
+        // unwraps both JSON (`{"recaption": ..., "aspect_ratio": ...}`) and plain text outputs.
+        let hy_profile = rewrite::profile_for("hunyuan-image-3/image", None, &[], false);
+        let hy_plan = resolve_rewriter_override(
+            Some("native"),
+            "hunyuan-image-3/image",
+            None,
+            None,
+            "A paper boat in the rain",
+            &[],
+            0,
+            &[],
+            None,
+            "sys",
+            "usr",
+            &hy_profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("hunyuan-image-3 must resolve native think/recaption plan");
+        assert_eq!(hy_plan.target, "hunyuan-image-3/think");
+        assert_eq!(hy_plan.rewriter_label, "HunyuanImage 3.0 Think");
+        assert_eq!(hy_plan.checkpoint, "tencent/hunyuan-image-3-instruct-distil@0.1.1");
+        let hy_out = unwrap_native_output_with_aspect(
+            r#"{"recaption":"A folded white paper boat floating in a rain puddle","aspect_ratio":"16:9"}"#,
+            hy_plan.unwrap_kind,
+        );
+        assert_eq!(hy_out.text, "A folded white paper boat floating in a rain puddle");
+        assert_eq!(hy_out.aspect_ratio.as_deref(), Some("16:9"));
     }
 }

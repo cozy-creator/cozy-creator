@@ -4,7 +4,7 @@
  */
 import type { Tool, ToolRewriter } from "../api/calcifer"
 import { readEvents } from "../api/events"
-import { isAutoTool, isAuxiliaryModelSlot, PRIMARY_MODEL_SLOTS, slotLeaf, stripRelease } from "./autoRoute"
+import { isAuxiliaryModelSlot, PRIMARY_MODEL_SLOTS, slotLeaf, stripRelease } from "./autoRoute"
 
 export type RewriteMode = "auto" | "expand" | "polish" | "shorten"
 
@@ -247,7 +247,6 @@ export function enhancedModelKey(tool: string | null | undefined, modelsField?: 
   else if (plainTool.startsWith("local/")) plainTool = plainTool.slice(6)
   plainTool = plainTool.trim()
   if (!plainTool) return ""
-  if (isAutoTool(plainTool)) return undefined
 
   const rawModel = primaryModelRef(modelsField)
   if (rawModel) {

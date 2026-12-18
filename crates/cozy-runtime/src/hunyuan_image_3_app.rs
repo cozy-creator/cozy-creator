@@ -119,6 +119,7 @@ impl HunyuanImage3RequestExtras {
             .get("pictures")
             .or_else(|| obj.get("references"))
             .or_else(|| obj.get("reference_images"))
+            .or_else(|| obj.get("images"))
             .filter(|v| !v.is_null())
         {
             let arr = arr_val
@@ -220,6 +221,7 @@ impl HunyuanImage3RequestExtras {
 
         let max_new_tokens = obj
             .get("max_new_tokens")
+            .or_else(|| obj.get("max_tokens"))
             .and_then(Value::as_u64)
             .map(|n| (n as usize).clamp(1, 8192))
             .unwrap_or(HUNYUAN_MAX_NEW_TOKENS);
@@ -504,6 +506,118 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send + ?Sized>(
     }
 
     Ok((images, rewritten_prompt, false, peak_vram_bytes))
+}
+
+#[allow(dead_code)]
+fn reduced_ratio_string(width: usize, height: usize) -> Option<String> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let (mut a, mut b) = (width, height);
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    Some(format!("{}:{}", width / a, height / a))
+}
+
+/// Execute ONLY Hunyuan-Image-3 Stage 1 (`think` -> `recaption`, no denoising/paint) for the
+/// explicit UI Enhance option (`hunyuan-image-3/think`, Owner decision 2026-12-18).
+#[allow(clippy::too_many_arguments, dead_code)]
+pub(crate) fn execute_hunyuan_image_3_think_with_pipeline<W: Write + Send + ?Sized>(
+    request_id: &str,
+    engine: Arc<Engine>,
+    pipeline: &mut HunyuanImage3Pipeline,
+    dit_lane: strassen::QuantLane,
+    params: &GenerationParams,
+    extras: &HunyuanImage3RequestExtras,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<(String, bool, u64)> {
+    let mut pictures = Vec::with_capacity(extras.pictures.len());
+    for (name, src) in &extras.pictures {
+        let (w, h, rgb) = src.decode_rgb()?;
+        pictures.push(HunyuanPictureInput {
+            name: name.clone(),
+            width: w as usize,
+            height: h as usize,
+            rgb,
+        });
+    }
+
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok((String::new(), true, 0));
+    }
+
+    let attn_policy = crate::resolve_image_attention_policy_for_lane(
+        extras.profile,
+        extras.attention_backend,
+        engine.arch(),
+        dit_lane,
+    )?;
+
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 1024 * 1024 * 1024)?
+        .with_attn_policy(attn_policy)
+        .with_cancel(Arc::clone(&cancel_flag));
+    if let Some(loras) = pipeline.loras() {
+        ctx = ctx.with_loras(Arc::clone(loras));
+    }
+
+    let refs = pipeline.encode_references(&ctx, &pictures, params.seed)?;
+    ctx.begin_step();
+
+    let pick_size = extras.target_size.is_none() && !extras.has_edit_target;
+    let max_toks = extras.max_new_tokens as u64;
+    let progress_sink = std::cell::RefCell::new((
+        &mut *writer,
+        Option::<std::io::Error>::None,
+        Instant::now(),
+    ));
+
+    let think_res = pipeline.think(
+        &ctx,
+        &params.prompt,
+        &refs,
+        params.seed,
+        pick_size,
+        extras.max_new_tokens,
+        |tok_idx| {
+            let mut sink = progress_sink.borrow_mut();
+            if sink.1.is_none() && tok_idx.is_multiple_of(16) {
+                let think_ms = sink.2.elapsed().as_secs_f64() * 1000.0;
+                sink.2 = Instant::now();
+                if let Err(e) = send_progress_frame(
+                    sink.0,
+                    request_id,
+                    "thinking",
+                    (tok_idx + 1) as u64,
+                    max_toks,
+                    think_ms,
+                    (tok_idx + 1) as u64,
+                ) {
+                    sink.1 = Some(e);
+                }
+            }
+        },
+    );
+    if let Some(e) = progress_sink.into_inner().1 {
+        return Err(Error::Io(e));
+    }
+    let mut peak_vram_bytes = ctx.telemetry().scratch_high_water_bytes as u64;
+    if let Some((used, _)) = engine.mem_info() {
+        peak_vram_bytes = peak_vram_bytes.max(used);
+    }
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok((String::new(), true, peak_vram_bytes));
+    }
+    let (cot, picked_size, _stats) = think_res?;
+    let caption = hunyuan_image_3::extract_recaption(Some(&cot), &params.prompt);
+    let text = match picked_size.and_then(|(w, h)| reduced_ratio_string(w, h)) {
+        Some(ratio) => json!({ "recaption": caption, "aspect_ratio": ratio }).to_string(),
+        None => caption,
+    };
+    Ok((text, false, peak_vram_bytes))
 }
 
 /// Active PEFT LoRA checkpoint slot targeting `Hunyuan-Image-3` (`qkv_proj`, `o_proj`).
@@ -842,6 +956,8 @@ struct HunyuanImage3WireRequest {
     #[serde(default)]
     reference_images: Option<Value>,
     #[serde(default)]
+    images: Option<Value>,
+    #[serde(default)]
     aspect_ratio: Option<Value>,
     #[serde(default)]
     megapixels: Option<Value>,
@@ -868,6 +984,14 @@ struct HunyuanImage3WireRequest {
     #[serde(default)]
     max_new_tokens: Option<Value>,
     #[serde(default)]
+    max_tokens: Option<Value>,
+    #[serde(default)]
+    thinking: Option<Value>,
+    #[serde(default)]
+    temperature: Option<Value>,
+    #[serde(default)]
+    top_p: Option<Value>,
+    #[serde(default)]
     output_format: Option<Value>,
     #[serde(default)]
     profile: Option<Value>,
@@ -882,6 +1006,8 @@ struct HunyuanImage3WireRequest {
 pub struct HunyuanImage3AppRequest {
     pub params: GenerationParams,
     pub extras: HunyuanImage3RequestExtras,
+    /// `true` strictly for the explicit UI Enhance entrypoint (`hunyuan-image-3/think`).
+    pub think_only: bool,
 }
 
 fn check_hunyuan_retired_fields(payload: &Value) -> std::result::Result<(), String> {
@@ -920,7 +1046,11 @@ impl<'de> Deserialize<'de> for HunyuanImage3AppRequest {
             "hunyuan-image-3-instruct",
         )
         .map_err(serde::de::Error::custom)?;
-        Ok(Self { params, extras })
+        Ok(Self {
+            params,
+            extras,
+            think_only: false,
+        })
     }
 }
 
@@ -953,6 +1083,24 @@ const HUNYUAN_IMAGE_3_COMMON_FIELDS: &[&str] = &[
     "attention_kernel",
 ];
 
+const HUNYUAN_IMAGE_3_THINK_FIELDS: &[&str] = &[
+    "prompt",
+    "images",
+    "pictures",
+    "references",
+    "reference_images",
+    "aspect_ratio",
+    "max_tokens",
+    "max_new_tokens",
+    "thinking",
+    "temperature",
+    "top_p",
+    "seed",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
+];
+
 const HUNYUAN_IMAGE_3_ENTRYPOINTS: &[EntrypointSchema] = &[
     EntrypointSchema {
         name: "generate",
@@ -968,6 +1116,11 @@ const HUNYUAN_IMAGE_3_ENTRYPOINTS: &[EntrypointSchema] = &[
         name: "image",
         aliases: &[],
         fields: HUNYUAN_IMAGE_3_COMMON_FIELDS,
+    },
+    EntrypointSchema {
+        name: "think",
+        aliases: &[],
+        fields: HUNYUAN_IMAGE_3_THINK_FIELDS,
     },
 ];
 
@@ -1014,7 +1167,15 @@ impl ModelApp for HunyuanImage3App {
             ));
         }
         let adjustments = params.adjustments.clone();
-        Ok((HunyuanImage3AppRequest { params, extras }, adjustments, None))
+        Ok((
+            HunyuanImage3AppRequest {
+                params,
+                extras,
+                think_only: entrypoint == "think",
+            },
+            adjustments,
+            None,
+        ))
     }
 
     fn resolve_inputs(
@@ -1158,6 +1319,27 @@ impl ModelApp for HunyuanImage3App {
 
             let request_id = ctx.request_id().to_owned();
             let cancel_flag = ctx.cancel_token();
+            if req.think_only {
+                let (text, cancelled, peak_vram_bytes) =
+                    execute_hunyuan_image_3_think_with_pipeline(
+                        &request_id,
+                        Arc::clone(&runner.engine),
+                        &mut runner.pipeline,
+                        runner.dit_lane,
+                        &req.params,
+                        &req.extras,
+                        cancel_flag,
+                        ctx.writer_mut(),
+                    )?;
+                if cancelled {
+                    return Ok(AppOutputs::Cancelled { peak_vram_bytes });
+                }
+                return Ok(AppOutputs::Text {
+                    text,
+                    extra_doc_fields: BTreeMap::new(),
+                    peak_vram_bytes,
+                });
+            }
             let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
                 execute_hunyuan_image_3_with_pipeline(
                     &request_id,
@@ -1439,5 +1621,33 @@ mod tests {
         assert_eq!(explicit.pictures.len(), 2);
         assert_eq!(explicit.pictures[0].0, "cafe");
         assert_eq!(explicit.pictures[1].0, "alice");
+    }
+
+    #[test]
+    fn think_entrypoint_parses_vlm_images_and_max_tokens() {
+        let mut inputs = StagedInputs::empty();
+        inputs.insert("in_ref", PathBuf::from("/tmp/ref.png"));
+        let meta = PrepareMeta {
+            application: "hunyuan_image_3:app",
+            variant_name: "hunyuan-image-3-instruct-distil",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let payload = json!({
+            "prompt": "Make Image 1 realistic.",
+            "images": ["in_ref"],
+            "max_tokens": 1024,
+            "thinking": true,
+            "temperature": 0.7,
+            "top_p": 0.95
+        });
+        let (req, _, _) = HunyuanImage3App::parse_request("think", &payload, &inputs, &meta)
+            .expect("think entrypoint must parse VLM-style enhance payload");
+        assert!(req.think_only);
+        assert_eq!(req.params.prompt, "Make Image 1 realistic.");
+        assert_eq!(req.extras.pictures.len(), 1);
+        assert_eq!(req.extras.max_new_tokens, 1024);
+        assert_eq!(reduced_ratio_string(1280, 720).as_deref(), Some("16:9"));
     }
 }

@@ -239,6 +239,23 @@ fn fields(
             let _ = write!(out, " ({})", when.words(toggle));
         }
         out.push('\n');
+        if request
+            && indent.len() < 12
+            && let Type::Prompt(spec) = field.ty.plain()
+        {
+            let kinds = spec.kinds();
+            let kind_hint = if kinds.is_empty() {
+                "image|video|audio|text".to_owned()
+            } else {
+                kinds.join("|")
+            };
+            let max_hint = spec.max.map_or_else(String::new, |m| format!(" (max {m})"));
+            let _ = writeln!(out, "{indent}  text: str");
+            let _ = writeln!(
+                out,
+                "{indent}  references: list[{{key: str, type: {kind_hint}, file: <name|sha256:...>, role: reference|edit}}]{max_hint}"
+            );
+        }
         if let Some(nested) = members(&field.ty)
             && field.constraints.max_length != Some(0)
             && indent.len() < 12

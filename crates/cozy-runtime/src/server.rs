@@ -9337,6 +9337,26 @@ fn write_model_app_spool_outputs(
             };
             Ok((result_ref, outputs))
         }
+        AppOutputs::Text {
+            text,
+            extra_doc_fields,
+            ..
+        } => {
+            validate_spool_dir(&invoke.spool)?;
+            let mut doc = serde_json::Map::new();
+            doc.insert("text".into(), json!(text));
+            for (k, v) in extra_doc_fields {
+                doc.insert(k.clone(), v.clone());
+            }
+            let doc_bytes = serde_json::to_vec(&Value::Object(doc))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            write_spool_file_checked(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
+            let result_ref = ResultRef {
+                digest: format!("sha256:{}", hex_digest(&doc_bytes)),
+                length: doc_bytes.len() as u64,
+            };
+            Ok((result_ref, Vec::new()))
+        }
         AppOutputs::Cancelled { .. } => Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "cannot spool cancelled ModelApp output",

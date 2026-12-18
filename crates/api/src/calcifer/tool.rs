@@ -889,6 +889,18 @@ pub fn native_rewriter_of(
                 slots: present_slots(&["text_encoder"]),
             })
         }
+        "hunyuan-image-3"
+            if (has_slot("model") || has_slot("full"))
+                && !callable_name.eq_ignore_ascii_case("quantize")
+                && !callable_name.eq_ignore_ascii_case("think") =>
+        {
+            Some(ToolRewriter {
+                id: "native".to_owned(),
+                label: "HunyuanImage 3.0 Think".to_owned(),
+                description: Some("HunyuanImage 3.0 native think & recaption".to_owned()),
+                slots: present_slots(&["model", "full"]),
+            })
+        }
         _ => {
             // Generic declarative fallback for custom/WASM tools that declare a dedicated expander/upsampler slot.
             let generic_slots = present_slots(&[
@@ -1283,6 +1295,7 @@ mod tests {
             ("ideogram-4-6/image", "Ideogram 4.6 Magic Prompt", "magic_prompt_lora"),
             ("ltx-2.5/generate", "LTX-2.5 Gemma-4 Upsampler", "text_encoder"),
             ("kandinsky-6/generate", "Kandinsky 6.0 Expander", "text_encoder"),
+            ("hunyuan-image-3/image", "HunyuanImage 3.0 Think", "model"),
         ] {
             let tool = crate::builtins::tool_of(tool_id)
                 .unwrap_or_else(|| panic!("expected built-in tool {tool_id}"));
