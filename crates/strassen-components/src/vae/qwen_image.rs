@@ -2620,6 +2620,57 @@ where
     Ok(out)
 }
 
+/// Run a stride-2 spatial downsampling native NHWC operator `op` (`[N, H, W, C_in] ->
+/// [N, H/2, W/2, C_out]`) in exact row strips on even input boundaries.
+///
+/// For `QwenImage21Downsampler` (`ZeroPad2d((0,1,0,1)) -> Conv2d(k=3, s=2)`), output row `oy`
+/// reads input rows `2*oy, 2*oy+1, 2*oy+2`, so non-terminal strips include `bottom_halo_in_rows = 2`
+/// extra input rows and trim the discarded extra output row, while the final strip stops at `h_in`
+/// so bottom zero-padding matches untiled encoding bit-for-bit. Row-local 2×2 shortcuts
+/// (`avg_down_3d_lone_frame_nhwc`) pass `bottom_halo_in_rows = 0`.
+#[allow(clippy::too_many_arguments)]
+fn run_row_strips_nhwc_down2_into<F>(
+    ctx: &StepCtx,
+    x_nhwc: &Tensor,
+    dst_nhwc: &mut Tensor,
+    bottom_halo_in_rows: usize,
+    out_strip_rows: usize,
+    add_into: bool,
+    mut op: F,
+) -> Result<()>
+where
+    F: FnMut(&StepCtx, &Tensor) -> Result<Tensor>,
+{
+    let h_in = x_nhwc.dim(1)?;
+    let h_out = h_in / 2;
+    let _ = x_nchw_dtype_checked(x_nhwc)?;
+    let step = out_strip_rows.max(1).min(h_out.max(1));
+
+    let mut oy = 0usize;
+    while oy < h_out {
+        let oy_end = (oy + step).min(h_out);
+        let lo = oy * 2;
+        let hi = if oy_end < h_out {
+            (oy_end * 2 + bottom_halo_in_rows).min(h_in)
+        } else {
+            h_in
+        };
+        ctx.scope(|s_strip| {
+            let x_strip = extract_nhwc_row_strip(s_strip, x_nhwc, lo, hi)?;
+            let y_strip = op(s_strip, &x_strip)?;
+            let keep_len = oy_end - oy;
+            let trimmed = if y_strip.dim(1)? == keep_len {
+                y_strip
+            } else {
+                extract_nhwc_row_strip(s_strip, &y_strip, 0, keep_len)?
+            };
+            write_nhwc_row_strip(s_strip, &trimmed, dst_nhwc, oy, add_into)
+        })?;
+        oy = oy_end;
+    }
+    Ok(())
+}
+
 #[inline]
 fn x_nchw_dtype_checked(t: &Tensor) -> Result<DType> {
     let dt = t.dtype();
@@ -2814,6 +2865,200 @@ impl QwenImage21Vae {
         Ok(moments.with_layout(Layout::Nchw))
     }
 
+    /// Exact halo row-strip encoder over `[N, in_channels, H, W]` pixels in `[-1, 1]` ->
+    /// `[N, 2 * z_dim, H/scale, W/scale]` posterior moments (`QV-7`).
+    ///
+    /// Executes `conv_in` (`halo = 1`), every down-stage ResNet (`halo = 2`), stride-2
+    /// downsampler (`bottom_halo = 2`, even row boundaries), and `avg_shortcut` (`halo = 0`)
+    /// in bounded row strips with immediate persistent-buffer release between stages while keeping
+    /// the 1/16-resolution `mid_block` self-attention global (exact, seam-free parity with untiled
+    /// [`Self::forward_encoder_moments`] at ~1.5 GiB peak VRAM for 4 MP `upscale`).
+    fn forward_encoder_moments_row_strips(
+        enc: &QwenImage21EncoderInner,
+        ctx: &StepCtx,
+        pixels_nchw: &Tensor,
+        strip_cfg: &RowStripConfig,
+    ) -> Result<Tensor> {
+        let n = pixels_nchw.dim(0)?;
+        let in_c_pix = pixels_nchw.dim(1)?;
+        let (in_h, in_w) = (pixels_nchw.dim(2)?, pixels_nchw.dim(3)?);
+        let dtype = pixels_nchw.dtype();
+        let first_c = enc.conv_in.out_channels();
+
+        let pick_rows = |in_c: usize, out_ch: usize, h: usize, w: usize| -> usize {
+            let mut rows = strip_cfg.strip_rows_for(in_c, out_ch, h, w, 1, dtype);
+            if let Some(cap) = strip_cfg.max_strip_rows {
+                rows = rows.min(cap.max(1)).min(h).max(1);
+            }
+            rows
+        };
+
+        let mut pixels_nhwc = ctx
+            .alloc_persistent([n, in_h, in_w, in_c_pix], dtype)?
+            .with_layout(Layout::Nhwc);
+        ctx.scope(|s0| {
+            let p = nn::to_layout(
+                s0,
+                &pixels_nchw.clone().with_layout(Layout::Nchw),
+                Layout::Nhwc,
+            )?;
+            nn::copy_into(s0, &p, &mut pixels_nhwc)
+        })?;
+        let conv_in_rows = pick_rows(in_c_pix, first_c, in_h, in_w);
+        let mut x_nhwc = run_row_strips_nhwc_persistent(
+            ctx,
+            &pixels_nhwc,
+            first_c,
+            1,
+            1,
+            conv_in_rows,
+            |ss, strip| enc.conv_in.forward_nhwc(ss, strip),
+        )?;
+        drop(pixels_nhwc);
+
+        for stage in &enc.down_blocks {
+            let (cur_h, cur_w, stage_in_c) = (x_nhwc.dim(1)?, x_nhwc.dim(2)?, x_nhwc.dim(3)?);
+            let out_c = stage
+                .resnets
+                .last()
+                .map_or(stage_in_c, QwenImage21ResidualBlock::out_channels);
+
+            let (mut cur, shortcut_in) = if let Some(first_res) = stage.resnets.first() {
+                let first_out_c = first_res.out_channels();
+                let rows0 = pick_rows(stage_in_c, first_out_c, cur_h, cur_w);
+                let first_out = run_row_strips_nhwc_persistent(
+                    ctx,
+                    &x_nhwc,
+                    first_out_c,
+                    2,
+                    1,
+                    rows0,
+                    |ss, strip| first_res.forward_nhwc(ss, strip),
+                )?;
+                let sc = if stage.avg_shortcut.is_some() {
+                    Some(x_nhwc)
+                } else {
+                    drop(x_nhwc);
+                    None
+                };
+                (first_out, sc)
+            } else {
+                let mut dup = ctx
+                    .alloc_persistent([n, cur_h, cur_w, stage_in_c], dtype)?
+                    .with_layout(Layout::Nhwc);
+                ctx.scope(|s0| nn::copy_into(s0, &x_nhwc, &mut dup))?;
+                let sc = if stage.avg_shortcut.is_some() {
+                    Some(x_nhwc)
+                } else {
+                    drop(x_nhwc);
+                    None
+                };
+                (dup, sc)
+            };
+
+            for res in stage.resnets.iter().skip(1) {
+                let in_c = cur.dim(3)?;
+                let res_out_c = res.out_channels();
+                let rows = pick_rows(in_c, res_out_c, cur_h, cur_w);
+                cur = run_row_strips_nhwc_persistent(
+                    ctx,
+                    &cur,
+                    res_out_c,
+                    2,
+                    1,
+                    rows,
+                    |ss, strip| res.forward_nhwc(ss, strip),
+                )?;
+            }
+
+            if let Some(ref ds) = stage.downsampler {
+                let (next_h, next_w) = (cur_h / 2, cur_w / 2);
+                let mut next_stage = ctx
+                    .alloc_persistent([n, next_h, next_w, out_c], dtype)?
+                    .with_layout(Layout::Nhwc);
+                let ds_in_c = cur.dim(3)?;
+                let ds_out_rows = (pick_rows(ds_in_c, out_c, cur_h, cur_w) / 2).max(1);
+                run_row_strips_nhwc_down2_into(
+                    ctx,
+                    &cur,
+                    &mut next_stage,
+                    2,
+                    ds_out_rows,
+                    false,
+                    |ss, strip| ds.forward_nhwc(ss, strip),
+                )?;
+                drop(cur);
+
+                if let (Some(sc_in), Some(avg)) =
+                    (shortcut_in.as_ref(), stage.avg_shortcut.as_ref())
+                {
+                    let sc_out_rows =
+                        (pick_rows(stage_in_c, avg.out_channels, cur_h, cur_w) / 2).max(1);
+                    run_row_strips_nhwc_down2_into(
+                        ctx,
+                        sc_in,
+                        &mut next_stage,
+                        0,
+                        sc_out_rows,
+                        true,
+                        |ss, strip| {
+                            avg_down_3d_lone_frame_nhwc(
+                                ss,
+                                strip,
+                                avg.in_channels,
+                                avg.out_channels,
+                                avg.factor_t,
+                                avg.factor_s,
+                            )
+                        },
+                    )?;
+                }
+                drop(shortcut_in);
+                x_nhwc = next_stage;
+            } else {
+                if let (Some(sc_in), Some(avg)) =
+                    (shortcut_in.as_ref(), stage.avg_shortcut.as_ref())
+                {
+                    let sc_rows = pick_rows(stage_in_c, avg.out_channels, cur_h, cur_w);
+                    run_row_strips_nhwc_into(
+                        ctx,
+                        sc_in,
+                        &mut cur,
+                        0,
+                        1,
+                        sc_rows,
+                        true,
+                        |ss, strip| {
+                            avg_down_3d_lone_frame_nhwc(
+                                ss,
+                                strip,
+                                avg.in_channels,
+                                avg.out_channels,
+                                avg.factor_t,
+                                avg.factor_s,
+                            )
+                        },
+                    )?;
+                }
+                drop(shortcut_in);
+                x_nhwc = cur;
+            }
+        }
+
+        let (lat_h, lat_w) = (x_nhwc.dim(1)?, x_nhwc.dim(2)?);
+        let two_z = enc.quant_conv.out_channels();
+        let moments = ctx.scoped_out([n, two_z, lat_h, lat_w], dtype, |s, dst| {
+            let mid = enc.mid_block.forward_nhwc(s, &x_nhwc)?;
+            let normed = enc.norm_out.forward_nhwc_silu(s, &mid)?;
+            let raw = enc.conv_out.forward_nhwc(s, &normed)?;
+            let q_nhwc = enc.quant_conv.forward_nhwc(s, &raw)?;
+            let q_nchw = nn::to_layout(s, &q_nhwc, Layout::Nchw)?;
+            nn::copy_into(s, &q_nchw, dst)
+        })?;
+        drop(x_nhwc);
+        Ok(moments.with_layout(Layout::Nchw))
+    }
+
     /// Encode `[N, in_channels, H, W]` pixels in `[-1, 1]` into raw Gaussian posterior moments
     /// `[N, 2 * z_dim, H/scale, W/scale]` (`[mean, logvar]`).
     pub fn encode_moments_nchw(&self, ctx: &StepCtx, pixels_nchw: &Tensor) -> Result<Tensor> {
@@ -2821,8 +3066,7 @@ impl QwenImage21Vae {
         let two_z = self.config.z_dim * 2;
         let out = self.encoder.with_pinned(ctx, |enc| {
             ctx.scoped_out([n, two_z, lat_h, lat_w], pixels_nchw.dtype(), |s, dst| {
-                let moments = Self::forward_encoder_moments(enc, s, pixels_nchw)
-                    ?;
+                let moments = Self::forward_encoder_moments(enc, s, pixels_nchw)?;
                 nn::copy_into(s, &moments, dst)
             })
         })?;
@@ -2830,8 +3074,14 @@ impl QwenImage21Vae {
     }
 
     /// Encode `[N, in_channels, H, W]` pixels in `[-1, 1]` into normalized posterior mode
-    /// `(moments[:, :z_dim] - latents_mean) / latents_std` (`[N, z_dim, H/scale, W/scale]`).
-    pub fn encode_nchw(&self, ctx: &StepCtx, pixels_nchw: &Tensor) -> Result<Tensor> {
+    /// `(moments[:, :z_dim] - latents_mean) / latents_std` (`[N, z_dim, H/scale, W/scale]`),
+    /// using exact halo row-strip tiling when `strip_cfg` is `Some`.
+    pub fn encode_nchw_with_strip_cfg(
+        &self,
+        ctx: &StepCtx,
+        pixels_nchw: &Tensor,
+        strip_cfg: Option<&RowStripConfig>,
+    ) -> Result<Tensor> {
         let (n, lat_h, lat_w) = self.validate_encode_input(pixels_nchw)?;
         let z = self.config.z_dim;
         let two_z = 2 * z;
@@ -2839,8 +3089,10 @@ impl QwenImage21Vae {
         let dtype = pixels_nchw.dtype();
         let out = self.encoder.with_pinned(ctx, |enc| {
             ctx.scoped_out([n, z, lat_h, lat_w], dtype, |s, dst| {
-                let moments = Self::forward_encoder_moments(enc, s, pixels_nchw)
-                    ?;
+                let moments = match strip_cfg {
+                    Some(cfg) => Self::forward_encoder_moments_row_strips(enc, s, pixels_nchw, cfg)?,
+                    None => Self::forward_encoder_moments(enc, s, pixels_nchw)?,
+                };
                 let mode = if n == 1 {
                     moments.narrow(1, 0, z)?.with_layout(Layout::Nchw)
                 } else {
@@ -2856,28 +3108,53 @@ impl QwenImage21Vae {
                     &mode,
                     &self.config.latents_mean,
                     &self.config.latents_std,
-                )
-                ?;
+                )?;
                 nn::copy_into(s, &norm, dst)
             })
         })?;
         Ok(out.with_layout(Layout::Nchw))
     }
 
+    /// Encode `[N, in_channels, H, W]` pixels in `[-1, 1]` into normalized posterior mode
+    /// `(moments[:, :z_dim] - latents_mean) / latents_std` (`[N, z_dim, H/scale, W/scale]`).
+    pub fn encode_nchw(&self, ctx: &StepCtx, pixels_nchw: &Tensor) -> Result<Tensor> {
+        self.encode_nchw_with_strip_cfg(ctx, pixels_nchw, None)
+    }
+
     /// Encode `[N, in_channels, H, W]` pixels in `[-1, 1]` into DiT-ready normalized packed
-    /// latents `[N, (H/scale)*(W/scale), z_dim]`.
-    pub fn encode_and_pack(&self, ctx: &StepCtx, pixels_nchw: &Tensor) -> Result<Tensor> {
+    /// latents `[N, (H/scale)*(W/scale), z_dim]`, using exact halo row-strip tiling when
+    /// `strip_cfg` is `Some`.
+    pub fn encode_and_pack_with_strip_cfg(
+        &self,
+        ctx: &StepCtx,
+        pixels_nchw: &Tensor,
+        strip_cfg: Option<&RowStripConfig>,
+    ) -> Result<Tensor> {
         let (n, lat_h, lat_w) = self.validate_encode_input(pixels_nchw)?;
         let z = self.config.z_dim;
         let dtype = pixels_nchw.dtype();
         let out = ctx.scoped_out([n, lat_h * lat_w, z], dtype, |s, dst| {
-            let z_norm = self
-                .encode_nchw(s, pixels_nchw)
-                ?;
+            let z_norm = self.encode_nchw_with_strip_cfg(s, pixels_nchw, strip_cfg)?;
             let packed = pack_latents(s, &z_norm)?;
             nn::copy_into(s, &packed, dst)
         })?;
         Ok(out)
+    }
+
+    /// Encode `[N, in_channels, H, W]` pixels in `[-1, 1]` into DiT-ready normalized packed
+    /// latents `[N, (H/scale)*(W/scale), z_dim]`.
+    pub fn encode_and_pack(&self, ctx: &StepCtx, pixels_nchw: &Tensor) -> Result<Tensor> {
+        self.encode_and_pack_with_strip_cfg(ctx, pixels_nchw, None)
+    }
+
+    /// Estimate peak GPU working-set bytes required for untiled [`Self::encode_nchw`] at pixel
+    /// dimensions `(width, height)` (~1.6 GiB at 1 MP, ~6.4 GiB at 4 MP `upscale`, `QV-7`).
+    pub fn estimate_untiled_encode_vram_bytes(width: u32, height: u32) -> u64 {
+        let pixels = u64::from(width.max(1)).saturating_mul(u64::from(height.max(1)));
+        pixels
+            .saturating_mul(1536)
+            .saturating_add(512 * 1024 * 1024)
+            .clamp(1024 * 1024 * 1024, 32 * 1024 * 1024 * 1024)
     }
 
     /// Estimate peak GPU working-set bytes required for untiled [`Self::decode_nchw`] at output

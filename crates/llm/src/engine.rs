@@ -5141,6 +5141,7 @@ pub mod live {
                     "skipping mmproj GPU init due to tight live VRAM; initializing vision projector directly on CPU"
                 );
             }
+            let image_max_tokens = crate::mmproj::read_mmproj_qwen_vl_image_max_tokens(&canonical);
             // SAFETY: `self.model` is valid and `self.mtmd` is always dropped before `self.model`.
             let owned = match unsafe {
                 ffi::mtmd_bridge::OwnedMtmdContext::init_from_file(
@@ -5150,6 +5151,7 @@ pub mod live {
                     self.n_threads,
                     self.flash_attn,
                     Some(DEFAULT_MEDIA_MARKER),
+                    image_max_tokens,
                 )
             } {
                 Ok(ctx) => ctx,
@@ -5168,6 +5170,7 @@ pub mod live {
                             self.n_threads,
                             self.flash_attn,
                             Some(DEFAULT_MEDIA_MARKER),
+                            image_max_tokens,
                         )
                     }
                     .map_err(|msg| EngineError::Vision(crate::vision::VisionError::Mtmd(msg)))?

@@ -9683,7 +9683,7 @@ pub(crate) fn parse_generation_params(
         ModelFamily::Anima => AnimaRequestExtras::default_guidance(),
         ModelFamily::HiDreamO1 => HiDreamO1RequestExtras::default_guidance(turbo),
         ModelFamily::HunyuanImage3 => HunyuanImage3RequestExtras::default_guidance(),
-        ModelFamily::QwenImage2 if turbo => 1.0,
+        ModelFamily::QwenImage2 => 1.0,
         ModelFamily::PH3Image => 1.0,
         _ => 4.0,
     };
