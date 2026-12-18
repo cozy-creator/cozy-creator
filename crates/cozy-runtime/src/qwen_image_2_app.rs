@@ -107,6 +107,10 @@ pub(crate) fn estimate_qwen2_text_tokens(prompt: &str) -> u32 {
     (approx as u32).clamp(256, 8192)
 }
 
+/// Maximum pixel area supported by Qwen-Image 2.1 (`16 MiP`, matching `preprocessor_config.json`
+/// `longest_edge = 16_777_216` and `libmtmd`'s `image_max_tokens = 16_384` ceiling).
+const QWEN2_MAX_PIXELS: u64 = 16 * 1024 * 1024;
+
 /// Fit an aspect ratio `(aspect_w, aspect_h)` to `target_megapixels` (in `1024²` binary MiP units)
 /// on Qwen-Image 2.1's `QWEN2_SIZE_MULTIPLE` (32 px) grid within `64..=8192` px sides and `<= 16 MiP`.
 pub fn resolve_qwen_image_2_size(
@@ -118,7 +122,7 @@ pub fn resolve_qwen_image_2_size(
     const MAX_SIDE: u32 = 8192;
     const GRID: u32 = QWEN2_SIZE_MULTIPLE;
     const MIN_PIXELS: u64 = (MIN_SIDE as u64) * (MIN_SIDE as u64);
-    const MAX_PIXELS: u64 = 16 * 1024 * 1024;
+    const MAX_PIXELS: u64 = QWEN2_MAX_PIXELS;
 
     if aspect_w == 0 || aspect_h == 0 {
         return Err(format!(
@@ -979,6 +983,15 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
                 )
                 .map_err(Error::Config)?;
                 outpaint_mask = prepared_full.mask_gray;
+                let full_rgba = prepare_edit_frame_rgba8(
+                    &rgba,
+                    w,
+                    h,
+                    &effective_frame,
+                    params.width,
+                    params.height,
+                )
+                .map_err(Error::Config)?;
                 if extras.has_edit_target
                     && outpaint_paste_allowed(
                         outpaint_mask.as_deref(),
@@ -989,67 +1002,84 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
                         params.height,
                     )
                 {
-                    let full_rgba = prepare_edit_frame_rgba8(
-                        &rgba,
-                        w,
-                        h,
-                        &effective_frame,
-                        params.width,
-                        params.height,
-                    )
-                    .map_err(Error::Config)?;
                     raw_edit_source = Some(
                         SourceImage::rgba8(
                             params.width as usize,
                             params.height as usize,
-                            full_rgba,
+                            full_rgba.clone(),
                         )
                         .map_err(|e| Error::Config(e.to_string()))?,
                     );
                 }
-                let (ref_w, ref_h) =
-                    calculate_qwen2_reference_dimensions(params.width, params.height)?;
-                let prepared_ref = prepare_edit_frame(
-                    &rgb_over_white,
+                let (ref_w, ref_h) = resolve_qwen2_reference_encode_dimensions(
+                    idx,
                     w,
                     h,
-                    &effective_frame,
-                    ref_w,
-                    ref_h,
-                )
-                .map_err(Error::Config)?;
-                // QC-7: frame premultiplied RGBA for the 4-channel VAE while keeping the
-                // composited-over-white RGB copy for Qwen3-VL.
-                let ref_rgba =
-                    prepare_edit_frame_rgba8(&rgba, w, h, &effective_frame, ref_w, ref_h)
-                        .map_err(Error::Config)?;
-                ref_rgb_for_llm.push((ref_w, ref_h, prepared_ref.rgb));
+                    params.width,
+                    params.height,
+                    extras,
+                )?;
+                // QC-7 + cm-013 (QS-1/QP-3): frame premultiplied RGBA for the 4-channel VAE while
+                // keeping the composited-over-white RGB copy for Qwen3-VL, both at the canvas-aligned
+                // `(ref_w, ref_h)` so MRoPE coordinates match the output grid 1:1.
+                let (vlm_rgb, vae_rgba) = if (ref_w, ref_h) == (params.width, params.height) {
+                    (prepared_full.rgb, full_rgba)
+                } else {
+                    let prepared_ref = prepare_edit_frame(
+                        &rgb_over_white,
+                        w,
+                        h,
+                        &effective_frame,
+                        ref_w,
+                        ref_h,
+                    )
+                    .map_err(Error::Config)?;
+                    let ref_rgba =
+                        prepare_edit_frame_rgba8(&rgba, w, h, &effective_frame, ref_w, ref_h)
+                            .map_err(Error::Config)?;
+                    (prepared_ref.rgb, ref_rgba)
+                };
+                ref_rgb_for_llm.push((ref_w, ref_h, vlm_rgb));
                 ref_sources.push(
-                    SourceImage::rgba8(ref_w as usize, ref_h as usize, ref_rgba)
+                    SourceImage::rgba8(ref_w as usize, ref_h as usize, vae_rgba)
                         .map_err(|e| Error::Config(e.to_string()))?,
                 );
                 continue;
             }
         }
-        if extras.upscale && idx == 0 {
-            // cr-399: pass the exact same canvas-size picture (`params.width × params.height`)
-            // to BOTH Qwen3-VL and the VAE (matching upstream `pipeline_qwenimage21.py:665-672`)
-            // so Qwen3-VL `<|image_pad|>` slots align 1:4 with the VAE latent grid.
-            let (resized_rgba, canvas_rgb_over_white) =
-                resize_rgba8_and_rgb8(&rgba, w, h, params.width, params.height)?;
-            ref_rgb_for_llm.push((params.width, params.height, canvas_rgb_over_white));
-            ref_sources.push(
-                SourceImage::rgba8(params.width as usize, params.height as usize, resized_rgba)
-                    .map_err(|e| Error::Config(e.to_string()))?,
-            );
-            continue;
-        }
-        let (target_w, target_h) = calculate_qwen2_reference_dimensions(w, h)?;
+        // cr-399 + cm-013 (QS-1/QP-3): pass the exact same dimensions to BOTH Qwen3-VL and the VAE
+        // (matching upstream `pipeline_qwenimage21.py:665-672`) so Qwen3-VL `<|image_pad|>` slots
+        // align 1:4 with the VAE latent grid and `upscale` / `<edit:>` slot 0 MRoPE coordinates
+        // align 1:1 with the output canvas. Plain references and secondary references stay 1 MP.
+        let (target_w, target_h) = resolve_qwen2_reference_encode_dimensions(
+            idx,
+            w,
+            h,
+            params.width,
+            params.height,
+            extras,
+        )?;
         let (resized_rgba, resized_rgb) = resize_rgba8_and_rgb8(&rgba, w, h, target_w, target_h)?;
         ref_rgb_for_llm.push((target_w, target_h, resized_rgb));
         ref_sources.push(
             SourceImage::rgba8(target_w as usize, target_h as usize, resized_rgba)
                 .map_err(|e| Error::Config(e.to_string()))?,
+        );
+    }
+
+    if !ref_sources.is_empty() {
+        let ref_dims: Vec<String> = ref_sources
+            .iter()
+            .map(|s| format!("{}x{}", s.width, s.height))
+            .collect();
+        tracing::info!(
+            canvas_w = params.width,
+            canvas_h = params.height,
+            has_edit_target = extras.has_edit_target,
+            upscale = extras.upscale,
+            has_edit_frame = extras.edit_frame.is_some(),
+            ref_encode_dims = ?ref_dims,
+            "Qwen-Image 2.1 resolved canvas and reference encode dimensions"
         );
     }
 
@@ -1707,8 +1737,9 @@ impl ModelApp for QwenImage2App {
     }
 
     fn denoise_geometry(req: &Self::Request) -> Option<DenoiseGeometry> {
-        // QP-11: plan memory using Qwen-Image 2.1's actual resolved canvas dimensions, real
-        // per-picture token counts (canvas size for `upscale` slot 0; ~1 MP per other reference),
+        // QP-11 / cm-013: plan memory using Qwen-Image 2.1's actual resolved canvas dimensions,
+        // real per-picture token counts (canvas-aligned for `upscale` / `<edit:>` / `edit_frame`
+        // slot 0 via `resolve_qwen2_reference_encode_dimensions`; ~1 MP per other reference),
         // and actual prompt text budget rather than FLUX.2's placeholder.
         let src_dims = req
             .extras
@@ -1724,20 +1755,33 @@ impl ModelApp for QwenImage2App {
         .unwrap_or((req.params.width, req.params.height));
         let mut ref_tokens = 0u32;
         for (idx, src) in req.extras.reference_images.iter().enumerate() {
-            let pic_tokens = if req.extras.upscale && idx == 0 {
-                (eff_w / QWEN2_VAE_SCALE_FACTOR)
-                    .max(1)
-                    .saturating_mul((eff_h / QWEN2_VAE_SCALE_FACTOR).max(1))
-            } else if let Some((rw, rh)) = src.probe_dimensions()
-                && let Ok((tw, th)) = calculate_qwen2_reference_dimensions(rw, rh)
-            {
-                (tw / QWEN2_VAE_SCALE_FACTOR)
-                    .max(1)
-                    .saturating_mul((th / QWEN2_VAE_SCALE_FACTOR).max(1))
-            } else {
+            let (tw, th) = match src.probe_dimensions() {
+                Some((rw, rh)) => resolve_qwen2_reference_encode_dimensions(
+                    idx,
+                    rw,
+                    rh,
+                    eff_w,
+                    eff_h,
+                    &req.extras,
+                )
+                .unwrap_or((eff_w, eff_h)),
+                None if idx == 0
+                    && (req.extras.upscale
+                        || req.extras.has_edit_target
+                        || req.extras.edit_frame.is_some()) =>
+                {
+                    if u64::from(eff_w).saturating_mul(u64::from(eff_h)) <= QWEN2_MAX_PIXELS {
+                        (eff_w, eff_h)
+                    } else {
+                        resolve_qwen_image_2_size(eff_w, eff_h, 16.0).unwrap_or((eff_w, eff_h))
+                    }
+                }
                 // Default 1 MP reference (`1024×1024 / 16² = 4,096` latent tokens).
-                4096
+                None => (1024, 1024),
             };
+            let pic_tokens = (tw / QWEN2_VAE_SCALE_FACTOR)
+                .max(1)
+                .saturating_mul((th / QWEN2_VAE_SCALE_FACTOR).max(1));
             ref_tokens = ref_tokens.saturating_add(pic_tokens);
         }
         let effective_prompt =
@@ -1994,6 +2038,60 @@ pub(crate) fn calculate_qwen2_reference_dimensions(width: u32, height: u32) -> R
         .saturating_mul(QWEN2_REFERENCE_ALIGN)
         .max(QWEN2_REFERENCE_ALIGN);
     Ok((snapped_w, snapped_h))
+}
+
+/// Resolve the `(width, height)` used to encode reference picture `idx` for BOTH Qwen3-VL and
+/// [`QwenImage21Vae`] (`cm-013` `QS-1`/`QP-3`, `cr-399`).
+///
+/// - `upscale` slot `0`: exact `(canvas_w, canvas_h)` (capped to `QWEN2_MAX_PIXELS` if a raw
+///   request exceeds 16 MiP so `libmtmd` never silently shrinks the VLM copy).
+/// - `<edit:>` / `edit_frame` slot `0` (`!extras.upscale`):
+///   - When `edit_frame` is present or the source matches the canvas aspect ratio
+///     (`!aspect_ratio_mismatches`), encodes at exact `(canvas_w, canvas_h)` (capped to
+///     `QWEN2_MAX_PIXELS`) so MRoPE spatial coordinates `(r, c)` of the output grid and edited
+///     reference grid align 1:1.
+///   - When no `edit_frame` is present and the caller explicitly asked for a mismatched canvas
+///     aspect ratio, preserves the edit source's own aspect ratio at the canvas's pixel area
+///     (on the 32 px grid, `<= 16 MiP`) rather than cover-cropping the subject.
+/// - Plain references (`!extras.has_edit_target && !extras.upscale && extras.edit_frame.is_none()`,
+///   honoring Owner decision 2026-12-17 / 2026-12-18 neutral canvas) and secondary references
+///   (`idx > 0`): 1 MP at the picture's own aspect ratio (`calculate_qwen2_reference_dimensions`).
+pub(crate) fn resolve_qwen2_reference_encode_dimensions(
+    idx: usize,
+    src_w: u32,
+    src_h: u32,
+    canvas_w: u32,
+    canvas_h: u32,
+    extras: &QwenImage2RequestExtras,
+) -> Result<(u32, u32)> {
+    if src_w == 0 || src_h == 0 {
+        return Err(Error::Config(format!(
+            "Qwen-Image 2.1 reference image has zero dimension: {src_w}x{src_h}"
+        )));
+    }
+    if idx == 0 && (extras.upscale || extras.has_edit_target || extras.edit_frame.is_some()) {
+        if canvas_w == 0 || canvas_h == 0 {
+            return Err(Error::Config(format!(
+                "Qwen-Image 2.1 canvas has zero dimension: {canvas_w}x{canvas_h}"
+            )));
+        }
+        let cap_canvas = || -> Result<(u32, u32)> {
+            if u64::from(canvas_w).saturating_mul(u64::from(canvas_h)) <= QWEN2_MAX_PIXELS {
+                Ok((canvas_w, canvas_h))
+            } else {
+                resolve_qwen_image_2_size(canvas_w, canvas_h, 16.0).map_err(Error::Config)
+            }
+        };
+        if extras.upscale
+            || extras.edit_frame.is_some()
+            || !aspect_ratio_mismatches(src_w, src_h, canvas_w, canvas_h)
+        {
+            return cap_canvas();
+        }
+        let canvas_mp = (f64::from(canvas_w) * f64::from(canvas_h)) / ((1u64 << 20) as f64);
+        return resolve_qwen_image_2_size(src_w, src_h, canvas_mp).map_err(Error::Config);
+    }
+    calculate_qwen2_reference_dimensions(src_w, src_h)
 }
 
 fn resize_rgba8_and_rgb8(
@@ -2943,5 +3041,135 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn qwen2_edit_slot0_aligns_reference_encode_and_denoise_geometry_with_canvas() {
+        let empty = StagedInputs::empty();
+
+        // 1. `<edit:>` slot 0 aligns 1:1 with the edit canvas (`1792×2336` at 4 MP, `896×1184` at
+        //    1 MP), while secondary references (`idx > 0`) stay at 1 MP (`cm-013` QS-1/QP-3).
+        let edit_extras = QwenImage2RequestExtras::from_payload(
+            &serde_json::json!({
+                "prompt": {
+                    "text": "make <image1> realistic with hat from <image2>",
+                    "references": [
+                        { "key": "a1", "type": "image", "file": "a1.webp", "role": "edit" },
+                        { "key": "hat", "type": "image", "file": "hat.png", "role": "reference" }
+                    ]
+                }
+            }),
+            &empty,
+        )
+        .unwrap();
+        let (canvas_4mp_w, canvas_4mp_h) =
+            resolve_qwen_image_2_upscale_dimensions(2048, 2048, &edit_extras, Some((1344, 1760)))
+                .unwrap();
+        assert_eq!((canvas_4mp_w, canvas_4mp_h), (1792, 2336));
+        assert_eq!(
+            resolve_qwen2_reference_encode_dimensions(
+                0,
+                1344,
+                1760,
+                canvas_4mp_w,
+                canvas_4mp_h,
+                &edit_extras,
+            )
+            .unwrap(),
+            (1792, 2336)
+        );
+        assert_eq!(
+            resolve_qwen2_reference_encode_dimensions(
+                1,
+                1344,
+                1760,
+                canvas_4mp_w,
+                canvas_4mp_h,
+                &edit_extras,
+            )
+            .unwrap(),
+            (896, 1184)
+        );
+        assert_eq!(
+            resolve_qwen2_reference_encode_dimensions(0, 1344, 1760, 896, 1184, &edit_extras)
+                .unwrap(),
+            (896, 1184)
+        );
+
+        // Explicit mismatched canvas aspect ratio without `edit_frame` preserves the edit source's
+        // aspect ratio at the canvas's pixel area rather than cover-cropping the subject.
+        assert_eq!(
+            resolve_qwen2_reference_encode_dimensions(0, 768, 1024, 2720, 1536, &edit_extras)
+                .unwrap(),
+            (1760, 2368)
+        );
+
+        // 2. Plain references (Owner decision 2026-12-17 / 2026-12-18) keep the neutral canvas AND
+        //    encode at 1 MP (`896×1184`), never inheriting the canvas size.
+        let plain_ref_extras = QwenImage2RequestExtras::from_payload(
+            &serde_json::json!({
+                "prompt": {
+                    "text": "place <image1> in a cafe",
+                    "references": [
+                        { "key": "a1", "type": "image", "file": "a1.webp", "role": "reference" }
+                    ]
+                }
+            }),
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_qwen_image_2_upscale_dimensions(
+                2048,
+                2048,
+                &plain_ref_extras,
+                Some((1344, 1760)),
+            )
+            .unwrap(),
+            (2048, 2048)
+        );
+        assert_eq!(
+            resolve_qwen2_reference_encode_dimensions(0, 1344, 1760, 2048, 2048, &plain_ref_extras)
+                .unwrap(),
+            (896, 1184)
+        );
+
+        // 3. `denoise_geometry` plans canvas-sized reference tokens for `<edit:>` slot 0 (16,384
+        //    at 4 MP + 4,096 for secondary ref = 20,480) vs 4,096 for a plain 1 MP reference.
+        let edit_params = parse_generation_params(
+            &serde_json::json!({
+                "prompt": "make <image1> realistic with <image2>",
+                "width": 2048,
+                "height": 2048
+            }),
+            "image",
+            ModelFamily::QwenImage2,
+            "qwen-image-2.1",
+        )
+        .unwrap();
+        let edit_req = QwenImage2AppRequest {
+            params: edit_params,
+            extras: edit_extras,
+        };
+        let edit_geom = QwenImage2App::denoise_geometry(&edit_req).unwrap();
+        assert_eq!(edit_geom.reference_tokens, 16_384 + 4_096);
+
+        let plain_params = parse_generation_params(
+            &serde_json::json!({
+                "prompt": "place <image1> in a cafe",
+                "width": 2048,
+                "height": 2048
+            }),
+            "image",
+            ModelFamily::QwenImage2,
+            "qwen-image-2.1",
+        )
+        .unwrap();
+        let plain_req = QwenImage2AppRequest {
+            params: plain_params,
+            extras: plain_ref_extras,
+        };
+        let plain_geom = QwenImage2App::denoise_geometry(&plain_req).unwrap();
+        assert_eq!(plain_geom.reference_tokens, 4_096);
     }
 }
