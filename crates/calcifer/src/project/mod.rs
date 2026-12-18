@@ -3125,9 +3125,9 @@ async fn auto_placing(host: &Host, hub: &str, kind: &str, folder: &FsPath) -> Op
 }
 
 /// Builds the effective field map for a `cozy/auto`-routed call: keeps only fields declared by
-/// `callable` (plus universal `face_identity`), overlays router-validated `plan.params` (which
-/// already preserves explicit user-set framing params), and fills required `beats` or primary
-/// media slots (`plate` / `image` / `video`) when a specialized concrete tool requires them.
+/// `callable`, overlays router-validated `plan.params` (which already preserves explicit user-set
+/// framing params), and fills required `beats` or primary media slots (`plate` / `image` / `video`)
+/// when a specialized concrete tool requires them.
 fn build_auto_effective_fields(
     user_inputs: &Map<String, Value>,
     callable: &api::interface::Callable,
@@ -3145,12 +3145,12 @@ fn build_auto_effective_fields(
         if v.is_null() {
             continue;
         }
-        if declared.contains(k.as_str()) || k == "face_identity" {
+        if declared.contains(k.as_str()) {
             fields.insert(k.clone(), v.clone());
         }
     }
     for (k, v) in &plan.params {
-        if declared.contains(k.as_str()) || k == "face_identity" {
+        if declared.contains(k.as_str()) {
             fields.insert(k.clone(), v.clone());
         }
     }
