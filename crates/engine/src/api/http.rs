@@ -627,7 +627,7 @@ async fn pair_offer(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -
 }
 
 /// `POST /v1/pair/claim`: unauthenticated over pinned TLS; redeems a single-use pairing secret
-/// with Ed25519 proof of possession, persists the peer to `peers.json`, and reloads `Keys`.
+/// with ML-DSA-65 proof of possession, persists the peer to `peers.json`, and reloads `Keys`.
 async fn pair_claim(State(m): State<Machine>, body: Bytes) -> Answer {
     let req: v1::PairClaimRequest = serde_json::from_slice(&body).map_err(|_| {
         Refusal(
@@ -3462,7 +3462,7 @@ mod tests {
             p1_output
         );
 
-        // (d) Client B (a completely different Ed25519 device key!) holding Project 2's
+        // (d) Client B (a completely different ML-DSA-65 device key!) holding Project 2's
         // ProjectSecret derives `(scope_2, key_p2)`, unlocks Project 2, and reads back Project 2's
         // exact runs, inputs, and outputs!
         let key_p2_from_client_b = project_vault::wrap::worker_vault_key_from_raw(
@@ -3838,7 +3838,7 @@ mod tests {
             )
         );
 
-        // 1) Owner creates a pairing offer via POST /v1/pair/offer (legacy Ed25519 cap).
+        // 1) Owner creates a pairing offer via POST /v1/pair/offer (ML-DSA-65 owner cap).
         let offer_resp = send(
             &mut app,
             Request::builder()
@@ -3995,7 +3995,7 @@ mod tests {
         .await;
         assert_eq!(wrong_resp.status(), StatusCode::UNAUTHORIZED);
 
-        // 7) Legacy Ed25519 owner cap still authenticates alongside ML-DSA-65 -> 200 OK.
+        // 7) Owner ML-DSA-65 cap continues to authenticate alongside the paired peer -> 200 OK.
         let ed_resp = send(
             &mut app,
             Request::builder()

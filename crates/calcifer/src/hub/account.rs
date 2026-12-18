@@ -17,14 +17,14 @@ use axum::{
         rejection::{BytesRejection, QueryRejection},
     },
 };
-use ::api::hub::{Bearer, Client, Credential, DeviceKey, Enrollment, UserSession};
+use ::api::hub::{Bearer, Client, Credential, DeviceKey, DeviceKeyFile, Enrollment, LEGACY_KEY_HINT, UserSession};
 use api::{
     config::Origin,
     error::{Error, Kind},
     calcifer::hub::{Account, At, Code, CodeAnswer, CodeRequest, CodeStep, ExportedKey, KeyInstall, Naming, Proven, Purpose, SignedOut},
 };
 
-use super::{key, origin, reader, refusal, signed_in};
+use super::{key, origin, refusal, signed_in};
 use crate::api::{Api, Refusal, parse, refuse};
 
 /// The label a Hub shows for this computer's key, and for an exported one.
@@ -107,10 +107,28 @@ pub(super) async fn show(
     query: Result<Query<At>, QueryRejection>,
 ) -> Result<Json<Account>, Refusal> {
     let hub = origin(&api, query?.0.hub.as_deref())?;
-    if !hub.device_key(api.machines.hubs.home()).exists() {
-        return Ok(Json(Account::default()));
+    let key_path = hub.device_key(api.machines.hubs.home());
+    match DeviceKey::inspect(&key_path) {
+        DeviceKeyFile::Missing => return Ok(Json(Account::default())),
+        DeviceKeyFile::LegacyEd25519 => {
+            return Ok(Json(Account {
+                key_refused: true,
+                key_refused_reason: Some(LEGACY_KEY_HINT.into()),
+                ..Account::default()
+            }));
+        }
+        DeviceKeyFile::Unusable(_) => {
+            return Ok(Json(Account { key_refused: true, ..Account::default() }));
+        }
+        DeviceKeyFile::Valid(_) => {}
     }
-    let user = signed_in(&api, &hub)?;
+    let user = match signed_in(&api, &hub) {
+        Ok(user) => user,
+        Err(e) if e.0.kind == Kind::Credential => {
+            return Ok(Json(Account { key_refused: true, ..Account::default() }));
+        }
+        Err(e) => return Err(e),
+    };
     let named = match user.get_current_account().await.map_err(|e| refusal(&hub, e).0) {
         Ok(account) => Some(account),
         Err(e) if e.code == "account.name_required" => None,
@@ -166,7 +184,7 @@ pub(super) async fn send_code(
 ) -> Result<Json<Code>, Refusal> {
     let ask: CodeRequest = parse(&body?)?;
     let hub = origin(&api, ask.hub.as_deref())?;
-    let anonymous = reader(&api, &hub)?.anonymous();
+    let anonymous = api.machines.hubs.anonymous(&hub).map_err(Refusal)?;
     let email = ask.email.as_deref().map(str::trim).filter(|e| !e.is_empty());
     // Proves the mailbox of the key this computer holds.
     let session = match ask.purpose {
@@ -215,7 +233,7 @@ pub(super) async fn prove(
         Refusal(Error::not_found("code_not_found", "Cozy isn't waiting for that code anymore.").remedy("Ask for a new code."))
     })?;
     let (hub, purpose) = (waiting[0].hub.clone(), waiting[0].purpose);
-    let anonymous = reader(&api, &hub)?.anonymous();
+    let anonymous = api.machines.hubs.anonymous(&hub).map_err(Refusal)?;
     for pending in &waiting {
         match pending.enrollment.finish(&anonymous, &code).await {
             Ok((key, bearer)) => {
@@ -246,7 +264,7 @@ pub(super) async fn step(
     let (pending, code) = api.codes.stepping(&id).ok_or_else(|| {
         Refusal(Error::not_found("code_not_found", "Cozy isn't waiting on a sign-in step for that code.").remedy("Ask for a new code."))
     })?;
-    let anonymous = reader(&api, &pending.hub)?.anonymous();
+    let anonymous = api.machines.hubs.anonymous(&pending.hub).map_err(Refusal)?;
     anonymous.authkit_step(&path, &body).await.map_err(|e| refusal(&pending.hub, e))?;
     match pending.enrollment.finish(&anonymous, &code).await {
         Ok((key, bearer)) => {
@@ -334,6 +352,13 @@ pub(super) async fn sign_out(
 /// sign in elsewhere (CI jobs share one exported key; a copied key is another computer's), so it
 /// is revoked only when signing out everywhere.
 async fn erase(api: &Api, hub: &Origin, everywhere: bool) -> Result<SignedOut, Refusal> {
+    enum RevokeOutcome {
+        Confirmed,
+        Failed(::api::hub::Error),
+        InstalledSkipped,
+        UnusableLocal,
+    }
+
     let home = api.machines.hubs.home();
     let mut out = SignedOut {
         email: None,
@@ -342,35 +367,54 @@ async fn erase(api: &Api, hub: &Origin, everywhere: bool) -> Result<SignedOut, R
         notes: vec![],
         status: "not signed in".into(),
     };
-    if !hub.device_key(home).exists() {
+    let key_path = hub.device_key(home);
+    let bearer_path = hub.bearer(home);
+    if !key_path.exists() {
+        let _ = std::fs::remove_file(&bearer_path);
+        api.machines.account_signed_out(hub);
         return Ok(out);
     }
-    let user = signed_in(api, hub)?;
-    let key = key(&user);
-    let revoked = match everywhere || !key.installed {
-        true => Some(user.revoke_sign_in_key(&key.id).await),
-        false => None,
+    let (email, outcome) = match signed_in(api, hub) {
+        Ok(user) => {
+            let key = key(&user);
+            let email = Some(key.email.clone());
+            let outcome = match everywhere || !key.installed {
+                true => match user.revoke_sign_in_key(&key.id).await {
+                    Ok(()) => RevokeOutcome::Confirmed,
+                    Err(e) => RevokeOutcome::Failed(e),
+                },
+                false => RevokeOutcome::InstalledSkipped,
+            };
+            (email, outcome)
+        }
+        // Retired legacy Ed25519 or corrupted local key: erase local files cleanly without failing.
+        Err(e) if e.0.kind == Kind::Credential => (None, RevokeOutcome::UnusableLocal),
+        Err(e) => return Err(e),
     };
-    for path in [hub.device_key(home), hub.bearer(home)] {
-        if let Err(e) = std::fs::remove_file(&path)
+    for path in [&key_path, &bearer_path] {
+        if let Err(e) = std::fs::remove_file(path)
             && e.kind() != std::io::ErrorKind::NotFound
         {
             return Err(refuse(Kind::Internal, "key_unremovable", format!("Cozy couldn't delete this computer's key at {}: {e}.", path.display())));
         }
     }
-    match revoked {
-        Some(Err(e)) => {
+    api.machines.account_signed_out(hub);
+    match outcome {
+        RevokeOutcome::Failed(e) => {
             let code = refusal(hub, e).0.into_code();
             out.notes.push(format!("The Hub at {hub} didn't confirm it revoked this computer's key ({code}), but Cozy deleted the key here."));
         }
-        None => out.notes.push(
+        RevokeOutcome::InstalledSkipped => out.notes.push(
             "This computer's key was added by hand, so Cozy forgot it here but didn't revoke it, and another computer \
              can still sign in with it. Sign out everywhere to revoke every key."
                 .into(),
         ),
-        Some(Ok(())) => {}
+        RevokeOutcome::UnusableLocal => {
+            out.notes.push("Removed expired or unreadable local device key.".into());
+        }
+        RevokeOutcome::Confirmed => {}
     }
-    out.email = Some(key.email.clone());
+    out.email = email;
     out.everywhere = everywhere;
     out.status = "signed out".into();
     Ok(out)
@@ -382,16 +426,168 @@ fn keep(api: &Api, hub: &Origin, key: &DeviceKey, bearer: Option<&Bearer>) -> Re
     let home = api.machines.hubs.home();
     let unwritable = |e: String| Refusal(Error::new(Kind::Internal, "key_unwritable", e));
     platform::durable::private_dir(&home.keys()).map_err(|e| unwritable(e.to_string()))?;
+    // Remove any stale bearer before replacing the device key so a legacy key's bearer never lingers.
+    if let Err(e) = std::fs::remove_file(hub.bearer(home))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(unwritable(e.to_string()));
+    }
     key.save(&hub.device_key(home)).map_err(|e| refusal(hub, e))?;
-    let kept = match bearer {
-        Some(bearer) => {
-            let bytes = serde_json::to_vec(bearer).expect("a bearer serializes");
-            platform::durable::replace(&hub.bearer(home), &bytes, 0o600).map_err(|e| e.to_string())
-        }
-        None => match std::fs::remove_file(hub.bearer(home)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-            _ => Ok(()),
-        },
-    };
-    kept.map_err(unwritable)
+    if let Some(bearer) = bearer {
+        let bytes = serde_json::to_vec(bearer).expect("a bearer serializes");
+        platform::durable::replace(&hub.bearer(home), &bytes, 0o600)
+            .map_err(|e| unwritable(e.to_string()))?;
+    }
+    api.machines.account_signed_in(hub);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use serde_json::json;
+
+    fn test_api(root: &std::path::Path, hub_url: &str) -> (Arc<Api>, Origin) {
+        let home = platform::paths::Home::under(root);
+        home.open().unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let hub = Origin::parse(hub_url).unwrap();
+        let mut cfg = ::api::config::Config::default();
+        cfg.hub_url = hub.clone();
+        let machines = crate::machines::Machines::start_with_resume(
+            calcifer.clone(),
+            home,
+            root,
+            &cfg,
+            false,
+        );
+        let api = Api::new(calcifer, machines, "account-test");
+        (api, hub)
+    }
+
+    fn sample_mldsa65_device_key(hub: &Origin, id: &str) -> DeviceKey {
+        let kp = ::api::machine::capability::MlDsa65Keypair::generate().unwrap();
+        let pkcs8 = kp.to_pkcs8().unwrap();
+        let raw = serde_json::to_vec(&json!({
+            "version": 2,
+            "algorithm": "ml-dsa-65",
+            "hub": hub.as_str(),
+            "email": "alice@example.com",
+            "device_key_id": id,
+            "private_key": URL_SAFE_NO_PAD.encode(pkcs8.as_slice()),
+        }))
+        .unwrap();
+        DeviceKey::read(&raw, "test-mldsa65").unwrap()
+    }
+
+    fn legacy_v1_device_key_bytes(hub: &Origin) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "hub": hub.as_str(),
+            "email": "alice@example.com",
+            "device_key_id": "dk_legacy_ed25519",
+            "private_key": URL_SAFE_NO_PAD.encode([0x42u8; 32]),
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn show_treats_legacy_ed25519_and_corrupted_keys_as_signed_out_with_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, hub) = test_api(dir.path(), "https://hub.example");
+        let home = api.machines.hubs.home();
+        std::fs::create_dir_all(home.keys()).unwrap();
+
+        // Missing key -> signed out, no refusal.
+        let missing = show(State(api.clone()), Ok(Query(At { hub: Some(hub.to_string()) })))
+            .await
+            .unwrap()
+            .0;
+        assert!(!missing.logged_in);
+        assert!(!missing.key_refused);
+        assert!(missing.key_refused_reason.is_none());
+
+        // Legacy v1 Ed25519 key -> signed out with upgrade hint (never crashes with hub_credential).
+        std::fs::write(hub.device_key(home), legacy_v1_device_key_bytes(&hub)).unwrap();
+        let legacy = show(State(api.clone()), Ok(Query(At { hub: Some(hub.to_string()) })))
+            .await
+            .unwrap()
+            .0;
+        assert!(!legacy.logged_in);
+        assert!(legacy.key_refused);
+        assert_eq!(legacy.key_refused_reason.as_deref(), Some(LEGACY_KEY_HINT));
+        assert!(!DeviceKey::is_valid_on_disk(&hub.device_key(home)));
+
+        // Corrupted key file -> signed out with key_refused, never crashes.
+        std::fs::write(hub.device_key(home), b"{not-json").unwrap();
+        let corrupt = show(State(api.clone()), Ok(Query(At { hub: Some(hub.to_string()) })))
+            .await
+            .unwrap()
+            .0;
+        assert!(!corrupt.logged_in);
+        assert!(corrupt.key_refused);
+        assert!(corrupt.key_refused_reason.is_none());
+
+        api.machines.close();
+    }
+
+    #[tokio::test]
+    async fn keep_replaces_legacy_ed25519_key_removes_stale_bearer_and_clears_signed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, hub) = test_api(dir.path(), "https://hub.example");
+        let home = api.machines.hubs.home();
+        std::fs::create_dir_all(home.keys()).unwrap();
+
+        // Seed legacy v1 Ed25519 key + stale bearer + cached signed_out state in Calcifer.
+        std::fs::write(hub.device_key(home), legacy_v1_device_key_bytes(&hub)).unwrap();
+        std::fs::write(hub.bearer(home), br#"{"token":"stale","expires":9999999999,"device_key_id":"dk_legacy_ed25519"}"#).unwrap();
+        api.machines.hubs.mark_signed_out(hub.as_str());
+        assert!(api.machines.hubs.listing().2.contains(&hub.to_string()));
+
+        // Saving a fresh ML-DSA-65 key with no bearer overwrites the legacy key, deletes the
+        // stale bearer, and immediately clears cached `signed_out` without restarting Calcifer.
+        let fresh = sample_mldsa65_device_key(&hub, "dk_mldsa65_fresh");
+        keep(&api, &hub, &fresh, None).unwrap();
+        assert!(!hub.bearer(home).exists(), "stale legacy bearer must be removed");
+        assert!(DeviceKey::is_valid_on_disk(&hub.device_key(home)));
+        assert_eq!(DeviceKey::load(&hub.device_key(home)).unwrap().id, "dk_mldsa65_fresh");
+        assert!(
+            !api.machines.hubs.listing().2.contains(&hub.to_string()),
+            "signed_out must clear immediately after login without restarting Calcifer"
+        );
+
+        // Saving with a fresh bearer writes the new bearer for the ML-DSA-65 key.
+        let new_bearer = Bearer {
+            token: "tok_mldsa65".into(),
+            expires: 9_999_999_999,
+            device_key_id: "dk_mldsa65_fresh".into(),
+        };
+        keep(&api, &hub, &fresh, Some(&new_bearer)).unwrap();
+        let stored_bearer: Bearer =
+            serde_json::from_slice(&std::fs::read(hub.bearer(home)).unwrap()).unwrap();
+        assert_eq!(stored_bearer.token, "tok_mldsa65");
+        assert_eq!(stored_bearer.device_key_id, "dk_mldsa65_fresh");
+
+        api.machines.close();
+    }
+
+    #[tokio::test]
+    async fn erase_removes_legacy_ed25519_key_and_stale_bearer_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, hub) = test_api(dir.path(), "https://hub.example");
+        let home = api.machines.hubs.home();
+        std::fs::create_dir_all(home.keys()).unwrap();
+
+        std::fs::write(hub.device_key(home), legacy_v1_device_key_bytes(&hub)).unwrap();
+        std::fs::write(hub.bearer(home), b"stale").unwrap();
+
+        let out = erase(&api, &hub, false).await.unwrap();
+        assert_eq!(out.status, "signed out");
+        assert!(!hub.device_key(home).exists());
+        assert!(!hub.bearer(home).exists());
+        assert!(api.machines.hubs.listing().2.contains(&hub.to_string()));
+
+        api.machines.close();
+    }
 }

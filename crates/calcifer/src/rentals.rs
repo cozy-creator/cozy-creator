@@ -81,6 +81,10 @@ struct Listing {
     rentals: HashMap<String, types::Rental>,
     problem: Option<HubProblem>,
     signed_out: bool,
+    /// When `signed_out` was caused by the Hub refusing a specific device key, its id, so a
+    /// newly enrolled ML-DSA-65 key on disk clears the stale signed-out state immediately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused_key_id: Option<String>,
 }
 
 impl Hubs {
@@ -101,8 +105,9 @@ impl Hubs {
         let in_use = self.origins(rows);
         let mut listings = lock(&self.listings);
         for (hub, listing) in kept.into_iter().filter(|(hub, _)| in_use.contains(hub)) {
-            // Signed out there since (no key), what it said then is no one's now.
-            let keyed = config::Origin::parse(&hub).is_ok_and(|origin| origin.device_key(&self.home).exists());
+            // Signed out there since (no valid ML-DSA-65 key), what it said then is no one's now.
+            let keyed = config::Origin::parse(&hub)
+                .is_ok_and(|origin| ::api::hub::DeviceKey::is_valid_on_disk(&origin.device_key(&self.home)));
             match serde_json::from_str::<Listing>(&listing) {
                 Ok(_) if !keyed => {
                     listings.entry(hub).or_insert(Listing { signed_out: true, ..Listing::default() });
@@ -133,12 +138,13 @@ impl Hubs {
         &self.home
     }
 
-    /// A client for public reads: signed in when this computer is, else anonymous.
+    /// A client for public reads: signed in when this computer holds a valid device key, else anonymous.
     pub(crate) fn reader(&self, origin: &str) -> Result<Client, Error> {
-        let hub = config::Origin::parse(origin)?;
-        match hub.device_key(&self.home).exists() {
-            true => self.client(origin),
-            false => self.anonymous(origin),
+        config::Origin::parse(origin)?;
+        match self.client(origin) {
+            Ok(client) => Ok(client),
+            Err(e) if e.kind == Kind::Credential => self.anonymous(origin),
+            Err(e) => Err(e),
         }
     }
 
@@ -230,6 +236,54 @@ impl Hubs {
         if let Some(rental) = rental {
             machine.rental = Some(view(rental, ordered.map(|request| request.sku)));
         }
+    }
+
+    /// Clears cached `signed_out` / credential-refusal state for `origin` as soon as a new
+    /// ML-DSA-65 device key is saved, so `/v1/machines` stops reporting `signed_out` immediately.
+    pub(crate) fn mark_signed_in(&self, origin: &str) {
+        let mut listings = lock(&self.listings);
+        if let Some(listing) = listings.get_mut(origin)
+            && listing.signed_out
+        {
+            listing.signed_out = false;
+            listing.problem = None;
+            listing.refused_key_id = None;
+        }
+    }
+
+    /// Marks `origin` signed out immediately after local device-key erasure.
+    pub(crate) fn mark_signed_out(&self, origin: &str) {
+        let mut listings = lock(&self.listings);
+        *listings.entry(origin.to_owned()).or_default() = Listing {
+            signed_out: true,
+            ..Listing::default()
+        };
+    }
+
+    /// Reconciles cached `signed_out` entries against valid ML-DSA-65 device keys on disk so an
+    /// out-of-band login or key replacement clears stale `signed_out` state without restarting
+    /// Calcifer. Returns `true` when any Hub transitioned back to signed-in and needs a refresh.
+    pub(crate) fn reconcile_disk_keys(&self) -> bool {
+        let mut listings = lock(&self.listings);
+        let mut cleared = false;
+        for (origin, listing) in listings.iter_mut() {
+            if !listing.signed_out {
+                continue;
+            }
+            let Ok(hub) = config::Origin::parse(origin) else {
+                continue;
+            };
+            if let ::api::hub::DeviceKeyFile::Valid(key) =
+                ::api::hub::DeviceKey::inspect(&hub.device_key(&self.home))
+                && listing.refused_key_id.as_deref() != Some(key.id.as_str())
+            {
+                listing.signed_out = false;
+                listing.problem = None;
+                listing.refused_key_id = None;
+                cleared = true;
+            }
+        }
+        cleared
     }
 
     /// Every Hub's last listing: when each answered, which did not, and which this computer is
@@ -1484,6 +1538,20 @@ impl Machines {
         });
     }
 
+    /// Clears cached `signed_out` state for `hub`, notifies subscribers, and refreshes Hub
+    /// listings in the background after a new ML-DSA-65 device key is saved.
+    pub(crate) fn account_signed_in(self: &Arc<Self>, hub: &config::Origin) {
+        self.hubs.mark_signed_in(hub.as_str());
+        self.calcifer.machine_changed();
+        self.refresh_hubs();
+    }
+
+    /// Marks `hub` signed out in memory and notifies subscribers after erasing its local key.
+    pub(crate) fn account_signed_out(self: &Arc<Self>, hub: &config::Origin) {
+        self.hubs.mark_signed_out(hub.as_str());
+        self.calcifer.machine_changed();
+    }
+
     async fn list_hub(self: &Arc<Self>, origin: &str) {
         let client = match self.hubs.client(origin) {
             Ok(client) => client,
@@ -1493,6 +1561,10 @@ impl Machines {
                 *listings.entry(origin.to_owned()).or_default() = Listing { signed_out: true, ..Listing::default() };
                 return;
             }
+        };
+        let key_id = match client.credential() {
+            ::api::hub::Credential::User(session) => Some(session.key().id.clone()),
+            _ => None,
         };
         let rentals = match client.list_rentals("live").await {
             Ok(listing) => listing.rentals,
@@ -1504,6 +1576,7 @@ impl Machines {
                 if listing.signed_out {
                     // A key the Hub refused (revoked, another account's) reads no rental of this account.
                     (listing.listed_at_ms, listing.rentals) = (None, HashMap::new());
+                    listing.refused_key_id = key_id;
                 }
                 let error = error.into_inner();
                 listing.problem = Some(HubProblem {
@@ -1519,7 +1592,7 @@ impl Machines {
             let mut listings = lock(&self.hubs.listings);
             let listing = listings.entry(origin.to_owned()).or_default();
             listing.listed_at_ms = Some(crate::store::now_ms());
-            (listing.signed_out, listing.problem) = (false, None);
+            (listing.signed_out, listing.problem, listing.refused_key_id) = (false, None, None);
             listing.rentals = rentals
                 .iter()
                 .map(|r| (r.rental_id.clone(), r.clone()))
@@ -3597,5 +3670,79 @@ mod tests {
 
         machines.close();
         calcifer.close();
+    }
+
+    #[test]
+    fn legacy_ed25519_key_treated_as_signed_out_and_reconciled_on_mldsa65_upgrade() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        std::fs::create_dir_all(home.keys()).unwrap();
+        let hub = config::Origin::parse("https://hub.example").unwrap();
+        let hubs = Hubs::new(&home, hub.clone());
+
+        // Legacy v1 Ed25519 key on disk: `reader` falls back to anonymous instead of failing,
+        // and `load_listings` treats the hub as signed out.
+        let legacy_v1 = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "hub": hub.as_str(),
+            "email": "alice@example.com",
+            "device_key_id": "dk_legacy",
+            "private_key": URL_SAFE_NO_PAD.encode([0x42u8; 32]),
+        }))
+        .unwrap();
+        std::fs::write(hub.device_key(&home), &legacy_v1).unwrap();
+
+        let reader = hubs.reader(hub.as_str()).expect("reader must fall back to anonymous");
+        assert!(matches!(reader.credential(), ::api::hub::Credential::Anonymous));
+
+        let kept_json = serde_json::to_string(&Listing {
+            listed_at_ms: Some(1_700_000_000_000),
+            signed_out: false,
+            ..Listing::default()
+        })
+        .unwrap();
+        hubs.load_listings(vec![(hub.to_string(), kept_json)], &[]);
+        assert_eq!(hubs.listing().2, vec![hub.to_string()]);
+        assert!(!hubs.reconcile_disk_keys(), "legacy key must not clear signed_out");
+
+        // Writing a fresh ML-DSA-65 device key to disk clears cached signed_out immediately on reconcile.
+        let write_mldsa = |id: &str| {
+            let kp = ::api::machine::capability::MlDsa65Keypair::generate().unwrap();
+            let pkcs8 = kp.to_pkcs8().unwrap();
+            let raw = serde_json::to_vec(&serde_json::json!({
+                "version": 2,
+                "algorithm": "ml-dsa-65",
+                "hub": hub.as_str(),
+                "email": "alice@example.com",
+                "device_key_id": id,
+                "private_key": URL_SAFE_NO_PAD.encode(pkcs8.as_slice()),
+            }))
+            .unwrap();
+            std::fs::write(hub.device_key(&home), raw).unwrap();
+        };
+        write_mldsa("dk_mldsa_1");
+        assert!(hubs.reconcile_disk_keys(), "fresh ML-DSA-65 key must clear signed_out");
+        assert!(hubs.listing().2.is_empty());
+        let authed = hubs.reader(hub.as_str()).expect("reader uses valid ML-DSA-65 key");
+        assert!(matches!(authed.credential(), ::api::hub::Credential::User(_)));
+
+        // If the Hub refused `dk_mldsa_1` (revoked from another machine), reconcile must NOT
+        // spuriously clear signed_out until a different key id is enrolled on disk.
+        {
+            let mut listings = lock(&hubs.listings);
+            *listings.entry(hub.to_string()).or_default() = Listing {
+                signed_out: true,
+                refused_key_id: Some("dk_mldsa_1".into()),
+                ..Listing::default()
+            };
+        }
+        assert!(!hubs.reconcile_disk_keys(), "same refused key id must remain signed_out");
+        assert_eq!(hubs.listing().2, vec![hub.to_string()]);
+
+        write_mldsa("dk_mldsa_2");
+        assert!(hubs.reconcile_disk_keys(), "new ML-DSA-65 key id must clear signed_out");
+        assert!(hubs.listing().2.is_empty());
     }
 }

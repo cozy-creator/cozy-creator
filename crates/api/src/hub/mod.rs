@@ -14,7 +14,7 @@ use crate::error::{Error as Refusal, Kind};
 use serde_json::Value;
 
 pub use client::{Client, Credential, WorkerSigner, worker_message};
-pub use device::{Bearer, DeviceKey, Enrollment, UserSession};
+pub use device::{Bearer, DeviceKey, DeviceKeyFile, Enrollment, LEGACY_KEY_HINT, UserSession};
 pub use types::{
     DiscoverModel, DiscoverResponse, ModelExpert, ModelExpertPrompting, ModelExpertRecommended,
 };

@@ -29,6 +29,9 @@ pub struct Account {
     /// This computer holds a key the Hub no longer accepts (revoked from another computer).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub key_refused: bool,
+    /// Why this computer's key is not accepted (for example, a retired legacy Ed25519 key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_refused_reason: Option<String>,
     /// The Hub accepts this computer's key.
     pub logged_in: bool,
     pub orgs: Vec<String>,

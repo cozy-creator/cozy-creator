@@ -124,7 +124,7 @@ pub struct LocalBootOptions {
     pub home: Home,
     /// Loaded Cozy configuration (`[machine]` settings and `dev` flag).
     pub config: ::api::config::Config,
-    /// Ed25519 verifying key bytes of this controller's owner key.
+    /// 32-byte SHA-256 actor key derived from this controller's FIPS 204 ML-DSA-65 owner key.
     pub actor_public_key: [u8; 32],
     /// Whether to bind the direct WebRTC (`cozy/1`) player listener.
     pub enable_webrtc: bool,
@@ -1036,7 +1036,7 @@ impl InProcessMachine {
     }
 
     /// Wraps a running Engine's identity and runs table for the local owner controller whose
-    /// Ed25519 verifying key bytes are `actor_public_key`.
+    /// 32-byte SHA-256 actor key (derived from its FIPS 204 ML-DSA-65 owner key) is `actor_public_key`.
     pub(crate) fn new(
         identity: Arc<MachineIdentity>,
         runs: Arc<Runs>,

@@ -194,7 +194,7 @@ media-src 'self' blob:; font-src 'self'; connect-src 'self'; base-uri 'none'; fo
 
 ### Status
 - `GET /v1/status`: `{version, os, local_usable, signed_in, heap_bytes, home, os_user}`. `os_user` is the OS account Calcifer runs as (uid, or SID on Windows). `home` is this person's home folder, where the page suggests a first project's folder. `heap_bytes` is what Calcifer's code has allocated and not freed: what it holds, without what its allocator keeps of what was freed, which its resident memory counts too. `os` is `linux`, `macos` or `windows`; `local_usable` is
-  whether this computer runs models itself; `signed_in` is whether it holds a device key for its Hub, which it answers
+  whether this computer runs models itself; `signed_in` is whether it holds a valid ML-DSA-65 device key for its Hub, which it answers
   without asking the Hub (`GET /v1/account` does).
 - `GET /v1/settings`: `{send_performance_data}`, this computer's settings Calcifer holds (config.toml's `[calcifer]`); `PUT` sends them
   whole, written to config.toml first. `send_performance_data` (default true, cl-1006): each published function's run on any
@@ -513,8 +513,8 @@ a client branches on it: `account.name_unavailable`). Records are `api::calcifer
 **Account.** A key is enrolled by a code the Hub emails: the client reads the code from its user and
 sends it back. A code lives 10 minutes, and a wrong answer leaves it waiting.
 - `GET /v1/account`: `Account`, who this computer signs in as, its credit (`billing`,
-  `balance_usd_micros`, none where unmetered) and where to buy more; `key_refused` when the Hub no
-  longer accepts the key.
+  `balance_usd_micros`, none where unmetered) and where to buy more; `key_refused` (with optional
+  `key_refused_reason`) when the Hub no longer accepts the key or only a retired legacy key exists.
 - `POST /v1/account/codes` `{hub, purpose, email}`: `Code {id?, email, retry_after_s?}`. `purpose` is
   `sign_in`, `export` (a key for another computer, such as CI) or `sign_out_everywhere` (mails the
   signed-in key's address; `not_logged_in` without one). Asked again before the Hub will send another is

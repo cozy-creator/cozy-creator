@@ -2901,7 +2901,7 @@ mod tests {
             .expect_err("locked handle without ProjectSecret must get 423 vault_locked");
         assert!(matches!(err, super::Error::Refused { status: 423, .. }));
 
-        // 5. Client B (different Ed25519 key!) holding the SAME ProjectSecret derives the exact
+        // 5. Client B (different ML-DSA-65 key!) holding the SAME ProjectSecret derives the exact
         //    same SPKI-bound `(scope_w1, key_w1)`, auto-unlocks on 423 vault_locked, and recovers!
         let unlocked_secret_b = created
             .keybag

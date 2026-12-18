@@ -24,7 +24,7 @@ use std::{
 #[allow(dead_code)]
 pub(crate) struct PeerEntry {
     pub(crate) public_key: String,
-    /// Signing algorithm (`"ml-dsa-65"` for FIPS 204 ML-DSA-65 peers; omitted or `"ed25519"` for legacy peers).
+    /// Signing algorithm (`"ml-dsa-65"` for FIPS 204 ML-DSA-65 peers; omitted defaults to `"ml-dsa-65"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) alg: Option<String>,
     #[serde(default)]

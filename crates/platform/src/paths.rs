@@ -178,7 +178,7 @@ impl Home {
         self.ssh().join(format!("{rental_id}.known_hosts"))
     }
 
-    /// This controller's Ed25519 signer for this computer's own machine only (never leaves the computer).
+    /// This controller's ML-DSA-65 signer for this computer's own machine only (never leaves the computer).
     pub fn owner_key(&self) -> PathBuf {
         self.keys().join("owner.pem")
     }
@@ -188,7 +188,7 @@ impl Home {
         self.keys().join("links")
     }
 
-    /// Dedicated Ed25519 link key for one paired peer machine, keyed by its pinned TLS leaf SHA-256 hex.
+    /// Dedicated ML-DSA-65 link key for one paired peer machine, keyed by its pinned TLS leaf SHA-256 hex.
     pub fn link_key(&self, fingerprint: &[u8; 32]) -> PathBuf {
         let mut hex = String::with_capacity(64);
         for byte in fingerprint {

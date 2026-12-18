@@ -452,7 +452,8 @@ impl Machines {
 
     /// The list as a page showing `projects` sees it: what each machine does for their runs too (`picture_for`).
     pub(crate) async fn list_for(self: &Arc<Self>, refresh: bool, projects: &[String]) -> Result<MachineList, Error> {
-        if refresh {
+        let key_upgraded = self.hubs.reconcile_disk_keys();
+        if refresh || key_upgraded {
             self.refresh_hubs();
         }
         let here = platform::Os::CURRENT.local_inference();
@@ -755,7 +756,7 @@ impl Machines {
 
     /// Pairs this computer with another machine using a single-use `cozy-pair://v1/...` token:
     /// races pinned-TLS connects verifying the leaf SHA-256 == `fp` BEFORE sending credentials,
-    /// signs an Ed25519 claim with this controller's key, calls `POST /v1/pair/claim`, and
+    /// signs an ML-DSA-65 claim with this controller's key, calls `POST /v1/pair/claim`, and
     /// persists the new `MachineKind::Peer` record in the store.
     pub(crate) async fn join(
         self: &Arc<Self>,
