@@ -1157,7 +1157,7 @@ fn build_bootstrap_shell_script(comfy_dir: &str, need_jankhi: bool, need_h3: boo
     }
     let nodes_json = serde_json::to_string(&nodes).unwrap_or_else(|_| "[]".to_owned());
     format!(
-        r#"set -euo pipefail
+        r#"set -eu
 DIR='{dir_esc}'
 mkdir -p "$DIR/home" "$DIR/cache" "$DIR/hf" "$DIR/uvcache" "$DIR/python" "$DIR/results" "$DIR/inputs"
 export PATH="$DIR:$PATH"
@@ -1239,7 +1239,7 @@ fn build_remote_cell_shell_script(comfy_dir: &str, remote_job_path: &str) -> Str
     let dir_esc = shell_escape_single(comfy_dir);
     let job_esc = shell_escape_single(remote_job_path);
     format!(
-        r#"set -euo pipefail
+        r#"set -eu
 DIR='{dir_esc}'
 export HOME="$DIR/home" XDG_CACHE_HOME="$DIR/cache" HF_HOME="$DIR/hf" UV_CACHE_DIR="$DIR/uvcache"
 export HF_HUB_DISABLE_IMPLICIT_TOKEN=1 HF_HUB_DISABLE_TELEMETRY=1 HF_XET_HIGH_PERFORMANCE=1 PYTHONUNBUFFERED=1
