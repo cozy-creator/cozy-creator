@@ -1434,9 +1434,13 @@ impl Engine {
             return false;
         }
         crate::sealed_vault::within_scope_opt(root.scope.as_deref(), || {
-            owned
-                .iter()
-                .any(|key| self.get(&key.id).is_ok_and(|record| record.root_seq() == root.seq))
+            owned.iter().any(|key| match self.get(&key.id) {
+                Ok(record) => record.root_seq() == root.seq,
+                // If the vault scope was locked before an owned execution thread finished
+                // teardown (dropping its GPU permit and removing its RunKey from `self.owned`),
+                // conservatively treat the root as still in flight rather than dead.
+                Err(err) => crate::sealed_vault::downcast_locked(&err).is_some(),
+            })
         })
     }
 
@@ -3483,5 +3487,67 @@ mod tests {
         assert!(!working);
         assert!(ended_ms > 0, "terminal sealed-vault job must advance ended_ms");
         assert_eq!(engine.jobs(ended_ms).unwrap(), (false, ended_ms));
+    }
+
+    #[test]
+    fn root_in_flight_stays_true_while_owned_thread_tears_down_after_scope_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let store_dir = dir.path().join("store");
+        std::fs::create_dir_all(&engine_dir).unwrap();
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let store = crate::storage::open(&store_dir).unwrap();
+        let engine = Engine::open_with_options(
+            &engine_dir,
+            store,
+            false,
+            api::config::EncryptObjects::Ephemeral,
+            false,
+        )
+        .unwrap();
+
+        let scope = "project:rif-lock-race";
+        let vault = engine.sealed_vault().unwrap();
+        vault.unlock_scope(scope, [0x33; 32], "actor-a").unwrap();
+
+        let (exec_id, root_seq) = crate::sealed_vault::within_scope(scope.into(), || {
+            let accepting = crate::journal::Accepting {
+                id: "req-rif-1",
+                digest: "sha256:rif-1",
+                invocation: Invocation {
+                    package: "org/a".into(),
+                    entrypoint: "generate".into(),
+                    ..Invocation::default()
+                },
+                objects: &[],
+                spec: b"{}",
+            };
+            let (record, _) = engine
+                .accept_runs("actor-a", vec![accepting], false)
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap();
+            let seq = record.root_seq();
+            engine.fail_unstarted(&record.id, "done", "done").unwrap();
+            (record.id, seq)
+        });
+
+        let run_key = RunKey::new(Some(scope.into()), &exec_id);
+        let root_key = RootKey::new(Some(scope.into()), root_seq);
+        engine.owned.lock().insert(run_key.clone());
+        assert!(engine.root_in_flight(&root_key));
+
+        // Lock the scope while the execution thread is still tearing down (still in `owned`).
+        vault.lock_scope(scope).unwrap();
+        assert!(
+            engine.root_in_flight(&root_key),
+            "owned thread in a locked scope must conservatively remain in flight during teardown"
+        );
+
+        // Once the execution thread drops its RunKey from `owned`, it is no longer in flight.
+        engine.owned.lock().remove(&run_key);
+        assert!(!engine.root_in_flight(&root_key));
     }
 }

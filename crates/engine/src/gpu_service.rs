@@ -2917,26 +2917,33 @@ impl Pool {
     }
 
     fn disk_stalled(&self, stall: &crate::disk::Stall) {
-        let runs: Vec<String> = self.running.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
+        let runs: Vec<RunKey> = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        let run_names: Vec<String> = runs.iter().map(ToString::to_string).collect();
         tracing::warn!("{}", stall.warning());
         self.notes.note(serde_json::json!({"event": "disk_stalled", "device": stall.device,
-            "seconds": stall.seconds, "in_flight": stall.in_flight, "runs": runs}));
+            "seconds": stall.seconds, "in_flight": stall.in_flight, "runs": run_names}));
         let Some(engine) = self.engine.get().and_then(Weak::upgrade) else { return };
-        let mut roots: std::collections::BTreeSet<(Option<String>, String)> = std::collections::BTreeSet::new();
-        for id in &runs {
-            let scope = crate::sealed_vault::current_scope()
-                .or_else(|| engine.vault_scope_for_run(id));
-            if let Ok(run) = crate::sealed_vault::within_optional_scope(scope.clone(), || engine.get(id)) {
+        let mut roots: std::collections::BTreeSet<RunKey> = std::collections::BTreeSet::new();
+        for key in &runs {
+            if let Ok(run) = engine.get_in_scope(key) {
                 let root = if run.invocation.root.is_empty() { run.id } else { run.invocation.root };
-                roots.insert((scope, root));
+                roots.insert(RunKey::new(key.scope.clone(), root));
             }
         }
-        for (scope, root) in roots {
-            let res = crate::sealed_vault::within_optional_scope(scope, || {
-                engine.append_log(&root, "warning", &stall.warning())
+        for root in roots {
+            let res = crate::sealed_vault::within_scope_opt(root.scope.as_deref(), || {
+                engine.append_log(&root.id, "warning", &stall.warning())
             });
             if let Err(error) = res {
-                tracing::warn!("disk stall unnamed on {root}: {error}");
+                if crate::sealed_vault::downcast_locked(&error).is_none() {
+                    tracing::warn!("disk stall unnamed on {root}: {error}");
+                }
             }
         }
     }
@@ -5253,33 +5260,40 @@ impl Pool {
                 // attempt's slots end before its thread does, so this order rules out its teardown.
                 if let crate::gpu_allocation::Blocker::Request { root: holder_root, hint: false } = blocker {
                     let holder_id = holder_root.id_string();
-                    let holder = crate::sealed_vault::within_scope_opt(holder_root.scope.as_deref(), || {
+                    let holder_result = crate::sealed_vault::within_scope_opt(holder_root.scope.as_deref(), || {
                         engine.get(&holder_id)
-                    })
-                    .ok();
-                    if holder.as_ref().is_none_or(|record| record.state.terminal())
-                        && !engine.root_in_flight(&holder_root)
-                        && self.allocations.holds(&holder_root)
+                    });
+                    // If the holder's vault scope is locked, treat the holder as still tearing down
+                    // rather than declaring it stuck and failing the waiting run.
+                    if !holder_result
+                        .as_ref()
+                        .is_err_and(|err| crate::sealed_vault::downcast_locked(err).is_some())
                     {
-                        let name = if holder_root.scope == root.scope {
-                            holder
-                                .and_then(|record| record.submission.map(|s| s.request_id))
-                                .filter(|id| !id.is_empty())
-                                .unwrap_or_else(|| "Another render".into())
-                        } else {
-                            "Another render".into()
-                        };
-                        // Nothing else will release its lane, and no command restarts a rented Engine.
-                        if let Some(lane) = self.allocations.release(&holder_root) {
-                            tracing::warn!(%root, holder = %holder_root, "the GPU lane {lane:?} of {name}, which has ended, was never released: released now");
-                            self.note_gpus(engine, &holder_root, "release", lane, Some(root));
+                        let holder = holder_result.ok();
+                        if holder.as_ref().is_none_or(|record| record.state.terminal())
+                            && !engine.root_in_flight(&holder_root)
+                            && self.allocations.holds(&holder_root)
+                        {
+                            let name = if holder_root.scope == root.scope {
+                                holder
+                                    .and_then(|record| record.submission.map(|s| s.request_id))
+                                    .filter(|id| !id.is_empty())
+                                    .unwrap_or_else(|| "Another render".into())
+                            } else {
+                                "Another render".into()
+                            };
+                            // Nothing else will release its lane, and no command restarts a rented Engine.
+                            if let Some(lane) = self.allocations.release(&holder_root) {
+                                tracing::warn!(%root, holder = %holder_root, "the GPU lane {lane:?} of {name}, which has ended, was never released: released now");
+                                self.note_gpus(engine, &holder_root, "release", lane, Some(root));
+                            }
+                            // A call slot is a thread's, which may still be on the card: that one isn't ours to take.
+                            if self.allocations.holds(&holder_root) {
+                                return Err(Some(format!("{name} ended but still holds the GPU this run needs, and nothing will \
+                                    free it, so this run failed instead of waiting.")));
+                            }
+                            return self.root_lane(engine, root, claims, affinity);
                         }
-                        // A call slot is a thread's, which may still be on the card: that one isn't ours to take.
-                        if self.allocations.holds(&holder_root) {
-                            return Err(Some(format!("{name} ended but still holds the GPU this run needs, and nothing will \
-                                free it, so this run failed instead of waiting.")));
-                        }
-                        return self.root_lane(engine, root, claims, affinity);
                     }
                 }
                 // A root not started yet just stays queued.
@@ -5985,7 +5999,7 @@ impl Pool {
                         .map(|s| s.project_id);
                     (key.scope.clone(), prepare_request(record, plan, project_scope))
                 }),
-                &current,
+                current.as_ref(),
                 offered.and_then(|(_, record, _)| record.submission.as_ref()).map(|submission| submission.request_id.as_str()),
             );
         }
@@ -8526,9 +8540,10 @@ impl Pool {
             pid: session.executor.birth.pid,
             gpu: gpu.memory.as_ref().map_or_else(String::new, |memory| memory.uuid.clone()),
         }).collect();
+        let run_key = engine.run_key(id);
         let call = memory::Call { ranks, package: construction.clone(), shape: shape.clone() };
-        let dispatched = Dispatched::new(gpus, id, &construction, &shape, self.running.clone());
-        self.running.start(id.into(), call);
+        let dispatched = Dispatched::new(gpus, run_key.clone(), &construction, &shape, self.running.clone());
+        self.running.start(run_key.clone(), call);
         let spool = engine.staging(id)?;
         let spool_owner = crate::execution::Spool(spool.clone());
         let input_store = engine.store_for(id)?;
@@ -8558,12 +8573,12 @@ impl Pool {
         if degree > 0 && !session.kernels_absent.is_empty() {
             crate::slowed::without_kernels(engine, id, &session.kernels_absent);
         }
-        let invoking = session.executor.lookahead().invoking(id);
+        let invoking = session.executor.lookahead().invoking(run_key.clone());
         // Request cooperative stop on cancel so the reply preserves measured timings (cl-1154).
         let stoppable = session.executor.stoppable(id);
         engine.watch_previews(id, session.executor.previews(id));
         engine.notify_activity(); // Queued work may have arrived before this executor became ready.
-        self.invoked(engine.run_key(id));
+        self.invoked(run_key);
         if degree > 0 && !plan.slots.is_empty() {
             session.user.get_or_insert_default().last_invoked = Some(construction.clone());
             self.record_active_gpu_level(&session, &construction);
@@ -8830,7 +8845,7 @@ fn shape(features: &BTreeMap<String, serde_json::Value>) -> String {
 /// A call's measurement keys on its lane's GPUs, and its host accounting until it ends.
 struct Dispatched<'a> {
     gpus: &'a [Device],
-    id: String,
+    key: RunKey,
     running: memory::Running,
 }
 
@@ -8863,9 +8878,9 @@ fn parse_varena_measurements(
 }
 
 impl<'a> Dispatched<'a> {
-    fn new(gpus: &'a [Device], id: &str, package: &str, shape: &str, running: memory::Running) -> Self {
-        gpus.iter().filter_map(|gpu| gpu.memory.as_ref()).for_each(|memory| memory.figures.dispatch(id, package, shape));
-        Self { gpus, id: id.into(), running }
+    fn new(gpus: &'a [Device], key: RunKey, package: &str, shape: &str, running: memory::Running) -> Self {
+        gpus.iter().filter_map(|gpu| gpu.memory.as_ref()).for_each(|memory| memory.figures.dispatch(key.clone(), package, shape));
+        Self { gpus, key, running }
     }
 
     /// Each GPU's final figures from the settled Invoke reply (every rank's row), recorded
@@ -8874,13 +8889,13 @@ impl<'a> Dispatched<'a> {
         let Some(value) = reply.memory.as_ref().and_then(|m| m.get("varena")) else { return };
         let rows = match parse_varena_measurements(value) {
             Ok(rows) => rows,
-            Err(error) => return tracing::warn!("memory: request {}'s final figures unread: {error}", self.id),
+            Err(error) => return tracing::warn!("memory: request {}'s final figures unread: {error}", self.key),
         };
         for gpu in self.gpus {
             let Some(memory) = &gpu.memory else { continue };
             let Some(index) = memory::row(&gpu.entry, inventory).map(|row| i64::from(row.device_index)) else { continue };
-            if let Some(host) = rows.iter().find(|row| row.gpu == index && row.stats.request == self.id).and_then(|row| row.stats.host) {
-                memory.figures.record_request(&self.id, host);
+            if let Some(host) = rows.iter().find(|row| row.gpu == index && row.stats.request == self.key.id).and_then(|row| row.stats.host) {
+                memory.figures.record_request(&self.key, host);
             }
         }
     }
@@ -8888,9 +8903,9 @@ impl<'a> Dispatched<'a> {
 
 impl Drop for Dispatched<'_> {
     fn drop(&mut self) {
-        self.running.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        self.running.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
         for memory in self.gpus.iter().filter_map(|gpu| gpu.memory.as_ref()) {
-            memory.figures.undispatch(&self.id);
+            memory.figures.undispatch(&self.key);
         }
     }
 }
@@ -13313,5 +13328,208 @@ if __name__ == "__main__":
             model_bytes + ISOLATED_WASM_GPU_WORKER_CONTEXT_BYTES,
             "isolated custom-GPU-kernel worker must account for +400 MiB context overhead"
         );
+    }
+
+    #[test]
+    fn root_lane_skips_stuck_holder_recovery_when_holder_scope_is_locked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+        let cfg: GpuConfig =
+            serde_json::from_value(serde_json::json!({ "devices": "0" })).expect("gpu config");
+        let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
+        let engine = Engine::open_with_options(
+            &dir.path().join("exec"),
+            store,
+            false,
+            api::config::EncryptObjects::Ephemeral,
+            false,
+        )
+        .expect("engine");
+        let vault = engine.sealed_vault().expect("sealed vault");
+        vault.unlock_scope("project:lock-a", [0x11; 32], "actor-a").unwrap();
+        vault.unlock_scope("project:lock-b", [0x22; 32], "actor-b").unwrap();
+
+        let accept_in = |scope: &str, actor: &str, req_id: &str| {
+            crate::sealed_vault::within_scope(scope.into(), || {
+                let accepting = crate::journal::Accepting {
+                    id: req_id,
+                    digest: &format!("sha256:{req_id}"),
+                    invocation: crate::journal::Invocation {
+                        package: "org/a".into(),
+                        entrypoint: "generate".into(),
+                        ..Default::default()
+                    },
+                    objects: &[],
+                    spec: b"{}",
+                };
+                engine
+                    .accept_runs(actor, vec![accepting], false)
+                    .unwrap()
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .0
+            })
+        };
+
+        let rec_a = accept_in("project:lock-a", "actor-a", "req-a");
+        let rec_b = accept_in("project:lock-b", "actor-b", "req-b");
+        let holder_root = RootKey::new(Some("project:lock-a".into()), rec_a.root_seq());
+        let waiter_root = RootKey::new(Some("project:lock-b".into()), rec_b.root_seq());
+
+        // Holder acquires the lane and a call slot, marks terminal in its journal, then its scope
+        // locks before teardown releases the call slot.
+        let _hold_a = pool.allocations.register(holder_root.clone(), 1);
+        let _hold_b = pool.allocations.register(waiter_root.clone(), 1);
+        let mut claims = vec![None; 1];
+        let affinity = crate::gpu_allocation::GpuAffinity::default();
+        let lane = pool
+            .root_lane(&engine, &holder_root, &mut claims, &affinity)
+            .expect("holder gets lane");
+        assert_eq!(lane, 0..1);
+        let slot = pool
+            .allocations
+            .call(Some(&holder_root), None, 0..1, &claims)
+            .expect("holder gets call slot");
+        crate::sealed_vault::within_scope("project:lock-a".into(), || {
+            engine
+                .end_preparation(
+                    &rec_a.id,
+                    crate::journal::Outcome::Failed(Failure::machine("done", "done")),
+                )
+                .unwrap();
+        });
+        assert!(!engine.root_in_flight(&holder_root));
+        vault.lock_scope("project:lock-a").unwrap();
+
+        // Waiter in scope B must stay queued (`Err(None)`), NOT fail with stuck-holder recovery.
+        let mut waiter_claims = vec![None; 1];
+        let outcome = pool.root_lane(&engine, &waiter_root, &mut waiter_claims, &affinity);
+        assert_eq!(
+            outcome,
+            Err(None),
+            "locked holder scope must be treated as tearing down, not stuck-holder failure"
+        );
+        assert!(pool.allocations.holds(&holder_root));
+
+        // Control check: once scope A is unlocked and its journal confirms it is terminal with no
+        // owned thread in flight, stuck-holder recovery DOES fire for the leaked call slot.
+        vault.unlock_scope("project:lock-a", [0x11; 32], "actor-a").unwrap();
+        let mut waiter_claims_after_unlock = vec![None; 1];
+        let recovered =
+            pool.root_lane(&engine, &waiter_root, &mut waiter_claims_after_unlock, &affinity);
+        assert!(
+            matches!(recovered, Err(Some(ref msg)) if msg.contains("Another render ended")),
+            "unlocked terminal holder with leaked call slot must still trigger stuck-holder error, got {recovered:?}"
+        );
+
+        drop(slot);
+        drop(_hold_b);
+        drop(_hold_a);
+        pool.stop().expect("stop pool");
+    }
+
+    #[test]
+    fn disk_stalled_and_figures_isolate_same_run_id_across_scopes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+        let mut cfg: GpuConfig =
+            serde_json::from_value(serde_json::json!({ "devices": "0" })).expect("gpu config");
+        cfg.inventory = vec![crate::machine::receipt::Gpu {
+            device_index: 0,
+            device_name: "Mock GPU".into(),
+            device_uuid: "GPU-disk-0".into(),
+            driver_version: "570.0".into(),
+            memory_bytes: 24 << 30,
+            pci_bus_id: "0000:01:00.0".into(),
+            compute_cap: "8.9".into(),
+            memory_class: "discrete".into(),
+        }];
+        let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
+        let engine = Engine::open_with_options(
+            &dir.path().join("exec"),
+            store,
+            false,
+            api::config::EncryptObjects::Ephemeral,
+            false,
+        )
+        .expect("engine");
+        pool.wake_on_freed(&engine);
+        let vault = engine.sealed_vault().expect("sealed vault");
+        vault.unlock_scope("project:disk-a", [0x41; 32], "actor-a").unwrap();
+        vault.unlock_scope("project:disk-b", [0x42; 32], "actor-b").unwrap();
+
+        let accept_in = |scope: &str, actor: &str, req_id: &str| {
+            crate::sealed_vault::within_scope(scope.into(), || {
+                let accepting = crate::journal::Accepting {
+                    id: req_id,
+                    digest: &format!("sha256:{req_id}"),
+                    invocation: crate::journal::Invocation {
+                        package: "org/a".into(),
+                        entrypoint: "generate".into(),
+                        ..Default::default()
+                    },
+                    objects: &[],
+                    spec: b"{}",
+                };
+                engine
+                    .accept_runs(actor, vec![accepting], false)
+                    .unwrap()
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .0
+            })
+        };
+
+        let rec_a = accept_in("project:disk-a", "actor-a", "req-disk-a");
+        let rec_b = accept_in("project:disk-b", "actor-b", "req-disk-b");
+        assert_eq!(rec_a.id, rec_b.id, "both scopes start AUTOINCREMENT at 1");
+
+        let key_a = RunKey::new(Some("project:disk-a".into()), &rec_a.id);
+        let key_b = RunKey::new(Some("project:disk-b".into()), &rec_b.id);
+        let call_a = memory::Call { ranks: vec![], package: "pkg-a".into(), shape: "s1".into() };
+        let call_b = memory::Call { ranks: vec![], package: "pkg-b".into(), shape: "s2".into() };
+
+        let dispatched_a =
+            Dispatched::new(&pool.devices, key_a.clone(), "pkg-a", "s1", pool.running.clone());
+        pool.running.start(key_a.clone(), call_a);
+        let dispatched_b =
+            Dispatched::new(&pool.devices, key_b.clone(), "pkg-b", "s2", pool.running.clone());
+        pool.running.start(key_b.clone(), call_b);
+
+        assert_eq!(pool.running.lock().unwrap().len(), 2);
+
+        // Trigger a disk stall with no ambient vault scope: BOTH scopes' run "1" must receive it.
+        pool.disk_stalled(&crate::disk::Stall {
+            device: "nvme0n1".into(),
+            seconds: 12.5,
+            in_flight: 8,
+        });
+        for (scope, id) in [("project:disk-a", &rec_a.id), ("project:disk-b", &rec_b.id)] {
+            let logs = crate::sealed_vault::within_scope(scope.into(), || {
+                engine.logs(id).unwrap()
+            });
+            assert!(
+                logs.iter().any(|entry| String::from_utf8_lossy(&entry.product).contains("nvme0n1")),
+                "scope {scope} run {id} must receive disk stall warning, got {logs:?}"
+            );
+        }
+
+        // Dropping dispatched_a must not undispatch or drop dispatched_b's figures/running entry.
+        drop(dispatched_a);
+        assert_eq!(pool.running.lock().unwrap().len(), 1);
+        assert!(pool.running.lock().unwrap().contains_key(&key_b));
+        if let Some(mem) = &pool.devices[0].memory {
+            mem.figures.record_request(&key_b, 4096);
+            assert_eq!(mem.figures.host_peak("pkg-b", "s2"), Some(4096));
+            assert_eq!(mem.figures.host_peak("pkg-a", "s1"), None);
+        }
+        drop(dispatched_b);
+        assert!(pool.running.lock().unwrap().is_empty());
+
+        pool.stop().expect("stop pool");
     }
 }
