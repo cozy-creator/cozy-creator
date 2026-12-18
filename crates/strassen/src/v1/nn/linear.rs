@@ -2523,12 +2523,6 @@ impl Linear {
                         )?;
                     }
                 }
-                other => {
-                    return Err(Error::Unsupported(format!(
-                        "CUDA Linear {:?} lane {other:?} is not yet wired for native quantized execution on {arch:?}; use QuantPolicy::force_bf16() or a supported quantized lane",
-                        self.name()
-                    )));
-                }
             }
 
             // Runtime LoRA deltas on CUDA (skipped when already folded into baked quantized weight).

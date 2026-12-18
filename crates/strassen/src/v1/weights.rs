@@ -3935,7 +3935,8 @@ impl CudaStreamedState {
         manifests: &[BlockGroupManifest],
         loras: &crate::v1::adapter::LoraSet,
     ) -> Result<()> {
-        let cuda = self.engine.cuda_inner()?;
+        let engine = Arc::clone(&self.engine);
+        let cuda = engine.cuda_inner()?;
         let group_names: Vec<String> = manifests.iter().map(|m| m.name.clone()).collect();
         let fp = active_lora_overlay_fingerprint(loras);
         let has_baked = fp != 0 && cuda.has_any_baked_overlay_for_groups(&group_names, loras);
