@@ -433,6 +433,81 @@ pub fn estimate_workload_tokens(function: &str, size: &JobSize) -> usize {
     (mp_eff * 1024.0 * t_lat).round() as usize
 }
 
+/// Single source of truth for valid Ulysses parallelism degrees on a machine with `max_gpus`
+/// in-service GPUs (Owner decision 2026-12-18, `cl-1435`):
+/// drops `0`, drops unsupported degree `3` (56/32/28 attention heads do not divide by 3) even
+/// against an older runtime binary that still advertises it, clamps to `1..=max_gpus`, and
+/// returns sorted, deduplicated degrees.
+pub fn sanitize_ulysses_degrees(degrees: &[u32], max_gpus: u32) -> Vec<u32> {
+    let mut sanitized: Vec<u32> = degrees
+        .iter()
+        .copied()
+        .filter(|&d| d >= 1 && d <= max_gpus && d != 3)
+        .collect();
+    sanitized.sort_unstable();
+    sanitized.dedup();
+    sanitized
+}
+
+/// Resolved dedicated-TE GPU protection policy for a single job on a machine (Owner decision
+/// 2026-12-18, `cl-1435`).
+///
+/// Resolved ONCE per job and consumed by every downstream path (candidate filtering, timed
+/// scoring, untimed fallback, and [`pack_auto_on_devices`] range placement) so TE rules never
+/// diverge across code paths.
+///
+/// When `compute_pool = total_gpus - dedicated_te_gpus.len()` is NOT a supported Ulysses degree
+/// for this job (e.g. a 4-GPU node with `dedicated_te_gpus = [3]`, where `compute_pool = 3` is
+/// unsupported), the policy disables TE reservation (`effective_te_gpus = &[]`,
+/// `effective_penalty_ms = 0.0`, `compute_pool_cap = None`) so heavy video jobs use all 4 GPUs
+/// (`width = 4`) instead of collapsing to `width = 2`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TePoolPolicy<'a> {
+    /// Dedicated TE GPU ordinals actively protected for this job (`&[]` when TE protection is
+    /// disabled because `compute_pool` is not a supported Ulysses degree).
+    pub effective_te_gpus: &'a [i32],
+    /// Reclaim/reload penalty (ms) applied if a lane touches `effective_te_gpus` (`0.0` when
+    /// disabled).
+    pub effective_penalty_ms: f64,
+    /// Non-TE compute-pool width cap when `compute_pool` is itself a supported Ulysses degree
+    /// (e.g. `Some(7)` on an 8-GPU node with `dedicated_te_gpus = [7]`); `None` otherwise.
+    pub compute_pool_cap: Option<u32>,
+}
+
+impl<'a> TePoolPolicy<'a> {
+    /// Resolve the dedicated-TE policy once for a job given `total_gpus`, interconnect width
+    /// ceiling `max_cap`, supported Ulysses degrees, advertised `dedicated_te_gpus`, and
+    /// configured `te_reclaim_penalty_ms`.
+    pub fn resolve(
+        total_gpus: usize,
+        max_cap: u32,
+        supported_degrees: &[u32],
+        dedicated_te_gpus: &'a [i32],
+        te_reclaim_penalty_ms: f64,
+    ) -> Self {
+        let compute_pool = total_gpus
+            .saturating_sub(dedicated_te_gpus.len())
+            .max(1) as u32;
+        let compute_pool_is_supported = !dedicated_te_gpus.is_empty()
+            && compute_pool < max_cap
+            && compute_pool != 3
+            && supported_degrees.contains(&compute_pool);
+        if compute_pool_is_supported {
+            Self {
+                effective_te_gpus: dedicated_te_gpus,
+                effective_penalty_ms: te_reclaim_penalty_ms.max(0.0),
+                compute_pool_cap: Some(compute_pool),
+            }
+        } else {
+            Self {
+                effective_te_gpus: &[],
+                effective_penalty_ms: 0.0,
+                compute_pool_cap: None,
+            }
+        }
+    }
+}
+
 /// Selected contiguous physical GPU range `start..start + width` and timing for placing a job.
 struct ContiguousSelection {
     start: usize,
@@ -442,20 +517,19 @@ struct ContiguousSelection {
 }
 
 /// Best feasible contiguous physical GPU range `start..start + width` on `gpu_free` (skipping any
-/// out-of-service device), preserving physical GPU ordinals and dedicated-TE protection.
+/// out-of-service device), preserving physical GPU ordinals and the resolved [`TePoolPolicy`].
 ///
 /// When `allow_te_overflow` is `false` (used for multi-width compute jobs, `cl-1418`), if any
-/// contiguous non-TE range of `width` GPUs exists (not touching `dedicated_te_gpus` or
+/// contiguous non-TE range of `width` GPUs exists (not touching `policy.effective_te_gpus` or
 /// `out_of_service`), strictly choose the best non-TE contiguous range rather than dropping down
-/// to steal a dedicated TE GPU while compute GPUs are busy; dedicated TE GPUs are only reclaimed
-/// when no contiguous non-TE range of `width` exists (e.g. a solo full-node job whose marginal
-/// speedup beats `te_penalty_ms`).
+/// to steal an actively protected TE GPU while compute GPUs are busy; protected TE GPUs are only
+/// reclaimed when no contiguous non-TE range of `width` exists (e.g. a solo full-node job whose
+/// marginal speedup beats `policy.effective_penalty_ms`).
 fn best_contiguous_range(
     gpu_free: &[Option<f64>],
     out_of_service: &[bool],
-    dedicated_te_gpus: &[i32],
+    policy: &TePoolPolicy<'_>,
     ready_ms: Option<f64>,
-    te_penalty_ms: f64,
     width: u32,
     allow_te_overflow: bool,
 ) -> Option<ContiguousSelection> {
@@ -487,8 +561,9 @@ fn best_contiguous_range(
         let raw_start = later(ready_ms, lane_free);
         let uses_te = range
             .clone()
-            .any(|d| dedicated_te_gpus.contains(&(d as i32)));
-        let effective_cost = raw_start.map(|s| s + if uses_te { te_penalty_ms } else { 0.0 });
+            .any(|d| policy.effective_te_gpus.contains(&(d as i32)));
+        let effective_cost =
+            raw_start.map(|s| s + if uses_te { policy.effective_penalty_ms } else { 0.0 });
         let cand = ContiguousSelection {
             start,
             effective_start_ms: effective_cost,
@@ -519,12 +594,14 @@ fn best_contiguous_range(
 ///
 /// Enforces:
 /// 1. Truthful capability & interconnect-calibrated token-count floor (never slows down small jobs)
-///    and defense-in-depth rejection of unsupported degree `3` (while keeping degree `7`).
-/// 2. Dedicated multi-TE GPU protection whenever `compute_pool = N - dedicated_te_gpus.len()` is
-///    itself a supported Ulysses degree (e.g. `7` on `8x` nodes with `dedicated_te_gpus = [7]`,
-///    where MiniMax-H3's 56 heads divide cleanly as 8 heads/GPU). On `4x` nodes where
-///    `compute_pool = 3` is unsupported, heavy video jobs use all 4 GPUs (`width = 4`) instead of
-///    collapsing to `width = 2` and wasting half the machine.
+///    and single-source-of-truth sanitization via [`sanitize_ulysses_degrees`] (rejecting
+///    unsupported degree `3` while keeping degree `7`).
+/// 2. Dedicated multi-TE GPU protection resolved once via [`TePoolPolicy::resolve`] whenever
+///    `compute_pool = N - dedicated_te_gpus.len()` is itself a supported Ulysses degree (e.g. `7`
+///    on `8x` nodes with `dedicated_te_gpus = [7]`, where MiniMax-H3's 56 heads divide cleanly as
+///    8 heads/GPU). On `4x` nodes where `compute_pool = 3` is unsupported, `TePoolPolicy` disables
+///    TE reservation so heavy video jobs use all 4 GPUs (`width = 4`) instead of collapsing to
+///    `width = 2` and wasting half the machine.
 /// 3. Latency-first scheduling (Owner decision 2026-12-18): heavy multi-GPU-capable video shots
 ///    shard across available compute GPUs one shot at a time rather than splitting queued shots
 ///    concurrently 1+1, while single-GPU jobs and small image workloads below the token floor
@@ -546,51 +623,31 @@ fn select_auto_width_with_out(input: &AutoWidthInput<'_>, out_of_service: &[bool
     };
     let max_cap = max_auto_width_for_interconnect(input.interconnect, input.total_gpus)
         .min(raw_free.len() as u32);
-    let compute_pool = input
-        .total_gpus
-        .saturating_sub(input.dedicated_te_gpus.len())
-        .max(1) as u32;
-    // Owner decision (2026-12-18, cl-1435): only cap multi-GPU Ulysses to `compute_pool` when
-    // `compute_pool` itself is a supported Ulysses degree (e.g. `7` on 8x nodes). On 4x nodes
-    // (`dedicated_te_gpus = [3]`), `compute_pool = 3` is unsupported, so heavy video runs use all
-    // 4 GPUs (`width = 4`) rather than dropping to `width = 2`.
-    let compute_pool_is_supported = !input.dedicated_te_gpus.is_empty()
-        && compute_pool < max_cap
-        && compute_pool != 3
-        && input.supported_degrees.contains(&compute_pool);
-    let queue_depth = input.ready_queue_depth.max(1);
-    // Owner decision (2026-12-18, cl-1435): only penalize reclaiming a dedicated TE GPU when
-    // `compute_pool` is itself a supported Ulysses degree (e.g. `7` on 8x nodes). On 4x nodes
-    // where `compute_pool = 3` is unsupported, applying `te_reclaim_penalty_ms` artificially
-    // pushes short 5s H3 clips from `width = 4` down to `width = 2`. Clean non-TE preference for
-    // smaller widths (`w <= compute_pool`) is still enforced strictly by `best_contiguous_range`.
-    let te_penalty_ms = if compute_pool_is_supported {
-        input.te_reclaim_penalty_ms.max(0.0)
-    } else {
-        0.0
-    };
+    let sanitized = sanitize_ulysses_degrees(input.supported_degrees, max_cap);
+    let policy = TePoolPolicy::resolve(
+        input.total_gpus,
+        max_cap,
+        &sanitized,
+        input.dedicated_te_gpus,
+        input.te_reclaim_penalty_ms,
+    );
+    select_auto_width_with_policy(input, &raw_free, out_of_service, &sanitized, &policy)
+}
 
-    let mut candidates: Vec<u32> = input
-        .supported_degrees
+fn select_auto_width_with_policy(
+    input: &AutoWidthInput<'_>,
+    raw_free: &[Option<f64>],
+    out_of_service: &[bool],
+    sanitized_degrees: &[u32],
+    policy: &TePoolPolicy<'_>,
+) -> u32 {
+    let queue_depth = input.ready_queue_depth.max(1);
+    let candidates: Vec<u32> = sanitized_degrees
         .iter()
         .copied()
         .filter(|&w| {
-            // Defense-in-depth (Owner decision 2026-12-18, cl-1435): degree 3 is unsupported
-            // (56/32/28 heads do not divide by 3) and must never be selected even against an older
-            // runtime binary that still advertises it.
-            if w == 0 || w == 3 || w > max_cap {
-                return false;
-            }
-            if best_contiguous_range(
-                &raw_free,
-                out_of_service,
-                input.dedicated_te_gpus,
-                input.ready_ms,
-                te_penalty_ms,
-                w,
-                false,
-            )
-            .is_none()
+            if best_contiguous_range(raw_free, out_of_service, policy, input.ready_ms, w, false)
+                .is_none()
             {
                 return false;
             }
@@ -599,9 +656,12 @@ fn select_auto_width_with_out(input: &AutoWidthInput<'_>, out_of_service: &[bool
             }
             // Owner decision (2026-12-18): keep full latency-first compute-pool width for heavy
             // video shots instead of dividing by `queue_depth`; under queue pressure, cap to
-            // `compute_pool` only when `compute_pool` is a supported degree (e.g. `7` on 8x nodes)
-            // so dedicated multi-TE GPUs stay warm without wasting half of a 4x machine.
-            if compute_pool_is_supported && queue_depth >= 2 && w > compute_pool {
+            // `policy.compute_pool_cap` only when `compute_pool` is a supported degree (e.g. `7`
+            // on 8x nodes) so dedicated multi-TE GPUs stay warm without wasting half of a 4x node.
+            if let Some(cap) = policy.compute_pool_cap
+                && queue_depth >= 2
+                && w > cap
+            {
                 return false;
             }
             let floor = min_tokens_for_width(
@@ -613,19 +673,9 @@ fn select_auto_width_with_out(input: &AutoWidthInput<'_>, out_of_service: &[bool
             input.workload_tokens >= floor
         })
         .collect();
-    candidates.sort_unstable();
-    candidates.dedup();
     if candidates.is_empty() {
-        return if best_contiguous_range(
-            &raw_free,
-            out_of_service,
-            input.dedicated_te_gpus,
-            input.ready_ms,
-            te_penalty_ms,
-            1,
-            false,
-        )
-        .is_some()
+        return if best_contiguous_range(raw_free, out_of_service, policy, input.ready_ms, 1, false)
+            .is_some()
         {
             1
         } else {
@@ -646,15 +696,9 @@ fn select_auto_width_with_out(input: &AutoWidthInput<'_>, out_of_service: &[bool
         let scored: Vec<(u32, Option<f64>, Option<f64>, bool)> = candidates
             .into_iter()
             .map(|w| {
-                let Some(sel) = best_contiguous_range(
-                    &raw_free,
-                    out_of_service,
-                    input.dedicated_te_gpus,
-                    input.ready_ms,
-                    te_penalty_ms,
-                    w,
-                    false,
-                ) else {
+                let Some(sel) =
+                    best_contiguous_range(raw_free, out_of_service, policy, input.ready_ms, w, false)
+                else {
                     return (w, None, None, false);
                 };
                 let eff_finish = sel
@@ -668,8 +712,9 @@ fn select_auto_width_with_out(input: &AutoWidthInput<'_>, out_of_service: &[bool
             .min_by(|a, b| {
                 sooner(a.1, b.1)
                     .then(sooner(a.2, b.2))
-                    // Prefer keeping dedicated TE GPUs untouched on near-ties, then fewer GPUs
-                    // so an exact tie or measured slowdown never wastes an extra GPU (`cr-396` UL-9).
+                    // Prefer keeping actively protected TE GPUs untouched on near-ties, then fewer
+                    // GPUs so an exact tie or measured slowdown never wastes an extra GPU
+                    // (`cr-396` UL-9).
                     .then(a.3.cmp(&b.3))
                     .then(a.0.cmp(&b.0))
             })
@@ -678,10 +723,8 @@ fn select_auto_width_with_out(input: &AutoWidthInput<'_>, out_of_service: &[bool
     }
 
     // Untimed fallback: if any contiguous compute range is idle now, pick the widest candidate
-    // that fits without blocking behind untimed work (`cl-1187`). When `compute_pool` is a
-    // supported Ulysses degree (e.g. `7` on 8x nodes), stay on non-TE compute GPUs; on 4x nodes
-    // where `compute_pool = 3` is unsupported, allow full 4-GPU width (`cl-1435`).
-    let has_idle_range = |w: u32, avoid_te: bool| -> bool {
+    // that fits without blocking behind untimed work (`cl-1187`), obeying `policy`.
+    let has_idle_range = |w: u32| -> bool {
         let count = w as usize;
         if count == 0 || count > raw_free.len() {
             return false;
@@ -689,16 +732,16 @@ fn select_auto_width_with_out(input: &AutoWidthInput<'_>, out_of_service: &[bool
         (0..=raw_free.len() - count).any(|start| {
             (start..start + count).all(|d| {
                 !out_of_service.get(d).copied().unwrap_or(false)
-                    && (!avoid_te || !input.dedicated_te_gpus.contains(&(d as i32)))
+                    && !policy.effective_te_gpus.contains(&(d as i32))
                     && matches!((raw_free[d], input.ready_ms), (Some(f), Some(r)) if f <= r)
             })
         })
     };
-    let pool = if compute_pool_is_supported {
+    let pool = if let Some(cap) = policy.compute_pool_cap {
         let non_te: Vec<u32> = candidates
             .iter()
             .copied()
-            .filter(|&w| w <= compute_pool)
+            .filter(|&w| w <= cap)
             .collect();
         if !non_te.is_empty() {
             non_te
@@ -710,7 +753,7 @@ fn select_auto_width_with_out(input: &AutoWidthInput<'_>, out_of_service: &[bool
     };
     pool.iter()
         .copied()
-        .filter(|&w| has_idle_range(w, compute_pool_is_supported))
+        .filter(|&w| has_idle_range(w))
         .max()
         .or_else(|| pool.into_iter().max())
         .unwrap_or(1)
@@ -756,17 +799,25 @@ pub fn pack_auto_on_devices(
         Some(schedule) if schedule.len() == gpus => schedule.to_vec(),
         _ => vec![Some(0.0); gpus],
     };
+    let max_cap = max_auto_width_for_interconnect(interconnect, gpus).min(free.len() as u32);
     let mut placed = vec![Placed::default(); jobs.len()];
     for (at, job) in jobs.iter().enumerate() {
         if let Some((width, left)) = job.running {
             let width = width.min(gpus as u32);
             if initial_device_free.is_none() && width > 0 {
+                let sanitized = sanitize_ulysses_degrees(&job.widths, max_cap);
+                let policy = TePoolPolicy::resolve(
+                    gpus,
+                    max_cap,
+                    &sanitized,
+                    dedicated_te_gpus,
+                    DEFAULT_TE_RECLAIM_PENALTY_MS,
+                );
                 if let Some(sel) = best_contiguous_range(
                     &free,
                     out_of_service,
-                    dedicated_te_gpus,
+                    &policy,
                     Some(0.0),
-                    DEFAULT_TE_RECLAIM_PENALTY_MS,
                     width,
                     false,
                 ) {
@@ -782,6 +833,14 @@ pub fn pack_auto_on_devices(
     waiting.sort_by(|&a, &b| sooner(jobs[a].ready_ms, jobs[b].ready_ms).then(a.cmp(&b)));
     for (position, &at) in waiting.iter().enumerate() {
         let job = &jobs[at];
+        let sanitized = sanitize_ulysses_degrees(&job.widths, max_cap);
+        let policy = TePoolPolicy::resolve(
+            gpus,
+            max_cap,
+            &sanitized,
+            dedicated_te_gpus,
+            DEFAULT_TE_RECLAIM_PENALTY_MS,
+        );
         let (width, allow_te_overflow) = if job.widths.len() > 1 {
             let this_ready = job.ready_ms;
             let ready_depth = waiting[position..]
@@ -795,24 +854,22 @@ pub fn pack_auto_on_devices(
                 })
                 .count()
                 .max(1);
-            let w = select_auto_width_with_out(
-                &AutoWidthInput {
-                    supported_degrees: &job.widths,
-                    workload_tokens: workload_tokens.get(at).copied().unwrap_or(0),
-                    one_gpu_ms: job.one_ms,
-                    scaling: Some(job.scaling),
-                    interconnect,
-                    total_gpus: gpus,
-                    dedicated_te_gpus,
-                    ready_queue_depth: ready_depth,
-                    te_reclaim_penalty_ms: DEFAULT_TE_RECLAIM_PENALTY_MS,
-                    gpu_free_ms: &free,
-                    ready_ms: job.ready_ms,
-                    min_tokens_nvlink: 0,
-                    min_tokens_pcie: 0,
-                },
-                out_of_service,
-            );
+            let input = AutoWidthInput {
+                supported_degrees: &job.widths,
+                workload_tokens: workload_tokens.get(at).copied().unwrap_or(0),
+                one_gpu_ms: job.one_ms,
+                scaling: Some(job.scaling),
+                interconnect,
+                total_gpus: gpus,
+                dedicated_te_gpus,
+                ready_queue_depth: ready_depth,
+                te_reclaim_penalty_ms: DEFAULT_TE_RECLAIM_PENALTY_MS,
+                gpu_free_ms: &free,
+                ready_ms: job.ready_ms,
+                min_tokens_nvlink: 0,
+                min_tokens_pcie: 0,
+            };
+            let w = select_auto_width_with_policy(&input, &free, out_of_service, &sanitized, &policy);
             (w, false)
         } else {
             let w = job
@@ -833,9 +890,8 @@ pub fn pack_auto_on_devices(
         } else if let Some(sel) = best_contiguous_range(
             &free,
             out_of_service,
-            dedicated_te_gpus,
+            &policy,
             job.ready_ms,
-            DEFAULT_TE_RECLAIM_PENALTY_MS,
             width,
             allow_te_overflow,
         ) {
@@ -3122,6 +3178,159 @@ mod residency_tests {
         assert_eq!(
             quotes[1].start_ms, quotes[0].finish_ms,
             "shot-2 must queue behind shot-1 instead of splitting 1+1"
+        );
+    }
+
+    #[test]
+    fn sanitize_ulysses_degrees_and_te_pool_policy_single_source_of_truth() {
+        assert_eq!(
+            sanitize_ulysses_degrees(&[8, 0, 3, 2, 4, 2, 1, 7, 3], 8),
+            vec![1, 2, 4, 7, 8]
+        );
+        assert_eq!(
+            sanitize_ulysses_degrees(&[1, 2, 3, 4, 7, 8], 4),
+            vec![1, 2, 4]
+        );
+        assert_eq!(sanitize_ulysses_degrees(&[0, 3], 4), Vec::<u32>::new());
+
+        // 4-GPU node with dedicated TE GPU 3 -> compute_pool = 3 is unsupported -> policy disables
+        // TE reservation across every downstream path.
+        let p4 = TePoolPolicy::resolve(4, 4, &[1, 2, 3, 4], &[3], DEFAULT_TE_RECLAIM_PENALTY_MS);
+        assert_eq!(
+            p4,
+            TePoolPolicy {
+                effective_te_gpus: &[],
+                effective_penalty_ms: 0.0,
+                compute_pool_cap: None,
+            }
+        );
+
+        // 8-GPU node with dedicated TE GPU 7 -> compute_pool = 7 IS supported -> policy protects
+        // GPU 7 with penalty and compute-pool cap.
+        let p8 = TePoolPolicy::resolve(8, 8, &[1, 2, 4, 7, 8], &[7], DEFAULT_TE_RECLAIM_PENALTY_MS);
+        assert_eq!(
+            p8,
+            TePoolPolicy {
+                effective_te_gpus: &[7],
+                effective_penalty_ms: DEFAULT_TE_RECLAIM_PENALTY_MS,
+                compute_pool_cap: Some(7),
+            }
+        );
+    }
+
+    #[test]
+    fn pack_auto_on_devices_four_gpu_with_dedicated_te_keeps_width_four_for_short_and_cold_h3() {
+        let scaling = Scaling::for_interconnect(v1::InterconnectClass::NvSwitchFull);
+        let idle4 = [Some(0.0); 4];
+        let healthy4 = [false; 4];
+
+        // 1. Short 5s H3 clips (one_ms = 60s and 45s, 31k tokens) on 4x node with
+        //    `dedicated_te_gpus = [3]` must stay `width = 4` (solo and queued), never collapsing
+        //    to `width = 2` via stale TE reclaim penalty.
+        for one_ms in [60_000.0, 45_000.0] {
+            let short_jobs = vec![
+                Job {
+                    widths: vec![1, 2, 4],
+                    one_ms: Some(one_ms),
+                    scaling,
+                    ready_ms: Some(0.0),
+                    running: None,
+                },
+                Job {
+                    widths: vec![1, 2, 4],
+                    one_ms: Some(one_ms),
+                    scaling,
+                    ready_ms: Some(0.0),
+                    running: None,
+                },
+            ];
+            let placed = pack_auto_on_devices(
+                4,
+                &short_jobs,
+                &[31_000, 31_000],
+                v1::InterconnectClass::NvSwitchFull,
+                &[3],
+                Some(&idle4),
+                &healthy4,
+            );
+            assert_eq!(
+                placed[0].width, 4,
+                "short 5s H3 clip (one_ms={one_ms}) must keep width=4 on 4x with dedicated_te=[3]"
+            );
+            assert_eq!(placed[0].start_ms, Some(0.0));
+            assert_eq!(
+                placed[1].width, 4,
+                "queued short 5s H3 clip (one_ms={one_ms}) must keep width=4 on 4x with dedicated_te=[3]"
+            );
+            assert_eq!(placed[1].start_ms, placed[0].finish_ms);
+        }
+
+        // 2. Cold untimed H3 clips (one_ms = None) on 4x node with `dedicated_te_gpus = [3]`
+        //    (both clean `[1, 2, 4]` and stale runtime `[1, 2, 3, 4]`) must stay `width = 4`,
+        //    never collapsing to `width = 2` or selecting unsupported `width = 3`.
+        for widths in [vec![1, 2, 4], vec![1, 2, 3, 4]] {
+            let cold_jobs = vec![
+                Job {
+                    widths: widths.clone(),
+                    one_ms: None,
+                    scaling,
+                    ready_ms: Some(0.0),
+                    running: None,
+                },
+                Job {
+                    widths: widths.clone(),
+                    one_ms: None,
+                    scaling,
+                    ready_ms: Some(0.0),
+                    running: None,
+                },
+            ];
+            let placed = pack_auto_on_devices(
+                4,
+                &cold_jobs,
+                &[50_000, 50_000],
+                v1::InterconnectClass::NvSwitchFull,
+                &[3],
+                Some(&idle4),
+                &healthy4,
+            );
+            assert_eq!(
+                placed[0].width, 4,
+                "cold untimed H3 clip (widths={widths:?}) must keep width=4 on 4x with dedicated_te=[3]"
+            );
+            assert_eq!(placed[0].start_ms, Some(0.0));
+            assert_eq!(
+                placed[1].width, 4,
+                "queued cold untimed H3 clip (widths={widths:?}) must keep width=4 on 4x with dedicated_te=[3]"
+            );
+        }
+
+        // 3. Placement consistency: when GPUs 0..2 are busy for 100s and GPUs 2..4 are idle on a
+        //    4x node with `dedicated_te_gpus = [3]`, a 16 MP image (`width = 2`) must start
+        //    immediately at t=0 on GPUs 2..4 via the unified disabled `TePoolPolicy` rather than
+        //    blocking 100s behind GPUs 0..2 due to stale TE exclusion in `pack_auto_on_devices`.
+        let half_busy = [Some(100_000.0), Some(100_000.0), Some(0.0), Some(0.0)];
+        let img_job = vec![Job {
+            widths: vec![1, 2, 4],
+            one_ms: Some(40_000.0),
+            scaling,
+            ready_ms: Some(0.0),
+            running: None,
+        }];
+        let placed_img = pack_auto_on_devices(
+            4,
+            &img_job,
+            &[16_700],
+            v1::InterconnectClass::NvSwitchFull,
+            &[3],
+            Some(&half_busy),
+            &healthy4,
+        );
+        assert_eq!(placed_img[0].width, 2);
+        assert_eq!(
+            placed_img[0].start_ms,
+            Some(0.0),
+            "width-2 job must place immediately on idle GPUs 2..4 when 4x TE policy is disabled"
         );
     }
 }
