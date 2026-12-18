@@ -469,6 +469,12 @@
   height: 14px;
   flex: none;
 }
+.prompt-prep-pill-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .prompt-prep-failure {
   display: inline-flex;
   flex-wrap: wrap;
