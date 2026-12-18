@@ -39,7 +39,7 @@ use hy_nomas::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use strassen::adapter::{LoraSet, QuantPolicy};
+use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet, QuantPolicy};
 use strassen::engine::Engine;
 use crate::dispatch::ModelFamily;
 use strassen::{DenoiseGeometry, Error, Result};
@@ -85,6 +85,8 @@ pub struct HyNomasRequest {
     pub first_frame: Option<ImageInputSource>,
     pub explicit_dimensions: bool,
     pub warnings: Vec<String>,
+    pub profile: InferenceProfile,
+    pub attention_backend: Option<AttentionBackend>,
 }
 
 /// Resolve Hy-Nomas canvas dimensions from an optional `aspect_ratio` or `first_frame` via
@@ -278,6 +280,7 @@ impl HyNomasRequest {
         };
 
         let camera = parse_camera_trajectory(obj)?;
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
         Ok(Self {
             prompt,
@@ -297,6 +300,8 @@ impl HyNomasRequest {
             first_frame,
             explicit_dimensions,
             warnings,
+            profile,
+            attention_backend,
         })
     }
 
@@ -496,6 +501,8 @@ pub struct WarmHyNomasRunner {
     #[cfg(feature = "cuda")]
     pipeline: HyNomasPipeline,
     #[cfg(feature = "cuda")]
+    dit_lane: strassen::QuantLane,
+    #[cfg(feature = "cuda")]
     active_adapters: Vec<WarmAdapterKey>,
     #[cfg(feature = "cuda")]
     engine: Arc<Engine>,
@@ -659,6 +666,12 @@ struct HyNomasWireRequest {
     flow_shift: Option<Value>,
     #[serde(default)]
     seed: Option<Value>,
+    #[serde(default)]
+    profile: Option<Value>,
+    #[serde(default)]
+    attention_backend: Option<Value>,
+    #[serde(default)]
+    attention_kernel: Option<Value>,
 }
 
 impl<'de> Deserialize<'de> for HyNomasRequest {
@@ -668,7 +681,10 @@ impl<'de> Deserialize<'de> for HyNomasRequest {
     {
         let raw = Value::deserialize(deserializer)?;
         let normalized = if raw.is_null() { json!({}) } else { raw };
-        let sanitized = strip_unconsumed_host_fields(&normalized, &[]);
+        let sanitized = strip_unconsumed_host_fields(
+            &normalized,
+            &["profile", "attention_backend", "attention_kernel"],
+        );
         let _wire: HyNomasWireRequest =
             serde_json::from_value(sanitized.clone()).map_err(serde::de::Error::custom)?;
         Self::from_payload(&sanitized, "generate", &StagedInputs::empty())
@@ -701,6 +717,9 @@ const HY_NOMAS_FIELDS: &[&str] = &[
     "steps",
     "flow_shift",
     "seed",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
 ];
 
 const HY_NOMAS_ENTRYPOINTS: &[EntrypointSchema] = &[EntrypointSchema {
@@ -912,6 +931,7 @@ impl ModelApp for HyNomasApp {
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let dit = HyNomasDiT::load(&dit_cfg, &dit_loader)?;
+            let dit_lane = dit_loader.dominant_lane();
 
             let (video_decoder, dcae_encoder) = match decoder {
                 DecoderKind::DcAeV => {
@@ -963,6 +983,12 @@ impl ModelApp for HyNomasApp {
                 }
             };
 
+            let init_attn_policy = crate::resolve_image_attention_policy_for_lane(
+                InferenceProfile::Quality,
+                None,
+                engine.arch(),
+                dit_lane,
+            )?;
             let pipeline = HyNomasPipeline::new(
                 Arc::clone(&engine),
                 dit,
@@ -970,11 +996,13 @@ impl ModelApp for HyNomasApp {
                 dcae_encoder,
             )
             .with_kv_storage(kv_storage)
-            .with_quant_policy(quant_policy);
+            .with_quant_policy(quant_policy)
+            .with_attention_policy(init_attn_policy);
 
             Ok(WarmHyNomasRunner {
                 sessions: BoundedSessionPool::new(HY_NOMAS_MAX_WARM_SESSIONS),
                 pipeline,
+                dit_lane,
                 active_adapters: Vec::new(),
                 engine,
             })
@@ -1031,6 +1059,14 @@ impl ModelApp for HyNomasApp {
             if req.rollback_turn {
                 let _ = runner.pipeline.rollback_last_turn(&mut session)?;
             }
+
+            let attn_policy = crate::resolve_image_attention_policy_for_lane(
+                req.profile,
+                req.attention_backend,
+                runner.engine.arch(),
+                runner.dit_lane,
+            )?;
+            runner.pipeline.set_attention_policy(attn_policy);
 
             let llm_cfg = ctx
                 .llm_cfg()

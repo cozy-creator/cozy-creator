@@ -420,7 +420,9 @@ impl MidAttention3D {
                         &q_f,
                         &k_f,
                         &v_f,
-                        AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+                        AttnSpec::new()
+                            .with_ulysses(UlyssesMode::Disabled)
+                            .with_exact_layer(true),
                     )?
                 };
                 frame_outs.push(o_f);
@@ -437,7 +439,9 @@ impl MidAttention3D {
                 &q,
                 &k,
                 &v,
-                AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+                AttnSpec::new()
+                    .with_ulysses(UlyssesMode::Disabled)
+                    .with_exact_layer(true),
             )?
         };
 

@@ -40,7 +40,7 @@ use kandinsky_6::{
 use kandinsky_6::KANDINSKY6_SR_DEFAULT_STEPS;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use strassen::adapter::{LoraSet, QuantPolicy};
+use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet, QuantPolicy};
 use strassen::engine::Engine;
 use crate::dispatch::ModelFamily;
 use strassen::{DenoiseGeometry, Error, Result};
@@ -126,6 +126,8 @@ pub struct Kandinsky6Request {
     pub aspect_ratio: Option<String>,
     pub explicit_dimensions: bool,
     pub warnings: Vec<String>,
+    pub profile: InferenceProfile,
+    pub attention_backend: Option<AttentionBackend>,
 }
 
 /// Resolve Kandinsky 6.0 canvas dimensions from an optional aspect ratio pair or first-frame
@@ -425,6 +427,8 @@ impl Kandinsky6Request {
             );
         }
 
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
+
         Ok(Self {
             prompt,
             negative_prompt,
@@ -447,6 +451,8 @@ impl Kandinsky6Request {
             aspect_ratio,
             explicit_dimensions,
             warnings,
+            profile,
+            attention_backend,
         })
     }
 
@@ -848,12 +854,14 @@ fn packed_rgb8_to_5d_tensor(
 enum Kandinsky6WarmInner {
     Ti2va {
         pipeline: Kandinsky6Pipeline,
+        dit_lane: strassen::QuantLane,
         clip: Option<ClipTextEncoder>,
         clip_tokenizer: Option<ClipTokenizer>,
         active_adapters: Vec<WarmAdapterKey>,
     },
     Sr {
         pipeline: Kandinsky6SRPipeline,
+        dit_lane: strassen::QuantLane,
     },
 }
 
@@ -1152,17 +1160,28 @@ fn execute_kandinsky6_sr_with_runner<W: Write + Send + ?Sized>(
         None
     };
 
+    let Kandinsky6WarmInner::Sr {
+        ref mut pipeline,
+        dit_lane,
+    } = warm.inner
+    else {
+        return Err(Error::Config(
+            "internal error: expected Kandinsky 6.0 VSR warm runner".into(),
+        ));
+    };
+    let attn_policy = crate::resolve_image_attention_policy_for_lane(
+        req.profile,
+        req.attention_backend,
+        warm.engine.arch(),
+        dit_lane,
+    )?;
     let mut ctx = StepCtx::with_engine(Arc::clone(&warm.engine), 256 * 1024 * 1024)?
+        .with_attn_policy(attn_policy)
         .with_cancel(Arc::clone(&cancel_flag));
     let steps = req.steps.unwrap_or(KANDINSKY6_SR_DEFAULT_STEPS);
 
     let sr_t0 = Instant::now();
     let mut step_io_err: Option<io::Error> = None;
-    let Kandinsky6WarmInner::Sr { ref mut pipeline } = warm.inner else {
-        return Err(Error::Config(
-            "internal error: expected Kandinsky 6.0 VSR warm runner".into(),
-        ));
-    };
 
     let mp4_path = work_dir.join("kandinsky6_out.mp4");
     let mut mp4_writer: Option<Mp4StreamWriter> = None;
@@ -1467,6 +1486,12 @@ struct Kandinsky6WireRequest {
     lq_noise_scale: Option<Value>,
     #[serde(default)]
     min_overlap: Option<Value>,
+    #[serde(default)]
+    profile: Option<Value>,
+    #[serde(default)]
+    attention_backend: Option<Value>,
+    #[serde(default)]
+    attention_kernel: Option<Value>,
 }
 
 impl<'de> Deserialize<'de> for Kandinsky6Request {
@@ -1476,7 +1501,10 @@ impl<'de> Deserialize<'de> for Kandinsky6Request {
     {
         let raw = Value::deserialize(deserializer)?;
         let normalized = if raw.is_null() { json!({}) } else { raw };
-        let sanitized = strip_unconsumed_host_fields(&normalized, &[]);
+        let sanitized = strip_unconsumed_host_fields(
+            &normalized,
+            &["profile", "attention_backend", "attention_kernel"],
+        );
         let _wire: Kandinsky6WireRequest =
             serde_json::from_value(sanitized.clone()).map_err(serde::de::Error::custom)?;
         Self::from_payload(&sanitized, "generate", &StagedInputs::empty())
@@ -1516,6 +1544,9 @@ const KANDINSKY6_GENERATE_FIELDS: &[&str] = &[
     "scale",
     "lq_noise_scale",
     "min_overlap",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
 ];
 
 const KANDINSKY6_UPSCALE_FIELDS: &[&str] = &[
@@ -1530,6 +1561,9 @@ const KANDINSKY6_UPSCALE_FIELDS: &[&str] = &[
     "seed",
     "fps",
     "prompt",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
 ];
 
 const KANDINSKY6_ENTRYPOINTS: &[EntrypointSchema] = &[
@@ -1757,8 +1791,9 @@ impl ModelApp for Kandinsky6App {
                     quant_policy,
                 )?
                 .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-                let dit = Kandinsky6SRTransformer3DModel::load(&dit_cfg, dit_loader)
+                let dit = Kandinsky6SRTransformer3DModel::load(&dit_cfg, dit_loader.clone())
                     .map_err(|e| Error::Config(e.to_string()))?;
+                let dit_lane = dit_loader.dominant_lane();
 
                 let vae_comp = vae_ck
                     .component(&vae_name)
@@ -1812,7 +1847,7 @@ impl ModelApp for Kandinsky6App {
                 let pipeline = Kandinsky6SRPipeline::new(dit, vae, latent_upscaler);
                 return Ok(WarmKandinsky6Runner {
                     engine,
-                    inner: Kandinsky6WarmInner::Sr { pipeline },
+                    inner: Kandinsky6WarmInner::Sr { pipeline, dit_lane },
                 });
             }
 
@@ -1882,8 +1917,9 @@ impl ModelApp for Kandinsky6App {
                 quant_policy,
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-            let dit = Kandinsky6Dit::load(&dit_cfg, dit_loader)
+            let dit = Kandinsky6Dit::load(&dit_cfg, dit_loader.clone())
                 .map_err(|e| Error::Config(e.to_string()))?;
+            let dit_lane = dit_loader.dominant_lane();
 
             let vvae_comp = vvae_ck
                 .component(&vvae_name)
@@ -1967,6 +2003,7 @@ impl ModelApp for Kandinsky6App {
                 engine,
                 inner: Kandinsky6WarmInner::Ti2va {
                     pipeline,
+                    dit_lane,
                     clip,
                     clip_tokenizer,
                     active_adapters: Vec::new(),
@@ -2151,6 +2188,7 @@ fn execute_kandinsky6_with_runner<W: Write + Send + ?Sized>(
 
     let Kandinsky6WarmInner::Ti2va {
         ref mut pipeline,
+        dit_lane,
         ref clip,
         ref clip_tokenizer,
         ..
@@ -2190,7 +2228,14 @@ fn execute_kandinsky6_with_runner<W: Write + Send + ?Sized>(
         None
     };
 
+    let attn_policy = crate::resolve_image_attention_policy_for_lane(
+        req.profile,
+        req.attention_backend,
+        warm.engine.arch(),
+        dit_lane,
+    )?;
     let mut ctx = StepCtx::with_engine(Arc::clone(&warm.engine), 256 * 1024 * 1024)?
+        .with_attn_policy(attn_policy)
         .with_cancel(Arc::clone(&cancel_flag));
 
     let qwen_seq_len = qwen_hs.seq_len;
@@ -2445,6 +2490,8 @@ fn execute_kandinsky6_with_runner<W: Write + Send + ?Sized>(
         let qp_for_f = spec.quant_policy.clone();
         let cancel_for_r0 = Arc::clone(&cancel_flag);
         let cancel_for_f = Arc::clone(&cancel_flag);
+        let req_profile_f = req.profile;
+        let req_attn_backend_f = req.attention_backend;
 
         tracing::info!(
             target_devices = ?spec.target_devices,
@@ -2521,8 +2568,15 @@ fn execute_kandinsky6_with_runner<W: Write + Send + ?Sized>(
                 f_engine.make_current()?;
                 f_pipeline.set_loras(Arc::clone(&active_loras));
 
+                let f_attn_policy = crate::resolve_image_attention_policy_for_lane(
+                    req_profile_f,
+                    req_attn_backend_f,
+                    f_engine.arch(),
+                    dit_lane,
+                )?;
                 let mut f_ctx =
                     StepCtx::with_engine(Arc::clone(&f_engine), 256 * 1024 * 1024)?
+                        .with_attn_policy(f_attn_policy)
                         .with_cancel(Arc::clone(&cancel_for_f))
                         .with_dist(f_pg);
                 let f_qwen_embeds = f_ctx.from_host_bf16(

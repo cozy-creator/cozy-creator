@@ -708,8 +708,16 @@ impl PixelUmmLayer {
 
             // Full GQA or exact 3×3 sliding-tile spatial local attention (ZERO row_bias, ZERO host sync!).
             let attn_out = if !tile_layout.use_local {
-                attn.forward(s, &q, &k, &v_raw, AttnSpec::new().with_layer(self.layer_idx))?
-                    .view([b, seq_len, q_dim])?
+                attn.forward(
+                    s,
+                    &q,
+                    &k,
+                    &v_raw,
+                    AttnSpec::new()
+                        .with_layer(self.layer_idx)
+                        .with_exact_layer(true),
+                )?
+                .view([b, seq_len, q_dim])?
             } else {
                 let q_tok_stride = self.num_heads * self.head_dim;
                 let kv_tok_stride = self.num_kv_heads * self.head_dim;
@@ -744,7 +752,9 @@ impl PixelUmmLayer {
                                     &qt,
                                     &kt,
                                     &vt,
-                                    AttnSpec::new().with_layer(self.layer_idx),
+                                    AttnSpec::new()
+                                        .with_layer(self.layer_idx)
+                                        .with_exact_layer(true),
                                 )?
                                 .view([q_len, q_tok_stride])?;
                             nn::scatter_rows_in_place(ts, &mut out_2d, q_indices, &o_sub)

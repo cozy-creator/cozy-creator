@@ -25,7 +25,7 @@ use hidream_o1::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use strassen::adapter::QuantPolicy;
+use strassen::adapter::{AttentionBackend, InferenceProfile, QuantPolicy};
 use strassen::engine::Engine;
 use crate::dispatch::ModelFamily;
 use strassen::internal::tokenizer::Tokenizer;
@@ -79,6 +79,8 @@ pub struct HiDreamO1RequestExtras {
     /// Whether caller explicitly provided `guidance` / `guidance_scale`.
     pub guidance_explicit: Option<f32>,
     pub output_format: ImageFormat,
+    pub profile: InferenceProfile,
+    pub attention_backend: Option<AttentionBackend>,
 }
 
 impl Default for HiDreamO1RequestExtras {
@@ -93,6 +95,8 @@ impl Default for HiDreamO1RequestExtras {
             steps_explicit: None,
             guidance_explicit: None,
             output_format: ImageFormat::Webp,
+            profile: InferenceProfile::Quality,
+            attention_backend: None,
         }
     }
 }
@@ -473,6 +477,8 @@ impl HiDreamO1RequestExtras {
             None => ImageFormat::Webp,
         };
 
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
+
         Ok(Self {
             pictures,
             guidance_interval,
@@ -483,6 +489,8 @@ impl HiDreamO1RequestExtras {
             steps_explicit,
             guidance_explicit,
             output_format,
+            profile,
+            attention_backend,
         })
     }
 
@@ -807,7 +815,10 @@ impl<'de> Deserialize<'de> for HiDreamO1AppRequest {
     {
         let raw = Value::deserialize(deserializer)?;
         let normalized = if raw.is_null() { json!({}) } else { raw };
-        let sanitized = strip_unconsumed_host_fields(&normalized, &[]);
+        let sanitized = strip_unconsumed_host_fields(
+            &normalized,
+            &["profile", "attention_backend", "attention_kernel"],
+        );
         let _wire: HiDreamO1WireRequest = serde_json::from_value(sanitized.clone())
             .map_err(serde::de::Error::custom)?;
         let extras =
@@ -982,13 +993,20 @@ impl ModelApp for HiDreamO1App {
                     .with_sidecar_path(ctx.sidecar_path)
                     .with_optional_vram_budget_bytes(ctx.vram_cap_bytes),
             )?;
-            let pipeline = HiDreamO1Pipeline::from_checkpoint_live(
+            let mut pipeline = HiDreamO1Pipeline::from_checkpoint_live(
                 Arc::clone(&engine),
                 Arc::clone(&bind.primary_checkpoint),
                 tokenizer,
                 QuantPolicy::auto(),
                 true,
             )?;
+            let init_attn_policy = crate::resolve_image_attention_policy_for_lane(
+                InferenceProfile::Quality,
+                None,
+                engine.arch(),
+                pipeline.dit_lane(),
+            )?;
+            pipeline.set_attn_policy(init_attn_policy);
             Ok(WarmHiDreamO1Runner { pipeline, engine })
         }
         #[cfg(not(feature = "cuda"))]
@@ -1007,6 +1025,14 @@ impl ModelApp for HiDreamO1App {
     ) -> Result<AppOutputs> {
         #[cfg(feature = "cuda")]
         {
+            let attn_policy = crate::resolve_image_attention_policy_for_lane(
+                req.extras.profile,
+                req.extras.attention_backend,
+                runner.engine.arch(),
+                runner.pipeline.dit_lane(),
+            )?;
+            runner.pipeline.set_attn_policy(attn_policy);
+
             let request_id = ctx.request_id().to_owned();
             let cancel = ctx.cancel_token();
             let (images, cancelled, _) = execute_hidream_o1_with_pipeline(

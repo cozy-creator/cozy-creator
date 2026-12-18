@@ -178,6 +178,7 @@ pub struct AnimaPipeline {
     pub conditioner: AnimaTextConditioner,
     pub vae: Option<AnimaVae>,
     pub loras: Arc<LoraSet>,
+    pub attn_policy: AttentionPolicy,
     pub graphs_enabled: bool,
     /// Batch `[cond, uncond]` into a single `B = 2` DiT pass on CFG steps whenever positive and
     /// negative conditioning tensors match in shape/dtype and FBCache is disabled (default `true`).
@@ -195,9 +196,19 @@ impl AnimaPipeline {
             conditioner,
             vae,
             loras: LoraSet::empty_arc(),
+            attn_policy: AttentionPolicy::auto(),
             graphs_enabled: true,
             batched_cfg: true,
         }
+    }
+
+    pub fn with_attn_policy(mut self, policy: AttentionPolicy) -> Self {
+        self.attn_policy = policy;
+        self
+    }
+
+    pub fn set_attn_policy(&mut self, policy: AttentionPolicy) {
+        self.attn_policy = policy;
     }
 
     pub fn with_loras(mut self, loras: Arc<LoraSet>) -> Self {
@@ -312,7 +323,7 @@ impl AnimaPipeline {
             64 * 1024 * 1024
         };
         let mut ctx = StepCtx::with_engine(Arc::clone(&engine), scratch_bytes)?
-            .with_attn_policy(AttentionPolicy::auto())
+            .with_attn_policy(self.attn_policy.clone())
             .with_loras(Arc::clone(&self.loras));
         if let Some(ref flag) = cancel_flag {
             ctx = ctx.with_cancel(Arc::clone(flag));

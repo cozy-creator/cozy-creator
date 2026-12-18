@@ -366,7 +366,9 @@ impl Siglip2EncoderLayer {
                 &q,
                 &k,
                 &v,
-                AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+                AttnSpec::new()
+                    .with_ulysses(UlyssesMode::Disabled)
+                    .with_exact_layer(true),
             )?;
             let flat = attn.view([b, seq_len, d])?;
             self.out_proj.forward_into(s, &flat, out)

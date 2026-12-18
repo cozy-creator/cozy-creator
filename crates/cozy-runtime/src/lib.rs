@@ -133,7 +133,7 @@ pub fn parse_inference_profile_and_attention(
 ///
 /// Owner decision (2026-12-17): on consumer `ArchClass::MmaSync` (`sm_80/86/89/120/121`) with a
 /// quantized weight lane (`Int8ConvRot` / `Fp8Rowwise` / `Fp8Tensorwise` / `Nvfp4` / `SvdqNvfp4` /
-/// `W4A8ConvRot`), default `InferenceProfile::Quality` routes dense attention (`head_dim == 128`,
+/// `W4A8ConvRot`), default `InferenceProfile::Quality` routes dense attention (`head_dim ∈ {64, 128, 256}`,
 /// `seq_len >= 2048`, block `0` exact 16-bit) to `AttentionBackend::Int8Dense`. `--lane bf16` /
 /// `Fp16`, `InferenceProfile::Exact`, and datacenter `ArchClass::Wgmma` / `ArchClass::Tcgen05`
 /// remain exact 16-bit cuDNN.

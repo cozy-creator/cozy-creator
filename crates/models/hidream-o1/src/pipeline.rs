@@ -127,6 +127,7 @@ pub struct HiDreamO1Pipeline {
     tokenizer: Arc<Tokenizer>,
     lazy_vision_loader: Option<LazyVisionLoader>,
     quant_policy: QuantPolicy,
+    dit_lane: QuantLane,
     attn_policy: AttentionPolicy,
     use_graphs: bool,
     scratch_bytes: usize,
@@ -145,6 +146,7 @@ impl HiDreamO1Pipeline {
             tokenizer,
             lazy_vision_loader: None,
             quant_policy: QuantPolicy::auto(),
+            dit_lane: QuantLane::Bf16,
             attn_policy: AttentionPolicy::default(),
             use_graphs,
             scratch_bytes: 64 * 1024 * 1024,
@@ -174,6 +176,7 @@ impl HiDreamO1Pipeline {
         .with_vram_budget(engine.vram_budget_bytes(), 1024 * 1024 * 1024);
 
         let weights = HiDreamO1Weights::load_without_vision(&cfg, &loader)?;
+        let dit_lane = loader.dominant_lane();
 
         let vis_engine = Arc::clone(&engine);
         let vis_ckpt = Arc::clone(&checkpoint);
@@ -191,6 +194,7 @@ impl HiDreamO1Pipeline {
 
         let mut pipe = Self::new(engine, weights, tokenizer, use_graphs);
         pipe.quant_policy = quant_policy;
+        pipe.dit_lane = dit_lane;
         pipe.lazy_vision_loader = Some(lazy_vision);
         Ok(pipe)
     }
@@ -206,7 +210,13 @@ impl HiDreamO1Pipeline {
     ) -> Result<Self> {
         let loader = WeightLoader::synthetic_on(Arc::clone(&engine), lane, seed);
         let weights = HiDreamO1Weights::load(&config, &loader)?;
-        Ok(Self::new(engine, weights, tokenizer, use_graphs))
+        let mut pipe = Self::new(engine, weights, tokenizer, use_graphs);
+        pipe.dit_lane = lane;
+        Ok(pipe)
+    }
+
+    pub fn dit_lane(&self) -> QuantLane {
+        self.dit_lane
     }
 
     pub fn with_quant_policy(mut self, policy: QuantPolicy) -> Self {
@@ -217,6 +227,10 @@ impl HiDreamO1Pipeline {
     pub fn with_attn_policy(mut self, policy: AttentionPolicy) -> Self {
         self.attn_policy = policy;
         self
+    }
+
+    pub fn set_attn_policy(&mut self, policy: AttentionPolicy) {
+        self.attn_policy = policy;
     }
 
     pub fn with_scratch_bytes(mut self, bytes: usize) -> Self {

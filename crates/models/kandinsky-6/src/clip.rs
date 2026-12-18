@@ -207,7 +207,8 @@ impl ClipEncoderLayer {
                 AttnSpec::new()
                     .with_layer(layer_idx)
                     .with_causal(true)
-                    .with_ulysses(UlyssesMode::Disabled),
+                    .with_ulysses(UlyssesMode::Disabled)
+                    .with_exact_layer(true),
             )?;
             let flat = a.view([b, s, self.hidden_size])?;
             let proj = self.out_proj.forward(sc, &flat)?;
