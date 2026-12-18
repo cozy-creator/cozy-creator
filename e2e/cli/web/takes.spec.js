@@ -1,14 +1,16 @@
-// takes (cl-973 core cell 12): a click on a take previews it and approves nothing; a double-click approves it, marked current, and Undo puts
-// back what was approved before (the first file a box is given is approved), Redo the double-click. Picking take 2 of a box whose words say <self.1> makes them <self.2> (Paul 11-06), and a mention of an
-// approved box reads its approved take, not its newest. A take's discard is a trash can, and Undo brings it back with its file. A new take
-// leaves the approval alone and is "Not looked at yet" until it's seen; a reload keeps all of it, and the takes column is never empty. An
-// empty box offers no New; on an H3 box with a take, New makes a draft.
+// takes (cl-973 core cell 12; cl-1390): a click on a take previews it and approves nothing; a double-click approves it, marked current, and
+// Undo puts back what was approved before (the first file a box is given is approved), Redo the double-click. Looking at a take never
+// changes the draft (cl-1390, Paul 2026-12-17: "The last looked at take overwrites the prior take in the box. This is a very confusing UI
+// behavior.", superseding 11-06): picking take 2 or clicking New on a box whose words say <self.1> leaves <self.1> intact, and a mention of
+// an approved box reads its approved take, not its newest. A take's discard is a trash can, and Undo brings it back with its file. A new
+// take leaves the approval alone and is "Not looked at yet" until it's seen; a reload keeps all of it, and the takes column is never empty.
+// An empty box offers no New; on an H3 box with a take, New makes a draft.
 const { test, expect, canvasIdle, focus, fixtureTool, png, DARK_OPEN, MP4 } = require('./fixtures');
 
 const TOOL = fixtureTool('tool.py');
 const SHOOT = `${fixtureTool('shots.py')}/shoot`;
 const H3 = 'minimax-h3/generate';
-const PICKED = '<a> walks past <self.2>.';
+const WRITTEN = '<a> walks past <self.1>.';
 
 const softly = expect.configure({ soft: true });
 const hex = (sha) => String(sha ?? '').replace(/^sha256:/, '');
@@ -49,7 +51,7 @@ test('takes', async ({ page, project, api }) => {
   for (const shade of [40, 120, 200]) await api.post(project.at('/assets/a/versions'), { source: await project.upload(png(shade)) });
   await project.add({ name: 'b', tool: SHOOT, kind: 'video', at: { x: 400, y: 0 } });
   for (const clip of [MP4, DARK_OPEN]) await api.post(project.at('/assets/b/versions'), { source: await project.upload(clip) });
-  await api.patch(project.at('/assets/b'), { fields: { summary: '<a> walks past <self.1>.' } });
+  await api.patch(project.at('/assets/b'), { fields: { summary: WRITTEN } });
   await project.add({ name: 'empty', tool: `${TOOL}/still`, kind: 'image', fields: { instructions: 'Nothing made yet.' }, at: { x: 800, y: 0 } });
   const shots = (await api.get(`/v1/tools?project=${encodeURIComponent(project.id)}&q=minimax`)).tools.map((tool) => tool.id);
   expect(shots, "the Hub lists H3's Shot").toContain(H3);
@@ -86,13 +88,19 @@ test('takes', async ({ page, project, api }) => {
     await back(page);
   });
 
-  await test.step('on a second box, mentioning <a> and <self.1>, pick take 2', async () => {
+  await test.step('on a second box, mentioning <a> and <self.1>, pick take 2 and open New', async () => {
     const region = await focus(page, 'b');
     await tile(region, 'take', 2).click();
     await expect.soft(tile(region, 'take', 2)).toHaveAttribute('aria-pressed', 'true');
-    // Paul 11-06: the take picked is the one its words edit.
-    await softly.poll(async () => (await project.asset('b'))?.fields?.summary, { message: 'its first <self.M> is the take picked' }).toBe(PICKED);
+    // cl-1390 (Paul 2026-12-17): looking at a take never changes the draft; wait past TYPING_PAUSE_MS (300 ms) so an old rewrite would flush.
+    await page.waitForTimeout(500);
+    expect.soft((await project.asset('b'))?.fields?.summary, 'picking take 2 leaves <self.1> in place').toBe(WRITTEN);
+    await region.getByRole('button', { name: 'New video', exact: true }).click();
+    await expect.soft(region.getByLabel('Take', { exact: true })).toHaveText('New take');
+    await page.waitForTimeout(500);
+    expect.soft((await project.asset('b'))?.fields?.summary, 'New leaves the draft byte-identical').toBe(WRITTEN);
     await back(page);
+    expect.soft((await project.asset('b'))?.fields?.summary, 'leaving Focus keeps <self.1> intact').toBe(WRITTEN);
   });
 
   await test.step('discard take 1 with its trash, then Ctrl+Z', async () => {
@@ -149,7 +157,7 @@ test('takes', async ({ page, project, api }) => {
     await expect.soft(tile(region, 'version', 4).getByRole('img', { name: 'Not looked at yet', exact: true }), 'until it is seen').toHaveCount(0);
     await back(page);
 
-    // `b` mentions `a`: its run reads a's approved take, not its newest, and its own take 2 as picked.
+    // `b` mentions `a` and `<self.1>`: its run reads a's approved take, not its newest, and its own take 1 intact.
     region = await focus(page, 'b');
     await region.getByRole('button', { name: 'Render', exact: true }).click();
     await expect.poll(async () => (await project.asset('b'))?.versions, { message: "b's new take", timeout: 120_000 }).toBe(3);
@@ -158,7 +166,8 @@ test('takes', async ({ page, project, api }) => {
     const input = JSON.stringify((await api.get(`${project.at(`/runs/${run}`)}?detail=full`)).request?.input ?? null);
     expect.soft(input.includes(shaOf(a, 3)), `<a> reads its approved take 3: ${input.slice(0, 600)}`).toBe(true);
     expect.soft(input.includes(shaOf(a, 4)), 'not its newest').toBe(false);
-    expect.soft(input.includes(shaOf(b, 2)), '<self.2> reads the take picked').toBe(true);
+    expect.soft(input.includes(shaOf(b, 1)), '<self.1> stays intact after viewing take 2').toBe(true);
+    expect.soft(input.includes(shaOf(b, 2)), 'looking at take 2 did not overwrite <self.1>').toBe(false);
     await back(page);
 
     region = await focus(page, 'a');
@@ -172,7 +181,7 @@ test('takes', async ({ page, project, api }) => {
     const kept = await project.asset('a');
     expect.soft({ numbers: kept.prefixes.map((version) => version.number), first: shaOf(kept, 1), ...approval(kept) }, 'the reload keeps everything')
       .toEqual({ numbers: [1, 2, 3, 4], first: shaOf(a, 1), pinned: true, approved: 3 });
-    expect.soft((await project.asset('b'))?.fields?.summary).toBe(PICKED);
+    expect.soft((await project.asset('b'))?.fields?.summary).toBe(WRITTEN);
     columns.push(...(await page.evaluate(() => window.__columns)));
     expect.soft(columns.filter((look) => ['a', 'b'].includes(look.box) && look.tiles === 0), 'the takes column is never empty').toEqual([]);
     await back(page);

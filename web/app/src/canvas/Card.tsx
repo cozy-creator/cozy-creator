@@ -112,14 +112,7 @@ function nextTake(store: CanvasStore, view: NodeRecord, name: string, tools: Map
         return
       }
     }
-    if (writes) return store.writeNext(name)
-    store.ports.focusFit?.()
-    store.focusing = name
-    store.clearWatch(name)
-    store.patchUi(name, {
-      hereWords: true,
-      ...(alreadyOnDraft ? {} : { continuing: undefined, continuingFps: undefined }),
-    })
+    store.openDraft(name)
   }
   const label = writes ? "Its next take" : asset.kind === "video" ? "New video" : asset.kind === "audio" ? "New audio" : "New draft"
   const title = writes ? "New image" : asset.kind === "video" ? "New video" : asset.kind === "audio" ? "New audio" : "New draft"
@@ -933,10 +926,7 @@ const CardBody = memo(function CardBody({ name, width, actionsSlot }: { name: st
     }
     void store.setFields(name, nextFields)
     if (!view.ui.hereWords && asset?.tool) {
-      store.clearWatch(name)
-      store.patchUi(name, { hereWords: true, continuing: undefined, continuingFps: undefined })
-      store.focusing = name
-      store.ports.focusFit?.()
+      store.openDraft(name)
     }
     say(
       isOutpaintRect(frame)

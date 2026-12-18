@@ -1,10 +1,10 @@
-// next-take-self (se-151). A box's next take starts from the take looked at, `<self.N>` (Paul 11-06), where its tool reads a box of its kind,
-// as putting the tool on one starts it (readsFrom, Calcifer's with_tool): its first required slot of that kind, else its main text. Qwen
-// Image reads its picture in its words: its next take from version 2 opens on `<self.2>` there. Qwen Image 2.1's Upscale reads it in `image`:
-// its next take from the version approved (2), then from the one looked at (1), puts that one in `image` and leaves its prompt the person's
-// own (Paul, 11-18: Upscale's prompt is where a Caption box goes, `<caption_1>`, and a `<self.N>` there sent the picture a second time).
-// MiniMax H3's Upscale reads a take in `video`: picking take 2 moves it there. Each is what Calcifer's binder sends for the box
-// (`?call=true`), never only what the page holds. The two next takes are kept at 1440×900 and 1920×1080, on paper and dark.
+// next-take-self (se-151; cl-1390). Looking at a take never changes the draft (cl-1390, Paul 2026-12-17: "when I click on v46, and then
+// click up on 'new' it overwrites v46 reference … The last looked at take overwrites the prior take in the box. This is a very confusing UI
+// behavior.", superseding 11-06). Viewing a take, approving it, or clicking New leaves every `<self.M>` / `<edit:self.M>` and media slot
+// byte-identical. Starting from a past take is explicit: Edit on an image take retargets only the edit base (`<edit:self.M>`, else the
+// first `<self.M>`, else the tool's required media slot — leaving other `<self.K>` references untouched, and Upscale's prompt the person's
+// own per Paul 11-18). Each is what Calcifer's binder sends for the box (`?call=true`), never only what the page holds. The two next takes
+// are kept at 1440×900 and 1920×1080, on paper and dark.
 const { mkdirSync } = require('fs');
 const { join } = require('path');
 const { test, expect, themed, canvasIdle, canvasVisible, focus, png, DARK_OPEN, MP4 } = require('./fixtures');
@@ -66,7 +66,7 @@ test('next-take-self', async ({ page, project, api }) => {
     expect(read.call, `${name}'s call: ${JSON.stringify(read.call_warnings ?? null)}`).toBeTruthy();
     return read.call;
   };
-  /** Its next take from version `number`, as a person writes one: the version looked at, then its next take. */
+  /** Open New after looking at version `number`: viewing and New must leave the draft byte-identical. */
   const nextFrom = async (name, number) => {
     const region = await focus(page, name);
     await tile(region, 'version', number).click();
@@ -74,48 +74,94 @@ test('next-take-self', async ({ page, project, api }) => {
     await expect(region.getByLabel('Take', { exact: true })).toHaveText('New take');
     return region;
   };
+  /** Explicit Edit from image version `number`: view the version, then click Edit image. */
+  const editFrom = async (name, number) => {
+    const region = await focus(page, name);
+    await tile(region, 'version', number).click();
+    await region.getByRole('button', { name: 'Edit image', exact: true }).click();
+    await expect(region.getByLabel('Take', { exact: true })).toHaveText('New take');
+    return region;
+  };
 
-  await test.step("Qwen Image's next take from version 2 opens on <self.2> in its words", async () => {
+  await test.step("Qwen Image: viewing v2 and clicking New leave <self.1> intact; explicit Edit retargets only the edit base", async () => {
     await nextFrom('qwen', 2);
-    await expect.poll(async () => (await project.asset('qwen'))?.fields?.instructions?.trim(), { message: 'its words start from version 2' }).toBe('<self.2>');
+    // Wait past TYPING_PAUSE_MS (300 ms) so any old rewrite would flush to Calcifer.
+    await page.waitForTimeout(500);
+    expect.soft((await project.asset('qwen'))?.fields?.instructions, 'New leaves instructions byte-identical').toBe('<self.1>');
     await leave(page);
-    const sent = await call('qwen');
-    // Calcifer spells a box's own take as the box: `<self.2>` goes as `<qwen.2>`.
-    expect.soft((sent.instructions?.references ?? []).map((one) => [one.key, hex(one.file)]), `sent version 2 by mention: ${JSON.stringify(sent.instructions)}`)
-      .toEqual([['qwen.2', await shaOf('qwen', 2)]]);
+    let sent = await call('qwen');
+    // Calcifer spells a box's own take as the box: `<self.1>` goes as `<qwen.1>`.
+    expect.soft((sent.instructions?.references ?? []).map((one) => [one.key, hex(one.file)]), `sent version 1 intact: ${JSON.stringify(sent.instructions)}`)
+      .toEqual([['qwen.1', await shaOf('qwen', 1)]]);
     await look('qwen-next-take', async () => { await nextFrom('qwen', 2); });
+
+    // Explicit Edit on v2 upgrades `<self.1>` to `<edit:self.2>`.
+    await editFrom('qwen', 2);
+    await expect.poll(async () => (await project.asset('qwen'))?.fields?.instructions?.trim(), { message: 'Edit on v2 sets <edit:self.2>' }).toBe('<edit:self.2>');
+    await leave(page);
+    sent = await call('qwen');
+    expect.soft((sent.instructions?.references ?? []).map((one) => [one.key, hex(one.file)]), `sent version 2 after Edit: ${JSON.stringify(sent.instructions)}`)
+      .toEqual([['qwen.2', await shaOf('qwen', 2)]]);
+
+    // Explicit Edit retargets only `<edit:self.M>`, leaving other `<self.K>` style references untouched.
+    await api.patch(project.at('/assets/qwen'), { fields: { instructions: '<edit:self.1> make it night, like <self.1>' } });
+    const region = await focus(page, 'qwen');
+    await expect(region.locator('[data-take-draft="true"]')).toContainText('make it night');
+    await tile(region, 'version', 2).click();
+    await region.getByRole('button', { name: 'Edit image', exact: true }).click();
+    await expect(region.getByLabel('Take', { exact: true })).toHaveText('New take');
+    await expect.poll(async () => (await project.asset('qwen'))?.fields?.instructions, { message: 'Edit retargets only the edit base' })
+      .toBe('<edit:self.2> make it night, like <self.1>');
+    await leave(page);
   });
 
-  await test.step("Upscale's next take: the take in image, its prompt left the person's", async () => {
-    // Version 2 approved, then its next take: from version 2.
+  await test.step("Upscale: approving v2 and clicking New leave image intact; explicit Edit updates only the image slot", async () => {
+    // Version 2 approved, then New: image stays `<self.1>`, prompt stays empty.
     let region = await focus(page, 'up');
     await tile(region, 'version', 2).dblclick();
     await expect.poll(async () => (await project.asset('up'))?.approved ?? null, { message: 'version 2 approved' }).toBe(2);
     await region.getByRole('button', { name: 'Its next take', exact: true }).first().click();
-    await expect.poll(async () => (await project.asset('up'))?.fields?.image, { message: 'image is the version approved' }).toBe('<self.2>');
+    await expect(region.getByLabel('Take', { exact: true })).toHaveText('New take');
+    await page.waitForTimeout(500);
+    expect.soft((await project.asset('up'))?.fields?.image, 'approve + New leaves image byte-identical').toBe('<self.1>');
     expect.soft((await project.asset('up')).fields?.prompt ?? '', "and its prompt holds nothing it wasn't given").toBe('');
     await expect.soft(region.locator('.mention-text[data-field="prompt"]').first(), 'its words in Focus: empty').toHaveText('');
     await leave(page);
     let sent = await call('up');
-    expect.soft(hex(sent.image), 'Calcifer sends version 2').toBe(await shaOf('up', 2));
+    expect.soft(hex(sent.image), 'Calcifer still sends version 1').toBe(await shaOf('up', 1));
     expect.soft({ text: sent.prompt?.text ?? '', references: sent.prompt?.references ?? [] }, 'and no prompt').toEqual({ text: '', references: [] });
-    // Version 1 looked at, then its next take: from version 1.
-    region = await nextFrom('up', 1);
-    await expect.poll(async () => (await project.asset('up'))?.fields?.image, { message: 'image is the version looked at' }).toBe('<self.1>');
+
+    // Explicit Edit on v2 updates `image` to `<self.2>` and leaves prompt empty.
+    await editFrom('up', 2);
+    await expect.poll(async () => (await project.asset('up'))?.fields?.image, { message: 'Edit on v2 puts <self.2> in image' }).toBe('<self.2>');
     expect.soft((await project.asset('up')).fields?.prompt ?? '', 'its prompt still empty').toBe('');
     await leave(page);
     sent = await call('up');
-    expect.soft(hex(sent.image), 'Calcifer sends version 1').toBe(await shaOf('up', 1));
+    expect.soft(hex(sent.image), 'Calcifer sends version 2 after Edit').toBe(await shaOf('up', 2));
+
+    // Version 1 looked at, then New: draft stays `<self.2>` byte-identical.
+    region = await nextFrom('up', 1);
+    await page.waitForTimeout(500);
+    expect.soft((await project.asset('up'))?.fields?.image, 'viewing v1 + New leaves <self.2> intact').toBe('<self.2>');
+    expect.soft((await project.asset('up')).fields?.prompt ?? '', 'its prompt still empty').toBe('');
+    await leave(page);
+    sent = await call('up');
+    expect.soft(hex(sent.image), 'Calcifer still sends version 2').toBe(await shaOf('up', 2));
     await look('upscale-next-take', async () => { await nextFrom('up', 1); });
   });
 
-  await test.step("MiniMax H3's Upscale: picking take 2 moves its video there", async () => {
+  await test.step("MiniMax H3's Upscale: picking take 2 and clicking New leave video on <self.1>", async () => {
     const region = await focus(page, 'clip');
     await tile(region, 'take', 2).click();
-    await expect.poll(async () => (await project.asset('clip'))?.fields?.video, { message: 'video is take 2' }).toBe('<self.2>');
+    await page.waitForTimeout(500);
+    expect.soft((await project.asset('clip'))?.fields?.video, 'picking take 2 leaves video on <self.1>').toBe('<self.1>');
+    await region.getByRole('button', { name: 'New video', exact: true }).click();
+    await expect(region.getByLabel('Take', { exact: true })).toHaveText('New take');
+    await page.waitForTimeout(500);
+    expect.soft((await project.asset('clip'))?.fields?.video, 'New leaves video on <self.1>').toBe('<self.1>');
     expect.soft((await project.asset('clip')).fields?.prompt ?? '', 'its prompt untouched').toBe('');
     await leave(page);
     const sent = await call('clip');
-    expect.soft(hex(sent.video?.file), `Calcifer sends take 2: ${JSON.stringify(sent.video)}`).toBe(await shaOf('clip', 2));
+    expect.soft(hex(sent.video?.file), `Calcifer still sends take 1: ${JSON.stringify(sent.video)}`).toBe(await shaOf('clip', 1));
   });
 });

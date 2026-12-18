@@ -484,7 +484,12 @@ function Canvas({
       const words = !view.asset.prefixes?.some((version) => !version.failure) && !view.asset.sha256
       if (words) store.focusing = name
       store.patchUi(name, { here: true, hereWords: words || undefined })
-      if (store.writeOnOpen === name) store.writeNext(name, true)
+      if (store.writeOnOpen === name) {
+        const opened = store.get(name) ?? view
+        const number = shownOf(opened)?.number
+        if (number !== undefined) store.editFrom(name, number)
+        else store.openDraft(name)
+      }
       store.writeOnOpen = null
       const nextView = store.get(name) ?? view
       const pose = store.poseOf(name)
