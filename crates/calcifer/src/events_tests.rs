@@ -175,3 +175,77 @@ async fn show_replay_gates_live_events_so_n_plus_1_never_overtakes_replay_n_cl13
     api.machines.close();
     calcifer.close();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_machine_show_list_and_sse_do_not_block_on_local_startup_cl1437() {
+    let root = tempfile::tempdir().unwrap();
+    let home = platform::paths::Home::under(root.path());
+    home.open().unwrap();
+    let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+    let config = api::config::Config::default();
+    let machines = Machines::start(calcifer.clone(), home, root.path(), &config);
+    machines.close();
+
+    // Record a remote rental machine (`charioce`).
+    calcifer
+        .put_machine(&crate::store::MachineRow {
+            name: "charioce".into(),
+            kind: api::calcifer::MachineKind::Rental,
+            trust: crate::store::Trust::Own,
+            hub: String::new(),
+            rental_id: Some("rent-charioce".into()),
+            endpoint: None,
+            key: root.path().join("charioce.pem"),
+            state: api::calcifer::MachineState::Ready,
+            served: true,
+            reason: None,
+            tier: None,
+        })
+        .unwrap();
+
+    let api = Api::new(calcifer.clone(), machines, "remote-sse-test");
+
+    // Hold `local.starting` to simulate a 22s in-process `local` machine boot right after restart.
+    let local_booting = api.machines.local.starting.lock().await;
+
+    // `GET /v1/machines/charioce` (`show`) and `GET /v1/machines` (`list`) must return immediately.
+    let shown = tokio::time::timeout(Duration::from_secs(2), api.machines.show("charioce"))
+        .await
+        .expect("remote machine show must not wait on local startup")
+        .unwrap();
+    assert_eq!(shown.name, "charioce");
+
+    let listed = tokio::time::timeout(Duration::from_secs(2), api.machines.list(false))
+        .await
+        .expect("machine list must not wait on local startup")
+        .unwrap();
+    assert!(listed.machines.iter().any(|m| m.name == "charioce"));
+
+    // `/v1/events` SSE subscription and live remote `machine.updated` delivery must also run
+    // immediately while `local` is starting.
+    let watch = tokio::time::timeout(Duration::from_secs(2), subscribe(api.clone(), Scope::All, false))
+        .await
+        .expect("SSE subscribe must not wait on local startup");
+    assert!(watch.shown.contains_key("charioce"));
+
+    let response = Sse::new(futures_util::stream::unfold(watch, Watch::next)).into_response();
+    let mut body = response.into_body().into_data_stream();
+    let hello = decoded(&tokio::time::timeout(Duration::from_secs(2), body.next()).await.unwrap().unwrap().unwrap());
+    assert_eq!(hello["type"], "hello");
+
+    let mut frame = api::machine::StatusFrame::default();
+    frame.node.worker_id = "worker-charioce".into();
+    frame.node.phase = api::machine::NodePhase::Ready;
+    api.machines.record_test_frame("charioce", frame);
+    calcifer.machine_changed();
+
+    let updated = decoded(&tokio::time::timeout(Duration::from_secs(2), body.next()).await.unwrap().unwrap().unwrap());
+    assert_eq!(updated["type"], "machine.updated");
+    assert_eq!(updated["machine"]["name"], "charioce");
+
+    drop(body);
+    drop(local_booting);
+    api.down().await.unwrap();
+    api.machines.close();
+    calcifer.close();
+}

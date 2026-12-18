@@ -48,7 +48,8 @@ fn keep(project:&Project,held:&str,number:u32,seen:bool)->Result<bool,Error> {
     let present=unseen.get(held).is_some_and(|numbers|numbers.contains(&number));
     if present!=seen {return Ok(false);}
     // Commit before changing the RAM projection, so a refused write is retryable.
-    project.folder.journal_write(|tx| {
+    // Unseen marks are reconstructible UI state, so skip synchronous fsync on the request path.
+    project.folder.journal_write_ephemeral(|tx| {
         if seen {tx.execute("DELETE FROM project_unseen WHERE project=?1 AND box=?2 AND number=?3",params![project.id,held,number])?;}
         else {tx.execute("INSERT OR IGNORE INTO project_unseen(project,box,number) VALUES(?1,?2,?3)",params![project.id,held,number])?;}
         Ok(())

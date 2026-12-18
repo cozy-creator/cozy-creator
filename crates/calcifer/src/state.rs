@@ -295,9 +295,9 @@ impl Store {
         self.write(|tx| Ok(tx.execute("INSERT INTO appearance (one, value) VALUES (1, ?1) ON CONFLICT (one) DO UPDATE SET value = excluded.value", [value]).map(drop)?))
     }
 
-    /// Project `id` used now: a page shows it.
+    /// Project `id` used now: a page shows it. Reconstructible MRU timestamp, so no synchronous fsync.
     pub(crate) fn project_used(&self, id: &str, at_ms: i64) -> Result<()> {
-        self.write(|tx| Ok(tx.execute("UPDATE projects SET used_at_ms = MAX(used_at_ms, ?2) WHERE id = ?1", params![id, at_ms]).map(drop)?))
+        self.write_ephemeral(|tx| Ok(tx.execute("UPDATE projects SET used_at_ms = MAX(used_at_ms, ?2) WHERE id = ?1", params![id, at_ms]).map(drop)?))
     }
 
     /// The key project `id`, in `path`, goes by here (cl-987), given `held`, the keys its project.db keeps, its key now last: that one

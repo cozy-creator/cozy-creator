@@ -1075,6 +1075,13 @@ struct Shared {
     journal: Mutex<JournalReaders>,
     /// A checkpoint is going.
     checkpointing: std::sync::atomic::AtomicBool,
+    /// Group-commit WAL durability for `writing` (when `project.db` is in WAL mode): flushes
+    /// run outside `writing` and `held` so readers never stall on `fdatasync` and concurrent
+    /// writers share a flush.
+    durable: crate::store::Durable,
+    /// Durable flushes in flight outside `writing` (while still holding the vault read lease):
+    /// `close_connections` waits for this to hit 0 before checkpointing or unmounting.
+    flushing: AtomicUsize,
     /// Rung as each use of the database ends (its writer's, what's held's, its reader's, a journal read's, a checkpoint's): what a
     /// close waits on (`close_connections`).
     ended: Arc<Ring>,
@@ -1140,26 +1147,56 @@ pub(crate) fn writing_here(root: &Path) -> bool {
 /// transition that has the project and writes into it (a lock's receipt) so never waits on a writer whose holder waits on that
 /// transition. The writer goes first as it ends, then the read.
 pub(crate) struct WriterTurn<'a> {
-    guard: UsedGuard<'a, Option<rusqlite::Connection>>,
+    guard: Option<UsedGuard<'a, Option<rusqlite::Connection>>>,
     root: PathBuf,
     _read: Option<super::vault::Read>,
 }
 
+impl WriterTurn<'_> {
+    /// Releases `self.shared.writing` (and `WRITING` thread-local) while keeping the vault read
+    /// lease (`_read`) alive so a group-commit `fdatasync` runs without holding the writer lock
+    /// or letting a vault unmount race with the flush.
+    fn release_writer(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            drop(guard);
+            WRITING.with(|writing| {
+                let mut writing = writing.borrow_mut();
+                if let Some(at) = writing.iter().position(|held| *held == self.root) {
+                    writing.remove(at);
+                }
+            });
+        }
+    }
+}
+
 impl std::ops::Deref for WriterTurn<'_> {
     type Target = Option<rusqlite::Connection>;
-    fn deref(&self) -> &Self::Target { &self.guard }
+    fn deref(&self) -> &Self::Target { self.guard.as_ref().expect("writer turn held") }
 }
 
 impl std::ops::DerefMut for WriterTurn<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.guard }
+    fn deref_mut(&mut self) -> &mut Self::Target { self.guard.as_mut().expect("writer turn held") }
 }
 
 impl Drop for WriterTurn<'_> {
     fn drop(&mut self) {
-        WRITING.with(|writing| {
-            let mut writing = writing.borrow_mut();
-            if let Some(at) = writing.iter().position(|held| *held == self.root) { writing.remove(at); }
-        });
+        self.release_writer();
+    }
+}
+
+struct FlushGuard<'a>(&'a Shared);
+
+impl<'a> FlushGuard<'a> {
+    fn begin(shared: &'a Shared) -> Self {
+        shared.flushing.fetch_add(1, Ordering::AcqRel);
+        Self(shared)
+    }
+}
+
+impl Drop for FlushGuard<'_> {
+    fn drop(&mut self) {
+        self.0.flushing.fetch_sub(1, Ordering::AcqRel);
+        self.0.ended.ring();
     }
 }
 
@@ -1335,6 +1372,7 @@ fn shared(dir: &Path) -> Arc<Shared> {
         return held;
     }
     let ended = Arc::new(Ring::default());
+    let durable = crate::store::Durable::for_path(key.1.join(db::DB), false);
     let held = Arc::new(Shared {
         key: key.clone(),
         writing: Used::new(None, &ended),
@@ -1343,6 +1381,8 @@ fn shared(dir: &Path) -> Arc<Shared> {
         reading: Used::new(None, &ended),
         journal: Mutex::default(),
         checkpointing: std::sync::atomic::AtomicBool::default(),
+        durable,
+        flushing: AtomicUsize::new(0),
         ended,
         book: Mutex::default(),
         films: Mutex::default(),
@@ -1466,6 +1506,7 @@ impl Folder {
         let mut taken = None;
         let free = self.shared.ended.until(until, || {
             if self.shared.checkpointing.load(std::sync::atomic::Ordering::Acquire) { return false; }
+            if self.shared.flushing.load(std::sync::atomic::Ordering::Acquire) > 0 { return false; }
             let Some(writer) = now(&self.shared.writing.lock) else { return false };
             let Some(held) = now(&self.shared.held.lock) else { return false };
             let Some(reader) = now(&self.shared.reading.lock) else { return false };
@@ -1494,6 +1535,7 @@ impl Folder {
             if occupied != 0 { return Err(busy()); }
         }
         let writing = writer.take();
+        self.shared.durable.reset_dir_sync();
         *held = None;
         drop(reader);
         drop(held);
@@ -1574,10 +1616,15 @@ impl Folder {
 
     /// Rare identity changes (first name or a copied project) invalidate the held native view.
     pub(crate) fn set_identity(&self, id: &str, name: &str, code: &str) -> Result<(), Error> {
-        let mut turn = self.writer_turn()?;
-        db::set_identity(self.writer(&mut turn)?, &self.db(), id, name, Some(code))?;
-        *self.shared.held.lock() = None;
-        Ok(())
+        crate::store::blocking(|| {
+            let mut turn = self.writer_turn()?;
+            db::set_identity(self.writer(&mut turn)?, &self.db(), id, name, Some(code))?;
+            *self.shared.held.lock() = None;
+            let commit = self.shared.durable.committed();
+            self.flush_turn(turn, commit)
+                .map_err(|e| Error::new(Kind::Unavailable, "project_db", format!("Cozy couldn't save {}: {e}.", self.db().display())))?;
+            Ok(())
+        })
     }
 
     /// The board the last render here ended on, as project.db keeps it. A copy's (its original's render) or another Calcifer's is none:
@@ -1762,6 +1809,10 @@ impl Folder {
         if acting(id).is_some() {
             return change();
         }
+        crate::store::blocking(|| self.act_outer(id, change))
+    }
+
+    fn act_outer<R>(&self, id: usize, change: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
         let asked = Instant::now();
         let mut turn = self.writer_turn()?;
         let (began, wait_ms) = (Instant::now(), ms(asked));
@@ -1834,6 +1885,7 @@ impl Folder {
         let mut publication = None;
         let seq = db::commit(conn, &self.db(), &act.base, &mut after, &extra, joined, || current = self.version() == seen,
             || publication = Some(self.shared.held.lock()))?;
+        let commit = seq.map(|_| self.shared.durable.committed());
         let (seq, shown) = {
             // A no-op rollback does not call before_commit; local-only file facts
             // still use the existing short publication path in that case.
@@ -1861,7 +1913,15 @@ impl Folder {
             }
             (seq, shown)
         };
+        // Update the in-memory history cache while `writing` is still held so concurrent acts
+        // never reorder `book.entries`, then release `writing` before group-commit `fdatasync`.
         super::history::committed(self, entry);
+        if let Some(commit) = commit {
+            self.flush_turn(turn, commit)
+                .map_err(|e| Error::new(Kind::Unavailable, "project_db", format!("Cozy couldn't save {}: {e}.", self.db().display())))?;
+        } else {
+            drop(turn);
+        }
         let now = seq.unwrap_or(act.base.seq);
         for told in act.after.into_inner() {
             told(now);
@@ -1924,15 +1984,38 @@ impl Folder {
         let read = super::vault::read_for_writer(&root)?;
         let guard = self.shared.writing.lock();
         WRITING.with(|writing| writing.borrow_mut().push(root.clone()));
-        Ok(WriterTurn { guard, root, _read: read })
+        Ok(WriterTurn { guard: Some(guard), root, _read: read })
     }
 
     fn writer<'t>(&self, turn: &'t mut Option<rusqlite::Connection>) -> Result<&'t mut rusqlite::Connection, Error> {
         if turn.is_none() {
             drop(self.held()?);
-            *turn = Some(db::open(&self.db())?);
+            let conn = db::open(&self.db())?;
+            let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap_or_default();
+            let wal = mode.eq_ignore_ascii_case("wal");
+            if wal {
+                // In WAL mode commits append to the WAL without inline fdatasync; durable writes
+                // flush via `self.shared.durable.wait(commit)` outside `writing` and `held`.
+                conn.pragma_update(None, "synchronous", "NORMAL")
+                    .map_err(|e| Error::new(Kind::Unavailable, "project_db", format!("Cozy couldn't configure {}: {e}.", self.db().display())))?;
+            }
+            self.shared.durable.set_wal(wal);
+            *turn = Some(conn);
         }
         Ok(turn.as_mut().expect("opened"))
+    }
+
+    /// Flushes `commit` durably outside `self.shared.writing` while keeping `turn`'s vault read
+    /// lease and an active `flushing` count until `fdatasync` completes.
+    fn flush_turn(&self, mut turn: WriterTurn<'_>, commit: u64) -> crate::store::Result<()> {
+        let _flushing = FlushGuard::begin(&self.shared);
+        turn.release_writer();
+        self.shared.durable.wait(commit)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn durable(&self) -> &crate::store::Durable {
+        &self.shared.durable
     }
 
     /// `data_version` of the connection that reads: any other connection's commit moves it, the one that writes too.
@@ -1950,15 +2033,22 @@ impl Folder {
     /// `write` in the writing turn, of what `held` doesn't keep: no part of the project moves, so what it holds stays current but for
     /// another connection's commit.
     fn write_past<R>(&self, write: impl FnOnce(&rusqlite::Connection) -> Result<R, Error>) -> Result<R, Error> {
-        let mut turn = self.writer_turn()?;
-        let conn = self.writer(&mut turn)?;
-        let seen = self.held()?.as_ref().map(|held| held.seen);
-        let done = write(conn);
-        let mut held = self.shared.held.lock();
-        if let Some(held) = held.as_mut().filter(|held| Some(held.seen) == seen) {
-            held.seen = self.version();
-        }
-        done
+        crate::store::blocking(|| {
+            let mut turn = self.writer_turn()?;
+            let conn = self.writer(&mut turn)?;
+            let seen = self.held()?.as_ref().map(|held| held.seen);
+            let done = write(conn);
+            let mut held = self.shared.held.lock();
+            if let Some(held) = held.as_mut().filter(|held| Some(held.seen) == seen) {
+                held.seen = self.version();
+            }
+            drop(held);
+            let value = done?;
+            let commit = self.shared.durable.committed();
+            self.flush_turn(turn, commit)
+                .map_err(|e| Error::new(Kind::Unavailable, "project_db", format!("Cozy couldn't save {}: {e}.", self.db().display())))?;
+            Ok(value)
+        })
     }
 
     /// Whether run `id` is a take's: sent by the project's walk, under its key (`walker::owed_key`). Not one when its journal can't say.
@@ -2103,23 +2193,25 @@ impl Folder {
     }
 
     pub(crate) fn journal_read<T>(&self, read: impl FnOnce(&rusqlite::Connection) -> crate::store::Result<T>) -> crate::store::Result<T> {
-        let protected = |error: Error| crate::store::StoreError::Protected(error.code.to_string());
-        if !self.db().is_file() { return Err(protected(Self::not_a_project(&self.dir))); }
-        let mut reader = JournalReader::take(&self.shared);
-        let conn = match reader.conn.take() {
-            Some(conn) => conn,
-            // A journal reader is a file open of a current project.db, never a wait on the document's load (a start's purge loads
-            // every project's: a run list waited on it, 1.1 s on Paul's laptop, cl-1010). One not yet current is opened as its
-            // reader opens it, migrating it, first.
-            None => match db::reader(&self.db()) {
-                Ok(conn) => conn,
-                Err(_) => {
-                    drop(self.held().map_err(protected)?);
-                    db::reader(&self.db()).map_err(protected)?
-                }
-            },
-        };
-        read(reader.conn.insert(conn))
+        crate::store::blocking(|| {
+            let protected = |error: Error| crate::store::StoreError::Protected(error.code.to_string());
+            if !self.db().is_file() { return Err(protected(Self::not_a_project(&self.dir))); }
+            let mut reader = JournalReader::take(&self.shared);
+            let conn = match reader.conn.take() {
+                Some(conn) => conn,
+                // A journal reader is a file open of a current project.db, never a wait on the document's load (a start's purge loads
+                // every project's: a run list waited on it, 1.1 s on Paul's laptop, cl-1010). One not yet current is opened as its
+                // reader opens it, migrating it, first.
+                None => match db::reader(&self.db()) {
+                    Ok(conn) => conn,
+                    Err(_) => {
+                        drop(self.held().map_err(protected)?);
+                        db::reader(&self.db()).map_err(protected)?
+                    }
+                },
+            };
+            read(reader.conn.insert(conn))
+        })
     }
 
     /// Whether this thread is inside one of this project's acts: its writer is this thread's until the act commits.
@@ -2130,26 +2222,52 @@ impl Folder {
     /// `journal_write` of what `held` keeps too (a run's numbers in its versions and walk, cl-1075): `held` isn't told it saw the
     /// commit, so the next read reads it again, as another connection's.
     pub(crate) fn journal_write_held<T>(&self, write: impl FnOnce(&rusqlite::Transaction<'_>) -> crate::store::Result<T>) -> crate::store::Result<T> {
-        if self.acting_here() { return Err(crate::store::StoreError::Locked("project_acting".into())); }
-        let mut turn = self.writer_turn().map_err(journal_refusal)?;
-        let conn = self.writer(&mut turn).map_err(|error| crate::store::StoreError::Protected(error.code.to_string()))?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let value = write(&tx)?;
-        tx.commit()?;
-        Ok(value)
+        crate::store::blocking(|| {
+            if self.acting_here() { return Err(crate::store::StoreError::Locked("project_acting".into())); }
+            let mut turn = self.writer_turn().map_err(journal_refusal)?;
+            let conn = self.writer(&mut turn).map_err(|error| crate::store::StoreError::Protected(error.code.to_string()))?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let value = write(&tx)?;
+            tx.commit()?;
+            let commit = self.shared.durable.committed();
+            self.flush_turn(turn, commit)?;
+            Ok(value)
+        })
     }
 
     pub(crate) fn journal_write<T>(&self, write: impl FnOnce(&rusqlite::Transaction<'_>) -> crate::store::Result<T>) -> crate::store::Result<T> {
-        // The act holds the writer on this thread: taking it again would never return.
-        if self.acting_here() { return Err(crate::store::StoreError::Locked("project_acting".into())); }
-        let mut turn = self.writer_turn().map_err(journal_refusal)?;
-        let conn = self.writer(&mut turn).map_err(|error| crate::store::StoreError::Protected(error.code.to_string()))?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let value = write(&tx)?;
-        tx.commit()?;
-        let mut held = self.shared.held.lock();
-        if let Some(held) = held.as_mut() { held.seen = self.version(); }
-        Ok(value)
+        self.journal_write_with_sync(write, true)
+    }
+
+    /// Commits a non-critical UI metadata transaction to `project.db`'s SQLite WAL without
+    /// waiting for an `fdatasync` flush (`Durable::wait`) or triggering synchronous WAL
+    /// checkpointing. The commit is still ACID and immediately visible to all readers in WAL
+    /// mode, and will be flushed by the next durable write or WAL checkpoint. Use ONLY for
+    /// reconstructible UI state such as viewport preferences (`project_view`) and unseen marks
+    /// (`project_unseen`).
+    pub(crate) fn journal_write_ephemeral<T>(&self, write: impl FnOnce(&rusqlite::Transaction<'_>) -> crate::store::Result<T>) -> crate::store::Result<T> {
+        self.journal_write_with_sync(write, false)
+    }
+
+    fn journal_write_with_sync<T>(&self, write: impl FnOnce(&rusqlite::Transaction<'_>) -> crate::store::Result<T>, durable: bool) -> crate::store::Result<T> {
+        crate::store::blocking(|| {
+            // The act holds the writer on this thread: taking it again would never return.
+            if self.acting_here() { return Err(crate::store::StoreError::Locked("project_acting".into())); }
+            let mut turn = self.writer_turn().map_err(journal_refusal)?;
+            let conn = self.writer(&mut turn).map_err(|error| crate::store::StoreError::Protected(error.code.to_string()))?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let value = write(&tx)?;
+            tx.commit()?;
+            {
+                let mut held = self.shared.held.lock();
+                if let Some(held) = held.as_mut() { held.seen = self.version(); }
+            }
+            if durable {
+                let commit = self.shared.durable.committed();
+                self.flush_turn(turn, commit)?;
+            }
+            Ok(value)
+        })
     }
 
     /// What the project says: its boxes, as rows.
@@ -3673,5 +3791,97 @@ mod audit_tests {
         let bytes = serde_json::to_vec(&auto_ver).unwrap();
         let decoded: Version = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(decoded.routed, Some(routed));
+    }
+
+    #[test]
+    fn ephemeral_journal_writes_skip_fsync_and_act_readers_never_wait_on_flush_cl1437() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = init_project(dir.path());
+
+        // First durable journal write opens the WAL writer connection and performs one sync.
+        folder
+            .journal_write(|tx| {
+                tx.execute(
+                    "INSERT INTO project_view(singleton,document) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET document=excluded.document",
+                    [r#"{"viewport":{"x":0,"y":0,"zoom":1}}"#],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let syncs_after_durable = folder.durable().sync_count();
+        assert_eq!(syncs_after_durable, 1, "durable journal_write must fsync");
+
+        // Hold `durable.flushed` to simulate a stalled encrypted-FUSE `fdatasync`.
+        let flush_held = folder.durable().lock_flushed();
+
+        // Ephemeral writes (PATCH /view, POST .../seen) must commit immediately without fsync
+        // and be immediately visible to readers.
+        folder
+            .journal_write_ephemeral(|tx| {
+                tx.execute(
+                    "INSERT INTO project_view(singleton,document) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET document=excluded.document",
+                    [r#"{"viewport":{"x":42,"y":99,"zoom":2.5}}"#],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            folder.durable().sync_count(),
+            syncs_after_durable,
+            "journal_write_ephemeral must not trigger fdatasync"
+        );
+        let view_doc: String = folder
+            .journal_read(|conn| {
+                Ok(conn.query_row("SELECT document FROM project_view WHERE singleton=1", [], |row| row.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(view_doc, r#"{"viewport":{"x":42,"y":99,"zoom":2.5}}"#);
+
+        // A durable `Folder::act` (`edit`) must publish `held` and release BOTH `held` and
+        // `writing` before waiting on `durable.wait`, so concurrent readers and ephemeral writes
+        // never freeze behind `fdatasync`.
+        let edit_dir = dir.path().to_path_buf();
+        let act_thread = std::thread::spawn(move || {
+            Folder::at(&edit_dir)
+                .edit(|written| {
+                    written.head.push(("note".into(), serde_json::json!("published-before-fsync")));
+                    Ok(())
+                })
+                .unwrap();
+        });
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let written = folder.written().unwrap();
+            if written.head.iter().any(|(k, v)| k == "note" && v == "published-before-fsync") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Folder::written reader stalled while act waited on fdatasync"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // While `act_thread` is still blocked on `flush_held`, `writing` is already free so an
+        // ephemeral UI write succeeds immediately.
+        folder
+            .journal_write_ephemeral(|tx| {
+                tx.execute(
+                    "INSERT OR IGNORE INTO project_unseen(project,box,number) VALUES(?1,?2,?3)",
+                    rusqlite::params!["audit-test-id", "box-1", 1u32],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(folder.durable().sync_count(), syncs_after_durable);
+
+        // Releasing the flush lock lets `act_thread` finish its durable fsync and return.
+        drop(flush_held);
+        act_thread.join().unwrap();
+        assert!(
+            folder.durable().sync_count() > syncs_after_durable,
+            "durable Folder::act must complete fdatasync before returning"
+        );
     }
 }
