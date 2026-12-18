@@ -7,6 +7,8 @@ use crate::{
     gpu_service::{Plan, Pool},
     journal::Execution,
     others::{Others, Read},
+    queue::QueuedRun,
+    sealed_vault::{RootKey, RunKey},
 };
 use serde_json::Value;
 use std::{
@@ -43,7 +45,7 @@ pub(crate) struct Service {
     pub catalog: Catalog,
     parallelism: usize,
     stopped: Mutex<bool>,
-    retained: Mutex<HashMap<String, Arc<File>>>,
+    retained: Mutex<HashMap<RunKey, Arc<File>>>,
     pool: Mutex<Option<Arc<Pool>>>,
     /// The child-call broker and weights grants.
     calls: Mutex<Option<Arc<crate::calls::Calls>>>,
@@ -58,7 +60,7 @@ pub(crate) struct Service {
     /// and start after the restart.
     held: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     /// Each run left waiting by a dispatch pass: since when, and what for, as this machine's log said it (cl-1086).
-    waits: Mutex<HashMap<String, (std::time::Instant, String)>>,
+    waits: Mutex<HashMap<RunKey, (std::time::Instant, String)>>,
     /// Join handle for the `machine-dispatch` thread so `force_stop` waits for it to exit before
     /// in-process locks (`owner.lock`, `store_claim`) are released.
     dispatch_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -224,7 +226,7 @@ impl Service {
                         .retained
                         .lock()
                         .unwrap()
-                        .insert(record.id.clone(), held.retention());
+                        .insert(service.engine.run_key(&record.id), held.retention());
                 }
                 if let Some(pending) = record.pending_completion {
                     for birth in pending.processes {
@@ -351,7 +353,7 @@ impl Service {
             self.retained
                 .lock()
                 .unwrap()
-                .insert(record.id.clone(), hold);
+                .insert(self.engine.run_key(&record.id), hold);
         }
     }
     /// An install or GPU configuration changed what can dispatch.
@@ -437,36 +439,25 @@ impl Service {
             if *self.stopped.lock().unwrap() {
                 return;
             }
-            if let Some(vault) = self.engine.sealed_vault() {
-                for scope_id in vault.unlocked_scopes() {
-                    crate::sealed_vault::within_scope(scope_id, || {
-                        if let Err(error) = self.engine.reconcile() {
+            let scopes = self.engine.dispatch_scopes();
+            for scope in &scopes {
+                crate::sealed_vault::within_scope_opt(scope.as_deref(), || {
+                    if let Err(error) = self.engine.reconcile() {
+                        if crate::sealed_vault::downcast_locked(&error).is_none() {
                             tracing::warn!("executor birth observation: {error}");
                         }
-                        self.retained.lock().unwrap().retain(|id, _| {
-                            self.engine
-                                .get(id)
-                                .map(|r| !r.state.terminal())
-                                .unwrap_or(true)
-                        });
-                        if let Err(error) = self.dispatch_ready() {
-                            tracing::warn!("dispatch observation: {error}");
-                        }
-                    });
-                }
-            } else {
-                if let Err(error) = self.engine.reconcile() {
-                    tracing::warn!("executor birth observation: {error}");
-                }
-                self.retained.lock().unwrap().retain(|id, _| {
-                    self.engine
-                        .get(id)
-                        .map(|r| !r.state.terminal())
-                        .unwrap_or(true)
+                    }
                 });
-                if let Err(error) = self.dispatch_ready() {
-                    tracing::warn!("dispatch observation: {error}");
+            }
+            self.retained.lock().unwrap().retain(|key, _| {
+                match self.engine.get_in_scope(key) {
+                    Ok(r) => !r.state.terminal(),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                    Err(_) => true,
                 }
+            });
+            if let Err(error) = self.dispatch_ready(&scopes) {
+                tracing::warn!("dispatch observation: {error}");
             }
             // Dispatch wakes on events: an arrival, an exit, a cancel, freed room; or when a told GPU wait says its next minute (cl-1233).
             // GPU fence lifts on process exit or `all_stuck` evidence (cl-1376), never a magic 10-min timeout.
@@ -850,22 +841,12 @@ impl Service {
             }
         }
     }
-    /// One pass over the ready runs in the queue's order (`queue`). An older request with a
-    /// ready GPU step keeps the GPUs it waits for (`claims`) from later offers (Slurm). A deviceless
-    /// call takes CPU room; one waiting on its own call takes none. Each root left queued shows
-    /// its place in line and what it waits for, which this machine's log says as it changes.
-    fn dispatch_ready(&self) -> io::Result<()> {
-        if crate::sealed_vault::current_scope().is_none() {
-            if let Some(vault) = self.engine.sealed_vault() {
-                for scope_id in vault.unlocked_scopes() {
-                    crate::sealed_vault::within_scope(scope_id, || self.dispatch_ready_scoped())?;
-                }
-                return Ok(());
-            }
-        }
-        self.dispatch_ready_scoped()
-    }
-    fn dispatch_ready_scoped(&self) -> io::Result<()> {
+    /// One machine-wide pass over the ready runs across all unlocked scopes in the queue's order
+    /// (`queue`). An older request with a ready GPU step keeps the GPUs it waits for (`claims`)
+    /// from later offers (Slurm). A deviceless call takes CPU room; one waiting on its own call
+    /// takes none. Each root left queued shows its place in line and what it waits for, which this
+    /// machine's log says as it changes.
+    fn dispatch_ready(&self, scopes: &[Option<String>]) -> io::Result<()> {
         let stopped = self.stopped.lock().unwrap();
         if *stopped {
             return Ok(());
@@ -874,69 +855,171 @@ impl Service {
             return Ok(());
         };
         pool.begin_dispatch_pass();
+        let all_active = || -> io::Result<Vec<(Option<String>, Execution)>> {
+            let mut out = Vec::new();
+            for scope in scopes {
+                match crate::sealed_vault::within_scope_opt(scope.as_deref(), || self.engine.active(usize::MAX)) {
+                    Ok(records) => out.extend(records.into_iter().map(|r| (scope.clone(), r))),
+                    Err(error) if crate::sealed_vault::downcast_locked(&error).is_some() => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(out)
+        };
         // Orphan exact process births remain reservations; a new owner does not
         // pretend they are free merely because it has no local supervisor.
-        let active = self.engine.active(usize::MAX)?;
+        let active = all_active()?;
         let output = |record: &Execution| record.state == crate::journal::State::Running && record.process.is_none();
         let gpu = |record: &Execution| record.invocation.degree > 0 && !output(record);
         // Every GPU call slot is a permit of this machine run; an earlier run's process still
         // alive holds devices nobody here can name, so it fences them all.
         let gpu_fenced = self.gpu_startup_fences() != 0
-            || active.iter().any(|r| {
-                gpu(r) && !self.engine.owns(&r.id) && r.process.as_ref().is_none_or(|b| holds_gpus(b, u64::MAX))
+            || active.iter().any(|(scope, r)| {
+                let key = RunKey::new(scope.clone(), &r.id);
+                gpu(r) && !self.engine.owns_key(&key) && r.process.as_ref().is_none_or(|b| holds_gpus(b, u64::MAX))
             });
-        let mut claims = vec![None; pool.width()];
+        let mut claims: Vec<Option<RootKey>> = vec![None; pool.width()];
         let calls = self.calls();
-        let waits = |r: &Execution| calls.as_ref().is_some_and(|calls| calls.waiting(&self.engine, &r.id));
-        // The runs holding the CPU slots: a run left waiting for one names them.
-        let cpu_holders = || -> io::Result<Vec<Execution>> {
-            Ok(self.engine.active(usize::MAX)?.into_iter()
-                .filter(|r| !gpu(r) && (output(r) || !waits(r))).collect())
+        let waits = |scope: &Option<String>, r: &Execution| {
+            let key = RunKey::new(scope.clone(), &r.id);
+            calls.as_ref().is_some_and(|calls| calls.waiting(&self.engine, &key))
+        };
+        // The runs holding the CPU slots machine-wide: a run left waiting for one names them.
+        let cpu_holders = || -> io::Result<Vec<(Option<String>, Execution)>> {
+            Ok(all_active()?
+                .into_iter()
+                .filter(|(scope, r)| !gpu(r) && (output(r) || !waits(scope, r)))
+                .collect())
         };
         let cpu_active = || cpu_holders().map(|holders| holders.len());
-        let mut waiting = HashSet::new();
-        // CPU output work uses the existing capacity. At capacity one GPU wave may overlap;
-        // once it returns, admit no more until CPU work advances.
-        // A run whose plan cannot be read is its own model; its offer reports why.
-        let model = |r: &Execution| self.plan(&pool, r).map_or_else(|_| r.id.clone(), |plan| plan.construction);
+        let mut waiting: HashSet<RunKey> = HashSet::new();
         // Missing required inputs have no runnable work yet. Leave them out of lane claims and
         // model-turn barriers, so another ready request can use the device.
         // The existing fetch completion callback wakes this same event-driven loop.
-        let mut source_ready = vec![];
-        for record in self.engine.ready()? {
-            match calls.as_ref().map_or(crate::access::Ready::Yes, |calls| calls.source_ready(&record.id)) {
-                crate::access::Ready::Yes => (),
-                crate::access::Ready::Waiting(on) => {
-                    // Preserve an active parent's registered family lane; an awaited
-                    // child must be able to reenter it once its required source arrives.
-                    pool.release_for_fetch(&self.engine, record.root_seq());
-                    let reason = match on.is_empty() {
-                        true => crate::access::WAITING_FOR_MODELS.to_owned(),
-                        false => format!("{}: {on}", crate::access::WAITING_FOR_MODELS),
+        let mut source_ready: Vec<QueuedRun> = vec![];
+        for scope in scopes {
+            let ready_in_scope = match crate::sealed_vault::within_scope_opt(scope.as_deref(), || self.engine.ready()) {
+                Ok(records) => records,
+                Err(error) if crate::sealed_vault::downcast_locked(&error).is_some() => continue,
+                Err(error) => return Err(error),
+            };
+            let step = crate::sealed_vault::within_scope_opt(scope.as_deref(), || -> io::Result<()> {
+                for record in ready_in_scope {
+                    let key = RunKey::new(scope.clone(), &record.id);
+                    match calls.as_ref().map_or(crate::access::Ready::Yes, |calls| calls.source_ready(&key)) {
+                        crate::access::Ready::Yes => (),
+                        crate::access::Ready::Waiting(on) => {
+                            // Preserve an active parent's registered family lane; an awaited
+                            // child must be able to reenter it once its required source arrives.
+                            pool.release_for_fetch(&self.engine, &RootKey::new(scope.clone(), record.root_seq()));
+                            let reason = match on.is_empty() {
+                                true => crate::access::WAITING_FOR_MODELS.to_owned(),
+                                false => format!("{}: {on}", crate::access::WAITING_FOR_MODELS),
+                            };
+                            self.waits_for(&key, &record, &reason, false, &mut waiting);
+                            self.engine.waiting(&record.id, Some(reason))?;
+                            continue;
+                        }
+                        crate::access::Ready::Failed(error) => {
+                            let (code, reason) = crate::access::code_of(&error);
+                            self.engine.fail_unstarted(&record.id, code, reason.to_owned())?;
+                            if let Some(calls) = &calls { calls.ended(&record.id); }
+                            continue;
+                        }
+                    }
+                    let root_accepted_at_ms = if record.invocation.parent.is_empty() {
+                        record.accepted_at_ms
+                    } else {
+                        self.engine
+                            .get(&record.invocation.root)
+                            .map(|root| root.accepted_at_ms)
+                            .unwrap_or(record.accepted_at_ms)
                     };
-                    self.waits_for(&record, &reason, false, &mut waiting);
-                    self.engine.waiting(&record.id, Some(reason))?;
+                    let width = record.invocation.degree as usize;
+                    source_ready.push(QueuedRun {
+                        scope: scope.clone(),
+                        record,
+                        root_accepted_at_ms,
+                        width,
+                    });
+                }
+                Ok(())
+            });
+            if let Err(error) = step {
+                if crate::sealed_vault::downcast_locked(&error).is_some() {
                     continue;
                 }
-                crate::access::Ready::Failed(error) => {
-                    let (code, reason) = crate::access::code_of(&error);
-                    self.engine.fail_unstarted(&record.id, code, reason.to_owned())?;
-                    if let Some(calls) = &calls { calls.ended(&record.id); }
-                    continue;
-                }
+                return Err(error);
             }
-            source_ready.push(record);
+        }
+        if scopes.len() > 1 {
+            source_ready.sort_by(|a, b| {
+                a.order_key()
+                    .cmp(&b.order_key())
+                    .then_with(|| a.record.accepted_at_ms.cmp(&b.record.accepted_at_ms))
+                    .then_with(|| {
+                        a.record
+                            .id
+                            .parse::<u64>()
+                            .unwrap_or(u64::MAX)
+                            .cmp(&b.record.id.parse::<u64>().unwrap_or(u64::MAX))
+                    })
+                    .then_with(|| a.scope.cmp(&b.scope))
+            });
         }
         // The widths of roots the machine chooses for, from its packing of the whole queue (cl-816): a root's as it starts, an
         // orchestrator's as its first call goes (cl-1187).
-        let open = |record: &Execution| !record.invocation.parent.is_empty() && record.invocation.degree > 0 && pool.open(record.root_seq());
-        let choosing = pool.width() > 1 && source_ready.iter().any(|record| crate::estimate::chooses(record) || open(record));
+        let open = |item: &QueuedRun| {
+            !item.record.invocation.parent.is_empty()
+                && item.record.invocation.degree > 0
+                && pool.open(&RootKey::new(item.scope.clone(), item.record.root_seq()))
+        };
+        let choosing = pool.width() > 1
+            && source_ready
+                .iter()
+                .any(|item| crate::estimate::chooses(&item.record) || open(item));
         let widths = match choosing {
-            true => crate::estimate::widths(self, &pool).unwrap_or_else(|error| {
+            true => crate::estimate::widths(self, &pool, scopes).unwrap_or_else(|error| {
                 tracing::warn!("the queue was not packed, so its roots run at their narrowest: {error}");
                 Default::default()
             }),
             false => Default::default(),
+        };
+        let selected_width_for = |item: &QueuedRun| -> Option<u32> {
+            widths.get(&item.key()).map(|start| start.width).or_else(|| {
+                open(item)
+                    .then(|| {
+                        widths
+                            .get(&RunKey::new(item.scope.clone(), &item.record.invocation.root))
+                            .map(|start| start.width)
+                    })
+                    .flatten()
+            })
+        };
+        for item in &mut source_ready {
+            let effective = if item.record.invocation.degree == 0 {
+                0
+            } else {
+                selected_width_for(item).unwrap_or(item.record.invocation.degree)
+            };
+            item.width = effective as usize;
+        }
+        // CPU output work uses the existing capacity. At capacity one GPU wave may overlap;
+        // once it returns, admit no more until CPU work advances.
+        // A run whose plan cannot be read is its own model; its offer reports why.
+        // Resolve the construction at the selected width (Codex §5) so queue affinity matches the
+        // exact executor width that `offer` will dispatch.
+        let model = |item: &QueuedRun| {
+            let chosen = (item.record.invocation.degree > 0)
+                .then(|| selected_width_for(item))
+                .flatten();
+            crate::sealed_vault::within_scope_opt(item.scope.as_deref(), || {
+                self.plan(&pool, &item.record).and_then(|plan| match chosen {
+                    Some(w) => plan.at(w),
+                    None => Ok(plan),
+                })
+            })
+            .map_or_else(|_| item.key().to_string(), |plan| plan.construction)
         };
         let ready = if pool.width() > 1 {
             let warm_by_gpu = pool.warm_gpu_constructions_by_device();
@@ -944,110 +1027,157 @@ impl Service {
             self.queue
                 .lock()
                 .unwrap()
-                .order_multi_gpu(source_ready, pool.width(), &free_gpus, &warm_by_gpu, model)
+                .order_multi_gpu_scoped(source_ready, pool.width(), &free_gpus, &warm_by_gpu, model)
         } else {
             let warm_models = pool.warm_gpu_constructions();
-            self.queue.lock().unwrap().order(source_ready, &warm_models, model)
+            self.queue.lock().unwrap().order_scoped(source_ready, &warm_models, model)
         };
         let (mut place, held) = (0, self.held.get().is_some_and(|held| held()));
-        let mut next_gpu = None;
+        let mut next_gpu: Option<(RunKey, Execution, Plan)> = None;
         let mut next_gpu_seen = false;
         // The GPU calls this pass leaves waiting, at the width each takes: a predicted request's load of another model yields to them.
-        let mut left_waiting = vec![];
-        for record in ready {
+        let mut left_waiting: Vec<(RunKey, Execution, Option<u32>)> = vec![];
+        for item in ready {
+            let key = item.key();
+            let root_key = RootKey::new(item.scope.clone(), item.record.root_seq());
+            let record = &item.record;
             let invocation = &record.invocation;
             // Re-read for every offer, then once more inside Pool after it holds the GPU slot.
             let admit = || cpu_active().map(|used| if invocation.degree == 0 {
                 used < self.parallelism
             } else { used <= self.parallelism });
             let root = invocation.parent.is_empty();
-            let width = widths.get(&record.id).map(|start| start.width);
-            if let Some(start) = widths.get(&invocation.root).filter(|_| open(&record)) {
-                pool.choose(record.root_seq(), start.width, start.wait_ms);
+            let width = widths.get(&key).map(|start| start.width);
+            let chosen_width = (invocation.degree > 0)
+                .then(|| selected_width_for(&item))
+                .flatten();
+            if let Some(start) = widths.get(&RunKey::new(item.scope.clone(), &invocation.root)).filter(|_| open(&item)) {
+                pool.choose(&root_key, start.width, start.wait_ms);
             }
-            // GPU fence lifts via `holds_gpus` once the earlier process exits or `all_stuck`
-            // confirms it stuck in D state (cl-1376); never fail queued runs on a 10-min clock.
-            if !(held && root || invocation.degree > 0 && gpu_fenced) && admit()?
-                && self.offer(&pool, &record, width, &mut claims, calls.clone(), admit)? {
-                if crate::queue::job(&record) {
-                    self.queue.lock().unwrap().started(&record);
-                }
-                self.went(&record);
-            } else {
-                if invocation.degree > 0 {
-                    left_waiting.push((record.clone(), width));
-                }
-                // An earlier incompatible GPU job remains a barrier. Lookahead never scans
-                // past it to improve model affinity at the expense of the existing queue.
-                if invocation.degree > 0 && !next_gpu_seen {
-                    next_gpu_seen = true;
-                    if !held && !gpu_fenced && root {
-                        let plan = self.plan(&pool, &record).and_then(|plan| match width {
-                            Some(width) => plan.at(width),
-                            None => Ok(plan),
-                        });
-                        next_gpu = plan.ok().map(|plan| (record.clone(), plan));
+            let step = crate::sealed_vault::within_scope_opt(item.scope.as_deref(), || -> io::Result<()> {
+                // GPU fence lifts via `holds_gpus` once the earlier process exits or `all_stuck`
+                // confirms it stuck in D state (cl-1376); never fail queued runs on a 10-min clock.
+                if !(held && root || invocation.degree > 0 && gpu_fenced) && admit()?
+                    && self.offer(&pool, record, width, &mut claims, calls.clone(), admit)? {
+                    if crate::queue::job(record) {
+                        self.queue.lock().unwrap().started_scoped(&item);
+                    }
+                    self.went(&key, record);
+                } else {
+                    if invocation.degree > 0 {
+                        left_waiting.push((key.clone(), record.clone(), chosen_width));
+                    }
+                    // An earlier incompatible GPU job remains a barrier. Lookahead never scans
+                    // past it to improve model affinity at the expense of the existing queue.
+                    if invocation.degree > 0 && !next_gpu_seen {
+                        next_gpu_seen = true;
+                        if !held && !gpu_fenced && root {
+                            let plan = self.plan(&pool, record).and_then(|plan| match width {
+                                Some(width) => plan.at(width),
+                                None => Ok(plan),
+                            });
+                            next_gpu = plan.ok().map(|plan| (key.clone(), record.clone(), plan));
+                        }
+                    }
+                    if root {
+                        place += 1;
+                        // What it waits for, named: a wait no one can see the cause of is a hang to whoever watches it (cl-1086).
+                        let holders = cpu_holders()?;
+                        let cpu_full = match invocation.degree {
+                            0 => holders.len() >= self.parallelism,
+                            _ => holders.len() > self.parallelism,
+                        };
+                        let why = if held {
+                            "waiting for this machine to finish updating".to_owned()
+                        } else if invocation.degree > 0 && gpu_fenced {
+                            "waiting for an earlier process to let go of the GPUs".to_owned()
+                        } else if cpu_full {
+                            self.cpu_wait(&item.scope, record, &holders)
+                        } else if invocation.degree > 0 {
+                            "waiting for a free GPU".to_owned()
+                        } else {
+                            "waiting for its turn".to_owned()
+                        };
+                        // A wait naming a project's run (a CPU slot's holder) names it to its caller alone (cl-1130).
+                        let private = cpu_full
+                            && holders
+                                .iter()
+                                .any(|(scope, holder)| scope != &item.scope || holder.invocation.local_private.is_some());
+                        self.waits_for(&key, record, &why, private, &mut waiting);
+                        let shown = self.engine.in_line(&record.id, place, why);
+                        shown.unwrap_or_else(|error| tracing::warn!("run {}: its place was not shown: {error}", record.id));
                     }
                 }
-                if root {
-                    place += 1;
-                    // What it waits for, named: a wait no one can see the cause of is a hang to whoever watches it (cl-1086).
-                    let holders = cpu_holders()?;
-                    let cpu_full = match invocation.degree {
-                        0 => holders.len() >= self.parallelism,
-                        _ => holders.len() > self.parallelism,
-                    };
-                    let why = if held {
-                        "waiting for this machine to finish updating".to_owned()
-                    } else if invocation.degree > 0 && gpu_fenced {
-                        "waiting for an earlier process to let go of the GPUs".to_owned()
-                    } else if cpu_full {
-                        self.cpu_wait(&record, &holders)
-                    } else if invocation.degree > 0 {
-                        "waiting for a free GPU".to_owned()
-                    } else {
-                        "waiting for its turn".to_owned()
-                    };
-                    // A wait naming a project's run (a CPU slot's holder) names it to its caller alone (cl-1130).
-                    let private = cpu_full && holders.iter().any(|holder| holder.invocation.local_private.is_some());
-                    self.waits_for(&record, &why, private, &mut waiting);
-                    let shown = self.engine.in_line(&record.id, place, why);
-                    shown.unwrap_or_else(|error| tracing::warn!("run {}: its place was not shown: {error}", record.id));
+                Ok(())
+            });
+            if let Err(error) = step {
+                if crate::sealed_vault::downcast_locked(&error).is_some() {
+                    continue;
                 }
+                return Err(error);
             }
         }
         if !left_waiting.is_empty() && pool.loading_ahead() {
-            let constructions: Vec<String> = (left_waiting.iter())
-                .map(|(record, width)| self.plan(&pool, record).and_then(|plan| match width {
-                    Some(width) => plan.at(*width),
-                    None => Ok(plan),
-                }).map_or_else(|_| record.id.clone(), |plan| plan.construction))
+            let constructions: Vec<String> = left_waiting
+                .iter()
+                .map(|(key, record, width)| {
+                    crate::sealed_vault::within_scope_opt(key.scope.as_deref(), || {
+                        self.plan(&pool, record).and_then(|plan| match width {
+                            Some(width) => plan.at(*width),
+                            None => Ok(plan),
+                        })
+                    })
+                    .map_or_else(|_| key.to_string(), |plan| plan.construction)
+                })
                 .collect();
             pool.yield_to(&constructions);
         }
         // A run that left the queue some other way (canceled, failed) waits no more.
-        self.waits.lock().unwrap().retain(|id, _| waiting.contains(id));
-        pool.lookahead(&self.engine, next_gpu.as_ref().map(|(record, plan)| (record, plan)));
+        self.waits.lock().unwrap().retain(|key, _| waiting.contains(key));
+        pool.lookahead(
+            &self.engine,
+            next_gpu.as_ref().map(|(key, record, plan)| (key, record, plan)),
+        );
         Ok(())
     }
     /// What deviceless run `record` waits for while this machine's CPU slots are full: the runs holding them as its readers hear them
     /// (`others`, cl-1223), by their callers' ids, which each caller names as people know them (`waiting for LAB2-12 to finish with
     /// this machine's CPU`), and another project's only as that.
-    fn cpu_wait(&self, record: &Execution, holders: &[Execution]) -> String {
-        let ids: Vec<(String, &Execution)> = holders.iter().map(|holder| (self.engine.caller_id(&holder.id), holder)).collect();
-        let reads = |id: &str| ids.iter().find(|(held, _)| held == id).map_or(Read::No, |(_, holder)| crate::others::read_between(record, holder));
-        match Others::of(ids.iter().map(|(id, _)| id), reads).said("or") {
+    fn cpu_wait(&self, record_scope: &Option<String>, record: &Execution, holders: &[(Option<String>, Execution)]) -> String {
+        let ids: Vec<(String, &Option<String>, &Execution)> = holders
+            .iter()
+            .map(|(scope, holder)| {
+                let caller = if scope == record_scope {
+                    crate::sealed_vault::within_scope_opt(scope.as_deref(), || self.engine.caller_id(&holder.id))
+                } else {
+                    format!("{}:{}", scope.as_deref().unwrap_or(""), holder.id)
+                };
+                (caller, scope, holder)
+            })
+            .collect();
+        let reads = |id: &str| {
+            ids.iter()
+                .find(|(held, _, _)| held == id)
+                .map_or(Read::No, |(_, scope, holder)| {
+                    if *scope != record_scope {
+                        Read::No
+                    } else {
+                        crate::others::read_between(record, holder)
+                    }
+                })
+        };
+        match Others::of(ids.iter().map(|(id, _, _)| id), reads).said("or") {
             None => "waiting for this machine's CPU to free up".to_owned(),
             Some(holders) => format!("waiting for {holders} to finish with this machine's CPU"),
         }
     }
     /// Run `record` left waiting `why` this pass: this machine's log says so when what it waits for changes. A project's run, or a
     /// wait that names one (`private`), it doesn't say: no log of the machine's names a project's run (cl-1130).
-    fn waits_for(&self, record: &Execution, why: &str, private: bool, waiting: &mut HashSet<String>) {
-        waiting.insert(record.id.clone());
+    fn waits_for(&self, key: &RunKey, record: &Execution, why: &str, private: bool, waiting: &mut HashSet<RunKey>) {
+        waiting.insert(key.clone());
         let why = match private || record.invocation.local_private.is_some() { true => "", false => why };
         let mut waits = self.waits.lock().unwrap();
-        let (_, said) = waits.entry(record.id.clone()).or_insert_with(|| (std::time::Instant::now(), String::new()));
+        let (_, said) = waits.entry(key.clone()).or_insert_with(|| (std::time::Instant::now(), String::new()));
         if said.as_str() != why {
             // Said again only when what it waits on changes, not its bytes so far (cl-1185: 134 lines a second while a download moved).
             let moved = gist(said) != gist(why);
@@ -1057,8 +1187,8 @@ impl Service {
         }
     }
     /// Run `record` went: if it waited, this machine's log says how long, and for what last.
-    fn went(&self, record: &Execution) {
-        let Some((since, why)) = self.waits.lock().unwrap().remove(&record.id).filter(|(_, why)| !why.is_empty()) else { return };
+    fn went(&self, key: &RunKey, record: &Execution) {
+        let Some((since, why)) = self.waits.lock().unwrap().remove(key).filter(|(_, why)| !why.is_empty()) else { return };
         tracing::info!(run = %self.engine.caller_id(&record.id), "queue: goes after {:.1} s {why}", since.elapsed().as_secs_f64());
     }
     /// The plan `record` runs: its journaled preparation's, else a weightless call's.
@@ -1081,7 +1211,7 @@ impl Service {
     }
     /// Start `record` if it can start now: false leaves it queued (or failed, when its
     /// environment is gone).
-    fn offer(&self, pool: &Arc<Pool>, record: &Execution, width: Option<u32>, claims: &mut [Option<u64>], calls: Option<Arc<crate::calls::Calls>>, admit: impl FnOnce() -> io::Result<bool>) -> io::Result<bool> {
+    fn offer(&self, pool: &Arc<Pool>, record: &Execution, width: Option<u32>, claims: &mut [Option<RootKey>], calls: Option<Arc<crate::calls::Calls>>, admit: impl FnOnce() -> io::Result<bool>) -> io::Result<bool> {
         let held = match self.catalog.resolve(&record.invocation.generation) {
             Ok(held) => held,
             Err(error) => {

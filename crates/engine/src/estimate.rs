@@ -4,6 +4,7 @@
 use crate::{
     execution::Engine,
     journal::{function_key, Execution, Installation, State, PREPARING},
+    sealed_vault::{RootKey, RunKey},
     service::Service,
 };
 use api::{
@@ -34,7 +35,11 @@ pub(crate) fn whole_ms(engine: &Engine, record: &Execution) -> io::Result<Option
     };
     // A started run is its function's first call here when none ran before it (cold), else a later one (warm); its size as its
     // record keeps it, as its runs here are kept. This machine knows no release's rows, so its runs scale in proportion.
-    let size = record.size.clone().unwrap_or_else(|| JobSize::of(&invocation.input));
+    let size = record
+        .size
+        .clone()
+        .filter(|s| !s.values.is_empty())
+        .unwrap_or_else(|| JobSize::of(&invocation.input));
     let time = estimate::time(&runs, &size, &estimate::Shape::default(), None, !runs.is_empty());
     Ok(time.at(held_width(record)))
 }
@@ -71,12 +76,25 @@ pub(crate) fn drive(service: &Service) -> Option<f64> {
     })
 }
 
-/// A root not ended: its id, its caller and its caller's id for it, and as Status lists it.
+/// A root not ended: its scope-qualified identity, its caller and its caller's id for it, and as Status lists it.
 pub(crate) struct Root {
+    pub scope: Option<String>,
     pub id: String,
+    pub root_seq: u64,
+    pub accepted_at_ms: u64,
     pub actor: String,
     pub caller_id: String,
     pub queued: v1::Queued,
+}
+
+impl Root {
+    pub(crate) fn key(&self) -> RunKey {
+        RunKey::new(self.scope.clone(), &self.id)
+    }
+
+    pub(crate) fn root_key(&self) -> RootKey {
+        RootKey::new(self.scope.clone(), self.root_seq)
+    }
 }
 
 /// `actor`'s installation here (of `installations`, theirs) of code as a run names it: a release
@@ -135,8 +153,37 @@ fn stepped(record: &Execution, private: bool) -> v1::Queued {
     v1::Queued { stage, step: count("position"), steps: count("total"), ..Default::default() }
 }
 
-/// Every root here not ended, every caller's, by acceptance.
+/// Every root here not ended in the current vault scope, every caller's, by acceptance.
 pub(crate) fn roots(service: &Service) -> io::Result<Vec<Root>> {
+    let scope = service.engine.current_vault_scope();
+    roots_in_scope(service, scope)
+}
+
+/// Every root not ended across `scopes`, merged in global acceptance order.
+fn roots_in_scopes(service: &Service, scopes: &[Option<String>]) -> io::Result<Vec<Root>> {
+    let mut all = Vec::new();
+    for scope in scopes {
+        let scoped = crate::sealed_vault::within_scope_opt(scope.as_deref(), || {
+            roots_in_scope(service, scope.clone())
+        });
+        match scoped {
+            Ok(items) => all.extend(items),
+            Err(err) if crate::sealed_vault::downcast_locked(&err).is_some() => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    all.sort_by(|a, b| {
+        (a.accepted_at_ms, a.root_seq, a.scope.as_deref(), a.id.as_str()).cmp(&(
+            b.accepted_at_ms,
+            b.root_seq,
+            b.scope.as_deref(),
+            b.id.as_str(),
+        ))
+    });
+    Ok(all)
+}
+
+fn roots_in_scope(service: &Service, scope: Option<String>) -> io::Result<Vec<Root>> {
     let engine = &service.engine;
     let gpus = service.pool().map_or(0, |pool| pool.serving_width());
     let downloading = crate::activity::downloading();
@@ -207,13 +254,18 @@ pub(crate) fn roots(service: &Service) -> io::Result<Vec<Root>> {
         };
         // Of them, the NFS drive's share of what the downloads it waits on have left (cl-1282).
         let (left, drive) = models.iter().filter_map(|model| on_drive.get(model)).fold((0, 0), |all: (u64, u64), one| (all.0 + one.0, all.1 + one.1));
+        let size = record
+            .size
+            .clone()
+            .filter(|s| !s.values.is_empty())
+            .unwrap_or_else(|| JobSize::of(&invocation.input));
         let queued = v1::Queued {
             run: String::new(),
             function: match private || package.is_empty() {
                 true => String::new(),
                 false => function_key(&package, &invocation.entrypoint),
             },
-            size: JobSize::of(&invocation.input),
+            size,
             chooses: invocation.gpus == 0 && widths.len() > 1,
             widths,
             running,
@@ -235,7 +287,15 @@ pub(crate) fn roots(service: &Service) -> io::Result<Vec<Root>> {
             client: crate::clients::name(&actor),
             ..stepped(record, private)
         };
-        roots.push(Root { id: record.id.clone(), actor, caller_id, queued });
+        roots.push(Root {
+            scope: scope.clone(),
+            id: record.id.clone(),
+            root_seq: record.root_seq(),
+            accepted_at_ms: record.accepted_at_ms,
+            actor,
+            caller_id,
+            queued,
+        });
     }
     Ok(roots)
 }
@@ -248,20 +308,32 @@ pub(crate) struct Start {
     pub wait_ms: Option<u64>,
 }
 
-/// Each waiting root's start, of those the machine chooses for (`chooses`), from the same picture Calcifer quotes by: a root queued,
-/// or an orchestrator whose calls have yet to take its GPUs (cl-1187).
-pub(crate) fn widths(service: &Service, pool: &crate::gpu_service::Pool) -> io::Result<HashMap<String, Start>> {
-    let roots = roots(service)?;
-    let mut times = HashMap::new();
+/// Each waiting root's start across all unlocked `scopes`, of those the machine chooses for
+/// (`chooses`), priced on the actual physical per-device availability schedule under contiguous
+/// lane placement (`Codex §5`).
+pub(crate) fn widths(
+    service: &Service,
+    pool: &crate::gpu_service::Pool,
+    scopes: &[Option<String>],
+) -> io::Result<HashMap<RunKey, Start>> {
+    let roots = roots_in_scopes(service, scopes)?;
+    let mut times: HashMap<String, Vec<api::machine::TimedRun>> = HashMap::new();
     for root in roots.iter().filter(|root| !root.queued.function.is_empty()) {
         if !times.contains_key(&root.queued.function) {
-            times.insert(root.queued.function.clone(), service.engine.run_times(&root.queued.function, HISTORY)?);
+            let runs = crate::sealed_vault::within_scope_opt(root.scope.as_deref(), || {
+                service.engine.run_times(&root.queued.function, HISTORY)
+            });
+            if let Ok(runs) = runs {
+                times.insert(root.queued.function.clone(), runs);
+            }
         }
     }
     let (card, nvlink) = pool.hardware_class();
     let interconnect = pool.interconnect();
     let dedicated_te_gpus = pool.dedicated_te_gpus();
     let link = link(service);
+    let (device_states, active_lanes) = pool.physical_device_occupancy();
+    let total_gpus = device_states.len();
     let machine = estimate::Machine {
         gpus: pool.serving_width(),
         link: if link > 0.0 { link / 1e3 } else { LINK },
@@ -283,15 +355,59 @@ pub(crate) fn widths(service: &Service, pool: &crate::gpu_service::Pool) -> io::
         .map(|root| estimate::estimate_workload_tokens(&root.function, &root.size))
         .collect();
     let (jobs, _) = machine.queue(&queued);
-    let placed = estimate::pack_auto(
-        machine.gpus,
+
+    // Map each currently-running root's estimated remaining time onto the exact physical GPUs it
+    // holds in `pool`, so contiguous-range placement never pretends non-contiguous free GPUs
+    // (e.g. {1, 3} while 0 and 2 are busy) form a free width-2 lane.
+    let mut root_left: HashMap<RootKey, Option<f64>> = HashMap::new();
+    for (root, job) in roots.iter().zip(&jobs) {
+        if let Some((_, left)) = job.running {
+            root_left.insert(root.root_key(), left);
+        }
+    }
+    let out_of_service: Vec<bool> = device_states.iter().map(|(out, _, _)| *out).collect();
+    let mut device_free: Vec<Option<f64>> = vec![Some(0.0); total_gpus];
+    for (d, (out, busy, holder)) in device_states.iter().enumerate() {
+        if *out {
+            device_free[d] = None;
+            continue;
+        }
+        if !*busy {
+            continue;
+        }
+        device_free[d] = holder
+            .as_ref()
+            .and_then(|rk| root_left.get(rk).copied())
+            .unwrap_or(None);
+    }
+    for (run_key, lane) in active_lanes {
+        let left = service
+            .engine
+            .get_in_scope(&run_key)
+            .ok()
+            .and_then(|rec| root_left.get(&RootKey::new(run_key.scope.clone(), rec.root_seq())).copied())
+            .unwrap_or(None);
+        for d in lane {
+            if d < total_gpus && !out_of_service[d] {
+                device_free[d] = match (device_free[d], left) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    _ => None,
+                };
+            }
+        }
+    }
+
+    let placed = estimate::pack_auto_on_devices(
+        total_gpus,
         &jobs,
         &tokens,
         interconnect,
         &dedicated_te_gpus,
+        Some(&device_free),
+        &out_of_service,
     );
     Ok((roots.into_iter().zip(jobs).zip(placed))
         .filter(|((root, job), place)| job.running.is_none() && root.queued.chooses && place.width > 0)
-        .map(|((root, _), place)| (root.id, Start { width: place.width, wait_ms: place.start_ms.map(|ms| ms.max(0.0) as u64) }))
+        .map(|((root, _), place)| (root.key(), Start { width: place.width, wait_ms: place.start_ms.map(|ms| ms.max(0.0) as u64) }))
         .collect())
 }

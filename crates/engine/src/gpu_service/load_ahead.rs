@@ -22,6 +22,7 @@
 //!    at level `ram` (`try_load`): only a context on the GPU, and the Runtime merges its LoRAs there;
 //! 4. loaded: mapped at level `gpu` once its GPU has the room (`try_load`), from RAM, at the bound of PCIe rather than the disk.
 use super::*;
+use crate::sealed_vault::RunKey;
 use std::collections::BTreeSet;
 
 /// Calls on a GPU whose function Engine has invoked (built, and into their own code) and those
@@ -31,10 +32,10 @@ use std::collections::BTreeSet;
 struct ActiveCalls {
     /// The calls on a GPU whose function Engine has invoked (`invoked`): built, and into their own code. A construction's legs
     /// come timed and counted like steps (a stage restarted 0.4 s into SDXL's, 44655831537), so a step is only one of an invoked call's.
-    invoked: BTreeSet<String>,
+    invoked: BTreeSet<RunKey>,
     /// The calls on a GPU that reported a step, by run (`stepped`): past their loads. Until its first step a call reads its weights,
     /// and a stage shares the disk with none (cl-1318: a stage that went on beside a call's cold load slowed the load it was for).
-    stepped: BTreeSet<String>,
+    stepped: BTreeSet<RunKey>,
 }
 
 /// Whom an executor served last: an actor, and its local private project.
@@ -229,12 +230,14 @@ impl Pool {
     /// The calls left waiting for a GPU this dispatch pass, by construction: a load of any other ends now; one of theirs goes on,
     /// and the call takes its executor.
     pub(crate) fn yield_to(&self, waiting: &[String]) {
-        // Cancel any out-of-band background prewarm if waiting calls target a different model.
+        // Cancel any out-of-band background prewarm only when the next waiting GPU job does not
+        // target that prewarmed construction (SC-11: avoid thrashing cancel/prewarm when a second
+        // waiting job targets a different model behind the prewarmed next-in-line job).
         {
             let mut slot = self.ahead.queued_prewarm.lock().unwrap();
             let should_cancel = slot
                 .as_ref()
-                .is_some_and(|prev| waiting.iter().any(|c| *c != prev.construction));
+                .is_some_and(|prev| waiting.first() != Some(&prev.construction));
             if should_cancel {
                 if let Some(prev) = slot.take() {
                     prev.line
@@ -463,16 +466,17 @@ impl Pool {
         self.stage_next(engine, &items) || changed
     }
 
-    /// Run `id`'s function is invoked now.
-    pub(super) fn invoked(&self, id: &str) {
-        self.ahead.calls.lock().unwrap().invoked.insert(id.to_owned());
+    /// Run `key`'s function is invoked now.
+    pub(super) fn invoked(&self, key: RunKey) {
+        self.ahead.calls.lock().unwrap().invoked.insert(key);
     }
 
     /// Run `id` reported a step (`calls::observe`): once invoked, it is past its loads, a stage may read beside it now, and the load
     /// step looks again.
     pub(crate) fn stepped(&self, engine: &Engine, id: &str, frame: &crate::device_executor::Frame) {
+        let key = engine.run_key(id);
         let mut calls = self.ahead.calls.lock().unwrap();
-        if !calls.invoked.contains(id) || !calls.stepped.insert(id.to_owned()) {
+        if !calls.invoked.contains(&key) || !calls.stepped.insert(key) {
             return;
         }
         drop(calls);
@@ -480,11 +484,11 @@ impl Pool {
         engine.notify_activity();
     }
 
-    /// Run `id` left its GPU.
-    pub(super) fn unstepped(&self, id: &str) {
+    /// Run `key` left its GPU.
+    pub(super) fn unstepped(&self, key: &RunKey) {
         let mut calls = self.ahead.calls.lock().unwrap();
-        calls.invoked.remove(id);
-        calls.stepped.remove(id);
+        calls.invoked.remove(key);
+        calls.stepped.remove(key);
     }
 
     /// Whether any active GPU call has not yet reported its first compute step (still reading
@@ -494,9 +498,9 @@ impl Pool {
         let lanes = self.lanes.lock().unwrap();
         let mut calls = self.ahead.calls.lock().unwrap();
         // A run off any GPU here (a CPU call's) is no one's to keep.
-        calls.stepped.retain(|id| lanes.contains_key(id));
-        calls.invoked.retain(|id| lanes.contains_key(id));
-        lanes.keys().any(|id| !calls.stepped.contains(id))
+        calls.stepped.retain(|key| lanes.contains_key(key));
+        calls.invoked.retain(|key| lanes.contains_key(key));
+        lanes.keys().any(|key| !calls.stepped.contains(key))
     }
 
     /// A real call reads its weights now: one waits for a GPU (it reads ahead meanwhile), or one is on a GPU and hasn't reported a
@@ -516,9 +520,9 @@ impl Pool {
     pub(super) fn stage_queued_next(
         self: &Arc<Self>,
         engine: &Arc<Engine>,
-        next: Option<(&Execution, &Plan)>,
+        next: Option<(&RunKey, &Execution, &Plan)>,
     ) {
-        let Some((record, plan)) = next else {
+        let Some((next_key, record, plan)) = next else {
             if let Some(prev) = self.ahead.queued_stage.lock().unwrap().take() {
                 prev.stage.stop();
             }
@@ -530,7 +534,7 @@ impl Pool {
         let active_loading = self.active_gpu_loading();
         // Coordinate out-of-band background weight pre-pack + secondary-stream async H2D pre-upload
         // inside the unified `cozy-runtime` process once active Model A has stepped (`#4301`).
-        self.prewarm_queued_next(engine, record, plan, already_loaded, active_loading);
+        self.prewarm_queued_next(engine, next_key, record, plan, already_loaded, active_loading);
 
         let decision = {
             let slot = self.ahead.queued_stage.lock().unwrap();
@@ -567,24 +571,23 @@ impl Pool {
             return;
         }
 
-        let run_id = record.id.clone();
-        let caller = engine.caller_id(&run_id);
+        let caller = crate::sealed_vault::within_scope_opt(next_key.scope.as_deref(), || {
+            engine.caller_id(&record.id)
+        });
         let construction = plan.construction.clone();
         let room = |cached: u64| {
             varena::ledger::host::budget()
                 .room()
                 .saturating_sub(i64::try_from(cached).unwrap_or(i64::MAX))
         };
-        let (pool_live, engine_live, live_run_id) = (Arc::downgrade(self), Arc::downgrade(engine), run_id.clone());
-        let vault_scope = crate::sealed_vault::current_scope();
+        let (pool_live, engine_live, live_key) = (Arc::downgrade(self), Arc::downgrade(engine), next_key.clone());
         let live = move || {
             let Some(pool) = pool_live.upgrade() else { return false };
             let Some(engine) = engine_live.upgrade() else { return false };
             !pool.active_gpu_loading()
-                && crate::sealed_vault::within_optional_scope(vault_scope.clone(), || {
-                    engine.get(&live_run_id)
-                })
-                .is_ok_and(|now| now.state == State::Queued && now.cancel_actor.is_none())
+                && engine
+                    .get_in_scope(&live_key)
+                    .is_ok_and(|now| now.state == State::Queued && now.cancel_actor.is_none())
         };
         let (pool_end, caller_end, construction_end) = (Arc::downgrade(self), caller.clone(), construction.clone());
         let ended = move |stage: &crate::stage::Stage| {
@@ -675,6 +678,7 @@ impl Pool {
     fn prewarm_queued_next(
         &self,
         engine: &Arc<Engine>,
+        next_key: &RunKey,
         record: &Execution,
         plan: &Plan,
         already_loaded: bool,
@@ -788,7 +792,9 @@ impl Pool {
                         }
                     }
                 }
-                let caller = engine.caller_id(&record.id);
+                let caller = crate::sealed_vault::within_scope_opt(next_key.scope.as_deref(), || {
+                    engine.caller_id(&record.id)
+                });
                 let cmd = Command::Prewarm(Box::new(executor_api::Prewarm {
                     construction: plan.construction.clone(),
                     models,

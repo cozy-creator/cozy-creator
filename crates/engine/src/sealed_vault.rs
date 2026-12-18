@@ -71,7 +71,77 @@ tokio::task_local! {
 }
 
 thread_local! {
-    static THREAD_VAULT_SCOPE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Explicit synchronous vault-scope override (`Some(None)` explicitly clears an enclosing
+    /// `TASK_VAULT_SCOPE`; `None` means no thread-local override is active).
+    static THREAD_VAULT_SCOPE: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+}
+
+/// Machine-wide identity of a run across unlocked sealed-vault scopes.
+///
+/// Each sealed-vault scope owns its own SQLite `AUTOINCREMENT` sequence starting at 1, so two
+/// scopes can both produce external run ID `"1"`. External APIs keep per-scope IDs unchanged,
+/// while machine-wide scheduler and supervision state keys by `(scope, id)`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct RunKey {
+    pub(crate) scope: Option<String>,
+    pub(crate) id: String,
+}
+
+impl RunKey {
+    pub(crate) fn new(scope: Option<String>, id: impl Into<String>) -> Self {
+        Self {
+            scope,
+            id: id.into(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unscoped(id: impl Into<String>) -> Self {
+        Self {
+            scope: None,
+            id: id.into(),
+        }
+    }
+}
+
+impl fmt::Display for RunKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.scope {
+            Some(scope) => write!(f, "{scope}/{}", self.id),
+            None => write!(f, "{}", self.id),
+        }
+    }
+}
+
+/// Machine-wide identity of a root sequence across unlocked sealed-vault scopes.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct RootKey {
+    pub(crate) scope: Option<String>,
+    pub(crate) seq: u64,
+}
+
+impl RootKey {
+    pub(crate) fn new(scope: Option<String>, seq: u64) -> Self {
+        Self { scope, seq }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unscoped(seq: u64) -> Self {
+        Self { scope: None, seq }
+    }
+
+    pub(crate) fn id_string(&self) -> String {
+        self.seq.to_string()
+    }
+}
+
+impl fmt::Display for RootKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.scope {
+            Some(scope) => write!(f, "{scope}/{}", self.seq),
+            None => write!(f, "{}", self.seq),
+        }
+    }
 }
 
 /// Validates a vault scope identifier (`project:<1..=96 safe ASCII>` or `scratch:<1..=96 safe ASCII>`).
@@ -93,10 +163,10 @@ pub(crate) fn validate_scope_id(scope: &str) -> Result<(), &'static str> {
 
 /// Returns the explicitly selected vault scope on the current task or thread, if any.
 pub(crate) fn current_scope() -> Option<String> {
-    if let Ok(scope) = TASK_VAULT_SCOPE.try_with(|s| s.clone()) {
-        return Some(scope);
+    if let Some(explicit) = THREAD_VAULT_SCOPE.with(|cell| cell.borrow().clone()) {
+        return explicit;
     }
-    THREAD_VAULT_SCOPE.with(|cell| cell.borrow().clone())
+    TASK_VAULT_SCOPE.try_with(|s| s.clone()).ok()
 }
 
 /// Runs an async future with `scope` bound as the active task-local vault scope.
@@ -117,9 +187,14 @@ pub(crate) fn within_scope<R>(scope: String, f: impl FnOnce() -> R) -> R {
     within_optional_scope(Some(scope), f)
 }
 
+/// Runs synchronous closure `f` with an explicit optional vault scope slice.
+pub(crate) fn within_scope_opt<R>(scope: Option<&str>, f: impl FnOnce() -> R) -> R {
+    within_optional_scope(scope.map(str::to_owned), f)
+}
+
 /// Runs synchronous closure `f` with an explicit optional scope (leaving `None` as unset).
 pub(crate) fn within_optional_scope<R>(scope: Option<String>, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<String>);
+    struct Restore(Option<Option<String>>);
     impl Drop for Restore {
         fn drop(&mut self) {
             let prev = self.0.take();
@@ -128,7 +203,7 @@ pub(crate) fn within_optional_scope<R>(scope: Option<String>, f: impl FnOnce() -
             });
         }
     }
-    let prev = THREAD_VAULT_SCOPE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), scope));
+    let prev = THREAD_VAULT_SCOPE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), Some(scope)));
     let _guard = Restore(prev);
     f()
 }

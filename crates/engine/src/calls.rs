@@ -11,6 +11,7 @@ use crate::{
     execution::Engine,
     journal::{Execution, Failure, InputFile, State},
     runs::Runs,
+    sealed_vault::RunKey,
     service::Service,
 };
 use serde_json::{json, Value};
@@ -26,15 +27,16 @@ pub(crate) struct Calls {
     service: Weak<Service>,
     /// Children prepare as runs do, with their parent's context.
     runs: Weak<Runs>,
-    /// Running attempts that may call, by execution id.
-    parents: Mutex<HashMap<String, Arc<Parent>>>,
+    /// Running attempts that may call, by scope-qualified run key.
+    parents: Mutex<HashMap<RunKey, Arc<Parent>>>,
     machine: Arc<crate::origin::Machine>,
-    /// Each live call's fetches, by run: its cancel ends them at once.
-    fetches: Mutex<HashMap<String, Vec<Weak<crate::access::Fetch>>>>,
+    /// Each live call's fetches, by scope-qualified run key: its cancel ends them at once.
+    fetches: Mutex<HashMap<RunKey, Vec<Weak<crate::access::Fetch>>>>,
 }
 
 /// A running attempt that calls: its signer, spool, callables and calls.
 struct Parent {
+    key: RunKey,
     id: String,
     request: String,
     actor: String,
@@ -107,7 +109,7 @@ impl Caller {
 }
 impl Drop for Caller {
     fn drop(&mut self) {
-        self.calls.parents.lock().unwrap().remove(&self.parent.id);
+        self.calls.parents.lock().unwrap().remove(&self.parent.key);
     }
 }
 
@@ -168,13 +170,27 @@ impl Calls {
         Ok(calls)
     }
 
-    /// `id`'s attempt waits on a call it made.
-    pub(crate) fn waiting(&self, engine: &Engine, id: &str) -> bool {
-        self.parents.lock().unwrap().get(id).is_some_and(|parent| parent.unfinished(engine))
+    fn run_key(&self, id: &str) -> RunKey {
+        match self.service.upgrade() {
+            Some(service) => service.engine.run_key(id),
+            None => RunKey::new(crate::sealed_vault::current_scope(), id),
+        }
     }
 
-    pub(crate) fn source_ready(&self, id: &str) -> crate::access::Ready {
-        self.runs.upgrade().map_or(crate::access::Ready::Yes, |runs| runs.source_ready(id))
+    /// `key`'s attempt waits on a call it made.
+    pub(crate) fn waiting(&self, engine: &Engine, key: &RunKey) -> bool {
+        let parent = self.parents.lock().unwrap().get(key).cloned();
+        parent.is_some_and(|parent| {
+            crate::sealed_vault::within_scope_opt(key.scope.as_deref(), || {
+                parent.unfinished(engine)
+            })
+        })
+    }
+
+    pub(crate) fn source_ready(&self, key: &RunKey) -> crate::access::Ready {
+        self.runs
+            .upgrade()
+            .map_or(crate::access::Ready::Yes, |runs| runs.source_ready(key))
     }
 
     pub(crate) fn tensorfs(&self, id: &str) -> Option<api::machine::TensorFSOptions> {
@@ -189,12 +205,13 @@ impl Calls {
     /// One call's fetches, under its run's Hub access and ordered by its root's acceptance;
     /// they end with the call, or at once with its run's cancel.
     pub(crate) fn fetch(&self, record: &Execution) -> Arc<crate::access::Fetch> {
+        let key = self.run_key(&record.id);
         let runs = self.runs.upgrade();
         let hub = runs.as_ref().and_then(|runs| runs.hub(&record.id));
         let fetch = crate::access::Fetch::new(self.machine.clone(), hub, record.root_seq());
         fetch.replaces(runs.and_then(|runs| runs.ahead(&record.id)));
         let mut fetches = self.fetches.lock().unwrap();
-        let live = fetches.entry(record.id.clone()).or_default();
+        let live = fetches.entry(key).or_default();
         live.retain(|fetch| fetch.strong_count() > 0);
         live.push(Arc::downgrade(&fetch));
         fetch
@@ -209,9 +226,11 @@ impl Calls {
         document: &Value,
         spool: &Path,
     ) -> Caller {
+        let key = self.run_key(&record.id);
         let callables = invocables(&held.record, &record.invocation.module, document).1;
         let submission = record.submission.as_ref();
         let parent = Arc::new(Parent {
+            key: key.clone(),
             id: record.id.clone(),
             request: submission.map_or_else(|| record.id.clone(), |s| s.request_id.clone()),
             actor: submission.map(|s| s.actor.clone()).unwrap_or_default(),
@@ -223,7 +242,7 @@ impl Calls {
             inputs: record.invocation.inputs.clone(),
             calls: Mutex::new(CallTable::default()),
         });
-        self.parents.lock().unwrap().insert(record.id.clone(), parent.clone());
+        self.parents.lock().unwrap().insert(key, parent.clone());
         Caller { calls: self.clone(), parent }
     }
 
@@ -265,10 +284,11 @@ impl Calls {
         if service.engine.get(id).is_ok_and(|r| r.state == State::Queued) {
             return;
         }
-        self.fetches.lock().unwrap().remove(id);
+        let key = service.engine.run_key(id);
+        self.fetches.lock().unwrap().remove(&key);
         self.stop_children(id);
         if let Some(runs) = self.runs.upgrade() {
-            runs.end(id);
+            runs.end(&key);
         }
     }
 
@@ -278,7 +298,8 @@ impl Calls {
         if record.cancel_actor.is_none() {
             return;
         }
-        for fetch in self.fetches.lock().unwrap().remove(&record.id).into_iter().flatten() {
+        let key = self.run_key(&record.id);
+        for fetch in self.fetches.lock().unwrap().remove(&key).into_iter().flatten() {
             if let Some(fetch) = fetch.upgrade() {
                 fetch.end();
             }
@@ -515,7 +536,8 @@ impl Calls {
                 // Only a deviceless root ends its lane: a call on a GPU cannot give up its own
                 // device safely, and a child cannot end its root's future GPU work.
                 if let (true, Some(pool)) = (record.invocation.parent.is_empty() && record.invocation.degree == 0, service.pool()) {
-                    pool.release(&service.engine, record.root_seq());
+                    let root = service.engine.root_key(record.root_seq());
+                    pool.release(&service.engine, &root);
                 }
                 Ok(Answer::ok(frame.seq))
             }
@@ -542,7 +564,8 @@ impl Calls {
             .need(id, need)
             .map_err(|error| (error.code, error.message))?;
         // Held by its call until it ends, so the executor that asked opens it here (tfs-302).
-        let live = self.fetches.lock().unwrap().get(id).and_then(|live| live.iter().rev().find_map(Weak::upgrade));
+        let key = self.run_key(id);
+        let live = self.fetches.lock().unwrap().get(&key).and_then(|live| live.iter().rev().find_map(Weak::upgrade));
         if let Some(fetch) = live {
             fetch.hold(vec![held]);
             fetch.hold_pins(vec![pin]);

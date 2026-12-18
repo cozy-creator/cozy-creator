@@ -1,9 +1,12 @@
 //! Acceptance, attempt supervision, cancellation, progress coalescing, output custody and
 //! reconcile. Scheduling policy remains with the machine owner (`service`).
 use platform::process::Birth;
-use crate::journal::{
-    Artifact, CallMemo, Execution, Invocation, Journal, Outcome, ProgressSnapshot,
-    ResultRecord, State, Waits,
+use crate::{
+    journal::{
+        Artifact, CallMemo, Execution, Invocation, Journal, Outcome, ProgressSnapshot,
+        ResultRecord, State, Waits,
+    },
+    sealed_vault::{RootKey, RunKey},
 };
 use serde_json::Value;
 use std::{
@@ -131,7 +134,7 @@ pub(crate) struct Engine {
     /// Per-scope encrypted worker vault manager when `zero_trace` or `encrypt_objects == Ephemeral`.
     sealed_vault: Option<Arc<crate::sealed_vault::SealedVaultManager>>,
     /// RAM-only triage bundles in `zero_trace` mode (never written to `<root>/triage/`).
-    triage_memory: Mutex<HashMap<String, (crate::triage::TriageRef, Vec<u8>)>>,
+    triage_memory: Mutex<HashMap<RunKey, (crate::triage::TriageRef, Vec<u8>)>>,
     /// The machine's persistent model-weights store (also holds run objects in local mode).
     pub(crate) store: Arc<crate::storage::Store>,
     roots: Mutex<crate::storage::Roots>,
@@ -145,9 +148,9 @@ pub(crate) struct Engine {
     /// Held while a run takes object references, and while unneeded roots are released.
     pub(crate) object_custody: Mutex<()>,
     /// Each supervised attempt's stop.
-    active: Mutex<HashMap<String, Halt>>,
-    owned: Watched<HashSet<String>>,
-    progress: Watched<HashMap<String, ProgressSnapshot>>,
+    active: Mutex<HashMap<RunKey, Halt>>,
+    owned: Watched<HashSet<RunKey>>,
+    progress: Watched<HashMap<RunKey, ProgressSnapshot>>,
     /// Wake cursors: what dispatch and other schedulers wait on (a run's state, a fetch settled, room freed), and anything a
     /// follower reads, observations too (progress, waiting reasons, words). An observation moves only the second (cl-1185): a
     /// progress tick never wakes dispatch, which logged and re-planned on each byte.
@@ -158,18 +161,18 @@ pub(crate) struct Engine {
     /// What makes a root's outcome the moment it settles (`Runs::settled`), once configured.
     settled: OnceLock<Settled>,
     /// Each preparing run's stop, and whether it has begun what cannot stop (`Stoppable`).
-    preparations: Mutex<HashMap<String, Preparation>>,
+    preparations: Mutex<HashMap<RunKey, Preparation>>,
     /// Runs a GPU fault failed (`fault`): their failure, whatever their executor said after.
-    faults: Mutex<HashMap<String, crate::journal::Failure>>,
+    faults: Mutex<HashMap<RunKey, crate::journal::Failure>>,
     /// Each running run's previews (cr-282), dropped at its end.
-    previews: Mutex<HashMap<String, Previewing>>,
+    previews: Mutex<HashMap<RunKey, Previewing>>,
     /// Each running run's text outputs so far (xs-209), by (output, item), dropped at its end:
     /// what its followers are told as `response.output_text.delta`.
-    texts: Mutex<HashMap<String, BTreeMap<(String, u32), String>>>,
+    texts: Mutex<HashMap<RunKey, BTreeMap<(String, u32), String>>>,
     /// Per-run cooperative stop signals for in-flight on-demand `model_need` fetches (`cr-358`).
-    run_stops: Mutex<HashMap<String, Cancel>>,
+    run_stops: Mutex<HashMap<RunKey, Cancel>>,
     /// Evidence-based liveness verdict for each live run (`design/liveness.md` §2, xs-254).
-    liveness: Mutex<HashMap<String, platform::liveness::Report>>,
+    liveness: Mutex<HashMap<RunKey, platform::liveness::Report>>,
 }
 
 /// One run's preparation, registered while it lasts: its cancel stops `stop`, which ends the
@@ -182,11 +185,11 @@ struct Preparation {
 
 pub(crate) struct Stoppable {
     engine: Arc<Engine>,
-    id: String,
+    key: RunKey,
     pub stop: Cancel,
 }
 impl Stoppable {
-    pub(crate) fn id(&self) -> &str { &self.id }
+    pub(crate) fn id(&self) -> &str { &self.key.id }
 
     /// Bind cancellation only while a preparation borrows an exact executor. The caller
     /// disables its executor cancellation before returning it to the pool.
@@ -194,13 +197,13 @@ impl Stoppable {
         let halt: Halt = Arc::new(halt);
         let canceled = {
             let mut preparations = self.engine.preparations.lock().unwrap();
-            let preparation = preparations.get_mut(&self.id).expect("live preparation");
+            let preparation = preparations.get_mut(&self.key).expect("live preparation");
             assert!(preparation.halt.is_none(), "one executor per preparation");
             preparation.halt = Some(halt.clone());
             preparation.stop.is_cancelled()
         };
         if canceled { let _ = halt(); }
-        PreparationHalt { engine: self.engine.clone(), id: self.id.clone(), halt }
+        PreparationHalt { engine: self.engine.clone(), key: self.key.clone(), halt }
     }
 
     /// Stop it from inside the machine (a prefetch whose owner ended): its bound executor is
@@ -208,7 +211,7 @@ impl Stoppable {
     pub(crate) fn halt(&self) {
         let halt = {
             let mut preparations = self.engine.preparations.lock().unwrap();
-            let Some(preparation) = preparations.get_mut(&self.id) else { return };
+            let Some(preparation) = preparations.get_mut(&self.key) else { return };
             preparation.stop.cancel();
             preparation.halt.clone()
         };
@@ -219,7 +222,7 @@ impl Stoppable {
     /// cancellation. False when it was canceled first.
     pub(crate) fn commit(&self) -> bool {
         let mut preparations = self.engine.preparations.lock().unwrap();
-        let Some(preparation) = preparations.get_mut(&self.id) else {
+        let Some(preparation) = preparations.get_mut(&self.key) else {
             return false;
         };
         preparation.committed = !preparation.stop.is_cancelled();
@@ -228,7 +231,7 @@ impl Stoppable {
 }
 impl Drop for Stoppable {
     fn drop(&mut self) {
-        self.engine.preparations.lock().unwrap().remove(&self.id);
+        self.engine.preparations.lock().unwrap().remove(&self.key);
     }
 }
 
@@ -236,12 +239,12 @@ impl Drop for Stoppable {
 /// Cancellation::disable joins it before that executor is published idle.
 pub(crate) struct PreparationHalt {
     engine: Arc<Engine>,
-    id: String,
+    key: RunKey,
     halt: Halt,
 }
 impl Drop for PreparationHalt {
     fn drop(&mut self) {
-        if let Some(preparation) = self.engine.preparations.lock().unwrap().get_mut(&self.id) {
+        if let Some(preparation) = self.engine.preparations.lock().unwrap().get_mut(&self.key) {
             if preparation.halt.as_ref().is_some_and(|halt| Arc::ptr_eq(halt, &self.halt)) {
                 preparation.halt = None;
             }
@@ -251,18 +254,18 @@ impl Drop for PreparationHalt {
 
 /// A cancel of a preparing run past its point of no return is refused; any other stops it.
 fn stop_preparation(
-    preparations: &HashMap<String, Preparation>,
-    id: &str,
+    preparations: &HashMap<RunKey, Preparation>,
+    key: &RunKey,
     journal: impl FnOnce() -> io::Result<Execution>,
 ) -> io::Result<(Execution, Option<Halt>)> {
-    if preparations.get(id).is_some_and(|preparation| preparation.committed) {
+    if preparations.get(key).is_some_and(|preparation| preparation.committed) {
         return Err(io::Error::new(
             io::ErrorKind::ResourceBusy,
             "this run's upload is finalizing at its Hub and ends on its own",
         ));
     }
     let record = journal()?;
-    let halt = preparations.get(id).and_then(|preparation| {
+    let halt = preparations.get(key).and_then(|preparation| {
         preparation.stop.cancel();
         preparation.halt.clone()
     });
@@ -381,13 +384,41 @@ impl Engine {
         self.zero_trace
     }
 
+    /// Active sealed-vault scope when sealed vaults are enabled, else `None`.
+    pub(crate) fn current_vault_scope(&self) -> Option<String> {
+        self.sealed_vault
+            .as_ref()
+            .and_then(|_| crate::sealed_vault::current_scope())
+    }
+
+    /// All unlocked vault scopes when sealed vaults are enabled, or `[None]` on unencrypted hosts.
+    pub(crate) fn dispatch_scopes(&self) -> Vec<Option<String>> {
+        match &self.sealed_vault {
+            Some(vault) => vault.unlocked_scopes().into_iter().map(Some).collect(),
+            None => vec![None],
+        }
+    }
+
+    pub(crate) fn run_key(&self, id: &str) -> RunKey {
+        RunKey::new(self.current_vault_scope(), id)
+    }
+
+    pub(crate) fn root_key(&self, seq: u64) -> RootKey {
+        RootKey::new(self.current_vault_scope(), seq)
+    }
+
+    pub(crate) fn get_in_scope(&self, key: &RunKey) -> io::Result<Execution> {
+        crate::sealed_vault::within_scope_opt(key.scope.as_deref(), || self.get(&key.id))
+    }
+
     /// Update or clear the evidence-based liveness verdict for `id`, notifying status watchers
     /// whenever the state, evidence, or `busy_without_progress` flag changes.
     pub(crate) fn set_liveness(&self, id: &str, report: Option<platform::liveness::Report>) {
+        let key = self.run_key(id);
         let mut map = self.liveness.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let changed = match report {
             Some(report) => {
-                let prev = map.insert(id.to_owned(), report.clone());
+                let prev = map.insert(key, report.clone());
                 prev.as_ref().is_none_or(|old| {
                     old.state != report.state
                         || old.evidence != report.evidence
@@ -395,7 +426,7 @@ impl Engine {
                         || old.waits_on != report.waits_on
                 })
             }
-            None => map.remove(id).is_some(),
+            None => map.remove(&key).is_some(),
         };
         drop(map);
         if changed {
@@ -405,10 +436,11 @@ impl Engine {
 
     /// Latest evidence-based liveness verdict for `id`, if active.
     pub(crate) fn liveness_of(&self, id: &str) -> Option<platform::liveness::Report> {
+        let key = self.run_key(id);
         self.liveness
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(id)
+            .get(&key)
             .cloned()
     }
 
@@ -478,16 +510,18 @@ impl Engine {
     /// it registered stops it at once.
     /// A verified scope rebind may resume a queued preparation exactly once.
     pub(crate) fn is_preparing(&self, id: &str) -> bool {
-        self.preparations.lock().unwrap().contains_key(id)
+        let key = self.run_key(id);
+        self.preparations.lock().unwrap().contains_key(&key)
     }
 
     pub(crate) fn stoppable(self: &Arc<Self>, id: &str) -> Stoppable {
+        let key = self.run_key(id);
         let stop = Cancel::default();
-        self.preparations.lock().unwrap().insert(id.into(), Preparation { stop: stop.clone(), committed: false, halt: None });
+        self.preparations.lock().unwrap().insert(key.clone(), Preparation { stop: stop.clone(), committed: false, halt: None });
         if self.get(id).is_ok_and(|record| record.cancel_actor.is_some()) {
             stop.cancel();
         }
-        Stoppable { engine: self.clone(), id: id.into(), stop }
+        Stoppable { engine: self.clone(), key, stop }
     }
 
     /// A memoizable run's success is kept by `objects` from now on (`Objects::keep`).
@@ -501,10 +535,11 @@ impl Engine {
     }
 
     pub(crate) fn get(&self, id: &str) -> io::Result<Execution> {
+        let scope = self.current_vault_scope();
         let owned = self.owned.shown();
         let progress = self.progress.shown();
         let mut record = self.read_journal(|j| j.get(id))?;
-        overlay_observation(&mut record, &owned, &progress);
+        overlay_observation(scope.as_deref(), &mut record, &owned, &progress);
         Ok(record)
     }
     pub(crate) fn workspace_id(&self) -> String {
@@ -596,26 +631,27 @@ impl Engine {
             return Ok(());
         }
         let active = self.read_journal(|j| j.private_active_ids(project_id))?;
+        let active_keys: Vec<RunKey> = active.iter().map(|id| self.run_key(id)).collect();
         let mut stopped = 0;
-        for id in &active {
-            self.cancel_run_stop(id);
-            let stop = self.active.lock().unwrap().get(id).cloned();
+        for key in &active_keys {
+            self.cancel_run_stop_key(key);
+            let stop = self.active.lock().unwrap().get(key).cloned();
             if let Some(stop) = stop {
                 stopped += usize::from(stop().is_ok());
             }
         }
         let began = std::time::Instant::now();
-        while active.iter().any(|id| self.owned.lock().contains(id)) {
+        while active_keys.iter().any(|key| self.owned.lock().contains(key)) {
             if began.elapsed() >= ENDED_WAIT {
                 tracing::warn!("a view a lock ended: {} run(s) still going there, {stopped} stopped, not yet ended; asked again", active.len());
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, "the project's runs there are still stopping"));
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        for id in &active {
-            self.progress.lock().remove(id);
-            self.active.lock().unwrap().remove(id);
-            self.run_stops.lock().unwrap().remove(id);
+        for key in &active_keys {
+            self.progress.lock().remove(key);
+            self.active.lock().unwrap().remove(key);
+            self.run_stops.lock().unwrap().remove(key);
         }
         self.private_roots.lock().unwrap().remove(project_id);
         crate::private_io::forget(project_id);
@@ -894,16 +930,17 @@ impl Engine {
         id: &str,
         decide: impl FnOnce(&[crate::journal::StoredProduct]) -> io::Result<Option<Vec<u8>>>,
     ) -> io::Result<u64> {
+        let key = self.run_key(id);
         let progress = self.progress.lock();
         let sequence = self.with_journal_coalesced(|journal| {
             let Some(product) = decide(&journal.products(id)?)? else {
                 return Ok(0);
             };
-            journal.append_product(id, progress.get(id), &product)
+            journal.append_product(id, progress.get(&key), &product)
         })?;
         drop(progress);
         if sequence > 0 {
-            self.notify_activity();
+            self.notify_observed();
         }
         Ok(sequence)
     }
@@ -912,21 +949,23 @@ impl Engine {
     }
     /// A line the machine writes to the run's log (`{"level", "text"}`).
     pub(crate) fn append_log(&self, id: &str, level: &str, text: &str) -> io::Result<u64> {
+        let key = self.run_key(id);
         let line = serde_json::to_vec(&serde_json::json!({"level": level, "text": text}))?;
         let progress = self.progress.lock();
-        let sequence = self.with_journal_coalesced(|j| j.append_log(id, progress.get(id), &line))?;
+        let sequence = self.with_journal_coalesced(|j| j.append_log(id, progress.get(&key), &line))?;
         drop(progress);
-        self.notify_activity();
+        self.notify_observed();
         Ok(sequence)
     }
     /// A warning the machine says of run `id` itself, by its stable `code` (`slowed`): its controller keeps it among the
     /// run's warnings.
     pub(crate) fn append_coded_warning(&self, id: &str, code: &str, text: &str) -> io::Result<u64> {
+        let key = self.run_key(id);
         let line = serde_json::to_vec(&serde_json::json!({"level": "warning", "text": text, "code": code}))?;
         let progress = self.progress.lock();
-        let sequence = self.with_journal_coalesced(|j| j.append_log(id, progress.get(id), &line))?;
+        let sequence = self.with_journal_coalesced(|j| j.append_log(id, progress.get(&key), &line))?;
         drop(progress);
-        self.notify_activity();
+        self.notify_observed();
         Ok(sequence)
     }
     /// The machine's warning for a run (its precision, its SDK), on its root run's log as its
@@ -956,6 +995,7 @@ impl Engine {
     /// `PACKAGE_LOG_LINE` bytes of text; past the root log's bound the first line becomes one
     /// notice and later ones are dropped (`Journal::append_package_log`).
     pub(crate) fn append_package_log(&self, id: &str, level: &str, text: &str) -> io::Result<()> {
+        let scope = self.current_vault_scope();
         let progress = self.progress.lock();
         let appended = self.with_journal_coalesced(|journal| {
             let record = journal.get(id)?;
@@ -963,13 +1003,14 @@ impl Engine {
                 "" => (id, text.to_string()),
                 root => (root, format!("{}: {text}", record.invocation.entrypoint)),
             };
+            let root_key = RunKey::new(scope.clone(), root);
             let text = bounded(&text, PACKAGE_LOG_LINE);
             let line = serde_json::to_vec(&serde_json::json!({"level": level, "text": text}))?;
-            journal.append_package_log(root, progress.get(root), &line)
+            journal.append_package_log(root, progress.get(&root_key), &line)
         })?;
         drop(progress);
         if appended {
-            self.notify_activity();
+            self.notify_observed();
         }
         Ok(())
     }
@@ -991,11 +1032,12 @@ impl Engine {
         self.with_journal_coalesced(|j| j.size(id, size))
     }
     pub(crate) fn append_gpu(&self, id: &str, entry: &serde_json::Value) -> io::Result<u64> {
+        let key = self.run_key(id);
         let line = serde_json::to_vec(entry)?;
         let progress = self.progress.lock();
-        let sequence = self.with_journal_coalesced(|j| j.append_log(id, progress.get(id), &line))?;
+        let sequence = self.with_journal_coalesced(|j| j.append_log(id, progress.get(&key), &line))?;
         drop(progress);
-        self.notify_activity();
+        self.notify_observed();
         Ok(sequence)
     }
     /// A call of the run applied its attention pin (its executor said so).
@@ -1007,11 +1049,12 @@ impl Engine {
     }
     /// A settled call of the run (`call` names it), recorded in the run's log once.
     pub(crate) fn append_call(&self, id: &str, call: &str, body: &[u8]) -> io::Result<Option<u64>> {
+        let key = self.run_key(id);
         let progress = self.progress.lock();
-        let sequence = self.with_journal_coalesced(|j| j.append_call(id, progress.get(id), call, body))?;
+        let sequence = self.with_journal_coalesced(|j| j.append_call(id, progress.get(&key), call, body))?;
         drop(progress);
         if sequence.is_some() {
-            self.notify_activity();
+            self.notify_observed();
         }
         Ok(sequence)
     }
@@ -1073,7 +1116,14 @@ impl Engine {
                 }
             }
         }
-        owned.extend(accepted.iter().flatten().filter(|(_, new)| *new).map(|(record, _)| record.id.clone()));
+        let scope = self.current_vault_scope();
+        owned.extend(
+            accepted
+                .iter()
+                .flatten()
+                .filter(|(_, new)| *new)
+                .map(|(record, _)| RunKey::new(scope.clone(), &record.id)),
+        );
         drop(owned);
         self.notify_activity();
         Ok(accepted)
@@ -1092,6 +1142,7 @@ impl Engine {
         memo: CallMemo,
         answer: Option<ResultRecord>,
     ) -> io::Result<Execution> {
+        let key = self.run_key(id);
         let mut owned = self.owned.lock();
         let mut progress = self.progress.lock();
         let result = self.with_journal_deferred(|j| j.bind_prepared(id, invocation, preparation, memo, answer));
@@ -1099,10 +1150,10 @@ impl Engine {
             Ok((bound, token)) => (Ok(bound), token),
             Err(err) => (Err(err), None),
         };
-        let held = progress.remove(id);
+        let held = progress.remove(&key);
         if let (Ok(bound), Some(ProgressSnapshot { waits: Some((arriving, own)), .. })) = (&record, held) {
             if bound.state == State::Queued {
-                progress.insert(id.into(), ProgressSnapshot {
+                progress.insert(key.clone(), ProgressSnapshot {
                     completed_units: bound.completed_units,
                     detail: arriving.over(&own),
                     waiting: bound.waiting.clone(),
@@ -1113,7 +1164,7 @@ impl Engine {
                 });
             }
         }
-        owned.remove(id);
+        owned.remove(&key);
         drop((progress, owned));
         Self::flush_journal_token(flush_token)?;
         self.notify_activity();
@@ -1129,10 +1180,11 @@ impl Engine {
     /// Reserve only this workspace's interrupted preparations. Selection and reservation share
     /// one lock so concurrent registration probes cannot start duplicate preparation threads.
     pub(crate) fn interrupted_for(&self, project_id: Option<&str>) -> io::Result<Vec<(String, String, Vec<u8>)>> {
+        let scope = self.current_vault_scope();
         let mut owned = self.owned.lock();
         let mut runs = self.read_journal(|j| j.interrupted_for(project_id))?;
-        runs.retain(|(id, _, _)| !owned.contains(id));
-        owned.extend(runs.iter().map(|(id, _, _)| id.clone()));
+        runs.retain(|(id, _, _)| !owned.contains(&RunKey::new(scope.clone(), id)));
+        owned.extend(runs.iter().map(|(id, _, _)| RunKey::new(scope.clone(), id)));
         Ok(runs)
     }
 
@@ -1146,10 +1198,11 @@ impl Engine {
 
     /// Run `id` prepares again if it waited `needs_access` (one sender of its access wins).
     pub(crate) fn unpark(&self, id: &str) -> io::Result<bool> {
+        let key = self.run_key(id);
         let mut owned = self.owned.lock();
         let unparked = self.with_journal(|j| j.unpark(id))?;
         if unparked {
-            owned.insert(id.to_string());
+            owned.insert(key);
         }
         drop(owned);
         self.notify_activity();
@@ -1164,17 +1217,19 @@ impl Engine {
     }
 
     fn end_observation(&self, id: &str) {
-        self.progress.lock().remove(id);
-        self.owned.lock().remove(id);
+        let key = self.run_key(id);
+        self.progress.lock().remove(&key);
+        self.owned.lock().remove(&key);
         crate::held_models::changed();
         self.notify_activity();
     }
 
     pub(crate) fn get_public(&self, actor: Option<&str>, request_id: &str) -> io::Result<Execution> {
+        let scope = self.current_vault_scope();
         let owned = self.owned.shown();
         let progress = self.progress.shown();
         let mut record = self.read_journal(|j| j.get_public(actor, request_id))?;
-        overlay_observation(&mut record, &owned, &progress);
+        overlay_observation(scope.as_deref(), &mut record, &owned, &progress);
         Ok(record)
     }
 
@@ -1208,9 +1263,9 @@ impl Engine {
         }
         self.read_journal(|j| j.jobs(since))
     }
-    /// Whether this machine run supervises `id`.
-    pub(crate) fn owns(&self, id: &str) -> bool {
-        self.owned.lock().contains(id)
+    /// Whether this machine run supervises `key`.
+    pub(crate) fn owns_key(&self, key: &RunKey) -> bool {
+        self.owned.lock().contains(key)
     }
 
     /// See `Journal::fail_unstarted`.
@@ -1296,11 +1351,12 @@ impl Engine {
         &self,
         query: impl FnOnce(&Journal) -> io::Result<Vec<Execution>>,
     ) -> io::Result<Vec<Execution>> {
+        let scope = self.current_vault_scope();
         let owned = self.owned.shown();
         let progress = self.progress.shown();
         let mut records = self.read_journal(query)?;
         for record in &mut records {
-            overlay_observation(record, &owned, &progress);
+            overlay_observation(scope.as_deref(), record, &owned, &progress);
         }
         Ok(records)
     }
@@ -1366,9 +1422,22 @@ impl Engine {
 
     /// Whether a managed attempt of root `root` (the root or a call of it) still runs its thread.
     /// Each lane hold and call slot such an attempt takes ends before its thread does.
-    pub(crate) fn root_in_flight(&self, root: u64) -> bool {
-        let owned: Vec<String> = self.owned.lock().iter().cloned().collect();
-        owned.iter().any(|id| self.get(id).is_ok_and(|record| record.root_seq() == root))
+    pub(crate) fn root_in_flight(&self, root: &RootKey) -> bool {
+        let owned: Vec<RunKey> = self
+            .owned
+            .lock()
+            .iter()
+            .filter(|key| key.scope == root.scope)
+            .cloned()
+            .collect();
+        if owned.is_empty() {
+            return false;
+        }
+        crate::sealed_vault::within_scope_opt(root.scope.as_deref(), || {
+            owned
+                .iter()
+                .any(|key| self.get(&key.id).is_ok_and(|record| record.root_seq() == root.seq))
+        })
     }
 
     /// Trusted adapters share one claim, supervisor reservation and journal. They
@@ -1377,18 +1446,20 @@ impl Engine {
     where
         F: FnOnce(Arc<Self>, String) -> io::Result<()> + Send + 'static,
     {
+        let active_scope = self.current_vault_scope();
+        let key = RunKey::new(active_scope.clone(), id);
         let mut owned = self.owned.lock();
-        if owned.contains(id) || !self.with_journal(|j| j.claim(id, width))? {
+        if owned.contains(&key) || !self.with_journal(|j| j.claim(id, width))? {
             return Ok(false);
         }
-        owned.insert(id.into());
+        owned.insert(key.clone());
         // Shown supervised before its attempt can run: a reader never sees it running unowned.
         drop(owned);
         self.notify_activity();
         let engine = self.clone();
         let id = id.to_owned();
         let thread_id = id.clone();
-        let active_scope = crate::sealed_vault::current_scope();
+        let thread_key = key.clone();
         let launched = std::thread::Builder::new()
             .name(format!("execution-{id}"))
             .spawn(move || {
@@ -1404,23 +1475,23 @@ impl Engine {
                         .get(&thread_id)
                         .is_ok_and(|record| !matches!(record.state, State::Starting | State::Running))
                     {
-                        engine.active.lock().unwrap().remove(&thread_id);
+                        engine.active.lock().unwrap().remove(&thread_key);
                     }
                     // A run its preparation left queued may already be told what it waits for.
                     let mut progress = engine.progress.lock();
-                    if progress.get(&thread_id).is_none_or(|held| held.waiting.is_none()) {
-                        progress.remove(&thread_id);
+                    if progress.get(&thread_key).is_none_or(|held| held.waiting.is_none()) {
+                        progress.remove(&thread_key);
                     }
                     drop(progress);
-                    engine.previews.lock().unwrap().remove(&thread_id);
-                    engine.texts.lock().unwrap().remove(&thread_id);
-                    engine.run_stops.lock().unwrap().remove(&thread_id);
-                    engine.owned.lock().remove(&thread_id);
+                    engine.previews.lock().unwrap().remove(&thread_key);
+                    engine.texts.lock().unwrap().remove(&thread_key);
+                    engine.run_stops.lock().unwrap().remove(&thread_key);
+                    engine.owned.lock().remove(&thread_key);
                     engine.notify_activity();
                 });
             });
         if let Err(error) = launched {
-            self.owned.lock().remove(&id);
+            self.owned.lock().remove(&key);
             self.fail_unstarted(&id, "executor_launch_failed", format!("Couldn't start the process that runs this ({error})."))?;
             return Err(error);
         }
@@ -1429,97 +1500,101 @@ impl Engine {
 
     /// The durable actor record precedes delivery. Transport loss never calls this.
     pub(crate) fn cancel(&self, id: &str, actor: &str) -> io::Result<Execution> {
+        let scope = self.current_vault_scope();
+        let key = RunKey::new(scope.clone(), id);
         let (record, halt, flush_token) = {
             let preparations = self.preparations.lock().unwrap();
             let owned = self.owned.lock();
             let mut progress = self.progress.lock();
             let mut flush_token = None;
-            let (mut record, halt) = stop_preparation(&preparations, id, || {
+            let (mut record, halt) = stop_preparation(&preparations, &key, || {
                 let (rec, token) =
-                    self.with_journal_deferred(|j| j.cancel_observed(id, actor, progress.get(id)))?;
+                    self.with_journal_deferred(|j| j.cancel_observed(id, actor, progress.get(&key)))?;
                 flush_token = token;
                 Ok(rec)
             })?;
-            progress.remove(id);
-            overlay_observation(&mut record, &owned, &progress);
+            progress.remove(&key);
+            overlay_observation(scope.as_deref(), &mut record, &owned, &progress);
             (record, halt, flush_token)
         };
         Self::flush_journal_token(flush_token)?;
         if let Some(halt) = halt { let _ = halt(); }
-        self.deliver_cancellation(&record);
+        self.deliver_cancellation(&key, &record);
         Ok(record)
     }
 
     /// Explicit native cancellation also fences an actor/ID not yet accepted by Run.
     pub(crate) fn cancel_run(&self, actor: &str, id: &str) -> io::Result<Execution> {
-        let (record, halt, flush_token) = {
+        let scope = self.current_vault_scope();
+        let (record, prior_key, halt, flush_token) = {
             let preparations = self.preparations.lock().unwrap();
             let owned = self.owned.lock();
             let mut progress = self.progress.lock();
-            let ((mut record, halt, prior_id), flush_token) =
+            let ((mut record, halt, prior_key), flush_token) =
                 self.with_journal_deferred(|journal| {
                     let prior = journal.reserve_run_cancellation(actor, id)?;
-                    let (record, halt) = stop_preparation(&preparations, &prior.id, || {
-                        journal.cancel_observed(&prior.id, actor, progress.get(&prior.id))
+                    let prior_key = RunKey::new(scope.clone(), &prior.id);
+                    let (record, halt) = stop_preparation(&preparations, &prior_key, || {
+                        journal.cancel_observed(&prior.id, actor, progress.get(&prior_key))
                     })?;
-                    Ok((record, halt, prior.id))
+                    Ok((record, halt, prior_key))
                 })?;
             if let Some(vault) = &self.sealed_vault {
-                if let Some(scope_id) = crate::sealed_vault::current_scope() {
+                if let Some(scope_id) = scope.as_deref() {
                     if let Some(sub) = record.submission.as_ref() {
                         let stored = crate::journal::stored_id(
                             record.invocation.local_private.as_ref(),
                             &sub.request_id,
                         );
-                        vault.register_run(&scope_id, &sub.actor, &stored);
+                        vault.register_run(scope_id, &sub.actor, &stored);
                     }
                 }
             }
-            progress.remove(&prior_id);
-            overlay_observation(&mut record, &owned, &progress);
-            (record, halt, flush_token)
+            progress.remove(&prior_key);
+            overlay_observation(scope.as_deref(), &mut record, &owned, &progress);
+            (record, prior_key, halt, flush_token)
         };
         Self::flush_journal_token(flush_token)?;
         if let Some(halt) = halt { let _ = halt(); }
-        self.deliver_cancellation(&record);
+        self.deliver_cancellation(&prior_key, &record);
         Ok(record)
     }
 
     /// Return a cooperative [`Cancel`] (`Stop`) for run `id` that triggers immediately if the run
     /// is already cancelled/faulted or whenever `cancel` / `cancel_run` / `fault` fires (`cr-358`).
     pub(crate) fn run_stop(&self, id: &str) -> Cancel {
+        let key = self.run_key(id);
         let stop = self
             .run_stops
             .lock()
             .unwrap()
-            .entry(id.to_owned())
+            .entry(key.clone())
             .or_default()
             .clone();
         let already_cancelled = self
             .get(id)
             .ok()
             .is_some_and(|r| r.cancel_actor.is_some() || r.state == State::Canceled)
-            || self.faults.lock().unwrap().contains_key(id);
+            || self.faults.lock().unwrap().contains_key(&key);
         if already_cancelled {
             stop.cancel();
         }
         stop
     }
 
-    fn cancel_run_stop(&self, id: &str) {
-        if let Some(stop) = self.run_stops.lock().unwrap().get(id).cloned() {
+    fn cancel_run_stop_key(&self, key: &RunKey) {
+        if let Some(stop) = self.run_stops.lock().unwrap().get(key).cloned() {
             stop.cancel();
         }
     }
 
-    fn deliver_cancellation(&self, record: &Execution) {
-        self.cancel_run_stop(&record.id);
+    fn deliver_cancellation(&self, key: &RunKey, record: &Execution) {
+        self.cancel_run_stop_key(key);
         self.notify_activity();
         if record.state.terminal() {
             return;
         }
-        let id = &record.id;
-        let stop = self.active.lock().unwrap().get(id).cloned();
+        let stop = self.active.lock().unwrap().get(key).cloned();
         if let Some(stop) = stop {
             // Delivery failure does not revoke the already committed cancellation authority.
             let _ = stop();
@@ -1565,23 +1640,24 @@ impl Engine {
     }
 
     fn set_waiting(&self, id: &str, reason: Option<String>, place: Option<u32>) -> io::Result<()> {
+        let key = self.run_key(id);
         let mut progress = self.progress.lock();
-        if progress.get(id).map_or(reason.is_none(), |held| held.waiting == reason && held.place == place) {
+        if progress.get(&key).map_or(reason.is_none(), |held| held.waiting == reason && held.place == place) {
             return Ok(());
         }
         let mut record = self.read_journal(|j| j.get(id))?;
         if record.state != State::Queued {
             return Ok(());
         }
-        if let Some(snapshot) = progress.get(id) {
+        if let Some(snapshot) = progress.get(&key) {
             snapshot.overlay(&mut record);
         }
         if record.revision >= record.revision_ceiling {
-            record = self.with_journal_coalesced(|j| j.reserve_observations(id, progress.get(id)))?;
+            record = self.with_journal_coalesced(|j| j.reserve_observations(id, progress.get(&key)))?;
         }
-        let waits = progress.get(id).and_then(|held| held.waits.clone());
+        let waits = progress.get(&key).and_then(|held| held.waits.clone());
         progress.insert(
-            id.into(),
+            key,
             ProgressSnapshot {
                 completed_units: record.completed_units,
                 detail: record.progress.clone().unwrap_or_default(),
@@ -1625,8 +1701,9 @@ impl Engine {
         completed_units: Option<u64>,
         mut detail: String,
     ) -> io::Result<()> {
+        let key = self.run_key(id);
         // This map has at most one entry per supervised execution, never an event history.
-        if !self.owned.lock().contains(id) {
+        if !self.owned.lock().contains(&key) {
             return Ok(());
         }
         const MAX_DETAIL_BYTES: usize = 2048;
@@ -1642,8 +1719,8 @@ impl Engine {
         if record.state.terminal() {
             return Ok(());
         }
-        let waits = progress.get(id).and_then(|snapshot| snapshot.waits.clone());
-        if let Some(snapshot) = progress.get(id) {
+        let waits = progress.get(&key).and_then(|snapshot| snapshot.waits.clone());
+        if let Some(snapshot) = progress.get(&key) {
             snapshot.overlay(&mut record);
         }
         let completed_units = completed_units.unwrap_or(record.completed_units);
@@ -1655,7 +1732,7 @@ impl Engine {
             return Ok(());
         }
         if record.revision >= record.revision_ceiling {
-            record = self.with_journal_coalesced(|j| j.reserve_observations(id, progress.get(id)))?;
+            record = self.with_journal_coalesced(|j| j.reserve_observations(id, progress.get(&key)))?;
         }
         // Weights still arriving show over it; it shows once they are here.
         let (detail, waits) = match waits {
@@ -1663,7 +1740,7 @@ impl Engine {
             None => (detail, None),
         };
         progress.insert(
-            id.into(),
+            key,
             ProgressSnapshot {
                 completed_units,
                 detail,
@@ -1683,9 +1760,9 @@ impl Engine {
     }
 
     /// The run whose box shows run `id`'s previews: its root, a call's caller's caller and so on.
-    fn preview_root(&self, id: &str) -> String {
+    fn preview_root(&self, id: &str) -> RunKey {
         let root = self.get(id).map(|record| record.invocation.root).unwrap_or_default();
-        if root.is_empty() { id.to_owned() } else { root }
+        self.run_key(if root.is_empty() { id } else { &root })
     }
 
     /// Run `id`'s executor makes previews when told through `watch`, at once if a client asks
@@ -1738,13 +1815,14 @@ impl Engine {
     /// Run `id`'s executor sent a preview: its root's newest now, and the root's progress says so
     /// (`preview`), so a client following it fetches this one.
     pub(crate) fn observe_preview(&self, id: &str, frame: &executor_api::PreviewFrame) -> io::Result<()> {
-        if frame.data.is_empty() || frame.data.len() > PREVIEW_BYTES || !self.owned.lock().contains(id) {
+        let key = self.run_key(id);
+        if frame.data.is_empty() || frame.data.len() > PREVIEW_BYTES || !self.owned.lock().contains(&key) {
             return Ok(());
         }
-        let id = &self.preview_root(id);
+        let root = self.preview_root(id);
         let n = {
             let mut previews = self.previews.lock().unwrap();
-            let entry = previews.entry(id.clone()).or_default();
+            let entry = previews.entry(root.clone()).or_default();
             let n = entry.latest.as_ref().map_or(1, |preview| preview.n + 1);
             entry.latest = Some(Arc::new(Preview {
                 n,
@@ -1758,7 +1836,7 @@ impl Engine {
             }));
             n
         };
-        let held = self.progress.lock().get(id).map(|snapshot| {
+        let held = self.progress.lock().get(&root).map(|snapshot| {
             let own = snapshot.waits.as_ref().map_or(&snapshot.detail, |(_, own)| own);
             (snapshot.completed_units, own.clone())
         });
@@ -1766,18 +1844,19 @@ impl Engine {
         let mut payload: Value = serde_json::from_str(&own).unwrap_or(Value::Null);
         let Some(fields) = payload.as_object_mut() else { return Ok(()) };
         fields.insert("preview".into(), n.into());
-        self.observe_progress(id, units, payload.to_string())
+        self.observe_progress(&root.id, units, payload.to_string())
     }
 
     /// Run `id`'s executor sent words of a text output (`kind: text`): appended to what it said of
     /// it, for its followers to hear. Memory only, and only while it runs.
     pub(crate) fn observe_text(&self, id: &str, frame: &executor_api::TextFrame) {
-        if frame.delta.is_empty() || frame.output.is_empty() || !self.owned.lock().contains(id) {
+        let key = self.run_key(id);
+        if frame.delta.is_empty() || frame.output.is_empty() || !self.owned.lock().contains(&key) {
             return;
         }
         {
             let mut texts = self.texts.lock().unwrap();
-            let outputs = texts.entry(id.to_owned()).or_default();
+            let outputs = texts.entry(key).or_default();
             if outputs.values().map(String::len).sum::<usize>() + frame.delta.len() > TEXT_BYTES {
                 return;
             }
@@ -1789,8 +1868,9 @@ impl Engine {
     /// Run `id`'s text outputs past what a follower has heard of each (`heard`, bytes): each
     /// output, its item and the words it hasn't heard; `heard` moves past them.
     pub(crate) fn texts_after(&self, id: &str, heard: &mut BTreeMap<(String, u32), usize>) -> Vec<(String, u32, String)> {
+        let key = self.run_key(id);
         let texts = self.texts.lock().unwrap();
-        let Some(outputs) = texts.get(id) else { return vec![] };
+        let Some(outputs) = texts.get(&key) else { return vec![] };
         let mut news = vec![];
         for (key, text) in outputs {
             let at = heard.entry(key.clone()).or_default();
@@ -1804,8 +1884,9 @@ impl Engine {
 
     /// Whether run `id` has words a follower that heard `heard` hasn't.
     pub(crate) fn texts_untold(&self, id: &str, heard: &BTreeMap<(String, u32), usize>) -> bool {
+        let key = self.run_key(id);
         let texts = self.texts.lock().unwrap();
-        texts.get(id).is_some_and(|outputs| outputs.iter().any(|(key, text)| text.len() > heard.get(key).copied().unwrap_or(0)))
+        texts.get(&key).is_some_and(|outputs| outputs.iter().any(|(key, text)| text.len() > heard.get(key).copied().unwrap_or(0)))
     }
 
     /// The downloads run `id` waits on while they arrive (`access::meter`, cl-1205), shown over its own progress with no bytes of its
@@ -1826,10 +1907,11 @@ impl Engine {
 
     /// What run `id` waits on becomes what `change` makes of what it waited on.
     fn waits(&self, id: &str, change: impl FnOnce(Option<&Waits>) -> Option<Waits>) -> io::Result<()> {
-        let owned = self.owned.lock().contains(id);
+        let key = self.run_key(id);
+        let owned = self.owned.lock().contains(&key);
         let mut progress = self.progress.lock();
-        let waits = change(progress.get(id).and_then(|snapshot| snapshot.waits.as_ref()).map(|(held, _)| held));
-        if let (Some(snapshot), Some(now)) = (progress.get_mut(id), &waits) {
+        let waits = change(progress.get(&key).and_then(|snapshot| snapshot.waits.as_ref()).map(|(held, _)| held));
+        if let (Some(snapshot), Some(now)) = (progress.get_mut(&key), &waits) {
             if let Some((held, own)) = snapshot.waits.as_mut().filter(|pair| pair.0.same(now)) {
                 if held.left != now.left {
                     held.left = now.left;
@@ -1838,7 +1920,7 @@ impl Engine {
                 return Ok(());
             }
         }
-        if waits.is_none() && progress.get(id).is_none_or(|snapshot| snapshot.waits.is_none()) {
+        if waits.is_none() && progress.get(&key).is_none_or(|snapshot| snapshot.waits.is_none()) {
             return Ok(());
         }
         let mut record = self.read_journal(|j| j.get(id))?;
@@ -1846,7 +1928,7 @@ impl Engine {
             // Downloads that landed as the run left the queue (it is starting) stop showing over
             // its own progress, though it is not observed now: the meter's last word is this.
             if waits.is_none() {
-                if let Some(held) = progress.get_mut(id) {
+                if let Some(held) = progress.get_mut(&key) {
                     if let Some((_, own)) = held.waits.take() {
                         held.detail = own;
                     }
@@ -1854,7 +1936,7 @@ impl Engine {
             }
             return Ok(());
         }
-        let held = progress.get(id);
+        let held = progress.get(&key);
         if let Some(snapshot) = held {
             snapshot.overlay(&mut record);
         }
@@ -1863,14 +1945,14 @@ impl Engine {
             None => record.progress.clone().unwrap_or_default(),
         };
         if record.revision >= record.revision_ceiling {
-            record = self.with_journal_coalesced(|j| j.reserve_observations(id, progress.get(id)))?;
+            record = self.with_journal_coalesced(|j| j.reserve_observations(id, progress.get(&key)))?;
         }
         let (detail, waits) = match waits {
             Some(arriving) => (arriving.over(&own), Some((arriving, own))),
             None => (own, None),
         };
         progress.insert(
-            id.into(),
+            key,
             ProgressSnapshot {
                 completed_units: record.completed_units,
                 detail,
@@ -1889,11 +1971,11 @@ impl Engine {
         Ok(())
     }
 
-    /// A driver fault on a GPU run `id` holds: it fails with `failure` at once, its executor killed.
-    pub(crate) fn fault(&self, id: &str, failure: crate::journal::Failure) {
-        self.faults.lock().unwrap().insert(id.into(), failure);
-        self.cancel_run_stop(id);
-        let stop = self.active.lock().unwrap().get(id).cloned();
+    /// A driver fault on a GPU run `key` holds: it fails with `failure` at once, its executor killed.
+    pub(crate) fn fault_key(&self, key: &RunKey, failure: crate::journal::Failure) {
+        self.faults.lock().unwrap().insert(key.clone(), failure);
+        self.cancel_run_stop_key(key);
+        let stop = self.active.lock().unwrap().get(key).cloned();
         if let Some(stop) = stop {
             let _ = stop();
         }
@@ -1901,7 +1983,8 @@ impl Engine {
 
     /// A faulted run's failure is its fault: what its executor then said is the consequence.
     fn faulted(&self, id: &str, outcome: Outcome) -> Outcome {
-        match (self.faults.lock().unwrap().remove(id), outcome) {
+        let key = self.run_key(id);
+        match (self.faults.lock().unwrap().remove(&key), outcome) {
             (Some(fault), Outcome::Failed(said)) => {
                 if !self.zero_trace && matches!(self.private_storage(id), Ok(None)) {
                     tracing::warn!("run {id}: after its fault, {}: {}", said.code, said.message);
@@ -1915,6 +1998,7 @@ impl Engine {
     }
 
     pub(crate) fn finish(&self, id: &str, outcome: Outcome) -> io::Result<Execution> {
+        let key = self.run_key(id);
         let outcome = self.faulted(id, outcome);
         let held = self.held_memo(id, &outcome);
         let mut progress = self.progress.lock();
@@ -1922,7 +2006,7 @@ impl Engine {
         let (record, flush_token) = self.with_journal_deferred(|journal| {
             if matches!(outcome, Outcome::Completed(_)) {
                 // A warning never stands between a run and its result.
-                if let Err(error) = journal.warn_unapplied_attention(id, progress.get(id)) {
+                if let Err(error) = journal.warn_unapplied_attention(id, progress.get(&key)) {
                     if !self.zero_trace && journal.private_descriptor(id).is_ok_and(|scope| scope.is_none()) {
                         tracing::warn!("run {id}: attention pin warning not logged: {error}");
                     } else {
@@ -1930,11 +2014,11 @@ impl Engine {
                     }
                 }
             }
-            journal.finish_observed(id, outcome, progress.get(id), held)
+            journal.finish_observed(id, outcome, progress.get(&key), held)
         })?;
         if record.state.terminal() {
-            progress.remove(id);
-            if let Some(stop) = self.run_stops.lock().unwrap().remove(id) {
+            progress.remove(&key);
+            if let Some(stop) = self.run_stops.lock().unwrap().remove(&key) {
                 if matches!(record.state, State::Canceled | State::Failed) {
                     stop.cancel();
                 }
@@ -1965,10 +2049,11 @@ impl Engine {
     pub(crate) fn defer_completion(
         self: &Arc<Self>, id: &str, outcome: Outcome, processes: Vec<Birth>,
     ) -> io::Result<()> {
+        let key = self.run_key(id);
         let outcome = self.faulted(id, outcome);
         let flush_token = {
             let progress = self.progress.lock();
-            self.with_journal_deferred(|j| j.defer_completion(id, outcome, processes, progress.get(id)))?.1
+            self.with_journal_deferred(|j| j.defer_completion(id, outcome, processes, progress.get(&key)))?.1
         };
         Self::flush_journal_token(flush_token)?;
         Ok(())
@@ -2113,12 +2198,14 @@ impl Engine {
     /// journal purge. Caller MUST hold `self.object_custody`.
     fn reclaim_purged_artifacts(&self, purged: &crate::journal::PurgedExecution) -> io::Result<()> {
         let run_root = self.run_data_root();
+        let scope = self.current_vault_scope();
         for exec_id in &purged.execution_ids {
-            self.triage_memory.lock().unwrap().remove(exec_id);
-            self.previews.lock().unwrap().remove(exec_id);
-            self.texts.lock().unwrap().remove(exec_id);
-            self.progress.lock().remove(exec_id);
-            self.faults.lock().unwrap().remove(exec_id);
+            let key = RunKey::new(scope.clone(), exec_id);
+            self.triage_memory.lock().unwrap().remove(&key);
+            self.previews.lock().unwrap().remove(&key);
+            self.texts.lock().unwrap().remove(&key);
+            self.progress.lock().remove(&key);
+            self.faults.lock().unwrap().remove(&key);
             for sub in ["results", "staging", "scratch"] {
                 let dir = run_root.join(sub).join(exec_id);
                 if let Err(error) = fs::remove_dir_all(&dir) {
@@ -2212,12 +2299,13 @@ impl Engine {
         birth: Birth,
         cancel: Halt,
     ) -> io::Result<()> {
+        let key = self.run_key(id);
         self.with_journal_coalesced(|j| j.register_process(id, birth.clone()))?;
         self.watch_process(birth)?;
         self.active
             .lock()
             .unwrap()
-            .insert(id.into(), cancel.clone());
+            .insert(key, cancel.clone());
         self.notify_activity();
         let record = self.get(id)?;
         if record.cancel_actor.is_some() {
@@ -2229,8 +2317,9 @@ impl Engine {
     /// A quiescent invocation no longer owns its pooled executor. Its CPU output work remains
     /// owned by the same managed worker; restart reconciliation must not wait on a later borrower.
     pub(crate) fn returned_managed(&self, id: &str, birth: &Birth) -> io::Result<()> {
+        let key = self.run_key(id);
         let progress = self.progress.lock();
-        self.with_journal_coalesced(|j| j.returned_process(id, birth, progress.get(id)))?;
+        self.with_journal_coalesced(|j| j.returned_process(id, birth, progress.get(&key)))?;
         drop(progress);
         self.notify_activity();
         Ok(())
@@ -2254,13 +2343,14 @@ impl Engine {
     /// Write and bind a failed attempt's triage bundle before the run settles. A failure to
     /// keep it is reported, never fatal to the settlement.
     pub(crate) fn record_triage(&self, id: &str, facts: &crate::triage::Facts) {
+        let key = self.run_key(id);
         let executor = self.get(id).ok().and_then(|record| record.executor);
         let result = if self.zero_trace {
             crate::triage::build(facts, executor.as_ref()).and_then(|(triage_ref, bytes)| {
                 self.triage_memory
                     .lock()
                     .unwrap()
-                    .insert(id.to_owned(), (triage_ref.clone(), bytes));
+                    .insert(key, (triage_ref.clone(), bytes));
                 self.with_journal(|j| j.bind_triage(id, &triage_ref))
             })
         } else {
@@ -2291,7 +2381,8 @@ impl Engine {
     /// The run's triage bundle bytes and their reference, if it kept one.
     pub(crate) fn triage(&self, id: &str) -> io::Result<Option<(crate::triage::TriageRef, Vec<u8>)>> {
         if self.zero_trace {
-            return Ok(self.triage_memory.lock().unwrap().get(id).cloned());
+            let key = self.run_key(id);
+            return Ok(self.triage_memory.lock().unwrap().get(&key).cloned());
         }
         let Some(triage) = self.read_journal(|j| j.triage(id))? else {
             return Ok(None);
@@ -2346,12 +2437,14 @@ impl Engine {
     /// Reconcile a previous service incarnation without adopting or repeating authored work.
     /// A live/unknown process birth keeps its obligation charged and nonterminal.
     pub(crate) fn reconcile(&self) -> io::Result<Vec<Execution>> {
+        let scope = self.current_vault_scope();
         let owned = self.owned.lock();
         let changed = self.with_journal(|journal| {
             let mut changed = false;
             for record in journal.active(usize::MAX)? {
+                let key = RunKey::new(scope.clone(), &record.id);
                 if !matches!(record.state, State::Starting | State::Running)
-                    || owned.contains(&record.id)
+                    || owned.contains(&key)
                 {
                     continue;
                 }
@@ -2404,8 +2497,11 @@ impl Engine {
         })?;
         drop(owned);
         if changed {
-            self.active.lock().unwrap().retain(|id, _| {
-                self.get(id)
+            self.active.lock().unwrap().retain(|key, _| {
+                if key.scope != scope {
+                    return true;
+                }
+                self.get(&key.id)
                     .is_ok_and(|record| matches!(record.state, State::Starting | State::Running))
             });
             self.notify_activity();
@@ -2551,19 +2647,21 @@ impl Engine {
 }
 
 fn overlay_observation(
+    scope: Option<&str>,
     record: &mut Execution,
-    owned: &HashSet<String>,
-    progress: &HashMap<String, ProgressSnapshot>,
+    owned: &HashSet<RunKey>,
+    progress: &HashMap<RunKey, ProgressSnapshot>,
 ) {
     if record.state.terminal() {
         return;
     }
-    if !owned.contains(&record.id) && record.state == State::Running {
+    let key = RunKey::new(scope.map(str::to_owned), &record.id);
+    if !owned.contains(&key) && record.state == State::Running {
         // A new owner cannot reproduce lost volatile events. Its snapshot advances to
         // the old reservation ceiling so clients' numeric cursors never move backward.
         record.revision = record.revision.max(record.revision_ceiling);
     }
-    if let Some(snapshot) = progress.get(&record.id) {
+    if let Some(snapshot) = progress.get(&key) {
         snapshot.overlay(record);
     }
 }

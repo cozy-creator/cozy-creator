@@ -23,6 +23,7 @@ use crate::{
     },
     launch_identity::Seal,
     memory::{self, MemoryLog, Tenant},
+    sealed_vault::{RootKey, RunKey},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1465,7 +1466,8 @@ pub(crate) struct Pool {
     /// The calls running on its GPUs, by request: the host rule reads them.
     running: memory::Running,
     /// Each run with an executor on its GPUs, by request: its lane, which a GPU fault fails.
-    lanes: Mutex<BTreeMap<String, std::ops::Range<usize>>>,
+    /// Active GPU executions, by scope-qualified run key, and the envelope lane each runs on.
+    lanes: Mutex<BTreeMap<RunKey, std::ops::Range<usize>>>,
     /// Driver faults that failed no run, by GPU: the next run ending there carries them.
     unreported: Mutex<Vec<(usize, String)>>,
     /// GPUs out of service, by the killed executor stuck in the kernel that holds their memory (cl-935).
@@ -1851,11 +1853,30 @@ impl Drop for WakeOnExit {
     }
 }
 
-/// Whether an accepted call waits in the queue for a GPU: any, or of `root` or an older root.
-fn gpu_request_queued(engine: &Engine, root: Option<u64>) -> bool {
-    engine.ready().is_ok_and(|ready| ready.iter().any(|record| {
-        record.invocation.degree > 0 && root.is_none_or(|root| record.root_seq() <= root)
-    }))
+/// Whether an accepted call waits in the queue for a GPU: any, or of `root` or an older root
+/// (across all unlocked scopes).
+fn gpu_request_queued(engine: &Engine, root: Option<&RootKey>) -> bool {
+    for scope in engine.dispatch_scopes() {
+        let matched = crate::sealed_vault::within_scope_opt(scope.as_deref(), || {
+            engine.read_journal(|j| j.ready()).is_ok_and(|ready| {
+                ready.iter().any(|record| {
+                    if record.invocation.degree == 0 {
+                        return false;
+                    }
+                    match root {
+                        None => true,
+                        Some(rk) if rk.scope == scope => record.root_seq() <= rk.seq,
+                        // Any real queued GPU request in another scope also preempts a prefetch hint.
+                        Some(_) => true,
+                    }
+                })
+            })
+        });
+        if matched {
+            return true;
+        }
+    }
+    false
 }
 
 impl Pool {
@@ -2519,6 +2540,7 @@ impl Pool {
         // completely idle (`registered_lane_stream_count() == 0`) node-wide `cozy-runtime` daemon
         // so both processes exit cleanly and return 100% of VRAM (`0 MiB` residual).
         let mut terminated_idle_daemons = 0usize;
+        let run_key = engine.run_key(id);
         let gpu_shared_with_active = incoming.degree > 0
             && self
                 .lanes
@@ -2526,7 +2548,7 @@ impl Pool {
                 .unwrap()
                 .iter()
                 .any(|(run, other_lane)| {
-                    run.as_str() != id && incoming.lane().any(|d| other_lane.contains(&d))
+                    *run != run_key && incoming.lane().any(|d| other_lane.contains(&d))
                 });
         if incoming.degree > 0 && !incoming.executor.is_lane_attached() && !gpu_shared_with_active {
             let mut min_gpu_total: Option<u64> = None;
@@ -2578,7 +2600,7 @@ impl Pool {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|(run, _)| run.as_str() != id)
+                .filter(|(run, _)| **run != run_key)
                 .map(|(_, lane)| lane.clone())
                 .collect();
             let check: Vec<_> = lane
@@ -2656,8 +2678,9 @@ impl Pool {
         if self.config.host.mode != HostMode::Dedicated {
             return Ok(());
         }
+        let run_key = engine.run_key(id);
         let other: Vec<_> = self.lanes.lock().unwrap().iter()
-            .filter(|(run, _)| run.as_str() != id)
+            .filter(|(run, _)| **run != run_key)
             .map(|(_, lane)| lane.clone())
             .collect();
         let check: Vec<_> = lane.filter(|index| !other.iter().any(|lane| lane.contains(index)))
@@ -3387,15 +3410,15 @@ impl Pool {
                 self.end_session(&key);
             }
         }
-        let runs: Vec<String> = self.lanes.lock().unwrap().iter()
-            .filter(|(_, lane)| lane.contains(&device)).map(|(id, _)| id.clone()).collect();
+        let runs: Vec<RunKey> = self.lanes.lock().unwrap().iter()
+            .filter(|(_, lane)| lane.contains(&device)).map(|(key, _)| key.clone()).collect();
         tracing::warn!("{fault}: failing {} run(s) on it", runs.len());
         if runs.is_empty() {
             self.unreported.lock().unwrap().push((device, format!("{fault}, between runs")));
         }
         let Some(engine) = self.engine.get().and_then(Weak::upgrade) else { return };
-        for id in runs {
-            engine.fault(&id, Failure::machine("gpu_fault", fault.to_string()));
+        for key in runs {
+            engine.fault_key(&key, Failure::machine("gpu_fault", fault.to_string()));
         }
     }
 
@@ -5130,7 +5153,7 @@ impl Pool {
         }
         Ok(plan)
     }
-    fn permit(self: &Arc<Self>, root: Option<u64>, family: Option<&str>, devices: std::ops::Range<usize>, claims: &Claims) -> Option<Permit> {
+    fn permit(self: &Arc<Self>, root: Option<&RootKey>, family: Option<&RunKey>, devices: std::ops::Range<usize>, claims: &Claims) -> Option<Permit> {
         let token = self.allocations.call(root, family, devices, claims)?;
         Some(Permit { pool: self.clone(), token })
     }
@@ -5138,26 +5161,42 @@ impl Pool {
     pub(crate) fn begin_dispatch_pass(&self) {
         self.allocations.begin_dispatch_pass();
     }
+    /// Physical per-GPU occupancy and out-of-service snapshot in envelope index order `0..N`
+    /// for contiguous-range width estimation (`Codex §5`).
+    pub(crate) fn physical_device_occupancy(
+        &self,
+    ) -> (Vec<(bool, bool, Option<RootKey>)>, Vec<(RunKey, std::ops::Range<usize>)>) {
+        let states = self.allocations.device_states();
+        let active_lanes: Vec<(RunKey, std::ops::Range<usize>)> = self
+            .lanes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(key, lane)| (key.clone(), lane.clone()))
+            .collect();
+        (states, active_lanes)
+    }
     /// A deviceless root's allocation, `width` GPUs, held while its call runs. None for a
     /// root with no GPU work.
     pub(crate) fn root(self: &Arc<Self>, engine: &Arc<Engine>, record: &Execution, width: usize) -> Option<RootAllocation> {
         (width > 0).then(|| RootAllocation {
             hold: self.allocations.register_with_priority(
-                record.root_seq(),
+                engine.root_key(record.root_seq()),
                 width,
                 record.invocation.priority,
+                record.accepted_at_ms,
             ),
             pool: self.clone(),
             engine: Arc::downgrade(engine),
         })
     }
     /// Whether root `root` holds GPUs whose width is still to be chosen: it never bound a lane (`Allocations::open`).
-    pub(crate) fn open(&self, root: u64) -> bool {
+    pub(crate) fn open(&self, root: &RootKey) -> bool {
         self.allocations.open(root)
     }
     /// Root `root`'s width as the machine packs its queue now, while it is open, and about how long it waits for it
     /// (`Allocations::choose`).
-    pub(crate) fn choose(&self, root: u64, width: u32, wait_ms: Option<u64>) {
+    pub(crate) fn choose(&self, root: &RootKey, width: u32, wait_ms: Option<u64>) {
         self.allocations.choose(root, width as usize, wait_ms);
     }
     /// When dispatch next re-plans an open root's told GPU wait, absent events (`Allocations::told_due`).
@@ -5166,14 +5205,14 @@ impl Pool {
     }
     /// `Context.release_gpus()` of a root: its lane ends now; its next step queues again at
     /// its original place.
-    pub(crate) fn release(&self, engine: &Engine, root: u64) {
+    pub(crate) fn release(&self, engine: &Engine, root: &RootKey) {
         if let Some(lane) = self.allocations.release(root) {
             self.note_gpus(engine, root, "release", lane, None);
         }
     }
     /// Yield only an idle between-step lane for source I/O. An active GPU parent keeps
     /// its registered lane so its awaited family child can enter after the source arrives.
-    pub(crate) fn release_for_fetch(&self, engine: &Engine, root: u64) {
+    pub(crate) fn release_for_fetch(&self, engine: &Engine, root: &RootKey) {
         if let Some(lane) = self.allocations.release_between_steps(root) {
             self.note_gpus(engine, root, "release", lane, None);
         }
@@ -5187,21 +5226,24 @@ impl Pool {
     pub(crate) fn root_lane(
         &self,
         engine: &Engine,
-        root: u64,
+        root: &RootKey,
         claims: &mut Claims,
         affinity: &crate::gpu_allocation::GpuAffinity,
     ) -> Result<std::ops::Range<usize>, Option<String>> {
         let (lane, yielded) = self.allocations.lane_with_affinity(root, claims, affinity);
         for (holder, lane) in yielded {
-            self.note_gpus(engine, holder, "release", lane, Some(root));
+            self.note_gpus(engine, &holder, "release", lane, Some(root));
         }
         match lane {
             crate::gpu_allocation::Lane::Held { lane, new } => {
                 if new {
                     self.note_gpus(engine, root, "grant", lane.clone(), None);
                     // Its width, chosen as this call went (cl-1187): what its later calls are prepared at and its time is counted at.
-                    if let Err(error) = engine.set_width(&root.to_string(), lane.len() as u32) {
-                        tracing::warn!(root, "its width was not kept: {error}");
+                    let root_id = root.id_string();
+                    if let Err(error) = crate::sealed_vault::within_scope_opt(root.scope.as_deref(), || {
+                        engine.set_width(&root_id, lane.len() as u32)
+                    }) {
+                        tracing::warn!(%root, "its width was not kept: {error}");
                     }
                 }
                 Ok(lane)
@@ -5209,20 +5251,31 @@ impl Pool {
             crate::gpu_allocation::Lane::Waiting { behind, blocker, new } => {
                 // Ended, with no thread of it left to drop what it holds, and still holding it: an
                 // attempt's slots end before its thread does, so this order rules out its teardown.
-                if let crate::gpu_allocation::Blocker::Request { seq, hint: false } = blocker {
-                    let holder = engine.get(&seq.to_string()).ok();
+                if let crate::gpu_allocation::Blocker::Request { root: holder_root, hint: false } = blocker {
+                    let holder_id = holder_root.id_string();
+                    let holder = crate::sealed_vault::within_scope_opt(holder_root.scope.as_deref(), || {
+                        engine.get(&holder_id)
+                    })
+                    .ok();
                     if holder.as_ref().is_none_or(|record| record.state.terminal())
-                        && !engine.root_in_flight(seq) && self.allocations.holds(seq)
+                        && !engine.root_in_flight(&holder_root)
+                        && self.allocations.holds(&holder_root)
                     {
-                        let name = holder.and_then(|record| record.submission.map(|s| s.request_id))
-                            .filter(|id| !id.is_empty()).unwrap_or_else(|| "Another render".into());
+                        let name = if holder_root.scope == root.scope {
+                            holder
+                                .and_then(|record| record.submission.map(|s| s.request_id))
+                                .filter(|id| !id.is_empty())
+                                .unwrap_or_else(|| "Another render".into())
+                        } else {
+                            "Another render".into()
+                        };
                         // Nothing else will release its lane, and no command restarts a rented Engine.
-                        if let Some(lane) = self.allocations.release(seq) {
-                            tracing::warn!(root, holder = seq, "the GPU lane {lane:?} of {name}, which has ended, was never released: released now");
-                            self.note_gpus(engine, seq, "release", lane, Some(root));
+                        if let Some(lane) = self.allocations.release(&holder_root) {
+                            tracing::warn!(%root, holder = %holder_root, "the GPU lane {lane:?} of {name}, which has ended, was never released: released now");
+                            self.note_gpus(engine, &holder_root, "release", lane, Some(root));
                         }
                         // A call slot is a thread's, which may still be on the card: that one isn't ours to take.
-                        if self.allocations.holds(seq) {
+                        if self.allocations.holds(&holder_root) {
                             return Err(Some(format!("{name} ended but still holds the GPU this run needs, and nothing will \
                                 free it, so this run failed instead of waiting.")));
                         }
@@ -5230,8 +5283,13 @@ impl Pool {
                     }
                 }
                 // A root not started yet just stays queued.
-                if new && engine.get(&root.to_string()).is_ok_and(|record| matches!(record.state, State::Starting | State::Running)) {
-                    self.note_gpus(engine, root, "wait", 0..0, behind);
+                let root_id = root.id_string();
+                let root_running = crate::sealed_vault::within_scope_opt(root.scope.as_deref(), || {
+                    engine.get(&root_id)
+                })
+                .is_ok_and(|record| matches!(record.state, State::Starting | State::Running));
+                if new && root_running {
+                    self.note_gpus(engine, root, "wait", 0..0, behind.as_ref());
                 }
                 Err(None)
             }
@@ -5239,16 +5297,27 @@ impl Pool {
     }
     /// A root's allocation changed (`grant`, `wait` behind `behind`, `release`): one `gpu`
     /// entry on its log, with its envelope GPUs and width.
-    fn note_gpus(&self, engine: &Engine, root: u64, state: &str, gpus: std::ops::Range<usize>, behind: Option<u64>) {
-        let request = |seq: u64| engine.get(&seq.to_string()).ok()
-            .and_then(|record| record.submission.map(|s| s.request_id)).unwrap_or_default();
+    fn note_gpus(&self, engine: &Engine, root: &RootKey, state: &str, gpus: std::ops::Range<usize>, behind: Option<&RootKey>) {
+        // Never leak another encrypted vault scope's request_id into this root's log.
+        let behind_name = behind
+            .filter(|other| other.scope == root.scope)
+            .and_then(|other| {
+                let id = other.id_string();
+                crate::sealed_vault::within_scope_opt(other.scope.as_deref(), || engine.get(&id))
+                    .ok()
+                    .and_then(|record| record.submission.map(|s| s.request_id))
+            })
+            .unwrap_or_default();
         let width = self.allocations.width(root);
         let mut body = serde_json::json!({"gpu": {"state": state, "gpus": gpus.collect::<Vec<_>>(),
-            "width": width, "behind": behind.map(request).unwrap_or_default()}});
+            "width": width, "behind": behind_name}});
         if let Some(left) = self.allocations.wait_ms(root).filter(|_| state == "wait") {
             body["gpu"]["left_ms"] = left.max(1).into();
         }
-        if let Err(error) = engine.append_gpu(&root.to_string(), &body) {
+        let root_id = root.id_string();
+        if let Err(error) = crate::sealed_vault::within_scope_opt(root.scope.as_deref(), || {
+            engine.append_gpu(&root_id, &body)
+        }) {
             tracing::warn!("gpu allocation entry: {error}");
         }
     }
@@ -5804,19 +5873,21 @@ impl Pool {
         affinity.ram_load_ms = estimate_load_ms(model_bytes, SOONEST_RAM_LOAD_BYTES_PER_SEC);
         if self.devices.len() > 1 && affinity.cold_load_ms > 0 {
             let now_ms = crate::machine::lifecycle::now_ms().max(0) as u64;
-            let active_lanes: Vec<(String, std::ops::Range<usize>)> = self
+            let active_lanes: Vec<(RunKey, std::ops::Range<usize>)> = self
                 .lanes
                 .lock()
                 .unwrap()
                 .iter()
-                .map(|(id, lane)| (id.clone(), lane.clone()))
+                .map(|(key, lane)| (key.clone(), lane.clone()))
                 .collect();
             let mut unknown = std::collections::HashSet::<usize>::new();
-            for (run_id, lane) in active_lanes {
-                let rem = engine
-                    .get(&run_id)
-                    .ok()
-                    .and_then(|rec| estimate_run_remaining_ms(engine, &rec, now_ms));
+            for (run_key, lane) in active_lanes {
+                let rem = crate::sealed_vault::within_scope_opt(run_key.scope.as_deref(), || {
+                    engine
+                        .get(&run_key.id)
+                        .ok()
+                        .and_then(|rec| estimate_run_remaining_ms(engine, &rec, now_ms))
+                });
                 for d in lane {
                     match rem {
                         Some(ms) if !unknown.contains(&d) => {
@@ -5854,9 +5925,9 @@ impl Pool {
     /// it targets a different not-yet-loaded model, pre-stages its local TensorFS weights into
     /// host RAM in the background once the active GPU job is stepping (`stage_queued_next`).
     /// This grants no device permit, changes no queue order and never invokes its handler.
-    pub(crate) fn lookahead(self: &Arc<Self>, engine: &Arc<Engine>, next: Option<(&Execution, &Plan)>) {
-        let next = next.filter(|(record, plan)| plan.degree == 1 && record.invocation.parent.is_empty()
-            && engine.get(&record.id).is_ok_and(|now| now.state == State::Queued && now.cancel_actor.is_none()));
+    pub(crate) fn lookahead(self: &Arc<Self>, engine: &Arc<Engine>, next: Option<(&RunKey, &Execution, &Plan)>) {
+        let next = next.filter(|(key, record, plan)| plan.degree == 1 && record.invocation.parent.is_empty()
+            && engine.get_in_scope(key).is_ok_and(|now| now.state == State::Queued && now.cancel_actor.is_none()));
         self.stage_queued_next(engine, next);
         let leaders = self.leaders.lock().unwrap();
         let lane_leaders = self.lane_leaders.lock().unwrap();
@@ -5865,7 +5936,7 @@ impl Pool {
             .chain(lane_leaders.values())
             .enumerate()
             .collect();
-        let selected = next.and_then(|(record, plan)| {
+        let selected = next.and_then(|(key, _, plan)| {
             all_leaders
                 .iter()
                 .filter(|(_, leader)| {
@@ -5875,14 +5946,14 @@ impl Pool {
                         && leader
                             .lookahead
                             .as_ref()
-                            .is_some_and(|a| a.active() || a.pending(&record.id))
+                            .is_some_and(|a| a.active() || a.pending(key))
                 })
                 .min_by_key(|(_, leader)| {
                     (
                         !leader
                             .lookahead
                             .as_ref()
-                            .is_some_and(|a| a.pending(&record.id)),
+                            .is_some_and(|a| a.pending(key)),
                         leader.start,
                     )
                 })
@@ -5900,22 +5971,22 @@ impl Pool {
         for (ahead, current, selected) in offers {
             // Dispatch claims the journal before its worker borrows the Session. Leaving
             // Queue is not revocation: that worker may not have promoted the slot yet.
-            if ahead.queued().is_some_and(|id| engine.get(&id).is_ok_and(|record|
+            if ahead.queued().is_some_and(|key| engine.get_in_scope(&key).is_ok_and(|record|
                 matches!(record.state, State::Starting | State::Running) && record.cancel_actor.is_none())) {
                 continue;
             }
             let offered = next.filter(|_| selected);
             ahead.offer(
-                offered.map(|(record, plan)| {
-                    let scope = engine
+                offered.map(|(key, record, plan)| {
+                    let project_scope = engine
                         .private_storage(&record.id)
                         .ok()
                         .flatten()
                         .map(|s| s.project_id);
-                    prepare_request(record, plan, scope)
+                    (key.scope.clone(), prepare_request(record, plan, project_scope))
                 }),
                 &current,
-                offered.and_then(|(record, _)| record.submission.as_ref()).map(|submission| submission.request_id.as_str()),
+                offered.and_then(|(_, record, _)| record.submission.as_ref()).map(|submission| submission.request_id.as_str()),
             );
         }
     }
@@ -5929,7 +6000,7 @@ impl Pool {
     fn place(
         self: &Arc<Self>,
         plan: &Plan,
-        (root, family): (Option<u64>, Option<&str>),
+        (root, family): (Option<&RootKey>, Option<&RunKey>),
         lane: Option<std::ops::Range<usize>>,
         claims: &mut Claims,
     ) -> Option<(usize, Permit)> {
@@ -5939,7 +6010,7 @@ impl Pool {
     fn place_with_executor(
         self: &Arc<Self>,
         plan: &Plan,
-        (root, family): (Option<u64>, Option<&str>),
+        (root, family): (Option<&RootKey>, Option<&RunKey>),
         lane: Option<std::ops::Range<usize>>,
         native_executor: Option<&crate::native_executor::NativeExecutor>,
         claims: &mut Claims,
@@ -5966,7 +6037,7 @@ impl Pool {
                 self.allocations.claim(root, degree, claims);
             }
             (None, Some(root)) if lane.is_none() => hosts.iter().flat_map(|start| *start..start + degree).for_each(|d| {
-                claims[d].get_or_insert(root);
+                claims[d].get_or_insert_with(|| root.clone());
             }),
             (Some((start, _)), _) if !hosts.contains(start) => {
                 self.notes.note(serde_json::json!({"event": "place", "plan": plan.construction,
@@ -6000,7 +6071,7 @@ impl Pool {
         self: &Arc<Self>,
         engine: &Engine,
         plan: &Plan,
-        root: u64,
+        root: &RootKey,
         affinity: &crate::gpu_allocation::GpuAffinity,
         native_executor: Option<&crate::native_executor::NativeExecutor>,
     ) -> Option<(usize, Permit)> {
@@ -6011,18 +6082,18 @@ impl Pool {
             return None;
         }
         let vlm_footprint_bytes = plan_gpu_bytes_for_executor(plan, native_executor);
-        let active_lanes: Vec<(String, std::ops::Range<usize>)> = self
+        let active_lanes: Vec<(RunKey, std::ops::Range<usize>)> = self
             .lanes
             .lock()
             .unwrap()
             .iter()
-            .map(|(id, lane)| (id.clone(), lane.clone()))
+            .map(|(key, lane)| (key.clone(), lane.clone()))
             .collect();
         let vae_busy_gpus: std::collections::HashSet<usize> = active_lanes
             .iter()
-            .filter(|(run_id, _)| {
+            .filter(|(run_key, _)| {
                 engine
-                    .get(run_id)
+                    .get_in_scope(run_key)
                     .ok()
                     .is_some_and(|rec| is_in_peak_vae_stage(&rec))
             })
@@ -6101,7 +6172,7 @@ impl Pool {
             let (available, device, headroom) = (cand.available, cand.device, cand.headroom);
             if let Some(token) = self.allocations.call_shared_interactive(root, device, headroom) {
                 tracing::info!(
-                    root,
+                    %root,
                     gpu = %self.devices[device].entry,
                     available_mib = available >> 20,
                     live_free_mib = headroom.live_free_bytes.unwrap_or(0) >> 20,
@@ -6111,7 +6182,7 @@ impl Pool {
                 );
                 self.notes.note(serde_json::json!({
                     "event": "shared_interactive_admit",
-                    "root": root,
+                    "root": root.seq,
                     "plan": plan.construction,
                     "gpu": self.devices[device].entry,
                     "available_bytes": available,
@@ -6136,7 +6207,7 @@ impl Pool {
         self: &Arc<Self>,
         engine: &Engine,
         plan: &Plan,
-        (root, family): (Option<u64>, Option<&str>),
+        (root, family): (Option<&RootKey>, Option<&RunKey>),
         lane: Option<std::ops::Range<usize>>,
         priority: api::machine::RequestPriority,
         native_executor: Option<&crate::native_executor::NativeExecutor>,
@@ -6170,7 +6241,7 @@ impl Pool {
                         .should_wait_for_warm_lane(root, degree, &cand, claims, &affinity)
                 {
                     tracing::info!(
-                        root = root.unwrap_or(0),
+                        root = root.map_or(0, |r| r.seq),
                         warm_gpus = ?warm_lane,
                         wait_ms,
                         free_load_ms = affinity.load_ms(&cand),
@@ -6184,7 +6255,7 @@ impl Pool {
                 self.allocations
                     .call_with_priority(root, family, cand, priority, claims);
             for (holder, ended) in yielded {
-                self.note_gpus(engine, holder, "release", ended, root);
+                self.note_gpus(engine, &holder, "release", ended, root);
             }
             if let Some(token) = token {
                 placed = Some((*start, Permit { pool: self.clone(), token }));
@@ -6192,11 +6263,11 @@ impl Pool {
             }
         }
         if placed.is_none() && !deferred_soonest && lane.is_none() && priority.is_interactive() {
-            if let Some(root_seq) = root {
+            if let Some(root_key) = root {
                 placed = self.try_shared_interactive_place(
                     engine,
                     plan,
-                    root_seq,
+                    root_key,
                     &affinity,
                     native_executor,
                 );
@@ -6214,7 +6285,7 @@ impl Pool {
                     self.allocations.mark_interactive_waiter(root);
                 }
                 hosts.iter().flat_map(|start| *start..start + degree).for_each(|d| {
-                    claims[d].get_or_insert(root);
+                    claims[d].get_or_insert_with(|| root.clone());
                 });
             }
             (Some((start, _)), _) if !hosts.contains(start) => {
@@ -6244,7 +6315,7 @@ impl Pool {
         admit: impl FnOnce() -> io::Result<bool>,
     ) -> io::Result<bool> {
         plan.bind_native_executor(held.record.native_executor.as_ref())?;
-        let root = record.root_seq();
+        let root = engine.root_key(record.root_seq());
         if record.invocation.parent.is_empty() && record.invocation.gpus > 0 {
             if let Some(why) = self.unservable(None, record.invocation.gpus as usize) {
                 engine.fail_unstarted(&record.id, "gpu_lost", why)?;
@@ -6302,11 +6373,11 @@ impl Pool {
         } else {
             plan
         };
-        let lane = match self.allocations.registered(root) {
+        let lane = match self.allocations.registered(&root) {
             true => {
                 // Resolve the effective construction for this root's width so the affinity hint
                 // matches the exact construction key stored in `self.levels`.
-                let root_width = self.allocations.width(root).min(self.devices.len());
+                let root_width = self.allocations.width(&root).min(self.devices.len());
                 let affinity_plan = if root_width > 0 && plan.degree as usize > root_width && !plan.slots.is_empty() {
                     let entry = api::interface::entrypoint(&held.record.interface, &record.invocation.entrypoint);
                     plan.clone().at(entry.map_or(1, |entry| self.degree_for_cached(entry, Some(&held.record), root_width as u32)))?
@@ -6318,7 +6389,7 @@ impl Pool {
                     &affinity_plan,
                     held.record.native_executor.as_ref(),
                 );
-                match self.root_lane(engine, root, claims, &affinity) {
+                match self.root_lane(engine, &root, claims, &affinity) {
                     Ok(lane) => Some(lane),
                     Err(None) => return Ok(false),
                     Err(Some(why)) => {
@@ -6341,10 +6412,11 @@ impl Pool {
             engine.fail_unstarted(&record.id, "gpu_lost", why)?;
             return Ok(false);
         }
+        let family_key = record.family().map(|fam| engine.run_key(fam));
         let Some((start, permit)) = self.place_for_dispatch(
             engine,
             &plan,
-            (Some(root), record.family()),
+            (Some(&root), family_key.as_ref()),
             lane,
             record.invocation.priority,
             held.record.native_executor.as_ref(),
@@ -6394,15 +6466,15 @@ impl Pool {
     /// without waiting for the parent's own run to end.
     /// It takes the GPU's call slot like any call, so a child call in flight finishes first, and
     /// loads only inside its root's lane: once bound, until released.
-    pub(crate) fn prefetch(self: &Arc<Self>, engine: &Arc<Engine>, held: HeldGeneration, plan: Plan, (root, family): (u64, Option<String>), owner: String, fetch: Arc<crate::access::Fetch>) {
+    pub(crate) fn prefetch(self: &Arc<Self>, engine: &Arc<Engine>, held: HeldGeneration, plan: Plan, (root, family): (RootKey, Option<RunKey>), owner: String, fetch: Arc<crate::access::Fetch>) {
         let (pool, engine) = (self.clone(), engine.clone());
-        let active_scope = crate::sealed_vault::current_scope();
+        let active_scope = root.scope.clone();
         let started = std::thread::Builder::new()
             .name("executor-prefetch".into())
             .spawn(move || {
                 let scope_for_watch = active_scope.clone();
                 crate::sealed_vault::within_optional_scope(active_scope, move || {
-                let active = || pool.allocations.registered(root) && engine.get(&owner).is_ok_and(|record| {
+                let active = || pool.allocations.registered(&root) && engine.get(&owner).is_ok_and(|record| {
                     record.state == State::Running && record.cancel_actor.is_none()
                 });
                 if !active() { return; }
@@ -6415,11 +6487,11 @@ impl Pool {
                 let (start, mut permit) = loop {
                     let epoch = engine.activity_epoch();
                     if !active() { return; }
-                    match pool.allocations.bound(root) {
+                    match pool.allocations.bound(&root) {
                         Some(None) => return,
-                        Some(Some(lane)) if !gpu_request_queued(&engine, Some(root)) => {
+                        Some(Some(lane)) if !gpu_request_queued(&engine, Some(&root)) => {
                             let mut claims = vec![None; pool.width()];
-                            if let Some(placed) = pool.place(&plan, (Some(root), family.as_deref()), Some(lane), &mut claims) {
+                            if let Some(placed) = pool.place(&plan, (Some(&root), family.as_ref()), Some(lane), &mut claims) {
                                 break placed;
                             }
                         }
@@ -6440,7 +6512,7 @@ impl Pool {
                         crate::sealed_vault::within_optional_scope(scope_for_watch, || loop {
                             let epoch = engine.activity_epoch();
                             if done.load(std::sync::atomic::Ordering::Acquire) { return; }
-                            if !active() || pool.allocations.bound(root).is_some_and(|lane| lane.is_none()) {
+                            if !active() || pool.allocations.bound(&root).is_some_and(|lane| lane.is_none()) {
                                 pool.notes.note(serde_json::json!({"event": "prefetch_halted", "plan": key, "owner": owner}));
                                 return stop.halt();
                             }
@@ -6901,13 +6973,14 @@ impl Pool {
         calls: Option<&Arc<crate::calls::Calls>>,
     ) -> io::Result<Option<Postprocess>> {
         let key = plan.executor.clone();
+        let run_key = engine.run_key(id);
         let mut disposition = Disposition::default();
         if plan.degree > 0 {
-            self.lanes.lock().unwrap().insert(id.into(), start..start + plan.degree as usize);
+            self.lanes.lock().unwrap().insert(run_key.clone(), start..start + plan.degree as usize);
         }
         let mut result = self.run_on(engine, id, held, plan, start, calls, &mut disposition);
-        let lane = self.lanes.lock().unwrap().remove(id);
-        self.unstepped(id);
+        let lane = self.lanes.lock().unwrap().remove(&run_key);
+        self.unstepped(&run_key);
         if let (Ok(Some(post)), Some(lane)) = (&mut result, lane) {
             self.report_faults(lane, post);
         }
@@ -8490,7 +8563,7 @@ impl Pool {
         let stoppable = session.executor.stoppable(id);
         engine.watch_previews(id, session.executor.previews(id));
         engine.notify_activity(); // Queued work may have arrived before this executor became ready.
-        self.invoked(id);
+        self.invoked(engine.run_key(id));
         if degree > 0 && !plan.slots.is_empty() {
             session.user.get_or_insert_default().last_invoked = Some(construction.clone());
             self.record_active_gpu_level(&session, &construction);
@@ -9768,15 +9841,15 @@ mod gpu_affinity_tests {
         assert_eq!(aff_b.other_vram_lanes, vec![0..1]);
 
         // Both registered-root lane binding and standalone Pool::place land Model B on GPU 1.
-        let _hold_b = pool.allocations.register(10, 1);
+        let _hold_b = pool.allocations.register(RootKey::unscoped(10), 1);
         let mut claims = vec![None; 2];
-        let (lane, _) = pool.allocations.lane_with_affinity(10, &mut claims, &aff_b);
+        let (lane, _) = pool.allocations.lane_with_affinity(&RootKey::unscoped(10), &mut claims, &aff_b);
         assert_eq!(lane, crate::gpu_allocation::Lane::Held { lane: 1..2, new: true });
-        pool.allocations.release(10);
+        pool.allocations.release(&RootKey::unscoped(10));
 
         let plan_b = test_plan("model-b", "env-shared", 1);
         let (start, permit) = pool
-            .place(&plan_b, (Some(11), None), None, &mut vec![None; 2])
+            .place(&plan_b, (Some(&RootKey::unscoped(11)), None), None, &mut vec![None; 2])
             .expect("place model-b");
         assert_eq!(start, 1, "Model B must land on GPU 1 where it is warm in VRAM");
         drop(permit);
@@ -9785,10 +9858,10 @@ mod gpu_affinity_tests {
         // starts immediately on free GPU 0 rather than blocking.
         let busy_gpu1 = pool
             .allocations
-            .call(Some(99), Some("fam-99"), 1..2, &vec![None; 2])
+            .call(Some(&RootKey::unscoped(99)), Some(&RunKey::unscoped("fam-99")), 1..2, &vec![None; 2])
             .expect("occupy gpu 1");
         let (fallback_start, fallback_permit) = pool
-            .place(&plan_b, (Some(12), None), None, &mut vec![None; 2])
+            .place(&plan_b, (Some(&RootKey::unscoped(12)), None), None, &mut vec![None; 2])
             .expect("work-conserving fallback to gpu 0");
         assert_eq!(fallback_start, 0);
         drop((fallback_permit, busy_gpu1));
@@ -9816,7 +9889,7 @@ mod gpu_affinity_tests {
         }
         let plan_c = test_plan("model-c", "env-shared", 1);
         let (start_c, permit_c) = pool
-            .place(&plan_c, (Some(13), None), None, &mut vec![None; 2])
+            .place(&plan_c, (Some(&RootKey::unscoped(13)), None), None, &mut vec![None; 2])
             .expect("place model-c");
         assert_eq!(start_c, 1, "Model C must pick cold GPU 1 to preserve Model A on GPU 0");
         drop(permit_c);
@@ -9829,7 +9902,7 @@ mod gpu_affinity_tests {
             levels.insert(session_key("model-a", 1), resident(Level::Gpu, 1, 2002));
         }
         let (start_b_ram, permit_b_ram) = pool
-            .place(&plan_b, (Some(14), None), None, &mut vec![None; 2])
+            .place(&plan_b, (Some(&RootKey::unscoped(14)), None), None, &mut vec![None; 2])
             .expect("place model-b from ram");
         assert_eq!(start_b_ram, 0, "Model B must prefer host-RAM GPU 0 over evicting Model A on GPU 1");
         drop(permit_b_ram);
@@ -9852,15 +9925,15 @@ mod gpu_affinity_tests {
         assert_eq!(aff_b.vram_lanes, vec![2..4]);
         assert_eq!(aff_b.other_vram_lanes, vec![0..2]);
 
-        let _hold_b = pool.allocations.register(20, 2);
+        let _hold_b = pool.allocations.register(RootKey::unscoped(20), 2);
         let mut claims = vec![None; 4];
-        let (lane, _) = pool.allocations.lane_with_affinity(20, &mut claims, &aff_b);
+        let (lane, _) = pool.allocations.lane_with_affinity(&RootKey::unscoped(20), &mut claims, &aff_b);
         assert_eq!(lane, crate::gpu_allocation::Lane::Held { lane: 2..4, new: true });
-        pool.allocations.release(20);
+        pool.allocations.release(&RootKey::unscoped(20));
 
         let plan_b = test_plan("model-b-2x", "env-2x", 2);
         let (start, permit) = pool
-            .place(&plan_b, (Some(21), None), None, &mut vec![None; 4])
+            .place(&plan_b, (Some(&RootKey::unscoped(21)), None), None, &mut vec![None; 4])
             .expect("place width-2 model-b");
         assert_eq!(start, 2, "width-2 Model B must land on warm contiguous lane 2..4");
         drop(permit);
@@ -9903,7 +9976,7 @@ mod gpu_affinity_tests {
 
         // 1. Cold 2x H100 boot: `qwen4/ask` lands on GPU 1 while `flux2` lands on GPU 0.
         let (qwen_start, qwen_permit) = pool
-            .place_with_executor(&plan_qwen4, (Some(1), None), None, Some(&llm_exec), &mut vec![None; 2])
+            .place_with_executor(&plan_qwen4, (Some(&RootKey::unscoped(1)), None), None, Some(&llm_exec), &mut vec![None; 2])
             .expect("place cold qwen4");
         assert_eq!(qwen_start, 1, "cold standalone LLM must prefer highest GPU (GPU 1)");
         drop(qwen_permit);
@@ -9928,7 +10001,7 @@ mod gpu_affinity_tests {
 
         // 2. First diffusion model `flux2` lands on GPU 0 (leaving `qwen4` untouched on GPU 1).
         let (flux_start, flux_permit) = pool
-            .place_with_executor(&plan_flux2, (Some(2), None), None, Some(&strassen_exec), &mut vec![None; 2])
+            .place_with_executor(&plan_flux2, (Some(&RootKey::unscoped(2)), None), None, Some(&strassen_exec), &mut vec![None; 2])
             .expect("place flux2");
         assert_eq!(flux_start, 0, "diffusion model must land on GPU 0 while qwen4 holds GPU 1");
         drop(flux_permit);
@@ -9961,7 +10034,7 @@ mod gpu_affinity_tests {
         let conflicts_zimage = pool.conflicting_executor_lanes(&plan_zimage, Some(&strassen_exec));
         assert_eq!(conflicts_zimage, vec![1..2]);
         let (zimage_start, zimage_permit) = pool
-            .place_with_executor(&plan_zimage, (Some(3), None), None, Some(&strassen_exec), &mut vec![None; 2])
+            .place_with_executor(&plan_zimage, (Some(&RootKey::unscoped(3)), None), None, Some(&strassen_exec), &mut vec![None; 2])
             .expect("place zimage");
         assert_eq!(
             zimage_start, 0,
@@ -9971,7 +10044,7 @@ mod gpu_affinity_tests {
 
         // 4. Subsequent `qwen4/ask` hits warm GPU 1 every time.
         let (qwen_warm_start, qwen_warm_permit) = pool
-            .place_with_executor(&plan_qwen4, (Some(4), None), None, Some(&llm_exec), &mut vec![None; 2])
+            .place_with_executor(&plan_qwen4, (Some(&RootKey::unscoped(4)), None), None, Some(&llm_exec), &mut vec![None; 2])
             .expect("place warm qwen4");
         assert_eq!(qwen_warm_start, 1, "subsequent qwen4/ask must stay pinned to warm GPU 1");
         drop(qwen_warm_permit);

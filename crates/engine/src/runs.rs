@@ -14,6 +14,7 @@ use crate::{
     journal::{CallMemo, Execution, Failure, InputFile, Installation, Outcome, ResultRecord},
     objects::{Objects, Refused},
     published::{Providers, Publisher, Request},
+    sealed_vault::RunKey,
     service::{Call, Service},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -119,7 +120,7 @@ pub(crate) struct Runs {
     pub own_hub: Option<hub::Source>,
     /// Unfinished runs' preparation: their children prepare with it, and their weights are
     /// fetched and published with its access.
-    pub contexts: Mutex<HashMap<String, RunContext>>,
+    pub contexts: Mutex<HashMap<RunKey, RunContext>>,
     /// Held while a finished run's log is made: one maker of an output's custody at a time.
     pub projection: Mutex<()>,
     /// Detached sandboxed `.wasm` workflow manager (`WORKFLOWS_V1`, RAM-only).
@@ -976,7 +977,8 @@ impl Runs {
                 Err(_) => return 0,
             },
         };
-        let open = crate::estimate::chooses(&root) && self.service.pool().is_some_and(|pool| pool.open(root.root_seq()));
+        let root_key = engine.root_key(root.root_seq());
+        let open = crate::estimate::chooses(&root) && self.service.pool().is_some_and(|pool| pool.open(&root_key));
         if open { 0 } else { root.width }
     }
 
@@ -1706,7 +1708,8 @@ impl Runs {
                 }
             }
             // A call wants what it reads now: its caller's guesses at it end, and their room is free.
-            let caller = self.contexts.lock().unwrap().get(&spec.parent).and_then(|context| context.calls.clone().or_else(|| context.guessing.as_ref()?.upgrade()));
+            let parent_key = self.service.engine.run_key(&spec.parent);
+            let caller = self.contexts.lock().unwrap().get(&parent_key).and_then(|context| context.calls.clone().or_else(|| context.guessing.as_ref()?.upgrade()));
             if let Some(guesses) = caller {
                 guesses.drop_guessed();
                 guesses.unlist();
@@ -1882,7 +1885,8 @@ impl Runs {
                     .cloned()
                     .collect(),
             };
-            self.contexts.lock().unwrap().insert(id.into(), context);
+            let run_key = self.service.engine.run_key(id);
+            self.contexts.lock().unwrap().insert(run_key, context);
         }
         let bound = self.service.bind_prepared(
             id,
@@ -1906,7 +1910,7 @@ impl Runs {
             answer,
         );
         if bound.is_err() {
-            self.end(id);
+            self.end(&self.service.engine.run_key(id));
         }
         bound?;
         Ok(None)
@@ -2434,7 +2438,8 @@ impl Runs {
             return Ok(existing);
         }
         // Its caller's rule said this request doesn't call it (cl-1103), so nothing of it came ahead: that rule's miss.
-        if self.contexts.lock().unwrap().get(&parent.id).is_some_and(|context| context.uncalled.contains(entrypoint)) {
+        let parent_key = self.service.engine.run_key(&parent.id);
+        if self.contexts.lock().unwrap().get(&parent_key).is_some_and(|context| context.uncalled.contains(entrypoint)) {
             self.warn(&parent.id, "needs_rule_missed", &format!("{entrypoint} is called, though its caller's needs rule says this request doesn't call it, so its weights weren't fetched ahead. The rule is wrong for this request."));
         }
         // Hard child-call nesting cap to prevent unbounded recursion / call bombs.
@@ -2492,7 +2497,8 @@ impl Runs {
         digest: &str,
         passed: &[stored::ModelChoice],
     ) -> Result<Spec, Refused> {
-        let context = self.contexts.lock().unwrap().get(parent).cloned().ok_or_else(|| {
+        let parent_key = self.service.engine.run_key(parent);
+        let context = self.contexts.lock().unwrap().get(&parent_key).cloned().ok_or_else(|| {
             refused("child_call_refused", "The parent run's setup context is no longer available. Retry the run.")
         })?;
         let installed_parent = self.service.engine.installation(actor, &context.installation)?
@@ -2619,11 +2625,13 @@ impl Runs {
             return Ok(());
         };
         // Downloads may outlast the hint's GPU phase; the GPU load waits for its root's lane.
-        let (root, family) = (parent.root_seq(), parent.family().map(String::from));
+        let root_seq = parent.root_seq();
+        let root_key = self.service.engine.root_key(root_seq);
+        let family_key = parent.family().map(|fam| self.service.engine.run_key(fam));
         let owner = parent.id.clone();
         let (runs, entrypoint) = (self.clone(), entrypoint.to_string());
         let application = application.to_string();
-        let vault_scope = crate::sealed_vault::current_scope();
+        let vault_scope = root_key.scope.clone();
         let started = std::thread::Builder::new().name("child-prefetch".into()).spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::private_io::within(spec.local_private.clone(), || {
             let prepared = (|| {
                     let Source::Installation(alias) = &spec.source else { unreachable!() };
@@ -2644,7 +2652,7 @@ impl Runs {
                         Ok(held) => {
                             // Its call's place (`call_order`), under the child's access.
                             let hub = spec.hub.clone().or_else(|| runs.own_hub.clone());
-                            let order = if family.is_some() { crate::origin::priority::STARTED } else { root };
+                            let order = if family_key.is_some() { crate::origin::priority::STARTED } else { root_seq };
                             let fetch = crate::access::Fetch::new(runs.publisher.machine().clone(), hub, order);
                             fetch.hold(resolved);
                             fetch.hold_pins(prepared_holds);
@@ -2654,7 +2662,7 @@ impl Runs {
                             if let Err(refusal) = runs.want_reads(&owner, false, &fetch, &plan.needs(&wants), false) {
                                 if spec.local_private.is_none() { tracing::warn!("prefetch of {entrypoint}: its weights aren't fetched ahead: {}", refusal.message); }
                             }
-                            gpu.prefetch(&runs.service.engine, held, plan, (root, family.clone()), owner.clone(), fetch)
+                            gpu.prefetch(&runs.service.engine, held, plan, (root_key.clone(), family_key.clone()), owner.clone(), fetch)
                         }
                         Err(error) => {
                             if spec.local_private.is_none() { tracing::warn!("prefetch of {entrypoint}: {error}"); }
@@ -2689,7 +2697,8 @@ impl Runs {
         let manifest = need.manifest.as_str();
         let components = need.components.as_slice();
         // Its rule said this request doesn't read it (cl-1103), so nothing of it came ahead: that rule's miss.
-        let missed = self.contexts.lock().unwrap().get(id).and_then(|context| {
+        let run_key = self.service.engine.run_key(id);
+        let missed = self.contexts.lock().unwrap().get(&run_key).and_then(|context| {
             context.unneeded.iter().find(|(held, read, _)| held == manifest && read.as_slice() == components).map(|(_, _, parameter)| parameter.clone())
         });
         if let Some(parameter) = missed {
@@ -2824,22 +2833,24 @@ impl Runs {
     }
 
     /// Observe required-input readiness without consuming the existing fetch owner.
-    pub(crate) fn source_ready(&self, id: &str) -> crate::access::Ready {
-        self.contexts.lock().unwrap().get(id)
+    pub(crate) fn source_ready(&self, key: &RunKey) -> crate::access::Ready {
+        self.contexts.lock().unwrap().get(key)
             .and_then(|context| context.ahead.as_ref())
             .map_or(crate::access::Ready::Yes, |fetch| fetch.ready())
     }
 
     /// The fetches a run's preparation started, for its call to end once its executor asks.
     pub(crate) fn ahead(&self, id: &str) -> Option<Arc<crate::access::Fetch>> {
-        self.contexts.lock().unwrap().get_mut(id).and_then(|context| context.ahead.take())
+        let key = self.service.engine.run_key(id);
+        self.contexts.lock().unwrap().get_mut(&key).and_then(|context| context.ahead.take())
     }
 
     /// The run's TensorFS options for its executors: its Hub through the gateway when it reads
     /// there under its signer's run capability, so they hold no token of the Hub's (cl-675).
     pub(crate) fn tensorfs(&self, id: &str) -> Option<api::machine::TensorFSOptions> {
+        let key = self.service.engine.run_key(id);
         let contexts = self.contexts.lock().unwrap();
-        let context = contexts.get(id)?;
+        let context = contexts.get(&key)?;
         let options = context.tensorfs.clone()?;
         let Some(capability) = context.hub.as_ref().and_then(|hub| hub.capability_at(&options.endpoint)) else {
             return Some(options);
@@ -2857,9 +2868,10 @@ impl Runs {
     /// weights destination in lane `lane` (the output's name): that commit; none when the run
     /// has no Hub destination.
     pub(crate) fn publish(&self, id: &str, tree: &str, lane: &str) -> Result<Option<(String, ObjectRef)>, Refused> {
+        let key = self.service.engine.run_key(id);
         let (destination, options, hub) = {
             let contexts = self.contexts.lock().unwrap();
-            let Some(context) = contexts.get(id) else { return Ok(None) };
+            let Some(context) = contexts.get(&key) else { return Ok(None) };
             let destination = context.weights_destination.trim_start_matches("model://").to_owned();
             if destination.is_empty() || destination.starts_with("local/") {
                 return Ok(None);
@@ -2908,13 +2920,14 @@ impl Runs {
 
     /// The Hub a run reads and writes: its own access, else the machine's.
     pub(crate) fn hub(&self, id: &str) -> Option<hub::Source> {
-        let context = self.contexts.lock().unwrap().get(id).and_then(|c| c.hub.clone());
+        let key = self.service.engine.run_key(id);
+        let context = self.contexts.lock().unwrap().get(&key).and_then(|c| c.hub.clone());
         context.or_else(|| self.own_hub.clone())
     }
 
     /// A run ended: its children prepare no more, and its access is forgotten.
-    pub(crate) fn end(&self, id: &str) {
-        self.contexts.lock().unwrap().remove(id);
+    pub(crate) fn end(&self, key: &RunKey) {
+        self.contexts.lock().unwrap().remove(key);
     }
 }
 

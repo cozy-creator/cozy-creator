@@ -114,6 +114,7 @@ impl Line {
 }
 
 struct QueuedPreparation {
+    scope: Option<String>,
     command: PrepareRequest,
     reply: Option<Frame>,
     canceled: bool,
@@ -143,15 +144,17 @@ impl Lookahead {
         self.state.lock().unwrap().current.clone()
     }
 
-    pub(crate) fn pending(&self, request: &str) -> bool {
+    pub(crate) fn pending(&self, key: &crate::sealed_vault::RunKey) -> bool {
         let state = self.state.lock().unwrap();
-        !state.retire && state.queued.as_ref().is_some_and(|q|
-            !q.canceled && !q.promoted && q.command.request_id == request)
+        !state.retire && state.queued.as_ref().is_some_and(|q| {
+            !q.canceled && !q.promoted && q.scope == key.scope && q.command.request_id == key.id
+        })
     }
 
-    pub(crate) fn queued(&self) -> Option<String> {
+    pub(crate) fn queued(&self) -> Option<crate::sealed_vault::RunKey> {
         self.state.lock().unwrap().queued.as_ref()
-            .filter(|q| !q.canceled).map(|q| q.command.request_id.clone())
+            .filter(|q| !q.canceled)
+            .map(|q| crate::sealed_vault::RunKey::new(q.scope.clone(), &q.command.request_id))
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -160,7 +163,12 @@ impl Lookahead {
     }
 
     /// Update the queue's one assignment. No GPU work or Invoke is sent here.
-    pub(crate) fn offer(&self, command: Option<PrepareRequest>, current: &str, public_run: Option<&str>) {
+    pub(crate) fn offer(
+        &self,
+        command: Option<(Option<String>, PrepareRequest)>,
+        current: &str,
+        public_run: Option<&str>,
+    ) {
         let mut state = self.state.lock().unwrap();
         if state.retire || state.current != current {
             return; // The exact executor has advanced to another invocation since the offer.
@@ -171,7 +179,11 @@ impl Lookahead {
             if queued.promoted {
                 return;
             }
-            if !queued.canceled && command.as_ref() == Some(&queued.command) {
+            if !queued.canceled
+                && command
+                    .as_ref()
+                    .is_some_and(|(scope, cmd)| *scope == queued.scope && *cmd == queued.command)
+            {
                 return;
             }
             if !queued.canceled {
@@ -191,17 +203,18 @@ impl Lookahead {
             state.retire = true;
             return;
         }
-        let Some(command) = command.filter(|c| !state.current.is_empty() && c.request_id != state.current) else { return };
+        let Some((scope, command)) = command.filter(|(_, c)| !state.current.is_empty() && c.request_id != state.current) else { return };
         let request = command.request_id.clone();
-        let scope = command
+        let touched_scope = command
             .project_scope
             .as_deref()
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        state.queued = Some(QueuedPreparation { command: command.clone(), reply: None, canceled: false, promoted: false });
+            .map(ToOwned::to_owned)
+            .or_else(|| scope.clone());
+        state.queued = Some(QueuedPreparation { scope, command: command.clone(), reply: None, canceled: false, promoted: false });
         if self.line.send(&Command::PrepareRequest(command)) {
-            if let Some(scope) = scope {
-                state.touched_projects.insert(scope);
+            if let Some(touched) = touched_scope {
+                state.touched_projects.insert(touched);
             }
             tracing::info!(current = %state.current, request = %request, run = public_run.unwrap_or_default(), "request lookahead sent");
         } else {
@@ -1639,7 +1652,10 @@ impl DeviceExecutor {
                 return Err(io::Error::other(AbandonedPreparation));
             }
             if let Some(queued) = &mut state.queued {
-                if queued.canceled || &queued.command != command {
+                if queued.canceled
+                    || queued.scope != crate::sealed_vault::current_scope()
+                    || &queued.command != command
+                {
                     return Err(io::Error::other(AbandonedPreparation));
                 }
                 queued.promoted = true;

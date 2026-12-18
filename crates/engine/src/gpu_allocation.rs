@@ -10,6 +10,7 @@
 //! among the waiting ones and never displaces a holder. A call's family may call where it
 //! calls: a call waiting on its child shares its GPU with it. A root's width is chosen until its
 //! first lane binds (`choose`, cl-1187), and kept from then on.
+use crate::sealed_vault::{RootKey, RunKey};
 use api::machine::RequestPriority;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -35,7 +36,7 @@ pub(crate) const SHARED_INTERACTIVE_SAFETY_HEADROOM_BYTES: u64 = 4 * GIB;
 const SOONEST_RECHECK_MIN_MS: u64 = 250;
 
 /// Per GPU, the oldest request waiting for it in this dispatch pass.
-pub(crate) type Claims = [Option<u64>];
+pub(crate) type Claims = [Option<RootKey>];
 
 /// Measured VRAM headroom snapshot used to gate Tier 1 shared-GPU interactive VLM admission
 /// (`xs-262`, Owner decision 2026-12-17).
@@ -98,10 +99,10 @@ pub(crate) struct Allocations {
 }
 struct Table {
     gpus: Vec<Gpu>,
-    roots: BTreeMap<u64, Root>,
+    roots: BTreeMap<RootKey, Root>,
     /// Standalone interactive requests waiting this pass (so `yielding` recognizes them even
     /// when not registered in `roots`). Refreshed at the start of each dispatch pass.
-    interactive_waiters: BTreeSet<u64>,
+    interactive_waiters: BTreeSet<RootKey>,
     /// Earliest instant to re-evaluate a soonest-finish warm wait if the busy GPU overruns
     /// its estimated remaining time.
     soonest_recheck_at: Option<Instant>,
@@ -109,29 +110,30 @@ struct Table {
 #[derive(Default)]
 struct Gpu {
     /// The root whose lane this GPU is.
-    root: Option<u64>,
+    root: Option<RootKey>,
     /// Calls running there, all of one family.
     calling: usize,
     /// The family of the calls running there, if any, and their root.
-    caller: Option<String>,
-    running: Option<u64>,
+    caller: Option<RunKey>,
+    running: Option<RootKey>,
     /// How many of its calls are prefetch prewarms, which end with their owner (`GpuPool::prefetch`).
     hints: usize,
     /// Active Tier 1 shared-GPU interactive VLM co-tenant (at most 1 per GPU, `xs-262`).
     /// Runs alongside a busy background render without evicting or aborting `root`/`calling`.
-    shared_interactive: Option<u64>,
+    shared_interactive: Option<RootKey>,
     /// Out of service: a killed executor stuck in the kernel holds its memory (cl-935).
     out: bool,
 }
 struct Root {
     width: usize,
     priority: RequestPriority,
+    accepted_at_ms: u64,
     lane: Option<Range<usize>>,
     released: bool,
     /// It held a lane before: its later steps wait for free GPUs, displacing no holder.
     started: bool,
     /// The blocker its newest reported wait named, until it binds.
-    reported: Option<Option<u64>>,
+    reported: Option<Option<RootKey>>,
     /// While open, about how long until it starts, ms, as `choose` last said (None: not known); and as its newest reported wait
     /// said it, and when: a change of its minute reports again.
     wait_ms: Option<u64>,
@@ -255,20 +257,20 @@ impl GpuAffinity {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Lane {
     Held { lane: Range<usize>, new: bool },
-    Waiting { behind: Option<u64>, blocker: Blocker, new: bool },
+    Waiting { behind: Option<RootKey>, blocker: Blocker, new: bool },
 }
 /// What a waiting root's lane is held by.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Blocker {
     /// Another request's lane, claim or call (`hint`: a prefetch's prewarm).
-    Request { seq: u64, hint: bool },
+    Request { root: RootKey, hint: bool },
     /// Machine work of no request: warming, or an idle executor ending.
     Machine,
 }
 /// What a released root's executor holds: none of its lane, until its next step binds one.
 pub(crate) struct Hold {
     table: Arc<Allocations>,
-    root: u64,
+    root: RootKey,
 }
 pub(crate) struct Permit {
     table: Arc<Allocations>,
@@ -288,97 +290,131 @@ fn next_minute(ms: u64) -> Option<Duration> {
 }
 
 impl Table {
-    fn priority_of(&self, root: u64) -> RequestPriority {
-        if self.interactive_waiters.contains(&root) {
+    fn priority_of(&self, root: &RootKey) -> RequestPriority {
+        if self.interactive_waiters.contains(root) {
             return RequestPriority::Interactive;
         }
         self.roots
-            .get(&root)
+            .get(root)
             .map_or(RequestPriority::Background, |r| r.priority)
     }
     /// Whether `challenger` outranks `holder`: `Interactive` always outranks `Background`;
-    /// within the same priority class, the older (lower-sequence) root wins.
-    fn outranks(&self, challenger: u64, holder: u64) -> bool {
+    /// within the same priority class, the older root wins (by sequence within the same scope,
+    /// and by acceptance timestamp across different scopes).
+    fn outranks(&self, challenger: &RootKey, holder: &RootKey) -> bool {
         match self.priority_of(challenger).cmp(&self.priority_of(holder)) {
             std::cmp::Ordering::Greater => true,
             std::cmp::Ordering::Less => false,
-            std::cmp::Ordering::Equal => challenger < holder,
+            std::cmp::Ordering::Equal => {
+                if challenger.scope == holder.scope {
+                    challenger.seq < holder.seq
+                } else {
+                    let c_at = self.roots.get(challenger).map_or(u64::MAX, |r| r.accepted_at_ms);
+                    let h_at = self.roots.get(holder).map_or(u64::MAX, |r| r.accepted_at_ms);
+                    (c_at, challenger) < (h_at, holder)
+                }
+            }
         }
     }
-    fn free(&self, device: usize, root: u64, claims: &Claims) -> bool {
+    fn free(&self, device: usize, root: &RootKey, claims: &Claims) -> bool {
         let gpu = &self.gpus[device];
         !gpu.out
             && gpu.root.is_none()
             && gpu.calling == 0
             && gpu.shared_interactive.is_none()
-            && claims.get(device).copied().flatten().is_none_or(|claimer| claimer == root)
+            && claims
+                .get(device)
+                .and_then(Option::as_ref)
+                .is_none_or(|claimer| claimer == root)
     }
     /// `root` gets `device` at the latest at its holder's next step boundary: no other request
     /// waits for it first, and it is free or (for a root's first step) a lower-ranked holder
     /// (younger same-priority root, or a `Background` root challenged by `Interactive`) holds it.
-    fn obtainable(&self, device: usize, root: u64, first: bool, claims: &Claims) -> bool {
+    fn obtainable(&self, device: usize, root: &RootKey, first: bool, claims: &Claims) -> bool {
         let gpu = &self.gpus[device];
         !gpu.out
-            && gpu.root.is_none_or(|holder| first && self.outranks(root, holder))
-            && claims.get(device).copied().flatten().is_none_or(|claimer| claimer == root)
+            && gpu
+                .root
+                .as_ref()
+                .is_none_or(|holder| first && self.outranks(root, holder))
+            && claims
+                .get(device)
+                .and_then(Option::as_ref)
+                .is_none_or(|claimer| claimer == root)
     }
     /// The oldest request besides `root` that claims, holds or still calls on a GPU of `lane`;
     /// `root`'s own claim from an earlier step this pass hides none of them.
-    fn other(&self, lane: Range<usize>, root: u64, claims: &Claims) -> Option<u64> {
-        lane.flat_map(|d| [
-            claims.get(d).copied().flatten(),
-            self.gpus[d].root,
-            self.gpus[d].running,
-            self.gpus[d].shared_interactive,
-        ])
+    fn other(&self, lane: Range<usize>, root: &RootKey, claims: &Claims) -> Option<RootKey> {
+        lane.flat_map(|d| {
+            [
+                claims.get(d).and_then(Option::as_ref),
+                self.gpus[d].root.as_ref(),
+                self.gpus[d].running.as_ref(),
+                self.gpus[d].shared_interactive.as_ref(),
+            ]
+        })
         .flatten()
         .filter(|other| *other != root)
-        .min()
+        .min_by(|a, b| {
+            if a.scope == b.scope {
+                a.seq.cmp(&b.seq)
+            } else {
+                let a_at = self.roots.get(*a).map_or(u64::MAX, |r| r.accepted_at_ms);
+                let b_at = self.roots.get(*b).map_or(u64::MAX, |r| r.accepted_at_ms);
+                (a_at, *a).cmp(&(b_at, *b))
+            }
+        })
+        .cloned()
     }
     /// What holds `lane` from `root`: the request `other` names, else the machine's own work.
-    fn blocker(&self, lane: Range<usize>, root: u64, claims: &Claims) -> Blocker {
+    fn blocker(&self, lane: Range<usize>, root: &RootKey, claims: &Claims) -> Blocker {
         match self.other(lane.clone(), root, claims) {
-            Some(seq) => Blocker::Request {
-                seq, hint: lane.clone().any(|d| {
+            Some(other) => Blocker::Request {
+                hint: lane.clone().any(|d| {
                     let gpu = &self.gpus[d];
-                    gpu.running == Some(seq) && gpu.hints > 0 && gpu.hints == gpu.calling
+                    gpu.running.as_ref() == Some(&other) && gpu.hints > 0 && gpu.hints == gpu.calling
                 }),
+                root: other,
             },
             None => Blocker::Machine,
         }
     }
     /// No call (and no shared interactive co-tenant) runs on `root`'s lane.
-    fn between_steps(&self, root: u64) -> bool {
+    fn between_steps(&self, root: &RootKey) -> bool {
         self.gpus
             .iter()
-            .filter(|gpu| gpu.root == Some(root))
+            .filter(|gpu| gpu.root.as_ref() == Some(root))
             .all(|gpu| gpu.calling == 0 && gpu.shared_interactive.is_none())
     }
     /// A higher-ranked root (or `Interactive` waiter) waits for `root`'s lane: it starts no new step.
-    fn yielding(&self, root: u64, claims: &Claims) -> bool {
+    fn yielding(&self, root: &RootKey, claims: &Claims) -> bool {
         let holder_prio = self.priority_of(root);
         self.gpus.iter().zip(claims).any(|(gpu, claim)| {
-            gpu.root == Some(root)
-                && claim.is_some_and(|claimer| {
+            gpu.root.as_ref() == Some(root)
+                && claim.as_ref().is_some_and(|claimer| {
                     let claimer_prio = self.priority_of(claimer);
                     if claimer_prio > holder_prio {
                         true
                     } else {
                         claimer_prio == holder_prio
-                            && claimer < root
-                            && self.roots.contains_key(&claimer)
+                            && self.roots.contains_key(claimer)
+                            && self.outranks(claimer, root)
                     }
                 })
         })
     }
     /// A call of `family` continues a step in flight: its family calls on a GPU.
-    fn continuing(&self, family: Option<&str>) -> bool {
-        family.is_some_and(|family| self.gpus.iter().any(|gpu| gpu.caller.as_deref() == Some(family)))
+    fn continuing(&self, family: Option<&RunKey>) -> bool {
+        family.is_some_and(|family| {
+            self.gpus
+                .iter()
+                .any(|gpu| gpu.caller.as_ref() == Some(family))
+        })
     }
-    fn bind(&mut self, root: u64, lane: Range<usize>) {
-        lane.clone().for_each(|d| self.gpus[d].root = Some(root));
-        self.interactive_waiters.remove(&root);
-        let entry = self.roots.get_mut(&root).expect("a registered root");
+    fn bind(&mut self, root: &RootKey, lane: Range<usize>) {
+        lane.clone().for_each(|d| self.gpus[d].root = Some(root.clone()));
+        self.interactive_waiters.remove(root);
+        let entry = self.roots.get_mut(root).expect("a registered root");
         (entry.lane, entry.released, entry.started, entry.reported, entry.wait_ms) = (Some(lane), false, true, None, None);
     }
     fn note_soonest_recheck(&mut self, wait_ms: u64) {
@@ -398,7 +434,7 @@ impl Table {
         &self,
         width: usize,
         free_lane: &Range<usize>,
-        root: u64,
+        root: &RootKey,
         claims: &Claims,
         affinity: &GpuAffinity,
     ) -> Option<(Range<usize>, u64)> {
@@ -421,8 +457,7 @@ impl Table {
             if cand.clone().any(|d| {
                 claims
                     .get(d)
-                    .copied()
-                    .flatten()
+                    .and_then(Option::as_ref)
                     .is_some_and(|claimer| claimer != root)
             }) {
                 continue;
@@ -496,21 +531,24 @@ impl Allocations {
     /// `root` holds an allocation `width` GPUs wide, unbound until its first step, for as long
     /// as the hold lives.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn register(self: &Arc<Self>, root: u64, width: usize) -> Hold {
-        self.register_with_priority(root, width, RequestPriority::Background)
+    pub(crate) fn register(self: &Arc<Self>, root: RootKey, width: usize) -> Hold {
+        self.register_with_priority(root, width, RequestPriority::Background, 0)
     }
-    /// Like [`Self::register`], recording an explicit scheduling `priority` (`xs-262`).
+    /// Like [`Self::register`], recording an explicit scheduling `priority` (`xs-262`) and
+    /// `accepted_at_ms` for cross-scope seniority.
     pub(crate) fn register_with_priority(
         self: &Arc<Self>,
-        root: u64,
+        root: RootKey,
         width: usize,
         priority: RequestPriority,
+        accepted_at_ms: u64,
     ) -> Hold {
         let mut table = self.table.lock().unwrap();
         let width = width.clamp(1, table.gpus.len().max(1));
-        let entry = table.roots.entry(root).or_insert(Root {
+        let entry = table.roots.entry(root.clone()).or_insert(Root {
             width,
             priority,
+            accepted_at_ms,
             lane: None,
             released: false,
             started: false,
@@ -522,16 +560,19 @@ impl Allocations {
         if priority > entry.priority {
             entry.priority = priority;
         }
+        if accepted_at_ms > 0 && (entry.accepted_at_ms == 0 || accepted_at_ms < entry.accepted_at_ms) {
+            entry.accepted_at_ms = accepted_at_ms;
+        }
         entry.holders += 1;
         Hold { table: self.clone(), root }
     }
-    pub(crate) fn registered(&self, root: u64) -> bool {
-        self.table.lock().unwrap().roots.contains_key(&root)
+    pub(crate) fn registered(&self, root: &RootKey) -> bool {
+        self.table.lock().unwrap().roots.contains_key(root)
     }
     /// Its lane while bound; `Some(None)` once released, `None` while not yet bound.
-    pub(crate) fn bound(&self, root: u64) -> Option<Option<Range<usize>>> {
+    pub(crate) fn bound(&self, root: &RootKey) -> Option<Option<Range<usize>>> {
         let table = self.table.lock().unwrap();
-        let root = table.roots.get(&root)?;
+        let root = table.roots.get(root)?;
         match (&root.lane, root.released) {
             (Some(lane), _) => Some(Some(lane.clone())),
             (None, true) => Some(None),
@@ -539,8 +580,8 @@ impl Allocations {
         }
     }
     /// A registered root's width (0: none).
-    pub(crate) fn width(&self, root: u64) -> usize {
-        self.table.lock().unwrap().roots.get(&root).map_or(0, |r| r.width)
+    pub(crate) fn width(&self, root: &RootKey) -> usize {
+        self.table.lock().unwrap().roots.get(root).map_or(0, |r| r.width)
     }
     /// Envelope indices of GPUs currently in service and idle (neither held by a root nor running
     /// any exclusive or shared interactive call), in ascending index order (`#4474`, `xs-262`).
@@ -559,16 +600,34 @@ impl Allocations {
             .map(|(idx, _)| idx)
             .collect()
     }
+    /// Snapshot of each physical GPU's `(out_of_service, busy, holder_root)` in envelope index
+    /// order `0..N` for contiguous-range width estimation (`Codex §5`).
+    pub(crate) fn device_states(&self) -> Vec<(bool, bool, Option<RootKey>)> {
+        let table = self.table.lock().unwrap();
+        table
+            .gpus
+            .iter()
+            .map(|gpu| {
+                let busy = gpu.root.is_some() || gpu.calling > 0 || gpu.shared_interactive.is_some();
+                let holder = gpu
+                    .root
+                    .clone()
+                    .or_else(|| gpu.running.clone())
+                    .or_else(|| gpu.shared_interactive.clone());
+                (gpu.out, busy, holder)
+            })
+            .collect()
+    }
     /// A registered root that has never held a lane: its width is still the machine's to choose (`choose`).
-    pub(crate) fn open(&self, root: u64) -> bool {
-        self.table.lock().unwrap().roots.get(&root).is_some_and(|r| !r.started && r.lane.is_none())
+    pub(crate) fn open(&self, root: &RootKey) -> bool {
+        self.table.lock().unwrap().roots.get(root).is_some_and(|r| !r.started && r.lane.is_none())
     }
     /// `root`'s width, while it is open, as its first step goes (cl-1187: the machine's packing, by the soonest finish), and about
     /// how long it waits for it. Either changed (the wait by a minute), its next wait is reported with it.
-    pub(crate) fn choose(&self, root: u64, width: usize, wait_ms: Option<u64>) {
+    pub(crate) fn choose(&self, root: &RootKey, width: usize, wait_ms: Option<u64>) {
         let mut table = self.table.lock().unwrap();
         let width = width.clamp(1, table.gpus.len().max(1));
-        if let Some(entry) = table.roots.get_mut(&root).filter(|r| !r.started && r.lane.is_none()) {
+        if let Some(entry) = table.roots.get_mut(root).filter(|r| !r.started && r.lane.is_none()) {
             if entry.width != width || minutes(wait_ms) != minutes(entry.told.map(|(ms, _)| ms)) {
                 entry.reported = None;
             }
@@ -594,12 +653,12 @@ impl Allocations {
         }
     }
     /// About how long open `root` waits for its GPUs, ms, as `choose` last said; None: not known.
-    pub(crate) fn wait_ms(&self, root: u64) -> Option<u64> {
-        self.table.lock().unwrap().roots.get(&root).and_then(|r| r.wait_ms)
+    pub(crate) fn wait_ms(&self, root: &RootKey) -> Option<u64> {
+        self.table.lock().unwrap().roots.get(root).and_then(|r| r.wait_ms)
     }
     /// Keep the lane `root` would take from later requests in this pass; the request it waits
     /// behind.
-    pub(crate) fn claim(&self, root: u64, width: usize, claims: &mut Claims) -> Option<u64> {
+    pub(crate) fn claim(&self, root: &RootKey, width: usize, claims: &mut Claims) -> Option<RootKey> {
         let table = self.table.lock().unwrap();
         let width = width.min(table.gpus.len());
         let start = (0..=table.gpus.len() - width)
@@ -610,24 +669,24 @@ impl Allocations {
             .unwrap_or(0);
         let behind = table.other(start..start + width, root, claims);
         for claim in claims.iter_mut().skip(start).take(width) {
-            claim.get_or_insert(root);
+            claim.get_or_insert_with(|| root.clone());
         }
         behind
     }
     /// Marks standalone `root` as an `Interactive` waiter for the remainder of this dispatch pass
     /// so lower-priority registered holders yield at their next step boundary (`xs-262`).
-    pub(crate) fn mark_interactive_waiter(&self, root: u64) {
-        self.table.lock().unwrap().interactive_waiters.insert(root);
+    pub(crate) fn mark_interactive_waiter(&self, root: &RootKey) {
+        self.table.lock().unwrap().interactive_waiters.insert(root.clone());
     }
     /// Like [`Self::claim`], recording `Interactive` priority so lower-priority registered holders
     /// yield at their next step boundary (`xs-262`).
     pub(crate) fn claim_with_priority(
         &self,
-        root: u64,
+        root: &RootKey,
         width: usize,
         priority: RequestPriority,
         claims: &mut Claims,
-    ) -> Option<u64> {
+    ) -> Option<RootKey> {
         if priority.is_interactive() {
             self.mark_interactive_waiter(root);
         }
@@ -638,7 +697,7 @@ impl Allocations {
     /// `free_lane`'s load cost, claiming ONLY `warm_lane` so `free_lane` stays open for other models.
     pub(crate) fn should_wait_for_warm_lane(
         &self,
-        root: Option<u64>,
+        root: Option<&RootKey>,
         width: usize,
         free_lane: &Range<usize>,
         claims: &mut Claims,
@@ -655,7 +714,7 @@ impl Allocations {
         let (warm_lane, wait_ms) =
             table.soonest_finish_warm_lane(width, free_lane, root, claims, affinity)?;
         for d in warm_lane.clone() {
-            claims[d].get_or_insert(root);
+            claims[d].get_or_insert_with(|| root.clone());
         }
         table.note_soonest_recheck(wait_ms);
         Some((warm_lane, wait_ms))
@@ -666,7 +725,7 @@ impl Allocations {
     /// steps now: returned with the lanes that ended). Otherwise it waits behind the oldest
     /// blocker, keeping only free GPUs from later requests.
     #[cfg(test)]
-    pub(crate) fn lane(&self, root: u64, claims: &mut Claims) -> (Lane, Vec<(u64, Range<usize>)>) {
+    pub(crate) fn lane(&self, root: &RootKey, claims: &mut Claims) -> (Lane, Vec<(RootKey, Range<usize>)>) {
         self.lane_with_affinity(root, claims, &GpuAffinity::default())
     }
     /// Like [`Self::lane`], ranking free contiguous lanes by `affinity` (target VRAM > target host
@@ -677,12 +736,12 @@ impl Allocations {
     /// is unknown or >= the load cost.
     pub(crate) fn lane_with_affinity(
         &self,
-        root: u64,
+        root: &RootKey,
         claims: &mut Claims,
         affinity: &GpuAffinity,
-    ) -> (Lane, Vec<(u64, Range<usize>)>) {
+    ) -> (Lane, Vec<(RootKey, Range<usize>)>) {
         let mut table = self.table.lock().unwrap();
-        let Some(entry) = table.roots.get(&root) else {
+        let Some(entry) = table.roots.get(root) else {
             return (Lane::Waiting { behind: None, blocker: Blocker::Machine, new: false }, vec![]);
         };
         if let Some(lane) = &entry.lane {
@@ -702,12 +761,12 @@ impl Allocations {
                 let behind = table.other(warm_lane.clone(), root, claims);
                 let blocker = table.blocker(warm_lane.clone(), root, claims);
                 for d in warm_lane {
-                    claims[d].get_or_insert(root);
+                    claims[d].get_or_insert_with(|| root.clone());
                 }
                 table.note_soonest_recheck(wait_ms);
-                let entry = table.roots.get_mut(&root).expect("a registered root");
+                let entry = table.roots.get_mut(root).expect("a registered root");
                 entry.wait_ms = Some(wait_ms);
-                let new = entry.reported.replace(behind) != Some(behind);
+                let new = entry.reported.replace(behind.clone()) != Some(behind.clone());
                 if new {
                     entry.told = Some((wait_ms, Instant::now()));
                 }
@@ -727,9 +786,10 @@ impl Allocations {
         let lane = start.0..start.0 + width;
         let mut yielded = vec![];
         if obtainable {
-            let mut holders: Vec<u64> = lane.clone().filter_map(|d| table.gpus[d].root).collect();
+            let mut holders: Vec<RootKey> = lane.clone().filter_map(|d| table.gpus[d].root.clone()).collect();
+            holders.sort();
             holders.dedup();
-            holders.retain(|holder| table.between_steps(*holder));
+            holders.retain(|holder| table.between_steps(holder));
             for holder in holders {
                 let entry = table.roots.get_mut(&holder).expect("a holder is registered");
                 let ended = entry.lane.take().expect("a holder has a lane");
@@ -746,12 +806,12 @@ impl Allocations {
         let behind = table.other(lane.clone(), root, claims);
         let blocker = table.blocker(lane.clone(), root, claims);
         for d in lane {
-            if obtainable || table.gpus[d].root.is_none_or(|holder| !table.outranks(root, holder)) {
-                claims[d].get_or_insert(root);
+            if obtainable || table.gpus[d].root.as_ref().is_none_or(|holder| !table.outranks(root, holder)) {
+                claims[d].get_or_insert_with(|| root.clone());
             }
         }
-        let entry = table.roots.get_mut(&root).expect("a registered root");
-        let new = entry.reported.replace(behind) != Some(behind);
+        let entry = table.roots.get_mut(root).expect("a registered root");
+        let new = entry.reported.replace(behind.clone()) != Some(behind.clone());
         if new {
             entry.told = entry.wait_ms.map(|ms| (ms, Instant::now()));
         }
@@ -762,17 +822,17 @@ impl Allocations {
         (Lane::Waiting { behind, blocker, new }, yielded)
     }
     /// End `root`'s lane now; a call in flight keeps its GPUs until it returns. The lane ended.
-    pub(crate) fn release(&self, root: u64) -> Option<Range<usize>> {
+    pub(crate) fn release(&self, root: &RootKey) -> Option<Range<usize>> {
         self.release_when(root, false)
     }
     /// A child waiting on sources must not clear the lane of its still-running GPU parent.
-    pub(crate) fn release_between_steps(&self, root: u64) -> Option<Range<usize>> {
+    pub(crate) fn release_between_steps(&self, root: &RootKey) -> Option<Range<usize>> {
         self.release_when(root, true)
     }
-    fn release_when(&self, root: u64, idle_only: bool) -> Option<Range<usize>> {
+    fn release_when(&self, root: &RootKey, idle_only: bool) -> Option<Range<usize>> {
         let mut table = self.table.lock().unwrap();
         if idle_only && !table.between_steps(root) { return None; }
-        let entry = table.roots.get_mut(&root)?;
+        let entry = table.roots.get_mut(root)?;
         entry.released = true;
         let lane = entry.lane.take()?;
         lane.clone().for_each(|d| table.gpus[d].root = None);
@@ -784,7 +844,7 @@ impl Allocations {
     /// holds or older request claims (a standalone call: its own root; `None`: machine
     /// warming). No GPU may be calling outside `family`. A yielding root's call runs only when
     /// it continues a step in flight.
-    pub(crate) fn call(self: &Arc<Self>, root: Option<u64>, family: Option<&str>, devices: Range<usize>, claims: &Claims) -> Option<Permit> {
+    pub(crate) fn call(self: &Arc<Self>, root: Option<&RootKey>, family: Option<&RunKey>, devices: Range<usize>, claims: &Claims) -> Option<Permit> {
         self.call_with_priority(root, family, devices, RequestPriority::Background, claims).0
     }
     /// Like [`Self::call`], allowing a standalone `Interactive` request to take a lane held by a
@@ -792,14 +852,14 @@ impl Allocations {
     /// yielded `(holder_root, ended_lane)` pairs alongside the granted `Permit`.
     pub(crate) fn call_with_priority(
         self: &Arc<Self>,
-        root: Option<u64>,
-        family: Option<&str>,
+        root: Option<&RootKey>,
+        family: Option<&RunKey>,
         devices: Range<usize>,
         priority: RequestPriority,
         claims: &Claims,
-    ) -> (Option<Permit>, Vec<(u64, Range<usize>)>) {
+    ) -> (Option<Permit>, Vec<(RootKey, Range<usize>)>) {
         let mut table = self.table.lock().unwrap();
-        let registered = root.is_some_and(|root| table.roots.contains_key(&root));
+        let registered = root.is_some_and(|root| table.roots.contains_key(root));
         let mut yielded = vec![];
         if !registered
             && priority.is_interactive()
@@ -810,10 +870,9 @@ impl Allocations {
                 let gpu = &table.gpus[d];
                 let unclaimed = claims
                     .get(d)
-                    .copied()
-                    .flatten()
+                    .and_then(Option::as_ref)
                     .is_none_or(|c| Some(c) == root);
-                let free_or_yieldable = match gpu.root {
+                let free_or_yieldable = match &gpu.root {
                     None => gpu.calling == 0 && gpu.shared_interactive.is_none(),
                     Some(holder) => {
                         table.priority_of(holder) < priority && table.between_steps(holder)
@@ -822,11 +881,11 @@ impl Allocations {
                 !gpu.out && unclaimed && free_or_yieldable
             });
             if can_yield_all {
-                let mut holders: Vec<u64> = devices
+                let mut holders: Vec<RootKey> = devices
                     .clone()
-                    .filter_map(|d| table.gpus[d].root)
+                    .filter_map(|d| table.gpus[d].root.clone())
                     .collect();
-                holders.sort_unstable();
+                holders.sort();
                 holders.dedup();
                 for holder in holders {
                     if let Some(ended) = table.roots.get_mut(&holder).and_then(|entry| entry.lane.take()) {
@@ -839,10 +898,10 @@ impl Allocations {
         let usable = !devices.is_empty() && devices.end <= table.gpus.len() && devices.clone().all(|d| {
             let gpu = &table.gpus[d];
             let placed = match registered {
-                true => gpu.root == root,
-                false => gpu.root.is_none() && claims.get(d).copied().flatten().is_none_or(|c| Some(c) == root),
+                true => gpu.root.as_ref() == root,
+                false => gpu.root.is_none() && claims.get(d).and_then(Option::as_ref).is_none_or(|c| Some(c) == root),
             };
-            let shared = family.is_some() && gpu.caller.as_deref() == family;
+            let shared = family.is_some() && gpu.caller.as_ref() == family;
             !gpu.out && placed && gpu.shared_interactive.is_none() && (gpu.calling == 0 || shared)
         }) && !(registered && root.is_some_and(|root| table.yielding(root, claims)) && !table.continuing(family));
         if !usable {
@@ -853,11 +912,11 @@ impl Allocations {
             return (None, yielded);
         }
         if let Some(root) = root {
-            table.interactive_waiters.remove(&root);
+            table.interactive_waiters.remove(root);
         }
         for d in devices.clone() {
             let gpu = &mut table.gpus[d];
-            (gpu.calling, gpu.caller, gpu.running) = (gpu.calling + 1, family.map(String::from), root);
+            (gpu.calling, gpu.caller, gpu.running) = (gpu.calling + 1, family.cloned(), root.cloned());
         }
         drop(table);
         if !yielded.is_empty() {
@@ -880,7 +939,7 @@ impl Allocations {
     /// co-tenant per GPU.
     pub(crate) fn call_shared_interactive(
         self: &Arc<Self>,
-        root: u64,
+        root: &RootKey,
         device: usize,
         headroom: SharedVramHeadroom,
     ) -> Option<Permit> {
@@ -896,8 +955,8 @@ impl Allocations {
         if gpu.root.is_none() && gpu.calling == 0 {
             return None;
         }
-        gpu.shared_interactive = Some(root);
-        table.interactive_waiters.remove(&root);
+        gpu.shared_interactive = Some(root.clone());
+        table.interactive_waiters.remove(root);
         Some(Permit {
             table: self.clone(),
             devices: device..device + 1,
@@ -925,17 +984,17 @@ impl Allocations {
     pub(crate) fn out(&self, lane: Range<usize>) -> bool {
         self.table.lock().unwrap().gpus.get(lane).is_some_and(|gpus| gpus.iter().any(|gpu| gpu.out))
     }
-    /// Whether request `seq` still holds a lane or a call slot anywhere.
-    pub(crate) fn holds(&self, seq: u64) -> bool {
+    /// Whether request `root` still holds a lane or a call slot anywhere.
+    pub(crate) fn holds(&self, root: &RootKey) -> bool {
         self.table
             .lock()
             .unwrap()
             .gpus
             .iter()
             .any(|gpu| {
-                gpu.root == Some(seq)
-                    || gpu.running == Some(seq)
-                    || gpu.shared_interactive == Some(seq)
+                gpu.root.as_ref() == Some(root)
+                    || gpu.running.as_ref() == Some(root)
+                    || gpu.shared_interactive.as_ref() == Some(root)
             })
     }
     /// Envelope indices of GPUs currently held by request `seq` (its lane, active call slot,
@@ -1001,8 +1060,8 @@ impl Permit {
     }
 }
 impl Hold {
-    pub(crate) fn root(&self) -> u64 {
-        self.root
+    pub(crate) fn root(&self) -> &RootKey {
+        &self.root
     }
 }
 impl Drop for Hold {
@@ -1014,7 +1073,7 @@ impl Drop for Hold {
         });
         if ended {
             table.roots.remove(&self.root);
-            table.gpus.iter_mut().filter(|gpu| gpu.root == Some(self.root)).for_each(|gpu| gpu.root = None);
+            table.gpus.iter_mut().filter(|gpu| gpu.root.as_ref() == Some(&self.root)).for_each(|gpu| gpu.root = None);
         }
         drop(table);
         self.table.freed();
@@ -1025,12 +1084,20 @@ impl Drop for Hold {
 mod tests {
     use super::*;
 
+    fn rk(seq: u64) -> RootKey {
+        RootKey::unscoped(seq)
+    }
+
+    fn fk(id: &str) -> RunKey {
+        RunKey::unscoped(id)
+    }
+
     #[test]
     fn prefers_vram_warm_gpu_over_first_free() {
         // 2-GPU machine: GPU 0 holds Model A (VRAM), GPU 1 holds Model B (VRAM), both free.
         // A new Model B root must land on GPU 1 rather than GPU 0.
         let allocs = Allocations::new(2);
-        let _hold = allocs.register(10, 1);
+        let _hold = allocs.register(rk(10), 1);
         let mut claims = vec![None; 2];
         let affinity = GpuAffinity {
             vram_lanes: vec![1..2],
@@ -1038,7 +1105,7 @@ mod tests {
             ..Default::default()
         };
 
-        let (lane, yielded) = allocs.lane_with_affinity(10, &mut claims, &affinity);
+        let (lane, yielded) = allocs.lane_with_affinity(&rk(10), &mut claims, &affinity);
         assert!(yielded.is_empty());
         assert_eq!(lane, Lane::Held { lane: 1..2, new: true });
     }
@@ -1048,14 +1115,14 @@ mod tests {
         // 2-GPU machine: GPU 0 holds Model A (VRAM), GPU 1 is empty/cold, both free.
         // A new Model C root must land on GPU 1, preserving Model A warm on GPU 0.
         let allocs = Allocations::new(2);
-        let _hold = allocs.register(20, 1);
+        let _hold = allocs.register(rk(20), 1);
         let mut claims = vec![None; 2];
         let affinity = GpuAffinity {
             other_vram_lanes: vec![0..1],
             ..Default::default()
         };
 
-        let (lane, yielded) = allocs.lane_with_affinity(20, &mut claims, &affinity);
+        let (lane, yielded) = allocs.lane_with_affinity(&rk(20), &mut claims, &affinity);
         assert!(yielded.is_empty());
         assert_eq!(lane, Lane::Held { lane: 1..2, new: true });
     }
@@ -1065,39 +1132,39 @@ mod tests {
         // 2-GPU machine: GPU 0 holds Model B (Host RAM), GPU 1 holds Model A (VRAM).
         // Model B prefers GPU 0 over evicting GPU 1's VRAM.
         let allocs = Allocations::new(2);
-        let _hold_b = allocs.register(30, 1);
+        let _hold_b = allocs.register(rk(30), 1);
         let mut claims = vec![None; 2];
         let ram_affinity = GpuAffinity {
             ram_lanes: vec![0..1],
             other_vram_lanes: vec![1..2],
             ..Default::default()
         };
-        let (lane, _) = allocs.lane_with_affinity(30, &mut claims, &ram_affinity);
+        let (lane, _) = allocs.lane_with_affinity(&rk(30), &mut claims, &ram_affinity);
         assert_eq!(lane, Lane::Held { lane: 0..1, new: true });
 
         // Reversed indices: GPU 0 holds Model A (VRAM), GPU 1 holds Model B (Host RAM).
         // Model B still prefers GPU 1.
         let allocs = Allocations::new(2);
-        let _hold_b = allocs.register(31, 1);
+        let _hold_b = allocs.register(rk(31), 1);
         let mut claims = vec![None; 2];
         let ram_affinity_gpu1 = GpuAffinity {
             ram_lanes: vec![1..2],
             other_vram_lanes: vec![0..1],
             ..Default::default()
         };
-        let (lane, _) = allocs.lane_with_affinity(31, &mut claims, &ram_affinity_gpu1);
+        let (lane, _) = allocs.lane_with_affinity(&rk(31), &mut claims, &ram_affinity_gpu1);
         assert_eq!(lane, Lane::Held { lane: 1..2, new: true });
 
         // GPU 0 holds Model B (Host RAM), GPU 1 holds Model B (VRAM): VRAM beats Host RAM.
         let allocs = Allocations::new(2);
-        let _hold_b = allocs.register(32, 1);
+        let _hold_b = allocs.register(rk(32), 1);
         let mut claims = vec![None; 2];
         let vram_vs_ram = GpuAffinity {
             vram_lanes: vec![1..2],
             ram_lanes: vec![0..1],
             ..Default::default()
         };
-        let (lane, _) = allocs.lane_with_affinity(32, &mut claims, &vram_vs_ram);
+        let (lane, _) = allocs.lane_with_affinity(&rk(32), &mut claims, &vram_vs_ram);
         assert_eq!(lane, Lane::Held { lane: 1..2, new: true });
     }
 
@@ -1106,18 +1173,18 @@ mod tests {
         // 2-GPU machine: GPU 1 (warm for Model B) is busy with root 1's active call,
         // GPU 0 is free. Root 2 (Model B) must start immediately on GPU 0 rather than waiting.
         let allocs = Allocations::new(2);
-        let _hold_1 = allocs.register(1, 1);
-        let _hold_2 = allocs.register(2, 1);
+        let _hold_1 = allocs.register(rk(1), 1);
+        let _hold_2 = allocs.register(rk(2), 1);
         let mut claims = vec![None; 2];
 
         // Bind root 1 onto GPU 1 and hold an active call permit there.
         let gpu1_affinity = GpuAffinity { vram_lanes: vec![1..2], ..Default::default() };
-        let (lane1, _) = allocs.lane_with_affinity(1, &mut claims, &gpu1_affinity);
+        let (lane1, _) = allocs.lane_with_affinity(&rk(1), &mut claims, &gpu1_affinity);
         assert_eq!(lane1, Lane::Held { lane: 1..2, new: true });
-        let _active_call = allocs.call(Some(1), Some("fam-1"), 1..2, &claims).expect("call permit on gpu 1");
+        let _active_call = allocs.call(Some(&rk(1)), Some(&fk("fam-1")), 1..2, &claims).expect("call permit on gpu 1");
 
         // Root 2 also wants Model B (warm on busy GPU 1), but GPU 0 is free -> binds GPU 0 immediately.
-        let (lane2, yielded) = allocs.lane_with_affinity(2, &mut claims, &gpu1_affinity);
+        let (lane2, yielded) = allocs.lane_with_affinity(&rk(2), &mut claims, &gpu1_affinity);
         assert!(yielded.is_empty());
         assert_eq!(lane2, Lane::Held { lane: 0..1, new: true });
     }
@@ -1127,37 +1194,37 @@ mod tests {
         // 4-GPU machine, width=2: 0..2 holds Model A (VRAM), 2..4 holds Model B (VRAM).
         // Model B must bind 2..4 instead of 0..2.
         let allocs = Allocations::new(4);
-        let _hold_b = allocs.register(40, 2);
+        let _hold_b = allocs.register(rk(40), 2);
         let mut claims = vec![None; 4];
         let affinity_b = GpuAffinity {
             vram_lanes: vec![2..4],
             other_vram_lanes: vec![0..2],
             ..Default::default()
         };
-        let (lane, _) = allocs.lane_with_affinity(40, &mut claims, &affinity_b);
+        let (lane, _) = allocs.lane_with_affinity(&rk(40), &mut claims, &affinity_b);
         assert_eq!(lane, Lane::Held { lane: 2..4, new: true });
 
         // 4-GPU machine, width=2: 0..2 holds Model A (VRAM), 2..4 is cold/empty.
         // Model C must bind 2..4 (0 overlap with Model A) instead of 0..2 or 1..3.
         let allocs = Allocations::new(4);
-        let _hold_c = allocs.register(41, 2);
+        let _hold_c = allocs.register(rk(41), 2);
         let mut claims = vec![None; 4];
         let affinity_c = GpuAffinity {
             other_vram_lanes: vec![0..2],
             ..Default::default()
         };
-        let (lane, _) = allocs.lane_with_affinity(41, &mut claims, &affinity_c);
+        let (lane, _) = allocs.lane_with_affinity(&rk(41), &mut claims, &affinity_c);
         assert_eq!(lane, Lane::Held { lane: 2..4, new: true });
 
         // Exact width-2 VRAM match on 2..4 beats partial 1-GPU VRAM overlap on 0..1.
         let allocs = Allocations::new(4);
-        let _hold_exact = allocs.register(42, 2);
+        let _hold_exact = allocs.register(rk(42), 2);
         let mut claims = vec![None; 4];
         let partial_vs_exact = GpuAffinity {
             vram_lanes: vec![0..1, 2..4],
             ..Default::default()
         };
-        let (lane, _) = allocs.lane_with_affinity(42, &mut claims, &partial_vs_exact);
+        let (lane, _) = allocs.lane_with_affinity(&rk(42), &mut claims, &partial_vs_exact);
         assert_eq!(lane, Lane::Held { lane: 2..4, new: true });
     }
 
@@ -1165,36 +1232,36 @@ mod tests {
     fn preserves_out_exclusion_claims_family_sharing_and_default_first_free() {
         // Default lane() without affinity picks first free GPU (0..1).
         let allocs = Allocations::new(2);
-        let _hold = allocs.register(50, 1);
+        let _hold = allocs.register(rk(50), 1);
         let mut claims = vec![None; 2];
-        let (lane, _) = allocs.lane(50, &mut claims);
+        let (lane, _) = allocs.lane(&rk(50), &mut claims);
         assert_eq!(lane, Lane::Held { lane: 0..1, new: true });
 
         // Out-of-service warm GPU 1 is never bound; falls back to healthy free GPU 0.
         let allocs = Allocations::new(2);
         allocs.set_out(&[1], true);
-        let _hold = allocs.register(51, 1);
+        let _hold = allocs.register(rk(51), 1);
         let mut claims = vec![None; 2];
         let gpu1_warm = GpuAffinity { vram_lanes: vec![1..2], ..Default::default() };
-        let (lane, _) = allocs.lane_with_affinity(51, &mut claims, &gpu1_warm);
+        let (lane, _) = allocs.lane_with_affinity(&rk(51), &mut claims, &gpu1_warm);
         assert_eq!(lane, Lane::Held { lane: 0..1, new: true });
 
         // Claims from an older root on GPU 1 prevent a younger root from taking GPU 1 even if warm.
         let allocs = Allocations::new(2);
-        let _hold_younger = allocs.register(60, 1);
-        let mut claims = vec![None, Some(10)]; // older root 10 claimed GPU 1
-        let (lane, _) = allocs.lane_with_affinity(60, &mut claims, &gpu1_warm);
+        let _hold_younger = allocs.register(rk(60), 1);
+        let mut claims = vec![None, Some(rk(10))]; // older root 10 claimed GPU 1
+        let (lane, _) = allocs.lane_with_affinity(&rk(60), &mut claims, &gpu1_warm);
         assert_eq!(lane, Lane::Held { lane: 0..1, new: true });
 
         // Family-child GPU sharing works inside an affinity-bound lane.
         let allocs = Allocations::new(2);
-        let _hold_parent = allocs.register(70, 1);
+        let _hold_parent = allocs.register(rk(70), 1);
         let mut claims = vec![None; 2];
-        let (lane, _) = allocs.lane_with_affinity(70, &mut claims, &gpu1_warm);
+        let (lane, _) = allocs.lane_with_affinity(&rk(70), &mut claims, &gpu1_warm);
         assert_eq!(lane, Lane::Held { lane: 1..2, new: true });
-        let parent_call = allocs.call(Some(70), Some("fam-70"), 1..2, &claims).expect("parent permit");
-        let child_call = allocs.call(Some(70), Some("fam-70"), 1..2, &claims).expect("family child shares GPU 1");
-        assert!(allocs.call(Some(70), Some("other-fam"), 1..2, &claims).is_none());
+        let parent_call = allocs.call(Some(&rk(70)), Some(&fk("fam-70")), 1..2, &claims).expect("parent permit");
+        let child_call = allocs.call(Some(&rk(70)), Some(&fk("fam-70")), 1..2, &claims).expect("family child shares GPU 1");
+        assert!(allocs.call(Some(&rk(70)), Some(&fk("other-fam")), 1..2, &claims).is_none());
         drop((child_call, parent_call));
     }
 
@@ -1202,25 +1269,25 @@ mod tests {
     fn prefers_cold_gpu_over_other_ram_and_other_ram_over_other_vram() {
         // GPU 0 holds another model in host RAM, GPU 1 is completely cold -> Model C picks GPU 1.
         let allocs = Allocations::new(2);
-        let _hold = allocs.register(80, 1);
+        let _hold = allocs.register(rk(80), 1);
         let mut claims = vec![None; 2];
         let other_ram = GpuAffinity {
             other_ram_lanes: vec![0..1],
             ..Default::default()
         };
-        let (lane, _) = allocs.lane_with_affinity(80, &mut claims, &other_ram);
+        let (lane, _) = allocs.lane_with_affinity(&rk(80), &mut claims, &other_ram);
         assert_eq!(lane, Lane::Held { lane: 1..2, new: true });
 
         // GPU 0 holds another model in VRAM, GPU 1 holds another model in host RAM -> Model C picks GPU 1.
         let allocs = Allocations::new(2);
-        let _hold = allocs.register(81, 1);
+        let _hold = allocs.register(rk(81), 1);
         let mut claims = vec![None; 2];
         let vram_vs_other_ram = GpuAffinity {
             other_vram_lanes: vec![0..1],
             other_ram_lanes: vec![1..2],
             ..Default::default()
         };
-        let (lane, _) = allocs.lane_with_affinity(81, &mut claims, &vram_vs_other_ram);
+        let (lane, _) = allocs.lane_with_affinity(&rk(81), &mut claims, &vram_vs_other_ram);
         assert_eq!(lane, Lane::Held { lane: 1..2, new: true });
     }
 
@@ -1229,21 +1296,21 @@ mod tests {
         // Duplicate/overlapping ranges on GPU 0 must count as 1 distinct GPU, not 3,
         // so 2 distinct warm GPUs on 2..4 win over duplicated GPU 0 entries.
         let allocs = Allocations::new(4);
-        let _hold = allocs.register(90, 2);
+        let _hold = allocs.register(rk(90), 2);
         let mut claims = vec![None; 4];
         let dup_vs_distinct = GpuAffinity {
             vram_lanes: vec![0..1, 0..1, 0..1, 2..3, 3..4],
             ..Default::default()
         };
-        let (lane, _) = allocs.lane_with_affinity(90, &mut claims, &dup_vs_distinct);
+        let (lane, _) = allocs.lane_with_affinity(&rk(90), &mut claims, &dup_vs_distinct);
         assert_eq!(lane, Lane::Held { lane: 2..4, new: true });
 
         // Requesting width > gpus.len() clamps safely to the machine width (0..2).
         let allocs = Allocations::new(2);
-        let _hold_wide = allocs.register(91, 4);
+        let _hold_wide = allocs.register(rk(91), 4);
         let mut claims = vec![None; 2];
         let affinity = GpuAffinity { vram_lanes: vec![1..2], ..Default::default() };
-        let (lane, _) = allocs.lane_with_affinity(91, &mut claims, &affinity);
+        let (lane, _) = allocs.lane_with_affinity(&rk(91), &mut claims, &affinity);
         assert_eq!(lane, Lane::Held { lane: 0..2, new: true });
     }
 
@@ -1251,47 +1318,47 @@ mod tests {
     fn preserves_slurm_oldest_root_step_boundary_yielding_under_lane_with_affinity() {
         // 1. Younger holders between steps yield immediately to an older root's first step.
         let allocs = Allocations::new(2);
-        let _hold_young_a = allocs.register(20, 1);
-        let _hold_young_b = allocs.register(30, 1);
+        let _hold_young_a = allocs.register(rk(20), 1);
+        let _hold_young_b = allocs.register(rk(30), 1);
         let mut claims = vec![None; 2];
-        assert_eq!(allocs.lane(20, &mut claims).0, Lane::Held { lane: 0..1, new: true });
-        assert_eq!(allocs.lane(30, &mut claims).0, Lane::Held { lane: 1..2, new: true });
+        assert_eq!(allocs.lane(&rk(20), &mut claims).0, Lane::Held { lane: 0..1, new: true });
+        assert_eq!(allocs.lane(&rk(30), &mut claims).0, Lane::Held { lane: 1..2, new: true });
 
-        let _hold_old = allocs.register(10, 1);
+        let _hold_old = allocs.register(rk(10), 1);
         let affinity = GpuAffinity { vram_lanes: vec![1..2], ..Default::default() };
-        let (lane, yielded) = allocs.lane_with_affinity(10, &mut claims, &affinity);
+        let (lane, yielded) = allocs.lane_with_affinity(&rk(10), &mut claims, &affinity);
         assert_eq!(lane, Lane::Held { lane: 0..1, new: true });
-        assert_eq!(yielded, vec![(20, 0..1)]);
+        assert_eq!(yielded, vec![(rk(20), 0..1)]);
 
         // 2. When younger holders are actively calling, older root waits and claims the lane,
         // blocking the younger holder from starting a new step while allowing its in-flight family.
         let allocs = Allocations::new(2);
-        let _hold_20 = allocs.register(20, 1);
-        let _hold_30 = allocs.register(30, 1);
+        let _hold_20 = allocs.register(rk(20), 1);
+        let _hold_30 = allocs.register(rk(30), 1);
         let mut claims = vec![None; 2];
-        assert_eq!(allocs.lane(20, &mut claims).0, Lane::Held { lane: 0..1, new: true });
-        assert_eq!(allocs.lane(30, &mut claims).0, Lane::Held { lane: 1..2, new: true });
-        let _call_20 = allocs.call(Some(20), Some("fam-20"), 0..1, &claims).expect("call 20");
-        let _call_30 = allocs.call(Some(30), Some("fam-30"), 1..2, &claims).expect("call 30");
+        assert_eq!(allocs.lane(&rk(20), &mut claims).0, Lane::Held { lane: 0..1, new: true });
+        assert_eq!(allocs.lane(&rk(30), &mut claims).0, Lane::Held { lane: 1..2, new: true });
+        let _call_20 = allocs.call(Some(&rk(20)), Some(&fk("fam-20")), 0..1, &claims).expect("call 20");
+        let _call_30 = allocs.call(Some(&rk(30)), Some(&fk("fam-30")), 1..2, &claims).expect("call 30");
 
-        let _hold_10 = allocs.register(10, 1);
-        let (lane, yielded) = allocs.lane_with_affinity(10, &mut claims, &affinity);
+        let _hold_10 = allocs.register(rk(10), 1);
+        let (lane, yielded) = allocs.lane_with_affinity(&rk(10), &mut claims, &affinity);
         assert!(yielded.is_empty());
         assert_eq!(
             lane,
             Lane::Waiting {
-                behind: Some(20),
-                blocker: Blocker::Request { seq: 20, hint: false },
+                behind: Some(rk(20)),
+                blocker: Blocker::Request { root: rk(20), hint: false },
                 new: true,
             }
         );
-        assert_eq!(claims[0], Some(10));
+        assert_eq!(claims[0], Some(rk(10)));
         // Continuing family call on yielding root 20 still succeeds; a new non-continuing step is blocked.
-        let cont = allocs.call(Some(20), Some("fam-20"), 0..1, &claims);
+        let cont = allocs.call(Some(&rk(20)), Some(&fk("fam-20")), 0..1, &claims);
         assert!(cont.is_some(), "in-flight family call must continue");
         drop((cont, _call_20));
         assert!(
-            allocs.call(Some(20), Some("fam-20-next"), 0..1, &claims).is_none(),
+            allocs.call(Some(&rk(20)), Some(&fk("fam-20-next")), 0..1, &claims).is_none(),
             "yielding younger holder must not start a new step while older root claims its GPU"
         );
     }
@@ -1303,14 +1370,14 @@ mod tests {
         // Root 2 (Model A) must wait for warm GPU 0 and claim ONLY GPU 0, leaving GPU 1 free for
         // another model (Root 3, Model B) in the same dispatch pass!
         let allocs = Allocations::new(2);
-        let _hold_1 = allocs.register(1, 1);
-        let _hold_2 = allocs.register(2, 1);
-        let _hold_3 = allocs.register(3, 1);
+        let _hold_1 = allocs.register(rk(1), 1);
+        let _hold_2 = allocs.register(rk(2), 1);
+        let _hold_3 = allocs.register(rk(3), 1);
         let mut claims = vec![None; 2];
 
         // Bind root 1 onto GPU 0 with an active call.
-        assert_eq!(allocs.lane(1, &mut claims).0, Lane::Held { lane: 0..1, new: true });
-        let active_1 = allocs.call(Some(1), Some("fam-1"), 0..1, &claims).expect("call on gpu 0");
+        assert_eq!(allocs.lane(&rk(1), &mut claims).0, Lane::Held { lane: 0..1, new: true });
+        let active_1 = allocs.call(Some(&rk(1)), Some(&fk("fam-1")), 0..1, &claims).expect("call on gpu 0");
 
         let affinity_a = GpuAffinity {
             vram_lanes: vec![0..1],
@@ -1319,18 +1386,18 @@ mod tests {
             ram_load_ms: 2_500,
             ..Default::default()
         };
-        let (lane2, yielded) = allocs.lane_with_affinity(2, &mut claims, &affinity_a);
+        let (lane2, yielded) = allocs.lane_with_affinity(&rk(2), &mut claims, &affinity_a);
         assert!(yielded.is_empty());
         assert_eq!(
             lane2,
             Lane::Waiting {
-                behind: Some(1),
-                blocker: Blocker::Request { seq: 1, hint: false },
+                behind: Some(rk(1)),
+                blocker: Blocker::Request { root: rk(1), hint: false },
                 new: true,
             },
             "1.5 s wait on warm GPU 0 must beat 30 s cold load on free GPU 1"
         );
-        assert_eq!(claims, vec![Some(2), None], "must claim only warm GPU 0, leaving GPU 1 open");
+        assert_eq!(claims, vec![Some(rk(2)), None], "must claim only warm GPU 0, leaving GPU 1 open");
         assert!(allocs.told_due().is_some(), "soonest-finish wait must arm overrun recheck deadline");
 
         // Another model (Root 3, Model B) still uses free GPU 1 immediately in the same pass.
@@ -1339,14 +1406,14 @@ mod tests {
             cold_load_ms: 30_000,
             ..Default::default()
         };
-        let (lane3, _) = allocs.lane_with_affinity(3, &mut claims, &affinity_b);
+        let (lane3, _) = allocs.lane_with_affinity(&rk(3), &mut claims, &affinity_b);
         assert_eq!(lane3, Lane::Held { lane: 1..2, new: true });
 
         // Once root 1 finishes and releases GPU 0, root 2 binds warm GPU 0 immediately.
         drop(active_1);
         drop(_hold_1);
         let mut next_claims = vec![None; 2];
-        let (lane2_now, _) = allocs.lane_with_affinity(2, &mut next_claims, &affinity_a);
+        let (lane2_now, _) = allocs.lane_with_affinity(&rk(2), &mut next_claims, &affinity_a);
         assert_eq!(lane2_now, Lane::Held { lane: 0..1, new: true });
     }
 
@@ -1355,11 +1422,11 @@ mod tests {
         // 2-GPU machine: GPU 0 holds Model A warm in VRAM with 120 s remaining; GPU 1 is free & cold (30 s load).
         // 120 s >= 30 s -> Root 2 must immediately bind free GPU 1.
         let allocs = Allocations::new(2);
-        let _hold_1 = allocs.register(1, 1);
-        let _hold_2 = allocs.register(2, 1);
+        let _hold_1 = allocs.register(rk(1), 1);
+        let _hold_2 = allocs.register(rk(2), 1);
         let mut claims = vec![None; 2];
-        assert_eq!(allocs.lane(1, &mut claims).0, Lane::Held { lane: 0..1, new: true });
-        let _active_1 = allocs.call(Some(1), Some("fam-1"), 0..1, &claims).expect("call on gpu 0");
+        assert_eq!(allocs.lane(&rk(1), &mut claims).0, Lane::Held { lane: 0..1, new: true });
+        let _active_1 = allocs.call(Some(&rk(1)), Some(&fk("fam-1")), 0..1, &claims).expect("call on gpu 0");
 
         let affinity_slow = GpuAffinity {
             vram_lanes: vec![0..1],
@@ -1368,7 +1435,7 @@ mod tests {
             ram_load_ms: 2_500,
             ..Default::default()
         };
-        let (lane2, _) = allocs.lane_with_affinity(2, &mut claims, &affinity_slow);
+        let (lane2, _) = allocs.lane_with_affinity(&rk(2), &mut claims, &affinity_slow);
         assert_eq!(
             lane2,
             Lane::Held { lane: 1..2, new: true },
@@ -1378,18 +1445,18 @@ mod tests {
         // Unknown remaining time (absent from busy_remaining_ms) must also fall back immediately
         // so we never stall indefinitely on an untimed or overrun run.
         let allocs_unknown = Allocations::new(2);
-        let _h1 = allocs_unknown.register(1, 1);
-        let _h2 = allocs_unknown.register(2, 1);
+        let _h1 = allocs_unknown.register(rk(1), 1);
+        let _h2 = allocs_unknown.register(rk(2), 1);
         let mut claims_unknown = vec![None; 2];
-        assert_eq!(allocs_unknown.lane(1, &mut claims_unknown).0, Lane::Held { lane: 0..1, new: true });
-        let _c1 = allocs_unknown.call(Some(1), Some("fam-1"), 0..1, &claims_unknown).expect("call");
+        assert_eq!(allocs_unknown.lane(&rk(1), &mut claims_unknown).0, Lane::Held { lane: 0..1, new: true });
+        let _c1 = allocs_unknown.call(Some(&rk(1)), Some(&fk("fam-1")), 0..1, &claims_unknown).expect("call");
         let affinity_unknown = GpuAffinity {
             vram_lanes: vec![0..1],
             busy_remaining_ms: BTreeMap::new(),
             cold_load_ms: 30_000,
             ..Default::default()
         };
-        let (lane_u, _) = allocs_unknown.lane_with_affinity(2, &mut claims_unknown, &affinity_unknown);
+        let (lane_u, _) = allocs_unknown.lane_with_affinity(&rk(2), &mut claims_unknown, &affinity_unknown);
         assert_eq!(
             lane_u,
             Lane::Held { lane: 1..2, new: true },
@@ -1399,15 +1466,15 @@ mod tests {
         // Standalone call parity via should_wait_for_warm_lane:
         // GPU 0 busy (root 1), GPU 1 free.
         let allocs_standalone = Allocations::new(2);
-        let _hs1 = allocs_standalone.register(1, 1);
+        let _hs1 = allocs_standalone.register(rk(1), 1);
         let mut s_claims = vec![None; 2];
-        assert_eq!(allocs_standalone.lane(1, &mut s_claims).0, Lane::Held { lane: 0..1, new: true });
-        let _cs1 = allocs_standalone.call(Some(1), Some("fam-1"), 0..1, &s_claims).expect("call");
+        assert_eq!(allocs_standalone.lane(&rk(1), &mut s_claims).0, Lane::Held { lane: 0..1, new: true });
+        let _cs1 = allocs_standalone.call(Some(&rk(1)), Some(&fk("fam-1")), 0..1, &s_claims).expect("call");
 
         let mut standalone_claims = vec![None; 2];
         assert_eq!(
             allocs_standalone.should_wait_for_warm_lane(
-                Some(99),
+                Some(&rk(99)),
                 1,
                 &(1..2),
                 &mut standalone_claims,
@@ -1424,7 +1491,7 @@ mod tests {
         };
         assert_eq!(
             allocs_standalone.should_wait_for_warm_lane(
-                Some(99),
+                Some(&rk(99)),
                 1,
                 &(1..2),
                 &mut standalone_claims,
@@ -1433,13 +1500,13 @@ mod tests {
             Some((0..1, 1_500)),
             "standalone call with 1.5 s warm wait must defer to warm GPU 0"
         );
-        assert_eq!(standalone_claims, vec![Some(99), None]);
+        assert_eq!(standalone_claims, vec![Some(rk(99)), None]);
 
         // When candidate lane 1..2 is ALSO busy (no free GPU), should_wait_for_warm_lane returns
         // None so Tier 1 shared-GPU admission is never bypassed.
         let mut busy_claims = vec![None; 2];
         assert_eq!(
-            allocs.should_wait_for_warm_lane(Some(99), 1, &(1..2), &mut busy_claims, &affinity_fast),
+            allocs.should_wait_for_warm_lane(Some(&rk(99)), 1, &(1..2), &mut busy_claims, &affinity_fast),
             None,
             "busy candidate lane must never trigger soonest-finish deferral"
         );
@@ -1450,24 +1517,24 @@ mod tests {
         // 1. Registered Interactive root (seq 50) outranks older Background holder (seq 10)
         //    when Background is between steps, taking the lane immediately.
         let allocs = Allocations::new(1);
-        let _hold_bg = allocs.register_with_priority(10, 1, RequestPriority::Background);
-        let _hold_bg_queued = allocs.register_with_priority(20, 1, RequestPriority::Background);
-        let _hold_interactive = allocs.register_with_priority(50, 1, RequestPriority::Interactive);
+        let _hold_bg = allocs.register_with_priority(rk(10), 1, RequestPriority::Background, 0);
+        let _hold_bg_queued = allocs.register_with_priority(rk(20), 1, RequestPriority::Background, 0);
+        let _hold_interactive = allocs.register_with_priority(rk(50), 1, RequestPriority::Interactive, 0);
         let mut claims = vec![None; 1];
 
-        assert_eq!(allocs.lane(10, &mut claims).0, Lane::Held { lane: 0..1, new: true });
+        assert_eq!(allocs.lane(&rk(10), &mut claims).0, Lane::Held { lane: 0..1, new: true });
         // Interactive (seq 50) is offered before queued Background (seq 20) and displaces
         // between-step Background (seq 10) despite having a higher seq number.
-        let (lane_int, yielded) = allocs.lane(50, &mut claims);
+        let (lane_int, yielded) = allocs.lane(&rk(50), &mut claims);
         assert_eq!(lane_int, Lane::Held { lane: 0..1, new: true });
-        assert_eq!(yielded, vec![(10, 0..1)]);
+        assert_eq!(yielded, vec![(rk(10), 0..1)]);
         // Queued Background (seq 20) must wait behind Interactive (seq 50).
-        let (lane_bg2, _) = allocs.lane(20, &mut claims);
+        let (lane_bg2, _) = allocs.lane(&rk(20), &mut claims);
         assert_eq!(
             lane_bg2,
             Lane::Waiting {
-                behind: Some(50),
-                blocker: Blocker::Request { seq: 50, hint: false },
+                behind: Some(rk(50)),
+                blocker: Blocker::Request { root: rk(50), hint: false },
                 new: true,
             }
         );
@@ -1476,37 +1543,37 @@ mod tests {
         //    lets the in-flight call finish, blocks new Background steps, and claims ahead of
         //    queued Background (seq 20).
         let allocs = Allocations::new(1);
-        let _hold_bg = allocs.register_with_priority(10, 1, RequestPriority::Background);
+        let _hold_bg = allocs.register_with_priority(rk(10), 1, RequestPriority::Background, 0);
         let mut claims = vec![None; 1];
-        assert_eq!(allocs.lane(10, &mut claims).0, Lane::Held { lane: 0..1, new: true });
-        let bg_step = allocs.call(Some(10), Some("bg-step-1"), 0..1, &claims).expect("bg step 1");
+        assert_eq!(allocs.lane(&rk(10), &mut claims).0, Lane::Held { lane: 0..1, new: true });
+        let bg_step = allocs.call(Some(&rk(10)), Some(&fk("bg-step-1")), 0..1, &claims).expect("bg step 1");
 
         // Interactive (seq 99) claims GPU 0 with Interactive priority.
-        allocs.claim_with_priority(99, 1, RequestPriority::Interactive, &mut claims);
-        assert_eq!(claims[0], Some(99));
+        allocs.claim_with_priority(&rk(99), 1, RequestPriority::Interactive, &mut claims);
+        assert_eq!(claims[0], Some(rk(99)));
         // Continuing family call of in-flight bg step 1 still succeeds (never aborts).
-        let cont = allocs.call(Some(10), Some("bg-step-1"), 0..1, &claims);
+        let cont = allocs.call(Some(&rk(10)), Some(&fk("bg-step-1")), 0..1, &claims);
         assert!(cont.is_some(), "in-flight background step must finish cleanly");
         drop((cont, bg_step));
         // Background holder cannot start a new step while Interactive claims GPU 0.
         assert!(
-            allocs.call(Some(10), Some("bg-step-2"), 0..1, &claims).is_none(),
+            allocs.call(Some(&rk(10)), Some(&fk("bg-step-2")), 0..1, &claims).is_none(),
             "background holder must yield at step boundary for waiting interactive request"
         );
         // Standalone Interactive (seq 99) immediately takes GPU 0 once bg step 1 finishes!
         let (permit, yielded) =
-            allocs.call_with_priority(Some(99), None, 0..1, RequestPriority::Interactive, &claims);
+            allocs.call_with_priority(Some(&rk(99)), None, 0..1, RequestPriority::Interactive, &claims);
         assert!(permit.is_some(), "interactive call must take GPU 0 at step boundary");
-        assert_eq!(yielded, vec![(10, 0..1)]);
+        assert_eq!(yielded, vec![(rk(10), 0..1)]);
     }
 
     #[test]
     fn tier1_shared_gpu_interactive_vlm_admission_and_strict_oom_safety() {
         let allocs = Allocations::new(1);
-        let _hold_bg = allocs.register_with_priority(10, 1, RequestPriority::Background);
+        let _hold_bg = allocs.register_with_priority(rk(10), 1, RequestPriority::Background, 0);
         let mut claims = vec![None; 1];
-        assert_eq!(allocs.lane(10, &mut claims).0, Lane::Held { lane: 0..1, new: true });
-        let _bg_call = allocs.call(Some(10), Some("video-render"), 0..1, &claims).expect("bg call");
+        assert_eq!(allocs.lane(&rk(10), &mut claims).0, Lane::Held { lane: 0..1, new: true });
+        let _bg_call = allocs.call(Some(&rk(10)), Some(&fk("video-render")), 0..1, &claims).expect("bg call");
 
         // 1. Tight 16 GB consumer GPU -> strictly refused (OOM safety).
         let tight_16g = SharedVramHeadroom {
@@ -1517,7 +1584,7 @@ mod tests {
             vlm_already_warm: false,
         };
         assert!(!tight_16g.sufficient());
-        assert!(allocs.call_shared_interactive(50, 0, tight_16g).is_none());
+        assert!(allocs.call_shared_interactive(&rk(50), 0, tight_16g).is_none());
 
         // 2. 96 GB GPU during peak VAE decode (only 8 GiB free + 4 GiB reclaimable < 24 GiB) -> refused.
         let peak_vae = SharedVramHeadroom {
@@ -1528,7 +1595,7 @@ mod tests {
             vlm_already_warm: false,
         };
         assert!(!peak_vae.sufficient());
-        assert!(allocs.call_shared_interactive(50, 0, peak_vae).is_none());
+        assert!(allocs.call_shared_interactive(&rk(50), 0, peak_vae).is_none());
 
         // 3. Unknown live free VRAM -> refused conservatively.
         let unknown_free = SharedVramHeadroom {
@@ -1539,7 +1606,7 @@ mod tests {
             vlm_already_warm: false,
         };
         assert!(!unknown_free.sufficient());
-        assert!(allocs.call_shared_interactive(50, 0, unknown_free).is_none());
+        assert!(allocs.call_shared_interactive(&rk(50), 0, unknown_free).is_none());
 
         // 4. 96 GB RTX PRO 6000 with 18 GiB live free + 12 GiB reclaimable varena slabs = 30 GiB >= 24 GiB -> admitted!
         let spacious = SharedVramHeadroom {
@@ -1551,14 +1618,14 @@ mod tests {
         };
         assert!(spacious.sufficient());
         let shared = allocs
-            .call_shared_interactive(50, 0, spacious)
+            .call_shared_interactive(&rk(50), 0, spacious)
             .expect("Tier 1 shared-GPU interactive VLM must be admitted");
-        assert!(allocs.holds(50));
-        assert!(allocs.holds(10), "background render lease must remain intact");
+        assert!(allocs.holds(&rk(50)));
+        assert!(allocs.holds(&rk(10)), "background render lease must remain intact");
 
         // 5. Max 1 concurrent interactive co-tenant per GPU: second VLM (seq 51) is refused.
         assert!(
-            allocs.call_shared_interactive(51, 0, spacious).is_none(),
+            allocs.call_shared_interactive(&rk(51), 0, spacious).is_none(),
             "at most 1 concurrent interactive co-tenant per GPU"
         );
         // Upkeep cannot tear down executors while shared interactive co-tenant is active.
@@ -1566,8 +1633,8 @@ mod tests {
 
         // 6. Dropping the shared interactive permit clears only the co-tenant, never the background render.
         drop(shared);
-        assert!(!allocs.holds(50));
-        assert!(allocs.holds(10), "background render must stay active after interactive co-tenant finishes");
+        assert!(!allocs.holds(&rk(50)));
+        assert!(allocs.holds(&rk(10)), "background render must stay active after interactive co-tenant finishes");
         assert!(allocs.free_devices().is_empty(), "GPU 0 is still held by background render");
     }
 
@@ -1576,32 +1643,32 @@ mod tests {
         // 1. Cold 2-GPU host: standalone LLM (`prefer_high_gpu = true`) lands on GPU 1, while
         //    diffusion (`prefer_high_gpu = false`) lands on GPU 0.
         let allocs = Allocations::new(2);
-        let _hold_llm = allocs.register(101, 1);
+        let _hold_llm = allocs.register(rk(101), 1);
         let mut claims = vec![None; 2];
         let llm_cold = GpuAffinity {
             prefer_high_gpu: true,
             ..Default::default()
         };
         assert_eq!(
-            allocs.lane_with_affinity(101, &mut claims, &llm_cold).0,
+            allocs.lane_with_affinity(&rk(101), &mut claims, &llm_cold).0,
             Lane::Held { lane: 1..2, new: true }
         );
-        allocs.release(101);
+        allocs.release(&rk(101));
 
-        let _hold_diff = allocs.register(102, 1);
+        let _hold_diff = allocs.register(rk(102), 1);
         let mut claims = vec![None; 2];
         let diff_cold = GpuAffinity::default();
         assert_eq!(
-            allocs.lane_with_affinity(102, &mut claims, &diff_cold).0,
+            allocs.lane_with_affinity(&rk(102), &mut claims, &diff_cold).0,
             Lane::Held { lane: 0..1, new: true }
         );
-        allocs.release(102);
+        allocs.release(&rk(102));
 
         // 2. GPU 0 holds diffusion A (VRAM) + diffusion B (Host RAM) in `cozy-runtime`; GPU 1
         //    holds `qwen4/ask` (VRAM) in conflicting standalone `cozy-llama`. A new diffusion model
         //    C must stay on GPU 0 instead of evicting `qwen4/ask` on GPU 1 even though GPU 0 has
         //    `other_ram_lanes`.
-        let _hold_diff_c = allocs.register(103, 1);
+        let _hold_diff_c = allocs.register(rk(103), 1);
         let mut claims = vec![None; 2];
         let diff_c = GpuAffinity {
             other_vram_lanes: vec![0..1, 1..2],
@@ -1610,15 +1677,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            allocs.lane_with_affinity(103, &mut claims, &diff_c).0,
+            allocs.lane_with_affinity(&rk(103), &mut claims, &diff_c).0,
             Lane::Held { lane: 0..1, new: true }
         );
-        allocs.release(103);
+        allocs.release(&rk(103));
 
         // 3. Ping-pong recovery: GPU 0 holds diffusion A (VRAM, conflicting for LLM) plus a
         //    demoted LLM in Host RAM; GPU 1 is empty. Incoming LLM picks empty GPU 1 instead of
         //    re-evicting diffusion A on GPU 0.
-        let _hold_llm_recover = allocs.register(104, 1);
+        let _hold_llm_recover = allocs.register(rk(104), 1);
         let mut claims = vec![None; 2];
         let llm_recover = GpuAffinity {
             ram_lanes: vec![0..1],
@@ -1628,10 +1695,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            allocs.lane_with_affinity(104, &mut claims, &llm_recover).0,
+            allocs.lane_with_affinity(&rk(104), &mut claims, &llm_recover).0,
             Lane::Held { lane: 1..2, new: true }
         );
-        allocs.release(104);
+        allocs.release(&rk(104));
     }
 
     #[test]

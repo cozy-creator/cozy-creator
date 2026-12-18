@@ -381,14 +381,21 @@ pub fn estimate_workload_tokens(function: &str, size: &JobSize) -> usize {
         let per_ref_toks = target_toks.clamp(1024, 4096);
         return target_toks + 256 + refs.saturating_mul(per_ref_toks);
     }
+    let video_frames = |default_frames: f64| -> f64 {
+        size.get("frames")
+            .or_else(|| {
+                size.get("seconds")
+                    .or_else(|| size.get("duration_s"))
+                    .or_else(|| size.get("duration"))
+                    .map(|s| (s * 24.0).round() + 1.0)
+            })
+            .unwrap_or(default_frames)
+            .max(1.0)
+    };
     if lower.contains("minimax-h3") {
         // 768p default ~0.98 MP, 4x temporal compression + ~25 tok/s audio + text.
         let mp_eff = mp.unwrap_or(0.98).max(0.25);
-        let frames = size
-            .get("frames")
-            .or_else(|| size.get("duration").map(|d| d * 24.0))
-            .unwrap_or(121.0)
-            .max(1.0);
+        let frames = video_frames(121.0);
         let t_lat = ((frames - 1.0).max(0.0) / 4.0).floor() + 1.0;
         let video_toks = (mp_eff * 1024.0 * t_lat).round() as usize;
         let audio_toks = ((frames / 24.0) * 25.0).round() as usize;
@@ -398,11 +405,7 @@ pub fn estimate_workload_tokens(function: &str, size: &JobSize) -> usize {
     if lower.contains("ltx-2.5") || lower.contains("ltx25") {
         // 32x32 spatial stride, 8x temporal stride + audio tokens.
         let mp_eff = mp.unwrap_or(1.0).max(0.25);
-        let frames = size
-            .get("frames")
-            .or_else(|| size.get("duration").map(|d| d * 24.0))
-            .unwrap_or(121.0)
-            .max(1.0);
+        let frames = video_frames(121.0);
         let t_lat = ((frames - 1.0).max(0.0) / 8.0).floor() + 1.0;
         let video_toks = (mp_eff * 1024.0 * t_lat).round() as usize;
         let audio_toks = ((frames / 24.0) * 25.0).round() as usize;
@@ -411,11 +414,7 @@ pub fn estimate_workload_tokens(function: &str, size: &JobSize) -> usize {
     if lower.contains("kandinsky-6") {
         // 16x16 spatial patch*VAE stride, 4x temporal stride.
         let mp_eff = mp.unwrap_or(0.5).max(0.25);
-        let frames = size
-            .get("frames")
-            .or_else(|| size.get("duration").map(|d| d * 24.0))
-            .unwrap_or(121.0)
-            .max(1.0);
+        let frames = video_frames(121.0);
         let t_lat = ((frames - 1.0).max(0.0) / 4.0).floor() + 1.0;
         return (mp_eff * 4096.0 * t_lat).round() as usize;
     }
@@ -425,81 +424,86 @@ pub fn estimate_workload_tokens(function: &str, size: &JobSize) -> usize {
     (mp_eff * 1024.0 * t_lat).round() as usize
 }
 
-/// Selected physical GPU ordinals and timing for placing a job of `width` GPUs.
-struct GpuSelection {
+/// Selected contiguous physical GPU range `start..start + width` and timing for placing a job.
+struct ContiguousSelection {
+    start: usize,
     effective_start_ms: Option<f64>,
     raw_start_ms: Option<f64>,
     touches_te: bool,
-    gpus: Vec<usize>,
 }
 
-/// Select the `width` physical GPU indices minimizing effective start time (raw start plus
-/// `te_penalty_ms` if any chosen GPU is in `dedicated_te_gpus`), preserving physical GPU
-/// ordinals across scheduling steps.
+/// Best feasible contiguous physical GPU range `start..start + width` on `gpu_free` (skipping any
+/// out-of-service device), preserving physical GPU ordinals and dedicated-TE protection.
 ///
-/// When `allow_te_overflow` is `false` (used for multi-width compute jobs), any width that fits
-/// within the non-TE compute pool (`count <= non_te.len()`) strictly schedules on non-TE compute
-/// GPUs rather than dropping down to steal a dedicated TE GPU while compute GPUs are busy; a
-/// dedicated TE GPU is only reclaimed when `count > non_te.len()` (e.g. a solo full-node job
-/// whose marginal speedup beats `te_penalty_ms`).
-fn select_gpus_for_width(
-    gpu_free_ms: &[Option<f64>],
+/// When `allow_te_overflow` is `false` (used for multi-width compute jobs, `cl-1418`), if any
+/// contiguous non-TE range of `width` GPUs exists (not touching `dedicated_te_gpus` or
+/// `out_of_service`), strictly choose the best non-TE contiguous range rather than dropping down
+/// to steal a dedicated TE GPU while compute GPUs are busy; dedicated TE GPUs are only reclaimed
+/// when no contiguous non-TE range of `width` exists (e.g. a solo full-node job whose marginal
+/// speedup beats `te_penalty_ms`).
+fn best_contiguous_range(
+    gpu_free: &[Option<f64>],
+    out_of_service: &[bool],
     dedicated_te_gpus: &[i32],
-    te_penalty_ms: f64,
     ready_ms: Option<f64>,
+    te_penalty_ms: f64,
     width: u32,
     allow_te_overflow: bool,
-) -> GpuSelection {
-    let total = gpu_free_ms.len();
-    if total == 0 || width == 0 {
-        return GpuSelection {
-            effective_start_ms: ready_ms,
-            raw_start_ms: ready_ms,
-            touches_te: false,
-            gpus: Vec::new(),
-        };
+) -> Option<ContiguousSelection> {
+    let count = width as usize;
+    if count == 0 || count > gpu_free.len() {
+        return None;
     }
-    let count = (width as usize).clamp(1, total);
-    let mut tagged: Vec<(usize, Option<f64>, bool)> = gpu_free_ms
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(gpu_idx, free_ms)| {
-            let is_te = dedicated_te_gpus.contains(&(gpu_idx as i32));
-            (gpu_idx, free_ms, is_te)
-        })
-        .collect();
-    // Sort by earliest availability, breaking ties by preferring non-TE GPUs and lower ordinals.
-    tagged.sort_by(|a, b| sooner(a.1, b.1).then(a.2.cmp(&b.2)).then(a.0.cmp(&b.0)));
-
-    let any_gpus: Vec<usize> = tagged[..count].iter().map(|(idx, _, _)| *idx).collect();
-    let any_start = later(ready_ms, tagged[count - 1].1);
-    let any_uses_te = tagged[..count].iter().any(|(_, _, is_te)| *is_te);
-    let any_cost = any_start.map(|s| s + if any_uses_te { te_penalty_ms } else { 0.0 });
-
-    let non_te: Vec<(usize, Option<f64>)> = tagged
-        .iter()
-        .filter(|(_, _, is_te)| !*is_te)
-        .map(|(idx, free_ms, _)| (*idx, *free_ms))
-        .collect();
-    if count <= non_te.len() {
-        let clean_start = later(ready_ms, non_te[count - 1].1);
-        if !allow_te_overflow || sooner(clean_start, any_cost) != Ordering::Greater {
-            let clean_gpus: Vec<usize> = non_te[..count].iter().map(|(idx, _)| *idx).collect();
-            return GpuSelection {
-                effective_start_ms: clean_start,
-                raw_start_ms: clean_start,
+    let better = |cand: &ContiguousSelection, cur: &ContiguousSelection| {
+        sooner(cand.effective_start_ms, cur.effective_start_ms)
+            .then(sooner(cand.raw_start_ms, cur.raw_start_ms))
+            .then(cand.touches_te.cmp(&cur.touches_te))
+            .then(cand.start.cmp(&cur.start))
+            == Ordering::Less
+    };
+    let mut best_clean: Option<ContiguousSelection> = None;
+    let mut best_any: Option<ContiguousSelection> = None;
+    for start in 0..=gpu_free.len() - count {
+        let range = start..start + count;
+        if range
+            .clone()
+            .any(|d| out_of_service.get(d).copied().unwrap_or(false))
+        {
+            continue;
+        }
+        let mut lane_free = Some(0.0);
+        for d in range.clone() {
+            lane_free = later(lane_free, gpu_free[d]);
+        }
+        let raw_start = later(ready_ms, lane_free);
+        let uses_te = range
+            .clone()
+            .any(|d| dedicated_te_gpus.contains(&(d as i32)));
+        let effective_cost = raw_start.map(|s| s + if uses_te { te_penalty_ms } else { 0.0 });
+        let cand = ContiguousSelection {
+            start,
+            effective_start_ms: effective_cost,
+            raw_start_ms: raw_start,
+            touches_te: uses_te,
+        };
+        if !uses_te && best_clean.as_ref().is_none_or(|cur| better(&cand, cur)) {
+            best_clean = Some(ContiguousSelection {
+                start: cand.start,
+                effective_start_ms: cand.effective_start_ms,
+                raw_start_ms: cand.raw_start_ms,
                 touches_te: false,
-                gpus: clean_gpus,
-            };
+            });
+        }
+        if best_any.as_ref().is_none_or(|cur| better(&cand, cur)) {
+            best_any = Some(cand);
         }
     }
-    GpuSelection {
-        effective_start_ms: any_cost,
-        raw_start_ms: any_start,
-        touches_te: any_uses_te,
-        gpus: any_gpus,
+    if !allow_te_overflow {
+        if let Some(clean) = best_clean {
+            return Some(clean);
+        }
     }
+    best_any
 }
 
 /// Deterministic automatic Ulysses width selector (#4651 §3.3, Owner decision 2026-12-18, cl-1435).
@@ -516,12 +520,23 @@ fn select_gpus_for_width(
 ///    shard across available compute GPUs one shot at a time rather than splitting queued shots
 ///    concurrently 1+1, while single-GPU jobs and small image workloads below the token floor
 ///    stay width=1 and run concurrently across free GPUs.
+/// 4. Physical contiguous-range placement matching Engine's GPU allocator (never pretends
+///    non-contiguous free GPUs such as `{1, 3}` form a free width-2 gang).
 pub fn select_auto_width(input: &AutoWidthInput<'_>) -> u32 {
+    select_auto_width_with_out(input, &[])
+}
+
+fn select_auto_width_with_out(input: &AutoWidthInput<'_>, out_of_service: &[bool]) -> u32 {
     if input.total_gpus == 0 || input.supported_degrees.is_empty() {
         return 0;
     }
+    let raw_free: Vec<Option<f64>> = if input.gpu_free_ms.is_empty() {
+        vec![Some(0.0); input.total_gpus]
+    } else {
+        input.gpu_free_ms.to_vec()
+    };
     let max_cap = max_auto_width_for_interconnect(input.interconnect, input.total_gpus)
-        .min(input.total_gpus as u32);
+        .min(raw_free.len() as u32);
     let compute_pool = input
         .total_gpus
         .saturating_sub(input.dedicated_te_gpus.len())
@@ -535,6 +550,7 @@ pub fn select_auto_width(input: &AutoWidthInput<'_>) -> u32 {
         && compute_pool != 3
         && input.supported_degrees.contains(&compute_pool);
     let queue_depth = input.ready_queue_depth.max(1);
+    let te_penalty_ms = input.te_reclaim_penalty_ms.max(0.0);
 
     let mut candidates: Vec<u32> = input
         .supported_degrees
@@ -545,6 +561,19 @@ pub fn select_auto_width(input: &AutoWidthInput<'_>) -> u32 {
             // (56/32/28 heads do not divide by 3) and must never be selected even against an older
             // runtime binary that still advertises it.
             if w == 0 || w == 3 || w > max_cap {
+                return false;
+            }
+            if best_contiguous_range(
+                &raw_free,
+                out_of_service,
+                input.dedicated_te_gpus,
+                input.ready_ms,
+                te_penalty_ms,
+                w,
+                false,
+            )
+            .is_none()
+            {
                 return false;
             }
             if w == 1 {
@@ -569,7 +598,21 @@ pub fn select_auto_width(input: &AutoWidthInput<'_>) -> u32 {
     candidates.sort_unstable();
     candidates.dedup();
     if candidates.is_empty() {
-        return 1;
+        return if best_contiguous_range(
+            &raw_free,
+            out_of_service,
+            input.dedicated_te_gpus,
+            input.ready_ms,
+            te_penalty_ms,
+            1,
+            false,
+        )
+        .is_some()
+        {
+            1
+        } else {
+            0
+        };
     }
     if candidates.len() == 1 {
         return candidates[0];
@@ -578,30 +621,24 @@ pub fn select_auto_width(input: &AutoWidthInput<'_>) -> u32 {
     let scaling = input
         .scaling
         .unwrap_or_else(|| Scaling::for_interconnect(input.interconnect));
-    let raw_free: Vec<Option<f64>> = if input.gpu_free_ms.is_empty() {
-        vec![Some(0.0); input.total_gpus]
-    } else {
-        input.gpu_free_ms.to_vec()
-    };
-    let te_penalty_ms = if compute_pool_is_supported {
-        input.te_reclaim_penalty_ms.max(0.0)
-    } else {
-        0.0
-    };
 
-    // If 1-GPU compute time is known, minimize exact effective finish time (start + run + TE penalty).
+    // If 1-GPU compute time is known, minimize exact effective finish time (start + run + TE penalty)
+    // across feasible contiguous physical ranges.
     if let Some(one_ms) = input.one_gpu_ms {
         let scored: Vec<(u32, Option<f64>, Option<f64>, bool)> = candidates
             .into_iter()
             .map(|w| {
-                let sel = select_gpus_for_width(
+                let Some(sel) = best_contiguous_range(
                     &raw_free,
+                    out_of_service,
                     input.dedicated_te_gpus,
-                    te_penalty_ms,
                     input.ready_ms,
+                    te_penalty_ms,
                     w,
                     false,
-                );
+                ) else {
+                    return (w, None, None, false);
+                };
                 let eff_finish = sel
                     .effective_start_ms
                     .map(|cost| cost + one_ms * scaling.at(w));
@@ -621,74 +658,35 @@ pub fn select_auto_width(input: &AutoWidthInput<'_>) -> u32 {
             .unwrap_or(1);
     }
 
-    // Untimed fallback: if GPUs in the active pool are idle now, pick the widest candidate that
-    // fits them without blocking behind untimed work (`cl-1187`). When all pool GPUs are busy,
-    // pick the widest pool candidate so queued shots and lookahead prepare for full latency-first
-    // width (`4` on 4x nodes, `7` on 8x nodes with dedicated TE GPU 7).
-    let idle_pool = if compute_pool_is_supported {
-        raw_free
-            .iter()
-            .enumerate()
-            .filter(|&(gpu_idx, free)| {
-                !input.dedicated_te_gpus.contains(&(gpu_idx as i32))
-                    && matches!((free, input.ready_ms), (Some(f), Some(r)) if *f <= r)
+    // Untimed fallback: if any contiguous non-TE compute range is idle now, pick the widest
+    // candidate that fits without blocking behind untimed work (`cl-1187`). When all non-TE
+    // compute GPUs are busy, pick the widest non-TE compute candidate so queued shots and
+    // lookahead prepare for full latency-first width (`cl-1418`).
+    let has_idle_non_te_range = |w: u32| -> bool {
+        let count = w as usize;
+        if count == 0 || count > raw_free.len() {
+            return false;
+        }
+        (0..=raw_free.len() - count).any(|start| {
+            (start..start + count).all(|d| {
+                !out_of_service.get(d).copied().unwrap_or(false)
+                    && !input.dedicated_te_gpus.contains(&(d as i32))
+                    && matches!((raw_free[d], input.ready_ms), (Some(f), Some(r)) if f <= r)
             })
-            .count() as u32
-    } else {
-        raw_free
-            .iter()
-            .filter(|free| matches!((free, input.ready_ms), (Some(f), Some(r)) if *f <= r))
-            .count() as u32
+        })
     };
-    let pool = if compute_pool_is_supported {
-        let non_te: Vec<u32> = candidates
-            .iter()
-            .copied()
-            .filter(|&w| w <= compute_pool)
-            .collect();
-        if !non_te.is_empty() { non_te } else { candidates }
-    } else {
-        candidates
-    };
-    if idle_pool > 0 {
-        pool.iter()
-            .copied()
-            .filter(|&w| w <= idle_pool)
-            .max()
-            .or_else(|| pool.into_iter().max())
-            .unwrap_or(1)
-    } else {
-        pool.into_iter().max().unwrap_or(1)
-    }
-}
-
-/// Reserve `width` physical GPUs from `free` (indexed by GPU ordinal) respecting dedicated TE
-/// protection, returning when the job starts.
-fn take_respecting_te(
-    free: &mut [Option<f64>],
-    width: u32,
-    ready: Option<f64>,
-    ms: Option<f64>,
-    dedicated_te_gpus: &[i32],
-    te_penalty_ms: f64,
-    allow_te_overflow: bool,
-) -> Option<f64> {
-    if width == 0 || free.is_empty() {
-        return ready;
-    }
-    let sel = select_gpus_for_width(
-        free,
-        dedicated_te_gpus,
-        te_penalty_ms,
-        ready,
-        width,
-        allow_te_overflow,
-    );
-    let end = plus(sel.raw_start_ms, ms);
-    for idx in sel.gpus {
-        free[idx] = end;
-    }
-    sel.raw_start_ms
+    let non_te: Vec<u32> = candidates
+        .iter()
+        .copied()
+        .filter(|&w| w <= compute_pool)
+        .collect();
+    let pool = if !non_te.is_empty() { non_te } else { candidates };
+    pool.iter()
+        .copied()
+        .filter(|&w| has_idle_non_te_range(w))
+        .max()
+        .or_else(|| pool.into_iter().max())
+        .unwrap_or(1)
 }
 
 /// Pack `jobs` on `gpus` GPUs using [`select_auto_width`] for every multi-width job (sharing
@@ -701,23 +699,55 @@ pub fn pack_auto(
     interconnect: v1::InterconnectClass,
     dedicated_te_gpus: &[i32],
 ) -> Vec<Placed> {
+    pack_auto_on_devices(
+        gpus,
+        jobs,
+        workload_tokens,
+        interconnect,
+        dedicated_te_gpus,
+        None,
+        &[],
+    )
+}
+
+/// Like [`pack_auto`], optionally seeded with the exact physical per-device availability schedule
+/// (`initial_device_free`, indexed by envelope GPU ordinal `0..gpus`) and `out_of_service` mask so
+/// Engine's scheduler prices real contiguous physical lanes instead of non-contiguous free GPUs.
+pub fn pack_auto_on_devices(
+    gpus: usize,
+    jobs: &[Job],
+    workload_tokens: &[usize],
+    interconnect: v1::InterconnectClass,
+    dedicated_te_gpus: &[i32],
+    initial_device_free: Option<&[Option<f64>]>,
+    out_of_service: &[bool],
+) -> Vec<Placed> {
     if gpus <= 1 || jobs.is_empty() {
         return pack(gpus, jobs);
     }
-    let mut free: Vec<Option<f64>> = vec![Some(0.0); gpus];
+    let mut free: Vec<Option<f64>> = match initial_device_free {
+        Some(schedule) if schedule.len() == gpus => schedule.to_vec(),
+        _ => vec![Some(0.0); gpus],
+    };
     let mut placed = vec![Placed::default(); jobs.len()];
     for (at, job) in jobs.iter().enumerate() {
         if let Some((width, left)) = job.running {
             let width = width.min(gpus as u32);
-            take_respecting_te(
-                &mut free,
-                width,
-                Some(0.0),
-                left,
-                dedicated_te_gpus,
-                DEFAULT_TE_RECLAIM_PENALTY_MS,
-                false,
-            );
+            if initial_device_free.is_none() && width > 0 {
+                if let Some(sel) = best_contiguous_range(
+                    &free,
+                    out_of_service,
+                    dedicated_te_gpus,
+                    Some(0.0),
+                    DEFAULT_TE_RECLAIM_PENALTY_MS,
+                    width,
+                    false,
+                ) {
+                    for d in sel.start..sel.start + width as usize {
+                        free[d] = left;
+                    }
+                }
+            }
             placed[at] = Placed { width, start_ms: Some(0.0), finish_ms: left, position: 0 };
         }
     }
@@ -725,7 +755,7 @@ pub fn pack_auto(
     waiting.sort_by(|&a, &b| sooner(jobs[a].ready_ms, jobs[b].ready_ms).then(a.cmp(&b)));
     for (position, &at) in waiting.iter().enumerate() {
         let job = &jobs[at];
-        let place_res = if job.widths.len() > 1 {
+        let (width, allow_te_overflow) = if job.widths.len() > 1 {
             let this_ready = job.ready_ms;
             let ready_depth = waiting[position..]
                 .iter()
@@ -738,57 +768,62 @@ pub fn pack_auto(
                 })
                 .count()
                 .max(1);
-            let width = select_auto_width(&AutoWidthInput {
-                supported_degrees: &job.widths,
-                workload_tokens: workload_tokens.get(at).copied().unwrap_or(0),
-                one_gpu_ms: job.one_ms,
-                scaling: Some(job.scaling),
-                interconnect,
-                total_gpus: gpus,
-                dedicated_te_gpus,
-                ready_queue_depth: ready_depth,
-                te_reclaim_penalty_ms: DEFAULT_TE_RECLAIM_PENALTY_MS,
-                gpu_free_ms: &free,
-                ready_ms: job.ready_ms,
-                min_tokens_nvlink: 0,
-                min_tokens_pcie: 0,
-            });
-            if width == 0 {
-                Placed { width: 0, start_ms: job.ready_ms, finish_ms: plus(job.ready_ms, job.ms(1)), position }
-            } else {
-                let ms = job.ms(width);
-                let start_ms = take_respecting_te(
-                    &mut free,
-                    width,
-                    job.ready_ms,
-                    ms,
+            let w = select_auto_width_with_out(
+                &AutoWidthInput {
+                    supported_degrees: &job.widths,
+                    workload_tokens: workload_tokens.get(at).copied().unwrap_or(0),
+                    one_gpu_ms: job.one_ms,
+                    scaling: Some(job.scaling),
+                    interconnect,
+                    total_gpus: gpus,
                     dedicated_te_gpus,
-                    DEFAULT_TE_RECLAIM_PENALTY_MS,
-                    false,
-                );
-                Placed { width, start_ms, finish_ms: plus(start_ms, ms), position }
-            }
+                    ready_queue_depth: ready_depth,
+                    te_reclaim_penalty_ms: DEFAULT_TE_RECLAIM_PENALTY_MS,
+                    gpu_free_ms: &free,
+                    ready_ms: job.ready_ms,
+                    min_tokens_nvlink: 0,
+                    min_tokens_pcie: 0,
+                },
+                out_of_service,
+            );
+            (w, false)
         } else {
-            let width = job
+            let w = job
                 .widths
                 .first()
                 .copied()
                 .filter(|&w| w > 0 && w as usize <= gpus)
                 .unwrap_or(0);
-            if width == 0 {
-                Placed { width: 0, start_ms: job.ready_ms, finish_ms: plus(job.ready_ms, job.ms(1)), position }
-            } else {
-                let ms = job.ms(width);
-                let start_ms = take_respecting_te(
-                    &mut free,
-                    width,
-                    job.ready_ms,
-                    ms,
-                    dedicated_te_gpus,
-                    DEFAULT_TE_RECLAIM_PENALTY_MS,
-                    true,
-                );
-                Placed { width, start_ms, finish_ms: plus(start_ms, ms), position }
+            (w, true)
+        };
+        let place_res = if width == 0 {
+            Placed {
+                width: 0,
+                start_ms: job.ready_ms,
+                finish_ms: plus(job.ready_ms, job.ms(1)),
+                position,
+            }
+        } else if let Some(sel) = best_contiguous_range(
+            &free,
+            out_of_service,
+            dedicated_te_gpus,
+            job.ready_ms,
+            DEFAULT_TE_RECLAIM_PENALTY_MS,
+            width,
+            allow_te_overflow,
+        ) {
+            let ms = job.ms(width);
+            let finish_ms = plus(sel.raw_start_ms, ms);
+            for d in sel.start..sel.start + width as usize {
+                free[d] = finish_ms;
+            }
+            Placed { width, start_ms: sel.raw_start_ms, finish_ms, position }
+        } else {
+            Placed {
+                width: 0,
+                start_ms: job.ready_ms,
+                finish_ms: plus(job.ready_ms, job.ms(1)),
+                position,
             }
         };
         placed[at] = place_res;
