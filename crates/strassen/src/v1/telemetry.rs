@@ -23,6 +23,7 @@ pub struct DispatchSnapshot {
     pub attn_cudnn9_causal: u64,
     pub attn_cudnn9_fallback_fa2: u64,
     pub attn_fa2_mma: u64,
+    pub attn_fa2_fp16: u64,
     pub attn_fa2_scalar: u64,
     pub attn_tiled_single_head: u64,
     pub attn_conv_vae_sdpa: u64,
@@ -33,6 +34,7 @@ pub struct DispatchSnapshot {
     pub attn_sol_wgmma: u64,
     pub attn_sol_fp8: u64,
     pub attn_attn4: u64,
+    pub attn_na3d: u64,
     // Attention policy & override metadata
     pub attn_exact_layer_overrides: u64,
     pub attn_prefix_exact_calls: u64,
@@ -70,6 +72,7 @@ pub(crate) struct CapturedKernelOps {
     pub attn_cudnn9_causal: u64,
     pub attn_cudnn9_fallback_fa2: u64,
     pub attn_fa2_mma: u64,
+    pub attn_fa2_fp16: u64,
     pub attn_fa2_scalar: u64,
     pub attn_tiled_single_head: u64,
     pub attn_conv_vae_sdpa: u64,
@@ -80,6 +83,7 @@ pub(crate) struct CapturedKernelOps {
     pub attn_sol_wgmma: u64,
     pub attn_sol_fp8: u64,
     pub attn_attn4: u64,
+    pub attn_na3d: u64,
     pub attn_exact_layer_overrides: u64,
     pub attn_prefix_exact_calls: u64,
     pub attn_policy_fallbacks: u64,
@@ -108,6 +112,7 @@ impl CapturedKernelOps {
             attn_cudnn9_causal: d.attn_cudnn9_causal,
             attn_cudnn9_fallback_fa2: d.attn_cudnn9_fallback_fa2,
             attn_fa2_mma: d.attn_fa2_mma,
+            attn_fa2_fp16: d.attn_fa2_fp16,
             attn_fa2_scalar: d.attn_fa2_scalar,
             attn_tiled_single_head: d.attn_tiled_single_head,
             attn_conv_vae_sdpa: d.attn_conv_vae_sdpa,
@@ -118,6 +123,7 @@ impl CapturedKernelOps {
             attn_sol_wgmma: d.attn_sol_wgmma,
             attn_sol_fp8: d.attn_sol_fp8,
             attn_attn4: d.attn_attn4,
+            attn_na3d: d.attn_na3d,
             attn_exact_layer_overrides: d.attn_exact_layer_overrides,
             attn_prefix_exact_calls: d.attn_prefix_exact_calls,
             attn_policy_fallbacks: d.attn_policy_fallbacks,
@@ -151,6 +157,7 @@ impl CapturedKernelOps {
         add_if_nz!(GLOBAL.attn_cudnn9_causal, self.attn_cudnn9_causal);
         add_if_nz!(GLOBAL.attn_cudnn9_fallback_fa2, self.attn_cudnn9_fallback_fa2);
         add_if_nz!(GLOBAL.attn_fa2_mma, self.attn_fa2_mma);
+        add_if_nz!(GLOBAL.attn_fa2_fp16, self.attn_fa2_fp16);
         add_if_nz!(GLOBAL.attn_fa2_scalar, self.attn_fa2_scalar);
         add_if_nz!(GLOBAL.attn_tiled_single_head, self.attn_tiled_single_head);
         add_if_nz!(GLOBAL.attn_conv_vae_sdpa, self.attn_conv_vae_sdpa);
@@ -161,6 +168,7 @@ impl CapturedKernelOps {
         add_if_nz!(GLOBAL.attn_sol_wgmma, self.attn_sol_wgmma);
         add_if_nz!(GLOBAL.attn_sol_fp8, self.attn_sol_fp8);
         add_if_nz!(GLOBAL.attn_attn4, self.attn_attn4);
+        add_if_nz!(GLOBAL.attn_na3d, self.attn_na3d);
         add_if_nz!(GLOBAL.attn_exact_layer_overrides, self.attn_exact_layer_overrides);
         add_if_nz!(GLOBAL.attn_prefix_exact_calls, self.attn_prefix_exact_calls);
         add_if_nz!(GLOBAL.attn_policy_fallbacks, self.attn_policy_fallbacks);
@@ -187,6 +195,7 @@ struct AtomicCounters {
     attn_cudnn9_causal: AtomicU64,
     attn_cudnn9_fallback_fa2: AtomicU64,
     attn_fa2_mma: AtomicU64,
+    attn_fa2_fp16: AtomicU64,
     attn_fa2_scalar: AtomicU64,
     attn_tiled_single_head: AtomicU64,
     attn_conv_vae_sdpa: AtomicU64,
@@ -197,6 +206,7 @@ struct AtomicCounters {
     attn_sol_wgmma: AtomicU64,
     attn_sol_fp8: AtomicU64,
     attn_attn4: AtomicU64,
+    attn_na3d: AtomicU64,
     attn_exact_layer_overrides: AtomicU64,
     attn_prefix_exact_calls: AtomicU64,
     attn_policy_fallbacks: AtomicU64,
@@ -230,6 +240,7 @@ impl AtomicCounters {
             attn_cudnn9_causal: AtomicU64::new(0),
             attn_cudnn9_fallback_fa2: AtomicU64::new(0),
             attn_fa2_mma: AtomicU64::new(0),
+            attn_fa2_fp16: AtomicU64::new(0),
             attn_fa2_scalar: AtomicU64::new(0),
             attn_tiled_single_head: AtomicU64::new(0),
             attn_conv_vae_sdpa: AtomicU64::new(0),
@@ -240,6 +251,7 @@ impl AtomicCounters {
             attn_sol_wgmma: AtomicU64::new(0),
             attn_sol_fp8: AtomicU64::new(0),
             attn_attn4: AtomicU64::new(0),
+            attn_na3d: AtomicU64::new(0),
             attn_exact_layer_overrides: AtomicU64::new(0),
             attn_prefix_exact_calls: AtomicU64::new(0),
             attn_policy_fallbacks: AtomicU64::new(0),
@@ -277,6 +289,7 @@ pub fn snapshot() -> DispatchSnapshot {
         attn_cudnn9_causal: GLOBAL.attn_cudnn9_causal.load(Ordering::Relaxed),
         attn_cudnn9_fallback_fa2: GLOBAL.attn_cudnn9_fallback_fa2.load(Ordering::Relaxed),
         attn_fa2_mma: GLOBAL.attn_fa2_mma.load(Ordering::Relaxed),
+        attn_fa2_fp16: GLOBAL.attn_fa2_fp16.load(Ordering::Relaxed),
         attn_fa2_scalar: GLOBAL.attn_fa2_scalar.load(Ordering::Relaxed),
         attn_tiled_single_head: GLOBAL.attn_tiled_single_head.load(Ordering::Relaxed),
         attn_conv_vae_sdpa: GLOBAL.attn_conv_vae_sdpa.load(Ordering::Relaxed),
@@ -287,6 +300,7 @@ pub fn snapshot() -> DispatchSnapshot {
         attn_sol_wgmma: GLOBAL.attn_sol_wgmma.load(Ordering::Relaxed),
         attn_sol_fp8: GLOBAL.attn_sol_fp8.load(Ordering::Relaxed),
         attn_attn4: GLOBAL.attn_attn4.load(Ordering::Relaxed),
+        attn_na3d: GLOBAL.attn_na3d.load(Ordering::Relaxed),
         attn_exact_layer_overrides: GLOBAL.attn_exact_layer_overrides.load(Ordering::Relaxed),
         attn_prefix_exact_calls: GLOBAL.attn_prefix_exact_calls.load(Ordering::Relaxed),
         attn_policy_fallbacks: GLOBAL.attn_policy_fallbacks.load(Ordering::Relaxed),
@@ -324,6 +338,7 @@ impl DispatchSnapshot {
                 .attn_cudnn9_fallback_fa2
                 .saturating_sub(before.attn_cudnn9_fallback_fa2),
             attn_fa2_mma: self.attn_fa2_mma.saturating_sub(before.attn_fa2_mma),
+            attn_fa2_fp16: self.attn_fa2_fp16.saturating_sub(before.attn_fa2_fp16),
             attn_fa2_scalar: self.attn_fa2_scalar.saturating_sub(before.attn_fa2_scalar),
             attn_tiled_single_head: self
                 .attn_tiled_single_head
@@ -336,6 +351,7 @@ impl DispatchSnapshot {
             attn_sol_wgmma: self.attn_sol_wgmma.saturating_sub(before.attn_sol_wgmma),
             attn_sol_fp8: self.attn_sol_fp8.saturating_sub(before.attn_sol_fp8),
             attn_attn4: self.attn_attn4.saturating_sub(before.attn_attn4),
+            attn_na3d: self.attn_na3d.saturating_sub(before.attn_na3d),
             attn_exact_layer_overrides: self
                 .attn_exact_layer_overrides
                 .saturating_sub(before.attn_exact_layer_overrides),
@@ -391,6 +407,7 @@ impl DispatchSnapshot {
             ("cudnn9-gqa", self.attn_cudnn9_gqa),
             ("cudnn9-causal", self.attn_cudnn9_causal),
             ("fa2-mma", self.attn_fa2_mma),
+            ("fa2-fp16", self.attn_fa2_fp16),
             ("fa2-scalar", self.attn_fa2_scalar),
             ("tiled-single-head", self.attn_tiled_single_head),
             ("conv-vae-sdpa", self.attn_conv_vae_sdpa),
@@ -401,6 +418,7 @@ impl DispatchSnapshot {
             ("sol-wgmma", self.attn_sol_wgmma),
             ("sol-fp8", self.attn_sol_fp8),
             ("attn4", self.attn_attn4),
+            ("na3d", self.attn_na3d),
         ]
         .into_iter()
         .filter(|&(_, c)| c > 0)
@@ -437,6 +455,7 @@ impl DispatchSnapshot {
             + self.attn_cudnn9_gqa
             + self.attn_cudnn9_causal
             + self.attn_fa2_mma
+            + self.attn_fa2_fp16
             + self.attn_fa2_scalar
             + self.attn_tiled_single_head
             + self.attn_conv_vae_sdpa
@@ -447,6 +466,7 @@ impl DispatchSnapshot {
             + self.attn_sol_wgmma
             + self.attn_sol_fp8
             + self.attn_attn4
+            + self.attn_na3d
     }
 
     /// Total lossy 8-bit dense or Sol block-sparse attention calls executed.
@@ -467,9 +487,11 @@ impl DispatchSnapshot {
             + self.attn_cudnn9_gqa
             + self.attn_cudnn9_causal
             + self.attn_fa2_mma
+            + self.attn_fa2_fp16
             + self.attn_fa2_scalar
             + self.attn_tiled_single_head
             + self.attn_conv_vae_sdpa
+            + self.attn_na3d
     }
 
     /// Verify whether an explicit `attention_kernel` pin string (e.g. `"profile=fast"`,
@@ -499,6 +521,7 @@ impl DispatchSnapshot {
                 (self.attn_cudnn9 + self.attn_cudnn9_gqa + self.attn_cudnn9_causal) > 0
             }
             "fa2" | "flash-attn2" => (self.attn_fa2_mma + self.attn_fa2_scalar) > 0,
+            "fp16-accum" | "fa2-fp16" | "fa2-fp16acc" | "fp16acc" => self.attn_fa2_fp16 > 0,
             "int8-dense" | "int8" => self.attn_int8_dense > 0,
             "sage2-fp8" | "sage2" | "sageattention" => self.attn_sage2_fp8 > 0,
             "fp8-dense" | "fp8" => self.attn_fp8_dense > 0,
@@ -507,6 +530,7 @@ impl DispatchSnapshot {
             "sol-wgmma" | "sol-sage2" => self.attn_sol_wgmma > 0,
             "sol-fp8" => self.attn_sol_fp8 > 0,
             "attn4" | "int4" => self.attn_attn4 > 0,
+            "na3d" => self.attn_na3d > 0,
             _ => false,
         }
     }
@@ -537,6 +561,11 @@ pub(crate) fn inc_attn_cudnn9_fallback_fa2() {
 #[inline]
 pub(crate) fn inc_attn_fa2_mma() {
     GLOBAL.attn_fa2_mma.fetch_add(1, Ordering::Relaxed);
+}
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[inline]
+pub(crate) fn inc_attn_fa2_fp16() {
+    GLOBAL.attn_fa2_fp16.fetch_add(1, Ordering::Relaxed);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
@@ -587,6 +616,11 @@ pub(crate) fn inc_attn_sol_fp8() {
 #[inline]
 pub(crate) fn inc_attn_attn4() {
     GLOBAL.attn_attn4.fetch_add(1, Ordering::Relaxed);
+}
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[inline]
+pub(crate) fn inc_attn_na3d() {
+    GLOBAL.attn_na3d.fetch_add(1, Ordering::Relaxed);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
