@@ -744,6 +744,42 @@ fn resolve_h3_vae_tile_batch_size(
     raw_batch.max(1).min(tiles.max(1))
 }
 
+/// Slab-aware wrapper around [`resolve_h3_vae_tile_batch_size`] used when [`H3ViTDecoder`]
+/// borrows an already-mapped multi-GiB `StepCtx` scratch slab (e.g. `MinimaxH3Pipeline`'s warm
+/// DiT `cached_ctx`):
+/// - Counts idle `scratch_avail_bytes` already mapped in `ctx.scratch()` as available headroom.
+/// - When `preserve_slab_capacity` is `true` and `scratch_avail_bytes >= 1 GiB`, caps the tile
+///   batch so block scratch fits inside the existing slab (reserving `1 GiB` for post-block
+///   `unpatchify`/`stitch_tiles`) without growing the slab — keeping DiT's
+///   `warm_ref2va_graph.captured_scratch_capacity` valid for 100% warm graph replay on Run #2+.
+fn resolve_h3_vae_tile_batch_size_with_slab(
+    cfg: &H3ViTDecoderConfig,
+    seq_len: usize,
+    tiles: usize,
+    free_vram_bytes: u64,
+    scratch_avail_bytes: u64,
+    preserve_slab_capacity: bool,
+) -> usize {
+    const MIB: u64 = 1024 * 1024;
+    let effective_free = free_vram_bytes.saturating_add(scratch_avail_bytes);
+    let base = resolve_h3_vae_tile_batch_size(cfg, seq_len, tiles, effective_free);
+    if !preserve_slab_capacity || scratch_avail_bytes < 1024 * MIB {
+        return base;
+    }
+    let dim = cfg.dim() as u64;
+    let ffn_dim = cfg.ffn_dim() as u64;
+    let per_tile_bytes = (seq_len.max(1) as u64)
+        .saturating_mul(dim.saturating_mul(4).saturating_add(ffn_dim.saturating_mul(3)))
+        .saturating_mul(2)
+        .max(1);
+    let slab_budget = scratch_avail_bytes.saturating_sub(1024 * MIB);
+    let slab_fit = (slab_budget / per_tile_bytes) as usize;
+    let min_batch = cfg.tile_batch_size.max(1);
+    base.min(slab_fit.clamp(min_batch, 32))
+        .max(1)
+        .min(tiles.max(1))
+}
+
 /// Estimate the peak GPU working set (bytes) required by [`H3ViTDecoder`] to decode one video of
 /// pixel dimensions `(pix_h, pix_w)` under `plan` with `free_vram_bytes` available for tile
 /// batching (`0` = conservative 4-tile batch).
@@ -856,6 +892,10 @@ struct H3VaeDecoderGraphState {
     mode: H3DecoderMode,
     geometry_hash: u64,
     hidden_buf: Tensor,
+    /// Pre-tiled `[tiles, num_suffix * dim]` register + zero-CLS suffix cached across equal-geometry
+    /// temporal windows (eliminates per-window host zero-alloc, H2D upload, 28-way `cat`, and
+    /// 206 MiB `full_hidden` temporary allocation).
+    suffix_tiled: Tensor,
     rope: RopeTable,
     graph: StepGraph,
 }
@@ -940,6 +980,7 @@ pub struct H3ViTDecoder {
     pub pinned: PinnedModule<H3ViTDecoderPinned>,
     pub blocks: StreamedBlocks<H3ViTDecoderBlock>,
     graph_state: Option<H3VaeDecoderGraphState>,
+    preserve_slab_capacity: bool,
 }
 
 impl H3ViTDecoder {
@@ -1029,6 +1070,7 @@ impl H3ViTDecoder {
             pinned,
             blocks,
             graph_state: None,
+            preserve_slab_capacity: false,
         })
     }
 
@@ -1198,8 +1240,18 @@ impl H3ViTDecoder {
                 }
             })
             .unwrap_or(budget);
-        let eff_tile_batch_size =
-            resolve_h3_vae_tile_batch_size(&self.config, seq_len, tiles, free_vram);
+        let scratch_avail = ctx
+            .scratch()
+            .capacity_bytes()
+            .saturating_sub(ctx.scratch().cursor()) as u64;
+        let eff_tile_batch_size = resolve_h3_vae_tile_batch_size_with_slab(
+            &self.config,
+            seq_len,
+            tiles,
+            free_vram,
+            scratch_avail,
+            self.preserve_slab_capacity,
+        );
         let block_quant_policy = resolve_h3_vae_block_quant_policy(
             self.config.mode,
             seq_len,
@@ -1246,6 +1298,36 @@ impl H3ViTDecoder {
         } else {
             self.clear_graph_state();
             let hidden_buf = ctx.alloc_persistent([tiles, seq_len, dim], act_dtype)?;
+            let suffix_tiled = self.pinned.with_pinned(ctx, |p| {
+                let mut dst = ctx.alloc_persistent([tiles, num_suffix * dim], act_dtype)?;
+                ctx.scope(|s| {
+                    let reg_list = p.register_tokens.lookup(s, 0)?;
+                    let mut suffix_parts: Vec<Tensor> = Vec::with_capacity(num_suffix);
+                    for r in reg_list {
+                        let r_cast = to_dtype(s, &r, act_dtype)?;
+                        suffix_parts.push(r_cast.view([1, 1, dim])?);
+                    }
+                    let cls_zeros = upload_tensor_matching_dtype(
+                        s,
+                        &vec![0.0f32; dim],
+                        &[1, 1, dim],
+                        act_dtype,
+                    )
+                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                    suffix_parts.push(cls_zeros);
+                    let suffix_refs: Vec<&Tensor> = suffix_parts.iter().collect();
+                    let suffix_single = cat(s, &suffix_refs, 1)?;
+                    let suffix_rep = if tiles == 1 {
+                        suffix_single
+                    } else {
+                        let rep: Vec<&Tensor> = vec![&suffix_single; tiles];
+                        cat(s, &rep, 0)?
+                    };
+                    let suffix_2d = suffix_rep.view([tiles, num_suffix * dim])?;
+                    copy_into(s, &suffix_2d, &mut dst)
+                })?;
+                Ok(dst)
+            })?;
             let rope = self.build_rope_table(ctx, frames, height, width)?;
             H3VaeDecoderGraphState {
                 engine: Arc::downgrade(ctx.engine()),
@@ -1262,6 +1344,7 @@ impl H3ViTDecoder {
                 mode: self.config.mode,
                 geometry_hash: geom_hash,
                 hidden_buf,
+                suffix_tiled,
                 rope,
                 graph: StepGraph::with_slot_namespace(
                     graph_enabled,
@@ -1270,8 +1353,10 @@ impl H3ViTDecoder {
             }
         };
 
-        // 1. `post_quant_conv` -> patchify `[tiles, num_patches, C]` -> `proj_in` -> append
-        //    `num_register_tokens` learned registers + 1 zero `cls_token` into fixed-VA `hidden_buf`.
+        // 1. `post_quant_conv` -> patchify `[tiles, num_patches, C]` -> `proj_in` -> copy
+        //    patch tokens and cached `[tiles, num_suffix * dim]` register+CLS suffix directly into
+        //    fixed-VA `hidden_buf` via 2D row-strided `copy_into` (`cuMemcpy2DAsync` on CUDA),
+        //    avoiding a 206 MiB temporary `full_hidden` allocation on every temporal window.
         self.pinned.with_pinned(ctx, |p| {
             ctx.scope(|s| {
                 let x = p
@@ -1284,30 +1369,12 @@ impl H3ViTDecoder {
                 let tokens = nhwc.view([tiles, num_patches, channels])?;
                 let patch_hidden = p.proj_in.forward(s, &tokens)?;
 
-                let reg_list = p.register_tokens.lookup(s, 0)?;
-                let mut suffix_parts: Vec<Tensor> = Vec::with_capacity(num_suffix);
-                for r in reg_list {
-                    let r_cast = to_dtype(s, &r, act_dtype)?;
-                    suffix_parts.push(r_cast.view([1, 1, dim])?);
-                }
-                let cls_zeros = upload_tensor_matching_dtype(
-                    s,
-                    &vec![0.0f32; dim],
-                    &[1, 1, dim],
-                    act_dtype,
-                )
-                .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                suffix_parts.push(cls_zeros);
-                let suffix_refs: Vec<&Tensor> = suffix_parts.iter().collect();
-                let suffix_single = cat(s, &suffix_refs, 1)?;
-                let suffix_tiled = if tiles == 1 {
-                    suffix_single
-                } else {
-                    let rep: Vec<&Tensor> = vec![&suffix_single; tiles];
-                    cat(s, &rep, 0)?
-                };
-                let full_hidden = cat(s, &[&patch_hidden, &suffix_tiled], 1)?;
-                copy_into(s, &full_hidden, &mut state.hidden_buf)
+                let hidden_2d = state.hidden_buf.view([tiles, seq_len * dim])?;
+                let mut patch_dst = hidden_2d.narrow(1, 0, num_patches * dim)?;
+                let mut suffix_dst = hidden_2d.narrow(1, num_patches * dim, num_suffix * dim)?;
+                let patch_src = patch_hidden.contiguous(s)?.view([tiles, num_patches * dim])?;
+                copy_into(s, &patch_src, &mut patch_dst)?;
+                copy_into(s, &state.suffix_tiled, &mut suffix_dst)
             })
         })?;
 
@@ -1340,26 +1407,44 @@ impl H3ViTDecoder {
         ctx.replace_quant_policy(prev_quant_policy);
         blocks_res?;
 
-        // 4. `norm_out` -> `proj_out` -> drop trailing `num_suffix` tokens -> unpatchify.
-        let patch_tokens = self.pinned.with_pinned(ctx, |p| {
-            let normed =
-                layer_norm_fp32_preserve_dtype(ctx, &p.norm_out, &state.hidden_buf, act_dtype)?;
-            let projected = p.proj_out.forward(ctx, &normed)?;
-            projected.narrow(1, 0, num_patches)?.contiguous(ctx)
+        // 4. Drop trailing `num_suffix` tokens BEFORE `norm_out` -> `proj_out` -> `unpatchify`
+        //    (strictly row-independent ops, bit-identical) inside `scoped_out` so ~1 GiB of
+        //    intermediate `normed`/`projected`/`stage1` scratch is reclaimed before `stitch_tiles`.
+        let out_c = self.config.out_channels;
+        let pt = self.config.patch_size_t;
+        let ps = self.config.patch_size_s;
+        let output_2d = self.config.mode == H3DecoderMode::Image2d;
+        let out_shape: Vec<usize> = if output_2d {
+            vec![tiles, out_c, height * ps, width * ps]
+        } else {
+            vec![tiles, out_c, frames * pt, height * ps, width * ps]
+        };
+        let out = ctx.scoped_out(out_shape.as_slice(), act_dtype, |s, out_dst| {
+            let patch_tokens = self.pinned.with_pinned(s, |p| {
+                let patch_h = state.hidden_buf.narrow(1, 0, num_patches)?.contiguous(s)?;
+                let normed = layer_norm_fp32_preserve_dtype(s, &p.norm_out, &patch_h, act_dtype)?;
+                p.proj_out.forward(s, &normed)
+            })?;
+            let unpatched = unpatchify(
+                s,
+                &patch_tokens,
+                tiles,
+                frames,
+                height,
+                width,
+                out_c,
+                pt,
+                ps,
+                output_2d,
+            )
+            .map_err(|e| strassen::Error::Config(e.to_string()))?;
+            let unpatched_cast = if unpatched.dtype() == act_dtype {
+                unpatched
+            } else {
+                to_dtype(s, &unpatched, act_dtype)?
+            };
+            copy_into(s, &unpatched_cast, out_dst)
         })?;
-
-        let out = unpatchify(
-            ctx,
-            &patch_tokens,
-            tiles,
-            frames,
-            height,
-            width,
-            self.config.out_channels,
-            self.config.patch_size_t,
-            self.config.patch_size_s,
-            self.config.mode == H3DecoderMode::Image2d,
-        )?;
         self.graph_state = Some(state);
         Ok(out)
     }
@@ -1470,6 +1555,17 @@ impl H3ViTDecoder {
         ctx: &mut StepCtx,
         z: &Tensor,
         spatial_plan: H3SpatialDecodePlan,
+        on_chunk: impl FnMut(&StepCtx, Tensor) -> Result<()>,
+    ) -> Result<usize> {
+        self.decode_video_streaming_with_plan_inner(ctx, z, spatial_plan, true, on_chunk)
+    }
+
+    fn decode_video_streaming_with_plan_inner(
+        &mut self,
+        ctx: &mut StepCtx,
+        z: &Tensor,
+        spatial_plan: H3SpatialDecodePlan,
+        persist_ready_chunks: bool,
         mut on_chunk: impl FnMut(&StepCtx, Tensor) -> Result<()>,
     ) -> Result<usize> {
         if self.config.mode != H3DecoderMode::Video3d {
@@ -1543,18 +1639,28 @@ impl H3ViTDecoder {
                             }
                             None => trimmed,
                         };
-                        let piece_p = persist_tensor(ctx, &piece)?;
-                        held_frames += piece_p.dim(2)?;
-                        held.push_back(piece_p);
-                        while let Some(front) = held.front() {
-                            let front_t = front.dim(2)?;
-                            if held_frames - front_t >= plan.pad_frames {
-                                let ready = held.pop_front().unwrap();
-                                held_frames -= front_t;
-                                emitted_frames += front_t;
-                                ready_chunks.push(ready);
-                            } else {
-                                break;
+                        // Fast streaming path: when the caller consumes each chunk immediately
+                        // (e.g. `decode_video_streaming_rgb8`) and `pad_frames == 0`, hand `piece`
+                        // straight to `on_chunk` without allocating+copying+freeing a 105 MiB
+                        // persistent `cuMemAlloc` buffer on every temporal window!
+                        if !persist_ready_chunks && plan.pad_frames == 0 && held.is_empty() {
+                            let piece_t = piece.dim(2)?;
+                            emitted_frames += piece_t;
+                            on_chunk(ctx, piece)?;
+                        } else {
+                            let piece_p = persist_tensor(ctx, &piece)?;
+                            held_frames += piece_p.dim(2)?;
+                            held.push_back(piece_p);
+                            while let Some(front) = held.front() {
+                                let front_t = front.dim(2)?;
+                                if held_frames - front_t >= plan.pad_frames {
+                                    let ready = held.pop_front().unwrap();
+                                    held_frames -= front_t;
+                                    emitted_frames += front_t;
+                                    ready_chunks.push(ready);
+                                } else {
+                                    break;
+                                }
                             }
                         }
                     } else {
@@ -1657,6 +1763,27 @@ impl H3ViTDecoder {
         ctx: &mut StepCtx,
         z_normalized: &Tensor,
         spatial_plan: H3SpatialDecodePlan,
+        on_frames: impl FnMut(Rgb8FrameChunk) -> Result<()>,
+    ) -> Result<usize> {
+        self.decode_video_streaming_rgb8_with_plan_options(
+            ctx,
+            z_normalized,
+            spatial_plan,
+            false,
+            on_frames,
+        )
+    }
+
+    /// Variant of [`Self::decode_video_streaming_rgb8_with_plan`] that also accepts
+    /// `preserve_slab_capacity` so borrowing a warm DiT `StepCtx` (`MinimaxH3Pipeline::with_cached_ctx_mut`)
+    /// keeps VAE block scratch inside the existing mapped `VmmScratchSlab` without triggering slab
+    /// growth (preserving warm DiT `StepGraph` handles across requests).
+    pub fn decode_video_streaming_rgb8_with_plan_options(
+        &mut self,
+        ctx: &mut StepCtx,
+        z_normalized: &Tensor,
+        spatial_plan: H3SpatialDecodePlan,
+        preserve_slab_capacity: bool,
         mut on_frames: impl FnMut(Rgb8FrameChunk) -> Result<()>,
     ) -> Result<usize> {
         if z_normalized.dim(0)? != 1 {
@@ -1665,22 +1792,28 @@ impl H3ViTDecoder {
                 z_normalized.dim(0)?
             )));
         }
-        let stats = self.config.latent_stats()?;
-        let z_denorm = stats.denormalize_tensor(ctx, z_normalized)?;
-        let z_cast = to_dtype(ctx, &z_denorm, self.weight_dtype())?;
-        self.decode_video_streaming_with_plan(ctx, &z_cast, spatial_plan, |c, chunk| {
-            let t = chunk.dim(2)?;
-            let h = chunk.dim(3)?;
-            let w = chunk.dim(4)?;
-            let vals = c.to_host_f32(&chunk.contiguous(c)?)?;
-            let rgb8 = denormalize_ncthw_to_rgb8_frames(&vals, t, h, w)?;
-            on_frames(Rgb8FrameChunk {
-                num_frames: t,
-                height: h,
-                width: w,
-                data: rgb8,
+        let prev_preserve = self.preserve_slab_capacity;
+        self.preserve_slab_capacity = preserve_slab_capacity;
+        let res = (|| {
+            let stats = self.config.latent_stats()?;
+            let z_denorm = stats.denormalize_tensor(ctx, z_normalized)?;
+            let z_cast = to_dtype(ctx, &z_denorm, self.weight_dtype())?;
+            self.decode_video_streaming_with_plan_inner(ctx, &z_cast, spatial_plan, false, |c, chunk| {
+                let t = chunk.dim(2)?;
+                let h = chunk.dim(3)?;
+                let w = chunk.dim(4)?;
+                let vals = c.to_host_f32(&chunk.contiguous(c)?)?;
+                let rgb8 = denormalize_ncthw_to_rgb8_frames(&vals, t, h, w)?;
+                on_frames(Rgb8FrameChunk {
+                    num_frames: t,
+                    height: h,
+                    width: w,
+                    data: rgb8,
+                })
             })
-        })
+        })();
+        self.preserve_slab_capacity = prev_preserve;
+        res
     }
 
     /// End-to-end streaming video decode from **normalized** `[1, 24, T_lat, H, W]` latents
@@ -1919,5 +2052,47 @@ mod tests {
         assert_eq!(parsed_2d.patch_size_s, 16);
         assert_eq!(parsed_2d.patch_size_t, 1);
         assert_eq!(parsed_2d.proj_out_dim(), 768);
+    }
+
+    #[test]
+    fn tile_batch_sizing_preserves_borrowed_slab_capacity() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let cfg = H3ViTDecoderConfig::video_3d();
+        let seq_len = 1797usize;
+        let tiles = 28usize;
+
+        // 6 GiB borrowed DiT slab (15s clip): fits all 28 tiles in a single launch without growing.
+        let batch_6g = resolve_h3_vae_tile_batch_size_with_slab(
+            &cfg,
+            seq_len,
+            tiles,
+            2 * GIB,
+            6 * GIB,
+            true,
+        );
+        assert_eq!(batch_6g, 28);
+
+        // 2.5 GiB borrowed DiT slab (5s clip): caps tile batch so block scratch stays inside the
+        // borrowed slab even when live free VRAM is 16 GiB.
+        let batch_2_5g = resolve_h3_vae_tile_batch_size_with_slab(
+            &cfg,
+            seq_len,
+            tiles,
+            16 * GIB,
+            2560 * 1024 * 1024,
+            true,
+        );
+        assert!((cfg.tile_batch_size..28).contains(&batch_2_5g));
+
+        // Without slab preservation, 16 GiB free VRAM batches all 28 tiles.
+        let batch_free = resolve_h3_vae_tile_batch_size_with_slab(
+            &cfg,
+            seq_len,
+            tiles,
+            16 * GIB,
+            0,
+            false,
+        );
+        assert_eq!(batch_free, 28);
     }
 }
