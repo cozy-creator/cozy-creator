@@ -1345,4 +1345,97 @@ mod tests {
         }
         assert_eq!(ModelFamily::from_slug("unknown-model"), None);
     }
+
+    #[test]
+    fn dispatches_and_resolves_weights_for_composed_lora_views() {
+        use strassen::internal::weights::{
+            COMPOSED_ADAPTER_GRAPH_ASSET, CheckpointResolver, base_layer_alias_key,
+        };
+
+        let cases: Vec<(ModelFamily, Box<dyn DitArchitecture>)> = vec![
+            (
+                ModelFamily::QwenImage2,
+                Box::new(qwen_image_2::QwenImage2Model::base_21()),
+            ),
+            (ModelFamily::Flux2, Box::new(flux_2::Flux2Model::klein_4b())),
+            (
+                ModelFamily::Flux3Klein,
+                Box::new(flux_3_klein::Flux3KleinModel::distilled()),
+            ),
+        ];
+
+        for (expected_family, arch) in cases {
+            let mut cursor = 0u64;
+            let align = tensorfs::format::layout::ALIGN;
+            let mut tensors = Vec::new();
+            for exp in arch.expected_tensors() {
+                cursor = (cursor + align - 1) & !(align - 1);
+                let len = Dtype::BF16.byte_len(&exp.shape).unwrap();
+                // Simulate `engine::adapter::compose` renaming every adapted 2D linear weight
+                // `<path>.weight` -> `<path>.base_layer.weight` (e.g. `cr-398`).
+                let key = if exp.shape.len() == 2 {
+                    base_layer_alias_key(&exp.key).unwrap_or(exp.key)
+                } else {
+                    exp.key
+                };
+                tensors.push(Tensor {
+                    key,
+                    dtype: Dtype::BF16,
+                    shape: exp.shape,
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: cursor,
+                        length: len,
+                    }),
+                });
+                cursor += len;
+            }
+            cursor = (cursor + align - 1) & !(align - 1);
+            let chunk = ObjectRef {
+                sha256: "d".repeat(64),
+                length: cursor,
+            };
+            let mut assets = BTreeMap::new();
+            assets.insert(
+                COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(),
+                ObjectRef {
+                    sha256: "e".repeat(64),
+                    length: 2,
+                },
+            );
+            let comp = Component {
+                name: arch.component_name().into(),
+                class: ClassRef::new("diffusers", "0.41.0", arch.class_names()[0]),
+                config: Config::new(),
+                tensors,
+                assets,
+                config_file: None,
+            };
+            let header = Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap();
+
+            let resolved = resolve_model(&header).unwrap_or_else(|e| {
+                panic!(
+                    "composed LoRA view dispatch failed for {expected_family:?}: {e}"
+                )
+            });
+            assert_eq!(resolved.family(), expected_family);
+
+            let dit = resolved.as_dit().expect("resolved model must be DiT");
+            let weights = CheckpointResolver::resolve(&header, dit).unwrap_or_else(|e| {
+                panic!(
+                    "CheckpointResolver::resolve failed on composed LoRA view for {expected_family:?}: {e}"
+                )
+            });
+            assert_eq!(weights.total_tensors, arch.expected_tensors().len());
+            assert!(
+                weights
+                    .pinned
+                    .tensors
+                    .iter()
+                    .chain(weights.blocks.iter().flat_map(|b| b.tensors.iter()))
+                    .all(|t| !t.key.contains(".base_layer.")),
+                "BoundTensor keys must remain canonical for region lookups"
+            );
+        }
+    }
 }

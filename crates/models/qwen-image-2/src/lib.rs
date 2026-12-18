@@ -205,13 +205,15 @@ impl QwenImage2Config {
         let (mut txt_c, mut t_c, mut hd_norm, mut ratio_out) = (None, None, None, None);
 
         for t in &component.tensors {
-            if let Some(rest) = t.key.strip_prefix("transformer_blocks.")
+            let key = strassen::internal::weights::canonical_component_tensor_key(component, &t.key);
+            let key: &str = &key;
+            if let Some(rest) = key.strip_prefix("transformer_blocks.")
                 && let Some((idx_s, _)) = rest.split_once('.')
                 && let Ok(idx) = idx_s.parse::<usize>()
             {
                 max_blk = Some(max_blk.map_or(idx, |m: usize| m.max(idx)));
             }
-            match t.key.as_str() {
+            match key {
                 "img_in.weight" if t.shape.len() == 2 => {
                     img_h = Some(t.shape[0]);
                     img_c = Some(t.shape[1]);
@@ -317,7 +319,9 @@ impl QwenImage2Config {
 }
 
 pub fn looks_like_qwen_image_2_component(component: &Component) -> bool {
-    let has = |k: &str| component.tensors.iter().any(|t| t.key == k);
+    let has = |k: &str| {
+        strassen::internal::weights::resolve_component_tensor(component, k).is_some()
+    };
     has("img_in.weight")
         && has("modulation.1.weight")
         && has("txt_in.text_norm.weight")
@@ -1528,6 +1532,41 @@ mod tests {
                 assert_eq!(inferred.variant, expected.variant);
             }
         }
+
+        // Composed `--lora` adapter view (`model_adapters.json`): targeted linears are renamed to
+        // `<path>.base_layer.weight` (`cr-398`). Both detection and config inference must succeed.
+        let mut composed = build_comp(&QwenImage2Config::base_21(), false);
+        for t in &mut composed.tensors {
+            if matches!(
+                t.key.as_str(),
+                "img_in.weight"
+                    | "modulation.1.weight"
+                    | "proj_out.weight"
+                    | "txt_in.in_layer.weight"
+                    | "transformer_blocks.0.img_mlp.gate_layer.weight"
+                    | "transformer_blocks.0.img_mlp.out.weight"
+            ) && let Some(alias) = strassen::internal::weights::base_layer_alias_key(&t.key)
+            {
+                t.key = alias;
+            }
+        }
+        assert!(
+            !looks_like_qwen_image_2_component(&composed),
+            "must not alias .base_layer.weight without model_adapters.json"
+        );
+        composed.assets.insert(
+            strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(),
+            tensorfs::format::ObjectRef {
+                sha256: "a".repeat(64),
+                length: 2,
+            },
+        );
+        assert!(looks_like_qwen_image_2_component(&composed));
+        let inferred = QwenImage2Config::from_component(&composed).unwrap();
+        assert_eq!(inferred.variant, QwenImage2Variant::Base21);
+        assert_eq!(inferred.num_layers, 32);
+        assert_eq!(inferred.num_attention_heads, 32);
+        assert_eq!(inferred.mlp_ratio, 3);
     }
 
     #[test]

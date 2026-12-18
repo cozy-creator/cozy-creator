@@ -18,6 +18,7 @@ pub struct ComponentInspector<'a> {
     component: &'a Component,
     config_json: Value,
     shapes: HashMap<&'a str, &'a [u64]>,
+    is_composed: bool,
 }
 
 impl<'a> ComponentInspector<'a> {
@@ -31,10 +32,14 @@ impl<'a> ComponentInspector<'a> {
         for t in &component.tensors {
             shapes.entry(t.key.as_str()).or_insert(t.shape.as_slice());
         }
+        let is_composed = component
+            .assets
+            .contains_key(strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET);
         Self {
             component,
             config_json,
             shapes,
+            is_composed,
         }
     }
 
@@ -107,10 +112,19 @@ impl<'a> ComponentInspector<'a> {
         max_idx.and_then(|m| m.checked_add(1))
     }
 
-    /// Look up the raw shape slice of tensor `key`.
+    /// Look up the raw shape slice of tensor `key`, falling back to
+    /// `<path>.base_layer.{weight,bias}` on Cozy composed adapter views (`model_adapters.json`).
     #[inline]
     pub fn tensor_shape(&self, key: &str) -> Option<&'a [u64]> {
-        self.shapes.get(key).copied()
+        if let Some(&shape) = self.shapes.get(key) {
+            return Some(shape);
+        }
+        if self.is_composed
+            && let Some(alias) = strassen::internal::weights::base_layer_alias_key(key)
+        {
+            return self.shapes.get(alias.as_str()).copied();
+        }
+        None
     }
 
     /// Look up a 1D tensor's length as `usize`.
@@ -131,10 +145,11 @@ impl<'a> ComponentInspector<'a> {
         }
     }
 
-    /// Return `true` if `key` is present in the component's tensor inventory.
+    /// Return `true` if `key` is present in the component's tensor inventory (including
+    /// `<path>.base_layer.{weight,bias}` aliases on composed adapter views).
     #[inline]
     pub fn has_tensor(&self, key: &str) -> bool {
-        self.shapes.contains_key(key)
+        self.tensor_shape(key).is_some()
     }
 
     /// Return `true` if any tensor key in the component starts with `prefix`.
@@ -249,6 +264,33 @@ mod tests {
         assert!(!insp.has_tensor("nonexistent.weight"));
         assert!(insp.has_prefix("target_timestep_embedder."));
         assert!(!insp.has_prefix("guidance."));
+    }
+
+    #[test]
+    fn component_inspector_aliases_base_layer_only_in_composed_views() {
+        let mut comp = sample_component();
+        comp.tensors[0].key = "img_in.base_layer.weight".into();
+
+        // Without `model_adapters.json`, `.base_layer.weight` must not silently alias.
+        let raw_insp = ComponentInspector::new(&comp);
+        assert!(!raw_insp.has_tensor("img_in.weight"));
+        assert_eq!(raw_insp.shape_2d("img_in.weight"), None);
+
+        // With `model_adapters.json`, canonical keys resolve to `.base_layer.{weight,bias}`.
+        comp.assets.insert(
+            strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(),
+            tensorfs::format::ObjectRef {
+                sha256: "a".repeat(64),
+                length: 2,
+            },
+        );
+        let composed_insp = ComponentInspector::new(&comp);
+        assert!(composed_insp.has_tensor("img_in.weight"));
+        assert_eq!(composed_insp.shape_2d("img_in.weight"), Some((3072, 64)));
+        assert_eq!(
+            composed_insp.tensor_shape("img_in.weight"),
+            Some(&[3072u64, 64][..])
+        );
     }
 
     #[test]

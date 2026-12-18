@@ -344,25 +344,25 @@ impl Flux2Config {
         let (mut max_d, mut max_s, mut has_g) = (None, None, false);
         let (mut x_hidden, mut proj_out_c) = (None, None);
         for t in &component.tensors {
-            if let Some(idx) = t
-                .key
+            let key = strassen::internal::weights::canonical_component_tensor_key(component, &t.key);
+            let key: &str = &key;
+            if let Some(idx) = key
                 .strip_prefix("transformer_blocks.")
                 .and_then(|r| r.split_once('.'))
                 .and_then(|(s, _)| s.parse::<usize>().ok())
             {
                 max_d = Some(max_d.map_or(idx, |m: usize| m.max(idx)));
-            } else if let Some(idx) = t
-                .key
+            } else if let Some(idx) = key
                 .strip_prefix("single_transformer_blocks.")
                 .and_then(|r| r.split_once('.'))
                 .and_then(|(s, _)| s.parse::<usize>().ok())
             {
                 max_s = Some(max_s.map_or(idx, |m: usize| m.max(idx)));
             }
-            if t.key.starts_with("time_guidance_embed.guidance_embedder.") {
+            if key.starts_with("time_guidance_embed.guidance_embedder.") {
                 has_g = true;
             }
-            match (t.key.as_str(), t.shape.as_slice()) {
+            match (key, t.shape.as_slice()) {
                 ("x_embedder.weight", &[h, ic]) => {
                     cfg.in_channels = ic;
                     cfg.out_channels = ic;
@@ -444,7 +444,9 @@ impl Flux2Config {
 
 /// Quick structural heuristic identifying a FLUX.2 transformer component.
 pub fn looks_like_flux2_component(component: &Component) -> bool {
-    let has = |k: &str| component.tensors.iter().any(|t| t.key == k);
+    let has = |k: &str| {
+        strassen::internal::weights::resolve_component_tensor(component, k).is_some()
+    };
     has("double_stream_modulation_img.linear.weight")
         && has("single_stream_modulation.linear.weight")
         && has("single_transformer_blocks.0.attn.to_qkv_mlp_proj.weight")

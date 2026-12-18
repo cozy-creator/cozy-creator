@@ -411,7 +411,9 @@ impl MinimaxH3Config {
         let mut video_patch_dim: Option<u64> = None;
 
         for t in &component.tensors {
-            if let Some(rest) = t.key.strip_prefix("transformer_blocks.")
+            let key = strassen::internal::weights::canonical_component_tensor_key(component, &t.key);
+            let key: &str = &key;
+            if let Some(rest) = key.strip_prefix("transformer_blocks.")
                 && let Some((idx_str, suffix)) = rest.split_once('.')
                 && let Ok(idx) = idx_str.parse::<usize>()
             {
@@ -424,34 +426,34 @@ impl MinimaxH3Config {
                         cfg.time_embed_dim = t.shape[1];
                     }
                 }
-            } else if let Some(rest) = t.key.strip_prefix("token_refiner.refiner_blocks.")
+            } else if let Some(rest) = key.strip_prefix("token_refiner.refiner_blocks.")
                 && let Some((idx_str, _)) = rest.split_once('.')
                 && let Ok(idx) = idx_str.parse::<usize>()
             {
                 max_refiner = Some(max_refiner.map_or(idx, |m| m.max(idx)));
             }
 
-            if t.key == "proj_in.weight" && t.shape.len() == 2 {
+            if key == "proj_in.weight" && t.shape.len() == 2 {
                 cfg.hidden_size = t.shape[0];
                 video_patch_dim = Some(t.shape[1]);
-            } else if t.key == "audio_proj_in.weight" && t.shape.len() == 2 {
+            } else if key == "audio_proj_in.weight" && t.shape.len() == 2 {
                 cfg.hidden_size = t.shape[0];
                 cfg.audio_in_channels = t.shape[1];
-            } else if t.key == "context_embedder.weight" && t.shape.len() == 2 {
+            } else if key == "context_embedder.weight" && t.shape.len() == 2 {
                 cfg.hidden_size = t.shape[0];
                 cfg.text_dim = t.shape[1];
-            } else if t.key == "time_embedder.linear_1.weight" && t.shape.len() == 2 {
+            } else if key == "time_embedder.linear_1.weight" && t.shape.len() == 2 {
                 cfg.time_embed_hidden_dim = t.shape[0];
                 cfg.freq_dim = t.shape[1];
-            } else if t.key == "time_embedder.linear_2.weight" && t.shape.len() == 2 {
+            } else if key == "time_embedder.linear_2.weight" && t.shape.len() == 2 {
                 cfg.time_embed_dim = t.shape[0];
                 cfg.time_embed_hidden_dim = t.shape[1];
-            } else if t.key == "transformer_blocks.0.attn.norm_q.weight" && t.shape.len() == 1 {
+            } else if key == "transformer_blocks.0.attn.norm_q.weight" && t.shape.len() == 1 {
                 inferred_head_dim = Some(t.shape[0]);
-            } else if t.key == "transformer_blocks.0.attn.to_q.weight" && t.shape.len() == 2 {
+            } else if key == "transformer_blocks.0.attn.to_q.weight" && t.shape.len() == 2 {
                 attn_inner_dim = Some(t.shape[0]);
                 cfg.hidden_size = t.shape[1];
-            } else if t.key == "transformer_blocks.0.ff.net.2.weight" && t.shape.len() == 2 {
+            } else if key == "transformer_blocks.0.ff.net.2.weight" && t.shape.len() == 2 {
                 cfg.hidden_size = t.shape[0];
                 cfg.ffn_dim = t.shape[1];
             }
@@ -576,18 +578,13 @@ impl MinimaxH3Config {
 
 /// Structural heuristic for identifying a MiniMax-H3 transformer component even when `ClassRef` is absent.
 pub fn looks_like_minimax_h3_component(component: &Component) -> bool {
-    let has_audio_in = component
-        .tensors
-        .iter()
-        .any(|t| t.key == "audio_proj_in.weight");
-    let has_refiner = component
-        .tensors
-        .iter()
-        .any(|t| t.key == "token_refiner.final_norm.weight");
-    let has_adaln = component.tensors.iter().any(|t| {
-        t.key == "transformer_blocks.0.adaln_proj.linear.weight"
-            || t.key == "transformer_blocks.0.adaln_proj.table"
-    });
+    let has = |k: &str| {
+        strassen::internal::weights::resolve_component_tensor(component, k).is_some()
+    };
+    let has_audio_in = has("audio_proj_in.weight");
+    let has_refiner = has("token_refiner.final_norm.weight");
+    let has_adaln = has("transformer_blocks.0.adaln_proj.linear.weight")
+        || has("transformer_blocks.0.adaln_proj.table");
     has_audio_in && has_refiner && has_adaln
 }
 
