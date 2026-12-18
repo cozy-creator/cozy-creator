@@ -13,16 +13,17 @@ import { Bar, useNow } from "../common"
 import { ordinal } from "../format"
 import { downloadWait, runName as runLabel, settled, waitWords, workWords } from "../runs/words"
 import { Checks, Spec } from "./RenderHere"
-import { anchorOf, byRelation, type CancelTarget, clientFraction, clientFrom, clientFunction, clientWords, type Doing, doingOf, fetchedWords, fetchesWords, fractionOf, isTargetCanceling, namedOf, operationCancelTargets, operationName, ownActivity, runCancelTarget, runName, showRow, waitersWords, waitingWords, waits, working } from "./activity"
+import { activeActivity, anchorOf, byRelation, type CancelTarget, clientFraction, clientFrom, clientFunction, clientWords, type Doing, doingOf, fetchedWords, fetchesWords, fractionOf, isTargetCanceling, namedOf, operationCancelTargets, operationName, runCancelTarget, runName, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeSummary, speculativeWords, waitersWords, waitingWords, waits, working } from "./activity"
 import type { MachinesAsk } from "./Machines"
-import { called, gpusWords, slowWords, stableName, stateWords } from "./words"
+import { called, endsWords, gpusWords, slowWords, stableName, stateWords } from "./words"
 import "./MachineTabs.css"
 
-type Mark = "broken" | "slow" | "up" | "download" | "install" | "work" | "idle"
+type Mark = "broken" | "slow" | "up" | "download" | "install" | "work" | "idle" | "preload"
 
 /** Red blinks broken and yellow coming up. Up, each thing it does: an arrow glowing while weights arrive, a package while one installs, green
- *  blinking while it runs inference; steady grey with nothing to do. Steady red first while something makes its runs slow (cl-913). */
-function marksOf(machine: Machine, doing: Doing[]): Mark[] {
+ *  blinking while it runs inference; steady grey with nothing to do (plus a muted download arrow while speculatively preloading). Steady red
+ *  first while something makes its runs slow (cl-913). */
+function marksOf(machine: Machine, doing: Doing[], speculative: SpeculativePreload[]): Mark[] {
   if (machine.broken || machine.end_failed || machine.unreachable_since_ms || machine.rental?.unreachable_since_ms) return ["broken"]
   if (machine.state === "booting" || machine.state === "ending") return ["up"]
   if (machine.state !== "ready" && machine.state !== "stopped") return ["broken"]
@@ -46,14 +47,15 @@ function marksOf(machine: Machine, doing: Doing[]): Mark[] {
     ),
   )
   const marks: Mark[] = (["download", "install", "work"] as const).filter((kind) => kinds.has(kind))
-  return [...(slowWords(machine).length ? (["slow"] as const) : []), ...(marks.length ? marks : (["idle"] as const))]
+  const idleMarks: Mark[] = speculative.length ? ["idle", "preload"] : ["idle"]
+  return [...(slowWords(machine).length ? (["slow"] as const) : []), ...(marks.length ? marks : idleMarks)]
 }
 
 function MarkOf({ mark }: { mark: Mark }) {
-  if (mark === "download" || mark === "install")
+  if (mark === "download" || mark === "install" || mark === "preload")
     return (
       <span className={`mark ${mark}`}>
-        <Icon name={mark === "download" ? "download" : "package"} />
+        <Icon name={mark === "install" ? "package" : "download"} />
       </span>
     )
   return <span className={`dot ${mark}`} />
@@ -61,11 +63,11 @@ function MarkOf({ mark }: { mark: Mark }) {
 
 /** A tab's marks, name and how many function runs, its GPUs' work, every computer's: an install or a download is listed, not counted
  *  (cl-889). */
-function Face({ machine, doing }: { machine: Machine; doing: Doing[] }) {
+function Face({ machine, doing, speculative }: { machine: Machine; doing: Doing[]; speculative: SpeculativePreload[] }) {
   const total = doing.filter((one) => (one.kind === "run" && one.run.kind === "call") || one.kind === "client").length
   return (
     <>
-      {marksOf(machine, doing).map((mark) => (
+      {marksOf(machine, doing, speculative).map((mark) => (
         <MarkOf key={mark} mark={mark} />
       ))}
       <b>{called(machine)}</b>
@@ -223,12 +225,26 @@ function Row({
   )
 }
 
+function SpeculativeRow({ item }: { item: SpeculativePreload }) {
+  const fraction = speculativeFraction(item)
+  return (
+    <li className="doing speculative" data-doing="speculative" data-preload={item.key}>
+      <MarkOf mark="preload" />
+      <b title={item.subject || item.label}>{item.label}</b>
+      <span className="kind">Speculative preload</span>
+      {fraction !== undefined && <Bar fraction={fraction} />}
+      <span className="said">{speculativeWords(item)}</span>
+    </li>
+  )
+}
+
 /** What a machine is working on, under its chip, as Chrome's downloads under its button (Paul 11-16): each thing a line with how far it
  *  is, then its Render here and Details. On a project that isn't read, no Render here: a locked one says how to get it (cl-1099). Open
  *  until a press elsewhere or Escape. */
 function Activity({
   machine,
   doing,
+  speculative,
   boxes,
   to,
   chip,
@@ -241,6 +257,7 @@ function Activity({
 }: {
   machine: Machine
   doing: Doing[]
+  speculative: SpeculativePreload[]
   boxes: Map<number, string>
   to: (rest?: string) => string
   chip: HTMLElement
@@ -253,7 +270,8 @@ function Activity({
 }) {
   const held = useRef<HTMLDivElement>(null)
   const isPresent = useIsPresent()
-  const now = useNow(doing.some((one) => one.kind === "run" || one.kind === "client" || one.kind === "hold"))
+  const showIdleCountdown = machine.state === "ready" && machine.kind === "rental" && machine.status?.idle_deadline_ms != null
+  const now = useNow(doing.some((one) => one.kind === "run" || one.kind === "client" || one.kind === "hold") || showIdleCountdown)
   const [at, setAt] = useState<{ top: number; right: number } | null>(null)
   useLayoutEffect(() => {
     const place = () => {
@@ -304,6 +322,7 @@ function Activity({
     >
       <header>
         <Spec machine={machine} now={now} />
+        {showIdleCountdown && <small className="activity-idle">{endsWords(machine, now)}</small>}
       </header>
       {slowWords(machine).map((line) => (
         <p className="warn slow" key={line}>
@@ -319,7 +338,7 @@ function Activity({
               allDoing={doing}
               boxes={boxes}
               to={to}
-              activity={ownActivity(machine, readable ? projectId : null)}
+              activity={activeActivity(machine, readable ? projectId : null)}
               now={now}
               cancelingKeys={cancelingKeys}
               onCancel={onCancel}
@@ -328,6 +347,13 @@ function Activity({
         </ul>
       ) : (
         <p className="said">Nothing running.</p>
+      )}
+      {speculative.length > 0 && (
+        <ul className="speculative-list" aria-label="Speculative preloads">
+          {speculative.map((item) => (
+            <SpeculativeRow key={item.key} item={item} />
+          ))}
+        </ul>
       )}
       <footer>
         {readable ? <Checks machine={machine}>{details}</Checks> : <div className="checks">{locked && <span className="said">This project is locked. Unlock it to render here.</span>}{details}</div>}
@@ -348,6 +374,7 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
   const { data: read } = useQuery({ ...projectQuery(client, stream, projectId ?? ""), enabled: Boolean(projectId) && readable })
   const project = readable ? read : undefined
   const doing = (machine: Machine) => doingOf(machine, projectId, !readable)
+  const speculative = (machine: Machine) => speculativeOf(machine, projectId, !readable)
   const [open, setOpen] = useState<{ name: string; chip: HTMLElement } | null>(null)
   useEffect(() => {
     if (/(?:^|\/)machines(?:\/|$)/.test(location.pathname)) setOpen(null)
@@ -490,13 +517,13 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
               data-machine={machine.name}
               data-slow={slowWords(machine).length ? "" : undefined}
               aria-expanded={open?.name === machine.name}
-              title={[[gpusWords(machine), stateWords(machine, Date.now())].filter(Boolean).join(" · "), ...slowWords(machine)].join("\n")}
+              title={[[gpusWords(machine), stateWords(machine, Date.now())].filter(Boolean).join(" · "), ...slowWords(machine), ...speculative(machine).map(speculativeSummary)].join("\n")}
               onClick={(event) => {
                 const chip = event.currentTarget
                 setOpen((now) => (now?.name === machine.name ? null : { name: machine.name, chip }))
               }}
             >
-              <Face machine={machine} doing={doing(machine)} />
+              <Face machine={machine} doing={doing(machine)} speculative={speculative(machine)} />
             </button>
           ))}
           {hidden.length > 0 && (
@@ -515,7 +542,7 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
         <div ref={sizes}>
           {machines.map((machine) => (
             <span key={machine.name} className="mtab">
-              <Face machine={machine} doing={doing(machine)} />
+              <Face machine={machine} doing={doing(machine)} speculative={speculative(machine)} />
             </span>
           ))}
           <span className="mtab">{machines.length} more</span>
@@ -528,6 +555,7 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
             key={shown.name}
             machine={shown}
             doing={doing(shown)}
+            speculative={speculative(shown)}
             boxes={boxes}
             to={to}
             chip={open.chip}

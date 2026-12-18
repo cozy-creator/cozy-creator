@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import { machinesQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
-import type { ClientRun, Machine, Operation, Run } from "../../api/calcifer"
+import type { ClientRun, Machine, Operation, Readied, Run } from "../../api/calcifer"
 import { incompleteFraction, leftWords, shown, span } from "../format"
 import { byteProgress, rateWords, runName as runLabel, settled, size, stageLine, target } from "../runs/words"
 import { holdWords } from "./words"
@@ -34,12 +34,167 @@ export const packageWords = (pkg: string) => shown(pkg).replace(/^local\//, "")
 
 export const operationName = (operation: Operation) => (operation.kind === "download" ? modelWords(operation.subject) : packageWords(operation.subject))
 
+/** Human-readable name for a speculative preload target (`Qwen-4` for Qwen-4 checkpoints, else model/package name). */
+export function preloadLabel(subject: string, kind: "download" | "install" = "download"): string {
+  const cleaned = subject.trim().replace(/^hf:\/\//, "").split("@")[0] ?? ""
+  if (/^(_\/)?qwen-?4(\b|[-_])/i.test(cleaned) || /\/qwen-?4(\b|[-_])/i.test(cleaned)) return "Qwen-4"
+  return kind === "download" ? modelWords(subject) : packageWords(subject)
+}
+
+/** An active speculative preload (`PUT /v1/prepare`, e.g. Qwen-4 auto-prefetch): shown in the machine card dropdown
+ *  without counting as an active user run or extending the rental's idle timer. */
+export interface SpeculativePreload {
+  key: string
+  label: string
+  subject: string
+  stage: string
+  bytesDone: number
+  bytesTotal: number
+  bytesPerS?: number | null
+  etaS?: number | null
+  bytesHere?: number
+  reason?: string
+  names?: string[]
+}
+
+const ACTIVE_SPECULATIVE_STAGES = new Set(["planning", "installing", "downloading", "staging", "loading"])
+
+function isActiveSpeculativeAhead(item: Readied): boolean {
+  if (!item.speculative && !item.id.startsWith("cozy:prepare:")) return false
+  const stage = item.readiness?.stage
+  if (stage) return ACTIVE_SPECULATIVE_STAGES.has(stage)
+  return item.state === "queued" || item.state === "preparing" || item.state === "running"
+}
+
 export const waits = (run: Run) => run.status === "queued" || run.machine_state === "queued"
 
 /** What a machine does that `project`'s views see: what it installs and downloads, whichever runs wait on it (cl-1205, cl-1218), naming
  *  this computer's own runs and that project's (another project's it only counts, and one naming another shown project's isn't here). */
 export const ownActivity = (machine: Machine | undefined, project: string | null | undefined) =>
   (machine?.status?.activity ?? []).filter((operation) => !operation.project || operation.project === project)
+
+/** Active (user-initiated / non-speculative) installs and downloads visible to `project`. */
+export const activeActivity = (machine: Machine | undefined, project: string | null | undefined) =>
+  ownActivity(machine, project).filter((operation) => !operation.speculative)
+
+/** Active speculative preloads on `machine` (e.g. Qwen-4 auto-prefetch or draft guesses), deduplicated between `status.ahead`
+ *  and speculative `status.activity` entries. Never counts as user activity against the idle timer. */
+export function speculativeOf(machine: Machine | undefined, project: string | null | undefined, locked = false): SpeculativePreload[] {
+  if (!machine?.status || machine.state === "ended") return []
+  const speculativeOps = ownActivity(machine, locked ? null : project).filter((operation) => Boolean(operation.speculative))
+  const aheadItems = (machine.status.ahead ?? []).filter(isActiveSpeculativeAhead)
+  const matchedOps = new Set<string>()
+  const out: SpeculativePreload[] = []
+
+  for (const item of aheadItems) {
+    const stage = item.readiness?.stage || "preparing"
+    const model = item.model || ""
+    const op = speculativeOps.find((candidate) => {
+      if (matchedOps.has(candidate.id)) return false
+      if (model && candidate.subject.toLowerCase() === model.toLowerCase()) return true
+      if (stage === "downloading" && candidate.kind === "download" && !model) return true
+      if (stage === "installing" && candidate.kind === "install") return true
+      return false
+    })
+    if (op) matchedOps.add(op.id)
+    const subject = op?.subject || model || item.label || ""
+    const kind: "download" | "install" = op?.kind === "install" || stage === "installing" ? "install" : "download"
+    const label = item.label || (subject ? preloadLabel(subject, kind) : "Model")
+    const bytesDone = op ? op.bytes_done : (item.readiness?.done ?? 0)
+    const bytesTotal = op ? op.bytes_total : (item.readiness?.total ?? 0)
+    out.push({
+      key: item.id,
+      label,
+      subject,
+      stage: op && stage === "preparing" ? (op.kind === "install" ? "installing" : "downloading") : stage,
+      bytesDone,
+      bytesTotal,
+      bytesPerS: op?.bytes_per_s,
+      etaS: op?.eta_s,
+      bytesHere: op?.bytes_here,
+      reason: item.readiness?.reason || undefined,
+      names: op?.names?.length ? op.names : undefined,
+    })
+  }
+
+  for (const op of speculativeOps) {
+    if (matchedOps.has(op.id)) continue
+    const kind: "download" | "install" = op.kind === "install" ? "install" : "download"
+    out.push({
+      key: op.id,
+      label: preloadLabel(op.subject, kind),
+      subject: op.subject,
+      stage: kind === "install" ? "installing" : "downloading",
+      bytesDone: op.bytes_done,
+      bytesTotal: op.bytes_total,
+      bytesPerS: op.bytes_per_s,
+      etaS: op.eta_s,
+      bytesHere: op.bytes_here,
+      names: op.names?.length ? op.names : undefined,
+    })
+  }
+
+  return out
+}
+
+export const speculativeFraction = (item: SpeculativePreload) => incompleteFraction(item.bytesDone, item.bytesTotal)
+
+export function speculativePercent(item: SpeculativePreload): number | undefined {
+  if (!item.bytesTotal || item.bytesTotal <= 0) return undefined
+  return Math.min(99, Math.max(0, Math.round((item.bytesDone / item.bytesTotal) * 100)))
+}
+
+/** Detail line for a speculative preload row in the machine card dropdown or queue. */
+export function speculativeWords(item: SpeculativePreload): string {
+  const parts: string[] = []
+  const pct = speculativePercent(item)
+  if (item.stage === "downloading") {
+    if (item.bytesTotal > 0) {
+      if (pct !== undefined) parts.push(`${pct}%`)
+      parts.push(byteProgress(item.bytesDone, item.bytesTotal))
+    } else if (item.bytesDone > 0) {
+      parts.push(`${size(item.bytesDone)} downloaded`)
+    } else {
+      parts.push("Downloading")
+    }
+    if (item.bytesPerS) parts.push(rateWords(item.bytesPerS))
+    if (item.etaS != null) parts.push(leftWords(item.etaS))
+  } else if (item.stage === "staging") {
+    parts.push(pct !== undefined ? `Staging in RAM (${pct}%)` : "Staging in RAM")
+    if (item.bytesTotal > 0) parts.push(byteProgress(item.bytesDone, item.bytesTotal))
+  } else if (item.stage === "loading") {
+    parts.push(item.reason && /ram/i.test(item.reason) ? "Preparing in RAM" : "Loading onto GPU")
+  } else if (item.stage === "installing") {
+    parts.push("Installing")
+  } else if (item.stage === "planning") {
+    parts.push("Planning")
+  } else {
+    parts.push("Preparing")
+  }
+  if (item.names?.length) parts.push(`for ${item.names.join(", ")}`)
+  parts.push("doesn't extend idle timer")
+  return parts.join(" · ")
+}
+
+/** Compact single-line summary for machine cards and tooltips. */
+export function speculativeSummary(item: SpeculativePreload): string {
+  const pct = speculativePercent(item)
+  const detail =
+    item.stage === "downloading"
+      ? pct !== undefined
+        ? `${pct}%`
+        : "downloading"
+      : item.stage === "staging"
+        ? pct !== undefined
+          ? `staging in RAM, ${pct}%`
+          : "staging in RAM"
+        : item.stage === "loading"
+          ? item.reason && /ram/i.test(item.reason)
+            ? "preparing in RAM"
+            : "loading onto GPU"
+          : item.stage
+  return `Speculatively preloading ${item.label} (${detail}) · doesn't extend idle timer`
+}
 
 /** The downloads and installs `run` waits on there, as its progress names them, installs first (cl-1205, cl-1218; Paul, 11-17: "it
  *  should show the download occurring, and then it should also show the 3 jobs that are like 'waiting for download...'"): each its
@@ -109,7 +264,7 @@ export const working = (run: Run, on?: Operation) => run.started_at_ms != null &
  *  on it, then its runs, those going first. `project`'s runs and this computer's own by name; another project's by its state alone, and
  *  `project`'s too while it's `locked` (cl-1099), whose installs and downloads aren't shown. */
 export function doingOf(machine: Machine, project: string | null, locked = false): Doing[] {
-  const activity = ownActivity(machine, locked ? null : project)
+  const activity = activeActivity(machine, locked ? null : project)
   const booting: Doing[] = machine.state === "booting" ? [{ kind: "boot", key: "boot", words: machine.boot ?? "booting" }] : []
   const operations: Doing[] = [...activity]
     .sort((a, b) => Number(a.kind === "download") - Number(b.kind === "download"))
@@ -134,7 +289,7 @@ export function doingOf(machine: Machine, project: string | null, locked = false
 export function forProject(machine: Machine, project: string | null, chosen: string[]): boolean {
   if (chosen.includes(machine.name)) return true
   if (!project) return false
-  return (machine.status?.runs ?? []).some((held) => held.run?.project_id === project) || (machine.status?.activity ?? []).some((operation) => operation.project === project)
+  return (machine.status?.runs ?? []).some((held) => held.run?.project_id === project) || (machine.status?.activity ?? []).some((operation) => !operation.speculative && operation.project === project)
 }
 
 /** The machines in Paul's order (11-17): `local`, then those working for the open project, then every other one of the account (other

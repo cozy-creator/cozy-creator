@@ -1746,6 +1746,15 @@ pub struct Readied {
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readiness: Option<crate::machine::Readiness>,
+    /// Human-readable label for what is being preloaded (e.g. `Qwen-4`, or a model/package name).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// Model repository slug being preloaded, when known (e.g. `openuncensored/qwen4-35b-a3b-uncensored`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    /// True when this item is speculative (`cozy:prepare:*`: never counts as activity against the idle timer).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub speculative: bool,
 }
 
 impl MachineStatus {
@@ -1847,6 +1856,9 @@ pub struct Operation {
     /// The project whose runs wait on it, shown to its own views only; none for this computer's own work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// True when every waiter is speculative (`cozy:prepare:*`: never counts as activity against the idle timer).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub speculative: bool,
 }
 
 /// A run a machine holds for this controller, beside this controller's record of it.

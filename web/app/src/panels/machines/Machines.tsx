@@ -14,7 +14,7 @@ import { End } from "./End"
 import { GpuStrip } from "./GpuGauges"
 import { Rent } from "./Rent"
 import { Checks, RenderCheck, Spec, useRenderMachines } from "./RenderHere"
-import { byRelation, clientFrom, clientFunction, clientWords } from "./activity"
+import { byRelation, clientFrom, clientFunction, clientWords, speculativeOf, speculativeSummary } from "./activity"
 import { endsWords, holdWords, stableName } from "./words"
 
 /** Its GPUs' gauges while it's up (cl-1191). */
@@ -25,11 +25,12 @@ function MachineGpus({ machine }: { machine: Machine }) {
   return <GpuStrip trace={trace} gpus={machine.status?.gpus ?? []} />
 }
 
-function MachineRow({ machine, now, here, tabbed }: { machine: Machine; now: number; here: boolean; tabbed?: boolean }) {
+function MachineRow({ machine, now, here, tabbed, project }: { machine: Machine; now: number; here: boolean; tabbed?: boolean; project: string | null }) {
   const to = useTo()
   const trying = machine.state === "booting" && machine.kind === "rental"
   // Seen before a render finds it (cl-1175).
   const full = machine.status && nearlyFull(machine.status)
+  const speculative = speculativeOf(machine, project)
   return (
     <li className={`runrow machine ${trying ? "trying" : ""} ${here ? "render-here" : ""} ${tabbed ? "tabbed" : ""}`} data-machine={machine.name}>
       <Spec machine={machine} now={now} />
@@ -48,6 +49,11 @@ function MachineRow({ machine, now, here, tabbed }: { machine: Machine; now: num
       {machine.state === "ready" && machine.kind === "rental" && (
         <small className="under">{[endsWords(machine, now), ...holdWords(machine, now)].filter(Boolean).join(" · ")}</small>
       )}
+      {speculative.map((item) => (
+        <small className="under" key={item.key} data-preload={item.key}>
+          {speculativeSummary(item)}
+        </small>
+      ))}
       {full && (
         <small className="under warn">
           Disk nearly full: {bytes(full.room)} of room for models, and its usual models need {bytes(full.needs)}
@@ -175,7 +181,7 @@ export function Machines() {
       ))}
       <ul className="rows">
         {listed.map((machine, at) => (
-          <MachineRow key={machine.name} machine={machine} now={now} here={chosen.includes(machine.name)} tabbed={at > 0 && first.has(listed[at - 1].name) && !first.has(machine.name)} />
+          <MachineRow key={machine.name} machine={machine} now={now} here={chosen.includes(machine.name)} project={project ?? null} tabbed={at > 0 && first.has(listed[at - 1].name) && !first.has(machine.name)} />
         ))}
         {gone.map((name) => (
           <li key={name} className="runrow machine render-here" data-machine={name}>

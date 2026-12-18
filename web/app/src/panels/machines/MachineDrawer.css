@@ -197,6 +197,18 @@
   color: var(--mute);
   font-variant-numeric: tabular-nums;
 }
+.queue-speculative {
+  margin-top: 6px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--line);
+}
+.qrow.speculative b {
+  color: var(--mute);
+  font-weight: 500;
+}
+.qrow.speculative .bar {
+  opacity: 0.7;
+}
 
 .held .heldrow {
   flex-wrap: nowrap;

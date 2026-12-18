@@ -268,6 +268,64 @@ impl Lists {
         None
     }
 
+    /// Human-readable label and model repository slug for a machine's predicted item (`id`:
+    /// `cozy:prepare:<key>` or `cozy:upcoming:<key>`), resolved from the last list sent to
+    /// `machine` and any active operation in `activity` waiting on `id`.
+    pub(crate) fn describe(&self, machine: &str, id: &str, activity: &[v1::Operation]) -> (String, String) {
+        let (spec_pkg, spec_model) = {
+            let sent = lock(&self.sent);
+            let predicted = sent.get(machine).and_then(|s| {
+                if let Some(key) = id.strip_prefix(PREPARE) {
+                    s.prepare.iter().find(|item| item.key == key)
+                } else if let Some(key) = id.strip_prefix(UPCOMING) {
+                    s.upcoming.iter().find(|item| item.key == key)
+                } else {
+                    None
+                }
+            });
+            match predicted {
+                Some(item) => {
+                    let pkg = match item.spec.source.as_ref() {
+                        Some(v1::Source::Release(rel)) => rel.package.clone(),
+                        Some(v1::Source::Installation(alias)) => alias.clone(),
+                        Some(v1::Source::Local(_)) | None => String::new(),
+                    };
+                    let model = item
+                        .spec
+                        .models
+                        .iter()
+                        .find(|choice| !choice.model.is_empty())
+                        .map(|choice| choice.model.split('@').next().unwrap_or(&choice.model).to_owned())
+                        .unwrap_or_default();
+                    (pkg, model)
+                }
+                None => (String::new(), String::new()),
+            }
+        };
+        let op_model = activity
+            .iter()
+            .find(|op| op.kind == "download" && op.runs.iter().any(|run| run == id))
+            .map(|op| op.subject.as_str())
+            .unwrap_or("");
+        let op_pkg = activity
+            .iter()
+            .find(|op| op.kind == "install" && op.runs.iter().any(|run| run == id))
+            .map(|op| op.subject.as_str())
+            .unwrap_or("");
+        let model = if !op_model.is_empty() {
+            op_model.to_owned()
+        } else {
+            spec_model
+        };
+        let pkg = if !spec_pkg.is_empty() {
+            spec_pkg.as_str()
+        } else {
+            op_pkg
+        };
+        let label = human_preload_label(pkg, &model);
+        (label, model)
+    }
+
     /// The machine `project`'s guess for box `asset` is on, where it has one.
     pub(crate) fn guessed_on(&self, project: &str, asset: &str) -> Option<String> {
         lock(&self.guessed).get(project)?.iter().find(|guess| guess.asset == asset).map(|guess| guess.machine.clone())
@@ -820,6 +878,44 @@ fn line(message: &str) -> String {
         Some((at, _)) => format!("{}…", &said[..at]),
         None => said,
     }
+}
+
+/// Human-readable name for a predicted preload (`Readied::label`), e.g. `"Qwen-4"` for Qwen-4
+/// or `"Flux.1 Dev"` for `black-forest-labs/flux.1-dev`.
+pub(crate) fn human_preload_label(package: &str, model: &str) -> String {
+    let pkg_base = package.trim().split('@').next().unwrap_or("");
+    let pkg = pkg_base.strip_prefix("_/").unwrap_or(pkg_base);
+    let pkg_lower = pkg.to_ascii_lowercase();
+    let repo_raw = model.trim().strip_prefix("hf://").unwrap_or(model.trim());
+    let repo_no_ver = repo_raw.split('@').next().unwrap_or(repo_raw);
+    let repo_name = repo_no_ver
+        .split_once('/')
+        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
+        .unwrap_or(repo_no_ver);
+    let repo_lower = repo_name.to_ascii_lowercase();
+    if matches!(pkg_lower.as_str(), "qwen4" | "qwen-4")
+        || repo_lower.starts_with("qwen4")
+        || repo_lower.starts_with("qwen-4")
+    {
+        return "Qwen-4".to_owned();
+    }
+    if !repo_name.is_empty() {
+        let words: Vec<String> = repo_name
+            .split(['-', '_'])
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let mut chars = part.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            })
+            .collect();
+        if !words.is_empty() {
+            return words.join(" ");
+        }
+    }
+    pkg.strip_prefix("local/").unwrap_or(pkg).to_owned()
 }
 
 /// Minimum per-GPU VRAM required to auto-prefetch the default Qwen4 universal prompt rewriter
@@ -1442,5 +1538,56 @@ mod demand_tests {
         // Identical items produce identical deduplication keys.
         let item2 = default_qwen4_prepare_item().expect("qwen4 prepare item 2");
         assert_eq!(identity(&item), identity(&item2));
+    }
+
+    #[test]
+    fn describe_resolves_human_label_and_model_for_speculative_qwen4_and_generic_preloads() {
+        assert_eq!(
+            human_preload_label("_/qwen4", "openuncensored/qwen4-35b-a3b-uncensored"),
+            "Qwen-4"
+        );
+        assert_eq!(
+            human_preload_label("", "openuncensored/qwen4-35b-a3b-uncensored"),
+            "Qwen-4"
+        );
+        assert_eq!(
+            human_preload_label("_/flux-2", "black-forest-labs/flux.1-dev"),
+            "Flux.1 Dev"
+        );
+        assert_eq!(human_preload_label("_/minimax-h3", ""), "minimax-h3");
+
+        let lists = Lists::default();
+        let mut qwen = default_qwen4_prepare_item().expect("qwen4 prepare item");
+        qwen.key = "qwen-key".to_owned();
+        lock(&lists.sent).insert(
+            "pod-a".to_owned(),
+            Sent {
+                boot: "boot@1".to_owned(),
+                upcoming: vec![],
+                prepare: vec![qwen],
+            },
+        );
+        let (label, model) = lists.describe("pod-a", "cozy:prepare:qwen-key", &[]);
+        assert_eq!(label, "Qwen-4");
+        assert_eq!(
+            model,
+            crate::vlm::default_qwen4_checkpoint()
+                .split('@')
+                .next()
+                .unwrap_or_default()
+        );
+
+        // Falls back cleanly to active download operation when Sent does not hold the key.
+        let op = v1::Operation {
+            id: "download openuncensored/qwen4-35b-a3b-uncensored".to_owned(),
+            kind: "download".to_owned(),
+            subject: "openuncensored/qwen4-35b-a3b-uncensored".to_owned(),
+            runs: vec!["cozy:prepare:after-restart".to_owned()],
+            ..Default::default()
+        };
+        let (fallback_label, fallback_model) =
+            lists.describe("pod-a", "cozy:prepare:after-restart", &[op]);
+        assert_eq!(fallback_label, "Qwen-4");
+        assert_eq!(fallback_model, "openuncensored/qwen4-35b-a3b-uncensored");
     }
 }

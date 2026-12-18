@@ -32,3 +32,27 @@
   padding: 8px 4px 2px;
   border-top: 1px solid var(--line);
 }
+/* Idle countdown inside the machine dropdown header, visible even while speculatively preloading. */
+.activity-idle {
+  display: block;
+  margin-top: 2px;
+  color: var(--mute);
+  font-size: var(--small);
+  font-variant-numeric: tabular-nums;
+}
+/* Speculative preload icon and dropdown section: muted so it is clearly distinct from active user jobs. */
+.mark.preload {
+  color: var(--mute);
+}
+.activity .speculative-list {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--line);
+}
+.activity .doing.speculative b {
+  color: var(--mute);
+  font-weight: 500;
+}
+.activity .doing.speculative .bar {
+  opacity: 0.7;
+}

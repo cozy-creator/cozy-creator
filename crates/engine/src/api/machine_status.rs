@@ -18,10 +18,18 @@ const BUSY_LOOK: Duration = Duration::from_secs(1);
 /// programs' use of the disk, a display plugged in and kernels' verdicts written elsewhere have no event.
 const IDLE_LOOK: Duration = Duration::from_secs(30);
 
-/// Nothing in it moves on its own.
+/// Nothing in it moves on its own. (Only governs Status stream watch cadence; never affects the rental idle timer.)
 fn idle(frame: &v1::StatusFrame) -> bool {
     frame.runs.is_empty()
         && frame.activity.is_empty()
+        && !frame.ahead.iter().any(|item| {
+            item.readiness.as_ref().is_some_and(|r| {
+                matches!(
+                    r.stage.as_str(),
+                    "planning" | "installing" | "downloading" | "staging" | "loading"
+                )
+            })
+        })
         && frame.update.is_none()
         && frame.node.phase == v1::NodePhase::Ready
         && frame.node.stuck.is_empty()
