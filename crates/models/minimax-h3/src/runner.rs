@@ -32,7 +32,9 @@ use strassen_components::fixture::{bf16_bytes_to_f32, convert_bytes_to_bf16};
 pub use strassen_components::fixture::deterministic_bf16_vec;
 
 use crate::pdd::{AdalnPrunedHostTables, PddOutputHeads};
-use crate::ref2va::{ClipRows, Ref2VaPackedPlan, StepTimestepPlan, f32_slice_to_bf16_bytes};
+use crate::ref2va::{ClipRows, Ref2VaPackedPlan, StepTimestepPlan};
+#[cfg(test)]
+use crate::ref2va::f32_slice_to_bf16_bytes;
 use crate::{
     H3_AUDIO_TAG, H3_KEYFRAME_NOISE_AUG, H3_TEXT_TAG, H3_VIDEO_TAG, H3DualSchedule,
     H3SequenceGeometry, KeyframeAnchor, MinimaxH3Config, MinimaxH3Error, MinimaxH3Model,
@@ -1205,12 +1207,12 @@ impl MinimaxH3Weights {
         let adaln_out = cfg.adaln_out_dim() as usize;
 
         let pinned = loader.pinned_group("pinned_shared", |l| {
-            let audio_proj_in = l.linear_bias_no_quant("audio_proj_in", a_dim, h)?;
-            let audio_proj_out = l.linear_bias_no_quant("audio_proj_out", h, a_dim)?;
+            let audio_proj_in = load_linear_f32(l, "audio_proj_in", a_dim, h)?;
+            let audio_proj_out = load_linear_f32(l, "audio_proj_out", h, a_dim)?;
             let context_embedder = l.linear_bias("context_embedder", t_dim, h)?;
             let norm_out_norm = l.pp("norm_out").rms_norm("norm", h, cfg.final_norm_eps)?;
-            let proj_in = l.linear_bias_no_quant("proj_in", v_dim, h)?;
-            let proj_out = l.linear_bias_no_quant("proj_out", h, v_dim)?;
+            let proj_in = load_linear_f32(l, "proj_in", v_dim, h)?;
+            let proj_out = load_linear_f32(l, "proj_out", h, v_dim)?;
             let refiner_final_norm = l
                 .pp("token_refiner")
                 .rms_norm("final_norm", h, cfg.final_norm_eps)?;
@@ -1987,18 +1989,22 @@ impl MinimaxH3Pipeline {
             RopeLayout::SplitHalf,
         )?;
 
-        // Slice per-rank owned video, audio, and optional keyframe conditioning latents.
+        // Slice per-rank owned video, audio, and optional keyframe conditioning latents into
+        // strict FP32 persistent buffers (matching `image_h3.rs`) so `proj_in`/`proj_out` and
+        // every Euler update run in FP32 without BF16 accumulation drift.
         let mut video_lat = if shard.target_video.len > 0 {
             let start = shard.target_video.modality_offset * v_dim * 2;
             let len = shard.target_video.len * v_dim * 2;
-            Some(ctx.from_host_bf16(&video_latent_bf16[start..start + len], [shard.target_video.len, v_dim])?)
+            let init_f32 = bf16_bytes_to_f32(&video_latent_bf16[start..start + len]);
+            Some(ctx.from_host_f32(&init_f32, [shard.target_video.len, v_dim])?)
         } else {
             None
         };
         let mut audio_lat = if shard.audio.len > 0 {
             let start = shard.audio.modality_offset * a_dim * 2;
             let len = shard.audio.len * a_dim * 2;
-            Some(ctx.from_host_bf16(&audio_latent_bf16[start..start + len], [shard.audio.len, a_dim])?)
+            let init_f32 = bf16_bytes_to_f32(&audio_latent_bf16[start..start + len]);
+            Some(ctx.from_host_f32(&init_f32, [shard.audio.len, a_dim])?)
         } else {
             None
         };
@@ -2008,7 +2014,8 @@ impl MinimaxH3Pipeline {
             })?;
             let start = shard.cond_video.modality_offset * v_dim * 2;
             let len = shard.cond_video.len * v_dim * 2;
-            Some(ctx.from_host_bf16(&raw[start..start + len], [shard.cond_video.len, v_dim])?)
+            let init_f32 = bf16_bytes_to_f32(&raw[start..start + len]);
+            Some(ctx.from_host_f32(&init_f32, [shard.cond_video.len, v_dim])?)
         } else {
             None
         };
@@ -2181,28 +2188,46 @@ impl MinimaxH3Pipeline {
                         })?;
                     }
                     if let Some(ref cl) = cond_lat {
-                        let mut dst = packed_hidden.narrow(
-                            0,
-                            shard.cond_video.local_offset,
-                            shard.cond_video.len,
-                        )?;
-                        self.weights.pinned.proj_in.forward_into(&ctx, cl, &mut dst)?;
+                        ctx.chunked(shard.cond_video.len, eff_chunk, |cs, range| {
+                            let len = range.end - range.start;
+                            let src = cl.narrow(0, range.start, len)?;
+                            let h_f32 = self.weights.pinned.proj_in.forward(cs, &src)?;
+                            let h_bf16 = to_dtype(cs, &h_f32, DType::Bf16)?;
+                            let mut dst = packed_hidden.narrow(
+                                0,
+                                shard.cond_video.local_offset + range.start,
+                                len,
+                            )?;
+                            copy_into(cs, &h_bf16, &mut dst)
+                        })?;
                     }
                     if let Some(ref al) = audio_lat {
-                        let mut dst =
-                            packed_hidden.narrow(0, shard.audio.local_offset, shard.audio.len)?;
-                        self.weights
-                            .pinned
-                            .audio_proj_in
-                            .forward_into(&ctx, al, &mut dst)?;
+                        ctx.chunked(shard.audio.len, eff_chunk, |cs, range| {
+                            let len = range.end - range.start;
+                            let src = al.narrow(0, range.start, len)?;
+                            let h_f32 = self.weights.pinned.audio_proj_in.forward(cs, &src)?;
+                            let h_bf16 = to_dtype(cs, &h_f32, DType::Bf16)?;
+                            let mut dst = packed_hidden.narrow(
+                                0,
+                                shard.audio.local_offset + range.start,
+                                len,
+                            )?;
+                            copy_into(cs, &h_bf16, &mut dst)
+                        })?;
                     }
                     if let Some(ref vl) = video_lat {
-                        let mut dst = packed_hidden.narrow(
-                            0,
-                            shard.target_video.local_offset,
-                            shard.target_video.len,
-                        )?;
-                        self.weights.pinned.proj_in.forward_into(&ctx, vl, &mut dst)?;
+                        ctx.chunked(shard.target_video.len, eff_chunk, |cs, range| {
+                            let len = range.end - range.start;
+                            let src = vl.narrow(0, range.start, len)?;
+                            let h_f32 = self.weights.pinned.proj_in.forward(cs, &src)?;
+                            let h_bf16 = to_dtype(cs, &h_f32, DType::Bf16)?;
+                            let mut dst = packed_hidden.narrow(
+                                0,
+                                shard.target_video.local_offset + range.start,
+                                len,
+                            )?;
+                            copy_into(cs, &h_bf16, &mut dst)
+                        })?;
                     }
                 }
             }
@@ -2289,7 +2314,8 @@ impl MinimaxH3Pipeline {
                         } else {
                             self.weights.pinned.norm_out_norm.forward(cs, &h_sub)?
                         };
-                        let pred = self.weights.pinned.proj_out.forward(cs, &normed)?;
+                        let normed_f32 = to_dtype(cs, &normed, DType::F32)?;
+                        let pred = self.weights.pinned.proj_out.forward(cs, &normed_f32)?;
                         let mut vl_sub = vl.narrow(0, range.start, len)?;
                         euler_step_in_place(cs, &mut vl_sub, &pred, v_dt)
                     })?;
@@ -2312,7 +2338,8 @@ impl MinimaxH3Pipeline {
                         } else {
                             self.weights.pinned.norm_out_norm.forward(cs, &h_sub)?
                         };
-                        let pred = self.weights.pinned.audio_proj_out.forward(cs, &normed)?;
+                        let normed_f32 = to_dtype(cs, &normed, DType::F32)?;
+                        let pred = self.weights.pinned.audio_proj_out.forward(cs, &normed_f32)?;
                         let mut al_sub = al.narrow(0, range.start, len)?;
                         euler_step_in_place(cs, &mut al_sub, &pred, a_dt)
                     })?;
@@ -2350,11 +2377,11 @@ impl MinimaxH3Pipeline {
 
         let v_out = match video_lat {
             Some(v) => v,
-            None => ctx.from_host_bf16(&[], [0, v_dim])?,
+            None => ctx.from_host_f32(&[], [0, v_dim])?,
         };
         let a_out = match audio_lat {
             Some(a) => a,
-            None => ctx.from_host_bf16(&[], [0, a_dim])?,
+            None => ctx.from_host_f32(&[], [0, a_dim])?,
         };
         Ok((v_out, a_out, per_step_ms, ctx.telemetry(), eff_chunk))
     }
@@ -2630,28 +2657,28 @@ impl MinimaxH3Pipeline {
         let stats_before = warm.graphs.combined_stats();
         let mut warm_slot = Some(warm);
 
-        let mut cond_video = upload_runs_bf16(
+        let mut cond_video = upload_runs_f32(
             &ctx,
             plan.condition_video_slice(),
             &stage.cond_video_runs,
             stage.cond_video_len,
             v_dim,
         )?;
-        let mut target_video = upload_runs_bf16(
+        let mut target_video = upload_runs_f32(
             &ctx,
             plan.target_video_slice(),
             &stage.target_video_runs,
             stage.target_video_len,
             v_dim,
         )?;
-        let mut cond_audio = upload_runs_bf16(
+        let mut cond_audio = upload_runs_f32(
             &ctx,
             plan.condition_audio_slice(),
             &stage.cond_audio_runs,
             stage.cond_audio_len,
             a_dim,
         )?;
-        let mut target_audio = upload_runs_bf16(
+        let mut target_audio = upload_runs_f32(
             &ctx,
             plan.target_audio_slice(),
             &stage.target_audio_runs,
@@ -2759,14 +2786,14 @@ impl MinimaxH3Pipeline {
                             rotary_dim,
                         )?);
                         // Re-upload updated condition streams (dropped public video-ref rows are gone).
-                        cond_video = upload_runs_bf16(
+                        cond_video = upload_runs_f32(
                             &ctx,
                             plan.condition_video_slice(),
                             &stage.cond_video_runs,
                             stage.cond_video_len,
                             v_dim,
                         )?;
-                        cond_audio = upload_runs_bf16(
+                        cond_audio = upload_runs_f32(
                             &ctx,
                             plan.condition_audio_slice(),
                             &stage.cond_audio_runs,
@@ -2796,7 +2823,7 @@ impl MinimaxH3Pipeline {
                         }
                         if any_v_shifted {
                             if step_idx == 0 {
-                                target_video = upload_runs_bf16(
+                                target_video = upload_runs_f32(
                                     &ctx,
                                     plan.target_video_slice(),
                                     &stage.target_video_runs,
@@ -2821,7 +2848,7 @@ impl MinimaxH3Pipeline {
                         }
                         if any_a_shifted {
                             if step_idx == 0 {
-                                target_audio = upload_runs_bf16(
+                                target_audio = upload_runs_f32(
                                     &ctx,
                                     plan.target_audio_slice(),
                                     &stage.target_audio_runs,
@@ -3005,44 +3032,72 @@ impl MinimaxH3Pipeline {
                         }
                         if let Some(ref cl) = cond_video {
                             for run in &stage.cond_video_runs {
-                                let src = cl.narrow(0, run.rank_buf_offset, run.len)?;
-                                let mut dst = warm
-                                    .packed_hidden
-                                    .narrow(0, run.local_packed_offset, run.len)?;
-                                self.weights.pinned.proj_in.forward_into(&ctx, &src, &mut dst)?;
+                                ctx.chunked(run.len, stage.eff_chunk, |cs, range| {
+                                    let len = range.end - range.start;
+                                    let src =
+                                        cl.narrow(0, run.rank_buf_offset + range.start, len)?;
+                                    let h_f32 = self.weights.pinned.proj_in.forward(cs, &src)?;
+                                    let h_bf16 = to_dtype(cs, &h_f32, DType::Bf16)?;
+                                    let mut dst = warm.packed_hidden.narrow(
+                                        0,
+                                        run.local_packed_offset + range.start,
+                                        len,
+                                    )?;
+                                    copy_into(cs, &h_bf16, &mut dst)
+                                })?;
                             }
                         }
                         if let Some(ref vl) = target_video {
                             for run in &stage.target_video_runs {
-                                let src = vl.narrow(0, run.rank_buf_offset, run.len)?;
-                                let mut dst = warm
-                                    .packed_hidden
-                                    .narrow(0, run.local_packed_offset, run.len)?;
-                                self.weights.pinned.proj_in.forward_into(&ctx, &src, &mut dst)?;
+                                ctx.chunked(run.len, stage.eff_chunk, |cs, range| {
+                                    let len = range.end - range.start;
+                                    let src =
+                                        vl.narrow(0, run.rank_buf_offset + range.start, len)?;
+                                    let h_f32 = self.weights.pinned.proj_in.forward(cs, &src)?;
+                                    let h_bf16 = to_dtype(cs, &h_f32, DType::Bf16)?;
+                                    let mut dst = warm.packed_hidden.narrow(
+                                        0,
+                                        run.local_packed_offset + range.start,
+                                        len,
+                                    )?;
+                                    copy_into(cs, &h_bf16, &mut dst)
+                                })?;
                             }
                         }
                         if let Some(ref ca) = cond_audio {
                             for run in &stage.cond_audio_runs {
-                                let src = ca.narrow(0, run.rank_buf_offset, run.len)?;
-                                let mut dst = warm
-                                    .packed_hidden
-                                    .narrow(0, run.local_packed_offset, run.len)?;
-                                self.weights
-                                    .pinned
-                                    .audio_proj_in
-                                    .forward_into(&ctx, &src, &mut dst)?;
+                                ctx.chunked(run.len, stage.eff_chunk, |cs, range| {
+                                    let len = range.end - range.start;
+                                    let src =
+                                        ca.narrow(0, run.rank_buf_offset + range.start, len)?;
+                                    let h_f32 =
+                                        self.weights.pinned.audio_proj_in.forward(cs, &src)?;
+                                    let h_bf16 = to_dtype(cs, &h_f32, DType::Bf16)?;
+                                    let mut dst = warm.packed_hidden.narrow(
+                                        0,
+                                        run.local_packed_offset + range.start,
+                                        len,
+                                    )?;
+                                    copy_into(cs, &h_bf16, &mut dst)
+                                })?;
                             }
                         }
                         if let Some(ref al) = target_audio {
                             for run in &stage.target_audio_runs {
-                                let src = al.narrow(0, run.rank_buf_offset, run.len)?;
-                                let mut dst = warm
-                                    .packed_hidden
-                                    .narrow(0, run.local_packed_offset, run.len)?;
-                                self.weights
-                                    .pinned
-                                    .audio_proj_in
-                                    .forward_into(&ctx, &src, &mut dst)?;
+                                ctx.chunked(run.len, stage.eff_chunk, |cs, range| {
+                                    let len = range.end - range.start;
+                                    let src =
+                                        al.narrow(0, run.rank_buf_offset + range.start, len)?;
+                                    let h_f32 =
+                                        self.weights.pinned.audio_proj_in.forward(cs, &src)?;
+                                    let h_bf16 = to_dtype(cs, &h_f32, DType::Bf16)?;
+                                    let mut dst = warm.packed_hidden.narrow(
+                                        0,
+                                        run.local_packed_offset + range.start,
+                                        len,
+                                    )?;
+                                    copy_into(cs, &h_bf16, &mut dst)
+                                })?;
                             }
                         }
                     }
@@ -3135,16 +3190,16 @@ impl MinimaxH3Pipeline {
                                 } else {
                                     self.weights.pinned.norm_out_norm.forward(cs, &h_sub)?
                                 };
-                                let pred = if let Some(ref heads) = self.pdd8_heads {
-                                    let pred_f32 = heads
+                                let pred_f32 = if let Some(ref heads) = self.pdd8_heads {
+                                    heads
                                         .forward_video(cs, step_idx, &normed)
-                                        .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
-                                    to_dtype(cs, &pred_f32, DType::Bf16)?
+                                        .map_err(|e| strassen::Error::Kernel(e.to_string()))?
                                 } else {
-                                    self.weights.pinned.proj_out.forward(cs, &normed)?
+                                    let normed_f32 = to_dtype(cs, &normed, DType::F32)?;
+                                    self.weights.pinned.proj_out.forward(cs, &normed_f32)?
                                 };
                                 let mut vl_sub = vl_run.narrow(0, range.start, len)?;
-                                euler_step_in_place(cs, &mut vl_sub, &pred, v_dt)
+                                euler_step_in_place(cs, &mut vl_sub, &pred_f32, v_dt)
                             })?;
                         }
                     }
@@ -3170,16 +3225,16 @@ impl MinimaxH3Pipeline {
                                 } else {
                                     self.weights.pinned.norm_out_norm.forward(cs, &h_sub)?
                                 };
-                                let pred = if let Some(ref heads) = self.pdd8_heads {
-                                    let pred_f32 = heads
+                                let pred_f32 = if let Some(ref heads) = self.pdd8_heads {
+                                    heads
                                         .forward_audio(cs, step_idx, &normed)
-                                        .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
-                                    to_dtype(cs, &pred_f32, DType::Bf16)?
+                                        .map_err(|e| strassen::Error::Kernel(e.to_string()))?
                                 } else {
-                                    self.weights.pinned.audio_proj_out.forward(cs, &normed)?
+                                    let normed_f32 = to_dtype(cs, &normed, DType::F32)?;
+                                    self.weights.pinned.audio_proj_out.forward(cs, &normed_f32)?
                                 };
                                 let mut al_sub = al_run.narrow(0, range.start, len)?;
-                                euler_step_in_place(cs, &mut al_sub, &pred, a_dt)
+                                euler_step_in_place(cs, &mut al_sub, &pred_f32, a_dt)
                             })?;
                         }
                     }
@@ -3254,19 +3309,19 @@ impl MinimaxH3Pipeline {
 
         let out_v = match target_video {
             Some(t) => t,
-            None => ctx.from_host_bf16(&[], [0, v_dim])?,
+            None => ctx.from_host_f32(&[], [0, v_dim])?,
         };
         let out_a = match target_audio {
             Some(t) => t,
-            None => ctx.from_host_bf16(&[], [0, a_dim])?,
+            None => ctx.from_host_f32(&[], [0, a_dim])?,
         };
         let out_cv = match cond_video {
             Some(t) => t,
-            None => ctx.from_host_bf16(&[], [0, v_dim])?,
+            None => ctx.from_host_f32(&[], [0, v_dim])?,
         };
         let out_ca = match cond_audio {
             Some(t) => t,
-            None => ctx.from_host_bf16(&[], [0, a_dim])?,
+            None => ctx.from_host_f32(&[], [0, a_dim])?,
         };
         let telemetry = ctx.telemetry();
         // Refresh `captured_scratch_capacity` after the loop so any cold Step-0 scratch auto-grow
@@ -3495,7 +3550,29 @@ fn build_step_segments(
     segs
 }
 
-fn upload_runs_bf16(
+/// Declare a strict IEEE-754 FP32 non-quantizable [`Linear`] (`weight` + `bias` in `DType::F32`)
+/// executing via `cuBLASLt` `CUBLAS_COMPUTE_32F` + `add_bias_f32` on CUDA and FP64-accumulated
+/// FP32 on CPU (matching `image_h3.rs`).
+fn load_linear_f32(
+    g: &WeightLoader,
+    name: &str,
+    in_features: usize,
+    out_features: usize,
+) -> strassen::Result<Linear> {
+    let sub = g.pp(name);
+    let weight = sub.tensor_dtype("weight", [out_features, in_features], DType::F32)?;
+    let bias = sub.tensor_dtype("bias", [out_features], DType::F32)?;
+    Ok(Linear {
+        weight,
+        bias: Some(bias),
+        in_features,
+        out_features,
+        quantizable: false,
+        lora_target: name.to_owned(),
+    })
+}
+
+fn upload_runs_f32(
     ctx: &StepCtx,
     stream_f32: &[f32],
     runs: &[PackedRun],
@@ -3505,18 +3582,18 @@ fn upload_runs_bf16(
     if total_rows == 0 {
         return Ok(None);
     }
-    let mut raw = Vec::with_capacity(total_rows * row_width * 2);
+    let mut raw = Vec::with_capacity(total_rows * row_width);
     for run in runs {
         let src_start = run.modality_offset * row_width;
         let src_end = (run.modality_offset + run.len) * row_width;
-        raw.extend_from_slice(&f32_slice_to_bf16_bytes(&stream_f32[src_start..src_end]));
+        raw.extend_from_slice(&stream_f32[src_start..src_end]);
     }
-    Ok(Some(ctx.from_host_bf16(&raw, [total_rows, row_width])?))
+    Ok(Some(ctx.from_host_f32(&raw, [total_rows, row_width])?))
 }
 
 /// All-gather a mid-loop denoised target stream (`target_video` or `target_audio`) across all
 /// Ulysses ranks after `ClipRows::release()` shifts sequence partition boundaries, then narrow
-/// out this rank's new owned [`PackedRun`] slices into a fresh persistent tensor.
+/// out this rank's new owned [`PackedRun`] slices into a fresh persistent FP32 tensor.
 fn reshard_ref2va_target_stream(
     ctx: &StepCtx,
     engine: &Engine,
@@ -3529,11 +3606,11 @@ fn reshard_ref2va_target_stream(
     ctx.scope(|s| {
         let local_t = match prev_local {
             Some(t) => t.clone(),
-            None => s.from_host_bf16(&[], [0, row_width])?,
+            None => s.from_host_f32(&[], [0, row_width])?,
         };
         let full = s.all_gather_sequence_ragged_dim(&local_t, 0, prev_rank_counts)?;
         let out = if new_total_rows > 0 {
-            let new_buf = s.alloc_persistent([new_total_rows, row_width], DType::Bf16)?;
+            let new_buf = s.alloc_persistent([new_total_rows, row_width], DType::F32)?;
             for run in new_runs {
                 let src = full.narrow(0, run.modality_offset, run.len)?;
                 let mut dst = new_buf.narrow(0, run.rank_buf_offset, run.len)?;

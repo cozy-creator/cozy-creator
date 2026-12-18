@@ -209,9 +209,9 @@ fn ltx_err_to_strassen(err: Ltx25Error) -> strassen::Error {
 /// pass) so `Ord` matches `strassen::adaptive::AdaptiveOp::step_down`'s strict-decrease invariant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Ltx25DecodeLevel {
-    /// 1-latent temporal stride (`M=1, S=1` -> 9 pixel frames/chunk) + 256×256 spatial tiles.
+    /// 3-latent temporal chunks, stride 1 (`M=2, S=1` -> 17 pixel frames/chunk, 8-frame linear blend) + 256×256 spatial tiles.
     Temporal1Spatial256,
-    /// 1-latent temporal stride (`M=1, S=1` -> 9 pixel frames/chunk) + 512×512 spatial tiles.
+    /// 3-latent temporal chunks, stride 1 (`M=2, S=1` -> 17 pixel frames/chunk, 8-frame linear blend) + 512×512 spatial tiles.
     Temporal1Spatial512,
     /// Half-duration temporal chunks (1-latent overlap blend) + 512×512 spatial tiles.
     HalfTemporalSpatial512,
@@ -229,7 +229,7 @@ impl Ltx25DecodeLevel {
         sample_w: usize,
         s_ratio: usize,
     ) -> Self {
-        let can_temporal = f > 2;
+        let can_temporal = f > 3;
         let can_spatial_256 = (sample_h > 256 || sample_w > 256)
             && s_ratio > 0
             && 256usize.is_multiple_of(s_ratio)
@@ -242,7 +242,7 @@ impl Ltx25DecodeLevel {
     }
 
     /// Next strictly smaller `(temporal_chunk, spatial_tile)` level on `OutOfMemory`:
-    /// `(Full, Full) -> (half_t, Full) -> (half_t, 512) -> (1, 512) -> (1, 256) -> None`.
+    /// `(Full, Full) -> (half_t, Full) -> (half_t, 512) -> (2/1, 512) -> (2/1, 256) -> None`.
     pub const fn step_down(
         self,
         f: usize,
@@ -251,7 +251,9 @@ impl Ltx25DecodeLevel {
         s_ratio: usize,
     ) -> Option<Self> {
         let has_half_t = f > 3;
-        let has_t1 = f > 2;
+        // `half_temporal` already clamps to `(2, 1)` for `f = 4..=5`, so `Temporal1Spatial512`
+        // only strictly shrinks the temporal chunk when `f > 5` (`f / 2 >= 3 > 2`).
+        let has_t1 = f > 5;
         let can_spatial_512 = (sample_h > 512 || sample_w > 512)
             && s_ratio > 0
             && 512usize.is_multiple_of(s_ratio)
@@ -356,7 +358,10 @@ impl Ltx25DecodeLevel {
         } else {
             None
         };
-        let t1_temporal = if f > 2 { Some((1, 1)) } else { None };
+        // Match Diffusers `autoencoder_kl_ltx2.py` (`tile_lat_min_f = 2`, `tile_lat_stride_f = 1`):
+        // 3-latent chunks (`t_idx..t_idx + 2 + 1`, 17 pixel frames) with 1-latent stride so
+        // `blend_num_frames = (2 - 1) * t_ratio = 8` (never 0-frame unblended seams).
+        let t1_temporal = if f > 3 { Some((2, 1)) } else { None };
 
         match self {
             Self::Full => (None, untiled_spatial),

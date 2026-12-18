@@ -458,7 +458,7 @@ pub struct Ideogram46Pipeline {
 
 impl Ideogram46Pipeline {
     pub fn new(engine: Arc<Engine>, transformer: Ideogram46Transformer) -> Self {
-        let tile_config = VaeTileConfig::for_vram(engine.vram_budget_bytes());
+        let tile_config = VaeTileConfig::full();
         Self {
             warm_states: Vec::new(),
             step_ctx: None,
