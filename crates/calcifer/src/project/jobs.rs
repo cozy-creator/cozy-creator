@@ -261,7 +261,7 @@ impl Jobs {
                 held.errors.push(error);
             }
             Told::Landed { name, noun, number, path, execution_ms } => {
-                let mut job = held.take(&name, Some(number), None).unwrap_or_default();
+                let mut job = held.take(None, &name, Some(number), None).unwrap_or_default();
                 job = Job { id: job.id, asset: name.clone(), state: JobState::Done, noun, number: Some(number), shot: job.shot, took_ms: execution_ms, path: Some(path), run: job.run, machine: job.machine, ..Job::default() };
                 if let Some(at) = held.cuts.iter().position(|cut| cut.asset == name) {
                     let cut = held.cuts.remove(at);
@@ -272,7 +272,7 @@ impl Jobs {
             }
             Told::Failed { error, name: Some(name), run } => {
                 let canceled = run.and_then(|run| held.live.iter().find(|live| live.job.run == Some(run))).is_some_and(|live| live.settled && live.job.why.as_deref() == Some(CANCELED));
-                let job = held.take(&name, None, run).unwrap_or_default();
+                let job = held.take(None, &name, None, run).unwrap_or_default();
                 let state = if canceled { JobState::Canceled } else { JobState::Failed };
                 let job = Job { id: job.id, asset: name, state, noun: job.noun, number: job.number, shot: job.shot, run: job.run, machine: job.machine, took_ms: job.took_ms, error: Some(error), ..Job::default() };
                 terminal = Some(job.clone());
@@ -312,7 +312,7 @@ impl Jobs {
         if job.state == JobState::NotSent && held.ended.iter().any(|ended| ended.state == JobState::NotSent && ended.asset == job.asset) {
             return None;
         }
-        let was = held.take(&job.asset, job.number, None).unwrap_or_default();
+        let was = held.take((!job.id.is_empty()).then_some(job.id.as_str()), &job.asset, job.number, None).unwrap_or_default();
         let noun = if job.noun.is_empty() { was.noun } else { job.noun.clone() };
         let id = if job.id.is_empty() { was.id } else { job.id.clone() };
         let ended_job = Job { id, noun, number: job.number.or(was.number), shot: job.shot.or(was.shot), ..job };
@@ -330,7 +330,7 @@ impl Jobs {
         // A cut said what it made, or that it holds what stood: that is what it ended on.
         if let Some(at) = held.cuts.iter().position(|cut| cut.asset == asset) {
             let cut = held.cuts.remove(at);
-            held.take(asset, None, None);
+            held.take(Some(id), asset, None, None);
             let ended_job = Job { id: id.to_owned(), ..cut };
             held.ended.push(ended_job.clone());
             self.publish(&mut held);
@@ -565,8 +565,19 @@ impl Held {
         at as u32 + 1
     }
 
-    /// The job making `asset`'s version `number`, or run `run`, or else what the asset has coming, out of where it is.
-    fn take(&mut self, asset: &str, number: Option<u32>, run: Option<u64>) -> Option<Job> {
+    /// The job matching `id` (when given), else `asset`'s version `number`, or run `run`, or else what the asset has coming.
+    fn take(&mut self, id: Option<&str>, asset: &str, number: Option<u32>, run: Option<u64>) -> Option<Job> {
+        if let Some(id) = id.filter(|s| !s.is_empty()) {
+            if let Some(at) = self.live.iter().position(|live| live.job.id == id) {
+                return Some(self.live.remove(at).job);
+            }
+            if let Some(at) = self.sending.iter().position(|job| job.id == id) {
+                return Some(self.sending.remove(at));
+            }
+            if let Some(at) = self.coming.iter().position(|job| job.id == id) {
+                return Some(self.coming.remove(at));
+            }
+        }
         let fits = |job: &Job| match (run, number) {
             (Some(_), _) => job.run == run,
             (None, Some(_)) => job.asset == asset && job.number == number,

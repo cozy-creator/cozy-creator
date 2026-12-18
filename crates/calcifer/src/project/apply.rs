@@ -169,6 +169,7 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
         }
     };
     let mut tools = vec![];
+    let mut unknown: Vec<(&str, &Value)> = vec![];
     for (key, value) in node {
         let path = format!("{name}.{key}");
         match key.as_str() {
@@ -239,10 +240,53 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
                 other => told.error(path, format!("a tool's block is a mapping of its fields, or null to take it off, not {other}")),
             },
             other => {
-                let fix = node::near(other, node::KEYS).map_or_else(String::new, |near| format!(". Did you mean {near}?"));
-                told.error(path, format!("a node has no field {other}{fix}"));
+                unknown.push((other, value));
             }
         }
+    }
+    if let Some((_, tool_val)) = unknown.iter().find(|(k, _)| *k == "tool") {
+        let tool_hint = tool_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("<tool id>");
+        let others: Vec<&str> = unknown.iter().map(|(k, _)| *k).filter(|k| *k != "tool").collect();
+        let message = if others.is_empty() {
+            format!("a node's tool is a key, not a `tool:` field: put `{tool_hint}:` as a key mapping to its fields")
+        } else {
+            format!(
+                "a node's tool is a key, not a `tool:` field: put `{tool_hint}:` as a key with its fields ({}) nested under it",
+                others.join(", ")
+            )
+        };
+        let next = if tool_hint == "<tool id>" {
+            "cozy explain".to_owned()
+        } else {
+            format!("cozy explain {tool_hint}")
+        };
+        told.errors.push(Said { next, ..Said::new(format!("{name}.tool"), message) });
+    } else if unknown.len() == 1 {
+        let (other, _) = unknown[0];
+        let fix = node::near(other, node::KEYS).map_or_else(String::new, |near| format!(". Did you mean {near}?"));
+        let hint = if let Some((tool_id, _)) = tools.first().filter(|_| tools.len() == 1) {
+            format!(" (if this is a tool field, put it under `{tool_id}:`)")
+        } else if fix.is_empty() {
+            " (tool fields go inside a `<tool id>:` block; run `cozy explain`)".to_owned()
+        } else {
+            String::new()
+        };
+        told.error(format!("{name}.{other}"), format!("a node has no field {other}{fix}{hint}"));
+    } else if unknown.len() > 1 {
+        let keys: Vec<&str> = unknown.iter().map(|(k, _)| *k).collect();
+        let hint = if let Some((tool_id, _)) = tools.first().filter(|_| tools.len() == 1) {
+            format!("; if these are tool fields, put them under `{tool_id}:`")
+        } else {
+            "; a node's tool is a key (e.g. `qwen-image-2/image: { ... }`), not top-level fields".to_owned()
+        };
+        told.errors.push(Said {
+            next: "cozy explain".to_owned(),
+            ..Said::new(name, format!("unknown node fields: {}{hint}", keys.join(", ")))
+        });
     }
     match tools.len() {
         0 | 1 => wrote.tool = tools.pop(),
@@ -2666,5 +2710,31 @@ mod tests {
         let mut told_bad = Told::default();
         let _ = wrote("shot", &json!({ "enhanced": { "sdxl/image": { "bad_key": "nope" } } }), &mut told_bad);
         assert!(told_bad.errors.iter().any(|e| e.path == "shot.enhanced"));
+    }
+
+    #[test]
+    fn wrote_collapses_tool_field_mistake_and_multiple_unknown_keys() {
+        let mut told = Told::default();
+        let _ = wrote(
+            "x",
+            &json!({
+                "kind": "image",
+                "tool": "qwen-image-2/image",
+                "instructions": "a fox",
+                "aspect_ratio": "16:9",
+            }),
+            &mut told,
+        );
+        assert_eq!(told.errors.len(), 1, "expected 1 consolidated error, got {:?}", told.errors);
+        assert!(told.errors[0].message.contains("qwen-image-2/image:"));
+        assert!(told.errors[0].message.contains("instructions"));
+        assert_eq!(told.errors[0].next, "cozy explain qwen-image-2/image");
+
+        let mut told_multi = Told::default();
+        let _ = wrote("y", &json!({ "foo": 1, "bar": 2, "baz": 3 }), &mut told_multi);
+        assert_eq!(told_multi.errors.len(), 1, "expected 1 consolidated error, got {:?}", told_multi.errors);
+        assert!(told_multi.errors[0].message.contains("foo"));
+        assert!(told_multi.errors[0].message.contains("bar"));
+        assert!(told_multi.errors[0].message.contains("baz"));
     }
 }

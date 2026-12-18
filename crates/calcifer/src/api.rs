@@ -291,7 +291,7 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
         .route("/v1/maintenance/source", post(crate::maintenance_source::capture))
         .route("/v1/runs", post(crate::runs::submit).get(list))
         .route("/v1/artifacts/release", post(crate::runs::release_artifact))
-        .route("/v1/upcoming", put(crate::runs::prefetch_upcoming))
+        .route("/v1/upcoming", put(crate::runs::prefetch_upcoming).delete(crate::runs::cancel_prefetch))
         .route("/v1/runs/{id}", get(show))
         .route("/v1/runs/{id}/cancel", post(cancel))
         .route("/v1/runs/{id}/events", get(events))

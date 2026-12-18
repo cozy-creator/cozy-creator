@@ -45,6 +45,8 @@ const EXAMPLES: &str = "Examples
   cozy render film                    a new take of film, from what it reads now
   cozy render shot_1 shot_2 film      each in turn: film reads the takes shot_1 and shot_2 make here
   cozy render shot_2 -n 3             three takes of shot_2
+  cozy render shot_2 --seed 101,102,103
+                                      three takes with explicit seeds (no YAML edit needed)
   cozy render film --on new           film on one new rental, its price agreed first
   cozy render shot_2 --pickup '<shot_2.1>@243'
                                       Pick up from here: take 1 up to frame 243 kept, the rest rendered again
@@ -74,9 +76,34 @@ pub(crate) struct Args {
     /// Takes of each named node.
     #[arg(short = 'n', value_name = "N", default_value_t = 1)]
     n: u32,
+    /// Explicit seed(s) for each take, comma-separated or repeated (`--seed 101,102,103`). Overrides any seed saved on the node.
+    #[arg(long = "seed", value_name = "SEED[,SEED...]", value_delimiter = ',')]
+    seeds: Vec<u64>,
     /// Pick up from here: keep a take up to a frame and render the rest again. One node.
     #[arg(long, value_name = "<NAME.N>@FRAME")]
     pickup: Option<String>,
+}
+
+/// Render a single project node (used when `cozy run <node>` resolves to a node in the current project).
+pub(crate) async fn render_node(
+    ctx: &Context,
+    name: String,
+    on: Option<String>,
+    detach: bool,
+) -> Result<ExitCode, Error> {
+    exec(
+        ctx,
+        Args {
+            detach,
+            action_id: None,
+            names: vec![name],
+            on,
+            n: 1,
+            seeds: vec![],
+            pickup: None,
+        },
+    )
+    .await
 }
 
 pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
@@ -84,12 +111,30 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     let calcifer = ctx.calcifer().await?;
     let state: State = calcifer.get(&path(&["v1", "projects", &id])).await?;
     let project = Project { id: state.id.clone(), dir: state.path.clone(), calcifer };
-    let n = match args.n {
-        0 => {
-            output::warn("-n 0: using 1");
-            1
+    let n = if !args.seeds.is_empty() {
+        let count = args.seeds.len() as u32;
+        if args.n > 1 && args.n != count {
+            return Err(Error::new(
+                Kind::Usage,
+                "seed_count_mismatch",
+                format!(
+                    "-n {} does not match {} --seed value{}: omit -n or pass {} seeds",
+                    args.n,
+                    count,
+                    if count == 1 { "" } else { "s" },
+                    args.n
+                ),
+            ));
         }
-        n => n,
+        count
+    } else {
+        match args.n {
+            0 => {
+                output::warn("-n 0: using 1");
+                1
+            }
+            n => n,
+        }
     };
     let pickup = match &args.pickup {
         Some(text) => Some(project.pickup(&state, &args.names, text).await?),
@@ -108,6 +153,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             hub: ctx.hub().to_string(),
             approve: false,
             pickup,
+            seeds: args.seeds.clone(),
             takes: vec![],
             agreed: None,
         };
@@ -132,6 +178,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             hub: ctx.hub().to_string(),
             approve: false,
             pickup: pickup.clone(),
+            seeds: args.seeds.iter().take(batch_n as usize).copied().collect(),
             takes: vec![],
             agreed: None,
         };

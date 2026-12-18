@@ -285,9 +285,15 @@ pub(crate) async fn get(ctx: &Context, args: Get) -> Result<ExitCode, Error> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// One line per node: its name, kind, tool, approved take and its newest take's state.
+/// One line per node: its name, kind, tool, approved take and its newest take's state, sorted by name.
 async fn list(ctx: &Context, project: &Project) -> Result<ExitCode, Error> {
-    let state: State = project.calcifer.get(&project.at(&[])).await?;
+    let mut state: State = project.calcifer.get(&project.at(&[])).await?;
+    state.assets.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
     let rows: Vec<Value> = state.assets.iter().map(|asset| json!({
         "name": asset.name,
         "kind": node::kind_of(&asset.kind, asset.tool.as_deref()),
@@ -1365,6 +1371,9 @@ pub(crate) async fn diff(ctx: &Context, args: Diff) -> Result<ExitCode, Error> {
             anstream::println!("error: {}: {}", error.path, error.message);
         }
         conflicts(&applied, &args.file);
+        for next in error_nexts(&applied) {
+            anstream::println!("next: {next}");
+        }
         return Ok(ExitCode::from(code));
     }
     match applied.changes.is_empty() {
@@ -1394,6 +1403,20 @@ fn refused(applied: &Applied, file: &Path) {
     if let Some(next) = conflict_next(applied, file) {
         anstream::eprintln!("next: {next}");
     }
+    for next in error_nexts(applied) {
+        anstream::eprintln!("next: {next}");
+    }
+}
+
+fn error_nexts(applied: &Applied) -> Vec<&str> {
+    let mut seen = Vec::new();
+    for error in &applied.errors {
+        let next = error.next.trim();
+        if !next.is_empty() && !seen.contains(&next) {
+            seen.push(next);
+        }
+    }
+    seen
 }
 
 fn conflicts(applied: &Applied, file: &Path) {

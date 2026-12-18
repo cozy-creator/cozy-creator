@@ -243,6 +243,23 @@ impl Lists {
         on.iter().any(|machine| machines.live_frame(machine).is_none())
     }
 
+    /// Clears all planned, guessed, and pinned prefetch items for `machine` so `DELETE /v1/upcoming`
+    /// stops in-progress background downloads cleanly without immediately re-sending them.
+    pub(crate) fn clear_machine(&self, machine: &str) {
+        lock(&self.planned).remove(machine);
+        {
+            let mut guessed = lock(&self.guessed);
+            for guesses in guessed.values_mut() {
+                guesses.retain(|guess| guess.machine != machine);
+            }
+            guessed.retain(|_, guesses| !guesses.is_empty());
+        }
+        lock(&self.pinned).retain(|(m, _), _| m != machine);
+        lock(&self.keys).retain(|(m, _), _| m != machine);
+        lock(&self.tries).retain(|(m, _), _| m != machine);
+        lock(&self.sent).remove(machine);
+    }
+
     /// `project` closed: its guesses end, unless it opened again since and guesses anew.
     pub(crate) fn guess_closed(&self, machines: &Arc<Machines>, project: &str) {
         let open = lock(&self.guessed).get(project).is_some_and(|guesses| guesses.iter().any(|guess| guess.project.strong_count() > 0));

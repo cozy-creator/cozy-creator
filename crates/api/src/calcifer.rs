@@ -866,6 +866,12 @@ pub struct Prefetched {
     pub queued: Vec<String>,
 }
 
+/// Response to `DELETE /v1/upcoming`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefetchCanceled {
+    pub machines: Vec<String>,
+}
+
 impl OutputItem {
     /// A checkpoint reference needs no local byte export.
     pub fn is_checkpoint(&self) -> bool {

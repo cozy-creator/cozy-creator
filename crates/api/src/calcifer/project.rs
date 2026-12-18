@@ -1180,6 +1180,9 @@ pub struct Runs {
     /// Pick up from here: one box's new take goes on from this take's frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pickup: Option<Pickup>,
+    /// Explicit per-take seeds (`cozy render --seed A,B,C`), overriding any seed saved on the node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seeds: Vec<u64>,
     /// The ids of the takes it asks for, one each, made by whoever asks (the page, as Render is pressed): a take is known by its id
     /// from here to its version. Only for one box named; asked again with an id it already has, it's the same take. None: Calcifer's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

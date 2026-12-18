@@ -366,6 +366,7 @@ mod tests {
             names: vec!["shot_1".into()],
             on: Some("new:rtx5090".into()),
             n: 1,
+            seeds: vec![],
             pickup: None,
         };
         let runs = Runs {
@@ -375,6 +376,7 @@ mod tests {
             hub: String::new(),
             approve: false,
             pickup: None,
+            seeds: vec![],
             takes: vec![],
             agreed: None,
         };

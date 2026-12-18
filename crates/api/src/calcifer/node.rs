@@ -426,11 +426,17 @@ pub fn explain_file(tools: &[Tool]) -> Vec<String> {
         row("text", "a text node's words"),
         row("attached_to", "text node only: host node name to attach beside on the canvas, or null"),
         row("collapsed", "text node only: true to collapse on the canvas"),
-        row("<tool id>", "its fields, model slots and loras: cozy explain <tool id>"),
+        row("<tool id>", "the tool's id IS the YAML key (not `tool:`), mapping to its fields, model slots and loras: cozy explain <tool id>"),
         row("enhanced", "per-model enhanced prompts ({<model_key>: {prompt, negative_prompt, active, basis}})"),
         row("approved", "a take number, or null"),
         row("takes", "read-only; an entry with only file: imports that file as the next take"),
         row("rev", "read-only: what apply merges against"),
+        String::new(),
+        "Example (new node — the tool id is a key, not a `tool:` field):".to_owned(),
+        "  hero:".to_owned(),
+        "    kind: image".to_owned(),
+        "    qwen-image-2/image:".to_owned(),
+        "      instructions: a fox in fresh snow".to_owned(),
         String::new(),
     ];
     lines.extend(tool_rows(tools.iter()));
@@ -477,6 +483,7 @@ pub fn explain_tool(tool: &Tool, path: &[&str]) -> Result<Vec<String>, String> {
         }
         rows.push((0, LORAS.to_owned(), "list of ref and strength".to_owned()));
         lines.extend(aligned(&rows));
+        lines.extend(tool_example(tool));
         return Ok(lines);
     };
     let Some(field) = tool.fields.iter().find(|field| field.field == *first) else {
@@ -522,7 +529,57 @@ pub fn explain_tool(tool: &Tool, path: &[&str]) -> Result<Vec<String>, String> {
     }
     fields(&field.members, 0, &mut rows);
     lines.extend(aligned(&rows));
+    if field.ty == FieldType::Timeline {
+        lines.extend(timeline_example_lines("  "));
+        lines.push(format!("schema: cozy explain --schema {at}"));
+    }
     Ok(lines)
+}
+
+fn tool_example(tool: &Tool) -> Vec<String> {
+    let kind = kind_of(&tool.makes, Some(&tool.id));
+    if plain(&tool.id).trim_start_matches("_/") == super::tool::EDIT {
+        let mut lines = vec![
+            String::new(),
+            "Example:".to_owned(),
+            "  cut:".to_owned(),
+            "    kind: edit".to_owned(),
+            format!("    {}:", tool.id),
+            "      fps: 24".to_owned(),
+            "      timeline:".to_owned(),
+        ];
+        lines.extend(timeline_example_lines("        "));
+        lines.push(format!("schema: cozy explain --schema {}.timeline", tool.id));
+        return lines;
+    }
+    let mut lines = vec![
+        String::new(),
+        "Example (the tool id is a key, not a `tool:` field):".to_owned(),
+        "  my_node:".to_owned(),
+        format!("    kind: {kind}"),
+        format!("    {}:", tool.id),
+    ];
+    if let Some(prompt) = tool.fields.iter().find(|f| matches!(f.ty, FieldType::Prompt | FieldType::Words) && !f.hidden) {
+        lines.push(format!("      {}: \"...\"", prompt.field));
+    } else if let Some(first) = tool.fields.iter().find(|f| !f.hidden) {
+        lines.push(format!("      {}: ...", first.field));
+    } else {
+        lines.push("      {}".to_owned());
+    }
+    lines
+}
+
+fn timeline_example_lines(indent: &str) -> Vec<String> {
+    vec![
+        format!("{indent}tracks:"),
+        format!("{indent}  - clips:"),
+        format!("{indent}      - clip: \"<shot_01>\""),
+        format!("{indent}      - clip: \"<shot_02>\""),
+        format!("{indent}        in: 12"),
+        format!("{indent}        out: 132"),
+        format!("{indent}      - clip: \"<title_card>\""),
+        format!("{indent}        frames: 48"),
+    ]
 }
 
 fn no_field(at: &str, field: &str, near: Option<&str>) -> String {
