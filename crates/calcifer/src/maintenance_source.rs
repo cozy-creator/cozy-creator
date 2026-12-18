@@ -1,13 +1,20 @@
 //! Native admission of genuinely project-independent package source.
 //! A caller-supplied digest or LocalCode.at is never evidence of ownership.
-use std::{collections::HashMap, io::Write as _, path::{Path,PathBuf}, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use api::{code::LocalCode, error::{Error,Kind}, ids::Digest};
 use axum::{Json, extract::State, http::HeaderMap};
+use platform::{durable, paths::Home};
 use rusqlite::{OptionalExtension as _,params};
 use crate::api::{Api,Refusal};
 
-pub(super) const TABLES: &str="CREATE TABLE IF NOT EXISTS maintenance_source_admissions(tree TEXT PRIMARY KEY) STRICT;
-CREATE TABLE IF NOT EXISTS maintenance_source_objects(digest TEXT PRIMARY KEY) STRICT;";
+pub(super) const TABLES: &str="CREATE TABLE IF NOT EXISTS maintenance_source_admissions(tree TEXT PRIMARY KEY) STRICT;";
 static OWNERSHIP: std::sync::LazyLock<Arc<tokio::sync::RwLock<()>>> = std::sync::LazyLock::new(|| Arc::new(tokio::sync::RwLock::new(())));
 
 /// Creation changes an unknown folder into a project. Serialize that boundary
@@ -46,6 +53,7 @@ pub(crate) fn require(api: &Api, code: &LocalCode) -> Result<(),Error> {
 
 /// Cache entrypoints without an Api still verify the controller's durable
 /// independent-source admission before reading or materializing global code.
+#[allow(dead_code)]
 pub(crate) fn require_home(home:&platform::paths::Home, code:&LocalCode)->Result<(),Error> {
     if Path::new(&code.at).is_absolute() || (!code.at.is_empty() && Path::new(&code.at).components().any(|part|!matches!(part,std::path::Component::Normal(_)))) { return Err(refused("source_scope_required").0); }
     let conn=rusqlite::Connection::open_with_flags(home.calcifer().join("state.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY|rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|_|refused("source_admission_unavailable").0)?;
@@ -53,24 +61,93 @@ pub(crate) fn require_home(home:&platform::paths::Home, code:&LocalCode)->Result
     if admitted { Ok(()) } else { Err(refused("source_scope_required").0) }
 }
 
-/// Whether `digest` is an object derived from admitted independent source (`keep_derived`).
-pub(crate) fn admitted_object(store: &crate::store::Store, digest: &str) -> bool {
-    store.read(|conn| Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM maintenance_source_objects WHERE digest=?1)", [digest], |row| row.get::<_, bool>(0))?))
-        .unwrap_or(false)
+const COPIES: usize = 64;
+const UNUSED: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn copies(home: &Home) -> Result<PathBuf, Error> {
+    crate::private_io::cache(
+        crate::private_io::current().as_ref(),
+        home.calcifer().join("code"),
+        "code",
+    )
 }
 
-/// A derived manifest belongs globally only when its original exact tree was
-/// admitted as independent, and every materialized byte still verifies.
-pub(crate) fn keep_derived(api:&Api,code:&LocalCode,source:&crate::local_code::Source)->Result<(),Error> {
-    if crate::private_io::current().is_some() { return Ok(()); }
-    require(api,code)?;
-    let paths=source.inputs.iter().map(|input|input.path.parent().unwrap_or(&input.path).to_owned()).collect::<Vec<_>>();
-    independent(&paths).map_err(|error|error.0)?;
-    for input in &source.inputs {
-        let bytes=std::fs::read(&input.path).map_err(|_|refused("source_snapshot_changed").0)?;
-        if bytes.len() as u64!=input.length || Digest::of(&bytes)!=input.digest { return Err(refused("source_snapshot_changed").0); }
+fn hex_digest(digest: &Digest) -> String {
+    digest.to_string().trim_start_matches("sha256:").to_owned()
+}
+
+fn copy_of(home: &Home, code: &LocalCode) -> Result<PathBuf, Error> {
+    Ok(copies(home)?.join(hex_digest(&code.tree)))
+}
+
+fn materialize(
+    home: &Home,
+    tree: &Digest,
+    members: &BTreeMap<String, api::tree::Member>,
+    from: impl Fn(&Digest) -> Option<PathBuf>,
+) -> Result<(), Error> {
+    let root = copies(home)?;
+    let dir = root.join(hex_digest(tree));
+    let failed = |e: std::io::Error| Error::new(Kind::Validation, "code_unwritable", format!("{}: {e}", root.display()));
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let part = root.join(format!("{}.part-{}-{nanos}", hex_digest(tree), std::process::id()));
+    durable::private_dir(&root)
+        .map_err(|e| Error::new(Kind::Validation, "code_unwritable", format!("{}: {e}", root.display())))?;
+    for (name, member) in members {
+        let to = part.join("tree").join(name);
+        let digest = format!("sha256:{}", member.sha256)
+            .parse()
+            .expect("a tree names sha256 hex");
+        let source = from(&digest)
+            .ok_or_else(|| Error::new(Kind::Validation, "code_unreadable", format!("Cozy no longer has the contents of {name}.")))?;
+        fs::create_dir_all(to.parent().expect("a member's folder")).map_err(failed)?;
+        fs::copy(source, &to).map_err(failed)?;
+        mode(&to, member.executable).map_err(failed)?;
     }
-    api.calcifer.maintenance_store().write(|tx| {for input in &source.inputs {tx.execute("INSERT OR IGNORE INTO maintenance_source_objects(digest) VALUES(?1)",[input.digest.to_string()])?;} Ok(())}).map_err(|_|refused("source_admission_unavailable").0)
+    fs::create_dir_all(part.join("tree")).map_err(failed)?;
+    match fs::rename(&part, &dir) {
+        Ok(()) => {}
+        Err(_) if dir.join("tree").is_dir() => {
+            let _ = fs::remove_dir_all(&part);
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&part);
+            return Err(failed(e));
+        }
+    }
+    sweep(&root);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn mode(path: &Path, executable: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(
+        path,
+        fs::Permissions::from_mode(if executable { 0o700 } else { 0o600 }),
+    )
+}
+
+#[cfg(not(unix))]
+fn mode(_path: &Path, _executable: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn sweep(root: &Path) {
+    let mut kept: Vec<(SystemTime, PathBuf)> = fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    kept.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    for (at, path) in kept.into_iter().skip(COPIES) {
+        if at.elapsed().is_ok_and(|age| age > UNUSED) {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
 }
 
 pub(crate) async fn capture(State(api): State<Arc<Api>>, headers: HeaderMap, Json(ask): Json<Capture>) -> Result<Json<LocalCode>,Refusal> {
@@ -117,8 +194,8 @@ pub(crate) async fn capture(State(api): State<Arc<Api>>, headers: HeaderMap, Jso
             file.write_all(&bytes).and_then(|()| file.sync_all()).map_err(|_| refused("source_capture_unavailable"))?;
             files.insert(digest, path);
         }
-        crate::local_code::materialize(home, &code.tree, &members, |digest| files.get(digest).cloned()).map_err(Refusal)?;
-        let copied = crate::local_code::copy_of(home, &code).map_err(Refusal)?.join("tree");
+        materialize(home, &code.tree, &members, |digest| files.get(digest).cloned()).map_err(Refusal)?;
+        let copied = copy_of(home, &code).map_err(Refusal)?.join("tree");
         for (name, member) in &members {
             let path = copied.join(name);
             let meta = std::fs::symlink_metadata(&path).map_err(|_| refused("source_snapshot_changed"))?;
@@ -133,39 +210,4 @@ pub(crate) async fn capture(State(api): State<Arc<Api>>, headers: HeaderMap, Jso
     .await
     .map_err(|_| refused("source_capture_unavailable"))??;
     Ok(Json(code))
-}
-
-/// A package of a repository Calcifer fetched at a commit (cl-1127, `git_code`), read where no project is: Calcifer's own folder of
-/// that commit's files, which never changes, admitted as independent source. A tree admitted before,
-/// with its copy here, is taken as it is.
-pub(crate) fn admit_fetched(api: &Api, dir: &Path) -> Result<LocalCode, Error> {
-    let home = api.machines.hubs.home();
-    let memo = home.cache_dir().join("digests");
-    let staged = api::code::stage(dir, Some(memo.as_path()))?;
-    let code = staged.code();
-    crate::git_code::noted(dir, &code.tree);
-    let copied = crate::local_code::copy_of(home, &code)?.join("tree");
-    if require(api, &code).is_ok() && copied.is_dir() {
-        return Ok(code);
-    }
-    let _ownership = OWNERSHIP.try_read().map_err(|_| Error::new(Kind::Conflict, "source_capture_busy", "a project is being created; ask again"))?;
-    let mut paths: Vec<PathBuf> = staged.files.iter().map(|file| file.path.parent().unwrap_or(&file.path).to_owned()).collect();
-    paths.push(dir.to_owned());
-    paths.sort();
-    paths.dedup();
-    independent(&paths).map_err(|refusal| refusal.0)?;
-    let members = api::tree::parse(&staged.document).map_err(|_| refused("source_snapshot_changed").0)?;
-    if !copied.is_dir() {
-        let from = |digest: &Digest| staged.files.iter().find(|file| file.digest == *digest).map(|file| file.path.clone());
-        crate::local_code::materialize(home, &code.tree, &members, from)?;
-    }
-    for (name, member) in &members {
-        let bytes = std::fs::read(copied.join(name)).map_err(|_| refused("source_snapshot_changed").0)?;
-        if bytes.len() as u64 != member.length || hex::encode(Digest::of(&bytes).bytes()) != member.sha256 {
-            return Err(refused("source_snapshot_changed").0);
-        }
-    }
-    api.calcifer.maintenance_store().write(|tx| { tx.execute("INSERT OR IGNORE INTO maintenance_source_admissions(tree) VALUES(?1)", params![code.tree.to_string()])?; Ok(()) })
-        .map_err(|_| refused("source_admission_unavailable").0)?;
-    Ok(code)
 }

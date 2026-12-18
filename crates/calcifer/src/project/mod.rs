@@ -189,8 +189,6 @@ pub(crate) struct Project {
     walking: Mutex<bool>,
     /// Whether its files are being measured (`measure_soon`), and if so whether more landed meanwhile, measured once it ends.
     measuring: Mutex<Option<bool>>,
-    /// The installs its walk's jobs wait on (`host::Installs`).
-    installs: Arc<host::Installs>,
     /// Tells the walker something was asked.
     asked: Notify,
     /// Held while a cut is made.
@@ -430,7 +428,6 @@ impl Projects {
             if let Ok(mut model) = project.model.try_lock() { *model = None; }
             if let Ok(mut told) = project.told.try_lock() { *told = None; }
             crate::events::release_project_readers(&project.id);
-            crate::local_code::forget_readings(&project.id);
             if let Err(error) = project.folder.close_connections(true, until) {
                 warn!(code = %error.code, "an open project didn't finish checkpointing as Calcifer stopped");
             }
@@ -541,7 +538,6 @@ impl Projects {
                     walker: Mutex::default(),
                     walking: Mutex::new(false),
                     measuring: Mutex::new(None),
-                    installs: Arc::default(),
                     asked: Notify::new(),
                     cutting: Arc::default(),
                     rendering: Arc::default(),
@@ -1267,7 +1263,6 @@ fn walk_under(api: &Arc<Api>, project: &Arc<Project>, walking: &mut bool) {
         return project.asked.notify_one();
     }
     let active = project.jobs.begin();
-    project.installs.clear();
     let walk = Walk::new(api, project);
     let api = api.clone();
     tokio::spawn(async move {
@@ -2013,25 +2008,6 @@ fn next_steps(orphans: &[Orphan], absent: u64, owed: bool) -> Vec<String> {
 fn board_of(project: &Project) -> Option<api::calcifer::project::Board> {
     // With no render yet, what its machines have ready for its boxes is still its board's to say (`Jobs::guessed`).
     Some(project.jobs.board()).filter(|board| board.seq > 0 || !board.ahead.is_empty())
-}
-
-/// The local code `id`'s assets name, each once: its path as they write it, and where that is.
-pub(crate) fn local_code_named(api: &Arc<Api>, id: &str) -> Result<Vec<(String, PathBuf)>, Refusal> {
-    let project = api.projects.get(api, id)?;
-    let folder = &project.folder;
-    let doc = Doc::load(folder).map_err(Refusal)?;
-    let home = &api.machines.user_home;
-    let mut named = BTreeMap::new();
-    for with in (0..doc.assets.len()).map(|i| doc.target(i)).filter(|with| !with.is_empty()) {
-        if let Some(Ok((path, function))) = crate::local_code::target(&with, Some(&folder.dir), home) {
-            let written = match function {
-                Some(function) => with.trim().trim_end_matches(['/', '\\']).strip_suffix(function.as_str()).unwrap_or(&with).trim_end_matches(['/', '\\']).to_owned(),
-                None => with.trim().trim_end_matches(['/', '\\']).to_owned(),
-            };
-            named.insert(path, written);
-        }
-    }
-    Ok(named.into_iter().map(|(path, written)| (written, path)).collect())
 }
 
 /// What can be said of each asset whose published package has been heard of: what makes it, its tags. A read waits on no
@@ -3588,8 +3564,6 @@ fn stop_jobs(api: &Api, project: &Project, wanted: &dyn Fn(&str, &str) -> bool, 
             }),
         );
     }
-    // What they waited on to be made ready ends with them, unless something else waits on it.
-    project.installs.cancel(api, &dropped.iter().map(|job| job.key.clone()).collect::<Vec<_>>());
     let store = api.calcifer.project_store(&project.id).map_err(|error|Error::new(Kind::Conflict,"project_journal",error.to_string()))?;
     let mut canceled = vec![];
     for run in running {
@@ -4156,8 +4130,7 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
         interface.callables.iter().find(|callable| callable.name == renderer.function).is_some_and(|callable| interface.needs_gpu(callable))
     });
     let scope = crate::private_io::of_path(dir).ok().flatten();
-    let source = package.local.clone().filter(|dir| dir.is_dir());
-    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, gpus: 0, gpu, on, scope, source, cost, preferred_machines: vec![] };
+    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, gpus: 0, gpu, on, scope, source: None, cost, preferred_machines: vec![] };
     Ok((job, package))
 }
 
@@ -4404,7 +4377,7 @@ struct Followed {
 impl Walk {
     fn new(api: &Arc<Api>, project: &Arc<Project>) -> Self {
         Self {
-            host: Host::for_project(api, &project.id, project.installs.clone()),
+            host: Host::for_project(api, &project.id),
             project: project.clone(),
             began: Instant::now(),
             tally: Mutex::default(),
@@ -5061,29 +5034,17 @@ impl Walk {
         let Wanted { machine, hub, with, kind, made, asset } = wanted;
         let package = self.host.package(hub, with, &self.folder().dir, std::slice::from_ref(machine), key, None).await?;
         let Some(renderer) = package.first_making(kind) else { return Ok(None) };
-        let source = match &renderer.local {
-            None => v1::Source::Release(v1::Release { package: renderer.package.clone(), release: renderer.release.clone(), digest: self.pinned(hub, &renderer)?, ..Default::default() }),
-            Some(path) => {
-                // Staged in its project's storage scope, as its call's are; an encrypted project's code goes with the run that calls it.
-                let scope = crate::private_io::of_path(&self.folder().dir)?;
-                if scope.as_ref().is_some_and(|scope| !scope.storage.ordinary) {
-                    return Ok(None);
-                }
-                v1::Source::Local(crate::private_io::context(scope, self.host.ready(path, machine, hub, key, None)).await?.source)
-            }
-        };
+        let source = v1::Source::Release(v1::Release { package: renderer.package.clone(), release: renderer.release.clone(), digest: self.pinned(hub, &renderer)?, ..Default::default() });
         let asking = Asking::of(self.folder());
         let request = asking.as_ref().and_then(|asking| asking.request(asset, &package, &renderer.function));
         let mut spec = predicted(&renderer, made, request, self.project.draft_seed(asset), source)?;
         // Its LoRAs at the strengths its render's record gives them (cl-1281).
-        crate::hub::models::recommended(&self.host.api().machines.hubs, hub, &mut spec.models).await;
+        let _ = crate::hub::models::recommended(&self.host.api().machines.hubs, hub, &mut spec.models).await;
         // Its files as its run lists them, which that run writes there: the item is its request to the byte (cl-1123).
         if let Some(asking) = &asking {
             spec.inputs = predicted_inputs(self.folder(), &asking.lock, &spec).0;
         }
-        // Local code's interface as read here: its machine resolves its slots while it installs the code (cl-1123).
-        let interface = renderer.local.as_ref().and_then(|_| v1::Json::parse(package.document().to_string()).ok());
-        Ok(Some((v1::Predicted { key: key.to_owned(), spec, interface }, package.name.clone() + "/" + &renderer.function)))
+        Ok(Some((v1::Predicted { key: key.to_owned(), spec, interface: None }, package.name.clone() + "/" + &renderer.function)))
     }
 
     /// Job `key` as its machines `on` quote it: the function its tool names, with `made`'s choices, its package read with nothing done on
@@ -6546,11 +6507,29 @@ impl Walk {
             }
 
             // Singleflight per `orig_sha`: concurrent sibling shots wait on the first BiRefNet run instead of duplicating it.
+            // Prune the map entry on drop once no concurrent waiter holds a reference.
+            struct CleaningSlot<'a> {
+                map: &'a Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+                key: String,
+                gate: Arc<tokio::sync::Mutex<()>>,
+            }
+            impl Drop for CleaningSlot<'_> {
+                fn drop(&mut self) {
+                    let mut map = self.map.lock().expect("cleaning lock");
+                    if map
+                        .get(&self.key)
+                        .is_some_and(|entry| Arc::ptr_eq(entry, &self.gate) && Arc::strong_count(entry) == 2)
+                    {
+                        map.remove(&self.key);
+                    }
+                }
+            }
             let gate = {
                 let mut map = self.cleaning.lock().expect("cleaning lock");
                 map.entry(orig_sha.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
             };
-            let _singleflight = gate.lock().await;
+            let slot = CleaningSlot { map: &self.cleaning, key: orig_sha.clone(), gate };
+            let _singleflight = slot.gate.lock().await;
 
             if !self.still_stands(ask_id, take_key, owner_name) {
                 break;
@@ -6653,9 +6632,8 @@ impl Walk {
         expand_birefnet_candidates(eligible_on, parent_on, &ready_peers)
     }
 
-    /// Routes Auto-BiRefNet across `candidates` to avoid queuing behind long parent renders or
-    /// disturbing a heavy warm DiT on a single-GPU parent pod. Prefers already-live idle peers
-    /// without waking a stopped `local`, waking `local` only when live peers are busy/heavy-warm.
+    /// Routes Auto-BiRefNet through standard machine placement (`placement::offers` + `placement::soonest`)
+    /// across `candidates`, falling back to `parent_on` or the first candidate (cl-1401).
     #[allow(clippy::too_many_arguments)]
     async fn pick_birefnet_target(
         &self,
@@ -6694,52 +6672,25 @@ impl Walk {
             let req = request.clone();
             tokio::task::spawn_blocking(move || Arc::new(admitted.cost(&function, &req))).await.ok()
         };
+        let scope = crate::private_io::of_path(&self.folder().dir).ok().flatten();
         let job = placement::Job {
             key: "auto-birefnet".into(),
             target: named.clone(),
             function: named,
-            models: checkpoints.clone(),
+            models: checkpoints,
             size: cost.as_ref().map_or_else(|| v1::JobSize::of(&request), |cost| cost.size.clone()),
             gpus: 0,
             gpu,
             on: candidates.to_vec(),
-            scope: None,
+            scope,
             source: None,
             cost,
             preferred_machines: vec![],
         };
-
-        let now = now_ms();
-        let (offered_now, _) = placement::offers_now(&api, std::slice::from_ref(&job)).await;
-        let offers_now = offered_now.into_iter().next().unwrap_or_default();
-        let live_candidates = build_birefnet_candidates(&api, &offers_now, &checkpoints, parent_on, now, true);
-        let has_clean_live_peer = live_candidates.iter().any(|c| {
-            c.fits && c.ready && !birefnet_candidate_stalled(c) && !birefnet_candidate_risks_heavy_pod(c)
-        });
-        if has_clean_live_peer
-            && let Some(chosen) = select_birefnet_machine(&live_candidates, now)
-        {
-            return chosen.clone();
-        }
-
-        let local_stopped = candidates.iter().any(On::is_local)
-            && api.machines.live_frame("local").is_none()
-            && platform::Os::CURRENT.local_inference();
-        let local_worth_waking = local_stopped
-            && (!live_candidates.iter().any(|c| c.fits && c.ready && !birefnet_candidate_stalled(c))
-                || api.machines.frame("local").is_some_and(|frame| !frame.gpus.is_empty()));
-        if local_worth_waking {
-            let (offered, _) = placement::offers(&api, std::slice::from_ref(&job), false).await;
-            let offers = offered.into_iter().next().unwrap_or_default();
-            let now_after = now_ms();
-            let all_candidates = build_birefnet_candidates(&api, &offers, &checkpoints, parent_on, now_after, false);
-            if let Some(chosen) = select_birefnet_machine(&all_candidates, now_after) {
-                return chosen.clone();
-            }
-        }
-
-        select_birefnet_machine(&live_candidates, now)
-            .cloned()
+        let (offered, _) = placement::offers(&api, std::slice::from_ref(&job), false).await;
+        let offers = offered.into_iter().next().unwrap_or_default();
+        placement::soonest(&offers, now_ms())
+            .map(|offer| offer.machine.clone())
             .unwrap_or(fallback)
     }
 
@@ -7140,25 +7091,7 @@ impl Walk {
                 self.say(Told::Said { message: format!("{name}: {line}"), name: Some(name.clone()) });
             }
         }
-        // Local code is made ready on the machine the call goes to, its files and manifest sent
-        // with every call: a machine that dropped them installs them in the call.
-        let source = match &renderer.local {
-            None => self.release_source(&hub, &renderer, &mut staged).map_err(named)?,
-            Some(path) => {
-                let began = std::time::Instant::now();
-                let prepared = self.again(|| async {
-                    let scope = crate::private_io::of_path(&self.folder().dir)?;
-                    crate::private_io::context(scope, self.host.ready(path, &placed, &hub, key, Some(&member))).await
-                }).await;
-                crate::private_io::diagnose(&self.folder().dir, || {
-                    let how = prepared.as_ref().map_or_else(|error| format!("not: {}", error.code), |_| "ready".to_owned());
-                    format!("{key}'s code on {placed}: {how} in {} ms", began.elapsed().as_millis())
-                });
-                let prepared = prepared.map_err(named)?;
-                staged.extend(prepared.files);
-                v1::Source::Local(prepared.source)
-            }
-        };
+        let source = self.release_source(&hub, &renderer, &mut staged).map_err(named)?;
         let mut spec = v1::RunSpec {
             kind: v1::RunKind::Call,
             source: Some(source),
@@ -8128,9 +8061,6 @@ fn should_prefer_remote_over_local(
     !(tiny_and_fast && remote_much_slower)
 }
 
-const BIREFNET_STALL_MS: i64 = 10_000;
-const HEAVY_WARM_MODEL_BYTES: u64 = 4 << 30;
-
 /// Pure candidate expansion for Auto-BiRefNet: keeps explicit local-only requests (`--on local` /
 /// "Render here") strictly on `local` so private reference images are never uploaded to a remote
 /// rental, while allowing remote renders to offload BiRefNet onto ready own-account peers or `local`.
@@ -8157,158 +8087,6 @@ fn expand_birefnet_candidates(eligible_on: &[On], parent_on: Option<&On>, ready_
         set.push(On::Machine("local".into()));
     }
     set
-}
-
-#[derive(Clone)]
-struct BirefnetCandidate {
-    machine: On,
-    fits: bool,
-    is_local: bool,
-    is_parent_machine: bool,
-    ready: bool,
-    free_gpus: u32,
-    serving_gpus: u32,
-    load: u32,
-    birefnet_warm: bool,
-    fetch_bytes: u64,
-    holds_heavy_warm_model: bool,
-    waits_ms: Option<i64>,
-    finish_at_ms: Option<i64>,
-    start_at_ms: Option<i64>,
-}
-
-fn frame_holds_heavy_warm_model(frame: &v1::StatusFrame, birefnet_models: &[v1::ModelRef]) -> bool {
-    let is_birefnet_checkpoint = |manifest: &str| {
-        birefnet_models.iter().any(|m| {
-            (!m.checkpoint.is_empty() && m.checkpoint.eq_ignore_ascii_case(manifest))
-                || frame.models.iter().any(|held| {
-                    held.model.eq_ignore_ascii_case(&m.model)
-                        && held.checkpoints.iter().any(|c| c.manifest.eq_ignore_ascii_case(manifest))
-                })
-        })
-    };
-    let manifest_is_heavy = |manifest: &str| {
-        frame.models.iter().any(|held| {
-            held.total_bytes >= HEAVY_WARM_MODEL_BYTES
-                && held.checkpoints.iter().any(|c| c.manifest.eq_ignore_ascii_case(manifest))
-        })
-    };
-    for resident in &frame.node.resident {
-        if !resident.level.eq_ignore_ascii_case("gpu") {
-            continue;
-        }
-        if resident
-            .checkpoints
-            .iter()
-            .any(|ckpt| !is_birefnet_checkpoint(ckpt) && manifest_is_heavy(ckpt))
-        {
-            return true;
-        }
-    }
-    frame.warm.iter().any(|item| {
-        let is_birefnet = match &item.source {
-            Some(v1::WarmSource::Release(r)) => r.package.to_ascii_lowercase().contains("birefnet"),
-            Some(v1::WarmSource::Installation(s)) => s.to_ascii_lowercase().contains("birefnet"),
-            None => false,
-        };
-        item.holds.eq_ignore_ascii_case("gpu")
-            && !is_birefnet
-            && item.models.iter().any(|choice| {
-                frame.models.iter().any(|held| {
-                    held.total_bytes >= HEAVY_WARM_MODEL_BYTES
-                        && (held.model.eq_ignore_ascii_case(&choice.model)
-                            || (!choice.manifest.is_empty()
-                                && held.checkpoints.iter().any(|c| c.manifest.eq_ignore_ascii_case(&choice.manifest))))
-                })
-            })
-    })
-}
-
-fn build_birefnet_candidates(
-    api: &Api,
-    offers: &[Offer],
-    birefnet_models: &[v1::ModelRef],
-    parent_on: Option<&On>,
-    now: i64,
-    only_live: bool,
-) -> Vec<BirefnetCandidate> {
-    offers
-        .iter()
-        .filter_map(|offer| {
-            let On::Machine(name) = &offer.machine else { return None };
-            let live_frame = api.machines.live_frame(name);
-            if only_live && live_frame.is_none() {
-                return None;
-            }
-            let frame = live_frame.or_else(|| api.machines.frame(name));
-            let holds_heavy_warm_model = frame
-                .as_ref()
-                .is_some_and(|f| frame_holds_heavy_warm_model(f, birefnet_models));
-            let effective_busy = if offer.busy_gpus > 0 { offer.busy_gpus } else { offer.load };
-            let free_gpus = offer.serving_gpus.saturating_sub(effective_busy);
-            Some(BirefnetCandidate {
-                machine: offer.machine.clone(),
-                fits: offer.fits,
-                is_local: offer.machine.is_local(),
-                is_parent_machine: parent_on.is_some_and(|p| *p == offer.machine),
-                ready: offer.ready_at_ms.is_none(),
-                free_gpus,
-                serving_gpus: offer.serving_gpus,
-                load: offer.load,
-                birefnet_warm: offer.warm,
-                fetch_bytes: offer.fetch_bytes,
-                holds_heavy_warm_model,
-                waits_ms: offer.waits_ms(now),
-                finish_at_ms: offer.finish_at_ms,
-                start_at_ms: offer.start_at_ms,
-            })
-        })
-        .collect()
-}
-
-fn birefnet_candidate_stalled(c: &BirefnetCandidate) -> bool {
-    c.waits_ms.is_some_and(|w| w > BIREFNET_STALL_MS)
-        || (c.serving_gpus > 0 && c.free_gpus == 0 && c.waits_ms.is_none_or(|w| w > BIREFNET_STALL_MS))
-        || (c.serving_gpus == 0 && c.load > 0)
-}
-
-fn birefnet_candidate_risks_heavy_pod(c: &BirefnetCandidate) -> bool {
-    !c.birefnet_warm && c.serving_gpus <= 1 && (c.holds_heavy_warm_model || c.is_parent_machine)
-}
-
-fn select_birefnet_machine(candidates: &[BirefnetCandidate], now: i64) -> Option<&On> {
-    let fitting: Vec<&BirefnetCandidate> = candidates.iter().filter(|c| c.fits).collect();
-    if fitting.is_empty() {
-        return None;
-    }
-    let ready_pool: Vec<&BirefnetCandidate> = fitting.iter().copied().filter(|c| c.ready).collect();
-    let pool = if ready_pool.is_empty() { fitting } else { ready_pool };
-    pool.into_iter()
-        .min_by_key(|c| {
-            let stalled = birefnet_candidate_stalled(c);
-            let risks_heavy_pod = birefnet_candidate_risks_heavy_pod(c);
-            let cpu_only = c.serving_gpus == 0;
-            let load_per_gpu_milli = u64::from(c.load).saturating_mul(1000) / u64::from(c.serving_gpus.max(1));
-            let eta_bucket_s = c
-                .finish_at_ms
-                .or(c.start_at_ms)
-                .map_or(i64::MAX, |at| (at - now).max(0) / 1_000);
-            (
-                !c.ready,
-                stalled,
-                risks_heavy_pod,
-                !c.birefnet_warm,
-                c.fetch_bytes > 0,
-                cpu_only,
-                eta_bucket_s,
-                load_per_gpu_milli,
-                std::cmp::Reverse(c.free_gpus),
-                c.fetch_bytes,
-                c.is_local,
-                c.machine.to_string(),
-            )
-        })
-        .map(|c| &c.machine)
 }
 
 /// A run's models as it chose them (`--model`), as a box names them: what it fetches and is timed by (cl-1279: a row is of a model).
@@ -8758,83 +8536,6 @@ mod audit_tests {
         assert!(!prefers_cleaned_refs("_/qwen-image-2", "upscale"));
         assert!(!prefers_cleaned_refs("acme/qwen-image-2", "image"));
         assert!(!prefers_cleaned_refs("acme/minimax-h3", "generate"));
-    }
-
-    fn birefnet_cand(name: &str) -> BirefnetCandidate {
-        BirefnetCandidate {
-            machine: On::Machine(name.into()),
-            fits: true,
-            is_local: name == "local",
-            is_parent_machine: false,
-            ready: true,
-            free_gpus: 1,
-            serving_gpus: 1,
-            load: 0,
-            birefnet_warm: false,
-            fetch_bytes: 0,
-            holds_heavy_warm_model: false,
-            waits_ms: Some(0),
-            finish_at_ms: Some(2_000),
-            start_at_ms: Some(1_000),
-        }
-    }
-
-    #[test]
-    fn select_birefnet_routes_to_idle_local_or_peer_instead_of_busy_or_heavy_parent_pod() {
-        let now = 1_000;
-
-        // 1. Pinned heavy pod `keena` is busy for 4 minutes; idle `local` GPU takes BiRefNet immediately.
-        let mut keena_busy = birefnet_cand("keena");
-        keena_busy.is_parent_machine = true;
-        keena_busy.free_gpus = 0;
-        keena_busy.load = 1;
-        keena_busy.waits_ms = Some(240_000);
-        keena_busy.finish_at_ms = Some(now + 241_000);
-        let local_idle = birefnet_cand("local");
-        assert_eq!(
-            select_birefnet_machine(&[keena_busy.clone(), local_idle.clone()], now),
-            Some(&On::Machine("local".into()))
-        );
-
-        // 2. Busy 1-GPU `keena` + busy 1-GPU `gremmy` vs half-idle 2-GPU `zodd` (1/2 free): `zodd` wins.
-        let mut zodd_half_idle = birefnet_cand("zodd");
-        zodd_half_idle.serving_gpus = 2;
-        zodd_half_idle.free_gpus = 1;
-        zodd_half_idle.load = 1;
-        let mut gremmy_busy = birefnet_cand("gremmy");
-        gremmy_busy.free_gpus = 0;
-        gremmy_busy.load = 1;
-        gremmy_busy.waits_ms = Some(60_000);
-        assert_eq!(
-            select_birefnet_machine(&[keena_busy.clone(), gremmy_busy, zodd_half_idle], now),
-            Some(&On::Machine("zodd".into()))
-        );
-
-        // 3. Idle 1-GPU parent pod `keena` holding a warm 50 GB DiT vs idle `local`: `local` protects `keena`'s warm DiT.
-        let mut keena_heavy = birefnet_cand("keena");
-        keena_heavy.is_parent_machine = true;
-        keena_heavy.holds_heavy_warm_model = true;
-        assert_eq!(
-            select_birefnet_machine(&[keena_heavy, local_idle], now),
-            Some(&On::Machine("local".into()))
-        );
-
-        // 4. Busy `keena` vs idle CPU-only `local`: `local` CPU finishes in seconds instead of stalling 4 minutes.
-        let mut local_cpu = birefnet_cand("local");
-        local_cpu.serving_gpus = 0;
-        local_cpu.free_gpus = 0;
-        local_cpu.finish_at_ms = Some(now + 3_000);
-        assert_eq!(
-            select_birefnet_machine(&[keena_busy, local_cpu.clone()], now),
-            Some(&On::Machine("local".into()))
-        );
-
-        // 5. Idle remote GPU `gremmy` beats idle CPU-only `local`.
-        let gremmy_idle = birefnet_cand("gremmy");
-        assert_eq!(
-            select_birefnet_machine(&[local_cpu, gremmy_idle], now),
-            Some(&On::Machine("gremmy".into()))
-        );
     }
 
     #[test]

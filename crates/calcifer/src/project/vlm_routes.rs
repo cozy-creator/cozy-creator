@@ -704,7 +704,6 @@ pub(super) async fn rewrite_prompt(
         presence_penalty,
         thinking,
         stop,
-        timeout: vlm::DEFAULT_TIMEOUT,
         cancel: Some(project_cancel_signal(&api, &project.root)),
     };
     let vlm_stream = vlm::stream_chat(&backend, chat_req)
@@ -928,7 +927,6 @@ pub(super) async fn caption_asset(
         presence_penalty: None,
         thinking: false,
         stop: Vec::new(),
-        timeout: vlm::DEFAULT_TIMEOUT,
         cancel: Some(project_cancel_signal(&api, &project.root)),
     };
 

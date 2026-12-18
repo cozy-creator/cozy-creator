@@ -2221,9 +2221,8 @@ impl Machines {
             seen.stopped &= frame.node.phase == v1::NodePhase::Releasing;
             seen.streaming = true;
             // What this computer has installed is in the tool list: a change there is told (cl-1126).
-            // A public repository's code moved to another commit is another install (cl-1127).
             let installs = |frame: &v1::StatusFrame| frame.environments.iter()
-                .map(|env| (env.package.clone(), env.release.clone(), env.hub.clone(), crate::git_code::installed_from(&env.manifest)))
+                .map(|env| (env.package.clone(), env.release.clone(), env.hub.clone()))
                 .collect::<std::collections::BTreeSet<_>>();
             installed = name == "local" && seen.frame.as_ref().is_none_or(|last| installs(last) != installs(&frame));
             seen.frame = Some(frame);
@@ -3402,7 +3401,7 @@ fn environment(env: &v1::Environment, hubs: &Hubs) -> wire::Environment {
         runtime: env.runtime.clone(),
         level: env.level.clone(),
         warning: env.warning.clone(),
-        origin: crate::git_code::installed_from(&env.manifest).unwrap_or_default(),
+        origin: String::new(),
     }
 }
 

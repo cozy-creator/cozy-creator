@@ -3359,7 +3359,10 @@ pub(crate) fn ended_why(machine: &str, reason: &str) -> String {
 }
 
 /// Why run `id`'s attempt before this one stopped, in one line: what its record's `retry` says (cl-1173).
+/// Also drops the previous attempt's `outputs` rows in the same transaction so the new attempt's
+/// revisions (numbered from 1 again) are never skipped by `put_output` or mismatched on export (cl-1401).
 fn retried(tx: &Transaction, id: &str, why: &str) -> Result<()> {
+    tx.execute("DELETE FROM outputs WHERE run = ?1", [id])?;
     tx.execute("INSERT OR REPLACE INTO run_retries (run, why) VALUES (?1, ?2)", params![id, seal_run_text(tx, id, &run_context(id, "retry"), why)?])?;
     Ok(())
 }

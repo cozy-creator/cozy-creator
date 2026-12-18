@@ -28,7 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use api::{calcifer::On, config::Origin, error::Error, machine as v1};
+use api::{calcifer::On, error::Error, machine as v1};
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 
@@ -254,10 +254,6 @@ fn not_a_draft(asking: &Asking, i: usize) -> Option<&'static str> {
     stand.version().zip(stand.inputs.as_ref()).is_some_and(take).then_some("it already has a take of what it asks now")
 }
 
-/// Local code carried to a machine by a guess (`item`), by machine and its package's manifest: written there once, its source as staged.
-static CARRIED: LazyLock<Mutex<std::collections::HashMap<(String, String), v1::LocalSource>>> = LazyLock::new(Mutex::default);
-/// One carry of local code to a machine at a time, by machine and manifest: a round going beside it (`ROUNDS`) waits and takes it.
-static CARRYING: LazyLock<Mutex<std::collections::HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Mutex::default);
 /// The functions whose Hub reads are read ahead (`fit::read_ahead`): by Hub, package, release and function.
 static READ_AHEAD: LazyLock<Mutex<HashSet<(String, String, String, String)>>> = LazyLock::new(Mutex::default);
 
@@ -579,47 +575,7 @@ async fn item(api: &Arc<Api>, host: &Host, project: &Project, hub: &str, (name, 
         None => crate::stages::stage("package", host.foreseen(hub, with, dir, std::slice::from_ref(machine))).await?,
     };
     let Some(renderer) = package.first_making(kind) else { return Ok(Err(Cow::Owned(format!("{} makes no {kind}", package.name)))) };
-    let source = match &renderer.local {
-        None => v1::Source::Release(v1::Release { package: renderer.package.clone(), release: renderer.release.clone(), digest: recorded(api, project, hub, &renderer)?, ..Default::default() }),
-        // Carried to its machine as a run of it carries it (#3646), its files and manifest written there before the item, so a fresh
-        // rental installs it too (frozen-RC 44000183889: H3 from a checkout never got ready on one); once a machine has them, by its
-        // manifest alone. An encrypted project's own code goes ahead as its files do, by the same carry and through its project's
-        // check (`Calcifer::ship`; Paul, 11-18: "even for encrypted projects, sending ahead of time is fine. What really matters is
-        // that we can trust the remote machine as safe"). On this computer it stays in its vault, where its run reads it. Code beside
-        // the project (a dev home's checkout, `~/…`) isn't the project's.
-        Some(path) => {
-            let On::Machine(on) = machine else { return Ok(Err(Cow::Owned(format!("its local code would go to {machine}, no one machine")))) };
-            let own = path.starts_with(dir) && crate::private_io::of_path(dir)?.is_some_and(|scope| !scope.storage.ordinary);
-            if own && on == "local" {
-                return Ok(Err(Cow::Borrowed("its code is this encrypted project's own, which stays in its vault on this computer")));
-            }
-            let carried = (on.clone(), package.manifest.clone());
-            let turn = lock(&CARRYING).entry(carried.clone()).or_default().clone();
-            let _carrying = turn.lock().await;
-            let mut held = lock(&CARRIED).get(&carried).cloned();
-            // There already, a run of it having carried it: carried by its manifest alone.
-            if held.is_none() && crate::stages::stage("held there", is_there(api, on, &package.manifest)).await {
-                let source = v1::LocalSource { manifest: package.manifest.clone() };
-                lock(&CARRIED).insert(carried.clone(), source.clone());
-                held = Some(source);
-            }
-            let source = match held {
-                Some(source) => source,
-                None => {
-                    let hubs = &api.machines.hubs;
-                    let origin = Origin::parse(&if hub.is_empty() { hubs.default_origin() } else { hub.to_owned() })?;
-                    let staged = crate::stages::stage("source", crate::local_code::source(hubs.home(), &crate::local_code::own(api, path)?, hubs, &origin)).await?;
-                    let theirs = own.then(|| (project.id(), project.folder_root()));
-                    if let Err(why) = crate::stages::stage("carried", api.calcifer.ship(on, theirs, &staged.inputs)).await {
-                        return Ok(Err(Cow::Owned(format!("its local code wasn't carried to {on}: {why}"))));
-                    }
-                    lock(&CARRIED).insert(carried, staged.source.clone());
-                    staged.source
-                }
-            };
-            v1::Source::Local(source)
-        }
-    };
+    let source = v1::Source::Release(v1::Release { package: renderer.package.clone(), release: renderer.release.clone(), digest: recorded(api, project, hub, &renderer)?, ..Default::default() });
     let request = crate::stages::stage("bind", async { asking.request(name, &package, &renderer.function) }).await;
     // What its request is, as its machine will plan it: the fields it sends, and what its rules make of them.
     // Evaluated off the tokio worker pool using the package's admitted rules (cl-1364).
@@ -661,7 +617,7 @@ async fn item(api: &Arc<Api>, host: &Host, project: &Project, hub: &str, (name, 
     lock(&MADE).insert((dir.to_string_lossy().into_owned(), name.to_owned()), made_of);
     let mut spec = super::predicted(&renderer, made, request, seed, source)?;
     // Its LoRAs at the strengths its render's record gives them (cl-1281: 44394166400's styled differed in `models`, so wasn't adopted).
-    crate::hub::models::recommended(&api.machines.hubs, hub, &mut spec.models).await;
+    let _ = crate::hub::models::recommended(&api.machines.hubs, hub, &mut spec.models).await;
     // Its files as its run lists them (cl-1123), for every project, an encrypted one's too: the item is its render's request to the byte.
     // They go to its machine behind the item, its plan reading none of them (44065133454: a first write held the edit's guess 1.4 s),
     // and behind every run's carry, by a run's link and through a run's check, an encrypted project's only to one of this account's own
@@ -681,17 +637,7 @@ async fn item(api: &Arc<Api>, host: &Host, project: &Project, hub: &str, (name, 
         })
         .collect();
     // Its key is its machine's list's to give (`Lists::key`).
-    // Local code's interface as read here: its machine resolves its slots while it installs the code (cl-1123).
-    let interface = renderer.local.as_ref().and_then(|_| v1::Json::parse(package.document().to_string()).ok());
-    Ok(Ok((v1::Predicted { key: String::new(), spec, interface }, package.name.clone() + "/" + &renderer.function, key, files)))
-}
-
-/// `machine` holds local source `manifest` whole, as Calcifer kept it.
-async fn is_there(api: &Api, machine: &str, manifest: &str) -> bool {
-    match crate::local_code::kept_manifest(api.machines.hubs.home(), manifest) {
-        Some((digest, length)) => api.calcifer.holds(machine, &digest, length).await,
-        None => false,
-    }
+    Ok(Ok((v1::Predicted { key: String::new(), spec, interface: None }, package.name.clone() + "/" + &renderer.function, key, files)))
 }
 
 /// The digest `renderer`'s release must install (xs-196): the one this project's lock recorded at its first run of it, else its card's.

@@ -208,34 +208,11 @@ fn newest_first<T>(mut items: Vec<T>, version: impl Fn(&T) -> &str) -> Vec<T> {
     sorted
 }
 
-/// `cozy/package_install`: the warm run that installs a package's environment on `on`, the request's `code` when it is local
-/// code, which retires nothing.
+/// `cozy/package_install`: the warm run that installs a published package's environment on `on`.
 pub(super) async fn install(api: &Arc<Api>, hub: &Origin, on: On, agreed: Option<Agreed>, code: Option<LocalCode>, ask: PackageInstall) -> Result<Planned, Refusal> {
     let home = api.machines.hubs.home();
-    // A public repository's URL (cl-1127): fetched here at its commit, then installed as local code is, said with its commit.
-    let mut fetched = None;
-    let code = match code {
-        Some(code) => Some(code),
-        None => match crate::git_code::target(&ask.package) {
-            Some(found) => {
-                let (path, function) = found.map_err(Refusal)?;
-                if let Some(function) = function {
-                    let said = format!("{} names the function {function}: install its package's folder.", ask.package.trim());
-                    return Err(Refusal(Error::new(Kind::Usage, "package_ref_invalid", said)));
-                }
-                fetched = crate::git_code::origin_of(&path);
-                Some(crate::local_code::own(api, &path).map_err(Refusal)?)
-            }
-            None => None,
-        },
-    };
-    if let Some(code) = &code {
-        let source = crate::local_code::source(home, code, &api.machines.hubs, hub).await.map_err(Refusal)?;
-        crate::maintenance_source::keep_derived(api,code,&source).map_err(Refusal)?;
-        let notes: Vec<String> = fetched.iter().map(crate::git_code::Origin::said).collect();
-        let mut submit = crate::local_code::install_run(home, hub.as_str(), on, &source);
-        submit.agreed = agreed;
-        return Ok(Planned::Run { submit: Box::new(submit), after: Some(After::Keep(source.filed())), notes, mirror: None });
+    if code.is_some() {
+        return Err(Refusal(crate::runs::target::retired_python_local_code()));
     }
     if api::target::written_as_path(&ask.package) {
         return Err(Refusal(crate::runs::target::by_path(&ask.package)));

@@ -1566,7 +1566,6 @@ pub(crate) async fn route_with_backend(
         presence_penalty: None,
         thinking: false,
         stop: Vec::new(),
-        timeout: vlm::DEFAULT_TIMEOUT,
         cancel,
     };
     let raw_output = vlm::complete_chat(backend, chat_req).await?;
@@ -1741,7 +1740,6 @@ pub(crate) async fn route_with_api_options(
         presence_penalty: None,
         thinking: false,
         stop: Vec::new(),
-        timeout: vlm::DEFAULT_TIMEOUT,
         cancel,
     };
     let raw_output = vlm::complete_chat(backend, chat_req).await?;

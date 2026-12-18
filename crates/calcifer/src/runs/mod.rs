@@ -140,7 +140,6 @@ pub(crate) async fn priced_with_key(api: &Arc<Api>, key: Option<&str>, ask: RunR
 }
 
 async fn priced_scoped(api: &Arc<Api>, key: Option<&str>, mut ask: RunRequest) -> Result<Option<RunQuote>, Error> {
-    let home = api.machines.hubs.home();
     let code = ask.code.clone();
     if code.is_none() && is_auto_run_request(&ask) {
         let req_digest = digest(&ask);
@@ -154,20 +153,9 @@ async fn priced_scoped(api: &Arc<Api>, key: Option<&str>, mut ask: RunRequest) -
             return Box::pin(quote_auto_ceiling(api, &ask)).await;
         }
     }
-    let bound = match &code {
-        // Local `.wasm` files resolve directly without Python `local_code::source`.
-        Some(code) if !code.at.ends_with(".wasm") => {
-            let on = ask.on.first().cloned().unwrap_or_else(|| default_on(api));
-            let hub = hub(api, &ask.hub);
-            let origin = api::config::Origin::parse(&hub)?;
-            let source = crate::local_code::source(home, code, &api.machines.hubs, &origin).await?;
-            crate::maintenance_source::keep_derived(api,code,&source)?;
-            crate::local_code::install_run(home, &hub, on, &source)
-        }
-        _ => match prepare(api, "quote", &ask, For::Quote).await? {
-            Prepared::Run { submit, .. } => submit,
-            Prepared::Install(_) | Prepared::Cozy(..) => unreachable!("a published target installs nothing first"),
-        },
+    let bound = match prepare(api, "quote", &ask, For::Quote).await? {
+        Prepared::Run { submit, .. } => submit,
+        Prepared::Install(_) | Prepared::Cozy(..) => unreachable!("a published target installs nothing first"),
     };
     // A `new` run that a machine up or on its way finishes sooner goes there, and rents nothing (cl-915).
     if !matches!(bound.on, On::New(_)) {
@@ -383,10 +371,7 @@ pub(crate) async fn request_with_priority(
     let auto_note = auto_routed.as_ref().map(|(_, note)| note.clone());
     let auto_provenance = auto_routed.map(|(plan, _)| plan.provenance);
     let prepared = prepare(api, key, &ask, For::Run).await?;
-    let lock = match &ask.code {
-        Some(code) => made_lock(api, &ask, code).await,
-        None => None,
-    };
+    let lock = None;
     match prepared {
         Prepared::Install(run) => {
             let mut notes: Vec<Note> = updating(api, &run, ask.project.is_some()).await.into_iter().collect();
@@ -977,17 +962,6 @@ async fn resolve_or_prepare_auto_run(
     Ok(AutoStep::Routed(plan, note))
 }
 
-/// The lock Calcifer made for the request's local code as `prepare` locked it, in its project's view: for the client to write
-/// into the package's folder (cl-871).
-async fn made_lock(api: &Arc<Api>, ask: &RunRequest, code: &LocalCode) -> Option<String> {
-    let scope = match ask.project.as_deref() {
-        Some(project) => crate::private_io::of_output(&crate::project::landing(&crate::project::named(api, project).ok()?)).ok()?,
-        None => None,
-    };
-    let origin = api::config::Origin::parse(&hub(api, &ask.hub)).ok()?;
-    crate::private_io::context(scope, async { crate::local_code::made(api.machines.hubs.home(), code, &origin) }).await
-}
-
 /// The files a submission's call is given, with their hashes: not a folder's manifest or its members, nor local code's own.
 fn given(submit: &SubmitRun) -> Vec<(PathBuf, String)> {
     let staged = |digest: &str| submit.inputs.iter().find(|input| input.digest.to_string() == digest).map(|input| input.path.clone());
@@ -1121,18 +1095,18 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         project_of(api, ask)?;
     }
     let hub = hub(api, &ask.hub);
-    let agreed = ask.agreed.clone();
     // Given something to run with, a package of one function runs it; given nothing, it is listed.
     let given = !ask.terms.is_empty() || ask.input.is_some() || ask.input_text.is_some() || !ask.files.is_empty() || ask.warm.is_some();
     // A run resolves on its machine; a quote or an estimate only reads, installing, starting, moving or updating nothing (cl-1115).
     let mut resolved = match purpose {
-        For::Run => Box::pin(target::resolve(api, &hub, &ask.target, ask.code.as_ref(), &on, ask.warm.is_some(), given, key, agreed)).await?,
+        For::Run => Box::pin(target::resolve(api, &hub, &ask.target, ask.code.as_ref(), &on, given)).await?,
         For::Quote | For::Estimate(_) => Box::pin(target::foreseen(api, &hub, &ask.target, ask.code.as_ref(), &on)).await?,
     };
-    if let Resolved::Release { package, card, release, wasm, .. } = &mut resolved
-        && let Some(builtin) = builtin_override_for_card(package, card, release.as_deref(), wasm.is_some())
     {
-        merge_builtin_interface_fields(builtin, &mut card.interface);
+        let Resolved::Release { package, card, release, wasm, .. } = &mut resolved;
+        if let Some(builtin) = builtin_override_for_card(package, card, release.as_deref(), wasm.is_some()) {
+            merge_builtin_interface_fields(builtin, &mut card.interface);
+        }
     }
     // cozy updates itself first for a release only a newer cozy's line runs (cl-978); a quote or an estimate says so.
     let cozy = match &resolved {
@@ -1161,45 +1135,27 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         }
         _ => None,
     };
-    let (package, function, code) = match &resolved {
-        Resolved::Release { package, function, card, release, wasm, .. } => {
-            let card_ref = staged_card.as_ref().map(|(digest, _)| digest.as_str());
-            let extra_files: &[StagedInput] = staged_card
-                .as_ref()
-                .map_or(&[], |(_, files)| files.as_slice());
-            let code = Code {
-                package,
-                interface: &card.interface,
-                summary: card.summary(),
-                release: Some(&card.release),
-                source: spec::Source::Release(
-                    Some(&card.release),
-                    card.digest().unwrap_or_default(),
-                    card_ref,
-                ),
-                builtin_override: builtin_override_for_card(package, card, release.as_deref(), wasm.is_some()),
-                files: extra_files,
-                on: on.clone(),
-            };
-            (package.as_str(), function.as_deref(), code)
-        }
-        Resolved::Local { local, interface, function } => {
-            let Some(interface) = interface else {
-                let install = local.install.clone().expect("an uninstalled local target is being installed");
-                return Ok(Prepared::Install(install));
-            };
-            let code = Code {
-                package: &local.package,
-                interface,
-                summary: "",
-                release: None,
-                source: spec::Source::Local { source: &local.source, installation: local.installation.as_deref() },
-                builtin_override: None,
-                files: &local.files,
-                on: local.machine.clone().map_or_else(|| on.clone(), On::Machine),
-            };
-            (local.package.as_str(), function.as_deref(), code)
-        }
+    let (package, function, code) = {
+        let Resolved::Release { package, function, card, release, wasm, .. } = &resolved;
+        let card_ref = staged_card.as_ref().map(|(digest, _)| digest.as_str());
+        let extra_files: &[StagedInput] = staged_card
+            .as_ref()
+            .map_or(&[], |(_, files)| files.as_slice());
+        let code = Code {
+            package,
+            interface: &card.interface,
+            summary: card.summary(),
+            release: Some(&card.release),
+            source: spec::Source::Release(
+                Some(&card.release),
+                card.digest().unwrap_or_default(),
+                card_ref,
+            ),
+            builtin_override: builtin_override_for_card(package, card, release.as_deref(), wasm.is_some()),
+            files: extra_files,
+            on: on.clone(),
+        };
+        (package.as_str(), function.as_deref(), code)
     };
     // Refused or listed before anything starts or installs.
     let Some(function) = function.or(target::only_function(code.interface).filter(|_| given)) else {
@@ -1306,20 +1262,9 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                 (on, offers, placed) = (machine, offered, true);
             }
         }
-        Resolved::Local { local, .. } if estimates => {
-            let function = format!("{}/{}", local.source.manifest, callable.name);
-            let jobs: Vec<crate::placement::Job> = (0..count)
-                .map(|copy| crate::placement::Job { key: copy.to_string(), target: named.clone(), function: function.clone(), size: size.clone(), gpus, gpu: needs_gpu, on: set.clone(), cost: cost.clone(), ..Default::default() })
-                .collect();
-            let (offered, said) = crate::placement::offers(api, &jobs, false).await;
-            notes.extend(said.into_iter().map(|message| Note { level: NoteLevel::Warning, message }));
-            offers = offered;
-        }
         _ => {}
     }
-    if let Resolved::Release { .. } = &resolved {
-        submit.on = on.clone();
-    }
+    submit.on = on.clone();
     api::calcifer::local_usable(&submit.on.to_string())?;
     if purpose == For::Run && !remote_inputs.is_empty() {
         resolve_remote_inputs_for_target(api, &mut submit, &mut notes, remote_inputs).await?;

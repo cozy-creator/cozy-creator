@@ -13,8 +13,8 @@
 use std::{
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex},
-    time::{Duration, Instant},
+    sync::Arc,
+    time::Duration,
 };
 
 use axum::{
@@ -48,10 +48,8 @@ use serde_json::{Map, Value};
 
 use crate::{
     api::{Api, Refusal, parse},
-    local_code,
     packages_store::{InstallInput, MAX_WASM_BYTES, PackagesStore},
-    private_io,
-    project::{self, vault},
+    project::vault,
     runs::{self, target},
 };
 
@@ -117,18 +115,6 @@ pub(crate) async fn listed_for(
 async fn list_tools(api: &Arc<Api>, asked: Asked) -> Result<Json<Tools>, Refusal> {
     let hub = runs::hub(api, asked.hub.as_deref().unwrap_or_default());
     let q = asked.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
-    let local = match asked.project.as_deref() {
-        Some(named) => {
-            let root = project::named(api, named).map_err(Refusal)?;
-            let scope = private_io::of_output(&project::landing(&root)).map_err(Refusal)?;
-            private_io::context(scope, async {
-                let local = project::local_code_named(api, named)?;
-                Ok::<_, Refusal>(Box::pin(read_local(api, &hub, local)).await)
-            })
-            .await?
-        }
-        None => vec![],
-    };
     let built_in: Vec<Tool> = builtins::tools();
     let seen_packages: BTreeSet<String> = built_in.iter().map(|tool| tool.package.clone()).collect();
     let wasm_tools: Vec<Tool> = api
@@ -140,7 +126,6 @@ async fn list_tools(api: &Arc<Api>, asked: Asked) -> Result<Json<Tools>, Refusal
 
     let mut tools: Vec<Tool> = [tool::edit(), tool::auto_tool("image")]
         .into_iter()
-        .chain(local)
         .chain(built_in)
         .chain(wasm_tools)
         .collect();
@@ -902,126 +887,6 @@ async fn download_wasm_bounded(url: &str) -> Result<Vec<u8>, Error> {
     }
     Ok(out)
 }
-
-/// The tools of each local package `named`, by its path as it's written, and saying they're local: what a project's nodes name,
-/// read as the list reads it for every machine (`local_code::read_source`). One that can't be read is left out, and a render says why.
-async fn read_local(api: &Arc<Api>, hub: &str, named: Vec<(String, PathBuf)>) -> Vec<Tool> {
-    let scope = private_io::current();
-    let private = scope.is_some();
-    let reads: Vec<_> = named
-        .into_iter()
-        .map(|(written, path)| (written, reading(api, hub, scope.clone(), path)))
-        .collect();
-    let now = tokio::time::Instant::now() + LOCAL_NOW;
-    let mut tools = vec![];
-    for (written, read) in reads {
-        let Ok(Some(described)) = tokio::time::timeout_at(now, read).await else {
-            continue;
-        };
-        let (package, document) = match described {
-            Ok(described) => described,
-            Err(why) => {
-                if !private {
-                    tracing::warn!("{written} isn't listed: {}", why.message);
-                }
-                continue;
-            }
-        };
-        let Ok(interface) = Interface::parse(&document) else {
-            continue;
-        };
-        tools.extend(
-            tool::tools_of(&package, "local", &interface, "")
-                .into_iter()
-                .map(|tool| Tool {
-                    id: format!("{written}/{}", tool.function),
-                    package: written.clone(),
-                    installs: Some(package.clone()),
-                    local: true,
-                    ..tool
-                }),
-        );
-    }
-    tools
-}
-
-/// One reading of local code, shared by every list that asks for it while it goes: none if it ended without an answer.
-type Reading = futures_util::future::Shared<
-    futures_util::future::BoxFuture<'static, Option<Result<(String, Value), Error>>>,
->;
-
-/// The readings going, by project, Hub and path.
-static READING: LazyLock<Mutex<HashMap<(Option<String>, String, PathBuf), Reading>>> =
-    LazyLock::new(Mutex::default);
-
-fn reading(
-    api: &Arc<Api>,
-    hub: &str,
-    scope: Option<private_io::Scope>,
-    path: PathBuf,
-) -> Reading {
-    use futures_util::FutureExt as _;
-    let key = (
-        scope.as_ref().map(|scope| scope.storage.project_id.clone()),
-        hub.to_owned(),
-        path.clone(),
-    );
-    let mut going = READING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(read) = going.get(&key) {
-        return read.clone();
-    }
-    let (api, hub, began, held) = (api.clone(), hub.to_owned(), Instant::now(), key.clone());
-    let task = tokio::spawn(private_io::context(scope.clone(), async move {
-        let root = scope
-            .as_ref()
-            .map(|scope| vault::logical(&scope.storage.view_root));
-        let (_turn, admitted) = loop {
-            let turn = LOCAL_READS.acquire().await;
-            let Some(root) = &root else {
-                break (turn, None);
-            };
-            match vault::try_admit_root(root)? {
-                Some(read) => break (turn, Some(read)),
-                None => {
-                    drop(turn);
-                    drop(vault::admit_root(root).await?);
-                }
-            }
-        };
-        let code = staged(&api, &path);
-        drop(admitted);
-        Box::pin(local_code::read_source(&api, &code?, &hub)).await
-    }));
-    let read = async move {
-        let described = task.await.ok();
-        READING
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&held);
-        if began.elapsed() >= LOCAL_NOW
-            && described
-                .as_ref()
-                .is_some_and(|read| read.as_ref().is_ok_and(|(_, doc)| Interface::parse(doc).is_ok()))
-        {
-            crate::events::tools_changed();
-        }
-        described
-    }
-    .boxed()
-    .shared();
-    tokio::spawn(read.clone());
-    going.insert(key, read.clone());
-    read
-}
-
-fn staged(api: &Api, path: &Path) -> Result<api::code::LocalCode, Error> {
-    local_code::own(api, path)
-}
-
-const LOCAL_NOW: Duration = Duration::from_millis(250);
-static LOCAL_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 /// Whether every word of `q` is in `tool`'s package name, title, or label.
 fn says(tool: &Tool, q: &str) -> bool {

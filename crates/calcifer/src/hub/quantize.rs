@@ -38,7 +38,7 @@ struct Source {
 
 /// The run of `package`'s `quantize` that writes `lane` from the checkpoint `model` names into the
 /// checkpoint's own model, with each calibration model it builds bound to that checkpoint.
-pub(super) async fn plan(api: &Arc<Api>, key: &str, hub: &Origin, on: On, agreed: Option<Agreed>, code: Option<LocalCode>, ask: ModelQuantize) -> Result<Planned, Refusal> {
+pub(super) async fn plan(api: &Arc<Api>, _key: &str, hub: &Origin, on: On, agreed: Option<Agreed>, code: Option<LocalCode>, ask: ModelQuantize) -> Result<Planned, Refusal> {
     let lane = refs::label("--lane", &ask.lane).map_err(Refusal)?;
     let model = ModelRef::parse(&ask.model).map_err(Refusal)?;
     let target = match &code {
@@ -46,13 +46,8 @@ pub(super) async fn plan(api: &Arc<Api>, key: &str, hub: &Origin, on: On, agreed
         None if api::target::written_as_path(&ask.package) => return Err(Refusal(crate::runs::target::by_path(&ask.package))),
         None => published(&ask.package)?,
     };
-    let (package, interface, release) = match Box::pin(resolve(api, hub, &target, code.as_ref(), &on, false, true, key, agreed)).await.map_err(Refusal)? {
-        Resolved::Release { package, card, .. } => (package, card.interface, card.release),
-        Resolved::Local { local, interface: None, .. } => {
-            return Ok(Planned::Preparing(Box::new(local.install.expect("an uninstalled local target is being installed"))));
-        }
-        Resolved::Local { local, interface: Some(interface), .. } => (local.package, interface, local.source.manifest),
-    };
+    let Resolved::Release { package, card, .. } = Box::pin(resolve(api, hub, &target, code.as_ref(), &on, true)).await.map_err(Refusal)?;
+    let (interface, release) = (card.interface, card.release);
     let source = checkpoint(api, hub, &model, &lane).await?;
     let found = recipes(&interface, &lane, &source.components);
     let named = match release.starts_with("sha256:") {
