@@ -18,6 +18,7 @@ use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::WeightLoader;
+use strassen::yield_gate::StepYieldGate;
 use strassen::{Error, Result};
 use strassen_components::hires::{
     compute_tile_ranges, hiflow_anchor_weight, hiflow_guide_velocity_host_f32,
@@ -1009,6 +1010,7 @@ pub struct HunyuanImage3Pipeline {
     pub tokenizer: Option<Tokenizer>,
     pub special_tokens: Option<HunyuanSpecialTokens>,
     loras: Option<Arc<LoraSet>>,
+    yield_gate: Option<Arc<StepYieldGate>>,
     variant_name: String,
     engine: Option<Arc<Engine>>,
 }
@@ -1040,6 +1042,7 @@ impl HunyuanImage3Pipeline {
             tokenizer: None,
             special_tokens: None,
             loras: None,
+            yield_gate: None,
             variant_name,
             engine: None,
         })
@@ -1083,6 +1086,45 @@ impl HunyuanImage3Pipeline {
     /// Borrow the currently attached runtime [`LoraSet`], if any.
     pub fn loras(&self) -> Option<&Arc<LoraSet>> {
         self.loras.as_ref()
+    }
+
+    /// Attach a cooperative Tier 2 [`StepYieldGate`] (`xs-262`) checked lock-free between denoise
+    /// and autoregressive think steps so an interactive request can pause and reclaim 80B MoE
+    /// `varena` VMM weight slabs without losing latent or KV-cache progress.
+    pub fn with_yield_gate(mut self, gate: Arc<StepYieldGate>) -> Self {
+        self.yield_gate = Some(gate);
+        self
+    }
+
+    /// Replace or clear the attached [`StepYieldGate`] on this pipeline.
+    pub fn set_yield_gate(&mut self, gate: Option<Arc<StepYieldGate>>) {
+        self.yield_gate = gate;
+    }
+
+    /// Return the pipeline-level [`StepYieldGate`], if attached.
+    pub fn yield_gate(&self) -> Option<&Arc<StepYieldGate>> {
+        self.yield_gate.as_ref()
+    }
+
+    /// Cooperative Tier 2 step-boundary yield point (`xs-262`). Every `HunyuanImage3Transformer`
+    /// `PinnedModule` and `ExpertBank` per-expert region is unpinned between steps, so
+    /// `sync_compute` + `reclaim_own_vmm_weights` reclaims all unpinned MoE weight slabs cleanly
+    /// while leaving persistent latents and KV cache intact.
+    #[inline]
+    fn maybe_yield_at_step(&self, ctx: &StepCtx, step_idx: usize) -> Result<()> {
+        if let Some(ref gate) = self.yield_gate {
+            let engine = ctx.engine();
+            gate.maybe_yield_at_step_boundary(
+                step_idx,
+                Some(ctx.cancel_token().as_ref()),
+                || {
+                    engine.sync_compute()?;
+                    Ok(engine.reclaim_own_vmm_weights() as u64)
+                },
+                || Ok(()),
+            )?;
+        }
+        Ok(())
     }
 
     fn require_tokenizer(&self) -> Result<(&Tokenizer, &HunyuanSpecialTokens)> {
@@ -1321,6 +1363,7 @@ impl HunyuanImage3Pipeline {
 
         let mut generated: Vec<u32> = Vec::with_capacity(max_new_tokens.min(256));
         let mut last_token = *seq.cond_tokens.last().unwrap_or(&sp.think_id);
+        let _yield_loop_guard = self.yield_gate.as_ref().map(|g| g.enter_loop());
 
         for step in 0..max_new_tokens {
             ctx.check_cancelled()?;
@@ -1345,6 +1388,7 @@ impl HunyuanImage3Pipeline {
             if step + 1 >= max_new_tokens {
                 break;
             }
+            self.maybe_yield_at_step(ctx, step)?;
 
             let cur_pos = prompt_len + step;
             scores = ctx.scope(|s| {
@@ -1362,6 +1406,7 @@ impl HunyuanImage3Pipeline {
                 self.transformer.project_last_logits(s, &step_h)
             })?;
         }
+        drop(_yield_loop_guard);
 
         // Extract `<think>...` up to `</recaption>` (inclusive).
         let cot_slice = if let Some(end_pos) = generated
@@ -1603,6 +1648,7 @@ impl HunyuanImage3Pipeline {
         let pass1_steps = scheduler.steps();
         let total_steps = pass1_steps + pass2_steps;
         let mut stats = RoutingStats::default();
+        let _yield_loop_guard = self.yield_gate.as_ref().map(|g| g.enter_loop());
 
         for step_idx in 0..pass1_steps {
             ctx.check_cancelled()?;
@@ -1731,7 +1777,11 @@ impl HunyuanImage3Pipeline {
             })?;
             let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
             on_step(step_idx, total_steps, step_ms);
+            if step_idx + 1 < pass1_steps {
+                self.maybe_yield_at_step(ctx, step_idx)?;
+            }
         }
+        drop(_yield_loop_guard);
 
         // Drop KV cache, base_hidden, and RoPE tables, reset scratch arena, and release ephemeral
         // buffers / unpin streamed MoE weights so `varena` can demand-reclaim only if the 3D VAE
@@ -1950,6 +2000,7 @@ impl HunyuanImage3Pipeline {
             persist_tensor(s, &bh)
         })?;
 
+        let _yield_loop_guard = self.yield_gate.as_ref().map(|g| g.enter_loop());
         for step_idx in 0..sched_hi.steps() {
             ctx.check_cancelled()?;
             let step_t0 = Instant::now();
@@ -2114,7 +2165,11 @@ impl HunyuanImage3Pipeline {
             })?;
             let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
             on_step(pass1_steps + step_idx, total_steps, step_ms);
+            if step_idx + 1 < sched_hi.steps() {
+                self.maybe_yield_at_step(ctx, pass1_steps + step_idx)?;
+            }
         }
+        drop(_yield_loop_guard);
 
         // Drop KV cache, base_hidden, and RoPE tables and release ephemeral buffers before tiled
         // 3D VAE decode (leaving resident MoE weights intact when VRAM headroom suffices).
@@ -2303,6 +2358,7 @@ impl HunyuanImage3Pipeline {
             .collect();
 
         let hw = hi_lat_h * hi_lat_w;
+        let _yield_loop_guard = self.yield_gate.as_ref().map(|g| g.enter_loop());
         for step_idx in 0..sched_hi.steps() {
             ctx.check_cancelled()?;
             let step_t0 = Instant::now();
@@ -2509,7 +2565,11 @@ impl HunyuanImage3Pipeline {
             }
             let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
             on_step(pass1_steps + step_idx, total_steps, step_ms);
+            if step_idx + 1 < sched_hi.steps() {
+                self.maybe_yield_at_step(ctx, pass1_steps + step_idx)?;
+            }
         }
+        drop(_yield_loop_guard);
 
         // Drop KV cache and RoPE tables and release ephemeral buffers before tiled 3D VAE decode.
         drop(kv_cache);

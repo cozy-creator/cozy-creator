@@ -24,6 +24,7 @@ use strassen::internal::tensor::LatentStats;
 use strassen::graph::{StepGraph, geometry_hash};
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
+use strassen::yield_gate::StepYieldGate;
 pub use strassen_components::fixture::deterministic_bf16_vec;
 use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
 
@@ -1124,6 +1125,7 @@ pub struct Ltx25Pipeline {
     dist: Option<Arc<ProcessGroup>>,
     multi_rank_driver: Option<Arc<dyn Ltx25MultiRankDriver>>,
     loras: Arc<LoraSet>,
+    yield_gate: Option<Arc<StepYieldGate>>,
     variant_label: String,
     use_graphs: bool,
     scratch_bytes: usize,
@@ -1156,6 +1158,7 @@ impl Ltx25Pipeline {
             dist: None,
             multi_rank_driver: None,
             loras: LoraSet::empty_arc(),
+            yield_gate: None,
             variant_label,
             use_graphs,
             scratch_bytes: 128 * 1024 * 1024,
@@ -1189,6 +1192,24 @@ impl Ltx25Pipeline {
 
     pub fn loras(&self) -> &Arc<LoraSet> {
         &self.loras
+    }
+
+    /// Attach a cooperative Tier 2 [`StepYieldGate`] (`xs-262`) checked lock-free between denoise
+    /// steps so an interactive request can pause and reclaim DiT VMM weight slabs without losing
+    /// latent progress.
+    pub fn with_yield_gate(mut self, gate: Arc<StepYieldGate>) -> Self {
+        self.yield_gate = Some(gate);
+        self
+    }
+
+    /// Replace or clear the attached [`StepYieldGate`] on this pipeline.
+    pub fn set_yield_gate(&mut self, gate: Option<Arc<StepYieldGate>>) {
+        self.yield_gate = gate;
+    }
+
+    /// Return the pipeline-level [`StepYieldGate`], if attached.
+    pub fn yield_gate(&self) -> Option<&Arc<StepYieldGate>> {
+        self.yield_gate.as_ref()
     }
 
     pub fn synthetic(
@@ -1381,8 +1402,12 @@ impl Ltx25Pipeline {
         let temb_ca_v = ctx.alloc_persistent([1, 5 * vd], DType::Bf16)?;
         let temb_ca_a = ctx.alloc_persistent([1, 5 * ad], DType::Bf16)?;
 
-        let mut step_graph = StepGraph::new(self.use_graphs && !is_dist);
+        let use_step_graph = self.use_graphs && !is_dist;
+        let mut step_graph = StepGraph::new(use_step_graph);
         let _plan_guard = self.engine.denoise_plan_guard();
+        let active_yield_gate = cb.yield_gate().or_else(|| self.yield_gate.clone());
+        let _yield_loop_guard = active_yield_gate.as_ref().map(|g| g.enter_loop());
+        let cancel_token = cb.cancel_token();
         let gh = geometry_hash(&[tv_r, ta_r, world_size, text_tokens, mod_frames, vd, ad]);
         let num_steps = sigmas.len().saturating_sub(1);
         let mut per_step_ms = Vec::with_capacity(num_steps);
@@ -1588,7 +1613,26 @@ impl Ltx25Pipeline {
             }
             per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
             cb.on_progress(step_idx + 1, num_steps, sigma_now);
+            if let Some(ref gate) = active_yield_gate
+                && step_idx + 1 < num_steps
+            {
+                let allow_plan_activate = !use_step_graph || step_idx >= 1;
+                let engine = Arc::clone(&self.engine);
+                let loras = Arc::clone(ctx.loras());
+                gate.maybe_yield_at_step_boundary_with(
+                    step_idx,
+                    Some(&cancel_token),
+                    &mut self.weights.blocks,
+                    |blocks| {
+                        engine.sync_compute()?;
+                        blocks.deactivate_plan();
+                        Ok(engine.reclaim_own_vmm_weights() as u64)
+                    },
+                    |blocks| blocks.resume_plan(&loras, allow_plan_activate),
+                )?;
+            }
         }
+        drop(_yield_loop_guard);
 
         let (out_v, out_a) = if is_dist {
             let v_full = ctx
@@ -1839,8 +1883,12 @@ impl Ltx25Pipeline {
         let temb_ca_v = ctx.alloc_persistent([1, 5 * vd], DType::Bf16)?;
         let temb_ca_a = ctx.alloc_persistent([1, 5 * ad], DType::Bf16)?;
 
-        let mut step_graph = StepGraph::new(self.use_graphs && !is_dist);
+        let use_step_graph = self.use_graphs && !is_dist;
+        let mut step_graph = StepGraph::new(use_step_graph);
         let _plan_guard = self.engine.denoise_plan_guard();
+        let active_yield_gate = cb.yield_gate().or_else(|| self.yield_gate.clone());
+        let _yield_loop_guard = active_yield_gate.as_ref().map(|g| g.enter_loop());
+        let cancel_token = cb.cancel_token();
         let gh = geometry_hash(&[tv_r, ta_r, world_size, text_tokens, mod_frames, mod_audio_frames, vd, ad]);
         let num_steps = sigmas.len().saturating_sub(1);
         let mut per_step_ms = Vec::with_capacity(num_steps);
@@ -2085,7 +2133,26 @@ impl Ltx25Pipeline {
             }
             per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
             cb.on_progress(step_idx + 1, num_steps, sigma_now);
+            if let Some(ref gate) = active_yield_gate
+                && step_idx + 1 < num_steps
+            {
+                let allow_plan_activate = !use_step_graph || step_idx >= 1;
+                let engine = Arc::clone(&self.engine);
+                let loras = Arc::clone(ctx.loras());
+                gate.maybe_yield_at_step_boundary_with(
+                    step_idx,
+                    Some(&cancel_token),
+                    &mut self.weights.blocks,
+                    |blocks| {
+                        engine.sync_compute()?;
+                        blocks.deactivate_plan();
+                        Ok(engine.reclaim_own_vmm_weights() as u64)
+                    },
+                    |blocks| blocks.resume_plan(&loras, allow_plan_activate),
+                )?;
+            }
         }
+        drop(_yield_loop_guard);
 
         let (state_v, state_a) = if is_dist {
             let v_f32 = ctx.scope(|s| {
@@ -2375,8 +2442,12 @@ impl Ltx25Pipeline {
         let temb_ca_v = ctx.alloc_persistent([1, 5 * vd], DType::Bf16)?;
         let temb_ca_a = ctx.alloc_persistent([1, 5 * ad], DType::Bf16)?;
 
-        let mut step_graph = StepGraph::new(self.use_graphs && self_attn_bias.is_none() && !is_dist);
+        let use_step_graph = self.use_graphs && self_attn_bias.is_none() && !is_dist;
+        let mut step_graph = StepGraph::new(use_step_graph);
         let _plan_guard = self.engine.denoise_plan_guard();
+        let active_yield_gate = cb.yield_gate().or_else(|| self.yield_gate.clone());
+        let _yield_loop_guard = active_yield_gate.as_ref().map(|g| g.enter_loop());
+        let cancel_token = cb.cancel_token();
         let gh = geometry_hash(&[
             tv_r,
             ta_r,
@@ -2639,7 +2710,26 @@ impl Ltx25Pipeline {
             }
             per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
             cb.on_progress(step_idx + 1, num_steps, sigma_now);
+            if let Some(ref gate) = active_yield_gate
+                && step_idx + 1 < num_steps
+            {
+                let allow_plan_activate = !use_step_graph || step_idx >= 1;
+                let engine = Arc::clone(&self.engine);
+                let loras = Arc::clone(ctx.loras());
+                gate.maybe_yield_at_step_boundary_with(
+                    step_idx,
+                    Some(&cancel_token),
+                    &mut self.weights.blocks,
+                    |blocks| {
+                        engine.sync_compute()?;
+                        blocks.deactivate_plan();
+                        Ok(engine.reclaim_own_vmm_weights() as u64)
+                    },
+                    |blocks| blocks.resume_plan(&loras, allow_plan_activate),
+                )?;
+            }
         }
+        drop(_yield_loop_guard);
 
         let (state_v_all, state_a) = if is_dist {
             let v_f32 = ctx.scope(|s| {
@@ -2804,6 +2894,9 @@ impl Ltx25Pipeline {
         )?;
 
         let _plan_guard = self.engine.denoise_plan_guard();
+        let active_yield_gate = cb.yield_gate().or_else(|| self.yield_gate.clone());
+        let _yield_loop_guard = active_yield_gate.as_ref().map(|g| g.enter_loop());
+        let cancel_token = cb.cancel_token();
         let num_steps = sigmas.len().saturating_sub(1);
         let mut per_step_ms = Vec::with_capacity(num_steps);
         let gate_factor = cfg.cross_attn_gate_scale_factor() as f32;
@@ -3113,7 +3206,25 @@ impl Ltx25Pipeline {
             }
             per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
             cb.on_progress(step_idx + 1, num_steps, sigma_now);
+            if let Some(ref gate) = active_yield_gate
+                && step_idx + 1 < num_steps
+            {
+                let engine = Arc::clone(&self.engine);
+                let loras = Arc::clone(ctx.loras());
+                gate.maybe_yield_at_step_boundary_with(
+                    step_idx,
+                    Some(&cancel_token),
+                    &mut self.weights.blocks,
+                    |blocks| {
+                        engine.sync_compute()?;
+                        blocks.deactivate_plan();
+                        Ok(engine.reclaim_own_vmm_weights() as u64)
+                    },
+                    |blocks| blocks.resume_plan(&loras, true),
+                )?;
+            }
         }
+        drop(_yield_loop_guard);
 
         let gen_kf = video_state.extract_generated_keyframes_5d(&sample_v, v_c)?;
         let target_v = sample_v[..video_state.target_tokens * v_c].to_vec();
@@ -3742,5 +3853,169 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn denoise_step_yield_gate_preserves_bit_identical_output_and_cancels_cleanly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use strassen::yield_gate::YieldWaitOutcome;
+
+        let cfg = mini_ltx25_config();
+        let engine = Engine::cpu(SmArch::Sm89);
+        let grid = Ltx25LatentGrid::from_pixels(9, 64, 64, 24.0).unwrap();
+        let (tv, ta) = (grid.video_tokens(), grid.audio_tokens());
+        let (vd, ad) = (cfg.video_dim() as usize, cfg.audio_dim() as usize);
+        let text_tokens = 8usize;
+        let video_bf16 = deterministic_bf16_vec(101, tv * cfg.in_channels as usize, 1.0);
+        let audio_bf16 = deterministic_bf16_vec(202, ta * cfg.audio_in_channels as usize, 1.0);
+        let text_v_bf16 = deterministic_bf16_vec(303, text_tokens * vd, 0.25);
+        let text_a_bf16 = deterministic_bf16_vec(404, text_tokens * ad, 0.25);
+        let sigmas = build_ltx25_schedule(&Ltx25ScheduleKind::FullRectified {
+            steps: 3,
+            shift: 1.0,
+        });
+
+        let mut pipe =
+            Ltx25Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 42, true)
+                .unwrap()
+                .with_scratch_bytes(8 * 1024 * 1024);
+        let mut noop = NoopCallbacks::new();
+        let (v_base, a_base, _, _) = pipe
+            .denoise(
+                &grid,
+                &video_bf16,
+                &audio_bf16,
+                &text_v_bf16,
+                &text_a_bf16,
+                text_tokens,
+                &sigmas,
+                false,
+                QuantPolicy::auto(),
+                AttentionPolicy::auto(),
+                &mut noop,
+            )
+            .unwrap();
+        let dl_ctx = StepCtx::with_engine(Arc::clone(&engine), 4096).unwrap();
+        let v_base_bytes = v_base.to_host_bytes(&dl_ctx).unwrap();
+        let a_base_bytes = a_base.to_host_bytes(&dl_ctx).unwrap();
+
+        struct YieldTriggerCallbacks {
+            gate: Arc<StepYieldGate>,
+            cancel: Arc<AtomicBool>,
+            cancel_while_yielded: bool,
+            steps_seen: Arc<AtomicUsize>,
+            waiter: Option<std::thread::JoinHandle<YieldWaitOutcome>>,
+        }
+
+        impl RunCallbacks for YieldTriggerCallbacks {
+            fn on_progress(&mut self, step: usize, _total_steps: usize, _sigma: f64) {
+                self.steps_seen.fetch_add(1, Ordering::Relaxed);
+                if step == 1 {
+                    let handle = self.gate.request_yield();
+                    let gate = Arc::clone(&self.gate);
+                    let cancel = Arc::clone(&self.cancel);
+                    let do_cancel = self.cancel_while_yielded;
+                    self.waiter = Some(std::thread::spawn(move || {
+                        let outcome = handle.wait_until_yielded();
+                        if do_cancel {
+                            cancel.store(true, Ordering::Release);
+                            gate.cancel();
+                        }
+                        handle.release_yield();
+                        outcome
+                    }));
+                }
+            }
+
+            fn cancel_token(&self) -> Arc<AtomicBool> {
+                Arc::clone(&self.cancel)
+            }
+
+            fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
+                Some(Arc::clone(&self.gate))
+            }
+        }
+
+        // 1. Preempted run between step 0 and step 1 must produce bit-identical latents.
+        let gate = StepYieldGate::new_arc();
+        let steps_seen = Arc::new(AtomicUsize::new(0));
+        let mut cb_yield = YieldTriggerCallbacks {
+            gate: Arc::clone(&gate),
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancel_while_yielded: false,
+            steps_seen: Arc::clone(&steps_seen),
+            waiter: None,
+        };
+        let (v_yielded, a_yielded, _, _) = pipe
+            .denoise(
+                &grid,
+                &video_bf16,
+                &audio_bf16,
+                &text_v_bf16,
+                &text_a_bf16,
+                text_tokens,
+                &sigmas,
+                false,
+                QuantPolicy::auto(),
+                AttentionPolicy::auto(),
+                &mut cb_yield,
+            )
+            .unwrap();
+        let outcome = cb_yield
+            .waiter
+            .take()
+            .expect("step 1 must spawn yield waiter")
+            .join()
+            .unwrap();
+        assert_eq!(
+            outcome,
+            YieldWaitOutcome::Yielded {
+                step_idx: 0,
+                freed_vram_bytes: 0,
+            }
+        );
+        assert_eq!(steps_seen.load(Ordering::Relaxed), 3);
+        assert_eq!(gate.stats().yield_count, 1);
+        assert_eq!(v_yielded.to_host_bytes(&dl_ctx).unwrap(), v_base_bytes);
+        assert_eq!(a_yielded.to_host_bytes(&dl_ctx).unwrap(), a_base_bytes);
+
+        // 2. Cancellation while yielded returns `Error::Cancelled` without running steps 2..3.
+        let cancel_gate = StepYieldGate::new_arc();
+        let cancel_steps = Arc::new(AtomicUsize::new(0));
+        let mut cb_cancel = YieldTriggerCallbacks {
+            gate: Arc::clone(&cancel_gate),
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancel_while_yielded: true,
+            steps_seen: Arc::clone(&cancel_steps),
+            waiter: None,
+        };
+        let res = pipe.denoise(
+            &grid,
+            &video_bf16,
+            &audio_bf16,
+            &text_v_bf16,
+            &text_a_bf16,
+            text_tokens,
+            &sigmas,
+            false,
+            QuantPolicy::auto(),
+            AttentionPolicy::auto(),
+            &mut cb_cancel,
+        );
+        assert!(matches!(res, Err(strassen::Error::Cancelled)));
+        let cancel_outcome = cb_cancel
+            .waiter
+            .take()
+            .expect("step 1 must spawn cancel waiter")
+            .join()
+            .unwrap();
+        assert_eq!(
+            cancel_outcome,
+            YieldWaitOutcome::Yielded {
+                step_idx: 0,
+                freed_vram_bytes: 0,
+            }
+        );
+        assert_eq!(cancel_steps.load(Ordering::Relaxed), 1);
     }
 }

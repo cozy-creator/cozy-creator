@@ -32,6 +32,7 @@ use strassen::adapter::{AttentionPolicy, LoraAdapter, LoraSet, QuantPolicy};
 use strassen::graph::{GraphStats, StepGraph, geometry_hash};
 use strassen::tensor::{DType, StorageRef, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor};
+use strassen::yield_gate::StepYieldGate;
 use strassen_components::rope::persist_rope;
 
 use crate::config::{MossImageConfig, MossImageModel};
@@ -1644,6 +1645,7 @@ pub struct MossImagePipeline {
     tile_config: VaeTileConfig,
     schedule: MossSnappedSchedule,
     loras: Arc<LoraSet>,
+    yield_gate: Option<Arc<StepYieldGate>>,
     start_denoise_override: Option<f64>,
     variant_label: String,
     use_graphs: bool,
@@ -1668,6 +1670,7 @@ impl MossImagePipeline {
             tile_config,
             schedule: MossSnappedSchedule::default(),
             loras: LoraSet::empty_arc(),
+            yield_gate: None,
             start_denoise_override: None,
             variant_label,
             use_graphs,
@@ -1764,6 +1767,25 @@ impl MossImagePipeline {
     pub fn set_loras(&mut self, loras: Arc<LoraSet>) {
         self.clear_graph_cache();
         self.loras = loras;
+    }
+
+    /// Attach a cooperative Tier 2 [`StepYieldGate`] (`xs-262`) checked lock-free between denoise
+    /// steps so an interactive request can pause and reclaim DiT VMM weight slabs without losing
+    /// latent or warm `StepGraph` progress.
+    pub fn with_yield_gate(mut self, gate: Arc<StepYieldGate>) -> Self {
+        self.yield_gate = Some(gate);
+        self
+    }
+
+    /// Replace or clear the attached [`StepYieldGate`] on this pipeline without touching cached
+    /// warm `StepGraph` or `StepCtx` state.
+    pub fn set_yield_gate(&mut self, gate: Option<Arc<StepYieldGate>>) {
+        self.yield_gate = gate;
+    }
+
+    /// Return the pipeline-level [`StepYieldGate`], if attached.
+    pub fn yield_gate(&self) -> Option<&Arc<StepYieldGate>> {
+        self.yield_gate.as_ref()
     }
 
     /// Override the `denoise` strength (`(0, 1]`) used for `image_to_image` / `upscale`.
@@ -2342,6 +2364,9 @@ impl MossImagePipeline {
         let total_steps = sigmas.len().saturating_sub(1);
         let time_scale = self.schedule.num_train_timesteps.max(1) as f64;
         let _plan_guard = self.engine.denoise_plan_guard();
+        let active_yield_gate = cb.yield_gate().or_else(|| self.yield_gate.clone());
+        let _yield_loop_guard = active_yield_gate.as_ref().map(|g| g.enter_loop());
+        let cancel_token = cb.cancel_token();
 
         for (step_idx, win) in sigmas.windows(2).enumerate() {
             step_ctx.check_cancelled()?;
@@ -2373,7 +2398,26 @@ impl MossImagePipeline {
             }
             warm.captured_scratch_capacity = step_ctx.scratch().capacity_bytes();
             cb.on_progress(step_idx + 1, total_steps, win[0]);
+            if let Some(ref gate) = active_yield_gate
+                && step_idx + 1 < total_steps
+            {
+                let allow_plan_activate = !warm.graph.is_enabled() || step_idx >= 1;
+                let engine = Arc::clone(&self.engine);
+                let loras = Arc::clone(step_ctx.loras());
+                gate.maybe_yield_at_step_boundary_with(
+                    step_idx,
+                    Some(&cancel_token),
+                    &mut self.transformer.blocks,
+                    |blocks| {
+                        engine.sync_compute()?;
+                        blocks.deactivate_plan();
+                        Ok(engine.reclaim_own_vmm_weights() as u64)
+                    },
+                    |blocks| blocks.resume_plan(&loras, allow_plan_activate),
+                )?;
+            }
         }
+        drop(_yield_loop_guard);
         drop(_plan_guard);
 
         self.engine.sync_compute()?;

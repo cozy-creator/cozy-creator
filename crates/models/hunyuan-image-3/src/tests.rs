@@ -1026,3 +1026,110 @@ fn autoencoder_kl_conv3d_tiled_encode_and_decode_fast_path_and_multi_tile() {
     assert_eq!(dec_tiled.shape(), &[1, 3, 64, 64]);
     assert!(ctx.to_host_f32(&dec_tiled).unwrap().iter().all(|v| v.is_finite()));
 }
+
+#[test]
+fn paint_step_yield_gate_preserves_bit_identical_output_and_cancels_cleanly() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use strassen::yield_gate::{StepYieldGate, YieldWaitOutcome};
+
+    let cfg = HunyuanImage3Config::tiny(true);
+    let engine = Engine::cpu(SmArch::Sm89);
+    let wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 13);
+    let rg = cfg.resolution_group();
+    let tokenizer = build_tiny_hunyuan_tokenizer(rg.len());
+
+    let mut pipeline = HunyuanImage3Pipeline::load(&wl, &cfg)
+        .unwrap()
+        .with_tokenizer(tokenizer)
+        .unwrap()
+        .with_engine(Arc::clone(&engine));
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 32 * 1024 * 1024).unwrap();
+
+    // 1. Baseline unpreempted paint run (3 steps).
+    let (base_rgb, base_w, base_h, _) = pipeline
+        .paint(&ctx, "A red fox in snow", &[], None, (32, 32), 3, 2.5, 7, |_, _, _| {})
+        .unwrap();
+
+    // 2. Preempted run between step 0 and step 1 must produce bit-identical RGB output.
+    let gate = StepYieldGate::new_arc();
+    pipeline.set_yield_gate(Some(Arc::clone(&gate)));
+    let steps_seen = Arc::new(AtomicUsize::new(0));
+    let mut waiter: Option<std::thread::JoinHandle<YieldWaitOutcome>> = None;
+    let (yield_rgb, yield_w, yield_h, _) = pipeline
+        .paint(&ctx, "A red fox in snow", &[], None, (32, 32), 3, 2.5, 7, |step_idx, _, _| {
+            steps_seen.fetch_add(1, Ordering::Relaxed);
+            if step_idx == 0 {
+                let handle = gate.request_yield();
+                waiter = Some(std::thread::spawn(move || {
+                    let outcome = handle.wait_until_yielded();
+                    handle.release_yield();
+                    outcome
+                }));
+            }
+        })
+        .unwrap();
+    let outcome = waiter
+        .take()
+        .expect("step 0 must spawn yield waiter")
+        .join()
+        .unwrap();
+    assert_eq!(
+        outcome,
+        YieldWaitOutcome::Yielded {
+            step_idx: 0,
+            freed_vram_bytes: 0,
+        }
+    );
+    assert_eq!(steps_seen.load(Ordering::Relaxed), 3);
+    assert_eq!(gate.stats().yield_count, 1);
+    assert_eq!((yield_w, yield_h), (base_w, base_h));
+    assert_eq!(yield_rgb, base_rgb);
+
+    // 3. Cancellation while yielded returns `Error::Cancelled` without running steps 1..3.
+    let cancel_gate = StepYieldGate::new_arc();
+    pipeline.set_yield_gate(Some(Arc::clone(&cancel_gate)));
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    ctx.set_cancel(Arc::clone(&cancel_flag));
+    let cancel_steps = Arc::new(AtomicUsize::new(0));
+    let mut cancel_waiter: Option<std::thread::JoinHandle<YieldWaitOutcome>> = None;
+    let res = pipeline.paint(
+        &ctx,
+        "A red fox in snow",
+        &[],
+        None,
+        (32, 32),
+        3,
+        2.5,
+        7,
+        |step_idx, _, _| {
+            cancel_steps.fetch_add(1, Ordering::Relaxed);
+            if step_idx == 0 {
+                let handle = cancel_gate.request_yield();
+                let gate_c = Arc::clone(&cancel_gate);
+                let flag_c = Arc::clone(&cancel_flag);
+                cancel_waiter = Some(std::thread::spawn(move || {
+                    let outcome = handle.wait_until_yielded();
+                    flag_c.store(true, Ordering::Release);
+                    gate_c.cancel();
+                    handle.release_yield();
+                    outcome
+                }));
+            }
+        },
+    );
+    assert!(matches!(res, Err(strassen::Error::Cancelled)));
+    let cancel_outcome = cancel_waiter
+        .take()
+        .expect("step 0 must spawn cancel waiter")
+        .join()
+        .unwrap();
+    assert_eq!(
+        cancel_outcome,
+        YieldWaitOutcome::Yielded {
+            step_idx: 0,
+            freed_vram_bytes: 0,
+        }
+    );
+    assert_eq!(cancel_steps.load(Ordering::Relaxed), 1);
+}

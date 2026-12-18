@@ -1131,6 +1131,22 @@ impl Kandinsky6Dit {
         &self.manifest
     }
 
+    /// Deactivate the CrossDiT `StreamedBlocks` VMM streaming plan and drain lookahead prefetching
+    /// without discarding host-RAM weight regions (`xs-262`).
+    pub fn deactivate_plan(&mut self) {
+        self.blocks.deactivate_plan();
+    }
+
+    /// Re-activate the CrossDiT `StreamedBlocks` VMM streaming plan after a step-boundary yield
+    /// (`xs-262`).
+    pub fn resume_plan(
+        &mut self,
+        loras: &strassen::adapter::LoraSet,
+        allow_plan_activate: bool,
+    ) -> strassen::Result<()> {
+        self.blocks.resume_plan(loras, allow_plan_activate)
+    }
+
     /// Project time-independent Qwen2.5-VL `[B, S_txt, 3584]` and CLIP `[B, 768]` embeddings once
     /// per generation into persistent tensors that survive `StepCtx::begin_step` across all steps.
     pub fn project_text(

@@ -12,6 +12,8 @@
 //!   `[(512, 512), (512, 768), (768, 512)]`, Hann-window tile blending, variance-preserving
 //!   `lq_noise_scale = 0.7`, anchor-free 129-channel conditioning).
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use strassen::QuantLane;
 use strassen::ctx::StepCtx;
@@ -27,6 +29,7 @@ use strassen::tensor::{DType, Tensor};
 use strassen::weights::{
     PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor,
 };
+use strassen::yield_gate::StepYieldGate;
 use tensorfs::format::Component;
 
 use crate::dit::{build_video_3d_rope, reshape_piflow_grid_first, sinusoidal_time_embedding_f32};
@@ -834,6 +837,14 @@ impl Kandinsky6SRTransformer3DModel {
 
     pub fn deactivate_plan(&mut self) {
         self.blocks.deactivate_plan();
+    }
+
+    pub fn resume_plan(
+        &mut self,
+        loras: &strassen::adapter::LoraSet,
+        allow_plan_activate: bool,
+    ) -> strassen::Result<()> {
+        self.blocks.resume_plan(loras, allow_plan_activate)
     }
 
     /// Forward pass on `[B, T, H, W, 2*C+1]` latent tiles and `[B]` timesteps.
@@ -2531,6 +2542,7 @@ pub struct Kandinsky6SRPipeline {
     pub transformer: Kandinsky6SRTransformer3DModel,
     pub vae: Kandinsky6SRVAE,
     pub latent_upscaler: Option<Kandinsky6SRLatentUpscalerBank>,
+    yield_gate: Option<Arc<StepYieldGate>>,
 }
 
 impl Kandinsky6SRPipeline {
@@ -2543,7 +2555,26 @@ impl Kandinsky6SRPipeline {
             transformer,
             vae,
             latent_upscaler,
+            yield_gate: None,
         }
+    }
+
+    /// Attach a cooperative Tier 2 [`StepYieldGate`] (`xs-262`) checked lock-free between denoise
+    /// steps so an interactive request can pause and reclaim VSR transformer VMM weight slabs
+    /// without losing latent progress.
+    pub fn with_yield_gate(mut self, gate: Arc<StepYieldGate>) -> Self {
+        self.yield_gate = Some(gate);
+        self
+    }
+
+    /// Replace or clear the attached [`StepYieldGate`] on this pipeline.
+    pub fn set_yield_gate(&mut self, gate: Option<Arc<StepYieldGate>>) {
+        self.yield_gate = gate;
+    }
+
+    /// Return the pipeline-level [`StepYieldGate`], if attached.
+    pub fn yield_gate(&self) -> Option<&Arc<StepYieldGate>> {
+        self.yield_gate.as_ref()
     }
 
     /// Super-resolve a `[1, 3, T, H, W]` video in `[-1, 1]` (`T = 1 + k * 4`), returning RGB8 frames
@@ -2726,6 +2757,10 @@ impl Kandinsky6SRPipeline {
             ..FlowMatchEulerScheduler::default_kandinsky6()
         };
 
+        let active_yield_gate = self.yield_gate.clone();
+        let _yield_loop_guard = active_yield_gate.as_ref().map(|g| g.enter_loop());
+        let cancel_token = Arc::clone(ctx.cancel_token());
+
         for (tile_idx, lq_ncthw) in lq_tiles.iter().enumerate() {
             if ctx.is_cancelled() {
                 self.transformer.deactivate_plan();
@@ -2742,7 +2777,11 @@ impl Kandinsky6SRPipeline {
 
             if let Some(n_grid) = cfg.piflow_n_grid {
                 let segments = piflow_sched.segments(steps)?;
-                for seg in &segments {
+                for (s_idx, seg) in segments.iter().enumerate() {
+                    if ctx.is_cancelled() {
+                        self.transformer.deactivate_plan();
+                        return Err(Kandinsky6Error::Strassen(strassen::Error::Cancelled));
+                    }
                     ctx.begin_step();
                     let cond_in = crate::pipeline::build_visual_cond_input(
                         &latents,
@@ -2764,10 +2803,38 @@ impl Kandinsky6SRPipeline {
                     piflow_sched.step_segment(&mut latents, &u_grid, n_grid, seg)?;
                     completed_steps += 1;
                     on_step(completed_steps, total_steps);
+                    if let Some(ref gate) = active_yield_gate
+                        && completed_steps < total_steps
+                    {
+                        let more_steps_in_tile = s_idx + 1 < steps;
+                        let engine = Arc::clone(ctx.engine());
+                        let loras = Arc::clone(ctx.loras());
+                        gate.maybe_yield_at_step_boundary_with(
+                            completed_steps - 1,
+                            Some(&cancel_token),
+                            &mut self.transformer,
+                            |transformer| {
+                                engine.sync_compute()?;
+                                transformer.deactivate_plan();
+                                Ok(engine.reclaim_own_vmm_weights() as u64)
+                            },
+                            |transformer| {
+                                if more_steps_in_tile {
+                                    transformer.resume_plan(&loras, true)
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                        )?;
+                    }
                 }
             } else {
                 let sigmas = euler_sched.sigmas(steps);
                 for s_idx in 0..steps {
+                    if ctx.is_cancelled() {
+                        self.transformer.deactivate_plan();
+                        return Err(Kandinsky6Error::Strassen(strassen::Error::Cancelled));
+                    }
                     ctx.begin_step();
                     let ts = euler_sched.timestep_from_sigma(sigmas[s_idx]);
                     let cond_in = crate::pipeline::build_visual_cond_input(
@@ -2793,6 +2860,30 @@ impl Kandinsky6SRPipeline {
                     )?;
                     completed_steps += 1;
                     on_step(completed_steps, total_steps);
+                    if let Some(ref gate) = active_yield_gate
+                        && completed_steps < total_steps
+                    {
+                        let more_steps_in_tile = s_idx + 1 < steps;
+                        let engine = Arc::clone(ctx.engine());
+                        let loras = Arc::clone(ctx.loras());
+                        gate.maybe_yield_at_step_boundary_with(
+                            completed_steps - 1,
+                            Some(&cancel_token),
+                            &mut self.transformer,
+                            |transformer| {
+                                engine.sync_compute()?;
+                                transformer.deactivate_plan();
+                                Ok(engine.reclaim_own_vmm_weights() as u64)
+                            },
+                            |transformer| {
+                                if more_steps_in_tile {
+                                    transformer.resume_plan(&loras, true)
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                        )?;
+                    }
                 }
             }
 
@@ -2820,6 +2911,7 @@ impl Kandinsky6SRPipeline {
                 }
             }
         }
+        drop(_yield_loop_guard);
 
         for ch in 0..3 {
             for ti in 0..num_frames {
@@ -2844,7 +2936,6 @@ impl Kandinsky6SRPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use strassen::SmArch;
     use strassen::engine::Engine;
 
@@ -2911,5 +3002,114 @@ mod tests {
         assert_eq!((out.width, out.height, out.num_frames), (32, 32, 5));
         assert_eq!(out.video_rgb8.len(), 5 * 32 * 32 * 3);
         assert_eq!(steps_seen, vec![(1, 2), (2, 2)]);
+    }
+
+    #[test]
+    fn upscale_step_yield_gate_preserves_bit_identical_output_and_cancels_cleanly() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use strassen::yield_gate::YieldWaitOutcome;
+
+        let engine = Engine::cpu(SmArch::Sm90);
+        let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024).unwrap();
+        let dit_cfg = Kandinsky6SRConfig::tiny_for_test(true);
+        let dit = Kandinsky6SRTransformer3DModel::load(
+            &dit_cfg,
+            WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 71),
+        )
+        .unwrap();
+        let vae_cfg = Kandinsky6SRVaeConfig::tiny_for_test();
+        let vae = Kandinsky6SRVAE::load(
+            &vae_cfg,
+            WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 73),
+        )
+        .unwrap();
+        let mut pipe = Kandinsky6SRPipeline::new(dit, vae, None);
+        let video = ctx
+            .from_host_f32(&vec![0.1f32; 3 * 5 * 16 * 16], [1, 3, 5, 16, 16])
+            .unwrap();
+        let params = Kandinsky6SRParams {
+            resolution_scale: 2.0,
+            num_inference_steps: 2,
+            lq_noise_scale: 0.7,
+            min_overlap: 0.2,
+            seed: 1137,
+        };
+
+        // 1. Baseline unpreempted run.
+        let base = pipe.upscale(&mut ctx, &video, &params, |_, _| {}).unwrap();
+
+        // 2. Preempted run between step 0 and step 1 must produce bit-identical RGB frames.
+        let gate = StepYieldGate::new_arc();
+        pipe.set_yield_gate(Some(Arc::clone(&gate)));
+        let steps_seen = Arc::new(AtomicUsize::new(0));
+        let mut waiter: Option<std::thread::JoinHandle<YieldWaitOutcome>> = None;
+        let yielded = pipe
+            .upscale(&mut ctx, &video, &params, |done, _total| {
+                steps_seen.fetch_add(1, Ordering::Relaxed);
+                if done == 1 {
+                    let handle = gate.request_yield();
+                    waiter = Some(std::thread::spawn(move || {
+                        let outcome = handle.wait_until_yielded();
+                        handle.release_yield();
+                        outcome
+                    }));
+                }
+            })
+            .unwrap();
+        let outcome = waiter
+            .take()
+            .expect("step 1 must spawn yield waiter")
+            .join()
+            .unwrap();
+        assert_eq!(
+            outcome,
+            YieldWaitOutcome::Yielded {
+                step_idx: 0,
+                freed_vram_bytes: 0,
+            }
+        );
+        assert_eq!(steps_seen.load(Ordering::Relaxed), 2);
+        assert_eq!(gate.stats().yield_count, 1);
+        assert_eq!(yielded.video_rgb8, base.video_rgb8);
+
+        // 3. Cancellation while yielded returns `Kandinsky6Error::Strassen(Error::Cancelled)` without running step 2.
+        let cancel_gate = StepYieldGate::new_arc();
+        pipe.set_yield_gate(Some(Arc::clone(&cancel_gate)));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        ctx.set_cancel(Arc::clone(&cancel_flag));
+        let cancel_steps = Arc::new(AtomicUsize::new(0));
+        let mut cancel_waiter: Option<std::thread::JoinHandle<YieldWaitOutcome>> = None;
+        let res = pipe.upscale(&mut ctx, &video, &params, |done, _total| {
+            cancel_steps.fetch_add(1, Ordering::Relaxed);
+            if done == 1 {
+                let handle = cancel_gate.request_yield();
+                let gate_c = Arc::clone(&cancel_gate);
+                let flag_c = Arc::clone(&cancel_flag);
+                cancel_waiter = Some(std::thread::spawn(move || {
+                    let outcome = handle.wait_until_yielded();
+                    flag_c.store(true, Ordering::Release);
+                    gate_c.cancel();
+                    handle.release_yield();
+                    outcome
+                }));
+            }
+        });
+        assert!(matches!(
+            res,
+            Err(Kandinsky6Error::Strassen(strassen::Error::Cancelled))
+        ));
+        let cancel_outcome = cancel_waiter
+            .take()
+            .expect("step 1 must spawn cancel waiter")
+            .join()
+            .unwrap();
+        assert_eq!(
+            cancel_outcome,
+            YieldWaitOutcome::Yielded {
+                step_idx: 0,
+                freed_vram_bytes: 0,
+            }
+        );
+        assert_eq!(cancel_steps.load(Ordering::Relaxed), 1);
     }
 }
