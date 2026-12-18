@@ -4487,6 +4487,8 @@ pub(crate) fn open_payload(context: &str, value: &[u8]) -> Result<Option<Vec<u8>
 
 
 /// Private responses never enter browser caches; an existing stream stops yielding new chunks once lock begins.
+/// Plain-project content-addressed media (`/files/{file}` and `/thumbs/{sha256}`) sets `crate::files::IMMUTABLE`
+/// and passes through to `api::no_store` (Owner decision 2026-12-17, cl-1399 WL-3).
 pub(super) async fn privacy(
     State(api): State<Arc<Api>>,
     Path(params): Path<std::collections::HashMap<String, String>>,
@@ -4498,14 +4500,16 @@ pub(super) async fn privacy(
         Ok(root) => root,
         Err(error) => return private(Refusal(error).into_response()),
     };
-    let token = {
+    let (token, was_encrypted) = {
         // Handler-owned filesystem/database operations take their own bounded
         // admission. A worker/network wait must never hold the transition gate.
         let _access = match admit_root(&root).await {
             Ok(read) => read,
             Err(error) => return private(Refusal(error).into_response()),
         };
-        readable_token(&root)
+        let token = readable_token(&root);
+        let was_encrypted = token.is_some() || encrypted(&root);
+        (token, was_encrypted)
     };
     if request.method() != axum::http::Method::GET && request.method() != axum::http::Method::HEAD {
         if let Some(session) = held(&root) {
@@ -4518,7 +4522,9 @@ pub(super) async fn privacy(
             }
         }
     }
-    protect_reply(next.run(request).await, token)
+    let response = next.run(request).await;
+    let is_encrypted = was_encrypted || encrypted(&root);
+    protect_reply(response, token, is_encrypted)
 }
 
 /// Project-scoped APIs outside the project router use the same response boundary.
@@ -4529,15 +4535,27 @@ pub(crate) async fn project_reply<T: IntoResponse>(
 ) -> Result<Response, Refusal> {
     let Some(named) = named else { return answer.await.map(IntoResponse::into_response).map(private) };
     let root = location(api, named).map_err(Refusal)?;
-    let token = {
+    let (token, was_encrypted) = {
         let _access = admit_root(&root).await.map_err(Refusal)?;
-        readable_token(&root)
+        let token = readable_token(&root);
+        let was_encrypted = token.is_some() || encrypted(&root);
+        (token, was_encrypted)
     };
     let response = answer.await.into_response();
-    Ok(protect_reply(response, token))
+    let is_encrypted = was_encrypted || encrypted(&root);
+    Ok(protect_reply(response, token, is_encrypted))
 }
 
-fn protect_reply(response: Response, token: Option<Arc<AtomicBool>>) -> Response {
+fn protect_reply(response: Response, token: Option<Arc<AtomicBool>>, is_encrypted: bool) -> Response {
+    if !is_encrypted
+        && token.is_none()
+        && response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .is_some_and(|value| value.as_bytes() == crate::files::IMMUTABLE.as_bytes())
+    {
+        return response;
+    }
     let response = private(response);
     let Some(token) = token else { return response };
     let (parts, body) = response.into_parts();
