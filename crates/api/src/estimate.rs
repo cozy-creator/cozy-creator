@@ -436,12 +436,19 @@ struct GpuSelection {
 /// Select the `width` physical GPU indices minimizing effective start time (raw start plus
 /// `te_penalty_ms` if any chosen GPU is in `dedicated_te_gpus`), preserving physical GPU
 /// ordinals across scheduling steps.
+///
+/// When `allow_te_overflow` is `false` (used for multi-width compute jobs), any width that fits
+/// within the non-TE compute pool (`count <= non_te.len()`) strictly schedules on non-TE compute
+/// GPUs rather than dropping down to steal a dedicated TE GPU while compute GPUs are busy; a
+/// dedicated TE GPU is only reclaimed when `count > non_te.len()` (e.g. a solo full-node job
+/// whose marginal speedup beats `te_penalty_ms`).
 fn select_gpus_for_width(
     gpu_free_ms: &[Option<f64>],
     dedicated_te_gpus: &[i32],
     te_penalty_ms: f64,
     ready_ms: Option<f64>,
     width: u32,
+    allow_te_overflow: bool,
 ) -> GpuSelection {
     let total = gpu_free_ms.len();
     if total == 0 || width == 0 {
@@ -477,7 +484,7 @@ fn select_gpus_for_width(
         .collect();
     if count <= non_te.len() {
         let clean_start = later(ready_ms, non_te[count - 1].1);
-        if sooner(clean_start, any_cost) != Ordering::Greater {
+        if !allow_te_overflow || sooner(clean_start, any_cost) != Ordering::Greater {
             let clean_gpus: Vec<usize> = non_te[..count].iter().map(|(idx, _)| *idx).collect();
             return GpuSelection {
                 effective_start_ms: clean_start,
@@ -575,6 +582,7 @@ pub fn select_auto_width(input: &AutoWidthInput<'_>) -> u32 {
                     te_penalty_ms,
                     input.ready_ms,
                     w,
+                    false,
                 );
                 let eff_finish = sel
                     .effective_start_ms
@@ -634,11 +642,19 @@ fn take_respecting_te(
     ms: Option<f64>,
     dedicated_te_gpus: &[i32],
     te_penalty_ms: f64,
+    allow_te_overflow: bool,
 ) -> Option<f64> {
     if width == 0 || free.is_empty() {
         return ready;
     }
-    let sel = select_gpus_for_width(free, dedicated_te_gpus, te_penalty_ms, ready, width);
+    let sel = select_gpus_for_width(
+        free,
+        dedicated_te_gpus,
+        te_penalty_ms,
+        ready,
+        width,
+        allow_te_overflow,
+    );
     let end = plus(sel.raw_start_ms, ms);
     for idx in sel.gpus {
         free[idx] = end;
@@ -671,6 +687,7 @@ pub fn pack_auto(
                 left,
                 dedicated_te_gpus,
                 DEFAULT_TE_RECLAIM_PENALTY_MS,
+                false,
             );
             placed[at] = Placed { width, start_ms: Some(0.0), finish_ms: left, position: 0 };
         }
@@ -718,6 +735,7 @@ pub fn pack_auto(
                     ms,
                     dedicated_te_gpus,
                     DEFAULT_TE_RECLAIM_PENALTY_MS,
+                    false,
                 );
                 Placed { width, start_ms, finish_ms: plus(start_ms, ms), position }
             }
@@ -739,6 +757,7 @@ pub fn pack_auto(
                     ms,
                     dedicated_te_gpus,
                     DEFAULT_TE_RECLAIM_PENALTY_MS,
+                    true,
                 );
                 Placed { width, start_ms, finish_ms: plus(start_ms, ms), position }
             }
