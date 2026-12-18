@@ -17,7 +17,9 @@ pub mod host_pressure;
 mod scope;
 
 #[cfg(feature = "seams-core")]
-pub use scope::{Budget, STALL, Scope, all_stuck, budget, contain, follow, on_stuck, stuck};
+pub use scope::{
+    Budget, STALL, Scope, all_stuck, budget, contain, follow, on_stuck, pid_in_namespace, stuck,
+};
 
 /// What the kernel accounts for a contained machine, for varena to size its limit from
 /// (`varena::ledger::host::machine`).

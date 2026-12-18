@@ -266,3 +266,7 @@ pub fn follow(_: impl FnOnce(&MachineFacts) -> (u64, u64)) -> Option<std::io::Re
 pub fn budget() -> Option<Budget> {
     None
 }
+
+pub fn pid_in_namespace(_pid: u32, _namespace: &str) -> bool {
+    false
+}

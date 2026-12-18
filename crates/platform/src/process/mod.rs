@@ -146,6 +146,23 @@ pub fn threads(pid: u32) -> Vec<Thread> {
     sys::threads(pid)
 }
 
+/// Calling thread's Linux kernel TID (`gettid`); `0` on non-Linux (`cl-1415` / RB-4).
+pub fn current_tid() -> u32 {
+    sys::current_tid()
+}
+
+/// Single-thread CPU nanoseconds (used + runnable wait delay) and bytes moved for `tid` inside
+/// `pid` (`/proc/<pid>/task/<tid>/stat`, Linux only; `None` elsewhere or when the thread exited).
+pub fn thread_meter(pid: u32, tid: u32) -> Option<(u64, u64)> {
+    sys::thread_meter(pid, tid)
+}
+
+/// Single-thread live state and wait channel for `tid` inside `pid` (Linux only; `None` elsewhere
+/// or once the thread exited).
+pub fn thread_info(pid: u32, tid: u32) -> Option<Thread> {
+    sys::thread_info(pid, tid)
+}
+
 /// This kernel's boot. Page cache and process starts belong to a boot.
 pub fn boot_id() -> Result<String> {
     sys::boot_id().map_err(Error::os("read the boot id"))

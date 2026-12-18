@@ -2152,6 +2152,7 @@ pub struct ExecutorSession {
     weightless_constructions: BTreeMap<String, WeightlessConstruction>,
     prepared_apps: BTreeMap<String, PreparedModelAppCall>,
     prepared_quantize: BTreeMap<String, PreparedQuantize>,
+    prepared_project_scopes: BTreeMap<String, String>,
     requested_attention_pins: BTreeMap<String, String>,
     app_registry: AppRegistry,
     wasm_plugin: Option<Arc<CompiledWasmPlugin>>,
@@ -2187,7 +2188,8 @@ pub struct ExecutorSession {
 
 impl Drop for ExecutorSession {
     fn drop(&mut self) {
-        let cuda_poisoned = self.node_state.is_cuda_poisoned();
+        let cuda_poisoned = self.is_cuda_poisoned();
+        let any_daemon_poisoned = self.node_state.is_cuda_poisoned();
         // Unregister this lane's cross-lane demotion hooks and cooperative donors first.
         self.node_state.unregister_lane_models(self.lane_id);
         let session_devs: Vec<i32> = if self.devices.trim().is_empty() {
@@ -2237,11 +2239,11 @@ impl Drop for ExecutorSession {
             // Root/standalone session owns sidecar shutdown and shared VAE cache teardown.
             self.llm_client_cache.shutdown_and_terminate();
             self.node_state.shutdown_all_llm_clients();
-            if !cuda_poisoned {
+            if !any_daemon_poisoned {
                 self.node_state.ulysses_runtime().clear_all();
             }
             #[cfg(any(feature = "cuda", feature = "metal"))]
-            if !cuda_poisoned {
+            if !any_daemon_poisoned {
                 for dev in self.shared_flux2_vae.clear() {
                     reclaim_gpu_idle(dev);
                 }
@@ -2362,6 +2364,7 @@ impl ExecutorSession {
             weightless_constructions: BTreeMap::new(),
             prepared_apps: BTreeMap::new(),
             prepared_quantize: BTreeMap::new(),
+            prepared_project_scopes: BTreeMap::new(),
             requested_attention_pins: BTreeMap::new(),
             app_registry: AppRegistry::default_builtin(),
             wasm_plugin: None,
@@ -2769,7 +2772,7 @@ impl ExecutorSession {
     }
 
     fn on_prewarm(&self, prewarm: executor_api::Prewarm) {
-        if self.node_state.is_cuda_poisoned() {
+        if self.is_cuda_poisoned() {
             return;
         }
         self.sync_prewarm_context();
@@ -2834,35 +2837,68 @@ impl ExecutorSession {
         Arc::clone(&self.cancelled_ids)
     }
 
-    /// Returns `true` once this process's CUDA context has been poisoned by a sticky fatal driver
-    /// fault and the worker must exit after flushing its terminal error reply.
-    pub fn is_cuda_poisoned(&self) -> bool {
-        self.node_state.is_cuda_poisoned()
+    fn session_devices(&self) -> Vec<i32> {
+        if self.devices.trim().is_empty() {
+            Vec::new()
+        } else {
+            parse_all_cuda_devices(&self.devices)
+        }
     }
 
-    /// Mark this worker/daemon process as CUDA-poisoned and clear host-only queued state without
-    /// running CUDA/NCCL `Drop` impls (`WarmRunner` / `SharedFlux2VaeCache`) BEFORE flushing the
-    /// terminal `cuda_context_poisoned` IPC reply frame (avoiding any `cuStreamSynchronize` /
-    /// `ncclCommDestroy` hang on a poisoned context).
-    fn poison_cuda_context(&mut self, reason: &str) {
-        self.node_state.mark_cuda_poisoned(reason);
+    /// Returns `true` once any CUDA device bound to this session (or the whole process for an
+    /// unattributed/standalone fault) has been poisoned by a sticky fatal driver fault
+    /// (`cl-1415` / RB-1). Healthy sibling GPU lanes in the same daemon return `false` so they
+    /// can finish draining their active invokes cleanly.
+    pub fn is_cuda_poisoned(&self) -> bool {
+        let devs = self.session_devices();
+        if devs.is_empty() {
+            self.node_state.is_process_cuda_poisoned()
+        } else {
+            self.node_state.any_device_cuda_poisoned(&devs)
+        }
+    }
+
+    /// Mark the faulting device(s) (and any overlapping NCCL cliques) as CUDA-poisoned and clear
+    /// host-only queued state without running CUDA/NCCL `Drop` impls BEFORE flushing the terminal
+    /// `cuda_context_poisoned` IPC reply frame (`cl-1415` / RB-1).
+    fn poison_cuda_context_for(&mut self, devices: &[i32], reason: &str) {
+        self.node_state.mark_devices_cuda_poisoned(devices, reason);
         self.prepared_apps.clear();
         self.prepared_quantize.clear();
+        self.prepared_project_scopes.clear();
         self.prewarm.stop_without_join();
         tracing::error!(
             lane_id = self.lane_id,
+            devices = ?devices,
             reason = %reason,
-            "sticky fatal CUDA context fault detected; latched process poison and retiring worker after flushing reply"
+            "sticky fatal CUDA context fault detected; latched per-device poison and retiring lane after flushing reply"
         );
     }
 
-    fn poisoned_command_refusal(&self, reply: &str, request_id: String) -> Option<Frame> {
-        if !self.node_state.is_cuda_poisoned() {
+    /// Convenience wrapper poisoning this session's bound devices (or process-wide when unbound).
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn poison_cuda_context(&mut self, reason: &str) {
+        let devs = self.session_devices();
+        self.poison_cuda_context_for(&devs, reason);
+    }
+
+    fn poisoned_command_refusal_for(
+        &self,
+        reply: &str,
+        request_id: String,
+        devices: &[i32],
+    ) -> Option<Frame> {
+        let poisoned = if devices.is_empty() {
+            self.is_cuda_poisoned()
+        } else {
+            self.node_state.any_device_cuda_poisoned(devices)
+        };
+        if !poisoned {
             return None;
         }
         let reason = self
             .node_state
-            .cuda_poisoned_reason()
+            .cuda_poisoned_reason_for(devices)
             .unwrap_or_else(|| "CUDA context poisoned by a prior sticky fatal driver fault".into());
         Some(Frame {
             reply: reply.into(),
@@ -2876,6 +2912,11 @@ impl ExecutorSession {
             poisoned: reason,
             ..Frame::default()
         })
+    }
+
+    fn poisoned_command_refusal(&self, reply: &str, request_id: String) -> Option<Frame> {
+        let devs = self.session_devices();
+        self.poisoned_command_refusal_for(reply, request_id, &devs)
     }
 
     /// Process a single decoded `executor_api::Command` (without streaming progress frames).
@@ -2952,11 +2993,54 @@ impl ExecutorSession {
                 Ok(Some(frame))
             }
             Command::OpenLane(open_lane) => Ok(Some(self.on_open_lane(open_lane))),
+            Command::ForgetProject(forget) => Ok(Some(self.on_forget_project(&forget.project))),
+        }
+    }
+
+    fn on_forget_project(&mut self, project: &str) -> Frame {
+        let (stage_memo_dropped, pre_encode_dropped) = self.node_state.forget_project(project);
+        let doomed_reqs: Vec<String> = self
+            .prepared_project_scopes
+            .iter()
+            .filter_map(|(req_id, scope)| (scope == project).then_some(req_id.clone()))
+            .collect();
+        for req_id in &doomed_reqs {
+            self.prepared_project_scopes.remove(req_id);
+            self.prepared_apps.remove(req_id);
+            self.prepared_quantize.remove(req_id);
+            self.wasm_prepared.remove(req_id);
+        }
+        tracing::info!(
+            lane_id = self.lane_id,
+            project = %project,
+            stage_memo_dropped,
+            pre_encode_dropped,
+            prepared_dropped = doomed_reqs.len(),
+            "evicted project-scoped daemon caches on ForgetProject"
+        );
+        Frame {
+            reply: "forget_project".into(),
+            ok: true,
+            quiescent: true,
+            fields: json!({
+                "project": project,
+                "stage_memo_dropped": stage_memo_dropped,
+                "pre_encode_dropped": pre_encode_dropped,
+                "prepared_dropped": doomed_reqs.len(),
+            }),
+            ..Frame::default()
         }
     }
 
     fn on_open_lane(&mut self, open_lane: executor_api::OpenLane) -> Frame {
-        if let Some(frame) = self.poisoned_command_refusal("open_lane", String::new()) {
+        let requested_devs = if open_lane.devices.trim().is_empty() {
+            self.session_devices()
+        } else {
+            parse_all_cuda_devices(&open_lane.devices)
+        };
+        if let Some(frame) =
+            self.poisoned_command_refusal_for("open_lane", String::new(), &requested_devs)
+        {
             return frame;
         }
         if self.config.disable_multi_lane
@@ -3077,6 +3161,7 @@ impl ExecutorSession {
                 pid,
                 ppid,
                 pgid: pid,
+                tid: platform::process::current_tid(),
                 runtime_version,
                 tensorfs_version: tensorfs::VERSION.to_owned(),
                 sealed,
@@ -3098,7 +3183,14 @@ impl ExecutorSession {
     }
 
     fn on_start(&mut self, start: executor_api::Start) -> Frame {
-        if let Some(frame) = self.poisoned_command_refusal("start", String::new()) {
+        let requested_devs = if start.devices.trim().is_empty() {
+            self.session_devices()
+        } else {
+            parse_all_cuda_devices(&start.devices)
+        };
+        if let Some(frame) =
+            self.poisoned_command_refusal_for("start", String::new(), &requested_devs)
+        {
             return frame;
         }
         self.started = true;
@@ -3275,7 +3367,14 @@ impl ExecutorSession {
     }
 
     fn on_load(&mut self, load: executor_api::Load) -> Frame {
-        if let Some(frame) = self.poisoned_command_refusal("load", String::new()) {
+        let requested_devs = if load.devices.trim().is_empty() {
+            self.session_devices()
+        } else {
+            parse_all_cuda_devices(&load.devices)
+        };
+        if let Some(frame) =
+            self.poisoned_command_refusal_for("load", String::new(), &requested_devs)
+        {
             return frame;
         }
         let t0 = Instant::now();
@@ -3906,6 +4005,13 @@ impl ExecutorSession {
         if let Some(frame) = self.poisoned_command_refusal("prepare_request", prep.request_id.clone())
         {
             return frame;
+        }
+        if let Some(scope) = prep.project_scope.as_deref().filter(|s| !s.is_empty()) {
+            self.node_state.record_project_scope(scope);
+            if !prep.request_id.is_empty() {
+                self.prepared_project_scopes
+                    .insert(prep.request_id.clone(), scope.to_owned());
+            }
         }
         Self::apply_attention_kernel_pin(&mut prep.payload.0, &prep.attention_kernel);
         let pin_trimmed = prep.attention_kernel.trim();
@@ -5770,7 +5876,7 @@ impl ExecutorSession {
         }
         if map.level == Level::Ram {
             #[cfg(any(feature = "cuda", feature = "metal"))]
-            if !self.has_active_gpu_construction() && !self.node_state.is_cuda_poisoned() {
+            if !self.has_active_gpu_construction() && !self.is_cuda_poisoned() {
                 let candidate_devs: Vec<i32> =
                     if self.owns_node_state && self.devices.trim().is_empty() {
                         let mut devs: Vec<i32> = self
@@ -5896,10 +6002,14 @@ impl ExecutorSession {
         invoke: executor_api::Invoke,
         writer: &mut W,
     ) -> io::Result<Frame> {
-        if self.node_state.is_cuda_poisoned() {
-            let reason = self.node_state.cuda_poisoned_reason().unwrap_or_else(|| {
-                "CUDA context poisoned by a prior sticky fatal driver fault".into()
-            });
+        if self.is_cuda_poisoned() {
+            let devs = self.session_devices();
+            let reason = self
+                .node_state
+                .cuda_poisoned_reason_for(&devs)
+                .unwrap_or_else(|| {
+                    "CUDA context poisoned by a prior sticky fatal driver fault".into()
+                });
             return Ok(Frame {
                 reply: "invoke".into(),
                 ok: true,
@@ -5978,6 +6088,40 @@ impl ExecutorSession {
                 });
             }
         };
+        let invoke_project_scope = invoke
+            .project_scope
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.prepared_project_scopes.remove(&invoke.request_id));
+        if let Some(ref scope) = invoke_project_scope {
+            self.node_state.record_project_scope(scope);
+        }
+        if !target_devs.is_empty() && self.node_state.any_device_cuda_poisoned(&target_devs) {
+            self.prepared_apps.remove(&invoke.request_id);
+            self.prepared_quantize.remove(&invoke.request_id);
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            let reason = self
+                .node_state
+                .cuda_poisoned_reason_for(&target_devs)
+                .unwrap_or_else(|| {
+                    "CUDA context poisoned by a prior sticky fatal driver fault".into()
+                });
+            return Ok(Frame {
+                reply: "invoke".into(),
+                ok: true,
+                request_id: invoke.request_id,
+                quiescent: false,
+                poisoned: reason.clone(),
+                outcome: Some(Outcome {
+                    terminal: "failed".into(),
+                    origin: "runtime".into(),
+                    code: CUDA_CONTEXT_POISONED_CODE.into(),
+                    message: reason,
+                    traceback: String::new(),
+                }),
+                ..Frame::default()
+            });
+        }
         self.apply_invoke_display_limit(&invoke.display_limit, &target_devs);
         if let Some(plugin) = self.wasm_plugin.clone() {
             return self.on_invoke_wasm(plugin, invoke, writer);
@@ -6248,6 +6392,7 @@ impl ExecutorSession {
                     {
                         pre_llm_cfg.model_name = loaded.text_encoder_model_name.clone();
                     }
+                    pre_llm_cfg.project_scope = invoke_project_scope.clone();
                     let dit_required_vram = loaded
                         .effective_verified_peak_vram_for_geometry(prepared_app.geometry.as_ref());
                     let dit_warm_vram =
@@ -6719,6 +6864,7 @@ impl ExecutorSession {
             llm_client_cfg.model_name = loaded.text_encoder_model_name.clone();
         }
         llm_client_cfg.cancel_flag = CancelFlag(Some(Arc::clone(&cancel_flag)));
+        llm_client_cfg.project_scope = invoke_project_scope.clone();
         let stage_memo_numerics = crate::stage_memo::llm_numerics_tag(
             &llm_client_cfg.devices,
             &format!("{:?}", self.config.target_arch),
@@ -6731,7 +6877,8 @@ impl ExecutorSession {
                 self.stage_memo_settings,
                 stage_memo_numerics,
                 Some(Arc::clone(&cancel_flag)),
-            ),
+            )
+            .with_project_scope(invoke_project_scope.clone()),
         )));
 
         // Unified `ModelApp` host invoke dispatch (`cr-362`): replaces all per-family invoke
@@ -6922,7 +7069,7 @@ impl ExecutorSession {
             if let Some(ref mut outcome) = frame.outcome {
                 outcome.code = CUDA_CONTEXT_POISONED_CODE.into();
             }
-            self.poison_cuda_context(&reason);
+            self.poison_cuda_context_for(&target_devs, &reason);
         }
         result
     }
@@ -10418,7 +10565,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                 // Execute out-of-band immediately while active Model A is denoising
                                 // so background CPU weight pre-packing + secondary-stream H2D
                                 // overlap without waiting for `on_invoke` to return — unless poisoned!
-                                if !reader_node_state.is_cuda_poisoned() {
+                                if !reader_node_state.is_process_cuda_poisoned() {
                                     prewarm_coord.submit(*prewarm);
                                 }
                             }
@@ -10499,6 +10646,19 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     }
     demux.close();
     drop(rx);
+    // RB-5: emit an explicit lane-quiescence acknowledgement on multi-lane daemon worker streams
+    // AFTER any active `handle_command_with_writer` / `on_invoke_inner` has returned and dropped
+    // its `GpuLaneScheduler` execution lease (`_lane_guard`), so Engine never releases a GPU
+    // permit while a zombie decode/GEMM is still executing on this lane.
+    if result.is_ok() && !session.owns_node_state && !session.is_cuda_poisoned() {
+        let quiesced = Frame {
+            event: Some(executor_api::Event::Quiesced),
+            quiescent: true,
+            ..Frame::default()
+        };
+        let _ = write_frame(&mut *writer, &quiesced);
+        let _ = writer.flush();
+    }
     if result.is_ok() && !session.is_cuda_poisoned() {
         let _ = reader_handle.join();
     }
@@ -11373,6 +11533,7 @@ mod tests {
             scratch: None,
             store: None,
             target_devices: Vec::new(),
+            project_scope: None,
         }))
     }
 
@@ -11435,6 +11596,7 @@ mod tests {
                 attention_kernel: String::new(),
                 bits: 8,
                 input_metadata: BTreeMap::new(),
+                project_scope: None,
             }),
             Command::Preview(Preview {
                 request_id: "req-1".into(),
@@ -11537,6 +11699,7 @@ mod tests {
                 attention_kernel: String::new(),
                 bits: 8,
                 input_metadata: BTreeMap::new(),
+                project_scope: None,
             }),
             // num_images=1 with max_output_bytes == 0 must succeed with Frame.max_output_bytes == None!
             Command::PrepareRequest(PrepareRequest {
@@ -11547,6 +11710,7 @@ mod tests {
                 attention_kernel: String::new(),
                 bits: 8,
                 input_metadata: BTreeMap::new(),
+                project_scope: None,
             }),
             Command::Invoke(Box::new(Invoke {
                 entrypoint: "generate".into(),
@@ -11885,6 +12049,7 @@ mod tests {
             attention_kernel: String::new(),
             bits: 8,
             input_metadata: BTreeMap::new(),
+            project_scope: None,
         })
     }
 
@@ -11918,6 +12083,7 @@ mod tests {
             scratch: None,
             store: None,
             target_devices: Vec::new(),
+            project_scope: None,
         }))
     }
 
@@ -13756,6 +13922,7 @@ mod tests {
             scratch: None,
             store: None,
             target_devices: Vec::new(),
+            project_scope: None,
         };
         let (dit_t, vae_t) = select_active_dit_and_vae(&loaded, &invoke_turbo, true);
         assert_eq!(dit_t.id().sha256, model_ck.id().sha256);
@@ -14254,6 +14421,7 @@ mod tests {
                 scratch: None,
                 store: None,
                 target_devices: Vec::new(),
+                project_scope: None,
             })))
             .unwrap();
         assert!(inv.ok, "{inv:?}");
@@ -15197,6 +15365,7 @@ mod tests {
             scratch: None,
             store: None,
             target_devices: Vec::new(),
+            project_scope: None,
         };
 
         // 1. `Ref2va` selects `ref2va_segment_base_model` + `ref2va_segment_turbo_lora` and aligns
@@ -15504,6 +15673,7 @@ mod tests {
             scratch: None,
             store: None,
             target_devices: Vec::new(),
+            project_scope: None,
         };
 
         let source_slots = open_invoke_source_checkpoints(&invoke, &loaded_slots, None)
@@ -15833,6 +16003,7 @@ mod tests {
             scratch: None,
             store: Some(dir.path().to_path_buf()),
             target_devices: Vec::new(),
+            project_scope: None,
         };
 
         // 1. Missing `orb360` LoRA MUST fail loudly (P1-3).
@@ -17278,6 +17449,7 @@ mod tests {
                     attention_kernel: String::new(),
                     bits: 8,
                     input_metadata: BTreeMap::new(),
+                    project_scope: None,
                 }),
                 Command::Invoke(Box::new(invoke)),
             ],
@@ -17330,6 +17502,7 @@ mod tests {
                     attention_kernel: String::new(),
                     bits: 8,
                     input_metadata: BTreeMap::new(),
+                    project_scope: None,
                 }),
                 sample_invoke_command("req-multi-start", &spool),
             ],
@@ -17574,6 +17747,7 @@ mod tests {
                         attention_kernel: String::new(),
                         bits: 8,
                         input_metadata: BTreeMap::new(),
+                        project_scope: None,
                     }),
                     Command::Invoke(Box::new(Invoke {
                         entrypoint: "generate".into(),
@@ -17627,6 +17801,7 @@ mod tests {
                     attention_kernel: String::new(),
                     bits: 8,
                     input_metadata: BTreeMap::new(),
+                    project_scope: None,
                 }),
                 Command::Invoke(Box::new(Invoke {
                     entrypoint: "generate".into(),

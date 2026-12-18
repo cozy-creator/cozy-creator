@@ -553,6 +553,7 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
             attention_kernel: String::new(),
             bits: 0,
             input_metadata: BTreeMap::new(),
+            project_scope: None,
         }),
     )
     .unwrap();
@@ -598,6 +599,7 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
             scratch: None,
             store: None,
             target_devices: Vec::new(),
+            project_scope: None,
         })),
     )
     .unwrap();
@@ -746,6 +748,7 @@ fn wasm_ipc_cancel_preempts_infinite_loop_via_epoch() {
             scratch: None,
             store: None,
             target_devices: Vec::new(),
+            project_scope: None,
         })),
     )
     .unwrap();

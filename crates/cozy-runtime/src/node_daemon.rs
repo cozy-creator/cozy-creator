@@ -554,8 +554,17 @@ pub struct NodeDaemonState {
     shared_flux2_vae: SharedFlux2VaeCache,
     next_lane_id: AtomicU64,
     demotable_models: Mutex<BTreeMap<(u64, String), Arc<dyn DemotableLaneModel>>>,
-    cuda_poisoned: AtomicBool,
+    /// Per-device sticky CUDA poison tracking (`cl-1415` / RB-1; Owner decision 2026-12-18:
+    /// harden Shape A): bit `1 << d` is set for poisoned GPU `0 <= d < 64` for lock-free fast
+    /// checks while `poisoned_devices` holds all poisoned ordinals + their first fault reason.
+    poisoned_device_mask: AtomicU64,
+    poisoned_devices: std::sync::RwLock<BTreeMap<i32, String>>,
+    /// Fallback process-wide poison latch used when a sticky fault cannot be attributed to a
+    /// specific GPU ordinal (e.g. standalone/unattributed session).
+    cuda_poisoned_all: AtomicBool,
     cuda_poisoned_reason: Mutex<Option<String>>,
+    /// Encrypted/private project scopes that have touched this daemon (`cl-1416` / RB-3).
+    touched_projects: Mutex<BTreeSet<String>>,
 }
 
 impl NodeDaemonState {
@@ -619,31 +628,114 @@ impl NodeDaemonState {
                 shared_flux2_vae: SharedFlux2VaeCache::new(),
                 next_lane_id: AtomicU64::new(1),
                 demotable_models: Mutex::new(BTreeMap::new()),
-                cuda_poisoned: AtomicBool::new(false),
+                poisoned_device_mask: AtomicU64::new(0),
+                poisoned_devices: std::sync::RwLock::new(BTreeMap::new()),
+                cuda_poisoned_all: AtomicBool::new(false),
                 cuda_poisoned_reason: Mutex::new(None),
+                touched_projects: Mutex::new(BTreeSet::new()),
             }
         })
     }
 
-    /// Latch this OS process's CUDA context as permanently poisoned after a sticky fatal driver
-    /// fault (`CUDA_ERROR_ILLEGAL_ADDRESS`, `CUDA_ERROR_LAUNCH_FAILED`, etc.) so neither this
-    /// lane nor any sibling lane serves another job before process exit.
-    pub fn mark_cuda_poisoned(&self, reason: impl Into<String>) {
-        let mut guard = self
-            .cuda_poisoned_reason
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = Some(reason.into());
+    /// Latch specific CUDA device(s) `devices` (plus every cached NCCL clique containing any of
+    /// them) as permanently poisoned after a sticky fatal driver fault while allowing healthy
+    /// sibling GPUs in the same daemon process to finish their in-flight invokes cleanly
+    /// (`cl-1415` / RB-1; Owner decision 2026-12-18).
+    ///
+    /// When `devices` is empty (unattributed / standalone), latches process-wide poison.
+    pub fn mark_devices_cuda_poisoned(&self, devices: &[i32], reason: impl Into<String>) {
+        let reason = reason.into();
+        {
+            let mut guard = self
+                .cuda_poisoned_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(reason.clone());
+            }
         }
-        drop(guard);
-        self.cuda_poisoned.store(true, Ordering::Release);
-        self.ulysses_runtime.clear_all();
+        if devices.is_empty() {
+            self.cuda_poisoned_all.store(true, Ordering::Release);
+            self.ulysses_runtime.clear_all();
+            return;
+        }
+        let affected = self.ulysses_runtime.revoke_overlapping(devices);
+        let mut map = self
+            .poisoned_devices
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        for &dev in &affected {
+            map.entry(dev).or_insert_with(|| reason.clone());
+            if (0..64).contains(&dev) {
+                self.poisoned_device_mask
+                    .fetch_or(1u64 << (dev as u32), Ordering::Release);
+            }
+        }
     }
 
-    /// Returns `true` once any lane in this process has hit a sticky fatal CUDA driver fault.
+    /// Latch this OS process's CUDA context as permanently poisoned (unattributed / process-wide
+    /// fallback). Prefer [`Self::mark_devices_cuda_poisoned`] whenever the faulting GPU ordinal(s)
+    /// are known so healthy sibling GPUs can drain cleanly.
+    pub fn mark_cuda_poisoned(&self, reason: impl Into<String>) {
+        self.mark_devices_cuda_poisoned(&[], reason);
+    }
+
+    /// Returns `true` if `device` (or the whole process) has been latched CUDA-poisoned.
+    pub fn is_device_cuda_poisoned(&self, device: i32) -> bool {
+        if self.cuda_poisoned_all.load(Ordering::Acquire) {
+            return true;
+        }
+        if (0..64).contains(&device) {
+            return (self.poisoned_device_mask.load(Ordering::Acquire) & (1u64 << (device as u32)))
+                != 0;
+        }
+        self.poisoned_devices
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&device)
+    }
+
+    /// Returns `true` if ANY device in `devices` (or the whole process) is latched CUDA-poisoned.
+    pub fn any_device_cuda_poisoned(&self, devices: &[i32]) -> bool {
+        if self.cuda_poisoned_all.load(Ordering::Acquire) {
+            return true;
+        }
+        devices.iter().any(|&d| self.is_device_cuda_poisoned(d))
+    }
+
+    /// Returns `true` when process-wide (unattributed) poison has been latched.
+    pub fn is_process_cuda_poisoned(&self) -> bool {
+        self.cuda_poisoned_all.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` once any device (or the whole process) has hit a sticky fatal CUDA fault.
     pub fn is_cuda_poisoned(&self) -> bool {
-        self.cuda_poisoned.load(Ordering::Acquire)
+        if self.cuda_poisoned_all.load(Ordering::Acquire)
+            || self.poisoned_device_mask.load(Ordering::Acquire) != 0
+        {
+            return true;
+        }
+        !self
+            .poisoned_devices
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    /// First sticky CUDA fault reason recorded for any of `devices` (falling back to process-wide).
+    pub fn cuda_poisoned_reason_for(&self, devices: &[i32]) -> Option<String> {
+        if !devices.is_empty() {
+            let map = self
+                .poisoned_devices
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            for &d in devices {
+                if let Some(reason) = map.get(&d) {
+                    return Some(reason.clone());
+                }
+            }
+        }
+        self.cuda_poisoned_reason()
     }
 
     /// First sticky CUDA fault reason recorded for this process, if poisoned.
@@ -652,6 +744,28 @@ impl NodeDaemonState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Record that an encrypted/private project scope has run on this daemon (`cl-1416` / RB-3).
+    pub fn record_project_scope(&self, project: &str) {
+        if !project.is_empty() {
+            self.touched_projects
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(project.to_owned());
+        }
+    }
+
+    /// Evict all Tier-0 stage-memo entries and pre-encode cache entries tagged with `project`
+    /// (`cl-1416` / RB-3). Returns `(stage_memo_dropped, pre_encode_dropped)`.
+    pub fn forget_project(&self, project: &str) -> (usize, usize) {
+        self.touched_projects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(project);
+        let stage_dropped = self.stage_memo_cache.forget_project(project);
+        let pre_dropped = self.pre_encode_cache.forget_project(project);
+        (stage_dropped, pre_dropped)
     }
 
     /// Allocate a unique monotonic lane identifier inside this daemon process.
@@ -1140,18 +1254,24 @@ impl NodeDaemon {
                 std::io::Error::other("failed to open current process handle for IPC accept")
             })?;
         let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
-        while !self.shutdown.load(Ordering::Acquire) && !self.state.is_cuda_poisoned() {
+        // Keep the accept loop alive while healthy sibling lanes are draining on a single-GPU
+        // device poison (`cl-1415` / RB-1); exit only on explicit shutdown or unattributed
+        // process-wide poison.
+        while !self.shutdown.load(Ordering::Acquire) && !self.state.is_process_cuda_poisoned() {
             workers.retain(|h| !h.is_finished());
             let stream = match listener.accept_unless(&own) {
                 Ok(Some(stream)) => stream,
                 Ok(None) => break,
-                Err(err) if self.shutdown.load(Ordering::Acquire) || self.state.is_cuda_poisoned() => {
+                Err(err)
+                    if self.shutdown.load(Ordering::Acquire)
+                        || self.state.is_process_cuda_poisoned() =>
+                {
                     let _ = err;
                     break;
                 }
                 Err(err) => return Err(Error::Io(err.into())),
             };
-            if self.shutdown.load(Ordering::Acquire) || self.state.is_cuda_poisoned() {
+            if self.shutdown.load(Ordering::Acquire) || self.state.is_process_cuda_poisoned() {
                 break;
             }
             let lane_id = self.state.allocate_lane_id();

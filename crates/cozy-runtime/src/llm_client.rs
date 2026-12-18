@@ -259,6 +259,9 @@ pub struct LlmClientConfig {
     /// live GPU VRAM before `cozy-llama` plans `n_gpu_layers`; when `None`, falls back to
     /// inspecting `(model_snapshot, model_store, model_component)` metadata.
     pub estimated_weight_bytes: Option<u64>,
+    /// Optional encrypted/private project identifier isolating pre-encode cache keys & entries
+    /// (`cl-1416` / RB-3).
+    pub project_scope: Option<String>,
 }
 
 impl Default for LlmClientConfig {
@@ -290,6 +293,7 @@ impl Default for LlmClientConfig {
             cancel_flag: CancelFlag::default(),
             stage_memo: crate::stage_memo::StageMemoHandle::default(),
             estimated_weight_bytes: None,
+            project_scope: None,
         }
     }
 }
@@ -339,6 +343,7 @@ impl LlmClientConfig {
             cancel_flag: self.cancel_flag.clone(),
             stage_memo: self.stage_memo.clone(),
             estimated_weight_bytes: self.estimated_weight_bytes,
+            project_scope: self.project_scope.clone(),
         }
     }
 
@@ -4824,6 +4829,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             attention_kernel: String::new(),
             bits: 0,
             input_metadata: BTreeMap::new(),
+            project_scope: None,
         }))?;
         if !prep.ok {
             if is_cancelled_code(&prep.code) || self.is_cancelled() {
@@ -4865,6 +4871,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             scratch: None,
             store: None,
             target_devices: Vec::new(),
+            project_scope: None,
         })))?;
 
         if !invoke_reply.ok {
@@ -5041,6 +5048,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             attention_kernel: String::new(),
             bits: 0,
             input_metadata: BTreeMap::new(),
+            project_scope: None,
         }))?;
         if !prep.ok {
             if is_cancelled_code(&prep.code) || self.is_cancelled() {
@@ -5082,6 +5090,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             scratch: None,
             store: None,
             target_devices: Vec::new(),
+            project_scope: None,
         })))?;
 
         if !invoke_reply.ok {

@@ -638,6 +638,18 @@ pub(super) fn threads(_pid: u32) -> Vec<super::Thread> {
     vec![]
 }
 
+pub(super) fn current_tid() -> u32 {
+    0
+}
+
+pub(super) fn thread_meter(_pid: u32, _tid: u32) -> Option<(u64, u64)> {
+    None
+}
+
+pub(super) fn thread_info(_pid: u32, _tid: u32) -> Option<super::Thread> {
+    None
+}
+
 /// The kernel's boot time in seconds (100 ns ticks since 1601), which a clock step can move:
 /// then this boot reads as an earlier one, the safe side.
 pub(super) fn boot_id() -> io::Result<String> {

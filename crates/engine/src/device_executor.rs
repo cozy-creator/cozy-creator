@@ -96,9 +96,19 @@ impl Line {
     }
 
     /// Shuts down ONLY this lane's IPC stream without killing the underlying OS process.
+    #[allow(dead_code)]
     pub(crate) fn shutdown(&self) {
         if let Some(writer) = self.0.upgrade() {
             let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// Half-closes ONLY the Engine -> executor write direction of this lane's IPC stream so the
+    /// daemon lane observes EOF, cancels any active work, and replies with `Event::Quiesced`/EOF
+    /// once its GPU execution lease is released (`cl-1415` / RB-5).
+    pub(crate) fn shutdown_write(&self) {
+        if let Some(writer) = self.0.upgrade() {
+            let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Write);
         }
     }
 }
@@ -306,6 +316,14 @@ impl LaneStreamRegistry {
     fn len(&self) -> usize {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).streams.len()
     }
+
+    fn has_other(&self, exclude_token: Option<u64>) -> bool {
+        let inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match exclude_token {
+            Some(excluded) => inner.streams.keys().any(|&tok| tok != excluded),
+            None => !inner.streams.is_empty(),
+        }
+    }
 }
 
 pub(crate) struct DeviceExecutor {
@@ -452,7 +470,7 @@ impl Cancellation {
                 if !req.is_empty() {
                     let _ = line.send(&Command::Cancel(Cancel { request_id: req }));
                 }
-                line.shutdown();
+                line.shutdown_write();
             }
             return Ok(());
         }
@@ -1056,6 +1074,9 @@ impl DeviceExecutor {
         // Any executor may hold an encrypted project's call (cl-984): none writes a core.
         #[cfg(unix)]
         platform::private_exec::limit_cores(&mut command).map_err(io::Error::from)?;
+        // Prevent spawned executors from gaining privileges via setuid/setgid or file caps
+        // (`PR_SET_NO_NEW_PRIVS` on Linux; `cl-1416` / RB-12).
+        platform::private_exec::no_new_privs(&mut command).map_err(io::Error::from)?;
         // Its generation and kernel namespace stay held while it lives, past this machine's death.
         crate::launch_identity::inherit(
             &mut command,
@@ -1358,6 +1379,19 @@ impl DeviceExecutor {
     pub(crate) fn registered_lane_stream_count(&self) -> usize {
         self.lane_streams.len()
     }
+
+    /// True when this daemon control handle has any registered lane stream other than
+    /// `exclude_token` (used by graceful sibling draining in `retire_poisoned_node_daemon`;
+    /// `cl-1415` / RB-1).
+    pub(crate) fn has_other_registered_lanes(&self, exclude_token: Option<u64>) -> bool {
+        self.lane_streams.has_other(exclude_token)
+    }
+
+    /// Registration token of this `lane_attached` handle inside its parent daemon's
+    /// [`LaneStreamRegistry`], if attached.
+    pub(crate) fn lane_stream_token(&self) -> Option<u64> {
+        self.lane_registration.as_ref().map(|(_, token)| *token)
+    }
     pub(crate) fn line(&self) -> Line {
         Line(Arc::downgrade(&self.writer))
     }
@@ -1571,6 +1605,9 @@ impl DeviceExecutor {
         } else {
             platform::liveness::ProcessSampler::with_gpus(self.birth.clone(), gpu_entries)
         };
+        if self.lane_attached && self.hello.tid != 0 {
+            sampler = sampler.with_tid(self.hello.tid);
+        }
         let mut tracker = platform::liveness::Tracker::with_floor(Instant::now(), liveness_floor);
         if matches!(command, Command::Invoke(_)) {
             // Owner decision (2026-12-18, cl-1435): automatically kill invokes that sustain
@@ -1660,7 +1697,7 @@ impl DeviceExecutor {
                     noted_progress = true;
                     self.answer(&frame, services)?;
                 }
-                Some(Event::Unknown) => (),
+                Some(Event::Quiesced) | Some(Event::Unknown) => (),
                 None if frame.reply == command.name() && request.is_none_or(|id|
                     frame.request_id == id
                 ) => {
@@ -1736,7 +1773,14 @@ impl DeviceExecutor {
     }
 
     /// Kills the executor now; its reap follows (`terminate`), on this thread or another.
+    ///
+    /// For a `lane_attached` handle on a shared node-wide daemon (`cl-1415` / RB-10), NEVER
+    /// SIGKILLs `self.exact`; cancels and half-closes ONLY this lane stream so daemon-wide
+    /// retirement routes exclusively through `retire_poisoned_node_daemon`.
     pub(crate) fn kill(&self) -> io::Result<()> {
+        if self.lane_attached {
+            return self.cancellation.kill();
+        }
         self.exact.kill().map_err(io::Error::from)
     }
 
@@ -1759,17 +1803,29 @@ impl DeviceExecutor {
     }
 
     fn parts(&mut self) -> Ending {
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
-        if let Some((registry, token)) = self.lane_registration.take() {
-            registry.unregister(token);
-        }
+        let lane_quiesce = if self.lane_attached {
+            // Half-close Engine -> daemon write direction so the lane worker cancels any active
+            // invoke, releases its GPU lane lease, and emits `Event::Quiesced` / EOF before we
+            // release Engine's GPU permit (`cl-1415` / RB-5).
+            let _ = self.stream.shutdown(std::net::Shutdown::Write);
+            self.stream.try_clone().ok()
+        } else {
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+            None
+        };
+        let lane_registration = self.lane_registration.take();
         if !self.lane_attached {
+            if let Some((registry, token)) = lane_registration.as_ref() {
+                registry.unregister(*token);
+            }
             self.lane_streams.shutdown_all();
         }
         Ending {
             exact: self.exact.try_clone().map_err(io::Error::from),
             child: self.child.take(),
             lane_attached: std::mem::take(&mut self.lane_attached),
+            lane_quiesce,
+            lane_registration,
             retained: std::mem::take(&mut self.retained),
             socket: std::mem::take(&mut self.socket),
             ephemeral_root: self.ephemeral_logs.then(|| std::mem::take(&mut self.root)),
@@ -1895,6 +1951,8 @@ struct Ending {
     exact: io::Result<Exact>,
     child: Option<Child>,
     lane_attached: bool,
+    lane_quiesce: Option<LocalStream>,
+    lane_registration: Option<(LaneStreamRegistry, u64)>,
     retained: Vec<Box<dyn Send>>,
     socket: PathBuf,
     ephemeral_root: Option<PathBuf>,
@@ -1906,6 +1964,44 @@ impl Ending {
 
     fn end_with_grace(mut self, grace: Duration) -> io::Result<Ended> {
         if self.lane_attached {
+            // RB-5: await lane-quiescence acknowledgement (`Event::Quiesced` or server-side EOF
+            // after `_lane_guard` release) bounded cleanly by daemon death / kernel-stuck state
+            // so the next run never lands on a GPU still occupied by an unwinding GEMM/decode.
+            if let Some(mut stream) = self.lane_quiesce.take() {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                loop {
+                    if let Ok(exact) = &self.exact {
+                        if exact.ended()
+                            || platform::contain::all_stuck(std::slice::from_ref(exact.birth()))
+                        {
+                            break;
+                        }
+                    }
+                    match read_frame(&mut stream) {
+                        Ok(Some(frame)) => {
+                            if frame.event == Some(Event::Quiesced) {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::Interrupted
+                                    | io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            if let Some((registry, token)) = self.lane_registration.take() {
+                registry.unregister(token);
+            }
             if !self.socket.as_os_str().is_empty() {
                 let _ = fs::remove_file(&self.socket);
             }

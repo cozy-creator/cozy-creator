@@ -1174,6 +1174,7 @@ mod tests {
             attention_kernel: String::new(),
             bits: 8,
             input_metadata: BTreeMap::new(),
+            project_scope: None,
         }));
         assert!(prep.ok && prep.request_id == "req-1");
 
@@ -1201,6 +1202,7 @@ mod tests {
             scratch: None,
             store: None,
             target_devices: Vec::new(),
+            project_scope: None,
         })));
         assert!(invoke.ok && invoke.quiescent);
 
@@ -1459,6 +1461,7 @@ mod tests {
                     attention_kernel: String::new(),
                     bits: 8,
                     input_metadata: BTreeMap::new(),
+                    project_scope: None,
                 }),
                 &mut Baseline,
             )
@@ -1492,6 +1495,7 @@ mod tests {
                     scratch: None,
                     store: None,
                     target_devices: Vec::new(),
+                    project_scope: None,
                 })),
                 &mut Baseline,
             )

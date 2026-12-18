@@ -17,7 +17,7 @@
 //! - **Per-rank `MultiRankWarmCache`:** Keeps follower ranks' DiT trunks hot on their assigned
 //!   GPUs (without loading rank-0-only VAEs/vocoders/upscalers, saving 3–5 GiB VRAM per follower).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -355,6 +355,40 @@ impl NcclCliqueCache {
                 clique.clear_workspaces();
             }
         }
+    }
+
+    /// Revoke and drop ONLY cached cliques overlapping `devices`, leaving unrelated healthy
+    /// sibling GPU cliques untouched (`cl-1415` / RB-1). Returns all device ordinals that belonged
+    /// to any revoked clique (including `devices` themselves).
+    pub fn revoke_overlapping(&self, devices: &[i32]) -> Vec<i32> {
+        if devices.is_empty() {
+            return Vec::new();
+        }
+        let entries: Vec<Arc<CachedClique>> = {
+            let mut map = self.cliques.lock().unwrap_or_else(|e| e.into_inner());
+            let matching_keys: Vec<Vec<i32>> = map
+                .keys()
+                .filter(|clique_devs| clique_devs.iter().any(|d| devices.contains(d)))
+                .cloned()
+                .collect();
+            matching_keys
+                .into_iter()
+                .filter_map(|k| map.remove(&k))
+                .collect()
+        };
+        let mut affected: BTreeSet<i32> = devices.iter().copied().collect();
+        for clique in entries {
+            affected.extend(clique.devices().iter().copied());
+            if !clique.poisoned.swap(true, Ordering::AcqRel)
+                && let Some(pg) = clique.groups.first()
+            {
+                let _ = pg.revoke_on_cancel(Duration::from_secs(2));
+            }
+            if clique.active_runs.load(Ordering::Acquire) == 0 {
+                clique.clear_workspaces();
+            }
+        }
+        affected.into_iter().collect()
     }
 
     /// Revoke and drop all cached cliques (used on daemon shutdown or sticky CUDA poison).
@@ -1492,6 +1526,12 @@ impl UlyssesRuntime {
         _physical_total_bytes: u64,
     ) -> bool {
         false
+    }
+
+    /// Revoke cached NCCL cliques overlapping `devices` (leaving healthy sibling cliques
+    /// untouched) and return all device ordinals belonging to any revoked clique (`cl-1415` / RB-1).
+    pub fn revoke_overlapping(&self, devices: &[i32]) -> Vec<i32> {
+        self.clique_cache.revoke_overlapping(devices)
     }
 
     /// Revoke all cached NCCL cliques and clear follower warm caches.

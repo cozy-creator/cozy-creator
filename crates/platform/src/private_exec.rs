@@ -28,6 +28,13 @@ pub fn limit_cores(command: &mut Command) -> Result<()> {
     imp::limit_cores(command)
 }
 
+/// Prevents the spawned child (and any process it execs) from gaining new privileges via
+/// setuid/setgid binaries or file capabilities (`PR_SET_NO_NEW_PRIVS` on Linux; no-op elsewhere;
+/// `cl-1416` / RB-12).
+pub fn no_new_privs(command: &mut Command) -> Result<()> {
+    imp::no_new_privs(command)
+}
+
 /// A managed descendant still alive (including a stuck kernel process) prevents a seal receipt.
 pub fn project_scope_quiescent(scope: &crate::contain::Scope) -> Result<bool> {
     imp::quiescent(scope)
@@ -121,6 +128,27 @@ mod imp {
         Ok(())
     }
 
+    pub(super) fn no_new_privs(command: &mut Command) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` is an async-signal-safe syscall
+            // taking scalar arguments only.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = command;
+        }
+        Ok(())
+    }
+
     pub(super) fn quiescent(scope: &crate::contain::Scope) -> Result<bool> {
         #[cfg(target_os = "linux")]
         {
@@ -188,6 +216,9 @@ mod imp {
     }
     pub(super) fn limit_cores(_: &mut Command) -> Result<()> {
         Err(unsupported())
+    }
+    pub(super) fn no_new_privs(_: &mut Command) -> Result<()> {
+        Ok(())
     }
     pub(super) fn quiescent(scope: &crate::contain::Scope) -> Result<bool> {
         Ok(scope.processes()? == 0)

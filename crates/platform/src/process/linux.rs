@@ -232,6 +232,48 @@ pub(super) fn threads(pid: u32) -> Vec<super::Thread> {
     threads
 }
 
+pub(super) fn current_tid() -> u32 {
+    rustix::thread::gettid().as_raw_nonzero().get() as u32
+}
+
+pub(super) fn thread_meter(pid: u32, tid: u32) -> Option<(u64, u64)> {
+    let task_dir = format!("/proc/{pid}/task/{tid}");
+    let stat = fs::read_to_string(format!("{task_dir}/stat")).ok()?;
+    let fields: Vec<_> = stat.rsplit_once(") ")?.1.split_whitespace().collect();
+    let ticks = fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
+    let hertz = rustix::param::clock_ticks_per_second().max(1);
+    let waited = fs::read_to_string(format!("{task_dir}/schedstat"))
+        .ok()
+        .and_then(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .unwrap_or(0);
+    let cpu = ticks
+        .saturating_mul(1_000_000_000 / hertz)
+        .saturating_add(waited);
+    let moved = fs::read_to_string(format!("{task_dir}/io"))
+        .ok()
+        .and_then(|io| {
+            io.lines()
+                .filter_map(|line| line.split_once(": "))
+                .filter(|(name, _)| {
+                    matches!(*name, "rchar" | "wchar" | "read_bytes" | "write_bytes")
+                })
+                .map(|(_, value)| value.trim().parse::<u64>().ok())
+                .sum::<Option<u64>>()
+        });
+    Some((cpu, moved.unwrap_or(0)))
+}
+
+pub(super) fn thread_info(pid: u32, tid: u32) -> Option<super::Thread> {
+    let task_dir = format!("/proc/{pid}/task/{tid}");
+    let stat = fs::read_to_string(format!("{task_dir}/stat")).ok()?;
+    let (head, rest) = stat.rsplit_once(") ")?;
+    let state = rest.chars().next()?;
+    let name = head.split_once(" (")?.1.to_owned();
+    let wchan = fs::read_to_string(format!("{task_dir}/wchan")).unwrap_or_default();
+    let wchan = if wchan == "0" { String::new() } else { wchan.trim().to_owned() };
+    (!matches!(state, 'Z' | 'X')).then_some(super::Thread { tid, name, state, wchan })
+}
+
 pub(super) fn boot_id() -> io::Result<String> {
     Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?
         .trim()

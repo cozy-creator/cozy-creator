@@ -127,11 +127,15 @@ pub enum Command {
     /// `cozy-runtime` daemon (`cozy-creator#4346`, Phase 3). Sent only to an executor whose
     /// `Hello` advertises `multi_lane > 0`.
     OpenLane(OpenLane),
+    /// Evict all in-memory transient caches (Tier-0 stage memo, pre-encode cache, queued
+    /// project-scoped preparations) associated with an encrypted/private project when that
+    /// project locks or closes (`cl-1416` / RB-3).
+    ForgetProject(ForgetProject),
 }
 
 impl Command {
     /// Every `cmd` Engine sends.
-    pub const NAMES: [&'static str; 11] = [
+    pub const NAMES: [&'static str; 12] = [
         "hello",
         "start",
         "load",
@@ -143,6 +147,7 @@ impl Command {
         "release",
         "prewarm",
         "open_lane",
+        "forget_project",
     ];
 
     /// One command from its wire bytes. An unknown member is ignored and a missing one takes its
@@ -165,6 +170,7 @@ impl Command {
             "release" => Command::Release(one(fields)?),
             "prewarm" => Command::Prewarm(Box::new(one(fields)?)),
             "open_lane" => Command::OpenLane(one(fields)?),
+            "forget_project" => Command::ForgetProject(one(fields)?),
             other => return Err(format!("unknown command `{other}`")),
         })
     }
@@ -183,6 +189,7 @@ impl Command {
             Self::Release(_) => "release",
             Self::Prewarm(_) => "prewarm",
             Self::OpenLane(_) => "open_lane",
+            Self::ForgetProject(_) => "forget_project",
         }
     }
 }
@@ -306,6 +313,9 @@ pub struct PrepareRequest {
     /// File inputs by field path (identity only; the bytes arrive with Invoke).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub input_metadata: BTreeMap<String, InputMetadata>,
+    /// Optional encrypted/private project identifier isolating transient caches (`cl-1416` / RB-3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_scope: Option<String>,
 }
 
 /// A client watches call `request_id`'s previews for the next `for_ms`: its executor makes them
@@ -415,6 +425,10 @@ pub struct Invoke {
     /// Empty only for CPU / deviceless entrypoints (`accelerator == false`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub target_devices: Vec<i32>,
+    /// Optional encrypted/private project identifier isolating Tier-0 stage memo and pre-encode
+    /// caches (`cl-1416` / RB-3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_scope: Option<String>,
 }
 
 /// Warm a loaded construction at `level`; with a `payload`, also prepare its entrypoint's program.
@@ -499,6 +513,14 @@ pub struct OpenLane {
     /// Optional target GPU devices for this lane (e.g. `"0"`, `"1"`, `"0,1"`).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub devices: String,
+}
+
+/// Evict all in-memory transient caches associated with an encrypted/private project
+/// (`Command::ForgetProject`, `cl-1416` / RB-3).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForgetProject {
+    pub project: String,
 }
 
 /// A checkpoint whose header lives only in Engine's memory (an adapter view composed by
@@ -608,12 +630,15 @@ pub struct InputFile {
 
 // --------------------------------------------------------------------------- the executor's frames
 
-/// A frame the executor sends unasked: `progress` or `request`; a reply has none.
+/// A frame the executor sends unasked: `progress`, `request`, or `quiesced`; a reply has none.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
     Progress,
     Request,
+    /// Sent by a multi-lane daemon worker thread right before closing a lane stream after its
+    /// active execution lease has been released (`cl-1415` / RB-5).
+    Quiesced,
     #[serde(other)]
     Unknown,
 }
@@ -667,6 +692,10 @@ pub struct Hello {
     pub ppid: u32,
     #[serde(skip_serializing_if = "is_zero")]
     pub pgid: u32,
+    /// Linux OS thread ID (`gettid`) of the worker thread serving this lane (`cl-1415` / RB-4);
+    /// `0` on non-Linux or older binaries.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub tid: u32,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub runtime_version: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -1392,6 +1421,7 @@ mod tests {
                 pid: 42,
                 ppid: 1,
                 pgid: 42,
+                tid: 0,
                 runtime_version: "0.50.0".into(),
                 tensorfs_version: "0.28.0".into(),
                 sealed: sealed.clone(),

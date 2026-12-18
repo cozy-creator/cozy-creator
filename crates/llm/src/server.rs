@@ -2121,6 +2121,11 @@ impl ExecutorServer {
                 "terminal": "refused",
                 "origin": "runtime",
             }))),
+            Command::ForgetProject(_) => Ok(Some(json!({
+                "reply": "forget_project",
+                "ok": true,
+                "quiescent": true,
+            }))),
         }
     }
 
@@ -4874,6 +4879,7 @@ mod tests {
             attention_kernel: String::new(),
             bits: 0,
             input_metadata: BTreeMap::new(),
+            project_scope: None,
         };
         let prep_val = server
             .handle(Command::PrepareRequest(prep), &mut sink)
@@ -4986,6 +4992,7 @@ mod tests {
                     attention_kernel: String::new(),
                     bits: 0,
                     input_metadata: BTreeMap::new(),
+                    project_scope: None,
                 }),
                 &mut sink,
             )
@@ -8597,6 +8604,7 @@ mod tests {
                     attention_kernel: String::new(),
                     bits: 0,
                     input_metadata: BTreeMap::new(),
+                    project_scope: None,
                 }),
             );
             assert_eq!(prep["ok"], true);
@@ -8629,6 +8637,7 @@ mod tests {
                     scratch: None,
                     store: None,
                     target_devices: vec![],
+                    project_scope: None,
                 })),
             )
             .expect("send invoke");
@@ -8675,6 +8684,7 @@ mod tests {
                     attention_kernel: String::new(),
                     bits: 0,
                     input_metadata: BTreeMap::new(),
+                    project_scope: None,
                 }),
             );
             assert_eq!(prep["ok"], true);
@@ -8707,6 +8717,7 @@ mod tests {
                     scratch: None,
                     store: None,
                     target_devices: vec![],
+                    project_scope: None,
                 })),
             )
             .expect("send invoke 2");
@@ -9290,6 +9301,7 @@ mod tests {
             scratch: None,
             store: None,
             target_devices: vec![],
+            project_scope: None,
         };
         let make_output = |text: &str| GenerationOutput {
             text: text.to_owned(),

@@ -150,6 +150,18 @@ pub(super) fn threads(_pid: u32) -> Vec<super::Thread> {
     vec![]
 }
 
+pub(super) fn current_tid() -> u32 {
+    0
+}
+
+pub(super) fn thread_meter(_pid: u32, _tid: u32) -> Option<(u64, u64)> {
+    None
+}
+
+pub(super) fn thread_info(_pid: u32, _tid: u32) -> Option<super::Thread> {
+    None
+}
+
 /// `kern.bootsessionuuid`: a UUID the kernel draws at each boot.
 pub(super) fn boot_id() -> io::Result<String> {
     let mut uuid = [0u8; 64];
