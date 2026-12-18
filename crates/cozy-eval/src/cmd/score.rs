@@ -17,7 +17,7 @@ use cozy_eval::metrics::ssim::{
     CopyPasteConfig, CopyPasteReport, compute_copy_paste_report, compute_image_signal_stats,
 };
 use cozy_eval::metrics::video::{
-    DEFAULT_VIDEO_KEYFRAMES, VideoEvalConfig, compute_video_face_id_consistency_multi_ref,
+    DEFAULT_VIDEO_KEYFRAMES, VideoEvalConfig, compute_video_face_id_report_multi_ref,
     evaluate_video_file, save_filmstrip_png,
 };
 use cozy_eval::metrics::vlm_judge::{CozyLlamaJudge, VieScoreJudge, VlmBatchItem, VlmBatchMedia};
@@ -474,12 +474,18 @@ impl ScoreArgs {
                                 if item.is_human
                                     && let Some(ref scorer) = face_scorer
                                 {
+                                    let vf_report = compute_video_face_id_report_multi_ref(
+                                        &keyframes,
+                                        &ref_imgs,
+                                        scorer,
+                                    );
                                     vmetrics.face_id_consistency =
-                                        compute_video_face_id_consistency_multi_ref(
-                                            &keyframes,
-                                            &ref_imgs,
-                                            scorer,
-                                        );
+                                        vf_report.coverage_weighted_similarity;
+                                    vmetrics.face_detection_coverage =
+                                        Some(vf_report.face_detection_coverage);
+                                    vmetrics.face_missed_frames =
+                                        Some(vf_report.missed_face_frames);
+                                    vmetrics.face_extra_frames = Some(vf_report.extra_face_frames);
                                     if !ref_imgs.is_empty()
                                         && let Some(first) = keyframes.first()
                                     {

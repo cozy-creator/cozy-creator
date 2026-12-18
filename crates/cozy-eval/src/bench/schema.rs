@@ -1695,6 +1695,12 @@ pub struct BenchEvalScore {
     /// Native Strassen YuNet+ArcFace identity cosine similarity (`[-1, 1]`).
     #[serde(default)]
     pub face_id: Option<f64>,
+    /// Fraction of sampled video keyframes with a detected face (`[0, 1]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_detection_coverage: Option<f64>,
+    /// Normalized frame-to-frame luminance-flux video motion amplitude (`[0, 1]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_motion_amplitude: Option<f64>,
     /// Native Strassen CLIP-I similarity (`[-1, 1]`).
     #[serde(default)]
     pub clip_i: Option<f64>,

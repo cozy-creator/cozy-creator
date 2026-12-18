@@ -116,6 +116,14 @@ pub use metrics::dinov2::{
     NativeDinov2Scorer, dinov2_shortest_edge_resize_hw, interpolate_dinov2_pos_embeddings,
     preprocess_dinov2_image_rgb_u8,
 };
+pub use metrics::edit_probe::{
+    AlignmentEstimate, BLUR_SHARPNESS_RATIO_THRESHOLD, COPY_PASTE_DELTA_E_THRESHOLD,
+    COPY_PASTE_SSIM_THRESHOLD, CopyPasteCheckSummary, DEFAULT_COARSE_MAX_SIDE,
+    DEFAULT_PROBE_MAX_SIDE, EditProbeConfig, EditProbeReport, ReferenceComparison, SharpnessReport,
+    UNCHANGED_DELTA_E_THRESHOLD, UnchangedRegionStats, cie76_delta_e, compute_lab_delta_e_stats,
+    estimate_global_alignment, probe_copy_paste_against_refs, render_edit_probe_markdown,
+    run_edit_probe, srgb_u8_to_cie_lab, warp_output_to_source_grid,
+};
 pub use metrics::face_id::{
     FaceIdScore, FaceIdScorer, FaceIdStatus, MatchedFacePair, NativeFaceIdScorer,
     PreAlignedArcFaceEmbedder, discover_face_id_weights, select_primary_face,
@@ -125,6 +133,12 @@ pub use metrics::fid::{
     compute_mean_and_covariance, frechet_distance, frechet_distance_f32,
     frechet_distance_from_stats, kernel_inception_distance, kernel_inception_distance_f32,
     symmetric_eigendecomposition, symmetric_eigenvalues,
+};
+pub use metrics::identity_probe::{
+    DEFAULT_IDENTITY_THRESHOLDS, IdentityAnchor, IdentityEmbeddingBundle, IdentityEmbeddingSample,
+    IdentityProbeReport, IdentitySampleScore, MatchRateCurve, MatchRatePoint,
+    build_identity_anchor, compute_match_rate_curve, l2_normalize, render_identity_probe_markdown,
+    score_identity_embedding_bundle, score_identity_images, score_identity_video,
 };
 pub use metrics::similarity::{
     ColorHistogramScorer, DistributionScorer, ImageTextScorer, PairwiseDiversityReport,
@@ -138,10 +152,13 @@ pub use metrics::ssim::{
     edge_preservation_diff,
 };
 pub use metrics::video::{
-    AudioQualityMetrics, DEFAULT_VIDEO_KEYFRAMES, ExtractedVideoData, VideoEvalConfig,
-    VideoExtractionOutcome, VideoProbeInfo, VideoQualityMetrics, compute_audio_metrics,
-    compute_audio_metrics_with_channels, compute_video_face_id_consistency,
-    compute_video_face_id_consistency_multi_ref, compute_video_frame_metrics, evaluate_video_file,
+    AudioQualityMetrics, DEFAULT_VIDEO_KEYFRAMES, ExtractedVideoData,
+    STATIC_VIDEO_MOTION_THRESHOLD, VIDEO_IDENTITY_PROTOCOL_FRAMES, VideoEvalConfig,
+    VideoExtractionOutcome, VideoFaceIdReport, VideoMotionMetrics, VideoProbeInfo,
+    VideoQualityMetrics, compute_audio_metrics, compute_audio_metrics_with_channels,
+    compute_video_face_id_consistency, compute_video_face_id_consistency_multi_ref,
+    compute_video_face_id_report, compute_video_face_id_report_multi_ref,
+    compute_video_frame_metrics, compute_video_motion_amplitude, evaluate_video_file,
     extract_video_data, probe_video_file, render_filmstrip, save_filmstrip_png,
 };
 pub use metrics::vlm_judge::{

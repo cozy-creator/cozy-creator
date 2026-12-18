@@ -25,7 +25,8 @@ use face_detailer::{FaceDetector, FaceEmbedder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strassen_media::{
-    RgbImage, RoundingMode, decode_image_file_rgb, resize_lanczos3_rgb8, write_image_rgb,
+    RgbImage, RoundingMode, decode_image_file_rgb, resize_bilinear_rgb8, resize_lanczos3_rgb8,
+    write_image_rgb,
 };
 
 use crate::metrics::face_id::FaceIdScorer;
@@ -37,6 +38,13 @@ use crate::{EvalError, Result};
 
 /// Default number of evenly spaced keyframes sampled per video clip.
 pub const DEFAULT_VIDEO_KEYFRAMES: usize = 8;
+
+/// Canonical ConsisID video identity protocol keyframe count (`xs-265` R9).
+pub const VIDEO_IDENTITY_PROTOCOL_FRAMES: usize = 16;
+
+/// Motion amplitude threshold below which a video clip is flagged as static/frozen so stationary
+/// frames cannot game identity preservation scores (`xs-265` R9).
+pub const STATIC_VIDEO_MOTION_THRESHOLD: f64 = 0.015;
 
 /// Maximum keyframes permitted by configuration bounds.
 pub const MAX_VIDEO_KEYFRAMES: usize = 32;
@@ -183,10 +191,23 @@ pub struct VideoQualityMetrics {
     pub temporal_flicker: f64,
     /// Mean 32-bin RGB histogram cosine similarity of frames `1..N` vs frame `0` in `[0.0, 1.0]`.
     pub subject_consistency: f64,
-    /// Optional mean FaceID cosine similarity across keyframes `1..N` vs frame `0` (when a
-    /// [`FaceIdScorer`] is supplied and faces are detected).
+    /// Optional mean FaceID cosine similarity across keyframes `1..N` vs frame `0` (or vs input
+    /// references), coverage-weighted across sampled frames so missed faces are not hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face_id_consistency: Option<f64>,
+    /// Fraction of sampled keyframes with a detected face (`detected_frames / sampled_frames`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_detection_coverage: Option<f64>,
+    /// Number of sampled keyframes where no face was detected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_missed_frames: Option<usize>,
+    /// Number of sampled keyframes with more faces detected than expected from the reference(s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_extra_frames: Option<usize>,
+    /// Normalized frame-to-frame luminance optical/gradient flux motion amplitude in `[0.0, 1.0]`
+    /// paired with video identity scoring so static/frozen clips cannot game FaceID (`xs-265` R9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_amplitude: Option<f64>,
     /// Optional VBench / VBench-2.0 DINOv2 temporal subject consistency across sampled keyframes
     /// (when `--dinov2-weights` is supplied).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,6 +215,61 @@ pub struct VideoQualityMetrics {
     /// Optional decoded PCM audio metrics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioQualityMetrics>,
+}
+
+/// Pure-Rust frame-to-frame luminance optical/gradient flux motion amplitude metrics (`xs-265` R9).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VideoMotionMetrics {
+    /// Number of keyframes analyzed.
+    pub sampled_frames: usize,
+    /// Number of adjacent keyframe transitions (`sampled_frames.saturating_sub(1)`).
+    pub transitions: usize,
+    /// Mean absolute Rec.601 luminance difference across adjacent keyframes in `[0.0, 1.0]`.
+    pub mean_luma_diff: f64,
+    /// Mean gradient-normalized luminance optical flux (`|It| / sqrt(Ix^2 + Iy^2 + eps^2)` in px/step).
+    pub mean_luminance_flux: f64,
+    /// 90th-percentile gradient-normalized luminance optical flux across textured pixels.
+    pub p90_luminance_flux: f64,
+    /// Normalized composite motion amplitude in `[0.0, 1.0]`.
+    pub motion_amplitude: f64,
+    /// Fraction of adjacent transitions whose motion amplitude falls below
+    /// [`STATIC_VIDEO_MOTION_THRESHOLD`].
+    pub frozen_transition_ratio: f64,
+    /// `true` when `motion_amplitude < STATIC_VIDEO_MOTION_THRESHOLD` (static/frozen clip).
+    pub is_static_video: bool,
+}
+
+/// Detailed multi-frame video FaceID report pairing cosine similarity with face-detection
+/// coverage, missed/extra face counts, match-rate curve at `[0.4, 0.5, 0.6, 0.7, 0.8]`, and
+/// motion amplitude (`xs-265` R9).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VideoFaceIdReport {
+    /// Number of target keyframes evaluated.
+    pub sampled_frames: usize,
+    /// Number of keyframes where at least one face was detected and scored.
+    pub detected_frames: usize,
+    /// Number of keyframes where no face was detected (`sampled_frames - detected_frames`).
+    pub missed_face_frames: usize,
+    /// Number of keyframes with more detected faces than the expected reference face count.
+    pub extra_face_frames: usize,
+    /// Fraction of sampled keyframes with a detected, scored face (`detected_frames / sampled_frames`).
+    pub face_detection_coverage: f64,
+    /// Mean cosine similarity across keyframes where a face was detected (`None` if 0 detected).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_detected_similarity: Option<f64>,
+    /// Coverage-weighted mean cosine similarity treating missed-face frames as `0.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_weighted_similarity: Option<f64>,
+    /// Per-frame cosine similarities (`None` for frames without a detected face).
+    pub per_frame_similarities: Vec<Option<f64>>,
+    /// Per-frame detected face counts.
+    pub per_frame_face_counts: Vec<usize>,
+    /// Match-rate curve `(threshold, match_rate_over_all_frames)` at `[0.4, 0.5, 0.6, 0.7, 0.8]`.
+    pub match_rate_by_threshold: Vec<(f64, f64)>,
+    /// Normalized luminance-flux motion amplitude across the evaluated clip in `[0.0, 1.0]`.
+    pub motion_amplitude: f64,
+    /// `true` when the clip is effectively static/frozen (`motion_amplitude < STATIC_VIDEO_MOTION_THRESHOLD`).
+    pub is_static_video: bool,
 }
 
 /// Extracted video keyframes, optional decoded PCM audio, and container metadata.
@@ -288,6 +364,10 @@ pub fn compute_video_frame_metrics(
             temporal_flicker: 0.0,
             subject_consistency: 1.0,
             face_id_consistency: None,
+            face_detection_coverage: None,
+            face_missed_frames: None,
+            face_extra_frames: None,
+            motion_amplitude: Some(0.0),
             dinov2_subject_consistency: None,
             audio: None,
         });
@@ -316,6 +396,7 @@ pub fn compute_video_frame_metrics(
         subj_sum += rgb_histogram_similarity(&normalized[0], frame, 32);
     }
 
+    let motion_metrics = compute_video_motion_amplitude(&normalized)?;
     let frozen_frame_ratio = (frozen_count as f64) / (transitions as f64);
     let motion_energy = l1_sum / (transitions as f64);
     let mean_temporal_ssim = ssim_sum / (transitions as f64);
@@ -334,78 +415,352 @@ pub fn compute_video_frame_metrics(
         temporal_flicker: round4(temporal_flicker),
         subject_consistency: round4(subject_consistency),
         face_id_consistency: None,
+        face_detection_coverage: None,
+        face_missed_frames: None,
+        face_extra_frames: None,
+        motion_amplitude: Some(motion_metrics.motion_amplitude),
         dinov2_subject_consistency: None,
         audio: None,
     })
 }
 
-/// Compute optional temporal FaceID consistency across keyframes `1..N` vs frame `0` (or vs an
-/// explicit `anchor_ref` when provided).
+/// Compute pure-Rust frame-to-frame luminance optical/gradient flux motion amplitude across an
+/// ordered sequence of RGB keyframes (`xs-265` R9).
 ///
-/// Returns `Ok(Some(mean_cosine_sim))` when at least one keyframe pair yields a valid FaceID score,
-/// or `Ok(None)` when no detectable faces are present.
-pub fn compute_video_face_id_consistency<D: FaceDetector, E: FaceEmbedder>(
+/// Pairing this metric with video FaceID prevents static/frozen clips from gaming identity
+/// preservation scores.
+pub fn compute_video_motion_amplitude(frames: &[RgbImage]) -> Result<VideoMotionMetrics> {
+    if frames.is_empty() {
+        return Err(EvalError::Metric(
+            "compute_video_motion_amplitude requires at least 1 frame".into(),
+        ));
+    }
+    for f in frames {
+        f.validate()?;
+    }
+    if frames.len() < 2 {
+        return Ok(VideoMotionMetrics {
+            sampled_frames: frames.len(),
+            transitions: 0,
+            mean_luma_diff: 0.0,
+            mean_luminance_flux: 0.0,
+            p90_luminance_flux: 0.0,
+            motion_amplitude: 0.0,
+            frozen_transition_ratio: 1.0,
+            is_static_video: true,
+        });
+    }
+
+    const MOTION_MAX_SIDE: usize = 256;
+    let base_w = frames[0].width;
+    let base_h = frames[0].height;
+    let longest = base_w.max(base_h);
+    let (ww, wh) = if longest <= MOTION_MAX_SIDE {
+        (base_w, base_h)
+    } else {
+        let scale = (MOTION_MAX_SIDE as f64) / (longest as f64);
+        (
+            ((base_w as f64) * scale).round().max(3.0) as usize,
+            ((base_h as f64) * scale).round().max(3.0) as usize,
+        )
+    };
+
+    let mut lumas: Vec<Vec<f64>> = Vec::with_capacity(frames.len());
+    for f in frames {
+        let img = if f.width == ww && f.height == wh {
+            f.clone()
+        } else {
+            let resized = resize_bilinear_rgb8(
+                &f.data,
+                f.width,
+                f.height,
+                ww,
+                wh,
+                RoundingMode::HalfAwayFromZero,
+            )?;
+            RgbImage::new(ww, wh, resized)?
+        };
+        let mut plane = Vec::with_capacity(ww * wh);
+        for px in img.data.as_chunks::<3>().0 {
+            plane.push(
+                (0.299 * f64::from(px[0]) + 0.587 * f64::from(px[1]) + 0.114 * f64::from(px[2]))
+                    / 255.0,
+            );
+        }
+        lumas.push(plane);
+    }
+
+    let transitions = lumas.len() - 1;
+    let mut luma_diff_sum = 0.0_f64;
+    let mut mean_flux_sum = 0.0_f64;
+    let mut p90_flux_sum = 0.0_f64;
+    let mut amp_sum = 0.0_f64;
+    let mut frozen_transitions = 0usize;
+
+    for pair in lumas.windows(2) {
+        let a = &pair[0];
+        let b = &pair[1];
+        let n_px = (ww * wh).max(1) as f64;
+        let frame_luma_diff = a
+            .iter()
+            .zip(b.iter())
+            .map(|(&va, &vb)| (vb - va).abs())
+            .sum::<f64>()
+            / n_px;
+
+        let mut flux_samples = Vec::new();
+        if ww >= 3 && wh >= 3 {
+            for y in 1..(wh - 1) {
+                let row = y * ww;
+                let row_up = (y - 1) * ww;
+                let row_dn = (y + 1) * ww;
+                for x in 1..(ww - 1) {
+                    let ix = 0.25
+                        * ((a[row + x + 1] - a[row + x - 1]) + (b[row + x + 1] - b[row + x - 1]));
+                    let iy = 0.25
+                        * ((a[row_dn + x] - a[row_up + x]) + (b[row_dn + x] - b[row_up + x]));
+                    let grad_mag = ix.hypot(iy);
+                    if grad_mag > 0.015 {
+                        let it = (b[row + x] - a[row + x]).abs();
+                        let denom = (grad_mag * grad_mag + 0.025 * 0.025).sqrt();
+                        flux_samples.push((it / denom).min(8.0));
+                    }
+                }
+            }
+        }
+
+        let (frame_mean_flux, frame_p90_flux) = if flux_samples.is_empty() {
+            (0.0, 0.0)
+        } else {
+            let mf = flux_samples.iter().sum::<f64>() / (flux_samples.len() as f64);
+            flux_samples.sort_by(f64::total_cmp);
+            let p90_idx = (((flux_samples.len() - 1) as f64) * 0.90).round() as usize;
+            (mf, flux_samples[p90_idx.min(flux_samples.len() - 1)])
+        };
+
+        let frame_amp = (0.5 * (frame_mean_flux / 2.0).min(1.0)
+            + 0.5 * (frame_luma_diff / 0.15).min(1.0))
+        .clamp(0.0, 1.0);
+        if frame_amp < STATIC_VIDEO_MOTION_THRESHOLD {
+            frozen_transitions += 1;
+        }
+        luma_diff_sum += frame_luma_diff;
+        mean_flux_sum += frame_mean_flux;
+        p90_flux_sum += frame_p90_flux;
+        amp_sum += frame_amp;
+    }
+
+    let denom = transitions as f64;
+    let motion_amplitude = (amp_sum / denom).clamp(0.0, 1.0);
+    Ok(VideoMotionMetrics {
+        sampled_frames: frames.len(),
+        transitions,
+        mean_luma_diff: round4(luma_diff_sum / denom),
+        mean_luminance_flux: round4(mean_flux_sum / denom),
+        p90_luminance_flux: round4(p90_flux_sum / denom),
+        motion_amplitude: round4(motion_amplitude),
+        frozen_transition_ratio: round4((frozen_transitions as f64) / denom),
+        is_static_video: motion_amplitude < STATIC_VIDEO_MOTION_THRESHOLD,
+    })
+}
+
+/// Compute a detailed multi-frame FaceID report across keyframes `1..N` vs frame `0` (or vs an
+/// explicit `anchor_ref`), surfacing face-detection coverage, missed/extra face counts, match-rate
+/// curve, and luminance-flux motion amplitude so missed frames or frozen clips are never hidden.
+pub fn compute_video_face_id_report<D: FaceDetector, E: FaceEmbedder>(
     frames: &[RgbImage],
     anchor_ref: Option<&RgbImage>,
     scorer: &FaceIdScorer<D, E>,
-) -> Option<f64> {
+) -> VideoFaceIdReport {
+    let motion = compute_video_motion_amplitude(frames).ok();
+    let motion_amplitude = motion.as_ref().map_or(0.0, |m| m.motion_amplitude);
+    let is_static_video = motion.as_ref().is_none_or(|m| m.is_static_video);
+
     if frames.is_empty() {
-        return None;
+        return empty_video_face_id_report(motion_amplitude, is_static_video);
     }
     let (anchor, targets): (&RgbImage, &[RgbImage]) = match anchor_ref {
         Some(r) => (r, frames),
         None => {
             if frames.len() < 2 {
-                return None;
+                return empty_video_face_id_report(motion_amplitude, is_static_video);
             }
             (&frames[0], &frames[1..])
         }
     };
-    let mut sims = Vec::new();
+
+    let mut per_frame_sims = Vec::with_capacity(targets.len());
+    let mut per_frame_face_counts = Vec::with_capacity(targets.len());
+    let mut expected_faces: Option<usize> = None;
     for frame in targets {
         let score = scorer.score_pair(anchor, frame);
-        if let Some(sim) = score.similarity
-            && sim.is_finite()
-        {
-            sims.push(sim);
+        if expected_faces.is_none() && score.ref_faces_detected > 0 {
+            expected_faces = Some(score.ref_faces_detected);
         }
+        per_frame_face_counts.push(score.out_faces_detected);
+        per_frame_sims.push(score.similarity.filter(|v| v.is_finite()));
     }
-    if sims.is_empty() {
-        None
-    } else {
-        let mean = sims.iter().sum::<f64>() / (sims.len() as f64);
-        Some(round4(mean))
+
+    finalize_video_face_id_report(
+        per_frame_sims,
+        per_frame_face_counts,
+        expected_faces.unwrap_or(1),
+        motion_amplitude,
+        is_static_video,
+    )
+}
+
+/// Compute a detailed multi-frame FaceID report across video keyframes against ALL input reference
+/// images in `anchor_refs` (falling back to frame `0` vs `frames[1..]` when `anchor_refs` is
+/// empty). Reports face-detection coverage, missed/extra face counts, match-rate curve, and motion
+/// amplitude alongside similarity.
+pub fn compute_video_face_id_report_multi_ref<D: FaceDetector, E: FaceEmbedder>(
+    frames: &[RgbImage],
+    anchor_refs: &[RgbImage],
+    scorer: &FaceIdScorer<D, E>,
+) -> VideoFaceIdReport {
+    if anchor_refs.is_empty() {
+        return compute_video_face_id_report(frames, None, scorer);
+    }
+    let motion = compute_video_motion_amplitude(frames).ok();
+    let motion_amplitude = motion.as_ref().map_or(0.0, |m| m.motion_amplitude);
+    let is_static_video = motion.as_ref().is_none_or(|m| m.is_static_video);
+
+    if frames.is_empty() {
+        return empty_video_face_id_report(motion_amplitude, is_static_video);
+    }
+
+    let mut per_frame_sims = Vec::with_capacity(frames.len());
+    let mut per_frame_face_counts = Vec::with_capacity(frames.len());
+    let mut expected_faces: Option<usize> = None;
+    for frame in frames {
+        let score = scorer.score_multi_ref(anchor_refs, frame);
+        if expected_faces.is_none() && score.ref_faces_detected > 0 {
+            expected_faces = Some(score.ref_faces_detected);
+        }
+        per_frame_face_counts.push(score.out_faces_detected);
+        per_frame_sims.push(score.similarity.filter(|v| v.is_finite()));
+    }
+
+    finalize_video_face_id_report(
+        per_frame_sims,
+        per_frame_face_counts,
+        expected_faces.unwrap_or(1),
+        motion_amplitude,
+        is_static_video,
+    )
+}
+
+fn empty_video_face_id_report(motion_amplitude: f64, is_static_video: bool) -> VideoFaceIdReport {
+    VideoFaceIdReport {
+        sampled_frames: 0,
+        detected_frames: 0,
+        missed_face_frames: 0,
+        extra_face_frames: 0,
+        face_detection_coverage: 0.0,
+        mean_detected_similarity: None,
+        coverage_weighted_similarity: None,
+        per_frame_similarities: Vec::new(),
+        per_frame_face_counts: Vec::new(),
+        match_rate_by_threshold: [0.4, 0.5, 0.6, 0.7, 0.8]
+            .into_iter()
+            .map(|t| (t, 0.0))
+            .collect(),
+        motion_amplitude,
+        is_static_video,
     }
 }
 
-/// Compute optional temporal FaceID consistency across video keyframes against ALL input reference
-/// images in `anchor_refs` (falling back to frame `0` vs `frames[1..]` when `anchor_refs` is empty).
+fn finalize_video_face_id_report(
+    per_frame_similarities: Vec<Option<f64>>,
+    per_frame_face_counts: Vec<usize>,
+    expected_faces: usize,
+    motion_amplitude: f64,
+    is_static_video: bool,
+) -> VideoFaceIdReport {
+    let sampled_frames = per_frame_similarities.len();
+    if sampled_frames == 0 {
+        return empty_video_face_id_report(motion_amplitude, is_static_video);
+    }
+    let mut detected_frames = 0usize;
+    let mut detected_sum = 0.0_f64;
+    for &sim in &per_frame_similarities {
+        if let Some(v) = sim {
+            detected_frames += 1;
+            detected_sum += v;
+        }
+    }
+    let missed_face_frames = sampled_frames.saturating_sub(detected_frames);
+    let expected = expected_faces.max(1);
+    let extra_face_frames = per_frame_face_counts
+        .iter()
+        .filter(|&&count| count > expected)
+        .count();
+    let coverage = (detected_frames as f64) / (sampled_frames as f64);
+    let mean_detected_similarity = if detected_frames > 0 {
+        Some(round4(detected_sum / (detected_frames as f64)))
+    } else {
+        None
+    };
+    let coverage_weighted_similarity = if detected_frames > 0 {
+        Some(round4(detected_sum / (sampled_frames as f64)))
+    } else {
+        None
+    };
+    let match_rate_by_threshold = [0.4, 0.5, 0.6, 0.7, 0.8]
+        .into_iter()
+        .map(|thr| {
+            let matched = per_frame_similarities
+                .iter()
+                .filter(|s| s.is_some_and(|v| v >= thr))
+                .count();
+            (thr, round4((matched as f64) / (sampled_frames as f64)))
+        })
+        .collect();
+
+    VideoFaceIdReport {
+        sampled_frames,
+        detected_frames,
+        missed_face_frames,
+        extra_face_frames,
+        face_detection_coverage: round4(coverage),
+        mean_detected_similarity,
+        coverage_weighted_similarity,
+        per_frame_similarities,
+        per_frame_face_counts,
+        match_rate_by_threshold,
+        motion_amplitude,
+        is_static_video,
+    }
+}
+
+/// Compute optional coverage-weighted temporal FaceID consistency across keyframes `1..N` vs frame
+/// `0` (or vs an explicit `anchor_ref` when provided).
+///
+/// Missed-face frames contribute `0.0` instead of being silently dropped from the average; use
+/// [`compute_video_face_id_report`] for full per-frame coverage, extra-face counts, match-rate
+/// curve, and motion amplitude.
+pub fn compute_video_face_id_consistency<D: FaceDetector, E: FaceEmbedder>(
+    frames: &[RgbImage],
+    anchor_ref: Option<&RgbImage>,
+    scorer: &FaceIdScorer<D, E>,
+) -> Option<f64> {
+    compute_video_face_id_report(frames, anchor_ref, scorer).coverage_weighted_similarity
+}
+
+/// Compute optional coverage-weighted temporal FaceID consistency across video keyframes against
+/// ALL input reference images in `anchor_refs` (falling back to frame `0` vs `frames[1..]` when
+/// `anchor_refs` is empty).
+///
+/// Missed-face frames contribute `0.0` instead of being silently dropped; use
+/// [`compute_video_face_id_report_multi_ref`] for full coverage, missing/extra faces, and motion
+/// amplitude diagnostics.
 pub fn compute_video_face_id_consistency_multi_ref<D: FaceDetector, E: FaceEmbedder>(
     frames: &[RgbImage],
     anchor_refs: &[RgbImage],
     scorer: &FaceIdScorer<D, E>,
 ) -> Option<f64> {
-    if anchor_refs.is_empty() {
-        return compute_video_face_id_consistency(frames, None, scorer);
-    }
-    if frames.is_empty() {
-        return None;
-    }
-    let mut sims = Vec::new();
-    for frame in frames {
-        let score = scorer.score_multi_ref(anchor_refs, frame);
-        if let Some(sim) = score.similarity
-            && sim.is_finite()
-        {
-            sims.push(sim);
-        }
-    }
-    if sims.is_empty() {
-        None
-    } else {
-        let mean = sims.iter().sum::<f64>() / (sims.len() as f64);
-        Some(round4(mean))
-    }
+    compute_video_face_id_report_multi_ref(frames, anchor_refs, scorer).coverage_weighted_similarity
 }
 
 // ---------------------------------------------------------------------------
