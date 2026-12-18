@@ -1084,7 +1084,10 @@ impl LlmHiddenStateQuery {
             qwen3vl_mode: None,
             references: Vec::new(),
             pad_multiple: None,
-            max_length: Some(ideogram_4_6::IDEOGRAM46_MAX_TEXT_TOKENS),
+            // Probe 1 token past `IDEOGRAM46_MAX_TEXT_TOKENS` (2048) instead of silently
+            // truncating at 2048 so `ideogram_4_6_app` refuses >2048-token prompts loudly while
+            // still bounding LLM KV-cache / `n_ctx` usage.
+            max_length: Some(ideogram_4_6::IDEOGRAM46_MAX_TEXT_TOKENS + 1),
             drop_idx: 0,
             return_image_pad_mask: false,
             dtype: None,

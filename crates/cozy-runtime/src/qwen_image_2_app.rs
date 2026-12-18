@@ -204,6 +204,9 @@ pub struct QwenImage2RequestExtras {
     pub attention_backend: Option<AttentionBackend>,
     /// Whether this request targets the `upscale` entrypoint.
     pub upscale: bool,
+    /// `true` when `upscale` prepended top-level `image` into `reference_images[0]` ahead of any
+    /// prompt references bound by Calcifer (which numbered them starting at `<image1>`).
+    pub upscale_source_prepended: bool,
     /// Optional target output area in binary megapixels (`1024²`), defaulting to `4.0` on `upscale`.
     pub megapixels: Option<f64>,
     /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
@@ -228,6 +231,7 @@ impl Default for QwenImage2RequestExtras {
             profile: InferenceProfile::Quality,
             attention_backend: None,
             upscale: false,
+            upscale_source_prepended: false,
             megapixels: None,
             explicit_dimensions: true,
             edit_frame: None,
@@ -307,13 +311,75 @@ pub fn wrap_qwen_image_2_transparent_prompt(prompt: &str, transparent: bool) -> 
     }
 }
 
-/// The text Qwen3-VL reads: the prompt as written, wrapped with Qwen-Image 2.1's official
+/// Parse a numbered Qwen-Image 2.1 reference token inside `<...>` (e.g. `image1`, `image_2`,
+/// `image 3`, `Picture 1`), returning its 1-based index.
+fn parse_qwen2_angle_ref_index(inner: &str) -> Option<usize> {
+    let lower = inner.trim().to_ascii_lowercase();
+    let digits = lower
+        .strip_prefix("image")
+        .or_else(|| lower.strip_prefix("picture"))?
+        .trim_start_matches([' ', '_']);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<usize>().ok().filter(|&n| n >= 1)
+}
+
+/// Shift 1-based `<imageN>` prompt reference labels by `+1` when `qwen-image-2/upscale`
+/// prepended its primary restoration `image` at slot 0 ahead of `extra_refs` prompt references
+/// (originally numbered `1..=extra_refs` by Calcifer's binder).
+///
+/// If the prompt already cites an index `> extra_refs` (meaning the caller already accounted for
+/// the prepended source at `<image1>`), the prompt is left unchanged.
+fn shift_qwen_image_2_upscale_ref_labels(prompt: &str, extra_refs: usize) -> String {
+    if extra_refs == 0 {
+        return prompt.to_owned();
+    }
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    let mut max_seen = 0usize;
+    while let Some(rel_open) = prompt[cursor..].find('<') {
+        let open = cursor + rel_open;
+        let after_open = open + 1;
+        let Some(rel_close) = prompt[after_open..].find('>') else {
+            break;
+        };
+        let close = after_open + rel_close;
+        if let Some(n) = parse_qwen2_angle_ref_index(&prompt[after_open..close]) {
+            max_seen = max_seen.max(n);
+            spans.push((open, close + 1, n));
+            cursor = close + 1;
+        } else {
+            cursor = after_open;
+        }
+    }
+    if spans.is_empty() || max_seen > extra_refs {
+        return prompt.to_owned();
+    }
+    let mut out = String::with_capacity(prompt.len() + spans.len());
+    let mut last = 0usize;
+    for (start, end, n) in spans {
+        out.push_str(&prompt[last..start]);
+        out.push_str(&format!("<image{}>", n + 1));
+        last = end;
+    }
+    out.push_str(&prompt[last..]);
+    out
+}
+
+/// The text Qwen3-VL reads: the prompt with any `upscale` extra-reference labels shifted past the
+/// prepended restoration source (`<image1>` -> `<image2>`), wrapped with Qwen-Image 2.1's official
 /// transparency wrapper only when `extras.transparent`.
 pub fn format_qwen_image_2_effective_prompt(
     prompt: &str,
     extras: &QwenImage2RequestExtras,
 ) -> String {
-    wrap_qwen_image_2_transparent_prompt(prompt, extras.transparent)
+    let aligned = if extras.upscale_source_prepended && extras.reference_images.len() > 1 {
+        shift_qwen_image_2_upscale_ref_labels(prompt, extras.reference_images.len() - 1)
+    } else {
+        prompt.to_owned()
+    };
+    wrap_qwen_image_2_transparent_prompt(&aligned, extras.transparent)
 }
 
 impl QwenImage2RequestExtras {
@@ -426,11 +492,13 @@ impl QwenImage2RequestExtras {
         // pure noise under `turbo_lora` + `restore_lora` per `builtins/qwen-image-2.json`), NOT an
         // img2img `init_image` at `strength = 0.75`.
         let mut init_image_has_edit_role = false;
+        let mut upscale_source_prepended = false;
         let init_image = if ep_upscale {
             if let Some(img_val) = obj.get("image").filter(|v| !v.is_null()) {
                 let src = ImageInputSource::from_json(img_val, staged, "image")?;
                 reference_images.insert(0, src);
                 reference_keys.insert(0, String::new());
+                upscale_source_prepended = true;
                 if reference_images.len() > QWEN2_MAX_REFERENCES {
                     return Err(format!(
                         "Qwen-Image 2.1 supports at most {QWEN2_MAX_REFERENCES} reference images (got {})",
@@ -532,6 +600,7 @@ impl QwenImage2RequestExtras {
             profile,
             attention_backend,
             upscale,
+            upscale_source_prepended,
             megapixels,
             explicit_dimensions,
             edit_frame,
@@ -882,6 +951,35 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
                 );
                 continue;
             }
+        }
+        if extras.upscale && idx == 0 {
+            // On `qwen-image-2/upscale`, encode the primary restoration source at the target
+            // canvas size `(params.width, params.height)` (matching `builtins/qwen-image-2.json`)
+            // so a high-res photo is not downscaled to 1 MP before restoration, while keeping the
+            // Qwen3-VL vision input at ~1 MP (`calculate_qwen2_reference_dimensions`).
+            let (resized_rgba, canvas_rgb_over_white) =
+                resize_rgba8_and_rgb8(&rgba, w, h, params.width, params.height)?;
+            let (vlm_w, vlm_h) = calculate_qwen2_reference_dimensions(params.width, params.height)?;
+            let vlm_rgb = if (vlm_w, vlm_h) == (params.width, params.height) {
+                canvas_rgb_over_white
+            } else {
+                let rgb_over_white = strassen_media::image::composite_rgba8_over_white(&rgba);
+                strassen_media::resize::resize_cover_crop_rgb8(
+                    &rgb_over_white,
+                    w as usize,
+                    h as usize,
+                    vlm_w as usize,
+                    vlm_h as usize,
+                    strassen_media::resize::RoundingMode::TiesToEven,
+                )
+                .map_err(|e| Error::Config(format!("Qwen-Image 2.1 VLM RGB resize failed: {e}")))?
+            };
+            ref_rgb_for_llm.push((vlm_w, vlm_h, vlm_rgb));
+            ref_sources.push(
+                SourceImage::rgba8(params.width as usize, params.height as usize, resized_rgba)
+                    .map_err(|e| Error::Config(e.to_string()))?,
+            );
+            continue;
         }
         let (target_w, target_h) = calculate_qwen2_reference_dimensions(w, h)?;
         let (resized_rgba, resized_rgb) = resize_rgba8_and_rgb8(&rgba, w, h, target_w, target_h)?;
@@ -1904,30 +2002,23 @@ fn resize_rgba8_and_rgb8(
     if src_w == dst_w && src_h == dst_h {
         return Ok((rgba.to_vec(), rgb_over_white));
     }
-    let mut raw_rgb = Vec::with_capacity(pixels * 3);
-    let mut alpha = Vec::with_capacity(pixels);
-    for px in rgba.as_chunks::<4>().0 {
-        raw_rgb.extend_from_slice(&px[..3]);
-        alpha.push(px[3]);
+    let mut premul_chw = vec![0.0_f32; pixels * 4];
+    for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+        let a = f32::from(px[3]) / 255.0;
+        premul_chw[i] = (f32::from(px[0]) / 255.0) * a;
+        premul_chw[pixels + i] = (f32::from(px[1]) / 255.0) * a;
+        premul_chw[pixels * 2 + i] = (f32::from(px[2]) / 255.0) * a;
+        premul_chw[pixels * 3 + i] = a;
     }
-    let resized_raw_rgb = strassen_media::resize::resize_cover_crop_rgb8(
-        &raw_rgb,
-        src_w as usize,
+    let resized_chw = strassen_media::resize::resize_cover_crop_lanczos3_chw_f32(
+        &premul_chw,
+        4,
         src_h as usize,
-        dst_w as usize,
-        dst_h as usize,
-        strassen_media::resize::RoundingMode::TiesToEven,
-    )
-    .map_err(|e| Error::Config(format!("Qwen-Image 2.1 RGB resize failed: {e}")))?;
-    let resized_alpha = strassen_media::resize::resize_cover_crop_plane_u8(
-        &alpha,
         src_w as usize,
-        src_h as usize,
-        dst_w as usize,
         dst_h as usize,
-        strassen_media::resize::RoundingMode::TiesToEven,
+        dst_w as usize,
     )
-    .map_err(|e| Error::Config(format!("Qwen-Image 2.1 alpha resize failed: {e}")))?;
+    .map_err(|e| Error::Config(format!("Qwen-Image 2.1 premultiplied RGBA resize failed: {e}")))?;
     let resized_rgb_over_white = strassen_media::resize::resize_cover_crop_rgb8(
         &rgb_over_white,
         src_w as usize,
@@ -1941,9 +2032,26 @@ fn resize_rgba8_and_rgb8(
         .checked_mul(dst_h as usize)
         .ok_or_else(|| Error::Config("Qwen-Image 2.1 resized pixel count overflow".into()))?;
     let mut resized_rgba = Vec::with_capacity(dst_pixels * 4);
-    for (i, px) in resized_raw_rgb.as_chunks::<3>().0.iter().enumerate() {
-        resized_rgba.extend_from_slice(px);
-        resized_rgba.push(resized_alpha[i]);
+    for i in 0..dst_pixels {
+        let a = resized_chw[dst_pixels * 3 + i].clamp(0.0, 1.0);
+        let a_u8 = strassen_media::resize::RoundingMode::TiesToEven.round_f32_to_u8(a * 255.0);
+        // Guard on `a_u8 > 0` (`a >= 0.5 / 255.0`) so sub-LSB Lanczos ringing on transparent
+        // pixels (`a_u8 == 0`) outputs clean `(0, 0, 0, 0)` instead of amplified RGB noise.
+        let (r_u8, g_u8, b_u8) = if a_u8 > 0 {
+            let inv_a = 1.0 / a;
+            (
+                strassen_media::resize::RoundingMode::TiesToEven
+                    .round_f32_to_u8((resized_chw[i] * inv_a).clamp(0.0, 1.0) * 255.0),
+                strassen_media::resize::RoundingMode::TiesToEven
+                    .round_f32_to_u8((resized_chw[dst_pixels + i] * inv_a).clamp(0.0, 1.0) * 255.0),
+                strassen_media::resize::RoundingMode::TiesToEven.round_f32_to_u8(
+                    (resized_chw[dst_pixels * 2 + i] * inv_a).clamp(0.0, 1.0) * 255.0,
+                ),
+            )
+        } else {
+            (0, 0, 0)
+        };
+        resized_rgba.extend_from_slice(&[r_u8, g_u8, b_u8, a_u8]);
     }
     Ok((resized_rgba, resized_rgb_over_white))
 }

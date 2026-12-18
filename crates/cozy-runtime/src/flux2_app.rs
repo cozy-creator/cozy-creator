@@ -1821,22 +1821,13 @@ fn run_flux2_on_warm_runner<W: Write + ?Sized>(
             .vae_decoder
             .as_ref()
             .expect("FLUX.2 vae_decoder initialized above");
-        let mem_info = warm.runner.engine().mem_info();
-        let total_vram_bytes = mem_info
-            .map(|(_, total)| total)
-            .unwrap_or_else(|| vae_decoder.vram_budget_bytes());
-        let tile_cfg = if mem_info.is_some_and(|(used, total)| {
-            total.saturating_sub(used) < VAE_TIGHT_TILE_FREE_THRESHOLD_BYTES
-        }) {
-            VaeTileConfig::for_vram(8 * 1024 * 1024 * 1024)
-        } else {
-            VaeTileConfig::for_vram(total_vram_bytes)
-        };
+        // Start untiled (`VaeTileConfig::full()`) and let `decode_host_f32_adaptive` step down
+        // tile size only on OOM (matching SDXL and Krea 2, avoiding unnecessary tile seams).
         let (images, dec_cancelled) = decode_batch(
             vae_decoder,
             denoised_latents,
             actual_per_img_steps,
-            tile_cfg,
+            VaeTileConfig::full(),
             &mut peak_vram_bytes,
             writer,
         )?;
@@ -1914,7 +1905,7 @@ fn run_flux2_on_warm_runner<W: Write + ?Sized>(
         &vae_decoder,
         denoised_latents,
         actual_per_img_steps,
-        VaeTileConfig::for_vram(vae_decoder.vram_budget_bytes()),
+        VaeTileConfig::full(),
         &mut peak_vram_bytes,
         writer,
     )?;

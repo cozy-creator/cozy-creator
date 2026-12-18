@@ -22,14 +22,13 @@ use crate::dispatch::ModelFamily;
 use ideogram_4_6::{Flux2Vae, Ideogram46Config, Ideogram46Flux2VaeBnStats, Ideogram46Transformer};
 use ideogram_4_6::{
     IDEOGRAM46_DEFAULT_ALPHA, IDEOGRAM46_DEFAULT_MU, IDEOGRAM46_DEFAULT_STD,
-    IDEOGRAM46_DEFAULT_STEPS, IDEOGRAM46_IN_CHANNELS, IDEOGRAM46_PIXEL_STRIDE,
-    Ideogram46DenoiseConditioning, Ideogram46GenerateParams, Ideogram46Pipeline, SnapbackParams,
+    IDEOGRAM46_DEFAULT_STEPS, IDEOGRAM46_IN_CHANNELS, IDEOGRAM46_MAX_TEXT_TOKENS,
+    IDEOGRAM46_PIXEL_STRIDE, Ideogram46DenoiseConditioning, Ideogram46GenerateParams,
+    Ideogram46Pipeline, SnapbackParams,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet, QuantPolicy};
-#[cfg(feature = "cuda")]
-use strassen::adapter::parse_lora_key;
 use strassen::engine::Engine;
 use strassen::{DenoiseGeometry, Error, Result};
 use strassen_media::image::RgbImage;
@@ -57,8 +56,8 @@ use crate::server::{
     send_stage_frame,
 };
 #[cfg(feature = "cuda")]
-use crate::warm_cache::SharedFlux2VaeEntry;
-use crate::warm_cache::{SharedVaeKey, WarmAdapterKey, WarmRunnerKey};
+use crate::warm_cache::{SharedFlux2VaeEntry, WarmAdapterKey};
+use crate::warm_cache::{SharedVaeKey, WarmRunnerKey};
 
 #[cfg(feature = "cuda")]
 use strassen::engine::EngineConfig;
@@ -360,64 +359,6 @@ impl Ideogram46RequestExtras {
     }
 }
 
-/// Bound TensorFS PEFT LoRA slot resolved from `Load.models` for an Ideogram 4.6 invocation.
-#[cfg(feature = "cuda")]
-#[derive(Debug, Clone)]
-pub(crate) struct Ideogram46LoraSlot {
-    pub(crate) slot_name: String,
-    pub(crate) checkpoint: Arc<Checkpoint>,
-    pub(crate) sha256: String,
-}
-
-#[cfg(feature = "cuda")]
-pub(crate) fn extract_ideogram46_lora_slots<'a>(
-    active_dit_checkpoint: &Arc<Checkpoint>,
-    slots: impl IntoIterator<Item = (&'a str, &'a Arc<Checkpoint>)>,
-) -> Vec<Ideogram46LoraSlot> {
-    let primary_sha = &active_dit_checkpoint.id().sha256;
-    let mut out = Vec::new();
-    for (slot_name, ck) in slots {
-        if Arc::ptr_eq(ck, active_dit_checkpoint)
-            || &ck.id().sha256 == primary_sha
-            || crate::server::is_optional_companion_slot(slot_name)
-        {
-            continue;
-        }
-        let Some(tf) = ck.header().component("transformer") else {
-            continue;
-        };
-        if !tf.tensors.iter().any(|t| parse_lora_key(&t.key).is_some()) {
-            continue;
-        }
-        out.push(Ideogram46LoraSlot {
-            slot_name: slot_name.to_owned(),
-            checkpoint: Arc::clone(ck),
-            sha256: ck.id().sha256.clone(),
-        });
-    }
-    out
-}
-
-#[cfg(feature = "cuda")]
-fn load_ideogram46_lora_set(slots: &[Ideogram46LoraSlot]) -> Result<Option<Arc<LoraSet>>> {
-    if slots.is_empty() {
-        return Ok(None);
-    }
-    let mut set = LoraSet::empty();
-    for slot in slots {
-        let mut adapter = flux_2::load_flux2_turbo_lora_from_checkpoint(&slot.checkpoint, 1.0)
-            .map_err(|e| {
-                Error::Weights(format!(
-                    "failed to load Ideogram 4.6 LoRA slot {:?} ({}): {e}",
-                    slot.slot_name, slot.sha256
-                ))
-            })?;
-        adapter.name = format!("{}:{}", slot.slot_name, slot.sha256);
-        set.push(adapter);
-    }
-    Ok(Some(Arc::new(set)))
-}
-
 #[cfg(feature = "cuda")]
 fn decode_tfs_f32(dtype: &tensorfs::format::Dtype, raw: &[u8]) -> Result<Vec<f32>> {
     match dtype {
@@ -630,6 +571,11 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send + ?Sized>(
             let _ = send_stage_frame(writer, request_id, stage);
         },
     )?;
+    if hs.seq_len > IDEOGRAM46_MAX_TEXT_TOKENS {
+        return Err(Error::Config(format!(
+            "Ideogram 4.6 prompt exceeds the {IDEOGRAM46_MAX_TEXT_TOKENS} token limit; shorten the prompt and retry"
+        )));
+    }
 
     if cancel_flag.load(Ordering::Acquire) {
         return Ok((None, true));
@@ -686,6 +632,51 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send + ?Sized>
     let grid_w = (effective_width / IDEOGRAM46_PIXEL_STRIDE) as usize;
     let latent_elems = grid_h * grid_w * IDEOGRAM46_IN_CHANNELS;
 
+    // When an explicit inpaint/outpaint mask is supplied and the source reference or mask does not
+    // match `(effective_width, effective_height)`, align both to the output grid via cover-crop so
+    // `Ideogram46Pipeline::generate_rgba8` does not silently skip `diff_snapback`.
+    let ew = effective_width as usize;
+    let eh = effective_height as usize;
+    let aligned_mask_gray = match mask_gray {
+        Some((bytes, mw, mh)) if mw != ew || mh != eh => {
+            let crop = strassen_media::resize::cover_crop_region(mw, mh, ew, eh).map_err(|e| {
+                Error::Config(format!("Ideogram 4.6 mask cover-crop failed: {e}"))
+            })?;
+            let mut resized = vec![0u8; ew * eh];
+            for y in 0..eh {
+                let sy = crop.y + ((y * crop.height) / eh).min(crop.height - 1);
+                for x in 0..ew {
+                    let sx = crop.x + ((x * crop.width) / ew).min(crop.width - 1);
+                    resized[y * ew + x] = bytes[sy * mw + sx];
+                }
+            }
+            Some((resized, ew, eh))
+        }
+        other => other,
+    };
+    let snapback_ref: Option<RgbImage> = if aligned_mask_gray.is_some()
+        && let Some(ref0) = ref_images.first()
+        && (ref0.width != ew || ref0.height != eh)
+    {
+        let resized = strassen_media::resize::resize_cover_crop_rgb8(
+            &ref0.data,
+            ref0.width,
+            ref0.height,
+            ew,
+            eh,
+            strassen_media::resize::RoundingMode::HalfAwayFromZero,
+        )
+        .map_err(|e| {
+            Error::Config(format!("Ideogram 4.6 snapback reference resize failed: {e}"))
+        })?;
+        Some(
+            RgbImage::new(ew, eh, resized)
+                .map_err(|e| Error::Media(format!("snapback reference image: {e}")))?,
+        )
+    } else {
+        None
+    };
+
     let num_images = params.num_images.max(1);
     let mut images = Vec::with_capacity(num_images as usize);
     for img_idx in 0..num_images {
@@ -700,9 +691,9 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send + ?Sized>
             std: extras.std,
             alpha: extras.alpha,
             seed: img_seed,
-            // Only invoke Ideogram's legacy `diff_snapback` when an explicit inpaint mask was
-            // supplied; `<edit:name>` runs use shared smart non-fighting pixel preservation below.
-            snapback: mask_gray.is_some(),
+            // Only invoke Ideogram's legacy `diff_snapback` when an explicit inpaint/outpaint mask
+            // was supplied.
+            snapback: aligned_mask_gray.is_some(),
             snapback_params: SnapbackParams::default(),
         };
 
@@ -726,8 +717,10 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send + ?Sized>
             &gen_params,
             &cond,
             init_latents,
-            ref_images.first(),
-            mask_gray.as_ref().map(|(b, w, h)| (b.as_slice(), *w, *h)),
+            snapback_ref.as_ref().or_else(|| ref_images.first()),
+            aligned_mask_gray
+                .as_ref()
+                .map(|(b, w, h)| (b.as_slice(), *w, *h)),
             |step, total| {
                 let step_ms = last_step.elapsed().as_secs_f64() * 1000.0;
                 last_step = Instant::now();
@@ -814,14 +807,6 @@ pub(crate) fn execute_ideogram46_with_pipeline<W: Write + Send + ?Sized>(
         cancel_flag,
         writer,
     )
-}
-
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn ideogram46_adapter_keys(lora_digests: &[(String, String)]) -> Vec<WarmAdapterKey> {
-    lora_digests
-        .iter()
-        .map(|(name, sha)| WarmAdapterKey::new(name.clone(), sha.clone(), "lora", 1.0))
-        .collect()
 }
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -1363,18 +1348,21 @@ impl ModelApp for Ideogram46App {
                     .set_shared_vae(shared_vae.vae, shared_vae.engine);
             }
 
-            let lora_slots = extract_ideogram46_lora_slots(
+            let lora_slots = crate::lora_slots::extract_transformer_lora_slots(
                 &active_dit,
                 bind.active_slots()
                     .filter(|(k, _)| !matches!(k.rsplit('.').next().unwrap_or(k), "full" | "model")),
             );
-            let lora_digests: Vec<(String, String)> = lora_slots
-                .iter()
-                .map(|s| (s.slot_name.clone(), s.sha256.clone()))
-                .collect();
-            let requested_adapters = ideogram46_adapter_keys(&lora_digests);
+            let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
             if runner.active_adapters != requested_adapters {
-                let lora_set = load_ideogram46_lora_set(&lora_slots)?;
+                let lora_set = if lora_slots.is_empty() {
+                    None
+                } else {
+                    Some(crate::lora_slots::load_transformer_lora_set(
+                        "Ideogram 4.6",
+                        &lora_slots,
+                    )?)
+                };
                 runner.pipeline.set_loras(lora_set);
                 runner.active_adapters = requested_adapters;
             }
