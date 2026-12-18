@@ -112,6 +112,7 @@ fn routes() -> Router<Machine> {
         .route(path::PROJECT_GONE_AT, post(project_gone_at))
         .route(path::STATUS, get(status))
         .route(path::KEEPALIVE, post(keepalive))
+        .route(path::EVICT, post(evict))
         .route(path::RUNS, post(update).layer(DefaultBodyLimit::max(16 << 20)).get(list))
         .route(path::RUNS_BATCH, post(submit).layer(DefaultBodyLimit::max(64 << 20)))
         .route(path::EVENTS, get(events))
@@ -201,6 +202,7 @@ async fn private_request(State(m): State<Machine>, Path((project, rest)): Path<(
     if rest.starts_with("logs/")
         || rest.starts_with("pair/")
         || rest == "keepalive"
+        || rest == "evict"
         || rest == "workflows"
         || rest.starts_with("workflows/")
         || (rest == "runs" && request.method() != axum::http::Method::GET)
@@ -621,6 +623,30 @@ async fn keepalive(State(m): State<Machine>, headers: HeaderMap) -> Answer {
     m.call(move |_| lifecycle.renew()).await?;
     let frame = super::machine_status::frame(&m.identity, &m.runs, caller.actor).await?;
     Ok(json(StatusCode::OK, &frame))
+}
+
+/// `POST /v1/evict`: owner-only; cancels speculative ahead lists, halts in-flight load-ahead,
+/// and terminates idle GPU executors/daemons without restarting the machine (`ev-025`).
+async fn evict(State(m): State<Machine>, headers: HeaderMap) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    m.require_owner(&caller, "evict_owner_only", "only this machine's owner may evict its idle GPU executors")?;
+    let admitted_upcoming = m.admit()?;
+    let admitted_prepare = m.admit()?;
+    let actor = caller.actor;
+    let evicted = m
+        .call(move |runs| {
+            let _ = crate::ahead::put(runs, actor, crate::ahead::UPCOMING, vec![], admitted_upcoming);
+            let _ = crate::ahead::put(runs, actor, crate::ahead::PREPARE, vec![], admitted_prepare);
+            match runs.service.pool() {
+                Some(pool) => pool
+                    .evict_idle()
+                    .map_err(|e| Error::internal("evict_failed", e.to_string())),
+                None => Ok(v1::Evicted::default()),
+            }
+        })
+        .await?;
+    Ok(json(StatusCode::OK, &evicted))
 }
 
 /// `POST /v1/pair/offer`: owner-only endpoint that mints a short-lived single-use pairing token.

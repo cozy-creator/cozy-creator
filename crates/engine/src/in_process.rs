@@ -1399,6 +1399,32 @@ impl InProcessMachine {
         Ok(frame)
     }
 
+    /// Cancels speculative ahead lists, halts load-ahead, and terminates idle GPU executors/daemons.
+    pub async fn evict(&self) -> Result<v1::Evicted, InProcessError> {
+        if self.private.is_some() {
+            return Err(Error::forbidden(
+                "private_storage_operation",
+                "this operation is not part of private project execution",
+            )
+            .into());
+        }
+        let admitted_upcoming = self.identity.lifecycle.admit()?;
+        let admitted_prepare = self.identity.lifecycle.admit()?;
+        let actor = self.actor;
+        let evicted = blocking(&self.runs, move |runs| {
+            let _ = crate::ahead::put(runs, actor, crate::ahead::UPCOMING, vec![], admitted_upcoming);
+            let _ = crate::ahead::put(runs, actor, crate::ahead::PREPARE, vec![], admitted_prepare);
+            match runs.service.pool() {
+                Some(pool) => pool
+                    .evict_idle()
+                    .map_err(|e| Error::internal("evict_failed", e.to_string())),
+                None => Ok(v1::Evicted::default()),
+            }
+        })
+        .await?;
+        Ok(evicted)
+    }
+
     /// Removes a cached model from the machine's store.
     pub async fn remove_model(&self, asked: v1::RemoveModel) -> Result<v1::RemovedModel, InProcessError> {
         if self.private.is_some() {

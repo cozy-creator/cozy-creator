@@ -2455,6 +2455,26 @@ pub struct Keepalive {
     pub idle_deadline_ms: Option<i64>,
 }
 
+/// Request body for `POST /v1/machines/{name}/evict`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct EvictMachineRequest {
+    /// When true, resumes speculative prewarm on the machine without evicting idle executors.
+    #[serde(default)]
+    pub resume_prewarm: bool,
+}
+
+/// Response to `POST /v1/machines/{name}/evict` (`cozy machine evict <NAME> [--resume]`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct MachineEvicted {
+    pub machine: String,
+    pub evicted_executors: u32,
+    pub evicted_daemons: u32,
+    pub active_runs: u32,
+    pub prewarm_paused: bool,
+}
+
 /// One peer admitted in this computer's allowlist (`keys/peers.json`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

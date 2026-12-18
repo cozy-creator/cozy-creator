@@ -6,7 +6,10 @@ use std::{
 };
 
 use api::{
-    calcifer::{self, Component, Ended, Keepalive, Machine, MachineKind, MachineList, MachineState, MachineStatus, MachineUpdate, Updating},
+    calcifer::{
+        self, Component, Ended, EvictMachineRequest, Keepalive, Machine, MachineEvicted,
+        MachineKind, MachineList, MachineState, MachineStatus, MachineUpdate, Updating,
+    },
     error::{Error, Kind},
 };
 
@@ -218,6 +221,40 @@ pub(crate) async fn keepalive(ctx: &Context, name: &str) -> Result<ExitCode, Err
         .field("machine", name)
         .field("ends", ends)
         .print(ctx);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Pauses speculative prewarm and evicts idle GPU executors/daemons on `name` (or resumes
+/// speculative prewarm with `--resume`, `POST /v1/machines/{name}/evict`).
+pub(crate) async fn evict(ctx: &Context, name: &str, resume: bool) -> Result<ExitCode, Error> {
+    let path = format!("{}/evict", route(name)?);
+    let body = EvictMachineRequest {
+        resume_prewarm: resume,
+    };
+    let answer: MachineEvicted = ctx
+        .calcifer()
+        .await?
+        .post(&path, &body, None)
+        .await?;
+    if ctx.json {
+        output::json(&answer);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut rec = output::Record::new()
+        .field("machine", &answer.machine)
+        .field(
+            "prewarm",
+            if answer.prewarm_paused { "paused" } else { "resumed" },
+        );
+    if !resume {
+        rec = rec
+            .field("evicted_executors", answer.evicted_executors.to_string())
+            .field("evicted_daemons", answer.evicted_daemons.to_string());
+        if answer.active_runs > 0 {
+            rec = rec.field("active_runs", answer.active_runs.to_string());
+        }
+    }
+    rec.print(ctx);
     Ok(ExitCode::SUCCESS)
 }
 

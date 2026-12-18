@@ -32,8 +32,9 @@ use platform::{
 };
 use api::{
     calcifer::{
-        self as wire, Ended, Event, Keepalive, LogEvent, Machine, MachineKind, MachineList,
-        MachineLog, MachineState, MachineStatus, NewMachine, On, SubmitRun,
+        self as wire, Ended, Event, EvictMachineRequest, Keepalive, LogEvent, Machine,
+        MachineEvicted, MachineKind, MachineList, MachineLog, MachineState, MachineStatus,
+        NewMachine, On, SubmitRun,
     },
     config,
     error::{Error, Kind},
@@ -1273,6 +1274,41 @@ impl Machines {
         Ok(Keepalive {
             acknowledged_at_ms: crate::store::now_ms(),
             idle_deadline_ms,
+        })
+    }
+
+    /// Pauses speculative prewarm and evicts idle GPU residency (`cozy-llama`, idle
+    /// `cozy-runtime` executors/daemons) on `text` without restarting the machine, or resumes
+    /// speculative prewarm when `resume_prewarm` is true (`ev-025`).
+    pub(crate) async fn evict(
+        self: &Arc<Self>,
+        text: &str,
+        resume_prewarm: bool,
+    ) -> Result<MachineEvicted, Error> {
+        let (row, link) = self.linked(text)?;
+        if resume_prewarm {
+            self.lists.resume_prewarm(self, &row.name);
+            return Ok(MachineEvicted {
+                machine: row.name,
+                evicted_executors: 0,
+                evicted_daemons: 0,
+                active_runs: 0,
+                prewarm_paused: false,
+            });
+        }
+        self.lists.clear_machine(&row.name);
+        let _ = link.upcoming(&v1::Upcoming { jobs: vec![] }).await;
+        let _ = link.prepare(&v1::Prepare { items: vec![] }).await;
+        let evicted = link.evict().await.map_err(|e| refusal(&row.name, e))?;
+        if let Ok(frame) = link.status().await {
+            self.observe(&row.name, frame);
+        }
+        Ok(MachineEvicted {
+            machine: row.name,
+            evicted_executors: evicted.evicted_executors,
+            evicted_daemons: evicted.evicted_daemons,
+            active_runs: evicted.active_runs,
+            prewarm_paused: true,
         })
     }
 
@@ -3153,6 +3189,30 @@ pub(crate) async fn keepalive(
     UrlPath(name): UrlPath<String>,
 ) -> Result<Json<Keepalive>, Refusal> {
     Ok(Json(api.machines.keepalive(&name).await.map_err(Refusal)?))
+}
+
+pub(crate) async fn evict(
+    State(api): State<Arc<Api>>,
+    UrlPath(name): UrlPath<String>,
+    body: Bytes,
+) -> Result<Json<MachineEvicted>, Refusal> {
+    let req: EvictMachineRequest = if body.is_empty() {
+        EvictMachineRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| {
+            Refusal(Error::new(
+                Kind::Usage,
+                "invalid_request",
+                format!("Cannot read evict request: {e}"),
+            ))
+        })?
+    };
+    Ok(Json(
+        api.machines
+            .evict(&name, req.resume_prewarm)
+            .await
+            .map_err(Refusal)?,
+    ))
 }
 
 #[derive(Deserialize)]

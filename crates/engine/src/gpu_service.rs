@@ -6126,6 +6126,111 @@ impl Pool {
         }
     }
 
+    /// Halts speculative load-ahead and terminates all idle GPU executors and idle supervised
+    /// node-wide daemons (`registered_lane_stream_count() == 0`) without stopping the pool or
+    /// disturbing active foreground runs (`POST /v1/evict`, ev-025).
+    pub(crate) fn evict_idle(&self) -> io::Result<api::machine::Evicted> {
+        self.halt_all_ahead();
+        let victims: Vec<Session> = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let mut drained: Vec<Session> = std::mem::take(&mut *sessions).into_values().collect();
+            let mut deviceless = self.deviceless.lock().unwrap();
+            drained.extend(deviceless.drain(..));
+            drained
+        };
+        let mut evicted_executors = 0u32;
+        let mut retired = Vec::with_capacity(victims.len());
+        let mut first_error = None;
+        for session in victims {
+            let (plan, start) = (session.env.clone(), session.start);
+            let lane_attached = session.executor.is_lane_attached();
+            let birth = session.executor.birth.clone();
+            let births = session_exit_births(&session);
+            let terminated = self.terminate_session_executor(
+                session.executor,
+                &format!("evicting idle executor {plan}"),
+            );
+            self.retire_lane_session(&plan, start, &birth, lane_attached);
+            if let Err(error) = terminated {
+                tracing::warn!("evicting idle executor of {plan}: {error}");
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            } else {
+                evicted_executors = evicted_executors.saturating_add(1);
+            }
+            if !births.is_empty() {
+                retired.push((plan, start, births));
+            }
+        }
+        // Terminate idle supervised node-wide daemons whose active lane count is now 0
+        // (leaving any daemon running an active foreground job untouched).
+        let daemon_entries: Vec<Arc<NodeDaemonEntry>> = self
+            .node_daemons
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        let mut evicted_daemons = 0u32;
+        let mut daemon_births = Vec::new();
+        for entry in daemon_entries {
+            let taken = {
+                let mut guard = entry.state.lock().unwrap();
+                match guard.as_ref() {
+                    Some(NodeDaemonState::Active { control, .. })
+                        if control.registered_lane_stream_count() == 0 =>
+                    {
+                        std::mem::replace(&mut *guard, Some(NodeDaemonState::MultiLaneKnown))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(NodeDaemonState::Active { control, .. }) = taken {
+                let birth = control.birth.clone();
+                daemon_births.push(birth.clone());
+                if let Err(err) = control.terminate_gracefully(NODE_DAEMON_GRACEFUL_SHUTDOWN_WAIT) {
+                    tracing::warn!(pid = birth.pid, error = %err, "evicting idle node daemon failed");
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                } else {
+                    evicted_daemons = evicted_daemons.saturating_add(1);
+                }
+                self.purge_dead_node_daemon(&birth);
+            }
+        }
+        self.reap_draining_node_daemons();
+        if !retired.is_empty() || !daemon_births.is_empty() {
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if retired
+                    .iter()
+                    .flat_map(|(_, _, births)| births.iter())
+                    .chain(daemon_births.iter())
+                    .all(|birth| birth.ended().unwrap_or(true))
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            for (plan, start, births) in &retired {
+                self.retire(plan, *start, births);
+            }
+            self.ledgers_exited();
+            self.idle_changed();
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        let active_runs = self.lanes.lock().unwrap().len() as u32;
+        Ok(api::machine::Evicted {
+            evicted_executors,
+            evicted_daemons,
+            active_runs,
+        })
+    }
+
     /// Terminates all idle native executor sessions (`sessions` + `deviceless`) and waits
     /// (bounded 5s) for process exit and GPU memory release without stopping the pool.
     /// Called during live Strassen hot-swap after `Updates::drain()` has closed admission.
