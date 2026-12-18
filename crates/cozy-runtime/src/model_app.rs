@@ -820,6 +820,8 @@ pub enum AppOutputs {
         steps: usize,
         guidance_scale: f32,
         seed: u64,
+        /// Each picture the model read, in its order (`result.references`).
+        references: Vec<crate::media_io::BoundReference>,
         peak_vram_bytes: u64,
     },
     /// Encoded video artifact (`<spool>/video-0`) with optional sidecar artifacts and exact
@@ -1392,6 +1394,7 @@ mod tests {
                 steps: 1,
                 guidance_scale: 1.0,
                 seed: base_seed,
+                references: Vec::new(),
                 peak_vram_bytes: 0,
             })
         }

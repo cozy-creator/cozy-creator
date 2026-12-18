@@ -1686,6 +1686,7 @@ impl ModelApp for PH3ImageApp {
             let (out_w, out_h) = images
                 .first()
                 .map_or((req.width, req.height), |img| (img.width, img.height));
+            let references = crate::media_io::bound_references(&req.references, req.has_edit_target)?;
             Ok(AppOutputs::GeneratedImages {
                 images,
                 format: req.output_format,
@@ -1695,6 +1696,7 @@ impl ModelApp for PH3ImageApp {
                 steps: gen_params.steps,
                 guidance_scale: 1.0,
                 seed: req.seed,
+                references,
                 peak_vram_bytes,
             })
         }

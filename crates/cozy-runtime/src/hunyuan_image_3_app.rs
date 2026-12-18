@@ -1108,6 +1108,7 @@ impl ModelApp for HunyuanImage3App {
                 .map_or((req.params.width, req.params.height), |img| {
                     (img.width, img.height)
                 });
+            let references = crate::media_io::bound_references(req.extras.pictures.iter().map(|(_, src)| src), false)?;
             Ok(AppOutputs::GeneratedImages {
                 images,
                 format: req.extras.output_format,
@@ -1117,6 +1118,7 @@ impl ModelApp for HunyuanImage3App {
                 steps: req.params.steps,
                 guidance_scale: req.params.guidance_scale,
                 seed: req.params.seed,
+                references,
                 peak_vram_bytes,
             })
         }

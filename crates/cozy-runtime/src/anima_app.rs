@@ -1579,6 +1579,7 @@ impl ModelApp for AnimaApp {
                 steps: req.params.steps,
                 guidance_scale: req.params.guidance_scale,
                 seed: req.params.seed,
+                references: Vec::new(),
                 peak_vram_bytes,
             })
         }

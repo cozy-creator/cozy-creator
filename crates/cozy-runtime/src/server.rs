@@ -8929,6 +8929,7 @@ fn write_invoke_outputs_with_format(
     params: &GenerationParams,
     images: &[GeneratedImage],
     format: ImageFormat,
+    references: &[crate::media_io::BoundReference],
 ) -> io::Result<(ResultRef, Vec<Output>)> {
     validate_spool_dir(&invoke.spool)?;
     let media_type = format.media_type();
@@ -8996,6 +8997,13 @@ fn write_invoke_outputs_with_format(
     doc.insert("steps".into(), json!(params.steps));
     doc.insert("guidance_scale".into(), json!(params.guidance_scale));
     doc.insert("seed".into(), json!(params.seed));
+    if !references.is_empty() {
+        let bound: Vec<Value> = references
+            .iter()
+            .map(|r| json!({"digest": r.digest, "role": r.role.as_str()}))
+            .collect();
+        doc.insert("references".into(), Value::Array(bound));
+    }
 
     let doc_bytes = serde_json::to_vec(&Value::Object(doc))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -9182,6 +9190,7 @@ fn write_model_app_spool_outputs(
             steps,
             guidance_scale,
             seed,
+            references,
             ..
         } => {
             let synthetic_params = GenerationParams {
@@ -9204,6 +9213,7 @@ fn write_model_app_spool_outputs(
                 &synthetic_params,
                 images,
                 *format,
+                references,
             )
         }
         AppOutputs::Video {
