@@ -72,7 +72,7 @@ pub fn tail(said: &str, lines: usize) -> String {
 pub fn login_environment() -> Option<BTreeMap<String, String>> {
     #[cfg(windows)]
     {
-        windows::login_environment()
+        sys::login_environment()
     }
     #[cfg(not(windows))]
     {
