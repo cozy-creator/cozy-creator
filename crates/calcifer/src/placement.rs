@@ -115,18 +115,9 @@ fn encrypted_peer_refusal(skipped: &[String]) -> Error {
     .next("cozy run … --on new")
 }
 
-/// Whether `name` currently resolves to a joined `MachineKind::Peer` machine.
-pub(crate) fn is_peer_machine(store: &crate::store::Store, name: &str) -> bool {
-    store
-        .machine(name)
-        .ok()
-        .flatten()
-        .is_some_and(|row| row.kind == api::calcifer::MachineKind::Peer)
-}
-
 /// Verifies that `machine` is allowed to run new work for the project at `project_root`, yielding
-/// a [`Placed`] token required by `private_io::execution_link`. Refuses `MachineKind::Peer` for
-/// encrypted projects.
+/// a [`Placed`] token required by `private_io::execution_link` and `ComputeMachine::submit_batch`.
+/// Refuses `Trust::Peer` for encrypted projects (and fails closed if the store cannot be read).
 pub(crate) fn verify_project_machine(
     store: &crate::store::Store,
     project_id: &str,
@@ -141,12 +132,26 @@ pub(crate) fn verify_project_machine(
         ));
     }
     let logical = crate::project::vault::logical(project_root);
-    if crate::project::vault::encrypted(&logical) && is_peer_machine(store, machine) {
-        return Err(encrypted_peer_refusal(&[machine.to_owned()]));
+    if crate::project::vault::encrypted(&logical) {
+        let trusted_own = match store.machine(machine) {
+            Ok(Some(row)) => !row.trust.is_peer(),
+            Ok(None) => true,
+            Err(_) => false,
+        };
+        if !trusted_own {
+            return Err(encrypted_peer_refusal(&[machine.to_owned()]));
+        }
     }
     Ok(Placed {
         machine: machine.to_owned(),
     })
+}
+
+/// Mints a [`Placed`] token for non-project maintenance runs (no project encryption policy applies).
+pub(crate) fn verify_maintenance_machine(machine: &str) -> Placed {
+    Placed {
+        machine: machine.to_owned(),
+    }
 }
 
 /// The ONE producer of candidate machine sets for every placement path (runs, renders,
@@ -154,37 +159,40 @@ pub(crate) fn verify_project_machine(
 ///
 /// Order:
 /// 1. Account's live machines (skipping migrated peers that still need pairing).
-/// 2. Encrypted-project rule: if `work.project` is encrypted, `MachineKind::Peer` machines are
+/// 2. Encrypted-project rule: if `work.project` is encrypted, `Trust::Peer` machines are
 ///    never eligible (whatever their tier — `vault_peer` holds ciphertext only, never plaintext).
+///    Fails closed (returns an error) if `work.project` cannot be resolved.
 /// 3. Named (`work.named`) or project-pinned (`project::machines_of`) machines: if a peer is
 ///    named or pinned for an encrypted project, it is skipped with one warning; if nothing remains,
 ///    falls back to the user's own machines (or refuses naming `--on new` when none can run).
 /// 4. Fallback (`work.fallback`): never includes a peer it didn't name (`cl-1066`).
 /// 5. Remote-only (`work.remote_only`): excludes `local` (for `instead_of_renting`).
 pub(crate) fn candidates(api: &Api, work: &Work<'_>) -> Result<Candidates, Error> {
-    let encrypted = work.project.is_some_and(|named| {
-        crate::project::named(api, named)
-            .ok()
-            .is_some_and(|root| crate::project::vault::encrypted(&root))
-    });
+    let encrypted = match work.project {
+        Some(named) => {
+            let root = crate::project::named(api, named)?;
+            crate::project::vault::encrypted(&root)
+        }
+        None => false,
+    };
     let here = platform::Os::CURRENT.local_inference();
     let store = api.calcifer.store();
     let rows = store.live_machines().unwrap_or_default();
-    let live: Vec<api::calcifer::Machine> = rows
+    let eligible: Vec<(&crate::store::MachineRow, api::calcifer::Machine)> = rows
         .iter()
         .filter(|row| {
             row.state != api::calcifer::MachineState::Ended
                 && (here || row.kind != api::calcifer::MachineKind::Local)
                 && !api.machines.peer_needs_pairing(row)
         })
-        .filter_map(|row| api.machines.picture(row).ok())
+        .filter_map(|row| api.machines.picture(row).ok().map(|m| (row, m)))
         .collect();
-    let own_machines: Vec<api::calcifer::Machine> = live
+    let own_rows: Vec<api::calcifer::Machine> = eligible
         .iter()
-        .filter(|m| m.kind != api::calcifer::MachineKind::Peer)
-        .cloned()
+        .filter(|(row, _)| !row.trust.is_peer())
+        .map(|(_, m)| m.clone())
         .collect();
-    let own_pool = api::calcifer::render_set(&own_machines);
+    let own_pool = api::calcifer::render_set(&own_rows);
     let usable_own_pool: Vec<On> = own_pool
         .iter()
         .filter(|on| (!on.is_local() || here) && (!work.remote_only || !on.is_local()))
@@ -193,7 +201,8 @@ pub(crate) fn candidates(api: &Api, work: &Work<'_>) -> Result<Candidates, Error
     let full_pool = if encrypted || work.fallback {
         own_pool.clone()
     } else {
-        api::calcifer::render_set(&live)
+        let all: Vec<api::calcifer::Machine> = eligible.into_iter().map(|(_, m)| m).collect();
+        api::calcifer::render_set(&all)
     };
 
     let normalize = |list: &[On]| -> Vec<On> {
@@ -236,7 +245,11 @@ pub(crate) fn candidates(api: &Api, work: &Work<'_>) -> Result<Candidates, Error
         let mut skipped = Vec::new();
         for on in requested {
             match &on {
-                On::Machine(name) if is_peer_machine(store, name) => {
+                On::Machine(name)
+                    if store
+                        .machine(name)
+                        .map_or(true, |row| row.is_some_and(|row| row.trust.is_peer())) =>
+                {
                     if !skipped.iter().any(|s| s == name) {
                         skipped.push(name.clone());
                         warnings.push(encrypted_peer_warning(name));
@@ -1224,6 +1237,7 @@ mod tests {
             .put_machine(&crate::store::MachineRow {
                 name: "local".into(),
                 kind: api::calcifer::MachineKind::Local,
+                trust: crate::store::Trust::Own,
                 hub: String::new(),
                 rental_id: None,
                 endpoint: Some(crate::store::Endpoint {
@@ -1247,6 +1261,7 @@ mod tests {
                 .put_machine(&crate::store::MachineRow {
                     name: name.into(),
                     kind: api::calcifer::MachineKind::Peer,
+                    trust: crate::store::Trust::Peer,
                     hub: String::new(),
                     rental_id: None,
                     endpoint: Some(crate::store::Endpoint {
@@ -1272,6 +1287,7 @@ mod tests {
 
         let plain_dir = dir.path().join("plain-proj");
         std::fs::create_dir_all(&plain_dir).unwrap();
+        std::fs::write(plain_dir.join("project.db"), b"").unwrap();
         let plain_str = plain_dir.to_string_lossy().to_string();
 
         // 1. `instead_of_renting` (`remote_only: true`, unnamed): encrypted project MUST NEVER return peers.

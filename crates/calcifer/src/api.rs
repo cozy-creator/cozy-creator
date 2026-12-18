@@ -16,7 +16,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{
-        ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, Request, State,
+        ConnectInfo, DefaultBodyLimit, FromRequestParts, MatchedPath, Path, Query, Request, State,
         rejection::{BytesRejection, QueryRejection},
     },
     http::{HeaderValue, Method, StatusCode, Uri, header, request::Parts},
@@ -503,11 +503,12 @@ async fn guard(
     let api_route = request.uri().path().starts_with("/v1/");
     let mut response = match refused {
         Some(refusal) => {
+            let route = request.extensions().get::<MatchedPath>().map_or("unrouted", MatchedPath::as_str);
             warn!(
                 code = refusal.0.code,
-                "refused {} {}",
-                request.method(),
-                request.uri().path()
+                method = %request.method(),
+                route,
+                "refused request"
             );
             refusal.into_response()
         }
@@ -570,7 +571,13 @@ async fn admit(State(api): State<Arc<Api>>, ConnectInfo(peer): ConnectInfo<Peer>
     let client = match admitted {
         Ok(admitted) => admitted,
         Err(refusal) => {
-            warn!(code = refusal.0.code, "refused {} {}", request.method(), request.uri().path());
+            let route = request.extensions().get::<MatchedPath>().map_or("unrouted", MatchedPath::as_str);
+            warn!(
+                code = refusal.0.code,
+                method = %request.method(),
+                route,
+                "refused request"
+            );
             return refusal.into_response();
         }
     };

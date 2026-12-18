@@ -3250,35 +3250,21 @@ mod tests {
         let worker_spki = [0x99u8; 32];
         let secret_p1 = [0xA1u8; 32];
         let secret_p2 = [0xB2u8; 32];
-        let scope_1 = project_vault::wrap::worker_scope_id_from_raw(
+        let (scope_1, key_p1) = project_vault::wrap::worker_project_root_from_raw(
             &secret_p1,
             "project-one",
             1,
-            &worker_spki,
         )
+        .unwrap()
+        .derive_scope(&worker_spki)
         .unwrap();
-        let key_p1 = project_vault::wrap::worker_vault_key_from_raw(
-            &secret_p1,
-            "project-one",
-            1,
-            &scope_1,
-            &worker_spki,
-        )
-        .unwrap();
-        let scope_2 = project_vault::wrap::worker_scope_id_from_raw(
+        let (scope_2, key_p2) = project_vault::wrap::worker_project_root_from_raw(
             &secret_p2,
             "project-two",
             1,
-            &worker_spki,
         )
-        .unwrap();
-        let key_p2 = project_vault::wrap::worker_vault_key_from_raw(
-            &secret_p2,
-            "project-two",
-            1,
-            &scope_2,
-            &worker_spki,
-        )
+        .unwrap()
+        .derive_scope(&worker_spki)
         .unwrap();
 
         let p1_prompt = "CANARY_PROJECT_1_PROMPT_ALPHA_1001";
@@ -3486,13 +3472,13 @@ mod tests {
         // (d) Client B (a completely different ML-DSA-65 device key!) holding Project 2's
         // ProjectSecret derives `(scope_2, key_p2)`, unlocks Project 2, and reads back Project 2's
         // exact runs, inputs, and outputs!
-        let key_p2_from_client_b = project_vault::wrap::worker_vault_key_from_raw(
+        let key_p2_from_client_b = project_vault::wrap::worker_project_root_from_raw(
             &secret_p2,
             "project-two",
             1,
-            &scope_2,
-            &worker_spki,
         )
+        .unwrap()
+        .vault_key(&scope_2, &worker_spki)
         .unwrap();
         let resp = send(
             &mut app,

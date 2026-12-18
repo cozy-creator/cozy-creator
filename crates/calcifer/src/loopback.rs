@@ -183,6 +183,25 @@ pub(crate) fn refusal(peer: &Peer, headers: &HeaderMap) -> Option<Refusal> {
     }
 }
 
+/// Verifies that the remote end (`peer`) of an outbound loopback TCP connection whose local end
+/// is `local` belongs to Calcifer's own OS account, using the kernel socket table (`tcp_peer_user`).
+pub(crate) async fn verify_own_socket_peer(
+    peer: SocketAddr,
+    local: SocketAddr,
+    connected: SystemTime,
+) -> Result<(), &'static str> {
+    if !peer.ip().is_loopback() || !local.ip().is_loopback() {
+        return Err("not_loopback");
+    }
+    let own = own().ok_or("no_current_user")?;
+    let user = lookup(peer, Some(local), connected).await?;
+    if &user == own {
+        Ok(())
+    } else {
+        Err("other_account")
+    }
+}
+
 /// The peer is Calcifer's own OS account, by the kernel's word for its socket: another account on this computer reads nothing
 /// through Calcifer, an unlocked encrypted project included. Where the kernel can't say, nothing is let in.
 pub(crate) async fn own_user(peer: &Peer) -> Result<(), Refusal> {

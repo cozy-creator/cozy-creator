@@ -69,8 +69,12 @@ pub(crate) enum Error {
     Answer(String),
 }
 
-impl Error {
-}
+/// Bounded response body caps for peer/worker HTTP answers (cl-1406 CS-3).
+const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ERROR_BYTES: usize = 1024 * 1024;
+const MAX_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
+const MAX_LOG_BYTES: usize = 64 * 1024 * 1024;
+const MAX_OBJECT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Per-pinned-machine observed clock offset (`machine_unix_secs - local_unix_secs`).
 /// Updated from every HTTP response's `Date` header (including `401`/`403` refusals).
@@ -520,7 +524,7 @@ impl Machine {
             }
             other => other,
         };
-        match first {
+        let result = match first {
             Err(Error::Refused { status: 423, error })
                 if matches!(
                     error.code.as_str(),
@@ -534,7 +538,15 @@ impl Machine {
                 }
             }
             other => other,
+        };
+        if result.is_ok()
+            && let Some(RemoteProjectScope::Unlocked(binder)) = &self.project_scope
+            && let Some(spki) = self.cached_spki_id()
+            && let Some(scope_id) = binder.scope_id_for_worker(&spki)
+        {
+            crate::project::vault::note_remote_scope_used(binder, self.pin, &scope_id);
         }
+        result
     }
 
     /// Attempts to auto-unlock the active SPKI-bound worker vault scope (`project:<hex>` or
@@ -595,6 +607,9 @@ impl Machine {
             other => {
                 other?;
             }
+        }
+        if let Some(RemoteProjectScope::Unlocked(binder)) = &self.project_scope {
+            crate::project::vault::note_remote_scope_used(binder, self.pin, &scope_id);
         }
         Ok(true)
     }
@@ -779,7 +794,7 @@ impl Machine {
     /// Downloads a vault's ciphertext-only portable keybag (`GET /v1/vaults/{vault_id}/keybag`).
     pub(crate) async fn get_vault_keybag(&self, vault_id: &str) -> Result<Vec<u8>, Error> {
         let response = self.send(|| self.request(Method::GET, path::VAULT_KEYBAG, &[vault_id])).await?;
-        Ok(bytes(response).await?.to_vec())
+        Ok(bytes_bounded(response, project_vault::MAX_KEYBAG_BYTES as usize).await?.to_vec())
     }
 
     /// Appends one encrypted CRDT log envelope (`POST /v1/vaults/{vault_id}/log`).
@@ -975,7 +990,7 @@ impl Machine {
             response.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned()
         };
         let (tag, step, media_type) = (text("etag"), text(PREVIEW_STEP), text("content-type"));
-        let bytes = response.bytes().await.map_err(transport)?;
+        let bytes = bytes_bounded(response, MAX_PREVIEW_BYTES).await?;
         Ok(Some(Preview { tag, step, media_type, body: bytes }))
     }
 
@@ -1164,7 +1179,7 @@ impl Machine {
             })
             .await?;
         let gzip = answer.headers().get(header::CONTENT_ENCODING).is_some_and(|coding| coding.as_bytes().eq_ignore_ascii_case(b"gzip"));
-        let body = bytes(answer).await?;
+        let body = bytes_bounded(answer, MAX_LOG_BYTES).await?;
         if !gzip {
             return Ok(body);
         }
@@ -1277,7 +1292,7 @@ impl Machine {
         let resp = self
             .send(|| self.request(Method::GET, path::OBJECT, &[digest]))
             .await?;
-        bytes(resp).await
+        bytes_bounded(resp, MAX_OBJECT_BYTES).await
     }
 
     /// Probes existence and byte length of an object (`HEAD /v1/objects/{digest}`).
@@ -1654,7 +1669,11 @@ async fn send_with_pin(pin: [u8; 32], request: RequestBuilder) -> Result<Respons
     if status.is_success() {
         return Ok(response);
     }
-    let body = response.bytes().await.unwrap_or_default();
+    let body = match bytes_bounded(response, MAX_ERROR_BYTES).await {
+        Ok(body) => body,
+        Err(Error::Answer(msg)) => return Err(Error::Answer(msg)),
+        Err(_) => Bytes::new(),
+    };
     let error = match serde_json::from_slice::<Envelope>(&body) {
         Ok(envelope) => envelope.error,
         // A HEAD's refusal has no body; another service's is not ours.
@@ -1690,7 +1709,7 @@ fn kind(status: StatusCode) -> Kind {
 }
 
 async fn json<T: DeserializeOwned>(response: Response) -> Result<T, Error> {
-    parse(&String::from_utf8_lossy(&bytes(response).await?))
+    parse(&String::from_utf8_lossy(&bytes_bounded(response, MAX_JSON_BYTES).await?))
 }
 
 fn parse<T: DeserializeOwned>(text: &str) -> Result<T, Error> {
@@ -1698,8 +1717,28 @@ fn parse<T: DeserializeOwned>(text: &str) -> Result<T, Error> {
         .map_err(|e| Error::Answer(format!("the machine answered unreadable JSON: {e}")))
 }
 
-async fn bytes(response: Response) -> Result<Bytes, Error> {
-    response.bytes().await.map_err(transport)
+async fn bytes_bounded(mut response: Response, max: usize) -> Result<Bytes, Error> {
+    if let Some(len) = response.content_length()
+        && len > max as u64
+    {
+        return Err(Error::Answer(format!(
+            "the machine's answer ({len} bytes) exceeded the {max}-byte limit"
+        )));
+    }
+    let cap = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max).min(64 * 1024));
+    let mut out = Vec::with_capacity(cap);
+    while let Some(chunk) = response.chunk().await.map_err(transport)? {
+        if out.len().saturating_add(chunk.len()) > max {
+            return Err(Error::Answer(format!(
+                "the machine's answer exceeded the {max}-byte limit"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(out))
 }
 
 fn held(response: &Response) -> Result<Ranges, Error> {

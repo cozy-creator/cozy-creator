@@ -358,59 +358,6 @@ fn derive_spki_vault_key(
     Ok(BlobKey::from_bytes(*raw))
 }
 
-/// Deterministic opaque SPKI-bound remote worker project scope ID derived from raw project secret
-/// bytes: `project:<32 lowercase hex chars>`.
-///
-/// The worker never learns plaintext project IDs or names, and two workers with distinct TLS keys
-/// receive cryptographically independent scope IDs.
-pub fn worker_scope_id_from_raw(
-    secret_bytes: &[u8],
-    project_id: &str,
-    generation: u64,
-    worker_spki_id: &[u8; 32],
-) -> Result<String> {
-    worker_project_root_from_raw(secret_bytes, project_id, generation)?.scope_id(worker_spki_id)
-}
-
-/// Deterministic 32-byte SPKI-bound remote worker vault key (`K_proj_worker_W`) derived via
-/// HKDF-SHA256 from raw project secret bytes, `(project_id, generation)`, `scope_id`, and
-/// `worker_spki_id`. Never stored on disk on either client or worker.
-pub fn worker_vault_key_from_raw(
-    secret_bytes: &[u8],
-    project_id: &str,
-    generation: u64,
-    scope_id: &str,
-    worker_spki_id: &[u8; 32],
-) -> Result<BlobKey> {
-    worker_project_root_from_raw(secret_bytes, project_id, generation)?
-        .vault_key(scope_id, worker_spki_id)
-}
-
-/// Deterministic opaque SPKI-bound remote worker project scope ID derived from an unlocked
-/// [`crate::ProjectSecret`].
-#[cfg(feature = "keybag")]
-pub fn worker_scope_id(
-    secret: &crate::ProjectSecret,
-    project_id: &str,
-    worker_spki_id: &[u8; 32],
-) -> Result<String> {
-    if secret.project_id() != project_id {
-        return Err(Error::WrongProject);
-    }
-    worker_project_root(secret)?.scope_id(worker_spki_id)
-}
-
-/// Deterministic 32-byte SPKI-bound remote worker vault key (`K_proj_worker_W`) derived from an
-/// unlocked [`crate::ProjectSecret`], `scope_id`, and `worker_spki_id`.
-#[cfg(feature = "keybag")]
-pub fn worker_vault_key(
-    secret: &crate::ProjectSecret,
-    scope_id: &str,
-    worker_spki_id: &[u8; 32],
-) -> Result<BlobKey> {
-    worker_project_root(secret)?.vault_key(scope_id, worker_spki_id)
-}
-
 /// Deterministic opaque SPKI-bound non-project scratch scope ID:
 /// `scratch:<32 lowercase hex chars>`, bound to `(scratch_secret, worker_spki_id)`.
 pub fn scratch_scope_id(
@@ -735,10 +682,13 @@ mod tests {
         let spki_w1 = [0xA1u8; 32];
         let spki_w2 = [0xB2u8; 32];
 
-        let scope_a_w1 = worker_scope_id(&created_a.secret, "proj-alpha", &spki_w1).unwrap();
-        let scope_a_w1_again = worker_scope_id(&created_a.secret, "proj-alpha", &spki_w1).unwrap();
-        let scope_a_w2 = worker_scope_id(&created_a.secret, "proj-alpha", &spki_w2).unwrap();
-        let scope_b_w1 = worker_scope_id(&created_b.secret, "proj-beta", &spki_w1).unwrap();
+        let root_a = worker_project_root(&created_a.secret).unwrap();
+        let root_b = worker_project_root(&created_b.secret).unwrap();
+
+        let scope_a_w1 = root_a.scope_id(&spki_w1).unwrap();
+        let scope_a_w1_again = root_a.scope_id(&spki_w1).unwrap();
+        let scope_a_w2 = root_a.scope_id(&spki_w2).unwrap();
+        let scope_b_w1 = root_b.scope_id(&spki_w1).unwrap();
 
         assert!(scope_a_w1.starts_with("project:"));
         assert!(!scope_a_w1.contains("proj-alpha"));
@@ -746,23 +696,19 @@ mod tests {
         assert_ne!(scope_a_w1, scope_a_w2, "same project on different workers must get different scope_id");
         assert_ne!(scope_a_w1, scope_b_w1, "different projects on same worker must get different scope_id");
 
-        let key_a_w1 = worker_vault_key(&created_a.secret, &scope_a_w1, &spki_w1).unwrap();
-        let key_a_w1_again = worker_vault_key(&created_a.secret, &scope_a_w1, &spki_w1).unwrap();
-        let key_a_w2 = worker_vault_key(&created_a.secret, &scope_a_w2, &spki_w2).unwrap();
-        let key_b_w1 = worker_vault_key(&created_b.secret, &scope_b_w1, &spki_w1).unwrap();
+        let key_a_w1 = root_a.vault_key(&scope_a_w1, &spki_w1).unwrap();
+        let key_a_w1_again = root_a.vault_key(&scope_a_w1, &spki_w1).unwrap();
+        let key_a_w2 = root_a.vault_key(&scope_a_w2, &spki_w2).unwrap();
+        let key_b_w1 = root_b.vault_key(&scope_b_w1, &spki_w1).unwrap();
 
         assert_eq!(key_a_w1.as_bytes(), key_a_w1_again.as_bytes());
         assert_ne!(key_a_w1.as_bytes(), key_a_w2.as_bytes(), "same project on different workers must get different K_proj_worker");
         assert_ne!(key_a_w1.as_bytes(), key_b_w1.as_bytes());
 
         // WorkerProjectRoot produces identical values and redacts Debug.
-        let root = worker_project_root(&created_a.secret).unwrap();
-        assert!(format!("{root:?}").contains("[REDACTED]"));
-        let (root_scope, root_key) = root.derive_scope(&spki_w1).unwrap();
+        assert!(format!("{root_a:?}").contains("[REDACTED]"));
+        let (root_scope, root_key) = root_a.derive_scope(&spki_w1).unwrap();
         assert_eq!(root_scope, scope_a_w1);
         assert_eq!(root_key.as_bytes(), key_a_w1.as_bytes());
-
-        // Wrong project_id rejected.
-        assert!(worker_scope_id(&created_a.secret, "proj-beta", &spki_w1).is_err());
     }
 }

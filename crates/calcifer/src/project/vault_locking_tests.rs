@@ -154,6 +154,7 @@ fn open_test_vault(api: &Arc<Api>, base: &FsPath, name: &str, passphrase: &str) 
         secret: Some(created.secret),
         worker_scope,
         sync_keys,
+        unlocked_remote_scopes: BTreeMap::new(),
         keybag: created.keybag,
         idle: DEFAULT_IDLE,
         maximum: 0,
@@ -807,6 +808,7 @@ async fn lock_fans_out_remote_project_scope_lock_and_clears_ram_scope() {
         .put_machine(&crate::store::MachineRow {
             name: "rental-live".into(),
             kind: api::calcifer::MachineKind::Rental,
+            trust: crate::store::Trust::Own,
             hub: String::new(),
             rental_id: Some("r-live-1".into()),
             endpoint: Some(live_endpoint),
@@ -828,6 +830,7 @@ async fn lock_fans_out_remote_project_scope_lock_and_clears_ram_scope() {
         .put_machine(&crate::store::MachineRow {
             name: "rental-offline".into(),
             kind: api::calcifer::MachineKind::Rental,
+            trust: crate::store::Trust::Own,
             hub: String::new(),
             rental_id: Some("r-offline-1".into()),
             endpoint: Some(crate::store::Endpoint {
@@ -1040,6 +1043,7 @@ async fn adopted_session_rehydrates_remote_scope_sync_and_revokes_remote_on_lock
         .put_machine(&crate::store::MachineRow {
             name: "rental-adopted".into(),
             kind: api::calcifer::MachineKind::Rental,
+            trust: crate::store::Trust::Own,
             hub: String::new(),
             rental_id: Some("r-adopted-1".into()),
             endpoint: Some(crate::store::Endpoint {

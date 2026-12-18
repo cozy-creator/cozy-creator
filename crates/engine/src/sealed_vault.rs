@@ -1526,7 +1526,7 @@ fn cleanup_stale_tmp_fragments(scope_dir: &Path) {
 mod tests {
     use super::*;
     use project_vault::wrap::{
-        scratch_scope_id, scratch_vault_key, worker_scope_id_from_raw, worker_vault_key_from_raw,
+        scratch_scope_id, scratch_vault_key, worker_project_root_from_raw,
     };
 
     fn scan_dir_for_bytes(root: &Path, needle: &[u8]) -> Vec<PathBuf> {
@@ -1700,12 +1700,14 @@ mod tests {
         let worker_spki = [0x44u8; 32];
         let secret_1 = [0x11u8; 32];
         let secret_2 = [0x22u8; 32];
-        let scope_1 = worker_scope_id_from_raw(&secret_1, "project-alpha", 1, &worker_spki).unwrap();
-        let key_1 =
-            worker_vault_key_from_raw(&secret_1, "project-alpha", 1, &scope_1, &worker_spki).unwrap();
-        let scope_2 = worker_scope_id_from_raw(&secret_2, "project-beta", 1, &worker_spki).unwrap();
-        let key_2 =
-            worker_vault_key_from_raw(&secret_2, "project-beta", 1, &scope_2, &worker_spki).unwrap();
+        let (scope_1, key_1) = worker_project_root_from_raw(&secret_1, "project-alpha", 1)
+            .unwrap()
+            .derive_scope(&worker_spki)
+            .unwrap();
+        let (scope_2, key_2) = worker_project_root_from_raw(&secret_2, "project-beta", 1)
+            .unwrap()
+            .derive_scope(&worker_spki)
+            .unwrap();
 
         // Legacy `__rental__` scope is strictly rejected!
         assert!(matches!(
@@ -1749,8 +1751,10 @@ mod tests {
         assert!(scan_dir_filenames(&root, &p2_hex).is_empty());
 
         // Client B (different actor) with Project 2's secret unlocks scope_2 and reads exact data!
-        let key_2_client_b =
-            worker_vault_key_from_raw(&secret_2, "project-beta", 1, &scope_2, &worker_spki).unwrap();
+        let key_2_client_b = worker_project_root_from_raw(&secret_2, "project-beta", 1)
+            .unwrap()
+            .vault_key(&scope_2, &worker_spki)
+            .unwrap();
         mgr.unlock_scope(&scope_2, *key_2_client_b.as_bytes(), "actor-b")
             .unwrap();
         assert!(mgr.is_scope_accessible(&scope_2, "actor-b"));

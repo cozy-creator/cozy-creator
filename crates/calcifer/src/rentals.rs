@@ -785,6 +785,7 @@ impl Machines {
         let row = MachineRow {
             name: alias.clone(),
             kind: MachineKind::Rental,
+            trust: crate::store::Trust::Own,
             hub: ask.hub.clone(),
             rental_id: Some(rental.rental_id.clone()),
             endpoint: None,
@@ -938,6 +939,7 @@ impl Machines {
         let row = MachineRow {
             name: ask.machine.clone().unwrap_or_else(|| ask.key.clone()),
             kind: MachineKind::Rental,
+            trust: crate::store::Trust::Own,
             hub: ask.hub.clone(),
             rental_id: None,
             endpoint: None,
@@ -1632,6 +1634,7 @@ impl Machines {
         let row = MachineRow {
             name: hub_name(rental).unwrap_or_else(|| rental.rental_id.to_ascii_lowercase()),
             kind: MachineKind::Rental,
+            trust: crate::store::Trust::Own,
             hub: origin.to_owned(),
             rental_id: Some(rental.rental_id.clone()),
             state: if endpoint.is_some() { MachineState::Ready } else { MachineState::Booting },

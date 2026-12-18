@@ -359,14 +359,6 @@ fn ahead_keys(files: &[AheadFile]) -> HashSet<(&str, Digest)> {
     files.iter().map(|file| (file.project.as_str(), file.input.digest)).collect()
 }
 
-/// Why nothing of an encrypted project goes to `row`'s machine ahead of its render, if nothing does (Paul, 11-18: "What really matters
-/// is that we can trust the remote machine as safe"): it is another computer's, added by address (`Machines::add`), its owner's. This
-/// computer's and the ones it rented are this account's own.
-fn untrusted(row: &MachineRow) -> Option<String> {
-    (!matches!(row.kind, ::api::calcifer::MachineKind::Local | ::api::calcifer::MachineKind::Rental))
-        .then(|| format!("{} is another computer's, which this account doesn't own", row.name))
-}
-
 /// Whether `held` is all `length` bytes: an empty object's ranges can't say so, so it is always sent (one empty PUT).
 fn whole(held: &v1::Ranges, length: u64) -> bool {
     length > 0 && v1::held_bytes(held) >= length
@@ -2811,14 +2803,19 @@ impl Calcifer {
                 store::RunStore::Maintenance(_) => None,
             }
         };
-        let private = match project_scope {
+        let mut placed: Option<crate::placement::Placed> = None;
+        let private = match &project_scope {
             Some((id, root)) => {
                 let link_res = if run.state == State::Accepted {
                     // Already accepted before any encryption cutover: stay on its machine.
-                    private_io::existing_run_link(&id, &root, machine, link).await
+                    private_io::existing_run_link(id, root, machine, link).await
                 } else {
-                    match crate::placement::verify_project_machine(&self.store, &id, &root, machine) {
-                        Ok(placed) => private_io::execution_link(&id, &root, &placed, link).await,
+                    match crate::placement::verify_project_machine(&self.store, id, root, machine) {
+                        Ok(token) => {
+                            let res = private_io::execution_link(id, root, &token, link).await;
+                            placed = Some(token);
+                            res
+                        }
                         Err(e) => Err(e),
                     }
                 };
@@ -2829,7 +2826,24 @@ impl Calcifer {
                     })
                 })?)
             }
-            None => None,
+            None => {
+                placed = Some(crate::placement::verify_maintenance_machine(machine));
+                None
+            }
+        };
+        let ensure_placed = || -> Result<crate::placement::Placed, Stop> {
+            if let Some(token) = &placed {
+                return Ok(token.clone());
+            }
+            match &project_scope {
+                Some((id, root)) => crate::placement::verify_project_machine(&self.store, id, root, machine).map_err(|error| {
+                    let error = error.into_inner();
+                    Stop::Refused(Reason {
+                        code: error.code, message: error.message, origin: "project_execution".into(), ..Default::default()
+                    })
+                }),
+                None => Ok(crate::placement::verify_maintenance_machine(machine)),
+            }
         };
         let link = private.as_ref().unwrap_or(link);
         // Its machine knows it by the id of this attempt (cl-935).
@@ -2860,7 +2874,8 @@ impl Calcifer {
                 if run.kind == ::api::calcifer::Kind::Update && self.yields(run, machine) {
                     return Ok(());
                 }
-                match self.deliver(run, machine, link, carried).await? {
+                let token = ensure_placed()?;
+                match self.deliver(run, machine, link, &token, carried).await? {
                     Some(delivered) => delivered,
                     // Sent with another run of its batch, or canceled: as its row now says.
                     None => return Ok(()),
@@ -2910,7 +2925,8 @@ impl Calcifer {
                         if settle_if_canceled()? {
                             return Ok(());
                         }
-                        match self.deliver(run, machine, link, carried).await? {
+                        let token = ensure_placed()?;
+                        match self.deliver(run, machine, link, &token, carried).await? {
                             Some(delivered) => delivered,
                             None => return Ok(()),
                         }
@@ -2924,7 +2940,8 @@ impl Calcifer {
                             self.publish(&run.id, noted);
                         }
                         let _turn = sending.lock().await;
-                        let Some((state, _)) = self.deliver(run, machine, link, vec![]).await? else { return Ok(()) };
+                        let token = ensure_placed()?;
+                        let Some((state, _)) = self.deliver(run, machine, link, &token, vec![]).await? else { return Ok(()) };
                         (state, Some(events))
                     }
                     attached => {
@@ -2981,6 +2998,7 @@ impl Calcifer {
         run: &RunRow,
         machine: &str,
         link: &Link,
+        placed: &crate::placement::Placed,
         mut carried: Vec<v1::CarriedObject>,
     ) -> Result<Option<(v1::RunState, Option<link::Live<v1::RunEvent>>)>, Stop> {
         let mut sent = vec![];
@@ -3055,7 +3073,7 @@ impl Calcifer {
         // Its events come on the admission's answer (cl-1172): one round trip sends it and follows it.
         let count = runs.len();
         let own = runs[at].0.clone();
-        let answers = self.answered(&run.id, machine, link.admit(runs, &own, carried)).await;
+        let answers = self.answered(&run.id, machine, link.admit(placed, runs, &own, carried)).await;
         unpin(self.machines());
         match answers {
             Ok((answers, events)) => {
@@ -3668,8 +3686,8 @@ impl Calcifer {
     /// `encrypted` project's go only to one of this account's own (`untrusted`).
     fn ahead_link(&self, machine: &str, encrypted: bool) -> Result<Link, String> {
         let (row, link, ..) = self.machine(machine)?;
-        if let Some(why) = untrusted(&row).filter(|_| encrypted) {
-            return Err(why);
+        if encrypted && row.trust.is_peer() {
+            return Err(format!("{} is another computer's, which this account doesn't own", row.name));
         }
         if row.state == ::api::calcifer::MachineState::Ended || self.closing(machine).is_some() {
             return Err(format!("{machine} is ending"));
@@ -3677,12 +3695,12 @@ impl Calcifer {
         link.ok_or_else(|| format!("{machine} has no address yet"))
     }
 
-    /// Why nothing of an encrypted project goes to `machine` ahead of its render, if nothing does (`untrusted`): only whose it is, never
+    /// Why nothing of an encrypted project goes to `machine` ahead of its render, if nothing does (`row.trust`): only whose it is, never
     /// whether it serves yet, so a guess of one lists no item there (`project::guess::staged`) and one booting or ending is guessed as
     /// a plain project's is.
     pub(crate) fn sealed_from(&self, machine: &str) -> Option<String> {
         match self.store.machine(machine) {
-            Ok(Some(row)) => untrusted(&row),
+            Ok(Some(row)) => row.trust.is_peer().then(|| format!("{} is another computer's, which this account doesn't own", row.name)),
             Ok(None) => Some(format!("there's no machine named {machine}")),
             Err(e) => Some(e.to_string()),
         }

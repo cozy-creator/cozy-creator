@@ -60,17 +60,30 @@ fn query(query: Option<&str>) -> String {
     if result.is_empty() { result } else { format!("?{result}") }
 }
 
-fn client() -> Result<&'static reqwest::Client, Refusal> {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client);
+/// Connects to the configured loopback Vite dev server and verifies via the kernel socket table
+/// (`tcp_peer_user`) that the listening socket belongs to Calcifer's own OS account before any
+/// HTTP request or HMR upgrade is sent (cl-1406 CS-4). Shared by both `http` and `upgrade`.
+async fn connect_vite(address: SocketAddr) -> Result<tokio::net::TcpStream, Refusal> {
+    let socket = tokio::net::TcpStream::connect(address).await.map_err(|_| unavailable())?;
+    let connected = std::time::SystemTime::now();
+    let peer = socket.peer_addr().map_err(|_| unavailable())?;
+    let local = socket.local_addr().map_err(|_| unavailable())?;
+    let mut last_err = "lookup_failed";
+    for attempt in 0..3 {
+        match crate::loopback::verify_own_socket_peer(peer, local, connected).await {
+            Ok(()) => return Ok(socket),
+            Err("no_socket") if attempt < 2 => {
+                last_err = "no_socket";
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            Err(why) => {
+                last_err = why;
+                break;
+            }
+        }
     }
-    let built = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| unavailable())?;
-    Ok(CLIENT.get_or_init(|| built))
+    tracing::warn!(%address, reason = last_err, "refusing Vite dev server not owned by Calcifer's account");
+    Err(unavailable())
 }
 
 pub(super) async fn http(api: &Arc<Api>, address: SocketAddr, request: Request, client_route: bool) -> Result<Response, Refusal> {
@@ -82,16 +95,24 @@ pub(super) async fn http(api: &Arc<Api>, address: SocketAddr, request: Request, 
     let path = request.uri().path();
     let cacheable = !client_route && cacheable_module(path);
     let target = if client_route { "/".to_owned() } else { format!("{}{}", path, query(request.uri().query())) };
-    let client = client()?;
     // Start with no caller headers. In particular no bearer, media/session secret, cookie,
     // project header, Origin or Referer can enter this development-code stream.
     let css = request.headers().get(header::ACCEPT).and_then(|value| value.to_str().ok()).is_some_and(|value| value.contains("text/css"));
-    let mut outgoing = client.request(request.method().clone(), format!("http://{address}{target}"))
-        .header(header::ACCEPT, if client_route { "text/html" } else if css { "text/css" } else { "*/*" });
+    let accept = if client_route { "text/html" } else if css { "text/css" } else { "*/*" };
+    let mut builder = axum::http::Request::builder()
+        .method(request.method().clone())
+        .uri(&target)
+        .header(header::HOST, address.to_string())
+        .header(header::ACCEPT, accept)
+        .header(header::CONNECTION, "close");
     if cacheable && let Some(if_none_match) = request.headers().get(header::IF_NONE_MATCH) {
-        outgoing = outgoing.header(header::IF_NONE_MATCH, if_none_match.clone());
+        builder = builder.header(header::IF_NONE_MATCH, if_none_match.clone());
     }
-    let mut upstream = outgoing.send().await.map_err(|_| unavailable())?;
+    let outgoing = builder.body(Body::empty()).map_err(|_| unavailable())?;
+    let socket = connect_vite(address).await?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket)).await.map_err(|_| unavailable())?;
+    tokio::spawn(async move { let _ = connection.await; });
+    let upstream = sender.send_request(outgoing).await.map_err(|_| unavailable())?;
     let status = upstream.status();
     if status.is_redirection() && status != StatusCode::NOT_MODIFIED { return Err(unavailable()); }
     let cache_control = cacheable.then(|| upstream.headers().get(header::CACHE_CONTROL).cloned()).flatten();
@@ -100,24 +121,21 @@ pub(super) async fn http(api: &Arc<Api>, address: SocketAddr, request: Request, 
     let html = status != StatusCode::NOT_MODIFIED
         && media.as_ref().and_then(|v| v.to_str().ok()).is_some_and(|value| value.starts_with("text/html"))
         && *request.method() != Method::HEAD;
+    let body = Body::new(upstream.into_body());
     let mut response = if status == StatusCode::NOT_MODIFIED {
         Response::new(Body::empty())
     } else if html {
-        let mut bytes = Vec::new();
-        while let Some(chunk) = upstream.chunk().await.map_err(|_| unavailable())? {
-            if bytes.len() + chunk.len() > MAX_HTML { return Err(unavailable()); }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = axum::body::to_bytes(body, MAX_HTML).await.map_err(|_| unavailable())?;
         let mut random = [0u8; 24];
         getrandom::fill(&mut random).map_err(|_| unavailable())?;
         let nonce = hex::encode(random);
-        let body = String::from_utf8(bytes).map_err(|_| unavailable())?.replace(NONCE, &nonce);
+        let body = String::from_utf8(bytes.to_vec()).map_err(|_| unavailable())?.replace(NONCE, &nonce);
         let listener = api.browser_address.get().ok_or_else(unavailable)?;
         let policy = format!("default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'nonce-{nonce}'; style-src 'self' 'nonce-{nonce}'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self'; connect-src 'self' ws://{listener}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
         let mut response = Response::new(Body::from(body));
         response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(&policy).map_err(|_| unavailable())?);
         response
-    } else { Response::new(Body::from_stream(upstream.bytes_stream())) };
+    } else { Response::new(body) };
     *response.status_mut() = status;
     if let Some(media) = media {
         response.headers_mut().insert(header::CONTENT_TYPE, media);
@@ -156,7 +174,7 @@ pub(super) async fn upgrade(State(api): State<Arc<Api>>, ConnectInfo(peer): Conn
     // The proxy is a native client of the fixed Vite backend: omit all browser headers and
     // queries, including Vite's own non-Cozy token. Incoming Host/Origin already passed guard.
     let upstream = builder.body(Body::empty()).map_err(|_| unavailable())?;
-    let socket = tokio::net::TcpStream::connect(address).await.map_err(|_| unavailable())?;
+    let socket = connect_vite(address).await?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket)).await.map_err(|_| unavailable())?;
     tokio::spawn(async move { let _ = connection.with_upgrades().await; });
     let mut response = sender.send_request(upstream).await.map_err(|_| unavailable())?;

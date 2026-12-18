@@ -156,6 +156,7 @@ impl Fixture {
             .put_machine(&MachineRow {
                 name: "nas".into(),
                 kind: MachineKind::Peer,
+                trust: crate::store::Trust::Peer,
                 hub: String::new(),
                 rental_id: None,
                 endpoint: Some(Endpoint {
@@ -1018,6 +1019,7 @@ async fn pulling_legacy_v1_envelope_imports_lock_assets_once_into_crdt() {
         project_key: snap.project_key.clone(),
         automerge_b64: base64::engine::general_purpose::STANDARD.encode(snap.doc.doc.save()),
         media_files: BTreeMap::from([(sha1.clone(), "png".into()), (sha2.clone(), "png".into())]),
+        media_lengths: BTreeMap::new(),
         lock_assets: Some(snap.lock.assets.clone()),
         lock_files: Some(snap.lock.files.clone()),
     };
