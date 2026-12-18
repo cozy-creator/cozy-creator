@@ -21,24 +21,23 @@ pub mod schema;
 pub mod serve;
 
 pub use cache::{
-    BenchCache, CacheCounts, CacheStatus, DEFAULT_CACHE_DIR, DEFAULT_V010_DIR, SeedSummary,
-    comfy_cache_key, cozy_cache_key, cozy_kernel_cache_key, eval_cache_key, fal_cache_key,
-    kernel_ref_cache_key,
+    BenchCache, CacheCounts, CacheStatus, SeedSummary, comfy_cache_key, cozy_cache_key,
+    cozy_kernel_cache_key, eval_cache_key, fal_cache_key, kernel_ref_cache_key,
 };
 pub use report::{
     BenchReportConfig, BenchScorers, GeneratedReportSummary, compute_kernel_ref_comparison,
     generate_report, resolve_record_ref_paths, score_record_if_needed,
 };
 pub use runners::{
-    ComfyRunner, CozyRunner, CozyRunnerConfig, DEFAULT_FAL_ENV_PATH, DEFAULT_POD_COMFY_DIR,
-    FalRunner, PodManager, PodRentOutcome, PromptRewriter, RentedPod, RewriteOutcome,
+    ComfyRunner, CozyRunner, CozyRunnerConfig, DEFAULT_POD_COMFY_DIR, FalRunner, PodManager,
+    PodRentOutcome, PromptRewriter, RentedPod, RewriteOutcome,
 };
 pub use schema::{
-    BenchEvalScore, CacheRecord, DEFAULT_REFS_DIR, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID,
-    GPU_PROFILES, GpuProfile, KERNEL_SETTINGS, KernelRefComparison, KernelSettingSpec,
-    KernelTelemetry, LOSSY_QUALITY_FLOOR_SSIM, LOSSY_QUALITY_FLOOR_VIE_DELTA, ModelBenchSpec,
-    PromptCase, TARGET_GPU_IDS, default_model_specs, default_prompt_cases,
-    fallback_ref_paths_for_case, find_kernel_setting, find_model_spec, gpu_profile,
-    kernel_settings_for_arch, load_prompt_suite, normalize_gpu_id, normalize_kernel_setting_id,
+    BenchEvalScore, CacheRecord, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID, GPU_PROFILES,
+    GpuProfile, KERNEL_SETTINGS, KernelRefComparison, KernelSettingSpec, KernelTelemetry,
+    LOSSY_QUALITY_FLOOR_SSIM, LOSSY_QUALITY_FLOOR_VIE_DELTA, ModelBenchSpec, PromptCase,
+    TARGET_GPU_IDS, default_model_specs, default_prompt_cases, fallback_ref_paths_for_case,
+    find_kernel_setting, find_model_spec, gpu_profile, kernel_settings_for_arch, load_prompt_suite,
+    normalize_gpu_id, normalize_kernel_setting_id,
 };
-pub use serve::{DEFAULT_REPORTS_DIR, DiscoveredReport, discover_reports, serve_reports};
+pub use serve::{DiscoveredReport, discover_reports, serve_reports};

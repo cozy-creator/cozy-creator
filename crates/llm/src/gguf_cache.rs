@@ -44,8 +44,7 @@ pub const GGUF_CACHE_SCHEMA_VERSION: u32 = 1;
 ///
 /// By default, `<root>/gguf-cache/` has no arbitrary fixed GiB ceiling and is governed dynamically
 /// by real free disk headroom (`platform::durable::space`): older `.gguf` files are LRU-evicted
-/// only when needed to keep at least this much free disk space (or when an operator explicitly sets
-/// `COZY_LLM_GGUF_CACHE_MAX_BYTES` / `COZY_LLM_GGUF_CACHE_MAX_GIB`).
+/// only when needed to keep at least this much free disk space.
 pub const DEFAULT_MIN_FREE_HEADROOM_BYTES: u64 = disk_cache::DEFAULT_MIN_FREE_HEADROOM_BYTES;
 
 /// Orphaned `.tmp.*` files older than this age (15 minutes) are cleaned up during cache maintenance.
@@ -60,9 +59,7 @@ static TMP_NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
 ///
 /// By default (`max_cache_bytes: None`), there is no arbitrary hardcoded GiB cap: `<root>/gguf-cache/`
 /// grows freely while preserving at least `min_free_headroom_bytes` of free filesystem space and
-/// LRU-evicts oldest entries only when free disk headroom requires it. Operators may optionally set
-/// `COZY_LLM_GGUF_CACHE_MAX_BYTES` / `COZY_LLM_GGUF_CACHE_MAX_GIB` (`Some(bytes)`) to enforce an
-/// explicit byte cap.
+/// LRU-evicts oldest entries only when free disk headroom requires it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GgufCacheConfig {
     pub enabled: bool,
@@ -81,40 +78,6 @@ impl Default for GgufCacheConfig {
 }
 
 impl GgufCacheConfig {
-    /// Returns the measured default headroom configuration without reading env vars (`cr-365`).
-    pub fn from_env() -> Self {
-        Self::default()
-    }
-
-    fn from_env_values(
-        enabled_raw: Option<&str>,
-        max_bytes_raw: Option<&str>,
-        max_gib_raw: Option<&str>,
-        min_free_bytes_raw: Option<&str>,
-        min_free_gib_raw: Option<&str>,
-    ) -> Self {
-        let budget = DiskCacheConfig::from_env_values(
-            max_bytes_raw,
-            max_gib_raw,
-            min_free_bytes_raw,
-            min_free_gib_raw,
-        );
-        let mut enabled = true;
-        if let Some(raw) = enabled_raw {
-            let trimmed = raw.trim().to_ascii_lowercase();
-            if matches!(trimmed.as_str(), "0" | "false" | "off" | "no") {
-                enabled = false;
-            } else if matches!(trimmed.as_str(), "1" | "true" | "on" | "yes") {
-                enabled = true;
-            }
-        }
-        Self {
-            enabled,
-            max_cache_bytes: budget.max_cache_bytes,
-            min_free_headroom_bytes: budget.min_free_headroom_bytes,
-        }
-    }
-
     fn disk_config(&self) -> DiskCacheConfig {
         DiskCacheConfig {
             max_cache_bytes: self.max_cache_bytes,
@@ -1809,16 +1772,6 @@ mod tests {
             "default gguf-cache must have no arbitrary hardcoded GiB cap"
         );
         assert_eq!(cfg.min_free_headroom_bytes, DEFAULT_MIN_FREE_HEADROOM_BYTES);
-
-        // Verify optional env overrides (`COZY_LLM_GGUF_CACHE_MAX_GIB`, `MAX_BYTES`, `MIN_FREE_GIB`).
-        let env_default = GgufCacheConfig::from_env_values(None, None, None, None, None);
-        assert_eq!(env_default, cfg);
-        let env_capped = GgufCacheConfig::from_env_values(None, None, Some("96"), None, Some("12"));
-        assert_eq!(env_capped.max_cache_bytes, Some(96 * GIB));
-        assert_eq!(env_capped.min_free_headroom_bytes, 12 * GIB);
-        let env_disabled = GgufCacheConfig::from_env_values(Some("0"), Some("0"), None, None, None);
-        assert!(!env_disabled.enabled);
-        assert_eq!(env_disabled.max_cache_bytes, Some(0));
 
         let dir = tempfile::tempdir().expect("tempdir");
         let cache_dir = dir.path().join(GGUF_CACHE_DIR);

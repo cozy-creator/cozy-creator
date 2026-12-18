@@ -1,8 +1,7 @@
 # `cozy-llama` (`crates/llm` — Zero-Python Rust `llama.cpp` + `libmtmd` Executor)
 
-Zero-Python Rust executor (`cozy-llama`, with a temporary `cozy-llm` binary alias kept for
-backward compatibility until release pipelines switch over) wrapping `libllama` + `libmtmd`
-(`llama.cpp` `b12466`) directly on:
+Zero-Python Rust executor (`cozy-llama`, package `cozy-llm`) wrapping `libllama` + `libmtmd`
+(`llama.cpp` `b13235`) directly on:
 
 1. **TensorFS `cozytensors`** (`src/loader.rs`) — builds `gguf_context` metadata in memory and
    streams tensor weights straight from TensorFS chunks via `llama_model_init_from_user` (zero
@@ -12,7 +11,7 @@ backward compatibility until release pipelines switch over) wrapping `libllama` 
    workspaces) through `extern "C"` callbacks into `varena` via an owned non-blocking CUDA stream,
    allowing LLMs and diffusion models to share a GPU card under one memory authority.
 3. **Real `libllama` inference engine** (`src/engine.rs` + `src/ffi.rs` + `src/ffi_gen.rs` +
-   `csrc/llama_shim.cpp`) — offline `bindgen`-generated `b12466` C-ABI bindings (regenerated via
+   `csrc/llama_shim.cpp`) — offline `bindgen`-generated `b13235` C-ABI bindings (regenerated via
    `scripts/gen_llama_ffi.sh`, zero `bindgen`/`libclang` build dependencies in `Cargo.toml` or
    `build.rs`), compile-time layout assertions + C++ `static_assert` verification, two-pass
    tokenization, chunked prefill, token-by-token decode, UTF-8-safe stop-sequence streaming, and
@@ -28,8 +27,8 @@ backward compatibility until release pipelines switch over) wrapping `libllama` 
    request spool directories.
 6. **`executor-api` IPC seam** (`src/server.rs`) — speaks Engine's 4-byte big-endian
    length-prefixed JSON wire protocol directly as a native binary (`cozy-llama/<version>`) for
-   `"generate"`, `"chat"`, and `"encode_hidden_states"` with live `send_text_delta` streaming and
-   canonical result documents.
+   `"generate"`, `"encode_hidden_states"`, and `"ask"`/`"caption"`/`"write"` with live
+   `send_text_delta` streaming and canonical result documents.
 
 ## CPU Verification (no GPU / no `libllama` required)
 
@@ -44,23 +43,23 @@ cargo clippy --locked -p cozy-llm --no-deps --all-targets --all-features -- -D w
 ## 1-Pod GPU Build & Parity Test (RTX 4090 / SM89)
 
 1. Clone, patch (`0001-ggml-cuda-external-device-memory.patch` +
-   `0002-llama-user-loader-optional-tensors.patch`), and build `llama.cpp b12466`:
+   `0002-llama-user-loader-optional-tensors.patch`), and build `llama.cpp b13235`:
    ```bash
    CMAKE_CUDA_ARCHITECTURES=89 crates/llm/scripts/build_llama_cuda.sh
    ```
-2. Build `cozy-llm` with `--features cuda,llama` (using the env vars printed
-   by `build_llama_cuda.sh`):
+2. Build `cozy-llama` (`-p cozy-llm --bin cozy-llama`) with `--features cuda,llama` (using the
+   env vars printed by `build_llama_cuda.sh`):
    ```bash
-   export LLAMA_SRC_DIR=/w/cozy-llama-b12466/llama.cpp
-   export LLAMA_LIB_DIR=/w/cozy-llama-b12466/build/bin
+   export LLAMA_SRC_DIR=/w/cozy-llama-b13235/llama.cpp
+   export LLAMA_LIB_DIR=/w/cozy-llama-b13235/build/bin
    export LD_LIBRARY_PATH="${LLAMA_LIB_DIR}:${LD_LIBRARY_PATH:-}"
 
-   cargo build --release -p cozy-llm --features cuda,llama
+   cargo build --release -p cozy-llm --bin cozy-llama --features cuda,llama
    ```
 3. Run standalone zero-GGUF generation & tok/s parity benchmark:
    ```bash
    # TensorFS zero-GGUF path (streams chunks directly into varena-backed CUDA buffers):
-   ./target/release/cozy-llm --generate \
+   ./target/release/cozy-llama --generate \
      --store /path/to/tfs-store --header sha256:<digest> \
      --prompt "Explain why lighthouses use Fresnel lenses in two sentences." \
      --max-tokens 64 --temperature 0.0 --json

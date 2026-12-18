@@ -7,12 +7,12 @@ use clap::{Args, Subcommand};
 
 use cozy_eval::bench::{
     BenchCache, BenchReportConfig, BenchScorers, ComfyRunner, CozyRunner, CozyRunnerConfig,
-    DEFAULT_CACHE_DIR, DEFAULT_POD_COMFY_DIR, DEFAULT_REPORTS_DIR, DEFAULT_V010_DIR,
-    EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID, FalRunner, GPU_PROFILES, KERNEL_SETTINGS,
-    KernelSettingSpec, ModelBenchSpec, PodManager, PodRentOutcome, PromptCase, PromptRewriter,
-    TARGET_GPU_IDS, compute_kernel_ref_comparison, default_model_specs, default_prompt_cases,
-    find_kernel_setting, find_model_spec, generate_report, gpu_profile, kernel_settings_for_arch,
-    load_prompt_suite, normalize_gpu_id, score_record_if_needed, serve_reports,
+    DEFAULT_POD_COMFY_DIR, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID, FalRunner, GPU_PROFILES,
+    KERNEL_SETTINGS, KernelSettingSpec, ModelBenchSpec, PodManager, PodRentOutcome, PromptCase,
+    PromptRewriter, TARGET_GPU_IDS, compute_kernel_ref_comparison, default_model_specs,
+    default_prompt_cases, find_kernel_setting, find_model_spec, generate_report, gpu_profile,
+    kernel_settings_for_arch, load_prompt_suite, normalize_gpu_id, score_record_if_needed,
+    serve_reports,
 };
 use cozy_eval::metrics::vlm_judge::VieScoreJudge;
 use cozy_eval::{EvalError, Result};
@@ -38,24 +38,24 @@ enum BenchCommand {
     KernelSweep(KernelSweepArgs),
     /// Score cached outputs via `cozy-eval` and build a self-contained 5-tab interactive HTML report.
     Report(BenchReportArgs),
-    /// Serve `/home/fidika/cozy_v2/reports/` dynamically with a pure-Rust Tokio HTTP server.
+    /// Serve generated benchmark reports dynamically with a pure-Rust Tokio HTTP server.
     Serve(BenchServeArgs),
 }
 
 #[derive(Debug, Args)]
 struct SeedCacheArgs {
     /// Persistent benchmark cache directory.
-    #[arg(long, default_value = DEFAULT_CACHE_DIR)]
+    #[arg(long)]
     cache_dir: PathBuf,
     /// Directory containing verified v0.1.0 `{live/contract.json,perf/live-tables.md}`.
-    #[arg(long, default_value = DEFAULT_V010_DIR)]
+    #[arg(long)]
     v010_dir: PathBuf,
 }
 
 #[derive(Debug, Args)]
 struct StatusArgs {
     /// Persistent benchmark cache directory.
-    #[arg(long, default_value = DEFAULT_CACHE_DIR)]
+    #[arg(long)]
     cache_dir: PathBuf,
     /// Emit machine-readable JSON.
     #[arg(long)]
@@ -82,8 +82,14 @@ struct BenchRunArgs {
     /// Optional path to a custom JSON prompt suite (`PromptCase[]` or `{ "cases": [...] }`).
     #[arg(long)]
     suite: Option<PathBuf>,
+    /// Optional directory containing reference images for built-in default prompt cases.
+    #[arg(long)]
+    refs_dir: Option<PathBuf>,
+    /// Optional path to a file containing the fal.ai API key (used if `FAL_API_KEY` is unset).
+    #[arg(long)]
+    fal_key_file: Option<PathBuf>,
     /// Persistent benchmark cache directory.
-    #[arg(long, default_value = DEFAULT_CACHE_DIR)]
+    #[arg(long)]
     cache_dir: PathBuf,
     /// Path to the `cozy` CLI binary.
     #[arg(long, default_value = "cozy")]
@@ -135,7 +141,7 @@ struct BenchRunArgs {
 #[derive(Debug, Args)]
 struct KernelSweepArgs {
     /// Persistent benchmark cache directory.
-    #[arg(long, default_value = DEFAULT_CACHE_DIR)]
+    #[arg(long)]
     cache_dir: PathBuf,
     /// Existing Cozy machine/pod name to execute on (`--on <machine>`).
     #[arg(long)]
@@ -152,6 +158,9 @@ struct KernelSweepArgs {
     /// Optional path to a custom JSON prompt suite (`PromptCase[]` or `{ "cases": [...] }`).
     #[arg(long)]
     suite: Option<PathBuf>,
+    /// Optional directory containing reference images for built-in default prompt cases.
+    #[arg(long)]
+    refs_dir: Option<PathBuf>,
     /// Optional comma-separated kernel setting IDs (defaults to all settings supported on target GPU arch).
     #[arg(long)]
     kernels: Option<String>,
@@ -198,11 +207,14 @@ struct BenchReportArgs {
     #[arg(long)]
     out: PathBuf,
     /// Persistent benchmark cache directory.
-    #[arg(long, default_value = DEFAULT_CACHE_DIR)]
+    #[arg(long)]
     cache_dir: PathBuf,
     /// Optional custom prompt suite JSON for case titles, references, and OCR targets.
     #[arg(long)]
     suite: Option<PathBuf>,
+    /// Optional directory containing reference images for built-in default prompt cases.
+    #[arg(long)]
+    refs_dir: Option<PathBuf>,
     /// Cozy version treated as the current candidate in report comparisons.
     #[arg(long)]
     current_version: Option<String>,
@@ -254,7 +266,7 @@ struct BenchServeArgs {
     #[arg(long, default_value = "127.0.0.1")]
     bind: String,
     /// Directory containing generated benchmark reports.
-    #[arg(long, default_value = DEFAULT_REPORTS_DIR)]
+    #[arg(long)]
     reports_dir: PathBuf,
 }
 
@@ -342,7 +354,7 @@ impl BenchRunArgs {
 
         let all_cases: Vec<PromptCase> = match self.suite.as_deref() {
             Some(path) => load_prompt_suite(path)?,
-            None => default_prompt_cases(),
+            None => default_prompt_cases(self.refs_dir.as_deref()),
         };
         let cases: Vec<PromptCase> = match self.cases.as_deref() {
             Some(csv) => {
@@ -381,10 +393,15 @@ impl BenchRunArgs {
 
         // Track 1: fal.ai reference/oracle track (permanently cached unless --refresh-fal).
         if tracks.iter().any(|t| t == "fal") {
-            let fal = FalRunner::from_env(self.timeout_secs, self.refresh_fal, self.dry_run);
+            let fal = FalRunner::new(
+                self.fal_key_file.as_deref(),
+                self.timeout_secs,
+                self.refresh_fal,
+                self.dry_run,
+            )?;
             if !self.dry_run && !fal.has_api_key() {
                 eprintln!(
-                    "warning: FAL_API_KEY unavailable; fal.ai cache misses will be skipped"
+                    "warning: FAL_API_KEY unavailable (set FAL_API_KEY or pass --fal-key-file); fal.ai cache misses will be skipped"
                 );
             }
             for model in &models {
@@ -651,7 +668,7 @@ impl KernelSweepArgs {
 
         let all_cases: Vec<PromptCase> = match self.suite.as_deref() {
             Some(path) => load_prompt_suite(path)?,
-            None => default_prompt_cases(),
+            None => default_prompt_cases(self.refs_dir.as_deref()),
         };
         let cases: Vec<PromptCase> = match self.cases.as_deref() {
             Some(csv) => {
@@ -995,7 +1012,7 @@ impl BenchReportArgs {
 
         let cases = match self.suite.as_deref() {
             Some(path) => load_prompt_suite(path)?,
-            None => default_prompt_cases(),
+            None => default_prompt_cases(self.refs_dir.as_deref()),
         };
 
         let scorers = if self.skip_eval {

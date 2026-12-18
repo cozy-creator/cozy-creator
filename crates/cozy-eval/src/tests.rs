@@ -45,7 +45,6 @@ use crate::metrics::vlm_judge::{
     strip_think_blocks,
     validate_vlm_machine, validate_vlm_target,
 };
-use crate::metrics::{MetricInput, MetricRegistry};
 use crate::report::{
     EvalReport, load_json_report, render_comparison_markdown, render_markdown_scorecard,
     render_null_control_markdown, render_trajectory_markdown, save_json_report,
@@ -775,33 +774,6 @@ fn ssim_ms_ssim_and_verbatim_copy_detector_catch_collapse_and_allow_genuine_scen
     assert!(blank_stats.is_degenerate);
     let healthy_stats = compute_image_signal_stats(&ref_img).unwrap();
     assert!(!healthy_stats.is_degenerate);
-
-    // MetricRegistry lane enforcement: ssim_parity allowed in PairedParity, refused in QualityBenchmark!
-    let reg = MetricRegistry::with_builtin_cpu_metrics();
-    let suite = sample_image_suite();
-    let item = &suite.items[1]; // ref_01
-    let parity_in = MetricInput {
-        item,
-        output: &same,
-        reference: Some(&ref_img),
-        lane: EvalLane::PairedParity,
-        output_path: None,
-        reference_path: None,
-    };
-    let ssim_out = reg
-        .evaluate_named("ssim_parity", &parity_in)
-        .unwrap()
-        .expect("ssim_parity returns output in PairedParity");
-    assert!((ssim_out.value - 1.0).abs() < 1e-4);
-
-    let quality_in = MetricInput {
-        lane: EvalLane::QualityBenchmark,
-        ..parity_in
-    };
-    let err = reg
-        .evaluate_named("ssim_parity", &quality_in)
-        .expect_err("ssim_parity MUST be refused in QualityBenchmark lane");
-    assert!(matches!(err, EvalError::LaneViolation { .. }));
 }
 
 // ============================================================================

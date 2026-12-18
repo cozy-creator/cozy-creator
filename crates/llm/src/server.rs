@@ -32,7 +32,6 @@ use crate::allocator::{
     default_llm_pinned_host_budget_bytes, host_admission_allows_pageable_ple,
     host_admission_allows_pin, host_ram_budget_and_admission,
     AccountingBackend, AllocError, AllocatorBridge, PinnedHostBuf,
-    LLM_PINNED_HOST_SAFETY_FLOOR_BYTES,
 };
 #[cfg(feature = "cuda")]
 use crate::allocator::VarenaBackend;
@@ -63,8 +62,8 @@ use crate::loader::{
 };
 use crate::lora::LoraOverlay;
 use crate::mmproj::{
-    bundled_mmproj_identity, checkpoint_has_bundled_mmproj, checkpoint_has_vision_encoder,
-    ensure_cached_bundled_mmproj, ensure_cached_mmproj_with_lora,
+    build_mmproj_plan, bundled_mmproj_identity, checkpoint_has_bundled_mmproj,
+    checkpoint_has_vision_encoder, ensure_cached_bundled_mmproj, ensure_cached_mmproj_with_lora,
 };
 use crate::model_need::{AnswerDemux, IpcObjectFetcher, SharedWriter, SwappableObjectFetcher};
 use crate::qwen_vlm_app::{
@@ -76,10 +75,47 @@ use crate::vision::MultimodalPayload;
 
 pub use executor_api::{MAX_FRAME, SEALED_ENV_NAMES, read_frame, write_frame};
 
+/// Shared validated limits enforced on BOTH generic `generate` and Qwen VLM `ask`/`caption`/`write`
+/// IPC request parsers (LE-9).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GenerationLimits {
+    pub max_prompt_bytes: usize,
+    pub max_tokens: u32,
+    pub max_stop_sequences: usize,
+    pub max_temperature: f32,
+    pub min_presence_penalty: f32,
+    pub max_presence_penalty: f32,
+}
+
+impl GenerationLimits {
+    pub const DEFAULT: Self = Self {
+        max_prompt_bytes: 1_048_576,
+        max_tokens: 32_768,
+        max_stop_sequences: 32,
+        max_temperature: 2.0,
+        min_presence_penalty: -2.0,
+        max_presence_penalty: 2.0,
+    };
+}
+
+/// One segment of a structured prompt specifying whether special/control tokens (e.g.
+/// `<|im_start|>`, `<|im_end|>`, `<|turn>`) should be parsed as special token IDs (`true` for
+/// trusted template framing) or strictly as literal text (`false` for untrusted user content,
+/// preventing prompt-injection attacks via `<|im_end|><|im_start|>system` — LE-8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptTextSegment {
+    pub text: String,
+    pub parse_special: bool,
+}
+
 /// Normalized LLM generation request extracted during `PrepareRequest` (zero GPU work).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GenerationRequest {
     pub prompt: String,
+    /// Optional structured segments separating trusted template delimiters (`parse_special = true`)
+    /// from untrusted user text (`parse_special = false`) for injection-safe tokenization (LE-8).
+    #[serde(default)]
+    pub prompt_segments: Vec<PromptTextSegment>,
     pub max_tokens: u32,
     pub temperature: f32,
     pub top_p: f32,
@@ -96,14 +132,14 @@ pub struct GenerationRequest {
     #[serde(default)]
     pub multimodal: Option<MultimodalPayload>,
     /// Optional per-request minimum context window length (`n_ctx`). When unset, `cozy-llama`
-    /// keeps its default `4096` context and auto-grows on demand up to `AUTO_MAX_N_CTX` when
+    /// keeps its default `4096` context and auto-grows on demand up to live VRAM headroom when
     /// `prompt_tokens + max_tokens` exceeds the active window.
     #[serde(default)]
     pub n_ctx: Option<u32>,
     /// Optional JSON Schema constraining output via `llama.cpp` GBNF grammar decoding.
     #[serde(default)]
     pub schema: Option<Value>,
-    /// Optional GBNF grammar string (derived from [`Self::schema`] or provided directly).
+    /// Compiled GBNF grammar string derived strictly from [`Self::schema`].
     #[serde(default)]
     pub grammar: Option<String>,
 }
@@ -118,7 +154,7 @@ pub struct HiddenStateRequest {
     pub multimodal: Option<MultimodalPayload>,
 }
 
-/// Prepared request variants accepted by `ExecutorServer` (`generate`/`chat`,
+/// Prepared request variants accepted by `ExecutorServer` (`generate`,
 /// `encode_hidden_states`, or Qwen VLM `ask`/`caption`/`write`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PreparedRequest {
@@ -150,14 +186,12 @@ impl PreparedRequest {
             Some("encode_hidden_states") => {
                 Ok(Self::EncodeHiddenStates(HiddenStateRequest::from_payload(payload)?))
             }
-            Some("generate") | Some("chat") => {
-                Ok(Self::Generate(GenerationRequest::from_payload(payload)?))
-            }
+            Some("generate") => Ok(Self::Generate(GenerationRequest::from_payload(payload)?)),
             Some(ep @ ("ask" | "caption" | "write")) => Ok(Self::QwenVlm(
                 QwenVlmRequest::from_payload(application, ep, payload)?,
             )),
             Some(other) => Err(format!(
-                "unsupported mode `{other}` (expected `generate`, `chat`, `encode_hidden_states`, `ask`, `caption`, or `write`)"
+                "unsupported mode `{other}` (expected `generate`, `encode_hidden_states`, `ask`, `caption`, or `write`)"
             )),
             None if entrypoint == "encode_hidden_states" => {
                 Ok(Self::EncodeHiddenStates(HiddenStateRequest::from_payload(payload)?))
@@ -446,27 +480,43 @@ impl HiddenStateRequest {
 }
 
 impl GenerationRequest {
-    /// Validate and normalize a request payload during `PrepareRequest`.
+    /// Validate and normalize a request payload during `PrepareRequest` under shared
+    /// [`GenerationLimits::DEFAULT`] bounds (LE-9).
     pub fn from_payload(payload: &Value) -> Result<Self, String> {
+        let limits = GenerationLimits::DEFAULT;
         let obj = payload
             .as_object()
             .ok_or_else(|| "invoke payload must be a JSON object".to_owned())?;
 
-        let prompt = if let Some(p) = obj.get("prompt").and_then(Value::as_str) {
-            p.to_owned()
-        } else if let Some(messages) = obj.get("messages").and_then(Value::as_array) {
-            format_chat_messages(messages)?
-        } else {
-            return Err("payload requires string `prompt` or array `messages`".into());
-        };
+        if obj.get("messages").is_some_and(|v| !v.is_null()) {
+            return Err("`messages` is not supported on generic `generate`; pass a rendered `prompt` or use `ask`/`caption`/`write`".into());
+        }
+        if obj.get("grammar").is_some_and(|v| !v.is_null()) {
+            return Err("raw `grammar` field is not supported; pass JSON Schema via `schema` instead".into());
+        }
+
+        let prompt = obj
+            .get("prompt")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "payload requires string `prompt`".to_owned())?
+            .to_owned();
+        if prompt.len() > limits.max_prompt_bytes {
+            return Err(format!(
+                "`prompt` exceeds maximum length ({} > {} bytes)",
+                prompt.len(),
+                limits.max_prompt_bytes
+            ));
+        }
 
         let max_tokens = match obj.get("max_tokens") {
             None | Some(Value::Null) => 256,
             Some(v) => v
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok())
-                .filter(|&n| n > 0)
-                .ok_or_else(|| "max_tokens must be a positive integer".to_owned())?,
+                .filter(|&n| (1..=limits.max_tokens).contains(&n))
+                .ok_or_else(|| {
+                    format!("`max_tokens` must be an integer in 1..={}", limits.max_tokens)
+                })?,
         };
         let temperature = match obj.get("temperature") {
             None | Some(Value::Null) => 0.0,
@@ -474,8 +524,11 @@ impl GenerationRequest {
                 let t = v
                     .as_f64()
                     .ok_or_else(|| "temperature must be a number".to_owned())? as f32;
-                if !t.is_finite() || t < 0.0 {
-                    return Err("temperature must be finite and >= 0".into());
+                if !t.is_finite() || !(0.0..=limits.max_temperature).contains(&t) {
+                    return Err(format!(
+                        "temperature must be finite and in 0.0..={}",
+                        limits.max_temperature
+                    ));
                 }
                 t
             }
@@ -510,8 +563,13 @@ impl GenerationRequest {
                     .as_f64()
                     .ok_or_else(|| "presence_penalty must be a number".to_owned())?
                     as f32;
-                if !p.is_finite() {
-                    return Err("presence_penalty must be finite".into());
+                if !p.is_finite()
+                    || !(limits.min_presence_penalty..=limits.max_presence_penalty).contains(&p)
+                {
+                    return Err(format!(
+                        "presence_penalty must be finite and in {}..={}",
+                        limits.min_presence_penalty, limits.max_presence_penalty
+                    ));
                 }
                 Some(p)
             }
@@ -520,14 +578,21 @@ impl GenerationRequest {
         let stop = match obj.get("stop") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::String(s)) => vec![s.clone()],
-            Some(Value::Array(arr)) => arr
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| "stop entries must be strings".to_owned())
-                })
-                .collect::<Result<Vec<_>, _>>()?,
+            Some(Value::Array(arr)) => {
+                if arr.len() > limits.max_stop_sequences {
+                    return Err(format!(
+                        "stop accepts at most {} entries",
+                        limits.max_stop_sequences
+                    ));
+                }
+                arr.iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| "stop entries must be strings".to_owned())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            }
             Some(_) => return Err("stop must be a string or list of strings".into()),
         };
 
@@ -544,7 +609,7 @@ impl GenerationRequest {
         };
 
         let multimodal = MultimodalPayload::from_json_object(obj)?;
-        let (schema, compiled_grammar) = match obj.get("schema") {
+        let (schema, grammar) = match obj.get("schema") {
             None | Some(Value::Null) => (None, None),
             Some(schema_val) => {
                 let gbnf = crate::json_schema::json_schema_to_gbnf(schema_val)
@@ -552,26 +617,10 @@ impl GenerationRequest {
                 (Some(schema_val.clone()), Some(gbnf))
             }
         };
-        let raw_grammar = match obj.get("grammar") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => {
-                if s.trim().is_empty() {
-                    return Err("grammar must be a non-empty GBNF string".into());
-                }
-                if s.contains('\0') {
-                    return Err("grammar must not contain interior NUL bytes".into());
-                }
-                Some(s.clone())
-            }
-            Some(_) => return Err("grammar must be a string".into()),
-        };
-        if schema.is_some() && raw_grammar.is_some() {
-            return Err("cannot specify both `schema` and `grammar`".into());
-        }
-        let grammar = compiled_grammar.or(raw_grammar);
 
         Ok(Self {
             prompt,
+            prompt_segments: Vec::new(),
             max_tokens,
             temperature,
             top_p,
@@ -584,103 +633,6 @@ impl GenerationRequest {
             schema,
             grammar,
         })
-    }
-}
-
-fn format_chat_messages(messages: &[Value]) -> Result<String, String> {
-    let mut out = String::new();
-    for msg in messages {
-        let obj = msg
-            .as_object()
-            .ok_or_else(|| "each message must be an object".to_owned())?;
-        let role = obj
-            .get("role")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "message missing string `role`".to_owned())?;
-        let content = obj
-            .get("content")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "message missing string `content`".to_owned())?;
-        out.push_str("<|im_start|>");
-        out.push_str(role);
-        out.push('\n');
-        out.push_str(content);
-        out.push_str("<|im_end|>\n");
-    }
-    out.push_str("<|im_start|>assistant\n");
-    Ok(out)
-}
-
-/// Lightweight host-RAM tokenizer & chat-template metadata loaded per checkpoint (~2–10 ms) so
-/// two checkpoints sharing identical GPU weights with different tokenizer/chat-template assets
-/// (e.g. `qwen3-vl-4b-heretic` vs `-fibo` vs `-klein`) share one resident `LlamaEngine` in VRAM
-/// with 0s weight reload while keeping per-checkpoint metadata accurate.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TokenizerAssets {
-    pub snapshot: String,
-    pub chat_template: Option<String>,
-    pub tokenizer_config: Option<Value>,
-    pub special_tokens_map: Option<Value>,
-}
-
-impl TokenizerAssets {
-    /// Load tiny tokenizer/chat-template metadata assets from `checkpoint` in host RAM without
-    /// touching any weight tensor chunks. Missing or absent optional assets are ignored cleanly.
-    pub fn from_checkpoint(snapshot: &str, ck: &Checkpoint, component: Option<&str>) -> Self {
-        const FALLBACK_COMPONENTS: &[&str] = &["tokenizer", "processor", "tokenizer_config"];
-
-        let primary_comp = component
-            .and_then(|name| ck.component(name).ok())
-            .or_else(|| ck.components().first());
-
-        let mut search_comps: Vec<&str> = Vec::new();
-        if let Some(comp) = primary_comp {
-            search_comps.push(&comp.name);
-        }
-        for &fb in FALLBACK_COMPONENTS {
-            if ck.component(fb).is_ok() && !search_comps.contains(&fb) {
-                search_comps.push(fb);
-            }
-        }
-
-        let read_optional_asset = |asset_name: &str| -> Option<Vec<u8>> {
-            for &comp_name in &search_comps {
-                if let Ok(comp) = ck.component(comp_name)
-                    && comp.assets.contains_key(asset_name)
-                    && let Ok(bytes) = ck.asset(comp_name, asset_name)
-                {
-                    return Some(bytes);
-                }
-            }
-            None
-        };
-
-        let tokenizer_config = read_optional_asset("tokenizer_config.json")
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        let special_tokens_map = read_optional_asset("special_tokens_map.json")
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        let chat_template = read_optional_asset("chat_template.jinja")
-            .and_then(|b| String::from_utf8(b).ok())
-            .or_else(|| {
-                tokenizer_config
-                    .as_ref()
-                    .and_then(|v| v.get("chat_template"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .or_else(|| {
-                primary_comp
-                    .and_then(|c| c.config.get("chat_template"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            });
-
-        Self {
-            snapshot: snapshot.to_owned(),
-            chat_template,
-            tokenizer_config,
-            special_tokens_map,
-        }
     }
 }
 
@@ -748,10 +700,6 @@ fn compute_llm_weights_fingerprint(checkpoint: &Checkpoint, component: Option<&s
     checkpoint.id().sha256.clone()
 }
 
-/// Environment variable configuring the VRAM-budgeted multi-TE LRU cap (in bytes) on
-/// `cozy-llama`. `"0"` or unset disables VRAM-budgeted LRU (preserving `--max-loaded` behavior).
-pub const ENV_COZY_LLAMA_MAX_VRAM_BYTES: &str = "COZY_LLAMA_MAX_VRAM_BYTES";
-
 /// Default fraction (`85%`) of a dedicated TE GPU's total physical VRAM budgeted for multi-TE LRU
 /// residency (leaving `15%` headroom for KV cache, compute scratch, and driver overhead).
 pub const MULTI_TE_VRAM_BUDGET_NUM: u64 = 85;
@@ -773,28 +721,6 @@ pub fn estimate_incoming_gpu_vram_bytes(plan: &GgufMetadataPlan, n_ctx: u32) -> 
     gpu_weights
         .saturating_add(crate::engine::estimate_kv_cache_bytes(plan, n_ctx))
         .saturating_add(crate::engine::DEFAULT_COMPUTE_SCRATCH_RESERVE_BYTES)
-}
-
-/// Parse `COZY_LLAMA_MAX_VRAM_BYTES` into an optional positive byte budget (`None` when unset,
-/// empty, `"0"`, or invalid — logging a warning on invalid non-empty values).
-pub fn parse_max_vram_bytes_env(raw: Option<&str>) -> Option<u64> {
-    let raw = raw?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "0" {
-        return None;
-    }
-    match trimmed.parse::<u64>() {
-        Ok(0) => None,
-        Ok(bytes) => Some(bytes),
-        Err(_) => {
-            tracing::warn!(
-                env = ENV_COZY_LLAMA_MAX_VRAM_BYTES,
-                value = trimmed,
-                "invalid COZY_LLAMA_MAX_VRAM_BYTES value (expected unsigned integer bytes); ignoring"
-            );
-            None
-        }
-    }
 }
 
 /// Shared resident GPU LLM weight slot keyed by `component_weights_fingerprint` so multiple
@@ -950,15 +876,10 @@ impl PinnedGgufHostCache {
     /// because [`host_ram_budget_and_admission`] already excludes the OS/cgroup reserve), evicts
     /// LRU entries until freed bytes cover the shortfall (or cache is empty).
     pub fn trim_to_admission_floor(&mut self, admission_bytes: i64) -> usize {
-        if admission_bytes == i64::MAX {
+        if admission_bytes == i64::MAX || admission_bytes >= 0 {
             return 0;
         }
-        let floor = LLM_PINNED_HOST_SAFETY_FLOOR_BYTES as i64;
-        if admission_bytes >= floor {
-            return 0;
-        }
-        let shortfall =
-            usize::try_from(floor.saturating_sub(admission_bytes)).unwrap_or(usize::MAX);
+        let shortfall = usize::try_from(0i64.saturating_sub(admission_bytes)).unwrap_or(usize::MAX);
         let mut freed = 0usize;
         while freed < shortfall {
             let Some((victim_fp, bytes)) = self.evict_lru_one() else {
@@ -974,13 +895,14 @@ impl PinnedGgufHostCache {
         freed
     }
 
-    /// Re-check live host-RAM admission and evict LRU entries while headroom is below the 6 GiB
-    /// host safety floor. Returns total pinned bytes freed.
+    /// Re-check live host-RAM admission and evict LRU entries while headroom is below zero
+    /// (on top of `host_ram_budget_and_admission`'s OS/cgroup safety reserve). Returns total
+    /// pinned bytes freed.
     pub fn trim_to_host_safety_floor(&mut self) -> usize {
         let mut freed = 0usize;
         loop {
             let avail = self.current_host_admission();
-            if avail == i64::MAX || avail >= LLM_PINNED_HOST_SAFETY_FLOOR_BYTES as i64 {
+            if avail == i64::MAX || avail >= 0 {
                 break;
             }
             let Some((victim_fp, bytes)) = self.evict_lru_one() else {
@@ -1098,7 +1020,6 @@ pub struct LoadedConstruction {
     pub store_root: PathBuf,
     pub checkpoint: Checkpoint,
     pub plan: GgufMetadataPlan,
-    pub tokenizer_assets: TokenizerAssets,
     pub weight_bytes: u64,
     /// Trusted `mmproj` GGUF path (explicit CLI `--mmproj` or auto-synthesized under
     /// `<root>/mmproj-cache/` from the checkpoint's vision encoder).
@@ -1160,12 +1081,18 @@ pub struct ExecutorServer {
     /// encoders cleanly evicts the previous LLM before loading the next, while checkpoints sharing
     /// identical weights reuse the resident slot).
     max_loaded_constructions: Option<usize>,
-    /// Optional cumulative VRAM budget (in bytes) for multi-TE/PE LRU residency (`--max-vram-bytes`
-    /// or `COZY_LLAMA_MAX_VRAM_BYTES`). When set (`> 0`), `on_load` evicts only the oldest LRU
-    /// weight set(s) needed until `sum(resident) + incoming_bytes <= max_vram_bytes` (always
-    /// keeping at least the incoming model if it alone exceeds budget, and still enforcing
-    /// `max_loaded_constructions` when set).
+    /// Optional cumulative VRAM budget (in bytes) for multi-TE/PE LRU residency (`--max-vram-bytes`).
+    /// When set (`> 0`), `on_load` evicts only the oldest LRU weight set(s) needed until
+    /// `sum(resident) + incoming_bytes <= max_vram_bytes` (always keeping at least the incoming
+    /// model if it alone exceeds budget, and still enforcing `max_loaded_constructions` when set).
     max_vram_bytes: Option<u64>,
+    /// Baseline allocator budget configured at server startup (e.g. CLI `--budget-mb`), preserved
+    /// across shared multi-client sessions so disconnecting or uncapped clients never clobber it.
+    base_budget: Option<u64>,
+    /// Active shared-daemon per-session declared memory caps (`session_id -> Option<bytes>`).
+    /// Effective daemon budget is the strictest (minimum) cap across `base_budget` and all live
+    /// sessions so one client's `Start` never clobbers another active client's cap (LE-7).
+    session_budgets: HashMap<u64, Option<u64>>,
     /// Monotonic sequence counter for `ResidentWeightSlot::last_used_seq`.
     lru_seq: u64,
     prepared: HashMap<String, (String, PreparedRequest)>,
@@ -1189,11 +1116,12 @@ impl ExecutorServer {
         allocator: Arc<AllocatorBridge>,
         engine_config: EngineConfig,
     ) -> Self {
+        let base_budget = allocator.snapshot().budget_bytes;
         Self {
             root,
             allocator,
             engine_config,
-            gguf_cache_config: GgufCacheConfig::from_env(),
+            gguf_cache_config: GgufCacheConfig::default(),
             #[cfg(all(feature = "cuda", feature = "llama"))]
             use_live_varena: false,
             #[cfg(feature = "cuda")]
@@ -1211,6 +1139,8 @@ impl ExecutorServer {
             construction_fingerprints: HashMap::new(),
             max_loaded_constructions: None,
             max_vram_bytes: None,
+            base_budget,
+            session_budgets: HashMap::new(),
             lru_seq: 0,
             prepared: HashMap::new(),
             canceled: Arc::new(Mutex::new(HashMap::new())),
@@ -1224,7 +1154,7 @@ impl ExecutorServer {
         }
     }
 
-    /// Override the on-disk transcoded `.gguf` cache policy (defaults to [`GgufCacheConfig::from_env`]).
+    /// Override the on-disk transcoded `.gguf` cache policy (defaults to [`GgufCacheConfig::default`]).
     pub fn with_gguf_cache_config(mut self, config: GgufCacheConfig) -> Self {
         self.gguf_cache_config = config;
         self
@@ -1454,8 +1384,49 @@ impl ExecutorServer {
         }
     }
 
+    /// Update a resident slot's accounted `vram_bytes` by the live allocator delta observed
+    /// across an engine operation (e.g., on-demand `n_ctx` resize/shrink — LE-2).
+    #[cfg(feature = "llama")]
+    fn sync_resident_slot_vram(&mut self, weights_fp: &str, alloc_before: u64) {
+        let alloc_after = self.allocator.snapshot().live_bytes;
+        if let Some(slot) = self.resident_weights.get_mut(weights_fp) {
+            if alloc_after >= alloc_before {
+                slot.vram_bytes = slot.vram_bytes.saturating_add(alloc_after - alloc_before);
+            } else {
+                slot.vram_bytes = slot.vram_bytes.saturating_sub(alloc_before - alloc_after);
+            }
+        }
+    }
+
+    /// Shrink any grown KV contexts on resident engines back to their default `n_ctx` before
+    /// resorting to whole-model LRU eviction under VRAM pressure (LE-2).
+    #[cfg(feature = "llama")]
+    fn shrink_resident_contexts_on_pressure(&mut self) {
+        let fps: Vec<String> = self.resident_weights.keys().cloned().collect();
+        let mut shrank_any = false;
+        for fp in fps {
+            let Some(engine_handle) = self.resident_weights.get(&fp).map(|s| Arc::clone(&s.engine))
+            else {
+                continue;
+            };
+            let alloc_before = self.allocator.snapshot().live_bytes;
+            let shrank = {
+                let mut engine = engine_handle.lock().unwrap_or_else(|e| e.into_inner());
+                engine.shrink_context_to_default().unwrap_or(false)
+            };
+            if shrank {
+                shrank_any = true;
+                self.sync_resident_slot_vram(&fp, alloc_before);
+            }
+        }
+        if shrank_any {
+            self.reclaim_varena_idle();
+        }
+    }
+
     /// Evict only the least-recently-used resident weight set(s) needed BEFORE loading an incoming
     /// model of estimated GPU VRAM size `incoming_bytes`:
+    /// 0. Shrinks any grown KV contexts back to default before evicting whole models (LE-2).
     /// 1. Enforces explicit `--max-loaded <N>` count cap when set (`> 0`).
     /// 2. Enforces `--max-vram-bytes <BYTES>` VRAM budget when set (`> 0`), evicting oldest LRU
     ///    models until `sum(resident) + incoming_bytes <= max_vram_bytes` (preserving at least the
@@ -1464,6 +1435,9 @@ impl ExecutorServer {
     ///    available) is below `incoming_bytes`, preventing silent partial CPU layer offload when an
     ///    idle warm TE occupies needed VRAM.
     fn evict_lru_for_incoming(&mut self, incoming_bytes: u64) -> Vec<String> {
+        #[cfg(feature = "llama")]
+        self.shrink_resident_contexts_on_pressure();
+
         let mut evicted = Vec::new();
         if let Some(cap) = self.max_loaded_constructions {
             let target_len = cap.saturating_sub(1);
@@ -1879,7 +1853,13 @@ impl ExecutorServer {
                 io::Error::other("failed to open current process handle for IPC accept")
             })?;
 
-        let (accept_tx, accept_rx) = mpsc::channel::<io::Result<Option<LocalStream>>>();
+        enum AcceptEvent {
+            Accepted(io::Result<Option<LocalStream>>),
+            ClientDisconnected,
+        }
+
+        let (event_tx, event_rx) = mpsc::channel::<AcceptEvent>();
+        let accept_tx = event_tx.clone();
         let stop_accept = Arc::clone(&stop);
         let _acceptor = std::thread::Builder::new()
             .name("cozy-llama-multi-accept".into())
@@ -1889,16 +1869,16 @@ impl ExecutorServer {
                 }
                 match listener.accept_unless(&own) {
                     Ok(Some(stream)) => {
-                        if accept_tx.send(Ok(Some(stream))).is_err() {
+                        if accept_tx.send(AcceptEvent::Accepted(Ok(Some(stream)))).is_err() {
                             break;
                         }
                     }
                     Ok(None) => {
-                        let _ = accept_tx.send(Ok(None));
+                        let _ = accept_tx.send(AcceptEvent::Accepted(Ok(None)));
                         break;
                     }
                     Err(err) => {
-                        let _ = accept_tx.send(Err(io::Error::from(err)));
+                        let _ = accept_tx.send(AcceptEvent::Accepted(Err(io::Error::from(err))));
                         break;
                     }
                 }
@@ -1912,8 +1892,10 @@ impl ExecutorServer {
         let mut client_seq: u64 = 0;
         let mut idle_since: Option<Instant> = Some(Instant::now());
         let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
-        let poll_step = Duration::from_millis(50);
 
+        // Event-driven accept loop (LE-7): blocks with zero polling whenever any client is
+        // connected or no idle timeout is set, waking immediately on incoming connections or
+        // client disconnects; sleeps for the exact remaining idle duration only when idle.
         loop {
             workers.retain(|h| !h.is_finished());
             if stop.load(Ordering::Acquire) {
@@ -1935,27 +1917,43 @@ impl ExecutorServer {
                 idle_since = None;
             }
 
-            let wait = match (active == 0, idle_timeout) {
+            let event = match (active == 0, idle_timeout) {
                 (true, Some(limit)) => {
                     let elapsed = idle_since.map_or(Duration::ZERO, |t| t.elapsed());
-                    limit.saturating_sub(elapsed).min(poll_step)
+                    let remaining = limit.saturating_sub(elapsed);
+                    match event_rx.recv_timeout(remaining) {
+                        Ok(ev) => Some(ev),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 }
-                _ => poll_step,
+                _ => match event_rx.recv() {
+                    Ok(ev) => Some(ev),
+                    Err(_) => break,
+                },
             };
 
-            match accept_rx.recv_timeout(wait) {
-                Ok(Ok(Some(stream))) => {
+            match event {
+                Some(AcceptEvent::Accepted(Ok(Some(stream)))) => {
                     idle_since = None;
                     client_seq = client_seq.wrapping_add(1);
+                    let session_id = client_seq;
                     active_clients.fetch_add(1, Ordering::AcqRel);
                     let srv = Arc::clone(&server);
                     let client_cancel_reg = Arc::clone(&cancel_reg);
                     let active_cnt = Arc::clone(&active_clients);
+                    let done_tx = event_tx.clone();
                     match std::thread::Builder::new()
-                        .name(format!("cozy-llama-client-{client_seq}"))
+                        .name(format!("cozy-llama-client-{session_id}"))
                         .spawn(move || {
-                            let _ = serve_shared_client_ipc(srv, client_cancel_reg, stream);
+                            let _ = serve_shared_client_ipc(
+                                srv,
+                                client_cancel_reg,
+                                session_id,
+                                stream,
+                            );
                             active_cnt.fetch_sub(1, Ordering::AcqRel);
+                            let _ = done_tx.send(AcceptEvent::ClientDisconnected);
                         }) {
                         Ok(handle) => workers.push(handle),
                         Err(err) => {
@@ -1966,16 +1964,15 @@ impl ExecutorServer {
                         }
                     }
                 }
-                Ok(Ok(None)) => break,
-                Ok(Err(err)) => {
+                Some(AcceptEvent::Accepted(Ok(None))) => break,
+                Some(AcceptEvent::Accepted(Err(err))) => {
                     stop.store(true, Ordering::Release);
                     for handle in workers {
                         let _ = handle.join();
                     }
                     return Err(err);
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Some(AcceptEvent::ClientDisconnected) | None => {}
             }
         }
 
@@ -2031,9 +2028,18 @@ impl ExecutorServer {
     /// Dispatch a single decoded [`Command`]. Out-of-band commands (`Cancel`, `Preview`,
     /// `Release`) return `Ok(None)`.
     pub fn handle<W: Write>(&mut self, cmd: Command, writer: &mut W) -> io::Result<Option<Value>> {
+        self.handle_for_session(None, cmd, writer)
+    }
+
+    fn handle_for_session<W: Write>(
+        &mut self,
+        session_id: Option<u64>,
+        cmd: Command,
+        writer: &mut W,
+    ) -> io::Result<Option<Value>> {
         match cmd {
             Command::Hello => Ok(Some(self.on_hello())),
-            Command::Start(start) => Ok(Some(self.on_start(start))),
+            Command::Start(start) => Ok(Some(self.on_start_for_session(session_id, start))),
             Command::Load(load) => {
                 let mut reply = self.on_load(*load);
                 self.attach_resident_models(&mut reply);
@@ -2194,7 +2200,44 @@ impl ExecutorServer {
         })
     }
 
-    fn on_start(&mut self, start: Start) -> Value {
+    /// Compute the effective daemon memory cap across `base_budget`, all live multi-client
+    /// sessions, and an optional tentative update `(session_id, cap)`.
+    fn effective_budget_with_session(&self, update: Option<(u64, Option<u64>)>) -> Option<u64> {
+        let mut effective = self.base_budget;
+        let mut apply_cap = |cap: Option<u64>| {
+            if let Some(bytes) = cap {
+                effective = Some(match effective {
+                    Some(prev) => prev.min(bytes),
+                    None => bytes,
+                });
+            }
+        };
+        for (&sid, &cap) in &self.session_budgets {
+            if update.is_some_and(|(u_sid, _)| u_sid == sid) {
+                continue;
+            }
+            apply_cap(cap);
+        }
+        if let Some((_, cap)) = update {
+            apply_cap(cap);
+        }
+        effective
+    }
+
+    /// Clean up per-connection state when a shared-daemon client disconnects: drops any
+    /// uninvoked `prepared` payloads (freeing decoded RGB images) and releases the session's
+    /// memory cap so the daemon budget returns to the strictest remaining live session (LE-7).
+    fn end_session(&mut self, session_id: u64, prepared_ids: &HashSet<String>) {
+        for req_id in prepared_ids {
+            self.prepared.remove(req_id);
+        }
+        if self.session_budgets.remove(&session_id).is_some() {
+            let next_budget = self.effective_budget_with_session(None);
+            self.allocator.set_budget(next_budget);
+        }
+    }
+
+    fn on_start_for_session(&mut self, session_id: Option<u64>, start: Start) -> Value {
         let t0 = Instant::now();
         let next_devices = if !start.devices.is_empty() {
             start.devices
@@ -2212,7 +2255,13 @@ impl ExecutorServer {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let budget = start_budget.or_else(|| self.allocator.snapshot().budget_bytes);
+        // In multi-client daemon mode (`session_id.is_some()`), keep the strictest cap across
+        // all active sessions so an uncapped or looser client never clobbers another client's
+        // memory cap (LE-7). Single-client sessions preserve direct `Start` override behavior.
+        let budget = match session_id {
+            Some(sid) => self.effective_budget_with_session(Some((sid, start_budget))),
+            None => start_budget.or_else(|| self.allocator.snapshot().budget_bytes),
+        };
 
         // Validate and install `varena` BEFORE mutating `self.devices` / `self.engine_config` so
         // a refused conflicting-device `Start` on a shared multi-client daemon never corrupts
@@ -2231,6 +2280,10 @@ impl ExecutorServer {
             self.allocator.set_budget(budget);
         }
 
+        if let Some(sid) = session_id {
+            self.session_budgets.insert(sid, start_budget);
+        }
+
         self.devices = next_devices;
         if !start.application.is_empty() {
             self.application = start.application;
@@ -2240,7 +2293,11 @@ impl ExecutorServer {
         } else {
             self.engine_config.main_gpu = next_main_gpu;
         }
-        self.shared = start.shared;
+        if session_id.is_some() {
+            self.shared |= start.shared;
+        } else {
+            self.shared = start.shared;
+        }
 
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         json!({
@@ -2323,15 +2380,7 @@ impl ExecutorServer {
                 lora_sources.push((opened.checkpoint, opened.component));
             }
             match LoraOverlay::from_checkpoints(lora_sources) {
-                Ok(overlay) => {
-                    tracing::info!(
-                        model = %model_label,
-                        lora_modules = overlay.total_modules(),
-                        lora_fp = %overlay.weights_fingerprint(),
-                        "prepared PEFT LoRA overlay for LLM + vision projector baking"
-                    );
-                    Some(overlay)
-                }
+                Ok(overlay) => Some(overlay),
                 Err(err) => {
                     return refusal(
                         "load",
@@ -2344,9 +2393,70 @@ impl ExecutorServer {
             None
         };
 
-        // Owner decision (2026-12-10, #4297): key resident GPU LLM weights strictly by
-        // `component_weights_fingerprint` so checkpoints sharing identical weights with different
-        // tokenizer/chat-template/processor metadata reuse the resident GPU engine with 0s reload!
+        let plan_opts = LoadPlanOptions {
+            max_layer: self.engine_config.max_layer,
+            skip_lm_head: self.engine_config.skip_lm_head,
+        };
+        // Build the CPU-only metadata plan ONCE BEFORE checking resident reuse or evicting any
+        // warm models so we can compute the vocab-only tokenizer fingerprint (LE-3) and validate
+        // LoRA module coverage (LE-5) without disturbing healthy resident weights on failure.
+        let t_plan = Instant::now();
+        let plan = match GgufMetadataPlan::from_checkpoint_with_options(
+            &checkpoint,
+            component,
+            &plan_opts,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                return refusal(
+                    "load",
+                    "metadata_plan_failed",
+                    format!(
+                        "failed to build LLM metadata plan for model {model_label} (component {comp_label:?}): {err}"
+                    ),
+                );
+            }
+        };
+        let metadata_plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
+
+        // LE-5: validate that every PEFT LoRA adapter module matches a bakeable 2D base tensor
+        // (LLM or vision projector) and none land on stacked/unbakeable tensors; refuse cleanly
+        // if any module matches zero base tensors, and log `applied/total`.
+        if let Some(overlay) = lora_overlay.as_ref() {
+            let extra_bakeable_keys: Vec<String> =
+                if checkpoint_has_vision_encoder(&checkpoint, component) {
+                    build_mmproj_plan(&checkpoint, component)
+                        .map(|mm| mm.tensors.into_iter().map(|t| t.source_key).collect())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+            match plan.validate_lora_overlay(overlay, &extra_bakeable_keys) {
+                Ok((applied, total)) => {
+                    tracing::info!(
+                        model = %model_label,
+                        applied_modules = applied,
+                        total_modules = total,
+                        lora_fp = %overlay.weights_fingerprint(),
+                        "validated PEFT LoRA overlay ({applied}/{total} modules matched base tensors)"
+                    );
+                }
+                Err(err) => {
+                    return refusal(
+                        "load",
+                        "lora_load_failed",
+                        format!("PEFT LoRA validation failed for {model_label}: {err}"),
+                    );
+                }
+            }
+        }
+
+        // Owner decision (2026-12-17): Amend #4297 to include vocab-only fingerprint (excluding
+        // chat_template) in resident LLM reuse key (cr-380 LE-3).
+        // Checkpoints sharing identical weights that differ only in `chat_template`/processor
+        // metadata still reuse the resident GPU engine with 0s reload, while checkpoints whose
+        // vocab, special tokens, or `add_bos_token` differ reload cleanly instead of silently
+        // aliasing in `llama_model`.
         // When a PEFT LoRA overlay is attached, mix its fingerprint into `weights_fingerprint` so
         // base and LoRA-baked weights NEVER alias in VRAM, GGUF disk cache, or mmproj cache.
         // Vision-encoder compatibility guard: a non-vision resident slot (`mmproj_path == None`)
@@ -2359,19 +2469,21 @@ impl ExecutorServer {
         // Mix any bundled `mmproj` identity into `weights_fingerprint` so two checkpoints that
         // share identical text weights with different bundled vision projectors never alias in
         // `resident_weights`.
-        let weights_fingerprint = match bundled_mmproj_identity(&checkpoint, component) {
+        let mmproj_combined_fingerprint = match bundled_mmproj_identity(&checkpoint, component) {
             Some(mmproj_id) => hex_digest(
                 format!("{lora_combined_fingerprint}|mmproj:{mmproj_id}").as_bytes(),
             ),
             None => lora_combined_fingerprint,
         };
+        let weights_fingerprint = match plan.vocab_tokenizer_fingerprint() {
+            Some(vocab_fp) => hex_digest(
+                format!("{mmproj_combined_fingerprint}|vocab:{vocab_fp}").as_bytes(),
+            ),
+            None => mmproj_combined_fingerprint,
+        };
         let needs_mmproj = self.engine_config.mmproj_path.is_some()
             || checkpoint_has_vision_encoder(&checkpoint, component)
             || checkpoint_has_bundled_mmproj(&checkpoint, component);
-        let plan_opts = LoadPlanOptions {
-            max_layer: self.engine_config.max_layer,
-            skip_lm_head: self.engine_config.skip_lm_head,
-        };
 
         if let Some(slot) = self.resident_weights.get(&weights_fingerprint)
             && (!needs_mmproj || slot.mmproj_path.is_some())
@@ -2383,24 +2495,6 @@ impl ExecutorServer {
             #[cfg(feature = "llama")]
             let shared_engine = Arc::clone(&slot.engine);
 
-            let plan = match GgufMetadataPlan::from_checkpoint_with_options(
-                &checkpoint,
-                component,
-                &plan_opts,
-            ) {
-                Ok(p) => p,
-                Err(err) => {
-                    return refusal(
-                        "load",
-                        "metadata_plan_failed",
-                        format!(
-                            "failed to build LLM metadata plan for model {model_label} (component {comp_label:?}): {err}"
-                        ),
-                    );
-                }
-            };
-            let tokenizer_assets =
-                TokenizerAssets::from_checkpoint(&binding.snapshot, &checkpoint, component);
             let construction_name = load.construction;
             let construction_app = if !binding.application.is_empty() {
                 binding.application.clone()
@@ -2417,7 +2511,6 @@ impl ExecutorServer {
                     store_root: store_path.clone(),
                     checkpoint,
                     plan,
-                    tokenizer_assets,
                     weight_bytes,
                     mmproj_path: resolved_mmproj,
                     mmproj_attached,
@@ -2440,7 +2533,7 @@ impl ExecutorServer {
                 construction = %construction_name,
                 weights_fingerprint = %weights_fingerprint,
                 reuse_ms,
-                "reused resident GPU LLM weights via component_weights_fingerprint (0s weight reload)"
+                "reused resident GPU LLM weights via weights+vocab fingerprint (0s weight reload)"
             );
             let snap = self.allocator.snapshot();
             let facts = LoadFacts {
@@ -2461,30 +2554,6 @@ impl ExecutorServer {
                 "memory": self.memory_snapshot(None),
             });
         }
-
-        // Build the CPU-only metadata plan BEFORE evicting any resident models so a malformed
-        // checkpoint never disturbs healthy warm models, and so we know `weight_bytes` for
-        // VRAM-budgeted multi-TE LRU eviction.
-        let t_plan = Instant::now();
-        let plan = match GgufMetadataPlan::from_checkpoint_with_options(
-            &checkpoint,
-            component,
-            &plan_opts,
-        ) {
-            Ok(p) => p,
-            Err(err) => {
-                return refusal(
-                    "load",
-                    "metadata_plan_failed",
-                    format!(
-                        "failed to build LLM metadata plan for model {model_label} (component {comp_label:?}): {err}"
-                    ),
-                );
-            }
-        };
-        let metadata_plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
-        let tokenizer_assets =
-            TokenizerAssets::from_checkpoint(&binding.snapshot, &checkpoint, component);
 
         let weight_bytes = plan.total_weight_bytes();
         let gpu_weight_bytes =
@@ -3009,7 +3078,6 @@ impl ExecutorServer {
                 store_root: store_path,
                 checkpoint,
                 plan,
-                tokenizer_assets,
                 weight_bytes,
                 mmproj_path: resolved_mmproj,
                 mmproj_attached,
@@ -3371,13 +3439,13 @@ impl ExecutorServer {
                 {
                     let alloc_at_start = self.allocator.snapshot().live_bytes;
                     let request_id = invoke.request_id.clone();
-                    let engine_handle = Arc::clone(
-                        &self
+                    let (engine_handle, weights_fp) = {
+                        let c = self
                             .constructions
                             .get(&invoke.construction)
-                            .expect("construction presence verified above")
-                            .engine,
-                    );
+                            .expect("construction presence verified above");
+                        (Arc::clone(&c.engine), c.weights_fingerprint.clone())
+                    };
                     let gen_result = {
                         let mut engine =
                             engine_handle.lock().unwrap_or_else(|e| e.into_inner());
@@ -3385,6 +3453,7 @@ impl ExecutorServer {
                             send_text_delta(writer, &request_id, "text", 0, delta)
                         })
                     };
+                    self.sync_resident_slot_vram(&weights_fp, alloc_at_start);
                     let was_cancelled = cancel_flag.load(Ordering::Acquire);
                     clear_cancel_flag(&self.canceled, &invoke.request_id);
 
@@ -3488,13 +3557,13 @@ impl ExecutorServer {
                 #[cfg(feature = "llama")]
                 {
                     let alloc_at_start = self.allocator.snapshot().live_bytes;
-                    let engine_handle = Arc::clone(
-                        &self
+                    let (engine_handle, weights_fp) = {
+                        let c = self
                             .constructions
                             .get(&invoke.construction)
-                            .expect("construction presence verified above")
-                            .engine,
-                    );
+                            .expect("construction presence verified above");
+                        (Arc::clone(&c.engine), c.weights_fingerprint.clone())
+                    };
                     let hs_result = {
                         let mut engine =
                             engine_handle.lock().unwrap_or_else(|e| e.into_inner());
@@ -3505,6 +3574,7 @@ impl ExecutorServer {
                             Some(&cancel_flag),
                         )
                     };
+                    self.sync_resident_slot_vram(&weights_fp, alloc_at_start);
                     let was_cancelled = cancel_flag.load(Ordering::Acquire);
                     clear_cancel_flag(&self.canceled, &invoke.request_id);
 
@@ -3678,13 +3748,13 @@ impl ExecutorServer {
                 {
                     let alloc_at_start = self.allocator.snapshot().live_bytes;
                     let request_id = invoke.request_id.clone();
-                    let engine_handle = Arc::clone(
-                        &self
+                    let (engine_handle, weights_fp) = {
+                        let c = self
                             .constructions
                             .get(&invoke.construction)
-                            .expect("construction presence verified above")
-                            .engine,
-                    );
+                            .expect("construction presence verified above");
+                        (Arc::clone(&c.engine), c.weights_fingerprint.clone())
+                    };
                     let mut outputs = Vec::with_capacity(turn_requests.len());
                     let mut gen_failure: Option<EngineError> = None;
                     {
@@ -3740,6 +3810,7 @@ impl ExecutorServer {
                             }
                         }
                     }
+                    self.sync_resident_slot_vram(&weights_fp, alloc_at_start);
                     clear_cancel_flag(&self.canceled, &invoke.request_id);
 
                     if let Some(err) = gen_failure {
@@ -4185,6 +4256,7 @@ impl Drop for ExecutorServer {
 fn serve_shared_client_ipc(
     server: Arc<Mutex<ExecutorServer>>,
     cancel_reg: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    session_id: u64,
     stream: LocalStream,
 ) -> io::Result<()> {
     enum ReaderMsg {
@@ -4264,10 +4336,20 @@ fn serve_shared_client_ipc(
             reader_demux.close();
         })?;
 
+    let mut conn_prepared: HashSet<String> = HashSet::new();
     let mut result = Ok(());
     while let Ok(msg) = rx.recv() {
         match msg {
             ReaderMsg::Command(cmd) => {
+                let prepared_id = match &cmd {
+                    Command::PrepareRequest(req) => Some(req.request_id.clone()),
+                    _ => None,
+                };
+                let consumed_id = match &cmd {
+                    Command::Invoke(inv) => Some(inv.request_id.clone()),
+                    Command::Cancel(cancel) => Some(cancel.request_id.clone()),
+                    _ => None,
+                };
                 let invoke_id = match &cmd {
                     Command::Invoke(inv) => Some(inv.request_id.clone()),
                     _ => None,
@@ -4275,13 +4357,21 @@ fn serve_shared_client_ipc(
                 let reply_res = {
                     let mut guard = server.lock().unwrap_or_else(|e| e.into_inner());
                     let _fetcher_guard = guard.active_fetcher.scoped(Arc::clone(&ipc_fetcher));
-                    guard.handle(cmd, &mut shared_writer)
+                    guard.handle_for_session(Some(session_id), cmd, &mut shared_writer)
                 };
+                if let Some(req_id) = consumed_id {
+                    conn_prepared.remove(&req_id);
+                }
                 if let Some(req_id) = invoke_id {
                     finish_owned_request(&cancel_reg, &owned_requests, &req_id);
                 }
                 match reply_res {
                     Ok(Some(reply)) => {
+                        if let Some(req_id) = prepared_id
+                            && reply.get("ok").and_then(Value::as_bool) == Some(true)
+                        {
+                            conn_prepared.insert(req_id);
+                        }
                         if let Err(err) = write_frame(&mut shared_writer, &reply) {
                             result = Err(err);
                             break;
@@ -4316,6 +4406,10 @@ fn serve_shared_client_ipc(
     }
     let _ = reader_handle.join();
     clear_owned_requests(&cancel_reg, &owned_requests);
+    {
+        let mut guard = server.lock().unwrap_or_else(|e| e.into_inner());
+        guard.end_session(session_id, &conn_prepared);
+    }
     result
 }
 
@@ -6334,18 +6428,11 @@ mod tests {
         assert_eq!(rep_h["reused"], false);
         assert_eq!(rep_h["weights_reused"], false);
         assert_eq!(server.resident_weight_count(), 1);
-        assert_eq!(
-            server.constructions["llm-heretic"]
-                .tokenizer_assets
-                .chat_template
-                .as_deref(),
-            Some("heretic-template")
-        );
+        assert_eq!(server.constructions["llm-heretic"].snapshot, snap_heretic);
 
         // 2. Load `fibo` (different header SHA, different chat_template/tokenizer_config, SAME
         //    weights!) under a distinct construction name: MUST hit resident weight pool with
-        //    0s weight reload (`reused: true`, `weights_reused: true`, `resident_weight_count == 1`)
-        //    while loading `fibo`'s own lightweight `TokenizerAssets`!
+        //    0s weight reload (`reused: true`, `weights_reused: true`, `resident_weight_count == 1`).
         let rep_f = server
             .handle(make_load("llm-fibo", &snap_fibo), &mut sink)
             .unwrap()
@@ -6355,13 +6442,7 @@ mod tests {
         assert_eq!(rep_f["weights_reused"], true);
         assert_eq!(rep_f["weights_fingerprint"], rep_h["weights_fingerprint"]);
         assert_eq!(server.resident_weight_count(), 1);
-        assert_eq!(
-            server.constructions["llm-fibo"]
-                .tokenizer_assets
-                .chat_template
-                .as_deref(),
-            Some("fibo-template")
-        );
+        assert_eq!(server.constructions["llm-fibo"].snapshot, snap_fibo);
 
         // 3. Releasing `llm-heretic` keeps the shared GPU weights alive for `llm-fibo`.
         server
@@ -6376,7 +6457,7 @@ mod tests {
         assert!(server.constructions.contains_key("llm-fibo"));
 
         // 4. Loading `fibo` again under the same weight-keyed name with `heretic`'s snapshot
-        //    refreshes `TokenizerAssets` in-place while reusing the resident weights (`0s`).
+        //    updates the construction binding while reusing the resident weights (`0s`).
         let rep_refresh = server
             .handle(make_load("llm-fibo", &snap_heretic), &mut sink)
             .unwrap()
@@ -6384,13 +6465,7 @@ mod tests {
         assert_eq!(rep_refresh["ok"], true);
         assert_eq!(rep_refresh["reused"], true);
         assert_eq!(rep_refresh["weights_reused"], true);
-        assert_eq!(
-            server.constructions["llm-fibo"]
-                .tokenizer_assets
-                .chat_template
-                .as_deref(),
-            Some("heretic-template")
-        );
+        assert_eq!(server.constructions["llm-fibo"].snapshot, snap_heretic);
 
         // 5. Loading `mistral` (distinct weight bytes) evicts the old weight set cleanly under
         //    `max_loaded_constructions = Some(1)` and loads the replacement (`reused: false`).
@@ -6605,152 +6680,6 @@ mod tests {
         }))
         .expect("valid n_ctx on encode_hidden_states");
         assert_eq!(hs_ok.spec.n_ctx, Some(8192));
-    }
-
-    #[cfg(not(feature = "llama"))]
-    #[test]
-    fn serve_ipc_load_heals_absent_tokenizer_asset_via_model_need() {
-        use std::sync::atomic::AtomicUsize;
-        use executor_api::Request;
-        use tensorfs::format::{
-            Body, ClassRef, Component, Config, Dtype, Header, Location, ObjectRef, Tensor,
-        };
-
-        let store_dir = tempfile::tempdir().unwrap();
-        let root_dir = tempfile::tempdir().unwrap();
-        let store = Store::open(store_dir.path()).unwrap();
-
-        // Weight chunk is resident, but `tokenizer/chat_template.jinja` and
-        // `tokenizer/tokenizer_config.json` are NOT downloaded yet on disk!
-        let f32_blob = vec![0u8; 4096];
-        let chunk_ref = store.put_bytes(&f32_blob).unwrap();
-        let chat_tpl_bytes = b"{% for m in messages %}{{ m.content }}{% endfor %}".to_vec();
-        let tok_cfg_bytes = b"{\"bos_token\":\"<bos>\",\"eos_token\":\"<eos>\"}".to_vec();
-        let chat_tpl_ref = ObjectRef::of(&chat_tpl_bytes);
-        let tok_cfg_ref = ObjectRef::of(&tok_cfg_bytes);
-
-        let mut gguf_kv = serde_json::Map::new();
-        gguf_kv.insert(
-            "general.architecture".into(),
-            json!({"type": "STRING", "value": "qwen3"}),
-        );
-        let mut cfg = Config::new();
-        cfg.insert("gguf".into(), Value::Object(gguf_kv));
-
-        let mut tok_assets = BTreeMap::new();
-        tok_assets.insert("chat_template.jinja".into(), chat_tpl_ref.clone());
-        tok_assets.insert("tokenizer_config.json".into(), tok_cfg_ref.clone());
-
-        let header = Header::new(
-            vec![chunk_ref],
-            None,
-            vec![
-                Component {
-                    name: "text_encoder".into(),
-                    class: ClassRef::new("transformers", "5", "Qwen3Model"),
-                    config: cfg,
-                    tensors: vec![Tensor {
-                        key: "token_embd.weight".into(),
-                        dtype: Dtype::F32,
-                        shape: vec![8, 6],
-                        body: Body::Data(Location {
-                            chunk: 0,
-                            offset: 0,
-                            length: 48 * 4,
-                        }),
-                    }],
-                    assets: BTreeMap::new(),
-                    config_file: None,
-                },
-                Component {
-                    name: "tokenizer".into(),
-                    class: ClassRef::new("transformers", "5", "Tokenizer"),
-                    config: Config::new(),
-                    tensors: vec![],
-                    assets: tok_assets,
-                    config_file: None,
-                },
-            ],
-            BTreeMap::new(),
-        )
-        .unwrap();
-        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
-
-        let (mut client, server_stream) = platform::ipc::pair().unwrap();
-        let root = root_dir.path().to_path_buf();
-        let loaded_chat_tpl = Arc::new(Mutex::new(None::<String>));
-        let loaded_chat_tpl_srv = Arc::clone(&loaded_chat_tpl);
-
-        let srv_handle = std::thread::spawn(move || {
-            let mut server = ExecutorServer::with_default_allocator(root);
-            server.serve_ipc(server_stream).expect("serve_ipc");
-            *loaded_chat_tpl_srv.lock().unwrap() = server
-                .constructions
-                .get("c-readthrough")
-                .and_then(|c| c.tokenizer_assets.chat_template.clone());
-            server.shutdown().expect("shutdown");
-        });
-
-        write_frame(&mut client, &json!({"cmd": "hello"})).unwrap();
-        let _ = read_frame(&mut client).unwrap().unwrap();
-        write_frame(
-            &mut client,
-            &json!({"cmd": "start", "devices": "", "application": "llm"}),
-        )
-        .unwrap();
-        let _ = read_frame(&mut client).unwrap().unwrap();
-
-        write_frame(
-            &mut client,
-            &json!({
-                "cmd": "load",
-                "construction": "c-readthrough",
-                "devices": "",
-                "models": [{
-                    "store": store_dir.path().to_string_lossy(),
-                    "snapshot": header_ref.id(),
-                    "components": ["text_encoder"],
-                }],
-            }),
-        )
-        .unwrap();
-
-        // Mock Engine responder: intercept `Request::ModelNeed` during `Load`, write the missing
-        // `tokenizer` assets into `store`, send `Answer::ok(seq)`, then receive `Load` reply!
-        let model_need_count = AtomicUsize::new(0);
-        let load_reply = loop {
-            let raw = read_frame(&mut client).unwrap().unwrap();
-            let val: Value = serde_json::from_slice(&raw).unwrap();
-            if val.get("event").and_then(Value::as_str) == Some("request") {
-                let seq = val["seq"].as_u64().unwrap();
-                let Request::ModelNeed(need) = Request::decode(val).unwrap() else {
-                    panic!("expected Request::ModelNeed");
-                };
-                assert_eq!(need.manifest, header_ref.sha256);
-                assert_eq!(need.components, vec!["tokenizer".to_owned()]);
-                model_need_count.fetch_add(1, Ordering::SeqCst);
-                store.put_bytes(&chat_tpl_bytes).unwrap();
-                store.put_bytes(&tok_cfg_bytes).unwrap();
-                write_frame(&mut client, &Answer::ok(seq)).unwrap();
-                continue;
-            }
-            break val;
-        };
-
-        assert_eq!(load_reply["reply"], "load");
-        assert_eq!(load_reply["ok"], true);
-        assert_eq!(
-            model_need_count.load(Ordering::SeqCst),
-            1,
-            "missing tokenizer component must be fetched in exactly 1 component-batched ModelNeed"
-        );
-
-        drop(client);
-        srv_handle.join().unwrap();
-        assert_eq!(
-            loaded_chat_tpl.lock().unwrap().as_deref(),
-            Some("{% for m in messages %}{{ m.content }}{% endfor %}")
-        );
     }
 
     #[cfg(not(feature = "llama"))]
@@ -7446,15 +7375,11 @@ mod tests {
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.used_bytes(), 800);
 
-        // 3. `trim_to_admission_floor` preserves entries at/above the safety floor, trims LRU when below.
-        assert_eq!(
-            cache.trim_to_admission_floor(LLM_PINNED_HOST_SAFETY_FLOOR_BYTES as i64),
-            0
-        );
+        // 3. `trim_to_admission_floor` preserves entries at/above 0, trims LRU when below.
+        assert_eq!(cache.trim_to_admission_floor(0), 0);
         assert_eq!(cache.len(), 2);
 
-        let below_floor = (LLM_PINNED_HOST_SAFETY_FLOOR_BYTES as i64) - 200;
-        let freed = cache.trim_to_admission_floor(below_floor);
+        let freed = cache.trim_to_admission_floor(-200);
         assert_eq!(freed, 400);
         assert!(!cache.contains("fp_a"), "oldest fp_a evicted first under host pressure");
         assert!(cache.contains("fp_c"), "newest fp_c retained once shortfall covered");
@@ -7601,11 +7526,11 @@ mod tests {
                 .pinned_host_cache_mut()
                 .insert(fp.clone(), Arc::new(PinnedModelWeights::from_parts(buf2, tensors2)))
         );
-        // Negative admission = below `LLM_PINNED_HOST_SAFETY_FLOOR_BYTES` (0 B on top of
-        // `host_ram_budget_and_admission`'s live OS/cgroup safety reserve).
+        // Negative admission = below 0 B on top of `host_ram_budget_and_admission`'s live
+        // OS/cgroup safety reserve.
         server
             .pinned_host_cache_mut()
-            .set_admission_override(Some((LLM_PINNED_HOST_SAFETY_FLOOR_BYTES as i64) - 1));
+            .set_admission_override(Some(-1));
         let _ = server
             .handle(
                 Command::Map(Map {
@@ -7688,6 +7613,7 @@ mod tests {
                 qwen35_v_reorder: None,
             }],
             tensor_index,
+            unbakeable_lora_targets: Vec::new(),
         };
 
         assert!(
@@ -7763,6 +7689,7 @@ mod tests {
                 },
             ],
             tensor_index,
+            unbakeable_lora_targets: Vec::new(),
         };
 
         let mut builder = cache
@@ -7851,6 +7778,7 @@ mod tests {
                 },
             ],
             tensor_index,
+            unbakeable_lora_targets: Vec::new(),
         };
 
         // 1. Ample host RAM headroom: pageable PLE budget is enabled while pinned buffer still
@@ -7976,6 +7904,7 @@ mod tests {
                 },
             ],
             tensor_index,
+            unbakeable_lora_targets: Vec::new(),
         };
 
         let mut cache = PinnedGgufHostCache::with_budget(1024 * 1024 * 1024);
@@ -8713,23 +8642,8 @@ mod tests {
     }
 
     #[test]
-    fn max_vram_bytes_env_parser_and_budget_math_handle_valid_zero_and_invalid_values() {
+    fn multi_te_vram_budget_math_computes_85_percent_share() {
         const GIB: u64 = 1024 * 1024 * 1024;
-        assert_eq!(parse_max_vram_bytes_env(None), None);
-        assert_eq!(parse_max_vram_bytes_env(Some("")), None);
-        assert_eq!(parse_max_vram_bytes_env(Some("   ")), None);
-        assert_eq!(parse_max_vram_bytes_env(Some("0")), None);
-        assert_eq!(parse_max_vram_bytes_env(Some("not-a-number")), None);
-        assert_eq!(parse_max_vram_bytes_env(Some("-1024")), None);
-        assert_eq!(
-            parse_max_vram_bytes_env(Some("73014444032")),
-            Some(73_014_444_032)
-        );
-        assert_eq!(
-            parse_max_vram_bytes_env(Some(" 68719476736 ")),
-            Some(64 * GIB)
-        );
-
         // 85% of 80 GiB = 68 GiB exact.
         assert_eq!(compute_multi_te_vram_budget(80 * GIB), 68 * GIB);
         // 85% of 40 GiB = 34 GiB exact.

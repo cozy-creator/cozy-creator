@@ -164,40 +164,4 @@ impl MetricRegistry {
             .map(|(k, m)| (k.clone(), m.spec().impl_version))
             .collect()
     }
-
-    /// Evaluate one explicitly named metric, refusing with [`EvalError::LaneViolation`] if the
-    /// metric is not admissible for `input.lane`.
-    pub fn evaluate_named(&self, name: &str, input: &MetricInput<'_>) -> Result<Option<MetricOutput>> {
-        let metric = self
-            .metrics
-            .get(name)
-            .ok_or_else(|| EvalError::Metric(format!("metric `{name}` is not registered")))?;
-        let spec = metric.spec();
-        if !spec.is_admissible_for(input.lane) {
-            return Err(EvalError::LaneViolation {
-                lane: input.lane,
-                metric: spec.name,
-                reason: format!(
-                    "admissible only in {:?}, not `{}`",
-                    spec.admissible_lanes, input.lane
-                ),
-            });
-        }
-        metric.evaluate(input)
-    }
-
-    /// Evaluate every registered metric admissible for `input.lane` (skipping metrics that return
-    /// `Ok(None)` as non-applicable for the item).
-    pub fn evaluate_all_admissible(&self, input: &MetricInput<'_>) -> Result<Vec<MetricOutput>> {
-        let mut results = Vec::new();
-        for metric in self.metrics.values() {
-            if !metric.spec().is_admissible_for(input.lane) {
-                continue;
-            }
-            if let Some(out) = metric.evaluate(input)? {
-                results.push(out);
-            }
-        }
-        Ok(results)
-    }
 }

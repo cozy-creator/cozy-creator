@@ -89,37 +89,6 @@ impl Default for MmprojCacheConfig {
 }
 
 impl MmprojCacheConfig {
-    /// Load configuration from defaults plus optional environment overrides:
-    /// - `COZY_LLM_MMPROJ_CACHE_MAX_BYTES` / `COZY_LLM_MMPROJ_CACHE_MAX_GIB`: optional explicit cap
-    ///   (unset = no fixed GiB cap, governed by real free disk headroom).
-    /// - `COZY_LLM_MMPROJ_CACHE_MIN_FREE_BYTES` / `COZY_LLM_MMPROJ_CACHE_MIN_FREE_GIB`
-    pub fn from_env() -> Self {
-        let cfg = DiskCacheConfig::from_env_prefix("COZY_LLM_MMPROJ_CACHE");
-        Self {
-            max_cache_bytes: cfg.max_cache_bytes,
-            min_free_headroom_bytes: cfg.min_free_headroom_bytes,
-        }
-    }
-
-    #[cfg(test)]
-    fn from_env_values(
-        max_bytes_raw: Option<&str>,
-        max_gib_raw: Option<&str>,
-        min_free_bytes_raw: Option<&str>,
-        min_free_gib_raw: Option<&str>,
-    ) -> Self {
-        let cfg = DiskCacheConfig::from_env_values(
-            max_bytes_raw,
-            max_gib_raw,
-            min_free_bytes_raw,
-            min_free_gib_raw,
-        );
-        Self {
-            max_cache_bytes: cfg.max_cache_bytes,
-            min_free_headroom_bytes: cfg.min_free_headroom_bytes,
-        }
-    }
-
     fn disk_config(&self) -> DiskCacheConfig {
         DiskCacheConfig {
             max_cache_bytes: self.max_cache_bytes,
@@ -777,7 +746,7 @@ pub fn ensure_cached_bundled_mmproj(
             let cache_dir = root.join(MMPROJ_CACHE_DIR);
             let dest = cache_dir.join(format!("{digest}_bundled_{short_sha}_{safe_asset}.gguf"));
             let source_label = format!("{component}/{asset_name}");
-            let cache_cfg = MmprojCacheConfig::from_env();
+            let cache_cfg = MmprojCacheConfig::default();
 
             if let Some(hit) = try_validate_cached_bundled_file(&dest, length, &source_label) {
                 let _ = prune_mmproj_cache(&cache_dir, Some(&hit.path), &cache_cfg);
@@ -877,7 +846,7 @@ pub fn ensure_cached_bundled_mmproj(
             let cache_dir = root.join(MMPROJ_CACHE_DIR);
             let dest = cache_dir.join(format!("{digest}_bundled_comp_{safe_comp}.gguf"));
             let source_label = format!("component:{component}");
-            let cache_cfg = MmprojCacheConfig::from_env();
+            let cache_cfg = MmprojCacheConfig::default();
 
             if let Some(hit) =
                 try_validate_cached_bundled_file(&dest, layout.expected_total_len, &source_label)
@@ -2268,7 +2237,7 @@ pub fn ensure_cached_mmproj_with_lora(
         .ok_or_else(|| MmprojError::Metadata("mmproj total file length overflow".into()))?;
 
     let cache_dir = root.join(MMPROJ_CACHE_DIR);
-    let cache_cfg = MmprojCacheConfig::from_env();
+    let cache_cfg = MmprojCacheConfig::default();
 
     if let Some(hit) = try_validate_cached_file(&dest, &plan, expected_total_len) {
         let _ = prune_mmproj_cache(&cache_dir, Some(&hit.path), &cache_cfg);
@@ -4429,9 +4398,6 @@ mod tests {
             DEFAULT_MIN_MMPROJ_FREE_HEADROOM_BYTES,
             "default mmproj-cache must preserve 8 GiB free disk headroom"
         );
-        let env_capped = MmprojCacheConfig::from_env_values(None, Some("12"), None, Some("4"));
-        assert_eq!(env_capped.max_cache_bytes, Some(12 * 1024 * 1024 * 1024));
-        assert_eq!(env_capped.min_free_headroom_bytes, 4 * 1024 * 1024 * 1024);
 
         let (_store_dir, ck) =
             make_qwen3vl_fixture("Qwen3VLForConditionalGeneration", 2, &[], false);

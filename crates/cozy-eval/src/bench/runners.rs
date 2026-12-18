@@ -4,8 +4,8 @@
 //!   cold + N warm latencies.
 //! - [`PromptRewriter`]: calls Calcifer `POST /v1/projects/{id}/rewrite` (SSE) for `"default"`
 //!   (Qwen-4) and `"native"` (Official PE), measuring rewrite latency.
-//! - [`FalRunner`]: calls `https://fal.run/{endpoint}` using `FAL_API_KEY` from env or
-//!   `/home/fidika/cozy_v2/tensorhub/.env` (never printed or logged), handling HTTP 410 cleanly.
+//! - [`FalRunner`]: calls `https://fal.run/{endpoint}` using `FAL_API_KEY` from the environment
+//!   or an explicit `--fal-key-file` (never printed or logged), handling HTTP 410 cleanly.
 //! - [`PodManager`] & [`RentedPod`]: safe GPU rental lifecycle via `cozy machine rent --json`
 //!   availability probe, pre-rent announcement, graceful `"unavailable"` handling, background
 //!   `cozy machine keepalive` thread, and guaranteed RAII `Drop` teardown (`cozy machine end <pod> -y`).
@@ -43,9 +43,6 @@ use crate::prompt_expander::{
 };
 use crate::runner::{find_exported_image, find_exported_video};
 use crate::{EvalError, Result};
-
-/// Default `.env` fallback path for `FAL_API_KEY` (never printed or logged).
-pub const DEFAULT_FAL_ENV_PATH: &str = "/home/fidika/cozy_v2/tensorhub/.env";
 
 /// Default ComfyUI installation path on rented GPU pods.
 pub const DEFAULT_POD_COMFY_DIR: &str = "/var/tmp/cozy-bench-comfy";
@@ -955,16 +952,22 @@ pub struct FalRunner {
 }
 
 impl FalRunner {
-    /// Construct a [`FalRunner`], reading `FAL_API_KEY` (or `FAL_KEY`) from environment or
-    /// `/home/fidika/cozy_v2/tensorhub/.env`. The key is NEVER logged, printed, or serialized.
-    pub fn from_env(timeout_secs: u64, refresh: bool, dry_run: bool) -> Self {
-        let api_key = resolve_fal_api_key(Path::new(DEFAULT_FAL_ENV_PATH));
-        Self {
+    /// Construct a [`FalRunner`], reading `FAL_API_KEY` (or `FAL_KEY`) from the environment or
+    /// an explicit `--fal-key-file` path. Never reads sibling repositories or `.env` files, and
+    /// never logs, prints, or serializes the key (LE-6).
+    pub fn new(
+        key_file: Option<&Path>,
+        timeout_secs: u64,
+        refresh: bool,
+        dry_run: bool,
+    ) -> Result<Self> {
+        let api_key = resolve_fal_api_key(key_file)?;
+        Ok(Self {
             api_key,
             timeout_secs: timeout_secs.max(30),
             refresh,
             dry_run,
-        }
+        })
     }
 
     /// Whether a fal.ai API key is available.
@@ -1051,7 +1054,7 @@ impl FalRunner {
 
         let Some(ref api_key) = self.api_key else {
             return Err(EvalError::Config(
-                "FAL_API_KEY not found in environment or /home/fidika/cozy_v2/tensorhub/.env"
+                "FAL_API_KEY not found; set FAL_API_KEY in the environment or pass --fal-key-file <path>"
                     .into(),
             ));
         };
@@ -1297,32 +1300,32 @@ impl FalRunner {
     }
 }
 
-fn resolve_fal_api_key(env_file: &Path) -> Option<String> {
+fn resolve_fal_api_key(key_file: Option<&Path>) -> Result<Option<String>> {
     for var in ["FAL_API_KEY", "FAL_KEY"] {
         if let Ok(val) = std::env::var(var) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
+                return Ok(Some(trimmed.to_owned()));
             }
         }
     }
-    let raw = fs::read_to_string(env_file).ok()?;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
+    if let Some(path) = key_file {
+        let raw = fs::read_to_string(path).map_err(|e| {
+            EvalError::Config(format!(
+                "failed to read --fal-key-file {}: {e}",
+                path.display()
+            ))
+        })?;
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_owned()));
         }
-        let cleaned = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
-        if let Some((k, v)) = cleaned.split_once('=')
-            && matches!(k.trim(), "FAL_API_KEY" | "FAL_KEY")
-        {
-            let unquoted = v.trim().trim_matches('"').trim_matches('\'').trim();
-            if !unquoted.is_empty() {
-                return Some(unquoted.to_owned());
-            }
-        }
+        return Err(EvalError::Config(format!(
+            "--fal-key-file {} is empty",
+            path.display()
+        )));
     }
-    None
+    Ok(None)
 }
 
 fn extract_fal_media_url(val: &Value) -> Option<String> {
@@ -1420,6 +1423,9 @@ impl RentedPod {
                 stderr.trim()
             )));
         }
+        // LE-13: verify teardown via `cozy machine show <pod> --json` until the rental reports
+        // ended/closed (or is gone), because `end` can return 0 before billing stops.
+        verify_pod_ended(&self.cozy_bin, &self.pod_name)?;
         Ok(())
     }
 }
@@ -1533,7 +1539,24 @@ impl PodManager {
                 .map_err(|e| EvalError::Runner(format!("cozy machine rent {sku} failed: {e}")))?;
             let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
             let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            // LE-13: parse the rental handle from `rental.accepted` (or ready record) BEFORE
+            // checking exit status or spawning keepalive, and wrap in `RentedPod` immediately so
+            // any subsequent error or non-zero exit (e.g. unfollowed boot) still tears down the
+            // billing rental via `RentedPod::drop`.
+            let accepted_pod = extract_rented_pod_name(&stdout);
             if !out.status.success() {
+                if let Some(leaked_name) = accepted_pod {
+                    let mut guard = RentedPod {
+                        cozy_bin: self.cozy_bin.clone(),
+                        pod_name: leaked_name,
+                        gpu_sku: canonical.clone(),
+                        rented_sku: sku.clone(),
+                        stop_keepalive: Arc::new(AtomicBool::new(true)),
+                        keepalive_handle: None,
+                        ended: false,
+                    };
+                    let _ = guard.teardown();
+                }
                 let msg = stderr.trim().to_owned();
                 let lower = msg.to_ascii_lowercase();
                 if lower.contains("unavailable")
@@ -1548,14 +1571,25 @@ impl PodManager {
                 continue;
             }
 
-            let pod_name = extract_rented_pod_name(&stdout)
-                .ok_or_else(|| {
-                    EvalError::Runner(format!(
-                        "could not parse rented pod name from `cozy machine rent {sku} -y --json` output"
-                    ))
-                })?;
+            let pod_name = accepted_pod.ok_or_else(|| {
+                EvalError::Runner(format!(
+                    "could not parse rented pod name from `cozy machine rent {sku} -y --json` output"
+                ))
+            })?;
 
             let stop_flag = Arc::new(AtomicBool::new(false));
+            // Wrap in `RentedPod` immediately before spawning keepalive so Drop owns teardown
+            // even if thread spawning or later setup fails (LE-13).
+            let mut rented = RentedPod {
+                cozy_bin: self.cozy_bin.clone(),
+                pod_name: pod_name.clone(),
+                gpu_sku: canonical.clone(),
+                rented_sku: sku.clone(),
+                stop_keepalive: Arc::clone(&stop_flag),
+                keepalive_handle: None,
+                ended: false,
+            };
+
             let stop_clone = Arc::clone(&stop_flag);
             let bin_clone = self.cozy_bin.clone();
             let name_clone = pod_name.clone();
@@ -1579,17 +1613,10 @@ impl PodManager {
                         .status();
                 }
             });
+            rented.keepalive_handle = Some(handle);
 
             eprintln!("[pod] Rented `{pod_name}` (SKU `{sku}`) with keepalive active.");
-            return Ok(PodRentOutcome::Rented(RentedPod {
-                cozy_bin: self.cozy_bin.clone(),
-                pod_name,
-                gpu_sku: canonical,
-                rented_sku: sku,
-                stop_keepalive: stop_flag,
-                keepalive_handle: Some(handle),
-                ended: false,
-            }));
+            return Ok(PodRentOutcome::Rented(rented));
         }
 
         Ok(PodRentOutcome::Unavailable {
@@ -1603,25 +1630,87 @@ impl PodManager {
     }
 }
 
+fn verify_pod_ended(cozy_bin: &Path, pod_name: &str) -> Result<()> {
+    const MAX_ATTEMPTS: usize = 12;
+    let mut last_state = String::new();
+    for attempt in 0..MAX_ATTEMPTS {
+        let out = cozy_cmd(cozy_bin)
+            .args(["machine", "show", pod_name, "--json"])
+            .output()
+            .map_err(|e| {
+                EvalError::Runner(format!("cozy machine show {pod_name} --json failed: {e}"))
+            })?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() {
+            let lower = stderr.to_ascii_lowercase();
+            if lower.contains("not found")
+                || lower.contains("no machine")
+                || lower.contains("unknown machine")
+                || lower.contains("ended")
+            {
+                return Ok(());
+            }
+            last_state = format!("exit {:?}: {}", out.status.code(), stderr.trim());
+        } else if let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) {
+            let state = val
+                .get("state")
+                .or_else(|| val.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if state == "ended"
+                || state.starts_with("ended")
+                || state == "closed"
+                || state == "stopped"
+                || state == "terminated"
+            {
+                return Ok(());
+            }
+            last_state = state;
+        }
+        if attempt + 1 < MAX_ATTEMPTS {
+            thread::sleep(Duration::from_secs(2));
+        }
+    }
+    Err(EvalError::Runner(format!(
+        "pod `{pod_name}` did not confirm ended via `cozy machine show {pod_name} --json` (last state: {last_state}); check `cozy machine ls` to confirm billing stopped"
+    )))
+}
+
+fn extract_pod_handle_from_json(val: &Value) -> Option<String> {
+    val.get("name")
+        .or_else(|| val.get("machine"))
+        .or_else(|| val.get("rental_id"))
+        .or_else(|| val.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn extract_rented_pod_name(stdout: &str) -> Option<String> {
+    // Prefer the authoritative `rental.accepted` NDJSON record printed as soon as the Hub accepts
+    // the order (so even a later boot/unfollow failure still yields the billing handle).
+    for line in stdout.lines() {
+        if let Ok(val) = serde_json::from_str::<Value>(line.trim())
+            && val.get("type").and_then(Value::as_str) == Some("rental.accepted")
+            && let Some(name) = extract_pod_handle_from_json(&val)
+        {
+            return Some(name);
+        }
+    }
     if let Ok(val) = serde_json::from_str::<Value>(stdout.trim())
-        && let Some(name) = val
-            .get("name")
-            .or_else(|| val.get("machine"))
-            .or_else(|| val.get("id"))
-            .and_then(Value::as_str)
+        && let Some(name) = extract_pod_handle_from_json(&val)
     {
-        return Some(name.to_owned());
+        return Some(name);
     }
     for line in stdout.lines().rev() {
         if let Ok(val) = serde_json::from_str::<Value>(line.trim())
-            && let Some(name) = val
-                .get("name")
-                .or_else(|| val.get("machine"))
-                .or_else(|| val.get("id"))
-                .and_then(Value::as_str)
+            && let Some(name) = extract_pod_handle_from_json(&val)
         {
-            return Some(name.to_owned());
+            return Some(name);
         }
     }
     None

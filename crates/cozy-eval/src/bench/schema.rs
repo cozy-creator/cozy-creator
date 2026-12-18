@@ -11,9 +11,6 @@ use serde_json::Value;
 use crate::manifest::{EvalItem, EvalTrack, ReferenceAsset};
 use crate::{EvalError, Result};
 
-/// Default directory containing canonical reference images for the hard image suite.
-pub const DEFAULT_REFS_DIR: &str = "/home/fidika/cozy_v2/reports/sota-hard-benchmark-v01-assets/refs";
-
 /// Target GPU specification in the Cozy benchmark matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct GpuProfile {
@@ -464,8 +461,26 @@ impl PromptCase {
 }
 
 /// Built-in canonical benchmark suite: 5 hard image scenes + `h3_turbo_15s` video+audio scene.
-pub fn default_prompt_cases() -> Vec<PromptCase> {
-    let refs = DEFAULT_REFS_DIR;
+///
+/// When `refs_dir` is `Some(dir)`, reference image paths resolve under `dir`; when `None`,
+/// reference paths are left empty so callers must pass `--refs-dir` or `--suite` explicitly
+/// instead of pointing at a hardcoded home directory (LE-6).
+pub fn default_prompt_cases(refs_dir: Option<&Path>) -> Vec<PromptCase> {
+    let ref_path = |file: &str| -> Vec<String> {
+        refs_dir
+            .map(|dir| vec![dir.join(file).to_string_lossy().into_owned()])
+            .unwrap_or_default()
+    };
+    let ref_paths_two = |a: &str, b: &str| -> Vec<String> {
+        refs_dir
+            .map(|dir| {
+                vec![
+                    dir.join(a).to_string_lossy().into_owned(),
+                    dir.join(b).to_string_lossy().into_owned(),
+                ]
+            })
+            .unwrap_or_default()
+    };
     vec![
         PromptCase {
             id: "t2i".to_owned(),
@@ -517,9 +532,7 @@ pub fn default_prompt_cases() -> Vec<PromptCase> {
             media_kind: "image".to_owned(),
             prompt: "Edit the input image: cleanly shave his entire beard and mustache completely off so his jawline and chin are smooth bare skin; change his expression to an intense furrowed-brow side glance looking sharply to the left with tense lips; replace his white t-shirt with a rain-damp charcoal wool peacoat with upturned collar; and transform the lighting and setting to a dark rain-streaked night street with harsh cyan and amber wet windshield neon reflections across his wet face and coat. Keep his exact facial identity, eyes, nose, and hair unchanged.".to_owned(),
             cozy_prompt: Some("Edit <edit:ref1>: cleanly shave his entire beard and mustache completely off so his jawline and chin are smooth bare skin; change his expression to an intense furrowed-brow side glance looking sharply to the left with tense lips; replace his white t-shirt with a rain-damp charcoal wool peacoat with upturned collar; and transform the lighting and setting to a dark rain-streaked night street with harsh cyan and amber wet windshield neon reflections across his wet face and coat. Keep his exact facial identity, eyes, nose, and hair unchanged.".to_owned()),
-            ref_paths: vec![format!(
-                "{refs}/gedit_ps_human_ccffdca80bf93b14a3533eb46829300f_ref1.jpg"
-            )],
+            ref_paths: ref_path("gedit_ps_human_ccffdca80bf93b14a3533eb46829300f_ref1.jpg"),
             ref_roles: vec!["edit".to_owned()],
             seed: 42,
             width: Some(1248),
@@ -538,10 +551,10 @@ pub fn default_prompt_cases() -> Vec<PromptCase> {
             media_kind: "image".to_owned(),
             prompt: "Dynamic low-angle 28mm wide candid photograph inside a crowded Tokyo arcade at night, crouching side-by-side on a rain-slicked checkered floor in front of a glowing magenta-and-cyan glass UFO claw machine packed with capsule plushies: the young man from <image1>, wearing a worn mustard canvas utility jacket over a dark knit top, leans forward intently pointing her finger at a yellow plush inside the glass, while the blonde toddler from <image2> in his crisp white collared shirt presses both palms curiously against the glass looking upward at the descending metal claw. Harsh mixed neon rim light, wet floor reflections, shallow depth of field. Preserve both subjects' exact faces, hair, and identities unchanged.".to_owned(),
             cozy_prompt: Some("Dynamic low-angle 28mm wide candid photograph inside a crowded Tokyo arcade at night, crouching side-by-side on a rain-slicked checkered floor in front of a glowing magenta-and-cyan glass UFO claw machine packed with capsule plushies: the young man from <ref1>, wearing a worn mustard canvas utility jacket over a dark knit top, leans forward intently pointing his finger at a yellow plush inside the glass, while the blonde toddler from <ref2> in his crisp white collared shirt presses both palms curiously against the glass looking upward at the descending metal claw. Harsh mixed neon rim light, wet floor reflections, shallow depth of field. Preserve both subjects' exact faces, hair, and identities unchanged.".to_owned()),
-            ref_paths: vec![
-                format!("{refs}/oc_multi_character_0103_ref1.jpg"),
-                format!("{refs}/oc_multi_character_0103_ref2.jpg"),
-            ],
+            ref_paths: ref_paths_two(
+                "oc_multi_character_0103_ref1.jpg",
+                "oc_multi_character_0103_ref2.jpg",
+            ),
             ref_roles: vec!["ref".to_owned(), "ref".to_owned()],
             seed: 42,
             width: Some(832),
@@ -560,7 +573,7 @@ pub fn default_prompt_cases() -> Vec<PromptCase> {
             media_kind: "image".to_owned(),
             prompt: "Realistic natural studio photography character turnaround and expression reference sheet of the exact same person from the input image on a completely empty plain seamless white studio background, evenly lit with soft diffused neutral daylight. Uncluttered single-frame layout: on the left, a full-body standing neutral front view from head to shoes in plain dark fitted athletic basics; in the center, a full-body standing neutral back view showing hair and silhouette from behind; stacked vertically on the right, three tight facial expression close-ups of the same person showing (top) a furious angry scowl with deeply furrowed brows, (middle) a deadpan serious neutral gaze, and (bottom) a confident lopsided smirk. Crisp 85mm studio realism, consistent identity across all five views, strictly ZERO text labels, ZERO borders, and ZERO captions.".to_owned(),
             cozy_prompt: Some("Realistic natural studio photography character turnaround and expression reference sheet of the exact same person from <ref1> on a completely empty plain seamless white studio background, evenly lit with soft diffused neutral daylight. Uncluttered single-frame layout: on the left, a full-body standing neutral front view from head to shoes in plain dark fitted athletic basics; in the center, a full-body standing neutral back view showing hair and silhouette from behind; stacked vertically on the right, three tight facial expression close-ups of the same person showing (top) a furious angry scowl with deeply furrowed brows, (middle) a deadpan serious neutral gaze, and (bottom) a confident lopsided smirk. Crisp 85mm studio realism, consistent identity across all five views, strictly ZERO text labels, ZERO borders, and ZERO captions.".to_owned()),
-            ref_paths: vec![format!("{refs}/oc_single_character_0001_ref1.jpg")],
+            ref_paths: ref_path("oc_single_character_0001_ref1.jpg"),
             ref_roles: vec!["ref".to_owned()],
             seed: 42,
             width: Some(896),
@@ -768,19 +781,22 @@ impl ModelBenchSpec {
     }
 }
 
-/// Canonical fallback reference image paths for built-in edit / reference cases (including
-/// `perf_fibo2_turbo_ref_edit` -> `<v010_dir>/perf/fixtures/ref_portrait.jpg`).
-pub fn fallback_ref_paths_for_case(case_id: &str, v010_dir: Option<&Path>) -> Vec<String> {
-    if let Some(case) = default_prompt_cases().into_iter().find(|c| c.id == case_id)
+/// Canonical fallback reference image paths for built-in edit / reference cases when caller
+/// supplies an explicit `v010_dir` or `refs_dir` (LE-6: never falls back to hardcoded paths).
+pub fn fallback_ref_paths_for_case(
+    case_id: &str,
+    v010_dir: Option<&Path>,
+    refs_dir: Option<&Path>,
+) -> Vec<String> {
+    if let Some(case) = default_prompt_cases(refs_dir)
+        .into_iter()
+        .find(|c| c.id == case_id)
         && !case.ref_paths.is_empty()
     {
         return case.ref_paths;
     }
-    match case_id {
-        "perf_fibo2_turbo_ref_edit" | "fibo2_edit" => {
-            let base = v010_dir.unwrap_or_else(|| {
-                Path::new("/home/fidika/cozy_v2/outputs/v010-20261217-xs256-ev021")
-            });
+    match (case_id, v010_dir) {
+        ("perf_fibo2_turbo_ref_edit" | "fibo2_edit", Some(base)) => {
             vec![
                 base.join("perf/fixtures/ref_portrait.jpg")
                     .to_string_lossy()
@@ -1714,10 +1730,7 @@ pub struct BenchEvalScore {
     pub arena_elo: Option<f64>,
 }
 
-/// Content-addressed benchmark receipt stored in `cache/{fal,cozy,comfyui}/<cache_key>.json`.
-///
-/// Field layout is 100% compatible with existing seeded records under
-/// `/home/fidika/cozy_v2/benchmarks/cache`.
+/// Content-addressed benchmark receipt stored in `<cache-dir>/{fal,cozy,comfyui}/<cache_key>.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CacheRecord {
     /// Execution arm (`"fal"`, `"raw"`, `"official"`, `"qwen4"`, `"comfyui"`).

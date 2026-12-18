@@ -439,6 +439,16 @@ impl LoraOverlay {
         self.modules.contains_key(&norm)
     }
 
+    /// Iterate over every unique normalized module key present in this overlay.
+    pub fn module_keys(&self) -> impl Iterator<Item = &str> {
+        self.modules.keys().map(String::as_str)
+    }
+
+    /// Return the number of adapter entries targeting `normalized_key` (0 if absent).
+    pub fn entry_count_for_normalized(&self, normalized_key: &str) -> usize {
+        self.modules.get(normalized_key).map_or(0, Vec::len)
+    }
+
     /// Combine a base model's `weights_fingerprint` with this LoRA overlay's fingerprint so
     /// resident GPU slots, disk-cached GGUFs, and cached `mmproj` files never alias unmodified
     /// base weights.
