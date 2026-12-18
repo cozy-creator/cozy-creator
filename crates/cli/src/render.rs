@@ -1,6 +1,6 @@
 //! `cozy render`: the page's Render, on its route (`POST /v1/projects/{id}/runs`), followed on `GET /v1/events` until what it asked
-//! lands (cl-956). It renders the named nodes and nothing else (cl-1192): each reads what it reads has now. A node already rendering is
-//! joined, so running it again never pays twice, and killing it never cancels the render.
+//! lands (cl-956). It renders the named nodes and nothing else (cl-1192): each reads what it reads has now. Active takes matching the
+//! requested machines and take count are joined, so running it again never pays twice, and killing it never cancels the render.
 pub(crate) mod action;
 
 use std::{
@@ -50,8 +50,9 @@ const EXAMPLES: &str = "Examples
                                       Pick up from here: take 1 up to frame 243 kept, the rest rendered again
 
 Only the named nodes render: a node reads each box it mentions as it is now, its approved take else its newest, and one with no take
-yet says to render that first. Rendering a node already rendering joins it; stopping this command never cancels the render (cozy run
-cancel <run> does), and running it again joins it.";
+yet says to render that first. Rendering a node already rendering joins matching active takes (and submits the rest when -n asks for
+more); explicit --on targets only join active takes on those machines (never --on new or --pickup). Stopping this command never cancels
+the render (cozy run cancel <run> does), and running it again joins it.";
 
 /// Render nodes, as the page's Render does, and follow them until their takes land.
 #[derive(clap::Args, Debug)]
@@ -116,20 +117,21 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     let watch = project.watch().await?;
     let head: State = project.calcifer.get(&format!("{}?assets=false", project.at(&[]))).await?;
     let board = head.board.unwrap_or_default();
+    let plan = plan_render(&args.names, &board, &on, n, pickup.is_some());
     let mut follow = Follow::new(ctx, &args.names, &board);
+    follow.on.clone_from(&on);
+    follow.before.extend(plan.ignore);
     follow.adopt();
-    // A named node rendering already is joined, not rendered twice.
-    let (asked, joined): (Vec<String>, Vec<String>) = args.names.iter().cloned().partition(|name| !follow.rendering(&board, name));
-    let mut said = joined.iter().map(|name| Said { level: NoteLevel::Info, message: format!("{name} is rendering: joined"), names: vec![name.clone()] }).collect::<Vec<_>>();
-    let mut ask = None;
-    if !asked.is_empty() {
+    let mut said = plan.said;
+    let mut asks: Vec<String> = vec![];
+    for (batch_n, batch_names) in plan.submit {
         let mut runs = Runs {
-            names: asked,
-            n,
-            on,
+            names: batch_names,
+            n: batch_n,
+            on: on.clone(),
             hub: ctx.hub().to_string(),
             approve: false,
-            pickup,
+            pickup: pickup.clone(),
             takes: vec![],
             agreed: None,
         };
@@ -141,13 +143,15 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         let answer: Asked = project.calcifer.post(&project.at(&["runs"]), &runs, Some(&mint_key())).await?;
         follow.board(answer.board.clone());
         said.extend(answer.said.clone());
-        ask = answer.ask;
+        if let Some(ask) = answer.ask {
+            asks.push(ask);
+        }
     }
     if follow.mine.is_empty() {
         return Ok(follow.nothing(&said));
     }
     follow.begin(&said);
-    landed(follow, &project, watch, ask.as_deref(), None).await
+    landed(follow, &project, watch, &asks, None).await
 }
 
 /// Reconnect to Calcifer's event stream and read the project board with capped backoff, honoring
@@ -194,7 +198,7 @@ async fn landed(
     mut follow: Follow<'_>,
     project: &Project,
     mut watch: Watch<StreamEvent>,
-    ask: Option<&str>,
+    asks: &[String],
     deadline: Option<tokio::time::Instant>,
 ) -> Result<ExitCode, Error> {
     // A restarted walker publishes an empty board before restoring its jobs. Check durable
@@ -205,7 +209,7 @@ async fn landed(
             follow.recover(project).await?;
             check = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         }
-        follow.land(project, ask).await?;
+        follow.land(project, asks).await?;
         if follow.done() {
             break;
         }
@@ -267,7 +271,7 @@ impl<'a> Watching<'a> {
             return Ok(follow.nothing(&asked.said));
         }
         follow.begin(&asked.said);
-        landed(follow, &self.project, self.watch, asked.ask.as_deref(), None).await
+        landed(follow, &self.project, self.watch, asked.ask.as_slice(), None).await
     }
 }
 
@@ -337,13 +341,98 @@ impl Project {
     }
 }
 
+/// Whether `machine` satisfies an explicit `--on` machine list.
+fn on_matches_machine(on: &[On], machine: &str) -> bool {
+    on.iter().any(|target| matches!(target, On::Machine(name) if name.eq_ignore_ascii_case(machine)))
+}
+
+/// Whether an active job on `board` satisfies this `cozy render` request and may be joined.
+///
+/// - `--pickup` never joins an unrelated active job.
+/// - `--on new[:sku]` never joins an existing machine's job.
+/// - Explicit `--on <machine[,machine]>` matches only jobs already placed on one of those machines
+///   (or unplaced waiting jobs when the active board's entire target set is within those machines).
+/// - Omitting `--on` (or `--on any`) joins any active job of the node.
+fn job_matches_request(job: &Job, board_on: &[String], on: &[On], pickup: bool) -> bool {
+    if ended(job.state) || pickup {
+        return false;
+    }
+    if on.is_empty() || on.iter().all(|target| matches!(target, On::Any)) {
+        return true;
+    }
+    if on.iter().any(|target| matches!(target, On::New(_))) {
+        return false;
+    }
+    match job.machine.as_deref() {
+        Some(machine) => on_matches_machine(on, machine),
+        None => !board_on.is_empty() && board_on.iter().all(|machine| on_matches_machine(on, machine)),
+    }
+}
+
+/// How `cozy render` splits the named nodes between joining matching active jobs and submitting new takes.
+#[derive(Debug, PartialEq)]
+struct RenderPlan {
+    /// Batches `(n, names)` to submit via `POST /v1/projects/{id}/runs`, preserving first-seen order.
+    submit: Vec<(u32, Vec<String>)>,
+    /// Pre-existing active job IDs on `board` that do not match this request and must be ignored by `Follow`.
+    ignore: HashSet<String>,
+    /// Info messages for fully or partially joined nodes.
+    said: Vec<Said>,
+}
+
+fn plan_render(names: &[String], board: &Board, on: &[On], n: u32, pickup: bool) -> RenderPlan {
+    let named_keys: HashSet<String> = names.iter().map(|name| key(name)).collect();
+    let mut ignore = HashSet::new();
+    let mut matching: HashMap<String, u32> = HashMap::new();
+    for job in &board.jobs {
+        if ended(job.state) {
+            continue;
+        }
+        let asset_key = key(&job.asset);
+        if !named_keys.contains(&asset_key) {
+            continue;
+        }
+        if job_matches_request(job, &board.on, on, pickup) {
+            *matching.entry(asset_key).or_insert(0) += 1;
+        } else if !job.id.is_empty() {
+            ignore.insert(job.id.clone());
+        }
+    }
+
+    let mut submit: Vec<(u32, Vec<String>)> = vec![];
+    let mut said: Vec<Said> = vec![];
+    for name in names {
+        let existing = matching.get(&key(name)).copied().unwrap_or(0);
+        let need = n.saturating_sub(existing);
+        if existing > 0 {
+            let message = if need == 0 {
+                format!("{name} is rendering: joined")
+            } else {
+                format!("{name} has {existing} rendering, starting {need} more: joined")
+            };
+            said.push(Said { level: NoteLevel::Info, message, names: vec![name.clone()] });
+        }
+        if need > 0 {
+            if let Some((_, group)) = submit.iter_mut().find(|(count, _)| *count == need) {
+                group.push(name.clone());
+            } else {
+                submit.push((need, vec![name.clone()]));
+            }
+        }
+    }
+
+    RenderPlan { submit, ignore, said }
+}
+
 /// What this render follows, as the board says it: each job of the named nodes and of what they wait for, said once as it lands.
 struct Follow<'a> {
     ctx: &'a Context,
     names: Vec<String>,
+    /// Explicit `--on` target filter, if any: prevents adopting jobs on other machines.
+    on: Vec<On>,
     jobs: Vec<Job>,
     seq: u64,
-    /// Ended before this render was asked: another's.
+    /// Ended before this render was asked, or pre-existing jobs on another target: another's.
     before: HashSet<String>,
     /// The jobs it follows, in the order it found them.
     mine: Vec<String>,
@@ -374,6 +463,7 @@ impl<'a> Follow<'a> {
         Self {
             ctx,
             names: names.iter().map(|name| key(name)).collect(),
+            on: vec![],
             jobs: board.jobs.clone(),
             seq: board.seq,
             before,
@@ -394,8 +484,20 @@ impl<'a> Follow<'a> {
     }
 
     /// Whether `name` has a job not ended.
+    #[cfg(test)]
     fn rendering(&self, board: &Board, name: &str) -> bool {
         board.jobs.iter().any(|job| key(&job.asset) == key(name) && !ended(job.state))
+    }
+
+    /// Whether a job on another machine should be ignored when adopting jobs for named nodes.
+    fn wrong_machine(&self, job: &Job) -> bool {
+        if self.on.is_empty() || !self.on.iter().all(|target| matches!(target, On::Machine(_))) {
+            return false;
+        }
+        if !self.names.contains(&key(&job.asset)) {
+            return false;
+        }
+        job.machine.as_deref().is_some_and(|machine| !on_matches_machine(&self.on, machine))
     }
 
     fn board(&mut self, board: Board) {
@@ -448,7 +550,13 @@ impl<'a> Follow<'a> {
                 .chain(self.names.iter().cloned())
                 .collect();
             let found: Vec<String> = (self.jobs.iter())
-                .filter(|job| !job.id.is_empty() && !mine.contains(job.id.as_str()) && !self.before.contains(&job.id) && wanted.contains(&key(&job.asset)))
+                .filter(|job| {
+                    !job.id.is_empty()
+                        && !mine.contains(job.id.as_str())
+                        && !self.before.contains(&job.id)
+                        && !self.wrong_machine(job)
+                        && wanted.contains(&key(&job.asset))
+                })
                 .map(|job| job.id.clone())
                 .collect();
             if found.is_empty() {
@@ -559,8 +667,10 @@ impl<'a> Follow<'a> {
     }
 
     /// Each job it follows that ended, said once: a take, once its file is here.
-    async fn land(&mut self, project: &Project, ask: Option<&str>) -> Result<(), Error> {
-        let walked = self.ended.as_ref().is_some_and(|ended| ask.is_none_or(|ask| ended.asks.iter().any(|held| held == ask)));
+    async fn land(&mut self, project: &Project, asks: &[String]) -> Result<(), Error> {
+        let walked = self.ended.as_ref().is_some_and(|ended| {
+            asks.is_empty() || asks.iter().all(|ask| ended.asks.iter().any(|held| held == ask))
+        });
         let ended: Vec<Job> = self.mine_jobs().filter(|job| ended(job.state) && !self.said.contains(&job.id)).cloned().collect();
         for job in ended {
             let file = job_file(&project.dir, job.path.as_deref());
@@ -1062,7 +1172,7 @@ mod tests {
             path: Some(String::new()),
             ..Job::default()
         }];
-        text_follow.land(&project, None).await.unwrap();
+        text_follow.land(&project, &[]).await.unwrap();
         assert!(text_follow.done());
         assert_eq!(text_follow.takes.len(), 1);
         assert!(text_follow.takes[0]["file"].is_null());
@@ -1079,12 +1189,12 @@ mod tests {
             path: Some("files/shot.png".into()),
             ..Job::default()
         }];
-        img_follow.land(&project, None).await.unwrap();
+        img_follow.land(&project, &[]).await.unwrap();
         assert!(!img_follow.done(), "receipt mode must wait for local bytes while !walked");
 
         std::fs::create_dir_all(dir.path().join("files")).unwrap();
         std::fs::write(dir.path().join("files/shot.png"), b"png").unwrap();
-        img_follow.land(&project, None).await.unwrap();
+        img_follow.land(&project, &[]).await.unwrap();
         assert!(img_follow.done());
         assert_eq!(img_follow.takes.len(), 1);
 
@@ -1141,5 +1251,225 @@ mod tests {
     fn render_next_is_a_runnable_cozy_command() {
         let take = json!({"name": "shot_1", "number": 2, "file": "shot_1.png"});
         assert_eq!(render_next(&take).as_deref(), Some("cozy get shot_1"));
+    }
+
+    fn job_on(id: &str, asset: &str, state: JobState, machine: Option<&str>) -> Job {
+        Job {
+            id: id.into(),
+            asset: asset.into(),
+            state,
+            machine: machine.map(str::to_owned),
+            ..Job::default()
+        }
+    }
+
+    #[test]
+    fn default_render_joins_existing_active_job() {
+        let board = Board {
+            seq: 1,
+            on: vec!["aresh".into()],
+            jobs: vec![job_on("j-aresh", "foo", JobState::Waiting, Some("aresh"))],
+            ..Board::default()
+        };
+        let names = vec!["foo".to_owned()];
+        let plan = plan_render(&names, &board, &[], 1, false);
+        assert!(plan.submit.is_empty());
+        assert!(plan.ignore.is_empty());
+        assert_eq!(plan.said.len(), 1);
+        assert_eq!(plan.said[0].message, "foo is rendering: joined");
+
+        let ctx = context();
+        let mut follow = Follow::new(&ctx, &names, &board);
+        follow.before.extend(plan.ignore);
+        follow.adopt();
+        assert_eq!(follow.mine, ["j-aresh"]);
+    }
+
+    #[test]
+    fn explicit_on_machine_does_not_join_different_machine() {
+        let board = Board {
+            seq: 1,
+            on: vec!["aresh".into()],
+            jobs: vec![job_on("j-aresh", "foo", JobState::Running, Some("aresh"))],
+            ..Board::default()
+        };
+        let names = vec!["foo".to_owned()];
+        let on = vec![On::Machine("sylphinford".into())];
+        let plan = plan_render(&names, &board, &on, 1, false);
+        assert_eq!(plan.submit, vec![(1, vec!["foo".to_owned()])]);
+        assert_eq!(plan.ignore, HashSet::from(["j-aresh".to_owned()]));
+        assert!(plan.said.is_empty());
+
+        let ctx = context();
+        let mut follow = Follow::new(&ctx, &names, &board);
+        follow.on.clone_from(&on);
+        follow.before.extend(plan.ignore);
+        follow.adopt();
+        assert!(follow.mine.is_empty(), "must not adopt pre-existing job on aresh");
+
+        // Newly submitted job on sylphinford is adopted, while a concurrent job on aresh is ignored.
+        follow.board(Board {
+            seq: 2,
+            on: vec!["aresh".into(), "sylphinford".into()],
+            jobs: vec![
+                job_on("j-aresh", "foo", JobState::Running, Some("aresh")),
+                job_on("j-aresh-2", "foo", JobState::Running, Some("aresh")),
+                job_on("j-syl", "foo", JobState::Waiting, Some("sylphinford")),
+            ],
+            ..Board::default()
+        });
+        assert_eq!(follow.mine, ["j-syl"]);
+    }
+
+    #[test]
+    fn explicit_on_machine_joins_job_already_on_matching_machine() {
+        let board = Board {
+            seq: 1,
+            on: vec!["sylphinford".into()],
+            jobs: vec![job_on("j-syl", "foo", JobState::Running, Some("SYLPHINFORD"))],
+            ..Board::default()
+        };
+        let names = vec!["foo".to_owned()];
+        let on = vec![On::Machine("sylphinford".into())];
+        let plan = plan_render(&names, &board, &on, 1, false);
+        assert!(plan.submit.is_empty());
+        assert!(plan.ignore.is_empty());
+        assert_eq!(plan.said.len(), 1);
+        assert_eq!(plan.said[0].message, "foo is rendering: joined");
+
+        // Unplaced waiting job joins only when the active board's entire target set is within --on.
+        let unplaced_same = Board {
+            seq: 1,
+            on: vec!["sylphinford".into()],
+            jobs: vec![job_on("j-wait", "foo", JobState::Waiting, None)],
+            ..Board::default()
+        };
+        let plan_same = plan_render(&names, &unplaced_same, &on, 1, false);
+        assert!(plan_same.submit.is_empty());
+        assert!(plan_same.ignore.is_empty());
+
+        let unplaced_other = Board {
+            seq: 1,
+            on: vec!["aresh".into(), "sylphinford".into()],
+            jobs: vec![job_on("j-wait", "foo", JobState::Waiting, None)],
+            ..Board::default()
+        };
+        let plan_other = plan_render(&names, &unplaced_other, &on, 1, false);
+        assert_eq!(plan_other.submit, vec![(1, vec!["foo".to_owned()])]);
+        assert_eq!(plan_other.ignore, HashSet::from(["j-wait".to_owned()]));
+    }
+
+    #[test]
+    fn explicit_on_new_never_joins_existing_machine_job() {
+        let board = Board {
+            seq: 1,
+            on: vec!["aresh".into()],
+            jobs: vec![job_on("j-aresh", "foo", JobState::Running, Some("aresh"))],
+            ..Board::default()
+        };
+        let names = vec!["foo".to_owned()];
+        let on = vec![On::New(None)];
+        let plan = plan_render(&names, &board, &on, 1, false);
+        assert_eq!(plan.submit, vec![(1, vec!["foo".to_owned()])]);
+        assert_eq!(plan.ignore, HashSet::from(["j-aresh".to_owned()]));
+        assert!(plan.said.is_empty());
+
+        // Follow adopts the newly created job once the rental machine receives a real name.
+        let ctx = context();
+        let mut follow = Follow::new(&ctx, &names, &board);
+        follow.on.clone_from(&on);
+        follow.before.extend(plan.ignore);
+        follow.adopt();
+        assert!(follow.mine.is_empty());
+        follow.board(Board {
+            seq: 2,
+            jobs: vec![
+                job_on("j-aresh", "foo", JobState::Running, Some("aresh")),
+                job_on("j-rented", "foo", JobState::Running, Some("valen")),
+            ],
+            ..Board::default()
+        });
+        assert_eq!(follow.mine, ["j-rented"]);
+    }
+
+    #[test]
+    fn multi_take_n_joins_matching_and_submits_remainder() {
+        let board = Board {
+            seq: 1,
+            on: vec!["aresh".into()],
+            jobs: vec![job_on("j-1", "foo", JobState::Running, Some("aresh"))],
+            ..Board::default()
+        };
+        let names = vec!["foo".to_owned()];
+        let plan = plan_render(&names, &board, &[], 2, false);
+        assert_eq!(plan.submit, vec![(1, vec!["foo".to_owned()])]);
+        assert!(plan.ignore.is_empty());
+        assert_eq!(plan.said.len(), 1);
+        assert!(plan.said[0].message.ends_with("joined"));
+
+        // Mixed counts across nodes batch cleanly by remaining take count.
+        let mixed = vec!["foo".to_owned(), "bar".to_owned()];
+        let plan_mixed = plan_render(&mixed, &board, &[], 2, false);
+        assert_eq!(
+            plan_mixed.submit,
+            vec![(1, vec!["foo".to_owned()]), (2, vec!["bar".to_owned()])]
+        );
+        assert!(plan_mixed.ignore.is_empty());
+    }
+
+    #[test]
+    fn explicit_on_with_n_2_ignores_other_machine_and_submits_all_takes() {
+        let board = Board {
+            seq: 1,
+            on: vec!["aresh".into()],
+            jobs: vec![
+                job_on("dee-36", "pool_plate", JobState::Waiting, Some("aresh")),
+                job_on("dee-37", "catwalk_plate", JobState::Waiting, Some("aresh")),
+                job_on("dee-38", "hall_plate", JobState::Waiting, Some("aresh")),
+            ],
+            ..Board::default()
+        };
+        let names = vec!["pool_plate".to_owned(), "catwalk_plate".to_owned(), "hall_plate".to_owned()];
+        let on = vec![On::Machine("sylphinford".into())];
+        let plan = plan_render(&names, &board, &on, 2, false);
+        assert_eq!(plan.submit, vec![(2, names.clone())]);
+        assert_eq!(
+            plan.ignore,
+            HashSet::from(["dee-36".to_owned(), "dee-37".to_owned(), "dee-38".to_owned()])
+        );
+        assert!(plan.said.is_empty());
+
+        // If one node already has 1 active take on sylphinford alongside the aresh job, join that 1 and submit 1 more.
+        let mut board_partial = board;
+        board_partial.jobs.push(job_on("syl-1", "pool_plate", JobState::Running, Some("sylphinford")));
+        let plan_partial = plan_render(&names, &board_partial, &on, 2, false);
+        assert_eq!(
+            plan_partial.submit,
+            vec![
+                (1, vec!["pool_plate".to_owned()]),
+                (2, vec!["catwalk_plate".to_owned(), "hall_plate".to_owned()]),
+            ]
+        );
+        assert_eq!(
+            plan_partial.ignore,
+            HashSet::from(["dee-36".to_owned(), "dee-37".to_owned(), "dee-38".to_owned()])
+        );
+        assert_eq!(plan_partial.said.len(), 1);
+        assert_eq!(plan_partial.said[0].names, ["pool_plate"]);
+    }
+
+    #[test]
+    fn pickup_never_joins_unrelated_active_job() {
+        let board = Board {
+            seq: 1,
+            on: vec!["aresh".into()],
+            jobs: vec![job_on("j-aresh", "shot_2", JobState::Running, Some("aresh"))],
+            ..Board::default()
+        };
+        let names = vec!["shot_2".to_owned()];
+        let plan = plan_render(&names, &board, &[], 1, true);
+        assert_eq!(plan.submit, vec![(1, vec!["shot_2".to_owned()])]);
+        assert_eq!(plan.ignore, HashSet::from(["j-aresh".to_owned()]));
+        assert!(plan.said.is_empty());
     }
 }
