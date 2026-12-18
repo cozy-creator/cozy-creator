@@ -15,6 +15,7 @@
 //! - Pure-Rust Tokio HTTP/1.1 static report server with dynamic auto-discovery ([`serve`]).
 
 pub mod cache;
+pub mod comfy;
 pub mod report;
 pub mod runners;
 pub mod schema;
@@ -24,14 +25,21 @@ pub use cache::{
     BenchCache, CacheCounts, CacheStatus, SeedSummary, comfy_cache_key, cozy_cache_key,
     cozy_kernel_cache_key, eval_cache_key, fal_cache_key, kernel_ref_cache_key,
 };
+pub use comfy::{
+    COMFY_PINNED_DEPS, COMFY_RESULT_MARKER, COMFY_SUPPORTED_MODELS, COMFY_UPSTREAM_REPO,
+    COMFY_UPSTREAM_SHA, ComfyCellOutput, ComfyRunner, DEFAULT_POD_COMFY_DIR, GpuComputeApp,
+    IDLE_GPU_MAX_USED_MIB, comfy_model_supported, materialize_comfy_record,
+    parse_comfy_cell_output, parse_nvidia_smi_compute_apps, validate_gpu_idle,
+};
 pub use report::{
     BenchReportConfig, BenchScorers, GeneratedReportSummary, compute_kernel_ref_comparison,
     generate_report, resolve_record_ref_paths, score_record_if_needed,
 };
 pub use runners::{
-    ComfyRunner, CozyRunner, CozyRunnerConfig, DEFAULT_POD_COMFY_DIR, FalRunner, MachineBuildInfo,
-    PodManager, PodRentOutcome, PromptRewriter, RentedPod, RewriteOutcome, detect_git_rc_tag,
-    detect_machine_gpu, detect_machine_info, resolve_rc_version,
+    ConsecutiveFailureGuard, CozyRunner, CozyRunnerConfig, DEFAULT_MAX_CONSECUTIVE_FAILURES,
+    FalRunner, MachineBuildInfo, PodManager, PodRentOutcome, PromptRewriter, RentedPod,
+    RewriteOutcome, detect_git_rc_tag, detect_machine_gpu, detect_machine_info,
+    is_fatal_preflight_error, resolve_rc_version,
 };
 pub use schema::{
     BenchEvalScore, CacheRecord, DEFAULT_BENCH_DATASET, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID,

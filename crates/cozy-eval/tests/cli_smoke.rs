@@ -408,7 +408,7 @@ fn cli_bare_filenames_lora_forwarding_and_multi_model_label_refusal() {
 }
 
 #[test]
-fn cli_list_models_null_control_and_video_dry_run_smoke() {
+fn cli_list_models_and_video_dry_run_smoke() {
     let bin = env!("CARGO_BIN_EXE_cozy-eval");
     let dir = tempfile::tempdir().unwrap();
 
@@ -513,118 +513,7 @@ fn cli_list_models_null_control_and_video_dry_run_smoke() {
         "expected `relayvsr/upscale` in dry-run output:\n{vsr_out}"
     );
 
-    // 3. `null-control` CLI subcommand outputting JSON + Markdown summary
-    let proto_a = EvalProtocol::new(
-        "suite_v1",
-        EvalLane::QualityBenchmark,
-        vec![ChangeKind::NewWeights],
-        42,
-    );
-    let mut proto_b = proto_a.clone();
-    proto_b.seed = 43;
-
-    let make_row = |vlm_o: f64| ItemEvalScore {
-        model: "ltx-2.5".to_owned(),
-        track: EvalTrack::VideoGeneration,
-        item_id: "video_t2v_01".to_owned(),
-        category: "video_t2v".to_owned(),
-        is_human: false,
-        expect_scene_change: false,
-        status: "ok".to_owned(),
-        elapsed_s: Some(12.0),
-        output_image: None,
-        output_video: Some("clip.mp4".to_owned()),
-        input_image: None,
-        signal: None,
-        video: None,
-        copy_paste: None,
-        paired_parity: None,
-        face_id: None,
-        vlm: Some(cozy_eval::VieScore {
-            sc: vlm_o,
-            pq: None,
-            overall: vlm_o,
-            copy_paste_detected: false,
-            rationale: "ok".to_owned(),
-            raw_response: String::new(),
-        }),
-        vlm_error: None,
-        protocol_errors: Default::default(),
-        subject_sim: None,
-        image_text_sim: None,
-        clip_i_sim: None,
-        dinov2_i: None,
-        dinov2_subject_consistency: None,
-        dpg: None,
-        ocr: None,
-        geneval: None,
-        extra_metrics: Default::default(),
-        failure_flags: Vec::new(),
-    };
-    let models = vec!["ltx-2.5".to_owned()];
-    let row_a = make_row(8.2);
-    let row_b = make_row(8.0);
-    let agg_a = aggregate_report(std::slice::from_ref(&row_a), &models, &Default::default());
-    let agg_b = aggregate_report(std::slice::from_ref(&row_b), &models, &Default::default());
-    let gate_a = evaluate_gate(&proto_a, &agg_a, &GateThresholds::default(), None).unwrap();
-    let gate_b = evaluate_gate(&proto_b, &agg_b, &GateThresholds::default(), None).unwrap();
-    let rep_a = EvalReport::build(
-        proto_a,
-        models.clone(),
-        vec![EvalTrack::VideoGeneration],
-        agg_a,
-        gate_a,
-        vec![row_a],
-    )
-    .unwrap();
-    let rep_b = EvalReport::build(
-        proto_b,
-        models,
-        vec![EvalTrack::VideoGeneration],
-        agg_b,
-        gate_b,
-        vec![row_b],
-    )
-    .unwrap();
-    save_json_report(&rep_a, &dir.path().join("seed42.json")).unwrap();
-    save_json_report(&rep_b, &dir.path().join("seed43.json")).unwrap();
-
-    let nc = Command::new(bin)
-        .current_dir(dir.path())
-        .args([
-            "null-control",
-            "--arm-a",
-            "seed42.json",
-            "--arm-b",
-            "seed43.json",
-            "--max-vlm-noise",
-            "0.5",
-            "--out-md",
-            "nc.md",
-            "--out-json",
-            "nc.json",
-        ])
-        .output()
-        .expect("run cozy-eval null-control");
-    assert!(
-        nc.status.success(),
-        "null-control failed: {}",
-        String::from_utf8_lossy(&nc.stderr)
-    );
-    let nc_stdout = String::from_utf8_lossy(&nc.stdout);
-    assert!(
-        nc_stdout.contains("TRANSFERABLE"),
-        "expected TRANSFERABLE in null-control stdout:\n{nc_stdout}"
-    );
-    assert!(dir.path().join("nc.md").is_file());
-    assert!(dir.path().join("nc.json").is_file());
-    let nc_json: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.path().join("nc.json")).unwrap())
-            .unwrap();
-    assert_eq!(nc_json["sample_count"], 1);
-    assert!((nc_json["vlm_overall_delta_max"].as_f64().unwrap() - 0.2).abs() < 1e-4);
-
-    // 4. `score` rejects path-traversal model label
+    // 3. `score` rejects path-traversal model label
     let bad_score = Command::new(bin)
         .current_dir(dir.path())
         .args([
@@ -966,40 +855,12 @@ fn cli_ev020_compare_indeterminate_paired_parity_and_uninspectable_video_fail_cl
 }
 
 #[test]
-fn cli_v2_arena_and_score_help_flags_and_path_traversal_rejection() {
+fn cli_score_help_flags_and_hidden_retired_flags() {
     let bin = env!("CARGO_BIN_EXE_cozy-eval");
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. `cozy-eval arena --help` advertises v2 arena flags and default qwen3.6/ask
-    let arena_help = Command::new(bin)
-        .current_dir(dir.path())
-        .args(["arena", "--help"])
-        .output()
-        .expect("run cozy-eval arena --help");
-    assert!(
-        arena_help.status.success(),
-        "arena --help failed: {}",
-        String::from_utf8_lossy(&arena_help.stderr)
-    );
-    let arena_out = String::from_utf8_lossy(&arena_help.stdout);
-    for flag in [
-        "--models",
-        "--results-dir",
-        "--out-dir",
-        "--vlm-preset",
-        "--vlm-target",
-        "--no-swap",
-        "--strips",
-        "qwen3.6/ask",
-    ] {
-        assert!(
-            arena_out.contains(flag),
-            "expected `{flag}` in `cozy-eval arena --help`:\n{arena_out}"
-        );
-    }
-
-    // 2. `cozy-eval score --help` advertises --protocol, --vlm-preset, --dinov2-weights, qwen3.6/ask
-    //    and hides retired --pickscore-model / --pickscore-tokenizer flags
+    // `cozy-eval score --help` advertises --protocol, --vlm-preset, --dinov2-weights, qwen3.6/ask
+    // and hides retired --pickscore-model / --pickscore-tokenizer / --clip-text-model flags
     let score_help = Command::new(bin)
         .current_dir(dir.path())
         .args(["score", "--help"])
@@ -1032,20 +893,6 @@ fn cli_v2_arena_and_score_help_flags_and_path_traversal_rejection() {
             "retired flag `{retired}` should be hidden from `cozy-eval score --help`:\n{score_out}"
         );
     }
-
-    // 3. `cozy-eval arena` rejects path traversal in `--models`
-    let bad_arena = Command::new(bin)
-        .current_dir(dir.path())
-        .args([
-            "arena",
-            "--models",
-            "../escape,good_model",
-            "--vlm-url",
-            "http://127.0.0.1:9/v1",
-        ])
-        .output()
-        .expect("run cozy-eval arena bad model");
-    assert!(!bad_arena.status.success());
 }
 
 fn write_tiny_dinov2_safetensors_for_cli(path: &std::path::Path) {
@@ -1184,35 +1031,11 @@ fn write_tiny_dinov2_safetensors_for_cli(path: &std::path::Path) {
 }
 
 #[test]
-fn cli_distribution_fid_and_score_dinov2_weights_roundtrip() {
+fn cli_score_dinov2_weights_roundtrip() {
     let bin = env!("CARGO_BIN_EXE_cozy-eval");
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. `cozy-eval distribution --help`, alias `fid --help`, and `score --help`
-    for sub in ["distribution", "fid"] {
-        let help = Command::new(bin)
-            .current_dir(dir.path())
-            .args([sub, "--help"])
-            .output()
-            .expect("run distribution/fid --help");
-        assert!(
-            help.status.success(),
-            "`{sub} --help` failed: {}",
-            String::from_utf8_lossy(&help.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&help.stdout);
-        for flag in [
-            "--real-dir",
-            "--gen-dir",
-            "--dinov2-weights",
-            "--clip-weights",
-            "--num-subsets",
-            "--subset-size",
-            "--out",
-        ] {
-            assert!(stdout.contains(flag), "missing `{flag}` in `{sub} --help`:\n{stdout}");
-        }
-    }
+    // 1. `cozy-eval score --help` advertises `--dinov2-weights`
     let score_help = Command::new(bin)
         .current_dir(dir.path())
         .args(["score", "--help"])
@@ -1224,14 +1047,9 @@ fn cli_distribution_fid_and_score_dinov2_weights_roundtrip() {
         "expected `--dinov2-weights` in `cozy-eval score --help`"
     );
 
-    // 2. Write synthetic tiny DINOv2 weights + real & gen PNG directories
+    // 2. Write synthetic tiny DINOv2 weights + test images
     let weights_path = dir.path().join("dinov2_tiny.safetensors");
     write_tiny_dinov2_safetensors_for_cli(&weights_path);
-
-    let real_dir = dir.path().join("real");
-    let gen_dir = dir.path().join("gen");
-    std::fs::create_dir_all(&real_dir).unwrap();
-    std::fs::create_dir_all(&gen_dir).unwrap();
 
     let make_png = |path: &std::path::Path, base_r: u8, base_g: u8, base_b: u8, stripe: usize| {
         let (w, h) = (24usize, 24usize);
@@ -1248,146 +1066,8 @@ fn cli_distribution_fid_and_score_dinov2_weights_roundtrip() {
         std::fs::write(path, strassen_media::encode_png_rgb(&rgb, w as u32, h as u32).unwrap())
             .unwrap();
     };
-    make_png(&real_dir.join("r0.png"), 30, 60, 180, 4);
-    make_png(&real_dir.join("r1.png"), 50, 90, 200, 6);
-    make_png(&real_dir.join("r2.png"), 70, 110, 220, 3);
-    // Hidden subdirectory inside real_dir must be skipped (e.g. .cache, .git, .thumbnails).
-    let hidden_subdir = real_dir.join(".cache");
-    std::fs::create_dir_all(&hidden_subdir).unwrap();
-    make_png(&hidden_subdir.join("ignored.png"), 255, 0, 255, 2);
 
-    make_png(&gen_dir.join("g0.png"), 200, 30, 40, 2);
-    make_png(&gen_dir.join("g1.png"), 220, 80, 20, 5);
-    make_png(&gen_dir.join("g2.png"), 180, 150, 10, 8);
-
-    // Validation errors: neither weight flag, both weight flags, invalid KID subset flags
-    let no_weights = Command::new(bin)
-        .current_dir(dir.path())
-        .args(["distribution", "--real-dir", "real", "--gen-dir", "gen"])
-        .output()
-        .expect("run distribution without weights");
-    assert!(!no_weights.status.success());
-
-    let both_weights = Command::new(bin)
-        .current_dir(dir.path())
-        .args([
-            "distribution",
-            "--real-dir",
-            "real",
-            "--gen-dir",
-            "gen",
-            "--dinov2-weights",
-            weights_path.to_str().unwrap(),
-            "--clip-weights",
-            weights_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run distribution with both weights");
-    assert!(!both_weights.status.success());
-
-    let bad_subsets = Command::new(bin)
-        .current_dir(dir.path())
-        .args([
-            "distribution",
-            "--real-dir",
-            "real",
-            "--gen-dir",
-            "gen",
-            "--dinov2-weights",
-            weights_path.to_str().unwrap(),
-            "--num-subsets",
-            "0",
-        ])
-        .output()
-        .expect("run distribution with num_subsets=0");
-    assert!(!bad_subsets.status.success());
-
-    let bad_subset_size = Command::new(bin)
-        .current_dir(dir.path())
-        .args([
-            "distribution",
-            "--real-dir",
-            "real",
-            "--gen-dir",
-            "gen",
-            "--dinov2-weights",
-            weights_path.to_str().unwrap(),
-            "--subset-size",
-            "1",
-        ])
-        .output()
-        .expect("run distribution with subset_size=1");
-    assert!(!bad_subset_size.status.success());
-
-    // 3. End-to-end `cozy-eval distribution` (identical dirs -> FID ~0; distinct dirs -> FID > 0)
-    let out_same = dir.path().join("dist_same.json");
-    let run_same = Command::new(bin)
-        .current_dir(dir.path())
-        .args([
-            "fid",
-            "--real-dir",
-            "real",
-            "--gen-dir",
-            "real",
-            "--dinov2-weights",
-            weights_path.to_str().unwrap(),
-            "--num-subsets",
-            "4",
-            "--subset-size",
-            "3",
-            "--out",
-            out_same.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run cozy-eval fid identical");
-    assert!(
-        run_same.status.success(),
-        "cozy-eval fid identical failed: {}",
-        String::from_utf8_lossy(&run_same.stderr)
-    );
-    let md_same = String::from_utf8_lossy(&run_same.stdout);
-    assert!(md_same.contains("Cozy Distribution Drift Report"), "{md_same}");
-    let rep_same: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&out_same).unwrap()).unwrap();
-    assert_eq!(rep_same["n_real"], 3);
-    assert_eq!(rep_same["n_gen"], 3);
-    assert_eq!(rep_same["feature_dim"], 16);
-    assert!(rep_same["fid"].as_f64().unwrap().abs() < 1e-5);
-
-    let out_diff = dir.path().join("dist_diff.json");
-    let run_diff = Command::new(bin)
-        .current_dir(dir.path())
-        .args([
-            "distribution",
-            "--real-dir",
-            "real",
-            "--gen-dir",
-            "gen",
-            "--dinov2-weights",
-            weights_path.to_str().unwrap(),
-            "--num-subsets",
-            "4",
-            "--subset-size",
-            "3",
-            "--out",
-            out_diff.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run cozy-eval distribution distinct");
-    assert!(
-        run_diff.status.success(),
-        "cozy-eval distribution distinct failed: {}",
-        String::from_utf8_lossy(&run_diff.stderr)
-    );
-    let rep_diff: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&out_diff).unwrap()).unwrap();
-    assert!(
-        rep_diff["fid"].as_f64().unwrap() > 1e-4,
-        "expected distinct dirs FID > 0, got {}",
-        rep_diff["fid"]
-    );
-
-    // 4. End-to-end `cozy-eval score --dinov2-weights` on a 1-item ref_id suite
+    // 3. End-to-end `cozy-eval score --dinov2-weights` on a 1-item ref_id suite
     let mut mini_suite = sample_image_suite();
     let mut ref_item = mini_suite
         .items
@@ -1675,4 +1355,118 @@ fn cli_bench_rc_help_defaults_and_retired_refs_dir_refusal() {
             "expected retired `--refs-dir` refusal pointing to `--dataset` for {argv:?}, got:\n{stderr}"
         );
     }
+}
+
+#[test]
+fn cli_ev025_pruned_subcommands_abort_early_flags_and_bench_rc_with_comfyui_dry_run() {
+    let bin = env!("CARGO_BIN_EXE_cozy-eval");
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Top-level `--help` keeps release-gate + bench commands and drops pruned diagnostic commands.
+    let top_help = Command::new(bin)
+        .current_dir(dir.path())
+        .args(["--help"])
+        .output()
+        .expect("run cozy-eval --help");
+    assert!(top_help.status.success());
+    let top_out = String::from_utf8_lossy(&top_help.stdout);
+    for kept in ["run", "score", "compare", "list-models", "prompt-expander", "bench"] {
+        assert!(top_out.contains(kept), "expected kept subcommand `{kept}` in --help:\n{top_out}");
+    }
+    for pruned in [
+        "arena",
+        "sheet",
+        "edit-probe",
+        "identity-probe",
+        "null-control",
+        "distribution",
+        "trajectory",
+    ] {
+        let cmd_entry = format!("\n  {pruned} ");
+        assert!(
+            !top_out.contains(&cmd_entry),
+            "pruned subcommand `{pruned}` should not appear in --help:\n{top_out}"
+        );
+    }
+
+    // 2. `--max-consecutive-failures` is exposed on `bench rc`, `bench run`, and `bench kernel-sweep`;
+    //    `--with-comfyui` is exposed on `bench rc`.
+    for sub in ["rc", "run", "kernel-sweep"] {
+        let help = Command::new(bin)
+            .current_dir(dir.path())
+            .args(["bench", sub, "--help"])
+            .output()
+            .expect("run cozy-eval bench sub --help");
+        assert!(help.status.success());
+        let out = String::from_utf8_lossy(&help.stdout);
+        assert!(
+            out.contains("--max-consecutive-failures"),
+            "expected `--max-consecutive-failures` in `bench {sub} --help`:\n{out}"
+        );
+        if sub == "rc" {
+            assert!(
+                out.contains("--with-comfyui"),
+                "expected `--with-comfyui` in `bench rc --help`:\n{out}"
+            );
+        }
+    }
+
+    // 3. `bench rc --with-comfyui --dry-run` plans both ComfyUI and Cozy runs and generates report.
+    let suite_path = dir.path().join("mini_bench_suite.json");
+    std::fs::write(
+        &suite_path,
+        serde_json::json!([
+            {
+                "id": "t2i",
+                "title": "Synthetic T2I",
+                "category": "t2i",
+                "media_kind": "image",
+                "prompt": "a red ceramic mug on oak table",
+                "seed": 42,
+                "width": 1024,
+                "height": 1024,
+                "aspect_ratio": "1:1"
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let cache_dir = dir.path().join("cache");
+    let out_dir = dir.path().join("report_out");
+    let dry = Command::new(bin)
+        .current_dir(dir.path())
+        .args([
+            "bench",
+            "rc",
+            "--machine",
+            "dummy-pod",
+            "--version",
+            "0.29.0-rc.1",
+            "--gpu",
+            "h100-sxm5-80gb",
+            "--suite",
+            suite_path.to_str().unwrap(),
+            "--models",
+            "fibo-2-turbo",
+            "--cases",
+            "t2i",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--with-comfyui",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run cozy-eval bench rc --with-comfyui --dry-run");
+    assert!(
+        dry.status.success(),
+        "bench rc --with-comfyui --dry-run failed: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&dry.stdout);
+    assert!(stdout.contains("[rc:comfyui] fibo-2-turbo/t2i"), "stdout:\n{stdout}");
+    assert!(stdout.contains("[rc:raw] fibo-2-turbo/t2i"), "stdout:\n{stdout}");
+    assert!(stdout.contains("cozy_runs=1 comfyui_runs=1"), "stdout:\n{stdout}");
+    assert!(out_dir.join("index.html").is_file());
 }

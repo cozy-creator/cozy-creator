@@ -16,7 +16,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::future::Future;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -33,9 +32,9 @@ use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 use strassen_media::decode_image_file_rgb;
 
-use super::cache::{BenchCache, comfy_cache_key, cozy_kernel_cache_key, fal_cache_key};
+use super::cache::{BenchCache, cozy_kernel_cache_key, fal_cache_key};
 use super::schema::{
-    CacheRecord, GpuProfile, KernelTelemetry, ModelBenchSpec, PromptCase, compare_semver_versions,
+    CacheRecord, KernelTelemetry, ModelBenchSpec, PromptCase, compare_semver_versions,
     find_kernel_setting, gpu_profile, normalize_gpu_id, normalize_kernel_setting_id,
 };
 use crate::prompt_expander::{
@@ -44,8 +43,77 @@ use crate::prompt_expander::{
 use crate::runner::{find_exported_image, find_exported_video};
 use crate::{EvalError, Result};
 
-/// Default ComfyUI installation path on rented GPU pods.
-pub const DEFAULT_POD_COMFY_DIR: &str = "/var/tmp/cozy-bench-comfy";
+/// Default consecutive failure cutoff for abort-early guards (`0` disables abort-early).
+pub const DEFAULT_MAX_CONSECUTIVE_FAILURES: usize = 2;
+
+/// Abort-early consecutive failure guard (`ev-025` Owner Standing Rule).
+///
+/// Tracks consecutive failed cells in `CozyRunner`, `ComfyRunner`, and `FalRunner` loops and
+/// aborts immediately once `consecutive_failures >= max_consecutive_failures` (when `max > 0`),
+/// preventing runaway GPU spend through a broken matrix.
+#[derive(Debug, Clone)]
+pub struct ConsecutiveFailureGuard {
+    runner_label: String,
+    max_consecutive: usize,
+    consecutive: usize,
+    total_failures: usize,
+}
+
+impl ConsecutiveFailureGuard {
+    pub fn new(max_consecutive: usize, runner_label: impl Into<String>) -> Self {
+        Self {
+            runner_label: runner_label.into(),
+            max_consecutive,
+            consecutive: 0,
+            total_failures: 0,
+        }
+    }
+
+    /// Reset the consecutive failure counter after a passing / cached / skipped-permanently cell.
+    pub fn record_success(&mut self) {
+        self.consecutive = 0;
+    }
+
+    /// Record a failed cell and abort immediately if `max_consecutive > 0` and
+    /// `consecutive >= max_consecutive`.
+    pub fn record_failure(&mut self, cell_label: &str, reason: &str) -> Result<()> {
+        self.consecutive += 1;
+        self.total_failures += 1;
+        if self.max_consecutive > 0 && self.consecutive >= self.max_consecutive {
+            return Err(EvalError::Runner(format!(
+                "aborting `{}` after {} consecutive failure(s) (limit: `--max-consecutive-failures {}`); last failure on `{cell_label}`: {reason}",
+                self.runner_label, self.consecutive, self.max_consecutive
+            )));
+        }
+        Ok(())
+    }
+
+    /// Current consecutive failure streak.
+    pub fn consecutive_failures(&self) -> usize {
+        self.consecutive
+    }
+
+    /// Total failures observed across this guard's lifetime.
+    pub fn total_failures(&self) -> usize {
+        self.total_failures
+    }
+}
+
+/// Returns `true` if `err` represents a fatal preflight error (e.g. non-idle GPU before ComfyUI,
+/// missing reference assets, or protected project path) that must abort immediately regardless of
+/// `--max-consecutive-failures`.
+pub fn is_fatal_preflight_error(err: &EvalError) -> bool {
+    match err {
+        EvalError::Manifest(_) | EvalError::ProtectedProjectPath(_) => true,
+        EvalError::Runner(msg) | EvalError::Config(msg) => {
+            msg.contains("FATAL PREFLIGHT")
+                || msg.contains("reference image missing on disk")
+                || msg.contains("reference file missing on disk")
+                || msg.contains("requires reference images")
+        }
+        _ => false,
+    }
+}
 
 /// Run an async future synchronously without panicking if already inside a Tokio runtime.
 fn run_async<F, T>(fut: F) -> Result<T>
@@ -395,16 +463,16 @@ impl CozyRunner {
     ) -> Result<CacheRecord> {
         let base_prompt = case.cozy_prompt.as_deref().unwrap_or(&case.prompt);
         if case.requires_references() && case.ref_paths.is_empty() {
-            return Err(EvalError::Runner(format!(
-                "case `{}` (category `{}`) requires reference images, but `ref_paths` is empty — pass `--dataset <org/name[@rev]>` or `--suite <path>` so references are never silently dropped",
+            return Err(EvalError::Manifest(format!(
+                "FATAL PREFLIGHT: case `{}` (category `{}`) requires reference images, but `ref_paths` is empty — pass `--dataset <org/name[@rev]>` or `--suite <path>` so references are never silently dropped",
                 case.id, case.category
             )));
         }
         for p in &case.ref_paths {
             let abs = cache.blob_abs_path(p);
             if !abs.exists() {
-                return Err(EvalError::Runner(format!(
-                    "case `{}` reference image missing on disk: `{}`",
+                return Err(EvalError::Manifest(format!(
+                    "FATAL PREFLIGHT: case `{}` reference image missing on disk: `{}`",
                     case.id,
                     abs.display()
                 )));
@@ -2230,381 +2298,6 @@ fn extract_rented_pod_name(stdout: &str) -> Option<String> {
     None
 }
 
-// ---------------------------------------------------------------------------
-// ComfyRunner (POSIX shell probe + cache-first + --lowvram/--novram OOM retry)
-// ---------------------------------------------------------------------------
-
-/// Runs and caches ComfyUI benchmarks on a rented GPU pod via `cozy machine ssh` using a minimal
-/// POSIX shell wrapper targeting `/var/tmp/cozy-bench-comfy` (zero Python files in `cozy-creator`).
-#[derive(Debug, Clone)]
-pub struct ComfyRunner {
-    cozy_bin: PathBuf,
-    comfy_dir: String,
-    warm_runs: usize,
-    refresh: bool,
-    dry_run: bool,
-}
-
-impl ComfyRunner {
-    pub fn new(cozy_bin: PathBuf, warm_runs: usize, refresh: bool, dry_run: bool) -> Self {
-        Self {
-            cozy_bin,
-            comfy_dir: DEFAULT_POD_COMFY_DIR.to_owned(),
-            warm_runs,
-            refresh,
-            dry_run,
-        }
-    }
-
-    /// Override the ComfyUI installation directory on the remote pod.
-    pub fn with_comfy_dir(mut self, dir: impl Into<String>) -> Self {
-        self.comfy_dir = dir.into();
-        self
-    }
-
-    /// Probe ComfyUI git SHA, `custom_nodes`, `comfy-kitchen` version, and `torch` version on
-    /// `pod_name` via `cozy machine ssh` BEFORE executing any workload.
-    pub fn probe_fingerprint(&self, pod_name: &str, gpu_sku: &str) -> Result<BTreeMap<String, Value>> {
-        let dir = &self.comfy_dir;
-        let script = format!(
-            "set -eu\n\
-             DIR='{dir}'\n\
-             SHA=$(git -C \"$DIR\" rev-parse --short HEAD 2>/dev/null || echo 'missing')\n\
-             NODES=$(if [ -d \"$DIR/custom_nodes\" ]; then for d in \"$DIR/custom_nodes\"/*; do [ -d \"$d/.git\" ] && printf '%s@%s,' \"$(basename \"$d\")\" \"$(git -C \"$d\" rev-parse --short HEAD 2>/dev/null || echo '?')\"; done; fi)\n\
-             PY=\"$DIR/.venv/bin/python\"\n\
-             [ -x \"$PY\" ] || PY=\"$(command -v python3 || echo python3)\"\n\
-             KITCHEN=$(\"$PY\" -c 'import importlib.metadata as m; print(m.version(\"comfy-kitchen\"))' 2>/dev/null || echo 'none')\n\
-             TORCH=$(\"$PY\" -c 'import torch; print(torch.__version__)' 2>/dev/null || echo 'none')\n\
-             printf 'comfyui_sha=%s\\ncustom_nodes=%s\\ncomfy_kitchen=%s\\ntorch=%s\\n' \"$SHA\" \"$NODES\" \"$KITCHEN\" \"$TORCH\"\n"
-        );
-
-        let stdout = run_pod_shell(&self.cozy_bin, pod_name, &script)?;
-        let mut fp = BTreeMap::new();
-        fp.insert("gpu_sku".to_owned(), Value::String(normalize_gpu_id(gpu_sku)));
-        for line in stdout.lines() {
-            if let Some((k, v)) = line.split_once('=') {
-                fp.insert(k.trim().to_owned(), Value::String(v.trim().to_owned()));
-            }
-        }
-        Ok(fp)
-    }
-
-    /// Run (or skip on cache hit!) a ComfyUI benchmark cell on `pod_name` for `(model, case, gpu_sku)`.
-    ///
-    /// For 12–16 GiB cards (`rtx-5070-ti`, `rtx-3060`, i.e., `GpuProfile::lowvram_retry`), retries
-    /// automatically with `--lowvram` then `--novram` if CUDA OOM is encountered.
-    pub fn run_case(
-        &self,
-        cache: &BenchCache,
-        pod_name: &str,
-        gpu_sku: &str,
-        model: &ModelBenchSpec,
-        case: &PromptCase,
-        base_fingerprint: &BTreeMap<String, Value>,
-    ) -> Result<CacheRecord> {
-        let gpu_norm = normalize_gpu_id(gpu_sku);
-        let profile: Option<&GpuProfile> = gpu_profile(&gpu_norm);
-        let ref_sha256s: Vec<String> = case
-            .ref_paths
-            .iter()
-            .map(|p| BenchCache::file_sha256(&cache.blob_abs_path(p)))
-            .collect();
-
-        let (matched_weight_dtype, model_precision_flags, fp8_fallback) =
-            model.resolved_comfy_precision(&gpu_norm);
-        let matched_lane = matched_weight_dtype
-            .as_deref()
-            .map(normalize_comfy_lane_label);
-
-        let retry_flag_tiers: &[&str] = if profile.is_some_and(|p| p.lowvram_retry) {
-            &["", "--lowvram", "--novram"]
-        } else {
-            &[""]
-        };
-
-        let build_fp_and_flags = |tier_flag: &str| -> (BTreeMap<String, Value>, String) {
-            let mut fp = base_fingerprint.clone();
-            if let Some(ref dt) = matched_weight_dtype {
-                fp.insert("weight_dtype".to_owned(), Value::String(dt.clone()));
-            }
-            if !model.comfy_recipe_flags.is_empty() {
-                fp.insert(
-                    "recipe_flags".to_owned(),
-                    Value::String(model.comfy_recipe_flags.join(" ")),
-                );
-            }
-            let combined_flags = model_precision_flags
-                .iter()
-                .map(String::as_str)
-                .chain(std::iter::once(tier_flag))
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
-            if !combined_flags.is_empty() {
-                fp.insert("flags".to_owned(), Value::String(combined_flags.clone()));
-            }
-            (fp, combined_flags)
-        };
-
-        // Check cache FIRST across flag tiers before touching the pod GPU!
-        if !self.refresh {
-            for flags in retry_flag_tiers {
-                let (fp, _) = build_fp_and_flags(flags);
-                let key = comfy_cache_key(
-                    &model.id,
-                    &case.id,
-                    &gpu_norm,
-                    &fp,
-                    &case.prompt,
-                    &ref_sha256s,
-                    Some(case.seed),
-                    model.default_steps,
-                    case.width,
-                    case.height,
-                )?;
-                if let Some(hit) = cache.get_record("comfyui", &key)?
-                    && hit.status == "ok"
-                {
-                    return Ok(hit);
-                }
-            }
-        }
-
-        let now = Timestamp::now().to_string();
-        if self.dry_run {
-            let (fp, _) = build_fp_and_flags("");
-            let key = comfy_cache_key(
-                &model.id,
-                &case.id,
-                &gpu_norm,
-                &fp,
-                &case.prompt,
-                &ref_sha256s,
-                Some(case.seed),
-                model.default_steps,
-                case.width,
-                case.height,
-            )?;
-            let mut metadata = BTreeMap::new();
-            if let Some(ref dt) = matched_weight_dtype {
-                metadata.insert("weight_dtype".to_owned(), Value::String(dt.clone()));
-            }
-            if fp8_fallback {
-                metadata.insert("precision_fallback".to_owned(), Value::Bool(true));
-                metadata.insert(
-                    "precision_fallback_reason".to_owned(),
-                    Value::String("gpu does not support fp8; fell back to bf16".to_owned()),
-                );
-            }
-            return Ok(CacheRecord {
-                arm: "comfyui".to_owned(),
-                cache_key: key,
-                case_id: case.id.clone(),
-                cold_s: None,
-                comfy_fingerprint: fp,
-                cozy_version: None,
-                created_at: now,
-                error: None,
-                execution_s: None,
-                fal_endpoint: None,
-                gpu_sku: Some(gpu_norm),
-                height: case.height,
-                kernel_setting: None,
-                lane: matched_lane,
-                media_kind: case.media_kind.clone(),
-                metadata,
-                model: model.id.clone(),
-                notes: "dry-run".to_owned(),
-                output_blob: None,
-                output_sha256: None,
-                precision: matched_weight_dtype,
-                prompt_original: case.prompt.clone(),
-                prompt_sent: case.prompt.clone(),
-                ref_paths: case.ref_paths.clone(),
-                ref_sha256s,
-                rewrite_s: None,
-                run_id: None,
-                seed: Some(case.seed),
-                source: "dry_run".to_owned(),
-                status: "dry_run".to_owned(),
-                steps: model.default_steps,
-                telemetry: KernelTelemetry::default(),
-                track: "comfyui".to_owned(),
-                wall_s: None,
-                warm_median_s: None,
-                warm_times_s: Vec::new(),
-                width: case.width,
-                worker_sha: None,
-            });
-        }
-
-        let mut last_err: Option<String> = None;
-        let mut final_flags = "";
-        let mut cold_s: Option<f64> = None;
-        let mut warm_times_s: Vec<f64> = Vec::new();
-        let mut status = "failed".to_owned();
-
-        for flags in retry_flag_tiers {
-            final_flags = flags;
-            let (_, combined_flags) = build_fp_and_flags(flags);
-
-            let dir = &self.comfy_dir;
-            let model_slug = shell_safe(&model.id);
-            let case_slug = shell_safe(&case.id);
-            let iters = 1 + self.warm_runs;
-            let script = format!(
-                "set -eu\n\
-                 DIR='{dir}'\n\
-                 if [ ! -x \"$DIR/run-bench-cell.sh\" ]; then\n\
-                   echo 'COMFY_RUNNER_MISSING: expected /var/tmp/cozy-bench-comfy/run-bench-cell.sh' >&2\n\
-                   exit 2\n\
-                 fi\n\
-                 \"$DIR/run-bench-cell.sh\" --model '{model_slug}' --case '{case_slug}' --iters '{iters}' --flags '{combined_flags}'\n"
-            );
-
-            match run_pod_shell(&self.cozy_bin, pod_name, &script) {
-                Ok(stdout) => {
-                    let parsed = parse_comfy_timing_stdout(&stdout);
-                    cold_s = parsed.0;
-                    warm_times_s = parsed.1;
-                    status = "ok".to_owned();
-                    last_err = None;
-                    break;
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    let lower = msg.to_ascii_lowercase();
-                    let is_oom = lower.contains("out of memory")
-                        || lower.contains("cudaerrormemoryallocation")
-                        || lower.contains("oom");
-                    last_err = Some(msg);
-                    if is_oom {
-                        eprintln!(
-                            "[comfy] OOM on {gpu_norm} for {}/{} with flags `{combined_flags}`; retrying next VRAM tier",
-                            model.id, case.id
-                        );
-                        continue;
-                    }
-                    break;
-                }
-            }
-        }
-
-        let (fp, all_flags) = build_fp_and_flags(final_flags);
-
-        let cache_key = comfy_cache_key(
-            &model.id,
-            &case.id,
-            &gpu_norm,
-            &fp,
-            &case.prompt,
-            &ref_sha256s,
-            Some(case.seed),
-            model.default_steps,
-            case.width,
-            case.height,
-        )?;
-        let warm_median_s = median_f64(&warm_times_s).map(round3);
-        let wall_s = warm_median_s.or(cold_s);
-        let mut metadata = BTreeMap::new();
-        if let Some(ref dt) = matched_weight_dtype {
-            metadata.insert("weight_dtype".to_owned(), Value::String(dt.clone()));
-        }
-        if !model.comfy_recipe_flags.is_empty() {
-            metadata.insert(
-                "recipe_flags".to_owned(),
-                Value::String(model.comfy_recipe_flags.join(" ")),
-            );
-        }
-        if fp8_fallback {
-            metadata.insert("precision_fallback".to_owned(), Value::Bool(true));
-            metadata.insert(
-                "precision_fallback_reason".to_owned(),
-                Value::String("gpu does not support fp8; fell back to bf16".to_owned()),
-            );
-        }
-        let notes = if all_flags.is_empty() {
-            format!("ComfyUI run on pod {pod_name}")
-        } else {
-            format!("ComfyUI run on pod {pod_name} (flags: {all_flags})")
-        };
-
-        let rec = CacheRecord {
-            arm: "comfyui".to_owned(),
-            cache_key,
-            case_id: case.id.clone(),
-            cold_s,
-            comfy_fingerprint: fp,
-            cozy_version: None,
-            created_at: now,
-            error: last_err,
-            execution_s: None,
-            fal_endpoint: None,
-            gpu_sku: Some(gpu_norm),
-            height: case.height,
-            kernel_setting: None,
-            lane: matched_lane,
-            media_kind: case.media_kind.clone(),
-            metadata,
-            model: model.id.clone(),
-            notes,
-            output_blob: None,
-            output_sha256: None,
-            precision: matched_weight_dtype,
-            prompt_original: case.prompt.clone(),
-            prompt_sent: case.prompt.clone(),
-            ref_paths: case.ref_paths.clone(),
-            ref_sha256s,
-            rewrite_s: None,
-            run_id: None,
-            seed: Some(case.seed),
-            source: "live".to_owned(),
-            status,
-            steps: model.default_steps,
-            telemetry: KernelTelemetry::default(),
-            track: "comfyui".to_owned(),
-            wall_s,
-            warm_median_s,
-            warm_times_s,
-            width: case.width,
-            worker_sha: None,
-        };
-        cache.put_record(&rec)?;
-        Ok(rec)
-    }
-}
-
-fn run_pod_shell(cozy_bin: &Path, pod_name: &str, script: &str) -> Result<String> {
-    let mut child = cozy_cmd(cozy_bin)
-        .args(["machine", "ssh", pod_name, "--", "sh", "-s"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| EvalError::Runner(format!("cozy machine ssh {pod_name} failed to spawn: {e}")))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(script.as_bytes())?;
-    }
-    let out = child.wait_with_output()?;
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    if !out.status.success() {
-        return Err(EvalError::Runner(format!(
-            "pod `{pod_name}` shell exited {:?}: {}",
-            out.status.code(),
-            stderr.trim().chars().take(400).collect::<String>()
-        )));
-    }
-    Ok(stdout)
-}
-
-fn shell_safe(s: &str) -> String {
-    s.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        .collect()
-}
-
 fn combine_run_diagnostics(stdout: &str, stderr: &str) -> String {
     let out = stdout.trim();
     let err = stderr.trim();
@@ -2637,39 +2330,6 @@ fn is_unavailable_lane_error(diag: &str) -> bool {
             || lower.contains("no matching")
             || lower.contains("unsupported")
             || lower.contains("unknown lane"))
-}
-
-fn normalize_comfy_lane_label(weight_dtype: &str) -> String {
-    let lower = weight_dtype.trim().to_ascii_lowercase();
-    if lower.starts_with("fp8") {
-        "fp8".to_owned()
-    } else if lower.starts_with("int8") {
-        "int8".to_owned()
-    } else if lower.starts_with("bf16") {
-        "bf16".to_owned()
-    } else if lower.starts_with("fp16") {
-        "fp16".to_owned()
-    } else {
-        lower
-    }
-}
-
-fn parse_comfy_timing_stdout(stdout: &str) -> (Option<f64>, Vec<f64>) {
-    let mut cold = None;
-    let mut warms = Vec::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if let Some(val) = trimmed.strip_prefix("cold_s=")
-            && let Ok(s) = val.trim().parse::<f64>()
-        {
-            cold = Some(round3(s));
-        } else if let Some(val) = trimmed.strip_prefix("warm_s=")
-            && let Ok(s) = val.trim().parse::<f64>()
-        {
-            warms.push(round3(s));
-        }
-    }
-    (cold, warms)
 }
 
 #[cfg(test)]
@@ -3314,5 +2974,43 @@ mod tests {
             resolve_rc_version(None, Some(&info_bare_dev), None, None),
             Some("0.29.0-dev+edbeb60e".to_owned())
         );
+    }
+
+    #[test]
+    fn consecutive_failure_guard_aborts_at_threshold_resets_on_success_and_honors_zero_disable() {
+        // Default threshold = 2: first failure allowed, second consecutive failure aborts with exact reason
+        let mut guard = ConsecutiveFailureGuard::new(DEFAULT_MAX_CONSECUTIVE_FAILURES, "cozy");
+        assert!(guard.record_failure("fibo-2/t2i", "timeout").is_ok());
+        assert_eq!(guard.consecutive_failures(), 1);
+        // Success resets streak
+        guard.record_success();
+        assert_eq!(guard.consecutive_failures(), 0);
+        // Two consecutive failures trigger abort
+        assert!(guard.record_failure("flux-2/t2i", "cuda error").is_ok());
+        let err = guard
+            .record_failure("qwen-image-2/edit", "missing checkpoint")
+            .expect_err("2nd consecutive failure must abort");
+        let msg = err.to_string();
+        assert!(msg.contains("cozy") && msg.contains("2 consecutive failure"));
+        assert!(msg.contains("qwen-image-2/edit") && msg.contains("missing checkpoint"));
+        assert_eq!(guard.total_failures(), 3);
+
+        // `0` disables abort-early
+        let mut disabled = ConsecutiveFailureGuard::new(0, "comfyui");
+        for i in 0..10 {
+            assert!(disabled.record_failure(&format!("cell_{i}"), "boom").is_ok());
+        }
+        assert_eq!(disabled.consecutive_failures(), 10);
+
+        // Fatal preflight errors are always flagged
+        assert!(is_fatal_preflight_error(&EvalError::Manifest(
+            "missing ref".into()
+        )));
+        assert!(is_fatal_preflight_error(&EvalError::Runner(
+            "FATAL PREFLIGHT: GPU not idle".into()
+        )));
+        assert!(!is_fatal_preflight_error(&EvalError::Runner(
+            "transient timeout".into()
+        )));
     }
 }
