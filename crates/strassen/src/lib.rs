@@ -27,6 +27,7 @@ mod v1;
 pub mod scheduler;
 pub use v1::{
     adapter, ctx, custom_kernel, engine, graph, model, nn, stepcache, telemetry, tensor, weights,
+    yield_gate,
 };
 
 pub use crate::ctx::StepCtx;
@@ -41,6 +42,9 @@ pub use crate::internal::models::{DenoiseGeometry, DitArchitecture};
 pub use crate::tensor::{DType, Layout, Tensor};
 pub use crate::weights::{
     PinnedModule, SideFileTable, StreamedBlocks, TensorNeedSet, WeightLoader, WeightManifest,
+};
+pub use crate::yield_gate::{
+    StepYieldGate, StepYieldLoopGuard, StepYieldStats, YieldHandle, YieldWaitOutcome,
 };
 
 /// Convenient prelude of core `strassen` types and traits.
@@ -58,6 +62,9 @@ pub mod prelude {
     pub use crate::tensor::{DType, Layout, Tensor};
     pub use crate::weights::{
         PinnedModule, SideFileTable, StreamedBlocks, TensorNeedSet, WeightLoader, WeightManifest,
+    };
+    pub use crate::yield_gate::{
+        StepYieldGate, StepYieldLoopGuard, StepYieldStats, YieldHandle, YieldWaitOutcome,
     };
     pub use crate::{Error, Result};
 }

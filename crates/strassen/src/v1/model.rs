@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::v1::adapter::LoraFormat;
 use crate::v1::ctx::StepTelemetry;
 use crate::v1::tensor::Tensor;
+use crate::v1::yield_gate::StepYieldGate;
 
 /// Supported Cozy generation & editing task modalities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -165,12 +166,19 @@ pub trait RunCallbacks: Send {
     fn on_preview(&mut self, _step: usize, _preview: &Tensor) {}
 
     fn cancel_token(&self) -> Arc<AtomicBool>;
+
+    /// Optional Tier 2 step-boundary VMM yield gate (`xs-262`). Returns `None` when preemption
+    /// is not attached for this invocation (0 ns fast path).
+    fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
+        None
+    }
 }
 
 /// Default no-op [`RunCallbacks`] implementation carrying a fresh cancellation token.
 #[derive(Debug, Clone)]
 pub struct NoopCallbacks {
     cancel: Arc<AtomicBool>,
+    yield_gate: Option<Arc<StepYieldGate>>,
 }
 
 impl Default for NoopCallbacks {
@@ -183,11 +191,20 @@ impl NoopCallbacks {
     pub fn new() -> Self {
         Self {
             cancel: Arc::new(AtomicBool::new(false)),
+            yield_gate: None,
         }
     }
 
     pub fn with_cancel(cancel: Arc<AtomicBool>) -> Self {
-        Self { cancel }
+        Self {
+            cancel,
+            yield_gate: None,
+        }
+    }
+
+    pub fn with_yield_gate(mut self, gate: Arc<StepYieldGate>) -> Self {
+        self.yield_gate = Some(gate);
+        self
     }
 }
 
@@ -196,6 +213,10 @@ impl RunCallbacks for NoopCallbacks {
 
     fn cancel_token(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancel)
+    }
+
+    fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
+        self.yield_gate.clone()
     }
 }
 

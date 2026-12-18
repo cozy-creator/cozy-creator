@@ -34,3 +34,4 @@ pub mod stepcache;
 pub mod telemetry;
 pub mod tensor;
 pub mod weights;
+pub mod yield_gate;

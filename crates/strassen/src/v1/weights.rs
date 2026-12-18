@@ -4179,6 +4179,32 @@ impl<B> StreamedBlocks<B> {
         }
     }
 
+    /// Re-activate this block sequence's `varena` VMM streaming plan and background lookahead
+    /// after a step-boundary [`crate::v1::yield_gate::StepYieldGate`] suspend (`xs-262`).
+    ///
+    /// When `allow_plan_activate` is `false` (for example, when the upcoming step will capture a
+    /// fresh CUDA graph or switch attention regimes), leaves the plan inactive so the next
+    /// [`Self::for_each_with_geometry`] call handles capture safely without racing `varena-ahead`.
+    pub fn resume_plan(
+        &mut self,
+        loras: &crate::v1::adapter::LoraSet,
+        allow_plan_activate: bool,
+    ) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if allow_plan_activate
+            && let Some(ref mut cs) = self.cuda_streaming
+        {
+            if let Some(ref upload) = cs.upload {
+                upload.set_async_enabled(true);
+                upload.set_ahead_enabled(true);
+            }
+            cs.activate_effective_plan(&self.manifests, loras)?;
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = (loras, allow_plan_activate);
+        Ok(())
+    }
+
     /// Execute every block in order with cancellation polling at every block boundary and
     /// optional per-block [`StepGraph`] capture/replay (using `geometry_hash = 0`).
     pub fn for_each(
