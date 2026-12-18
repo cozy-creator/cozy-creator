@@ -149,6 +149,8 @@ struct Loading {
     stop: Arc<Stoppable>,
     /// Its lane's call slots, until it ends or a real call ends it.
     permit: Option<Permit>,
+    /// Machine GPU indices this load is placed on (populated once `permit` is acquired).
+    gpus: Vec<u32>,
     /// When a real call ended it.
     halted: Option<Instant>,
 }
@@ -269,10 +271,24 @@ impl Pool {
     pub(crate) fn readiness(&self, actor: &str, caller: &str) -> Option<api::machine::Readiness> {
         let item = self.ahead.items.lock().unwrap().iter().find(|item| item.predicted.actor == actor && item.predicted.caller == caller).cloned()?;
         let at = |stage: &str, reason: String| Some(api::machine::Readiness { stage: stage.into(), total: item.need, reason, ..Default::default() });
-        let loading = self.ahead.loading.lock().unwrap().as_ref().filter(|loading| loading.actor == actor && loading.caller == caller).map(|loading| loading.level);
+        let loading = self
+            .ahead
+            .loading
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|loading| loading.actor == actor && loading.caller == caller)
+            .map(|loading| (loading.level, loading.gpus.clone()));
         match loading {
-            Some(Level::Gpu) => return at("loading", String::new()),
-            Some(_) => return at("loading", "into RAM: its executor and models, as its GPU can't hold it now".into()),
+            Some((Level::Gpu, gpus)) => {
+                return Some(api::machine::Readiness {
+                    stage: "loading".into(),
+                    total: item.need,
+                    gpus,
+                    ..Default::default()
+                });
+            }
+            Some((_, _)) => return at("loading", "into RAM: its executor and models, as its GPU can't hold it now".into()),
             None => {}
         }
         let on_gpu = self.on_gpu(&item);
@@ -284,13 +300,24 @@ impl Pool {
                 false => ("staging", stage.done()),
                 true => ("staged", stage.resident()),
             };
-            Some(api::machine::Readiness { stage: name.into(), done, total: stage.total(), reason: state.held_back.clone() })
+            Some(api::machine::Readiness {
+                stage: name.into(),
+                done,
+                total: stage.total(),
+                reason: state.held_back.clone(),
+                ..Default::default()
+            })
         };
         match (on_gpu, state.loaded.is_some(), &state.staged) {
             (Some(true), ..) => at("loaded", String::new()).map(|loaded| api::machine::Readiness { done: item.need, ..loaded }),
             // Its executor and models are built, at level `ram`: what of its weights the page cache holds is `done`.
-            _ if in_ram => Some(api::machine::Readiness { stage: "built".into(), done: state.staged.as_ref().map_or(0, |stage| stage.resident()),
-                total: item.need, reason: state.held_back.clone() }),
+            _ if in_ram => Some(api::machine::Readiness {
+                stage: "built".into(),
+                done: state.staged.as_ref().map_or(0, |stage| stage.resident()),
+                total: item.need,
+                reason: state.held_back.clone(),
+                ..Default::default()
+            }),
             (_, _, Some(stage)) if stage.done() > 0 || !stage.ended() => staged(stage),
             (Some(false), ..) => at("evicted", "a run took its GPU memory; it loads again once the GPU is idle".into()),
             (None, true, _) => at("evicted", "its executor ended for a run's room; it loads again once the GPU is idle".into()),
@@ -889,6 +916,7 @@ impl Pool {
             level,
             stop: stop.clone(),
             permit: None,
+            gpus: Vec::new(),
             halted: None,
         });
         let placed = fits.iter().find_map(|&start| self.place(plan, (None, None), Some(start..start + degree), &mut vec![None; self.width()]));
@@ -905,10 +933,17 @@ impl Pool {
                 return Err((why, false));
             }
         }
+        let lane_gpus: Vec<u32> = (start..start + degree)
+            .filter(|&device| device < self.devices.len())
+            .map(|device| self.index(device))
+            .collect();
         // Its slot is the load's to give back from here: a call that came while it was placed has it at once.
         let mut loading = self.ahead.loading.lock().unwrap();
         match loading.as_mut().filter(|loading| loading.halted.is_none()) {
-            Some(loading) => loading.permit = Some(permit),
+            Some(loading) => {
+                loading.permit = Some(permit);
+                loading.gpus = lane_gpus;
+            }
             None => {
                 *loading = None;
                 drop(loading);

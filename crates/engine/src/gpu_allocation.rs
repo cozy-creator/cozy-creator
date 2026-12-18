@@ -938,6 +938,23 @@ impl Allocations {
                     || gpu.shared_interactive == Some(seq)
             })
     }
+    /// Envelope indices of GPUs currently held by request `seq` (its lane, active call slot,
+    /// or Tier 1 shared interactive slot), in ascending index order.
+    pub(crate) fn devices_held(&self, seq: u64) -> Vec<usize> {
+        self.table
+            .lock()
+            .unwrap()
+            .gpus
+            .iter()
+            .enumerate()
+            .filter(|(_, gpu)| {
+                gpu.root == Some(seq)
+                    || gpu.running == Some(seq)
+                    || gpu.shared_interactive == Some(seq)
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
     /// Machine upkeep on `devices` (ending idle executors): no call or shared interactive co-tenant there.
     pub(crate) fn upkeep(self: &Arc<Self>, devices: Range<usize>) -> Option<Permit> {
         let mut table = self.table.lock().unwrap();
@@ -1615,5 +1632,47 @@ mod tests {
             Lane::Held { lane: 1..2, new: true }
         );
         allocs.release(104);
+    }
+
+    #[test]
+    fn devices_held_reports_root_lane_standalone_call_and_shared_interactive() {
+        let allocs = Allocations::new(4);
+        assert!(allocs.devices_held(1).is_empty());
+
+        // Registered multi-GPU root lane on GPUs 0..2.
+        let _hold_root = allocs.register(1, 2);
+        let mut claims = vec![None; 4];
+        let (lane, _) = allocs.lane(1, &mut claims);
+        assert_eq!(lane, Lane::Held { lane: 0..2, new: true });
+        assert_eq!(allocs.devices_held(1), vec![0, 1]);
+
+        // Standalone single-GPU call on GPU 2.
+        let (permit_standalone, _) =
+            allocs.call_with_priority(Some(2), None, 2..3, RequestPriority::Background, &claims);
+        assert!(permit_standalone.is_some());
+        assert_eq!(allocs.devices_held(2), vec![2]);
+
+        // Tier 1 shared interactive co-tenant on busy GPU 0.
+        let spacious = SharedVramHeadroom {
+            gpu_total_bytes: Some(80 * GIB),
+            live_free_bytes: Some(32 * GIB),
+            reclaimable_varena_bytes: 0,
+            vlm_footprint_bytes: 20 * GIB,
+            vlm_already_warm: false,
+        };
+        let permit_shared = allocs.call_shared_interactive(3, 0, spacious);
+        assert!(permit_shared.is_some());
+        assert_eq!(allocs.devices_held(3), vec![0]);
+
+        // Unassigned queued request holds no GPUs.
+        assert!(allocs.devices_held(99).is_empty());
+
+        // Dropping permits and releasing the root clears held devices.
+        drop(permit_shared);
+        assert!(allocs.devices_held(3).is_empty());
+        drop(permit_standalone);
+        assert!(allocs.devices_held(2).is_empty());
+        allocs.release(1);
+        assert!(allocs.devices_held(1).is_empty());
     }
 }

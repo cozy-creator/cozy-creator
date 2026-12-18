@@ -628,7 +628,11 @@ stage?: string, step: number, steps: number,
 /**
  * The models it waits to download, and their bytes still to come.
  */
-models?: Array<string>, bytes_left: number, };
+models?: Array<string>, bytes_left: number,
+/**
+ * Machine GPU indices this run currently holds (empty while queued or on CPU).
+ */
+gpus?: Array<number>, };
 
 /**
  * A clip: an asset, and the part of it. Its place in the list is its place on the track, with no gaps. Points are frames at the Edit's rate.
@@ -1423,7 +1427,11 @@ run?: Run | null,
 /**
  * A run of a project locked or locking (cl-1130): its state alone, nothing of its project's.
  */
-locked?: boolean, };
+locked?: boolean,
+/**
+ * Machine GPU indices this run currently holds (empty while queued or on CPU).
+ */
+gpus?: Array<number>, };
 
 /**
  * Local code by content: its tree document's digest, each file and then the document sent first (`PUT /v1/files`), and
@@ -2801,7 +2809,11 @@ speculative?: boolean, };
  * (a run took that GPU memory since). `done`/`total` count what the stage counts, in bytes; `reason` says why
  * it stops where it is (`refused`: the machine won't make it ready, and why).
  */
-export type Readiness = { stage: string, done: number, total: number, reason: string, };
+export type Readiness = { stage: string, done: number, total: number, reason: string,
+/**
+ * Machine GPU indices this preload is loading onto or resident on (empty before GPU placement).
+ */
+gpus?: Array<number>, };
 
 /**
  * Why a run or call did not succeed: a stable code, message and origin, with detail and next commands.

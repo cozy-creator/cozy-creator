@@ -249,6 +249,7 @@ describe("loading model names in stages, runs, and machine activity (cl-1410)", 
       ),
       "Loading MiniMax H3 Image · 15s",
     )
+    // Owner decision (2026-12-18): omit "doesn't extend idle timer" clutter from speculative preload lines.
     assert.equal(
       speculativeWords({
         key: "cozy:prepare:qwen4",
@@ -258,7 +259,7 @@ describe("loading model names in stages, runs, and machine activity (cl-1410)", 
         bytesDone: 0,
         bytesTotal: 0,
       }),
-      "Loading Qwen-4 onto GPU · doesn't extend idle timer",
+      "Loading Qwen-4 onto GPU",
     )
     assert.equal(
       speculativeWords({
@@ -270,7 +271,7 @@ describe("loading model names in stages, runs, and machine activity (cl-1410)", 
         bytesTotal: 0,
         reason: "into RAM: its executor and models",
       }),
-      "Preparing Qwen-4 in RAM · doesn't extend idle timer",
+      "Preparing Qwen-4 in RAM",
     )
   })
 })
