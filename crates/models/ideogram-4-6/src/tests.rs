@@ -24,8 +24,9 @@ use crate::{
     ideogram46_compute_mrope_cos_sin, ideogram46_format_prompt, ideogram46_patchify_ref_norm_f32,
     ideogram46_sequence_position_ids, ideogram46_sinusoidal_embedding_f32, ideogram46_tensor_lane,
     ideogram46_tokens_to_flux2_bf16, ideogram46_unpatchify_denorm_f32,
-    looks_like_ideogram46_component, ndtri_f64, snap_reference_size, snapped_reference_tokens,
-    v4_6_turbo_12_timesteps, verify_manifest_bijection, verify_manifest_bijection_fused,
+    looks_like_ideogram46_component, ndtri_f64, resize_rgb8_bicubic, snap_reference_size,
+    snapped_reference_tokens, v4_6_turbo_12_timesteps, verify_manifest_bijection,
+    verify_manifest_bijection_fused,
 };
 
 const IDEOGRAM46_FAMILY_JSON: &str = include_str!("../../../tensorfs/families/ideogram-4-6.json");
@@ -867,4 +868,143 @@ fn magic_prompt_systems_loads_from_system_prompts_json() {
     assert_eq!(loaded.t2i_caption, "SYS_CAPTION");
     assert_eq!(loaded.image_to_image, "SYS_I2I");
     assert!(Ideogram46MagicPromptSystems::from_system_prompts_json("{}").is_err());
+}
+
+#[test]
+fn non_square_portrait_and_landscape_patchify_mrope_and_resize_preserve_aspect() {
+    // 1. Reference snapping keeps 768×1344 (9:16 portrait) and 1344×768 (16:9 landscape) exact,
+    //    and snaps non-32-aligned portrait/landscape sizes without flipping orientation.
+    assert_eq!(snap_reference_size(768, 1344), (768, 1344));
+    assert_eq!(snap_reference_size(1344, 768), (1344, 768));
+    assert_eq!(snapped_reference_tokens(768, 1344), 24 * 42);
+    assert_eq!(snapped_reference_tokens(1344, 768), 42 * 24);
+    assert_eq!(snap_reference_size(739, 1313), (736, 1312));
+    assert_eq!(snap_reference_size(1313, 739), (1312, 736));
+
+    // 2. `resize_rgb8_bicubic` uses zero-stretch cover-crop: a centered 20×20 square inside a
+    //    100×200 portrait image resized to 200×100 landscape remains a ~40×40 square (1:1), never
+    //    stretched to 40×10 (4:1).
+    let mut portrait_data = vec![0u8; 100 * 200 * 3];
+    for y in 90..110 {
+        for x in 40..60 {
+            let off = (y * 100 + x) * 3;
+            portrait_data[off] = 255;
+            portrait_data[off + 1] = 255;
+            portrait_data[off + 2] = 255;
+        }
+    }
+    let portrait_img = RgbImage::new(100, 200, portrait_data).unwrap();
+    let resized = resize_rgb8_bicubic(&portrait_img, 200, 100);
+    assert_eq!((resized.width, resized.height), (200, 100));
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (usize::MAX, 0usize, usize::MAX, 0usize);
+    for y in 0..100 {
+        for x in 0..200 {
+            if resized.data[(y * 200 + x) * 3] > 128 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    let bw = (max_x - min_x + 1) as f64;
+    let bh = (max_y - min_y + 1) as f64;
+    assert!(
+        ((bw / bh) - 1.0).abs() < 0.10,
+        "cover-crop bicubic resize must preserve square aspect ratio, got bbox {bw}x{bh}"
+    );
+
+    // 3. Non-square portrait (grid_h=4, grid_w=2) and landscape (grid_h=2, grid_w=4) unpatchify,
+    //    Flux2 BN bridge, and 4×4 reference patchify round-trip without swapping H and W.
+    let bn = Ideogram46Flux2VaeBnStats {
+        bn_mean: Some((0..128).map(|i| (i as f32 - 64.0) * 0.01).collect()),
+        bn_var: Some((0..128).map(|i| 1.5 + (i as f32) * 0.02).collect()),
+        bn_eps: 1e-4,
+    };
+    for (grid_h, grid_w, want_ref_gh, want_ref_gw) in [(4usize, 2usize, 2usize, 1usize), (2, 4, 1, 2)]
+    {
+        let mut tokens = vec![0.0_f32; grid_h * grid_w * 128];
+        for r in 0..grid_h {
+            for col in 0..grid_w {
+                let tok = r * grid_w + col;
+                for ph in 0..2 {
+                    for pw in 0..2 {
+                        for c in 0..32 {
+                            let slot = (ph * 2 + pw) * 32 + c;
+                            let raw_val = ((r * 17 + col * 5 + ph * 3 + pw) * 32 + c) as f32 * 0.01;
+                            tokens[tok * 128 + slot] = (raw_val - IDEOGRAM46_LATENT_SHIFT[slot])
+                                / IDEOGRAM46_LATENT_SCALE[slot];
+                        }
+                    }
+                }
+            }
+        }
+        let raw_nchw = ideogram46_unpatchify_denorm_f32(&tokens, grid_h, grid_w).unwrap();
+        let h_lat = grid_h * 2;
+        let w_lat = grid_w * 2;
+        for r in 0..grid_h {
+            for col in 0..grid_w {
+                for ph in 0..2 {
+                    for pw in 0..2 {
+                        for c in 0..32 {
+                            let got = raw_nchw[(c * h_lat + (r * 2 + ph)) * w_lat + (col * 2 + pw)];
+                            let want = ((r * 17 + col * 5 + ph * 3 + pw) * 32 + c) as f32 * 0.01;
+                            assert!((got - want).abs() < 1e-4);
+                        }
+                    }
+                }
+            }
+        }
+        let flux2_bf16 = ideogram46_tokens_to_flux2_bf16(&tokens, grid_h, grid_w, &bn).unwrap();
+        let (ref_f32, ref_gh, ref_gw) =
+            flux2_tokens_to_ideogram46_ref_f32(&flux2_bf16, grid_h, grid_w, &bn).unwrap();
+        assert_eq!((ref_gh, ref_gw), (want_ref_gh, want_ref_gw));
+        let (direct_ref, d_gh, d_gw) =
+            ideogram46_patchify_ref_norm_f32(&raw_nchw, h_lat, w_lat).unwrap();
+        assert_eq!((d_gh, d_gw), (want_ref_gh, want_ref_gw));
+        let max_rel_err = ref_f32
+            .iter()
+            .zip(direct_ref.iter())
+            .map(|(&a, &b)| (a - b).abs() / b.abs().max(1.0))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_rel_err < 0.01,
+            "non-square ({grid_h}x{grid_w}) Flux2->Ideogram ref roundtrip err={max_rel_err}"
+        );
+    }
+
+    // 4. Multi-reference MRoPE position IDs keep each reference's own (grid_h, grid_w)
+    //    independent of both sibling references and the output canvas.
+    let num_text = 7usize;
+    let ref0_grid = (42usize, 24usize); // 768×1344 portrait
+    let ref1_grid = (24usize, 42usize); // 1344×768 landscape
+    let out_grid = (84usize, 48usize); // 768×1344 portrait output
+    let pos = ideogram46_sequence_position_ids(num_text, &[ref0_grid, ref1_grid], out_grid.0, out_grid.1);
+    let ref0_count = ref0_grid.0 * ref0_grid.1;
+    let ref1_count = ref1_grid.0 * ref1_grid.1;
+    let out_count = out_grid.0 * out_grid.1;
+    assert_eq!(pos.len(), num_text + ref0_count + ref1_count + out_count);
+
+    // Ref 0 (portrait 42×24) anchored at t0 = num_text.
+    let t0 = num_text as i64;
+    assert_eq!(pos[num_text], [t0, t0, t0]);
+    assert_eq!(pos[num_text + 1], [t0, t0, t0 + 1]); // next col
+    assert_eq!(pos[num_text + 24], [t0, t0 + 1, t0]); // next row
+    assert_eq!(pos[num_text + ref0_count - 1], [t0, t0 + 41, t0 + 23]);
+
+    // Ref 1 (landscape 24×42) anchored at t1 = t0 + max(42, 24) + 1 = t0 + 43.
+    let ref1_start = num_text + ref0_count;
+    let t1 = t0 + 43;
+    assert_eq!(pos[ref1_start], [t1, t1, t1]);
+    assert_eq!(pos[ref1_start + 1], [t1, t1, t1 + 1]);
+    assert_eq!(pos[ref1_start + 42], [t1, t1 + 1, t1]);
+    assert_eq!(pos[ref1_start + ref1_count - 1], [t1, t1 + 23, t1 + 41]);
+
+    // Output (portrait 84×48) anchored at IMAGE_POSITION_OFFSET = 65536.
+    let out_start = ref1_start + ref1_count;
+    let off = IDEOGRAM46_IMAGE_POSITION_OFFSET;
+    assert_eq!(pos[out_start], [off, off, off]);
+    assert_eq!(pos[out_start + 1], [off, off, off + 1]);
+    assert_eq!(pos[out_start + 48], [off, off + 1, off]);
+    assert_eq!(pos[out_start + out_count - 1], [off, off + 83, off + 47]);
 }

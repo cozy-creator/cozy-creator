@@ -311,6 +311,28 @@ fn resolve_slot_checkpoint(
     None
 }
 
+/// Reduce `width:height` by GCD and clamp to `1:6..6:1`, matching
+/// `ideogram_4_6::magic_prompt::lowest_terms_aspect_ratio` and upstream `lora_magic_prompt.py`.
+fn ideogram46_lowest_terms_aspect_ratio(width: u32, height: u32) -> Option<String> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    const MAX_Q: u64 = 6;
+    if u64::from(width) > MAX_Q * u64::from(height) {
+        return Some("6:1".to_owned());
+    }
+    if u64::from(height) > MAX_Q * u64::from(width) {
+        return Some("1:6".to_owned());
+    }
+    let (mut a, mut b) = (width, height);
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    Some(format!("{}:{}", width / a, height / a))
+}
+
 /// Resolves an optional `rewriter` override (`None` / `"default"` -> `Ok(None)`, `"native"` ->
 /// tool's native prompt expander plan, or explicit model reference -> custom VLM checkpoint).
 #[allow(clippy::too_many_arguments)]
@@ -322,6 +344,7 @@ pub(crate) fn resolve_rewriter_override(
     draft_prompt: &str,
     mentions: &[RewriteMention],
     image_count: usize,
+    image_sizes: &[Option<(u32, u32)>],
     aspect_ratio: Option<&str>,
     default_system: &str,
     default_user: &str,
@@ -618,7 +641,22 @@ pub(crate) fn resolve_rewriter_override(
             .ok_or_else(|| missing_checkpoint("magic_prompt_lora"))?;
             let clean = clean_draft();
             let user = if has_images {
-                format!("USER PROMPT:\n{clean}")
+                let mut ratio_lines = Vec::new();
+                for (idx, dims) in image_sizes.iter().take(image_count).enumerate() {
+                    if let Some((w, h)) = *dims
+                        && let Some(ar) = ideogram46_lowest_terms_aspect_ratio(w, h)
+                    {
+                        ratio_lines.push(format!("  image {}: {ar}", idx + 1));
+                    }
+                }
+                if ratio_lines.is_empty() {
+                    format!("USER PROMPT:\n{clean}")
+                } else {
+                    format!(
+                        "REFERENCE IMAGE ASPECT RATIOS:\n{}\n\nUSER PROMPT:\n{clean}",
+                        ratio_lines.join("\n")
+                    )
+                }
             } else {
                 format!("Aspect ratio: {}\nPrompt: {clean}", ratio.unwrap_or("auto"))
             };
@@ -903,6 +941,7 @@ mod tests {
                 "a fox",
                 &[],
                 0,
+                &[],
                 Some("16:9"),
                 "sys",
                 "usr",
@@ -922,6 +961,7 @@ mod tests {
                 "a fox",
                 &[],
                 0,
+                &[],
                 None,
                 "sys",
                 "usr",
@@ -942,6 +982,7 @@ mod tests {
             "a red fox in snow",
             &[],
             0,
+            &[],
             None,
             "sys",
             "usr",
@@ -974,6 +1015,7 @@ mod tests {
                 description: None,
             }],
             1,
+            &[Some((768, 1344))],
             None,
             "sys",
             "usr",
@@ -1001,6 +1043,7 @@ mod tests {
             "poster reading ALPINE",
             &[],
             0,
+            &[],
             Some("3:4"),
             "sys",
             "usr",
@@ -1046,6 +1089,7 @@ mod tests {
                 },
             ],
             3,
+            &[],
             None,
             "sys",
             "usr",
@@ -1058,6 +1102,47 @@ mod tests {
         assert_eq!(
             ideo_edit.user,
             "USER PROMPT:\nEdit Image 1: this woman, replace her face with Image 2 Image 3"
+        );
+
+        // Ideogram 4.6 I2I Magic Prompt includes reduced reference aspect ratios for portrait
+        // (768×1344 -> 4:7) and landscape (1344×768 -> 7:4) inputs so Magic Prompt preserves
+        // each reference's exact geometry.
+        let ideo_i2i = resolve_rewriter_override(
+            Some("native"),
+            "ideogram-4-6/image",
+            None,
+            None,
+            "Place <edit:hero> into <bg>",
+            &[
+                RewriteMention {
+                    key: "hero".into(),
+                    role: "edit".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+                RewriteMention {
+                    key: "bg".into(),
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    asset_type: None,
+                    description: None,
+                },
+            ],
+            2,
+            &[Some((768, 1344)), Some((1344, 768))],
+            None,
+            "sys",
+            "usr",
+            &profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("ideogram i2i native plan");
+        assert_eq!(
+            ideo_i2i.user,
+            "REFERENCE IMAGE ASPECT RATIOS:\n  image 1: 4:7\n  image 2: 7:4\n\nUSER PROMPT:\nEdit Image 1: Place Image 1 into Image 2"
         );
 
         // P-H3-Image selects `:prompt_upsampler` component, preserves `<Picture N>: <__media__>`
@@ -1086,6 +1171,7 @@ mod tests {
                 },
             ],
             2,
+            &[],
             None,
             "sys",
             "usr",
@@ -1124,6 +1210,7 @@ mod tests {
                 },
             ],
             2,
+            &[],
             None,
             "sys",
             "usr",
@@ -1149,6 +1236,7 @@ mod tests {
             "A steam train crossing a stone viaduct",
             &[],
             0,
+            &[],
             None,
             "sys",
             "usr",
@@ -1173,6 +1261,7 @@ mod tests {
             "A sailboat gliding through fog",
             &[],
             0,
+            &[],
             None,
             "sys",
             "usr",
@@ -1196,6 +1285,7 @@ mod tests {
             "a fox",
             &[],
             0,
+            &[],
             None,
             "sys",
             "usr",
