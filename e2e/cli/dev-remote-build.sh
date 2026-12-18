@@ -152,6 +152,10 @@ def register():
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     shutil.copy2(binary, worker / "bin/cozy")
+    state.mkdir(parents=True, exist_ok=True)
+    # Keep the disposable loopback rental on the candidate `COZY` binary rather than letting
+    # rc-dev boot auto-update overwrite `worker/bin/cozy` with an older GitHub prerelease.
+    (state / "manual-engine-override").write_text("cl-1350-fixture\n")
     (worker / "home/.cargo").mkdir()
     (worker / "home/.cargo/bin").symlink_to(cargo / "bin")
     (worker / "home/.cozy/config.toml").write_text(
