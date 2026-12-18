@@ -98,8 +98,9 @@ pub(crate) async fn submit(
             .is_some_and(|scope| v.is_scope_accessible(scope, &owner)),
     };
     if can_reserve {
+        let reserve_scope = vault_scope.clone();
         tokio::task::spawn_blocking(move || {
-            crate::sealed_vault::within_optional_scope(vault_scope, || {
+            crate::sealed_vault::within_optional_scope(reserve_scope, || {
                 reserving
                     .service
                     .engine
@@ -114,17 +115,19 @@ pub(crate) async fn submit(
         })?;
     }
     tokio::task::spawn_blocking(move || {
-        // One submission at a time, its check and its staging together: a client resending
-        // an update it lost attaches to the first, even while that one is still staging
-        // and after its own client has gone.
-        let _one = SUBMITTING.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(update) = updates.update(&id) {
-            return Ok((false, state(&id, &update)));
-        }
-        // A machine still starting queues it, as an update in progress does: never refused.
-        stage(&updates, &runs, actor, owns, &id, request.spec, &identity.gpus, identity.readiness.proved())?;
-        let update = updates.update(&id).ok_or_else(|| Error::internal("update_unrecorded", "the update was not recorded"))?;
-        Ok((true, state(&id, &update)))
+        crate::sealed_vault::within_optional_scope(vault_scope, || {
+            // One submission at a time, its check and its staging together: a client resending
+            // an update it lost attaches to the first, even while that one is still staging
+            // and after its own client has gone.
+            let _one = SUBMITTING.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(update) = updates.update(&id) {
+                return Ok((false, state(&id, &update)));
+            }
+            // A machine still starting queues it, as an update in progress does: never refused.
+            stage(&updates, &runs, actor, owns, &id, request.spec, &identity.gpus, identity.readiness.proved())?;
+            let update = updates.update(&id).ok_or_else(|| Error::internal("update_unrecorded", "the update was not recorded"))?;
+            Ok((true, state(&id, &update)))
+        })
     })
     .await
     .map_err(stopped)?
@@ -224,6 +227,9 @@ fn stage(
             .filter(|h| h.len() == 64)
             .ok_or_else(|| Error::validation("invalid_digest", "an input digest is sha256:<64 hex>"))?;
         let mut object = runs.object(actor, sha256).map_err(|e| {
+            if e.status == Some(423) || e.code == "vault_locked" || e.code == "missing_vault_scope" {
+                return e;
+            }
             Error::conflict(
                 "input_unwritten",
                 format!("the {member} file {} is not held here; PUT it first: {}", input.digest, e.message),
