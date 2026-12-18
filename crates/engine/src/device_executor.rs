@@ -93,6 +93,11 @@ impl Services for Baseline {}
 #[derive(Clone)]
 pub(crate) struct Line(std::sync::Weak<Mutex<LocalStream>>);
 impl Line {
+    #[cfg(test)]
+    pub(crate) fn closed() -> Self {
+        Self(std::sync::Weak::new())
+    }
+
     /// Sends `command`, answered by nothing; false once the executor is gone.
     pub(crate) fn send(&self, command: &Command) -> bool {
         let Some(writer) = self.0.upgrade() else {

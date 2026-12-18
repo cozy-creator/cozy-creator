@@ -1448,8 +1448,8 @@ pub(crate) struct Pool {
     /// Each construction a cached executor holds, by `session_key` of the construction and its
     /// lane: its App, residency level, exact owner, and lane width, retained during its call.
     levels: Mutex<BTreeMap<String, ResidentLevel>>,
-    /// Active Tier 2 yieldable background GPU invokes keyed by `request_id` (`xs-262`).
-    active_yieldable: Mutex<BTreeMap<String, Arc<ActiveYieldable>>>,
+    /// Active Tier 2 yieldable background GPU invokes keyed by scope-qualified `RunKey` (`xs-262`).
+    active_yieldable: Mutex<BTreeMap<RunKey, Arc<ActiveYieldable>>>,
     /// Each envelope GPU and its measurement book, in envelope order.
     devices: Vec<Device>,
     /// Every pair of its GPUs reaches the other over NVLink (NVML): the link a group crosses.
@@ -1851,7 +1851,7 @@ enum Tier2YieldPhase {
 }
 
 struct ActiveYieldable {
-    request_id: String,
+    run_key: RunKey,
     lane: std::ops::Range<usize>,
     priority: api::machine::RequestPriority,
     line: device_executor::Line,
@@ -1862,14 +1862,14 @@ struct ActiveYieldable {
 /// completes, errors, or unwinds (`xs-262`).
 struct ActiveYieldableReg<'a> {
     pool: &'a Pool,
-    request_id: String,
+    run_key: RunKey,
     active: Option<Arc<ActiveYieldable>>,
 }
 
 impl Drop for ActiveYieldableReg<'_> {
     fn drop(&mut self) {
         if self.active.is_some() {
-            self.pool.active_yieldable.lock().unwrap().remove(&self.request_id);
+            self.pool.active_yieldable.lock().unwrap().remove(&self.run_key);
         }
     }
 }
@@ -1893,7 +1893,7 @@ impl Drop for Tier2ResumeGuard {
             *phase = Tier2YieldPhase::Running;
         }
         let _ = self.yieldable.line.send(&Command::Resume(executor_api::Resume {
-            request_id: self.yieldable.request_id.clone(),
+            request_id: self.yieldable.run_key.id.clone(),
         }));
     }
 }
@@ -4609,19 +4609,11 @@ impl Pool {
                     || cap.entrypoints.iter().any(|ep| ep == entrypoint))
         })?;
         let avail = self.devices.len() as u32;
-        let mut degrees: Vec<u32> = cap
-            .supported_degrees
-            .iter()
-            .copied()
-            // Defense-in-depth (Owner decision 2026-12-18, cl-1435): drop unsupported degree 3
-            // even if an older runtime binary still advertises it; keep degree 7 (`[1, 2, 4, 7, 8]`).
-            .filter(|&d| d >= 1 && d <= avail && d != 3)
-            .collect();
+        let mut degrees = api::estimate::sanitize_ulysses_degrees(&cap.supported_degrees, avail);
         if !degrees.contains(&1) {
             degrees.push(1);
+            degrees.sort_unstable();
         }
-        degrees.sort_unstable();
-        degrees.dedup();
         if degrees.iter().any(|&d| d > 1) {
             Some(degrees)
         } else {
@@ -6361,7 +6353,7 @@ impl Pool {
                     drop(phase);
                     tracing::info!(
                         root = ?root,
-                        yielded_run = %y.request_id,
+                        yielded_run = %y.run_key,
                         gpu = %self.devices[device].entry,
                         freed_mib = freed_bytes >> 20,
                         "tier2 step-boundary yielded GPU leased to interactive VLM (xs-262)"
@@ -6370,7 +6362,8 @@ impl Pool {
                         "event": "tier2_yield_interactive_admit",
                         "root": root.seq,
                         "scope": root.scope,
-                        "yielded_run": y.request_id,
+                        "yielded_run": y.run_key.id,
+                        "yielded_scope": y.run_key.scope,
                         "plan": plan.construction,
                         "gpu": self.devices[device].entry,
                         "freed_bytes": freed_bytes,
@@ -6405,7 +6398,7 @@ impl Pool {
         // (skipping runs already in peak VAE decode or declined).
         for y in &candidates {
             if engine
-                .get(&y.request_id)
+                .get_in_scope(&y.run_key)
                 .ok()
                 .is_some_and(|rec| is_in_peak_vae_stage(&rec))
             {
@@ -6426,13 +6419,13 @@ impl Pool {
             };
             if should_send {
                 let sent = y.line.send(&Command::Yield(executor_api::Yield {
-                    request_id: y.request_id.clone(),
+                    request_id: y.run_key.id.clone(),
                     reason: "interactive_preempt".into(),
                 }));
                 if sent {
                     tracing::info!(
                         root = ?root,
-                        target_run = %y.request_id,
+                        target_run = %y.run_key,
                         lane = ?y.lane,
                         "tier2 requested cooperative step-boundary yield for interactive VLM (xs-262)"
                     );
@@ -6467,7 +6460,7 @@ impl Pool {
                             };
                             if resume_unclaimed {
                                 let _ = watch_y.line.send(&Command::Resume(executor_api::Resume {
-                                    request_id: watch_y.request_id.clone(),
+                                    request_id: watch_y.run_key.id.clone(),
                                 }));
                             }
                         });
@@ -9047,7 +9040,7 @@ impl Pool {
         let stoppable = session.executor.stoppable(id);
         engine.watch_previews(id, session.executor.previews(id));
         engine.notify_activity(); // Queued work may have arrived before this executor became ready.
-        self.invoked(run_key);
+        self.invoked(run_key.clone());
         if degree > 0 && !plan.slots.is_empty() {
             session.user.get_or_insert_default().last_invoked = Some(construction.clone());
             self.record_active_gpu_level(&session, &construction);
@@ -9098,7 +9091,7 @@ impl Pool {
         self.sync_external_busy_gpus_to_node_daemons();
         let _yieldable_reg = if degree > 0 && session.executor.hello.step_yield > 0 {
             let entry = Arc::new(ActiveYieldable {
-                request_id: id.to_owned(),
+                run_key: run_key.clone(),
                 lane: start..start + degree as usize,
                 priority: record.invocation.priority,
                 line: session.executor.line(),
@@ -9107,17 +9100,17 @@ impl Pool {
             self.active_yieldable
                 .lock()
                 .unwrap()
-                .insert(id.to_owned(), Arc::clone(&entry));
+                .insert(run_key.clone(), Arc::clone(&entry));
             callbacks.active_yieldable = Some(Arc::clone(&entry));
             ActiveYieldableReg {
                 pool: self,
-                request_id: id.to_owned(),
+                run_key,
                 active: Some(entry),
             }
         } else {
             ActiveYieldableReg {
                 pool: self,
-                request_id: String::new(),
+                run_key,
                 active: None,
             }
         };
@@ -14075,6 +14068,158 @@ if __name__ == "__main__":
         }
         drop(dispatched_b);
         assert!(pool.running.lock().unwrap().is_empty());
+
+        pool.stop().expect("stop pool");
+    }
+
+    #[test]
+    fn active_yieldable_isolates_same_run_id_across_scopes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+        let mut cfg: GpuConfig =
+            serde_json::from_value(serde_json::json!({ "devices": "0,1" })).expect("gpu config");
+        cfg.inventory = (0..2)
+            .map(|idx| crate::machine::receipt::Gpu {
+                device_index: idx,
+                device_name: "Mock GPU".into(),
+                device_uuid: format!("GPU-yield-{idx}"),
+                driver_version: "570.0".into(),
+                memory_bytes: 24 << 30,
+                pci_bus_id: format!("0000:0{}:00.0", idx + 1),
+                compute_cap: "8.9".into(),
+                memory_class: "discrete".into(),
+            })
+            .collect();
+        let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
+        let engine = Engine::open_with_options(
+            &dir.path().join("exec"),
+            store,
+            false,
+            api::config::EncryptObjects::Ephemeral,
+            false,
+        )
+        .expect("engine");
+        pool.wake_on_freed(&engine);
+        let vault = engine.sealed_vault().expect("sealed vault");
+        vault.unlock_scope("project:yield-a", [0x51; 32], "actor-a").unwrap();
+        vault.unlock_scope("project:yield-b", [0x52; 32], "actor-b").unwrap();
+
+        let accept_in = |scope: &str, actor: &str, req_id: &str| {
+            crate::sealed_vault::within_scope(scope.into(), || {
+                let accepting = crate::journal::Accepting {
+                    id: req_id,
+                    digest: &format!("sha256:{req_id}"),
+                    invocation: crate::journal::Invocation {
+                        package: "org/a".into(),
+                        entrypoint: "generate".into(),
+                        ..Default::default()
+                    },
+                    objects: &[],
+                    spec: b"{}",
+                };
+                engine
+                    .accept_runs(actor, vec![accepting], false)
+                    .unwrap()
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .0
+            })
+        };
+
+        let rec_a = accept_in("project:yield-a", "actor-a", "req-yield-a");
+        let rec_b = accept_in("project:yield-b", "actor-b", "req-yield-b");
+        assert_eq!(rec_a.id, rec_b.id, "both scopes share SQLite autoincrement id == 1");
+
+        // Mark scope B's run "1" (on GPU 1, preferred first by lane.end) as in peak VAE decode;
+        // scope A's run "1" (on GPU 0) stays in normal denoising.
+        crate::sealed_vault::within_scope("project:yield-b".into(), || {
+            engine
+                .observe_progress(
+                    &rec_b.id,
+                    1,
+                    serde_json::json!({"phase": "decode", "stage": "vae_decode"}).to_string(),
+                )
+                .unwrap();
+        });
+
+        let key_a = RunKey::new(Some("project:yield-a".into()), &rec_a.id);
+        let key_b = RunKey::new(Some("project:yield-b".into()), &rec_b.id);
+        let entry_a = Arc::new(ActiveYieldable {
+            run_key: key_a.clone(),
+            lane: 0..1,
+            priority: api::machine::RequestPriority::Background,
+            line: device_executor::Line::closed(),
+            phase: Mutex::new(Tier2YieldPhase::Running),
+        });
+        let entry_b = Arc::new(ActiveYieldable {
+            run_key: key_b.clone(),
+            lane: 1..2,
+            priority: api::machine::RequestPriority::Background,
+            line: device_executor::Line::closed(),
+            phase: Mutex::new(Tier2YieldPhase::Running),
+        });
+
+        {
+            let mut map = pool.active_yieldable.lock().unwrap();
+            map.insert(key_a.clone(), Arc::clone(&entry_a));
+            map.insert(key_b.clone(), Arc::clone(&entry_b));
+            assert_eq!(
+                map.len(),
+                2,
+                "both scopes' id == 1 must coexist in Pool::active_yieldable"
+            );
+        }
+        let reg_a = ActiveYieldableReg {
+            pool: &pool,
+            run_key: key_a.clone(),
+            active: Some(Arc::clone(&entry_a)),
+        };
+        let reg_b = ActiveYieldableReg {
+            pool: &pool,
+            run_key: key_b.clone(),
+            active: Some(Arc::clone(&entry_b)),
+        };
+
+        // Occupy both GPUs so Tier 2 candidate evaluation runs (`free_devices().is_empty()`).
+        let _hold_a = pool.allocations.register(RootKey::new(key_a.scope.clone(), rec_a.root_seq()), 1);
+        let _hold_b = pool.allocations.register(RootKey::new(key_b.scope.clone(), rec_b.root_seq()), 1);
+        let mut claims = vec![None; 2];
+        let _ = pool.allocations.lane(&RootKey::new(key_a.scope.clone(), rec_a.root_seq()), &mut claims);
+        let _ = pool.allocations.lane(&RootKey::new(key_b.scope.clone(), rec_b.root_seq()), &mut claims);
+
+        let llm_exec = crate::native_executor::NativeExecutor::Llm(std::path::PathBuf::from("cozy-llama"));
+        let plan = Plan::weightless("gen", "qwen4", "ask", 1);
+        let interactive_root = RootKey::new(Some("project:yield-a".into()), 99);
+        // No ambient scope set: `try_tier2_yield_interactive_place` must use `engine.get_in_scope(&y.run_key)`.
+        // Scope B's run "1" (lane 1..2, evaluated first) is in `vae_decode` -> skipped (stays Running).
+        // Scope A's run "1" (lane 0..1) is NOT in VAE decode -> attempted (closed Line -> Declined).
+        let _ = pool.try_tier2_yield_interactive_place(
+            &engine,
+            &plan,
+            &interactive_root,
+            Some(&llm_exec),
+        );
+        assert!(
+            matches!(*entry_b.phase.lock().unwrap(), Tier2YieldPhase::Running),
+            "scope B's run 1 in peak VAE decode must be skipped via engine.get_in_scope"
+        );
+        assert!(
+            matches!(*entry_a.phase.lock().unwrap(), Tier2YieldPhase::Declined),
+            "scope A's run 1 (not in VAE decode) must be reached independently"
+        );
+
+        // Dropping reg_a must remove only key_a while keeping key_b registered.
+        drop(reg_a);
+        {
+            let map = pool.active_yieldable.lock().unwrap();
+            assert_eq!(map.len(), 1);
+            assert!(!map.contains_key(&key_a));
+            assert!(map.contains_key(&key_b));
+        }
+        drop(reg_b);
+        assert!(pool.active_yieldable.lock().unwrap().is_empty());
 
         pool.stop().expect("stop pool");
     }

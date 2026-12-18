@@ -129,6 +129,41 @@ struct Gpu {
     /// Out of service: a killed executor stuck in the kernel holds its memory (cl-935).
     out: bool,
 }
+impl Gpu {
+    /// Whether any Tier 1 shared or Tier 2 step-yielded interactive tenant currently occupies this GPU.
+    fn has_interactive_tenant(&self) -> bool {
+        self.shared_interactive.is_some() || self.yielded_interactive.is_some()
+    }
+    /// Whether any active call or interactive co-tenant is executing on this GPU (ignoring lane
+    /// reservation `root` between steps and `out`-of-service status).
+    fn has_active_execution(&self) -> bool {
+        self.calling > 0 || self.has_interactive_tenant()
+    }
+    /// Whether this GPU is completely unoccupied (no lane holder, no active call, and no
+    /// interactive tenant; ignores `out`-of-service status).
+    fn is_idle(&self) -> bool {
+        self.root.is_none() && !self.has_active_execution()
+    }
+    /// All occupant slots on this GPU in priority order (lane holder, active call root, Tier 1
+    /// shared interactive co-tenant, Tier 2 step-yielded interactive tenant).
+    fn occupants(&self) -> [Option<&RootKey>; 4] {
+        [
+            self.root.as_ref(),
+            self.running.as_ref(),
+            self.shared_interactive.as_ref(),
+            self.yielded_interactive.as_ref(),
+        ]
+    }
+    /// Whether `root` holds this GPU in any role (lane, active call, Tier 1 shared interactive
+    /// slot, or Tier 2 step-yielded interactive slot).
+    fn holds(&self, root: &RootKey) -> bool {
+        self.occupants().into_iter().flatten().any(|r| r == root)
+    }
+    /// Primary holder root for occupancy/ETA snapshots (`device_states`).
+    fn primary_holder(&self) -> Option<RootKey> {
+        self.occupants().into_iter().flatten().next().cloned()
+    }
+}
 struct Root {
     width: usize,
     priority: RequestPriority,
@@ -325,10 +360,7 @@ impl Table {
     fn free(&self, device: usize, root: &RootKey, claims: &Claims) -> bool {
         let gpu = &self.gpus[device];
         !gpu.out
-            && gpu.root.is_none()
-            && gpu.calling == 0
-            && gpu.shared_interactive.is_none()
-            && gpu.yielded_interactive.is_none()
+            && gpu.is_idle()
             && claims
                 .get(device)
                 .and_then(Option::as_ref)
@@ -353,13 +385,8 @@ impl Table {
     /// `root`'s own claim from an earlier step this pass hides none of them.
     fn other(&self, lane: Range<usize>, root: &RootKey, claims: &Claims) -> Option<RootKey> {
         lane.flat_map(|d| {
-            [
-                claims.get(d).and_then(Option::as_ref),
-                self.gpus[d].root.as_ref(),
-                self.gpus[d].running.as_ref(),
-                self.gpus[d].shared_interactive.as_ref(),
-                self.gpus[d].yielded_interactive.as_ref(),
-            ]
+            std::iter::once(claims.get(d).and_then(Option::as_ref))
+                .chain(self.gpus[d].occupants())
         })
         .flatten()
         .filter(|other| *other != root)
@@ -392,11 +419,7 @@ impl Table {
         self.gpus
             .iter()
             .filter(|gpu| gpu.root.as_ref() == Some(root))
-            .all(|gpu| {
-                gpu.calling == 0
-                    && gpu.shared_interactive.is_none()
-                    && gpu.yielded_interactive.is_none()
-            })
+            .all(|gpu| !gpu.has_active_execution())
     }
     /// A higher-ranked root (or `Interactive` waiter) waits for `root`'s lane: it starts no new step.
     fn yielding(&self, root: &RootKey, claims: &Claims) -> bool {
@@ -596,20 +619,14 @@ impl Allocations {
         self.table.lock().unwrap().roots.get(root).map_or(0, |r| r.width)
     }
     /// Envelope indices of GPUs currently in service and idle (neither held by a root nor running
-    /// any exclusive or shared interactive call), in ascending index order (`#4474`, `xs-262`).
+    /// any exclusive, shared, or step-yielded interactive call), in ascending index order (`#4474`, `xs-262`).
     pub(crate) fn free_devices(&self) -> Vec<usize> {
         let table = self.table.lock().unwrap();
         table
             .gpus
             .iter()
             .enumerate()
-            .filter(|(_, gpu)| {
-                !gpu.out
-                    && gpu.root.is_none()
-                    && gpu.calling == 0
-                    && gpu.shared_interactive.is_none()
-                    && gpu.yielded_interactive.is_none()
-            })
+            .filter(|(_, gpu)| !gpu.out && gpu.is_idle())
             .map(|(idx, _)| idx)
             .collect()
     }
@@ -620,15 +637,7 @@ impl Allocations {
         table
             .gpus
             .iter()
-            .map(|gpu| {
-                let busy = gpu.root.is_some() || gpu.calling > 0 || gpu.shared_interactive.is_some();
-                let holder = gpu
-                    .root
-                    .clone()
-                    .or_else(|| gpu.running.clone())
-                    .or_else(|| gpu.shared_interactive.clone());
-                (gpu.out, busy, holder)
-            })
+            .map(|gpu| (gpu.out, !gpu.is_idle(), gpu.primary_holder()))
             .collect()
     }
     /// A registered root that has never held a lane: its width is still the machine's to choose (`choose`).
@@ -886,11 +895,7 @@ impl Allocations {
                     .and_then(Option::as_ref)
                     .is_none_or(|c| Some(c) == root);
                 let free_or_yieldable = match &gpu.root {
-                    None => {
-                        gpu.calling == 0
-                            && gpu.shared_interactive.is_none()
-                            && gpu.yielded_interactive.is_none()
-                    }
+                    None => !gpu.has_active_execution(),
                     Some(holder) => {
                         table.priority_of(holder) < priority && table.between_steps(holder)
                     }
@@ -921,8 +926,7 @@ impl Allocations {
             let shared = family.is_some() && gpu.caller.as_ref() == family;
             !gpu.out
                 && placed
-                && gpu.shared_interactive.is_none()
-                && gpu.yielded_interactive.is_none()
+                && !gpu.has_interactive_tenant()
                 && (gpu.calling == 0 || shared)
         }) && !(registered && root.is_some_and(|root| table.yielding(root, claims)) && !table.continuing(family));
         if !usable {
@@ -985,11 +989,11 @@ impl Allocations {
             return None;
         }
         let gpu = table.gpus.get_mut(device)?;
-        if gpu.out || gpu.shared_interactive.is_some() || gpu.yielded_interactive.is_some() {
+        if gpu.out || gpu.has_interactive_tenant() {
             return None;
         }
         // Tier 1 is only for sharing a busy 1-GPU render; an idle GPU uses Tier 0 exclusive placement.
-        if gpu.root.is_none() && gpu.calling == 0 {
+        if gpu.is_idle() {
             return None;
         }
         gpu.shared_interactive = Some(root.clone());
@@ -1013,10 +1017,10 @@ impl Allocations {
     ) -> Option<Permit> {
         let mut table = self.table.lock().unwrap();
         let gpu = table.gpus.get_mut(device)?;
-        if gpu.out || gpu.shared_interactive.is_some() || gpu.yielded_interactive.is_some() {
+        if gpu.out || gpu.has_interactive_tenant() {
             return None;
         }
-        if gpu.root.is_none() && gpu.calling == 0 {
+        if gpu.is_idle() {
             return None;
         }
         gpu.yielded_interactive = Some(root.clone());
@@ -1060,12 +1064,7 @@ impl Allocations {
             .unwrap()
             .gpus
             .iter()
-            .any(|gpu| {
-                gpu.root.as_ref() == Some(root)
-                    || gpu.running.as_ref() == Some(root)
-                    || gpu.shared_interactive.as_ref() == Some(root)
-                    || gpu.yielded_interactive.as_ref() == Some(root)
-            })
+            .any(|gpu| gpu.holds(root))
     }
     /// Envelope indices of GPUs currently held by request `root` (its lane, active call slot,
     /// Tier 1 shared interactive slot, or Tier 2 yielded interactive slot), in ascending index order.
@@ -1076,25 +1075,17 @@ impl Allocations {
             .gpus
             .iter()
             .enumerate()
-            .filter(|(_, gpu)| {
-                gpu.root.as_ref() == Some(root)
-                    || gpu.running.as_ref() == Some(root)
-                    || gpu.shared_interactive.as_ref() == Some(root)
-                    || gpu.yielded_interactive.as_ref() == Some(root)
-            })
+            .filter(|(_, gpu)| gpu.holds(root))
             .map(|(idx, _)| idx)
             .collect()
     }
     /// Machine upkeep on `devices` (ending idle executors): no call or interactive co-tenant there.
     pub(crate) fn upkeep(self: &Arc<Self>, devices: Range<usize>) -> Option<Permit> {
         let mut table = self.table.lock().unwrap();
-        if devices.clone().any(|d| {
-            table.gpus.get(d).is_none_or(|gpu| {
-                gpu.calling > 0
-                    || gpu.shared_interactive.is_some()
-                    || gpu.yielded_interactive.is_some()
-            })
-        }) {
+        if devices
+            .clone()
+            .any(|d| table.gpus.get(d).is_none_or(Gpu::has_active_execution))
+        {
             return None;
         }
         let lane_len = devices.len();
@@ -1836,5 +1827,50 @@ mod tests {
         assert!(allocs.devices_held(&rk(2)).is_empty());
         allocs.release(&rk(1));
         assert!(allocs.devices_held(&rk(1)).is_empty());
+    }
+
+    #[test]
+    fn device_states_reports_tier2_yielded_interactive_gpu_as_busy_and_held() {
+        let allocs = Allocations::new(2);
+        let _hold_bg = allocs.register(rk(1), 1);
+        let mut claims = vec![None; 2];
+        let (lane, _) = allocs.lane(&rk(1), &mut claims);
+        assert_eq!(lane, Lane::Held { lane: 0..1, new: true });
+        let bg_call = allocs
+            .call(Some(&rk(1)), Some(&fk("bg-1")), 0..1, &claims)
+            .expect("background call permit");
+
+        // Admit Tier 2 step-yielded interactive VLM on GPU 0.
+        let yielded_permit = allocs
+            .call_yielded_interactive(&rk(2), 0)
+            .expect("tier2 yielded interactive permit");
+        assert_eq!(
+            allocs.device_states(),
+            vec![(false, true, Some(rk(1))), (false, false, None)]
+        );
+        assert_eq!(allocs.free_devices(), vec![1]);
+
+        // Even if the paused background render releases its lane and drops its call permit while
+        // the Tier 2 interactive VLM is still running, `device_states()` MUST still report GPU 0
+        // as busy and held by the Tier 2 interactive root (never idle/unheld!).
+        allocs.release(&rk(1));
+        drop(bg_call);
+        assert_eq!(
+            allocs.device_states(),
+            vec![(false, true, Some(rk(2))), (false, false, None)],
+            "Tier 2 yielded_interactive GPU must be reported as busy and held by the interactive root"
+        );
+        assert_eq!(allocs.free_devices(), vec![1]);
+        assert!(allocs.holds(&rk(2)));
+        assert_eq!(allocs.devices_held(&rk(2)), vec![0]);
+
+        // Dropping the Tier 2 permit returns GPU 0 to idle across both `device_states()` and
+        // `free_devices()`.
+        drop(yielded_permit);
+        assert_eq!(
+            allocs.device_states(),
+            vec![(false, false, None), (false, false, None)]
+        );
+        assert_eq!(allocs.free_devices(), vec![0, 1]);
     }
 }
