@@ -30,7 +30,8 @@ use std::time::Instant;
 
 use minimax_h3::audio_vae::{H3AudioVae, H3AudioVaeConfig};
 use minimax_h3::continuation::{
-    AVContext, AVContextAudio, AVContextVideo, Carry, ContinuationPlan, Rational, RenderProvenance,
+    AUDIO_TICKS, AVContext, AVContextAudio, AVContextVideo, CONTEXT_FRAMES, Carry,
+    ContinuationPlan, RETAKE_PREFIX_FRAMES, RETAKE_SUFFIX_FRAMES, Rational, RenderProvenance,
     RetakePlan, align_context_rows, carries, export_context, unprotect_carried,
 };
 use minimax_h3::mux::splice_retake_mp4;
@@ -43,9 +44,9 @@ use minimax_h3::plates::{
 };
 use minimax_h3::ref2va::{
     AnchorLatentInput, ClipRows, DeterministicNormalRng, GaussianRng, GuideLatentInput,
-    H3_QWEN_TEMPORAL_PATCH_SIZE, H3_QWEN_VIDEO_SAMPLE_FPS, Ref2VaPackedPlan, RefKind,
-    RefLayoutEntry, VisualConditionLatent, clip_latent_frames, clip_size,
-    pack_ref2va_noised_latents, validate_reference_policy, within_ratio,
+    H3_QWEN_TEMPORAL_PATCH_SIZE, H3_QWEN_VIDEO_SAMPLE_FPS, H3_REFERENCE_IMAGE_SHORT_EDGE,
+    Ref2VaPackedPlan, RefKind, RefLayoutEntry, VisualConditionLatent, clip_latent_frames,
+    clip_size, pack_ref2va_noised_latents, validate_reference_policy, within_ratio,
 };
 use minimax_h3::regenerate::{
     H3_REGENERATE_STARTS, H3_VIDEO_LATENT_MEAN, H3_VIDEO_LATENT_STD, LatentResizer3D,
@@ -76,10 +77,10 @@ use minimax_h3::video_vae::tiling::{
 use minimax_h3::MinimaxH3Modulation;
 use minimax_h3::{
     H3_AUDIO_CHANNELS, H3_AUDIO_SAMPLING_RATE, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT,
-    H3_DEFAULT_WIDTH, H3_FPS, H3_VAE_SPATIAL_COMPRESSION, H3DualSchedule, KeyframeAnchor,
-    MinimaxH3Config, MinimaxH3Variant, align_num_frames, audio_latent_num_frames,
-    frames_for_duration, patchify_video_latents, resolve_canvas_size, unpatchify_video_latents,
-    video_latent_num_frames,
+    H3_DEFAULT_WIDTH, H3_FPS, H3_MAX_DURATION_S, H3_MAX_FRAMES, H3_MIN_DURATION_S, H3_MIN_FRAMES,
+    H3_VAE_SPATIAL_COMPRESSION, H3DualSchedule, KeyframeAnchor, MinimaxH3Config, MinimaxH3Variant,
+    align_num_frames, audio_latent_num_frames, frames_for_duration, patchify_video_latents,
+    resolve_canvas_size, unpatchify_video_latents, video_latent_num_frames,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -415,6 +416,14 @@ pub const H3_DEFAULT_DURATION_S: u32 = 5;
 pub const H3_DEFAULT_FULL_STEPS: usize = 30;
 /// Default PDD-8 Turbo denoising steps for MiniMax-H3.
 pub const H3_DEFAULT_TURBO_STEPS: usize = 8;
+/// Default reference image short edge for Ref2VA standard/draft profiles (`h3.py`).
+pub const H3_DEFAULT_REF_IMAGE_SHORT_EDGE: u32 = 1024;
+/// Qwen3-VL multimodal conditioner vision-token budget (`official.py::MAX_CONDITIONER_VISION_TOKENS`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const H3_MAX_CONDITIONER_VISION_TOKENS: usize = 32_768;
+/// Step-down ladder for Ref2VA picture reference short edges (`h3.py::_SHORT_EDGE_LADDER`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const H3_REF_SHORT_EDGE_LADDER: [u32; 6] = [2048, 1536, 1024, 768, 512, 256];
 
 /// Input media source accepted in MiniMax-H3 requests (staged Engine asset input, or internal
 /// in-memory buffers for Orbit orchestration and tests — never parsed from untrusted JSON).
@@ -458,6 +467,81 @@ impl MediaSource {
             *self = Self::Staged(resolved);
         }
         Ok(())
+    }
+
+    /// Probe image `(width, height)` from inline RGB or a staged image file without full decode.
+    pub fn probe_image_dimensions(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::InlineRgb { width, height, .. } => {
+                (*width > 0 && *height > 0).then_some((*width, *height))
+            }
+            Self::Staged(path) => strassen_media::probe_file(path)
+                .and_then(|h| (h.width > 0 && h.height > 0).then_some((h.width, h.height))),
+            _ => None,
+        }
+    }
+
+    /// Probe video `(width, height)` from inline video or a staged MP4 file.
+    pub fn probe_video_dimensions(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::InlineVideo { width, height, .. } => {
+                (*width > 0 && *height > 0).then_some((*width, *height))
+            }
+            Self::Staged(path) => Mp4Reader::probe(path)
+                .ok()
+                .and_then(|p| (p.width > 0 && p.height > 0).then_some((p.width, p.height))),
+            _ => None,
+        }
+    }
+
+    /// Probe video total frame count on H3's 24 fps presentation clock, returning
+    /// `(frames_at_24fps, is_exact_24fps_count)`.
+    pub fn probe_video_24fps_frame_count(&self) -> Option<(usize, bool)> {
+        match self {
+            Self::InlineVideo {
+                num_frames, fps, ..
+            } => {
+                if *num_frames == 0 {
+                    return None;
+                }
+                if !fps.is_finite() || *fps <= 0.0 || (*fps - f64::from(H3_FPS)).abs() <= 0.05 {
+                    Some((*num_frames, true))
+                } else {
+                    let frames = (((*num_frames as f64) / *fps) * f64::from(H3_FPS))
+                        .round()
+                        .max(1.0) as usize;
+                    Some((frames, false))
+                }
+            }
+            Self::Staged(path) => {
+                let probe = Mp4Reader::probe(path).ok()?;
+                let fps = probe.fps();
+                if fps.is_finite()
+                    && (fps - f64::from(H3_FPS)).abs() <= 0.05
+                    && let Some(fc) = probe.frame_count
+                    && fc > 0
+                {
+                    return Some((fc as usize, true));
+                }
+                if let Some(dur) = probe.duration_secs
+                    && dur.is_finite()
+                    && dur > 0.0
+                {
+                    let frames = (dur * f64::from(H3_FPS)).round().max(1.0) as usize;
+                    return Some((frames, false));
+                }
+                if let Some(fc) = probe.frame_count
+                    && fc > 0
+                    && fps.is_finite()
+                    && fps > 0.0
+                {
+                    let frames = (((fc as f64) / fps) * f64::from(H3_FPS)).round().max(1.0) as usize;
+                    return Some((frames, false));
+                }
+                None
+            }
+            _ => None,
+        }
     }
 }
 
@@ -531,6 +615,8 @@ pub struct MinimaxH3Request {
     pub width: u32,
     pub height: u32,
     pub aspect_ratio: Option<String>,
+    /// Whether the caller explicitly pinned `aspect_ratio`, `width`, or `height`.
+    pub explicit_dimensions: bool,
     pub steps: usize,
     pub seed: u64,
     /// Runtime LoRAs populated strictly from trusted internal bindings (e.g. Orbit's worker-extracted
@@ -762,8 +848,15 @@ impl MinimaxH3Request {
                     total_dur_s = total_dur_s.saturating_add(dur_s);
                 }
             }
+            if total_dur_s > H3_MAX_DURATION_S {
+                return Err(format!(
+                    "minimax-h3 single-pass generation supports at most {H3_MAX_DURATION_S} s \
+                     ({H3_MAX_FRAMES} frames), got {total_dur_s} s across beats; \
+                     chain shots longer than {H3_MAX_DURATION_S} s with `pickup`"
+                ));
+            }
             if total_dur_s > 0 {
-                beats_duration_s = Some(total_dur_s.clamp(1, 60));
+                beats_duration_s = Some(total_dur_s);
             }
 
             let raw_body = if let Some(single) = raw_single_beat {
@@ -1278,6 +1371,8 @@ impl MinimaxH3Request {
                     .ok_or_else(|| "`height` must be a positive integer".to_owned())?,
             ),
         };
+        let explicit_dimensions =
+            aspect_ratio.is_some() || explicit_w.is_some() || explicit_h.is_some();
         let (width, height) = if explicit_w.is_some() || explicit_h.is_some() {
             let rule = strassen_media::fit::SizeRule::new(
                 H3_CANVAS_MULTIPLE,
@@ -1297,7 +1392,8 @@ impl MinimaxH3Request {
             (default_w, default_h)
         };
 
-        // Duration & aligned frame count (`17k + 5` grid).
+        // Duration & aligned frame count (`17k + 5` grid, trained single-pass envelope 5..=15 s /
+        // `H3_MIN_FRAMES..=H3_MAX_FRAMES` = `124..=362` frames).
         let explicit_frames = obj
             .get("num_frames")
             .or_else(|| obj.get("frames"))
@@ -1308,23 +1404,84 @@ impl MinimaxH3Request {
                 .and_then(|n| u32::try_from(n).ok())
                 .ok_or_else(|| "`num_frames`/`frames` must be a positive integer".to_owned())?;
             let aligned = align_num_frames(raw_f).map_err(|e| e.to_string())?;
-            let dur = aligned.div_ceil(H3_FPS).max(1);
-            (dur, aligned)
-        } else {
-            let dur = match obj.get("duration_s").or_else(|| obj.get("duration")) {
-                None | Some(Value::Null) => beats_duration_s.unwrap_or(H3_DEFAULT_DURATION_S),
-                Some(v) => {
-                    let d = v
-                        .as_u64()
-                        .or_else(|| v.as_f64().filter(|f| *f > 0.0).map(|f| f.round() as u64))
-                        .and_then(|n| u32::try_from(n).ok())
-                        .ok_or_else(|| "`duration_s` must be a positive number".to_owned())?;
-                    if d == 0 || d > 60 {
-                        return Err("`duration_s` must be in 1..=60".into());
-                    }
-                    d
-                }
+            if aligned > H3_MAX_FRAMES {
+                return Err(format!(
+                    "minimax-h3 single-pass generation supports at most {H3_MAX_DURATION_S} s \
+                     ({H3_MAX_FRAMES} aligned frames), got {aligned} frames ({raw_f} requested); \
+                     use `pickup` continuation for shots longer than {H3_MAX_DURATION_S} s"
+                ));
+            }
+            let bounded = if aligned < H3_MIN_FRAMES {
+                warnings.push(format!(
+                    "requested {raw_f} frames is below MiniMax-H3's trained {H3_MIN_DURATION_S} s \
+                     minimum ({H3_MIN_FRAMES} frames); sampling {H3_MIN_FRAMES} frames"
+                ));
+                H3_MIN_FRAMES
+            } else {
+                aligned
             };
+            let dur = bounded.div_ceil(H3_FPS).max(1);
+            (dur, bounded)
+        } else if let Some(v) = obj
+            .get("duration_s")
+            .or_else(|| obj.get("duration"))
+            .filter(|v| !v.is_null())
+        {
+            let d = v
+                .as_u64()
+                .or_else(|| v.as_f64().filter(|f| *f > 0.0).map(|f| f.round() as u64))
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "`duration_s` must be a positive number".to_owned())?;
+            if d == 0 || d > H3_MAX_DURATION_S {
+                return Err(format!(
+                    "minimax-h3 single-pass `duration_s` must be in 1..={H3_MAX_DURATION_S} \
+                     (got {d}); use `pickup` continuation for shots longer than {H3_MAX_DURATION_S} s"
+                ));
+            }
+            let aligned = frames_for_duration(d).map_err(|e| e.to_string())?;
+            let bounded = if aligned < H3_MIN_FRAMES {
+                warnings.push(format!(
+                    "requested duration {d} s is below MiniMax-H3's trained {H3_MIN_DURATION_S} s \
+                     minimum ({H3_MIN_FRAMES} frames); sampling {H3_MIN_FRAMES} frames"
+                ));
+                H3_MIN_FRAMES
+            } else {
+                aligned
+            };
+            (d, bounded)
+        } else if let Some(d) = beats_duration_s {
+            let aligned = frames_for_duration(d).map_err(|e| e.to_string())?;
+            let bounded = if aligned < H3_MIN_FRAMES {
+                warnings.push(format!(
+                    "requested beats duration {d} s is below MiniMax-H3's trained \
+                     {H3_MIN_DURATION_S} s minimum ({H3_MIN_FRAMES} frames); sampling {H3_MIN_FRAMES} frames"
+                ));
+                H3_MIN_FRAMES
+            } else {
+                aligned
+            };
+            (d, bounded)
+        } else if let Some(ref ret) = retake {
+            // Retake window duration derives from `[start_s, end_s]` (+ 22-frame prefix) instead
+            // of falling back to the 5 s default.
+            let start_f = (ret.start_s * f64::from(H3_FPS)).round() as u32;
+            let end_f = (ret.end_s * f64::from(H3_FPS)).round() as u32;
+            let span_f = end_f.saturating_sub(start_f).max(1);
+            let est = align_num_frames(span_f.saturating_add(RETAKE_PREFIX_FRAMES))
+                .map_err(|e| e.to_string())?;
+            if est > H3_MAX_FRAMES {
+                return Err(format!(
+                    "minimax-h3 single-pass retake window [{:.2}s, {:.2}s] ({span_f} frames + \
+                     {RETAKE_PREFIX_FRAMES} prefix) exceeds single-pass ceiling ({H3_MAX_FRAMES} \
+                     frames / {H3_MAX_DURATION_S} s); narrow the retake range",
+                    ret.start_s, ret.end_s
+                ));
+            }
+            let bounded = est.max(H3_MIN_FRAMES);
+            let dur = bounded.div_ceil(H3_FPS).max(1);
+            (dur, bounded)
+        } else {
+            let dur = H3_DEFAULT_DURATION_S;
             let aligned = frames_for_duration(dur).map_err(|e| e.to_string())?;
             (dur, aligned)
         };
@@ -1422,7 +1579,7 @@ impl MinimaxH3Request {
             default_profile,
         )?;
 
-        Ok(Self {
+        let mut req = Self {
             prompt,
             effective_prompt,
             references,
@@ -1440,6 +1597,7 @@ impl MinimaxH3Request {
             width,
             height,
             aspect_ratio,
+            explicit_dimensions,
             steps,
             seed,
             loras: Vec::new(),
@@ -1450,7 +1608,9 @@ impl MinimaxH3Request {
             profile,
             attention_backend,
             warnings,
-        })
+        };
+        req.refresh_canvas_from_media();
+        Ok(req)
     }
 
     /// Construct a `MinimaxH3Request` internally for the `orbit` (`orb360`) orchestrator without
@@ -1543,6 +1703,7 @@ impl MinimaxH3Request {
             width,
             height,
             aspect_ratio: None,
+            explicit_dimensions: true,
             steps,
             seed,
             loras,
@@ -1592,6 +1753,7 @@ impl MinimaxH3Request {
             || (self.guide_video.is_some() && self.retake.is_none())
             || self.continuation.is_some()
             || self.pickup.is_some()
+            || self.retake.is_some()
         {
             Qwen3VlMode::Ref2va
         } else if self.first_frame.is_some() || self.last_frame.is_some() {
@@ -1707,7 +1869,45 @@ impl MinimaxH3Request {
                 suf.resolve_inputs(staged_inputs)?;
             }
         }
+        // Resolve canvas after staging media (`take/plate` > explicit aspect/size > `first_frame` /
+        // `last_frame` > 16:9 default), matching `ltx25_app.rs` and `packages/minimax-h3/h3.py`.
+        self.refresh_canvas_from_media();
         Ok(())
+    }
+
+    /// Resolve the H3 video canvas from staged media in priority order:
+    /// `take/plate` > `explicit aspect_ratio / width / height` > `first_frame / last_frame` > `16:9 (1344x768)`.
+    pub(crate) fn refresh_canvas_from_media(&mut self) {
+        let holder = self
+            .pickup
+            .as_ref()
+            .and_then(|p| p.take_video.as_ref())
+            .or_else(|| self.retake.as_ref().and_then(|r| r.source_video.as_ref()))
+            .or(self.guide_video.as_ref());
+        if let Some((vw, vh)) = holder.and_then(MediaSource::probe_video_dimensions)
+            && let Some((w, h)) = resolve_canvas_from_media_dims(vw, vh)
+        {
+            self.width = w;
+            self.height = h;
+            return;
+        }
+        if self.explicit_dimensions {
+            return;
+        }
+        if let Some((iw, ih)) = self
+            .first_frame
+            .as_ref()
+            .and_then(MediaSource::probe_image_dimensions)
+            .or_else(|| {
+                self.last_frame
+                    .as_ref()
+                    .and_then(MediaSource::probe_image_dimensions)
+            })
+            && let Some((w, h)) = resolve_canvas_from_media_dims(iw, ih)
+        {
+            self.width = w;
+            self.height = h;
+        }
     }
 }
 
@@ -2587,30 +2787,105 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
     let device_ctx = StepCtx::with_engine(Arc::clone(&engine), 128 * 1024 * 1024)?;
 
     // 1. Decode public references & keyframe anchors needed to construct the Qwen3-VL query,
-    //    and fail-fast validate any requested retake plan before waking `cozy-llama`.
-    let mut decoded_refs: Vec<DecodedRefMedia> = Vec::with_capacity(req.references.len());
-    for r in &req.references {
-        decoded_refs.push(decode_reference_media(r, req.width, req.height)?);
-    }
+    //    sizing image references independently of the 768p video canvas with 32,768 vision-token
+    //    budget step-down (`cm-006` VD-1), and decode/plan any requested retake window (`VD-4`)
+    //    before waking `cozy-llama`.
+    let default_ref_short_edge = match req.profile {
+        InferenceProfile::Quality | InferenceProfile::Exact => H3_REFERENCE_IMAGE_SHORT_EDGE,
+        InferenceProfile::Fast | InferenceProfile::Aggressive => H3_DEFAULT_REF_IMAGE_SHORT_EDGE,
+    };
+    let decoded_refs = decode_all_reference_media(
+        &req.references,
+        req.width,
+        req.height,
+        default_ref_short_edge,
+    )?;
 
     let decoded_first = match req.first_frame.as_ref() {
         Some(src) => Some(decode_and_resize_image(src, req.width, req.height)?),
         None => None,
     };
-    let decoded_last = match req.last_frame.as_ref() {
+    let mut decoded_last = match req.last_frame.as_ref() {
         Some(src) => Some(decode_and_resize_image(src, req.width, req.height)?),
         None => None,
     };
 
-    // Validate retake plan when requested.
-    let _retake_plan = if let Some(ref retake) = req.retake {
+    // Plan and decode any `retake` window against its 24 fps normalized source video (`VD-4`).
+    struct RetakeExecutionPlan {
+        plan: RetakePlan,
+        source: DecodedRefMedia,
+        prefix_frames: u32,
+        replacement_frames: u32,
+        sample_frames: u32,
+    }
+    let retake_exec: Option<RetakeExecutionPlan> = if let Some(ref retake) = req.retake {
         let start_f = (retake.start_s * f64::from(H3_FPS)).round() as u32;
         let end_f = (retake.end_s * f64::from(H3_FPS)).round() as u32;
-        let total_f = end_f.max(req.num_frames).max(start_f + 40);
-        Some(
-            RetakePlan::plan(start_f, end_f, total_f, true, None)
-                .map_err(|e| Error::Config(format!("invalid retake window: {e}")))?,
-        )
+        if let Some(ref src_vid) = retake.source_video {
+            let source = decode_video_source(src_vid, req.width, req.height, true, true)?;
+            let total_f = source.num_frames as u32;
+            if start_f >= total_f {
+                return Err(Error::Config(format!(
+                    "invalid retake window: start {:.2}s (frame {start_f}) is at or past source \
+                     video end ({total_f} frames at {H3_FPS} fps)",
+                    retake.start_s
+                )));
+            }
+            let plan = RetakePlan::plan(start_f, end_f, total_f, false, None)
+                .map_err(|e| Error::Config(format!("invalid retake window: {e}")))?;
+            if plan.lengths.len() > 1 {
+                return Err(Error::Config(format!(
+                    "minimax-h3 single-pass retake window [{:.2}s, {:.2}s] ({} frames) exceeds \
+                     single-pass ceiling ({H3_MAX_FRAMES} frames including prefix/suffix); narrow \
+                     the retake range",
+                    retake.start_s,
+                    retake.end_s,
+                    plan.end.saturating_sub(plan.start)
+                )));
+            }
+            let prefix_frames = req
+                .continuation
+                .as_ref()
+                .map_or(RETAKE_PREFIX_FRAMES, |c| c.carry_frames);
+            let replacement_frames = plan.end.saturating_sub(plan.start).max(1);
+            let suffix_frames = if plan.suffix { RETAKE_SUFFIX_FRAMES } else { 0 };
+            let raw_sample = align_num_frames(prefix_frames + replacement_frames + suffix_frames)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            if raw_sample > H3_MAX_FRAMES {
+                return Err(Error::Config(format!(
+                    "minimax-h3 single-pass retake requires {raw_sample} frames, exceeding the \
+                     {H3_MAX_FRAMES}-frame ({H3_MAX_DURATION_S} s) single-pass ceiling; narrow \
+                     the retake range"
+                )));
+            }
+            let sample_frames = raw_sample.max(H3_MIN_FRAMES);
+            if decoded_last.is_none()
+                && let Some(anchor_f) = plan.last_frame_anchor
+                && source.num_frames > 0
+            {
+                let idx = (anchor_f as usize)
+                    .saturating_sub(1)
+                    .min(source.num_frames - 1);
+                let fb = (source.width as usize) * (source.height as usize) * 3;
+                decoded_last = Some(LlmRgbImage::new(
+                    source.width,
+                    source.height,
+                    source.rgb_frames[idx * fb..(idx + 1) * fb].to_vec(),
+                )?);
+            }
+            Some(RetakeExecutionPlan {
+                plan,
+                source,
+                prefix_frames,
+                replacement_frames,
+                sample_frames,
+            })
+        } else {
+            let total_f = end_f.max(req.num_frames).max(start_f + 40);
+            let _ = RetakePlan::plan(start_f, end_f, total_f, true, None)
+                .map_err(|e| Error::Config(format!("invalid retake window: {e}")))?;
+            None
+        }
     } else {
         None
     };
@@ -2689,45 +2964,56 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
         visual: Option<PreparedVisualCondition>,
         encoded_audio: Option<Vec<f32>>,
     }
-    struct PreparedPickupVideo {
+    struct PreparedContextVideo {
         visual: PreparedVisualCondition,
         audio_pcm: Option<(Vec<f32>, Vec<f32>)>,
         encoded_audio: Option<Vec<f32>>,
+        provenance: &'static str,
     }
     struct PreparedGuideMedia {
         visual: PreparedVisualCondition,
         audio_pcm: Option<(Vec<f32>, Vec<f32>)>,
         encoded_audio: Option<Vec<f32>>,
+        num_frames: usize,
     }
     struct PreparedConditioningMedia {
         carried_context: Option<AVContext>,
-        pickup: Option<PreparedPickupVideo>,
+        carried_video: Option<PreparedContextVideo>,
         suffix_context: Option<AVContext>,
+        suffix_video: Option<PreparedContextVideo>,
         refs: Vec<PreparedRefItem>,
         guide: Option<PreparedGuideMedia>,
         first_frame: Option<PreparedVisualCondition>,
         last_frame: Option<PreparedVisualCondition>,
+        effective_num_frames: u32,
     }
     impl PreparedConditioningMedia {
-        fn empty() -> Self {
+        fn empty(effective_num_frames: u32) -> Self {
             Self {
                 carried_context: None,
-                pickup: None,
+                carried_video: None,
                 suffix_context: None,
+                suffix_video: None,
                 refs: Vec::new(),
                 guide: None,
                 first_frame: None,
                 last_frame: None,
+                effective_num_frames,
             }
         }
     }
 
+    let initial_effective_frames = retake_exec
+        .as_ref()
+        .map_or(req.num_frames, |r| r.sample_frames);
+
     let has_media_prep = !decoded_refs.is_empty()
         || decoded_first.is_some()
         || decoded_last.is_some()
-        || req.guide_video.is_some()
+        || (req.guide_video.is_some() && req.retake.is_none())
         || req.continuation.is_some()
         || req.pickup.as_ref().is_some_and(|p| p.take_video.is_some())
+        || retake_exec.is_some()
         || req
             .retake
             .as_ref()
@@ -2747,7 +3033,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
                 let _ = send_stage_frame(writer, request_id, stage);
             },
         )?;
-        (hs, PreparedConditioningMedia::empty())
+        (hs, PreparedConditioningMedia::empty(initial_effective_frames))
     } else {
         let writer_mu = Mutex::new(&mut *writer);
         let (te_res, media_res) = std::thread::scope(|scope| {
@@ -2774,108 +3060,311 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
 
             let media_res: Result<PreparedConditioningMedia> = (|| {
                 let decoded_guide = match req.guide_video.as_ref() {
-                    Some(src) => Some(decode_video_source(src, req.width, req.height, true, true)?),
-                    None => None,
+                    Some(src) if req.retake.is_none() => {
+                        Some(decode_video_source(src, req.width, req.height, true, true)?)
+                    }
+                    _ => None,
                 };
 
-                let (carried_context, pickup) = match req.continuation.as_ref() {
-                    Some(cont) => {
-                        let bytes = read_media_raw_bytes(&cont.source)?;
-                        let ctx_v3 = AVContext::decode_safetensors(&bytes)
-                            .map_err(|e| Error::Config(format!("invalid AVContext v3: {e}")))?;
-                        (Some(ctx_v3), None)
-                    }
-                    None => match req
+                // Bound single-pass edit generation to the plate's aligned length (`VD-3`) while
+                // staying inside H3's trained 5–15 s (`124..=362`) envelope.
+                let effective_num_frames = if let Some(ref rexec) = retake_exec {
+                    rexec.sample_frames
+                } else if let Some(ref g) = decoded_guide
+                    && (req.plate.is_some() || req.has_ref_anchor)
+                    && g.num_frames > 0
+                {
+                    let plate_aligned = align_num_frames(g.num_frames as u32)
+                        .map_err(|e| Error::Config(e.to_string()))?
+                        .clamp(H3_MIN_FRAMES, H3_MAX_FRAMES);
+                    plate_aligned.min(req.num_frames)
+                } else {
+                    req.num_frames
+                };
+
+                // Astra 6.3 mid-shot pickup guard: when `pickup.out_frame` cuts strictly before
+                // the saved take's tail, do NOT silently reuse tail latents from `take.latents` —
+                // fall back to decoding `take_video` up to `out_frame`.
+                let mid_shot_pickup_fallback = req.continuation.is_some()
+                    && req
                         .pickup
                         .as_ref()
-                        .and_then(|p| p.take_video.as_ref().map(|v| (p, v)))
-                    {
-                        Some((pick, take_video)) => {
-                            let decoded = decode_video_source(
-                                take_video, req.width, req.height, true, true,
-                            )?;
-                            let end = (pick.out_frame as usize).min(decoded.num_frames);
-                            if end == 0 {
-                                return Err(Error::Config(
-                                    "minimax-h3 pickup take decoded 0 frames before `out_frame`"
-                                        .into(),
-                                ));
-                            }
-                            let carry_n = (pick.carry_frames as usize).min(end).max(1);
-                            let start = end - carry_n;
-                            let frame_bytes =
-                                (decoded.width as usize) * (decoded.height as usize) * 3;
-                            let carried_rgb =
-                                &decoded.rgb_frames[start * frame_bytes..end * frame_bytes];
-                            let visual = prepare_visual_condition(
-                                video_encoder,
-                                &device_ctx,
-                                carried_rgb,
-                                carry_n,
-                                decoded.height,
-                                decoded.width,
-                                v_channels,
-                                allow_synthetic_fallbacks,
-                                overlap_gpu_vae,
-                                &mut reference_memo,
-                            )?;
-                            let (audio_pcm, encoded_audio) =
-                                if let Some((ref l, ref r)) = decoded.audio_stereo {
-                                    let sr = H3_AUDIO_SAMPLING_RATE as usize;
-                                    let a_start = (start * sr) / (H3_FPS as usize);
-                                    let a_end = ((end * sr) / (H3_FPS as usize))
-                                        .min(l.len().min(r.len()));
-                                    if a_end > a_start {
-                                        if overlap_gpu_vae {
-                                            let a_data = encode_audio_condition_rows(
-                                                audio_vae,
-                                                audio_ctx,
-                                                &l[a_start..a_end],
-                                                &r[a_start..a_end],
-                                                a_channels,
-                                                allow_synthetic_fallbacks,
-                                            )?;
-                                            (None, Some(a_data))
-                                        } else {
-                                            (
-                                                Some((
-                                                    l[a_start..a_end].to_vec(),
-                                                    r[a_start..a_end].to_vec(),
-                                                )),
-                                                None,
-                                            )
-                                        }
+                        .and_then(|p| {
+                            p.take_video
+                                .as_ref()
+                                .and_then(MediaSource::probe_video_24fps_frame_count)
+                                .map(|(total_24, exact)| {
+                                    if exact {
+                                        (p.out_frame as usize) < total_24
                                     } else {
-                                        (None, None)
+                                        (p.out_frame as usize) + 1 < total_24
                                     }
-                                } else {
-                                    (None, None)
-                                };
+                                })
+                        })
+                        .unwrap_or(false);
+                if mid_shot_pickup_fallback
+                    && let Some(ref pick) = req.pickup
+                {
+                    tracing::info!(
+                        out_frame = pick.out_frame,
+                        "minimax-h3 mid-shot pickup `out_frame` precedes take tail; \
+                         decoding `take_video` up to `out_frame` instead of reusing tail latents"
+                    );
+                }
+
+                let (carried_context, carried_video) = if let Some(cont) = req
+                    .continuation
+                    .as_ref()
+                    .filter(|_| !mid_shot_pickup_fallback)
+                {
+                    let bytes = read_media_raw_bytes(&cont.source)?;
+                    let ctx_v3 = AVContext::decode_safetensors(&bytes)
+                        .map_err(|e| Error::Config(format!("invalid AVContext v3: {e}")))?;
+                    (Some(ctx_v3), None)
+                } else if let Some(ref rexec) = retake_exec {
+                    // Retake prefix context: exact `RETAKE_PREFIX_FRAMES` (22) frames immediately
+                    // before `plan.start` + 1 s stereo audio ending at `plan.start` (`VD-4`).
+                    let p_end = rexec.plan.start as usize;
+                    let p_start = p_end.saturating_sub(rexec.prefix_frames as usize);
+                    let carry_n = p_end - p_start;
+                    let frame_bytes =
+                        (rexec.source.width as usize) * (rexec.source.height as usize) * 3;
+                    let carried_rgb =
+                        &rexec.source.rgb_frames[p_start * frame_bytes..p_end * frame_bytes];
+                    let visual = prepare_visual_condition(
+                        video_encoder,
+                        &device_ctx,
+                        carried_rgb,
+                        carry_n,
+                        rexec.source.height,
+                        rexec.source.width,
+                        v_channels,
+                        allow_synthetic_fallbacks,
+                        overlap_gpu_vae,
+                        &mut reference_memo,
+                    )?;
+                    let (audio_pcm, encoded_audio) =
+                        if let Some((ref l, ref r)) = rexec.source.audio_stereo {
+                            let end_sample = ((p_end as f64 / f64::from(H3_FPS))
+                                * f64::from(H3_AUDIO_SAMPLING_RATE))
+                            .round() as isize;
+                            let (win_l, win_r) = extract_context_audio_window_1s(
+                                l,
+                                r,
+                                end_sample - H3_AUDIO_SAMPLING_RATE as isize,
+                            );
+                            if overlap_gpu_vae {
+                                let raw = encode_audio_condition_rows(
+                                    audio_vae,
+                                    audio_ctx,
+                                    &win_l,
+                                    &win_r,
+                                    a_channels,
+                                    allow_synthetic_fallbacks,
+                                )?;
+                                (
+                                    None,
+                                    Some(trim_stereo_audio_latent_ticks(
+                                        raw,
+                                        a_channels,
+                                        AUDIO_TICKS,
+                                    )),
+                                )
+                            } else {
+                                (Some((win_l, win_r)), None)
+                            }
+                        } else {
+                            (None, None)
+                        };
+                    (
+                        None,
+                        Some(PreparedContextVideo {
+                            visual,
+                            audio_pcm,
+                            encoded_audio,
+                            provenance: "retake_prefix",
+                        }),
+                    )
+                } else if let Some((pick, take_video)) = req
+                    .pickup
+                    .as_ref()
+                    .and_then(|p| p.take_video.as_ref().map(|v| (p, v)))
+                {
+                    let decoded =
+                        decode_video_source(take_video, req.width, req.height, true, true)?;
+                    let end = (pick.out_frame as usize).min(decoded.num_frames);
+                    if end == 0 {
+                        return Err(Error::Config(
+                            "minimax-h3 pickup take decoded 0 frames before `out_frame`".into(),
+                        ));
+                    }
+                    let frame_bytes = (decoded.width as usize) * (decoded.height as usize) * 3;
+                    let valid_carry = CONTEXT_FRAMES
+                        .iter()
+                        .copied()
+                        .filter(|&c| c <= pick.carry_frames && (c as usize) <= end)
+                        .max();
+                    let (carried_rgb_owned, carry_n): (Vec<u8>, usize) =
+                        if let Some(c) = valid_carry {
+                            let c_usize = c as usize;
+                            let start = end - c_usize;
                             (
-                                None,
-                                Some(PreparedPickupVideo {
-                                    visual,
-                                    audio_pcm,
-                                    encoded_audio,
-                                }),
+                                decoded.rgb_frames[start * frame_bytes..end * frame_bytes].to_vec(),
+                                c_usize,
                             )
-                        }
-                        None => (None, None),
-                    },
+                        } else {
+                            // Fewer than 22 frames exist before `out_frame`: left-pad frame 0 so
+                            // `AVContext::validate` receives a valid 22-frame (7-latent) carry.
+                            let min_carry = CONTEXT_FRAMES[0] as usize;
+                            let pad_count = min_carry - end;
+                            let mut padded = Vec::with_capacity(min_carry * frame_bytes);
+                            let first_frame_slice = &decoded.rgb_frames[..frame_bytes];
+                            for _ in 0..pad_count {
+                                padded.extend_from_slice(first_frame_slice);
+                            }
+                            padded.extend_from_slice(&decoded.rgb_frames[..end * frame_bytes]);
+                            (padded, min_carry)
+                        };
+                    let visual = prepare_visual_condition(
+                        video_encoder,
+                        &device_ctx,
+                        &carried_rgb_owned,
+                        carry_n,
+                        decoded.height,
+                        decoded.width,
+                        v_channels,
+                        allow_synthetic_fallbacks,
+                        overlap_gpu_vae,
+                        &mut reference_memo,
+                    )?;
+                    let (audio_pcm, encoded_audio) =
+                        if let Some((ref l, ref r)) = decoded.audio_stereo {
+                            let end_sample = ((end as f64 / f64::from(H3_FPS))
+                                * f64::from(H3_AUDIO_SAMPLING_RATE))
+                            .round() as isize;
+                            let (win_l, win_r) = extract_context_audio_window_1s(
+                                l,
+                                r,
+                                end_sample - H3_AUDIO_SAMPLING_RATE as isize,
+                            );
+                            if overlap_gpu_vae {
+                                let raw = encode_audio_condition_rows(
+                                    audio_vae,
+                                    audio_ctx,
+                                    &win_l,
+                                    &win_r,
+                                    a_channels,
+                                    allow_synthetic_fallbacks,
+                                )?;
+                                (
+                                    None,
+                                    Some(trim_stereo_audio_latent_ticks(
+                                        raw,
+                                        a_channels,
+                                        AUDIO_TICKS,
+                                    )),
+                                )
+                            } else {
+                                (Some((win_l, win_r)), None)
+                            }
+                        } else {
+                            (None, None)
+                        };
+                    (
+                        None,
+                        Some(PreparedContextVideo {
+                            visual,
+                            audio_pcm,
+                            encoded_audio,
+                            provenance: "pickup_video",
+                        }),
+                    )
+                } else {
+                    (None, None)
                 };
 
-                let suffix_context: Option<AVContext> = match req
+                let (suffix_context, suffix_video) = match req
                     .retake
                     .as_ref()
                     .and_then(|r| r.suffix_context.as_ref())
                 {
                     Some(src) => {
                         let bytes = read_media_raw_bytes(src)?;
-                        Some(AVContext::decode_safetensors(&bytes).map_err(|e| {
+                        let suf_v3 = AVContext::decode_safetensors(&bytes).map_err(|e| {
                             Error::Config(format!("invalid retake suffix AVContext v3: {e}"))
-                        })?)
+                        })?;
+                        (Some(suf_v3), None)
                     }
-                    None => None,
+                    None => {
+                        if let Some(ref rexec) = retake_exec
+                            && rexec.plan.suffix
+                        {
+                            let s_start = rexec.plan.end as usize;
+                            let s_end = s_start + (RETAKE_SUFFIX_FRAMES as usize);
+                            if s_end <= rexec.source.num_frames {
+                                let frame_bytes = (rexec.source.width as usize)
+                                    * (rexec.source.height as usize)
+                                    * 3;
+                                let suf_rgb = &rexec.source.rgb_frames
+                                    [s_start * frame_bytes..s_end * frame_bytes];
+                                let visual = prepare_visual_condition(
+                                    video_encoder,
+                                    &device_ctx,
+                                    suf_rgb,
+                                    RETAKE_SUFFIX_FRAMES as usize,
+                                    rexec.source.height,
+                                    rexec.source.width,
+                                    v_channels,
+                                    allow_synthetic_fallbacks,
+                                    overlap_gpu_vae,
+                                    &mut reference_memo,
+                                )?;
+                                let (audio_pcm, encoded_audio) =
+                                    if let Some((ref l, ref r)) = rexec.source.audio_stereo {
+                                        let start_sample = ((s_start as f64 / f64::from(H3_FPS))
+                                            * f64::from(H3_AUDIO_SAMPLING_RATE))
+                                        .round() as isize;
+                                        let (win_l, win_r) =
+                                            extract_context_audio_window_1s(l, r, start_sample);
+                                        if overlap_gpu_vae {
+                                            let raw = encode_audio_condition_rows(
+                                                audio_vae,
+                                                audio_ctx,
+                                                &win_l,
+                                                &win_r,
+                                                a_channels,
+                                                allow_synthetic_fallbacks,
+                                            )?;
+                                            (
+                                                None,
+                                                Some(trim_stereo_audio_latent_ticks(
+                                                    raw,
+                                                    a_channels,
+                                                    AUDIO_TICKS,
+                                                )),
+                                            )
+                                        } else {
+                                            (Some((win_l, win_r)), None)
+                                        }
+                                    } else {
+                                        (None, None)
+                                    };
+                                (
+                                    None,
+                                    Some(PreparedContextVideo {
+                                        visual,
+                                        audio_pcm,
+                                        encoded_audio,
+                                        provenance: "retake_suffix",
+                                    }),
+                                )
+                            } else {
+                                (None, None)
+                            }
+                        } else {
+                            (None, None)
+                        }
+                    }
                 };
 
                 let mut refs = Vec::with_capacity(decoded_refs.len());
@@ -2942,9 +3431,10 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
                         &mut reference_memo,
                     )?;
                     let (audio_pcm, encoded_audio) = if let Some((ref l, ref r)) = g.audio_stereo {
-                        let max_pcm_samples = ((req.num_frames as usize)
-                            * (H3_AUDIO_SAMPLING_RATE as usize))
-                            / (H3_FPS as usize);
+                        let guide_frames = g.num_frames.min(effective_num_frames as usize);
+                        let max_pcm_samples = ((guide_frames as f64 / f64::from(H3_FPS))
+                            * f64::from(H3_AUDIO_SAMPLING_RATE))
+                        .round() as usize;
                         let l_trim = &l[..l.len().min(max_pcm_samples)];
                         let r_trim = &r[..r.len().min(max_pcm_samples)];
                         if overlap_gpu_vae {
@@ -2956,7 +3446,8 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
                                 a_channels,
                                 allow_synthetic_fallbacks,
                             )?;
-                            let target_ticks = audio_latent_num_frames(req.num_frames) as usize;
+                            let target_ticks =
+                                audio_latent_num_frames(effective_num_frames) as usize;
                             (
                                 None,
                                 Some(trim_stereo_audio_latent_ticks(
@@ -2975,6 +3466,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
                         visual,
                         audio_pcm,
                         encoded_audio,
+                        num_frames: g.num_frames,
                     })
                 } else {
                     None
@@ -3015,12 +3507,14 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
 
                 Ok(PreparedConditioningMedia {
                     carried_context,
-                    pickup,
+                    carried_video,
                     suffix_context,
+                    suffix_video,
                     refs,
                     guide,
                     first_frame,
                     last_frame,
+                    effective_num_frames,
                 })
             })();
 
@@ -3042,43 +3536,46 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
         return Ok(cancelled_h3_output(req));
     }
 
+    let effective_num_frames = prep_media.effective_num_frames;
+    let plate_num_frames = prep_media.guide.as_ref().map(|g| g.num_frames);
+
     // Finalize any GPU VAE / Audio VAE condition encodes that were deferred on single-GPU CUDA
     // until `cozy-llama` finished (on disjoint GPU / CPU or memo hits, this is a zero-cost unwrap).
-    let carried_context: Option<AVContext> = if let Some(ctx_v3) = prep_media.carried_context {
-        Some(ctx_v3)
-    } else if let Some(pickup) = prep_media.pickup {
-        let (v_shape, v_lat) = finish_visual_condition(
-            pickup.visual,
-            video_encoder,
-            &device_ctx,
-            v_channels,
-            allow_synthetic_fallbacks,
-            &mut reference_memo,
-        )?;
-        let carried_audio = if let Some(a_data) = pickup.encoded_audio {
-            let a_rows = a_data.len() / a_channels;
-            Some(AVContextAudio {
-                shape: [a_rows, a_channels],
-                data: a_data,
-            })
-        } else if let Some((ref l, ref r)) = pickup.audio_pcm {
-            let a_data = encode_audio_condition_rows(
-                audio_vae,
-                audio_ctx,
-                l,
-                r,
-                a_channels,
+    let (carried_context, suffix_context): (Option<AVContext>, Option<AVContext>) = {
+        let mut finalize_context_video = |ctx_vid: PreparedContextVideo| -> Result<AVContext> {
+            let (v_shape, v_lat) = finish_visual_condition(
+                ctx_vid.visual,
+                video_encoder,
+                &device_ctx,
+                v_channels,
                 allow_synthetic_fallbacks,
+                &mut reference_memo,
             )?;
-            let a_rows = a_data.len() / a_channels;
-            Some(AVContextAudio {
-                shape: [a_rows, a_channels],
-                data: a_data,
-            })
-        } else {
-            None
-        };
-        Some(
+            let carried_audio = if let Some(a_data) = ctx_vid.encoded_audio {
+                let a_data = trim_stereo_audio_latent_ticks(a_data, a_channels, AUDIO_TICKS);
+                let a_rows = a_data.len() / a_channels;
+                Some(AVContextAudio {
+                    shape: [a_rows, a_channels],
+                    data: a_data,
+                })
+            } else if let Some((ref l, ref r)) = ctx_vid.audio_pcm {
+                let raw = encode_audio_condition_rows(
+                    audio_vae,
+                    audio_ctx,
+                    l,
+                    r,
+                    a_channels,
+                    allow_synthetic_fallbacks,
+                )?;
+                let a_data = trim_stereo_audio_latent_ticks(raw, a_channels, AUDIO_TICKS);
+                let a_rows = a_data.len() / a_channels;
+                Some(AVContextAudio {
+                    shape: [a_rows, a_channels],
+                    data: a_data,
+                })
+            } else {
+                None
+            };
             AVContext::new(
                 Some(AVContextVideo {
                     shape: v_shape,
@@ -3086,14 +3583,29 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
                 }),
                 carried_audio,
                 Rational::new(0, 1).expect("0/1 rational"),
-                "pickup_video",
+                ctx_vid.provenance,
             )
-            .map_err(|e| Error::Config(format!("failed to build pickup AVContext: {e}")))?,
-        )
-    } else {
-        None
+            .map_err(|e| {
+                Error::Config(format!("failed to build {} AVContext: {e}", ctx_vid.provenance))
+            })
+        };
+
+        let carried = if let Some(ctx_v3) = prep_media.carried_context {
+            Some(ctx_v3)
+        } else if let Some(ctx_vid) = prep_media.carried_video {
+            Some(finalize_context_video(ctx_vid)?)
+        } else {
+            None
+        };
+        let suffix = if let Some(suf_v3) = prep_media.suffix_context {
+            Some(suf_v3)
+        } else if let Some(suf_vid) = prep_media.suffix_video {
+            Some(finalize_context_video(suf_vid)?)
+        } else {
+            None
+        };
+        (carried, suffix)
     };
-    let suffix_context = prep_media.suffix_context;
 
     let mut ref_entries: Vec<RefLayoutEntry> = Vec::new();
     let mut owned_vis_conds: Vec<([usize; 5], Vec<f32>)> = Vec::new();
@@ -3222,7 +3734,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
                 a_channels,
                 allow_synthetic_fallbacks,
             )?;
-            let target_ticks = audio_latent_num_frames(req.num_frames) as usize;
+            let target_ticks = audio_latent_num_frames(effective_num_frames) as usize;
             Some(trim_stereo_audio_latent_ticks(
                 encoded,
                 a_channels,
@@ -3285,7 +3797,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
         &ref_entries,
         req.width,
         req.height,
-        req.num_frames,
+        effective_num_frames,
         patch_u32,
         cfg.video_patch_dim() as usize,
         a_channels,
@@ -3340,7 +3852,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
             ctx_v3,
             patch_u32,
             suffix_context.as_ref(),
-            req.num_frames,
+            effective_num_frames,
         )
         .map_err(|e| Error::Config(format!("align_context_rows failed: {e}")))?;
         unprotect_carried(&mut plan, ctx_v3, patch_u32, suffix_context.as_ref())
@@ -3666,8 +4178,8 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
         }
     };
 
-    let f_lat = video_latent_num_frames(req.num_frames).map_err(|e| Error::Config(e.to_string()))?
-        as usize;
+    let f_lat = video_latent_num_frames(effective_num_frames)
+        .map_err(|e| Error::Config(e.to_string()))? as usize;
     let h_lat = (req.height / H3_VAE_SPATIAL_COMPRESSION) as usize;
     let w_lat = (req.width / H3_VAE_SPATIAL_COMPRESSION) as usize;
     let video_ncthw_f32 =
@@ -3705,7 +4217,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
         audio_ctx.begin_step();
         decoded_stereo
     } else if allow_synthetic_fallbacks {
-        let samples = ((req.num_frames as usize) * (H3_AUDIO_SAMPLING_RATE as usize))
+        let samples = ((effective_num_frames as usize) * (H3_AUDIO_SAMPLING_RATE as usize))
             / (H3_FPS as usize);
         (vec![0.0f32; samples], vec![0.0f32; samples])
     } else {
@@ -3768,7 +4280,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
             w_lat,
             req.width,
             req.height,
-            req.num_frames,
+            effective_num_frames,
             H3_FPS,
         )
     };
@@ -3796,10 +4308,34 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
             .map_err(|e| Error::Config(format!("Mp4StreamWriter::start failed: {e}")))?,
     );
 
+    // Compute exact delivery frame slice `[deliver_start_frame, deliver_end_frame)`:
+    // - `retake`: drop regenerated 22-frame prefix & any 39-frame suffix / padding so the
+    //   spliced replacement has exact length `plan.end - plan.start` (`VD-4`).
+    // - `edit` plate: trim generated frames past the plate's end so output duration matches
+    //   the plate (`VD-3`).
+    let fps_scale = (out_fps / H3_FPS).max(1) as usize;
+    let (deliver_start_frame, deliver_end_frame) = if let Some(ref rexec) = retake_exec {
+        let actual_prefix = carried_context
+            .as_ref()
+            .map_or(rexec.prefix_frames, |c| c.carry().frames);
+        let lo = (actual_prefix as usize) * fps_scale;
+        let hi = ((actual_prefix + rexec.replacement_frames) as usize) * fps_scale;
+        let clamped_hi = hi.min(out_num_frames as usize);
+        (lo.min(clamped_hi), clamped_hi)
+    } else if let Some(plate_n) = plate_num_frames
+        && plate_n > 0
+        && req.retake.is_none()
+    {
+        (0, (out_num_frames as usize).min(plate_n * fps_scale))
+    } else {
+        (0, out_num_frames as usize)
+    };
+    let delivered_video_frames = deliver_end_frame.saturating_sub(deliver_start_frame) as u32;
+
     if let Some(ref mut vdec) = video_decoder {
         let latent_shape = [1, v_channels, decode_f_lat, decode_h_lat, decode_w_lat];
         let decode_attn_policy = req.resolve_decoder_attention_policy(engine.arch())?;
-        let mut stream_state = ();
+        let mut seen_frames: usize = 0;
         decode_h3_video_with_canonical_tiling_and_oom_retry(
             &engine,
             Some(pipeline),
@@ -3810,10 +4346,25 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
             llm_cache,
             &mp4_cfg,
             &mut mp4_writer,
-            &mut stream_state,
-            |()| {},
-            |(), writer, chunk| {
-                writer.push_rgb8_chunk(&chunk.data, chunk.num_frames)?;
+            &mut seen_frames,
+            |seen| {
+                *seen = 0;
+            },
+            |seen, writer, chunk| {
+                let chunk_start = *seen;
+                let chunk_end = chunk_start + chunk.num_frames;
+                *seen = chunk_end;
+                let keep_lo = chunk_start.max(deliver_start_frame);
+                let keep_hi = chunk_end.min(deliver_end_frame);
+                if keep_hi > keep_lo {
+                    let rel_lo = keep_lo - chunk_start;
+                    let rel_hi = keep_hi - chunk_start;
+                    let frame_bytes = chunk.width * chunk.height * 3;
+                    writer.push_rgb8_chunk(
+                        &chunk.data[rel_lo * frame_bytes..rel_hi * frame_bytes],
+                        rel_hi - rel_lo,
+                    )?;
+                }
                 Ok(())
             },
         )?;
@@ -3826,10 +4377,13 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
             out_width,
             out_height,
         );
+        let frame_bytes = (out_width as usize) * (out_height as usize) * 3;
+        let trimmed = &rgb_frames
+            [deliver_start_frame * frame_bytes..deliver_end_frame * frame_bytes];
         mp4_writer
             .as_mut()
             .expect("mp4_writer initialized")
-            .push_rgb8_chunk(&rgb_frames, out_num_frames as usize)
+            .push_rgb8_chunk(trimmed, delivered_video_frames as usize)
             .map_err(|e| Error::Config(format!("Mp4StreamWriter::push_rgb8_chunk failed: {e}")))?;
     } else {
         return Err(Error::Config(
@@ -3839,19 +4393,44 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
 
     let mut mp4_writer = mp4_writer.take().expect("mp4_writer initialized");
 
+    let (audio_left_slice, audio_right_slice): (&[f32], &[f32]) =
+        if deliver_start_frame == 0 && deliver_end_frame == out_num_frames as usize {
+            (&audio_left, &audio_right)
+        } else {
+            let max_len = audio_left.len().min(audio_right.len());
+            let a_start = (((deliver_start_frame as f64) / f64::from(out_fps))
+                * f64::from(H3_AUDIO_SAMPLING_RATE))
+            .round() as usize;
+            let a_end = (((deliver_end_frame as f64) / f64::from(out_fps))
+                * f64::from(H3_AUDIO_SAMPLING_RATE))
+            .round() as usize;
+            let lo = a_start.min(max_len);
+            let hi = a_end.min(max_len).max(lo);
+            (&audio_left[lo..hi], &audio_right[lo..hi])
+        };
+
     mp4_writer
-        .push_audio_stereo_f32(&audio_left, &audio_right)
+        .push_audio_stereo_f32(audio_left_slice, audio_right_slice)
         .map_err(|e| Error::Config(format!("Mp4StreamWriter::push_audio_stereo_f32 failed: {e}")))?;
     let _summary = mp4_writer
         .finish()
         .map_err(|e| Error::Config(format!("Mp4StreamWriter::finish failed: {e}")))?;
 
-    let final_mp4_path = if let Some(ref retake) = req.retake
+    let (final_mp4_path, final_out_num_frames) = if let Some(ref retake) = req.retake
         && let Some(MediaSource::Staged(ref src_video)) = retake.source_video
     {
         let spliced_path = work_dir.join(format!("{request_id}-spliced.mp4"));
-        let start_f = (retake.start_s * f64::from(H3_FPS)).round() as u32;
-        let end_f = (retake.end_s * f64::from(H3_FPS)).round() as u32;
+        let (start_f, end_f, total_spliced_frames) = if let Some(ref rexec) = retake_exec {
+            (
+                rexec.plan.start,
+                rexec.plan.end,
+                (rexec.source.num_frames as u32).saturating_mul(fps_scale as u32),
+            )
+        } else {
+            let sf = (retake.start_s * f64::from(H3_FPS)).round() as u32;
+            let ef = (retake.end_s * f64::from(H3_FPS)).round() as u32;
+            (sf, ef, delivered_video_frames)
+        };
         splice_retake_mp4(
             src_video,
             &raw_mp4_path,
@@ -3861,9 +4440,9 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
             H3_FPS,
         )
         .map_err(|e| Error::Config(format!("splice_retake_mp4 failed: {e}")))?;
-        spliced_path
+        (spliced_path, total_spliced_frames)
     } else {
-        raw_mp4_path.clone()
+        (raw_mp4_path.clone(), delivered_video_frames)
     };
 
     let mp4_bytes = fs::read(&final_mp4_path)?;
@@ -3885,7 +4464,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
         && carries(req.height, req.width)
         && v_channels == 24
         && a_channels == 32
-        && req.num_frames > req.successor_carry_frames
+        && effective_num_frames > req.successor_carry_frames
     {
         let carried_in = carried_context
             .as_ref()
@@ -3893,7 +4472,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
             .unwrap_or(Carry::NONE);
         let successor = Carry::new(req.successor_carry_frames, req.successor_carry_audio)
             .map_err(|e| Error::Config(e.to_string()))?;
-        let delivered_frames = req.num_frames.saturating_sub(carried_in.frames);
+        let delivered_frames = effective_num_frames.saturating_sub(carried_in.frames);
         if let Ok(cont_plan) =
             ContinuationPlan::new(delivered_frames, carried_in, successor, Carry::NONE, 0)
         {
@@ -3961,13 +4540,18 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
         (None, None)
     };
 
+    let mut out_warnings = req.warnings.clone();
+    if let Some(ref rexec) = retake_exec {
+        out_warnings.extend(rexec.plan.warnings.iter().cloned());
+    }
+
     Ok(MinimaxH3Output {
         mp4_bytes,
         width: out_width,
         height: out_height,
-        num_frames: out_num_frames,
+        num_frames: final_out_num_frames,
         fps: out_fps,
-        duration_s: f64::from(out_num_frames) / f64::from(out_fps),
+        duration_s: f64::from(final_out_num_frames) / f64::from(out_fps),
         av_context_safetensors,
         av_context_provenance,
         effective_prompt: req.effective_prompt.clone(),
@@ -3980,7 +4564,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
         peak_vram_bytes: 0,
         cancelled: false,
         used_ffmpeg_mux,
-        warnings: req.warnings.clone(),
+        warnings: out_warnings,
         upscale_resolution: None,
         upscale_strength: None,
     })
@@ -5401,23 +5985,178 @@ fn read_media_raw_bytes(src: &MediaSource) -> Result<Vec<u8>> {
     }
 }
 
-/// Compute a Ref2VA image reference's aspect-preserving 32px-grid dimensions bounded by H3's
-/// canvas envelope (`resolve_canvas_size`: short edge `768`, max pixels `768 * 1344`), without
-/// upscaling small inputs that already fit within the resolved canvas.
-fn resolve_reference_image_grid(raw_w: u32, raw_h: u32) -> Result<(u32, u32)> {
+/// Resolve H3 video canvas dimensions `(width, height)` on the 32px grid from arbitrary source
+/// media dimensions (clamping aspect ratios past 4:1 via `within_ratio`).
+fn resolve_canvas_from_media_dims(raw_w: u32, raw_h: u32) -> Option<(u32, u32)> {
+    if raw_w == 0 || raw_h == 0 {
+        return None;
+    }
+    let (cw, ch) = within_ratio(raw_w, raw_h);
+    resolve_canvas_size(f64::from(cw), f64::from(ch))
+        .ok()
+        .map(|c| (c.width, c.height))
+}
+
+/// Compute a Ref2VA image reference's aspect-preserving 32px-grid dimensions sized independently
+/// of the 768p video canvas (`cm-006` VD-1, matching `packages/minimax-h3/h3.py` & `official.py`):
+/// targets `short_edge` (`1024` default, `2048` on `quality == Full` / `Exact`), never upscaling
+/// smaller inputs.
+fn resolve_reference_image_grid(raw_w: u32, raw_h: u32, short_edge: u32) -> Result<(u32, u32)> {
     if raw_w == 0 || raw_h == 0 {
         return Err(Error::Config(format!(
             "reference image must have positive dimensions, got {raw_w}x{raw_h}"
         )));
     }
+    if short_edge == 0 {
+        return Err(Error::Config(
+            "reference image short_edge must be positive".into(),
+        ));
+    }
     let (cw, ch) = within_ratio(raw_w, raw_h);
-    let canvas = resolve_canvas_size(f64::from(cw), f64::from(ch))
-        .map_err(|e| Error::Config(format!("invalid reference image geometry: {e}")))?;
-    if cw <= canvas.width && ch <= canvas.height {
+    let min_side = cw.min(ch);
+    if min_side <= short_edge {
         Ok((snap_to_32(cw), snap_to_32(ch)))
     } else {
-        Ok((canvas.width, canvas.height))
+        let scale = f64::from(short_edge) / f64::from(min_side);
+        let m = f64::from(H3_CANVAS_MULTIPLE);
+        let w = (((f64::from(cw) * scale / m).round_ties_even() as u32) * H3_CANVAS_MULTIPLE)
+            .max(H3_CANVAS_MULTIPLE);
+        let h = (((f64::from(ch) * scale / m).round_ties_even() as u32) * H3_CANVAS_MULTIPLE)
+            .max(H3_CANVAS_MULTIPLE);
+        Ok((w, h))
     }
+}
+
+/// Qwen3-VL vision-token demand for one reference image at `(w, h)` (`16`-patch, `2x2`-merge).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn reference_image_vision_tokens(w: u32, h: u32) -> usize {
+    ((w as usize) * (h as usize)) / (16 * 16 * 2 * 2)
+}
+
+/// Qwen3-VL vision-token demand for one public reference video at `(w, h)` on the 24 fps clock
+/// (`2 fps` sampling, `2`-frame temporal merge; matching `official.py::reference_video_vision_tokens`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn reference_video_vision_tokens(w: u32, h: u32, num_frames_24fps: usize) -> usize {
+    let sampled_frames = num_frames_24fps.div_ceil(12).max(1);
+    let temporal_blocks = sampled_frames.div_ceil(2);
+    let spatial_tokens = reference_image_vision_tokens(w, h);
+    temporal_blocks * spatial_tokens
+}
+
+/// Step down the shared Ref2VA image reference short edge along `H3_REF_SHORT_EDGE_LADDER`
+/// (`[2048, 1536, 1024, 768, 512, 256]`) starting from `default_short_edge` until total
+/// Qwen3-VL vision tokens fit within `H3_MAX_CONDITIONER_VISION_TOKENS` (`32,768`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn resolve_reference_image_short_edge(
+    raw_image_dims: &[(u32, u32)],
+    default_short_edge: u32,
+    video_tokens: usize,
+) -> u32 {
+    if raw_image_dims.is_empty() {
+        return default_short_edge;
+    }
+    let mut candidates = Vec::with_capacity(H3_REF_SHORT_EDGE_LADDER.len() + 1);
+    candidates.push(default_short_edge);
+    for &rung in &H3_REF_SHORT_EDGE_LADDER {
+        if rung < default_short_edge {
+            candidates.push(rung);
+        }
+    }
+    for &edge in &candidates {
+        let img_tokens: usize = raw_image_dims
+            .iter()
+            .filter_map(|&(w, h)| resolve_reference_image_grid(w, h, edge).ok())
+            .map(|(gw, gh)| reference_image_vision_tokens(gw, gh))
+            .sum();
+        if video_tokens.saturating_add(img_tokens) <= H3_MAX_CONDITIONER_VISION_TOKENS {
+            return edge;
+        }
+    }
+    *candidates.last().unwrap_or(&256)
+}
+
+/// Decode all ordered Ref2VA references while budgeting Qwen3-VL vision tokens across every image
+/// and video reference (`32,768` token cap) so image references retain `1024`/`2048` short edge
+/// instead of being shrunk to the 768p video canvas (`cm-006` VD-1).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn decode_all_reference_media(
+    references: &[H3ReferenceInput],
+    target_width: u32,
+    target_height: u32,
+    default_short_edge: u32,
+) -> Result<Vec<DecodedRefMedia>> {
+    enum RawRefSlot {
+        Image { w: u32, h: u32, rgb: Vec<u8> },
+        Ready(DecodedRefMedia),
+    }
+
+    let mut slots = Vec::with_capacity(references.len());
+    let mut raw_image_dims: Vec<(u32, u32)> = Vec::new();
+    let mut video_tokens: usize = 0;
+
+    for r in references {
+        match r.kind {
+            RefKind::Image => {
+                let (raw_w, raw_h, raw_rgb) = decode_image_source(&r.source)?;
+                raw_image_dims.push((raw_w, raw_h));
+                slots.push(RawRefSlot::Image {
+                    w: raw_w,
+                    h: raw_h,
+                    rgb: raw_rgb,
+                });
+            }
+            RefKind::Video => {
+                let vid = decode_video_source(
+                    &r.source,
+                    target_width,
+                    target_height,
+                    false,
+                    r.has_audio.unwrap_or(false),
+                )?;
+                video_tokens = video_tokens.saturating_add(reference_video_vision_tokens(
+                    vid.width,
+                    vid.height,
+                    vid.num_frames,
+                ));
+                slots.push(RawRefSlot::Ready(vid));
+            }
+            RefKind::Audio => {
+                let (left, right) = decode_audio_source(&r.source)?;
+                slots.push(RawRefSlot::Ready(DecodedRefMedia {
+                    kind: RefKind::Audio,
+                    width: 0,
+                    height: 0,
+                    num_frames: 0,
+                    fps: f64::from(H3_FPS),
+                    rgb_frames: Vec::new(),
+                    audio_stereo: Some((left, right)),
+                }));
+            }
+        }
+    }
+
+    let resolved_edge =
+        resolve_reference_image_short_edge(&raw_image_dims, default_short_edge, video_tokens);
+    let mut out = Vec::with_capacity(slots.len());
+    for slot in slots {
+        match slot {
+            RawRefSlot::Image { w, h, rgb } => {
+                let (grid_w, grid_h) = resolve_reference_image_grid(w, h, resolved_edge)?;
+                let fitted = fit_within_ratio_and_cover_rgb8(&rgb, w, h, grid_w, grid_h)?;
+                out.push(DecodedRefMedia {
+                    kind: RefKind::Image,
+                    width: grid_w,
+                    height: grid_h,
+                    num_frames: 1,
+                    fps: f64::from(H3_FPS),
+                    rgb_frames: fitted,
+                    audio_stereo: None,
+                });
+            }
+            RawRefSlot::Ready(media) => out.push(media),
+        }
+    }
+    Ok(out)
 }
 
 /// Center-crop an RGB8 frame to `within_ratio(src_w, src_h)` when its aspect ratio exceeds 4:1,
@@ -5439,6 +6178,7 @@ fn fit_within_ratio_and_cover_rgb8(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn decode_reference_media(
     r: &H3ReferenceInput,
     target_width: u32,
@@ -5447,7 +6187,8 @@ fn decode_reference_media(
     match r.kind {
         RefKind::Image => {
             let (raw_w, raw_h, raw_rgb) = decode_image_source(&r.source)?;
-            let (grid_w, grid_h) = resolve_reference_image_grid(raw_w, raw_h)?;
+            let (grid_w, grid_h) =
+                resolve_reference_image_grid(raw_w, raw_h, H3_DEFAULT_REF_IMAGE_SHORT_EDGE)?;
             let rgb = fit_within_ratio_and_cover_rgb8(&raw_rgb, raw_w, raw_h, grid_w, grid_h)?;
             Ok(DecodedRefMedia {
                 kind: RefKind::Image,
@@ -5555,9 +6296,51 @@ fn resolve_video_source_grid(
     }
 }
 
-fn fit_video_frames_rgb8(
+/// Resample source frame indices onto H3's 24 fps presentation clock via nearest-frame hold/drop
+/// (`cm-006` VD-5 / IO-4, matching Diffusers `_normalize_video_condition`).
+fn resample_indices_to_24fps(num_frames: usize, src_fps: f64) -> Vec<usize> {
+    let target_fps = f64::from(H3_FPS);
+    if num_frames <= 1 || !src_fps.is_finite() || src_fps <= 0.0 || (src_fps - target_fps).abs() <= 0.05 {
+        return (0..num_frames).collect();
+    }
+    let duration_s = (num_frames as f64) / src_fps;
+    let target_frames = (duration_s * target_fps).round().max(1.0) as usize;
+    (0..target_frames)
+        .map(|t| (((t as f64) * src_fps / target_fps).round() as usize).min(num_frames - 1))
+        .collect()
+}
+
+/// Extract an exact 1.0-second (`32,000` sample) stereo window starting at `start_sample` (which
+/// may be negative near clip start), zero-padding any out-of-range edges so `AVContextAudio`
+/// always encodes to exact `[80, 32]` (`AUDIO_TICKS = 40`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn extract_context_audio_window_1s(
+    left: &[f32],
+    right: &[f32],
+    start_sample: isize,
+) -> (Vec<f32>, Vec<f32>) {
+    let win_len = H3_AUDIO_SAMPLING_RATE as usize;
+    let src_len = left.len().min(right.len()) as isize;
+    let mut out_l = vec![0.0f32; win_len];
+    let mut out_r = vec![0.0f32; win_len];
+    let end_sample = start_sample + win_len as isize;
+    let copy_lo = start_sample.max(0);
+    let copy_hi = end_sample.min(src_len);
+    if copy_hi > copy_lo {
+        let dst_off = (copy_lo - start_sample) as usize;
+        let src_lo = copy_lo as usize;
+        let src_hi = copy_hi as usize;
+        let count = src_hi - src_lo;
+        out_l[dst_off..dst_off + count].copy_from_slice(&left[src_lo..src_hi]);
+        out_r[dst_off..dst_off + count].copy_from_slice(&right[src_lo..src_hi]);
+    }
+    (out_l, out_r)
+}
+
+fn fit_video_frames_rgb8_resampled(
     raw_frames: &[u8],
     num_frames: usize,
+    frame_indices: &[usize],
     src_size: (u32, u32),
     dst_size: (u32, u32),
     is_guide: bool,
@@ -5579,17 +6362,39 @@ fn fit_video_frames_rgb8(
         )));
     }
     let dst_frame_len = (dst_w as usize) * (dst_h as usize) * 3;
-    let mut resized = Vec::with_capacity(num_frames * dst_frame_len);
-    for f in 0..num_frames {
-        let slice = &raw_frames[f * src_frame_len..(f + 1) * src_frame_len];
+    let mut resized = Vec::with_capacity(frame_indices.len() * dst_frame_len);
+    let mut last_fitted: Option<(usize, Vec<u8>)> = None;
+    for &src_idx in frame_indices {
+        if let Some((prev_idx, ref prev_buf)) = last_fitted
+            && prev_idx == src_idx
+        {
+            resized.extend_from_slice(prev_buf);
+            continue;
+        }
+        let slice = &raw_frames[src_idx * src_frame_len..(src_idx + 1) * src_frame_len];
         let fitted = if is_guide {
             fit_cover_center_crop_rgb8(slice, src_w, src_h, dst_w, dst_h)
         } else {
             fit_within_ratio_and_cover_rgb8(slice, src_w, src_h, dst_w, dst_h)?
         };
         resized.extend_from_slice(&fitted);
+        last_fitted = Some((src_idx, fitted));
     }
     Ok(resized)
+}
+
+fn trim_audio_to_24fps_frames(
+    audio: Option<(Vec<f32>, Vec<f32>)>,
+    num_frames_24fps: usize,
+) -> Option<(Vec<f32>, Vec<f32>)> {
+    let (mut left, mut right) = audio?;
+    let max_samples = (((num_frames_24fps as f64) / f64::from(H3_FPS))
+        * f64::from(H3_AUDIO_SAMPLING_RATE))
+    .round() as usize;
+    let keep = left.len().min(right.len()).min(max_samples);
+    left.truncate(keep);
+    right.truncate(keep);
+    Some((left, right))
 }
 
 fn decode_video_source(
@@ -5610,25 +6415,29 @@ fn decode_video_source(
         } => {
             let (dst_w, dst_h) =
                 resolve_video_source_grid(*width, *height, target_width, target_height, is_guide)?;
-            let resized = fit_video_frames_rgb8(
+            let indices = resample_indices_to_24fps(*num_frames, *fps);
+            let resampled_frames = indices.len();
+            let resized = fit_video_frames_rgb8_resampled(
                 rgb_frames,
                 *num_frames,
+                &indices,
                 (*width, *height),
                 (dst_w, dst_h),
                 is_guide,
             )?;
+            let trimmed_audio = if include_audio {
+                trim_audio_to_24fps_frames(audio_stereo.clone(), resampled_frames)
+            } else {
+                None
+            };
             Ok(DecodedRefMedia {
                 kind: RefKind::Video,
                 width: dst_w,
                 height: dst_h,
-                num_frames: *num_frames,
-                fps: *fps,
+                num_frames: resampled_frames,
+                fps: f64::from(H3_FPS),
                 rgb_frames: resized,
-                audio_stereo: if include_audio {
-                    audio_stereo.clone()
-                } else {
-                    None
-                },
+                audio_stereo: trimmed_audio,
             })
         }
         MediaSource::Ref { field, value } => Err(Error::Config(
@@ -5651,9 +6460,12 @@ fn decode_video_source(
                 target_height,
                 is_guide,
             )?;
-            let resized = fit_video_frames_rgb8(
+            let indices = resample_indices_to_24fps(decoded.frame_count, probe.fps());
+            let resampled_frames = indices.len();
+            let resized = fit_video_frames_rgb8_resampled(
                 &decoded.data,
                 decoded.frame_count,
+                &indices,
                 (decoded.width, decoded.height),
                 (dst_w, dst_h),
                 is_guide,
@@ -5664,7 +6476,7 @@ fn decode_video_source(
                         .map_err(|e| {
                             Error::Config(format!("Mp4Reader audio decode failed: {e}"))
                         })?;
-                Some((aud.left, aud.right))
+                trim_audio_to_24fps_frames(Some((aud.left, aud.right)), resampled_frames)
             } else {
                 None
             };
@@ -5672,8 +6484,8 @@ fn decode_video_source(
                 kind: RefKind::Video,
                 width: dst_w,
                 height: dst_h,
-                num_frames: decoded.frame_count,
-                fps: probe.fps().max(1.0),
+                num_frames: resampled_frames,
+                fps: f64::from(H3_FPS),
                 rgb_frames: resized,
                 audio_stereo,
             })
@@ -7430,13 +8242,17 @@ fn encode_upscale_draft_video(
         if src.orig_width == draft_w && src.orig_height == draft_h {
             draft_rgb.extend_from_slice(slice);
         } else {
-            draft_rgb.extend_from_slice(&resize_rgb8(
+            let fitted = strassen_media::fit::cover(
                 slice,
                 src.orig_width,
                 src.orig_height,
                 draft_w,
                 draft_h,
-            ));
+            )
+            .map_err(|e| {
+                Error::Config(format!("H3 upscale draft frame cover-crop failed: {e}"))
+            })?;
+            draft_rgb.extend_from_slice(&fitted);
         }
     }
     let enc_ctx = StepCtx::with_engine(Arc::clone(engine), 128 * 1024 * 1024)?;
@@ -11279,15 +12095,15 @@ mod tests {
             has_audio: Some(false),
         };
 
-        // 1:1 (1024x1024 and 2048x2048) on 1344x768 (16:9) target canvas -> exact 1:1 (768x768),
-        // never squashed into 1024x768.
+        // 1:1 (1024x1024 and 2048x2048) on 1344x768 (16:9) target canvas -> sized independently
+        // of the 768p video canvas at default 1024px short edge (`cm-006` VD-1), never squashed.
         let sq1024 = decode_reference_media(
             &mk_img_ref(1024, 1024, vec![120u8; 1024 * 1024 * 3]),
             1344,
             768,
         )
         .unwrap();
-        assert_eq!((sq1024.width, sq1024.height), (768, 768));
+        assert_eq!((sq1024.width, sq1024.height), (1024, 1024));
 
         let sq2048 = decode_reference_media(
             &mk_img_ref(2048, 2048, vec![120u8; 2048 * 2048 * 3]),
@@ -11295,26 +12111,26 @@ mod tests {
             768,
         )
         .unwrap();
-        assert_eq!((sq2048.width, sq2048.height), (768, 768));
+        assert_eq!((sq2048.width, sq2048.height), (1024, 1024));
 
-        // 3:4 portrait (1536x2048) on 1344x768 target canvas -> exact 3:4 (768x1024),
-        // never crushed into 1344x768.
+        // 3:4 portrait (1536x2048) on 1344x768 target canvas -> 1024x1376 (3:4 at 1024 short edge),
+        // never crushed into 1344x768 or capped at 768px.
         let portrait = decode_reference_media(
             &mk_img_ref(1536, 2048, vec![90u8; 1536 * 2048 * 3]),
             1344,
             768,
         )
         .unwrap();
-        assert_eq!((portrait.width, portrait.height), (768, 1024));
+        assert_eq!((portrait.width, portrait.height), (1024, 1376));
 
-        // 16:9 landscape (1920x1080) -> 1344x768.
+        // 16:9 landscape (1920x1080) -> 1824x1024 (16:9 at 1024 short edge).
         let landscape = decode_reference_media(
             &mk_img_ref(1920, 1080, vec![80u8; 1920 * 1080 * 3]),
             1344,
             768,
         )
         .unwrap();
-        assert_eq!((landscape.width, landscape.height), (1344, 768));
+        assert_eq!((landscape.width, landscape.height), (1824, 1024));
 
         // Tiny synthetic 64x64 test reference stays 64x64 without upscaling.
         let tiny = decode_reference_media(&mk_img_ref(64, 64, vec![50u8; 64 * 64 * 3]), 1344, 768)
