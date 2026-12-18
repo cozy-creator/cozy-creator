@@ -37,6 +37,9 @@ fn no_store(headers: &mut HeaderMap) {
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
 }
+fn cacheable_module(path: &str) -> bool {
+    path.starts_with("/node_modules/.vite/deps/") || path.starts_with("/src/")
+}
 fn resource(path: &str) -> bool {
     matches!(path, "/@react-refresh" | "/assets/NOTICES.txt")
         || ["/src/", "/node_modules/", "/@vite/", "/@id/", "/@fs/"].iter().any(|prefix| path.starts_with(prefix))
@@ -76,19 +79,30 @@ pub(super) async fn http(api: &Arc<Api>, address: SocketAddr, request: Request, 
     if request.uri().path().starts_with("/v1") || !matches!(*request.method(), Method::GET | Method::HEAD) || !client_route && !resource(request.uri().path()) {
         return Err(api::refuse(::api::error::Kind::NotFound, "unknown_route", "Calcifer does not serve this development resource"));
     }
-    let target = if client_route { "/".to_owned() } else { format!("{}{}", request.uri().path(), query(request.uri().query())) };
+    let path = request.uri().path();
+    let cacheable = !client_route && cacheable_module(path);
+    let target = if client_route { "/".to_owned() } else { format!("{}{}", path, query(request.uri().query())) };
     let client = client()?;
     // Start with no caller headers. In particular no bearer, media/session secret, cookie,
     // project header, Origin or Referer can enter this development-code stream.
     let css = request.headers().get(header::ACCEPT).and_then(|value| value.to_str().ok()).is_some_and(|value| value.contains("text/css"));
-    let outgoing = client.request(request.method().clone(), format!("http://{address}{target}"))
+    let mut outgoing = client.request(request.method().clone(), format!("http://{address}{target}"))
         .header(header::ACCEPT, if client_route { "text/html" } else if css { "text/css" } else { "*/*" });
+    if cacheable && let Some(if_none_match) = request.headers().get(header::IF_NONE_MATCH) {
+        outgoing = outgoing.header(header::IF_NONE_MATCH, if_none_match.clone());
+    }
     let mut upstream = outgoing.send().await.map_err(|_| unavailable())?;
-    if upstream.status().is_redirection() { return Err(unavailable()); }
     let status = upstream.status();
-    let media = upstream.headers().get(header::CONTENT_TYPE).cloned().unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
-    let html = media.to_str().is_ok_and(|value| value.starts_with("text/html")) && *request.method() != Method::HEAD;
-    let mut response = if html {
+    if status.is_redirection() && status != StatusCode::NOT_MODIFIED { return Err(unavailable()); }
+    let cache_control = cacheable.then(|| upstream.headers().get(header::CACHE_CONTROL).cloned()).flatten();
+    let etag = cacheable.then(|| upstream.headers().get(header::ETAG).cloned()).flatten();
+    let media = upstream.headers().get(header::CONTENT_TYPE).cloned();
+    let html = status != StatusCode::NOT_MODIFIED
+        && media.as_ref().and_then(|v| v.to_str().ok()).is_some_and(|value| value.starts_with("text/html"))
+        && *request.method() != Method::HEAD;
+    let mut response = if status == StatusCode::NOT_MODIFIED {
+        Response::new(Body::empty())
+    } else if html {
         let mut bytes = Vec::new();
         while let Some(chunk) = upstream.chunk().await.map_err(|_| unavailable())? {
             if bytes.len() + chunk.len() > MAX_HTML { return Err(unavailable()); }
@@ -105,8 +119,24 @@ pub(super) async fn http(api: &Arc<Api>, address: SocketAddr, request: Request, 
         response
     } else { Response::new(Body::from_stream(upstream.bytes_stream())) };
     *response.status_mut() = status;
-    response.headers_mut().insert(header::CONTENT_TYPE, media);
-    no_store(response.headers_mut());
+    if let Some(media) = media {
+        response.headers_mut().insert(header::CONTENT_TYPE, media);
+    } else if status != StatusCode::NOT_MODIFIED {
+        response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    }
+    if cacheable && (status.is_success() || status == StatusCode::NOT_MODIFIED) {
+        response.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+        if let Some(value) = etag {
+            response.headers_mut().insert(header::ETAG, value);
+        }
+        if let Some(value) = cache_control {
+            response.headers_mut().insert(header::CACHE_CONTROL, value);
+        } else {
+            response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        }
+    } else {
+        no_store(response.headers_mut());
+    }
     Ok(response)
 }
 

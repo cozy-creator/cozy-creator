@@ -1,4 +1,4 @@
-import { AnimatePresence, motion } from "framer-motion"
+import { AnimatePresence, m } from "framer-motion"
 import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react"
 import { Icon } from "../ui/Icon"
 import { POPOVER_TRANSITION } from "../ui/motion"
@@ -76,7 +76,7 @@ export function ZoomControl({ zoom, zoomIn, zoomOut, items }: { zoom: number; zo
       </button>
       <AnimatePresence>
         {open && (
-          <motion.div
+          <m.div
             key="zoom-menu"
             className="zoom-menu"
             id={menu}
@@ -108,7 +108,7 @@ export function ZoomControl({ zoom, zoomIn, zoomOut, items }: { zoom: number; zo
                 </button>
               ),
             )}
-          </motion.div>
+          </m.div>
         )}
       </AnimatePresence>
     </div>

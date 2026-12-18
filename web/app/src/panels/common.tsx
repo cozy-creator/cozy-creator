@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { AnimatePresence, motion } from "framer-motion"
+import { AnimatePresence, m } from "framer-motion"
 import { type ReactNode, useCallback, useLayoutEffect, useRef, useState } from "react"
 import { ApiError } from "../api/client"
 import { statusQuery } from "../api/queries"
@@ -128,7 +128,7 @@ export function Confirm({
       </button>
       <AnimatePresence initial={false}>
         {asking && (
-          <motion.div
+          <m.div
             key="confirm"
             className="confirm-wrap"
             initial={{ height: 0, opacity: 0 }}
@@ -155,7 +155,7 @@ export function Confirm({
                 </button>
               </div>
             </div>
-          </motion.div>
+          </m.div>
         )}
       </AnimatePresence>
     </>

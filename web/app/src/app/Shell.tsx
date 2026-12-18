@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { AnimatePresence, motion, useIsPresent } from "framer-motion"
+import { AnimatePresence, m, useIsPresent } from "framer-motion"
 import { Fragment, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { flushSync } from "react-dom"
 import { Link, useLocation, useMatches, useNavigate, useOutlet } from "react-router-dom"
@@ -16,6 +16,7 @@ import { noHash } from "../canvas/text"
 import { MachineTabs } from "../panels/machines/MachineTabs"
 import { RunsLink } from "../panels/runs/RunsLink"
 import type { KnownProject, Opened } from "../api/calcifer"
+import type { Project } from "../types"
 import { ProjectCreate } from "../panels/ProjectCreate"
 import { asked, giveUp, newFolder } from "./making"
 import { Icon } from "../ui/Icon"
@@ -23,14 +24,18 @@ import logo from "../ui/logo.png"
 import { DRAWER_TRANSITION, POPOVER_TRANSITION } from "../ui/motion"
 import { Notes } from "../ui/NoteList"
 import { pressBeganOutside } from "../ui/press"
-import { useSignal } from "../ui/signal"
+import { tabShown, useSignal } from "../ui/signal"
 import { shown as lookShown, showAppearance } from "../ui/theme"
 import { useConnection } from "./Connection"
 import { reloadWhenSafe, useReloadHold } from "./reload"
 import { order as rentalOrder } from "../panels/machines/order"
 import { projectPath, ProjectReadableProvider, rememberProject, useProjectId, useTo } from "./project"
-import { opened, useByUse } from "../panels/Projects"
+import { opened, useByUse } from "./projectUse"
 export { useProjectId, useTo } from "./project"
+
+const selectProjectTabs = (state: Project) => ({ path: state.path, ofProject: warningsOf(state).ofProject })
+const selectProjectAppearance = (state: Project) => state.appearance ?? null
+const selectProjectLoaded = () => true
 
 /** A few tries in, it isn't a blip. Nothing restarts Calcifer on Windows, and starting Cozy again does anywhere. */
 const SAYS_HOW = 5
@@ -85,7 +90,11 @@ function ProjectTabs({ id, folder, readable, children }: { id: string | null; fo
   const { client, stream } = useConnection()
   const to = useTo()
   const navigate = useNavigate()
-  const { data: heldProject } = useQuery({ ...projectQuery(client, stream, id ?? ""), enabled: Boolean(id) && readable })
+  const { data: heldProject } = useQuery({
+    ...projectQuery(client, stream, id ?? ""),
+    enabled: Boolean(id) && readable,
+    select: selectProjectTabs,
+  })
   const data = readable ? heldProject : undefined
   const { data: list, isPending: projectsPending } = useQuery(projectsQuery(client))
   const queries = useQueryClient()
@@ -101,7 +110,7 @@ function ProjectTabs({ id, folder, readable, children }: { id: string | null; fo
   const sizes = useRef<HTMLDivElement>(null)
   const tabs = tabsOf(order, id, count)
   const hidden = order.filter((row) => !tabs.includes(row))
-  const saidOfFile = data ? warningsOf(data).ofProject : []
+  const saidOfFile = data?.ofProject ?? []
   const name = (data?.path ?? folder)?.split(/[/\\]/).filter(Boolean).pop()
   // The open project before the list has it; at `/`, the one being made, its folder's name as it's typed, at once; else none.
   const lone = order.some((row) => row.id === id) ? null : id ? (name ?? "…") : making ? (naming || "untitled") : null
@@ -218,14 +227,18 @@ function ProjectTabs({ id, folder, readable, children }: { id: string | null; fo
 function useAppearance(id: string | null, readable: boolean) {
   const { client, stream } = useConnection()
   const everywhere = useQuery(appearanceQuery(client))
-  const { data: state } = useQuery({ ...projectQuery(client, stream, id ?? ""), enabled: Boolean(id) && readable })
+  const { data: ownAppearance } = useQuery({
+    ...projectQuery(client, stream, id ?? ""),
+    enabled: Boolean(id) && readable,
+    select: selectProjectAppearance,
+  })
   const seeded = useRef(false)
   useEffect(() => {
     if (everywhere.data !== null || seeded.current) return
     seeded.current = true
     void client.setAppearance(lookShown.get()).catch(() => { seeded.current = false })
   }, [everywhere.data, client])
-  const own = id && readable ? (state ? (state.appearance ?? null) : undefined) : null
+  const own = id && readable ? ownAppearance : null
   const wanted = own === undefined ? undefined : (own ?? everywhere.data ?? undefined)
   const key = wanted && JSON.stringify(wanted)
   useLayoutEffect(() => {
@@ -270,7 +283,7 @@ function NewProject() {
   }
   return (
     <div className="home" style={{ pointerEvents: isPresent ? undefined : "none" }}>
-      <motion.section
+      <m.section
         ref={held}
         className="new-project"
         aria-label="New project"
@@ -282,7 +295,7 @@ function NewProject() {
       >
         <h2>New project</h2>
         <ProjectCreate autoFocus onCreated={created} onCancel={giveUp} onHolding={hold} />
-      </motion.section>
+      </m.section>
     </div>
   )
 }
@@ -297,7 +310,7 @@ function ownTitle(path: string): string | null {
 function MainMenuNav({ children }: { children: ReactNode }) {
   const isPresent = useIsPresent()
   return (
-    <motion.nav
+    <m.nav
       role="menu"
       data-exiting={isPresent ? undefined : ""}
       initial={{ opacity: 0, y: -6, scale: 0.96 }}
@@ -307,7 +320,7 @@ function MainMenuNav({ children }: { children: ReactNode }) {
       style={{ transformOrigin: "top right", pointerEvents: isPresent ? undefined : "none" }}
     >
       {children}
-    </motion.nav>
+    </m.nav>
   )
 }
 
@@ -427,8 +440,18 @@ export function Shell() {
   const making = useSignal(asked)
   // A project opened: what the + asked for is put away.
   useEffect(() => { if (id && asked.get()?.by === "plus") asked.set(null) }, [id])
-  const vault = useQuery({ ...vaultQuery(client, id ?? ""), enabled: Boolean(id) })
+  const vault = useQuery({
+    ...vaultQuery(client, id ?? ""),
+    enabled: Boolean(id),
+    // Plain projects whose vault status arrived in `/address` skip the extra serial `/vault` read (cl-1399 WL-5);
+    // encrypted or remembered-private projects keep `staleTime: 0` for a fresh `/vault` check on every open.
+    staleTime: (query) => {
+      const held = query.state.data
+      return held && !held.encrypted && held.state === "plain" && !privateProject(id) ? Number.POSITIVE_INFINITY : 0
+    },
+  })
   const live = useSignal(stream.health).state === "live"
+  const tabVisible = useSignal(tabShown)
   const [verified, setVerified] = useState<string | null>(null)
   const [checking, setChecking] = useState(false)
   // A cached unlocked status is not authority after selecting or adopting a project.
@@ -451,10 +474,6 @@ export function Shell() {
     document.addEventListener("play", pause, true)
     return () => document.removeEventListener("play", pause, true)
   }, [readable])
-  useEffect(() => {
-    stream.show(readable ? id : null)
-    return () => stream.show(null)
-  }, [stream, id, readable])
   // Opened here: used now, as Calcifer records it when it's shown.
   useEffect(() => { if (id && readable) opened(id) }, [id, readable])
   useEffect(() => {
@@ -482,8 +501,20 @@ export function Shell() {
   // The next one's canvas view is read first, as its canvas would read it before drawing anything: until it's here, the last canvas stays.
   const nextView = useQuery({ ...projectViewQuery(client, stream, id ?? ""), enabled: Boolean(id) && readable })
   // And its state, which says how it looks (cl-1097): the last canvas stays until the next one shows in its own colors.
-  const nextState = useQuery({ ...projectQuery(client, stream, id ?? ""), enabled: Boolean(id) && readable })
+  const nextState = useQuery({
+    ...projectQuery(client, stream, id ?? ""),
+    enabled: Boolean(id) && readable,
+    select: selectProjectLoaded,
+  })
   const viewing = readable && Boolean(id) && (!nextView.data || !nextState.data) && !nextView.error && !nextState.error
+  // Stop streaming events for plain projects while the tab is hidden once loaded (keeping the cl-1360 cursor so return
+  // replays deltas in one frame); encrypted projects keep their own visibility-lock handling untouched (cl-1399 WL-7).
+  const hidePlain = Boolean(id && !tabVisible && knownPlainCache && !viewing)
+  const shownProject = readable && !hidePlain ? id : null
+  useEffect(() => {
+    stream.show(shownProject)
+    return () => stream.show(null)
+  }, [stream, shownProject])
   useAppearance(id, readable)
   const shown = useRef<{ id: string | null; key: string } | null>(null)
   if (readable && heldCanvas && !viewing) shown.current = { id, key: hostKey }
@@ -685,7 +716,7 @@ export function Shell() {
       {!readable && id && !between && (checking || !checked || uncertain ? <main className="gate">{vault.isError && <><p>Couldn't check whether this project is locked.</p><button className="tb" type="button" onClick={() => void vault.refetch()}>Try again</button></>}</main> : location.pathname.endsWith("/project-settings") ? <main className="gate"><p>This project is locked.</p></main> : <ProjectLocked id={id} />)}
       <AnimatePresence>
         {handle?.drawer && (
-          <motion.aside
+          <m.aside
             key="drawer"
             ref={drawer}
             className="drawer"
@@ -701,7 +732,7 @@ export function Shell() {
             {sealed && !heldCanvas
               ? <DrawerFrame title={own ?? ""}>{revoked && !checking && <p>This project is locked. Unlock it to see this.</p>}</DrawerFrame>
               : <Fragment key={drawerEpoch}>{outlet}</Fragment>}
-          </motion.aside>
+          </m.aside>
         )}
       </AnimatePresence>
       {!handle?.drawer && readable && outlet}

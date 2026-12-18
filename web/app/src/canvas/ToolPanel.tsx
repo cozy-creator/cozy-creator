@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { AnimatePresence, motion } from "framer-motion"
+import { AnimatePresence, m } from "framer-motion"
 import { useEffect, useMemo, useState } from "react"
 import { Link } from "react-router-dom"
 import { toolsQuery } from "../api/queries"
@@ -61,13 +61,13 @@ function ToolGroup({ entry, open, toggle, onPlace }: { entry: PaletteEntry; open
     <li className="tool-group" data-entry={entry.key} data-kind={entry.makes}>
       <button type="button" className="tool tool-category" data-operation={entry.key} data-kind={entry.makes} aria-expanded={open} aria-disabled={!entry.variants.length} disabled={!entry.variants.length} title={entry.variants.length ? `Choose ${indefiniteArticle(entry.label)} ${entry.label} tool` : `No ${entry.label} tool available`} onClick={toggle}>
         <b>{entry.label}</b>
-        <motion.span className="tool-chevron" aria-hidden="true" animate={{ rotate: open ? 90 : 0 }} transition={{ duration: 0.2, ease: EASE }}>
+        <m.span className="tool-chevron" aria-hidden="true" animate={{ rotate: open ? 90 : 0 }} transition={{ duration: 0.2, ease: EASE }}>
           <Icon name="forward" />
-        </motion.span>
+        </m.span>
       </button>
       <AnimatePresence initial={false}>
         {open && (
-          <motion.div
+          <m.div
             key="implementations"
             className="tool-implementations-wrap"
             initial={{ height: 0, opacity: 0 }}
@@ -76,7 +76,7 @@ function ToolGroup({ entry, open, toggle, onPlace }: { entry: PaletteEntry; open
             transition={ACCORDION_TRANSITION}
             style={{ overflow: "hidden" }}
           >
-            <motion.ul
+            <m.ul
               className="tool-implementations"
               initial={{ y: -4 }}
               animate={{ y: 0 }}
@@ -84,8 +84,8 @@ function ToolGroup({ entry, open, toggle, onPlace }: { entry: PaletteEntry; open
               transition={{ duration: 0.18, ease: EASE }}
             >
               {entry.variants.map((tool) => <ToolRow key={tool.id} entry={entry} tool={tool} label={entry.labels.get(tool.id) ?? modelLabel(tool)} onPlace={onPlace} />)}
-            </motion.ul>
-          </motion.div>
+            </m.ul>
+          </m.div>
         )}
       </AnimatePresence>
     </li>

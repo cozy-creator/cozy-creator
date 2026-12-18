@@ -7,7 +7,7 @@ import { nextProjectOrder } from "../api/projectOrder"
 import { isCursorAtOrPast, machinesQuery, projectsQuery, runsAfter, withAssets } from "../api/queries"
 import { heardThumb } from "../api/thumbs"
 import { sameOrigin } from "../api/transport"
-import type { Machine, MachineList, Run, RunList, StreamEvent, CalciferStatus, ProjectEventCursor } from "../api/calcifer"
+import type { Asset, Machine, MachineList, ProjectState, Run, RunList, StreamEvent, CalciferStatus, ProjectEventCursor } from "../api/calcifer"
 import type { Project } from "../types"
 import { revokeProjectMedia } from "../canvas/Media"
 import { clearSteady } from "../canvas/RunFace"
@@ -20,6 +20,18 @@ import { notes } from "../ui/notes"
 const READ_GAP_MS = 250
 /** More than this changing at once is read whole. */
 const MOST_ASSETS = 64
+/** Maximum detached idle project stores kept parked across project switches (cl-1399 WL-8 / cl-1404 WC-10). */
+const MAX_PARKED_CANVASES = 3
+
+/** Coalesced inline `project.changed` delta queued for the next animation frame (cl-1399 WL-4). */
+interface PendingInline {
+  rows: Map<string, Asset>
+  gone: Set<string>
+  state?: ProjectState
+  heads: Record<string, string[]>
+  cursor: ProjectEventCursor | null
+  began: number
+}
 
 /** What's to read of a project, and when it last was. */
 interface Owed {
@@ -60,6 +72,9 @@ class Bridge {
   private taken = new Map<string, Map<string, boolean>>()
   /** Absent newest-version tokens that already used their one-shot `READ_GAP_MS` bypass, by project id. */
   private fastRead = new Map<string, Set<string>>()
+  /** Inline `project.changed` deltas batched per animation frame (cl-1399 WL-4). */
+  private pendingInline = new Map<string, PendingInline>()
+  private inlineFrame: { kind: "raf"; id: number } | { kind: "timer"; id: ReturnType<typeof setTimeout> } | null = null
   /** True only while waiting for the first `hello` of a fresh boot before any live stream or reconnect, so cold boot doesn't refetch what just resolved. */
   private awaitingInitialHello: boolean
 
@@ -77,6 +92,7 @@ class Bridge {
     this.gone.delete(id)
     this.taken.delete(id)
     this.fastRead.delete(id)
+    this.pendingInline.delete(id)
     for (const token of this.completedRuns) if (token.startsWith(`${id}\0`)) this.completedRuns.delete(token)
     for (const [number, run] of this.runs) if (run.project_id === id) this.runs.delete(number)
   }
@@ -133,6 +149,7 @@ class Bridge {
     }
     slot.head ||= Boolean(change.head)
     if (!change.assets) {
+      this.pendingInline.delete(id)
       const cursor = change.cursor ?? null
       if (!slot.whole) slot.wholeCursor = cursor
       else if (!cursor || !slot.wholeCursor || cursor.generation !== slot.wholeCursor.generation) slot.wholeCursor = null
@@ -159,9 +176,11 @@ class Bridge {
     let taken = this.taken.get(id)
     if (!taken) this.taken.set(id, (taken = new Map()))
     const slot = this.owed.get(id)
+    const pending = this.pendingInline.get(id)
     for (const name of names) {
       taken.set(name, false)
       slot?.names.delete(name)
+      pending?.rows.delete(name)
     }
   }
 
@@ -328,6 +347,48 @@ class Bridge {
     }
   }
 
+  private clearInlineFlush() {
+    if (!this.inlineFrame) return
+    if (this.inlineFrame.kind === "raf") cancelAnimationFrame(this.inlineFrame.id)
+    else clearTimeout(this.inlineFrame.id)
+    this.inlineFrame = null
+  }
+
+  private scheduleInlineFlush() {
+    if (this.inlineFrame) return
+    if (typeof requestAnimationFrame === "function" && typeof document !== "undefined" && document.visibilityState !== "hidden") {
+      this.inlineFrame = { kind: "raf", id: requestAnimationFrame(this.flushInline) }
+    } else {
+      this.inlineFrame = { kind: "timer", id: setTimeout(this.flushInline, 16) }
+    }
+  }
+
+  private flushInline = () => {
+    this.inlineFrame = null
+    if (!this.pendingInline.size) return
+    const batches = [...this.pendingInline.entries()]
+    this.pendingInline.clear()
+    for (const [id, batch] of batches) {
+      if (this.privateBlocked.has(id)) continue
+      const rows = [...batch.rows.values()]
+      if (!rows.length && !batch.gone.size && !batch.state && !batch.cursor) continue
+      this.queries.setQueryData<Project>(["project", id], (prev) =>
+        prev && {
+          ...withAssets(
+            prev,
+            rows,
+            batch.gone,
+            batch.state ? { ...batch.state, ...(prev.entities !== undefined ? { entities: prev.entities } : {}) } : undefined,
+            batch.heads,
+            batch.cursor,
+          ),
+          began: batch.began,
+        },
+      )
+      if (batch.cursor) this.stream.setCursor(id, batch.cursor)
+    }
+  }
+
   private machines(change: (machines: Machine[]) => Machine[]) {
     this.queries.setQueryData<MachineList>(["machines"], (list) => list && { ...list, machines: change(list.machines) })
   }
@@ -341,12 +402,16 @@ class Bridge {
           break
         }
         this.runs.clear()
+        this.pendingInline.clear()
+        this.clearInlineFlush()
         for (const [id, epoch] of this.privacyEpoch) this.privacyEpoch.set(id, epoch + 1)
         this.vaultChanged("", "recheck")
         this.refreshGlobals(false)
         break
       case "resync":
         this.runs.clear()
+        this.pendingInline.clear()
+        this.clearInlineFlush()
         for (const [id, epoch] of this.privacyEpoch) this.privacyEpoch.set(id, epoch + 1)
         this.vaultChanged("", "recheck")
         this.refreshGlobals(true)
@@ -430,9 +495,10 @@ class Bridge {
       case "project.changed": {
         if (this.privateBlocked.has(event.id)) break
         const state = this.queries.getQueryData<Project>(["project", event.id])
+        const queuedCursor = this.pendingInline.get(event.id)?.cursor
         // Guard multi-tab `{whole: true}` and stale/duplicate events: a tab already at `>= cursor`
         // ignores the signal instead of re-fetching the whole project (cl-1360).
-        if (event.cursor && state?.covered && isCursorAtOrPast(state.covered, event.cursor)) {
+        if (event.cursor && (isCursorAtOrPast(state?.covered, event.cursor) || isCursorAtOrPast(queuedCursor, event.cursor))) {
           break
         }
         const revision = event.cursor ? JSON.stringify([event.cursor.generation, event.cursor.sequence]) : event.rev
@@ -460,25 +526,31 @@ class Bridge {
             taken?.delete(name)
           }
           const at = event.heads ?? []
-          const heads: Record<string, string[]> = Object.fromEntries(at.length ? filteredRows.map((asset) => [asset.name, at]) : [])
           const needsAssetFetch = Boolean(event.assets?.length && event.rows == null)
           const needsHeadFetch = Boolean(event.head && event.state == null)
-          const inlineCursor = needsAssetFetch || needsHeadFetch ? null : event.cursor
+          const inlineCursor = needsAssetFetch || needsHeadFetch ? null : (event.cursor ?? null)
           if (state && (filteredRows.length || gone.length || event.state != null || inlineCursor)) {
-            this.queries.setQueryData<Project>(["project", event.id], (prev) =>
-              prev && {
-                ...withAssets(
-                  prev,
-                  filteredRows,
-                  gone,
-                  event.state ? { ...event.state, ...(prev.entities !== undefined ? { entities: prev.entities } : {}) } : undefined,
-                  heads,
-                  inlineCursor,
-                ),
-                began,
-              },
-            )
-            if (inlineCursor) this.stream.setCursor(event.id, inlineCursor)
+            let batch = this.pendingInline.get(event.id)
+            if (!batch) {
+              batch = { rows: new Map(), gone: new Set(), heads: {}, cursor: null, began }
+              this.pendingInline.set(event.id, batch)
+            }
+            for (const row of filteredRows) {
+              batch.rows.set(row.name, row)
+              batch.gone.delete(row.name)
+              if (at.length) batch.heads[row.name] = at
+            }
+            for (const name of gone) {
+              batch.gone.add(name)
+              batch.rows.delete(name)
+              delete batch.heads[name]
+            }
+            if (event.state != null) batch.state = event.state
+            if (inlineCursor && (!batch.cursor || batch.cursor.generation !== inlineCursor.generation || inlineCursor.sequence > batch.cursor.sequence)) {
+              batch.cursor = inlineCursor
+            }
+            batch.began = began
+            this.scheduleInlineFlush()
           }
           if (event.canvas) {
             this.canvases.get(event.id)?.applyRows(event.canvas, event.canvas_seq ?? 0)
@@ -519,6 +591,8 @@ export interface Connection {
   outbox: Outbox
   /** Each project's canvas as it was last shown, by its id. */
   canvases: Map<string, CanvasStore>
+  /** Records `store` as most-recently-used and retires oldest detached idle stores past the LRU cap (cl-1399 WL-8). */
+  keepCanvas(id: string, store: CanvasStore): void
   retireProject(id: string): void
   privateViewEpoch: ReturnType<typeof signal<number>>
   /** Which try a call is on, when it isn't the first; 0 otherwise. */
@@ -560,6 +634,22 @@ export async function connect(): Promise<Boot> {
   const stream = new EventStream(client)
   const outbox = new Outbox()
   const canvases = new Map<string, CanvasStore>()
+  const keepCanvas = (id: string, store: CanvasStore) => {
+    canvases.delete(id)
+    canvases.set(id, store)
+    let parked = 0
+    for (const [keptId, keptStore] of canvases) {
+      if (keptId !== id && keptStore.evictable) parked++
+    }
+    if (parked <= MAX_PARKED_CANVASES) return
+    for (const [keptId, keptStore] of canvases) {
+      if (parked <= MAX_PARKED_CANVASES) break
+      if (keptId === id || !keptStore.evictable) continue
+      canvases.delete(keptId)
+      keptStore.retire()
+      parked--
+    }
+  }
   const privateViewEpoch = signal(0)
   const retireProject = (id: string) => {
     rewriteStore.abortProject(id)
@@ -631,7 +721,7 @@ export async function connect(): Promise<Boot> {
   // Warm topbar tab queries as soon as the connection opens, in parallel with route/vault reads.
   void queries.prefetchQuery(projectsQuery(client))
   void queries.prefetchQuery(machinesQuery(client))
-  return { connection: { client, queries, stream, bridge, outbox, canvases, retireProject, privateViewEpoch, attempt, signedOut, status } }
+  return { connection: { client, queries, stream, bridge, outbox, canvases, keepCanvas, retireProject, privateViewEpoch, attempt, signedOut, status } }
 }
 
 const Context = createContext<Connection | null>(null)

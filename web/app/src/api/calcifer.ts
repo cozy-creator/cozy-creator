@@ -2504,7 +2504,11 @@ key: string,
 /**
  * Its folder is gone: where it was (cl-980). Nothing of it reads.
  */
-gone?: string | null, };
+gone?: string | null,
+/**
+ * Current vault status so opening a plain project skips a separate `/vault` read (cl-1399).
+ */
+vault?: VaultStatus | null, };
 
 /**
  * A project event's position in one controller process. Generations never compare across

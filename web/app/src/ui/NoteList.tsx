@@ -1,4 +1,4 @@
-import { AnimatePresence, motion } from "framer-motion"
+import { AnimatePresence, m } from "framer-motion"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { useConnection } from "../app/Connection"
 import { useAskedImage } from "../app/media"
@@ -146,7 +146,7 @@ function Line({
         </div>
         <AnimatePresence initial={false}>
           {showDetails && (
-            <motion.div
+            <m.div
               id={`note-details-${note.id}`}
               className="note-details"
               initial={{ height: 0, opacity: 0 }}
@@ -164,7 +164,7 @@ function Line({
                 </div>
                 <pre className="note-details-pre">{note.technical}</pre>
               </div>
-            </motion.div>
+            </m.div>
           )}
         </AnimatePresence>
       </div>
@@ -357,7 +357,7 @@ function History({ said, unviewedIds, count }: { said: Note[]; unviewedIds: Read
           <ul>
             <AnimatePresence initial={false}>
               {ordered.map((note, index) => (
-                <motion.li
+                <m.li
                   key={note.id}
                   layout
                   initial={{ opacity: 0, height: 0 }}
@@ -377,7 +377,7 @@ function History({ said, unviewedIds, count }: { said: Note[]; unviewedIds: Read
                       removePast(note.id)
                     }}
                   />
-                </motion.li>
+                </m.li>
               ))}
             </AnimatePresence>
           </ul>
@@ -446,7 +446,7 @@ export function Notes() {
     <div className="notes" ref={root}>
       <AnimatePresence initial={false}>
         {(listing || shown) && (
-          <motion.div
+          <m.div
             key="notes-popover"
             initial={{ opacity: 0, y: 8, scale: 0.97 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -459,14 +459,14 @@ export function Notes() {
             ) : shown ? (
               <Opened note={shown} live={lines.some((note) => note.id === shown.id)} back={back} />
             ) : null}
-          </motion.div>
+          </m.div>
         )}
       </AnimatePresence>
       {!listing && !shown && (
         <div className="note-stack" role="status">
           <AnimatePresence initial={false}>
             {lines.map((note) => (
-              <motion.div
+              <m.div
                 key={note.id}
                 layout
                 initial={{ opacity: 0, y: 10, scale: 0.97 }}
@@ -475,7 +475,7 @@ export function Notes() {
                 transition={ITEM_TRANSITION}
               >
                 <Line note={note} live open={() => openNote(note.id, false)} />
-              </motion.div>
+              </m.div>
             ))}
           </AnimatePresence>
         </div>
@@ -492,7 +492,7 @@ export function Notes() {
         <Glyph d={BELL} />
         <AnimatePresence>
           {count > 0 && (
-            <motion.span
+            <m.span
               key="count"
               className="notes-count"
               initial={{ scale: 0.5, opacity: 0 }}
@@ -501,7 +501,7 @@ export function Notes() {
               transition={POPOVER_TRANSITION}
             >
               {count > 99 ? "99+" : count}
-            </motion.span>
+            </m.span>
           )}
         </AnimatePresence>
       </button>

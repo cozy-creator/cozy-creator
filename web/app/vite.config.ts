@@ -39,8 +39,19 @@ export default defineConfig(({ command, isPreview }) => ({
     assetsDir: "assets",
     assetsInlineLimit: 0,
     cssCodeSplit: true,
-    modulePreload: false,
+    modulePreload: true,
     chunkSizeWarningLimit: 1024,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: "react", test: /[\\/]node_modules[\\/](react|react-dom|scheduler|react-router|react-router-dom|@tanstack)[\\/]/ },
+            { name: "pixi", test: /[\\/]node_modules[\\/](pixi\.js|pixi-viewport)[\\/]/ },
+            { name: "motion", test: /[\\/]node_modules[\\/](framer-motion|motion-dom|motion-utils)[\\/]/ },
+          ],
+        },
+      },
+    },
   },
   preview: { headers: PAGE_HEADERS },
 }))

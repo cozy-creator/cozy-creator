@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { motion, useIsPresent } from "framer-motion"
+import { m, useIsPresent } from "framer-motion"
 import { useDeferredValue, useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { FoundModel, ModelDetail, Tool, ToolModel, ToolRewriter } from "../api/calcifer"
 import { useConnection } from "../app/Connection"
@@ -232,7 +232,7 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
   useEffect(() => { if (!view?.asset) close.current() }, [view?.asset])
   if (!view?.asset) return null
   return (
-      <motion.div
+      <m.div
         ref={dialog}
         className="model-picker canvas-control"
         role="dialog"
@@ -257,7 +257,7 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
           <button type="button" className="iconb" aria-label="Close model picker" title="Close" onClick={onClose}><Icon name="close" /></button>
         </header>
         <div className="model-picker-body">
-          <motion.div
+          <m.div
             key={page ?? "__list"}
             className="model-picker-page"
             initial={page === null && slideDir.current === 1 ? false : { opacity: 0, x: slideDir.current * 14 }}
@@ -349,9 +349,9 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
             {page === "__legacy" && <section className="model-picker-slot">
               <AdapterList name={name} slot={null} families={slots.flatMap((slot) => slot.family ? [slot.family] : [])} adapters={legacy} />
             </section>}
-          </motion.div>
+          </m.div>
         </div>
-      </motion.div>
+      </m.div>
   )
 }
 
@@ -452,7 +452,7 @@ function Slot({ name, slot, funAcc, showNsfw, legacy }: { name: string; slot: Pi
     </div>
     <input type="search" className="field model-picker-search" aria-label={`Search models for ${slot.slot}`} placeholder={tab === "models" ? "Find a model" : "Find a LoRA"} value={typed} disabled={!asks} onChange={(event) => { setTyped(event.target.value); setLimit(50) }} />
     {status && <p className={`${status.warn ? "warn" : "muted"} model-picker-note`}>{status.text}</p>}
-    <motion.div key={tab} className="model-picker-tab-panel" initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={PAGE_TRANSITION}>
+    <m.div key={tab} className="model-picker-tab-panel" initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={PAGE_TRANSITION}>
       {tab === "models" ? <>
         <ul className="model-picker-choices" role="radiogroup" aria-label={`Base model for ${slot.slot}`}>
           <li><button type="button" role="radio" aria-checked={!selected && !malformed} disabled={!defaultVisible} onClick={clearBase}>
@@ -477,7 +477,7 @@ function Slot({ name, slot, funAcc, showNsfw, legacy }: { name: string; slot: Pi
         </ul></>}
         {empty && <p className="muted model-picker-empty model-picker-note">{empty}</p>}
       </>}
-    </motion.div>
+    </m.div>
     {Boolean(data?.older) && (limit < 100 ? <button type="button" className="tb" onClick={() => setLimit(Math.min(100, limit + 25))}>Show more choices</button> : <p className="muted">Refine the search to see more choices.</p>)}
   </section>
 }

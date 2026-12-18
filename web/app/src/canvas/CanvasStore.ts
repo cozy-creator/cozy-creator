@@ -436,6 +436,8 @@ export class CanvasStore {
   // Project-level coordination state
   private runs = new Map<number, Run>()
   private owners = new Map<number, NodeId>()
+  /** Secondary index from watched/glimpse/current run number to record ids for O(1) `applyRun` lookup (cl-1399 WL-4). */
+  private byRun = new Map<number, Set<NodeId>>()
   private asked = new Set<number>()
   private unsentSaid = new Set<string>()
   private stoodSaid = new Set<string>()
@@ -520,6 +522,16 @@ export class CanvasStore {
     return this.lifecycle.signal
   }
 
+  /** Whether this store is detached and idle, so the session LRU can retire it without losing drafts or imports (cl-1399 WL-8). */
+  get evictable(): boolean {
+    if (this.retired) return true
+    if (this.viewport !== null) return false
+    for (const rec of this.activeRecords()) {
+      if (rec.overlay.kind !== "idle") return false
+    }
+    return true
+  }
+
   get hasRead() {
     return this.seen
   }
@@ -534,6 +546,35 @@ export class CanvasStore {
     return asNodeId(`e${++this.nextId}`)
   }
 
+  private runNumbersOf(rec: NodeRecord): number[] {
+    if (rec.overlay.kind === "deleting") return []
+    const nums: number[] = []
+    const w = watched(rec)?.run
+    if (w !== undefined) nums.push(w)
+    const g = glimpseOf(rec)?.number
+    if (g !== undefined && g !== w) nums.push(g)
+    const r = rec.run?.number
+    if (r !== undefined && r !== w && r !== g) nums.push(r)
+    return nums
+  }
+
+  private unindexRuns(rec: NodeRecord) {
+    for (const num of this.runNumbersOf(rec)) {
+      const ids = this.byRun.get(num)
+      if (!ids) continue
+      ids.delete(rec.id)
+      if (!ids.size) this.byRun.delete(num)
+    }
+  }
+
+  private indexRuns(rec: NodeRecord) {
+    for (const num of this.runNumbersOf(rec)) {
+      let ids = this.byRun.get(num)
+      if (!ids) this.byRun.set(num, (ids = new Set()))
+      ids.add(rec.id)
+    }
+  }
+
   private commitRecord(record: NodeRecord) {
     const prev = this.records.get(record.id)
     if (prev) {
@@ -541,11 +582,13 @@ export class CanvasStore {
       if (prev.serverName && this.byServerName.get(prev.serverName) === record.id) {
         this.byServerName.delete(prev.serverName)
       }
+      this.unindexRuns(prev)
     }
     this.records.set(record.id, record)
     if (record.overlay.kind !== "deleting") {
       this.byLocalName.set(record.localName, record.id)
       if (record.serverName) this.byServerName.set(record.serverName, record.id)
+      this.indexRuns(record)
     }
     if (prev && prev.serverName !== record.serverName) {
       this.servedRevision.set(this.servedRevision.get() + 1)
@@ -719,6 +762,7 @@ export class CanvasStore {
     this.unsentSaid.clear()
     this.stoodSaid.clear()
     this.runs.clear()
+    this.byRun.clear()
     this.early.clear()
     this.offers.clear()
     this.dropTargets.clear()
@@ -1362,16 +1406,14 @@ export class CanvasStore {
   applyRun(run: Run) {
     if (this.retired) return
     if (!this.projectId || run.project_id !== this.projectId) return
+    const ownerId = this.owners.get(run.number) ?? this.byRun.get(run.number)?.values().next().value
+    if (!ownerId) {
+      // Prune settled unowned runs so `runs` does not grow without bound over long sessions (cl-1399 WL-8).
+      if (settled(run)) this.runs.delete(run.number)
+      else this.runs.set(run.number, run)
+      return
+    }
     this.runs.set(run.number, run)
-    const ownerId =
-      this.owners.get(run.number) ??
-      [...this.activeRecords()].find(
-        (rec) =>
-          watched(rec)?.run === run.number ||
-          glimpseOf(rec)?.number === run.number ||
-          rec.run?.number === run.number,
-      )?.id
-    if (!ownerId) return
     const rec = this.getById(ownerId)
     if (!rec) return
 
@@ -1387,6 +1429,9 @@ export class CanvasStore {
         render: res.render,
         ...(res.updateRun ? { run: res.nextRun } : {}),
       }))
+    }
+    if (settled(run) && !this.owners.has(run.number) && !this.byRun.has(run.number)) {
+      this.runs.delete(run.number)
     }
   }
 
@@ -1535,6 +1580,12 @@ export class CanvasStore {
       for (const item of freshItems) {
         const id = this.byLocalName.get(item.name)
         if (id) this.unsettle(id, "placed")
+      }
+    }
+    // Prune settled runs that are no longer referenced by any active record (cl-1399 WL-8).
+    for (const [number, run] of this.runs) {
+      if (settled(run) && !this.owners.has(number) && !this.byRun.has(number)) {
+        this.runs.delete(number)
       }
     }
     this.names.set(this.names.get() + 1)
@@ -3299,6 +3350,7 @@ export class CanvasStore {
     if (!rec) return
     if (this.byLocalName.get(rec.localName) === id) this.byLocalName.delete(rec.localName)
     if (rec.serverName && this.byServerName.get(rec.serverName) === id) this.byServerName.delete(rec.serverName)
+    this.unindexRuns(rec)
     this.records.delete(id)
   }
 

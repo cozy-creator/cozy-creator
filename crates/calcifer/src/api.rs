@@ -98,25 +98,49 @@ pub(crate) struct Api {
     pub(crate) started_ms: i64,
 }
 
-/// Calcifer's HTML documents and every `/v1/*` answer (projects, vaults, files, API) are never kept by a browser (`private, no-store`,
-/// `Pragma: no-cache`), and no `/v1/*` answer is used by any page but its own: a page on another port of this computer is the same site,
-/// and with no resource policy a picture its tab once read could be drawn there without asking Calcifer (web-access, coordinator 11-17).
-/// Nothing of ours loads them from another origin: the hosted player streams from the machine, and in dev mode Vite's code comes through
-/// Calcifer's own origin. The page's own files carry no data and no policy: an SVG opened as its own sandboxed document is no origin's,
-/// and its browser's ask for /favicon.ico was refused out loud (web-svg, e2e 44082601717). Content-hashed built page assets under
-/// `/assets/*` already carry `files::IMMUTABLE` from `page::asset` so browsers keep them and their V8 bytecode cache across reloads.
+/// Whether `path` is a content-addressed project media route (`/v1/projects/{id}/files/{file}` or `/v1/projects/{id}/thumbs/{sha256}`).
+fn is_project_media_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/v1/projects/") else { return false };
+    let mut segments = rest.split('/');
+    let Some(id) = segments.next() else { return false };
+    let Some(kind) = segments.next() else { return false };
+    let Some(leaf) = segments.next() else { return false };
+    !id.is_empty() && matches!(kind, "files" | "thumbs") && !leaf.is_empty() && segments.next().is_none()
+}
+
+/// Calcifer's HTML documents and `/v1/*` JSON/encrypted answers are never kept by a browser (`private, no-store`,
+/// `Pragma: no-cache`), and no `/v1/*` answer is used by any page but its own (`Cross-Origin-Resource-Policy: same-origin`):
+/// a page on another port of this computer is the same site, and with no resource policy a picture its tab once read could be
+/// drawn there without asking Calcifer (web-access, coordinator 11-17).
+/// Owner decision (2026-12-17, cl-1399 WL-3): preserve `files::IMMUTABLE` on successful GET/HEAD responses for plain-project
+/// content-addressed `/v1/projects/{id}/files/{file}` and `/v1/projects/{id}/thumbs/{sha256}` routes (handlers set
+/// `private, no-store` for encrypted projects and `no-store` for 202 pending thumbs); keep `no-store` for encrypted projects
+/// and all JSON/API routes. Built page assets under `/assets/*` also keep `files::IMMUTABLE`, and in dev mode Vite's module
+/// cache headers under `/node_modules/.vite/deps/` and `/src/` pass through (cl-1399 WL-10).
 async fn no_store(request: Request, next: Next) -> Response {
+    let read_method = matches!(*request.method(), Method::GET | Method::HEAD);
     let path = request.uri().path();
     let data = path.starts_with("/v1/");
     let page_asset = path.starts_with("/assets/");
+    let project_media = is_project_media_path(path);
+    let dev_module = !data && (path.starts_with("/node_modules/.vite/deps/") || path.starts_with("/src/"));
     let mut response = next.run(request).await;
-    let immutable_asset = page_asset
-        && response.status().is_success()
+    let ok_or_not_modified = response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED;
+    let keep_immutable = read_method
+        && (page_asset || project_media)
+        && ok_or_not_modified
         && response
             .headers()
             .get(header::CACHE_CONTROL)
             .is_some_and(|value| value.as_bytes() == crate::files::IMMUTABLE.as_bytes());
-    if !immutable_asset {
+    let keep_dev_cache = read_method
+        && dev_module
+        && ok_or_not_modified
+        && response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(b"no-store"));
+    if !keep_immutable && !keep_dev_cache {
         response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
         response.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     }
@@ -1164,14 +1188,19 @@ mod no_store_tests {
         assert_eq!(header_str(&index, "pragma"), Some("no-cache"));
         assert_eq!(header_str(&index, "cross-origin-resource-policy"), None);
 
-        // Every /v1/* route (including project files that set IMMUTABLE) stays private, no-store + CORP same-origin.
-        for path in ["/v1/status", "/v1/projects/p1/files/abc"] {
-            let res = client.get(format!("{base}{path}")).send().await.unwrap();
-            assert_eq!(res.status(), StatusCode::OK, "{path}");
-            assert_eq!(header_str(&res, "cache-control"), Some("private, no-store"));
-            assert_eq!(header_str(&res, "pragma"), Some("no-cache"));
-            assert_eq!(header_str(&res, "cross-origin-resource-policy"), Some("same-origin"));
-        }
+        // JSON/API routes under /v1/* stay strictly private, no-store + CORP same-origin.
+        let status_res = client.get(format!("{base}/v1/status")).send().await.unwrap();
+        assert_eq!(status_res.status(), StatusCode::OK);
+        assert_eq!(header_str(&status_res, "cache-control"), Some("private, no-store"));
+        assert_eq!(header_str(&status_res, "pragma"), Some("no-cache"));
+        assert_eq!(header_str(&status_res, "cross-origin-resource-policy"), Some("same-origin"));
+
+        // Owner decision (2026-12-17, cl-1399 WL-3): plain-project content-addressed /files/* marked IMMUTABLE keep IMMUTABLE + CORP same-origin.
+        let file_res = client.get(format!("{base}/v1/projects/p1/files/abc")).send().await.unwrap();
+        assert_eq!(file_res.status(), StatusCode::OK);
+        assert_eq!(header_str(&file_res, "cache-control"), Some(crate::files::IMMUTABLE));
+        assert_eq!(header_str(&file_res, "pragma"), None);
+        assert_eq!(header_str(&file_res, "cross-origin-resource-policy"), Some("same-origin"));
 
         server.abort();
     }

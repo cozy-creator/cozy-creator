@@ -1,6 +1,5 @@
 import { type QueryClient, queryOptions, useQuery, useQueryClient } from "@tanstack/react-query"
-import { type FormEvent, useEffect, useRef, useState } from "react"
-import QRCode from "react-qr-code"
+import { type FormEvent, lazy, Suspense, useEffect, useRef, useState } from "react"
 import { ApiError, type Client, type VaultAsk, type VaultProgress, type VaultStatus } from "../api/client"
 import { useConnection } from "../app/Connection"
 import { rewriteStore } from "../canvas/rewriteStore"
@@ -9,6 +8,8 @@ import { signal, useSignal } from "../ui/signal"
 import { useReloadHold } from "../app/reload"
 import { Failure, useAsk } from "./common"
 import { bytes } from "./format"
+
+const QRCode = lazy(() => import("react-qr-code"))
 
 export const vaultKey = (id: string) => ["project-vault", id] as const
 /** Kept by the stream: `project.vault` says each change, and `hello` has it read again. A read Calcifer couldn't answer is asked again, later
@@ -136,7 +137,9 @@ export function Recovery({ secret, onDone, disabled = false }: { secret: string;
       <h3>Save your recovery secret</h3>
       <p>Save this somewhere safe. It unlocks the project if you lose your passphrase, and this is the only time you'll see it. Keep it on your phone, in a password manager, or on paper, away from this computer. The Hub never gets a copy.</p>
       <pre className="yaml" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{secret}</pre>
-      <QRCode value={secret} size={180} title="Scan to save the recovery secret on your phone or another device" />
+      <Suspense fallback={null}>
+        <QRCode value={secret} size={180} title="Scan to save the recovery secret on your phone or another device" />
+      </Suspense>
       <div className="row">
         <CopyButton text={secret} title="Copy the recovery secret" />
         <button className="tb" type="button" onClick={download}>Download</button>

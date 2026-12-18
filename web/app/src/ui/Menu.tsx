@@ -1,4 +1,4 @@
-import { motion } from "framer-motion"
+import { m } from "framer-motion"
 import { type MouseEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { POPOVER_TRANSITION } from "./motion"
@@ -39,7 +39,7 @@ export function Menu({ x, y, label, close, children }: { x: number; y: number; l
   const left = Math.max(8, Math.min(x, window.innerWidth - 300))
   const top = Math.max(8, Math.min(y, window.innerHeight - 340))
   return createPortal(
-    <motion.div
+    <m.div
       ref={shell}
       className="asset-menu"
       role="menu"
@@ -50,7 +50,7 @@ export function Menu({ x, y, label, close, children }: { x: number; y: number; l
       style={{ left, top, transformOrigin: "top left" }}
     >
       {children}
-    </motion.div>,
+    </m.div>,
     document.body,
   )
 }
