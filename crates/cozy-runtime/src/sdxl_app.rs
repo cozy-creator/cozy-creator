@@ -85,12 +85,11 @@ use tensorfs::store::Checkpoint;
 
 use crate::edit_frame::EditFrame;
 #[cfg(any(feature = "cuda", feature = "metal"))]
-use crate::edit_frame::{PreparedEditFrame, prepare_edit_frame, resolve_effective_edit_frame};
+use crate::edit_frame::{PreparedEditFrame, prepare_edit_frame};
 use crate::llm_client::LlmHiddenStateQuery;
 use crate::media_io::{
     ImageFormat, ImageInputSource, StagedInputError, StagedInputs, apply_rgb_postprocess_to_rgba8,
-    encode_rgba_with_format, maybe_preserve_edit_rgba8, parse_reference_role_field,
-    record_edit_reference_index,
+    encode_rgba_with_format, parse_reference_role_field, record_edit_reference_index,
 };
 use crate::minimax_h3_app::MediaSource;
 use crate::model_app::{
@@ -1350,8 +1349,8 @@ fn image_input_source_to_media_source(src: ImageInputSource) -> MediaSource {
 }
 
 /// Decode `[1, 4, H/8, W/8]` SDXL latents via [`VaeDecoder::decode_tiled`], run [`check_finite_rgb`],
-/// optionally apply pixel-space feathered inpaint compositing or shared `<edit:name>` pixel
-/// preservation, and encode RGB bytes in `output_format`!
+/// optionally apply pixel-space feathered inpaint/outpaint compositing, and encode RGB bytes in
+/// `output_format`!
 #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn decode_sdxl_latent_tiled_to_png_with_inpaint(
@@ -1362,7 +1361,6 @@ fn decode_sdxl_latent_tiled_to_png_with_inpaint(
     height: u32,
     tile: VaeTileConfig,
     inpaint_composite: Option<(&[u8], &[f32])>,
-    edit_source: Option<&qwen_image_2::SourceImage>,
     output_format: ImageFormat,
 ) -> Result<Vec<u8>> {
     let h_lat = (height / SDXL_LATENT_SCALE) as usize;
@@ -1394,8 +1392,6 @@ fn decode_sdxl_latent_tiled_to_png_with_inpaint(
             )
             .map_err(|e| Error::Config(e.to_string()))
         })?;
-    } else if edit_source.is_some() {
-        rgba_u8 = maybe_preserve_edit_rgba8(edit_source, rgba_u8, width, height, "sdxl")?;
     }
     encode_rgba_with_format(&rgba_u8, width, height, output_format)
 }
@@ -1417,7 +1413,6 @@ pub fn decode_sdxl_latent_tiled_to_png(
         width,
         height,
         tile,
-        None,
         None,
         ImageFormat::Png,
     )
@@ -2372,6 +2367,7 @@ fn run_sdxl_denoise_loop<W: Write + ?Sized>(
     // The warm UNet keeps its streamed stages alive after this loop. Release
     // their GPU phase before VAE decode and the next model, including on cancel.
     let _plan_guard = ctx.engine().denoise_plan_guard();
+    engine.set_planned_denoise_steps(Some(params.steps.max(1)));
     let num_images = params.num_images.max(1);
     let mut denoised_latents: Vec<(u64, Vec<f32>)> = Vec::with_capacity(num_images as usize);
     let mut global_step = 0u64;
@@ -3020,15 +3016,12 @@ fn run_sdxl_on_warm_runner<W: Write + ?Sized>(
             effective_params.height = eff_h;
         }
     }
+    // Apply explicit Dual-Box Crop/Outpaint framing (`extras.edit_frame`) only when requested;
+    // plain img2img / `<edit:name>` without `edit_frame` uses `EditFrame::IDENTITY` (zero-stretch
+    // cover-crop, `mask_gray = None`, no synthesized outpaint mask or pixel paste-over).
     let prepared_init: Option<PreparedEditFrame> = match decoded_init_image.as_ref() {
         Some((iw, ih, irgb)) => {
-            let effective_frame = resolve_effective_edit_frame(
-                extras.edit_frame,
-                *iw,
-                *ih,
-                effective_params.width,
-                effective_params.height,
-            );
+            let effective_frame = extras.edit_frame.unwrap_or(EditFrame::IDENTITY);
             Some(
                 prepare_edit_frame(
                     irgb,
@@ -3042,23 +3035,6 @@ fn run_sdxl_on_warm_runner<W: Write + ?Sized>(
             )
         }
         None => None,
-    };
-    let raw_edit_source: Option<qwen_image_2::SourceImage> = if extras.has_edit_target
-        && !extras.upscale
-    {
-        prepared_init
-            .as_ref()
-            .map(|p| {
-                qwen_image_2::SourceImage::from_rgb8(
-                    p.width as usize,
-                    p.height as usize,
-                    p.rgb.clone(),
-                )
-            })
-            .transpose()
-            .map_err(|e| Error::Config(e.to_string()))?
-    } else {
-        None
     };
     let (effective_prompt, base_negative_prompt) = resolve_sdxl_effective_prompts(
         &effective_params.prompt,
@@ -3419,7 +3395,6 @@ fn run_sdxl_on_warm_runner<W: Write + ?Sized>(
                     params.height,
                     tile_cfg,
                     inpaint_comp,
-                    raw_edit_source.as_ref(),
                     extras.output_format,
                 )?;
                 if !warm.vae_decoder_primed {
@@ -3778,7 +3753,6 @@ fn run_sdxl_on_warm_runner<W: Write + ?Sized>(
             params.height,
             VaeTileConfig::full(),
             inpaint_comp,
-            raw_edit_source.as_ref(),
             extras.output_format,
         )?;
         if let Some((used, _)) = engine.mem_info() {

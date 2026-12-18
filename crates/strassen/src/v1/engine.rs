@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -937,8 +937,12 @@ pub(crate) struct BakedTensorTargetSpec {
     pub scale2_offset: Option<u64>,
 }
 
+/// Fallback denoising step count used by [`choose_lora_execution_mode`] when a caller has not
+/// explicitly configured a step count via [`Engine::set_planned_denoise_steps`].
+pub const DEFAULT_LORA_EXECUTION_STEPS: usize = 20;
+
 /// Inspect `layout` and select every 2D quantizable tensor eligible for copy-on-write quantized
-/// LoRA baking (`Fp8Rowwise`, `Int8ConvRot`, `Nvfp4`) under `(loras, policy, arch, support)`.
+/// LoRA baking (`Fp8Rowwise`, `Int8ConvRot`, `Nvfp4`) under `(loras, policy, arch, steps, support)`.
 ///
 /// Pure, deterministic validation shared by live CUDA baking and offline unit tests:
 /// - Non-linear tensors (RMSNorm/LayerNorm/bias) are skipped here and preserved verbatim via D2D
@@ -952,6 +956,7 @@ pub(crate) fn select_baked_overlay_targets(
     loras: &LoraSet,
     policy: &QuantPolicy,
     arch: SmArch,
+    steps: usize,
     support: QuantBakeSupport,
 ) -> Result<Vec<BakedTensorTargetSpec>> {
     if loras.is_empty() {
@@ -971,7 +976,7 @@ pub(crate) fn select_baked_overlay_targets(
         if !support.supports_lane(effective_lane) {
             continue;
         }
-        let mode = choose_lora_execution_mode(effective_lane, loras.has_dora(), 20, 1, support);
+        let mode = choose_lora_execution_mode(effective_lane, loras.has_dora(), steps, 1, support);
         if mode != LoraExecutionMode::EagerBake {
             continue;
         }
@@ -1461,6 +1466,9 @@ pub(crate) struct CudaEngineInner {
     /// Active `LoraSet` fingerprint (`0` when no runtime LoRAs are active) governing
     /// `baked_block_overlays`. Checked lock-free via 1 atomic load on `resolve_va` hot path.
     active_baked_fp: AtomicU64,
+    /// Planned denoising step count for the active run (`0` = unspecified, falls back to
+    /// [`DEFAULT_LORA_EXECUTION_STEPS`]) passed to [`choose_lora_execution_mode`].
+    planned_denoise_steps: AtomicUsize,
     /// Copy-on-write `varena::Region` overlays shadowing base `weight_regions` with quantized
     /// LoRAs baked in-place so shadowed base regions evict immediately (`~0 B` net extra VRAM)
     /// and stable VAs survive DiT<->VAE transitions without graph recapture.
@@ -1630,6 +1638,9 @@ pub struct Engine {
     /// so live [`crate::v1::ctx::StepCtx`] instances re-materialize their backing slab lazily on
     /// the next `begin_step()` / `alloc()` with a single atomic load on the hot path.
     scratch_slab_epoch: AtomicU64,
+    /// Planned denoising step count (`0` = unspecified -> [`DEFAULT_LORA_EXECUTION_STEPS`]) used
+    /// by [`choose_lora_execution_mode`] instead of a hardcoded `20`.
+    planned_denoise_steps: AtomicUsize,
     weight_group_tokens: Mutex<HashMap<String, u64>>,
     pub(crate) backend: EngineBackend,
 }
@@ -1647,6 +1658,7 @@ impl Engine {
             vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
             next_weight_group_token: AtomicU64::new(1),
             scratch_slab_epoch: AtomicU64::new(0),
+            planned_denoise_steps: AtomicUsize::new(0),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Cpu(CpuEngineInner::default()),
         })
@@ -1662,6 +1674,7 @@ impl Engine {
             vram_budget_bytes,
             next_weight_group_token: AtomicU64::new(1),
             scratch_slab_epoch: AtomicU64::new(0),
+            planned_denoise_steps: AtomicUsize::new(0),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Cpu(CpuEngineInner::default()),
         })
@@ -1682,6 +1695,7 @@ impl Engine {
             vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
             next_weight_group_token: AtomicU64::new(1),
             scratch_slab_epoch: AtomicU64::new(0),
+            planned_denoise_steps: AtomicUsize::new(0),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Cpu(CpuEngineInner {
                 vmm_test: Some(Box::new(CpuVmmTestState {
@@ -1830,6 +1844,7 @@ impl Engine {
             vram_budget_bytes,
             next_weight_group_token: AtomicU64::new(1),
             scratch_slab_epoch: AtomicU64::new(0),
+            planned_denoise_steps: AtomicUsize::new(0),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Cuda(Box::new(CudaEngineInner {
                 lora_cache: Mutex::new(HashMap::new()),
@@ -1848,6 +1863,7 @@ impl Engine {
                 auto_pins_evicted: AtomicBool::new(false),
                 capturing: AtomicBool::new(false),
                 active_baked_fp: AtomicU64::new(0),
+                planned_denoise_steps: AtomicUsize::new(0),
                 baked_block_overlays: Mutex::new(HashMap::new()),
                 baked_block_no_targets: Mutex::new(HashSet::new()),
                 weight_regions: Mutex::new(HashMap::new()),
@@ -1895,6 +1911,7 @@ impl Engine {
             vram_budget_bytes,
             next_weight_group_token: AtomicU64::new(1),
             scratch_slab_epoch: AtomicU64::new(0),
+            planned_denoise_steps: AtomicUsize::new(0),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Metal(Box::new(MetalEngineInner {
                 scratch_slabs: Mutex::new(HashMap::new()),
@@ -2039,6 +2056,31 @@ impl Engine {
     #[inline]
     pub fn scratch_slab_epoch(&self) -> u64 {
         self.scratch_slab_epoch.load(Ordering::Acquire)
+    }
+
+    /// Record the planned denoising step count for the active generation run so
+    /// [`choose_lora_execution_mode`] uses the actual step count (e.g., 1–3 steps ->
+    /// `LiveLowRank`, 4+ quantized steps -> `EagerBake`) rather than a hardcoded `20`.
+    /// Passing `None` resets to [`DEFAULT_LORA_EXECUTION_STEPS`].
+    pub fn set_planned_denoise_steps(&self, steps: Option<usize>) {
+        let encoded = steps.map_or(0, |s| s.max(1));
+        self.planned_denoise_steps.store(encoded, Ordering::Release);
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(ref cuda) = self.backend {
+            cuda.set_planned_denoise_steps(encoded);
+        }
+    }
+
+    /// Effective denoising step count used for [`choose_lora_execution_mode`] decisions
+    /// ([`DEFAULT_LORA_EXECUTION_STEPS`] when unspecified).
+    #[inline]
+    pub fn planned_denoise_steps(&self) -> usize {
+        let raw = self.planned_denoise_steps.load(Ordering::Acquire);
+        if raw == 0 {
+            DEFAULT_LORA_EXECUTION_STEPS
+        } else {
+            raw
+        }
     }
 
     /// Monotonic scratch-buffer reallocation generation combining Engine-owned Conv2d scratch and
@@ -5024,6 +5066,45 @@ impl CudaEngineInner {
         Ok(pair)
     }
 
+    /// Effective denoising step count used for [`choose_lora_execution_mode`] decisions
+    /// ([`DEFAULT_LORA_EXECUTION_STEPS`] when unspecified).
+    #[inline]
+    pub(crate) fn planned_denoise_steps(&self) -> usize {
+        let raw = self.planned_denoise_steps.load(Ordering::Acquire);
+        if raw == 0 {
+            DEFAULT_LORA_EXECUTION_STEPS
+        } else {
+            raw
+        }
+    }
+
+    /// Update the planned denoising step count (`0` = unspecified ->
+    /// [`DEFAULT_LORA_EXECUTION_STEPS`]). Clears negative overlay caches whenever the step count
+    /// changes and drops stale overlays if the quantized `EagerBake` threshold (`steps >= 4`) is
+    /// crossed so a 1–3 step run never reuses an overlay baked for a longer run.
+    pub(crate) fn set_planned_denoise_steps(&self, encoded: usize) {
+        let prev = self.planned_denoise_steps.swap(encoded, Ordering::AcqRel);
+        if prev != encoded {
+            self.baked_block_no_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            let prev_steps = if prev == 0 {
+                DEFAULT_LORA_EXECUTION_STEPS
+            } else {
+                prev
+            };
+            let next_steps = if encoded == 0 {
+                DEFAULT_LORA_EXECUTION_STEPS
+            } else {
+                encoded
+            };
+            if (prev_steps >= 4) != (next_steps >= 4) && !self.capturing.load(Ordering::Acquire) {
+                let _ = self.reset_baked_block_overlays(0);
+            }
+        }
+    }
+
     /// Synchronize `self.active_baked_fp` against `loras`, dropping stale copy-on-write
     /// `BakedBlockOverlay` regions and invalidating any captured `CUgraphExec`s pointing to old
     /// weight VAs whenever a LoRA is attached, switched, or detached.
@@ -5322,8 +5403,9 @@ impl CudaEngineInner {
                 return Ok(None);
             }
             let support = self.ops.quant_bake_support(true);
+            let steps = self.planned_denoise_steps();
             let targets =
-                select_baked_overlay_targets(&base.layout, loras, policy, arch, support)?;
+                select_baked_overlay_targets(&base.layout, loras, policy, arch, steps, support)?;
             if targets.is_empty() {
                 return Ok(None);
             }
@@ -5356,7 +5438,9 @@ impl CudaEngineInner {
         }
 
         let support = self.ops.quant_bake_support(true);
-        let targets = select_baked_overlay_targets(&base.layout, loras, policy, arch, support)?;
+        let steps = self.planned_denoise_steps();
+        let targets =
+            select_baked_overlay_targets(&base.layout, loras, policy, arch, steps, support)?;
         if targets.is_empty() {
             self.baked_block_no_targets
                 .lock()
@@ -8036,9 +8120,16 @@ mod tests {
         let empty = LoraSet::empty();
         assert_eq!(active_lora_overlay_fingerprint(&empty), 0);
         assert!(
-            select_baked_overlay_targets(&layout, &empty, &policy, SmArch::Sm120, support)
-                .unwrap()
-                .is_empty()
+            select_baked_overlay_targets(
+                &layout,
+                &empty,
+                &policy,
+                SmArch::Sm120,
+                DEFAULT_LORA_EXECUTION_STEPS,
+                support,
+            )
+            .unwrap()
+            .is_empty()
         );
 
         let mk_delta = |name: &str, k: usize, n: usize, dora: Option<Vec<f32>>| {
@@ -8074,8 +8165,15 @@ mod tests {
         let loras = LoraSet::empty().with_adapter(adapter);
         assert_ne!(active_lora_overlay_fingerprint(&loras), 0);
 
-        let targets =
-            select_baked_overlay_targets(&layout, &loras, &policy, SmArch::Sm120, support).unwrap();
+        let targets = select_baked_overlay_targets(
+            &layout,
+            &loras,
+            &policy,
+            SmArch::Sm120,
+            DEFAULT_LORA_EXECUTION_STEPS,
+            support,
+        )
+        .unwrap();
         let keys: Vec<&str> = targets.iter().map(|t| t.key.as_str()).collect();
         assert_eq!(
             keys,
@@ -8087,6 +8185,41 @@ mod tests {
         assert_eq!(targets[0].lane, QuantLane::Fp8Rowwise);
         assert_eq!(targets[1].lane, QuantLane::Int8ConvRot);
 
+        // 1–3 step runs without DoRA fall back to LiveLowRank (0 bake targets), while 4-step Turbo
+        // quantized runs remain eligible for EagerBake.
+        let no_dora_loras = LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "turbo_no_dora",
+            LoraFormat::StandardLora,
+            1.0,
+            vec![mk_delta("transformer_blocks.0.attn.to_q", 256, 64, None)],
+        ));
+        assert!(
+            select_baked_overlay_targets(&layout, &no_dora_loras, &policy, SmArch::Sm120, 1, support)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            select_baked_overlay_targets(&layout, &no_dora_loras, &policy, SmArch::Sm120, 3, support)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            select_baked_overlay_targets(&layout, &no_dora_loras, &policy, SmArch::Sm120, 4, support)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Engine::set_planned_denoise_steps propagates actual step counts and defaults cleanly.
+        let engine = Engine::cpu(SmArch::Sm120);
+        assert_eq!(engine.planned_denoise_steps(), DEFAULT_LORA_EXECUTION_STEPS);
+        engine.set_planned_denoise_steps(Some(4));
+        assert_eq!(engine.planned_denoise_steps(), 4);
+        engine.set_planned_denoise_steps(Some(1));
+        assert_eq!(engine.planned_denoise_steps(), 1);
+        engine.set_planned_denoise_steps(None);
+        assert_eq!(engine.planned_denoise_steps(), DEFAULT_LORA_EXECUTION_STEPS);
+
         // Non-DoRA NVFP4 target includes exact `scale_2` offset.
         let nvfp4_loras = LoraSet::empty().with_adapter(LoraAdapter::from_layers(
             "nvfp4_only",
@@ -8094,9 +8227,15 @@ mod tests {
             1.0,
             vec![mk_delta("transformer_blocks.0.attn.to_v", 256, 64, None)],
         ));
-        let nvfp4_targets =
-            select_baked_overlay_targets(&layout, &nvfp4_loras, &policy, SmArch::Sm120, support)
-                .unwrap();
+        let nvfp4_targets = select_baked_overlay_targets(
+            &layout,
+            &nvfp4_loras,
+            &policy,
+            SmArch::Sm120,
+            DEFAULT_LORA_EXECUTION_STEPS,
+            support,
+        )
+        .unwrap();
         assert_eq!(nvfp4_targets.len(), 1);
         assert_eq!(nvfp4_targets[0].lane, QuantLane::Nvfp4);
         assert_eq!(nvfp4_targets[0].scale2_offset, Some(65536 + 64 * 128 + 64 * 16));
@@ -8109,7 +8248,14 @@ mod tests {
             vec![mk_delta("transformer_blocks.0.attn.to_q", 256, 32, None)],
         ));
         assert!(matches!(
-            select_baked_overlay_targets(&layout, &bad_shape, &policy, SmArch::Sm120, support),
+            select_baked_overlay_targets(
+                &layout,
+                &bad_shape,
+                &policy,
+                SmArch::Sm120,
+                DEFAULT_LORA_EXECUTION_STEPS,
+                support,
+            ),
             Err(Error::Weights(_))
         ));
     }
