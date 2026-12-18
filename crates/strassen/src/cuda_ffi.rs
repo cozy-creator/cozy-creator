@@ -1867,13 +1867,13 @@ impl DeviceBuf {
     }
 
     /// Asynchronously upload an owned `Vec<f32>` into `self` at byte offset `0` on `stream`,
-    /// returning a [`StagedF32Upload`] guard that retains the host buffer until `stream` is
-    /// synchronized via [`StagedF32Upload::wait`] (or automatically on drop).
+    /// returning a [`StagedF32Upload`] guard that borrows `self` and retains the host buffer until
+    /// `stream` is synchronized via [`StagedF32Upload::wait`] (or automatically on drop).
     pub fn upload_f32_async(
         &self,
         data: Vec<f32>,
         stream: StreamHandle,
-    ) -> Result<StagedF32Upload> {
+    ) -> Result<StagedF32Upload<'_>> {
         let byte_len = data
             .len()
             .checked_mul(std::mem::size_of::<f32>())
@@ -1890,6 +1890,7 @@ impl DeviceBuf {
                 stream,
                 _host: data,
                 synced: true,
+                _borrow_and_not_send: std::marker::PhantomData,
             });
         }
         if stream.raw().is_null() {
@@ -1916,6 +1917,7 @@ impl DeviceBuf {
             stream,
             _host: data,
             synced: false,
+            _borrow_and_not_send: std::marker::PhantomData,
         })
     }
 
@@ -1976,20 +1978,22 @@ impl Drop for DeviceBuf {
 }
 
 /// RAII guard retaining an owned host `Vec<f32>` staging buffer until an asynchronous
-/// `cuMemcpyHtoDAsync_v2` transfer on `stream` has completed.
+/// `cuMemcpyHtoDAsync_v2` transfer into the borrowed [`DeviceBuf`] on `stream` has completed.
 ///
-/// Call [`Self::wait`] once dependent GPU work on `stream` has been enqueued to synchronize
-/// `stream` and release the host buffer in a single drain. If dropped early (error, OOM, or
-/// unwind), `Drop` synchronizes `stream` before freeing `_host`.
+/// Deliberately `!Send` and `!Sync` so [`Drop`] always runs on a thread with an active CUDA
+/// context. Call [`Self::wait`] once dependent GPU work on `stream` has been enqueued to
+/// synchronize `stream` and release the host buffer in a single drain. If dropped early (error,
+/// OOM, or unwind), `Drop` synchronizes `stream` before freeing `_host`.
 #[must_use = "dropping StagedF32Upload immediately synchronizes the upload stream"]
-pub struct StagedF32Upload {
+pub struct StagedF32Upload<'a> {
     driver: Arc<CudaDriver>,
     stream: StreamHandle,
     _host: Vec<f32>,
     synced: bool,
+    _borrow_and_not_send: std::marker::PhantomData<(&'a DeviceBuf, *mut ())>,
 }
 
-impl StagedF32Upload {
+impl StagedF32Upload<'_> {
     /// Synchronize the upload stream and release the staged host buffer.
     pub fn wait(mut self) -> Result<()> {
         if !self.synced {
@@ -2000,7 +2004,7 @@ impl StagedF32Upload {
     }
 }
 
-impl Drop for StagedF32Upload {
+impl Drop for StagedF32Upload<'_> {
     fn drop(&mut self) {
         if !self.synced {
             self.synced = true;

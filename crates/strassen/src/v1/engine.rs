@@ -5601,7 +5601,7 @@ impl CudaEngineInner {
                 Err(err) if err.is_oom() => return Ok(None),
                 Err(err) => return Err(err),
             };
-            let staged_upload: StagedF32Upload =
+            let staged_upload: StagedF32Upload<'_> =
                 up_down_buf.upload_f32_async(packed_f32, self.compute_stream)?;
 
             // Reusable FP32 delta scratch buffer for cuBLASLt GEMM (`up @ down`). On OOM, fall
@@ -5706,8 +5706,12 @@ impl CudaEngineInner {
 
                 let max_strip_rows = delta_buf.as_ref().and_then(|buf| {
                     let row_bytes = k.checked_mul(std::mem::size_of::<f32>())?;
-                    let raw = buf.bytes() / row_bytes;
-                    if raw == 0 {
+                    let raw = buf.bytes().checked_div(row_bytes)?;
+                    if raw == 0
+                        || (target.lane == QuantLane::Nvfp4
+                            && grid == QuantBakeGrid::Refit
+                            && raw < n)
+                    {
                         None
                     } else if raw >= n {
                         Some(n)
