@@ -481,6 +481,7 @@ fn equivalent_image_slot_numbers(text: &str) -> HashSet<u64> {
     for prefix in [
         "<picture ",
         "picture ",
+        "<image",
         "image ",
         "image_",
         "image-",
@@ -524,10 +525,10 @@ fn equivalent_image_slot_numbers(text: &str) -> HashSet<u64> {
 /// Plural natural-positional groups (`images 1, 2, and 3`) satisfy `image 1`, `image 2`, `image 3`
 /// while still rejecting missing numbers (e.g. `images 2 and 3` drops `image 1`) and out-of-range
 /// numbers (e.g. `images 1, 2, and 9` when only 2 images exist).
-/// Extracts the 1-based slot number from canonical positional image labels (`image N`, `<picture N>`,
-/// `picture N`) so native enhancers emitting equivalent slot syntax (e.g., MiniMax-H3-Image PE
-/// writing `Picture 1`, `Picture 2` when the expected label shape is `<Picture 1>`, `<Picture 2>`)
-/// are accepted while missing or out-of-range numbers are still caught.
+/// Extracts the 1-based slot number from canonical positional image labels (`image N`, `<imageN>`,
+/// `<picture N>`, `picture N`) so native enhancers emitting equivalent slot syntax (e.g.,
+/// MiniMax-H3-Image PE writing `Picture 1`, `Picture 2` when the expected label shape is
+/// `<Picture 1>`, `<Picture 2>`) are accepted while missing or out-of-range numbers are still caught.
 fn canonical_image_slot_number(lower_label: &str) -> Option<u64> {
     let digits = lower_label
         .strip_prefix("image ")
@@ -535,6 +536,11 @@ fn canonical_image_slot_number(lower_label: &str) -> Option<u64> {
         .or_else(|| {
             lower_label
                 .strip_prefix("<picture ")
+                .and_then(|s| s.strip_suffix('>'))
+        })
+        .or_else(|| {
+            lower_label
+                .strip_prefix("<image")
                 .and_then(|s| s.strip_suffix('>'))
         })?;
     if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -544,11 +550,37 @@ fn canonical_image_slot_number(lower_label: &str) -> Option<u64> {
     }
 }
 
+/// Official Qwen-Image 2.1 single-image edit rules (`qwen-image-2.json`) explicitly instruct:
+/// "for a single attached image (N = 1), use NO tags and refer to it naturally as `the image` or
+/// `the input image`". Accept those natural singular references when `<image1>` is the sole label.
+fn has_singular_image_reference(lower_text: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "the image",
+        "the input",
+        "the photo",
+        "the picture",
+        "the illustration",
+        "the drawing",
+        "the portrait",
+        "the original",
+        "the scene",
+        "this image",
+        "this input",
+        "this photo",
+        "this picture",
+        "this illustration",
+        "this drawing",
+        "this portrait",
+    ];
+    PHRASES.iter().any(|p| lower_text.contains(p))
+}
+
 pub(crate) fn lost_labels(labels: &[String], rewritten: &str) -> Vec<String> {
     let text = rewritten.to_lowercase();
     let at_label_end = |end: usize| !text[end..].starts_with(|c: char| c.is_ascii_digit());
     let plural_image_nums = natural_image_list_numbers(&text);
     let equiv_image_nums = equivalent_image_slot_numbers(&text);
+    let sole_qwen_single_image = labels.len() == 1 && labels[0].eq_ignore_ascii_case("<image1>");
     let mut lost: Vec<String> = labels
         .iter()
         .filter(|label| {
@@ -560,6 +592,9 @@ pub(crate) fn lost_labels(labels: &[String], rewritten: &str) -> Vec<String> {
                 .match_indices(&want)
                 .any(|(at, _)| at_label_end(at + want.len()))
             {
+                return false;
+            }
+            if sole_qwen_single_image && has_singular_image_reference(&text) {
                 return false;
             }
             if let Some(n) = canonical_image_slot_number(&want)
@@ -605,7 +640,8 @@ pub(crate) fn lost_labels(labels: &[String], rewritten: &str) -> Vec<String> {
         }
         let is_canonical_image_shape = (head == "image " && tail.is_empty())
             || (head == "picture " && tail.is_empty())
-            || (head == "<picture " && tail == ">");
+            || (head == "<picture " && tail == ">")
+            || (head == "<image" && tail == ">");
         if is_canonical_image_shape {
             for &number in plural_image_nums.iter().chain(equiv_image_nums.iter()) {
                 if !numbers.contains(&number) {
@@ -1380,6 +1416,14 @@ pub(crate) fn build_messages_for_source(
     }
     if profile.id == "kandinsky-6" {
         system.push_str("- Use only official `<S>spoken words<E>` tags for spoken dialogue.\n");
+    }
+    if matches!(
+        profile.id.as_str(),
+        "sdxl" | "dialect-pony" | "dialect-illustrious" | "dialect-noobai"
+    ) {
+        system.push_str(
+            "- SDXL prompt fidelity (mandatory): preserve every concrete foreground subject, held object/prop, action, and trigger token from the user's draft — never drop a requested prop or action (e.g. \"holding a glowing parcel\") in favor of generic camera/lighting filler. If the draft uses explicit SDXL emphasis weights such as `(phrase:1.2)` or `(tag:0.8)`, keep those exact parenthesized weighted expressions verbatim in the positive prompt.\n",
+        );
     }
     if let Some(base_label) = edit_target_label {
         system.push_str(&format!(
@@ -3983,5 +4027,57 @@ mod tests {
         // Out-of-range Picture 3 is still caught:
         let stray = "The man from Picture 1 copies Picture 2 in the room from Picture 3.";
         assert_eq!(lost_labels(&labels, stray), vec!["<picture 3>".to_owned()]);
+    }
+
+    #[test]
+    fn lost_labels_allows_qwen2_single_image_natural_ref_and_guards_multi_image() {
+        let single = vec!["<image1>".to_owned()];
+        // Exact Qwen-4 output observed on H100 GEP-40 following qwen-image-2.json N=1 edit rule:
+        let natural = "Transform the illustration in the image into a candid real-world camera photograph.";
+        assert!(
+            lost_labels(&single, natural).is_empty(),
+            "N=1 qwen-image-2 natural ref must pass: {:?}",
+            lost_labels(&single, natural)
+        );
+        // Out-of-range <image2> on single-image edit is still rejected:
+        assert_eq!(
+            lost_labels(&single, "Transform the image using lighting from <image2>."),
+            vec!["<image2>".to_owned()]
+        );
+        // Multi-image (N >= 2) still strictly requires every <imageN>:
+        let multi = vec!["<image1>".to_owned(), "<image2>".to_owned()];
+        assert_eq!(
+            lost_labels(&multi, "Place the person from <image1> on a rooftop."),
+            vec!["<image2>".to_owned()]
+        );
+        assert!(lost_labels(
+            &multi,
+            "Place the person from <image1> into the pose from <image2>."
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn sdxl_build_messages_includes_weight_and_prop_fidelity_rule() {
+        let req = RewriteRequest {
+            tool: "sdxl/image".into(),
+            model: Some("stabilityai/sdxl@1.0.0".into()),
+            model_tags: vec![],
+            expert: None,
+            field: "instructions".into(),
+            prompt: "(cyberpunk neon rain:1.2), lone courier holding a glowing parcel".into(),
+            mentions: vec![],
+            image_slots: BTreeMap::new(),
+            mode: RewriteMode::Auto,
+            aspect_ratio: Some("16:9".into()),
+            supports_negative: true,
+            suggest_aspect_ratio: false,
+        };
+        let (sys, _, _) = build_messages(&req);
+        assert!(
+            sys.contains("SDXL prompt fidelity (mandatory)")
+                && sys.contains("(phrase:1.2)"),
+            "expected SDXL weight & prop fidelity rule in system prompt: {sys}"
+        );
     }
 }
