@@ -1866,6 +1866,59 @@ impl DeviceBuf {
         Ok(())
     }
 
+    /// Asynchronously upload an owned `Vec<f32>` into `self` at byte offset `0` on `stream`,
+    /// returning a [`StagedF32Upload`] guard that retains the host buffer until `stream` is
+    /// synchronized via [`StagedF32Upload::wait`] (or automatically on drop).
+    pub fn upload_f32_async(
+        &self,
+        data: Vec<f32>,
+        stream: StreamHandle,
+    ) -> Result<StagedF32Upload> {
+        let byte_len = data
+            .len()
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| Error::Kernel("DeviceBuf f32 upload size overflow".into()))?;
+        if byte_len > self.bytes {
+            return Err(Error::Kernel(format!(
+                "DeviceBuf f32 upload {byte_len} exceeds allocation {}",
+                self.bytes
+            )));
+        }
+        if byte_len == 0 {
+            return Ok(StagedF32Upload {
+                driver: Arc::clone(&self.driver),
+                stream,
+                _host: data,
+                synced: true,
+            });
+        }
+        if stream.raw().is_null() {
+            return Err(Error::Kernel(
+                "null stream handle in upload_f32_async".into(),
+            ));
+        }
+        if stream.as_u64() != self.stream {
+            self.record_stream(stream)?;
+        }
+        // SAFETY: `byte_len <= self.bytes` verified above, `stream` is a live non-null
+        // `StreamHandle`, and moving `data` into `StagedF32Upload` keeps its heap allocation
+        // at a fixed address and unmodified until `stream` is synchronized in `wait` or `Drop`.
+        unsafe {
+            self.driver.memcpy_htod_async(
+                self.ptr,
+                data.as_ptr().cast(),
+                byte_len,
+                stream.raw(),
+            )?;
+        }
+        Ok(StagedF32Upload {
+            driver: Arc::clone(&self.driver),
+            stream,
+            _host: data,
+            synced: false,
+        })
+    }
+
     /// Synchronously download `out.len()` bytes from `self` starting at byte offset `0`.
     pub fn download_sync(&self, out: &mut [u8], stream: StreamHandle) -> Result<()> {
         if out.len() > self.bytes {
@@ -1918,6 +1971,40 @@ impl Drop for DeviceBuf {
         if self.ptr != 0 {
             let _ = varena::working::free(self.device, self.ptr, self.stream);
             self.ptr = 0;
+        }
+    }
+}
+
+/// RAII guard retaining an owned host `Vec<f32>` staging buffer until an asynchronous
+/// `cuMemcpyHtoDAsync_v2` transfer on `stream` has completed.
+///
+/// Call [`Self::wait`] once dependent GPU work on `stream` has been enqueued to synchronize
+/// `stream` and release the host buffer in a single drain. If dropped early (error, OOM, or
+/// unwind), `Drop` synchronizes `stream` before freeing `_host`.
+#[must_use = "dropping StagedF32Upload immediately synchronizes the upload stream"]
+pub struct StagedF32Upload {
+    driver: Arc<CudaDriver>,
+    stream: StreamHandle,
+    _host: Vec<f32>,
+    synced: bool,
+}
+
+impl StagedF32Upload {
+    /// Synchronize the upload stream and release the staged host buffer.
+    pub fn wait(mut self) -> Result<()> {
+        if !self.synced {
+            self.synced = true;
+            self.driver.synchronize_stream(self.stream)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedF32Upload {
+    fn drop(&mut self) {
+        if !self.synced {
+            self.synced = true;
+            let _ = self.driver.synchronize_stream(self.stream);
         }
     }
 }
