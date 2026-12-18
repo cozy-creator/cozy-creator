@@ -1264,8 +1264,25 @@ impl MultiRankWarmCache {
         target
     }
 
-    /// Demote all cached follower DiT runners on `device` to host RAM (reclaiming GPU VRAM).
-    pub fn demote_device(&self, device: i32) {
+    /// Returns `true` when at least one follower DiT runner on `device` is currently GPU-resident.
+    pub fn has_gpu_resident_on(&self, device: i32) -> bool {
+        let slots: Vec<Arc<WarmRunnerCache<FollowerDitRunner>>> = {
+            let map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            map.iter()
+                .filter(|((dev, _), _)| *dev == device)
+                .map(|(_, c)| Arc::clone(c))
+                .collect()
+        };
+        slots
+            .into_iter()
+            .any(|cache| cache.residency() == Some(crate::warm_cache::WarmResidency::Gpu))
+    }
+
+    /// Demote all cached follower DiT runners on `device` to host RAM (reclaiming ONLY their own
+    /// VMM weight pages and idle working slabs — never wiping unrelated primary model weights).
+    ///
+    /// Returns `true` if at least one follower runner was demoted.
+    pub fn demote_device(&self, device: i32) -> bool {
         let slots: Vec<Arc<WarmRunnerCache<FollowerDitRunner>>> = {
             let map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             map.iter()
@@ -1283,8 +1300,39 @@ impl MultiRankWarmCache {
             }
         }
         if demoted_any {
-            let _ = crate::vram_authority::reclaim_after_eviction(device);
+            crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(device);
+            let _ = crate::vram_authority::trim_working_slabs(device);
         }
+        demoted_any
+    }
+
+    /// Pressure-gated follower demotion: demote cached follower DiT runners on `device` ONLY when
+    /// live cap-aware free VRAM on `device` is strictly below `required_free_bytes` (or cannot be
+    /// measured). Preserves warm follower DiT weights when sufficient headroom is already free.
+    pub fn demote_device_if_short(
+        &self,
+        device: i32,
+        required_free_bytes: u64,
+        software_cap_bytes: Option<u64>,
+        physical_total_bytes: u64,
+    ) -> bool {
+        if !self.has_gpu_resident_on(device) {
+            return false;
+        }
+        if required_free_bytes > 0
+            && let Some(raw_free) = crate::vram_authority::query_cuda_free_vram_bytes(device)
+        {
+            let eff_free = crate::vram_authority::effective_free_vram_bytes(
+                raw_free,
+                physical_total_bytes,
+                software_cap_bytes,
+                0,
+            );
+            if eff_free >= required_free_bytes {
+                return false;
+            }
+        }
+        self.demote_device(device)
     }
 
     /// Clear and drop every cached follower DiT runner outside locks.
@@ -1397,17 +1445,53 @@ impl UlyssesRuntime {
     /// Demote follower warm runners on `device` to host RAM and release idle clique workspaces
     /// overlapping `device` (never disturbing active runs on other GPUs).
     #[cfg(feature = "cuda")]
-    pub fn demote_follower_device(&self, device: i32) {
+    pub fn demote_follower_device(&self, device: i32) -> bool {
         self.clique_cache
             .release_idle_workspaces_for_devices(&[device]);
-        self.follower_warm_cache.demote_device(device);
+        self.follower_warm_cache.demote_device(device)
     }
 
     /// No-op on non-CUDA builds (still releases idle simulated workspace metadata for `device`).
     #[cfg(not(feature = "cuda"))]
-    pub fn demote_follower_device(&self, device: i32) {
+    pub fn demote_follower_device(&self, device: i32) -> bool {
         self.clique_cache
             .release_idle_workspaces_for_devices(&[device]);
+        false
+    }
+
+    /// Pressure-gated follower demotion: release idle clique workspaces and demote follower warm
+    /// DiT runners on `device` ONLY when live cap-aware free VRAM on `device` is strictly below
+    /// `required_free_bytes`.
+    #[cfg(feature = "cuda")]
+    pub fn demote_follower_device_if_short(
+        &self,
+        device: i32,
+        required_free_bytes: u64,
+        software_cap_bytes: Option<u64>,
+        physical_total_bytes: u64,
+    ) -> bool {
+        let demoted = self.follower_warm_cache.demote_device_if_short(
+            device,
+            required_free_bytes,
+            software_cap_bytes,
+            physical_total_bytes,
+        );
+        if demoted {
+            self.clique_cache
+                .release_idle_workspaces_for_devices(&[device]);
+        }
+        demoted
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    pub fn demote_follower_device_if_short(
+        &self,
+        _device: i32,
+        _required_free_bytes: u64,
+        _software_cap_bytes: Option<u64>,
+        _physical_total_bytes: u64,
+    ) -> bool {
+        false
     }
 
     /// Revoke all cached NCCL cliques and clear follower warm caches.

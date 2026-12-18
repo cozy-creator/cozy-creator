@@ -1789,7 +1789,12 @@ fn run_flux2_on_warm_runner<W: Write + ?Sized>(
                 .unwrap_or(u64::MAX);
             if free_after_ephemera < FLUX2_VAE_DECODE_MIN_FREE_BYTES {
                 warm.runner.engine().reclaim_own_vmm_weights();
-                crate::server::reclaim_gpu_idle(device);
+                #[cfg(feature = "cuda")]
+                crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(device);
+                let _ = crate::vram_authority::ensure_free_vram(
+                    device,
+                    FLUX2_VAE_DECODE_MIN_FREE_BYTES,
+                );
             }
         }
         if warm.vae_engine.is_none() {
@@ -1841,7 +1846,9 @@ fn run_flux2_on_warm_runner<W: Write + ?Sized>(
         if !decoded_refs.is_empty() {
             warm.runner.engine().release_ephemeral_buffers();
             warm.runner.engine().reclaim_own_vmm_weights();
-            crate::server::reclaim_gpu_idle(device);
+            #[cfg(feature = "cuda")]
+            crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(device);
+            let _ = crate::vram_authority::reclaim_after_eviction(device);
             let vae_enc_engine =
                 crate::server::build_gpu_engine(device, sidecar_path, None)?;
             let flux2_vae = flux_2::Flux2Vae::encoder_from_checkpoint(
@@ -1857,7 +1864,9 @@ fn run_flux2_on_warm_runner<W: Write + ?Sized>(
             )?;
             drop(flux2_vae);
             drop(vae_enc_engine);
-            crate::server::reclaim_gpu_idle(device);
+            #[cfg(feature = "cuda")]
+            crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(device);
+            let _ = crate::vram_authority::reclaim_after_eviction(device);
             (Some(encoded), start_lat)
         } else {
             (None, None)
@@ -1888,7 +1897,9 @@ fn run_flux2_on_warm_runner<W: Write + ?Sized>(
     // preserving all 56 pinned host slabs, Turbo LoRA, and captured `StepGraph`s.
     warm.runner.engine().release_ephemeral_buffers();
     warm.runner.engine().reclaim_own_vmm_weights();
-    crate::server::reclaim_gpu_idle(device);
+    #[cfg(feature = "cuda")]
+    crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(device);
+    let _ = crate::vram_authority::reclaim_after_eviction(device);
     if cancelled || cancel_flag.load(Ordering::Acquire) {
         return Ok((Vec::new(), true, peak_vram_bytes));
     }
@@ -1905,7 +1916,9 @@ fn run_flux2_on_warm_runner<W: Write + ?Sized>(
         writer,
     )?;
     drop(vae_decoder);
-    crate::server::reclaim_gpu_idle(device);
+    #[cfg(feature = "cuda")]
+    crate::vram_authority::trim_cuda_cudnn_and_graph_mempool(device);
+    let _ = crate::vram_authority::reclaim_after_eviction(device);
     let _ = VaeConfig::flux2();
     if dec_cancelled {
         return Ok((Vec::new(), true, peak_vram_bytes));

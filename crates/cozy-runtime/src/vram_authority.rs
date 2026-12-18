@@ -465,6 +465,8 @@ pub struct LlmSidecarResidency {
 pub struct GpuResidencySnapshot {
     pub gpu_id: i32,
     pub total_vram_bytes: u64,
+    pub software_cap_bytes: Option<u64>,
+    pub effective_capacity_bytes: u64,
     pub driver_overhead_bytes: u64,
     pub usable_capacity_bytes: u64,
     pub model_weight_vram_bytes: u64,
@@ -513,7 +515,7 @@ pub enum AdmissionAction {
 }
 
 /// Reclaim tier-order and sidecar preservation policy for [`GpuMemoryAuthority::plan_admission_with_policy`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AdmissionPolicy {
     /// Demote idle GPU-resident sibling models (Tier 3) BEFORE reclaiming idle `cozy-llama` TE
     /// VRAM (Tier 2). Enabled for cold model switches so stale sibling DiTs (e.g. 71 GiB MOSS)
@@ -522,6 +524,9 @@ pub struct AdmissionPolicy {
     /// Skip Tier 2 `cozy-llama` eviction and exclude idle LLM VRAM from `projected_free_bytes`
     /// when a matching TE is intentionally kept resident for immediate prompt encoding.
     pub preserve_llm_sidecar: bool,
+    /// Active reservation owner (e.g. current `request_id`) whose own reservation must NOT be
+    /// subtracted a second time from `observed_free_bytes` / `accounted_free_vram_bytes`.
+    pub exclude_reservation_owner: Option<String>,
 }
 
 /// Deterministic admission and reclamation plan produced for a target GPU.
@@ -583,6 +588,7 @@ struct ActiveReservation {
 
 struct DeviceState {
     total_vram_bytes: u64,
+    software_cap_bytes: Option<u64>,
     driver_overhead_bytes: u64,
     models: BTreeMap<String, ModelVramRecord>,
     ephemeral_pools: Vec<Arc<dyn EphemeralVramPool>>,
@@ -596,9 +602,17 @@ impl DeviceState {
         self.ephemeral_pools.retain(|p| p.is_alive());
     }
 
+    fn effective_capacity_bytes(&self) -> u64 {
+        match self.software_cap_bytes.filter(|&cap| cap > 0) {
+            Some(cap) if self.total_vram_bytes > 0 => self.total_vram_bytes.min(cap),
+            Some(cap) => cap,
+            None => self.total_vram_bytes,
+        }
+    }
+
     fn snapshot(&self, gpu_id: i32) -> GpuResidencySnapshot {
-        let usable_capacity_bytes = self
-            .total_vram_bytes
+        let effective_capacity_bytes = self.effective_capacity_bytes();
+        let usable_capacity_bytes = effective_capacity_bytes
             .saturating_sub(self.driver_overhead_bytes);
         let mut model_weight_vram_bytes = 0u64;
         let mut host_ram_models_bytes = 0u64;
@@ -641,6 +655,8 @@ impl DeviceState {
         GpuResidencySnapshot {
             gpu_id,
             total_vram_bytes: self.total_vram_bytes,
+            software_cap_bytes: self.software_cap_bytes,
+            effective_capacity_bytes,
             driver_overhead_bytes: self.driver_overhead_bytes,
             usable_capacity_bytes,
             model_weight_vram_bytes,
@@ -683,6 +699,7 @@ impl GpuDeviceContext {
             gpu_id,
             state: Mutex::new(DeviceState {
                 total_vram_bytes,
+                software_cap_bytes: None,
                 driver_overhead_bytes,
                 models: BTreeMap::new(),
                 ephemeral_pools: Vec::new(),
@@ -698,7 +715,7 @@ impl GpuDeviceContext {
         self.gpu_id
     }
 
-    /// Current total physical VRAM capacity recorded for this GPU.
+    /// Immutable physical VRAM capacity recorded for this GPU ordinal.
     pub fn total_vram_bytes(&self) -> u64 {
         self.state
             .lock()
@@ -706,13 +723,43 @@ impl GpuDeviceContext {
             .total_vram_bytes
     }
 
-    /// Update the total physical VRAM capacity recorded for this GPU (e.g. from `cuMemGetInfo_v2`).
-    pub fn set_total_vram_bytes(&self, total_vram_bytes: u64) {
+    /// Initialize physical VRAM capacity once when previously unknown (`0`).
+    ///
+    /// Physical VRAM is immutable once discovered from this GPU ordinal so multi-GPU mixed-card
+    /// hosts (e.g. 48 GiB GPU 0 + 16 GiB GPU 1) or software `--vram-gib` caps can never overwrite
+    /// another GPU's true physical capacity.
+    pub fn init_physical_total_vram_bytes(&self, total_vram_bytes: u64) {
         if total_vram_bytes == 0 {
             return;
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.total_vram_bytes = total_vram_bytes;
+        if st.total_vram_bytes == 0 {
+            st.total_vram_bytes = total_vram_bytes;
+        }
+    }
+
+    /// Current optional software VRAM cap (`--vram-gib` / `gpu_memory_limit` / `display_limit`)
+    /// applied on top of this GPU's immutable physical capacity.
+    pub fn software_vram_cap(&self) -> Option<u64> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .software_cap_bytes
+    }
+
+    /// Update the optional software VRAM cap for this GPU without mutating its physical capacity.
+    pub fn set_software_vram_cap(&self, cap_bytes: Option<u64>) {
+        let normalized = cap_bytes.filter(|&c| c > 0);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.software_cap_bytes = normalized;
+    }
+
+    /// Effective planning capacity on this GPU (`min(physical_total, software_cap)` when capped).
+    pub fn effective_capacity_bytes(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .effective_capacity_bytes()
     }
 
     /// Register an ephemeral or shared GPU cache pool on this GPU.
@@ -999,13 +1046,27 @@ impl GpuDeviceContext {
         st.prune_dead_pools();
         let snap = st.snapshot(self.gpu_id);
 
+        let own_reserved_bytes: u64 = policy
+            .exclude_reservation_owner
+            .as_deref()
+            .map(|owner| {
+                st.reservations
+                    .values()
+                    .filter(|r| r.owner == owner)
+                    .map(|r| r.bytes)
+                    .fold(0u64, u64::saturating_add)
+            })
+            .unwrap_or(0);
+        let other_reserved_bytes = snap.reserved_vram_bytes.saturating_sub(own_reserved_bytes);
         let current_free = match observed_free_bytes {
-            Some(obs) => obs.saturating_sub(snap.reserved_vram_bytes),
-            None => snap.accounted_free_vram_bytes,
+            Some(obs) => obs.saturating_sub(other_reserved_bytes),
+            None => snap
+                .accounted_free_vram_bytes
+                .saturating_add(own_reserved_bytes),
         };
 
         // Hard capacity check: a single request exceeding usable GPU capacity can never fit.
-        if snap.total_vram_bytes > 0 && needed_bytes > snap.usable_capacity_bytes {
+        if snap.effective_capacity_bytes > 0 && needed_bytes > snap.usable_capacity_bytes {
             let mut protected: Vec<String> = protected_models.iter().cloned().collect();
             for m in st.models.values().filter(|m| m.active_leases > 0) {
                 if !protected.contains(&m.name) {
@@ -1379,6 +1440,10 @@ impl GpuMemoryAuthority {
     }
 
     /// Return the [`GpuDeviceContext`] for `gpu_id`, creating and registering it if absent.
+    ///
+    /// Physical `total_vram_bytes` is immutable once initialized to a non-zero value for that GPU
+    /// ordinal; use [`Self::set_device_software_vram_cap`] for software caps (`--vram-gib` /
+    /// `gpu_memory_limit` / `display_limit`).
     pub fn get_or_create_device(&self, gpu_id: i32, total_vram_bytes: u64) -> Arc<GpuDeviceContext> {
         if let Some(existing) = self
             .devices
@@ -1387,8 +1452,8 @@ impl GpuMemoryAuthority {
             .get(&gpu_id)
             .cloned()
         {
-            if total_vram_bytes > 0 && existing.total_vram_bytes() != total_vram_bytes {
-                existing.set_total_vram_bytes(total_vram_bytes);
+            if total_vram_bytes > 0 && existing.total_vram_bytes() == 0 {
+                existing.init_physical_total_vram_bytes(total_vram_bytes);
             }
             return existing;
         }
@@ -1403,10 +1468,17 @@ impl GpuMemoryAuthority {
                     overhead,
                 ))
             });
-        if total_vram_bytes > 0 && ctx.total_vram_bytes() != total_vram_bytes {
-            ctx.set_total_vram_bytes(total_vram_bytes);
+        if total_vram_bytes > 0 && ctx.total_vram_bytes() == 0 {
+            ctx.init_physical_total_vram_bytes(total_vram_bytes);
         }
         Arc::clone(ctx)
+    }
+
+    /// Update the optional software VRAM cap on `gpu_id` without altering its physical capacity.
+    pub fn set_device_software_vram_cap(&self, gpu_id: i32, cap_bytes: Option<u64>) {
+        if let Some(ctx) = self.device(gpu_id) {
+            ctx.set_software_vram_cap(cap_bytes);
+        }
     }
 
     /// Look up an already-registered [`GpuDeviceContext`] by physical GPU ordinal.
@@ -1503,7 +1575,7 @@ impl GpuMemoryAuthority {
     }
 
     /// Atomically acquire a multi-GPU gang reservation across `gpu_ids` (e.g. 2/4/8-GPU Ulysses
-    /// SP).
+    /// SP) with uniform per-GPU byte requirements.
     ///
     /// Deduplicates and sorts `gpu_ids` in ascending physical order for deadlock freedom. If ANY
     /// GPU cannot satisfy `bytes_per_gpu`, all previously acquired reservations roll back
@@ -1515,13 +1587,35 @@ impl GpuMemoryAuthority {
         owner: impl Into<String>,
         protected_models: &BTreeSet<String>,
     ) -> std::result::Result<GangVramReservation, InsufficientVram> {
-        let mut sorted: Vec<i32> = gpu_ids.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
+        let reqs: Vec<(i32, u64)> = gpu_ids.iter().map(|&id| (id, bytes_per_gpu)).collect();
+        self.reserve_gang_per_gpu(&reqs, owner, protected_models)
+    }
+
+    /// Atomically acquire a multi-GPU gang reservation with per-GPU byte requirements (e.g. rank 0
+    /// primary decode floor + sharded activations + Ulysses communication workspace vs. follower
+    /// ranks).
+    ///
+    /// Deduplicates and sorts by ascending physical `gpu_id` (taking the max bytes on duplicate
+    /// ordinals) for deadlock freedom. If ANY GPU cannot satisfy its requirement, all previously
+    /// acquired reservations roll back immediately via RAII drop before returning
+    /// `Err(InsufficientVram)` naming the short GPU ordinal.
+    pub fn reserve_gang_per_gpu(
+        &self,
+        gpu_requirements: &[(i32, u64)],
+        owner: impl Into<String>,
+        protected_models: &BTreeSet<String>,
+    ) -> std::result::Result<GangVramReservation, InsufficientVram> {
+        let mut by_gpu: BTreeMap<i32, u64> = BTreeMap::new();
+        for &(gpu_id, bytes) in gpu_requirements {
+            by_gpu
+                .entry(gpu_id)
+                .and_modify(|existing| *existing = (*existing).max(bytes))
+                .or_insert(bytes);
+        }
         let owner_str = owner.into();
-        let mut guards = Vec::with_capacity(sorted.len());
-        for gpu_id in sorted {
-            match self.try_reserve(gpu_id, bytes_per_gpu, owner_str.clone(), protected_models) {
+        let mut guards = Vec::with_capacity(by_gpu.len());
+        for (gpu_id, bytes) in by_gpu {
+            match self.try_reserve(gpu_id, bytes, owner_str.clone(), protected_models) {
                 Ok(guard) => guards.push(guard),
                 Err(err) => {
                     // Explicit rollback: dropping `guards` immediately releases every earlier GPU.
@@ -1532,6 +1626,26 @@ impl GpuMemoryAuthority {
         }
         Ok(GangVramReservation { guards })
     }
+}
+
+/// Compute cap-aware effective free VRAM (`RS-6`) so software caps (`--vram-gib` /
+/// `gpu_memory_limit` / `display_limit`) on a larger physical GPU exercise the exact same
+/// admission and eviction path as a real smaller GPU.
+pub(crate) fn effective_free_vram_bytes(
+    physical_free: u64,
+    physical_total: u64,
+    software_cap_bytes: Option<u64>,
+    fallback_used_bytes: u64,
+) -> u64 {
+    let Some(cap) = software_cap_bytes.filter(|&c| c > 0) else {
+        return physical_free;
+    };
+    let used_on_device = if physical_total > 0 {
+        physical_total.saturating_sub(physical_free)
+    } else {
+        fallback_used_bytes
+    };
+    physical_free.min(cap.saturating_sub(used_on_device))
 }
 
 /// Release persistent cuDNN workspace/NHWC scratch and trim the CUDA driver per-device Graph
@@ -2201,10 +2315,14 @@ mod tests {
             ]
         );
 
-        // Finding #7: `get_or_create_device` updates capacity when `--vram-gib` / live query changes.
-        let updated = authority.get_or_create_device(0, 24 * GIB);
-        assert_eq!(updated.total_vram_bytes(), 24 * GIB);
-        assert_eq!(updated.snapshot().usable_capacity_bytes, 23 * GIB);
+        // Physical capacity is immutable once discovered; software caps update effective/usable
+        // capacity separately without clobbering physical VRAM on mixed-GPU hosts.
+        let untouched = authority.get_or_create_device(0, 24 * GIB);
+        assert_eq!(untouched.total_vram_bytes(), 80 * GIB);
+        authority.set_device_software_vram_cap(0, Some(24 * GIB));
+        assert_eq!(untouched.total_vram_bytes(), 80 * GIB);
+        assert_eq!(untouched.effective_capacity_bytes(), 24 * GIB);
+        assert_eq!(untouched.snapshot().usable_capacity_bytes, 23 * GIB);
     }
 
     #[test]
@@ -2237,6 +2355,7 @@ mod tests {
                 AdmissionPolicy {
                     demote_siblings_before_llm: true,
                     preserve_llm_sidecar: false,
+                    exclude_reservation_owner: None,
                 },
             )
             .expect("cold switch demotes idle moss-image before touching cozy-llama");
@@ -2267,6 +2386,7 @@ mod tests {
                 AdmissionPolicy {
                     demote_siblings_before_llm: true,
                     preserve_llm_sidecar: true,
+                    exclude_reservation_owner: None,
                 },
             )
             .expect_err("must not count preserved LLM VRAM as reclaimable headroom");
