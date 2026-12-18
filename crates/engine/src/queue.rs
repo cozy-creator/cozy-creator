@@ -75,25 +75,8 @@ fn is_interactive(record: &Execution) -> bool {
     record.invocation.priority.is_interactive()
 }
 
-pub(crate) struct Queue {
-    turn: Option<Turn>,
-    /// Most recently started model and its consecutive served count (used so an unstarted cold
-    /// turn yields back to a staggered warm arrival ONLY while within `max_coalesce_batch`).
-    last_started: Option<(String, usize)>,
-    /// Per-model consecutive warm-promoted starts while other models wait (used by multi-GPU
-    /// `order_multi_gpu` so no single model monopolizes a warm GPU beyond `max_coalesce_batch`).
-    per_model_served: HashMap<String, usize>,
-    /// Each ready job's `((root_accepted_at_ms, root_seq), effective_width, model)` from the most
-    /// recent `order` pass, keyed by scope-qualified `RunKey`.
-    models: HashMap<RunKey, ((u64, u64), usize, String)>,
-    /// How many times a younger job of another model started while this job was waiting.
-    skips: HashMap<RunKey, usize>,
-    /// First instant each currently waiting job was observed in the ready queue.
-    waiting_since: HashMap<RunKey, Instant>,
-    /// Waiting job keys tagged `RequestPriority::Interactive` from the most recent `order` pass.
-    interactive_ids: HashSet<RunKey>,
-    /// Consecutive interactive starts that overtook waiting background work (`cl-1414` SC-10).
-    interactive_consecutive: usize,
+#[derive(Clone, Copy)]
+struct FairnessCaps {
     max_coalesce_batch: usize,
     max_starve_skips: usize,
     max_starve_age: Duration,
@@ -101,17 +84,9 @@ pub(crate) struct Queue {
     interactive_starve_age: Duration,
 }
 
-impl Default for Queue {
+impl Default for FairnessCaps {
     fn default() -> Self {
         Self {
-            turn: None,
-            last_started: None,
-            per_model_served: HashMap::new(),
-            models: HashMap::new(),
-            skips: HashMap::new(),
-            waiting_since: HashMap::new(),
-            interactive_ids: HashSet::new(),
-            interactive_consecutive: 0,
             max_coalesce_batch: DEFAULT_MAX_COALESCE_BATCH,
             max_starve_skips: DEFAULT_MAX_STARVE_SKIPS,
             max_starve_age: DEFAULT_MAX_STARVE_AGE,
@@ -119,6 +94,299 @@ impl Default for Queue {
             interactive_starve_age: DEFAULT_INTERACTIVE_STARVE_AGE,
         }
     }
+}
+
+#[derive(Clone)]
+struct JobMeta {
+    order: (u64, u64),
+    width: usize,
+    model: String,
+}
+
+/// Shared starvation, model-cache, and interactive-overtake fairness state used identically by
+/// single-GPU `order_scoped_at`, multi-GPU `order_multi_gpu_scoped_at` (both real state and its
+/// cloned intra-pass simulation scratchpad), and `started_scoped`.
+#[derive(Clone, Default)]
+struct FairnessTracker {
+    /// Each ready job's metadata from the most recent `order` pass, keyed by scope-qualified `RunKey`.
+    models: HashMap<RunKey, JobMeta>,
+    /// How many times a younger job of another model started while this job was waiting.
+    skips: HashMap<RunKey, usize>,
+    /// First instant each currently waiting job was observed in the ready queue.
+    waiting_since: HashMap<RunKey, Instant>,
+    /// Per-model consecutive warm-promoted starts while other models wait (used by multi-GPU
+    /// `order_multi_gpu` so no single model monopolizes a warm GPU beyond `max_coalesce_batch`).
+    per_model_served: HashMap<String, usize>,
+    /// Waiting job keys tagged `RequestPriority::Interactive` from the most recent `order` pass.
+    interactive_ids: HashSet<RunKey>,
+    /// Consecutive interactive starts that overtook waiting background work (`cl-1414` SC-10).
+    interactive_consecutive: usize,
+    caps: FairnessCaps,
+}
+
+impl FairnessTracker {
+    #[cfg(test)]
+    fn with_caps(max_coalesce_batch: usize, max_starve_skips: usize, max_starve_age: Duration) -> Self {
+        Self {
+            caps: FairnessCaps {
+                max_coalesce_batch: max_coalesce_batch.max(1),
+                max_starve_skips: max_starve_skips.max(1),
+                max_starve_age,
+                ..FairnessCaps::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    fn sync_ready<'a>(
+        &mut self,
+        jobs: impl IntoIterator<Item = &'a QueuedRun>,
+        now: Instant,
+        mut model: impl FnMut(&QueuedRun) -> String,
+    ) {
+        let mut models = HashMap::new();
+        let mut interactive_ids = HashSet::new();
+        for item in jobs {
+            let key = item.key();
+            let known = self
+                .models
+                .remove(&key)
+                .filter(|meta| meta.width == item.width)
+                .map(|meta| meta.model)
+                .unwrap_or_else(|| model(item));
+            if is_interactive(&item.record) {
+                interactive_ids.insert(key.clone());
+            }
+            models.insert(
+                key,
+                JobMeta {
+                    order: item.order_key(),
+                    width: item.width,
+                    model: known,
+                },
+            );
+        }
+
+        // Drop starvation bookkeeping for jobs no longer waiting in `ready`.
+        self.skips.retain(|key, _| models.contains_key(key));
+        self.waiting_since.retain(|key, _| models.contains_key(key));
+        for key in models.keys() {
+            self.waiting_since.entry(key.clone()).or_insert(now);
+        }
+        let waiting_models: HashSet<&str> = models.values().map(|meta| meta.model.as_str()).collect();
+        self.per_model_served
+            .retain(|m, _| waiting_models.contains(m.as_str()));
+
+        self.models = models;
+        self.interactive_ids = interactive_ids;
+    }
+
+    fn model_of(&self, key: &RunKey) -> Option<&str> {
+        self.models.get(key).map(|meta| meta.model.as_str())
+    }
+
+    fn max_coalesce_batch(&self) -> usize {
+        self.caps.max_coalesce_batch
+    }
+
+    fn waited(&self, key: &RunKey, now: Instant) -> Duration {
+        self.waiting_since
+            .get(key)
+            .map_or(Duration::ZERO, |since| now.saturating_duration_since(*since))
+    }
+
+    fn is_starved(&self, key: &RunKey, now: Instant) -> bool {
+        let skips = self.skips.get(key).copied().unwrap_or(0);
+        skips >= self.caps.max_starve_skips || self.waited(key, now) >= self.caps.max_starve_age
+    }
+
+    /// Whether waiting background job `key` has hit `max_interactive_consecutive` overtakes or
+    /// `interactive_starve_age` (`cl-1414` SC-10, Owner decision 2026-12-18).
+    fn is_interactive_starved(&self, key: &RunKey, now: Instant) -> bool {
+        !self.interactive_ids.contains(key)
+            && (self.interactive_consecutive >= self.caps.max_interactive_consecutive
+                || self.waited(key, now) >= self.caps.interactive_starve_age)
+    }
+
+    fn has_multiple_background_models(&self) -> bool {
+        let mut first: Option<&str> = None;
+        for (key, meta) in &self.models {
+            if self.interactive_ids.contains(key) {
+                continue;
+            }
+            match first {
+                None => first = Some(meta.model.as_str()),
+                Some(m) if m != meta.model.as_str() => return true,
+                Some(_) => {}
+            }
+        }
+        false
+    }
+
+    fn model_within_coalesce_cap(&self, model: &str) -> bool {
+        !self.has_multiple_background_models()
+            || self.per_model_served.get(model).copied().unwrap_or(0) < self.caps.max_coalesce_batch
+    }
+
+    /// Record a real or hypothetical job start, charging skips to older waiting jobs of other
+    /// models and updating consecutive-serve counters. Returns the started background model.
+    fn record_start(&mut self, key: &RunKey, interactive: bool) -> Option<String> {
+        if interactive {
+            let bg_waiting = self
+                .models
+                .keys()
+                .any(|other| other != key && !self.interactive_ids.contains(other));
+            self.interactive_consecutive = if bg_waiting {
+                self.interactive_consecutive.saturating_add(1)
+            } else {
+                0
+            };
+            self.remove(key);
+            return None;
+        }
+        self.interactive_consecutive = 0;
+        self.interactive_ids.remove(key);
+        let started = self.models.get(key)?.clone();
+        // Charge one skip to every older waiting background job of another model overtaken by `key`.
+        let mut other_model_waiting = false;
+        for (other_key, other) in &self.models {
+            if other_key != key
+                && !self.interactive_ids.contains(other_key)
+                && other.model != started.model
+            {
+                other_model_waiting = true;
+                if other.order < started.order {
+                    let entry = self.skips.entry(other_key.clone()).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+            }
+        }
+        if other_model_waiting {
+            // Models that had already hit `max_coalesce_batch` and yielded to `started.model`
+            // reset their consecutive counter cleanly.
+            self.per_model_served
+                .retain(|m, count| m == &started.model || *count < self.caps.max_coalesce_batch);
+            let entry = self.per_model_served.entry(started.model.clone()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        } else {
+            self.per_model_served.clear();
+        }
+        self.remove(key);
+        Some(started.model)
+    }
+
+    fn remove(&mut self, key: &RunKey) {
+        self.models.remove(key);
+        self.interactive_ids.remove(key);
+        self.skips.remove(key);
+        self.waiting_since.remove(key);
+    }
+}
+
+/// Intra-pass selection scratchpad for `Queue::order_multi_gpu_scoped_at`, sharing the exact
+/// `FairnessTracker` state machine via a cloned `sim` copy.
+struct MultiGpuPass<'a> {
+    jobs: &'a [QueuedRun],
+    keys: &'a [RunKey],
+    fairness: &'a FairnessTracker,
+    warm_by_gpu: &'a BTreeMap<usize, HashSet<String>>,
+    now: Instant,
+    sim: FairnessTracker,
+    picked: Vec<bool>,
+    selected: Vec<usize>,
+    avail_gpus: Vec<usize>,
+    picked_models: HashSet<String>,
+}
+
+impl<'a> MultiGpuPass<'a> {
+    fn new(
+        jobs: &'a [QueuedRun],
+        keys: &'a [RunKey],
+        fairness: &'a FairnessTracker,
+        free_gpus: &[usize],
+        warm_by_gpu: &'a BTreeMap<usize, HashSet<String>>,
+        now: Instant,
+    ) -> Self {
+        let mut avail_gpus = free_gpus.to_vec();
+        avail_gpus.sort_unstable();
+        avail_gpus.dedup();
+        Self {
+            jobs,
+            keys,
+            fairness,
+            warm_by_gpu,
+            now,
+            sim: fairness.clone(),
+            picked: vec![false; jobs.len()],
+            selected: Vec::new(),
+            avail_gpus,
+            picked_models: HashSet::new(),
+        }
+    }
+
+    fn model_of(&self, idx: usize) -> &'a str {
+        self.fairness
+            .model_of(&self.keys[idx])
+            .expect("synced job model")
+    }
+
+    fn consume_gpus(&mut self, need: usize, target_model: &str) {
+        let take = need.min(self.avail_gpus.len());
+        for _ in 0..take {
+            let pos = self
+                .avail_gpus
+                .iter()
+                .position(|d| {
+                    self.warm_by_gpu
+                        .get(d)
+                        .is_some_and(|w| w.contains(target_model))
+                })
+                .or_else(|| {
+                    self.avail_gpus
+                        .iter()
+                        .position(|d| self.warm_by_gpu.get(d).is_none_or(HashSet::is_empty))
+                })
+                .unwrap_or(self.avail_gpus.len() - 1);
+            self.avail_gpus.remove(pos);
+        }
+    }
+
+    fn pick(&mut self, idx: usize, preferred_gpu_pos: Option<usize>) {
+        self.picked[idx] = true;
+        self.selected.push(idx);
+        let m = self.model_of(idx);
+        self.picked_models.insert(m.to_owned());
+        let need = self.jobs[idx].width.max(1);
+        if let Some(pos) = preferred_gpu_pos {
+            self.avail_gpus.remove(pos);
+            if need > 1 {
+                self.consume_gpus(need - 1, m);
+            }
+        } else {
+            self.consume_gpus(need, m);
+        }
+        self.sim
+            .record_start(&self.keys[idx], is_interactive(&self.jobs[idx].record));
+    }
+
+    fn pick_next_starved(&mut self) -> bool {
+        let Some(idx) = (0..self.jobs.len())
+            .find(|&i| !self.picked[i] && self.sim.is_starved(&self.keys[i], self.now))
+        else {
+            return false;
+        };
+        self.pick(idx, None);
+        true
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Queue {
+    turn: Option<Turn>,
+    /// Most recently started model and its consecutive served count (used so an unstarted cold
+    /// turn yields back to a staggered warm arrival ONLY while within `max_coalesce_batch`).
+    last_started: Option<(String, usize)>,
+    fairness: FairnessTracker,
 }
 
 /// One model's active coalesced turn.
@@ -136,9 +404,11 @@ impl Queue {
     #[cfg(test)]
     fn with_caps(max_coalesce_batch: usize, max_starve_skips: usize, max_starve_age: Duration) -> Self {
         Self {
-            max_coalesce_batch: max_coalesce_batch.max(1),
-            max_starve_skips: max_starve_skips.max(1),
-            max_starve_age,
+            fairness: FairnessTracker::with_caps(
+                max_coalesce_batch,
+                max_starve_skips,
+                max_starve_age,
+            ),
             ..Self::default()
         }
     }
@@ -255,180 +525,49 @@ impl Queue {
         free_gpus: &[usize],
         warm_by_gpu: &BTreeMap<usize, HashSet<String>>,
         now: Instant,
-        mut model: impl FnMut(&QueuedRun) -> String,
+        model: impl FnMut(&QueuedRun) -> String,
     ) -> Vec<QueuedRun> {
-        let mut non_jobs = Vec::new();
-        let mut jobs = Vec::new();
-        for item in ready {
-            if job(&item.record) {
-                jobs.push(item);
-            } else {
-                non_jobs.push(item);
-            }
-        }
+        let (jobs, non_jobs): (Vec<_>, Vec<_>) =
+            ready.into_iter().partition(|item| job(&item.record));
 
-        let mut models = HashMap::new();
-        for item in &jobs {
-            let key = item.key();
-            let known = self
-                .models
-                .remove(&key)
-                .filter(|(_, cached_w, _)| *cached_w == item.width)
-                .map(|(_, _, m)| m)
-                .unwrap_or_else(|| model(item));
-            models.insert(key, (item.order_key(), item.width, known));
-        }
-
-        // Drop starvation bookkeeping for jobs no longer waiting in `ready`.
-        self.skips.retain(|key, _| models.contains_key(key));
-        self.waiting_since.retain(|key, _| models.contains_key(key));
-        for key in models.keys() {
-            self.waiting_since.entry(key.clone()).or_insert(now);
-        }
-        let waiting_models: HashSet<&str> = models.values().map(|(_, _, m)| m.as_str()).collect();
-        self.per_model_served
-            .retain(|m, _| waiting_models.contains(m.as_str()));
-
-        let max_starve_skips = self.max_starve_skips;
-        let max_starve_age = self.max_starve_age;
-        let max_coalesce_batch = self.max_coalesce_batch;
-        let waiting_since = &self.waiting_since;
-        let is_starved = |key: &RunKey, skips_map: &HashMap<RunKey, usize>| -> bool {
-            let skips = skips_map.get(key).copied().unwrap_or(0);
-            let waited = waiting_since
-                .get(key)
-                .map_or(Duration::ZERO, |since| now.saturating_duration_since(*since));
-            skips >= max_starve_skips || waited >= max_starve_age
-        };
-
-        // Intra-pass hypothetical accounting (Codex §6): track skips and per-model consecutive
-        // starts accumulated as jobs are chosen for free GPUs in THIS pass, so a single multi-GPU
-        // pass never offers more than `max_starve_skips` / `max_coalesce_batch` overtakes ahead of
-        // an older waiting job.
-        let mut pass_skips = self.skips.clone();
-        let mut pass_served = self.per_model_served.clone();
+        self.fairness.sync_ready(&jobs, now, model);
         let job_keys: Vec<RunKey> = jobs.iter().map(QueuedRun::key).collect();
-
-        let record_hypothetical_start =
-            |picked_idx: usize,
-             picked: &[bool],
-             pass_skips: &mut HashMap<RunKey, usize>,
-             pass_served: &mut HashMap<String, usize>| {
-                if is_interactive(&jobs[picked_idx].record) {
-                    return;
-                }
-                let picked_key = &job_keys[picked_idx];
-                let (picked_order, _, picked_model) = &models[picked_key];
-                let mut other_model_waiting = false;
-                for (i, other_key) in job_keys.iter().enumerate() {
-                    if picked[i] || is_interactive(&jobs[i].record) {
-                        continue;
-                    }
-                    let (other_order, _, other_model) = &models[other_key];
-                    if other_model != picked_model {
-                        other_model_waiting = true;
-                        if *other_order < *picked_order {
-                            let entry = pass_skips.entry(other_key.clone()).or_insert(0);
-                            *entry = entry.saturating_add(1);
-                        }
-                    }
-                }
-                if other_model_waiting {
-                    pass_served
-                        .retain(|m, count| m == picked_model || *count < max_coalesce_batch);
-                    let entry = pass_served.entry(picked_model.clone()).or_insert(0);
-                    *entry = entry.saturating_add(1);
-                } else {
-                    pass_served.clear();
-                }
-                pass_skips.remove(picked_key);
-            };
-
-        let mut picked = vec![false; jobs.len()];
-        let mut selected: Vec<usize> = Vec::new();
-        let mut avail_gpus: Vec<usize> = free_gpus.to_vec();
-        avail_gpus.sort_unstable();
-        avail_gpus.dedup();
-        let mut picked_models: HashSet<String> = HashSet::new();
-
-        let consume_gpus = |avail: &mut Vec<usize>, need: usize, target_model: &str| {
-            let take = need.min(avail.len());
-            for _ in 0..take {
-                let pos = avail
-                    .iter()
-                    .position(|d| warm_by_gpu.get(d).is_some_and(|w| w.contains(target_model)))
-                    .or_else(|| {
-                        avail
-                            .iter()
-                            .position(|d| warm_by_gpu.get(d).is_none_or(HashSet::is_empty))
-                    })
-                    .unwrap_or(avail.len() - 1);
-                avail.remove(pos);
-            }
-        };
+        let mut pass = MultiGpuPass::new(&jobs, &job_keys, &self.fairness, free_gpus, warm_by_gpu, now);
 
         // 0. Interactive priority with starvation cap (`cl-1414` SC-10, Owner decision 2026-12-18):
         //    live user-blocked interactive LLM/VLM calls admit ahead of queued background renders
         //    UNLESS a waiting background job has hit `max_interactive_consecutive` overtakes or
         //    `interactive_starve_age`, in which case the oldest starved background job takes the
         //    next slot ahead of interactive arrivals so background work always advances.
-        let mut interactive_ids = HashSet::new();
-        for (idx, item) in jobs.iter().enumerate() {
-            if is_interactive(&item.record) {
-                interactive_ids.insert(job_keys[idx].clone());
-            }
-        }
-        let is_bg_interactive_starved = |key: &RunKey| -> bool {
-            let waited = self
-                .waiting_since
-                .get(key)
-                .map_or(Duration::ZERO, |since| now.saturating_duration_since(*since));
-            self.interactive_consecutive >= self.max_interactive_consecutive
-                || waited >= self.interactive_starve_age
-        };
-        if let Some(bg_idx) = jobs.iter().enumerate().find_map(|(idx, item)| {
-            (!is_interactive(&item.record) && is_bg_interactive_starved(&job_keys[idx]))
-                .then_some(idx)
-        }) {
-            picked[bg_idx] = true;
-            selected.push(bg_idx);
-            let m = models[&job_keys[bg_idx]].2.clone();
-            picked_models.insert(m.clone());
-            let need = jobs[bg_idx].width.max(1);
-            consume_gpus(&mut avail_gpus, need, &m);
+        if let Some(bg_idx) = job_keys
+            .iter()
+            .position(|key| self.fairness.is_interactive_starved(key, now))
+        {
+            pass.pick(bg_idx, None);
         }
 
         let mut interactive_indices: Vec<usize> = jobs
             .iter()
             .enumerate()
-            .filter_map(|(idx, item)| (!picked[idx] && is_interactive(&item.record)).then_some(idx))
+            .filter_map(|(idx, item)| {
+                (!pass.picked[idx] && is_interactive(&item.record)).then_some(idx)
+            })
             .collect();
         interactive_indices.sort_by_key(|&idx| {
-            let m = &models[&job_keys[idx]].2;
-            let warm_on_free = avail_gpus
+            let m = pass.model_of(idx);
+            !pass
+                .avail_gpus
                 .iter()
-                .any(|d| warm_by_gpu.get(d).is_some_and(|w| w.contains(m)));
-            !warm_on_free
+                .any(|d| warm_by_gpu.get(d).is_some_and(|w| w.contains(m)))
         });
         for idx in interactive_indices {
-            picked[idx] = true;
-            selected.push(idx);
-            let m = models[&job_keys[idx]].2.clone();
-            picked_models.insert(m.clone());
-            let need = jobs[idx].width.max(1);
-            consume_gpus(&mut avail_gpus, need, &m);
+            pass.pick(idx, None);
         }
 
         // 1. Hard fairness floor: already-starved background jobs go next, ahead of warm promotions.
         for idx in 0..jobs.len() {
-            if !picked[idx] && is_starved(&job_keys[idx], &pass_skips) {
-                picked[idx] = true;
-                selected.push(idx);
-                let m = models[&job_keys[idx]].2.clone();
-                picked_models.insert(m.clone());
-                let need = jobs[idx].width.max(1);
-                consume_gpus(&mut avail_gpus, need, &m);
-                record_hypothetical_start(idx, &picked, &mut pass_skips, &mut pass_served);
+            if !pass.picked[idx] && pass.sim.is_starved(&job_keys[idx], now) {
+                pass.pick(idx, None);
             }
         }
 
@@ -436,67 +575,26 @@ impl Queue {
         //    waiting job whose model is warm on `d`, preventing GPU 1's warm model B from being
         //    evicted by a 2nd copy of model A while B waits. Promote any job that hits its skip
         //    budget within this pass ahead of further overtakes.
-        while !avail_gpus.is_empty() {
-            if let Some(starved_idx) = (0..jobs.len())
-                .find(|&i| !picked[i] && is_starved(&job_keys[i], &pass_skips))
-            {
-                picked[starved_idx] = true;
-                selected.push(starved_idx);
-                let m = models[&job_keys[starved_idx]].2.clone();
-                picked_models.insert(m.clone());
-                let need = jobs[starved_idx].width.max(1);
-                consume_gpus(&mut avail_gpus, need, &m);
-                record_hypothetical_start(starved_idx, &picked, &mut pass_skips, &mut pass_served);
+        while !pass.avail_gpus.is_empty() {
+            if pass.pick_next_starved() {
                 continue;
             }
-
-            let unpicked_other_models: HashSet<&str> = (0..jobs.len())
-                .filter(|&i| !picked[i] && !is_interactive(&jobs[i].record))
-                .map(|i| models[&job_keys[i]].2.as_str())
-                .collect();
-            let multiple_unpicked_models = unpicked_other_models.len() > 1;
-            let model_eligible = |m: &str| -> bool {
-                !multiple_unpicked_models
-                    || pass_served.get(m).copied().unwrap_or(0) < max_coalesce_batch
-            };
-
-            let mut matched: Option<(usize, usize, usize)> = None;
-            for (gpu_pos, &gpu) in avail_gpus.iter().enumerate() {
-                let Some(warm_set) = warm_by_gpu.get(&gpu) else {
-                    continue;
-                };
-                if let Some(idx) = jobs.iter().enumerate().find_map(|(i, item)| {
-                    if picked[i] {
+            let avail_len = pass.avail_gpus.len();
+            let matched = pass.avail_gpus.iter().enumerate().find_map(|(gpu_pos, gpu)| {
+                let warm_set = warm_by_gpu.get(gpu)?;
+                jobs.iter().enumerate().find_map(|(i, item)| {
+                    if pass.picked[i] || item.width.max(1) > avail_len {
                         return None;
                     }
-                    let need = item.width.max(1);
-                    if need > avail_gpus.len() {
-                        return None;
-                    }
-                    let m = &models[&job_keys[i]].2;
-                    if warm_set.contains(m) && model_eligible(m) {
-                        Some(i)
-                    } else {
-                        None
-                    }
-                }) {
-                    let need = jobs[idx].width.max(1);
-                    matched = Some((gpu_pos, idx, need));
-                    break;
-                }
-            }
-            let Some((gpu_pos, idx, need)) = matched else {
+                    let m = pass.model_of(i);
+                    (warm_set.contains(m) && pass.sim.model_within_coalesce_cap(m))
+                        .then_some((gpu_pos, i))
+                })
+            });
+            let Some((gpu_pos, idx)) = matched else {
                 break;
             };
-            picked[idx] = true;
-            selected.push(idx);
-            let m = models[&job_keys[idx]].2.clone();
-            picked_models.insert(m.clone());
-            avail_gpus.remove(gpu_pos);
-            if need > 1 {
-                consume_gpus(&mut avail_gpus, need - 1, &m);
-            }
-            record_hypothetical_start(idx, &picked, &mut pass_skips, &mut pass_served);
+            pass.pick(idx, Some(gpu_pos));
         }
 
         // 3. Remaining cold/unmatched free GPUs (strictly work-conserving):
@@ -510,57 +608,31 @@ impl Queue {
             .flat_map(|(_, set)| set.iter().map(String::as_str))
             .collect();
 
-        while !avail_gpus.is_empty() {
-            if let Some(starved_idx) = (0..jobs.len())
-                .find(|&i| !picked[i] && is_starved(&job_keys[i], &pass_skips))
-            {
-                picked[starved_idx] = true;
-                selected.push(starved_idx);
-                let m = models[&job_keys[starved_idx]].2.clone();
-                picked_models.insert(m.clone());
-                let need = jobs[starved_idx].width.max(1);
-                consume_gpus(&mut avail_gpus, need, &m);
-                record_hypothetical_start(starved_idx, &picked, &mut pass_skips, &mut pass_served);
+        while !pass.avail_gpus.is_empty() {
+            if pass.pick_next_starved() {
                 continue;
             }
-            let avail_len = avail_gpus.len();
-            let candidate = jobs
-                .iter()
-                .enumerate()
-                .find_map(|(i, item)| {
-                    if picked[i] || item.width.max(1) > avail_len {
-                        return None;
-                    }
-                    let m = models[&job_keys[i]].2.as_str();
-                    (!picked_models.contains(m) && !busy_warm_models.contains(m)).then_some(i)
+            let avail_len = pass.avail_gpus.len();
+            let fits = |i: usize| !pass.picked[i] && jobs[i].width.max(1) <= avail_len;
+            let candidate = (0..jobs.len())
+                .find(|&i| {
+                    fits(i)
+                        && !pass.picked_models.contains(pass.model_of(i))
+                        && !busy_warm_models.contains(pass.model_of(i))
                 })
                 .or_else(|| {
-                    jobs.iter().enumerate().find_map(|(i, item)| {
-                        if picked[i] || item.width.max(1) > avail_len {
-                            return None;
-                        }
-                        let m = models[&job_keys[i]].2.as_str();
-                        (!picked_models.contains(m)).then_some(i)
-                    })
+                    (0..jobs.len())
+                        .find(|&i| fits(i) && !pass.picked_models.contains(pass.model_of(i)))
                 })
-                .or_else(|| {
-                    jobs.iter().enumerate().find_map(|(i, item)| {
-                        (!picked[i] && item.width.max(1) <= avail_len).then_some(i)
-                    })
-                });
+                .or_else(|| (0..jobs.len()).find(|&i| fits(i)));
             let Some(idx) = candidate else {
                 break;
             };
-            picked[idx] = true;
-            selected.push(idx);
-            let m = models[&job_keys[idx]].2.clone();
-            picked_models.insert(m.clone());
-            let need = jobs[idx].width.max(1);
-            consume_gpus(&mut avail_gpus, need, &m);
-            record_hypothetical_start(idx, &picked, &mut pass_skips, &mut pass_served);
+            pass.pick(idx, None);
         }
 
         // 4. Assemble final order: non-jobs -> selected free-GPU jobs -> remaining jobs in root order.
+        let selected = pass.selected;
         let mut slots: Vec<Option<QueuedRun>> = jobs.into_iter().map(Some).collect();
         let mut out = Vec::with_capacity(non_jobs.len() + slots.len());
         out.extend(non_jobs);
@@ -569,11 +641,7 @@ impl Queue {
                 out.push(item);
             }
         }
-        for item in slots.into_iter().flatten() {
-            out.push(item);
-        }
-        self.models = models;
-        self.interactive_ids = interactive_ids;
+        out.extend(slots.into_iter().flatten());
         out
     }
 
@@ -582,125 +650,84 @@ impl Queue {
         mut ready: Vec<QueuedRun>,
         warm: &HashSet<String>,
         now: Instant,
-        mut model: impl FnMut(&QueuedRun) -> String,
+        model: impl FnMut(&QueuedRun) -> String,
     ) -> Vec<QueuedRun> {
-        let mut models = HashMap::new();
-        for item in ready.iter().filter(|item| job(&item.record)) {
-            let key = item.key();
-            let known = self
-                .models
-                .remove(&key)
-                .filter(|(_, cached_w, _)| *cached_w == item.width)
-                .map(|(_, _, m)| m)
-                .unwrap_or_else(|| model(item));
-            models.insert(key, (item.order_key(), item.width, known));
-        }
+        self.fairness
+            .sync_ready(ready.iter().filter(|item| job(&item.record)), now, model);
 
-        // Drop starvation bookkeeping for jobs no longer waiting in `ready`.
-        self.skips.retain(|key, _| models.contains_key(key));
-        self.waiting_since.retain(|key, _| models.contains_key(key));
-        for key in models.keys() {
-            self.waiting_since.entry(key.clone()).or_insert(now);
-        }
-
-        let roots: Vec<(RunKey, (u64, u64), &String)> = ready
+        let roots: Vec<(RunKey, &str)> = ready
             .iter()
-            .filter(|item| !is_interactive(&item.record))
+            .filter(|item| job(&item.record) && !is_interactive(&item.record))
             .filter_map(|item| {
                 let key = item.key();
-                let (order, _, m) = models.get(&key)?;
-                Some((key, *order, m))
+                let m = self.fairness.model_of(&key)?;
+                Some((key, m))
             })
             .collect();
 
-        let is_starved = |key: &RunKey| -> bool {
-            let skips = self.skips.get(key).copied().unwrap_or(0);
-            let waited = self
-                .waiting_since
-                .get(key)
-                .map_or(Duration::ZERO, |since| now.saturating_duration_since(*since));
-            skips >= self.max_starve_skips || waited >= self.max_starve_age
-        };
-
         let warm_eligible = |m: &str| -> bool {
             warm.contains(m)
-                && self
-                    .last_started
-                    .as_ref()
-                    .is_none_or(|(last_m, served)| last_m != m || *served < self.max_coalesce_batch)
+                && self.last_started.as_ref().is_none_or(|(last_m, served)| {
+                    last_m != m || *served < self.fairness.max_coalesce_batch()
+                })
         };
 
         let oldest_starved = roots
             .first()
-            .is_some_and(|(oldest_key, _, _)| is_starved(oldest_key));
+            .is_some_and(|(key, _)| self.fairness.is_starved(key, now));
 
         let mut cap_rotated = false;
         let keep_turn = self.turn.as_ref().is_some_and(|turn| {
-            let has_same = roots.iter().any(|(_, _, m)| *m == &turn.model);
-            if !has_same {
+            if !roots.iter().any(|(_, m)| *m == turn.model) {
                 return false;
             }
-            let oldest_other = roots.iter().find(|(_, _, m)| *m != &turn.model);
-            match oldest_other {
-                None => true,
-                Some((other_key, _, _)) => {
-                    if turn.served >= self.max_coalesce_batch || is_starved(other_key) {
-                        cap_rotated = true;
-                        return false;
-                    }
-                    // If this turn has not started yet, is NOT warm on GPU, and was NOT forced by
-                    // a batch/starvation cap rotation, yield immediately if a staggered arrival
-                    // matches a warm GPU model (e.g. `A1` running, `B1` arrives at t=2.00s, `A2`
-                    // arrives at t=2.05s -> coalesce `A2` ahead of `B1`!).
-                    if !turn.started
-                        && turn.cap_rotated_from.is_none()
-                        && !warm.contains(turn.model.as_str())
-                        && !oldest_starved
-                        && roots.iter().any(|(_, _, m)| warm_eligible(m.as_str()))
-                    {
-                        return false;
-                    }
-                    true
-                }
+            let Some((other_key, _)) = roots.iter().find(|(_, m)| *m != turn.model) else {
+                return true;
+            };
+            if turn.served >= self.fairness.max_coalesce_batch()
+                || self.fairness.is_starved(other_key, now)
+            {
+                cap_rotated = true;
+                return false;
             }
+            // If this turn has not started yet, is NOT warm on GPU, and was NOT forced by
+            // a batch/starvation cap rotation, yield immediately if a staggered arrival
+            // matches a warm GPU model (e.g. `A1` running, `B1` arrives at t=2.00s, `A2`
+            // arrives at t=2.05s -> coalesce `A2` ahead of `B1`!).
+            !(!turn.started
+                && turn.cap_rotated_from.is_none()
+                && !warm.contains(turn.model.as_str())
+                && !oldest_starved
+                && roots.iter().any(|(_, m)| warm_eligible(m)))
         });
 
         if !keep_turn {
             let previous = self.turn.take().map(|turn| turn.model);
-            let next_model = if let Some((oldest_key, _, oldest_model)) = roots.first() {
-                if is_starved(oldest_key) {
+            let next_model = roots.first().map(|&(ref oldest_key, oldest_model)| {
+                if self.fairness.is_starved(oldest_key, now) {
                     // Hard fairness floor: an overdue/starved oldest job always gets the next turn.
-                    Some((*oldest_model).clone())
-                } else if cap_rotated {
-                    // Previous turn hit batch/starvation cap: MUST rotate to a different model.
-                    roots
-                        .iter()
-                        .find(|(_, _, m)| Some(*m) != previous.as_ref() && warm_eligible(m.as_str()))
-                        .or_else(|| roots.iter().find(|(_, _, m)| Some(*m) != previous.as_ref()))
-                        .or(roots.first())
-                        .map(|(_, _, m)| (*m).clone())
+                    oldest_model
                 } else {
-                    // Idle/fresh turn or staggered warm arrival: prefer an eligible warm GPU model
-                    // first; otherwise fall back to oldest non-previous (or oldest overall).
+                    // Cap rotation must pick a different model; otherwise prefer any eligible warm
+                    // GPU model, falling back to oldest non-previous (or oldest overall).
                     roots
                         .iter()
-                        .find(|(_, _, m)| warm_eligible(m.as_str()))
-                        .or_else(|| roots.iter().find(|(_, _, m)| Some(*m) != previous.as_ref()))
-                        .or(roots.first())
-                        .map(|(_, _, m)| (*m).clone())
+                        .find(|(_, m)| {
+                            warm_eligible(m) && (!cap_rotated || previous.as_deref() != Some(*m))
+                        })
+                        .or_else(|| roots.iter().find(|(_, m)| previous.as_deref() != Some(*m)))
+                        .map_or(oldest_model, |(_, m)| *m)
                 }
-            } else {
-                None
-            };
+            });
             self.turn = next_model.map(|model| {
                 // Resume consecutive `served` count when coalescing back onto the active warm
                 // model so staggered arrivals can never evade `max_coalesce_batch`.
                 let resumed_served = match &self.last_started {
-                    Some((last_m, count)) if last_m == &model => *count,
+                    Some((last_m, count)) if last_m == model => *count,
                     _ => 0,
                 };
                 Turn {
-                    model,
+                    model: model.to_owned(),
                     served: resumed_served,
                     started: false,
                     cap_rotated_from: cap_rotated.then(|| previous.unwrap_or_default()),
@@ -708,71 +735,39 @@ impl Queue {
             });
         }
 
-        let interactive_ids: HashSet<RunKey> = ready
+        let starved_bg_key = roots
             .iter()
-            .filter(|item| job(&item.record) && is_interactive(&item.record))
-            .map(QueuedRun::key)
-            .collect();
-        let starved_bg_key: Option<RunKey> = roots
-            .iter()
-            .find(|(key, _, _)| {
-                let waited = self
-                    .waiting_since
-                    .get(key)
-                    .map_or(Duration::ZERO, |since| now.saturating_duration_since(*since));
-                self.interactive_consecutive >= self.max_interactive_consecutive
-                    || waited >= self.interactive_starve_age
-            })
-            .map(|(key, _, _)| (*key).clone());
+            .find(|(key, _)| self.fairness.is_interactive_starved(key, now))
+            .map(|(key, _)| key.clone());
         let turn_model = self.turn.as_ref().map(|t| t.model.as_str());
         ready.sort_by_key(|item| {
             let key = item.key();
-            match models.get(&key) {
+            match self.fairness.model_of(&key) {
                 None => (0u8, false),
                 Some(_) if starved_bg_key.as_ref() == Some(&key) => (1u8, false),
-                Some((_, _, m)) if is_interactive(&item.record) => {
-                    (2u8, !warm.contains(m.as_str()))
-                }
-                Some((_, _, m)) if Some(m.as_str()) == turn_model => (3u8, false),
+                Some(m) if is_interactive(&item.record) => (2u8, !warm.contains(m)),
+                Some(m) if Some(m) == turn_model => (3u8, false),
                 Some(_) => (4u8, false),
             }
         });
-        self.models = models;
-        self.interactive_ids = interactive_ids;
         ready
     }
 
     /// Job `run` started: advance its turn counter and charge one skip against any older waiting
     /// job of a different model so starvation caps trigger deterministically.
     pub(crate) fn started_scoped(&mut self, run: &QueuedRun) {
-        let key = run.key();
-        if is_interactive(&run.record) {
-            let bg_waiting = self
-                .models
-                .keys()
-                .any(|other| other != &key && !self.interactive_ids.contains(other));
-            if bg_waiting {
-                self.interactive_consecutive = self.interactive_consecutive.saturating_add(1);
-            } else {
-                self.interactive_consecutive = 0;
-            }
-            self.models.remove(&key);
-            self.interactive_ids.remove(&key);
-            self.skips.remove(&key);
-            self.waiting_since.remove(&key);
-            return;
-        }
-        self.interactive_consecutive = 0;
-        self.interactive_ids.remove(&key);
-        let Some((started_order, _, started_model)) = self.models.get(&key).cloned() else {
+        let Some(started_model) = self
+            .fairness
+            .record_start(&run.key(), is_interactive(&run.record))
+        else {
             return;
         };
-        match self.turn.as_mut() {
+        let served = match self.turn.as_mut() {
             Some(turn) if turn.model == started_model => {
                 turn.started = true;
                 turn.served = turn.served.saturating_add(1);
                 turn.cap_rotated_from = None;
-                self.last_started = Some((started_model.clone(), turn.served));
+                turn.served
             }
             _ => {
                 let next_count = match &self.last_started {
@@ -785,33 +780,10 @@ impl Queue {
                     started: true,
                     cap_rotated_from: None,
                 });
-                self.last_started = Some((started_model.clone(), next_count));
+                next_count
             }
-        }
-        // Charge one skip to every older waiting job of another model that `run` overtook.
-        let mut other_model_waiting = false;
-        for (other_key, (other_order, _, other_model)) in &self.models {
-            if other_key != &key && other_model != &started_model {
-                other_model_waiting = true;
-                if *other_order < started_order {
-                    let entry = self.skips.entry(other_key.clone()).or_insert(0);
-                    *entry = entry.saturating_add(1);
-                }
-            }
-        }
-        if other_model_waiting {
-            // Models that had already hit `max_coalesce_batch` and yielded to `started_model`
-            // reset their consecutive counter cleanly.
-            self.per_model_served
-                .retain(|m, count| m == &started_model || *count < self.max_coalesce_batch);
-            let entry = self.per_model_served.entry(started_model).or_insert(0);
-            *entry = entry.saturating_add(1);
-        } else {
-            self.per_model_served.clear();
-        }
-        self.models.remove(&key);
-        self.skips.remove(&key);
-        self.waiting_since.remove(&key);
+        };
+        self.last_started = Some((started_model, served));
     }
 
     #[cfg(test)]
@@ -1292,10 +1264,10 @@ mod tests {
             model_of,
         );
         q.started(&ordered[0]);
-        assert_eq!(q.interactive_consecutive, 0);
+        assert_eq!(q.fairness.interactive_consecutive, 0);
         q.started(&ordered[1]);
         assert_eq!(
-            q.interactive_consecutive, 0,
+            q.fairness.interactive_consecutive, 0,
             "second interactive job starting in same pass must not treat first as waiting background"
         );
     }
