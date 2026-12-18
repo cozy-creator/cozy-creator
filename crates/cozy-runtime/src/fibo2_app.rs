@@ -357,8 +357,7 @@ impl Fibo2RequestExtras {
         let mut has_edit_target = false;
 
         // 1. Structured `Prompt[Image]` object on `prompt` or `instructions`:
-        //    promotes `<edit:name>` (`role == "edit"`) to index `0` BEFORE mention rewriting and
-        //    before truncating to `FIBO2_MAX_EDIT_PICTURES` (4).
+        //    promotes `<edit:name>` (`role == "edit"`) to index `0`.
         let mut extracted = crate::media_io::extract_prompt_and_references(obj, staged)?;
         if !extracted.image_references.is_empty() {
             has_edit_target = extracted.promote_edit_to_front();
@@ -416,10 +415,10 @@ impl Fibo2RequestExtras {
             }
         }
 
-        // Truncate excess pictures beyond `FIBO2_MAX_EDIT_PICTURES` (4) matching `packages/fibo-2`.
+        // A picture past the limit is refused, never dropped.
         if images.len() > FIBO2_MAX_EDIT_PICTURES {
-            tracing::warn!(
-                "Fibo 2.0 edits at most {FIBO2_MAX_EDIT_PICTURES} pictures (got {}); keeping first {FIBO2_MAX_EDIT_PICTURES}",
+            return Err(format!(
+                "Fibo 2.0 edits at most {FIBO2_MAX_EDIT_PICTURES} pictures; this request has {}",
                 images.len()
             ));
         }
