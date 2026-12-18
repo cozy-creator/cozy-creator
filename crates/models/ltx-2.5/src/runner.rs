@@ -34,8 +34,8 @@ use crate::conditioning::{
 use crate::{
     LTX25_ANCESTRAL_SEED_OFFSET, Ltx25Config, Ltx25Error, Ltx25LatentGrid, Ltx25Model,
     PerFrameModulationPlan, Result, build_audio_rope_tables, build_cross_attn_audio_rope_tables,
-    build_cross_attn_video_rope_tables, build_cross_attn_video_rope_tables_from_coords,
-    build_video_rope_tables, build_video_rope_tables_from_coords,
+    build_cross_attn_video_rope_tables_from_coords, build_cross_attn_video_rope_tables_range,
+    build_video_rope_tables_from_coords, build_video_rope_tables_range,
 };
 #[cfg(test)]
 use crate::{Ltx25ScheduleKind, build_ltx25_schedule};
@@ -1333,17 +1333,17 @@ impl Ltx25Pipeline {
 
         // Precompute 3D video, 1D audio, and 1D cross-modal split-half per-head RoPE tables,
         // sliced cleanly to this rank's owned video/audio sequence spans.
-        let (v_cos, v_sin) = build_video_rope_tables(
+        let (v_cos, v_sin) = build_video_rope_tables_range(
             &cfg,
             grid.latent_frames,
             grid.latent_height,
             grid.latent_width,
             grid.fps,
+            v_start..v_end,
         );
-        let v_r_stride = v_heads * (v_hd / 2);
         let v_rope = RopeTable::from_cos_sin(
-            ctx.from_host_f32(&v_cos[v_start * v_r_stride..v_end * v_r_stride], [tv_r, v_heads, v_hd / 2])?,
-            ctx.from_host_f32(&v_sin[v_start * v_r_stride..v_end * v_r_stride], [tv_r, v_heads, v_hd / 2])?,
+            ctx.from_host_f32(&v_cos, [tv_r, v_heads, v_hd / 2])?,
+            ctx.from_host_f32(&v_sin, [tv_r, v_heads, v_hd / 2])?,
             v_hd,
             RopeLayout::SplitHalf,
         )?;
@@ -1355,16 +1355,17 @@ impl Ltx25Pipeline {
             a_hd,
             RopeLayout::SplitHalf,
         )?;
-        let (cav_cos, cav_sin) = build_cross_attn_video_rope_tables(
+        let (cav_cos, cav_sin) = build_cross_attn_video_rope_tables_range(
             &cfg,
             grid.latent_frames,
             grid.latent_height,
             grid.latent_width,
             grid.fps,
+            v_start..v_end,
         );
         let ca_v_rope = RopeTable::from_cos_sin(
-            ctx.from_host_f32(&cav_cos[v_start * a_r_stride..v_end * a_r_stride], [tv_r, a_heads, a_hd / 2])?,
-            ctx.from_host_f32(&cav_sin[v_start * a_r_stride..v_end * a_r_stride], [tv_r, a_heads, a_hd / 2])?,
+            ctx.from_host_f32(&cav_cos, [tv_r, a_heads, a_hd / 2])?,
+            ctx.from_host_f32(&cav_sin, [tv_r, a_heads, a_hd / 2])?,
             a_hd,
             RopeLayout::SplitHalf,
         )?;
@@ -1813,17 +1814,17 @@ impl Ltx25Pipeline {
             None
         };
 
-        let (v_cos, v_sin) = build_video_rope_tables(
+        let (v_cos, v_sin) = build_video_rope_tables_range(
             &cfg,
             grid.latent_frames,
             grid.latent_height,
             grid.latent_width,
             grid.fps,
+            v_start..v_end,
         );
-        let v_r_stride = v_heads * (v_hd / 2);
         let v_rope = RopeTable::from_cos_sin(
-            ctx.from_host_f32(&v_cos[v_start * v_r_stride..v_end * v_r_stride], [tv_r, v_heads, v_hd / 2])?,
-            ctx.from_host_f32(&v_sin[v_start * v_r_stride..v_end * v_r_stride], [tv_r, v_heads, v_hd / 2])?,
+            ctx.from_host_f32(&v_cos, [tv_r, v_heads, v_hd / 2])?,
+            ctx.from_host_f32(&v_sin, [tv_r, v_heads, v_hd / 2])?,
             v_hd,
             RopeLayout::SplitHalf,
         )?;
@@ -1835,16 +1836,17 @@ impl Ltx25Pipeline {
             a_hd,
             RopeLayout::SplitHalf,
         )?;
-        let (cav_cos, cav_sin) = build_cross_attn_video_rope_tables(
+        let (cav_cos, cav_sin) = build_cross_attn_video_rope_tables_range(
             &cfg,
             grid.latent_frames,
             grid.latent_height,
             grid.latent_width,
             grid.fps,
+            v_start..v_end,
         );
         let ca_v_rope = RopeTable::from_cos_sin(
-            ctx.from_host_f32(&cav_cos[v_start * a_r_stride..v_end * a_r_stride], [tv_r, a_heads, a_hd / 2])?,
-            ctx.from_host_f32(&cav_sin[v_start * a_r_stride..v_end * a_r_stride], [tv_r, a_heads, a_hd / 2])?,
+            ctx.from_host_f32(&cav_cos, [tv_r, a_heads, a_hd / 2])?,
+            ctx.from_host_f32(&cav_sin, [tv_r, a_heads, a_hd / 2])?,
             a_hd,
             RopeLayout::SplitHalf,
         )?;
@@ -2379,11 +2381,11 @@ impl Ltx25Pipeline {
             None
         };
 
-        let (v_cos, v_sin) = build_video_rope_tables_from_coords(&cfg, &video_state.coords);
-        let v_r_stride = v_heads * (v_hd / 2);
+        let (v_cos, v_sin) =
+            build_video_rope_tables_from_coords(&cfg, &video_state.coords[v_start..v_end]);
         let v_rope = RopeTable::from_cos_sin(
-            ctx.from_host_f32(&v_cos[v_start * v_r_stride..v_end * v_r_stride], [tv_r, v_heads, v_hd / 2])?,
-            ctx.from_host_f32(&v_sin[v_start * v_r_stride..v_end * v_r_stride], [tv_r, v_heads, v_hd / 2])?,
+            ctx.from_host_f32(&v_cos, [tv_r, v_heads, v_hd / 2])?,
+            ctx.from_host_f32(&v_sin, [tv_r, v_heads, v_hd / 2])?,
             v_hd,
             RopeLayout::SplitHalf,
         )?;
@@ -2396,10 +2398,10 @@ impl Ltx25Pipeline {
             RopeLayout::SplitHalf,
         )?;
         let (cav_cos, cav_sin) =
-            build_cross_attn_video_rope_tables_from_coords(&cfg, &video_state.coords);
+            build_cross_attn_video_rope_tables_from_coords(&cfg, &video_state.coords[v_start..v_end]);
         let ca_v_rope = RopeTable::from_cos_sin(
-            ctx.from_host_f32(&cav_cos[v_start * a_r_stride..v_end * a_r_stride], [tv_r, a_heads, a_hd / 2])?,
-            ctx.from_host_f32(&cav_sin[v_start * a_r_stride..v_end * a_r_stride], [tv_r, a_heads, a_hd / 2])?,
+            ctx.from_host_f32(&cav_cos, [tv_r, a_heads, a_hd / 2])?,
+            ctx.from_host_f32(&cav_sin, [tv_r, a_heads, a_hd / 2])?,
             a_hd,
             RopeLayout::SplitHalf,
         )?;

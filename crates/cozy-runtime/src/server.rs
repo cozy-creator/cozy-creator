@@ -1866,14 +1866,17 @@ impl BackgroundPrewarmCoordinator {
         }
 
         // Stage 1: Background CPU weight pre-packing into the content-addressed host-RAM pool
-        // (zero GPU contention; shared chunk SHAs hit cache with 0 disk I/O and 0 extra host RAM).
+        // (only non-Direct `Packed` regions, admission-checked against `varena::ledger::host::admission`;
+        // Direct-eligible regions bind straight from TensorFS chunk files and skip Stage 1 completely
+        // since Engine's `stage` already warms the OS page cache; `RS-1`).
         #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
         let mut host_prepack = match strassen::internal::weights::prepack_checkpoint_regions_into_host_pool(
             &primary_ck,
             &resolved_weights,
             &cancel,
         ) {
-            Ok(p) => Some(p),
+            Ok(p) if !p.slabs.is_empty() => Some(p),
+            Ok(_) => None,
             Err(err) => {
                 tracing::debug!(
                     construction = %prewarm.construction,
@@ -5651,7 +5654,7 @@ impl ExecutorSession {
         } else {
             prepared_pin
         };
-        let dispatch_before = strassen::telemetry::snapshot();
+        let telemetry_scope = strassen::telemetry::enter_scope();
         #[cfg(feature = "cuda")]
         let varena_before = snapshot_varena_device_stats(&self.devices);
         let t_obs = Instant::now();
@@ -5660,7 +5663,7 @@ impl ExecutorSession {
         self.preview_deadlines.remove(&request_id);
 
         if let Ok(ref mut frame) = res {
-            let dispatch_delta = strassen::telemetry::snapshot().saturating_sub(dispatch_before);
+            let dispatch_delta = telemetry_scope.snapshot();
             #[cfg(feature = "cuda")]
             let varena_after = snapshot_varena_device_stats(&self.devices);
             #[cfg(not(feature = "cuda"))]

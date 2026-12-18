@@ -167,6 +167,26 @@ impl GlobalPinnedHostBudget {
         let admission = varena::ledger::host::admission(&now);
         self.try_reserve_admitted(bytes, admission)
     }
+
+    /// Atomically reserve `bytes` from BOTH this process budget AND the shared cross-process host
+    /// ledger (`varena::ledger::host::try_reserve_pin`; `RS-10`) so concurrent threads and sibling
+    /// processes (`cozy-runtime` + `cozy-llama`) cannot race past host RAM while calling
+    /// `cuMemHostAlloc`.
+    ///
+    /// Hold the returned `HostPinReservation` across `cuMemHostAlloc` and drop it once the kernel
+    /// accounts the pinned pages (or on allocation failure).
+    pub fn try_reserve_live_for_alloc(
+        self: &Arc<Self>,
+        bytes: usize,
+    ) -> Option<(PinnedHostReservation, varena::ledger::host::HostPinReservation)> {
+        let host_guard =
+            varena::ledger::host::try_reserve_pin(bytes as u64, PINNED_HOST_SAFETY_FLOOR_BYTES)?;
+        let Some(budget_guard) = self.try_reserve(bytes) else {
+            drop(host_guard);
+            return None;
+        };
+        Some((budget_guard, host_guard))
+    }
 }
 
 /// Pure check whether `admission_bytes` (from `varena::ledger::host::admission`, which already
@@ -340,11 +360,21 @@ pub fn direct_pinned_owner_tag(checkpoint_sha256: &str, component: &str, set_nam
 /// deduplicated `HostSlab` or an in-flight `RetainedAsyncFill` — still keeps the underlying
 /// pinned memory alive).
 pub trait PinnedBackingPayload: Clone + Send + Sync {
+    /// Whether this handle currently holds the sole strong reference to its underlying pinned
+    /// host allocation, so dropping it will immediately free the physical pinned bytes (`RS-11`).
+    fn is_sole_owner(&self) -> bool {
+        true
+    }
+
     /// Drop `self` and return exact bytes actually freed (never phantom bytes for shared slabs).
     fn drop_and_measure_freed(self, expected_bytes: usize) -> usize;
 }
 
 impl PinnedBackingPayload for Arc<PinnedHostReservation> {
+    fn is_sole_owner(&self) -> bool {
+        Arc::strong_count(self) == 1
+    }
+
     fn drop_and_measure_freed(self, _expected_bytes: usize) -> usize {
         match Arc::try_unwrap(self) {
             Ok(res) => {
@@ -807,6 +837,14 @@ impl<T: PinnedBackingPayload> EvictablePinnedEntry for SharedPinnedSlot<T> {
     fn evict_pinned(&self) -> usize {
         let prev = {
             let mut guard = self.payload.write().unwrap_or_else(|e| e.into_inner());
+            let Some(ref current) = *guard else {
+                return 0;
+            };
+            // RS-11: Skip entries still held by live `Packed` regions or in-flight async DMA
+            // transfers so live entries are never evicted from the cache index while freeing 0 B.
+            if !current.is_sole_owner() {
+                return 0;
+            }
             let taken = guard.take();
             if taken.is_some() {
                 self.last_used.store(0, Ordering::Release);
@@ -858,11 +896,15 @@ enum SharedRegistryTarget {
 struct SharedPinnedCacheMaps<T> {
     by_key: HashMap<SharedPinnedRegionKey, Arc<SharedPinnedSlot<T>>>,
     by_content_sha: HashMap<(ChunkSha256, usize), Weak<SharedPinnedSlot<T>>>,
+    /// Number of newly inserted keys since the last empty-slot prune pass (keeps lookups O(1)
+    /// and amortizes pruning to O(1) per insert even with >=128 live entries; Codex §10).
+    inserts_since_prune: usize,
 }
 
 fn prune_empty_unreferenced_locked<T: PinnedBackingPayload>(
     maps: &mut SharedPinnedCacheMaps<T>,
 ) -> usize {
+    maps.inserts_since_prune = 0;
     let mut empty_internal_counts: HashMap<usize, usize> = HashMap::new();
     for slot in maps.by_key.values() {
         if !slot.is_present() {
@@ -920,6 +962,7 @@ impl<T: PinnedBackingPayload + 'static> SharedPinnedHostWeightCache<T> {
             maps: Mutex::new(SharedPinnedCacheMaps {
                 by_key: HashMap::new(),
                 by_content_sha: HashMap::new(),
+                inserts_since_prune: 0,
             }),
             metrics: Arc::new(SharedPinnedCacheMetrics::default()),
             registry: SharedRegistryTarget::Local(registry),
@@ -935,6 +978,7 @@ impl<T: PinnedBackingPayload + 'static> SharedPinnedHostWeightCache<T> {
             maps: Mutex::new(SharedPinnedCacheMaps {
                 by_key: HashMap::new(),
                 by_content_sha: HashMap::new(),
+                inserts_since_prune: 0,
             }),
             metrics: Arc::new(SharedPinnedCacheMetrics::default()),
             registry: SharedRegistryTarget::Global,
@@ -983,9 +1027,6 @@ impl<T: PinnedBackingPayload + 'static> SharedPinnedHostWeightCache<T> {
     ) -> Arc<SharedPinnedSlot<T>> {
         let created = {
             let mut maps = self.maps.lock().unwrap_or_else(|e| e.into_inner());
-            if maps.by_key.len() >= 128 {
-                let _ = prune_empty_unreferenced_locked(&mut maps);
-            }
             if let Some(slot) = maps.by_key.get(&key).cloned() {
                 slot.add_owner_alias(&owner_tag);
                 if let Some(sha) = content_sha {
@@ -1003,7 +1044,13 @@ impl<T: PinnedBackingPayload + 'static> SharedPinnedHostWeightCache<T> {
             {
                 existing.add_owner_alias(&owner_tag);
                 maps.by_key.insert(key, Arc::clone(&existing));
+                maps.inserts_since_prune += 1;
                 return existing;
+            }
+            // Amortized O(1) periodic prune ONLY on new slot insertion (never on hot lookups).
+            let prune_interval = (maps.by_key.len() / 2).max(64);
+            if maps.by_key.len() >= 128 && maps.inserts_since_prune >= prune_interval {
+                let _ = prune_empty_unreferenced_locked(&mut maps);
             }
             let slot = Arc::new(SharedPinnedSlot {
                 key: key.clone(),
@@ -1019,6 +1066,7 @@ impl<T: PinnedBackingPayload + 'static> SharedPinnedHostWeightCache<T> {
                     .insert((sha, key.byte_len), Arc::downgrade(&slot));
             }
             maps.by_key.insert(key, Arc::clone(&slot));
+            maps.inserts_since_prune += 1;
             slot
         };
 
@@ -1771,6 +1819,43 @@ pub struct DirectChunkPlan {
 }
 
 impl DirectChunkPlan {
+    /// Fast, zero-I/O check mirroring [`Self::try_from_checkpoint_layout`] eligibility: returns
+    /// `true` when `layout` will bind via [`DirectChunkPlan`] (streaming directly from TensorFS
+    /// chunk files and NEVER reading `global_host_bytes_pool`), or `false` when it requires
+    /// [`PackedHostRegion`] conversion (`RS-1`).
+    pub fn is_direct_eligible(layout: &BlockRegionLayout) -> bool {
+        if layout.tensors.is_empty() {
+            return true;
+        }
+        let mut total_direct_bytes = 0u64;
+        let mut total_patch_bytes = 0usize;
+        let mut has_patches = false;
+        for tensor in &layout.tensors {
+            let single_role = if tensor.parts.len() == 1 {
+                tensor.parts[0].role.as_str()
+            } else {
+                ""
+            };
+            if matches!(single_role, "decoded_bf16" | "convert_bf16" | "convert_f32") {
+                let Ok(len) = usize::try_from(tensor.parts[0].length) else {
+                    return false;
+                };
+                match total_patch_bytes.checked_add(len) {
+                    Some(v) if v <= MAX_DIRECT_PATCH_BYTES_PER_REGION => total_patch_bytes = v,
+                    _ => return false,
+                }
+                if tensor.parts[0].length > 0 {
+                    has_patches = true;
+                }
+            } else {
+                for part in &tensor.parts {
+                    total_direct_bytes = total_direct_bytes.saturating_add(part.length);
+                }
+            }
+        }
+        !(has_patches && total_direct_bytes == 0)
+    }
+
     /// Build a direct chunk-file streaming plan for `layout` if every tensor in `layout` copies
     /// raw bytes verbatim from TensorFS chunks (zero dequantization, dtype cast, or transpose).
     ///
@@ -2182,6 +2267,234 @@ impl DirectChunkPlan {
         )?;
         self.apply_patches_to_window(window_start, dst);
         Ok(())
+    }
+
+    /// Populate every byte of `dst` for `[window_start .. window_start + dst.len())` without
+    /// pre-zeroing the whole buffer (`RS-9`): reads chunk spans directly via `pread`, zeroes ONLY
+    /// inter-span padding gaps and trailing bytes, and returns an [`InitProof`] certifying full
+    /// initialization. Caller overlays any [`Self::patches`] via [`Self::apply_patches_to_window`]
+    /// once converted to `&mut [u8]`.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn fill_spans_window_uninit(
+        &self,
+        checkpoint: &tensorfs::store::Checkpoint,
+        component: &str,
+        region_name: &str,
+        open_files: &mut BTreeMap<usize, std::fs::File>,
+        window_start: usize,
+        dst: crate::cuda_ffi::UninitByteSlice<'_>,
+    ) -> Result<crate::cuda_ffi::InitProof> {
+        use crate::cuda_ffi::{InitProof, UninitByteSlice};
+
+        const PARALLEL_READ_MIN_BYTES: usize = 8 * 1024 * 1024;
+        const PARALLEL_MAX_WORKERS: usize = 8;
+        const PARALLEL_MIN_SLICE_BYTES: usize = 2 * 1024 * 1024;
+        const PARALLEL_MAX_SLICE_BYTES: usize = 4 * 1024 * 1024;
+
+        let window_end = window_start.checked_add(dst.len()).ok_or_else(|| {
+            Error::Weights(format!("region {region_name:?}: window offset overflow"))
+        })?;
+        let first_idx = self
+            .spans
+            .partition_point(|s| s.region_offset + s.length <= window_start);
+
+        struct WindowSeg {
+            chunk_index: usize,
+            src_offset: u64,
+            rel_start: usize,
+            rel_end: usize,
+        }
+        let mut segs: Vec<WindowSeg> = Vec::new();
+        let mut total_read_bytes = 0usize;
+        for span in &self.spans[first_idx..] {
+            if span.region_offset >= window_end {
+                break;
+            }
+            let span_end = span.region_offset + span.length;
+            let ov_start = span.region_offset.max(window_start);
+            let ov_end = span_end.min(window_end);
+            if ov_start >= ov_end {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(e) = open_files.entry(span.chunk_index)
+            {
+                let opened = checkpoint.chunk(span.chunk_index).map_err(|err| {
+                    let (tk, pr) = self.owner_for_chunk(span.chunk_index);
+                    describe_checkpoint_read_error(
+                        checkpoint,
+                        component,
+                        Some(region_name),
+                        tk,
+                        pr,
+                        err,
+                    )
+                })?;
+                e.insert(opened);
+            }
+            let rel_start = ov_start - window_start;
+            let rel_end = ov_end - window_start;
+            total_read_bytes += rel_end - rel_start;
+            segs.push(WindowSeg {
+                chunk_index: span.chunk_index,
+                src_offset: span.file_offset + (ov_start - span.region_offset) as u64,
+                rel_start,
+                rel_end,
+            });
+        }
+
+        if segs.is_empty() {
+            return Ok(dst.zero());
+        }
+
+        #[cfg(any(unix, windows))]
+        let max_workers = if total_read_bytes >= PARALLEL_READ_MIN_BYTES {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(PARALLEL_MAX_WORKERS)
+        } else {
+            1
+        };
+
+        let mut proof = InitProof::empty();
+        let slice_bytes = if max_workers > 1 {
+            (total_read_bytes / max_workers).clamp(PARALLEL_MIN_SLICE_BYTES, PARALLEL_MAX_SLICE_BYTES)
+        } else {
+            usize::MAX
+        };
+        let mut jobs: Vec<(usize, u64, UninitByteSlice<'_>)> = Vec::new();
+        let mut rest = dst;
+        let mut cursor = 0usize;
+        for seg in &segs {
+            if seg.rel_start > cursor {
+                let (gap, tail) = rest.split_at(seg.rel_start - cursor);
+                proof = proof.combine(gap.zero());
+                rest = tail;
+            }
+            let seg_len = seg.rel_end - seg.rel_start;
+            let (mut seg_dst, tail) = rest.split_at(seg_len);
+            rest = tail;
+            cursor = seg.rel_end;
+            let mut src_off = seg.src_offset;
+            while !seg_dst.is_empty() {
+                let take = seg_dst.len().min(slice_bytes);
+                let (piece, rem) = seg_dst.split_at(take);
+                jobs.push((seg.chunk_index, src_off, piece));
+                src_off += take as u64;
+                seg_dst = rem;
+            }
+        }
+        if !rest.is_empty() {
+            proof = proof.combine(rest.zero());
+        }
+
+        #[cfg(any(unix, windows))]
+        {
+            let workers = jobs.len().min(max_workers);
+            if workers > 1 {
+                let open_files_ref: &BTreeMap<usize, std::fs::File> = &*open_files;
+                let batch_size = jobs.len().div_ceil(workers);
+                let mut batches: Vec<Vec<(usize, u64, UninitByteSlice<'_>)>> =
+                    Vec::with_capacity(workers);
+                let mut remaining = jobs;
+                while !remaining.is_empty() {
+                    let split_at = remaining.len().saturating_sub(batch_size);
+                    let batch = remaining.split_off(split_at);
+                    batches.push(batch);
+                }
+
+                let run_batch = |batch: Vec<(usize, u64, UninitByteSlice<'_>)>|
+                 -> std::result::Result<InitProof, (usize, std::io::Error)> {
+                    let mut local = InitProof::empty();
+                    for (chunk_idx, src_off, slice) in batch {
+                        let file = &open_files_ref[&chunk_idx];
+                        let p = slice
+                            .read_exact_at(file, src_off)
+                            .map_err(|io_err| (chunk_idx, io_err))?;
+                        local = local.combine(p);
+                    }
+                    Ok(local)
+                };
+
+                let batch_res: std::result::Result<InitProof, (usize, std::io::Error)> =
+                    std::thread::scope(|s| {
+                        let mut handles = Vec::with_capacity(batches.len().saturating_sub(1));
+                        let mut iter = batches.into_iter();
+                        let local = iter.next();
+                        for batch in iter {
+                            handles.push(s.spawn(move || run_batch(batch)));
+                        }
+                        let mut combined = InitProof::empty();
+                        let mut first_err: Option<(usize, std::io::Error)> = None;
+                        if let Some(b) = local {
+                            match run_batch(b) {
+                                Ok(p) => combined = combined.combine(p),
+                                Err(e) => first_err = Some(e),
+                            }
+                        }
+                        for h in handles {
+                            match h.join() {
+                                Ok(Ok(p)) => combined = combined.combine(p),
+                                Ok(Err(e)) => {
+                                    if first_err.is_none() {
+                                        first_err = Some(e);
+                                    }
+                                }
+                                Err(_) => {
+                                    if first_err.is_none() {
+                                        first_err = Some((
+                                            0,
+                                            std::io::Error::other(
+                                                "parallel pread worker panicked",
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        match first_err {
+                            Some(err) => Err(err),
+                            None => Ok(combined),
+                        }
+                    });
+                let read_proof = batch_res.map_err(|(chunk_index, io_err)| {
+                    let (tk, pr) = self.owner_for_chunk(chunk_index);
+                    describe_checkpoint_read_error(
+                        checkpoint,
+                        component,
+                        Some(region_name),
+                        tk,
+                        pr,
+                        tensorfs::store::Error::Io {
+                            op: "read",
+                            path: checkpoint.chunk_path(chunk_index),
+                            source: io_err,
+                        },
+                    )
+                })?;
+                return Ok(proof.combine(read_proof));
+            }
+        }
+
+        for (chunk_index, src_off, slice) in jobs {
+            let file = &open_files[&chunk_index];
+            let p = slice.read_exact_at(file, src_off).map_err(|io_err| {
+                let (tk, pr) = self.owner_for_chunk(chunk_index);
+                describe_checkpoint_read_error(
+                    checkpoint,
+                    component,
+                    Some(region_name),
+                    tk,
+                    pr,
+                    tensorfs::store::Error::Io {
+                        op: "read",
+                        path: checkpoint.chunk_path(chunk_index),
+                        source: io_err,
+                    },
+                )
+            })?;
+            proof = proof.combine(p);
+        }
+        Ok(proof)
     }
 
     fn apply_patches_to_window(&self, window_start: usize, dst: &mut [u8]) {
@@ -2758,6 +3071,14 @@ pub fn prepack_checkpoint_region_host_bytes(
         .unwrap_or_else(|| fallback_region_host_key(checkpoint, component, layout, alloc_len));
     let mut disk_bytes_read = 0u64;
     let acq = global_host_bytes_pool().get_or_try_insert(sha, alloc_len, || {
+        // RS-1: Enforce live host-RAM admission before allocating anonymous pageable host RAM so
+        // background pre-packing can never OOM-kill the daemon.
+        if !live_host_admission_allows_pin(alloc_len) {
+            return Err(Error::Weights(format!(
+                "host RAM admission insufficient to prepack region {:?} ({alloc_len} B)",
+                layout.name
+            )));
+        }
         let mut buf = vec![0u8; alloc_len];
         disk_bytes_read = pack_checkpoint_region_bytes(checkpoint, component, layout, &mut buf)?;
         Ok::<Arc<[u8]>, Error>(Arc::from(buf))
@@ -2778,9 +3099,13 @@ pub struct PrepackedHostWeights {
     pub completed: bool,
 }
 
-/// Pre-pack every region (`pinned` + `blocks`) of `resolved` from `checkpoint` into the
-/// process-wide content-addressed host-RAM pool, polling `cancel` before every region so
-/// background pre-packing yields immediately when cancelled or superseded.
+/// Pre-pack every non-Direct (`Packed`) region (`pinned` + `blocks`) of `resolved` from
+/// `checkpoint` into the process-wide content-addressed host-RAM pool, polling `cancel` and live
+/// `varena::ledger::host::admission` before every region (`RS-1`).
+///
+/// Direct-eligible regions bind directly from TensorFS chunk files and NEVER read
+/// `global_host_bytes_pool`, so they are skipped completely here (Engine's `stage` already warms
+/// the OS page cache).
 pub fn prepack_checkpoint_regions_into_host_pool(
     checkpoint: &Checkpoint,
     resolved: &ResolvedModelWeights,
@@ -2802,8 +3127,35 @@ pub fn prepack_checkpoint_regions_into_host_pool(
                 completed: false,
             });
         }
-        if layout.tensors.is_empty() {
+        if layout.tensors.is_empty() || DirectChunkPlan::is_direct_eligible(layout) {
             continue;
+        }
+        let aligned_len = usize::try_from(layout.aligned_bytes).map_err(|_| {
+            Error::Weights(format!(
+                "region {:?} size {} exceeds usize",
+                layout.name, layout.aligned_bytes
+            ))
+        })?;
+        let alloc_len = aligned_len.max(256);
+        let sha = compute_region_content_sha256(checkpoint, &resolved.component, layout, alloc_len)
+            .unwrap_or_else(|| {
+                fallback_region_host_key(checkpoint, &resolved.component, layout, alloc_len)
+            });
+        if global_host_bytes_pool().get(&sha, alloc_len).is_none()
+            && !live_host_admission_allows_pin(alloc_len)
+        {
+            tracing::debug!(
+                region = %layout.name,
+                alloc_len,
+                "stopping background host pre-pack: host RAM admission exhausted"
+            );
+            return Ok(PrepackedHostWeights {
+                slabs,
+                total_bytes,
+                disk_bytes_read,
+                deduplicated_regions,
+                completed: false,
+            });
         }
         let (slab, read_bytes, dedup) =
             prepack_checkpoint_region_host_bytes(checkpoint, &resolved.component, layout)?;
@@ -2991,6 +3343,19 @@ pub mod varena_bind {
     }
 
     impl PinnedBackingPayload for CachedPinnedBacking {
+        fn is_sole_owner(&self) -> bool {
+            match self {
+                Self::Owned(buf) => Arc::strong_count(buf) == 1,
+                Self::Shared(slab) => {
+                    Arc::strong_count(slab) == 1
+                        && matches!(
+                            slab.data(),
+                            PackedHostRegion::Pinned(buf) if Arc::strong_count(buf) == 1
+                        )
+                }
+            }
+        }
+
         fn drop_and_measure_freed(self, expected_bytes: usize) -> usize {
             match self {
                 Self::Owned(buf) => match Arc::try_unwrap(buf) {
@@ -3276,6 +3641,7 @@ pub mod varena_bind {
             let source = Arc::new(CheckpointRegionSource {
                 upload,
                 host: host_backing,
+                stop_ahead: AtomicBool::new(false),
             });
             let region = device
                 .region_with_content_sha(alloc_len, source, Some(set_name), content_sha)
@@ -3368,6 +3734,7 @@ pub mod varena_bind {
             let source = Arc::new(CheckpointRegionSource {
                 upload,
                 host: RegionHostBacking::Packed(DedupHostRegion::Owned(host_region)),
+                stop_ahead: AtomicBool::new(false),
             });
             let region = device
                 .region_in(alloc_len, source, Some(set_name))
@@ -3621,7 +3988,7 @@ pub mod varena_bind {
                 if let Some(prepacked) = global_host_bytes_pool().get(&sha, alloc_len) {
                     if allow_pinned {
                         let mut pinned_opt = runtime
-                            .try_alloc_pinned_host_zeroed_budgeted(alloc_len)
+                            .try_alloc_pinned_host_uninit_budgeted(alloc_len)
                             .ok()
                             .flatten();
                         if pinned_opt.is_none()
@@ -3631,12 +3998,13 @@ pub mod varena_bind {
                             ) > 0
                         {
                             pinned_opt = runtime
-                                .try_alloc_pinned_host_zeroed_budgeted(alloc_len)
+                                .try_alloc_pinned_host_uninit_budgeted(alloc_len)
                                 .ok()
                                 .flatten();
                         }
-                        if let Some(mut pinned) = pinned_opt {
-                            pinned.as_mut_slice().copy_from_slice(prepacked.data());
+                        if let Some(uninit_pinned) = pinned_opt {
+                            let pinned =
+                                uninit_pinned.copy_from_slice_and_init(prepacked.data())?;
                             return Ok::<PackedHostRegion, Error>(PackedHostRegion::Pinned(
                                 Arc::new(pinned),
                             ));
@@ -3698,14 +4066,14 @@ pub mod varena_bind {
     ) -> Result<(PackedHostRegion, u64)> {
         let mut pinned_opt = if allow_pinned {
             let mut p = runtime
-                .try_alloc_pinned_host_zeroed_budgeted(alloc_len)
+                .try_alloc_pinned_host_uninit_budgeted(alloc_len)
                 .ok()
                 .flatten();
             if p.is_none()
                 && super::evict_pinned_host_slabs_to_fit_excluding(alloc_len, Some(owner_tag)) > 0
             {
                 p = runtime
-                    .try_alloc_pinned_host_zeroed_budgeted(alloc_len)
+                    .try_alloc_pinned_host_uninit_budgeted(alloc_len)
                     .ok()
                     .flatten();
             }
@@ -3713,27 +4081,17 @@ pub mod varena_bind {
         } else {
             None
         };
-        let mut vec_opt = if pinned_opt.is_none() {
-            Some(vec![0u8; alloc_len])
-        } else {
-            None
-        };
+        if let Some(uninit_pinned) = pinned_opt.take() {
+            let (pinned, disk_bytes_read) = uninit_pinned.try_init_proven(|dst| {
+                super::pack_checkpoint_region_bytes_uninit(checkpoint, component, layout, dst)
+            })?;
+            return Ok((PackedHostRegion::Pinned(Arc::new(pinned)), disk_bytes_read));
+        }
 
-        let dst: &mut [u8] = if let Some(ref mut p) = pinned_opt {
-            p.as_mut_slice()
-        } else {
-            vec_opt.as_mut().expect("pageable fallback buffer").as_mut_slice()
-        };
-
+        let mut vec = vec![0u8; alloc_len];
         let disk_bytes_read =
-            super::pack_checkpoint_region_bytes(checkpoint, component, layout, dst)?;
-
-        let region = if let Some(p) = pinned_opt {
-            PackedHostRegion::Pinned(Arc::new(p))
-        } else {
-            PackedHostRegion::Pageable(Arc::new(vec_opt.expect("pageable fallback")))
-        };
-        Ok((region, disk_bytes_read))
+            super::pack_checkpoint_region_bytes(checkpoint, component, layout, &mut vec)?;
+        Ok((PackedHostRegion::Pageable(Arc::new(vec)), disk_bytes_read))
     }
 
     fn pack_host_map_region_host(
@@ -3744,35 +4102,125 @@ pub mod varena_bind {
         fallback_seed: Option<u64>,
         allow_pinned: bool,
     ) -> Result<PackedHostRegion> {
-        let mut pinned_opt = if allow_pinned {
+        let pinned_opt = if allow_pinned {
             runtime
-                .try_alloc_pinned_host_zeroed_budgeted(alloc_len)
+                .try_alloc_pinned_host_uninit_budgeted(alloc_len)
                 .ok()
                 .flatten()
         } else {
             None
         };
-        let mut vec_opt = if pinned_opt.is_none() {
-            Some(vec![0u8; alloc_len])
-        } else {
-            None
-        };
-
-        let dst: &mut [u8] = if let Some(ref mut p) = pinned_opt {
-            p.as_mut_slice()
-        } else {
-            vec_opt.as_mut().expect("pageable fallback buffer").as_mut_slice()
-        };
-
-        fill_host_map_region_bytes(layout, dst, host_tensors, fallback_seed)?;
-
-        if let Some(p) = pinned_opt {
-            Ok(PackedHostRegion::Pinned(Arc::new(p)))
-        } else {
-            Ok(PackedHostRegion::Pageable(Arc::new(
-                vec_opt.expect("pageable fallback"),
-            )))
+        if let Some(uninit_pinned) = pinned_opt {
+            let (pinned, ()) = uninit_pinned.try_init_proven(|dst| {
+                fill_host_map_region_bytes_uninit(layout, dst, host_tensors, fallback_seed)
+            })?;
+            return Ok(PackedHostRegion::Pinned(Arc::new(pinned)));
         }
+
+        let mut vec = vec![0u8; alloc_len];
+        fill_host_map_region_bytes(layout, &mut vec, host_tensors, fallback_seed)?;
+        Ok(PackedHostRegion::Pageable(Arc::new(vec)))
+    }
+
+    fn fill_host_map_region_bytes_uninit(
+        layout: &BlockRegionLayout,
+        dst: crate::cuda_ffi::UninitByteSlice<'_>,
+        host_tensors: &BTreeMap<String, Arc<Vec<u8>>>,
+        fallback_seed: Option<u64>,
+    ) -> Result<((), crate::cuda_ffi::InitProof)> {
+        use crate::cuda_ffi::InitProof;
+
+        let total_len = dst.len();
+        let mut ordered: Vec<(usize, usize, usize)> = Vec::with_capacity(layout.tensors.len());
+        for (idx, tensor) in layout.tensors.iter().enumerate() {
+            let off = primary_part_offset(tensor)?;
+            let expected_len = usize::try_from(tensor.logical_bytes).map_err(|_| {
+                Error::Weights(format!(
+                    "tensor {:?} logical_bytes {} exceeds usize",
+                    tensor.key, tensor.logical_bytes
+                ))
+            })?;
+            let end = off.checked_add(expected_len).ok_or_else(|| {
+                Error::Weights(format!("tensor {:?} host-map offset overflow", tensor.key))
+            })?;
+            if end > total_len {
+                return Err(Error::Weights(format!(
+                    "tensor {:?} range [{off}..{end}) exceeds region {total_len} B",
+                    tensor.key
+                )));
+            }
+            ordered.push((off, end, idx));
+        }
+        ordered.sort_unstable_by_key(|&(off, end, _)| (off, end));
+
+        let mut proof = InitProof::empty();
+        let mut rest = dst;
+        let mut cursor = 0usize;
+        for (off, end, idx) in ordered {
+            if off < cursor {
+                return Err(Error::Weights(format!(
+                    "region {:?} has overlapping host-map ranges: previous end {cursor} > next offset {off}",
+                    layout.name
+                )));
+            }
+            if off > cursor {
+                let (gap, tail) = rest.split_at(off - cursor);
+                proof = proof.combine(gap.zero());
+                rest = tail;
+            }
+            let expected_len = end - off;
+            let (slot, tail) = rest.split_at(expected_len);
+            rest = tail;
+            cursor = end;
+
+            let tensor = &layout.tensors[idx];
+            if let Some(bytes) = host_tensors.get(&tensor.key) {
+                if bytes.len() != expected_len {
+                    return Err(Error::Weights(format!(
+                        "host weight {:?} byte length {} != expected {} B (dtype={}, shape={:?})",
+                        tensor.key,
+                        bytes.len(),
+                        expected_len,
+                        tensor.logical_dtype,
+                        tensor.logical_shape
+                    )));
+                }
+                proof = proof.combine(slot.copy_from(bytes));
+            } else if let Some(seed) = fallback_seed {
+                let is_one_byte_dtype = tensor.logical_dtype.eq_ignore_ascii_case("i8")
+                    || tensor.logical_dtype.eq_ignore_ascii_case("u8")
+                    || tensor.logical_dtype.eq_ignore_ascii_case("fp8_e4m3")
+                    || tensor.logical_dtype.eq_ignore_ascii_case("fp8_e5m2");
+                if tensor.logical_shape.len() == 1 && !is_one_byte_dtype {
+                    let elems = tensor.logical_shape[0] as usize;
+                    let fill = if tensor.logical_dtype.eq_ignore_ascii_case("f32") {
+                        f32_constant_bytes(1.0, elems)
+                    } else {
+                        bf16_constant_bytes(1.0, elems)
+                    };
+                    if fill.len() == expected_len {
+                        proof = proof.combine(slot.copy_from(&fill));
+                        continue;
+                    }
+                }
+                if is_one_byte_dtype || !expected_len.is_multiple_of(2) {
+                    let tile = build_synthetic_i8_tile(seed, expected_len);
+                    proof = proof.combine(slot.copy_from(&tile[..expected_len]));
+                } else {
+                    let tile = build_synthetic_bf16_tile(seed, expected_len);
+                    proof = proof.combine(slot.copy_from(&tile[..expected_len]));
+                }
+            } else {
+                return Err(Error::Weights(format!(
+                    "host weight map is missing required tensor {:?}",
+                    tensor.key
+                )));
+            }
+        }
+        if !rest.is_empty() {
+            proof = proof.combine(rest.zero());
+        }
+        Ok(((), proof))
     }
 
     pub(super) fn fill_host_map_region_bytes(
@@ -3957,9 +4405,19 @@ pub mod varena_bind {
         out
     }
 
+    struct ClearStopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for ClearStopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
     struct CheckpointRegionSource {
         upload: Arc<VarenaUploadContext>,
         host: RegionHostBacking,
+        /// Set by `Source::stop` when demand yields speculative read-ahead; polled between
+        /// streaming windows and cleared on exit from `fill(..., None)` (`RS-4`).
+        stop_ahead: AtomicBool,
     }
 
     impl varena::Source for CheckpointRegionSource {
@@ -3968,15 +4426,22 @@ pub mod varena_bind {
             fill: varena::Fill,
             consumer: Option<u64>,
         ) -> varena::Result<Option<varena::Pin>> {
+            let is_ahead = consumer.is_none();
+            let _clear_stop = is_ahead.then_some(ClearStopOnDrop(&self.stop_ahead));
+            let cancel = is_ahead.then_some(&self.stop_ahead);
+
             match &self.host {
                 RegionHostBacking::Packed(dedup) => match dedup.as_packed() {
                     PackedHostRegion::Pinned(buf) => {
                         self.upload.fill_from_pinned(fill, Arc::clone(buf), consumer)
                     }
-                    PackedHostRegion::Pageable(bytes) => self.upload.fill_from_pageable(fill, bytes),
-                    PackedHostRegion::SharedBytes(slab) => {
-                        self.upload.fill_from_pageable(fill, slab.data().as_ref())
+                    PackedHostRegion::Pageable(bytes) => {
+                        self.upload
+                            .fill_from_pageable_cancellable(fill, bytes, cancel)
                     }
+                    PackedHostRegion::SharedBytes(slab) => self
+                        .upload
+                        .fill_from_pageable_cancellable(fill, slab.data().as_ref(), cancel),
                 },
                 RegionHostBacking::Direct(direct) => {
                     if direct.capture.suppress_fill.load(Ordering::Acquire) {
@@ -4001,13 +4466,18 @@ pub mod varena_bind {
                             .fill_from_pinned(fill, cached.pinned_buf(), consumer);
                     }
 
+                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        return Err(varena::Error::Busy);
+                    }
+
                     let prev_fills = direct.fill_count.fetch_add(1, Ordering::AcqRel);
                     let alloc_len = direct.plan.region_len;
 
                     // Trigger 1 (Refill / Streaming Promotion): cold load on FullResident pins
                     // 0 bytes; refill (`prev_fills >= 1`) or active streaming (`is_streaming_hint`)
-                    // promotes once into a budgeted, host-admitted `PinnedHostBuf` and serves THIS
-                    // and every subsequent refill via `fill_from_pinned`!
+                    // promotes once into a budgeted, host-admitted uninitialized `PinnedHostBuf`
+                    // (`RS-9`, zero wasted `write_bytes(0)`) and serves THIS and every subsequent
+                    // refill via `fill_from_pinned`!
                     if super::should_promote_direct_fill(
                         prev_fills,
                         self.upload.is_streaming_hint(),
@@ -4017,31 +4487,44 @@ pub mod varena_bind {
                                 .upload
                                 .fill_from_pinned(fill, cached.pinned_buf(), consumer);
                         }
-                        let mut pinned_opt = self.upload.try_alloc_pinned_host_budgeted(alloc_len);
+                        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                            return Err(varena::Error::Busy);
+                        }
+                        let mut pinned_opt = self
+                            .upload
+                            .try_alloc_pinned_host_uninit_budgeted(alloc_len);
                         if pinned_opt.is_none()
                             && super::evict_pinned_host_slabs_to_fit_excluding(
                                 alloc_len,
                                 Some(direct.capture.owner_tag.as_str()),
                             ) > 0
                         {
-                            pinned_opt = self.upload.try_alloc_pinned_host_budgeted(alloc_len);
+                            pinned_opt = self
+                                .upload
+                                .try_alloc_pinned_host_uninit_budgeted(alloc_len);
                         }
-                        if let Some(mut pinned) = pinned_opt {
+                        if let Some(uninit_pinned) = pinned_opt {
                             let mut open_files: BTreeMap<usize, std::fs::File> = BTreeMap::new();
-                            if let Err(err) = direct.plan.fill_window(
-                                &direct.checkpoint,
-                                &direct.component,
-                                &direct.region_name,
-                                &mut open_files,
-                                0,
-                                pinned.as_mut_slice(),
-                            ) {
-                                return Err(varena::Error::Source {
-                                    status: -1,
-                                    detail: err.to_string(),
-                                    bytes: alloc_len as u64,
-                                });
-                            }
+                            let (mut pinned, ()) = uninit_pinned
+                                .try_init_proven(|dst| {
+                                    let proof = direct
+                                        .plan
+                                        .fill_spans_window_uninit(
+                                            &direct.checkpoint,
+                                            &direct.component,
+                                            &direct.region_name,
+                                            &mut open_files,
+                                            0,
+                                            dst,
+                                        )
+                                        .map_err(|err| varena::Error::Source {
+                                            status: -1,
+                                            detail: err.to_string(),
+                                            bytes: alloc_len as u64,
+                                        })?;
+                                    Ok::<_, varena::Error>(((), proof))
+                                })?;
+                            direct.plan.apply_patches_to_window(0, pinned.as_mut_slice());
                             let cached = direct.capture.attach_pinned_buf(pinned);
                             return self
                                 .upload
@@ -4050,8 +4533,11 @@ pub mod varena_bind {
                     }
 
                     let mut open_files: BTreeMap<usize, std::fs::File> = BTreeMap::new();
-                    self.upload
-                        .fill_from_windowed_reader(fill, alloc_len, |window_start, dst| {
+                    self.upload.fill_from_windowed_reader_cancellable(
+                        fill,
+                        alloc_len,
+                        cancel,
+                        |window_start, dst| {
                             direct
                                 .plan
                                 .fill_window(
@@ -4063,13 +4549,27 @@ pub mod varena_bind {
                                     dst,
                                 )
                                 .map_err(|e| e.to_string())
-                        })
+                        },
+                    )
                 }
             }
         }
 
         fn ahead(&self) -> bool {
             self.upload.is_ahead_enabled()
+        }
+
+        fn reads(&self) -> bool {
+            match &self.host {
+                RegionHostBacking::Packed(dedup) => {
+                    !matches!(dedup.as_packed(), PackedHostRegion::Pinned(_))
+                }
+                RegionHostBacking::Direct(direct) => !direct.capture.pinned_cache.is_present(),
+            }
+        }
+
+        fn stop(&self) {
+            self.stop_ahead.store(true, Ordering::Release);
         }
     }
 
@@ -4095,6 +4595,10 @@ pub mod varena_bind {
 
         fn ahead(&self) -> bool {
             self.upload.is_ahead_enabled()
+        }
+
+        fn reads(&self) -> bool {
+            false
         }
     }
 }
@@ -4252,6 +4756,313 @@ pub(crate) fn pack_checkpoint_region_bytes(
 ) -> Result<u64> {
     let max_workers = pack_conversion_worker_count(layout.tensors.len());
     pack_checkpoint_region_bytes_with_workers(checkpoint, component, layout, dst, max_workers)
+}
+
+/// Same as [`pack_checkpoint_region_bytes`], writing directly into a linear
+/// [`crate::cuda_ffi::UninitByteSlice`] (e.g. [`crate::cuda_ffi::RawUninitPinnedHostBuf`]) while
+/// zeroing ONLY inter-tensor alignment gaps and trailing padding (`RS-9`). Returns
+/// `(disk_bytes_read, InitProof)` certifying every byte of `dst` was initialized with zero `unsafe`.
+#[cfg(feature = "cuda")]
+pub(crate) fn pack_checkpoint_region_bytes_uninit(
+    checkpoint: &tensorfs::store::Checkpoint,
+    component: &str,
+    layout: &BlockRegionLayout,
+    dst: crate::cuda_ffi::UninitByteSlice<'_>,
+) -> Result<(u64, crate::cuda_ffi::InitProof)> {
+    use crate::cuda_ffi::{InitProof, UninitByteSlice};
+
+    struct ConvertedJob<'a> {
+        expected_len: u64,
+        key: &'a str,
+        role: &'a str,
+        src_dtype: &'a str,
+        src_shape: &'a [u64],
+        dst_shape: &'a [u64],
+    }
+    struct DirectCopy<'a> {
+        loc: Location,
+        key: &'a str,
+        role: &'a str,
+    }
+    enum RegionWriteJob<'a> {
+        Converted(ConvertedJob<'a>),
+        Direct(DirectCopy<'a>),
+    }
+
+    let total_len = dst.len();
+    let max_workers = pack_conversion_worker_count(layout.tensors.len());
+    let mut disk_bytes_read = 0u64;
+    let mut jobs: Vec<(usize, usize, RegionWriteJob<'_>)> = Vec::new();
+
+    let comp_header = checkpoint.header().component(component);
+
+    for tensor in &layout.tensors {
+        let single_role = if tensor.parts.len() == 1 {
+            tensor.parts[0].role.as_str()
+        } else {
+            ""
+        };
+        if matches!(single_role, "decoded_bf16" | "convert_bf16" | "convert_f32") {
+            let off = primary_part_offset(tensor)?;
+            let expected_len = tensor.parts[0].length;
+            let len = usize::try_from(expected_len).map_err(|_| {
+                Error::Weights(format!("tensor {:?} decoded length overflow", tensor.key))
+            })?;
+            let end = off.checked_add(len).ok_or_else(|| {
+                Error::Weights(format!("tensor {:?} decoded offset overflow", tensor.key))
+            })?;
+            if end > total_len {
+                return Err(Error::Weights(format!(
+                    "tensor {:?} decoded bytes [{off}..{end}] exceed region {total_len}",
+                    tensor.key
+                )));
+            }
+            let hdr_tensor = comp_header.and_then(|c| resolve_component_tensor(c, &tensor.key));
+            let physical_key = hdr_tensor
+                .map(|t| t.key.as_str())
+                .unwrap_or(tensor.key.as_str());
+            let src_dtype = hdr_tensor.map(|t| t.dtype.name()).unwrap_or("BF16");
+            let src_shape: &[u64] = hdr_tensor
+                .map(|t| t.shape.as_slice())
+                .unwrap_or(tensor.logical_shape.as_slice());
+            jobs.push((
+                off,
+                end,
+                RegionWriteJob::Converted(ConvertedJob {
+                    expected_len,
+                    key: physical_key,
+                    role: single_role,
+                    src_dtype,
+                    src_shape,
+                    dst_shape: tensor.logical_shape.as_slice(),
+                }),
+            ));
+        } else {
+            for part in &tensor.parts {
+                let off = usize::try_from(part.region_offset).map_err(|_| {
+                    Error::Weights(format!("tensor {:?} part offset overflow", tensor.key))
+                })?;
+                let len = usize::try_from(part.length).map_err(|_| {
+                    Error::Weights(format!("tensor {:?} part length overflow", tensor.key))
+                })?;
+                let end = off.checked_add(len).ok_or_else(|| {
+                    Error::Weights(format!("tensor {:?} part range overflow", tensor.key))
+                })?;
+                if end > total_len {
+                    return Err(Error::Weights(format!(
+                        "tensor {:?} part {:?} [{off}..{end}] exceeds region {total_len}",
+                        tensor.key, part.role
+                    )));
+                }
+                let loc = Location {
+                    chunk: part.chunk,
+                    offset: part.chunk_offset,
+                    length: part.length,
+                };
+                jobs.push((
+                    off,
+                    end,
+                    RegionWriteJob::Direct(DirectCopy {
+                        loc,
+                        key: tensor.key.as_str(),
+                        role: part.role.as_str(),
+                    }),
+                ));
+                disk_bytes_read = disk_bytes_read.saturating_add(part.length);
+            }
+        }
+    }
+
+    jobs.sort_unstable_by_key(|&(off, end, _)| (off, end));
+    let mut proof = InitProof::empty();
+    let mut rest = dst;
+    let mut cursor = 0usize;
+    let mut converted_assigned: Vec<(ConvertedJob<'_>, UninitByteSlice<'_>)> = Vec::new();
+    let mut direct_assigned: Vec<(DirectCopy<'_>, UninitByteSlice<'_>)> = Vec::new();
+
+    for (off, end, job) in jobs {
+        if off < cursor {
+            return Err(Error::Weights(format!(
+                "region {:?} has overlapping part ranges: previous end {cursor} > next offset {off} ([{off}..{end}])",
+                layout.name
+            )));
+        }
+        if off > cursor {
+            let (gap, tail) = rest.split_at(off - cursor);
+            proof = proof.combine(gap.zero());
+            rest = tail;
+        }
+        let (slot, tail) = rest.split_at(end - off);
+        rest = tail;
+        cursor = end;
+        match job {
+            RegionWriteJob::Converted(c) => converted_assigned.push((c, slot)),
+            RegionWriteJob::Direct(d) => direct_assigned.push((d, slot)),
+        }
+    }
+    if !rest.is_empty() {
+        proof = proof.combine(rest.zero());
+    }
+
+    if !converted_assigned.is_empty() {
+        let workers = max_workers.min(converted_assigned.len()).max(1);
+        if workers <= 1 {
+            for (job, slot) in converted_assigned {
+                let raw = checkpoint.read(component, job.key).map_err(|e| {
+                    describe_checkpoint_read_error(
+                        checkpoint,
+                        component,
+                        Some(&layout.name),
+                        Some(job.key),
+                        None,
+                        e,
+                    )
+                })?;
+                disk_bytes_read = disk_bytes_read.saturating_add(raw.len() as u64);
+                let bytes = convert_packed_tensor_bytes(
+                    job.role,
+                    job.src_dtype,
+                    raw,
+                    job.expected_len,
+                    job.key,
+                )?;
+                let elem_bytes = if job.role == "convert_f32" { 4 } else { 2 };
+                let bytes = permute_channels_last_conv_weight_bytes(
+                    bytes,
+                    job.src_shape,
+                    job.dst_shape,
+                    elem_bytes,
+                );
+                proof = proof.combine(slot.copy_from(&bytes));
+            }
+        } else {
+            let mut buckets: Vec<Vec<(ConvertedJob<'_>, UninitByteSlice<'_>)>> =
+                (0..workers).map(|_| Vec::new()).collect();
+            for (idx, item) in converted_assigned.into_iter().enumerate() {
+                buckets[idx % workers].push(item);
+            }
+            let (conv_bytes, conv_proof): (u64, InitProof) = std::thread::scope(|s| {
+                let handles: Vec<_> = buckets
+                    .into_iter()
+                    .filter(|b| !b.is_empty())
+                    .map(|bucket| {
+                        s.spawn(move || -> Result<(u64, InitProof)> {
+                            let mut local_bytes = 0u64;
+                            let mut local_proof = InitProof::empty();
+                            for (job, slot) in bucket {
+                                let raw = checkpoint.read(component, job.key).map_err(|e| {
+                                    describe_checkpoint_read_error(
+                                        checkpoint,
+                                        component,
+                                        Some(&layout.name),
+                                        Some(job.key),
+                                        None,
+                                        e,
+                                    )
+                                })?;
+                                local_bytes = local_bytes.saturating_add(raw.len() as u64);
+                                let bytes = convert_packed_tensor_bytes(
+                                    job.role,
+                                    job.src_dtype,
+                                    raw,
+                                    job.expected_len,
+                                    job.key,
+                                )?;
+                                let elem_bytes = if job.role == "convert_f32" { 4 } else { 2 };
+                                let bytes = permute_channels_last_conv_weight_bytes(
+                                    bytes,
+                                    job.src_shape,
+                                    job.dst_shape,
+                                    elem_bytes,
+                                );
+                                local_proof = local_proof.combine(slot.copy_from(&bytes));
+                            }
+                            Ok((local_bytes, local_proof))
+                        })
+                    })
+                    .collect();
+                let mut total_bytes = 0u64;
+                let mut total_proof = InitProof::empty();
+                for h in handles {
+                    let (b, p) = h.join().map_err(|_| {
+                        Error::Weights(format!(
+                            "worker panicked while converting region {:?} tensors",
+                            layout.name
+                        ))
+                    })??;
+                    total_bytes = total_bytes.saturating_add(b);
+                    total_proof = total_proof.combine(p);
+                }
+                Ok::<(u64, InitProof), Error>((total_bytes, total_proof))
+            })?;
+            disk_bytes_read = disk_bytes_read.saturating_add(conv_bytes);
+            proof = proof.combine(conv_proof);
+        }
+    }
+
+    if !direct_assigned.is_empty() {
+        let header = checkpoint.header();
+        let mut open_files: BTreeMap<usize, std::fs::File> = BTreeMap::new();
+        for (copy, mut slot) in direct_assigned {
+            if copy.loc.length == 0 {
+                proof = proof.combine(slot.zero());
+                continue;
+            }
+            if !validate_location_bounds(header, &copy.loc) {
+                return Err(Error::Weights(format!(
+                    "tensor {:?} part {:?} location (chunk={}, offset={}, len={}) exceeds header chunks ({})",
+                    copy.key,
+                    copy.role,
+                    copy.loc.chunk,
+                    copy.loc.offset,
+                    copy.loc.length,
+                    header.chunks.len()
+                )));
+            }
+            for span in header.spans(&copy.loc) {
+                let span_len = usize::try_from(span.length).map_err(|_| {
+                    Error::Weights(format!("tensor {:?} span length overflow", copy.key))
+                })?;
+                if let std::collections::btree_map::Entry::Vacant(e) = open_files.entry(span.chunk)
+                {
+                    let opened = checkpoint.chunk(span.chunk).map_err(|err| {
+                        describe_checkpoint_read_error(
+                            checkpoint,
+                            component,
+                            Some(&layout.name),
+                            Some(copy.key),
+                            (!copy.role.is_empty()).then_some(copy.role),
+                            err,
+                        )
+                    })?;
+                    e.insert(opened);
+                }
+                let (piece, rem) = slot.split_at(span_len);
+                slot = rem;
+                let file = &open_files[&span.chunk];
+                let p = piece.read_exact_at(file, span.start).map_err(|io_err| {
+                    describe_checkpoint_read_error(
+                        checkpoint,
+                        component,
+                        Some(&layout.name),
+                        Some(copy.key),
+                        (!copy.role.is_empty()).then_some(copy.role),
+                        tensorfs::store::Error::Io {
+                            op: "read",
+                            path: checkpoint.chunk_path(span.chunk),
+                            source: io_err,
+                        },
+                    )
+                })?;
+                proof = proof.combine(p);
+            }
+            if !slot.is_empty() {
+                proof = proof.combine(slot.zero());
+            }
+        }
+    }
+
+    Ok((disk_bytes_read, proof))
 }
 
 /// Format a `tensorfs::store::Error` encountered while reading tensor weight bytes from a

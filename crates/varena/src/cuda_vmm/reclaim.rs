@@ -63,10 +63,11 @@ pub(crate) struct Protect<'a> {
 /// (resolution, never a kill deadline).
 const OUTSIDE_POLL: Duration = Duration::from_millis(250);
 
-/// View of one peer holder on the same GPU for evidence-based outside-wait decisions (`cr-364`).
+/// View of one peer holder on the same GPU for evidence-based outside-wait decisions (`cr-364`, `RB-6`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OutsidePeer {
     pid: u32,
+    started_ns: u64,
     running: bool,
     waiting: bool,
 }
@@ -100,14 +101,18 @@ struct OutsideWaitEvaluator {
     target_free: usize,
     best_free: usize,
     static_non_cozy_ticks: u32,
+    self_started_ns: u64,
+    self_pid: u32,
 }
 
 impl OutsideWaitEvaluator {
-    fn new(start_free: usize, want: usize) -> Self {
+    fn new(start_free: usize, want: usize, self_started_ns: u64, self_pid: u32) -> Self {
         Self {
             target_free: start_free.saturating_add(want),
             best_free: start_free,
             static_non_cozy_ticks: 0,
+            self_started_ns,
+            self_pid,
         }
     }
 
@@ -123,16 +128,52 @@ impl OutsideWaitEvaluator {
 
         let running_peers: Vec<&OutsidePeer> = peers.iter().filter(|p| p.running).collect();
         if !running_peers.is_empty() {
-            // Rule 2: Wait cycle — every running Cozy holder is itself waiting for VRAM.
+            // Rule 2 (`RB-6`): Wait cycle — every running Cozy holder is itself outside-waiting for
+            // VRAM. Break symmetric cycles deterministically by `(started_ns, pid)`: the younger /
+            // higher-pid waiter yields immediately while the oldest waiter stays alive and waits
+            // for the yielding peer(s) to abort and release VRAM (never failing both co-tenants!).
             if running_peers.iter().all(|p| p.waiting) {
-                let pids: Vec<String> = running_peers.iter().map(|p| p.pid.to_string()).collect();
-                return OutsideWaitDecision::Stop {
-                    evidence: platform::liveness::Evidence::Deadlock,
-                    detail: format!(
-                        "VRAM wait cycle: every running Cozy holder on this GPU (pids {}) is also waiting for memory",
-                        pids.join(", ")
-                    ),
-                };
+                let self_key = (self.self_started_ns, self.self_pid);
+                let has_older_peer = running_peers
+                    .iter()
+                    .any(|p| (p.started_ns, p.pid) < self_key);
+                if has_older_peer {
+                    let pids: Vec<String> = running_peers.iter().map(|p| p.pid.to_string()).collect();
+                    return OutsideWaitDecision::Stop {
+                        evidence: platform::liveness::Evidence::Deadlock,
+                        detail: format!(
+                            "VRAM wait cycle: yielding to older running Cozy holder on this GPU (waiting peer pids {})",
+                            pids.join(", ")
+                        ),
+                    };
+                }
+                // We are the oldest waiter in the cycle: keep waiting while at least one younger
+                // waiting peer is live (and thus about to yield and release VRAM). If every peer
+                // is hung/dead, stop so we never hang indefinitely.
+                let mut last_stall: Option<(platform::liveness::Evidence, String)> = None;
+                for peer in &running_peers {
+                    let report = peer_liveness(peer.pid);
+                    if report.is_live() {
+                        self.static_non_cozy_ticks = 0;
+                        return OutsideWaitDecision::KeepWaiting;
+                    }
+                    let ev = report
+                        .evidence
+                        .unwrap_or(platform::liveness::Evidence::Flat);
+                    last_stall = Some((
+                        ev,
+                        format!(
+                            "younger waiting Cozy holder pid {} stalled ({})",
+                            peer.pid,
+                            report.summary()
+                        ),
+                    ));
+                }
+                let (evidence, detail) = last_stall.unwrap_or((
+                    platform::liveness::Evidence::Deadlock,
+                    "VRAM wait cycle with no live younger Cozy waiter left to yield".into(),
+                ));
+                return OutsideWaitDecision::Stop { evidence, detail };
             }
 
             // Check liveness of non-waiting running Cozy holders: do NOT require VRAM bytes to
@@ -183,7 +224,8 @@ impl OutsideWaitEvaluator {
 /// holder, or static hold by non-Cozy PID / idle holder refusing trim; `cr-364`).
 fn outside_gave(gpu: &Device, want: usize, start: usize) -> Result<bool> {
     let _waiting = crate::cooperative::WaitingGuard::enter(gpu.ordinal, want);
-    let mut eval = OutsideWaitEvaluator::new(start, want);
+    let (self_started_ns, self_pid) = crate::cooperative::own_waiter_key(gpu.ordinal);
+    let mut eval = OutsideWaitEvaluator::new(start, want, self_started_ns, self_pid);
     let mut watchers: std::collections::BTreeMap<u32, platform::liveness::PidWatcher> =
         std::collections::BTreeMap::new();
     loop {
@@ -193,6 +235,7 @@ fn outside_gave(gpu: &Device, want: usize, start: usize) -> Result<bool> {
             .into_iter()
             .map(|p| OutsidePeer {
                 pid: p.pid,
+                started_ns: p.started_ns,
                 running: p.running,
                 waiting: p.waiting,
             })
@@ -1355,9 +1398,10 @@ mod tests {
 
     #[test]
     fn outside_wait_keeps_waiting_for_live_running_cozy_holder_with_constant_vram() {
-        let mut eval = OutsideWaitEvaluator::new(1 << 30, 4 << 30);
+        let mut eval = OutsideWaitEvaluator::new(1 << 30, 4 << 30, 200, 9000);
         let peers = [OutsidePeer {
             pid: 4242,
+            started_ns: 100,
             running: true,
             waiting: false,
         }];
@@ -1373,15 +1417,17 @@ mod tests {
 
     #[test]
     fn outside_wait_fails_immediately_on_wait_cycle() {
-        let mut eval = OutsideWaitEvaluator::new(1 << 30, 4 << 30);
+        let mut eval = OutsideWaitEvaluator::new(1 << 30, 4 << 30, 200, 2000);
         let peers = [
             OutsidePeer {
                 pid: 1001,
+                started_ns: 100,
                 running: true,
                 waiting: true,
             },
             OutsidePeer {
                 pid: 1002,
+                started_ns: 150,
                 running: true,
                 waiting: true,
             },
@@ -1397,9 +1443,10 @@ mod tests {
     #[test]
     fn outside_wait_fails_immediately_on_hung_holder_or_non_cozy_static_hold() {
         // Hung Cozy holder -> immediate Stop(Hung)
-        let mut eval = OutsideWaitEvaluator::new(1 << 30, 4 << 30);
+        let mut eval = OutsideWaitEvaluator::new(1 << 30, 4 << 30, 200, 9000);
         let peers = [OutsidePeer {
             pid: 7777,
+            started_ns: 100,
             running: true,
             waiting: false,
         }];
@@ -1411,9 +1458,10 @@ mod tests {
         }
 
         // Non-Cozy static hold (no running Cozy peers, constant free bytes) -> stops immediately on Flat
-        let mut non_cozy = OutsideWaitEvaluator::new(1 << 30, 4 << 30);
+        let mut non_cozy = OutsideWaitEvaluator::new(1 << 30, 4 << 30, 200, 9000);
         let idle_only = [OutsidePeer {
             pid: 8888,
+            started_ns: 100,
             running: false,
             waiting: false,
         }];

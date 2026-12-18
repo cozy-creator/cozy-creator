@@ -646,6 +646,16 @@ impl StepGraph {
              disabling CUDA graphs for this StepGraph and falling back to eager execution"
         );
         self.enabled = false;
+        let slots: Vec<usize> = self
+            .entries
+            .values()
+            .flat_map(|entry| entry.segments.iter())
+            .filter_map(|seg| match seg {
+                GraphSegment::Graph(Some(slot_idx)) => Some(*slot_idx),
+                _ => None,
+            })
+            .collect();
+        ctx.engine().destroy_graph_slots(&slots);
         self.invalidate_all();
         self.stats.capture_fallbacks += 1;
         crate::v1::telemetry::inc_graph_capture_fallback();
@@ -758,7 +768,7 @@ impl StepGraph {
                     Err(CaptureSegmentError::Fatal(err)) => return Err(err),
                 };
 
-                let snap_before_capture = crate::v1::telemetry::snapshot();
+                let snap_before_capture = crate::v1::telemetry::snapshot_current();
                 if let Err(rec_err) = record(ctx) {
                     let cursor_after_err = ctx.scratch().cursor();
                     if let Some(cap_err) =
@@ -774,7 +784,7 @@ impl StepGraph {
                     }
                     return Err(rec_err);
                 }
-                let snap_after_capture = crate::v1::telemetry::snapshot();
+                let snap_after_capture = crate::v1::telemetry::snapshot_current();
 
                 let cursor_end = ctx.scratch().cursor();
                 let (segments, segment_cursors) = match guard.finish(cursor_start, cursor_end) {

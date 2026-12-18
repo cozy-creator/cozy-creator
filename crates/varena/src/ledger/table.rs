@@ -19,6 +19,10 @@ use std::time::{Duration, Instant};
 
 const ROWS: usize = 32;
 const PAGE: usize = 4096;
+/// Cross-process OFD lock byte serializing atomic host pending-pin reservation checks (`RS-10`).
+const PIN_MUTEX_BYTE: usize = ROWS + 3;
+/// Base OFD lock byte for per-process host pending-pin liveness slots (`PIN_LOCK_BASE..PIN_LOCK_BASE+ROWS`).
+const PIN_LOCK_BASE: usize = ROWS + 4;
 /// Between asks, while its holdings move or it samples: how often a donor republishes.
 const CADENCE: Duration = Duration::from_millis(500);
 /// How often a waiter rechecks what no futex wake can report: a killed peer.
@@ -52,6 +56,18 @@ struct Words {
     bell: AtomicU64,
 }
 
+/// Per-process in-flight pinned host-RAM reservation slot (`RS-10`).
+///
+/// Liveness is guarded by an OFD lock on byte `PIN_LOCK_BASE + index`, independent of donor rows,
+/// so crashing/SIGKILL'd processes are reaped automatically without affecting donor `generation`
+/// accounting.
+#[derive(Default)]
+#[repr(C)]
+struct PendingPinSlot {
+    pid: AtomicU64,
+    bytes: AtomicU64,
+}
+
 #[repr(C)]
 struct Page {
     /// Bumped by every ask, which rings each live row's bell.
@@ -61,6 +77,15 @@ struct Page {
     /// Bytes given back, plus one per death: any change is a reason to retry the driver.
     released: AtomicU64,
     rows: [Words; ROWS],
+    /// Dedicated per-row outside-wait flag (nonzero ONLY while inside `WaitingGuard`, never set
+    /// by routine `ask()` / `ask_idle_peers()`; `RB-6`). Placed after `rows` to stay ABI-compatible
+    /// with `v1` pages.
+    outside_waiting: [AtomicU64; ROWS],
+    /// `CLOCK_MONOTONIC` ns when each row was claimed, used for deterministic wait-cycle tie-breaks
+    /// (`RB-6`).
+    row_started_ns: [AtomicU64; ROWS],
+    /// Per-process in-flight pinned host-RAM reservations for atomic cross-process admission (`RS-10`).
+    pin_slots: [PendingPinSlot; ROWS],
 }
 const _: () = assert!(size_of::<Page>() <= PAGE);
 
@@ -68,15 +93,17 @@ const _: () = assert!(size_of::<Page>() <= PAGE);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Row(usize);
 
-/// Snapshot of another live Cozy process holding memory on the same GPU (`cr-364`).
+/// Snapshot of another live Cozy process holding memory on the same GPU (`cr-364`, `RB-6`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeerHolder {
     pub pid: u32,
     pub held: u64,
     pub idle: u64,
     pub running: bool,
-    /// True when this peer is itself waiting for GPU memory (asking or marked short).
+    /// True ONLY when this peer is in `outside_gave` (`WaitingGuard`), never during routine `ask()`.
     pub waiting: bool,
+    /// `CLOCK_MONOTONIC` ns when this peer claimed its ledger row (0 if unknown / legacy peer).
+    pub started_ns: u64,
 }
 
 /// What an allocator does after an ask.
@@ -136,11 +163,19 @@ pub struct Table {
     fd: RawFd,
     pid: u32,
     own: AtomicIsize,
+    own_pin_slot: AtomicIsize,
 }
 
 impl Drop for Table {
     fn drop(&mut self) {
         if self.fd >= 0 && self.pid == std::process::id() {
+            let pin_slot = self.own_pin_slot.swap(-1, AcqRel);
+            if pin_slot >= 0 {
+                let idx = pin_slot as usize;
+                self.page.pin_slots[idx].bytes.store(0, Release);
+                self.page.pin_slots[idx].pid.store(0, Release);
+                self.unlock(PIN_LOCK_BASE + idx);
+            }
             hold_descriptors();
             unregister_descriptor_locked(self.fd);
             // SAFETY: owned descriptor opened in `Table::open_named` in this process, closed once
@@ -291,7 +326,13 @@ impl Table {
             // SAFETY: `raw` is exclusively owned here and was never registered or shared.
             unsafe { libc::close(raw) };
         };
-        Ok(Self { page, fd, pid: std::process::id(), own: AtomicIsize::new(-1) })
+        Ok(Self {
+            page,
+            fd,
+            pid: std::process::id(),
+            own: AtomicIsize::new(-1),
+            own_pin_slot: AtomicIsize::new(-1),
+        })
     }
 
     fn lock_command(&self, command: i32, kind: i32, byte: usize) -> io::Result<i16> {
@@ -313,6 +354,15 @@ impl Table {
     fn lock(&self, byte: usize) -> bool {
         self.lock_command(libc::F_OFD_SETLK, libc::F_WRLCK, byte).is_ok()
     }
+    fn lock_blocking(&self, byte: usize) -> bool {
+        loop {
+            match self.lock_command(libc::F_OFD_SETLKW, libc::F_WRLCK, byte) {
+                Ok(_) => return true,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+    }
     fn unlock(&self, byte: usize) {
         let _ = self.lock_command(libc::F_OFD_SETLK, libc::F_UNLCK, byte);
     }
@@ -326,9 +376,11 @@ impl Table {
     pub fn claim(&self) -> Option<Row> {
         (0..ROWS).find(|&index| self.lock(index + 1)).map(|index| {
             self.clear(index);
+            let now = now_ns().max(1);
             let row = &self.page.rows[index];
             row.answered.store(self.page.generation.load(Acquire), Release);
-            row.last_use.store(now_ns(), Release);
+            row.last_use.store(now, Release);
+            self.page.row_started_ns[index].store(now, Release);
             row.pid.store(u64::from(std::process::id()), Release);
             self.own.store(index as isize, Release);
             Row(index)
@@ -349,7 +401,15 @@ impl Table {
         if row.pid.swap(0, AcqRel) != 0 {
             self.release(held.max(1));
         }
-        for word in [&row.idle, &row.want, &row.running, &row.short, &row.donated] {
+        for word in [
+            &row.idle,
+            &row.want,
+            &row.running,
+            &row.short,
+            &row.donated,
+            &self.page.outside_waiting[index],
+            &self.page.row_started_ns[index],
+        ] {
             word.store(0, Release);
         }
     }
@@ -457,23 +517,108 @@ impl Table {
                 if pid == 0 {
                     return None;
                 }
-                let short = words.short.load(Acquire);
-                let want = words.want.load(Acquire);
                 Some(PeerHolder {
                     pid,
                     held: words.held.load(Acquire),
                     idle: words.idle.load(Acquire),
                     running: words.running.load(Acquire) != 0,
-                    waiting: want != 0 || (short != 0 && short != REFUSED),
+                    waiting: self.page.outside_waiting[index].load(Acquire) != 0,
+                    started_ns: self.page.row_started_ns[index].load(Acquire),
                 })
             })
             .collect()
     }
 
+    /// `CLOCK_MONOTONIC` ns when `row` was claimed (for deterministic wait-cycle tie-breaks; `RB-6`).
+    pub fn row_started_ns(&self, row: Row) -> u64 {
+        self.page.row_started_ns[row.0].load(Acquire)
+    }
+
     /// Publish or clear that `row` is waiting for `bytes` outside its own reclaim levers so peer
-    /// waiters can detect wait cycles immediately (`design/liveness.md` §2 Rule 2, cr-364).
+    /// waiters can detect wait cycles immediately (`design/liveness.md` §2 Rule 2, `cr-364`, `RB-6`).
+    ///
+    /// Uses the dedicated `outside_waiting` word — never overloading `words.want` so routine
+    /// `ask()` / `ask_idle_peers()` calls never trigger false wait cycles.
     pub fn set_waiting(&self, row: Row, bytes: u64) {
-        self.page.rows[row.0].want.store(bytes, Release);
+        self.page.outside_waiting[row.0].store(bytes, Release);
+    }
+
+    /// Claim one per-process pending-pin slot on the host ledger page (`RS-10`), independent of
+    /// donor rows. Idempotent per `Table`.
+    pub fn claim_pin_slot(&self) -> Option<usize> {
+        let existing = self.own_pin_slot.load(Acquire);
+        if existing >= 0 {
+            return Some(existing as usize);
+        }
+        (0..ROWS)
+            .find(|&index| self.lock(PIN_LOCK_BASE + index))
+            .map(|index| {
+                let slot = &self.page.pin_slots[index];
+                slot.bytes.store(0, Release);
+                slot.pid.store(u64::from(std::process::id()), Release);
+                self.own_pin_slot.store(index as isize, Release);
+                index
+            })
+    }
+
+    /// Reap pending-pin slots whose owning processes exited or crashed (`RS-10`).
+    pub fn reap_pending_pins(&self) {
+        let own = self.own_pin_slot.load(Acquire);
+        for (index, slot) in self.page.pin_slots.iter().enumerate() {
+            if index as isize != own
+                && slot.pid.load(Acquire) != 0
+                && !self.held_elsewhere(PIN_LOCK_BASE + index)
+                && self.lock(PIN_LOCK_BASE + index)
+            {
+                slot.bytes.store(0, Release);
+                slot.pid.store(0, Release);
+                self.unlock(PIN_LOCK_BASE + index);
+            }
+        }
+    }
+
+    /// Total in-flight pinned host-RAM reservation bytes across all live processes (`RS-10`).
+    pub fn pending_pin_total(&self) -> u64 {
+        self.page
+            .pin_slots
+            .iter()
+            .filter(|slot| slot.pid.load(Acquire) != 0)
+            .map(|slot| slot.bytes.load(Acquire))
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Atomically add `bytes` to this process's pending-pin slot (`RS-10`).
+    pub fn add_pending_pin(&self, slot: usize, bytes: u64) {
+        if slot < ROWS && bytes > 0 {
+            self.page.pin_slots[slot].bytes.fetch_add(bytes, AcqRel);
+        }
+    }
+
+    /// Atomically subtract `bytes` (saturating at 0) from this process's pending-pin slot (`RS-10`).
+    pub fn sub_pending_pin(&self, slot: usize, bytes: u64) {
+        if slot < ROWS && bytes > 0 {
+            let _ = self.page.pin_slots[slot]
+                .bytes
+                .try_update(AcqRel, Acquire, |cur| Some(cur.saturating_sub(bytes)));
+        }
+    }
+
+    /// Run `f` under the cross-process OFD write lock on `PIN_MUTEX_BYTE` (`RS-10`).
+    pub fn with_pin_reserve_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct PinMutexGuard<'a> {
+            table: &'a Table,
+            locked: bool,
+        }
+        impl Drop for PinMutexGuard<'_> {
+            fn drop(&mut self) {
+                if self.locked {
+                    self.table.unlock(PIN_MUTEX_BYTE);
+                }
+            }
+        }
+        let locked = self.lock_blocking(PIN_MUTEX_BYTE);
+        let _guard = PinMutexGuard { table: self, locked };
+        f()
     }
 
     /// Ask every donor to work out its share of `bytes`. The want stays up until cleared.
@@ -940,6 +1085,7 @@ mod tests {
             fd,
             pid: std::process::id(),
             own: AtomicIsize::new(-1),
+            own_pin_slot: AtomicIsize::new(-1),
         }
     }
 
