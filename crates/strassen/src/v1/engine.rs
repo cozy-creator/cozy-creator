@@ -6279,8 +6279,9 @@ impl ProcessGroup {
     }
 
     /// Execute transparent 1×–8× equal or unequal-length (`seq_q != seq_kv`) Ulysses attention on
-    /// CUDA with a caller-supplied per-head local SDPA callback (`Sol`, `SolInt8`, `SolWgmma`,
-    /// `SolFp8`, `Int8Dense`, `Sage2Fp8`, `Fp8Dense`, `Attn4`, `Cudnn9`, `Fa2`), automatically
+    /// CUDA with a caller-supplied per-head local SDPA callback (`BlockSparseInt8Mma`,
+    /// `BlockSparseInt8Fp8Wgmma`, `BlockSparseFp8Tcgen05`, `Int8Mma`, `Int8Fp8Wgmma`, `Fp8Tcgen05`,
+    /// `Cudnn`, `FlashAttention`, `Fp16Accum`), automatically
     /// activating `>= 4`-stage head-group pipelining when the exchange is bandwidth-bound.
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]

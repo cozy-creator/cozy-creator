@@ -36,7 +36,7 @@ use crate::{Error, Result};
 pub const DEFAULT_METALLIB_FILENAME: &str = "strassen_kernels_apple.metallib";
 
 /// Default Metal shader source filename used as a dev fallback if no `.metallib` is present.
-pub const DEFAULT_METAL_SOURCE_FILENAME: &str = "strassen_kernels.metal";
+pub const DEFAULT_METAL_SOURCE_FILENAME: &str = "kernels.metal";
 
 /// Maximum compute buffer/bytes argument slots supported by Metal (`0..=30`, `#4591`).
 pub const MAX_METAL_COMPUTE_ARGS: usize = 31;
@@ -91,15 +91,15 @@ impl MetalArchSpec {
     pub const APPLE7_8: Self = Self {
         family: MetalGpuFamily::Apple7_8,
         has_native_bfloat_mma: false,
-        gemm_bf16_kernel: "gemm_sgm_bf16_a7",
-        sdpa_bf16_kernel: "flash_sdpa_sgm_bf16_a7",
+        gemm_bf16_kernel: "gemm_simdgroup_bf16_a7",
+        sdpa_bf16_kernel: "flash_attention_simdgroup_bf16_a7",
     };
 
     pub const APPLE9_PLUS: Self = Self {
         family: MetalGpuFamily::Apple9Plus,
         has_native_bfloat_mma: true,
-        gemm_bf16_kernel: "gemm_sgm_bf16_a9",
-        sdpa_bf16_kernel: "flash_sdpa_sgm_bf16_a9",
+        gemm_bf16_kernel: "gemm_simdgroup_bf16_a9",
+        sdpa_bf16_kernel: "flash_attention_simdgroup_bf16_a9",
     };
 
     #[inline]
@@ -116,7 +116,7 @@ impl MetalArchSpec {
 ///
 /// Apple's `MPSMatrixMultiplication` accelerates 4-byte-aligned F16/F32 GEMMs above the 64^3
 /// dispatch threshold when bias dtype matches `dtype`, and rejects `Bf16` (routing BF16 to
-/// `gemm_tiled_bf16`).
+/// `gemm_bf16`).
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn should_use_mps_matmul_nt(
@@ -185,7 +185,7 @@ impl MetalDType {
     /// - `MPSDataTypeFloat32 = 0x1000_0020`
     /// - `MPSDataTypeFloat16 = 0x1000_0010`
     /// - `Bf16` returns `None`: Apple's `MPSMatrixMultiplication` asserts on `MPSDataTypeBFloat16`
-    ///   and must route exclusively to `gemm_tiled_bf16`.
+    ///   and must route exclusively to `gemm_bf16`.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     #[inline]
     pub(crate) fn mps_data_type(self) -> Option<u32> {
@@ -452,7 +452,7 @@ pub(crate) struct Im2ColParams {
 /// 7. `<home>/.cozy/bin/strassen_kernels_apple.metallib`
 /// 8. `<home>/.cozy/sidecars/v<CARGO_PKG_VERSION>/strassen_kernels_apple.metallib`
 /// 9. `<home>/.cozy/runtime/strassen/strassen_kernels_apple.metallib`
-/// 10. `<CARGO_MANIFEST_DIR>/csrc/metal/strassen_kernels_apple.metallib` (dev build fallback)
+/// 10. `<CARGO_MANIFEST_DIR>/../strassen-kernels/csrc/metal/strassen_kernels_apple.metallib` (dev build fallback)
 pub fn metallib_search_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let push_path_or_dir = |out: &mut Vec<PathBuf>, p: &Path| {
@@ -500,6 +500,8 @@ pub fn metallib_search_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
     }
     out.push(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("strassen-kernels")
             .join("csrc")
             .join("metal")
             .join(DEFAULT_METALLIB_FILENAME),
@@ -514,11 +516,13 @@ pub fn discover_metallib_path(explicit: Option<&Path>) -> Option<PathBuf> {
         .find(|cand| cand.is_file())
 }
 
-/// Ordered search paths for the MSL source fallback (`strassen_kernels.metal`) in dev builds.
+/// Ordered search paths for the MSL source fallback (`kernels.metal`) in dev builds.
 /// Never reads `STRASSEN_METAL_SOURCE_PATH` from the environment (`cl-1379`).
 pub fn metal_source_search_candidates() -> Vec<PathBuf> {
     vec![
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("strassen-kernels")
             .join("csrc")
             .join("metal")
             .join(DEFAULT_METAL_SOURCE_FILENAME),
@@ -1434,17 +1438,17 @@ impl MetalContext {
                 last_err.unwrap_or_else(|| {
                     Error::Kernel(format!(
                         "could not find {DEFAULT_METALLIB_FILENAME} or {DEFAULT_METAL_SOURCE_FILENAME}; \
-                         build with crates/strassen/scripts/build_metallib.sh or pass --metallib"
+                         build with crates/strassen-kernels/scripts/build_metallib.sh or pass --metallib"
                     ))
                 })
             })?;
             let has_apple9_bf16_kernels = if supports_apple9 {
                 let probe_gemm =
-                    rt.new_compute_pipeline(device, library_guard.as_raw(), "gemm_sgm_bf16_a9");
+                    rt.new_compute_pipeline(device, library_guard.as_raw(), "gemm_simdgroup_bf16_a9");
                 let probe_sdpa = rt.new_compute_pipeline(
                     device,
                     library_guard.as_raw(),
-                    "flash_sdpa_sgm_bf16_a9",
+                    "flash_attention_simdgroup_bf16_a9",
                 );
                 match (probe_gemm, probe_sdpa) {
                     (Ok(p1), Ok(p2)) => {
@@ -1842,7 +1846,7 @@ impl MetalContext {
             beta: 0.0,
         };
         self.dispatch_1d(
-            &format!("sigmoid_mul_{}", dtype.suffix()),
+            &format!("sigmoid_gate_{}", dtype.suffix()),
             &[x, gate, out],
             &p,
             count,
@@ -1863,7 +1867,7 @@ impl MetalContext {
             beta: 0.0,
         };
         self.dispatch_1d(
-            &format!("add_in_place_{}", dtype.suffix()),
+            &format!("add_{}", dtype.suffix()),
             &[x, y],
             &p,
             count,
@@ -1884,7 +1888,7 @@ impl MetalContext {
             beta: 0.0,
         };
         self.dispatch_1d(
-            &format!("scale_in_place_{}", dtype.suffix()),
+            &format!("scale_{}", dtype.suffix()),
             &[x],
             &p,
             count,
@@ -1919,7 +1923,7 @@ impl MetalContext {
         };
         let g = gate.unwrap_or_else(|| self.dummy_slice());
         self.dispatch_1d(
-            &format!("gate_residual_in_place_{}", dtype.suffix()),
+            &format!("gated_residual_{}", dtype.suffix()),
             &[x, y, g],
             &p,
             total,
@@ -1947,7 +1951,7 @@ impl MetalContext {
             is_nhwc: u32::from(is_nhwc),
         };
         self.dispatch_1d(
-            &format!("broadcast_channel_add_in_place_{}", dtype.suffix()),
+            &format!("add_bias_nchw_{}", dtype.suffix()),
             &[x, bias],
             &p,
             total,
@@ -1992,7 +1996,7 @@ impl MetalContext {
             beta: 0.0,
         };
         self.dispatch_1d(
-            &format!("euler_step_in_place_{}", dtype.suffix()),
+            &format!("euler_step_{}", dtype.suffix()),
             &[x, pred],
             &p,
             count,
@@ -2060,7 +2064,7 @@ impl MetalContext {
             dst_dtype: dst_dtype.code(),
             _pad: 0,
         };
-        self.dispatch_1d("cast_dtype", &[src, dst], &p, count)
+        self.dispatch_1d("cast", &[src, dst], &p, count)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2093,7 +2097,7 @@ impl MetalContext {
             _pad: 0,
         };
         self.dispatch_1d(
-            &format!("upsample_nearest_2d_{}", dtype.suffix()),
+            &format!("upsample_nearest_2x_{}", dtype.suffix()),
             &[x, out],
             &p,
             total,
@@ -2364,8 +2368,8 @@ impl MetalContext {
             let spec = self.arch_spec();
             let kernel_name = match dtype {
                 MetalDType::Bf16 => spec.sdpa_bf16_kernel,
-                MetalDType::F16 => "flash_sdpa_sgm_f16",
-                MetalDType::F32 => "flash_sdpa_sgm_f32",
+                MetalDType::F16 => "flash_attention_simdgroup_f16",
+                MetalDType::F32 => "flash_attention_simdgroup_f32",
             };
             let q_blocks = (params.seq_q as usize).div_ceil(32);
             return self.dispatch_kernel(
@@ -2379,7 +2383,7 @@ impl MetalContext {
         }
         let q_groups = (params.seq_q as usize).div_ceil(4);
         self.dispatch_kernel(
-            &format!("sdpa_forward_{}", dtype.suffix()),
+            &format!("attention_{}", dtype.suffix()),
             &[q, k, v, out],
             &params,
             MTLSize::d3(q_groups, params.heads as usize, params.batch as usize),
@@ -2469,7 +2473,7 @@ impl MetalContext {
         };
         if m <= 8 && k >= 64 {
             return self.dispatch_kernel(
-                &format!("gemv_simd_{}", dtype.suffix()),
+                &format!("gemv_{}", dtype.suffix()),
                 &[a, b, bias_slice, c],
                 &p,
                 MTLSize::d1(n.div_ceil(4)),
@@ -2480,8 +2484,8 @@ impl MetalContext {
         let spec = self.arch_spec();
         let kernel_name = match dtype {
             MetalDType::Bf16 => spec.gemm_bf16_kernel,
-            MetalDType::F16 => "gemm_sgm_f16",
-            MetalDType::F32 => "gemm_sgm_f32",
+            MetalDType::F16 => "gemm_simdgroup_f16",
+            MetalDType::F32 => "gemm_simdgroup_f32",
         };
         self.dispatch_kernel(
             kernel_name,
@@ -2511,7 +2515,7 @@ impl MetalContext {
             return Ok(());
         }
         self.dispatch_1d(
-            &format!("im2col_2d_{}", dtype.suffix()),
+            &format!("im2col_{}", dtype.suffix()),
             &[x, col],
             &params,
             total,
@@ -2660,8 +2664,8 @@ mod tests {
         let a7 = MetalArchSpec::for_device(false, false);
         assert_eq!(a7.family, MetalGpuFamily::Apple7_8);
         assert!(!a7.has_native_bfloat_mma);
-        assert_eq!(a7.gemm_bf16_kernel, "gemm_sgm_bf16_a7");
-        assert_eq!(a7.sdpa_bf16_kernel, "flash_sdpa_sgm_bf16_a7");
+        assert_eq!(a7.gemm_bf16_kernel, "gemm_simdgroup_bf16_a7");
+        assert_eq!(a7.sdpa_bf16_kernel, "flash_attention_simdgroup_bf16_a7");
 
         // Apple9 hardware with an older metallib lacking `_a9` falls back cleanly to `_a7`.
         let a9_fallback = MetalArchSpec::for_device(true, false);
@@ -2670,10 +2674,10 @@ mod tests {
         let a9 = MetalArchSpec::for_device(true, true);
         assert_eq!(a9.family, MetalGpuFamily::Apple9Plus);
         assert!(a9.has_native_bfloat_mma);
-        assert_eq!(a9.gemm_bf16_kernel, "gemm_sgm_bf16_a9");
-        assert_eq!(a9.sdpa_bf16_kernel, "flash_sdpa_sgm_bf16_a9");
+        assert_eq!(a9.gemm_bf16_kernel, "gemm_simdgroup_bf16_a9");
+        assert_eq!(a9.sdpa_bf16_kernel, "flash_attention_simdgroup_bf16_a9");
 
-        let metal_src = include_str!("../csrc/metal/strassen_kernels.metal");
+        let metal_src = include_str!("../../strassen-kernels/csrc/metal/kernels.metal");
         for token in [
             "#include <metal_simdgroup_matrix>",
             "DEFINE_GEMV_SIMD(bf16,",

@@ -89,8 +89,8 @@ pub struct AttnSpec<'a> {
     /// (16-bit lossless dense) and never sparse/4-bit/FP8.
     pub is_exact_layer: bool,
     /// When `true`, marks this attention site as an always-dense layer (e.g. MiniMax-H3 blocks
-    /// `0, 1` per `official.py:_DENSE_ATTENTION_PATHS`) that MUST NEVER run sparse Sol attention,
-    /// while still permitting `policy.dense_step_backend` (such as `Int8Dense`) unless also exact.
+    /// `0, 1` per `official.py:_DENSE_ATTENTION_PATHS`) that MUST NEVER run block-sparse attention,
+    /// while still permitting `policy.dense_step_backend` (such as `Int8Mma`) unless also exact.
     pub is_dense_layer: bool,
 }
 
@@ -886,19 +886,18 @@ impl Attention {
                 LegacyInt8Dense { ws_bytes: usize },
                 SolAttnFwd { mode: i32, ws_bytes: usize, prefix_clamped: usize },
                 LegacySolInt8 { ws_bytes: usize, prefix_clamped: usize },
-                Attn4 { padded_k: usize, q_groups: usize, k_blocks: usize },
                 Dense,
             }
 
             let mut local_plan = UlyssesLocalPlan::Dense;
             let ulysses_cat_b_dim_ok = match resolved_backend {
-                AttentionBackend::Int8Dense => matches!(d, 64 | 128 | 256),
+                AttentionBackend::Int8Mma => matches!(d, 64 | 128 | 256),
                 _ => d == 128,
             };
             if ulysses_cat_b_dim_ok && max_h_local > 0 && global_seq_q > 0 && global_seq_kv > 0 {
                 use crate::kernels::abi::StrassenAttnDesc;
                 match resolved_backend {
-                    AttentionBackend::Int8Dense => {
+                    AttentionBackend::Int8Mma => {
                         if cuda.ops().has_attn_fwd() {
                             match cuda.ops().attn_workspace_bytes(
                                 1,
@@ -944,12 +943,12 @@ impl Attention {
                             )?;
                         }
                     }
-                    AttentionBackend::Sage2Fp8 => {
+                    AttentionBackend::Int8Fp8Wgmma => {
                         if !arch.spec().has_wgmma {
                             static WARN_SAGE2_ULYSSES_NON_SM90: Once = Once::new();
                             handle_unimplemented_attn_backend(
                                 resolved_backend,
-                                "Sage2Fp8 WGMMA attention requires Hopper sm_90a",
+                                "Int8Fp8Wgmma attention requires Hopper sm_90a",
                                 arch,
                                 policy.explicit_backend,
                                 &WARN_SAGE2_ULYSSES_NON_SM90,
@@ -978,12 +977,12 @@ impl Attention {
                             )?;
                         }
                     }
-                    AttentionBackend::Fp8Dense => {
+                    AttentionBackend::Fp8Tcgen05 => {
                         if !arch.spec().has_tcgen05 {
                             static WARN_FP8_ULYSSES_NON_TCGEN05: Once = Once::new();
                             handle_unimplemented_attn_backend(
                                 resolved_backend,
-                                "Fp8Dense tcgen05 attention requires Blackwell sm_100a/sm_103a",
+                                "Fp8Tcgen05 attention requires Blackwell sm_100a/sm_103a",
                                 arch,
                                 policy.explicit_backend,
                                 &WARN_FP8_ULYSSES_NON_TCGEN05,
@@ -1012,22 +1011,16 @@ impl Attention {
                             )?;
                         }
                     }
-                    AttentionBackend::Sol
-                    | AttentionBackend::SolInt8
-                    | AttentionBackend::SolWgmma
-                    | AttentionBackend::SolFp8 => {
-                        let concrete_sol = if resolved_backend == AttentionBackend::Sol {
-                            crate::v1::adapter::ArchClass::from_sm_arch(arch).sol_sparse_backend()
-                        } else {
-                            resolved_backend
-                        };
-                        let sol_mode = match concrete_sol {
-                            AttentionBackend::SolInt8 => {
+                    AttentionBackend::BlockSparseInt8Mma
+                    | AttentionBackend::BlockSparseInt8Fp8Wgmma
+                    | AttentionBackend::BlockSparseFp8Tcgen05 => {
+                        let sol_mode = match resolved_backend {
+                            AttentionBackend::BlockSparseInt8Mma => {
                                 if !arch.spec().has_int8_tc {
                                     static WARN_SOL_ULYSSES_SM103: Once = Once::new();
                                     handle_unimplemented_attn_backend(
-                                        concrete_sol,
-                                        "Sol INT8 MMA attention is unsupported on sm_103 (no hardware INT8 Tensor Cores)",
+                                        resolved_backend,
+                                        "BlockSparseInt8Mma attention is unsupported on sm_103 (no hardware INT8 Tensor Cores)",
                                         arch,
                                         policy.explicit_backend,
                                         &WARN_SOL_ULYSSES_SM103,
@@ -1037,12 +1030,12 @@ impl Attention {
                                     Some(StrassenAttnDesc::MODE_SOL_INT8)
                                 }
                             }
-                            AttentionBackend::SolWgmma => {
+                            AttentionBackend::BlockSparseInt8Fp8Wgmma => {
                                 if !arch.spec().has_wgmma {
                                     static WARN_SOL_WGMMA_ULYSSES: Once = Once::new();
                                     handle_unimplemented_attn_backend(
-                                        concrete_sol,
-                                        "SolWgmma attention requires Hopper sm_90a",
+                                        resolved_backend,
+                                        "BlockSparseInt8Fp8Wgmma attention requires Hopper sm_90a",
                                         arch,
                                         policy.explicit_backend,
                                         &WARN_SOL_WGMMA_ULYSSES,
@@ -1052,12 +1045,12 @@ impl Attention {
                                     Some(StrassenAttnDesc::MODE_SOL_WGMMA)
                                 }
                             }
-                            AttentionBackend::SolFp8 => {
+                            AttentionBackend::BlockSparseFp8Tcgen05 => {
                                 if !arch.spec().has_tcgen05 {
                                     static WARN_SOL_FP8_ULYSSES: Once = Once::new();
                                     handle_unimplemented_attn_backend(
-                                        concrete_sol,
-                                        "SolFp8 tcgen05 attention requires Blackwell sm_100a/sm_103a",
+                                        resolved_backend,
+                                        "BlockSparseFp8Tcgen05 attention requires Blackwell sm_100a/sm_103a",
                                         arch,
                                         policy.explicit_backend,
                                         &WARN_SOL_FP8_ULYSSES,
@@ -1115,31 +1108,9 @@ impl Attention {
                             }
                         }
                     }
-                    AttentionBackend::Attn4 => {
-                        if cuda.ops().has_attn4() {
-                            const CTA_K: usize = 64;
-                            let padded_k = global_seq_kv.div_ceil(CTA_K) * CTA_K;
-                            let q_groups = global_seq_q.div_ceil(128) * 4;
-                            let k_blocks = global_seq_kv.div_ceil(CTA_K);
-                            local_plan = UlyssesLocalPlan::Attn4 {
-                                padded_k,
-                                q_groups,
-                                k_blocks,
-                            };
-                        } else {
-                            static WARN_MISSING_ATTN4_ULYSSES: Once = Once::new();
-                            handle_missing_attn_sidecar_symbol(
-                                resolved_backend,
-                                "strassen_attn4_fwd",
-                                arch,
-                                policy.explicit_backend,
-                                &WARN_MISSING_ATTN4_ULYSSES,
-                            )?;
-                        }
-                    }
                     AttentionBackend::Auto
-                    | AttentionBackend::Cudnn9
-                    | AttentionBackend::Fa2
+                    | AttentionBackend::Cudnn
+                    | AttentionBackend::FlashAttention
                     | AttentionBackend::Fp16Accum => {}
                 }
             }
@@ -1156,24 +1127,6 @@ impl Attention {
                     }
                     _ => None,
                 };
-                let attn4_bufs = if let UlyssesLocalPlan::Attn4 {
-                    padded_k,
-                    q_groups,
-                    k_blocks,
-                } = local_plan
-                {
-                    Some((
-                        ws_ctx.alloc([max_h_local * global_seq_q * 64], DType::U8)?,
-                        ws_ctx.alloc([max_h_local * global_seq_kv * 64], DType::U8)?,
-                        ws_ctx.alloc([max_h_local * 128 * padded_k], DType::U8)?,
-                        ws_ctx.alloc([max_h_local * q_groups * 8], DType::F32)?,
-                        ws_ctx.alloc([max_h_local * k_blocks * 4], DType::F32)?,
-                        ws_ctx.alloc([max_h_local * 128], DType::F32)?,
-                        ws_ctx.alloc([max_h_local * 128 * 8], DType::U8)?,
-                    ))
-                } else {
-                    None
-                };
 
                 let q_seq_va = cuda.resolve_va(&q_c)?;
                 let k_seq_va = cuda.resolve_va(&k_c)?;
@@ -1181,18 +1134,6 @@ impl Attention {
                 let out_t_va = cuda.resolve_va(&out_target)?;
                 let ws_va = match ws_buf.as_ref() {
                     Some((t, bytes)) => Some((cuda.resolve_va(t)?, *bytes)),
-                    None => None,
-                };
-                let attn4_vas = match attn4_bufs.as_ref() {
-                    Some((q4, k4, v8, qs, ks, vs, ksum)) => Some((
-                        cuda.resolve_va(q4)?,
-                        cuda.resolve_va(k4)?,
-                        cuda.resolve_va(v8)?,
-                        cuda.resolve_va(qs)?,
-                        cuda.resolve_va(ks)?,
-                        cuda.resolve_va(vs)?,
-                        cuda.resolve_va(ksum)?,
-                    )),
                     None => None,
                 };
 
@@ -1552,48 +1493,6 @@ impl Attention {
                                 }
                                 Ok(())
                             }
-                            UlyssesLocalPlan::Attn4 { .. } => {
-                                const CTA_K: i32 = 64;
-                                let (q4, k4, v8, qs, ks, vs, ksum) =
-                                    attn4_vas.expect("preallocated attn4 buffers");
-                                let q_strides = [
-                                    (global_seq_q * h_local * d) as i64,
-                                    d as i64,
-                                    stride,
-                                ];
-                                let kv_strides = [
-                                    (global_seq_kv * h_local * d) as i64,
-                                    d as i64,
-                                    stride,
-                                ];
-                                cuda.ops().attn4_fwd(
-                                    cuda.device(),
-                                    q_va,
-                                    k_va,
-                                    v_va,
-                                    out_va,
-                                    q4,
-                                    k4,
-                                    v8,
-                                    qs,
-                                    ks,
-                                    vs,
-                                    ksum,
-                                    1,
-                                    h_local as i32,
-                                    h_local as i32,
-                                    global_seq_q as i32,
-                                    global_seq_kv as i32,
-                                    CTA_K,
-                                    true,
-                                    scale,
-                                    q_strides,
-                                    kv_strides,
-                                    kv_strides,
-                                    q_strides,
-                                    stream,
-                                )
-                            }
                             UlyssesLocalPlan::Dense => run_dense(),
                         }
                     },
@@ -1644,7 +1543,7 @@ impl Attention {
         // Use `min(s_q, s_k)` for automatic sequence-length thresholding so tiny text/cross-attn
         // sequences (e.g. Fibo-2 sparse text injection `s_q=4096, s_k=128`) stay exact 16-bit
         // cuDNN while self-attention (`s_q == s_k`) and static-prefix attention (`s_q <= s_k`)
-        // engage 8-bit `Int8Dense` cleanly.
+        // engage 8-bit `Int8Mma` cleanly.
         let eff_tokens = s_q.min(s_k);
         let resolved_backend = policy.effective_backend_with_dense(
             ctx.engine().arch(),
@@ -1712,7 +1611,7 @@ impl Attention {
         if !ran_native_gqa
             && cuda.ops().has_ck_sage_int8_attn()
             && ctx.engine().arch().spec().has_int8_tc
-            && resolved_backend == AttentionBackend::Int8Dense
+            && resolved_backend == AttentionBackend::Int8Mma
             && !spec.causal
             && matches!(d, 64 | 128 | 256)
             && b > 0
@@ -1871,14 +1770,14 @@ impl Attention {
 
                 let mut dispatched_cat_b = false;
                 let cat_b_dim_ok = match resolved_backend {
-                    AttentionBackend::Int8Dense => matches!(d, 64 | 128 | 256),
+                    AttentionBackend::Int8Mma => matches!(d, 64 | 128 | 256),
                     _ => d == 128,
                 };
                 if cat_b_dim_ok && b > 0 && s_q > 0 && s_k > 0 {
                     use crate::kernels::abi::StrassenAttnDesc;
                     let arch = ctx.engine().arch();
                     match resolved_backend {
-                        AttentionBackend::Int8Dense => {
+                        AttentionBackend::Int8Mma => {
                             if cuda.ops().has_attn_fwd() {
                                 match cuda.ops().attn_workspace_bytes(
                                     b as i32,
@@ -1984,12 +1883,12 @@ impl Attention {
                                 )?;
                             }
                         }
-                        AttentionBackend::Sage2Fp8 => {
+                        AttentionBackend::Int8Fp8Wgmma => {
                             if !arch.spec().has_wgmma {
                                 static WARN_SAGE2_NON_SM90: Once = Once::new();
                                 handle_unimplemented_attn_backend(
                                     resolved_backend,
-                                    "Sage2Fp8 WGMMA attention requires Hopper sm_90a",
+                                    "Int8Fp8Wgmma attention requires Hopper sm_90a",
                                     arch,
                                     policy.explicit_backend,
                                     &WARN_SAGE2_NON_SM90,
@@ -2045,12 +1944,12 @@ impl Attention {
                                 )?;
                             }
                         }
-                        AttentionBackend::Fp8Dense => {
+                        AttentionBackend::Fp8Tcgen05 => {
                             if !arch.spec().has_tcgen05 {
                                 static WARN_FP8_DENSE_NON_TCGEN05: Once = Once::new();
                                 handle_unimplemented_attn_backend(
                                     resolved_backend,
-                                    "Fp8Dense tcgen05 attention requires Blackwell sm_100a/sm_103a",
+                                    "Fp8Tcgen05 attention requires Blackwell sm_100a/sm_103a",
                                     arch,
                                     policy.explicit_backend,
                                     &WARN_FP8_DENSE_NON_TCGEN05,
@@ -2106,26 +2005,16 @@ impl Attention {
                                 )?;
                             }
                         }
-                        AttentionBackend::Sol
-                        | AttentionBackend::SolInt8
-                        | AttentionBackend::SolWgmma
-                        | AttentionBackend::SolFp8 => {
-                            // Resolve the arch-adaptive `Sol` alias to the native hardware class
-                            // Sol kernel (`SolInt8` on MmaSync, `SolWgmma` on Hopper, `SolFp8` on
-                            // Blackwell `tcgen05` — strictly zero INT8 MMA on `sm_103`).
-                            let concrete_sol = if resolved_backend == AttentionBackend::Sol {
-                                crate::v1::adapter::ArchClass::from_sm_arch(arch)
-                                    .sol_sparse_backend()
-                            } else {
-                                resolved_backend
-                            };
-                            let sol_mode = match concrete_sol {
-                                AttentionBackend::SolInt8 => {
+                        AttentionBackend::BlockSparseInt8Mma
+                        | AttentionBackend::BlockSparseInt8Fp8Wgmma
+                        | AttentionBackend::BlockSparseFp8Tcgen05 => {
+                            let sol_mode = match resolved_backend {
+                                AttentionBackend::BlockSparseInt8Mma => {
                                     if !arch.spec().has_int8_tc {
                                         static WARN_SOL_SM103: Once = Once::new();
                                         handle_unimplemented_attn_backend(
-                                            concrete_sol,
-                                            "Sol INT8 MMA attention is unsupported on sm_103 (no hardware INT8 Tensor Cores)",
+                                            resolved_backend,
+                                            "BlockSparseInt8Mma attention is unsupported on sm_103 (no hardware INT8 Tensor Cores)",
                                             arch,
                                             policy.explicit_backend,
                                             &WARN_SOL_SM103,
@@ -2135,12 +2024,12 @@ impl Attention {
                                         Some(StrassenAttnDesc::MODE_SOL_INT8)
                                     }
                                 }
-                                AttentionBackend::SolWgmma => {
+                                AttentionBackend::BlockSparseInt8Fp8Wgmma => {
                                     if !arch.spec().has_wgmma {
                                         static WARN_SOL_WGMMA_NON_SM90: Once = Once::new();
                                         handle_unimplemented_attn_backend(
-                                            concrete_sol,
-                                            "SolWgmma attention requires Hopper sm_90a",
+                                            resolved_backend,
+                                            "BlockSparseInt8Fp8Wgmma attention requires Hopper sm_90a",
                                             arch,
                                             policy.explicit_backend,
                                             &WARN_SOL_WGMMA_NON_SM90,
@@ -2150,12 +2039,12 @@ impl Attention {
                                         Some(StrassenAttnDesc::MODE_SOL_WGMMA)
                                     }
                                 }
-                                AttentionBackend::SolFp8 => {
+                                AttentionBackend::BlockSparseFp8Tcgen05 => {
                                     if !arch.spec().has_tcgen05 {
                                         static WARN_SOL_FP8_NON_TCGEN05: Once = Once::new();
                                         handle_unimplemented_attn_backend(
-                                            concrete_sol,
-                                            "SolFp8 tcgen05 attention requires Blackwell sm_100a/sm_103a",
+                                            resolved_backend,
+                                            "BlockSparseFp8Tcgen05 attention requires Blackwell sm_100a/sm_103a",
                                             arch,
                                             policy.explicit_backend,
                                             &WARN_SOL_FP8_NON_TCGEN05,
@@ -2348,67 +2237,9 @@ impl Attention {
                                 }
                             }
                         }
-                        AttentionBackend::Attn4 => {
-                            if cuda.ops().has_attn4() {
-                                const CTA_K: usize = 64;
-                                let padded_k = s_k.div_ceil(CTA_K) * CTA_K;
-                                let q_groups = s_q.div_ceil(128) * 4;
-                                let k_blocks = s_k.div_ceil(CTA_K);
-                                let q_strides = [q.strides()[0] as i64, q.strides()[2] as i64, q_stride];
-                                let k_strides = [k_mha.strides()[0] as i64, k_mha.strides()[2] as i64, k_stride];
-                                let v_strides = [v_mha.strides()[0] as i64, v_mha.strides()[2] as i64, v_stride];
-                                let o_strides = [out_target.strides()[0] as i64, out_target.strides()[2] as i64, o_stride];
-                                ctx.scope(|ws_ctx| {
-                                    let q4 = ws_ctx.alloc([b * h_q * s_q * 64], DType::U8)?;
-                                    let k4 = ws_ctx.alloc([b * h_q * s_k * 64], DType::U8)?;
-                                    let v8 = ws_ctx.alloc([b * h_q * 128 * padded_k], DType::U8)?;
-                                    let q_scale = ws_ctx.alloc([b * h_q * q_groups * 8], DType::F32)?;
-                                    let k_scale = ws_ctx.alloc([b * h_q * k_blocks * 4], DType::F32)?;
-                                    let v_scale = ws_ctx.alloc([b * h_q * 128], DType::F32)?;
-                                    let k_sum = ws_ctx.alloc([b * h_q * 128 * 8], DType::U8)?;
-                                    cuda.ops().attn4_fwd(
-                                        cuda.device(),
-                                        cuda.resolve_va(q)?,
-                                        cuda.resolve_va(&k_mha)?,
-                                        cuda.resolve_va(&v_mha)?,
-                                        cuda.resolve_va(&out_target)?,
-                                        cuda.resolve_va(&q4)?,
-                                        cuda.resolve_va(&k4)?,
-                                        cuda.resolve_va(&v8)?,
-                                        cuda.resolve_va(&q_scale)?,
-                                        cuda.resolve_va(&k_scale)?,
-                                        cuda.resolve_va(&v_scale)?,
-                                        cuda.resolve_va(&k_sum)?,
-                                        b as i32,
-                                        h_q as i32,
-                                        h_q as i32,
-                                        s_q as i32,
-                                        s_k as i32,
-                                        CTA_K as i32,
-                                        true,
-                                        scale,
-                                        q_strides,
-                                        k_strides,
-                                        v_strides,
-                                        o_strides,
-                                        cuda.compute_stream(),
-                                    )
-                                })?;
-                                dispatched_cat_b = true;
-                            } else {
-                                static WARN_MISSING_ATTN4: Once = Once::new();
-                                handle_missing_attn_sidecar_symbol(
-                                    resolved_backend,
-                                    "strassen_attn4_fwd",
-                                    arch,
-                                    policy.explicit_backend,
-                                    &WARN_MISSING_ATTN4,
-                                )?;
-                            }
-                        }
                         AttentionBackend::Auto
-                        | AttentionBackend::Cudnn9
-                        | AttentionBackend::Fa2
+                        | AttentionBackend::Cudnn
+                        | AttentionBackend::FlashAttention
                         | AttentionBackend::Fp16Accum => {}
                     }
                 }
@@ -2940,8 +2771,8 @@ fn resolve_row_bias_dims(
     Ok((bb, hb, qb, kb))
 }
 
-/// Centralized dense BF16 SDPA backend selection (`Cudnn9` vs `Fa2`), honoring explicit
-/// `--attention-kernel` pins (`Cudnn9` / `Fa2` / `Fp16Accum`) and falling back to the per-`SmArch`
+/// Centralized dense BF16 SDPA backend selection (`Cudnn` vs `FlashAttention`), honoring explicit
+/// `--attention-kernel` pins (`Cudnn` / `FlashAttention` / `Fp16Accum`) and falling back to the per-`SmArch`
 /// capability table ([`select_sdpa_backend`]) for `AttentionBackend::Auto`.
 #[cfg(feature = "cuda")]
 fn use_cudnn_for_dense_sdpa(
@@ -2951,8 +2782,8 @@ fn use_cudnn_for_dense_sdpa(
     has_cudnn_sdpa: bool,
 ) -> bool {
     match backend {
-        AttentionBackend::Cudnn9 => has_cudnn_sdpa,
-        AttentionBackend::Fa2 | AttentionBackend::Fp16Accum => false,
+        AttentionBackend::Cudnn => has_cudnn_sdpa,
+        AttentionBackend::FlashAttention | AttentionBackend::Fp16Accum => false,
         _ => select_sdpa_backend(arch, head_dim, has_cudnn_sdpa) == SdpaBackend::Cudnn9Flash,
     }
 }
@@ -3002,7 +2833,7 @@ pub(crate) fn should_try_native_cudnn_gqa(
         && h_q.is_multiple_of(h_kv)
         && head_dim <= 256
         && (!causal || seq_q <= seq_k)
-        && matches!(backend, AttentionBackend::Auto | AttentionBackend::Cudnn9)
+        && matches!(backend, AttentionBackend::Auto | AttentionBackend::Cudnn)
 }
 
 /// Exact FP32 CPU reference implementation of Sol block-sparse attention (`B = 1`, non-causal,
@@ -3230,7 +3061,7 @@ mod gqa_tests {
             128,
             512,
             true,
-            AttentionBackend::Cudnn9,
+            AttentionBackend::Cudnn,
             true
         ));
         // MHA (h_q == h_kv) uses standard sidecar MHA path, not GQA helper
@@ -3252,7 +3083,7 @@ mod gqa_tests {
             4096,
             4096,
             false,
-            AttentionBackend::Fa2,
+            AttentionBackend::FlashAttention,
             true
         ));
         // Unavailable cuDNN declines native cuDNN GQA
@@ -3385,7 +3216,7 @@ mod gqa_tests {
         // 2. Sol with `tau = -1000.0` (every block selected exact) MUST match dense < 1e-4!
         let sol_all_exact_policy = AttentionPolicy::auto()
             .with_profile(InferenceProfile::Fast)
-            .with_backend(AttentionBackend::Sol)
+            .with_backend(AttentionBackend::BlockSparseInt8Mma)
             .with_tau(-1000.0)
             .with_protected_prefix(prefix);
         let ctx_all_exact = StepCtx::new(8 * 1024 * 1024).with_attn_policy(sol_all_exact_policy);
@@ -3421,7 +3252,7 @@ mod gqa_tests {
         //    protected prefix query rows `0..prefix` bitwise-close (< 1e-4) to dense!
         let sol_tau1_policy = AttentionPolicy::auto()
             .with_profile(InferenceProfile::Fast)
-            .with_backend(AttentionBackend::Sol)
+            .with_backend(AttentionBackend::BlockSparseInt8Mma)
             .with_tau(1.0)
             .with_protected_prefix(prefix);
         let ctx_tau1 = StepCtx::new(8 * 1024 * 1024).with_attn_policy(sol_tau1_policy);
@@ -3535,23 +3366,23 @@ mod gqa_tests {
         assert!(!auto_policy.explicit_backend);
         assert!(
             handle_missing_attn_sidecar_symbol(
-                AttentionBackend::SolInt8,
-                "strassen_attn_fwd",
+                AttentionBackend::BlockSparseInt8Mma,
+                "attention_forward",
                 SmArch::Sm89,
                 auto_policy.explicit_backend,
                 &TEST_ONCE,
             )
             .is_ok(),
-            "profile-auto Sol backend should warn and fall back cleanly to dense"
+            "profile-auto block-sparse backend should warn and fall back cleanly to dense"
         );
 
         let pinned_policy = auto_policy
-            .with_validated_backend(AttentionBackend::SolInt8, SmArch::Sm89)
+            .with_validated_backend(AttentionBackend::BlockSparseInt8Mma, SmArch::Sm89)
             .unwrap();
         assert!(pinned_policy.explicit_backend);
         let err = handle_missing_attn_sidecar_symbol(
-            AttentionBackend::SolInt8,
-            "strassen_attn_fwd",
+            AttentionBackend::BlockSparseInt8Mma,
+            "attention_forward",
             SmArch::Sm89,
             pinned_policy.explicit_backend,
             &TEST_ONCE,
@@ -3571,18 +3402,18 @@ mod gqa_tests {
 
         static TEST_ONCE_FP8: Once = Once::new();
         static TEST_ONCE_SOL_FP8: Once = Once::new();
-        static TEST_ONCE_ATTN4: Once = Once::new();
+        static TEST_ONCE_EXPLICIT: Once = Once::new();
 
-        // Profile-auto Fp8Dense / SolFp8 warn once and fall back cleanly if an older sidecar lacks symbols.
-        // Datacenter Blackwell ImageDit Fast routes dense attention to `Cudnn9` (`cr-387`).
+        // Profile-auto Fp8Tcgen05 / BlockSparseFp8Tcgen05 warn once and fall back cleanly if an older sidecar lacks symbols.
+        // Datacenter Blackwell ImageDit Fast routes dense attention to `Cudnn` (`cr-387`).
         let b300_img =
             AttentionPolicy::from_table(ModelWorkload::ImageDit, InferenceProfile::Fast, SmArch::Sm103);
-        assert_eq!(b300_img.backend, AttentionBackend::Cudnn9);
+        assert_eq!(b300_img.backend, AttentionBackend::Cudnn);
         assert!(!b300_img.explicit_backend);
         assert!(
             handle_missing_attn_sidecar_symbol(
-                AttentionBackend::Fp8Dense,
-                "strassen_attn_fwd",
+                AttentionBackend::Fp8Tcgen05,
+                "attention_forward",
                 SmArch::Sm103,
                 b300_img.explicit_backend,
                 &TEST_ONCE_FP8,
@@ -3592,12 +3423,12 @@ mod gqa_tests {
 
         let b300_sol =
             AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm103);
-        assert_eq!(b300_sol.backend, AttentionBackend::SolFp8);
+        assert_eq!(b300_sol.backend, AttentionBackend::BlockSparseFp8Tcgen05);
         assert!(!b300_sol.explicit_backend);
         assert!(
             handle_missing_attn_sidecar_symbol(
-                AttentionBackend::SolFp8,
-                "strassen_attn_fwd",
+                AttentionBackend::BlockSparseFp8Tcgen05,
+                "attention_forward",
                 SmArch::Sm103,
                 b300_sol.explicit_backend,
                 &TEST_ONCE_SOL_FP8,
@@ -3605,19 +3436,22 @@ mod gqa_tests {
             .is_ok()
         );
 
-        // Aggressive on sm_120 uses 8-bit Int8Dense (NEVER 4-bit!).
+        // Aggressive on sm_120 uses 8-bit Int8Mma (NEVER 4-bit!).
         let rtx5090_agg = AttentionPolicy::from_table(
             ModelWorkload::ImageDit,
             InferenceProfile::Aggressive,
             SmArch::Sm120,
         );
-        assert_eq!(rtx5090_agg.backend, AttentionBackend::Int8Dense);
+        assert_eq!(rtx5090_agg.backend, AttentionBackend::Int8Mma);
         assert!(!rtx5090_agg.backend.is_4bit());
 
-        // Arch-mismatched tcgen05 pins (`Fp8Dense`/`SolFp8` on `Sm120`) are refused loudly at
+        // Arch-mismatched tcgen05 pins (`Fp8Tcgen05`/`BlockSparseFp8Tcgen05` on `Sm120`) are refused loudly at
         // policy validation itself, while retired `sage3` is refused at parse time and an
         // explicitly pinned backend without runtime support fails loudly with `Error::Unsupported`.
-        for backend in [AttentionBackend::Fp8Dense, AttentionBackend::SolFp8] {
+        for backend in [
+            AttentionBackend::Fp8Tcgen05,
+            AttentionBackend::BlockSparseFp8Tcgen05,
+        ] {
             assert!(
                 AttentionPolicy::auto()
                     .with_validated_backend(backend, SmArch::Sm120)
@@ -3626,21 +3460,22 @@ mod gqa_tests {
             );
         }
         assert!(AttentionBackend::parse("sage3").is_err());
-        let pinned_attn4 = AttentionPolicy::auto()
-            .with_validated_backend(AttentionBackend::Attn4, SmArch::Sm89)
+        assert!(AttentionBackend::parse("attn4").is_err());
+        let pinned_int8 = AttentionPolicy::auto()
+            .with_validated_backend(AttentionBackend::Int8Mma, SmArch::Sm89)
             .unwrap();
-        assert!(pinned_attn4.explicit_backend);
+        assert!(pinned_int8.explicit_backend);
         let err = handle_unimplemented_attn_backend(
-            AttentionBackend::Attn4,
+            AttentionBackend::Int8Mma,
             "not supported on this shape",
             SmArch::Sm89,
-            pinned_attn4.explicit_backend,
-            &TEST_ONCE_ATTN4,
+            pinned_int8.explicit_backend,
+            &TEST_ONCE_EXPLICIT,
         )
         .expect_err("explicitly pinned unsupported backend must fail loudly");
         assert!(
             matches!(err, Error::Unsupported(_)),
-            "expected Error::Unsupported for explicit Attn4 pin, got {err:?}"
+            "expected Error::Unsupported for explicit Int8Mma pin, got {err:?}"
         );
     }
 
@@ -3731,7 +3566,7 @@ mod gqa_tests {
         }
         assert!(
             scope_count >= 5,
-            "expected at least 5 ws_ctx.alloc scopes (Int8Dense, Sol, Attn4, etc.), found {scope_count}"
+            "expected at least 5 ws_ctx.alloc scopes (Int8Mma, Int8Fp8Wgmma, Fp8Tcgen05, BlockSparse, etc.), found {scope_count}"
         );
     }
 

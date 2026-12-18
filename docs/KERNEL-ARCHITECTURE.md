@@ -111,8 +111,8 @@ crates/strassen-kernels/
 │   │   │   ├── sol_route.cu           # Single-pass cached-score 8-warp Sol exact FP32 routing
 │   │   │   ├── sol_approx_merge_tc.cu # BF16 Tensor Core 128x128 Sol approx-block & prefix-keys LSE merge
 │   │   │   ├── attn_int8_sm80.cu      # Class-A INT8 QK^T + INT8 PV dense & Sol sparse attention
-│   │   │   ├── attn_wgmma_sm90.cu     # Class-B Hopper WGMMA `Sage2Fp8` & `SolWgmma`
-│   │   │   └── attn_tcgen05_sm100.cu  # Class-C Blackwell `tcgen05` `Fp8Dense` & `SolFp8` (zero INT8 MMA)
+│   │   │   ├── attention_int8_fp8_wgmma.cu # Class-B Hopper WGMMA `Int8Fp8Wgmma` & `BlockSparseInt8Fp8Wgmma`
+│   │   │   └── attention_fp8_tcgen05.cu    # Class-C Blackwell `tcgen05` `Fp8Tcgen05` & `BlockSparseFp8Tcgen05` (zero INT8 MMA)
 │   │   ├── w4a8.cu                    # Group-16 W4A8 ConvRot-256 `mma.sync` GEMM + `w4a8_unpack`
 │   │   ├── conv8.cu                   # NDHWC INT8 ConvRot 3D convolution + fused quantizer (`conv8.cuh`)
 │   │   ├── conv8.cuh
@@ -185,8 +185,8 @@ As of 2026-12-17, Strassen spans **27 `.cu` translation units** across the two r
 | 17 | `crates/strassen/csrc/attn/sol_route.cu` | 504 | Single-pass cached-score 8-warp Sol exact FP32 threshold (`mu + tau * sigma`) + deterministic sorted compaction | Cozy-unique Sol block-sparse router; strict IEEE-754 (no `--use_fast_math`), zero-spill audit | `csrc/custom/attn/sol_route.cu` |
 | 18 | `crates/strassen/csrc/attn/sol_approx_merge_tc.cu` | 1,096 | SM80+ BF16 Tensor Core `128x128` Sol approx-block & prefix-keys LSE merge (zero INT8 MMA; B300-safe) | Cozy-unique Sol approximate branch; zero-spill & ragged-tail parity audit | `csrc/custom/attn/sol_approx_merge_tc.cu` |
 | 19 | `crates/strassen/csrc/attn/attn_int8_sm80.cu` | 1,179 | Class-A (`sm_80`/`86`/`89`/`120`/`121`) INT8 QK^T + INT8 PV dense & Sol sparse attention + unified `strassen_attn_fwd` dispatcher | Cozy-unique Sol + full-rate INT8 PV on GeForce; zero-spill audit across `sm_86`/`89`/`120` | `csrc/custom/attn/attn_int8_sm80.cu` |
-| 20 | `crates/strassen/csrc/attn/attn_wgmma_sm90.cu` | 799 | Class-B (`sm_90a`) Hopper WGMMA INT8 QK^T + FP8 PV (`Sage2Fp8` & `SolWgmma`) | Cozy-unique Hopper Sol attention; zero-spill & `cozy-eval bench` vs cuDNN 9 / FA3 on H100 | `csrc/custom/attn/attn_wgmma_sm90.cu` |
-| 21 | `crates/strassen/csrc/attn/attn_tcgen05_sm100.cu` | 675 | Class-C (`sm_100a`/`103a`) Blackwell `tcgen05` FP8 dense & `SolFp8` (zero INT8 MMA) | Cozy-unique Blackwell Sol attention; zero-spill & `cozy-eval bench` vs cuDNN 9 on B200 | `csrc/custom/attn/attn_tcgen05_sm100.cu` |
+| 20 | `crates/strassen-kernels/csrc/custom/attention_int8_fp8_wgmma.cu` | 799 | Class-B (`sm_90a`) Hopper WGMMA INT8 QK^T + FP8 PV (`Int8Fp8Wgmma` & `BlockSparseInt8Fp8Wgmma`) | Cozy-unique Hopper block-sparse attention; zero-spill & `cozy-eval bench` vs cuDNN 9 on H100 | `csrc/custom/attention_int8_fp8_wgmma.cu` |
+| 21 | `crates/strassen-kernels/csrc/custom/attention_fp8_tcgen05.cu` | 675 | Class-C (`sm_100a`/`103a`) Blackwell `tcgen05` FP8 dense & `BlockSparseFp8Tcgen05` (zero INT8 MMA) | Cozy-unique Blackwell block-sparse attention; zero-spill & `cozy-eval bench` vs cuDNN 9 on B200 | `csrc/custom/attention_fp8_tcgen05.cu` |
 | 22 | `cozy-runtime/kernels/csrc/gemm/w4a8.cu` | 315 | Group-16 W4A8 ConvRot-256 `mma.sync` GEMM + `w4a8_unpack` (`sm_80..121` excl. `sm_103`) | Cozy-specific `w4a8.convrot` format (`cozytensors` spec §6); zero-spill & unpack threshold audit | `csrc/custom/w4a8.cu` |
 | 23 | `cozy-runtime/kernels/csrc/conv/conv8.cu` | 67 (+ `.cuh`) | NDHWC INT8 ConvRot 3D convolution + fused GroupNorm+SiLU+Hadamard-256 quantizer | Cozy-specific quantized video VAE conv; remove blanket `--use_fast_math`, keep only where `ARCH_SPECS.conv8_tile_config` beats cuDNN 9 | `csrc/custom/conv8.cu` |
 | 24 | `crates/strassen/csrc/strassen_elementwise.cu` | 2,896 | Exact IEEE-754 BF16 norms, AdaLN, 4D RoPE, SwiGLU/GeGLU/SiTU, Euler step, MoE combine, fallback FA2 SDPA, `cozy_kernels_abi_version()` | Core zero-dependency elementwise suite; split oversized TU into focused files over time, zero-spill audit | `csrc/custom/strassen_elementwise.cu` |
@@ -302,8 +302,8 @@ Before any new kernel or dispatch change is enabled by default in `ARCH_SPECS`, 
 
 | Target GPU | SM Arch | VRAM | Primary Role in Matrix |
 | --- | --- | ---: | --- |
-| **NVIDIA B200** | `sm_100a` | 192 GB | Datacenter Blackwell `tcgen05` UMMA (FP8, INT8, NVFP4, `SolFp8`, cuDNN 9) |
-| **NVIDIA H100** | `sm_90a` | 80 GB | Hopper WGMMA + TMA (FP8 hybrid cuBLASLt/CUTLASS, INT8 WGMMA, FA3, `SolWgmma`) |
+| **NVIDIA B200** | `sm_100a` | 192 GB | Datacenter Blackwell `tcgen05` UMMA (FP8, INT8, NVFP4, `BlockSparseFp8Tcgen05`, cuDNN 9) |
+| **NVIDIA H100** | `sm_90a` | 80 GB | Hopper WGMMA + TMA (FP8 hybrid cuBLASLt/CUTLASS, INT8 WGMMA, `BlockSparseInt8Fp8Wgmma`, cuDNN 9) |
 | **NVIDIA RTX 5090** | `sm_120a` | 32 GB | Consumer Blackwell flagship (`svdq.nvfp4`, hardware NVFP4, TMA FP8, Sage3, `attn_int8_sm80`) |
 | **NVIDIA RTX 4090** | `sm_89` | 24 GB | Ada flagship (cuBLASLt FP8, `int8.convrot`, cuDNN 9 SDPA, `attn_int8_sm80`, `attn4`) |
 | **NVIDIA RTX 5070 Ti** | `sm_120a` | 16 GB | Tight-VRAM Blackwell consumer card (`StreamedBlocks` VMM + `StepGraph` overlap, NVFP4/SVDQ) |
@@ -446,8 +446,8 @@ Every `.cu`, `.cuh`, `.h`, `.cpp`, `.c`, and `.metal` file across `crates/strass
 | `crates/strassen/csrc/attn/sol_route.cu` | `csrc/custom/attn/sol_route.cu` | Single-pass cached-score 8-warp Sol exact FP32 threshold (`mu + tau * sigma`) |
 | `crates/strassen/csrc/attn/sol_approx_merge_tc.cu` | `csrc/custom/attn/sol_approx_merge_tc.cu` | SM80+ BF16 TC `128x128` Sol approx-block & prefix-keys LSE merge |
 | `crates/strassen/csrc/attn/attn_int8_sm80.cu` | `csrc/custom/attn/attn_int8_sm80.cu` | Class-A (`sm_80..121`) INT8 dense & Sol sparse attention + `strassen_attn_fwd` dispatcher |
-| `crates/strassen/csrc/attn/attn_wgmma_sm90.cu` | `csrc/custom/attn/attn_wgmma_sm90.cu` | Class-B (`sm_90a`) Hopper WGMMA `Sage2Fp8` & `SolWgmma` |
-| `crates/strassen/csrc/attn/attn_tcgen05_sm100.cu` | `csrc/custom/attn/attn_tcgen05_sm100.cu` | Class-C (`sm_100a`/`103a`) Blackwell `tcgen05` `Fp8Dense` & `SolFp8` |
+| `crates/strassen/csrc/attn/attn_wgmma_sm90.cu` | `csrc/custom/attention_int8_fp8_wgmma.cu` | Class-B (`sm_90a`) Hopper WGMMA `Int8Fp8Wgmma` & `BlockSparseInt8Fp8Wgmma` |
+| `crates/strassen/csrc/attn/attn_tcgen05_sm100.cu` | `csrc/custom/attention_fp8_tcgen05.cu` | Class-C (`sm_100a`/`103a`) Blackwell `tcgen05` `Fp8Tcgen05` & `BlockSparseFp8Tcgen05` |
 | `crates/strassen/csrc/attn/flash_sdpa_fp16acc.cu` *(Wave 3)* | `csrc/custom/attn/flash_sdpa_fp16acc.cu` | Consumer GeForce FP16-accumulate Flash SDPA fast path |
 | `cozy-runtime/kernels/csrc/gemm/w4a8.cu` | `csrc/custom/w4a8_convrot_gemm.cu` | Group-16 W4A8 ConvRot-256 `mma.sync` GEMM + `w4a8_unpack` |
 | `cozy-runtime/kernels/csrc/conv/conv8.cu` | `csrc/custom/conv8_ndhwc_int8.cu` | NDHWC INT8 ConvRot 3D convolution + fused quantizer |

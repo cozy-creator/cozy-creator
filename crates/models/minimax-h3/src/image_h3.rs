@@ -1862,7 +1862,7 @@ impl MinimaxH3ImageBlock {
                 let attn_policy = as_ctx.attn_policy();
                 // Owner decision (2026-12-17): Follow official upstream exact-layer protection:
                 // keep BOTH block 0 and block 1 exact 16-bit whenever the active dense attention
-                // backend is quantized (including `Int8Dense`), plus all `norm_k` outlier-key blocks.
+                // backend is quantized (including `Int8Mma`), plus all `norm_k` outlier-key blocks.
                 let is_exact_layer =
                     crate::h3_block_is_exact_layer(blk_idx, self.has_outlier_keys, attn_policy);
                 let attn_flat = if let Some(ub) = ulysses_bufs {

@@ -3083,16 +3083,16 @@ mod tests {
             &serde_json::json!({
                 "prompt": "editorial portrait",
                 "profile": "fast",
-                "attention_backend": "int8-dense"
+                "attention_backend": "int8-mma"
             }),
             "generate",
             &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(extras.profile, InferenceProfile::Fast);
-        assert_eq!(extras.attention_backend, Some(AttentionBackend::Int8Dense));
+        assert_eq!(extras.attention_backend, Some(AttentionBackend::Int8Mma));
         let pol = extras.resolve_attention_policy(strassen::SmArch::Sm120).unwrap();
-        assert_eq!(pol.backend, AttentionBackend::Int8Dense);
+        assert_eq!(pol.backend, AttentionBackend::Int8Mma);
         let def_extras = Krea2RequestExtras::from_payload(
             &serde_json::json!({"prompt": "editorial portrait"}),
             "generate",
@@ -3106,7 +3106,7 @@ mod tests {
                 strassen::QuantLane::Int8ConvRot,
             )
             .unwrap();
-        assert_eq!(q_int8.backend, AttentionBackend::Int8Dense);
+        assert_eq!(q_int8.backend, AttentionBackend::Int8Mma);
         assert_eq!(q_int8.outlier_layers, vec![0]);
         let q_bf16 = def_extras
             .resolve_attention_policy_for_lane(strassen::SmArch::Sm120, strassen::QuantLane::Bf16)

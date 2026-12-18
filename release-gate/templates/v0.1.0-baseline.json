@@ -109,7 +109,7 @@
           "run": 4,
           "target": "minimax-h3/generate",
           "gemm": [["int8", "cozy-int8"]],
-          "attention": ["sol-attn"],
+          "attention": ["block-sparse-int8-mma"],
           "graphs": "native",
           "status": "completed",
           "execution_ms": 330000,

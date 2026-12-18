@@ -1643,9 +1643,9 @@ mod tests {
         };
         let staged = StagedInputs::empty();
 
-        // BiRefNet + attention_kernel_pin (`profile=fast`, `sol`) + Engine SYSTEM_FIELDS.
+        // BiRefNet + attention_kernel_pin (`profile=fast`, `block-sparse-int8-mma`) + Engine SYSTEM_FIELDS.
         let birefnet = reg.get("bi-ref-net").expect("bi-ref-net registered");
-        for pin in ["profile=fast", "sol", "transformer=int8"] {
+        for pin in ["profile=fast", "block-sparse-int8-mma", "transformer=int8-mma"] {
             let mut payload = json!({
                 "image": {"asset": "img-1"},
                 "output_mode": "rgba",
@@ -1670,9 +1670,9 @@ mod tests {
             .expect("arbitrary unknown field on birefnet must be refused");
         assert!(err.contains("bogus_param") || err.contains("unknown field"), "{err}");
 
-        // UpscaleDat2 + attention_kernel_pin (`profile=fast`, `flash-attn2`) + Engine SYSTEM_FIELDS.
+        // UpscaleDat2 + attention_kernel_pin (`profile=fast`, `flash-attention`) + Engine SYSTEM_FIELDS.
         let upscale = reg.get("upscale-dat2").expect("upscale-dat2 registered");
-        for pin in ["profile=fast", "flash-attn2"] {
+        for pin in ["profile=fast", "flash-attention"] {
             let mut payload = json!({
                 "image": {"asset": "img-1"},
                 "resolution": "2160p",

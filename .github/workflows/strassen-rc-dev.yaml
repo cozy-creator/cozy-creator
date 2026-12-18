@@ -9,8 +9,8 @@ name: strassen-rc-dev
 # - Whenever `crates/varena`, `crates/llm`, `crates/tensorfs`, `crates/executor-api`, `crates/platform`,
 #   or `vendor/` didn't change, `cozy-llama` is reused directly from the prior `strassen-rc-dev` manifest
 #   (or seeded from the latest immutable `strassen-v*` release).
-# - Whenever `crates/strassen/csrc/`, `crates/strassen/scripts/build_sidecar.sh`,
-#   `crates/strassen/linux-sm.txt`, the CUDA container image, and pinned kernel repos didn't change,
+# - Whenever `crates/strassen-kernels/csrc/`, `crates/strassen-kernels/scripts/build_sidecar.sh`,
+#   `crates/strassen-kernels/linux-sm.txt`, the CUDA container image, and pinned kernel repos didn't change,
 #   per-SM CUDA sidecars are reused directly from the prior `strassen-rc-dev` manifest (or seeded from
 #   `strassen-v*`).
 #
@@ -21,9 +21,9 @@ on:
   push:
     branches: ['rc/*']
     paths:
-      - 'crates/strassen/csrc/**'
-      - 'crates/strassen/scripts/build_sidecar.sh'
-      - 'crates/strassen/linux-sm.txt'
+      - 'crates/strassen-kernels/csrc/**'
+      - 'crates/strassen-kernels/scripts/build_sidecar.sh'
+      - 'crates/strassen-kernels/linux-sm.txt'
       - 'crates/varena/**'
       - 'crates/llm/**'
       - 'crates/tensorfs/**'
@@ -41,7 +41,7 @@ on:
         type: boolean
         default: false
       sm_arches:
-        description: "Comma-separated Linux CUDA SM architectures for llama.cpp if rebuilt (empty reads crates/strassen/linux-sm.txt)"
+        description: "Comma-separated Linux CUDA SM architectures for llama.cpp if rebuilt (empty reads crates/strassen-kernels/linux-sm.txt)"
         type: string
         default: ''
 
@@ -96,11 +96,11 @@ jobs:
             *) echo "::error::$BRANCH is not an rc/* branch"; exit 1 ;;
           esac
 
-          sidecar_arches="$(tr -d '[:space:]' < crates/strassen/linux-sm.txt)"
+          sidecar_arches="$(tr -d '[:space:]' < crates/strassen-kernels/linux-sm.txt)"
           for sm in ${sidecar_arches//,/ }; do
             case "$sm" in
               80|86|89|90|100|103|120|121) ;;
-              *) echo "::error::unsupported sidecar SM architecture '$sm' in crates/strassen/linux-sm.txt"; exit 1 ;;
+              *) echo "::error::unsupported sidecar SM architecture '$sm' in crates/strassen-kernels/linux-sm.txt"; exit 1 ;;
             esac
           done
           sidecar_sm_matrix="$(python3 -c 'import json, sys; print(json.dumps([s for s in sys.argv[1].split(",") if s]))' "$sidecar_arches")"
@@ -235,7 +235,7 @@ jobs:
                 print "cuda_image=" img
                 next
               }
-              /^[[:space:]]*repository:[[:space:]]*(cozy-creator\/cozy-runtime|NVIDIA\/cutlass|Comfy-Org\/comfy-kitchen)([[:space:]]*(#.*)?)?$/ {
+              /^[[:space:]]*repository:[[:space:]]*(NVIDIA\/cutlass|Comfy-Org\/comfy-kitchen)([[:space:]]*(#.*)?)?$/ {
                 repo = $2
                 next
               }
@@ -256,7 +256,6 @@ jobs:
             local head_pins
             head_pins="$(extract_kernel_pins < .github/workflows/strassen-rc-dev.yaml)"
             if ! printf '%s\n' "$head_pins" | grep -q '^cuda_image=' || \
-               ! printf '%s\n' "$head_pins" | grep -q '^cozy-creator/cozy-runtime=' || \
                ! printf '%s\n' "$head_pins" | grep -q '^NVIDIA/cutlass=' || \
                ! printf '%s\n' "$head_pins" | grep -q '^Comfy-Org/comfy-kitchen='; then
               echo "build"
@@ -276,9 +275,9 @@ jobs:
                 break
               fi
               if ! git diff --quiet "$from" HEAD -- \
-                crates/strassen/csrc/ \
-                crates/strassen/scripts/build_sidecar.sh \
-                crates/strassen/linux-sm.txt; then
+                crates/strassen-kernels/csrc/ \
+                crates/strassen-kernels/scripts/build_sidecar.sh \
+                crates/strassen-kernels/linux-sm.txt; then
                 reuse_ok="false"
                 break
               fi
@@ -314,9 +313,9 @@ jobs:
                 old_pins="$(git show "$latest_v_tag":.github/workflows/strassen-publish.yaml 2>/dev/null | extract_kernel_pins || true)"
                 if [ "$old_pins" = "$head_pins" ] && \
                    git diff --quiet "$latest_v_tag" HEAD -- \
-                     crates/strassen/csrc/ \
-                     crates/strassen/scripts/build_sidecar.sh \
-                     crates/strassen/linux-sm.txt; then
+                     crates/strassen-kernels/csrc/ \
+                     crates/strassen-kernels/scripts/build_sidecar.sh \
+                     crates/strassen-kernels/linux-sm.txt; then
                   echo "seed-release:$latest_v_tag"
                   return 0
                 fi
@@ -536,25 +535,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Cache pinned kernel repositories (cozy-runtime, CUTLASS, comfy-kitchen)
+      - name: Cache pinned kernel repositories (CUTLASS, comfy-kitchen)
         id: kernel-repos-cache
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
-            third_party/cozy-runtime
             third_party/cutlass
             third_party/comfy-kitchen
           key: kernel-repos-Linux-${{ needs.plan.outputs.kernel_pins_hash }}
-
-      - name: Checkout pinned cozy-runtime kernels
-        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          repository: cozy-creator/cozy-runtime
-          ref: b0aa48046191e42d6f70b10334f1e1b95dc15e3c
-          path: third_party/cozy-runtime
-          fetch-depth: 1
-          persist-credentials: false
 
       - name: Checkout pinned NVIDIA CUTLASS (v4.9.0)
         if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
@@ -588,58 +576,66 @@ jobs:
           rm -rf "$stage"
           mkdir -p "$stage"
           out="$stage/libstrassen_kernels_sm${SM}.so"
-          bash ./crates/strassen/scripts/build_sidecar.sh \
+          bash ./crates/strassen-kernels/scripts/build_sidecar.sh \
             --arch "sm${SM}" \
             --out "$out" \
-            --cozy-runtime-dir "$PWD/third_party/cozy-runtime" \
             --cutlass-dir "$PWD/third_party/cutlass" \
             --comfy-kitchen-dir "$PWD/third_party/comfy-kitchen"
           chmod 0755 "$out"
 
-          # Verify ABI export and required quantized/CUTLASS/Sol/comfy-kitchen symbols match strassen-publish.yaml.
-          exported_syms="$(nm -D --defined-only "$out" | awk '$2 == "T" { print $3 }')"
+          # Verify sole public `kernel_table` export and compiled internal symbols match strassen-publish.yaml.
+          # Use temp files rather than `printf ... | grep -q` to avoid SIGPIPE under `set -o pipefail`.
+          exported_syms_file="$(mktemp)"
+          internal_syms_file="$(mktemp)"
+          trap 'rm -f "$exported_syms_file" "$internal_syms_file"' EXIT
+          nm -D --defined-only "$out" | awk '$2 == "T" { print $3 }' > "$exported_syms_file"
+          if ! grep -Fxq "kernel_table" "$exported_syms_file"; then
+            echo "::error::$out is missing sole public C-ABI export 'kernel_table' for sm${SM}"
+            exit 1
+          fi
+          nm --defined-only "$out" | awk '($2 == "T" || $2 == "t") { print $3 }' > "$internal_syms_file"
           required_syms=(
-            cozy_kernels_abi_version
-            cozy_int8_rotate_quantize
-            strassen_fp8_quantize
-            strassen_int8_gemv
-            strassen_window_attention_na3d
-            strassen_na3d
-            strassen_ck_adaln_bf16
-            strassen_ck_rms_adaln_bf16
-            strassen_ck_group_norm_pad3d_workspace_bytes
-            strassen_ck_group_norm_stats3d
-            strassen_ck_group_norm_pad3d
-            strassen_ck_cutlass_conv3d_fp16
+            kernel_table
+            quantize_int8_hadamard
+            quantize_fp8_rowwise
+            gemv_int8_hadamard
+            window_attention_3d
+            neighborhood_attention_3d
+            ck_adaln_layer_norm_bf16
+            ck_adaln_rms_norm_bf16
+            group_norm_silu_pad3d_workspace_bytes
+            group_norm_stats_3d
+            group_norm_silu_pad3d
+            ck_conv3d_fp16
           )
           if [ "$SM" != "103" ]; then
             required_syms+=(
-              cozy_int8_mma_sync_gemm
-              strassen_ck_int8_gemm
-              strassen_w4a8_gemm
-              strassen_conv8
-              strassen_attn_sol_workspace_bytes
-              strassen_attn_sol_bf16
-              strassen_attn_int8_dense_bf16
-              strassen_comfy_kitchen_sol_bf16
-              strassen_comfy_kitchen_sage_int8_bf16
+              gemm_int8_mma
+              ck_gemm_int8_mma
+              gemm_w4a8_mma
+              conv3d_int8_mma
+              block_sparse_attention_workspace_bytes
+              block_sparse_attention_int8_mma
+              attention_int8_mma
+              ck_block_sparse_attention_int8_mma
+              ck_attention_int8_mma
             )
           fi
           case "$SM" in
-            90|100) required_syms+=(strassen_int8_tma_gemm) ;;
+            90|100) required_syms+=(gemm_int8_tma) ;;
           esac
           case "$SM" in
-            90|100|103|120|121) required_syms+=(strassen_fp8_gemm) ;;
+            90|100|103|120|121) required_syms+=(gemm_fp8_tma) ;;
           esac
           case "$SM" in
-            100|103|120|121) required_syms+=(strassen_nvfp4_gemm) ;;
+            100|103|120|121) required_syms+=(gemm_nvfp4) ;;
           esac
           case "$SM" in
-            120|121) required_syms+=(strassen_svdq_quantize strassen_svdq_gemm) ;;
+            120|121) required_syms+=(svdquant_quantize svdquant_gemm) ;;
           esac
           for sym in "${required_syms[@]}"; do
-            if ! printf '%s\n' "$exported_syms" | grep -qx "$sym"; then
-              echo "::error::$out is missing expected exported symbol '$sym' for sm${SM}"
+            if ! grep -Fxq "$sym" "$internal_syms_file"; then
+              echo "::error::$out is missing expected compiled symbol '$sym' for sm${SM}"
               exit 1
             fi
           done

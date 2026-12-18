@@ -341,7 +341,7 @@ pub struct CozyRunnerConfig {
     pub machine: Option<String>,
     pub gpu_sku: Option<String>,
     pub lane: Option<String>,
-    /// Optional explicit kernel setting ID (e.g. `"cudnn9"`, `"fa2"`, `"int8-dense"`, `"sage2-fp8"`).
+    /// Optional explicit kernel setting ID (e.g. `"cudnn"`, `"flash-attention"`, `"int8-mma"`, `"int8-fp8-wgmma"`).
     /// Passed strictly via `cozy run --attention-kernel <kernel>` — zero env vars.
     pub kernel_setting: Option<String>,
     pub warm_runs: usize,

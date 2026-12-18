@@ -7204,12 +7204,12 @@ fn attach_invoke_telemetry(
     if delta.attn_cudnn9_fallback_fa2 > 0 {
         obs.push(json!({
             "name": "attention.fallback",
-            "value": "fa2-mma",
+            "value": "flash-attention",
             "fields": {
                 "component": family,
-                "wanted": "cudnn9",
-                "served": "fa2-mma",
-                "reason": "cudnn9_declined_shape",
+                "wanted": "cudnn",
+                "served": "flash-attention",
+                "reason": "cudnn_declined_shape",
                 "calls": delta.attn_cudnn9_fallback_fa2,
             }
         }));
@@ -7357,7 +7357,7 @@ fn attach_invoke_telemetry(
             .collect();
         if delta.attn_cudnn9_fallback_fa2 > 0 {
             kernels.push(json!({
-                "kernel": "cudnn9->fa2-fallback",
+                "kernel": "cudnn->flash-attention-fallback",
                 "state": "fallback",
                 "served": false,
                 "detail": format!("{} calls", delta.attn_cudnn9_fallback_fa2),
@@ -11016,7 +11016,7 @@ mod tests {
         assert_eq!(report.block_count, 56);
         assert!(report.verification.zero_budget_overflow);
         assert!(report.verification.zero_use_before_ready);
-        assert_eq!(report.selected_attention_kernel, "attn.fa2_cudnn_sdpa");
+        assert_eq!(report.selected_attention_kernel, "attention_cudnn");
 
         // Now drive the exact `executor-api` IPC wire protocol end-to-end.
         let commands = vec![
@@ -13863,12 +13863,12 @@ mod tests {
 
         // Bare backend pin and scoped backend pin set `attention_backend`.
         let mut p3 = Value::Null;
-        ExecutorSession::apply_attention_kernel_pin(&mut p3, "sol");
-        assert_eq!(p3["attention_backend"], "sol");
+        ExecutorSession::apply_attention_kernel_pin(&mut p3, "block-sparse-int8-mma");
+        assert_eq!(p3["attention_backend"], "block-sparse-int8-mma");
 
         let mut p4 = json!({});
-        ExecutorSession::apply_attention_kernel_pin(&mut p4, "transformer=int8");
-        assert_eq!(p4["attention_backend"], "int8");
+        ExecutorSession::apply_attention_kernel_pin(&mut p4, "transformer=int8-mma");
+        assert_eq!(p4["attention_backend"], "int8-mma");
     }
 
     #[cfg(all(feature = "metal", not(feature = "cuda")))]

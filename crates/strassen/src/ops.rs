@@ -10,20 +10,20 @@ use crate::kernels::catalog::{Fp8GemmStrategy, Int8GemmStrategy};
 use crate::kernels::{QuantLane, SmArch};
 use crate::{Error, Result};
 
-/// Attention kernel backend selector shared across Strassen model runners.
+/// Attention kernel backend selector shared across Strassen model runners (`xs-257` plain ML names).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AttnBackend {
     /// Automatic per-SM selection: cuDNN 9 Flash SDPA on `sm_89`/`sm_90`/`sm_100`/`sm_103`/
-    /// `sm_120`/`sm_121` when available, and portable PTX MMA FlashAttention-2 (`fa2`) on
-    /// `sm_80`/`sm_86` (or whenever `libcudnn.so.9` is unavailable at runtime).
+    /// `sm_120`/`sm_121` when available, and portable PTX MMA FlashAttention-2 (`flash-attention`)
+    /// on `sm_80`/`sm_86` (or whenever `libcudnn.so.9` is unavailable at runtime).
     #[default]
     Auto,
-    /// High-occupancy SM80+ PTX MMA FlashAttention-2 (`strassen_flash_sdpa_bf16`).
-    Fa2,
-    /// Runtime-loaded cuDNN 9 Flash SDPA (`strassen_cudnn_sdpa_bf16`, falls back to `fa2` if unavailable).
+    /// High-occupancy SM80+ PTX MMA FlashAttention-2 (`flash_attention_d128`).
+    FlashAttention,
+    /// Runtime-loaded cuDNN 9 Flash SDPA (`cudnn_sdpa_bf16`, falls back to `flash-attention` if unavailable).
     Cudnn,
-    /// Exact FP32 online-softmax scalar reference (`strassen_flash_sdpa_bf16_scalar`).
+    /// Exact FP32 online-softmax scalar reference (`flash_attention_bf16`).
     Scalar,
 }
 
@@ -31,11 +31,11 @@ impl AttnBackend {
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
-            "fa2" | "mma" | "flash" => Ok(Self::Fa2),
-            "cudnn" | "cudnn9" => Ok(Self::Cudnn),
-            "scalar" | "ref" => Ok(Self::Scalar),
+            "flash-attention" => Ok(Self::FlashAttention),
+            "cudnn" => Ok(Self::Cudnn),
+            "scalar" => Ok(Self::Scalar),
             other => Err(Error::Config(format!(
-                "unknown --attn-backend {other:?}; expected auto|fa2|cudnn|scalar"
+                "unknown --attn-backend {other:?}; expected auto|flash-attention|cudnn|scalar"
             ))),
         }
     }
@@ -49,17 +49,17 @@ impl AttnBackend {
                 if prefers_cudnn && cudnn_available {
                     Self::Cudnn
                 } else {
-                    Self::Fa2
+                    Self::FlashAttention
                 }
             }
             Self::Cudnn => {
                 if cudnn_available {
                     Self::Cudnn
                 } else {
-                    Self::Fa2
+                    Self::FlashAttention
                 }
             }
-            Self::Fa2 => Self::Fa2,
+            Self::FlashAttention => Self::FlashAttention,
             Self::Scalar => Self::Scalar,
         }
     }
@@ -67,7 +67,7 @@ impl AttnBackend {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
-            Self::Fa2 => "fa2",
+            Self::FlashAttention => "flash-attention",
             Self::Cudnn => "cudnn",
             Self::Scalar => "scalar",
         }
@@ -4093,7 +4093,7 @@ mod tests {
             let catalog_int8 = reg.select_linear(arch, QuantLane::Int8ConvRot).unwrap();
             if arch == SmArch::Sm103 {
                 assert_eq!(resolved_int8, QuantLane::Bf16);
-                assert_eq!(catalog_int8.id, "gemm.cublaslt_dense");
+                assert_eq!(catalog_int8.id, "gemm_cublaslt_dense");
                 assert_eq!(select_int8_gemm_backend(arch, 1024, 3072, false, true, all_caps), None);
                 assert_eq!(select_w4a8_exec_path(arch, 1024, 3072, -1, true, all_caps), None);
                 assert!(!BenchWeightLane::Auto.resolve_allow_int8(arch.sm_code(), true));
@@ -4110,8 +4110,8 @@ mod tests {
                     _ => Int8GemmBackend::MmaSyncSm80,
                 };
                 let expected_catalog_id = match arch {
-                    SmArch::Sm90 | SmArch::Sm100 => "gemm.int8_convrot_tma",
-                    _ => "gemm.int8_convrot_mma_sync",
+                    SmArch::Sm90 | SmArch::Sm100 => "gemm_int8_tma",
+                    _ => "gemm_int8_mma",
                 };
                 assert_eq!(
                     select_int8_gemm_backend(arch, 1024, 3072, false, true, all_caps),
@@ -4171,7 +4171,7 @@ mod tests {
             let conv8_desc = reg
                 .descriptors()
                 .iter()
-                .find(|d| d.id == "conv.vae_conv8")
+                .find(|d| d.id == "conv3d_int8_mma")
                 .expect("conv.vae_conv8 descriptor");
             assert_eq!(
                 select_conv8_config(arch, true).is_some(),
@@ -4188,7 +4188,7 @@ mod tests {
                 assert!(attn_desc.supports_lane(lane));
                 if arch.supports_tcgen05() {
                     assert_eq!(
-                        attn_desc.id, "attn.fa2_cudnn_sdpa",
+                        attn_desc.id, "attention_cudnn",
                         "datacenter Blackwell ({arch:?}, {lane:?}) must resolve to cuDNN SDPA"
                     );
                 }
@@ -4245,16 +4245,15 @@ mod tests {
             OpKind::Linear(QuantLane::SvdqNvfp4),
             OpKind::Linear(QuantLane::W4A8ConvRot),
             OpKind::Sdpa(AttentionBackend::Auto),
-            OpKind::Sdpa(AttentionBackend::Cudnn9),
-            OpKind::Sdpa(AttentionBackend::Fa2),
-            OpKind::Sdpa(AttentionBackend::Int8Dense),
-            OpKind::Sdpa(AttentionBackend::Sage2Fp8),
-            OpKind::Sdpa(AttentionBackend::Fp8Dense),
-            OpKind::Sdpa(AttentionBackend::Sol),
-            OpKind::Sdpa(AttentionBackend::SolInt8),
-            OpKind::Sdpa(AttentionBackend::SolWgmma),
-            OpKind::Sdpa(AttentionBackend::SolFp8),
-            OpKind::Sdpa(AttentionBackend::Attn4),
+            OpKind::Sdpa(AttentionBackend::Cudnn),
+            OpKind::Sdpa(AttentionBackend::FlashAttention),
+            OpKind::Sdpa(AttentionBackend::Fp16Accum),
+            OpKind::Sdpa(AttentionBackend::Int8Mma),
+            OpKind::Sdpa(AttentionBackend::Int8Fp8Wgmma),
+            OpKind::Sdpa(AttentionBackend::Fp8Tcgen05),
+            OpKind::Sdpa(AttentionBackend::BlockSparseInt8Mma),
+            OpKind::Sdpa(AttentionBackend::BlockSparseInt8Fp8Wgmma),
+            OpKind::Sdpa(AttentionBackend::BlockSparseFp8Tcgen05),
             OpKind::Conv2d,
             OpKind::Conv3dConv8,
             OpKind::W4A8,
@@ -4309,7 +4308,7 @@ mod tests {
                         let res = backend.validate_for_arch(arch);
                         if matches!(
                             backend,
-                            AttentionBackend::Int8Dense | AttentionBackend::SolInt8
+                            AttentionBackend::Int8Mma | AttentionBackend::BlockSparseInt8Mma
                         ) {
                             assert_eq!(
                                 res.is_ok(),
@@ -4319,7 +4318,8 @@ mod tests {
                         }
                         if matches!(
                             backend,
-                            AttentionBackend::Sage2Fp8 | AttentionBackend::SolWgmma
+                            AttentionBackend::Int8Fp8Wgmma
+                                | AttentionBackend::BlockSparseInt8Fp8Wgmma
                         ) {
                             assert_eq!(
                                 res.is_ok(),
@@ -4329,16 +4329,13 @@ mod tests {
                         }
                         if matches!(
                             backend,
-                            AttentionBackend::Fp8Dense | AttentionBackend::SolFp8
+                            AttentionBackend::Fp8Tcgen05 | AttentionBackend::BlockSparseFp8Tcgen05
                         ) {
                             assert_eq!(
                                 res.is_ok(),
                                 spec.has_tcgen05,
                                 "{arch:?} Blackwell tcgen05 validation mismatch for {backend:?}"
                             );
-                        }
-                        if matches!(backend, AttentionBackend::Attn4) {
-                            assert_eq!(res.is_ok(), spec.has_attn4_int4);
                         }
                     }
                     OpKind::Conv2d => {
@@ -4364,9 +4361,9 @@ mod tests {
                 }
             }
 
-            // H3 automatic Sol coverage invariant across all 8 SMs:
-            // Sm80/86/89/120/121 -> SolInt8, Sm90 -> native Hopper SolWgmma, Sm100/103 -> native
-            // Blackwell tcgen05 SolFp8 (all engage at seq_len = 32_768 >= 16_384).
+            // H3 automatic block-sparse coverage invariant across all 8 SMs:
+            // Sm80/86/89/120/121 -> BlockSparseInt8Mma, Sm90 -> native Hopper BlockSparseInt8Fp8Wgmma,
+            // Sm100/103 -> native Blackwell tcgen05 BlockSparseFp8Tcgen05 (all engage at seq_len = 32_768 >= 16_384).
             for profile in [InferenceProfile::Fast, InferenceProfile::Aggressive] {
                 for workload in [
                     ModelWorkload::H3Turbo,

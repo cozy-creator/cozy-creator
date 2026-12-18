@@ -8,7 +8,7 @@
 # `spill_loads > 0`.
 #
 # Usage:
-#   NVCC_EXTRA_FLAGS="--ptxas-options=-v" ./crates/strassen/scripts/build_sidecar.sh --arch sm120 2>&1 \
+#   NVCC_EXTRA_FLAGS="--ptxas-options=-v" ./crates/strassen-kernels/scripts/build_sidecar.sh --arch sm120 2>&1 \
 #     | ./scripts/ci/check-kernel-spills.sh
 #   ./scripts/ci/check-kernel-spills.sh [--allowlist FILE] [--allow REGEX]... LOG_FILE...
 

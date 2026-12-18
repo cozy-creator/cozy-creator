@@ -186,10 +186,10 @@ impl QuantPolicy {
 ///
 /// Generic [`InferenceProfile::default()`] remains [`InferenceProfile::Quality`]. Under
 /// `Quality`, consumer `ArchClass::MmaSync` (`sm_80/86/89/120/121`) quantized image DiTs use
-/// 8-bit `Int8Dense` attention by default (`seq_len >= 2048`, block `0` exact 16-bit; Owner
+/// 8-bit `Int8Mma` attention by default (`seq_len >= 2048`, block `0` exact 16-bit; Owner
 /// decision 2026-12-17), while `--lane bf16`, `InferenceProfile::Exact`, VAEs/decoders, and
 /// datacenter `ArchClass::Wgmma`/`ArchClass::Tcgen05` remain 100% 16-bit exact.
-/// Strictly zero 4-bit (`Attn4`/`Sage3`) defaults exist in any profile (including `Aggressive`).
+/// Strictly zero 4-bit attention backends or defaults exist in any profile (including `Aggressive`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -197,10 +197,10 @@ pub enum InferenceProfile {
     /// Strict reference precision (100% lossless 16-bit dense attention, 16-bit VAE).
     Exact,
     /// Production default profile: 16-bit exact everywhere except quantized image DiTs on consumer
-    /// `ArchClass::MmaSync`, which use 8-bit `Int8Dense` (`seq_len >= 2048`, block `0` exact).
+    /// `ArchClass::MmaSync`, which use 8-bit `Int8Mma` (`seq_len >= 2048`, block `0` exact).
     #[default]
     Quality,
-    /// Fast profile: per-`ArchClass` dense (`Int8Dense` on `MmaSync`, `Cudnn9` on datacenter
+    /// Fast profile: per-`ArchClass` dense (`Int8Mma` on `MmaSync`, `Cudnn` on datacenter
     /// `Wgmma` / `Tcgen05` until a native 8-bit dense kernel beats cuDNN) and H3 Sol `4+4` (Turbo)
     /// / `10+20` (Regular) / `1+rest` (Regenerate-2K) at `tau = 1.0`, with exact 16-bit outlier
     /// layers and consumer INT8 H3 Video VAE.
@@ -259,6 +259,8 @@ pub const RETIRED_ATTENTION_BACKENDS: &[&str] = &[
     "sol-bf16-pv",
     "sage3",
     "sageattention3",
+    "attn4",
+    "int4",
 ];
 
 /// Minimum sequence length crossover (`2048` tokens) at which automatic 8-bit `QuantizedDense`
@@ -266,9 +268,9 @@ pub const RETIRED_ATTENTION_BACKENDS: &[&str] = &[
 /// `MiniMax H3 Image`, `P-H3-Image`).
 pub const IMAGE_QUANTIZED_DENSE_MIN_SEQ_LEN: usize = 2048;
 
-/// Minimum sequence length crossover (`16,384` tokens) at which automatic Hopper `SolWgmma`
-/// (`sm_90a`) and Blackwell `SolFp8` (`sm_100a`/`sm_103a`) Sol block-sparse attention engage
-/// over native dense 8-bit attention.
+/// Minimum sequence length crossover (`16,384` tokens) at which automatic Hopper
+/// `BlockSparseInt8Fp8Wgmma` (`sm_90a`) and Blackwell `BlockSparseFp8Tcgen05` (`sm_100a`/`sm_103a`)
+/// block-sparse attention engage over native dense 8-bit attention.
 pub const H3_DATACENTER_MIN_SOL_SEQ_LEN: usize = 16_384;
 
 /// Hardware Tensor Core architecture class governing declarative [`AttentionTable`] selection.
@@ -304,19 +306,19 @@ impl ArchClass {
     #[inline]
     pub const fn dense_8bit_backend(self) -> AttentionBackend {
         match self {
-            Self::MmaSync => AttentionBackend::Int8Dense,
-            Self::Wgmma => AttentionBackend::Sage2Fp8,
-            Self::Tcgen05 => AttentionBackend::Fp8Dense,
+            Self::MmaSync => AttentionBackend::Int8Mma,
+            Self::Wgmma => AttentionBackend::Int8Fp8Wgmma,
+            Self::Tcgen05 => AttentionBackend::Fp8Tcgen05,
         }
     }
 
-    /// Canonical 8-bit Sol block-sparse attention backend for this hardware class.
+    /// Canonical 8-bit block-sparse attention backend for this hardware class.
     #[inline]
     pub const fn sol_sparse_backend(self) -> AttentionBackend {
         match self {
-            Self::MmaSync => AttentionBackend::SolInt8,
-            Self::Wgmma => AttentionBackend::SolWgmma,
-            Self::Tcgen05 => AttentionBackend::SolFp8,
+            Self::MmaSync => AttentionBackend::BlockSparseInt8Mma,
+            Self::Wgmma => AttentionBackend::BlockSparseInt8Fp8Wgmma,
+            Self::Tcgen05 => AttentionBackend::BlockSparseFp8Tcgen05,
         }
     }
 
@@ -336,13 +338,13 @@ impl ArchClass {
 #[non_exhaustive]
 pub enum ModelWorkload {
     /// MiniMax-H3 Turbo (8-step video): Sol `4+4` (`Fast`) / `2+6` (`Aggressive`), always-dense
-    /// blocks `0, 1` (`Int8Dense` on `MmaSync`; block `1` exact 16-bit on `Wgmma`/`Tcgen05`).
+    /// blocks `0, 1` (`Int8Mma` on `MmaSync`; block `1` exact 16-bit on `Wgmma`/`Tcgen05`).
     H3Turbo,
     /// MiniMax-H3 Regular (30/50-step video): Sol `10+20` (`Fast`) / `6+24` (`Aggressive`),
-    /// always-dense blocks `0, 1` (`Int8Dense` on `MmaSync`; block `1` exact 16-bit on `Wgmma`/`Tcgen05`).
+    /// always-dense blocks `0, 1` (`Int8Mma` on `MmaSync`; block `1` exact 16-bit on `Wgmma`/`Tcgen05`).
     H3Regular,
     /// MiniMax-H3 Regenerate-2K: Sol `1+rest` (`Fast`) / `0+all tau=1.75` (`Aggressive`),
-    /// always-dense blocks `0, 1` (`Int8Dense` on `MmaSync`; block `1` exact 16-bit on `Wgmma`/`Tcgen05`).
+    /// always-dense blocks `0, 1` (`Int8Mma` on `MmaSync`; block `1` exact 16-bit on `Wgmma`/`Tcgen05`).
     H3Regenerate,
     /// Banked long-sequence image DiTs (`MOSS-Image`, `Qwen-Image 2.1`, `Fibo-2`, `MiniMax H3 Image`,
     /// `P-H3-Image`, `FLUX.2`, `FLUX.3-Klein`, `Krea 2`, `Ideogram 4.6`): 8-bit `QuantizedDense`
@@ -369,9 +371,9 @@ impl ModelWorkload {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum AttentionMode {
-    /// 16-bit lossless dense (`Cudnn9` / `Fa2`).
+    /// 16-bit lossless dense (`Cudnn` / `FlashAttention`).
     Exact,
-    /// Per-`ArchClass` 8-bit dense (`Int8Dense` / `Sage2Fp8` / `Fp8Dense`) above `min_seq_len`.
+    /// Per-`ArchClass` 8-bit dense (`Int8Mma` / `Int8Fp8Wgmma` / `Fp8Tcgen05`) above `min_seq_len`.
     QuantizedDense { min_seq_len: usize },
     /// Per-`ArchClass` 8-bit Sol block-sparse + 8-bit dense warmup (`tau = tau_x100 / 100.0`).
     SolSparse {
@@ -462,8 +464,8 @@ impl AttentionTable {
                     mode: AttentionMode::QuantizedDense {
                         min_seq_len: IMAGE_QUANTIZED_DENSE_MIN_SEQ_LEN,
                     },
-                    backend: AttentionBackend::Int8Dense,
-                    dense_step_backend: AttentionBackend::Int8Dense,
+                    backend: AttentionBackend::Int8Mma,
+                    dense_step_backend: AttentionBackend::Int8Mma,
                     exact_backend: AttentionBackend::Auto,
                     dense_layers: Self::DENSE_LAYERS_NONE,
                     outlier_layers: Self::EXACT_OUTLIERS_BLOCK0,
@@ -483,22 +485,22 @@ impl AttentionTable {
         }
 
         // Hopper (`sm_90`, `ArchClass::Wgmma`, #4772) and Datacenter Blackwell (`sm_100`/`sm_103`,
-        // `ArchClass::Tcgen05`, `cr-387`) route dense attention to `Cudnn9` BF16 until a native
+        // `ArchClass::Tcgen05`, `cr-387`) route dense attention to `Cudnn` BF16 until a native
         // WGMMA / `tcgen05` 8-bit dense kernel beats cuDNN in a same-pod A/B:
         // H100 H3 dense-step measurement (`reports/strassen-perf-audit-2026-12-17.md`, A3):
-        //   `Cudnn9` BF16 = 37.4s/step vs `Sage2Fp8` (`attn_wgmma_sm90.cu`) = 44.6s/step
-        //   (~29s regression per 8-step H3 Turbo run). Sparse steps keep `SolWgmma` / `SolFp8`.
+        //   `Cudnn` BF16 = 37.4s/step vs `Int8Fp8Wgmma` (`attention_int8_fp8_wgmma.cu`) = 44.6s/step
+        //   (~29s regression per 8-step H3 Turbo run). Sparse steps keep `BlockSparseInt8Fp8Wgmma` / `BlockSparseFp8Tcgen05`.
         let dense_backend = match arch_class {
-            ArchClass::Wgmma | ArchClass::Tcgen05 => AttentionBackend::Cudnn9,
+            ArchClass::Wgmma | ArchClass::Tcgen05 => AttentionBackend::Cudnn,
             ArchClass::MmaSync => arch_class.dense_8bit_backend(),
         };
         let sol_8bit = arch_class.sol_sparse_backend();
         let sol_min_seq = arch_class.auto_sol_min_seq_len();
         // NVIDIA Sol policy (`packages/minimax-h3/minimax_h3/official.py:165-170`):
-        // - `dense_layers` (`[0, 1]`): never sparse Sol; on consumer `MmaSync` (`Int8Dense`),
+        // - `dense_layers` (`[0, 1]`): never sparse; on consumer `MmaSync` (`Int8Mma`),
         //   blocks 0 and 1 run dense Kitchen INT8 (`0.015` rel L2 on RTX 5090).
         // - `outlier_layers`: block 1 requires exact 16-bit when dense attention quantizes coarser
-        //   than INT8 (`Sage2Fp8` / `Fp8Dense`), while outlier-key blocks `45, 48, 49`
+        //   than INT8 (`Int8Fp8Wgmma` / `Fp8Tcgen05`), while outlier-key blocks `45, 48, 49`
         //   (`KEY_GAIN_CREST = 3.0`) always run exact 16-bit via `AttnSpec::with_exact_layer(true)`.
         let h3_exact_outliers = if dense_backend.is_coarser_than_int8() {
             Self::EXACT_OUTLIERS_BLOCK1
@@ -604,7 +606,7 @@ impl AttentionTable {
                 outlier_layers: h3_exact_outliers,
             },
             // Banked image DiTs: per-ArchClass dense (block 0 exact) under both Fast and
-            // Aggressive — strictly zero 4-bit (`Attn4`/`Sage3`) defaults.
+            // Aggressive — strictly zero 4-bit defaults.
             (ModelWorkload::ImageDit, InferenceProfile::Fast | InferenceProfile::Aggressive) => {
                 AttentionTableEntry {
                     workload,
@@ -726,72 +728,70 @@ pub fn has_outlier_key_gain(weights: &[f32]) -> bool {
     rms > 0.0 && max_abs >= f64::from(KEY_GAIN_CREST) * rms
 }
 
-/// Attention kernel backend preference.
+/// Attention kernel backend preference (`xs-257` plain ML names; one pin value each, no aliases).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum AttentionBackend {
-    /// Default 16-bit lossless dense attention (cuDNN 9 Flash / Strassen FlashAttention-2).
+    /// Default 16-bit lossless dense attention (cuDNN 9 Flash / FlashAttention-2).
     #[default]
     Auto,
-    /// Lossless cuDNN 9 BF16 Flash SDPA.
-    Cudnn9,
-    /// Lossless Strassen BF16 FlashAttention-2 MMA SDPA.
-    Fa2,
+    /// Lossless cuDNN 9 BF16/FP16 Flash SDPA (`cudnn`).
+    Cudnn,
+    /// Lossless FlashAttention-2 MMA SDPA (`flash-attention`).
+    FlashAttention,
     /// Consumer GeForce (`sm_86`/`sm_89`/`sm_120`/`sm_121`) exact FP16-accum FlashAttention-2
-    /// (`strassen_flash_sdpa_bf16_fp16acc`): runs `mma.m16n8k16.f16.f16.f16.f16` at full 2x rate
+    /// (`flash_attention_fp16acc`): runs `mma.m16n8k16.f16.f16.f16.f16` at full 2x rate
     /// (419 TFLOP/s on RTX 5090 vs 209.5 TFLOP/s for BF16 FP32-accum) with dynamic per-warp/tile
     /// scaling and exact FP32 online softmax + FP32 cross-tile output accumulation. Refused on
     /// datacenter `sm_80`/`sm_90`/`sm_100`/`sm_103` where BF16 FP32-accum already runs full-rate.
     Fp16Accum,
-    /// Class A (`MmaSync`) dense INT8 QK^T + INT8 PV (`u8 x s8`, current-call V*1.1) attention.
+    /// Class A (`MmaSync`) dense INT8 QK^T + INT8 PV (`u8 x s8`, current-call V*1.1) attention (`int8-mma`).
     /// Forbidden on `Sm103` (B300 lacks hardware INT8 Tensor Cores).
-    Int8Dense,
-    /// Class B (`Wgmma`, `sm_90a`) dense INT8 QK^T + FP8 E4M3 PV attention with fixed int64 K-mean.
-    Sage2Fp8,
-    /// Class C (`Tcgen05`, `sm_100a`/`sm_103a`) dense Hadamard-128 FP8 E4M3 attention.
-    Fp8Dense,
-    /// Class A Sol 64×64 block-sparse attention (alias of `SolInt8`).
-    Sol,
-    /// Class A (`MmaSync`) Sol 64×64 block-sparse INT8 QK + INT8 PV attention.
-    SolInt8,
-    /// Class B (`Wgmma`, `sm_90a`) Sol block-sparse WGMMA attention + TC approx merge.
-    SolWgmma,
-    /// Class C (`Tcgen05`, `sm_100a`/`sm_103a`) `256x128` super-tile Sol FP8 attention + TC approx merge.
-    SolFp8,
-    /// Explicit-pin-only INT4 QK^T dense attention (`cozy::attn4`, `sm_80/86/89`; NEVER auto-selected).
-    Attn4,
+    Int8Mma,
+    /// Class B (`Wgmma`, `sm_90a`) dense INT8 QK^T + FP8 E4M3 PV attention with fixed int64 K-mean (`int8-fp8-wgmma`).
+    Int8Fp8Wgmma,
+    /// Class C (`Tcgen05`, `sm_100a`/`sm_103a`) dense Hadamard-128 FP8 E4M3 attention (`fp8-tcgen05`).
+    Fp8Tcgen05,
+    /// Class A (`MmaSync`) 64×64 block-sparse INT8 QK + INT8 PV attention (`block-sparse-int8-mma`).
+    BlockSparseInt8Mma,
+    /// Class B (`Wgmma`, `sm_90a`) block-sparse INT8+FP8 WGMMA attention (`block-sparse-int8-fp8-wgmma`).
+    BlockSparseInt8Fp8Wgmma,
+    /// Class C (`Tcgen05`, `sm_100a`/`sm_103a`) `256x128` super-tile block-sparse FP8 attention (`block-sparse-fp8-tcgen05`).
+    BlockSparseFp8Tcgen05,
 }
 
 impl AttentionBackend {
-    /// Parse an explicit attention backend string, refusing retired keys and unknown values loudly.
+    /// Parse an explicit attention backend string (one canonical pin value per backend, no aliases),
+    /// refusing retired keys and unknown values loudly.
     pub fn parse(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
-        let norm = trimmed.to_ascii_lowercase().replace('_', "-");
+        let lower = trimmed.to_ascii_lowercase();
+        let retired_norm = lower.replace('_', "-");
         for &retired in RETIRED_ATTENTION_BACKENDS {
-            if norm == retired {
+            if retired_norm == retired {
                 return Err(Error::Config(format!(
                     "attention backend {trimmed:?} has been retired and is refused; use one of: \
-                     auto, cudnn9, fa2, int8-dense, sage2-fp8, fp8-dense, sol, sol-int8, sol-wgmma, sol-fp8, attn4"
+                     auto, cudnn, flash-attention, fp16-accum, int8-mma, int8-fp8-wgmma, fp8-tcgen05, \
+                     block-sparse-int8-mma, block-sparse-int8-fp8-wgmma, block-sparse-fp8-tcgen05"
                 )));
             }
         }
-        match norm.as_str() {
+        match lower.as_str() {
             "auto" => Ok(Self::Auto),
-            "cudnn9" | "cudnn" => Ok(Self::Cudnn9),
-            "fa2" | "flash-attn2" => Ok(Self::Fa2),
-            "fp16-accum" | "fa2-fp16" => Ok(Self::Fp16Accum),
-            "int8-dense" | "int8" => Ok(Self::Int8Dense),
-            "sage2-fp8" | "sage2" | "sageattention" => Ok(Self::Sage2Fp8),
-            "fp8-dense" | "fp8" => Ok(Self::Fp8Dense),
-            "sol" | "sol-attn" => Ok(Self::Sol),
-            "sol-int8" => Ok(Self::SolInt8),
-            "sol-wgmma" | "sol-sage2" => Ok(Self::SolWgmma),
-            "sol-fp8" => Ok(Self::SolFp8),
-            "attn4" | "int4" => Ok(Self::Attn4),
+            "cudnn" => Ok(Self::Cudnn),
+            "flash-attention" => Ok(Self::FlashAttention),
+            "fp16-accum" => Ok(Self::Fp16Accum),
+            "int8-mma" => Ok(Self::Int8Mma),
+            "int8-fp8-wgmma" => Ok(Self::Int8Fp8Wgmma),
+            "fp8-tcgen05" => Ok(Self::Fp8Tcgen05),
+            "block-sparse-int8-mma" => Ok(Self::BlockSparseInt8Mma),
+            "block-sparse-int8-fp8-wgmma" => Ok(Self::BlockSparseInt8Fp8Wgmma),
+            "block-sparse-fp8-tcgen05" => Ok(Self::BlockSparseFp8Tcgen05),
             other => Err(Error::Config(format!(
                 "unknown attention backend {other:?}; expected one of: \
-                 auto, cudnn9, fa2, fp16-accum, int8-dense, sage2-fp8, fp8-dense, sol, sol-int8, sol-wgmma, sol-fp8, attn4"
+                 auto, cudnn, flash-attention, fp16-accum, int8-mma, int8-fp8-wgmma, fp8-tcgen05, \
+                 block-sparse-int8-mma, block-sparse-int8-fp8-wgmma, block-sparse-fp8-tcgen05"
             ))),
         }
     }
@@ -800,59 +800,62 @@ impl AttentionBackend {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
-            Self::Cudnn9 => "cudnn9",
-            Self::Fa2 => "fa2",
+            Self::Cudnn => "cudnn",
+            Self::FlashAttention => "flash-attention",
             Self::Fp16Accum => "fp16-accum",
-            Self::Int8Dense => "int8-dense",
-            Self::Sage2Fp8 => "sage2-fp8",
-            Self::Fp8Dense => "fp8-dense",
-            Self::Sol => "sol",
-            Self::SolInt8 => "sol-int8",
-            Self::SolWgmma => "sol-wgmma",
-            Self::SolFp8 => "sol-fp8",
-            Self::Attn4 => "attn4",
+            Self::Int8Mma => "int8-mma",
+            Self::Int8Fp8Wgmma => "int8-fp8-wgmma",
+            Self::Fp8Tcgen05 => "fp8-tcgen05",
+            Self::BlockSparseInt8Mma => "block-sparse-int8-mma",
+            Self::BlockSparseInt8Fp8Wgmma => "block-sparse-int8-fp8-wgmma",
+            Self::BlockSparseFp8Tcgen05 => "block-sparse-fp8-tcgen05",
         }
     }
 
-    /// Whether this backend is a Sol block-sparse attention mode.
+    /// Whether this backend is a block-sparse attention mode.
     #[inline]
     pub const fn is_sparse(self) -> bool {
         matches!(
             self,
-            Self::Sol | Self::SolInt8 | Self::SolWgmma | Self::SolFp8
+            Self::BlockSparseInt8Mma
+                | Self::BlockSparseInt8Fp8Wgmma
+                | Self::BlockSparseFp8Tcgen05
         )
     }
 
-    /// Whether this backend uses 4-bit attention quantization (forbidden from all automatic defaults).
+    /// Whether this backend uses 4-bit attention quantization (always `false`; 4-bit attention
+    /// backends have been deleted).
     #[inline]
     pub const fn is_4bit(self) -> bool {
-        matches!(self, Self::Attn4)
+        false
     }
 
-    /// Whether this backend quantizes attention activations/values (8-bit INT8/FP8 or 4-bit),
-    /// including `Int8Dense` / `SolInt8` as well as coarser FP8 / 4-bit kernels.
+    /// Whether this backend quantizes attention activations/values (8-bit INT8/FP8),
+    /// including `Int8Mma` / `BlockSparseInt8Mma` as well as coarser FP8 kernels.
     #[inline]
     pub const fn is_quantized(self) -> bool {
         matches!(
             self,
-            Self::Int8Dense
-                | Self::Sage2Fp8
-                | Self::Fp8Dense
-                | Self::SolInt8
-                | Self::SolWgmma
-                | Self::SolFp8
-                | Self::Attn4
+            Self::Int8Mma
+                | Self::Int8Fp8Wgmma
+                | Self::Fp8Tcgen05
+                | Self::BlockSparseInt8Mma
+                | Self::BlockSparseInt8Fp8Wgmma
+                | Self::BlockSparseFp8Tcgen05
         )
     }
 
     /// Whether this backend quantizes attention activations/values coarser than INT8
-    /// (`Sage2Fp8` / `Fp8Dense` / `Attn4` and their Sol counterparts), where MiniMax-H3 block 1's
-    /// activation key outliers (`official.py:166-170`) require falling back to 16-bit exact.
+    /// (`Int8Fp8Wgmma` / `Fp8Tcgen05` and their block-sparse counterparts), where MiniMax-H3
+    /// block 1's activation key outliers (`official.py:166-170`) require falling back to 16-bit exact.
     #[inline]
     pub const fn is_coarser_than_int8(self) -> bool {
         matches!(
             self,
-            Self::Sage2Fp8 | Self::Fp8Dense | Self::SolWgmma | Self::SolFp8 | Self::Attn4
+            Self::Int8Fp8Wgmma
+                | Self::Fp8Tcgen05
+                | Self::BlockSparseInt8Fp8Wgmma
+                | Self::BlockSparseFp8Tcgen05
         )
     }
 
@@ -861,24 +864,22 @@ impl AttentionBackend {
     pub const fn is_lossy(self) -> bool {
         matches!(
             self,
-            Self::Int8Dense
-                | Self::Sage2Fp8
-                | Self::Fp8Dense
-                | Self::Sol
-                | Self::SolInt8
-                | Self::SolWgmma
-                | Self::SolFp8
-                | Self::Attn4
+            Self::Int8Mma
+                | Self::Int8Fp8Wgmma
+                | Self::Fp8Tcgen05
+                | Self::BlockSparseInt8Mma
+                | Self::BlockSparseInt8Fp8Wgmma
+                | Self::BlockSparseFp8Tcgen05
         )
     }
 
     /// Validate that `self` is hardware-supported on `arch`, failing loudly on mismatches
-    /// (e.g. `Int8Dense`/`SolInt8` on `Sm103` B300, `Sage2Fp8`/`SolWgmma` off Hopper `Sm90`,
-    /// `Attn4` off Ampere/Ada).
+    /// (e.g. `Int8Mma`/`BlockSparseInt8Mma` on `Sm103` B300, `Int8Fp8Wgmma`/`BlockSparseInt8Fp8Wgmma`
+    /// off Hopper `Sm90`).
     pub fn validate_for_arch(self, arch: SmArch) -> Result<()> {
         let spec = arch.spec();
         match self {
-            Self::Auto | Self::Cudnn9 | Self::Fa2 | Self::Sol => Ok(()),
+            Self::Auto | Self::Cudnn | Self::FlashAttention => Ok(()),
             Self::Fp16Accum => {
                 if matches!(
                     arch,
@@ -887,21 +888,21 @@ impl AttentionBackend {
                     Ok(())
                 } else {
                     Err(Error::Config(format!(
-                        "attention backend fp16-accum is restricted to consumer GeForce architectures (sm_86/sm_89/sm_120/sm_121 where FP16-accum runs at 2x BF16 FP32-accum rate), refused on {arch:?}; use lossless auto/cudnn9"
+                        "attention backend fp16-accum is restricted to consumer GeForce architectures (sm_86/sm_89/sm_120/sm_121 where FP16-accum runs at 2x BF16 FP32-accum rate), refused on {arch:?}; use lossless auto/cudnn"
                     )))
                 }
             }
-            Self::Int8Dense | Self::SolInt8 => {
+            Self::Int8Mma | Self::BlockSparseInt8Mma => {
                 if !spec.has_int8_tc {
                     return Err(Error::Config(format!(
-                        "attention backend {} is refused on sm_{} (lacks hardware INT8 Tensor Cores); use fp8-dense / sol-fp8 or lossless auto",
+                        "attention backend {} is refused on sm_{} (lacks hardware INT8 Tensor Cores); use fp8-tcgen05 / block-sparse-fp8-tcgen05 or lossless auto",
                         self.as_str(),
                         spec.sm_code,
                     )));
                 }
                 Ok(())
             }
-            Self::Sage2Fp8 | Self::SolWgmma => {
+            Self::Int8Fp8Wgmma | Self::BlockSparseInt8Fp8Wgmma => {
                 if spec.has_wgmma {
                     Ok(())
                 } else {
@@ -911,22 +912,13 @@ impl AttentionBackend {
                     )))
                 }
             }
-            Self::Fp8Dense | Self::SolFp8 => {
+            Self::Fp8Tcgen05 | Self::BlockSparseFp8Tcgen05 => {
                 if spec.has_tcgen05 {
                     Ok(())
                 } else {
                     Err(Error::Config(format!(
                         "attention backend {} requires Blackwell tcgen05 Tensor Cores (sm_100/sm_103), refused on {arch:?}",
                         self.as_str()
-                    )))
-                }
-            }
-            Self::Attn4 => {
-                if spec.has_attn4_int4 {
-                    Ok(())
-                } else {
-                    Err(Error::Config(format!(
-                        "attention backend attn4 requires Ampere/Ada INT4 Tensor Cores (sm_80/sm_86/sm_89), refused on {arch:?}"
                     )))
                 }
             }
@@ -953,8 +945,8 @@ pub struct AttentionPolicy {
     pub profile: InferenceProfile,
     pub backend: AttentionBackend,
     /// Dense warmup backend used on non-sparse steps (`step_idx < dense_first_steps`, prefix-heavy
-    /// clips, or sequences below `min_seq_len`) inside a Sol sparse schedule (`Int8Dense` on
-    /// `MmaSync`, `Cudnn9` on datacenter `Wgmma` / `Tcgen05` until a native 8-bit dense kernel beats cuDNN).
+    /// clips, or sequences below `min_seq_len`) inside a block-sparse schedule (`Int8Mma` on
+    /// `MmaSync`, `Cudnn` on datacenter `Wgmma` / `Tcgen05` until a native 8-bit dense kernel beats cuDNN).
     #[serde(default)]
     pub dense_step_backend: AttentionBackend,
     /// Lossless 16-bit backend used for exact/outlier layers and protected prefix rows.
@@ -1105,8 +1097,8 @@ impl AttentionPolicy {
     /// Apply an explicit caller-supplied backend override after validating arch compatibility.
     ///
     /// - Clears `min_seq_len` to `0` so explicit pins are honored at any sequence length.
-    /// - When pinning a sparse Sol backend (`Sol | SolInt8 | SolWgmma | SolFp8`), preserves the
-    ///   hybrid dense warmup schedule (`dense_first_steps` / `dense_last_steps`).
+    /// - When pinning a sparse backend (`BlockSparseInt8Mma | BlockSparseInt8Fp8Wgmma | BlockSparseFp8Tcgen05`),
+    ///   preserves the hybrid dense warmup schedule (`dense_first_steps` / `dense_last_steps`).
     /// - When pinning a non-sparse dense backend, clears `dense_first_steps` and `dense_last_steps`
     ///   to `0` so explicit dense pins NEVER flip backends mid-denoise.
     pub fn with_validated_backend(mut self, backend: AttentionBackend, arch: SmArch) -> Result<Self> {
@@ -1214,8 +1206,8 @@ impl AttentionPolicy {
     }
 
     /// Resolve the effective [`AttentionBackend`] for one call on `arch` with separate
-    /// `is_exact_layer` (16-bit exact lossless) and `is_dense_layer` (never sparse Sol, allowed to
-    /// use `dense_step_backend` such as `Int8Dense`) guards.
+    /// `is_exact_layer` (16-bit exact lossless) and `is_dense_layer` (never sparse, allowed to
+    /// use `dense_step_backend` such as `Int8Mma`) guards.
     #[allow(clippy::too_many_arguments)]
     pub fn effective_backend_with_dense(
         &self,
@@ -3511,7 +3503,7 @@ mod tests {
         );
 
         let ap = AttentionPolicy::auto()
-            .with_backend(AttentionBackend::SolInt8)
+            .with_backend(AttentionBackend::BlockSparseInt8Mma)
             .with_dense_windows(2, 1)
             .with_outlier_layers(vec![0, 19])
             .with_protected_prefix(512);
@@ -4228,15 +4220,66 @@ mod tests {
         }
         assert!(AttentionBackend::parse("unknown-backend").is_err());
 
-        // Valid backend parsing
+        // Valid backend parsing (one canonical pin value per backend, no aliases)
         assert_eq!(AttentionBackend::parse("auto").unwrap(), AttentionBackend::Auto);
-        assert_eq!(AttentionBackend::parse("int8-dense").unwrap(), AttentionBackend::Int8Dense);
-        assert_eq!(AttentionBackend::parse("sage2-fp8").unwrap(), AttentionBackend::Sage2Fp8);
-        assert_eq!(AttentionBackend::parse("fp8_dense").unwrap(), AttentionBackend::Fp8Dense);
-        assert_eq!(AttentionBackend::parse("sol-int8").unwrap(), AttentionBackend::SolInt8);
-        assert_eq!(AttentionBackend::parse("sol-wgmma").unwrap(), AttentionBackend::SolWgmma);
-        assert_eq!(AttentionBackend::parse("sol-fp8").unwrap(), AttentionBackend::SolFp8);
-        assert_eq!(AttentionBackend::parse("attn4").unwrap(), AttentionBackend::Attn4);
+        assert_eq!(AttentionBackend::parse("cudnn").unwrap(), AttentionBackend::Cudnn);
+        assert_eq!(
+            AttentionBackend::parse("flash-attention").unwrap(),
+            AttentionBackend::FlashAttention
+        );
+        assert_eq!(AttentionBackend::parse("fp16-accum").unwrap(), AttentionBackend::Fp16Accum);
+        assert_eq!(AttentionBackend::parse("int8-mma").unwrap(), AttentionBackend::Int8Mma);
+        assert_eq!(
+            AttentionBackend::parse("int8-fp8-wgmma").unwrap(),
+            AttentionBackend::Int8Fp8Wgmma
+        );
+        assert_eq!(AttentionBackend::parse("fp8-tcgen05").unwrap(), AttentionBackend::Fp8Tcgen05);
+        assert_eq!(
+            AttentionBackend::parse("block-sparse-int8-mma").unwrap(),
+            AttentionBackend::BlockSparseInt8Mma
+        );
+        assert_eq!(
+            AttentionBackend::parse("block-sparse-int8-fp8-wgmma").unwrap(),
+            AttentionBackend::BlockSparseInt8Fp8Wgmma
+        );
+        assert_eq!(
+            AttentionBackend::parse("block-sparse-fp8-tcgen05").unwrap(),
+            AttentionBackend::BlockSparseFp8Tcgen05
+        );
+        // Deleted 4-bit backends (`attn4` / `int4`) must fail loudly as retired.
+        for deleted in ["attn4", "int4"] {
+            assert!(
+                AttentionBackend::parse(deleted)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("retired"),
+                "deleted backend {deleted:?} must fail loudly as retired"
+            );
+        }
+        // Legacy aliases must be refused loudly (xs-257: one value each, no aliases).
+        for legacy in [
+            "cudnn9",
+            "fa2",
+            "flash-attn2",
+            "int8-dense",
+            "int8",
+            "sage2-fp8",
+            "sage2",
+            "sageattention",
+            "fp8-dense",
+            "fp8",
+            "sol",
+            "sol-attn",
+            "sol-int8",
+            "sol-wgmma",
+            "sol-sage2",
+            "sol-fp8",
+        ] {
+            assert!(
+                AttentionBackend::parse(legacy).is_err(),
+                "legacy alias {legacy:?} must be refused"
+            );
+        }
         assert!(
             AttentionBackend::parse("sage3")
                 .unwrap_err()
@@ -4254,7 +4297,7 @@ mod tests {
     #[test]
     fn attention_table_enforces_zero_4bit_defaults_and_hardware_invariants() {
         // Exhaustive invariant: NO (ModelWorkload, InferenceProfile, SmArch, QuantLane) entry in
-        // AttentionTable may EVER resolve to a 4-bit backend (Attn4 or Sage3), and every resolved
+        // AttentionTable may EVER resolve to a 4-bit backend, and every resolved
         // backend must validate cleanly on its target SM architecture.
         for &workload in ModelWorkload::ALL {
             for &profile in InferenceProfile::ALL {
@@ -4331,7 +4374,7 @@ mod tests {
                                 {
                                     AttentionBackend::Auto
                                 } else {
-                                    AttentionBackend::Int8Dense
+                                    AttentionBackend::Int8Mma
                                 };
                                 assert_eq!(
                                     eff, expected,
@@ -4342,10 +4385,10 @@ mod tests {
                             if arch == SmArch::Sm103 {
                                 assert!(!matches!(
                                     eff,
-                                    AttentionBackend::Int8Dense
-                                        | AttentionBackend::SolInt8
-                                        | AttentionBackend::Sage2Fp8
-                                        | AttentionBackend::SolWgmma
+                                    AttentionBackend::Int8Mma
+                                        | AttentionBackend::BlockSparseInt8Mma
+                                        | AttentionBackend::Int8Fp8Wgmma
+                                        | AttentionBackend::BlockSparseInt8Fp8Wgmma
                                 ));
                             }
                         }
@@ -4365,12 +4408,12 @@ mod tests {
         }
 
         // 2. H3 Turbo 4+4 (`Fast`) & 2+6 (`Aggressive`), Regular 10+20 (`Fast`), Regenerate (`1+rest` / `0+all tau=1.75`).
-        //    Per `official.py:165-170`: blocks 0 & 1 are always dense (never sparse Sol); on consumer
-        //    `MmaSync`, blocks 0 & 1 run dense `Int8Dense`, while outlier-key blocks (45/48/49 with
+        //    Per `official.py:165-170`: blocks 0 & 1 are always dense (never sparse); on consumer
+        //    `MmaSync`, blocks 0 & 1 run dense `Int8Mma`, while outlier-key blocks (45/48/49 with
         //    `is_exact_layer=true`) stay 16-bit exact `Auto`.
         let turbo_fast = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm89);
-        assert_eq!(turbo_fast.backend, AttentionBackend::SolInt8);
-        assert_eq!(turbo_fast.dense_step_backend, AttentionBackend::Int8Dense);
+        assert_eq!(turbo_fast.backend, AttentionBackend::BlockSparseInt8Mma);
+        assert_eq!(turbo_fast.dense_step_backend, AttentionBackend::Int8Mma);
         assert_eq!(turbo_fast.dense_layers, vec![0, 1]);
         assert!(turbo_fast.outlier_layers.is_empty());
         assert_eq!(turbo_fast.dense_first_steps, 4);
@@ -4384,13 +4427,13 @@ mod tests {
             turbo_fast
                 .effective_backend_with_dense(SmArch::Sm89, 0, 4, 8, 10000, 1000, false, true)
                 .unwrap(),
-            AttentionBackend::Int8Dense
+            AttentionBackend::Int8Mma
         );
         assert_eq!(
             turbo_fast
                 .effective_backend_with_dense(SmArch::Sm89, 1, 4, 8, 10000, 1000, false, true)
                 .unwrap(),
-            AttentionBackend::Int8Dense
+            AttentionBackend::Int8Mma
         );
         assert_eq!(
             turbo_fast
@@ -4407,7 +4450,7 @@ mod tests {
             turbo_agg
                 .effective_backend(SmArch::Sm89, 5, 1, 8, 10000, 1000, false)
                 .unwrap(),
-            AttentionBackend::Int8Dense
+            AttentionBackend::Int8Mma
         );
 
         let reg_fast_4090 = AttentionPolicy::from_table(ModelWorkload::H3Regular, InferenceProfile::Fast, SmArch::Sm89);
@@ -4416,14 +4459,14 @@ mod tests {
         assert!(!reg_fast_4090.is_sparse_call(5, 9, 30, 10000, 1000, false));
         assert!(reg_fast_4090.is_sparse_call(5, 10, 30, 10000, 1000, false));
 
-        // On Hopper Sm90, native WGMMA Sol (`SolWgmma`) engages above `H3_DATACENTER_MIN_SOL_SEQ_LEN`
-        // (`16,384` tokens), while dense warmup steps, blocks 0 & 1 (`dense_layers`), and short
-        // sequences route to `Cudnn9` BF16 (measured 37.4s/step vs 44.6s/step for `Sage2Fp8` on
-        // H100 — already exact 16-bit BF16, so `outlier_layers` is empty), and auto-detected
-        // outlier-key blocks (45/48/49) stay on 16-bit lossless `Auto` (FA3).
+        // On Hopper Sm90, native WGMMA block-sparse (`BlockSparseInt8Fp8Wgmma`) engages above
+        // `H3_DATACENTER_MIN_SOL_SEQ_LEN` (`16,384` tokens), while dense warmup steps, blocks 0 & 1
+        // (`dense_layers`), and short sequences route to `Cudnn` BF16 (measured 37.4s/step vs
+        // 44.6s/step for `Int8Fp8Wgmma` on H100 — already exact 16-bit BF16, so `outlier_layers`
+        // is empty), and auto-detected outlier-key blocks (45/48/49) stay on 16-bit lossless `Auto`.
         let turbo_h100 = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm90);
-        assert_eq!(turbo_h100.backend, AttentionBackend::SolWgmma);
-        assert_eq!(turbo_h100.dense_step_backend, AttentionBackend::Cudnn9);
+        assert_eq!(turbo_h100.backend, AttentionBackend::BlockSparseInt8Fp8Wgmma);
+        assert_eq!(turbo_h100.dense_step_backend, AttentionBackend::Cudnn);
         assert_eq!(turbo_h100.dense_layers, vec![0, 1]);
         assert!(turbo_h100.outlier_layers.is_empty());
         assert_eq!(turbo_h100.min_seq_len, H3_DATACENTER_MIN_SOL_SEQ_LEN);
@@ -4431,13 +4474,13 @@ mod tests {
             turbo_h100
                 .effective_backend(SmArch::Sm90, 5, 2, 8, 33_000, 1000, false)
                 .unwrap(),
-            AttentionBackend::Cudnn9
+            AttentionBackend::Cudnn
         );
         assert_eq!(
             turbo_h100
                 .effective_backend(SmArch::Sm90, 5, 4, 8, 8_192, 512, false)
                 .unwrap(),
-            AttentionBackend::Cudnn9
+            AttentionBackend::Cudnn
         );
         for seq_len in [16_384usize, 33_000, 99_000] {
             assert!(turbo_h100.is_sparse_call(5, 4, 8, seq_len, 1000, false));
@@ -4445,64 +4488,64 @@ mod tests {
                 turbo_h100
                     .effective_backend(SmArch::Sm90, 5, 4, 8, seq_len, 1000, false)
                     .unwrap(),
-                AttentionBackend::SolWgmma
+                AttentionBackend::BlockSparseInt8Fp8Wgmma
             );
         }
         assert_eq!(
             turbo_h100
                 .effective_backend_with_dense(SmArch::Sm90, 0, 4, 8, 99_000, 1000, false, true)
                 .unwrap(),
-            AttentionBackend::Cudnn9
+            AttentionBackend::Cudnn
         );
         assert_eq!(
             turbo_h100
                 .effective_backend_with_dense(SmArch::Sm90, 1, 4, 8, 99_000, 1000, false, true)
                 .unwrap(),
-            AttentionBackend::Cudnn9
+            AttentionBackend::Cudnn
         );
 
-        // Explicit Sol pin on H100 clears `min_seq_len` to 0.
+        // Explicit block-sparse pin on H100 clears `min_seq_len` to 0.
         let h100_pinned_sol = turbo_h100
-            .with_validated_backend(AttentionBackend::SolWgmma, SmArch::Sm90)
+            .with_validated_backend(AttentionBackend::BlockSparseInt8Fp8Wgmma, SmArch::Sm90)
             .unwrap();
         assert_eq!(h100_pinned_sol.min_seq_len, 0);
         assert!(h100_pinned_sol.is_sparse_call(5, 4, 8, 4_096, 256, false));
 
-        // On Datacenter Blackwell Sm100 / Sm103 (`cr-387`), native `tcgen05` `SolFp8` engages above
-        // `H3_DATACENTER_MIN_SOL_SEQ_LEN`, while dense warmup steps, blocks 0 & 1 (`dense_layers`),
-        // and short sequences route to `Cudnn9` BF16 (matching Hopper #4772 — already exact 16-bit
-        // BF16, so `outlier_layers` is empty), and outlier-key layers stay exact `Auto`.
+        // On Datacenter Blackwell Sm100 / Sm103 (`cr-387`), native `tcgen05` `BlockSparseFp8Tcgen05`
+        // engages above `H3_DATACENTER_MIN_SOL_SEQ_LEN`, while dense warmup steps, blocks 0 & 1
+        // (`dense_layers`), and short sequences route to `Cudnn` BF16 (matching Hopper #4772 —
+        // already exact 16-bit BF16, so `outlier_layers` is empty), and outlier-key layers stay exact `Auto`.
         for arch in [SmArch::Sm100, SmArch::Sm103] {
             let pol = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, arch);
-            assert_eq!(pol.backend, AttentionBackend::SolFp8);
-            assert_eq!(pol.dense_step_backend, AttentionBackend::Cudnn9);
+            assert_eq!(pol.backend, AttentionBackend::BlockSparseFp8Tcgen05);
+            assert_eq!(pol.dense_step_backend, AttentionBackend::Cudnn);
             assert_eq!(pol.dense_layers, vec![0, 1]);
             assert!(pol.outlier_layers.is_empty());
             assert_eq!(pol.min_seq_len, H3_DATACENTER_MIN_SOL_SEQ_LEN);
             assert_eq!(
                 pol.effective_backend(arch, 5, 2, 8, 99_000, 1000, false)
                     .unwrap(),
-                AttentionBackend::Cudnn9
+                AttentionBackend::Cudnn
             );
             assert_eq!(
                 pol.effective_backend(arch, 5, 4, 8, 99_000, 1000, false)
                     .unwrap(),
-                AttentionBackend::SolFp8
+                AttentionBackend::BlockSparseFp8Tcgen05
             );
             assert_eq!(
                 pol.effective_backend_with_dense(arch, 0, 4, 8, 99_000, 1000, false, true)
                     .unwrap(),
-                AttentionBackend::Cudnn9
+                AttentionBackend::Cudnn
             );
             assert_eq!(
                 pol.effective_backend_with_dense(arch, 1, 4, 8, 99_000, 1000, false, true)
                     .unwrap(),
-                AttentionBackend::Cudnn9
+                AttentionBackend::Cudnn
             );
         }
 
         // Legacy AttentionPolicy JSON using `min_sol_seq_len` alias deserializes cleanly.
-        let legacy_json = r#"{"profile":"fast","backend":"sol_int8","exact_backend":"auto","dense_first_steps":4,"dense_last_steps":0,"outlier_layers":[0,1],"protected_prefix":0,"tau":1.0,"sol_block_size":64,"min_sol_seq_len":0}"#;
+        let legacy_json = r#"{"profile":"fast","backend":"block_sparse_int8_mma","exact_backend":"auto","dense_first_steps":4,"dense_last_steps":0,"outlier_layers":[0,1],"protected_prefix":0,"tau":1.0,"sol_block_size":64,"min_sol_seq_len":0}"#;
         let legacy_pol: AttentionPolicy = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(legacy_pol.min_seq_len, 0);
         assert!(legacy_pol.dense_layers.is_empty());
@@ -4529,46 +4572,41 @@ mod tests {
         assert!(has_outlier_key_gain(&h3_blk45_weights));
         assert!(!has_outlier_key_gain(&[]));
 
-        // 5. Arch validation: Sm103 refuses INT8 & WGMMA; Sage2Fp8/SolWgmma require Sm90;
-        //    Fp8Dense/SolFp8 require Blackwell tcgen05 (Sm100/Sm103); Sol alias adapts per arch;
-        //    Attn4 only on Sm80/86/89.
-        assert!(AttentionBackend::Sol.validate_for_arch(SmArch::Sm89).is_ok());
-        assert!(AttentionBackend::Sol.validate_for_arch(SmArch::Sm90).is_ok());
-        assert!(AttentionBackend::Sol.validate_for_arch(SmArch::Sm103).is_ok());
-        assert!(AttentionBackend::Int8Dense.validate_for_arch(SmArch::Sm103).is_err());
-        assert!(AttentionBackend::SolInt8.validate_for_arch(SmArch::Sm103).is_err());
-        assert!(AttentionBackend::Sage2Fp8.validate_for_arch(SmArch::Sm90).is_ok());
-        assert!(AttentionBackend::Sage2Fp8.validate_for_arch(SmArch::Sm89).is_err());
-        assert!(AttentionBackend::SolWgmma.validate_for_arch(SmArch::Sm90).is_ok());
-        assert!(AttentionBackend::SolWgmma.validate_for_arch(SmArch::Sm100).is_err());
-        assert!(AttentionBackend::Fp8Dense.validate_for_arch(SmArch::Sm100).is_ok());
-        assert!(AttentionBackend::Fp8Dense.validate_for_arch(SmArch::Sm103).is_ok());
-        assert!(AttentionBackend::Fp8Dense.validate_for_arch(SmArch::Sm89).is_err());
-        assert!(AttentionBackend::Fp8Dense.validate_for_arch(SmArch::Sm90).is_err());
-        assert!(AttentionBackend::Fp8Dense.validate_for_arch(SmArch::Sm120).is_err());
-        assert!(AttentionBackend::SolFp8.validate_for_arch(SmArch::Sm100).is_ok());
-        assert!(AttentionBackend::SolFp8.validate_for_arch(SmArch::Sm103).is_ok());
-        assert!(AttentionBackend::SolFp8.validate_for_arch(SmArch::Sm89).is_err());
-        assert!(AttentionBackend::SolFp8.validate_for_arch(SmArch::Sm120).is_err());
-        assert!(AttentionBackend::Attn4.validate_for_arch(SmArch::Sm89).is_ok());
-        assert!(AttentionBackend::Attn4.validate_for_arch(SmArch::Sm90).is_err());
-        assert!(AttentionBackend::Attn4.validate_for_arch(SmArch::Sm120).is_err());
+        // 5. Arch validation: Sm103 refuses INT8 & WGMMA; Int8Fp8Wgmma/BlockSparseInt8Fp8Wgmma require Sm90;
+        //    Fp8Tcgen05/BlockSparseFp8Tcgen05 require Blackwell tcgen05 (Sm100/Sm103).
+        assert!(AttentionBackend::Int8Mma.validate_for_arch(SmArch::Sm89).is_ok());
+        assert!(AttentionBackend::BlockSparseInt8Mma.validate_for_arch(SmArch::Sm89).is_ok());
+        assert!(AttentionBackend::Int8Mma.validate_for_arch(SmArch::Sm103).is_err());
+        assert!(AttentionBackend::BlockSparseInt8Mma.validate_for_arch(SmArch::Sm103).is_err());
+        assert!(AttentionBackend::Int8Fp8Wgmma.validate_for_arch(SmArch::Sm90).is_ok());
+        assert!(AttentionBackend::Int8Fp8Wgmma.validate_for_arch(SmArch::Sm89).is_err());
+        assert!(AttentionBackend::BlockSparseInt8Fp8Wgmma.validate_for_arch(SmArch::Sm90).is_ok());
+        assert!(AttentionBackend::BlockSparseInt8Fp8Wgmma.validate_for_arch(SmArch::Sm100).is_err());
+        assert!(AttentionBackend::Fp8Tcgen05.validate_for_arch(SmArch::Sm100).is_ok());
+        assert!(AttentionBackend::Fp8Tcgen05.validate_for_arch(SmArch::Sm103).is_ok());
+        assert!(AttentionBackend::Fp8Tcgen05.validate_for_arch(SmArch::Sm89).is_err());
+        assert!(AttentionBackend::Fp8Tcgen05.validate_for_arch(SmArch::Sm90).is_err());
+        assert!(AttentionBackend::Fp8Tcgen05.validate_for_arch(SmArch::Sm120).is_err());
+        assert!(AttentionBackend::BlockSparseFp8Tcgen05.validate_for_arch(SmArch::Sm100).is_ok());
+        assert!(AttentionBackend::BlockSparseFp8Tcgen05.validate_for_arch(SmArch::Sm103).is_ok());
+        assert!(AttentionBackend::BlockSparseFp8Tcgen05.validate_for_arch(SmArch::Sm89).is_err());
+        assert!(AttentionBackend::BlockSparseFp8Tcgen05.validate_for_arch(SmArch::Sm120).is_err());
 
         // 6. Banked ImageDiT policy:
         //    - Under `Fast`/`Aggressive`: block 0 exact, seq_len >= 2048 uses per-ArchClass dense
-        //      (`Cudnn9` on Hopper until FA3-class 8-bit beats it; strictly zero 4-bit!).
+        //      (`Cudnn` on Hopper until FA3-class 8-bit beats it; strictly zero 4-bit!).
         //    - Under default `Quality` (Owner decision 2026-12-17): consumer `MmaSync` quantized lanes
-        //      (`Int8ConvRot`/`Fp8Rowwise`/`Nvfp4`...) use `Int8Dense` (`seq_len >= 2048`, block 0 exact),
+        //      (`Int8ConvRot`/`Fp8Rowwise`/`Nvfp4`...) use `Int8Mma` (`seq_len >= 2048`, block 0 exact),
         //      while `--lane bf16`/`fp16`, `Exact`, and datacenter `Wgmma`/`Tcgen05` stay exact 16-bit `Auto`.
         for (arch, expected_dense) in [
-            (SmArch::Sm80, AttentionBackend::Int8Dense),
-            (SmArch::Sm86, AttentionBackend::Int8Dense),
-            (SmArch::Sm89, AttentionBackend::Int8Dense),
-            (SmArch::Sm120, AttentionBackend::Int8Dense),
-            (SmArch::Sm121, AttentionBackend::Int8Dense),
-            (SmArch::Sm90, AttentionBackend::Cudnn9),
-            (SmArch::Sm100, AttentionBackend::Cudnn9),
-            (SmArch::Sm103, AttentionBackend::Cudnn9),
+            (SmArch::Sm80, AttentionBackend::Int8Mma),
+            (SmArch::Sm86, AttentionBackend::Int8Mma),
+            (SmArch::Sm89, AttentionBackend::Int8Mma),
+            (SmArch::Sm120, AttentionBackend::Int8Mma),
+            (SmArch::Sm121, AttentionBackend::Int8Mma),
+            (SmArch::Sm90, AttentionBackend::Cudnn),
+            (SmArch::Sm100, AttentionBackend::Cudnn),
+            (SmArch::Sm103, AttentionBackend::Cudnn),
         ] {
             for profile in [InferenceProfile::Fast, InferenceProfile::Aggressive] {
                 let img = AttentionPolicy::from_table(ModelWorkload::ImageDit, profile, arch);
@@ -4578,7 +4616,7 @@ mod tests {
                     img.effective_backend(arch, 0, 0, 8, 4096, 0, false).unwrap(),
                     AttentionBackend::Auto
                 );
-                // Short sequences (< 2048) stay 16-bit lossless (`Auto` for lossy backends, `Cudnn9` on Sm90).
+                // Short sequences (< 2048) stay 16-bit lossless (`Auto` for lossy backends, `Cudnn` on Sm90).
                 let short_eff = img.effective_backend(arch, 1, 0, 8, 1024, 0, false).unwrap();
                 assert!(
                     !short_eff.is_lossy(),
@@ -4609,7 +4647,7 @@ mod tests {
                 AttentionBackend::Auto
             );
 
-            // Quality + quantized lanes: Int8Dense on consumer MmaSync, exact Auto on datacenter.
+            // Quality + quantized lanes: Int8Mma on consumer MmaSync, exact Auto on datacenter.
             for q_lane in [QuantLane::Int8ConvRot, QuantLane::Fp8Rowwise, QuantLane::Nvfp4] {
                 let q_pol = AttentionPolicy::from_table_for_lane(
                     ModelWorkload::ImageDit,
@@ -4618,7 +4656,7 @@ mod tests {
                     q_lane,
                 );
                 if matches!(ArchClass::from_sm_arch(arch), ArchClass::MmaSync) {
-                    assert_eq!(q_pol.backend, AttentionBackend::Int8Dense);
+                    assert_eq!(q_pol.backend, AttentionBackend::Int8Mma);
                     assert_eq!(q_pol.min_seq_len, IMAGE_QUANTIZED_DENSE_MIN_SEQ_LEN);
                     assert_eq!(q_pol.outlier_layers, vec![0]);
                     assert_eq!(
@@ -4631,11 +4669,11 @@ mod tests {
                     );
                     assert_eq!(
                         q_pol.effective_backend(arch, 1, 0, 8, 4096, 0, false).unwrap(),
-                        AttentionBackend::Int8Dense
+                        AttentionBackend::Int8Mma
                     );
                     assert_eq!(
                         q_pol.effective_backend(arch, 1, 0, 8, 16384, 0, false).unwrap(),
-                        AttentionBackend::Int8Dense
+                        AttentionBackend::Int8Mma
                     );
                 } else {
                     assert_eq!(q_pol.backend, AttentionBackend::Auto);
@@ -4660,33 +4698,33 @@ mod tests {
             }
         }
 
-        // 7. Hybrid 8-bit Dense + Sol-Sparse under Fast on sm_120: dense steps 0..4 and always-dense
-        //    blocks 0/1 route to `Int8Dense`, steps 4..8 on blocks >= 2 route to `SolInt8`, and
+        // 7. Hybrid 8-bit Dense + Block-Sparse under Fast on sm_120: dense steps 0..4 and always-dense
+        //    blocks 0/1 route to `Int8Mma`, steps 4..8 on blocks >= 2 route to `BlockSparseInt8Mma`, and
         //    outlier-key blocks (`is_exact_layer=true`, e.g. blocks 45/48/49) stay exact `Auto`.
         let h3_fast_5090 = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm120);
         assert_eq!(
             h3_fast_5090
                 .effective_backend(SmArch::Sm120, 5, 2, 8, 48000, 1000, false)
                 .unwrap(),
-            AttentionBackend::Int8Dense
+            AttentionBackend::Int8Mma
         );
         assert_eq!(
             h3_fast_5090
                 .effective_backend(SmArch::Sm120, 5, 4, 8, 48000, 1000, false)
                 .unwrap(),
-            AttentionBackend::SolInt8
+            AttentionBackend::BlockSparseInt8Mma
         );
         assert_eq!(
             h3_fast_5090
                 .effective_backend_with_dense(SmArch::Sm120, 0, 4, 8, 48000, 1000, false, true)
                 .unwrap(),
-            AttentionBackend::Int8Dense
+            AttentionBackend::Int8Mma
         );
         assert_eq!(
             h3_fast_5090
                 .effective_backend_with_dense(SmArch::Sm120, 1, 4, 8, 48000, 1000, false, true)
                 .unwrap(),
-            AttentionBackend::Int8Dense
+            AttentionBackend::Int8Mma
         );
         assert_eq!(
             h3_fast_5090
@@ -4697,12 +4735,12 @@ mod tests {
 
         // 8. Explicit non-sparse backend pins clear `dense_first_steps` / `dense_last_steps`
         //    and `min_seq_len` so callers never flip backends mid-denoise, while explicit sparse
-        //    Sol pins preserve `dense_first_steps` and clear only `min_seq_len`.
+        //    pins preserve `dense_first_steps` and clear only `min_seq_len`.
         for dense_pin in [
             AttentionBackend::Auto,
-            AttentionBackend::Cudnn9,
-            AttentionBackend::Fa2,
-            AttentionBackend::Int8Dense,
+            AttentionBackend::Cudnn,
+            AttentionBackend::FlashAttention,
+            AttentionBackend::Int8Mma,
         ] {
             let pinned = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm120)
                 .with_dense_windows(4, 2)
@@ -4729,11 +4767,11 @@ mod tests {
             );
         }
         let sparse_pin_turbo = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm120)
-            .with_validated_backend(AttentionBackend::SolInt8, SmArch::Sm120)
+            .with_validated_backend(AttentionBackend::BlockSparseInt8Mma, SmArch::Sm120)
             .unwrap();
         assert_eq!(sparse_pin_turbo.dense_first_steps, 4);
         let sparse_pin_reg = AttentionPolicy::from_table(ModelWorkload::H3Regular, InferenceProfile::Fast, SmArch::Sm90)
-            .with_validated_backend(AttentionBackend::SolWgmma, SmArch::Sm90)
+            .with_validated_backend(AttentionBackend::BlockSparseInt8Fp8Wgmma, SmArch::Sm90)
             .unwrap();
         assert_eq!(sparse_pin_reg.dense_first_steps, 10);
         assert_eq!(sparse_pin_reg.min_seq_len, 0);

@@ -2327,6 +2327,7 @@ const ON_DEMAND_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 pub(crate) fn is_sidecar_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("cozy_kernels_abi_version")
+        || lower.contains("kernel_table")
         || lower.contains("sidecar_abi_mismatch")
         || ((lower.contains("libstrassen_kernels_sm") || lower.contains("strassen_kernels_sm"))
             && (lower.contains("missing")

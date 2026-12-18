@@ -1,0 +1,32 @@
+[package]
+name = "strassen-kernels"
+description = "Precompiled per-SM CUDA/Metal kernel sidecars, C-ABI loader, SM dispatch catalog, bounded plan cache, and dispatch telemetry for Strassen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "strassen_kernels"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Dynamic per-SM CUDA sidecar loading (`libstrassen_kernels_sm{80,86,89,90,100,103,120,121}.so` / `.dll`).
+cuda = ["dep:libloading"]
+# Dynamic Apple Silicon `.metallib` loading (`strassen_kernels_apple.metallib`).
+metal = ["dep:libloading"]
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+libloading = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
