@@ -587,6 +587,54 @@ pub const fn cuda_driver_library_candidates() -> &'static [&'static str] {
     }
 }
 
+/// Ordered CUDA Runtime (`cudart`) dynamic library candidates for an explicit target OS.
+///
+/// - Windows: `["cudart64_13.dll", "cudart64_12.dll"]`
+/// - Linux / Unix: `["libcudart.so.13", "libcudart.so.12", "libcudart.so"]`
+pub const fn cudart_library_candidates_for_os(is_windows: bool) -> &'static [&'static str] {
+    if is_windows {
+        &["cudart64_13.dll", "cudart64_12.dll"]
+    } else {
+        &["libcudart.so.13", "libcudart.so.12", "libcudart.so"]
+    }
+}
+
+/// Ordered CUDA Runtime (`cudart`) dynamic library candidates for the current target OS.
+pub const fn cudart_library_candidates() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    {
+        cudart_library_candidates_for_os(true)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        cudart_library_candidates_for_os(false)
+    }
+}
+
+/// Ordered cuBLAS dynamic library candidates for an explicit target OS.
+///
+/// - Windows: `["cublas64_13.dll", "cublas64_12.dll"]`
+/// - Linux / Unix: `["libcublas.so.13", "libcublas.so.12", "libcublas.so"]`
+pub const fn cublas_library_candidates_for_os(is_windows: bool) -> &'static [&'static str] {
+    if is_windows {
+        &["cublas64_13.dll", "cublas64_12.dll"]
+    } else {
+        &["libcublas.so.13", "libcublas.so.12", "libcublas.so"]
+    }
+}
+
+/// Ordered cuBLAS dynamic library candidates for the current target OS.
+pub const fn cublas_library_candidates() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    {
+        cublas_library_candidates_for_os(true)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        cublas_library_candidates_for_os(false)
+    }
+}
+
 /// Ordered cuBLASLt dynamic library candidates for an explicit target OS.
 ///
 /// - Windows: `["cublasLt64_13.dll", "cublasLt64_12.dll"]`
@@ -722,6 +770,93 @@ pub fn windows_cublaslt_library_candidates() -> Vec<PathBuf> {
         exe_dir.as_deref(),
         cuda_path.as_deref(),
     )
+}
+
+/// Ordered search directories for bundled NVIDIA runtime libraries (`cudart`, `cuBLAS`,
+/// `cuBLASLt`, `cuDNN 9`), checking Cozy's sidecar directories FIRST so driver-only hosts
+/// without a system CUDA Toolkit load bundled libraries cleanly:
+///
+/// 1. Explicit `sidecar_dir` (directory beside the loaded per-SM sidecar, if known)
+/// 2. Versioned user sidecar dir (`<home>/.cozy/sidecars/v<CARGO_PKG_VERSION>`)
+/// 3. User Cozy lib dir (`<home>/.cozy/lib`)
+/// 4. User runtime cache (`<home>/.cozy/runtime/strassen`)
+/// 5. Executable dir (`<exe_dir>`), `<exe_dir>/../lib/cozy/strassen`, `<exe_dir>/../lib`
+/// 6. System Cozy dir (`/usr/local/lib/cozy/strassen` on Unix) or `%CUDA_PATH%\bin[\x64]` (Windows)
+pub fn cuda_runtime_lib_search_dirs(sidecar_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(dir) = sidecar_dir {
+        push_unique(dir.to_path_buf());
+    }
+    if let Some(home) = std::env::home_dir() {
+        push_unique(
+            home.join(".cozy")
+                .join("sidecars")
+                .join(format!("v{}", env!("CARGO_PKG_VERSION"))),
+        );
+        push_unique(home.join(".cozy").join("lib"));
+        push_unique(home.join(".cozy").join("runtime").join("strassen"));
+    }
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        push_unique(exe_dir.clone());
+        let prefix = match exe_dir.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => exe_dir.join(".."),
+        };
+        push_unique(prefix.join("lib").join("cozy").join("strassen"));
+        push_unique(prefix.join("lib"));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        push_unique(PathBuf::from("/usr/local/lib").join("cozy").join("strassen"));
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(cuda) = std::env::var_os("CUDA_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        push_unique(cuda.join("bin").join("x64"));
+        push_unique(cuda.join("bin"));
+    }
+    dirs
+}
+
+/// Ordered dynamic library candidate paths for `lib_names` across Linux and Windows,
+/// probing [`cuda_runtime_lib_search_dirs`] first, then bare library names (OS loader search),
+/// and finally `/usr/local/cuda/lib64` on Unix.
+pub fn cuda_runtime_library_candidates(
+    lib_names: &[&str],
+    sidecar_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !path.as_os_str().is_empty() && !out.contains(&path) {
+            out.push(path);
+        }
+    };
+    for dir in cuda_runtime_lib_search_dirs(sidecar_dir) {
+        for &name in lib_names {
+            push_unique(dir.join(name));
+        }
+    }
+    for &name in lib_names {
+        push_unique(PathBuf::from(name));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let cuda_lib64 = Path::new("/usr/local/cuda/lib64");
+        for &name in lib_names {
+            push_unique(cuda_lib64.join(name));
+        }
+    }
+    out
 }
 
 /// Build the ordered list of Strassen kernel sidecar search paths for `arch` using explicit

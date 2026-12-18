@@ -502,11 +502,78 @@ fn is_dir_writable(dir: &Path) -> bool {
         .is_ok()
 }
 
+/// Standard host system CUDA / cuDNN library search directories for `target`, used so
+/// machines and GPU pods with system-installed CUDA 13 + cuDNN 9 are not spuriously marked
+/// incomplete when checking runtime libraries alongside Cozy's sidecar directory.
+pub fn system_cuda_lib_dirs(target: &str) -> Vec<PathBuf> {
+    if target != CURRENT_TARGET {
+        return Vec::new();
+    }
+    match target {
+        "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" => [
+            "/usr/local/cuda/lib64",
+            "/usr/lib/x86_64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+            "/usr/lib64",
+            "/lib/x86_64-linux-gnu",
+            "/lib/aarch64-linux-gnu",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .collect(),
+        "x86_64-pc-windows-msvc" => {
+            let mut dirs = Vec::new();
+            if let Some(cuda) = std::env::var_os("CUDA_PATH")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+            {
+                for sub in [cuda.join("bin").join("x64"), cuda.join("bin")] {
+                    if sub.is_dir() && !dirs.contains(&sub) {
+                        dirs.push(sub);
+                    }
+                }
+            }
+            dirs
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Checks whether any directory in `dirs` contains an exact major-versioned Linux shared library
+/// SONAME (e.g. `libcudnn.so.9`) or a patch-versioned sibling (`libcudnn.so.9.29.0`).
+pub fn has_versioned_so_major(dirs: &[&Path], soname: &str) -> bool {
+    let dot_prefix = format!("{soname}.");
+    for dir in dirs {
+        if dir.join(soname).is_file() {
+            return true;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let matches = name == soname
+                || name
+                    .strip_prefix(&dot_prefix)
+                    .is_some_and(|ver| {
+                        !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                    });
+            if matches && entry.path().is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Checks whether all required native sidecars for `(target, backend)` are installed.
 ///
 /// The Strassen runtime is embedded inside `cozy` (`cozy __cozy_runtime`, `cl-1359`), so only
-/// native GPU sidecars (`cozy-llama` + llama/ggml libs, Windows CUDA DLLs or Apple `.metallib`,
-/// and the matching per-SM CUDA kernel library) are required.
+/// native GPU sidecars (`cozy-llama` + llama/ggml libs, bundled or system CUDA/cuDNN runtime libs,
+/// or Apple `.metallib`, and the matching per-SM CUDA kernel library) are required.
 pub fn check_completeness_with(
     dirs: &SidecarDirs,
     target: &str,
@@ -514,6 +581,18 @@ pub fn check_completeness_with(
 ) -> CompletenessReport {
     let bin_dirs = dirs.all_bin_dirs();
     let lib_dirs = dirs.all_lib_dirs();
+    let sys_cuda_dirs = if cfg!(test) {
+        Vec::new()
+    } else {
+        system_cuda_lib_dirs(target)
+    };
+    let mut cuda_lib_dirs = lib_dirs.clone();
+    for dir in &sys_cuda_dirs {
+        let p = dir.as_path();
+        if !cuda_lib_dirs.contains(&p) {
+            cuda_lib_dirs.push(p);
+        }
+    }
     let mut missing_runtime = Vec::new();
     let mut missing_sm = Vec::new();
 
@@ -525,6 +604,16 @@ pub fn check_completeness_with(
             for lib in ["libllama", "libggml", "libggml-cuda"] {
                 if !has_shared_lib_prefix(&lib_dirs, lib, ".so") {
                     missing_runtime.push(format!("{lib}.so"));
+                }
+            }
+            for soname in [
+                "libcudart.so.13",
+                "libcublas.so.13",
+                "libcublasLt.so.13",
+                "libcudnn.so.9",
+            ] {
+                if !has_versioned_so_major(&cuda_lib_dirs, soname) {
+                    missing_runtime.push(soname.to_owned());
                 }
             }
         }
@@ -543,6 +632,9 @@ pub fn check_completeness_with(
                 if !has_any_file(&lib_dirs, &[dll]) {
                     missing_runtime.push(dll.to_owned());
                 }
+            }
+            if !has_any_file(&cuda_lib_dirs, &["cudnn64_9.dll"]) {
+                missing_runtime.push("cudnn64_9.dll".to_owned());
             }
         }
         "aarch64-apple-darwin" => {
@@ -815,6 +907,10 @@ mod tests {
                 "libllama.so.0",
                 "libggml.so.0",
                 "libggml-cuda.so.0",
+                "libcudart.so.13",
+                "libcublas.so.13",
+                "libcublasLt.so.13",
+                "libcudnn.so.9",
                 "libstrassen_kernels_sm89.so",
             ] {
                 fs::write(dir.path().join(file), b"ok").unwrap();

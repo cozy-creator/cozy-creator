@@ -28,11 +28,13 @@ pub use plan_cache::{
 pub use catalog::{
     KernelCategory, KernelDescriptor, KernelRegistry, NATIVE_KERNEL_INVENTORY, SmArch,
     TARGET_BUNDLE_FOOTPRINT_MAX_MIB, TARGET_BUNDLE_FOOTPRINT_MIN_MIB,
-    TARGET_PER_SM_SIDECAR_MAX_MIB, TARGET_PER_SM_SIDECAR_MIN_MIB, cublaslt_library_candidates,
+    TARGET_PER_SM_SIDECAR_MAX_MIB, TARGET_PER_SM_SIDECAR_MIN_MIB, cublas_library_candidates,
+    cublas_library_candidates_for_os, cublaslt_library_candidates,
     cublaslt_library_candidates_for_os, cuda_driver_library_candidates,
-    cuda_driver_library_candidates_for_os, cudnn_library_candidates,
-    cudnn_library_candidates_for_os, discover_sidecar_path, sidecar_search_candidates,
-    sidecar_search_candidates_with, windows_cublaslt_library_candidates,
+    cuda_driver_library_candidates_for_os, cuda_runtime_lib_search_dirs,
+    cuda_runtime_library_candidates, cudart_library_candidates, cudart_library_candidates_for_os,
+    cudnn_library_candidates, cudnn_library_candidates_for_os, discover_sidecar_path,
+    sidecar_search_candidates, sidecar_search_candidates_with, windows_cublaslt_library_candidates,
     windows_cuda_dll_search_dirs, windows_dll_candidates_with,
 };
 

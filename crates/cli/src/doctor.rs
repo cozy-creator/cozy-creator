@@ -115,10 +115,13 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     if let Some((m, status)) = machine.as_ref().and_then(|m| Some((m, m.status.as_ref()?))).filter(|(_, status)| status.disk_total_bytes > 0) {
         checks.push(disk(&m.name, status));
     }
-    if check_local_gpu
-        && let Some(check) = gpu_sidecars_check(ctx, args.install_gpu, args.fix).await
-    {
-        checks.push(check);
+    if check_local_gpu {
+        if let Some(check) = gpu_sidecars_check(ctx, args.install_gpu, args.fix).await {
+            checks.push(check);
+        }
+        if let Some(check) = cudnn_check(ctx) {
+            checks.push(check);
+        }
     }
     let healthy = checks.iter().all(|c| c.ok);
     let code = if healthy { ExitCode::SUCCESS } else { ExitCode::FAILURE };
@@ -579,6 +582,28 @@ async fn gpu_sidecars_check(ctx: &Context, install_gpu: bool, fix: bool) -> Opti
     }
 
     None
+}
+
+fn cudnn_check(ctx: &Context) -> Option<Check> {
+    let exe = installed(&ctx.home).ok();
+    let status = api::sidecars::inspect_local(&ctx.home, exe.as_deref());
+    if !matches!(status.probe.backend, Some(api::sidecars::GpuBackend::Cuda(_))) {
+        return None;
+    }
+    let lib_dirs = status
+        .dirs
+        .as_ref()
+        .map(api::sidecars::SidecarDirs::all_lib_dirs)
+        .unwrap_or_default();
+    match platform::gpu::probe_cudnn_version(&lib_dirs) {
+        Some((major, minor, patch)) => {
+            Some(Check::ok("cudnn", format!("cuDNN {major}.{minor}.{patch}")))
+        }
+        None => Some(Check::bad(
+            "cudnn",
+            "cuDNN 9 not found; run `cozy doctor --install-gpu` or `cozy update --sidecars`",
+        )),
+    }
 }
 
 fn format_gpu_ready(backend: Option<&api::sidecars::GpuBackend>, lib_dir: Option<&Path>) -> String {

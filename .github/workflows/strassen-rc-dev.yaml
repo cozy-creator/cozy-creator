@@ -114,16 +114,14 @@ jobs:
           done
           sm_arches_slug="${arches//,/-}"
 
-          # Normalize CMAKE_CUDA_ARCHITECTURES identically to strassen-publish.yaml (103 -> 100 PTX,
-          # 121 -> 120 PTX) so both workflows share the exact same prebuilt llama.cpp and ccache keys (xs-259).
+          # Normalize CMAKE_CUDA_ARCHITECTURES identically to strassen-publish.yaml (103 -> 100,
+          # emit native 121-real for GB10, every entry -real to drop unused PTX, cr-384 BD-1)
+          # so both workflows share the exact same prebuilt llama.cpp and ccache keys (xs-259).
           IFS=',' read -r -a raw_sm_list <<< "$arches"
-          need_100_ptx=0
-          need_120_ptx=0
           norm_sm_list=()
           for sm in "${raw_sm_list[@]}"; do
             case "$sm" in
-              103) need_100_ptx=1; sm="100" ;;
-              121) need_120_ptx=1; sm="120" ;;
+              103) sm="100" ;;
             esac
             seen=0
             if [ "${#norm_sm_list[@]}" -gt 0 ]; then
@@ -139,14 +137,8 @@ jobs:
             fi
           done
           cuda_arch_list=()
-          last_idx=$(( ${#norm_sm_list[@]} - 1 ))
-          for i in "${!norm_sm_list[@]}"; do
-            sm="${norm_sm_list[$i]}"
-            if [ "$i" -eq "$last_idx" ] || { [ "$sm" = "100" ] && [ "$need_100_ptx" -eq 1 ]; } || { [ "$sm" = "120" ] && [ "$need_120_ptx" -eq 1 ]; }; then
-              cuda_arch_list+=("${sm}")
-            else
-              cuda_arch_list+=("${sm}-real")
-            fi
+          for sm in "${norm_sm_list[@]}"; do
+            cuda_arch_list+=("${sm}-real")
           done
           llama_cuda_arches="$(IFS=';'; echo "${cuda_arch_list[*]}")"
           llama_cuda_arches_slug="${llama_cuda_arches//;/_}"

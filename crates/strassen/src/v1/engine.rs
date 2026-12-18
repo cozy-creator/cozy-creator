@@ -1719,7 +1719,11 @@ impl Engine {
         let driver = runtime.driver_arc();
         let vmm_scratch_supported = driver.supports_vmm(device);
 
-        let cublas = CublasLt::load()?;
+        let sidecar_dir = config
+            .sidecar_path
+            .as_deref()
+            .and_then(|p| if p.is_dir() { Some(p) } else { p.parent() });
+        let cublas = CublasLt::load_with_sidecar_dir(sidecar_dir)?;
         let ops = match &config.sidecar_path {
             Some(path) => StrassenKernelOps::load(path)?,
             None => StrassenKernelOps::discover_and_load(arch)?,

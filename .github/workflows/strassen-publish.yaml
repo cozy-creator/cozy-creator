@@ -177,15 +177,13 @@ jobs:
           done
           sm_arches_slug="${arches//,/-}"
 
-          # Normalize CMAKE_CUDA_ARCHITECTURES identically to strassen-rc-dev.yaml (103 -> 100 PTX,
-          # 121 -> 120 PTX) so both workflows share the exact same prebuilt llama.cpp and ccache keys (xs-259).
-          need_100_ptx=0
-          need_120_ptx=0
+          # Normalize CMAKE_CUDA_ARCHITECTURES identically to strassen-rc-dev.yaml (103 -> 100,
+          # emit native 121-real for GB10, every entry -real to drop unused PTX, cr-384 BD-1)
+          # so both workflows share the exact same prebuilt llama.cpp and ccache keys (xs-259).
           norm_sm_list=()
           for sm in "${requested[@]}"; do
             case "$sm" in
-              103) need_100_ptx=1; sm="100" ;;
-              121) need_120_ptx=1; sm="120" ;;
+              103) sm="100" ;;
             esac
             seen=0
             if [ "${#norm_sm_list[@]}" -gt 0 ]; then
@@ -201,14 +199,8 @@ jobs:
             fi
           done
           cuda_arch_list=()
-          last_idx=$(( ${#norm_sm_list[@]} - 1 ))
-          for i in "${!norm_sm_list[@]}"; do
-            sm="${norm_sm_list[$i]}"
-            if [ "$i" -eq "$last_idx" ] || { [ "$sm" = "100" ] && [ "$need_100_ptx" -eq 1 ]; } || { [ "$sm" = "120" ] && [ "$need_120_ptx" -eq 1 ]; }; then
-              cuda_arch_list+=("${sm}")
-            else
-              cuda_arch_list+=("${sm}-real")
-            fi
+          for sm in "${norm_sm_list[@]}"; do
+            cuda_arch_list+=("${sm}-real")
           done
           llama_cuda_arches="$(IFS=';'; echo "${cuda_arch_list[*]}")"
           llama_cuda_arches_slug="${llama_cuda_arches//;/_}"
@@ -624,7 +616,7 @@ jobs:
     needs: [plan, build-llama-linux]
     if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.build-llama-linux.result == 'success' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       attestations: write
       contents: read
@@ -635,11 +627,20 @@ jobs:
         include:
           - name: linux-x86_64
             target: x86_64-unknown-linux-gnu
+            cuda_arch: linux-x86_64
             archive: tar.gz
           - name: linux-aarch64
             target: aarch64-unknown-linux-gnu
+            cuda_arch: linux-sbsa
             archive: tar.gz
     steps:
+      - name: Install patchelf
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends patchelf
+
       - name: Download prebuilt Linux CUDA cozy-llama bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -650,9 +651,11 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          CUDA_ARCH: ${{ matrix.cuda_arch }}
         run: |
           set -euo pipefail
-          # Stage archive: strassen-runtime-<target>.tar.gz (cozy-llama + libllama/libmtmd/libggml*).
+          # Stage archive: strassen-runtime-<target>.tar.gz (cozy-llama + libllama/libmtmd/libggml*
+          # + SHA-256 verified NVIDIA CUDA 13.2 cudart/cuBLAS/cuBLASLt & cuDNN 9.29 runtime libs, xs-268).
           # Standalone cozy-runtime is retired (cl-1359): the runtime ships embedded inside `cozy`.
           stage="dist/strassen-runtime-$TARGET"
           rm -rf "$stage"
@@ -663,10 +666,89 @@ jobs:
           tar -xzf "$bundle" -C "$stage"
           [ -x "$stage/cozy-llama" ] || { echo "::error::$bundle did not provide executable cozy-llama"; exit 1; }
 
-          # Verify bundled cozy-llama + llama.cpp shared libs via ELF DT_NEEDED
+          # Fetch SHA-256 verified NVIDIA CUDA 13.2 (redistrib_13.2.0.json) and cuDNN 9.29.0
+          # (redistrib_9.29.0.json) runtime .so libraries so driver-only Linux hosts with only
+          # libcuda.so.1 run without installing a system CUDA Toolkit or cuDNN.
+          redist_tmp="$(mktemp -d)"
+          trap 'rm -rf "$redist_tmp"' EXIT
+
+          fetch_redist_libs() {
+            local url="$1"
+            local expected_sha="$2"
+            shift 2
+            local pkg="$redist_tmp/pkg.tar.xz"
+            local out="$redist_tmp/out"
+            rm -rf "$pkg" "$out"
+            mkdir -p "$out"
+
+            curl -fsSL --retry 5 --retry-all-errors -o "$pkg" "$url"
+            printf '%s  %s\n' "$expected_sha" "$pkg" | sha256sum --check --strict
+
+            local patterns=()
+            local soname
+            for soname in "$@"; do
+              patterns+=("*/lib*/${soname}*")
+            done
+            tar -xJf "$pkg" -C "$out" --wildcards "${patterns[@]}"
+
+            for soname in "$@"; do
+              local src
+              src="$(find "$out" -maxdepth 3 -name "$soname" ! -path '*/stubs/*' -print -quit)"
+              if [ -z "$src" ]; then
+                echo "::error::expected runtime library '$soname' not found in $url"
+                exit 1
+              fi
+              cp -L "$src" "$stage/$soname"
+              chmod 0755 "$stage/$soname"
+              patchelf --force-rpath --set-rpath '$ORIGIN' "$stage/$soname"
+            done
+            rm -rf "$pkg" "$out"
+          }
+
+          cuda_base="https://developer.download.nvidia.com/compute/cuda/redist"
+          cudnn_base="https://developer.download.nvidia.com/compute/cudnn/redist"
+          case "$CUDA_ARCH" in
+            linux-x86_64)
+              cudart_rel="cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-13.2.51-archive.tar.xz"
+              cudart_sha="539edc1056e44d319f2112e9971c6415d78d4dde04b3f6ffbd20ec808e718526"
+              cublas_rel="libcublas/linux-x86_64/libcublas-linux-x86_64-13.3.0.5-archive.tar.xz"
+              cublas_sha="9f3c23d55b098d9159c435db59f228df79493152a778d4d367e7d60470d8c64b"
+              cudnn_rel="cudnn/linux-x86_64/cudnn-linux-x86_64-9.29.0.40_cuda13-archive.tar.xz"
+              cudnn_sha="2d3bd3b2a0eea4ac499f6c42004d14c38bb485bb771f7df1c445baf0352cb9c6"
+              ;;
+            linux-sbsa)
+              cudart_rel="cuda_cudart/linux-sbsa/cuda_cudart-linux-sbsa-13.2.51-archive.tar.xz"
+              cudart_sha="379363621c59c8d6faeea2f7a527eae91fc7db8cb2121cb42fe7972a48462f67"
+              cublas_rel="libcublas/linux-sbsa/libcublas-linux-sbsa-13.3.0.5-archive.tar.xz"
+              cublas_sha="edadce2ec8d997ffb08f5a1c4ee6b1d14a2c883f2aa11e1d3208b4f077d9225f"
+              cudnn_rel="cudnn/linux-sbsa/cudnn-linux-sbsa-9.29.0.40_cuda13-archive.tar.xz"
+              cudnn_sha="1898267b3cd5e8349d2c6b078348c5eba8c99c1b954c14ac2abe2304bf038518"
+              ;;
+            *)
+              echo "::error::unsupported CUDA_ARCH '$CUDA_ARCH'"
+              exit 1
+              ;;
+          esac
+
+          fetch_redist_libs "$cuda_base/$cudart_rel" "$cudart_sha" \
+            libcudart.so.13
+          fetch_redist_libs "$cuda_base/$cublas_rel" "$cublas_sha" \
+            libcublas.so.13 \
+            libcublasLt.so.13
+          fetch_redist_libs "$cudnn_base/$cudnn_rel" "$cudnn_sha" \
+            libcudnn.so.9 \
+            libcudnn_ops.so.9 \
+            libcudnn_graph.so.9 \
+            libcudnn_cnn.so.9 \
+            libcudnn_engines_precompiled.so.9 \
+            libcudnn_engines_runtime_compiled.so.9 \
+            libcudnn_heuristic.so.9
+
+          # Verify bundled cozy-llama + llama.cpp + CUDA/cuDNN shared libs via ELF DT_NEEDED
           # (full ldd + --self-check under CUDA 13.2 ran in build-llama-linux).
           shopt -s nullglob
-          for bin in "$stage/cozy-llama" "$stage"/libllama*.so* "$stage"/libmtmd*.so* "$stage"/libggml*.so*; do
+          for bin in "$stage/cozy-llama" "$stage"/libllama*.so* "$stage"/libmtmd*.so* "$stage"/libggml*.so* \
+            "$stage"/libcudart.so.13 "$stage"/libcublas*.so.13 "$stage"/libcudnn*.so.9; do
             [ -L "$bin" ] && continue
             echo "=== readelf -d $bin (NEEDED) ==="
             needed="$(readelf -d "$bin" | grep '(NEEDED)' || true)"
@@ -678,7 +760,7 @@ jobs:
             while IFS= read -r dep; do
               [ -z "$dep" ] && continue
               case "$dep" in
-                libllama*.so* | libmtmd*.so* | libggml*.so*)
+                libllama*.so* | libmtmd*.so* | libggml*.so* | libcudart.so.13* | libcublas*.so.13* | libcudnn*.so.9*)
                   if [ ! -e "$stage/$dep" ]; then
                     echo "::error::$bin requires bundled library '$dep' missing from $stage"
                     exit 1
@@ -812,9 +894,41 @@ jobs:
           $CudaBin = Join-Path $CudaRoot "bin"
           $CudaBinX64 = Join-Path $CudaRoot "bin\x64"
           $NvvmBin = Join-Path $CudaRoot "nvvm\bin"
-          foreach ($Dll in @("cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll")) {
+
+          # Always fetch SHA-256 verified cuDNN 9.29.0 (cuda13, redistrib_9.29.0.json) runtime DLLs
+          # so consumer Windows hosts run cuDNN 9 Flash SDPA + Conv2d/Conv3d out of the box (xs-268).
+          $CudnnUrl = "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.29.0.40_cuda13-archive.zip"
+          $CudnnSha256 = "45ef0ef560be027d3d3febacf6c1025a055766ff029f585bdd80481ec6078e3a"
+          $CudnnZip = Join-Path $env:RUNNER_TEMP "cudnn-windows-x86_64-9.29.0.40_cuda13-archive.zip"
+          curl.exe -fsSL --retry 5 --retry-all-errors -o $CudnnZip $CudnnUrl
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download $CudnnUrl" }
+          $ActualCudnn = (Get-FileHash -Path $CudnnZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($ActualCudnn -ne $CudnnSha256) { throw "SHA-256 mismatch for cuDNN: got $ActualCudnn expected $CudnnSha256" }
+          $CudnnDlls = @(
+            "cudnn64_9.dll",
+            "cudnn_ops64_9.dll",
+            "cudnn_graph64_9.dll",
+            "cudnn_cnn64_9.dll",
+            "cudnn_engines_precompiled64_9.dll",
+            "cudnn_engines_runtime_compiled64_9.dll",
+            "cudnn_heuristic64_9.dll"
+          )
+          $CudnnArchive = [System.IO.Compression.ZipFile]::OpenRead($CudnnZip)
+          try {
+            foreach ($Dll in $CudnnDlls) {
+              $Entry = $CudnnArchive.Entries | Where-Object { $_.FullName -like "*/bin/x64/$Dll" } | Select-Object -First 1
+              if (-not $Entry) { throw "Expected cuDNN runtime DLL '$Dll' not found in $CudnnZip" }
+              [System.IO.Compression.ZipFileExtensions]::ExtractToFile($Entry, (Join-Path $CudaBinX64 $Dll), $true)
+            }
+          }
+          finally {
+            $CudnnArchive.Dispose()
+          }
+          Remove-Item -Force $CudnnZip -ErrorAction SilentlyContinue
+
+          foreach ($Dll in (@("cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll") + $CudnnDlls)) {
             if (-not (Test-Path -LiteralPath (Join-Path $CudaBinX64 $Dll) -PathType Leaf)) {
-              throw "Expected CUDA runtime DLL '$Dll' not found at $CudaBinX64 after redistrib extraction"
+              throw "Expected CUDA/cuDNN runtime DLL '$Dll' not found at $CudaBinX64 after redistrib extraction"
             }
           }
           if ($env:LLAMA_PREBUILT_HIT -ne "true") {
@@ -867,11 +981,22 @@ jobs:
 
           $CudaRoot = $env:CUDA_PATH
           $CudaBinX64 = Join-Path $CudaRoot "bin\x64"
-          $BundledCudaDlls = @("cublasLt64_13.dll", "cublas64_13.dll", "cudart64_13.dll")
+          $BundledCudaDlls = @(
+            "cublasLt64_13.dll",
+            "cublas64_13.dll",
+            "cudart64_13.dll",
+            "cudnn64_9.dll",
+            "cudnn_ops64_9.dll",
+            "cudnn_graph64_9.dll",
+            "cudnn_cnn64_9.dll",
+            "cudnn_engines_precompiled64_9.dll",
+            "cudnn_engines_runtime_compiled64_9.dll",
+            "cudnn_heuristic64_9.dll"
+          )
           foreach ($Dll in $BundledCudaDlls) {
             $SrcDll = Join-Path $CudaBinX64 $Dll
             if (-not (Test-Path -LiteralPath $SrcDll -PathType Leaf)) {
-              throw "Missing CUDA runtime DLL $SrcDll"
+              throw "Missing CUDA/cuDNN runtime DLL $SrcDll"
             }
             Copy-Item -LiteralPath $SrcDll -Destination (Join-Path $StageDir $Dll) -Force
           }

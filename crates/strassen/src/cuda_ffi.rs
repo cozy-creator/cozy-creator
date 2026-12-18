@@ -3366,16 +3366,20 @@ fn open_dynamic_library(path: &std::path::Path) -> std::result::Result<Library, 
 
 impl CublasLt {
     /// Load `cuBLASLt` dynamically (`cublasLt64_13.dll`/`cublasLt64_12.dll` on Windows;
-    /// `libcublasLt.so.13`/`libcublasLt.so.12`/`libcublasLt.so` on Linux) and eagerly initialize
+    /// `libcublasLt.so.13`/`libcublasLt.so.12`/`libcublasLt.so` on Linux), searching Cozy's
+    /// sidecar library directories first before standard OS loader paths, and eagerly initialize
     /// its handle.
     pub fn load() -> Result<Self> {
-        #[cfg(target_os = "windows")]
-        let candidates = crate::kernels::windows_cublaslt_library_candidates();
-        #[cfg(not(target_os = "windows"))]
-        let candidates: Vec<std::path::PathBuf> = crate::kernels::cublaslt_library_candidates()
-            .iter()
-            .map(std::path::PathBuf::from)
-            .collect();
+        Self::load_with_sidecar_dir(None)
+    }
+
+    /// Load `cuBLASLt` dynamically, probing `sidecar_dir` (if provided) and Cozy's sidecar
+    /// library directories before standard OS loader paths.
+    pub fn load_with_sidecar_dir(sidecar_dir: Option<&std::path::Path>) -> Result<Self> {
+        let candidates = crate::kernels::cuda_runtime_library_candidates(
+            crate::kernels::cublaslt_library_candidates(),
+            sidecar_dir,
+        );
         let mut errors = Vec::new();
         let mut loaded = None;
         for candidate in &candidates {

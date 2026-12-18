@@ -16,7 +16,7 @@ clap.workspace = true
 clap_complete.workspace = true
 comfy-table.workspace = true
 crossterm.workspace = true
-platform = { workspace = true, features = ["fetch"] }
+platform = { workspace = true, features = ["fetch", "gpu"] }
 api = { workspace = true, features = ["tools", "update"] }
 cozy-package.workspace = true
 futures-util = { workspace = true, features = ["alloc"] }

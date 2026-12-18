@@ -135,6 +135,14 @@ if ! command -v "${NVCC}" >/dev/null 2>&1; then
     exit 1
 fi
 
+NVCC_LAUNCHER=()
+if command -v ccache >/dev/null 2>&1; then
+    NVCC_LAUNCHER=(ccache)
+    export CCACHE_BASEDIR="${CCACHE_BASEDIR:-${REPO_ROOT}}"
+    export CCACHE_NOHASHDIR="${CCACHE_NOHASHDIR:-1}"
+    echo "[strassen-kernels] using ccache launcher (CCACHE_BASEDIR=${CCACHE_BASEDIR})"
+fi
+
 mkdir -p "$(dirname "${OUT_PATH}")"
 BUILD_TMP="$(mktemp -d "${TMPDIR:-/tmp}/strassen-kernels-sm${ARCH}.XXXXXX")"
 trap 'rm -rf "${BUILD_TMP}"' EXIT
@@ -196,9 +204,9 @@ UNIT_IDX=0
 run_nvcc() {
     if [[ "${BUILD_JOBS}" -le 1 ]]; then
         if [[ "${CHECK_SPILLS}" == "1" ]]; then
-            "${NVCC}" "$@" 2>&1 | tee -a "${PTXAS_LOG}"
+            ${NVCC_LAUNCHER[@]+"${NVCC_LAUNCHER[@]}"} "${NVCC}" "$@" 2>&1 | tee -a "${PTXAS_LOG}"
         else
-            "${NVCC}" "$@"
+            ${NVCC_LAUNCHER[@]+"${NVCC_LAUNCHER[@]}"} "${NVCC}" "$@"
         fi
         return 0
     fi
@@ -223,7 +231,7 @@ run_nvcc() {
     UNIT_DESCS+=("$*")
     (
         rc=0
-        "${NVCC}" "$@" >"${log}" 2>&1 || rc=$?
+        ${NVCC_LAUNCHER[@]+"${NVCC_LAUNCHER[@]}"} "${NVCC}" "$@" >"${log}" 2>&1 || rc=$?
         printf '%d\n' "${rc}" >"${done_f}.tmp"
         mv "${done_f}.tmp" "${done_f}"
         exit "${rc}"
