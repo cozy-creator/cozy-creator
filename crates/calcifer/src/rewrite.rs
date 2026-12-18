@@ -983,6 +983,15 @@ fn shared_subject_groups<'a>(
 /// prompts while still filling in creative details when the draft explicitly invites design.
 const REFERENCE_FAITHFULNESS_RULE: &str = "- Reference faithfulness (mandatory): NEVER fabricate unrequested additions or substitutions — do NOT invent new clothing/outfits, accessories, props, or unsolicited text labels/captions (e.g., do NOT invent a garment or add `labeled as \"Angry\"`) when the draft is specific or grounded in reference image(s) (where references already supply appearance/clothing or the user asked for a clean/empty background). Keep appearance and clothing faithful to the attached reference image(s) unless the draft explicitly requests a change, and ONLY invent creative visual details when the draft is deliberately open-ended or explicitly invites original design (e.g., \"give them each a unique design\").\n";
 
+/// Shared style/medium-conversion rule injected whenever image references are attached (`cl-1422`):
+/// ensures Enhance writes explicit target-medium descriptions without contradicting the request by
+/// preserving the source reference's drawing/anime/CGI/photographic style.
+const STYLE_CONVERSION_RULE: &str = "- Medium / style conversion (mandatory): when the draft asks to change the visual medium or rendering style (e.g., \"make it realistic\", \"real photo\", \"live action\", or the reverse such as converting a photograph into anime, illustration, or painting), describe the finished result explicitly in the requested target medium (for realistic/photo requests: a candid real-world camera photograph with natural skin texture, authentic fabrics, and physical lighting, explicitly stating it is NOT anime, an illustration, a 3D render, or CGI), list every concrete element to preserve (subject identity, pose, expression, clothing, framing, and setting), and NEVER tell the model to keep the original image's drawing/anime/illustration/CGI/photographic medium.\n";
+
+/// Shared pose/composition-only reference rule injected whenever image references are attached
+/// (`cl-1422`): prevents models from copying the face, clothing, or drawing style of a pose guide.
+const POSE_ONLY_REFERENCE_RULE: &str = "- Pose / composition-only references (mandatory): when an attached picture is used solely as a pose, action, or composition guide (e.g., \"in the pose of ...\", \"matching the framing/layout of ...\"), explicitly state in the rewritten prompt that that picture is used ONLY as a pose/composition guide and explicitly forbid copying its drawing/rendering style, clothing, background, or face/identity.\n";
+
 /// Shared faithfulness rule injected for pure T2I / no-image-ref prompts so VLMs respect specific
 /// drafts without adding unrequested clutter while still filling in individualized creative details
 /// when the draft is deliberately open-ended or invites original design.
@@ -1190,9 +1199,9 @@ pub(crate) fn build_messages_for_source(
     let mode_line = match req.mode {
         RewriteMode::Auto if has_edit => match edit_target_label {
             Some(base_label) => format!(
-                "Edit mode: `{base_label}` (input Image 1) is the BASE IMAGE BEING EDITED IN PLACE. Anchor the rewritten prompt on `{base_label}`, describe the requested edits to `{base_label}` clearly, and preserve all untouched parts of `{base_label}` (never discard `{base_label}` or replace it with a secondary reference image)."
+                "Edit mode: `{base_label}` (input Image 1) is the BASE IMAGE BEING EDITED IN PLACE. Anchor the rewritten prompt on `{base_label}`, describe the requested edits to `{base_label}` clearly, and preserve all untouched parts of `{base_label}` (except the medium/style itself when the user requests a medium or style conversion; never discard `{base_label}` or replace it with a secondary reference image)."
             ),
-            None => "Edit mode: describe the requested edits clearly while preserving all untouched parts.".to_owned(),
+            None => "Edit mode: describe the requested edits clearly while preserving all untouched parts (except the medium/style itself when a medium or style conversion is requested).".to_owned(),
         },
         RewriteMode::Auto | RewriteMode::Expand => {
             "Expand the user's draft into a concrete, production-ready prompt faithful to their intent.".to_owned()
@@ -1269,7 +1278,7 @@ pub(crate) fn build_messages_for_source(
     }
     if let Some(base_label) = edit_target_label {
         system.push_str(&format!(
-            "- Edit target preservation (mandatory): `{base_label}` (input Image 1) IS the base image being edited in place; any other attached image is a secondary reference donor. You MUST explicitly name and anchor `{base_label}` as the base image/scene being modified, specify what changes on `{base_label}` and what stays preserved from `{base_label}`, and NEVER omit `{base_label}` or replace/collapse it with a secondary reference image.\n"
+            "- Edit target preservation (mandatory): `{base_label}` (input Image 1) IS the base image being edited in place; any other attached image is a secondary reference donor. You MUST explicitly name and anchor `{base_label}` as the base image/scene being modified, specify what changes on `{base_label}` and what stays preserved from `{base_label}` (without contradicting a requested medium/style conversion by locking the original drawing or rendering medium), and NEVER omit `{base_label}` or replace/collapse it with a secondary reference image.\n"
         ));
     } else if has_edit && !profile.edit_mode {
         system.push_str(
@@ -1281,6 +1290,8 @@ pub(crate) fn build_messages_for_source(
     }
     if has_image_refs {
         system.push_str(REFERENCE_FAITHFULNESS_RULE);
+        system.push_str(STYLE_CONVERSION_RULE);
+        system.push_str(POSE_ONLY_REFERENCE_RULE);
     } else {
         system.push_str(T2I_FAITHFULNESS_RULE);
     }
@@ -3727,5 +3738,68 @@ mod tests {
             ),
             vec!["image 4"]
         );
+    }
+
+    #[test]
+    fn cl1422_image_edit_profiles_include_style_conversion_and_pose_only_rules() {
+        for tool in [
+            "minimax-h3-image/generate",
+            "p-h3-image/generate",
+            "qwen-image-2/image",
+            "ideogram-4-6/image",
+            "fibo-2/image",
+            "flux-2/image",
+            "flux.3-klein/image",
+            "krea-2/image",
+            "hidream-o1/generate",
+            "hunyuan-image-3/image",
+            "moss-image/image",
+        ] {
+            let req = RewriteRequest {
+                tool: tool.into(),
+                model: None,
+                model_tags: vec![],
+                expert: None,
+                field: "instructions".into(),
+                prompt: "Put the woman from <edit:a1> in the pose of <p2>, realistic style.".into(),
+                mentions: vec![
+                    RewriteMention {
+                        key: "a1".into(),
+                        role: "edit".into(),
+                        kind: "image".into(),
+                        asset_type: Some("character".into()),
+                        description: None,
+                    },
+                    RewriteMention {
+                        key: "p2".into(),
+                        role: "reference".into(),
+                        kind: "image".into(),
+                        asset_type: None,
+                        description: None,
+                    },
+                ],
+                image_slots: BTreeMap::new(),
+                mode: RewriteMode::Auto,
+                aspect_ratio: None,
+                supports_negative: false,
+                suggest_aspect_ratio: false,
+            };
+            let (system, _, profile) = build_messages(&req);
+            assert!(profile.edit_mode, "{tool} must use edit profile");
+            assert!(
+                system.contains("Medium / style conversion")
+                    && system.contains("NOT anime, an illustration, a 3D render, or CGI"),
+                "{tool} system prompt must include style-conversion rule"
+            );
+            assert!(
+                system.contains("Pose / composition-only references")
+                    && system.contains("forbid copying its drawing/rendering style"),
+                "{tool} system prompt must include pose-only reference rule"
+            );
+            assert!(
+                profile.rules.contains("pose") && profile.rules.contains("medium"),
+                "{tool} manifest edit_rules must explicitly cover medium conversion and pose-only references"
+            );
+        }
     }
 }

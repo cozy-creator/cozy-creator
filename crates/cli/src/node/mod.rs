@@ -1004,6 +1004,26 @@ fn explain_tool_json(tool: &Tool, path: &[&str]) -> Result<Value, String> {
             };
             field = member;
         }
+        if field.ty == api::calcifer::tool::FieldType::Prompt {
+            let kinds: Vec<String> = field
+                .takes
+                .clone()
+                .unwrap_or_else(|| vec!["image".into(), "video".into(), "audio".into(), "text".into()]);
+            return Ok(json!({
+                "tool": tool.id,
+                "path": format!("{}.{}", tool.id, path.join(".")),
+                "field": field,
+                "structured": {
+                    "text": "str",
+                    "references": [{
+                        "key": "str (referenced as <key> in text)",
+                        "type": kinds,
+                        "file": format!("attached file name (--file NAME=FILE), field path (--file {}.references.0.file=FILE), or sha256:<hex>", field.field),
+                        "role": ["reference", "edit"],
+                    }],
+                },
+            }));
+        }
         return Ok(json!({
             "tool": tool.id,
             "path": format!("{}.{}", tool.id, path.join(".")),

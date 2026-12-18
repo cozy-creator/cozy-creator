@@ -361,3 +361,194 @@ fn sdxl_validate_refuses_array_and_object_edit_roles_while_allowing_references()
     validate("_/sdxl/image", None, sdxl_callable, &mut obj_ref_doc)
         .expect("object-form role=reference must pass on SDXL");
 }
+
+#[tokio::test]
+async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged_at_submit() {
+    let builtin = api::builtins::find("minimax-h3-image").expect("minimax-h3-image builtin");
+    let interface = builtin.interface();
+    let callable = interface
+        .callables
+        .iter()
+        .find(|c| c.name == "generate")
+        .expect("minimax-h3-image/generate callable");
+
+    let dir = tempfile::tempdir().unwrap();
+    let digest = api::ids::Digest::of(b"fake-webp-bytes");
+    let handle = api::ids::artifact_handle(&digest);
+    let resolved = crate::artifacts::ResolvedArtifact {
+        digest,
+        length: 512,
+        media_type: "image/webp".into(),
+        project_id: None,
+        machine: Some("pod-a".into()),
+        run_id: None,
+        sent_id: None,
+        output: None,
+        lease_id: None,
+        local_path: None,
+    };
+    let mk_terms = |inputs: Vec<String>, assets: Vec<FileTerm>| Terms {
+        input: None,
+        inputs,
+        input_text: None,
+        assets,
+        fidelities: vec![],
+        loras: vec![],
+        key: "cl1421".into(),
+        paths: BTreeMap::new(),
+        digests: None,
+        clips: Clips {
+            dir: dir.path().join("clips"),
+            home: platform::paths::Home::under(dir.path()),
+        },
+        project: None,
+        artifacts: ArtifactResolver::Mock(vec![resolved.clone()]),
+    };
+
+    // 1. Named `--file a1=<handle>` bound by `"file":"a1"` inside inline `instructions:=...`.
+    let bound_named = bind(
+        "_/minimax-h3-image/generate",
+        None,
+        "",
+        &interface,
+        callable,
+        &mk_terms(
+            vec![r#"instructions:={"text":"make <a1> realistic","references":[{"key":"a1","type":"image","file":"a1","role":"edit"}]}"#.into()],
+            vec![FileTerm { name: Some("a1".into()), file: handle.clone() }],
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bound_named.payload["instructions"]["references"][0]["file"], json!(digest.to_string()));
+    assert_eq!(bound_named.files.len(), 1);
+    assert_eq!(bound_named.files[0].field, "instructions.references.0.file");
+    assert!(bound_named.notes.is_empty(), "unexpected notes: {:?}", bound_named.notes);
+
+    // 2. Dotted `--file instructions.references.0.file=<handle>` merges into inline JSON without wiping sibling keys.
+    let bound_dotted = bind(
+        "_/minimax-h3-image/generate",
+        None,
+        "",
+        &interface,
+        callable,
+        &mk_terms(
+            vec![r#"instructions:={"text":"make <a1> realistic","references":[{"key":"a1","type":"image","role":"edit"}]}"#.into()],
+            vec![FileTerm {
+                name: Some("instructions.references.0.file".into()),
+                file: handle.clone(),
+            }],
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bound_dotted.payload["instructions"]["text"], json!("make <a1> realistic"));
+    assert_eq!(bound_dotted.payload["instructions"]["references"][0]["key"], json!("a1"));
+    assert_eq!(bound_dotted.payload["instructions"]["references"][0]["role"], json!("edit"));
+    assert_eq!(bound_dotted.payload["instructions"]["references"][0]["file"], json!(digest.to_string()));
+    assert_eq!(bound_dotted.files.len(), 1);
+
+    // 2b. Empty references array and string-shorthand references both bind cleanly.
+    let bound_empty = bind(
+        "_/minimax-h3-image/generate",
+        None,
+        "",
+        &interface,
+        callable,
+        &mk_terms(
+            vec![r#"instructions:={"text":"a quiet harbor","references":[]}"#.into()],
+            vec![],
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(bound_empty.files.is_empty());
+
+    let bound_shorthand = bind(
+        "_/minimax-h3-image/generate",
+        None,
+        "",
+        &interface,
+        callable,
+        &mk_terms(
+            vec![r#"instructions:={"text":"edit <a1>","references":["a1"]}"#.into()],
+            vec![FileTerm { name: Some("a1".into()), file: handle }],
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bound_shorthand.payload["instructions"]["references"][0], json!(digest.to_string()));
+    assert_eq!(bound_shorthand.files.len(), 1);
+
+    // 3. Wrong reference file name fails immediately at submit (before placement).
+    let err_wrong = bind(
+        "_/minimax-h3-image/generate",
+        None,
+        "",
+        &interface,
+        callable,
+        &mk_terms(
+            vec![r#"instructions:={"text":"make <a1> realistic","references":[{"key":"a1","type":"image","file":"nonexistent","role":"edit"}]}"#.into()],
+            vec![],
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_wrong.code, "input_file_absent");
+    assert!(err_wrong.message.contains("instructions.references.0.file"));
+
+    // 4. Missing `file` or disallowed raw `path` locator on a non-text prompt reference fails immediately with `input_not_staged`.
+    let err_missing = bind(
+        "_/minimax-h3-image/generate",
+        None,
+        "",
+        &interface,
+        callable,
+        &mk_terms(
+            vec![r#"instructions:={"text":"make <a1> realistic","references":[{"key":"a1","type":"image","role":"edit"}]}"#.into()],
+            vec![],
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_missing.code, "input_not_staged");
+    assert!(err_missing.message.contains("instructions.references.0.file"));
+
+    let err_disallowed = bind(
+        "_/minimax-h3-image/generate",
+        None,
+        "",
+        &interface,
+        callable,
+        &mk_terms(
+            vec![r#"instructions:={"text":"make <a1> realistic","references":[{"key":"a1","type":"image","path":"/etc/passwd","role":"edit"}]}"#.into()],
+            vec![],
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_disallowed.code, "input_not_staged");
+    assert!(err_disallowed.message.contains("instructions.references.0.path"));
+
+    // 5. Text-only `Type::Str` prompts (cl-944) are never falsely rejected by `validate_staged_files`.
+    let anima = api::builtins::find("anima").expect("anima builtin");
+    let anima_iface = anima.interface();
+    let anima_callable = anima_iface
+        .callables
+        .iter()
+        .find(|c| c.name == "image")
+        .expect("anima/image callable");
+    let bound_str = bind(
+        "_/anima/image",
+        None,
+        "",
+        &anima_iface,
+        anima_callable,
+        &mk_terms(
+            vec![r#"instructions:={"text":"a cat in snow","references":[{"key":"a1","type":"image","file":"ignored.png"}]}"#.into()],
+            vec![],
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(bound_str.files.is_empty());
+}

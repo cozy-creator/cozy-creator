@@ -478,8 +478,8 @@ fn extract_auto_prompt(ask: &RunRequest) -> Option<String> {
 }
 
 /// Applies a validated [`crate::router::AutoRoutePlan`] onto `ask`, setting the concrete tool,
-/// checkpoint/LoRA overrides, whitelisted parameters, and rewritten model-native prompts, and
-/// returns an audit [`Note`] describing the exact resolved routing decision.
+/// checkpoint/LoRA overrides, whitelisted parameters, and verbatim user prompt, and returns an
+/// audit [`Note`] describing the exact resolved routing decision.
 fn apply_auto_plan_to_request(ask: &mut RunRequest, plan: &crate::router::AutoRoutePlan) -> Note {
     ask.target = plan.tool.clone();
     // Clear input_text so populating ask.input never trips bind's input_twice check.

@@ -1,6 +1,7 @@
 //! `cozy run`: run a function on a machine, and the verbs over runs. Calcifer resolves, binds and
 //! submits a run (`POST /v1/runs`); this module turns arguments into its request and prints.
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -431,11 +432,11 @@ async fn request(ctx: &Context, args: &RunArgs, target: String, code: Option<Loc
     for term in &args.inputs {
         term_paths(&mut paths, term, cwd).await?;
     }
-    let files: Vec<FileTerm> = args.assets.iter().map(|raw| FileTerm::parse(raw)).collect();
+    let mut files: Vec<FileTerm> = args.assets.iter().map(|raw| FileTerm::parse(raw)).collect();
     for file in &files {
         paths.add(&file.file, cwd, false, "--file").await?;
     }
-    let input = match &args.input_file {
+    let mut input = match &args.input_file {
         Some(file) => {
             let (input, dir) = read_input(ctx, file, cwd)?;
             paths.add_all(&Value::Object(input.clone()), &dir, &format!("--input {}", file.display())).await?;
@@ -443,6 +444,10 @@ async fn request(ctx: &Context, args: &RunArgs, target: String, code: Option<Loc
         }
         None => None,
     };
+    let mut terms = args.terms();
+    apply_inline_file_bindings(&mut terms, &mut input, &mut files, |written| {
+        paths.file_digest(written).map(|d| d.to_string())
+    })?;
     let on = args.on.as_deref().map(api::calcifer::on_set).transpose()?.unwrap_or_default();
     validate_run_gpus(&on, args.gpus)?;
     Ok(RunRequest {
@@ -453,7 +458,7 @@ async fn request(ctx: &Context, args: &RunArgs, target: String, code: Option<Loc
         hub: ctx.hub().to_string(),
         input,
         input_text: None,
-        terms: args.terms(),
+        terms,
         files,
         fidelities: args.fidelities.clone(),
         loras: args.loras.clone(),
@@ -468,6 +473,232 @@ async fn request(ctx: &Context, args: &RunArgs, target: String, code: Option<Loc
         agreed: None,
         stays: args.stays,
     })
+}
+
+/// Binds `--file NAME=PATH` and `--file field.path=PATH` attachments into inline structured JSON
+/// (`key:=<json>` terms and `--input` objects) before submit (`cl-1421`):
+/// - A reference item whose `file`/`image` names an attached `--file NAME=PATH` key is rewritten
+///   to that attached file's `sha256:<hex>` digest.
+/// - A dotted `--file field.path=PATH` (including numeric array indices such as
+///   `instructions.references.0.file`) merges its digest into the matching inline JSON object
+///   instead of being wiped out by `key:=<json>`.
+fn apply_inline_file_bindings(
+    terms: &mut [String],
+    input: &mut Option<Map<String, Value>>,
+    files: &mut Vec<FileTerm>,
+    resolve_digest: impl Fn(&str) -> Option<String>,
+) -> Result<(), Error> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let resolved_value = |file: &str| -> Option<String> {
+        resolve_digest(file).or_else(|| {
+            let trimmed = file.trim();
+            (trimmed.starts_with("sha256:") || api::ids::ArtifactRef::parse(trimmed).is_some())
+                .then(|| trimmed.to_owned())
+        })
+    };
+
+    let mut named: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    let mut dotted: Vec<(usize, Vec<String>, String)> = Vec::new();
+    for (idx, ft) in files.iter().enumerate() {
+        let Some(name) = ft.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(val) = resolved_value(&ft.file) else {
+            continue;
+        };
+        if name.contains('.') {
+            let parts: Vec<String> = name.split('.').map(str::to_owned).collect();
+            if parts.iter().all(|p| !p.is_empty()) {
+                dotted.push((idx, parts, val));
+            }
+        } else {
+            named.insert(name.to_owned(), (idx, val));
+        }
+    }
+
+    let mut consumed: BTreeSet<usize> = BTreeSet::new();
+
+    // 1. Rewrite inline reference `file`/`image` keys that name a `--file NAME=PATH` attachment.
+    if !named.is_empty() {
+        for term in terms.iter_mut() {
+            let Some((key, raw)) = split_structured_term(term) else {
+                continue;
+            };
+            let Ok(mut value) = serde_json::from_str::<Value>(raw) else {
+                continue;
+            };
+            if rewrite_named_refs_in_value(&mut value, &named, &mut consumed) {
+                *term = format!("{key}:={value}");
+            }
+        }
+        if let Some(map) = input.as_mut() {
+            for value in map.values_mut() {
+                rewrite_named_refs_in_value(value, &named, &mut consumed);
+            }
+        }
+    }
+
+    // 2. Merge `--file field.path=PATH` into a matching inline `key:=<json>` term or `--input` field.
+    for (file_idx, parts, value_str) in dotted {
+        let root = &parts[0];
+        let rest = &parts[1..];
+        let matched_term = terms.iter_mut().rev().find(|term| {
+            split_structured_term(term)
+                .is_some_and(|(k, _)| k.eq_ignore_ascii_case(root))
+        });
+        if let Some(term) = matched_term {
+            let (key, raw) = split_structured_term(term).expect("matched structured term");
+            let key = key.to_owned();
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(raw) {
+                set_inline_json_path(&mut parsed, rest, Value::String(value_str.clone()), &parts.join("."))?;
+                *term = format!("{key}:={parsed}");
+                consumed.insert(file_idx);
+                continue;
+            }
+        }
+        if let Some(map) = input.as_mut()
+            && let Some((_, existing)) = map
+                .iter_mut()
+                .find(|(k, _)| k.eq_ignore_ascii_case(root))
+            && (existing.is_object() || existing.is_array())
+        {
+            set_inline_json_path(existing, rest, Value::String(value_str), &parts.join("."))?;
+            consumed.insert(file_idx);
+        }
+    }
+
+    if !consumed.is_empty() {
+        let mut idx = 0;
+        files.retain(|_| {
+            let keep = !consumed.contains(&idx);
+            idx += 1;
+            keep
+        });
+    }
+    Ok(())
+}
+
+fn split_structured_term(term: &str) -> Option<(&str, &str)> {
+    let colon = term.find(":=")?;
+    let equals = term.find('=')?;
+    (equals == colon + 1).then_some((&term[..colon], &term[colon + 2..]))
+}
+
+fn rewrite_named_refs_in_value(
+    value: &mut Value,
+    named: &BTreeMap<String, (usize, String)>,
+    consumed: &mut BTreeSet<usize>,
+) -> bool {
+    let mut changed = false;
+    match value {
+        Value::Object(obj) => {
+            if let Some(refs) = obj.get_mut("references") {
+                changed |= rewrite_refs_collection(refs, named, consumed);
+            } else if obj.contains_key("file") || obj.contains_key("image") {
+                changed |= rewrite_ref_item(obj, named, consumed);
+            }
+        }
+        Value::Array(_) => {
+            changed |= rewrite_refs_collection(value, named, consumed);
+        }
+        _ => {}
+    }
+    changed
+}
+
+fn rewrite_refs_collection(
+    refs: &mut Value,
+    named: &BTreeMap<String, (usize, String)>,
+    consumed: &mut BTreeSet<usize>,
+) -> bool {
+    let mut changed = false;
+    match refs {
+        Value::Array(items) => {
+            for item in items {
+                if let Value::Object(obj) = item {
+                    changed |= rewrite_ref_item(obj, named, consumed);
+                }
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                if let Value::Object(obj) = item {
+                    changed |= rewrite_ref_item(obj, named, consumed);
+                }
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+fn rewrite_ref_item(
+    obj: &mut Map<String, Value>,
+    named: &BTreeMap<String, (usize, String)>,
+    consumed: &mut BTreeSet<usize>,
+) -> bool {
+    let is_text = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("text"));
+    if is_text {
+        return false;
+    }
+    let mut changed = false;
+    for key in ["file", "image"] {
+        if let Some(Value::String(current)) = obj.get_mut(key)
+            && let Some((file_idx, digest)) = named.get(current.trim())
+        {
+            *current = digest.clone();
+            consumed.insert(*file_idx);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn set_inline_json_path(
+    root: &mut Value,
+    parts: &[String],
+    value: Value,
+    full_path: &str,
+) -> Result<(), Error> {
+    let mut node = root;
+    for part in parts {
+        if node.is_null() {
+            *node = match part.parse::<usize>() {
+                Ok(_) => Value::Array(Vec::new()),
+                Err(_) => Value::Object(Map::new()),
+            };
+        }
+        node = match node {
+            Value::Array(list) => {
+                let index: usize = part.parse().map_err(|_| {
+                    Error::new(
+                        Kind::Validation,
+                        "asset_path_malformed",
+                        format!("{part:?} is not a list position in {full_path}"),
+                    )
+                })?;
+                if list.len() <= index {
+                    list.resize(index + 1, Value::Null);
+                }
+                &mut list[index]
+            }
+            Value::Object(object) => object.entry(part.clone()).or_insert(Value::Null),
+            _ => {
+                return Err(Error::new(
+                    Kind::Validation,
+                    "asset_path_malformed",
+                    format!("{full_path} crosses a value that is not an object or list"),
+                ));
+            }
+        };
+    }
+    *node = value;
+    Ok(())
 }
 
 /// `--gpus` on `cozy run` is strictly for provisioning a new rental (`--on new[:sku]`); runtime
@@ -729,6 +960,47 @@ mod tests {
             Some(Verb::Release { ref reference, on: Some(ref machine) })
                 if reference == "lease-abc123" && machine == "pod-a"
         ));
+    }
+
+    #[test]
+    fn inline_file_bindings_rewrite_named_refs_and_merge_dotted_paths() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let resolve = |p: &str| (p == "inputs/a1.webp").then(|| digest.clone());
+
+        // 1. `--file a1=inputs/a1.webp` rewrites `"file":"a1"` inside inline `instructions:=...`.
+        let mut terms = vec![
+            r#"instructions:={"text":"edit <a1>","references":[{"key":"a1","type":"image","file":"a1","role":"edit"}]}"#.to_owned(),
+        ];
+        let mut input = None;
+        let mut files = vec![FileTerm::parse("a1=inputs/a1.webp")];
+        apply_inline_file_bindings(&mut terms, &mut input, &mut files, resolve).unwrap();
+        let (_, json_str) = split_structured_term(&terms[0]).unwrap();
+        let parsed: Value = serde_json::from_str(json_str).unwrap();
+        assert_eq!(parsed["references"][0]["file"], digest);
+        assert_eq!(parsed["references"][0]["role"], "edit");
+        assert!(files.is_empty(), "consumed named file should not produce duplicate FileTerm");
+
+        // 2. `--file instructions.references.0.file=inputs/a1.webp` merges into inline JSON without wiping sibling fields.
+        let mut terms = vec![
+            r#"instructions:={"text":"edit <a1>","references":[{"key":"a1","type":"image","role":"edit"}]}"#.to_owned(),
+        ];
+        let mut files = vec![FileTerm::parse("instructions.references.0.file=inputs/a1.webp")];
+        apply_inline_file_bindings(&mut terms, &mut input, &mut files, resolve).unwrap();
+        let (_, json_str) = split_structured_term(&terms[0]).unwrap();
+        let parsed: Value = serde_json::from_str(json_str).unwrap();
+        assert_eq!(parsed["text"], "edit <a1>");
+        assert_eq!(parsed["references"][0]["key"], "a1");
+        assert_eq!(parsed["references"][0]["role"], "edit");
+        assert_eq!(parsed["references"][0]["file"], digest);
+        assert!(files.is_empty());
+
+        // 3. Unrelated `--file` (missing local file) stays unconsumed so Calcifer refuses cleanly.
+        let mut terms = vec![
+            r#"instructions:={"text":"edit <a1>","references":[{"key":"a1","type":"image","file":"wrong","role":"edit"}]}"#.to_owned(),
+        ];
+        let mut files = vec![FileTerm::parse("a1=inputs/missing.webp")];
+        apply_inline_file_bindings(&mut terms, &mut input, &mut files, resolve).unwrap();
+        assert_eq!(files.len(), 1);
     }
 
     #[test]

@@ -372,7 +372,7 @@ impl Asset {
     /// Deterministic per-model key for this asset's currently selected tool and primary checkpoint.
     pub(crate) fn active_model_key(&self) -> Option<String> {
         let tool = self.tool.as_deref()?;
-        if made_here(tool) || api::calcifer::tool::is_auto(tool) {
+        if made_here(tool) {
             return None;
         }
         let key = crate::rewrite::model_key(tool, self.made.get("models"));

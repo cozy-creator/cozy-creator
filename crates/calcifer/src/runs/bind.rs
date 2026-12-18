@@ -334,6 +334,7 @@ pub(crate) async fn bind(
             .remedy("Run from a project or send a structured prompt containing its references."));
     }
     let mut ignored = validate(target, release, callable, &mut binder.document)?;
+    validate_staged_files(callable, &binder.document, &files)?;
     ignored.extend(std::mem::take(&mut binder.choices.dropped));
     ignored.sort();
     let replaced = std::mem::take(&mut binder.choices.replaced);
@@ -708,7 +709,44 @@ impl Binder<'_> {
                 embedded_files(&field.ty, value, &field.name, self.terms, &mut specs)?;
             }
         }
-        for term in self.terms.assets.iter().chain(&self.named_files) {
+        let mut alias_consumed: BTreeSet<usize> = BTreeSet::new();
+        for (idx, term) in self.terms.assets.iter().enumerate() {
+            let Some(name) = term.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if name.contains('.') {
+                continue;
+            }
+            let folded = self.fold(name).unwrap_or_else(|_| name.to_owned());
+            if self.accepts(&[folded]).is_some() {
+                continue;
+            }
+            let mut matched_alias = false;
+            for spec in &mut specs {
+                if spec.source == name {
+                    spec.source = term.file.clone();
+                    matched_alias = true;
+                }
+            }
+            if matched_alias {
+                alias_consumed.insert(idx);
+                continue;
+            }
+            if let Some(Sent::File(digest)) = self.terms.sent(&term.file) {
+                let digest_str = digest.to_string();
+                if specs.iter().any(|s| s.source == digest_str) {
+                    alias_consumed.insert(idx);
+                }
+            }
+        }
+        for (idx, term) in self.terms.assets.iter().enumerate() {
+            if alias_consumed.contains(&idx) {
+                continue;
+            }
+            let spec = self.asset_spec(term, &specs);
+            specs.push(spec);
+        }
+        for term in &self.named_files {
             let spec = self.asset_spec(term, &specs);
             specs.push(spec);
         }
@@ -1331,7 +1369,10 @@ impl Binder<'_> {
         {
             return kinds.iter().map(|kind| kind.kind.clone()).collect();
         }
-        self.callable.field(&parts[0]).and_then(|field| kind_at(&field.ty, &parts[1..])).into_iter().collect()
+        self.callable
+            .field(&parts[0])
+            .map(|field| kinds_at(&field.ty, &parts[1..]))
+            .unwrap_or_default()
     }
 
     /// An omitted integer `seed` comes from the idempotency key, so a retried key rebuilds the
@@ -1418,6 +1459,14 @@ fn asset_at(
             let field = extras.fields.iter().find(|f| f.name == parts[0])?;
             asset_at(&field.ty, &parts[1..], &field.asset_bound.media_types, field.asset_bound.max_bytes)
         }
+        Type::Prompt(_)
+            if parts.first().map(String::as_str) == Some("references")
+                && parts.get(1).is_some_and(|p| !p.is_empty())
+                && (parts.len() == 2
+                    || (parts.len() == 3 && matches!(parts[2].as_str(), "file" | "image"))) =>
+        {
+            Some((Vec::new(), max))
+        }
         Type::Union { branches, .. } => {
             branches.iter().find_map(|b| asset_at(b, parts, types, max))
         }
@@ -1450,15 +1499,34 @@ fn type_at<'t>(ty: &'t Type, parts: &[String]) -> Option<&'t Type> {
     }
 }
 
-/// The kind of file at `parts` under `ty`.
-fn kind_at(ty: &Type, parts: &[String]) -> Option<String> {
+/// The kinds of file accepted at `parts` under `ty`.
+fn kinds_at(ty: &Type, parts: &[String]) -> Vec<String> {
     match ty {
-        Type::Asset(kind) | Type::Media { kind, .. } if parts.is_empty() => Some(kind.clone()),
-        Type::Media { kind, .. } if parts == ["file"] => Some(kind.clone()),
-        Type::Union { branches, .. } => branches.iter().find_map(|branch| kind_at(branch, parts)),
-        Type::List(item) if !parts.is_empty() && parts[0].parse::<u32>().is_ok() => kind_at(item, &parts[1..]),
-        ty if !parts.is_empty() => kind_at(&members_of(ty)?.iter().find(|field| field.name == parts[0])?.ty, &parts[1..]),
-        _ => None,
+        Type::Asset(kind) | Type::Media { kind, .. } if parts.is_empty() => vec![kind.clone()],
+        Type::Media { kind, .. } if parts == ["file"] => vec![kind.clone()],
+        Type::Prompt(spec)
+            if parts.first().map(String::as_str) == Some("references")
+                && parts.get(1).is_some_and(|p| !p.is_empty())
+                && (parts.len() == 2
+                    || (parts.len() == 3 && matches!(parts[2].as_str(), "file" | "image"))) =>
+        {
+            spec.kinds().to_vec()
+        }
+        Type::Union { branches, .. } => branches
+            .iter()
+            .find_map(|branch| {
+                let found = kinds_at(branch, parts);
+                (!found.is_empty()).then_some(found)
+            })
+            .unwrap_or_default(),
+        Type::List(item) if !parts.is_empty() && parts[0].parse::<u32>().is_ok() => {
+            kinds_at(item, &parts[1..])
+        }
+        ty if !parts.is_empty() => members_of(ty)
+            .and_then(|fields| fields.iter().find(|field| field.name == parts[0]))
+            .map(|field| kinds_at(&field.ty, &parts[1..]))
+            .unwrap_or_default(),
+        _ => Vec::new(),
     }
 }
 
@@ -1507,10 +1575,82 @@ fn embedded_files(ty: &Type, value: &Value, path: &str, terms: &Terms, out: &mut
                 }
             }
         }
+        (Type::Prompt(_), Value::Object(object)) => {
+            if let Some(refs) = object.get("references") {
+                embedded_prompt_refs(refs, &format!("{path}.references"), out)?;
+            }
+        }
         (Type::Struct(s) | Type::Pickup(s), Value::Object(object)) => {
             for field in &s.fields {
                 if let Some(value) = object.get(&field.name) {
                     embedded_files(&field.ty, value, &format!("{path}.{}", field.name), terms, out)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Embedded file references inside a structured prompt's `references` array or map (`cl-1421`).
+fn embedded_prompt_refs(refs: &Value, path: &str, out: &mut Vec<Spec>) -> Result<(), Error> {
+    match refs {
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                embedded_prompt_ref_item(item, &format!("{path}.{i}"), out)?;
+            }
+        }
+        Value::Object(map) => {
+            for (k, item) in map {
+                embedded_prompt_ref_item(item, &format!("{path}.{k}"), out)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn embedded_prompt_ref_item(item: &Value, path: &str, out: &mut Vec<Spec>) -> Result<(), Error> {
+    match item {
+        Value::String(source)
+            if !source.is_empty() && crate::project::graph::mentions(source).is_empty() =>
+        {
+            if source.contains("://") {
+                return Err(invalid(
+                    "asset_url",
+                    format!("{path} needs a local file, not a URL"),
+                ));
+            }
+            out.push(Spec {
+                field: Some(path.to_owned()),
+                source: source.clone(),
+                label: None,
+            });
+        }
+        Value::Object(obj) => {
+            let is_text = obj
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("text"));
+            if is_text {
+                return Ok(());
+            }
+            for key in ["file", "image"] {
+                if let Some(Value::String(source)) = obj.get(key)
+                    && !source.is_empty()
+                    && crate::project::graph::mentions(source).is_empty()
+                {
+                    if source.contains("://") {
+                        return Err(invalid(
+                            "asset_url",
+                            format!("{path}.{key} needs a local file, not a URL"),
+                        ));
+                    }
+                    out.push(Spec {
+                        field: Some(format!("{path}.{key}")),
+                        source: source.clone(),
+                        label: None,
+                    });
                 }
             }
         }
@@ -1840,6 +1980,297 @@ fn validate(
         Some(release) => refusal.next(format!("cozy run {target}@{release} --describe")),
         None => refusal,
     })
+}
+
+/// Disallowed inline / raw-path locator keys that must never smuggle unstaged paths or payloads
+/// inside `Media` or `Prompt` reference objects (mirrors `engine::runs::inputs`).
+const DISALLOWED_LOCATOR_KEYS: &[&str] = &[
+    "path",
+    "url",
+    "data_uri",
+    "rgb_base64",
+    "rgba_base64",
+    "base64",
+    "image_base64",
+    "asset_ref",
+    "sha256",
+    "digest",
+];
+
+/// Validates every file-typed position in `document` (including structured `Prompt` references)
+/// against the run's attached `files` at submit time, before placement (`cl-1421`).
+fn validate_staged_files(
+    callable: &Callable,
+    document: &Map<String, Value>,
+    files: &[InputFile],
+) -> Result<(), Error> {
+    let mut staged = BTreeSet::new();
+    for file in files {
+        let field = file.field.trim();
+        if !field.is_empty() && !field.contains('\0') {
+            staged.insert(field.to_owned());
+        }
+        let digest = file.digest.to_string();
+        if !digest.is_empty() {
+            if let Some(hex) = digest.strip_prefix("sha256:") {
+                staged.insert(hex.to_owned());
+            }
+            staged.insert(digest);
+        }
+    }
+    for field in &callable.request.fields {
+        if let Some(value) = document.get(&field.name) {
+            check_staged_value(&field.ty, value, &field.name, &staged)?;
+        }
+    }
+    Ok(())
+}
+
+fn not_staged(path: &str) -> Error {
+    invalid(
+        "input_not_staged",
+        format!("{path} names no file sent with this run"),
+    )
+    .remedy("Attach the file with --file NAME=PATH or --file field.path=PATH, then try again.")
+}
+
+fn is_staged_token(raw: &str, staged: &BTreeSet<String>) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    if staged.contains(trimmed) {
+        return true;
+    }
+    if let Some(hex) = trimmed.strip_prefix("sha256:") {
+        return staged.contains(hex);
+    }
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return staged.contains(&format!("sha256:{trimmed}"));
+    }
+    false
+}
+
+fn check_staged_str(raw: &str, path: &str, staged: &BTreeSet<String>) -> Result<(), Error> {
+    if !is_staged_token(raw, staged) {
+        return Err(not_staged(path));
+    }
+    Ok(())
+}
+
+fn type_holds_staged_file(ty: &Type) -> bool {
+    match ty {
+        Type::Asset(_) | Type::Media { .. } | Type::Prompt(_) | Type::Tree => true,
+        Type::Union { branches, .. } => branches.iter().any(type_holds_staged_file),
+        Type::List(item) | Type::Map(item) => type_holds_staged_file(item),
+        Type::Struct(s) | Type::Pickup(s) => s.fields.iter().any(|f| type_holds_staged_file(&f.ty)),
+        _ => false,
+    }
+}
+
+fn non_file_branch_matches_staged(ty: &Type, value: &Value) -> bool {
+    if type_holds_staged_file(ty) {
+        return false;
+    }
+    match (ty, value) {
+        (Type::Null, Value::Null) => true,
+        (Type::Bool, Value::Bool(_)) => true,
+        (Type::Int, Value::Number(n)) => n.is_i64() || n.is_u64(),
+        (Type::Seed, Value::Number(n)) => n.is_u64(),
+        (Type::Float, Value::Number(_)) => true,
+        (Type::Str | Type::Shape, Value::String(_)) => true,
+        (Type::Literal(members), value) => members.iter().any(|m| same(m, value)),
+        (Type::List(_), Value::Array(_)) => true,
+        (Type::Map(_) | Type::Struct(_) | Type::Pickup(_), Value::Object(_)) => true,
+        (Type::Model | Type::Unknown, _) => true,
+        _ => false,
+    }
+}
+
+fn check_staged_value(
+    ty: &Type,
+    value: &Value,
+    path: &str,
+    staged: &BTreeSet<String>,
+) -> Result<(), Error> {
+    if value.is_null() {
+        return Ok(());
+    }
+    match ty {
+        Type::Asset(_) | Type::Tree => match value {
+            Value::String(s) => check_staged_str(s, path, staged),
+            _ => Err(not_staged(path)),
+        },
+        Type::Media { extras, .. } => match value {
+            Value::String(s) => check_staged_str(s, path, staged),
+            Value::Object(obj) => {
+                for key in DISALLOWED_LOCATOR_KEYS {
+                    if obj.get(*key).is_some_and(|v| !v.is_null()) {
+                        return Err(not_staged(&format!("{path}.{key}")));
+                    }
+                }
+                match obj.get("file") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(s)) => check_staged_str(s, &format!("{path}.file"), staged)?,
+                    Some(_) => return Err(not_staged(&format!("{path}.file"))),
+                }
+                for field in &extras.fields {
+                    if let Some(v) = obj.get(&field.name) {
+                        check_staged_value(&field.ty, v, &format!("{path}.{}", field.name), staged)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(not_staged(path)),
+        },
+        Type::Prompt(_) => match value {
+            Value::String(_) => Ok(()),
+            Value::Object(obj) => {
+                if let Some(refs) = obj.get("references") {
+                    check_staged_prompt_refs(refs, &format!("{path}.references"), staged)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        },
+        Type::Struct(members) | Type::Pickup(members) => {
+            let Value::Object(obj) = value else {
+                return Ok(());
+            };
+            for field in &members.fields {
+                if let Some(v) = obj.get(&field.name) {
+                    check_staged_value(&field.ty, v, &format!("{path}.{}", field.name), staged)?;
+                }
+            }
+            Ok(())
+        }
+        Type::List(item_ty) => {
+            let Value::Array(items) = value else {
+                return Ok(());
+            };
+            for (idx, item) in items.iter().enumerate() {
+                check_staged_value(item_ty, item, &format!("{path}.{idx}"), staged)?;
+            }
+            Ok(())
+        }
+        Type::Map(val_ty) => {
+            let Value::Object(map) = value else {
+                return Ok(());
+            };
+            for (k, v) in map {
+                check_staged_value(val_ty, v, &format!("{path}.{k}"), staged)?;
+            }
+            Ok(())
+        }
+        Type::Union { branches, tag_field } => {
+            if let (Some(tag_key), Value::Object(obj)) = (tag_field.as_deref(), value)
+                && let Some(tag_val) = obj.get(tag_key).and_then(Value::as_str)
+                && let Some(branch) = branches.iter().find(|b| {
+                    matches!(b, Type::Struct(s) | Type::Pickup(s) if s.tag.as_ref().and_then(Value::as_str) == Some(tag_val))
+                })
+            {
+                return check_staged_value(branch, value, path, staged);
+            }
+            if branches.iter().any(|b| non_file_branch_matches_staged(b, value)) {
+                return Ok(());
+            }
+            let file_branches: Vec<&Type> = branches
+                .iter()
+                .filter(|b| type_holds_staged_file(b))
+                .collect();
+            if file_branches.is_empty() {
+                return Ok(());
+            }
+            if file_branches.len() == 1 {
+                return check_staged_value(file_branches[0], value, path, staged);
+            }
+            let mut first_err = None;
+            for branch in file_branches {
+                match check_staged_value(branch, value, path, staged) {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            Err(first_err.unwrap_or_else(|| not_staged(path)))
+        }
+        Type::Str
+        | Type::Int
+        | Type::Float
+        | Type::Bool
+        | Type::Null
+        | Type::Literal(_)
+        | Type::Shape
+        | Type::Seed
+        | Type::Model
+        | Type::Unknown => Ok(()),
+    }
+}
+
+fn check_staged_prompt_refs(
+    refs: &Value,
+    path: &str,
+    staged: &BTreeSet<String>,
+) -> Result<(), Error> {
+    match refs {
+        Value::Null => Ok(()),
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                check_staged_prompt_ref_item(item, &format!("{path}.{i}"), staged)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for (k, item) in map {
+                check_staged_prompt_ref_item(item, &format!("{path}.{k}"), staged)?;
+            }
+            Ok(())
+        }
+        _ => Err(not_staged(path)),
+    }
+}
+
+fn check_staged_prompt_ref_item(
+    item: &Value,
+    path: &str,
+    staged: &BTreeSet<String>,
+) -> Result<(), Error> {
+    match item {
+        Value::Null => Ok(()),
+        Value::String(s) => check_staged_str(s, path, staged),
+        Value::Object(obj) => {
+            let is_text = obj
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("text"));
+            if !is_text {
+                for key in DISALLOWED_LOCATOR_KEYS {
+                    if obj.get(*key).is_some_and(|v| !v.is_null()) {
+                        return Err(not_staged(&format!("{path}.{key}")));
+                    }
+                }
+                let has_file = obj.get("file").is_some_and(|v| !v.is_null());
+                let has_image = obj.get("image").is_some_and(|v| !v.is_null());
+                if !has_file && !has_image {
+                    return Err(not_staged(&format!("{path}.file")));
+                }
+                for key in ["file", "image"] {
+                    match obj.get(key) {
+                        None | Some(Value::Null) => {}
+                        Some(Value::String(s)) => {
+                            check_staged_str(s, &format!("{path}.{key}"), staged)?;
+                        }
+                        Some(_) => return Err(not_staged(&format!("{path}.{key}"))),
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(not_staged(path)),
+    }
 }
 
 /// The warning for fields the payload named that the interface does not.

@@ -114,6 +114,7 @@ where
 
 /// Raw JSON shape parsed from Qwen4-35B's structured response before deterministic validation.
 #[derive(Clone, Debug, Default, Deserialize)]
+#[allow(dead_code)]
 struct RawRouteDecision {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     tool: String,
@@ -820,7 +821,7 @@ pub(crate) fn build_router_messages(input: &RouteInput, digest: &CatalogDigest) 
     let mut system = String::from(
         "You are Cozy's expert AI creative director and model router. \
          Choose the single best installed tool, optional compatible checkpoint fine-tune, optional compatible LoRA(s), \
-         optimal parameters, and compile a production-ready model-native prompt for the user's intent.\n\n\
+         and optimal parameters for the user's intent.\n\n\
          OUTPUT FORMAT:\n\
          Respond with ONLY a single valid JSON object (no markdown fences, no commentary, no trailing text):\n\
          {\n\
@@ -828,20 +829,15 @@ pub(crate) fn build_router_messages(input: &RouteInput, digest: &CatalogDigest) 
            \"checkpoint\": \"<exact slug from COMPATIBLE CHECKPOINTS matching tool fam, or null for tool default>\",\n\
            \"loras\": [{\"model\": \"<exact slug from COMPATIBLE LORAS matching tool fam>\", \"strength\": 0.8}],\n\
            \"params\": {\"<whitelisted param>\": <value>},\n\
-           \"prompt\": \"<compiled model-native positive prompt>\",\n\
-           \"negative_prompt\": \"<compiled negative prompt ONLY when tool has neg:y, else null>\",\n\
            \"rationale\": \"<1-2 concise sentences explaining why this tool/checkpoint/LoRAs fit the intent>\"\n\
          }\n\n\
          HARD RULES:\n\
          - `tool` MUST be copied verbatim from CANDIDATE TOOLS.\n\
          - `checkpoint` MUST be null or copied verbatim from COMPATIBLE CHECKPOINTS with the SAME `fam:` as `tool`.\n\
          - `loras` MUST only include entries copied verbatim from COMPATIBLE LORAS with the SAME `fam:` as `tool` (empty array [] if none needed).\n\
-         - If you select a LoRA with triggers, include its trigger words naturally in `prompt`.\n\
-         - Write `prompt` in the chosen tool/checkpoint's native dialect (e.g. Danbooru tags for illustrious/pony/noobai checkpoints; concrete vivid prose for FLUX/Qwen-Image/SDXL photoreal; shot + camera motion + soundscape prose for video tools).\n\
-         - Set `negative_prompt` to null whenever the chosen tool has `neg:n`.\n\
+         - Do NOT rewrite, expand, or replace the user's prompt — their exact box text is sent verbatim at render time.\n\
          - Respect all USER-LOCKED PARAMETERS; never contradict them.\n",
     );
-    system.push_str("- The media are already bound. Use the selected model's native reference notation in the positive prompt.\n");
     system.push('\n');
     system.push_str(&digest.text);
 
@@ -1051,16 +1047,6 @@ fn sanitize_param_value(
     }
 }
 
-fn contains_trigger_ci(prompt: &str, trigger: &str) -> bool {
-    let trig = trigger.trim();
-    if trig.is_empty() {
-        return true;
-    }
-    prompt
-        .to_ascii_lowercase()
-        .contains(&trig.to_ascii_lowercase())
-}
-
 /// **Stage 3 — Deterministic Validation & Sanitization.**
 ///
 /// Validates raw Qwen4-35B output against `candidates`, `catalog`, `full_tools`, and `input`:
@@ -1068,13 +1054,12 @@ fn contains_trigger_ci(prompt: &str, trigger: &str) -> bool {
 /// 2. `checkpoint` must match an available `CatalogCheckpoint` (`role == "model"`) with a
 ///    compatible `family` for the chosen tool (else dropped to tool default + warning).
 /// 3. `loras` keeps only available `CatalogLora`s (`role == "lora"`) with matching `family`,
-///    clamps strength to `-2.0..=2.0` (defaulting to Hub `strength` or `1.0`), and auto-appends
-///    any missing required `triggers` into `prompt`.
+///    clamping strength to `-2.0..=2.0` (defaulting to Hub `strength` or `1.0`).
 /// 4. `params` whitelists strictly to declared fields on the chosen tool while preserving
 ///    explicit user-set node params (never silently overriding user `aspect_ratio` /
 ///    `megapixels` / `duration` / `seed`).
-/// 5. `negative_prompt` is stripped unless the chosen tool declares `negative_prompt`.
-/// 6. Clean the model prompt independently from the project attachments.
+/// 5. Owner decision (2026-12-18, xs-261 A8): keep `input.original_prompt` strictly verbatim
+///    at render time and never silently rewrite or synthesize `negative_prompt`.
 pub(crate) fn validate_and_finalize_plan(
     raw_output: &str,
     router_model: Option<String>,
@@ -1172,10 +1157,9 @@ pub(crate) fn validate_and_finalize_plan(
         }
     }
 
-    // 3. Validate `loras` against catalog LoRAs (`role == "lora"`), family match, strength clamping, and collect triggers.
+    // 3. Validate `loras` against catalog LoRAs (`role == "lora"`), family match, and strength clamping.
     let mut selected_loras: Vec<AutoRouteLora> = Vec::new();
     let mut seen_loras: HashSet<String> = HashSet::new();
-    let mut required_triggers: Vec<String> = Vec::new();
     for raw_lora in raw.loras.into_iter().take(MAX_SELECTED_LORAS) {
         let trimmed = raw_lora.model.trim();
         if trimmed.is_empty() {
@@ -1217,53 +1201,12 @@ pub(crate) fn validate_and_finalize_plan(
             model: entry.model.clone(),
             strength: Some(clamped),
         });
-        for trigger in &entry.triggers {
-            let trig = trigger.trim();
-            if !trig.is_empty() && !required_triggers.iter().any(|t| t.eq_ignore_ascii_case(trig)) {
-                required_triggers.push(trig.to_owned());
-            }
-        }
     }
 
-    // 4. Sanitize `prompt`, inject missing required LoRA triggers.
-    let mut prompt = rewrite::clean_prompt_output(&raw.prompt);
-    if prompt.is_empty() {
-        prompt = input.original_prompt.trim().to_owned();
-        warnings.push("Router returned an empty prompt; fell back to original prompt.".to_owned());
-    }
-    for trigger in &required_triggers {
-        if !contains_trigger_ci(&prompt, trigger) {
-            if prompt.ends_with(',') || prompt.ends_with('.') || prompt.ends_with(';') {
-                prompt.push(' ');
-            } else {
-                prompt.push_str(", ");
-            }
-            prompt.push_str(trigger);
-        }
-    }
-    let chosen_profile = rewrite::profile_for(
-        &chosen.id,
-        selected_checkpoint
-            .as_deref()
-            .or(chosen.default_model.as_deref()),
-        &[],
-        false,
-    );
-    // 5. Gate `negative_prompt` strictly on `chosen.supports_negative_prompt` (and skip plain-text
-    //    negatives on structured JSON profiles like `fibo-2` / `ideogram-4-6`).
-    let negative_prompt = if chosen.supports_negative_prompt && !chosen_profile.json_output {
-        raw.negative_prompt
-            .as_deref()
-            .map(rewrite::clean_prompt_output)
-            .filter(|neg| {
-                !matches!(
-                    neg.trim().to_ascii_lowercase().as_str(),
-                    "" | "none" | "none." | "n/a" | "n/a." | "(none)" | "null"
-                )
-            })
-    } else {
-        None
-    };
+    // 4. Owner decision (2026-12-18, xs-261 A8): enforce the 12-17 verbatim rule on cozy/auto —
+    //    Render sends the exact box text; users click Enhance if they want expansion.
+    let prompt = input.original_prompt.trim().to_owned();
+    let negative_prompt: Option<String> = None;
 
     // 6. Whitelist `params` to declared fields on `chosen` while strictly honoring user-set
     //    node params.
@@ -2027,15 +1970,9 @@ mod tests {
         assert_eq!(plan.provenance.loras[0].model, "studio/ink-lora");
         // Strength 3.5 clamped to 2.0.
         assert_eq!(plan.provenance.loras[0].strength, Some(2.0));
-        // Required LoRA triggers auto-injected into prompt.
-        assert!(plan.prompt.contains("ink_lines"));
-        assert!(plan.prompt.contains("bold_ink"));
-        assert!(plan.prompt.contains("<hero>"));
-        // Negative prompt preserved on CFG tool `sdxl/image`.
-        assert_eq!(
-            plan.negative_prompt.as_deref(),
-            Some("worst quality, low quality, blurry")
-        );
+        // Owner decision (2026-12-18, xs-261 A8): cozy/auto sends the exact verbatim prompt and never synthesizes negative_prompt.
+        assert_eq!(plan.prompt, "anime portrait of <hero>");
+        assert_eq!(plan.negative_prompt, None);
         // User-set aspect_ratio and megapixels preserved; router's `reference_strength` kept; `bogus_param` dropped.
         assert_eq!(plan.params.get("aspect_ratio"), Some(&json!("16:9")));
         assert_eq!(plan.params.get("megapixels"), Some(&json!(2)));
@@ -2086,10 +2023,10 @@ mod tests {
         assert_eq!(plan.model_key, "flux-2/image");
         assert_eq!(plan.provenance.checkpoint, None);
         assert!(plan.provenance.loras.is_empty());
-        // CFG-free `flux-2/image` MUST strip `negative_prompt`.
+        // CFG-free `flux-2/image` and cozy/auto never synthesize `negative_prompt`; prompt stays verbatim.
         assert_eq!(plan.negative_prompt, None);
         assert_eq!(plan.provenance.negative_prompt, None);
-        assert_eq!(plan.prompt, "A dramatic neon cyberpunk portrait in rain");
+        assert_eq!(plan.prompt, "neon portrait of <hero>");
         assert!(
             plan.provenance
                 .warnings
@@ -2146,7 +2083,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(video_plan.tool, "minimax-h3/generate");
-        assert_eq!(video_plan.prompt, "[Shot 1] Wide tracking shot across basalt cliffs at dusk.");
+        assert_eq!(video_plan.prompt, "Follow <hero> across the cliffs");
         assert!(
             !video_plan
                 .provenance
@@ -2182,12 +2119,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ideo_plan.tool, "ideogram-4-6/image");
-        assert!(
-            ideo_plan.prompt.starts_with('{'),
-            "JSON prompt must not be corrupted with prepended angle mention: {}",
-            ideo_plan.prompt
-        );
-        assert!(!ideo_plan.prompt.contains("<edit:foo>"));
+        assert_eq!(ideo_plan.prompt, "Recolor jacket on <edit:foo>");
     }
 
     #[test]

@@ -332,17 +332,17 @@ function extractEnhancedPrompt(
     const routedPrompt = typeof take.routed.prompt === "string" ? take.routed.prompt.trim() : ""
     const routedNeg = typeof take.routed.negative_prompt === "string" ? take.routed.negative_prompt.trim() : ""
     if (!routedPrompt && !routedNeg) return null
-    // If Auto kept the exact same prompt verbatim without a negative prompt, don't duplicate Original.
-    if (routedPrompt && originalPrompt && routedPrompt === originalPrompt && !routedNeg) {
-      return null
-    }
-    const routerLabel = take.routed.router_model?.trim()
-      ? shortModelName(take.routed.router_model.trim())
-      : "Auto"
-    return {
-      prompt: routedPrompt,
-      negativePrompt: routedNeg || null,
-      label: routerLabel,
+    // If Auto kept the exact same prompt verbatim without a negative prompt, don't duplicate Original
+    // (still check `fields.enhanced` below in case the user explicitly clicked Enhance on Auto).
+    if (!(routedPrompt && originalPrompt && routedPrompt === originalPrompt && !routedNeg)) {
+      const routerLabel = take.routed.router_model?.trim()
+        ? shortModelName(take.routed.router_model.trim())
+        : "Auto"
+      return {
+        prompt: routedPrompt,
+        negativePrompt: routedNeg || null,
+        label: routerLabel,
+      }
     }
   }
 

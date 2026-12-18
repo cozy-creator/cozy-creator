@@ -8,7 +8,6 @@ import type { Media } from "../types"
 import { Icon } from "../ui/Icon"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
-import { isAutoTool } from "./autoRoute"
 import { progressOfBeats } from "./beatProgress"
 import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { carriedAt, carriedFile, LET_GO } from "./carry"
@@ -111,7 +110,7 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
   const mainField = place === field.field && view.asset ? mainText(allFields)?.field : undefined
   const isPrimaryPrompt = Boolean(mainField && place === mainField)
   const supportsNegative = toolSupportsNegativePrompt(allFields)
-  const rewritable = !isAutoTool(view.asset?.tool) && isRewritablePromptField(field, mainField)
+  const rewritable = isRewritablePromptField(field, mainField)
   const submit = field.type === "prompt" || isPrimaryPrompt ? () => store.run(name) : undefined
   const text = rewritable ? (
     <PromptRewriteField

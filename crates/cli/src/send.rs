@@ -542,6 +542,13 @@ impl<'s, 'a> Paths<'s, 'a> {
         Ok(())
     }
 
+    pub(crate) fn file_digest(&self, written: &str) -> Option<Digest> {
+        match self.named.get(path_key(written))?.1 {
+            Sent::File(digest) => Some(digest),
+            Sent::Tree(_) => None,
+        }
+    }
+
     pub(crate) fn sent(self) -> BTreeMap<String, Sent> {
         self.named.into_iter().map(|(key, (_, sent))| (key, sent)).collect()
     }

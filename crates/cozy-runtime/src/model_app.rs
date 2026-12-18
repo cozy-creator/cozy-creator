@@ -838,6 +838,13 @@ pub enum AppOutputs {
         extra_doc_fields: BTreeMap<String, Value>,
         peak_vram_bytes: u64,
     },
+    /// Plain text result document (`{"text": ...}`) with optional extra top-level metadata fields
+    /// (used by native prompt enhancers such as `hunyuan-image-3/think`).
+    Text {
+        text: String,
+        extra_doc_fields: BTreeMap<String, Value>,
+        peak_vram_bytes: u64,
+    },
 }
 
 impl AppOutputs {
@@ -847,7 +854,8 @@ impl AppOutputs {
             | Self::SingleImage { peak_vram_bytes, .. }
             | Self::ImageCollection { peak_vram_bytes, .. }
             | Self::GeneratedImages { peak_vram_bytes, .. }
-            | Self::Video { peak_vram_bytes, .. } => *peak_vram_bytes,
+            | Self::Video { peak_vram_bytes, .. }
+            | Self::Text { peak_vram_bytes, .. } => *peak_vram_bytes,
         }
     }
 
