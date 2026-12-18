@@ -34,7 +34,10 @@ use minimax_h3::orbit::{
     ORBIT_GENERATED_FRAMES, ORBIT_LOOP_FRAMES, ORBIT_LORA_REF, OrbitBackdrop, OrbitLoopMode,
     OrbitOrchestrationPlan, orbit_metadata_json, orbit_mp4_config, plan_orbit_turn,
 };
-use minimax_h3::{H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, resolve_canvas_size};
+use minimax_h3::ref2va::within_ratio;
+use minimax_h3::{
+    CanvasSize, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, resolve_canvas_size,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use strassen::{Error, Result};
@@ -43,7 +46,7 @@ use tensorfs::sha256::hex_digest;
 #[cfg(feature = "cuda")]
 use crate::llm_client::{LlmClientConfig, SharedLlmClientCache};
 use crate::media_io::{ImageInputSource, StagedInputError, StagedInputs};
-use crate::minimax_h3_app::{MinimaxH3Request, resize_rgb8};
+use crate::minimax_h3_app::{MinimaxH3Request, fit_cover_center_crop_rgb8};
 use crate::model_app::{AppBinding, AppOutputs, strip_unconsumed_host_fields};
 use crate::server::{validate_spool_dir_pub, write_spool_file_checked_pub};
 #[cfg(feature = "cuda")]
@@ -82,6 +85,24 @@ pub fn is_orbit_request(application: &str, entrypoint: &str, payload: &Value) ->
     false
 }
 
+/// Resolve the default MiniMax-H3 canvas for an `orbit` turn from the subject image's
+/// `(width, height)`, clamping extreme aspect ratios into H3's `[1/4, 4]` envelope and snapping
+/// onto H3's `32`-pixel grid (`short edge 768`, `max pixels 768 * 1344`) so portrait and square
+/// subjects keep their shape instead of being forced into `1344x768` (`cm-004`).
+fn resolve_orbit_subject_canvas(subject_w: u32, subject_h: u32) -> CanvasSize {
+    if subject_w == 0 || subject_h == 0 {
+        return CanvasSize {
+            width: H3_DEFAULT_WIDTH,
+            height: H3_DEFAULT_HEIGHT,
+        };
+    }
+    let (cw, ch) = within_ratio(subject_w, subject_h);
+    resolve_canvas_size(f64::from(cw), f64::from(ch)).unwrap_or(CanvasSize {
+        width: H3_DEFAULT_WIDTH,
+        height: H3_DEFAULT_HEIGHT,
+    })
+}
+
 /// Validated `orbit` turntable request parsed during `PrepareRequest` / `Invoke`.
 #[derive(Debug, Clone)]
 pub struct OrbitRequest {
@@ -91,6 +112,7 @@ pub struct OrbitRequest {
     pub loop_mode: OrbitLoopMode,
     pub width: u32,
     pub height: u32,
+    pub explicit_dimensions: bool,
     pub seed: u64,
     pub turbo: bool,
     /// Internal worker-only path populated strictly from `Invoke.sources["lora"]` /
@@ -160,6 +182,8 @@ impl OrbitRequest {
             }
         };
 
+        let subject_wh = subject.probe_dimensions();
+
         let aspect_ratio = match obj.get("aspect_ratio") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
@@ -171,9 +195,16 @@ impl OrbitRequest {
             Some(ar) => {
                 let (aw, ah) =
                     strassen_media::aspect::parse_aspect_pair(ar).map_err(|e| e.to_string())?;
-                resolve_canvas_size(aw, ah).map_err(|e| e.to_string())?
+                let canvas = resolve_canvas_size(aw, ah).map_err(|e| e.to_string())?;
+                (canvas.width, canvas.height)
             }
-            None => (H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT),
+            None => match subject_wh {
+                Some((sw, sh)) => {
+                    let canvas = resolve_orbit_subject_canvas(sw, sh);
+                    (canvas.width, canvas.height)
+                }
+                None => (H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT),
+            },
         };
 
         let explicit_w = match obj.get("width").filter(|v| !v.is_null()) {
@@ -192,6 +223,8 @@ impl OrbitRequest {
                     .ok_or_else(|| "`height` must be a positive integer".to_owned())?,
             ),
         };
+        let explicit_dimensions =
+            explicit_w.is_some() || explicit_h.is_some() || aspect_ratio.is_some();
         let (width, height) = if explicit_w.is_some() || explicit_h.is_some() {
             let rule = strassen_media::fit::SizeRule::new(H3_CANVAS_MULTIPLE, 64, 4096);
             let (w, h, warn) = rule.snap_explicit_size(
@@ -223,6 +256,7 @@ impl OrbitRequest {
             loop_mode,
             width,
             height,
+            explicit_dimensions,
             seed,
             turbo,
             orb360_lora_path: None,
@@ -234,7 +268,15 @@ impl OrbitRequest {
         &mut self,
         staged_inputs: &StagedInputs,
     ) -> std::result::Result<(), StagedInputError> {
-        self.subject.resolve_inputs(staged_inputs)
+        self.subject.resolve_inputs(staged_inputs)?;
+        if !self.explicit_dimensions
+            && let Some((sw, sh)) = self.subject.probe_dimensions()
+        {
+            let canvas = resolve_orbit_subject_canvas(sw, sh);
+            self.width = canvas.width;
+            self.height = canvas.height;
+        }
+        Ok(())
     }
 
     pub fn summary_features(&self) -> BTreeMap<String, Value> {
@@ -254,6 +296,9 @@ impl OrbitRequest {
                 OrbitLoopMode::Bridged => "bridged",
             }),
         );
+        if let Some(ref ar) = self.aspect_ratio {
+            f.insert("aspect_ratio".into(), json!(ar));
+        }
         f.insert("orbit".into(), orbit_metadata_json()["orbit"].clone());
         f
     }
@@ -309,15 +354,21 @@ pub fn build_orbit_h3_request(
     subject_w: u32,
     subject_h: u32,
 ) -> Result<MinimaxH3Request> {
-    let resized = resize_rgb8(subject_rgb, subject_w, subject_h, req.width, req.height);
+    let (target_w, target_h) = if req.explicit_dimensions {
+        (req.width, req.height)
+    } else {
+        let canvas = resolve_orbit_subject_canvas(subject_w, subject_h);
+        (canvas.width, canvas.height)
+    };
+    let fitted = fit_cover_center_crop_rgb8(subject_rgb, subject_w, subject_h, target_w, target_h);
     MinimaxH3Request::for_orbit(
         &plan.caption,
         subject_rgb.to_vec(),
         subject_w,
         subject_h,
-        resized,
-        req.width,
-        req.height,
+        fitted,
+        target_w,
+        target_h,
         plan.generated_frames,
         req.seed,
         req.turbo,
@@ -638,8 +689,8 @@ pub(crate) fn run_orbit_on_warm_runner<W: Write + Send + ?Sized>(
     if h3_out.cancelled {
         return Ok(OrbitOutput {
             mp4_bytes: Vec::new(),
-            width: req.width,
-            height: req.height,
+            width: h3_req.width,
+            height: h3_req.height,
             loop_frames: plan.loop_frames,
             backdrop: plan.backdrop,
             loop_mode: req.loop_mode,
