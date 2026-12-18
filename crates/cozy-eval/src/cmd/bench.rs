@@ -584,15 +584,20 @@ impl BenchRcArgs {
                         }
                         Err(err) => {
                             if is_fatal_preflight_error(&err) {
+                                comfy.resume_cozy_prewarm(&self.machine);
                                 return Err(err);
                             }
                             let reason = err.to_string();
                             eprintln!("warning: rc:comfyui {cell_label} errored: {reason}");
-                            comfy_guard.record_failure(&cell_label, &reason)?;
+                            if let Err(abort) = comfy_guard.record_failure(&cell_label, &reason) {
+                                comfy.resume_cozy_prewarm(&self.machine);
+                                return Err(abort);
+                            }
                         }
                     }
                 }
             }
+            comfy.resume_cozy_prewarm(&self.machine);
         }
 
         let cozy = CozyRunner::new(CozyRunnerConfig {
@@ -999,17 +1004,22 @@ impl BenchRunArgs {
                             }
                             Err(err) => {
                                 if is_fatal_preflight_error(&err) {
+                                    comfy.resume_cozy_prewarm(&pod_name);
                                     return Err(err);
                                 }
                                 let reason = err.to_string();
                                 eprintln!(
                                     "warning: comfyui {gpu_sku} {cell_label} failed: {reason}"
                                 );
-                                comfy_guard.record_failure(&cell_label, &reason)?;
+                                if let Err(abort) = comfy_guard.record_failure(&cell_label, &reason) {
+                                    comfy.resume_cozy_prewarm(&pod_name);
+                                    return Err(abort);
+                                }
                             }
                         }
                     }
                 }
+                comfy.resume_cozy_prewarm(&pod_name);
 
                 let gpu_cozy = CozyRunner::new(CozyRunnerConfig {
                     cozy_bin: self.cozy_bin.clone(),

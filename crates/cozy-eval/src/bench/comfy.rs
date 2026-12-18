@@ -46,24 +46,24 @@ pub const COMFY_UPSTREAM_SHA: &str = "08915eed4d82ef3503c78de6613f2e82faa5a8c0";
 pub const COMFY_PYTORCH_INDEX_URL: &str = "https://download.pytorch.org/whl/cu130";
 
 /// Pinned ComfyUI Python dependencies installed inside the pod's isolated `.venv`.
-/// Update exact pins here after running a 1-cell smoke probe on a fresh pod.
+/// Verified end-to-end on `ev-025` smoke pod (`tonton`, RTX PRO 4500 Blackwell 32 GiB, CUDA 13.0).
 pub const COMFY_PINNED_DEPS: &[&str] = &[
     "torch==2.14.1+cu130",
-    "torchvision",
-    "torchaudio",
+    "torchvision==0.29.2",
+    "torchaudio==2.11.1",
     "comfy-kitchen==0.2.44",
     "comfy-aimdo==0.6.2",
-    "huggingface_hub[hf_xet]==2.7.0",
-    "transformers",
-    "spandrel",
-    "av",
-    "timm",
-    "einops",
-    "kornia",
-    "accelerate",
-    "websocket-client",
+    "huggingface-hub[hf_xet]==2.8.0",
+    "transformers==5.27.1",
+    "spandrel==0.4.2",
+    "av==19.1.0",
+    "timm==1.0.32",
+    "einops==0.8.2",
+    "kornia==0.9.2",
+    "accelerate==1.16.0",
+    "websocket-client==1.9.2",
     "setuptools",
-    "ninja",
+    "ninja==1.13.2",
 ];
 
 /// Pinned custom node archives `(subdir, github_repo, commit_sha)`.
@@ -287,23 +287,78 @@ impl ComfyRunner {
         self
     }
 
-    /// Idle-GPU preflight check: runs
+    /// Ask Cozy to evict idle GPU residency and pause speculative `ahead` prewarm on `pod_name`
+    /// (`cozy machine evict <pod>`) so `cozy-llama` never steals VRAM during ComfyUI execution.
+    pub fn evict_cozy_gpu(&self, pod_name: &str) {
+        if self.dry_run {
+            return;
+        }
+        let mut cmd = Command::new(&self.cozy_bin);
+        cmd.env_remove("COZY_HOME")
+            .args(["machine", "evict", pod_name]);
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                println!("[comfy] evicted Cozy idle GPU residency & paused prewarm on `{pod_name}`");
+            }
+            Ok(out) => {
+                let msg = combine_diagnostics(
+                    &String::from_utf8_lossy(&out.stdout),
+                    &String::from_utf8_lossy(&out.stderr),
+                );
+                eprintln!(
+                    "warning: [comfy] `cozy machine evict {pod_name}` returned non-zero (older pod/CLI?): {msg}"
+                );
+            }
+            Err(err) => {
+                eprintln!("warning: [comfy] failed to invoke `cozy machine evict {pod_name}`: {err}");
+            }
+        }
+    }
+
+    /// Re-enable speculative `ahead` prewarm on `pod_name` (`cozy machine evict <pod> --resume`)
+    /// after ComfyUI completes and before Cozy benchmarks run.
+    pub fn resume_cozy_prewarm(&self, pod_name: &str) {
+        if self.dry_run {
+            return;
+        }
+        let mut cmd = Command::new(&self.cozy_bin);
+        cmd.env_remove("COZY_HOME")
+            .args(["machine", "evict", pod_name, "--resume"]);
+        let _ = cmd.output();
+    }
+
+    /// Idle-GPU preflight check: evicts idle Cozy residency / pauses speculative prewarm, then runs
     /// `nvidia-smi --query-compute-apps=pid,process_name,used_gpu_memory --format=csv,noheader`
-    /// on `pod_name` and aborts immediately if `> 1024 MiB` is in use (e.g. `cozy-llama` prewarm).
+    /// on `pod_name` and aborts immediately if `> 1024 MiB` remains in use.
     pub fn ensure_idle_gpu(&self, pod_name: &str) -> Result<u64> {
         if self.dry_run {
             return Ok(0);
         }
+        self.evict_cozy_gpu(pod_name);
         let script = "nvidia-smi --query-compute-apps=pid,process_name,used_gpu_memory --format=csv,noheader\n";
-        let (ok, stdout, stderr) = run_pod_shell_raw(&self.cozy_bin, pod_name, script)?;
-        if !ok {
-            return Err(EvalError::Runner(format!(
-                "FATAL PREFLIGHT: failed to query GPU idle state via nvidia-smi on pod `{pod_name}`: {}",
-                combine_diagnostics(&stdout, &stderr)
-            )));
+        let mut last_err = None;
+        for attempt in 0..4 {
+            let (ok, stdout, stderr) = run_pod_shell_raw(&self.cozy_bin, pod_name, script)?;
+            if !ok {
+                return Err(EvalError::Runner(format!(
+                    "FATAL PREFLIGHT: failed to query GPU idle state via nvidia-smi on pod `{pod_name}`: {}",
+                    combine_diagnostics(&stdout, &stderr)
+                )));
+            }
+            let apps = parse_nvidia_smi_compute_apps(&stdout);
+            match validate_gpu_idle(pod_name, &apps, IDLE_GPU_MAX_USED_MIB) {
+                Ok(used) => return Ok(used),
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < 3 {
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                    }
+                }
+            }
         }
-        let apps = parse_nvidia_smi_compute_apps(&stdout);
-        validate_gpu_idle(pod_name, &apps, IDLE_GPU_MAX_USED_MIB)
+        Err(last_err.unwrap_or_else(|| {
+            EvalError::Runner(format!("FATAL PREFLIGHT: GPU not idle on pod `{pod_name}`"))
+        }))
     }
 
     /// Bootstrap isolated ComfyUI venv, pinned upstream source, custom nodes, and
@@ -311,6 +366,51 @@ impl ComfyRunner {
     pub fn ensure_installed(&self, pod_name: &str, models: &[ModelBenchSpec]) -> Result<()> {
         if self.dry_run {
             return Ok(());
+        }
+        // Slim Cozy worker containers omit `uv`; upload our local `uv` binary into `<comfy_dir>/uv`
+        // when the pod lacks `uv` on PATH.
+        let dir_esc = shell_escape_single(&self.comfy_dir);
+        let probe = format!("command -v uv >/dev/null 2>&1 || [ -x '{dir_esc}/uv' ]\n");
+        let (has_uv, _, _) = run_pod_shell_raw(&self.cozy_bin, pod_name, &probe)?;
+        if !has_uv {
+            if let Some(local_uv) = find_local_uv() {
+                let uv_bytes = std::fs::read(&local_uv).map_err(|e| {
+                    EvalError::Runner(format!(
+                        "FATAL PREFLIGHT: failed reading local `uv` binary at {}: {e}",
+                        local_uv.display()
+                    ))
+                })?;
+                let upload_cmd = format!(
+                    "mkdir -p '{dir_esc}' && cat > '{dir_esc}/uv.tmp' && chmod +x '{dir_esc}/uv.tmp' && mv -f '{dir_esc}/uv.tmp' '{dir_esc}/uv'"
+                );
+                let mut child = Command::new(&self.cozy_bin);
+                child
+                    .env_remove("COZY_HOME")
+                    .args(["machine", "ssh", pod_name, &upload_cmd])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let mut spawned = child.spawn().map_err(|e| {
+                    EvalError::Runner(format!("FATAL PREFLIGHT: failed spawning ssh to upload uv: {e}"))
+                })?;
+                if let Some(mut stdin) = spawned.stdin.take() {
+                    stdin.write_all(&uv_bytes).map_err(|e| {
+                        EvalError::Runner(format!("FATAL PREFLIGHT: failed streaming uv to `{pod_name}`: {e}"))
+                    })?;
+                }
+                let out = spawned.wait_with_output().map_err(|e| {
+                    EvalError::Runner(format!("FATAL PREFLIGHT: failed waiting for uv upload: {e}"))
+                })?;
+                if !out.status.success() {
+                    return Err(EvalError::Runner(format!(
+                        "FATAL PREFLIGHT: uploading `uv` to `{pod_name}` failed: {}",
+                        combine_diagnostics(
+                            &String::from_utf8_lossy(&out.stdout),
+                            &String::from_utf8_lossy(&out.stderr),
+                        )
+                    )));
+                }
+            }
         }
         let need_jankhi = models.iter().any(|m| m.id == "sdxl");
         let need_h3 = models.iter().any(|m| m.id == "minimax-h3");
@@ -920,6 +1020,26 @@ fn upload_pod_bytes(cozy_bin: &Path, pod_name: &str, bytes: &[u8], remote_path: 
     Ok(())
 }
 
+fn find_local_uv() -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("uv");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        for rel in [".local/bin/uv", ".cargo/bin/uv"] {
+            let candidate = PathBuf::from(&home).join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn upload_pod_file(cozy_bin: &Path, pod_name: &str, local_path: &Path, remote_path: &str) -> Result<()> {
     let bytes = std::fs::read(local_path)?;
     upload_pod_bytes(cozy_bin, pod_name, &bytes, remote_path)
@@ -1040,10 +1160,16 @@ fn build_bootstrap_shell_script(comfy_dir: &str, need_jankhi: bool, need_h3: boo
         r#"set -euo pipefail
 DIR='{dir_esc}'
 mkdir -p "$DIR/home" "$DIR/cache" "$DIR/hf" "$DIR/uvcache" "$DIR/python" "$DIR/results" "$DIR/inputs"
+export PATH="$DIR:$PATH"
 export HOME="$DIR/home" XDG_CACHE_HOME="$DIR/cache" HF_HOME="$DIR/hf" UV_CACHE_DIR="$DIR/uvcache"
 export UV_PYTHON_INSTALL_DIR="$DIR/python" HF_HUB_DISABLE_IMPLICIT_TOKEN=1 HF_HUB_DISABLE_TELEMETRY=1
 export UV_HTTP_TIMEOUT=300
 unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HUGGINGFACE_HUB_CACHE HF_HUB_CACHE HF_TOKEN_PATH
+# Triton JIT (PyTorch 2.14+ _bmm_outer_product_kernel for Qwen/Llama text encoders) compiles
+# driver.c via gcc + libc6-dev; slim Cozy worker containers omit both (ev-025).
+if ! command -v gcc >/dev/null 2>&1 || [ ! -f /usr/include/stdio.h ]; then
+  apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc libc6-dev
+fi
 cd "$DIR"
 if [ ! -x "$DIR/.venv/bin/python" ]; then
   uv venv --python 3.12 "$DIR/.venv"
