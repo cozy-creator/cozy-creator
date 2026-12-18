@@ -2,6 +2,7 @@
 //! a core's ask went unanswered (`gpu_service`). What is here is GPU status, and host RAM, which
 //! no core owns: the pressure watcher and each call's measured anonymous peak.
 use crate::machine::receipt;
+use crate::sealed_vault::RunKey;
 use platform::contain::host_memory;
 use platform::contain::host_pressure::{self, Growth, HostMode, Nudge};
 use platform::signal::{wait_any, Signal, Waitable};
@@ -94,7 +95,7 @@ impl Registry {
 #[derive(Default)]
 struct Book {
     values: BTreeMap<String, u64>,
-    dispatched: BTreeMap<String, String>,
+    dispatched: BTreeMap<RunKey, String>,
 }
 
 /// Each `<package>|<shape>`'s measured anonymous host high-water.
@@ -105,13 +106,13 @@ pub(crate) struct Figures {
 
 impl Figures {
     fn new() -> io::Result<Self> { Ok(Self { book: Mutex::default(), changed: Signal::new().map_err(io::Error::other)? }) }
-    pub(crate) fn dispatch(&self, request: &str, package: &str, shape: &str) {
-        self.book.lock().unwrap_or_else(|e| e.into_inner()).dispatched.insert(request.into(), format!("{package}|{shape}"));
+    pub(crate) fn dispatch(&self, request: RunKey, package: &str, shape: &str) {
+        self.book.lock().unwrap_or_else(|e| e.into_inner()).dispatched.insert(request, format!("{package}|{shape}"));
     }
-    pub(crate) fn undispatch(&self, request: &str) {
+    pub(crate) fn undispatch(&self, request: &RunKey) {
         self.book.lock().unwrap_or_else(|e| e.into_inner()).dispatched.remove(request);
     }
-    pub(crate) fn record_request(&self, request: &str, host: u64) {
+    pub(crate) fn record_request(&self, request: &RunKey, host: u64) {
         let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
         let Some(key) = book.dispatched.get(request).cloned() else { return };
         larger(&mut book.values, key, host);
@@ -226,15 +227,15 @@ pub(crate) struct Call {
 /// Engine's calls running until they end, including each follower the host rule must watch. One starting wakes
 /// `wait_busy`.
 #[derive(Clone, Default)]
-pub(crate) struct Running(Arc<(Mutex<BTreeMap<String, Call>>, Condvar)>);
+pub(crate) struct Running(Arc<(Mutex<BTreeMap<RunKey, Call>>, Condvar)>);
 
 impl Running {
-    pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, BTreeMap<String, Call>>> {
+    pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, BTreeMap<RunKey, Call>>> {
         self.0.0.lock()
     }
 
-    pub(crate) fn start(&self, id: String, call: Call) {
-        self.lock().unwrap_or_else(PoisonError::into_inner).insert(id, call);
+    pub(crate) fn start(&self, key: RunKey, call: Call) {
+        self.lock().unwrap_or_else(PoisonError::into_inner).insert(key, call);
         self.0.1.notify_all();
     }
 

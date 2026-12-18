@@ -1492,8 +1492,10 @@ impl JobSize {
         self.values.get(name).copied()
     }
 
-    /// The guess, for a function that declares no size: `megapixels`, else `width` by `height`; `frames`, `steps`, `tokens`, and
-    /// `seconds`, every `duration` summed. For callers and the machine's history alike.
+    /// The guess, for a function that declares no size: `megapixels`, else `width` by `height` or
+    /// `resolution` preset (`1080p`, `768p`, `720p`, `540p`, `4k`, `WxH`); `frames`, `steps`,
+    /// `tokens`, and `seconds` (`duration_s`, `seconds`, summed `duration`, or `end_s - start_s`).
+    /// For callers and the machine's history alike.
     pub fn of(input: &serde_json::Value) -> Self {
         fn durations(value: &serde_json::Value) -> f64 {
             match value {
@@ -1508,15 +1510,67 @@ impl JobSize {
                 _ => 0.0,
             }
         }
+        fn resolution_megapixels(raw: &str) -> Option<f64> {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some((w, h)) = trimmed
+                .split_once('x')
+                .or_else(|| trimmed.split_once('×'))
+            {
+                let w: f64 = w.trim().parse().ok()?;
+                let h: f64 = h.trim().parse().ok()?;
+                if w > 0.0 && h > 0.0 {
+                    return Some((w * h) / 1e6);
+                }
+                return None;
+            }
+            match trimmed.as_str() {
+                "4k" | "2160p" | "uhd" => Some((3840.0 * 2160.0) / 1e6),
+                "1440p" | "qhd" => Some((2560.0 * 1440.0) / 1e6),
+                "1080p" | "fhd" | "hd" => Some((1920.0 * 1080.0) / 1e6),
+                "768p" => Some((1280.0 * 768.0) / 1e6),
+                "720p" => Some((1280.0 * 720.0) / 1e6),
+                "540p" => Some((960.0 * 540.0) / 1e6),
+                "480p" => Some((854.0 * 480.0) / 1e6),
+                other => {
+                    let h: f64 = other.strip_suffix('p')?.trim().parse().ok()?;
+                    (h > 0.0).then_some(((h * 16.0 / 9.0) * h) / 1e6)
+                }
+            }
+        }
         let number = |key: &str| input.get(key).and_then(serde_json::Value::as_f64).filter(|n| *n > 0.0);
         let count = |key: &str| input.get(key).and_then(serde_json::Value::as_u64).filter(|n| *n > 0);
-        let seconds = durations(input);
+        let span_s = number("end_s").and_then(|end| {
+            let start = input
+                .get("start_s")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0)
+                .max(0.0);
+            (end > start).then_some(end - start)
+        });
+        let seconds = number("duration_s")
+            .or_else(|| number("seconds"))
+            .or_else(|| {
+                let d = durations(input);
+                (d > 0.0).then_some(d)
+            })
+            .or(span_s);
+        let megapixels = number("megapixels")
+            .or_else(|| Some(number("width")? * number("height")? / 1e6))
+            .or_else(|| {
+                input
+                    .get("resolution")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(resolution_megapixels)
+            });
         let guessed = [
-            ("megapixels", number("megapixels").or_else(|| Some(number("width")? * number("height")? / 1e6))),
+            ("megapixels", megapixels),
             ("frames", count("frames").map(|n| n as f64)),
             ("steps", count("steps").map(|n| n as f64)),
             ("tokens", count("tokens").map(|n| n as f64)),
-            ("seconds", (seconds > 0.0).then_some(seconds)),
+            ("seconds", seconds),
         ];
         JobSize { values: guessed.into_iter().filter_map(|(name, value)| Some((name.to_owned(), value?))).collect(), refs: None }
     }

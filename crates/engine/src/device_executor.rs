@@ -114,6 +114,7 @@ impl Line {
 }
 
 struct QueuedPreparation {
+    scope: Option<String>,
     command: PrepareRequest,
     reply: Option<Frame>,
     canceled: bool,
@@ -122,7 +123,7 @@ struct QueuedPreparation {
 
 #[derive(Default)]
 struct LookaheadState {
-    current: String,
+    current: Option<crate::sealed_vault::RunKey>,
     queued: Option<QueuedPreparation>,
     retire: bool,
     /// Private project scopes ever sent to this executor via lookahead or direct
@@ -139,30 +140,37 @@ pub(crate) struct Lookahead {
 }
 
 impl Lookahead {
-    pub(crate) fn current(&self) -> String {
+    pub(crate) fn current(&self) -> Option<crate::sealed_vault::RunKey> {
         self.state.lock().unwrap().current.clone()
     }
 
-    pub(crate) fn pending(&self, request: &str) -> bool {
+    pub(crate) fn pending(&self, key: &crate::sealed_vault::RunKey) -> bool {
         let state = self.state.lock().unwrap();
-        !state.retire && state.queued.as_ref().is_some_and(|q|
-            !q.canceled && !q.promoted && q.command.request_id == request)
+        !state.retire && state.queued.as_ref().is_some_and(|q| {
+            !q.canceled && !q.promoted && q.scope == key.scope && q.command.request_id == key.id
+        })
     }
 
-    pub(crate) fn queued(&self) -> Option<String> {
+    pub(crate) fn queued(&self) -> Option<crate::sealed_vault::RunKey> {
         self.state.lock().unwrap().queued.as_ref()
-            .filter(|q| !q.canceled).map(|q| q.command.request_id.clone())
+            .filter(|q| !q.canceled)
+            .map(|q| crate::sealed_vault::RunKey::new(q.scope.clone(), &q.command.request_id))
     }
 
     pub(crate) fn active(&self) -> bool {
         let state = self.state.lock().unwrap();
-        !state.retire && !state.current.is_empty()
+        !state.retire && state.current.is_some()
     }
 
     /// Update the queue's one assignment. No GPU work or Invoke is sent here.
-    pub(crate) fn offer(&self, command: Option<PrepareRequest>, current: &str, public_run: Option<&str>) {
+    pub(crate) fn offer(
+        &self,
+        command: Option<(Option<String>, PrepareRequest)>,
+        current: Option<&crate::sealed_vault::RunKey>,
+        public_run: Option<&str>,
+    ) {
         let mut state = self.state.lock().unwrap();
-        if state.retire || state.current != current {
+        if state.retire || state.current.as_ref() != current {
             return; // The exact executor has advanced to another invocation since the offer.
         }
         if let Some(queued) = &mut state.queued {
@@ -171,7 +179,11 @@ impl Lookahead {
             if queued.promoted {
                 return;
             }
-            if !queued.canceled && command.as_ref() == Some(&queued.command) {
+            if !queued.canceled
+                && command
+                    .as_ref()
+                    .is_some_and(|(scope, cmd)| *scope == queued.scope && *cmd == queued.command)
+            {
                 return;
             }
             if !queued.canceled {
@@ -191,26 +203,31 @@ impl Lookahead {
             state.retire = true;
             return;
         }
-        let Some(command) = command.filter(|c| !state.current.is_empty() && c.request_id != state.current) else { return };
+        let Some(cur) = state.current.as_ref() else { return };
+        // Keep the bare wire-ID guard (`c.request_id != cur.id`) because wire
+        // `PrepareRequest.request_id` is still bare `record.id`.
+        let Some((scope, command)) = command.filter(|(_, c)| c.request_id != cur.id) else { return };
+        let current_label = cur.to_string();
         let request = command.request_id.clone();
-        let scope = command
+        let touched_scope = command
             .project_scope
             .as_deref()
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        state.queued = Some(QueuedPreparation { command: command.clone(), reply: None, canceled: false, promoted: false });
+            .map(ToOwned::to_owned)
+            .or_else(|| scope.clone());
+        state.queued = Some(QueuedPreparation { scope, command: command.clone(), reply: None, canceled: false, promoted: false });
         if self.line.send(&Command::PrepareRequest(command)) {
-            if let Some(scope) = scope {
-                state.touched_projects.insert(scope);
+            if let Some(touched) = touched_scope {
+                state.touched_projects.insert(touched);
             }
-            tracing::info!(current = %state.current, request = %request, run = public_run.unwrap_or_default(), "request lookahead sent");
+            tracing::info!(current = %current_label, request = %request, run = public_run.unwrap_or_default(), "request lookahead sent");
         } else {
             state.queued = None;
         }
     }
 
-    pub(crate) fn invoking(&self, request: &str) -> Invoking {
-        self.state.lock().unwrap().current = request.into();
+    pub(crate) fn invoking(&self, request: crate::sealed_vault::RunKey) -> Invoking {
+        self.state.lock().unwrap().current = Some(request);
         Invoking(self.state.clone())
     }
 }
@@ -218,7 +235,7 @@ impl Lookahead {
 pub(crate) struct Invoking(Arc<Mutex<LookaheadState>>);
 impl Drop for Invoking {
     fn drop(&mut self) {
-        self.0.lock().unwrap().current.clear();
+        self.0.lock().unwrap().current = None;
     }
 }
 
@@ -1639,7 +1656,10 @@ impl DeviceExecutor {
                 return Err(io::Error::other(AbandonedPreparation));
             }
             if let Some(queued) = &mut state.queued {
-                if queued.canceled || &queued.command != command {
+                if queued.canceled
+                    || queued.scope != crate::sealed_vault::current_scope()
+                    || &queued.command != command
+                {
                     return Err(io::Error::other(AbandonedPreparation));
                 }
                 queued.promoted = true;
@@ -3156,7 +3176,8 @@ mod tests {
     fn lookahead_offer_records_private_project_scope() {
         let (executor, mut peer_stream) = lane_executor_for_exchange_test("req-public-active");
         let lookahead = executor.lookahead();
-        let _invoking = lookahead.invoking("req-public-active");
+        let active_key = crate::sealed_vault::RunKey::public("req-public-active");
+        let _invoking = lookahead.invoking(active_key.clone());
         let prep = PrepareRequest {
             request_id: "req-private-lookahead".into(),
             construction: "flux2".into(),
@@ -3167,7 +3188,7 @@ mod tests {
             input_metadata: BTreeMap::new(),
             project_scope: Some("proj-secret-alpha".into()),
         };
-        lookahead.offer(Some(prep), "req-public-active", None);
+        lookahead.offer(Some((None, prep)), Some(&active_key), None);
         assert!(
             executor.touches_project("proj-secret-alpha"),
             "lookahead PrepareRequest must record project_scope on DeviceExecutor"
@@ -3176,5 +3197,51 @@ mod tests {
         // Drain peer so the test cleans up immediately on drop.
         let _ = executor_api::read_frame(&mut peer_stream);
         drop(peer_stream);
+    }
+
+    #[test]
+    fn lookahead_current_is_scope_qualified_and_keeps_wire_id_guard() {
+        let (executor, _peer) = lane_executor_for_exchange_test("1");
+        let ahead = executor.lookahead();
+        assert_eq!(ahead.current(), None);
+        assert!(!ahead.active());
+
+        let scope_a = Some("project:la-a".to_owned());
+        let scope_b = Some("project:la-b".to_owned());
+        let key_a_1 = crate::sealed_vault::RunKey::new(scope_a.clone(), "1");
+        let key_b_1 = crate::sealed_vault::RunKey::new(scope_b.clone(), "1");
+        let key_b_2 = crate::sealed_vault::RunKey::new(scope_b.clone(), "2");
+
+        let invoking = ahead.invoking(key_a_1.clone());
+        assert_eq!(ahead.current(), Some(key_a_1.clone()));
+        assert!(ahead.active());
+
+        let prep = |req_id: &str| PrepareRequest {
+            request_id: req_id.into(),
+            construction: "c".into(),
+            entrypoint: "e".into(),
+            payload: executor_api::Json(serde_json::json!({})),
+            attention_kernel: String::new(),
+            bits: 0,
+            input_metadata: BTreeMap::new(),
+            project_scope: None,
+        };
+
+        // 1. Stale offer whose `current` has the same bare ID "1" in a DIFFERENT scope is ignored.
+        ahead.offer(Some((scope_b.clone(), prep("2"))), Some(&key_b_1), None);
+        assert_eq!(ahead.queued(), None);
+
+        // 2. Offer with matching `current` but colliding bare wire `request_id == "1"` is declined.
+        ahead.offer(Some((scope_b.clone(), prep("1"))), Some(&key_a_1), None);
+        assert_eq!(ahead.queued(), None);
+
+        // 3. Offer with matching `current` and distinct bare wire `request_id == "2"` succeeds.
+        ahead.offer(Some((scope_b.clone(), prep("2"))), Some(&key_a_1), None);
+        assert_eq!(ahead.queued(), Some(key_b_2.clone()));
+        assert!(ahead.pending(&key_b_2));
+
+        drop(invoking);
+        assert_eq!(ahead.current(), None);
+        assert!(!ahead.active());
     }
 }
