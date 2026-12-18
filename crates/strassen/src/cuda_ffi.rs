@@ -829,6 +829,28 @@ impl CudaDriver {
         self.stream_create(flags)
     }
 
+    /// Create a high-priority non-blocking CUDA stream (`cuStreamCreateWithPriority`) so NCCL
+    /// Ulysses All-to-All communication kernels preempt compute SMs cleanly (`UL-4`).
+    /// Falls back cleanly to `cuStreamCreate(flags)` if priority streams are unavailable.
+    pub fn stream_create_high_priority(&self, flags: c_uint) -> Result<CuStream> {
+        if let (Some(create_prio), Some(get_range)) = (
+            self.cu_stream_create_with_priority,
+            self.cu_ctx_get_stream_priority_range,
+        ) {
+            let mut least_priority: c_int = 0;
+            let mut greatest_priority: c_int = 0;
+            // SAFETY: Valid local out-pointers on the active CUDA context.
+            if unsafe { get_range(&mut least_priority, &mut greatest_priority) } == 0 {
+                let mut stream = std::ptr::null_mut();
+                // SAFETY: `stream` is a valid out-pointer; `greatest_priority` came from the driver.
+                if unsafe { create_prio(&mut stream, flags, greatest_priority) } == 0 {
+                    return Ok(stream);
+                }
+            }
+        }
+        self.stream_create(flags)
+    }
+
     /// # Safety
     /// `stream` must be a valid live `CUstream` created by this driver and no longer referenced.
     pub unsafe fn stream_destroy(&self, stream: CuStream) -> Result<()> {
@@ -2082,7 +2104,7 @@ impl PinnedHostBuf {
         bytes: usize,
         budget: &Arc<crate::raw_weights::GlobalPinnedHostBudget>,
     ) -> Result<Option<Self>> {
-        let Some(reservation) = budget.try_reserve_live(bytes) else {
+        let Some((reservation, _host_pin)) = budget.try_reserve_live_for_alloc(bytes) else {
             return Ok(None);
         };
         match Self::alloc_inner(driver, bytes, Some(reservation)) {
@@ -2169,12 +2191,14 @@ impl Drop for PinnedHostBuf {
     }
 }
 
-/// Private RAII owner for an uninitialized `cuMemHostAlloc` allocation whose bytes are being
-/// populated in-flight by `cuMemcpyDtoHAsync_v2` inside [`PinnedDtoHBatch`].
+/// Crate-internal RAII owner for an uninitialized `cuMemHostAlloc` allocation whose bytes are
+/// immediately overwritten (e.g. by `cuMemcpyDtoHAsync_v2`, `pread`, or `copy_from_slice`),
+/// avoiding hundreds of MiB of wasted `write_bytes(0)` zeroing (`RS-9`).
 ///
 /// Never exposes `&[u8]`/`&mut [u8]`; converted into a fully initialized [`PinnedHostBuf`] ONLY
-/// after `cuStreamSynchronize` confirms the full `bytes`-byte D2H copy completed.
-struct RawUninitPinnedHostBuf {
+/// after every byte in `[0..bytes)` has been written (via [`Self::copy_from_slice_and_init`] or
+/// [`Self::assume_initialized`]).
+pub(crate) struct RawUninitPinnedHostBuf {
     driver: Arc<CudaDriver>,
     ptr: *mut u8,
     bytes: usize,
@@ -2183,9 +2207,277 @@ struct RawUninitPinnedHostBuf {
     budget_reservation: Option<crate::raw_weights::PinnedHostReservation>,
 }
 
+// SAFETY: Page-locked host memory allocated with `CU_MEMHOSTALLOC_PORTABLE` is safely accessible
+// from any host thread; `owner_context` is only used for balanced ctx push/pop on `Drop`.
+unsafe impl Send for RawUninitPinnedHostBuf {}
+
+/// Linear proof that `len` disjoint bytes of an [`UninitByteSlice`] have been fully initialized.
+///
+/// Can only be produced by [`UninitByteSlice::zero`], [`UninitByteSlice::copy_from`],
+/// [`UninitByteSlice::read_exact_at`], or [`Self::combine`], guaranteeing soundness of
+/// [`RawUninitPinnedHostBuf::try_init_proven`] with zero `unsafe` in callers (`RS-9`).
+#[must_use]
+pub(crate) struct InitProof {
+    len: usize,
+}
+
+impl InitProof {
+    #[inline]
+    pub(crate) fn empty() -> Self {
+        Self { len: 0 }
+    }
+
+    #[inline]
+    pub(crate) fn combine(self, other: Self) -> Self {
+        Self {
+            len: self.len + other.len,
+        }
+    }
+}
+
+/// Linear, non-overlapping mutable view over uninitialized bytes inside a [`RawUninitPinnedHostBuf`].
+pub(crate) struct UninitByteSlice<'a>(&'a mut [std::mem::MaybeUninit<u8>]);
+
+impl<'a> UninitByteSlice<'a> {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn split_at(self, mid: usize) -> (Self, Self) {
+        let (left, right) = self.0.split_at_mut(mid);
+        (Self(left), Self(right))
+    }
+
+    /// Zero-initialize every byte of `self` and return proof of initialization.
+    #[inline]
+    pub(crate) fn zero(self) -> InitProof {
+        let len = self.0.len();
+        if len > 0 {
+            // SAFETY: `self.0` is uniquely owned and `MaybeUninit<u8>` has size 1, align 1.
+            unsafe {
+                std::ptr::write_bytes(self.0.as_mut_ptr().cast::<u8>(), 0, len);
+            }
+        }
+        InitProof { len }
+    }
+
+    /// Copy `src` (which MUST equal `self.len()`) into `self` and return proof of initialization.
+    #[inline]
+    pub(crate) fn copy_from(self, src: &[u8]) -> InitProof {
+        assert_eq!(
+            self.0.len(),
+            src.len(),
+            "UninitByteSlice::copy_from length mismatch"
+        );
+        let len = src.len();
+        if len > 0 {
+            // SAFETY: `src` and `self.0` are valid non-overlapping slices of length `len`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), self.0.as_mut_ptr().cast::<u8>(), len);
+            }
+        }
+        InitProof { len }
+    }
+
+    /// Read exact `self.len()` bytes from `file` at `offset` directly into uninitialized memory
+    /// (via `pread` on 64-bit Linux — zero pre-zeroing!) and return proof of initialization.
+    pub(crate) fn read_exact_at(
+        self,
+        file: &std::fs::File,
+        offset: u64,
+    ) -> std::io::Result<InitProof> {
+        let len = self.0.len();
+        if len == 0 {
+            return Ok(InitProof { len: 0 });
+        }
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            use std::os::fd::AsRawFd;
+            unsafe extern "C" {
+                fn pread(
+                    fd: std::ffi::c_int,
+                    buf: *mut std::ffi::c_void,
+                    count: usize,
+                    offset: i64,
+                ) -> isize;
+            }
+            let fd = file.as_raw_fd();
+            let mut ptr = self.0.as_mut_ptr().cast::<u8>();
+            let mut remaining = len;
+            let mut cur_off = offset;
+            while remaining > 0 {
+                let off = i64::try_from(cur_off).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "file read offset exceeds i64",
+                    )
+                })?;
+                // SAFETY: `ptr` points to `remaining` writable bytes inside `self.0`; `fd` is live.
+                let n = unsafe { pread(fd, ptr.cast(), remaining, off) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                let n = n as usize;
+                // SAFETY: `pread` wrote `n <= remaining` bytes within `self.0`.
+                ptr = unsafe { ptr.add(n) };
+                remaining -= n;
+                cur_off = cur_off.checked_add(n as u64).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "file read offset overflow",
+                    )
+                })?;
+            }
+            Ok(InitProof { len })
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            // SAFETY: Zeroing initializes every byte before forming `&mut [u8]` on non-Linux hosts.
+            unsafe {
+                std::ptr::write_bytes(self.0.as_mut_ptr().cast::<u8>(), 0, len);
+                let init = std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast::<u8>(), len);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileExt;
+                    file.read_exact_at(init, offset)?;
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::FileExt;
+                    let mut rem = init;
+                    let mut cur = offset;
+                    while !rem.is_empty() {
+                        let n = file.seek_read(rem, cur)?;
+                        if n == 0 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "failed to fill whole buffer",
+                            ));
+                        }
+                        rem = &mut rem[n..];
+                        cur += n as u64;
+                    }
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    use std::io::{Read, Seek, SeekFrom};
+                    let mut f = file.try_clone()?;
+                    f.seek(SeekFrom::Start(offset))?;
+                    f.read_exact(init)?;
+                }
+            }
+            Ok(InitProof { len })
+        }
+    }
+}
+
 impl RawUninitPinnedHostBuf {
-    /// Convert into an initialized [`PinnedHostBuf`] after the caller has synchronized a full-buffer
-    /// DMA write into `[0..self.bytes)`.
+    /// Atomically reserve `bytes` from `budget` AND the cross-process host ledger (`RS-10`) and
+    /// allocate portable page-locked host memory WITHOUT zero-initializing the payload (`RS-9`).
+    pub(crate) fn try_alloc_budgeted(
+        driver: Arc<CudaDriver>,
+        bytes: usize,
+        budget: &Arc<crate::raw_weights::GlobalPinnedHostBudget>,
+    ) -> Result<Option<Self>> {
+        let Some((reservation, _host_pin)) = budget.try_reserve_live_for_alloc(bytes) else {
+            return Ok(None);
+        };
+        let owner_device = driver.current_device();
+        let owner_context = driver.current_context().unwrap_or(std::ptr::null_mut());
+        let ptr = match driver.mem_host_alloc(bytes, CU_MEMHOSTALLOC_PORTABLE) {
+            Ok(raw) => raw.cast::<u8>(),
+            Err(err) => {
+                tracing::debug!(
+                    bytes,
+                    error = %err,
+                    "cuMemHostAlloc declined for uninit pinned buf; falling back"
+                );
+                return Ok(None);
+            }
+        };
+        Ok(Some(Self {
+            driver,
+            ptr,
+            bytes,
+            owner_device,
+            owner_context,
+            budget_reservation: Some(reservation),
+        }))
+    }
+
+    /// Initialize every byte of `self` via disjoint linear [`UninitByteSlice`] operations and
+    /// convert into a [`PinnedHostBuf`] once `InitProof` proves all `self.bytes` bytes were written.
+    pub(crate) fn try_init_proven<T, E>(
+        self,
+        fill: impl FnOnce(UninitByteSlice<'_>) -> std::result::Result<(T, InitProof), E>,
+    ) -> std::result::Result<(PinnedHostBuf, T), E> {
+        let slice = if self.bytes == 0 {
+            &mut []
+        } else {
+            // SAFETY: `self.ptr` owns `self.bytes` writable bytes allocated by `cuMemHostAlloc`.
+            unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.ptr.cast::<std::mem::MaybeUninit<u8>>(),
+                    self.bytes,
+                )
+            }
+        };
+        let (val, proof) = fill(UninitByteSlice(slice))?;
+        assert_eq!(
+            proof.len, self.bytes,
+            "InitProof must cover all {} bytes of RawUninitPinnedHostBuf (got {})",
+            self.bytes, proof.len
+        );
+        // SAFETY: `InitProof` linearly proves every disjoint byte in `[0..self.bytes)` was written.
+        let pinned = unsafe { self.assume_initialized() };
+        Ok((pinned, val))
+    }
+
+    /// Copy `src` into `[0..src.len())`, zero any trailing padding bytes `[src.len()..self.bytes)`,
+    /// and convert into a fully initialized [`PinnedHostBuf`] with zero wasted full-buffer zeroing.
+    pub(crate) fn copy_from_slice_and_init(self, src: &[u8]) -> Result<PinnedHostBuf> {
+        if src.len() > self.bytes {
+            return Err(Error::Weights(format!(
+                "source slice {} B exceeds uninit pinned buffer {} B",
+                src.len(),
+                self.bytes
+            )));
+        }
+        if !src.is_empty() {
+            // SAFETY: `src` and `self.ptr` are non-overlapping valid allocations of at least `src.len()` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr, src.len());
+            }
+        }
+        if src.len() < self.bytes {
+            // SAFETY: `[src.len()..self.bytes)` is in-bounds of `self.ptr`.
+            unsafe {
+                std::ptr::write_bytes(self.ptr.add(src.len()), 0, self.bytes - src.len());
+            }
+        }
+        // SAFETY: Every byte in `[0..self.bytes)` has been initialized above.
+        Ok(unsafe { self.assume_initialized() })
+    }
+
+    /// Convert into an initialized [`PinnedHostBuf`] after the caller has written every byte in
+    /// `[0..self.bytes)` (via DMA, `pread`, or `MaybeUninit` writes + gap zeroing).
     unsafe fn assume_initialized(mut self) -> PinnedHostBuf {
         let ptr = self.ptr;
         self.ptr = std::ptr::null_mut();
@@ -2281,32 +2573,10 @@ impl<G> PinnedDtoHBatch<G> {
         if bytes == 0 || src_device == 0 || self.stream.raw().is_null() {
             return Ok(false);
         }
-        let Some(reservation) = budget.try_reserve_live(bytes) else {
+        let Some(raw) =
+            RawUninitPinnedHostBuf::try_alloc_budgeted(Arc::clone(&self.driver), bytes, budget)?
+        else {
             return Ok(false);
-        };
-        let owner_device = self.driver.current_device();
-        let owner_context = self
-            .driver
-            .current_context()
-            .unwrap_or(std::ptr::null_mut());
-        let raw_ptr = match self.driver.mem_host_alloc(bytes, CU_MEMHOSTALLOC_PORTABLE) {
-            Ok(ptr) => ptr.cast::<u8>(),
-            Err(err) => {
-                tracing::debug!(
-                    bytes,
-                    error = %err,
-                    "cuMemHostAlloc declined during D2H pinned capture; skipping"
-                );
-                return Ok(false);
-            }
-        };
-        let raw = RawUninitPinnedHostBuf {
-            driver: Arc::clone(&self.driver),
-            ptr: raw_ptr,
-            bytes,
-            owner_device,
-            owner_context,
-            budget_reservation: Some(reservation),
         };
         // Pre-reserve Vec capacity BEFORE enqueueing async DMA so `self.items.push` cannot
         // allocate or unwind while a GPU transfer into `raw.ptr` is in flight.
@@ -2374,6 +2644,23 @@ impl OwnedStream {
         let stream = {
             let _ctx = driver.push_context(context)?;
             driver.stream_create(CU_STREAM_NON_BLOCKING)?
+        };
+        Ok(Self {
+            driver,
+            context,
+            device,
+            stream,
+        })
+    }
+
+    pub fn new_high_priority(
+        driver: Arc<CudaDriver>,
+        context: ContextHandle,
+        device: CuDevice,
+    ) -> Result<Self> {
+        let stream = {
+            let _ctx = driver.push_context(context)?;
+            driver.stream_create_high_priority(CU_STREAM_NON_BLOCKING)?
         };
         Ok(Self {
             driver,
@@ -2675,6 +2962,20 @@ impl CudaBlockGraphRuntime {
         PinnedHostBuf::try_alloc_zeroed_budgeted(Arc::clone(&self.driver), bytes, budget)
     }
 
+    /// Fallibly allocate an uninitialized budgeted page-locked host buffer (`RS-9`) whose caller
+    /// immediately overwrites every byte before exposing `&[u8]`.
+    pub(crate) fn try_alloc_pinned_host_uninit_budgeted(
+        &self,
+        bytes: usize,
+    ) -> Result<Option<RawUninitPinnedHostBuf>> {
+        self.make_current()?;
+        RawUninitPinnedHostBuf::try_alloc_budgeted(
+            Arc::clone(&self.driver),
+            bytes,
+            crate::raw_weights::global_pinned_host_budget(),
+        )
+    }
+
     /// Create a timing-enabled CUDA event bound to this runtime's driver.
     pub fn timing_event(&self) -> Result<TimingEvent> {
         TimingEvent::new(Arc::clone(&self.driver))
@@ -2684,6 +2985,17 @@ impl CudaBlockGraphRuntime {
     pub fn create_non_blocking_stream(&self) -> Result<OwnedStream> {
         self.make_current()?;
         OwnedStream::new(
+            Arc::clone(&self.driver),
+            ContextHandle(self.context),
+            self.device,
+        )
+    }
+
+    /// Create a dedicated high-priority non-blocking CUDA stream bound to this runtime's primary
+    /// CUDA context (used by Ulysses NCCL `comm_stream` to overlap with compute cleanly; `UL-4`).
+    pub fn create_high_priority_non_blocking_stream(&self) -> Result<OwnedStream> {
+        self.make_current()?;
+        OwnedStream::new_high_priority(
             Arc::clone(&self.driver),
             ContextHandle(self.context),
             self.device,
@@ -12711,15 +13023,17 @@ impl StrassenKernelOps {
 /// Safe helpers around `varena`'s unsafe stream-ordering and fill-commit transitions.
 pub mod varena_bridge {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
 
     use super::{
         CU_EVENT_DISABLE_TIMING, CU_STREAM_NON_BLOCKING, CuContext, CuDevicePtr, CuEvent,
-        CuStream, CudaBlockGraphRuntime, CudaDriver, PinnedHostBuf, StreamHandle,
+        CuStream, CudaBlockGraphRuntime, CudaDriver, PinnedHostBuf, RawUninitPinnedHostBuf,
+        StreamHandle,
     };
     use crate::{Error, Result};
 
     const STAGING_SLOT_COUNT: usize = 2;
+    const MAX_STAGING_PAIRS: usize = 2;
     const PAGEABLE_STAGING_BYTES: usize = 32 * 1024 * 1024;
     const FALLBACK_STAGING_BYTES: usize = 16 * 1024 * 1024;
     const ADAPTIVE_HALF_WINDOW_THRESHOLD: usize = 128 * 1024 * 1024;
@@ -12735,29 +13049,95 @@ pub mod varena_bridge {
     }
 
     // SAFETY: `PinnedHostBuf` is portable page-locked host memory (`Send`), and `done_event` is
-    // only recorded/synchronized/destroyed while holding `VarenaUploadContext::lock` with
-    // `VarenaUploadContext::context` pushed current.
+    // owned exclusively by the checked-out `StagingPairGuard` (recorded under `VarenaUploadContext::lock`
+    // and synchronized/destroyed with `VarenaUploadContext::context` pushed current).
     unsafe impl Send for StagingSlot {}
 
-    /// RAII safety guard guaranteeing `copy_stream` is synchronized before returning or unwinding
-    /// whenever any [`StagingSlot`] has an in-flight `cuMemcpyHtoDAsync` referencing its buffer.
-    struct InFlightSyncGuard<'a> {
-        driver: &'a CudaDriver,
-        copy_stream: CuStream,
-        slots: &'a mut [StagingSlot],
+    struct StagingPoolState {
+        free: Vec<Vec<StagingSlot>>,
+        created_pairs: usize,
+        alloc_failed: bool,
     }
 
-    impl Drop for InFlightSyncGuard<'_> {
+    struct StagingPool {
+        state: Mutex<StagingPoolState>,
+        avail: Condvar,
+    }
+
+    /// RAII checkout guard for one ping-pong pair of [`StagingSlot`]s (`RS-4`).
+    ///
+    /// Synchronizes only its own in-flight `done_event`s (outside `VarenaUploadContext::lock`)
+    /// on early return, cancellation, or unwind before returning the pair to the pool.
+    struct StagingPairGuard<'a> {
+        ctx: &'a VarenaUploadContext,
+        slots: Vec<StagingSlot>,
+        needs_stream_sync: bool,
+    }
+
+    impl Drop for StagingPairGuard<'_> {
         fn drop(&mut self) {
-            if self.slots.iter().any(|s| s.in_flight) {
-                // SAFETY: Primary context is pushed by the enclosing scope (`_ctx` drops after this
-                // guard), and `copy_stream` is exclusively locked by `VarenaUploadContext::lock`.
-                let _ = unsafe { self.driver.stream_synchronize(self.copy_stream) };
-                for slot in self.slots.iter_mut() {
-                    slot.in_flight = false;
+            if self.needs_stream_sync || self.slots.iter().any(|s| s.in_flight) {
+                // SAFETY: Primary context is live for `self.ctx`'s lifetime; push/pop balances cleanly.
+                let _ctx = unsafe { self.ctx.driver.ctx_push_current(self.ctx.context) };
+                if self.needs_stream_sync {
+                    let _ = unsafe { self.ctx.driver.stream_synchronize(self.ctx.copy_stream) };
+                    for slot in self.slots.iter_mut() {
+                        slot.in_flight = false;
+                    }
+                } else {
+                    let mut synced_stream = false;
+                    for slot in self.slots.iter_mut() {
+                        if slot.in_flight {
+                            if !synced_stream
+                                && unsafe { self.ctx.driver.event_synchronize(slot.done_event) }
+                                    .is_err()
+                            {
+                                let _ = unsafe {
+                                    self.ctx.driver.stream_synchronize(self.ctx.copy_stream)
+                                };
+                                synced_stream = true;
+                            }
+                            slot.in_flight = false;
+                        }
+                    }
                 }
             }
+            let returned = std::mem::take(&mut self.slots);
+            if !returned.is_empty() {
+                let mut state = self
+                    .ctx
+                    .staging_pool
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                state.free.push(returned);
+                self.ctx.staging_pool.avail.notify_one();
+            }
         }
+    }
+
+    fn allocate_staging_pair(driver: &Arc<CudaDriver>, context: CuContext) -> Vec<StagingSlot> {
+        // SAFETY: `context` is the live primary context retained by `VarenaUploadContext`.
+        let Ok(_ctx) = (unsafe { driver.ctx_push_current(context) }) else {
+            return Vec::new();
+        };
+        let mut pair = Vec::with_capacity(STAGING_SLOT_COUNT);
+        for _ in 0..STAGING_SLOT_COUNT {
+            let buf = PinnedHostBuf::alloc(Arc::clone(driver), PAGEABLE_STAGING_BYTES)
+                .or_else(|_| PinnedHostBuf::alloc(Arc::clone(driver), FALLBACK_STAGING_BYTES));
+            let Ok(buf) = buf else {
+                break;
+            };
+            match driver.event_create(CU_EVENT_DISABLE_TIMING) {
+                Ok(done_event) => pair.push(StagingSlot {
+                    buf,
+                    done_event,
+                    in_flight: false,
+                }),
+                Err(_) => break,
+            }
+        }
+        pair
     }
 
     /// Copy `src` into `dst` using parallel slices when the transfer is large enough to benefit
@@ -12827,8 +13207,10 @@ pub mod varena_bridge {
         driver: Arc<CudaDriver>,
         context: CuContext,
         copy_stream: CuStream,
+        /// Narrow mutex serializing ONLY stream enqueue + event-record pairs on `copy_stream`
+        /// (never held across disk I/O, `event_synchronize`, or `stream_synchronize`; `RS-4`).
         lock: Mutex<()>,
-        staging: Mutex<Vec<StagingSlot>>,
+        staging_pool: StagingPool,
         explicit_staging: bool,
         async_enabled: AtomicBool,
         ahead_enabled: AtomicBool,
@@ -12862,7 +13244,7 @@ pub mod varena_bridge {
         ) -> Result<Self> {
             let driver = runtime.driver_arc();
             let context = runtime.context();
-            let (copy_stream, staging, explicit_staging) = {
+            let (copy_stream, initial_pair, explicit_staging) = {
                 // SAFETY: `context` is the live primary context retained by `runtime`.
                 let _ctx = unsafe { driver.ctx_push_current(context) }?;
                 let copy_stream = if low_priority {
@@ -12871,33 +13253,27 @@ pub mod varena_bridge {
                     driver.stream_create(CU_STREAM_NON_BLOCKING)?
                 };
                 let explicit_staging = false;
-                let primary_staging = PAGEABLE_STAGING_BYTES;
-                let mut staging = Vec::with_capacity(STAGING_SLOT_COUNT);
-                for _ in 0..STAGING_SLOT_COUNT {
-                    let buf = PinnedHostBuf::alloc(Arc::clone(&driver), primary_staging)
-                        .or_else(|_| {
-                            PinnedHostBuf::alloc(Arc::clone(&driver), FALLBACK_STAGING_BYTES)
-                        });
-                    let Ok(buf) = buf else {
-                        break;
-                    };
-                    match driver.event_create(CU_EVENT_DISABLE_TIMING) {
-                        Ok(done_event) => staging.push(StagingSlot {
-                            buf,
-                            done_event,
-                            in_flight: false,
-                        }),
-                        Err(_) => break,
-                    }
-                }
-                (copy_stream, staging, explicit_staging)
+                let pair = allocate_staging_pair(&driver, context);
+                (copy_stream, pair, explicit_staging)
+            };
+            let (free, created_pairs, alloc_failed) = if initial_pair.is_empty() {
+                (Vec::new(), 0, true)
+            } else {
+                (vec![initial_pair], 1, false)
             };
             Ok(Self {
                 driver,
                 context,
                 copy_stream,
                 lock: Mutex::new(()),
-                staging: Mutex::new(staging),
+                staging_pool: StagingPool {
+                    state: Mutex::new(StagingPoolState {
+                        free,
+                        created_pairs,
+                        alloc_failed,
+                    }),
+                    avail: Condvar::new(),
+                },
                 explicit_staging,
                 async_enabled: AtomicBool::new(false),
                 ahead_enabled: AtomicBool::new(false),
@@ -12956,6 +13332,83 @@ pub mod varena_bridge {
             )
             .ok()
             .flatten()
+        }
+
+        /// Fallibly allocate an uninitialized page-locked [`RawUninitPinnedHostBuf`] (`RS-9`)
+        /// bounded by `global_pinned_host_budget()` and the atomic cross-process host ledger
+        /// (`RS-10`), avoiding wasted `write_bytes(0)` before a full fill.
+        pub(crate) fn try_alloc_pinned_host_uninit_budgeted(
+            &self,
+            bytes: usize,
+        ) -> Option<RawUninitPinnedHostBuf> {
+            // SAFETY: `self.context` is a retained primary CUDA context valid for `self`'s lifetime.
+            let _ctx = unsafe { self.driver.ctx_push_current(self.context) }.ok()?;
+            RawUninitPinnedHostBuf::try_alloc_budgeted(
+                Arc::clone(&self.driver),
+                bytes,
+                crate::raw_weights::global_pinned_host_budget(),
+            )
+            .ok()
+            .flatten()
+        }
+
+        fn has_staging_pairs(&self) -> bool {
+            let state = self
+                .staging_pool
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.created_pairs > 0 || !state.alloc_failed
+        }
+
+        /// Check out one ping-pong staging pair independently of `self.lock`, lazily allocating a
+        /// second pair (up to [`MAX_STAGING_PAIRS`]) when demand and `varena-ahead` overlap (`RS-4`).
+        fn checkout_staging_pair(&self) -> Option<StagingPairGuard<'_>> {
+            let mut state = self
+                .staging_pool
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(slots) = state.free.pop() {
+                    return Some(StagingPairGuard {
+                        ctx: self,
+                        slots,
+                        needs_stream_sync: false,
+                    });
+                }
+                if state.created_pairs < MAX_STAGING_PAIRS && !state.alloc_failed {
+                    state.created_pairs += 1;
+                    drop(state);
+                    let pair = allocate_staging_pair(&self.driver, self.context);
+                    if !pair.is_empty() {
+                        return Some(StagingPairGuard {
+                            ctx: self,
+                            slots: pair,
+                            needs_stream_sync: false,
+                        });
+                    }
+                    state = self
+                        .staging_pool
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    state.created_pairs = state.created_pairs.saturating_sub(1);
+                    state.alloc_failed = true;
+                    if state.created_pairs == 0 {
+                        return None;
+                    }
+                    continue;
+                }
+                if state.created_pairs == 0 {
+                    return None;
+                }
+                state = self
+                    .staging_pool
+                    .avail
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
         }
 
         /// Total H2D bytes transferred through this upload context.
@@ -13053,8 +13506,8 @@ pub mod varena_bridge {
             }
 
             {
-                let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-                // SAFETY: Primary context pushed/popped; `copy_stream` synchronized before `commit_completed`.
+                // SAFETY: Primary context pushed/popped; `self.lock` held ONLY during enqueue,
+                // released before `stream_synchronize` so concurrent async fills are never blocked.
                 unsafe {
                     let _ctx = self.driver.ctx_push_current(self.context).map_err(|e| {
                         varena::Error::Source {
@@ -13063,18 +13516,21 @@ pub mod varena_bridge {
                             bytes: copy_len as u64,
                         }
                     })?;
-                    self.driver
-                        .memcpy_htod_async(
-                            fill.ptr(),
-                            buf.as_ptr().cast(),
-                            copy_len,
-                            self.copy_stream,
-                        )
-                        .map_err(|e| varena::Error::Source {
-                            status: -1,
-                            detail: e.to_string(),
-                            bytes: copy_len as u64,
-                        })?;
+                    {
+                        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        self.driver
+                            .memcpy_htod_async(
+                                fill.ptr(),
+                                buf.as_ptr().cast(),
+                                copy_len,
+                                self.copy_stream,
+                            )
+                            .map_err(|e| varena::Error::Source {
+                                status: -1,
+                                detail: e.to_string(),
+                                bytes: copy_len as u64,
+                            })?;
+                    }
                     self.driver.stream_synchronize(self.copy_stream).map_err(|e| {
                         varena::Error::Source {
                             status: -1,
@@ -13197,8 +13653,8 @@ pub mod varena_bridge {
 
             let mut moved = 0u64;
             {
-                let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-                // SAFETY: Primary context pushed/popped; single `stream_synchronize` at end of all copies.
+                // SAFETY: Primary context pushed/popped; `self.lock` held ONLY during enqueue,
+                // released before `stream_synchronize`.
                 unsafe {
                     let _ctx = self.driver.ctx_push_current(self.context).map_err(|e| {
                         varena::Error::Source {
@@ -13207,39 +13663,42 @@ pub mod varena_bridge {
                             bytes: total as u64,
                         }
                     })?;
-                    let mut offset = 0usize;
-                    while offset < total {
-                        let n = (total - offset).min(tile.len());
-                        self.driver
-                            .memcpy_htod_async(
-                                fill.ptr() + offset as u64,
-                                tile.as_ptr().cast(),
-                                n,
-                                self.copy_stream,
-                            )
-                            .map_err(|e| varena::Error::Source {
-                                status: -1,
-                                detail: e.to_string(),
-                                bytes: n as u64,
-                            })?;
-                        offset += n;
-                        moved += n as u64;
-                    }
-                    for (off, ov) in overrides {
-                        if *off + ov.len() <= total {
+                    {
+                        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut offset = 0usize;
+                        while offset < total {
+                            let n = (total - offset).min(tile.len());
                             self.driver
                                 .memcpy_htod_async(
-                                    fill.ptr() + *off as u64,
-                                    ov.as_ptr().cast(),
-                                    ov.len(),
+                                    fill.ptr() + offset as u64,
+                                    tile.as_ptr().cast(),
+                                    n,
                                     self.copy_stream,
                                 )
                                 .map_err(|e| varena::Error::Source {
                                     status: -1,
                                     detail: e.to_string(),
-                                    bytes: ov.len() as u64,
+                                    bytes: n as u64,
                                 })?;
-                            moved += ov.len() as u64;
+                            offset += n;
+                            moved += n as u64;
+                        }
+                        for (off, ov) in overrides {
+                            if *off + ov.len() <= total {
+                                self.driver
+                                    .memcpy_htod_async(
+                                        fill.ptr() + *off as u64,
+                                        ov.as_ptr().cast(),
+                                        ov.len(),
+                                        self.copy_stream,
+                                    )
+                                    .map_err(|e| varena::Error::Source {
+                                        status: -1,
+                                        detail: e.to_string(),
+                                        bytes: ov.len() as u64,
+                                    })?;
+                                moved += ov.len() as u64;
+                            }
                         }
                     }
                     self.driver.stream_synchronize(self.copy_stream).map_err(|e| {
@@ -13256,31 +13715,45 @@ pub mod varena_bridge {
             Ok(Some(pin))
         }
 
-        /// Fill a `varena::Fill` from pageable host bytes using the double-buffered pinned staging
-        /// pool (high-bandwidth fallback when host pinned RAM budget is exceeded on large models).
+        /// Fill a `varena::Fill` from pageable host bytes using a checked-out double-buffered pinned
+        /// staging pair (high-bandwidth fallback when host pinned RAM budget is exceeded on large models).
         pub fn fill_from_pageable(
             &self,
             fill: varena::Fill,
             data: &[u8],
+        ) -> varena::Result<Option<varena::Pin>> {
+            self.fill_from_pageable_cancellable(fill, data, None)
+        }
+
+        /// Same as [`Self::fill_from_pageable`], polling `cancel` between staging windows so
+        /// speculative read-ahead aborts promptly with `varena::Error::Busy` (`RS-4`).
+        pub fn fill_from_pageable_cancellable(
+            &self,
+            fill: varena::Fill,
+            data: &[u8],
+            cancel: Option<&AtomicBool>,
         ) -> varena::Result<Option<varena::Pin>> {
             let copy_len = fill.len().min(data.len());
             if copy_len == 0 {
                 let pin = commit_completed(fill)?;
                 return Ok(Some(pin));
             }
-            let has_staging = !self
-                .staging
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty();
-            if has_staging {
-                return self.fill_from_windowed_reader(fill, copy_len, |offset, dst| {
-                    copy_slice_parallel(&data[offset..offset + dst.len()], dst);
-                    Ok(())
-                });
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(varena::Error::Busy);
             }
-            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: Primary context pushed/popped; `stream_synchronize` finishes before `data` is released.
+            if self.has_staging_pairs() {
+                return self.fill_from_windowed_reader_cancellable(
+                    fill,
+                    copy_len,
+                    cancel,
+                    |offset, dst| {
+                        copy_slice_parallel(&data[offset..offset + dst.len()], dst);
+                        Ok(())
+                    },
+                );
+            }
+            // SAFETY: Primary context pushed/popped; `self.lock` held ONLY during enqueue;
+            // `stream_synchronize` finishes before `data` is released.
             unsafe {
                 let _ctx = self
                     .driver
@@ -13290,18 +13763,21 @@ pub mod varena_bridge {
                         detail: e.to_string(),
                         bytes: copy_len as u64,
                     })?;
-                self.driver
-                    .memcpy_htod_async(
-                        fill.ptr(),
-                        data.as_ptr().cast(),
-                        copy_len,
-                        self.copy_stream,
-                    )
-                    .map_err(|e| varena::Error::Source {
-                        status: -1,
-                        detail: e.to_string(),
-                        bytes: copy_len as u64,
-                    })?;
+                {
+                    let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    self.driver
+                        .memcpy_htod_async(
+                            fill.ptr(),
+                            data.as_ptr().cast(),
+                            copy_len,
+                            self.copy_stream,
+                        )
+                        .map_err(|e| varena::Error::Source {
+                            status: -1,
+                            detail: e.to_string(),
+                            bytes: copy_len as u64,
+                        })?;
+                }
                 self.driver
                     .stream_synchronize(self.copy_stream)
                     .map_err(|e| varena::Error::Source {
@@ -13318,14 +13794,29 @@ pub mod varena_bridge {
 
         /// Fill a `varena::Fill` by streaming contiguous windows directly from a producer callback
         /// (e.g. `DirectChunkPlan::fill_window` reading TensorFS chunk files via parallel `pread`)
-        /// through a double-buffered ping-pong pool of page-locked staging buffers with per-buffer
-        /// `CUevent`s: while `copy_stream` transfers Buffer A via `cuMemcpyHtoDAsync`, the CPU
-        /// reads the next window into Buffer B concurrently, syncing only Buffer B's prior event
-        /// before reuse and synchronizing `copy_stream` at region completion (or on any early error).
+        /// through a checked-out ping-pong pair of page-locked staging buffers with per-buffer
+        /// `CUevent`s (`RS-4`).
         pub fn fill_from_windowed_reader<F>(
             &self,
             fill: varena::Fill,
             region_len: usize,
+            fill_window: F,
+        ) -> varena::Result<Option<varena::Pin>>
+        where
+            F: FnMut(usize, &mut [u8]) -> std::result::Result<(), String>,
+        {
+            self.fill_from_windowed_reader_cancellable(fill, region_len, None, fill_window)
+        }
+
+        /// Same as [`Self::fill_from_windowed_reader`], narrowing `self.lock` strictly to async H2D
+        /// submission + `cuEventRecord` (never held across disk `pread` or waits) and polling
+        /// `cancel` between windows so `Source::stop` aborts speculative read-ahead immediately
+        /// with `varena::Error::Busy` (`RS-4`).
+        pub fn fill_from_windowed_reader_cancellable<F>(
+            &self,
+            fill: varena::Fill,
+            region_len: usize,
+            cancel: Option<&AtomicBool>,
             mut fill_window: F,
         ) -> varena::Result<Option<varena::Pin>>
         where
@@ -13336,10 +13827,11 @@ pub mod varena_bridge {
                 let pin = commit_completed(fill)?;
                 return Ok(Some(pin));
             }
-            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut staging_guard = self.staging.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: Primary context pushed before `InFlightSyncGuard` so the guard always
-            // synchronizes `self.copy_stream` while the context is still current on any error/unwind.
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(varena::Error::Busy);
+            }
+            // SAFETY: Primary context pushed for CUDA calls on this thread; `StagingPairGuard::drop`
+            // also pushes the context when draining any in-flight events on early exit/unwind.
             unsafe {
                 let _ctx = self
                     .driver
@@ -13349,8 +13841,8 @@ pub mod varena_bridge {
                         detail: e.to_string(),
                         bytes: copy_len as u64,
                     })?;
-                if !staging_guard.is_empty() {
-                    let num_slots = staging_guard.len();
+                if let Some(mut pair) = self.checkout_staging_pair() {
+                    let num_slots = pair.slots.len();
                     let adaptive_cap = if !self.explicit_staging
                         && num_slots >= 2
                         && copy_len < ADAPTIVE_HALF_WINDOW_THRESHOLD
@@ -13360,18 +13852,17 @@ pub mod varena_bridge {
                     } else {
                         usize::MAX
                     };
-                    let inflight = InFlightSyncGuard {
-                        driver: &self.driver,
-                        copy_stream: self.copy_stream,
-                        slots: &mut staging_guard,
-                    };
                     let mut slot_idx = 0usize;
                     let mut offset = 0usize;
                     while offset < copy_len {
-                        let slot = &mut inflight.slots[slot_idx];
+                        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                            return Err(varena::Error::Busy);
+                        }
+                        let slot = &mut pair.slots[slot_idx];
                         let chunk_cap = slot.buf.len().min(adaptive_cap);
                         let n = (copy_len - offset).min(chunk_cap);
                         if slot.in_flight {
+                            // Wait ONLY on this staging slot's completion event, OUTSIDE `self.lock`.
                             self.driver
                                 .event_synchronize(slot.done_event)
                                 .map_err(|e| varena::Error::Source {
@@ -13381,6 +13872,11 @@ pub mod varena_bridge {
                                 })?;
                             slot.in_flight = false;
                         }
+                        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                            return Err(varena::Error::Busy);
+                        }
+                        // Disk `pread` / copy runs completely OUTSIDE `self.lock` so concurrent
+                        // demand fills never stall behind speculative read-ahead I/O.
                         fill_window(offset, &mut slot.buf.as_mut_slice()[..n]).map_err(
                             |detail| varena::Error::Source {
                                 status: -1,
@@ -13388,46 +13884,63 @@ pub mod varena_bridge {
                                 bytes: n as u64,
                             },
                         )?;
-                        self.driver
-                            .memcpy_htod_async(
-                                fill.ptr() + offset as u64,
-                                slot.buf.as_ptr().cast(),
-                                n,
-                                self.copy_stream,
-                            )
-                            .map_err(|e| varena::Error::Source {
-                                status: -1,
-                                detail: e.to_string(),
-                                bytes: n as u64,
-                            })?;
-                        // Mark `in_flight` immediately after enqueueing DMA so even an `event_record`
-                        // error triggers `InFlightSyncGuard`'s `stream_synchronize` before return.
-                        slot.in_flight = true;
-                        self.driver
-                            .event_record(slot.done_event, self.copy_stream)
-                            .map_err(|e| varena::Error::Source {
-                                status: -1,
-                                detail: e.to_string(),
-                                bytes: n as u64,
-                            })?;
+                        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                            return Err(varena::Error::Busy);
+                        }
+                        // Hold `self.lock` ONLY while submitting the async H2D copy + recording its
+                        // completion event on `copy_stream`.
+                        {
+                            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                            self.driver
+                                .memcpy_htod_async(
+                                    fill.ptr() + offset as u64,
+                                    slot.buf.as_ptr().cast(),
+                                    n,
+                                    self.copy_stream,
+                                )
+                                .map_err(|e| varena::Error::Source {
+                                    status: -1,
+                                    detail: e.to_string(),
+                                    bytes: n as u64,
+                                })?;
+                            slot.in_flight = true;
+                            if let Err(e) = self
+                                .driver
+                                .event_record(slot.done_event, self.copy_stream)
+                            {
+                                pair.needs_stream_sync = true;
+                                return Err(varena::Error::Source {
+                                    status: -1,
+                                    detail: e.to_string(),
+                                    bytes: n as u64,
+                                });
+                            }
+                        }
                         offset += n;
                         slot_idx = (slot_idx + 1) % num_slots;
                     }
-                    self.driver
-                        .stream_synchronize(self.copy_stream)
-                        .map_err(|e| varena::Error::Source {
-                            status: -1,
-                            detail: e.to_string(),
-                            bytes: copy_len as u64,
-                        })?;
-                    for slot in inflight.slots.iter_mut() {
-                        slot.in_flight = false;
+                    // Wait ONLY on this pair's recorded completion events (outside `self.lock`),
+                    // proving every window of THIS fill has landed in VRAM before `commit_completed`.
+                    for slot in pair.slots.iter_mut() {
+                        if slot.in_flight {
+                            self.driver
+                                .event_synchronize(slot.done_event)
+                                .map_err(|e| varena::Error::Source {
+                                    status: -1,
+                                    detail: e.to_string(),
+                                    bytes: copy_len as u64,
+                                })?;
+                            slot.in_flight = false;
+                        }
                     }
                 } else {
                     const FALLBACK_WINDOW_BYTES: usize = 4 * 1024 * 1024;
                     let mut bounce = vec![0u8; copy_len.min(FALLBACK_WINDOW_BYTES)];
                     let mut offset = 0usize;
                     while offset < copy_len {
+                        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                            return Err(varena::Error::Busy);
+                        }
                         let n = (copy_len - offset).min(bounce.len());
                         fill_window(offset, &mut bounce[..n]).map_err(|detail| {
                             varena::Error::Source {
@@ -13436,18 +13949,24 @@ pub mod varena_bridge {
                                 bytes: n as u64,
                             }
                         })?;
-                        self.driver
-                            .memcpy_htod_async(
-                                fill.ptr() + offset as u64,
-                                bounce.as_ptr().cast(),
-                                n,
-                                self.copy_stream,
-                            )
-                            .map_err(|e| varena::Error::Source {
-                                status: -1,
-                                detail: e.to_string(),
-                                bytes: n as u64,
-                            })?;
+                        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                            return Err(varena::Error::Busy);
+                        }
+                        {
+                            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                            self.driver
+                                .memcpy_htod_async(
+                                    fill.ptr() + offset as u64,
+                                    bounce.as_ptr().cast(),
+                                    n,
+                                    self.copy_stream,
+                                )
+                                .map_err(|e| varena::Error::Source {
+                                    status: -1,
+                                    detail: e.to_string(),
+                                    bytes: n as u64,
+                                })?;
+                        }
                         self.driver
                             .stream_synchronize(self.copy_stream)
                             .map_err(|e| varena::Error::Source {
@@ -13558,13 +14077,19 @@ pub mod varena_bridge {
                 // SAFETY: `self.copy_stream` is a live stream owned exclusively by `self`.
                 // Synchronize BEFORE destroying any staging events or freeing `PinnedHostBuf`s.
                 let _ = unsafe { self.driver.stream_synchronize(self.copy_stream) };
-                let slots = self.staging.get_mut().unwrap_or_else(|e| e.into_inner());
-                for mut slot in slots.drain(..) {
-                    slot.in_flight = false;
-                    if !slot.done_event.is_null() {
-                        // SAFETY: `copy_stream` is quiescent and `done_event` is owned by `slot`.
-                        let _ = unsafe { self.driver.event_destroy(slot.done_event) };
-                        slot.done_event = std::ptr::null_mut();
+                let state = self
+                    .staging_pool
+                    .state
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner());
+                for mut pair in state.free.drain(..) {
+                    for mut slot in pair.drain(..) {
+                        slot.in_flight = false;
+                        if !slot.done_event.is_null() {
+                            // SAFETY: `copy_stream` is quiescent and `done_event` is owned by `slot`.
+                            let _ = unsafe { self.driver.event_destroy(slot.done_event) };
+                            slot.done_event = std::ptr::null_mut();
+                        }
                     }
                 }
                 // SAFETY: `self.copy_stream` is quiescent and destroyed once here.

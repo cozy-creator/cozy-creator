@@ -729,6 +729,51 @@ pub fn prepare_video_coords(
     coords
 }
 
+/// Compute video token coordinate intervals ONLY for token indices in `range` (bit-identical to
+/// `&prepare_video_coords(cfg, num_frames, height, width, fps)[range]`), avoiding full-grid host
+/// allocations on Ulysses multi-GPU ranks (Codex §9).
+pub fn prepare_video_coords_range(
+    cfg: &Ltx25Config,
+    num_frames: usize,
+    height: usize,
+    width: usize,
+    fps: f64,
+    range: std::ops::Range<usize>,
+) -> Vec<[[f64; 2]; 3]> {
+    let (pt, ps) = (cfg.patch_size_t as usize, cfg.patch_size as usize);
+    let nf = num_frames.div_ceil(pt);
+    let nh = height.div_ceil(ps);
+    let nw = width.div_ceil(ps);
+    let hw = nh * nw;
+    let total = nf * hw;
+    let start = range.start.min(total);
+    let end = range.end.min(total);
+    if start >= end {
+        return Vec::new();
+    }
+    let (st, sh, sw) = (
+        f64::from(cfg.vae_scale_factors[0]),
+        f64::from(cfg.vae_scale_factors[1]),
+        f64::from(cfg.vae_scale_factors[2]),
+    );
+    let causal = f64::from(cfg.causal_offset);
+    let mut coords = Vec::with_capacity(end - start);
+    for idx in start..end {
+        let f_idx = (idx / hw) * pt;
+        let rem = idx % hw;
+        let h_idx = (rem / nw) * ps;
+        let w_idx = (rem % nw) * ps;
+        let t0 = ((f_idx as f64) * st + causal - st).max(0.0) / fps;
+        let t1 = (((f_idx + pt) as f64) * st + causal - st).max(0.0) / fps;
+        coords.push([
+            [t0, t1],
+            [(h_idx as f64) * sh, ((h_idx + ps) as f64) * sh],
+            [(w_idx as f64) * sw, ((w_idx + ps) as f64) * sw],
+        ]);
+    }
+    coords
+}
+
 pub fn prepare_audio_coords(cfg: &Ltx25Config, audio_num_frames: usize, shift: usize) -> Vec<[f64; 2]> {
     let pt = cfg.audio_patch_size_t as usize;
     let scale = f64::from(cfg.audio_scale_factor);
@@ -744,13 +789,13 @@ pub fn prepare_audio_coords(cfg: &Ltx25Config, audio_num_frames: usize, shift: u
         .collect()
 }
 
-fn build_split_rope_from_midpoints(
-    midpoints: &[Vec<f64>],
-    max_positions: &[f64],
+fn build_split_rope_from_midpoints<const N: usize>(
+    midpoints: &[[f64; N]],
+    max_positions: &[f64; N],
     dim: usize,
     theta: f64,
 ) -> (Vec<f32>, Vec<f32>) {
-    let ndims = max_positions.len();
+    let ndims = N;
     let steps = dim / (ndims * 2);
     let expected_freqs = dim / 2;
     let pad_size = expected_freqs - steps * ndims;
@@ -780,10 +825,10 @@ pub fn build_video_rope_tables_from_coords(
     cfg: &Ltx25Config,
     coords: &[[[f64; 2]; 3]],
 ) -> (Vec<f32>, Vec<f32>) {
-    let mids: Vec<Vec<f64>> = coords
+    let mids: Vec<[f64; 3]> = coords
         .iter()
         .map(|c| {
-            vec![
+            [
                 (c[0][0] + c[0][1]) * 0.5,
                 (c[1][0] + c[1][1]) * 0.5,
                 (c[2][0] + c[2][1]) * 0.5,
@@ -813,10 +858,24 @@ pub fn build_video_rope_tables(
     build_video_rope_tables_from_coords(cfg, &coords)
 }
 
+/// Build video RoPE `(cos, sin)` tables ONLY for absolute token positions `range` (bit-identical
+/// to slicing [`build_video_rope_tables`], allocating only `range.len() / total` host RAM; Codex §9).
+pub fn build_video_rope_tables_range(
+    cfg: &Ltx25Config,
+    num_frames: usize,
+    height: usize,
+    width: usize,
+    fps: f64,
+    range: std::ops::Range<usize>,
+) -> (Vec<f32>, Vec<f32>) {
+    let coords = prepare_video_coords_range(cfg, num_frames, height, width, fps, range);
+    build_video_rope_tables_from_coords(cfg, &coords)
+}
+
 pub fn build_audio_rope_tables(cfg: &Ltx25Config, audio_num_frames: usize) -> (Vec<f32>, Vec<f32>) {
-    let mids: Vec<Vec<f64>> = prepare_audio_coords(cfg, audio_num_frames, 0)
+    let mids: Vec<[f64; 1]> = prepare_audio_coords(cfg, audio_num_frames, 0)
         .iter()
-        .map(|c| vec![(c[0] + c[1]) * 0.5])
+        .map(|c| [(c[0] + c[1]) * 0.5])
         .collect();
     build_split_rope_from_midpoints(
         &mids,
@@ -830,9 +889,9 @@ pub fn build_cross_attn_video_rope_tables_from_coords(
     cfg: &Ltx25Config,
     coords: &[[[f64; 2]; 3]],
 ) -> (Vec<f32>, Vec<f32>) {
-    let mids: Vec<Vec<f64>> = coords
+    let mids: Vec<[f64; 1]> = coords
         .iter()
-        .map(|c| vec![(c[0][0] + c[0][1]) * 0.5])
+        .map(|c| [(c[0][0] + c[0][1]) * 0.5])
         .collect();
     let mp = f64::from(cfg.pos_embed_max_pos.max(cfg.audio_pos_embed_max_pos));
     build_split_rope_from_midpoints(
@@ -854,13 +913,27 @@ pub fn build_cross_attn_video_rope_tables(
     build_cross_attn_video_rope_tables_from_coords(cfg, &coords)
 }
 
+/// Build cross-attention video RoPE `(cos, sin)` tables ONLY for absolute token positions `range`
+/// (bit-identical to slicing [`build_cross_attn_video_rope_tables`]; Codex §9).
+pub fn build_cross_attn_video_rope_tables_range(
+    cfg: &Ltx25Config,
+    num_frames: usize,
+    height: usize,
+    width: usize,
+    fps: f64,
+    range: std::ops::Range<usize>,
+) -> (Vec<f32>, Vec<f32>) {
+    let coords = prepare_video_coords_range(cfg, num_frames, height, width, fps, range);
+    build_cross_attn_video_rope_tables_from_coords(cfg, &coords)
+}
+
 pub fn build_cross_attn_audio_rope_tables(
     cfg: &Ltx25Config,
     audio_num_frames: usize,
 ) -> (Vec<f32>, Vec<f32>) {
-    let mids: Vec<Vec<f64>> = prepare_audio_coords(cfg, audio_num_frames, 0)
+    let mids: Vec<[f64; 1]> = prepare_audio_coords(cfg, audio_num_frames, 0)
         .iter()
-        .map(|c| vec![(c[0] + c[1]) * 0.5])
+        .map(|c| [(c[0] + c[1]) * 0.5])
         .collect();
     let mp = f64::from(cfg.pos_embed_max_pos.max(cfg.audio_pos_embed_max_pos));
     build_split_rope_from_midpoints(&mids, &[mp], cfg.audio_cross_attention_dim as usize, cfg.rope_theta)

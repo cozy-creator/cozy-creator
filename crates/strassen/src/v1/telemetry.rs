@@ -10,6 +10,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -145,6 +147,15 @@ impl CapturedKernelOps {
     }
 
     pub(crate) fn credit_replay(&self) {
+        self.credit_to(&GLOBAL);
+        ACTIVE_SCOPE.with(|cell| {
+            if let Some(ref scope) = *cell.borrow() {
+                self.credit_to(scope);
+            }
+        });
+    }
+
+    fn credit_to(&self, target: &AtomicCounters) {
         macro_rules! add_if_nz {
             ($atomic:expr, $val:expr) => {
                 if $val > 0 {
@@ -152,39 +163,42 @@ impl CapturedKernelOps {
                 }
             };
         }
-        add_if_nz!(GLOBAL.attn_cudnn9, self.attn_cudnn9);
-        add_if_nz!(GLOBAL.attn_cudnn9_gqa, self.attn_cudnn9_gqa);
-        add_if_nz!(GLOBAL.attn_cudnn9_causal, self.attn_cudnn9_causal);
-        add_if_nz!(GLOBAL.attn_cudnn9_fallback_fa2, self.attn_cudnn9_fallback_fa2);
-        add_if_nz!(GLOBAL.attn_fa2_mma, self.attn_fa2_mma);
-        add_if_nz!(GLOBAL.attn_fa2_fp16, self.attn_fa2_fp16);
-        add_if_nz!(GLOBAL.attn_fa2_scalar, self.attn_fa2_scalar);
-        add_if_nz!(GLOBAL.attn_tiled_single_head, self.attn_tiled_single_head);
-        add_if_nz!(GLOBAL.attn_conv_vae_sdpa, self.attn_conv_vae_sdpa);
-        add_if_nz!(GLOBAL.attn_int8_dense, self.attn_int8_dense);
-        add_if_nz!(GLOBAL.attn_sage2_fp8, self.attn_sage2_fp8);
-        add_if_nz!(GLOBAL.attn_fp8_dense, self.attn_fp8_dense);
-        add_if_nz!(GLOBAL.attn_sol_int8, self.attn_sol_int8);
-        add_if_nz!(GLOBAL.attn_sol_wgmma, self.attn_sol_wgmma);
-        add_if_nz!(GLOBAL.attn_sol_fp8, self.attn_sol_fp8);
-        add_if_nz!(GLOBAL.attn_na3d, self.attn_na3d);
-        add_if_nz!(GLOBAL.attn_exact_layer_overrides, self.attn_exact_layer_overrides);
-        add_if_nz!(GLOBAL.attn_prefix_exact_calls, self.attn_prefix_exact_calls);
-        add_if_nz!(GLOBAL.attn_policy_fallbacks, self.attn_policy_fallbacks);
-        add_if_nz!(GLOBAL.gemm_int8_mma_sync, self.gemm_int8_mma_sync);
-        add_if_nz!(GLOBAL.gemm_int8_tma_wgmma, self.gemm_int8_tma_wgmma);
-        add_if_nz!(GLOBAL.gemm_int8_tma_tcgen05, self.gemm_int8_tma_tcgen05);
-        add_if_nz!(GLOBAL.gemm_int8_gemv, self.gemm_int8_gemv);
-        add_if_nz!(GLOBAL.gemm_fp8_rowwise_tma, self.gemm_fp8_rowwise_tma);
-        add_if_nz!(GLOBAL.gemm_fp8_rowwise_mma, self.gemm_fp8_rowwise_mma);
-        add_if_nz!(GLOBAL.gemm_fp8_rowwise_cublas, self.gemm_fp8_rowwise_cublas);
-        add_if_nz!(GLOBAL.gemm_fp8_tensorwise, self.gemm_fp8_tensorwise);
-        add_if_nz!(GLOBAL.gemm_svdq_nvfp4, self.gemm_svdq_nvfp4);
-        add_if_nz!(GLOBAL.gemm_nvfp4, self.gemm_nvfp4);
-        add_if_nz!(GLOBAL.gemm_w4a8_fused, self.gemm_w4a8_fused);
-        add_if_nz!(GLOBAL.gemm_cublas_bf16, self.gemm_cublas_bf16);
-        add_if_nz!(GLOBAL.gemm_cublas_fp16, self.gemm_cublas_fp16);
-        add_if_nz!(GLOBAL.gemm_cublas_f32, self.gemm_cublas_f32);
+        add_if_nz!(target.attn_cudnn9, self.attn_cudnn9);
+        add_if_nz!(target.attn_cudnn9_gqa, self.attn_cudnn9_gqa);
+        add_if_nz!(target.attn_cudnn9_causal, self.attn_cudnn9_causal);
+        add_if_nz!(target.attn_cudnn9_fallback_fa2, self.attn_cudnn9_fallback_fa2);
+        add_if_nz!(target.attn_fa2_mma, self.attn_fa2_mma);
+        add_if_nz!(target.attn_fa2_fp16, self.attn_fa2_fp16);
+        add_if_nz!(target.attn_fa2_scalar, self.attn_fa2_scalar);
+        add_if_nz!(target.attn_tiled_single_head, self.attn_tiled_single_head);
+        add_if_nz!(target.attn_conv_vae_sdpa, self.attn_conv_vae_sdpa);
+        add_if_nz!(target.attn_int8_dense, self.attn_int8_dense);
+        add_if_nz!(target.attn_sage2_fp8, self.attn_sage2_fp8);
+        add_if_nz!(target.attn_fp8_dense, self.attn_fp8_dense);
+        add_if_nz!(target.attn_sol_int8, self.attn_sol_int8);
+        add_if_nz!(target.attn_sol_wgmma, self.attn_sol_wgmma);
+        add_if_nz!(target.attn_sol_fp8, self.attn_sol_fp8);
+        add_if_nz!(target.attn_na3d, self.attn_na3d);
+        add_if_nz!(
+            target.attn_exact_layer_overrides,
+            self.attn_exact_layer_overrides
+        );
+        add_if_nz!(target.attn_prefix_exact_calls, self.attn_prefix_exact_calls);
+        add_if_nz!(target.attn_policy_fallbacks, self.attn_policy_fallbacks);
+        add_if_nz!(target.gemm_int8_mma_sync, self.gemm_int8_mma_sync);
+        add_if_nz!(target.gemm_int8_tma_wgmma, self.gemm_int8_tma_wgmma);
+        add_if_nz!(target.gemm_int8_tma_tcgen05, self.gemm_int8_tma_tcgen05);
+        add_if_nz!(target.gemm_int8_gemv, self.gemm_int8_gemv);
+        add_if_nz!(target.gemm_fp8_rowwise_tma, self.gemm_fp8_rowwise_tma);
+        add_if_nz!(target.gemm_fp8_rowwise_mma, self.gemm_fp8_rowwise_mma);
+        add_if_nz!(target.gemm_fp8_rowwise_cublas, self.gemm_fp8_rowwise_cublas);
+        add_if_nz!(target.gemm_fp8_tensorwise, self.gemm_fp8_tensorwise);
+        add_if_nz!(target.gemm_svdq_nvfp4, self.gemm_svdq_nvfp4);
+        add_if_nz!(target.gemm_nvfp4, self.gemm_nvfp4);
+        add_if_nz!(target.gemm_w4a8_fused, self.gemm_w4a8_fused);
+        add_if_nz!(target.gemm_cublas_bf16, self.gemm_cublas_bf16);
+        add_if_nz!(target.gemm_cublas_fp16, self.gemm_cublas_fp16);
+        add_if_nz!(target.gemm_cublas_f32, self.gemm_cublas_f32);
     }
 }
 
@@ -278,55 +292,162 @@ impl AtomicCounters {
             stepcache_misses: AtomicU64::new(0),
         }
     }
+    fn snapshot(&self) -> DispatchSnapshot {
+        DispatchSnapshot {
+            attn_cudnn9: self.attn_cudnn9.load(Ordering::Relaxed),
+            attn_cudnn9_gqa: self.attn_cudnn9_gqa.load(Ordering::Relaxed),
+            attn_cudnn9_causal: self.attn_cudnn9_causal.load(Ordering::Relaxed),
+            attn_cudnn9_fallback_fa2: self.attn_cudnn9_fallback_fa2.load(Ordering::Relaxed),
+            attn_fa2_mma: self.attn_fa2_mma.load(Ordering::Relaxed),
+            attn_fa2_fp16: self.attn_fa2_fp16.load(Ordering::Relaxed),
+            attn_fa2_scalar: self.attn_fa2_scalar.load(Ordering::Relaxed),
+            attn_tiled_single_head: self.attn_tiled_single_head.load(Ordering::Relaxed),
+            attn_conv_vae_sdpa: self.attn_conv_vae_sdpa.load(Ordering::Relaxed),
+            attn_int8_dense: self.attn_int8_dense.load(Ordering::Relaxed),
+            attn_sage2_fp8: self.attn_sage2_fp8.load(Ordering::Relaxed),
+            attn_fp8_dense: self.attn_fp8_dense.load(Ordering::Relaxed),
+            attn_sol_int8: self.attn_sol_int8.load(Ordering::Relaxed),
+            attn_sol_wgmma: self.attn_sol_wgmma.load(Ordering::Relaxed),
+            attn_sol_fp8: self.attn_sol_fp8.load(Ordering::Relaxed),
+            attn_na3d: self.attn_na3d.load(Ordering::Relaxed),
+            attn_exact_layer_overrides: self.attn_exact_layer_overrides.load(Ordering::Relaxed),
+            attn_prefix_exact_calls: self.attn_prefix_exact_calls.load(Ordering::Relaxed),
+            attn_policy_fallbacks: self.attn_policy_fallbacks.load(Ordering::Relaxed),
+            gemm_int8_mma_sync: self.gemm_int8_mma_sync.load(Ordering::Relaxed),
+            gemm_int8_tma_wgmma: self.gemm_int8_tma_wgmma.load(Ordering::Relaxed),
+            gemm_int8_tma_tcgen05: self.gemm_int8_tma_tcgen05.load(Ordering::Relaxed),
+            gemm_int8_gemv: self.gemm_int8_gemv.load(Ordering::Relaxed),
+            gemm_fp8_rowwise_tma: self.gemm_fp8_rowwise_tma.load(Ordering::Relaxed),
+            gemm_fp8_rowwise_mma: self.gemm_fp8_rowwise_mma.load(Ordering::Relaxed),
+            gemm_fp8_rowwise_cublas: self.gemm_fp8_rowwise_cublas.load(Ordering::Relaxed),
+            gemm_fp8_tensorwise: self.gemm_fp8_tensorwise.load(Ordering::Relaxed),
+            gemm_svdq_nvfp4: self.gemm_svdq_nvfp4.load(Ordering::Relaxed),
+            gemm_nvfp4: self.gemm_nvfp4.load(Ordering::Relaxed),
+            gemm_w4a8_fused: self.gemm_w4a8_fused.load(Ordering::Relaxed),
+            gemm_cublas_bf16: self.gemm_cublas_bf16.load(Ordering::Relaxed),
+            gemm_cublas_fp16: self.gemm_cublas_fp16.load(Ordering::Relaxed),
+            gemm_cublas_f32: self.gemm_cublas_f32.load(Ordering::Relaxed),
+            graph_warmups: self.graph_warmups.load(Ordering::Relaxed),
+            graph_captures: self.graph_captures.load(Ordering::Relaxed),
+            graph_replays: self.graph_replays.load(Ordering::Relaxed),
+            graph_eager_runs: self.graph_eager_runs.load(Ordering::Relaxed),
+            graph_invalidations: self.graph_invalidations.load(Ordering::Relaxed),
+            graph_capture_fallbacks: self.graph_capture_fallbacks.load(Ordering::Relaxed),
+            stepcache_hits: self.stepcache_hits.load(Ordering::Relaxed),
+            stepcache_misses: self.stepcache_misses.load(Ordering::Relaxed),
+        }
+    }
 }
 
 static GLOBAL: AtomicCounters = AtomicCounters::new();
 
-/// Capture a snapshot of all cumulative GPU dispatch counters.
-pub fn snapshot() -> DispatchSnapshot {
-    DispatchSnapshot {
-        attn_cudnn9: GLOBAL.attn_cudnn9.load(Ordering::Relaxed),
-        attn_cudnn9_gqa: GLOBAL.attn_cudnn9_gqa.load(Ordering::Relaxed),
-        attn_cudnn9_causal: GLOBAL.attn_cudnn9_causal.load(Ordering::Relaxed),
-        attn_cudnn9_fallback_fa2: GLOBAL.attn_cudnn9_fallback_fa2.load(Ordering::Relaxed),
-        attn_fa2_mma: GLOBAL.attn_fa2_mma.load(Ordering::Relaxed),
-        attn_fa2_fp16: GLOBAL.attn_fa2_fp16.load(Ordering::Relaxed),
-        attn_fa2_scalar: GLOBAL.attn_fa2_scalar.load(Ordering::Relaxed),
-        attn_tiled_single_head: GLOBAL.attn_tiled_single_head.load(Ordering::Relaxed),
-        attn_conv_vae_sdpa: GLOBAL.attn_conv_vae_sdpa.load(Ordering::Relaxed),
-        attn_int8_dense: GLOBAL.attn_int8_dense.load(Ordering::Relaxed),
-        attn_sage2_fp8: GLOBAL.attn_sage2_fp8.load(Ordering::Relaxed),
-        attn_fp8_dense: GLOBAL.attn_fp8_dense.load(Ordering::Relaxed),
-        attn_sol_int8: GLOBAL.attn_sol_int8.load(Ordering::Relaxed),
-        attn_sol_wgmma: GLOBAL.attn_sol_wgmma.load(Ordering::Relaxed),
-        attn_sol_fp8: GLOBAL.attn_sol_fp8.load(Ordering::Relaxed),
-        attn_na3d: GLOBAL.attn_na3d.load(Ordering::Relaxed),
-        attn_exact_layer_overrides: GLOBAL.attn_exact_layer_overrides.load(Ordering::Relaxed),
-        attn_prefix_exact_calls: GLOBAL.attn_prefix_exact_calls.load(Ordering::Relaxed),
-        attn_policy_fallbacks: GLOBAL.attn_policy_fallbacks.load(Ordering::Relaxed),
-        gemm_int8_mma_sync: GLOBAL.gemm_int8_mma_sync.load(Ordering::Relaxed),
-        gemm_int8_tma_wgmma: GLOBAL.gemm_int8_tma_wgmma.load(Ordering::Relaxed),
-        gemm_int8_tma_tcgen05: GLOBAL.gemm_int8_tma_tcgen05.load(Ordering::Relaxed),
-        gemm_int8_gemv: GLOBAL.gemm_int8_gemv.load(Ordering::Relaxed),
-        gemm_fp8_rowwise_tma: GLOBAL.gemm_fp8_rowwise_tma.load(Ordering::Relaxed),
-        gemm_fp8_rowwise_mma: GLOBAL.gemm_fp8_rowwise_mma.load(Ordering::Relaxed),
-        gemm_fp8_rowwise_cublas: GLOBAL.gemm_fp8_rowwise_cublas.load(Ordering::Relaxed),
-        gemm_fp8_tensorwise: GLOBAL.gemm_fp8_tensorwise.load(Ordering::Relaxed),
-        gemm_svdq_nvfp4: GLOBAL.gemm_svdq_nvfp4.load(Ordering::Relaxed),
-        gemm_nvfp4: GLOBAL.gemm_nvfp4.load(Ordering::Relaxed),
-        gemm_w4a8_fused: GLOBAL.gemm_w4a8_fused.load(Ordering::Relaxed),
-        gemm_cublas_bf16: GLOBAL.gemm_cublas_bf16.load(Ordering::Relaxed),
-        gemm_cublas_fp16: GLOBAL.gemm_cublas_fp16.load(Ordering::Relaxed),
-        gemm_cublas_f32: GLOBAL.gemm_cublas_f32.load(Ordering::Relaxed),
-        graph_warmups: GLOBAL.graph_warmups.load(Ordering::Relaxed),
-        graph_captures: GLOBAL.graph_captures.load(Ordering::Relaxed),
-        graph_replays: GLOBAL.graph_replays.load(Ordering::Relaxed),
-        graph_eager_runs: GLOBAL.graph_eager_runs.load(Ordering::Relaxed),
-        graph_invalidations: GLOBAL.graph_invalidations.load(Ordering::Relaxed),
-        graph_capture_fallbacks: GLOBAL.graph_capture_fallbacks.load(Ordering::Relaxed),
-        stepcache_hits: GLOBAL.stepcache_hits.load(Ordering::Relaxed),
-        stepcache_misses: GLOBAL.stepcache_misses.load(Ordering::Relaxed),
+thread_local! {
+    static ACTIVE_SCOPE: RefCell<Option<Arc<AtomicCounters>>> = const { RefCell::new(None) };
+}
+
+/// Shareable handle to a per-invocation telemetry counter set (`UL-13`, Codex §10).
+///
+/// Clone and call [`Self::enter`] on spawned worker/Ulysses follower threads so every rank's
+/// kernel dispatches aggregate into the parent invocation's counters without cross-contaminating
+/// concurrent lanes in the shared daemon.
+#[derive(Clone)]
+pub struct TelemetryScopeHandle {
+    counters: Arc<AtomicCounters>,
+}
+
+impl Default for TelemetryScopeHandle {
+    fn default() -> Self {
+        Self::new()
     }
+}
+
+impl TelemetryScopeHandle {
+    /// Allocate a fresh zeroed per-invocation counter set.
+    pub fn new() -> Self {
+        Self {
+            counters: Arc::new(AtomicCounters::new()),
+        }
+    }
+
+    /// Attach this counter set to the current thread until the returned guard is dropped.
+    pub fn enter(&self) -> TelemetryScopeGuard {
+        let active = Arc::clone(&self.counters);
+        let prev = ACTIVE_SCOPE.with(|cell| cell.borrow_mut().replace(Arc::clone(&active)));
+        TelemetryScopeGuard {
+            prev,
+            active,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+
+    /// Read all counters accumulated in this scope so far.
+    pub fn snapshot(&self) -> DispatchSnapshot {
+        self.counters.snapshot()
+    }
+}
+
+/// RAII guard attaching a per-invocation [`TelemetryScopeHandle`] to the current thread (`UL-13`).
+///
+/// Restores any enclosing thread-local scope on `Drop` so nested scopes compose cleanly.
+#[must_use = "dropping TelemetryScopeGuard immediately detaches the scoped telemetry counters"]
+pub struct TelemetryScopeGuard {
+    prev: Option<Arc<AtomicCounters>>,
+    active: Arc<AtomicCounters>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl TelemetryScopeGuard {
+    /// Return a cloneable handle that spawned helper/follower threads can [`TelemetryScopeHandle::enter`].
+    pub fn handle(&self) -> TelemetryScopeHandle {
+        TelemetryScopeHandle {
+            counters: Arc::clone(&self.active),
+        }
+    }
+
+    /// Read all counters accumulated in this invocation's scope so far.
+    pub fn snapshot(&self) -> DispatchSnapshot {
+        self.active.snapshot()
+    }
+}
+
+impl Drop for TelemetryScopeGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_SCOPE.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Create a fresh per-invocation telemetry scope and attach it to the current thread (`UL-13`).
+pub fn enter_scope() -> TelemetryScopeGuard {
+    TelemetryScopeHandle::new().enter()
+}
+
+/// Return a cloneable handle to the current thread's active telemetry scope, if any.
+pub fn current_scope() -> Option<TelemetryScopeHandle> {
+    ACTIVE_SCOPE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|c| TelemetryScopeHandle {
+                counters: Arc::clone(c),
+            })
+    })
+}
+
+/// Snapshot the current thread's active telemetry scope when present, falling back to [`GLOBAL`]
+/// when no invocation scope is active (used by `StepGraph` capture deltas so concurrent lanes
+/// never pollute each other's `CapturedKernelOps`).
+pub fn snapshot_current() -> DispatchSnapshot {
+    ACTIVE_SCOPE.with(|cell| match *cell.borrow() {
+        Some(ref scope) => scope.snapshot(),
+        None => GLOBAL.snapshot(),
+    })
+}
+
+/// Capture a snapshot of all cumulative process-wide GPU dispatch counters.
+pub fn snapshot() -> DispatchSnapshot {
+    GLOBAL.snapshot()
 }
 
 impl DispatchSnapshot {
@@ -533,203 +654,214 @@ impl DispatchSnapshot {
     }
 }
 
-// Crate-internal fast atomic increment helpers
+#[inline]
+fn bump_counter(field: fn(&AtomicCounters) -> &AtomicU64, delta: u64) {
+    field(&GLOBAL).fetch_add(delta, Ordering::Relaxed);
+    ACTIVE_SCOPE.with(|cell| {
+        if let Some(ref scope) = *cell.borrow() {
+            field(scope).fetch_add(delta, Ordering::Relaxed);
+        }
+    });
+}
+
+// Crate-internal fast atomic increment helpers (update both `GLOBAL` and active per-invoke scope)
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_attn_cudnn9() {
-    GLOBAL.attn_cudnn9.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.attn_cudnn9, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_attn_cudnn9_gqa() {
-    GLOBAL.attn_cudnn9_gqa.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.attn_cudnn9_gqa, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_attn_cudnn9_causal() {
-    GLOBAL.attn_cudnn9_causal.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.attn_cudnn9_causal, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_attn_cudnn9_fallback_fa2() {
-    GLOBAL.attn_cudnn9_fallback_fa2.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.attn_cudnn9_fallback_fa2, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_attn_fa2_mma() {
-    GLOBAL.attn_fa2_mma.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.attn_fa2_mma, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_attn_fa2_fp16() {
-    GLOBAL.attn_fa2_fp16.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.attn_fa2_fp16, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_attn_fa2_scalar() {
-    GLOBAL.attn_fa2_scalar.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.attn_fa2_scalar, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_attn_tiled_single_head() {
-    GLOBAL.attn_tiled_single_head.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.attn_tiled_single_head, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_attn_conv_vae_sdpa() {
-    GLOBAL.attn_conv_vae_sdpa.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.attn_conv_vae_sdpa, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_attn_int8_dense() {
-    GLOBAL.attn_int8_dense.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.attn_int8_dense, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_attn_sage2_fp8() {
-    GLOBAL.attn_sage2_fp8.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.attn_sage2_fp8, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_attn_fp8_dense() {
-    GLOBAL.attn_fp8_dense.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.attn_fp8_dense, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_attn_sol_int8() {
-    GLOBAL.attn_sol_int8.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.attn_sol_int8, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_attn_sol_wgmma() {
-    GLOBAL.attn_sol_wgmma.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.attn_sol_wgmma, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_attn_sol_fp8() {
-    GLOBAL.attn_sol_fp8.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.attn_sol_fp8, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
+
 pub(crate) fn inc_attn_na3d() {
-    GLOBAL.attn_na3d.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.attn_na3d, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_attn_exact_layer_override() {
-    GLOBAL.attn_exact_layer_overrides.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.attn_exact_layer_overrides, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_attn_prefix_exact() {
-    GLOBAL.attn_prefix_exact_calls.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.attn_prefix_exact_calls, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_attn_policy_fallback() {
-    GLOBAL.attn_policy_fallbacks.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.attn_policy_fallbacks, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_gemm_int8_mma_sync() {
-    GLOBAL.gemm_int8_mma_sync.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.gemm_int8_mma_sync, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_gemm_int8_tma_wgmma() {
-    GLOBAL.gemm_int8_tma_wgmma.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.gemm_int8_tma_wgmma, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_gemm_int8_tma_tcgen05() {
-    GLOBAL.gemm_int8_tma_tcgen05.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.gemm_int8_tma_tcgen05, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_gemm_int8_gemv() {
-    GLOBAL.gemm_int8_gemv.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.gemm_int8_gemv, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_gemm_fp8_rowwise_tma() {
-    GLOBAL.gemm_fp8_rowwise_tma.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.gemm_fp8_rowwise_tma, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_gemm_fp8_rowwise_mma() {
-    GLOBAL.gemm_fp8_rowwise_mma.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.gemm_fp8_rowwise_mma, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_gemm_fp8_rowwise_cublas() {
-    GLOBAL.gemm_fp8_rowwise_cublas.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.gemm_fp8_rowwise_cublas, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_gemm_fp8_tensorwise() {
-    GLOBAL.gemm_fp8_tensorwise.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.gemm_fp8_tensorwise, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_gemm_svdq_nvfp4() {
-    GLOBAL.gemm_svdq_nvfp4.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.gemm_svdq_nvfp4, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_gemm_nvfp4() {
-    GLOBAL.gemm_nvfp4.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.gemm_nvfp4, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_gemm_w4a8_fused() {
-    GLOBAL.gemm_w4a8_fused.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.gemm_w4a8_fused, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_gemm_cublas_bf16() {
-    GLOBAL.gemm_cublas_bf16.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.gemm_cublas_bf16, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_gemm_cublas_fp16() {
-    GLOBAL.gemm_cublas_fp16.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.gemm_cublas_fp16, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
 pub(crate) fn inc_gemm_cublas_f32() {
-    GLOBAL.gemm_cublas_f32.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.gemm_cublas_f32, 1);
 }
 #[inline]
 pub(crate) fn inc_graph_warmup() {
-    GLOBAL.graph_warmups.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.graph_warmups, 1);
 }
 #[inline]
 pub(crate) fn inc_graph_capture() {
-    GLOBAL.graph_captures.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.graph_captures, 1);
 }
 #[inline]
 pub(crate) fn inc_graph_replay() {
-    GLOBAL.graph_replays.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.graph_replays, 1);
 }
 #[inline]
 pub(crate) fn inc_graph_eager() {
-    GLOBAL.graph_eager_runs.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.graph_eager_runs, 1);
 }
 #[inline]
 pub(crate) fn inc_graph_invalidation(n: u64) {
     if n > 0 {
-        GLOBAL.graph_invalidations.fetch_add(n, Ordering::Relaxed);
+        bump_counter(|c| &c.graph_invalidations, n);
     }
 }
 #[inline]
 pub(crate) fn inc_graph_capture_fallback() {
-    GLOBAL.graph_capture_fallbacks.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.graph_capture_fallbacks, 1);
 }
 #[inline]
 pub(crate) fn inc_stepcache_hit() {
-    GLOBAL.stepcache_hits.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.stepcache_hits, 1);
 }
 #[inline]
 pub(crate) fn inc_stepcache_miss() {
-    GLOBAL.stepcache_misses.fetch_add(1, Ordering::Relaxed);
+    bump_counter(|c| &c.stepcache_misses, 1);
 }

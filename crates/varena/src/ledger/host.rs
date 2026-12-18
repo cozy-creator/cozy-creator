@@ -9,6 +9,10 @@
 //! ([`machine`]): Engine writes it and sizes nothing. Idle clients give pages back through the
 //! host's ledger page, and every client looks again as the kernel's figures move.
 use platform::contain::{MachineFacts, host_memory};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 
 const GIB: u64 = 1 << 30;
 /// What the machine's own processes may grow by under the tightest number.
@@ -39,29 +43,197 @@ pub fn machine(facts: &MachineFacts) -> (u64, u64) {
     (max.max(facts.own + MACHINE_ROOM), reserve)
 }
 
+/// In-process serialization lock for atomic host pending-pin checks (`RS-10`).
+static HOST_RESERVE_LOCK: Mutex<()> = Mutex::new(());
+/// Process-local fallback pending-pin counter when the shared host ledger page is unavailable.
+static LOCAL_PENDING_PIN: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+struct HostLedgerHandle {
+    pid: u32,
+    table: Arc<super::Table>,
+    pin_slot: Option<usize>,
+}
+
+#[cfg(target_os = "linux")]
+static HOST_LEDGER: Mutex<Option<HostLedgerHandle>> = Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+fn host_ledger() -> Option<(Arc<super::Table>, Option<usize>)> {
+    let pid = std::process::id();
+    let mut guard = HOST_LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref mut handle) = *guard
+        && handle.pid == pid
+    {
+        if handle.pin_slot.is_none() {
+            handle.pin_slot = handle.table.claim_pin_slot();
+        }
+        return Some((Arc::clone(&handle.table), handle.pin_slot));
+    }
+    let table = Arc::new(super::Table::open_host().ok()?);
+    let pin_slot = table.claim_pin_slot();
+    *guard = Some(HostLedgerHandle {
+        pid,
+        table: Arc::clone(&table),
+        pin_slot,
+    });
+    Some((table, pin_slot))
+}
+
 /// What cozy's executors hold that the kernel cannot take back, as each publishes it in the host's
 /// ledger page; 0 with no page.
 fn cozy_held() -> u64 {
     #[cfg(target_os = "linux")]
     {
-        static TABLE: std::sync::OnceLock<Option<super::Table>> = std::sync::OnceLock::new();
-        TABLE.get_or_init(|| super::Table::open_host().ok()).as_ref().map_or(0, super::Table::held)
+        host_ledger().map_or(0, |(table, _)| table.held())
     }
     #[cfg(not(target_os = "linux"))]
     0
 }
 
-/// What the machine's one host admission leaves under `now` (var-030 W5): the number less every
-/// executor's holdings (the kernel's charge, or the host ledger page's sum where that is more) and
-/// the headroom. Negative: over it. Unreadable figures (`total <= 0`) are unbounded, `i64::MAX`.
-/// Pins are admitted against it, and a read keeps its bytes in the page cache only within it
-/// (TensorFS `io::cold`), so the cache never holds what admission has promised to pins (cl-1318).
+/// Total in-flight pinned host-RAM bytes currently reserved across all live processes (`RS-10`).
+fn pending_pin_bytes() -> u64 {
+    let local = LOCAL_PENDING_PIN.load(Ordering::Acquire);
+    #[cfg(target_os = "linux")]
+    {
+        let shared = host_ledger().map_or(0, |(table, _)| table.pending_pin_total());
+        shared.saturating_add(local)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        local
+    }
+}
+
+/// RAII reservation of `bytes` of in-flight pinned host RAM against the shared host ledger (`RS-10`).
+///
+/// Held across `cuMemHostAlloc` so concurrent threads and sibling processes (`cozy-runtime` +
+/// `cozy-llama`) observe each other's in-flight pin commitments before the OS kernel updates
+/// `MemAvailable` / cgroup `memory.current`. Released automatically on `Drop` (and reaped
+/// automatically via OFD lock release if the owning process crashes).
+#[must_use]
+pub struct HostPinReservation {
+    bytes: u64,
+    #[cfg(target_os = "linux")]
+    ledger: Option<(Arc<super::Table>, usize)>,
+}
+
+impl HostPinReservation {
+    /// Bytes reserved by this guard.
+    #[inline]
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    fn empty() -> Self {
+        Self {
+            bytes: 0,
+            #[cfg(target_os = "linux")]
+            ledger: None,
+        }
+    }
+}
+
+impl Drop for HostPinReservation {
+    fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some((ref table, slot)) = self.ledger {
+            table.sub_pending_pin(slot, self.bytes);
+            return;
+        }
+        let _ = LOCAL_PENDING_PIN.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            Some(cur.saturating_sub(self.bytes))
+        });
+    }
+}
+
+/// Atomically verify that live host admission permits pinning `bytes` (preserving `safety_floor`
+/// additional headroom) AND record `bytes` as an in-flight pending pin in the shared cross-process
+/// host ledger before returning (`RS-10`).
+///
+/// Serialized across threads in this process via `HOST_RESERVE_LOCK` and across sibling processes
+/// (`cozy-runtime`, `cozy-llama`, etc.) via an OFD lock on the shared host ledger file. Dead PIDs'
+/// stale reservations are reaped before checking admission.
+pub fn try_reserve_pin(bytes: u64, safety_floor: u64) -> Option<HostPinReservation> {
+    if bytes == 0 {
+        return Some(HostPinReservation::empty());
+    }
+    let _in_proc = HOST_RESERVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let needed = bytes.saturating_add(safety_floor);
+
+    #[cfg(target_os = "linux")]
+    if let Some((table, pin_slot)) = host_ledger() {
+        return table.with_pin_reserve_lock(|| {
+            table.reap_pending_pins();
+            let now = budget();
+            let avail = admission_with_pending(&now, table.held(), table.pending_pin_total());
+            if avail != i64::MAX && (avail <= 0 || (avail as u64) < needed) {
+                return None;
+            }
+            if let Some(slot) = pin_slot {
+                table.add_pending_pin(slot, bytes);
+                Some(HostPinReservation {
+                    bytes,
+                    ledger: Some((Arc::clone(&table), slot)),
+                })
+            } else {
+                LOCAL_PENDING_PIN.fetch_add(bytes, Ordering::AcqRel);
+                Some(HostPinReservation {
+                    bytes,
+                    ledger: None,
+                })
+            }
+        });
+    }
+
+    let now = budget();
+    let avail = admission(&now);
+    if avail != i64::MAX && (avail <= 0 || (avail as u64) < needed) {
+        return None;
+    }
+    LOCAL_PENDING_PIN.fetch_add(bytes, Ordering::AcqRel);
+    Some(HostPinReservation {
+        bytes,
+        #[cfg(target_os = "linux")]
+        ledger: None,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn admission_with_pending(now: &Budget, ledger_held: u64, shared_pending: u64) -> i64 {
+    if now.total <= 0 {
+        return i64::MAX;
+    }
+    let ledger = i64::try_from(ledger_held).unwrap_or(i64::MAX);
+    let pending = i64::try_from(
+        shared_pending.saturating_add(LOCAL_PENDING_PIN.load(Ordering::Acquire)),
+    )
+    .unwrap_or(i64::MAX);
+    now.total
+        .saturating_sub(now.held.max(ledger))
+        .saturating_sub(pending)
+        .saturating_sub(now.headroom)
+}
+
+/// What the machine's one host admission leaves under `now` (var-030 W5, `RS-10`): the number less
+/// every executor's holdings (the kernel's charge, or the host ledger page's sum where that is
+/// more), any in-flight pending-pin reservations across processes, and the headroom. Negative: over
+/// it. Unreadable figures (`total <= 0`) are unbounded, `i64::MAX`. Pins are admitted against it,
+/// and a read keeps its bytes in the page cache only within it (TensorFS `io::cold`), so the cache
+/// never holds what admission has promised to pins (cl-1318).
 pub fn admission(now: &Budget) -> i64 {
     if now.total <= 0 {
         return i64::MAX;
     }
     let ledger = i64::try_from(cozy_held()).unwrap_or(i64::MAX);
-    now.total - now.held.max(ledger) - now.headroom
+    let pending = i64::try_from(pending_pin_bytes()).unwrap_or(i64::MAX);
+    now.total
+        .saturating_sub(now.held.max(ledger))
+        .saturating_sub(pending)
+        .saturating_sub(now.headroom)
 }
 
 /// The number as one process sees it, from the tightest limit on its path.

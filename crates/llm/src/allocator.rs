@@ -1420,9 +1420,7 @@ impl PinnedHostBuf {
                 backing: PinnedHostBacking::Empty,
             });
         }
-        if !live_host_admission_allows_pin(bytes) {
-            return None;
-        }
+        let _host_pin = varena::ledger::host::try_reserve_pin(bytes as u64, 0)?;
         #[cfg(feature = "cuda")]
         {
             let ptr = cuda_host_alloc::try_alloc_pinned(bytes, device)?;
@@ -1437,7 +1435,7 @@ impl PinnedHostBuf {
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = device;
+            let _ = (device, _host_pin);
             None
         }
     }
@@ -1460,11 +1458,11 @@ impl PinnedHostBuf {
                 backing: PinnedHostBacking::Empty,
             }));
         }
-        if !live_host_admission_allows_pin(bytes) {
-            return Ok(None);
-        }
         #[cfg(all(feature = "cuda", unix))]
         {
+            let Some(_host_pin) = varena::ledger::host::try_reserve_pin(bytes as u64, 0) else {
+                return Ok(None);
+            };
             struct UninitPinnedGuard {
                 ptr: *mut u8,
                 device: i32,
@@ -1486,6 +1484,9 @@ impl PinnedHostBuf {
                 return Ok(None);
             };
             let mut guard = UninitPinnedGuard { ptr, device };
+            // Release the in-flight host-pin reservation once `cuMemHostAlloc` has committed the
+            // pages to the OS kernel (so concurrent pinners don't double-count during disk pread).
+            drop(_host_pin);
             // SAFETY: `ptr` owns `bytes` writable bytes allocated by `cuMemHostAlloc`; wrapping
             // as `&mut [MaybeUninit<u8>]` never assumes prior initialization.
             let uninit_slice = unsafe {
@@ -1515,6 +1516,9 @@ impl PinnedHostBuf {
         }
         #[cfg(not(feature = "cuda"))]
         {
+            if !live_host_admission_allows_pin(bytes) {
+                return Ok(None);
+            }
             let _ = (file, start_offset, device);
             Ok(None)
         }

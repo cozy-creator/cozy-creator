@@ -1247,16 +1247,19 @@ pub mod gpu {
         send_q_slab_offsets: Vec<usize>,
         send_kv_slab_offsets: Vec<usize>,
         recv_o_slab_offsets: Vec<usize>,
+        /// Compacted remote-only Q and K/V staging partition sizes (`peer != rank`; 0 for self).
+        q_remote_bytes: usize,
+        kv_remote_bytes: usize,
         stage_offsets: Vec<StageOffsets>,
-        /// Contiguous packed send staging buffer for `(Q, K, V)` forward All-to-All:
-        /// `(q_seq_bytes + 2 * kv_seq_bytes)` (0 bytes when `world_size == 1`).
+        /// Contiguous packed send staging buffer for `(Q, K, V)` forward All-to-All covering ONLY
+        /// remote peers (`peer != rank`, saving `1/P` VRAM — e.g. 50% on 2 GPUs; Codex §9).
         ///
         /// Declared BEFORE `comm_stream` so Rust drops all `DeviceBuf`s first while `comm_stream`
         /// is still live — allowing `varena::working::free` to stamp `comm_stream` before
         /// `OwnedStream::drop` seals/retires and destroys the handle.
         send_qkv_buf: DeviceBuf,
-        /// Contiguous receive staging buffer for `O` inverse All-to-All:
-        /// `q_seq_bytes` (0 bytes when `world_size == 1`).
+        /// Contiguous receive staging buffer for `O` inverse All-to-All covering ONLY remote peers
+        /// (`peer != rank`; 0 bytes when `world_size == 1`).
         recv_o_buf: DeviceBuf,
         /// Head-sharded Q (`[S_q, H_rank, D]`), K/V (`[S_kv, H_rank, D]`), O (`[S_q, H_rank, D]`).
         q_heads: DeviceBuf,
@@ -1320,26 +1323,32 @@ pub mod gpu {
 
             let p = cross_plan.world_size();
             let d = cross_plan.head_dim();
-            let send_q_slab_offsets = cross_plan
-                .q_plan()
-                .send_slab_offsets_seq_to_heads(rank, elem_bytes);
-            let send_kv_slab_offsets = cross_plan
-                .kv_plan()
-                .send_slab_offsets_seq_to_heads(rank, elem_bytes);
-            let recv_o_slab_offsets = cross_plan
-                .q_plan()
-                .recv_slab_offsets_heads_to_seq(rank, elem_bytes);
+            let remote_slab_offsets = |plan: &UlyssesPlan| -> (Vec<usize>, usize) {
+                let mut offsets = Vec::with_capacity(plan.world_size());
+                let mut cursor = 0usize;
+                for peer in 0..plan.world_size() {
+                    offsets.push(cursor);
+                    if peer != rank {
+                        cursor += plan.transfer_elems(rank, peer) * elem_bytes;
+                    }
+                }
+                (offsets, cursor)
+            };
+            let (send_q_slab_offsets, q_remote_bytes) = remote_slab_offsets(cross_plan.q_plan());
+            let (send_kv_slab_offsets, kv_remote_bytes) =
+                remote_slab_offsets(cross_plan.kv_plan());
+            let recv_o_slab_offsets = send_q_slab_offsets.clone();
 
-            let q_seq_bytes = cross_plan.q_plan().seq_shard_elems(rank) * elem_bytes;
-            let kv_seq_bytes = cross_plan.kv_plan().seq_shard_elems(rank) * elem_bytes;
             let q_head_bytes = cross_plan.q_plan().head_shard_elems(rank) * elem_bytes;
             let kv_head_bytes = cross_plan.kv_plan().head_shard_elems(rank) * elem_bytes;
 
-            // Precompute disjoint per-stage slab offsets partitioning the exact same staging buffers.
+            // Precompute disjoint per-stage slab offsets partitioning the compacted remote-only
+            // staging buffers (`peer == rank` copies directly to/from `q_heads`/`o_heads` and
+            // allocates 0 staging bytes; Codex §9).
             let mut stage_offsets = Vec::with_capacity(pipeline.num_stages());
             let mut q_send_cursor = 0usize;
-            let mut k_send_cursor = q_seq_bytes;
-            let mut v_send_cursor = q_seq_bytes + kv_seq_bytes;
+            let mut k_send_cursor = q_remote_bytes;
+            let mut v_send_cursor = q_remote_bytes + kv_remote_bytes;
             let mut o_recv_cursor = 0usize;
             let sq_r = cross_plan.q_seq_count(rank);
             let skv_r = cross_plan.kv_seq_count(rank);
@@ -1349,17 +1358,19 @@ pub mod gpu {
                 let mut v_send_slabs = Vec::with_capacity(p);
                 let mut o_recv_slabs = Vec::with_capacity(p);
                 for peer in 0..p {
-                    let h_peer = stage.head_count(peer);
-                    let q_bytes = sq_r * h_peer * d * elem_bytes;
-                    let kv_bytes = skv_r * h_peer * d * elem_bytes;
                     q_send_slabs.push(q_send_cursor);
-                    q_send_cursor += q_bytes;
                     k_send_slabs.push(k_send_cursor);
-                    k_send_cursor += kv_bytes;
                     v_send_slabs.push(v_send_cursor);
-                    v_send_cursor += kv_bytes;
                     o_recv_slabs.push(o_recv_cursor);
-                    o_recv_cursor += q_bytes;
+                    if peer != rank {
+                        let h_peer = stage.head_count(peer);
+                        let q_bytes = sq_r * h_peer * d * elem_bytes;
+                        let kv_bytes = skv_r * h_peer * d * elem_bytes;
+                        q_send_cursor += q_bytes;
+                        k_send_cursor += kv_bytes;
+                        v_send_cursor += kv_bytes;
+                        o_recv_cursor += q_bytes;
+                    }
                 }
                 let local_off = stage.local_head_offset(rank);
                 let q_head_byte_off = cross_plan.seq_q() * local_off * d * elem_bytes;
@@ -1374,13 +1385,13 @@ pub mod gpu {
                 });
             }
 
-            // Single-GPU mode skips NCCL staging completely.
+            // Single-GPU mode skips NCCL staging completely; multi-GPU allocates remote peers only.
             let staging_qkv_bytes = if p > 1 {
-                q_seq_bytes + kv_seq_bytes * 2
+                q_remote_bytes + kv_remote_bytes * 2
             } else {
                 0
             };
-            let staging_o_bytes = if p > 1 { q_seq_bytes } else { 0 };
+            let staging_o_bytes = if p > 1 { q_remote_bytes } else { 0 };
 
             let send_qkv_buf = runtime.alloc_buf(staging_qkv_bytes)?;
             let recv_o_buf = runtime.alloc_buf(staging_o_bytes)?;
@@ -1392,7 +1403,7 @@ pub mod gpu {
 
             let (comm_stream, inputs_ready, all_done, qkv_ready, attn_done) =
                 if p > 1 && pipeline.is_pipelined() {
-                    let cs = runtime.create_non_blocking_stream()?;
+                    let cs = runtime.create_high_priority_non_blocking_stream()?;
                     let ir = runtime.create_sync_event()?;
                     let ad = runtime.create_sync_event()?;
                     let mut qr = Vec::with_capacity(pipeline.num_stages());
@@ -1430,6 +1441,8 @@ pub mod gpu {
                 send_q_slab_offsets,
                 send_kv_slab_offsets,
                 recv_o_slab_offsets,
+                q_remote_bytes,
+                kv_remote_bytes,
                 stage_offsets,
                 send_qkv_buf,
                 recv_o_buf,
@@ -1642,12 +1655,11 @@ pub mod gpu {
                 )
             })?;
 
-            let q_seq_bytes = q_plan.seq_shard_elems(self.rank) * self.elem_bytes;
-            let kv_seq_bytes = kv_plan.seq_shard_elems(self.rank) * self.elem_bytes;
             let send_bases = [
                 self.send_qkv_buf.ptr(),
-                self.send_qkv_buf.ptr_at(q_seq_bytes)?,
-                self.send_qkv_buf.ptr_at(q_seq_bytes + kv_seq_bytes)?,
+                self.send_qkv_buf.ptr_at(self.q_remote_bytes)?,
+                self.send_qkv_buf
+                    .ptr_at(self.q_remote_bytes + self.kv_remote_bytes)?,
             ];
             let inputs = [q_seq, k_seq, v_seq];
             let outputs = [self.q_heads.ptr(), self.k_heads.ptr(), self.v_heads.ptr()];
@@ -2307,12 +2319,14 @@ pub mod gpu {
         let kernels = StrassenKernelOps::load(sidecar_path)?;
         let row_bytes = num_heads * head_dim * 2;
 
+        let parent_telemetry = crate::v1::telemetry::current_scope();
         let rank_outputs: Vec<Result<Vec<u8>>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(devices.len());
             for (rank, &dev) in devices.iter().enumerate() {
                 let plan_ref = &plan;
                 let kernels_ref = &kernels;
                 let nccl_ref = nccl_world.as_ref();
+                let telemetry_ref = parent_telemetry.as_ref();
                 let start = plan.seq_offset(rank) * row_bytes;
                 let len = plan.seq_count(rank) * row_bytes;
                 let q_slice = &q_bf16[start..start + len];
@@ -2320,6 +2334,7 @@ pub mod gpu {
                 let v_slice = &v_bf16[start..start + len];
 
                 handles.push(scope.spawn(move || -> Result<Vec<u8>> {
+                    let _telemetry_guard = telemetry_ref.map(crate::v1::telemetry::TelemetryScopeHandle::enter);
                     let runtime = CudaBlockGraphRuntime::new_on_device(dev, 0)?;
                     let stream = runtime.compute_stream_handle();
                     let comm = match nccl_ref {

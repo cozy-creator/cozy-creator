@@ -258,15 +258,27 @@ pub(crate) fn ask_idle_peers(device: i32, bytes: usize) -> bool {
     service(device).is_some_and(|service| service.table.ask_idle_peers(service.row, bytes as u64, Instant::now() + PEER_WAIT))
 }
 
-/// Snapshot of other live Cozy holders on `device` from its shared ledger (`cr-364`).
+/// Snapshot of other live Cozy holders on `device` from its shared ledger (`cr-364`, `RB-6`).
 #[cfg(target_os = "linux")]
 pub(crate) fn peer_holders(device: i32) -> Vec<crate::ledger::PeerHolder> {
     service(device).map_or_else(Vec::new, |service| service.table.peer_holders(service.row))
 }
 
+/// This process's `(row_started_ns, pid)` wait-cycle tie-break identity on `device` (`RB-6`).
+#[cfg(target_os = "linux")]
+pub(crate) fn own_waiter_key(device: i32) -> (u64, u32) {
+    let started_ns = service(device).map_or(0, |service| service.table.row_started_ns(service.row));
+    (started_ns, std::process::id())
+}
+
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn peer_holders(_device: i32) -> Vec<PeerHolderFallback> {
     Vec::new()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn own_waiter_key(_device: i32) -> (u64, u32) {
+    (0, std::process::id())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -277,6 +289,7 @@ pub(crate) struct PeerHolderFallback {
     pub idle: u64,
     pub running: bool,
     pub waiting: bool,
+    pub started_ns: u64,
 }
 
 /// RAII guard marking this process's ledger row as waiting for `bytes` outside its own reclaim
