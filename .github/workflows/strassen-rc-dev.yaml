@@ -46,11 +46,12 @@ on:
         type: string
         default: ''
 
-# Split job-level concurrency (xs-259, cl-1433): superseded plan/build jobs cancel immediately,
-# per-SM sidecar shards use per-SM groups so they never cancel each other, and `publish-sidecars` /
-# `publish-llama` run independently (so 8-min CUDA sidecars publish immediately without waiting on
-# the 40-min `build-llama` job) while sharing one strictly serialized publish concurrency group
-# (`cancel-in-progress: false`) to protect atomic manifest + Sigstore swaps.
+# Split job-level concurrency (xs-259, cl-1433, xs-272): superseded plan and per-SM sidecar build
+# shards cancel immediately; `build-llama` finishes in-flight builds (`cancel-in-progress: false`)
+# so cold 40-min `llama.cpp` CUDA builds save their prebuilt/ccache caches instead of looping in a
+# cancellation spiral; and `publish-sidecars` / `publish-llama` run independently (so 8-min CUDA
+# sidecars publish immediately without waiting on `build-llama`) while sharing one strictly
+# serialized publish concurrency group (`cancel-in-progress: false`) to protect atomic swaps.
 
 permissions:
   contents: read
@@ -403,7 +404,7 @@ jobs:
     if: ${{ needs.plan.outputs.llama_action == 'build' }}
     concurrency:
       group: strassen-rc-dev-build-llama
-      cancel-in-progress: true
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     container:
       image: nvidia/cuda:13.2.0-devel-ubuntu24.04@sha256:f9492f2eea77fbc3d0c14fa8738f35946b42da72917bf5959d284ca39b4f209a

@@ -405,7 +405,7 @@ pub(crate) fn rollback_pending(paths: &Paths, cause: &str) -> io::Result<Recover
         // Gone once renamed: a rollback resumed after this step finds the launch path restored.
         match fs::rename(super::binary::previous(launch), launch) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => fs::File::open(launch.parent().unwrap_or(Path::new("/")))?.sync_all()?,
+            _ => platform::durable::sync_dir(launch.parent().unwrap_or(Path::new("/"))).map_err(io::Error::from)?,
         }
     }
     if let Some(strassen) = &pending.strassen {
@@ -535,6 +535,15 @@ fn latest(paths: &Paths, pending: Status) -> io::Result<Status> {
     }
 }
 
+/// Host GPU and runtime context used to verify candidate engine <-> Strassen sidecar ABI
+/// compatibility (and co-sync matching `strassen-rc-dev` sidecars when needed) before draining
+/// an engine update (`xs-272`).
+struct SidecarContext {
+    home: platform::paths::Home,
+    gpus: Vec<super::receipt::Gpu>,
+    runtime: tokio::runtime::Handle,
+}
+
 pub(crate) struct Updates {
     paths: Paths,
     status: Mutex<Option<Status>>,
@@ -562,6 +571,8 @@ pub(crate) struct Updates {
     /// Callback wired to `Pool::retire_native_executors()` to terminate idle native executors
     /// before hot-swapping Strassen binaries on disk.
     on_retire_native: std::sync::OnceLock<Arc<dyn Fn() -> io::Result<()> + Send + Sync>>,
+    /// Host GPU / sidecar context registered once GPU discovery completes (`xs-272`).
+    sidecar_context: std::sync::OnceLock<SidecarContext>,
     /// Cached active Strassen binary/bundle SHA-256 hex digest.
     strassen_sha256: Mutex<Option<String>>,
 }
@@ -600,6 +611,7 @@ impl Updates {
             building: Default::default(),
             on_restart: std::sync::OnceLock::new(),
             on_retire_native: std::sync::OnceLock::new(),
+            sidecar_context: std::sync::OnceLock::new(),
             strassen_sha256: Mutex::new(None),
         }))
     }
@@ -630,6 +642,17 @@ impl Updates {
     /// executors before swapping Strassen binaries on disk.
     pub(crate) fn on_retire_native(&self, hook: Arc<dyn Fn() -> io::Result<()> + Send + Sync>) {
         let _ = self.on_retire_native.set(hook);
+    }
+
+    /// Registers detected host GPUs, home paths, and tokio runtime so engine updates can verify
+    /// candidate engine <-> Strassen sidecar ABI compatibility before draining (`xs-272`).
+    pub(crate) fn set_sidecar_context(
+        &self,
+        home: platform::paths::Home,
+        gpus: Vec<super::receipt::Gpu>,
+        runtime: tokio::runtime::Handle,
+    ) {
+        let _ = self.sidecar_context.set(SidecarContext { home, gpus, runtime });
     }
 
     fn retire_native(&self) -> io::Result<()> {
@@ -1113,7 +1136,7 @@ impl Updates {
             });
         }
         // Prepare and verify Strassen binaries BEFORE drain() holds admission.
-        let prepared_strassen = match strassen_choice {
+        let mut prepared_strassen = match strassen_choice {
             Some(choice) => {
                 self.set(|s| s.enter("preparing"))?;
                 let prepared = self.prepare_strassen(choice)?;
@@ -1127,6 +1150,24 @@ impl Updates {
                 Some(prepared)
             }
             None => None,
+        };
+        // Verify candidate engine <-> Strassen CUDA sidecar ABI BEFORE draining (`xs-272`).
+        // Stages matching `strassen-rc-dev` sidecar(s) when needed so engine and sidecar move
+        // atomically under rollback protection; refuses cleanly on ABI skew.
+        let mut synced_sidecars = match &binary {
+            Some(bin) => {
+                let candidate_exe = bin.staged.as_deref().unwrap_or(&bin.launch);
+                match self.ensure_candidate_engine_sidecars(candidate_exe, &bin.version) {
+                    Ok(staged) => staged,
+                    Err(error) => {
+                        if let Some(ref ps) = prepared_strassen {
+                            let _ = fs::remove_dir_all(&ps.staging_dir);
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            None => super::rc_autoupdate::StagedSidecarsForEngine::empty(),
         };
         // Strassen-only fast path: zero Engine/pod restart!
         if !needs_restart {
@@ -1179,7 +1220,7 @@ impl Updates {
             self.set(|s| s.to = to.clone())?;
             let activation = self.drain()?;
             self.set(|s| s.enter("installing"))?;
-            if prepared_strassen.is_some() {
+            if prepared_strassen.is_some() || !synced_sidecars.is_empty() {
                 self.retire_native()?;
             }
             if request.gpu_memory_limit.is_some() || request.mode.is_some() {
@@ -1201,16 +1242,35 @@ impl Updates {
                 super::binary::keep(&b.launch, !self.dev())?;
             }
         }
-        let strassen_backups = match &prepared_strassen {
-            Some(ps) => {
-                let sha256_before = read_marker(&self.paths, STRASSEN_SHA256)?;
-                let backups = backup_strassen_targets(&ps.items)?;
-                Some(StrassenPending {
-                    backups,
-                    sha256_before,
-                })
-            }
-            None => None,
+        let sidecars_lock = if !synced_sidecars.is_empty() {
+            self.sidecar_context
+                .get()
+                .map(|ctx| super::local_sidecars::acquire_sidecars_lock(&ctx.home))
+                .transpose()?
+        } else {
+            None
+        };
+        let explicit_strassen_sha256 = prepared_strassen.as_ref().map(|ps| ps.sha256.clone());
+        let synced_names: Vec<String> = synced_sidecars
+            .items
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        let synced_commit = synced_sidecars.commit.clone();
+        let mut all_strassen_items = Vec::new();
+        if let Some(ps) = &mut prepared_strassen {
+            all_strassen_items.append(&mut ps.items);
+        }
+        all_strassen_items.append(&mut synced_sidecars.items);
+        let strassen_backups = if !all_strassen_items.is_empty() {
+            let sha256_before = read_marker(&self.paths, STRASSEN_SHA256)?;
+            let backups = backup_strassen_targets(&all_strassen_items)?;
+            Some(StrassenPending {
+                backups,
+                sha256_before,
+            })
+        } else {
+            None
         };
         let pending = Pending {
             status: self.status.lock().unwrap().clone().unwrap_or_default(),
@@ -1222,15 +1282,21 @@ impl Updates {
         };
         let publication = (|| {
             self.record("pending.json", &pending)?;
-            if let (Some(ps), Some(sp)) = (&prepared_strassen, &strassen_backups) {
-                swap_strassen_items(&ps.items, &sp.backups)?;
-                self.set_strassen_sha256(&ps.sha256)?;
+            if let Some(sp) = &strassen_backups {
+                swap_strassen_items(&all_strassen_items, &sp.backups)?;
+                if let Some(sha) = &explicit_strassen_sha256 {
+                    self.set_strassen_sha256(sha)?;
+                } else {
+                    self.invalidate_strassen_sha256();
+                }
             }
             if let (Some(b), Some(staged)) = (&binary, staged) {
                 super::binary::swap(&b.launch, staged)?;
             }
             self.set(|s| s.enter("starting"))
         })();
+        drop(sidecars_lock);
+        drop(synced_sidecars);
         if let Some(ref ps) = prepared_strassen {
             let _ = fs::remove_dir_all(&ps.staging_dir);
         }
@@ -1259,6 +1325,19 @@ impl Updates {
             }
             return Err(error);
         }
+        if !synced_names.is_empty() {
+            let short_commit = synced_commit
+                .as_deref()
+                .map(|c| &c[..8.min(c.len())])
+                .unwrap_or("unknown");
+            tracing::info!(
+                target: crate::config::MACHINE,
+                "update {}: co-updated matching Strassen sidecars [{}] (commit {short_commit}) alongside cozy {}",
+                request.operation,
+                synced_names.join(", "),
+                to.cozy
+            );
+        }
         tracing::info!(target: crate::config::MACHINE,
             "update {}: restarting on cozy {}",
             request.operation, to.cozy
@@ -1274,6 +1353,40 @@ impl Updates {
             exit,
         );
         Ok(())
+    }
+
+    fn ensure_candidate_engine_sidecars(
+        &self,
+        candidate_exe: &Path,
+        candidate_version: &str,
+    ) -> io::Result<super::rc_autoupdate::StagedSidecarsForEngine> {
+        let Some(ctx) = self.sidecar_context.get() else {
+            return Ok(super::rc_autoupdate::StagedSidecarsForEngine::empty());
+        };
+        if ctx.gpus.is_empty() {
+            return Ok(super::rc_autoupdate::StagedSidecarsForEngine::empty());
+        }
+        let _lock = super::local_sidecars::acquire_sidecars_lock(&ctx.home).map_err(|e| {
+            io::Error::other(Coded {
+                code: "sidecar_lock_failed",
+                message: format!("could not lock sidecars directory before engine update: {e}"),
+            })
+        })?;
+        super::rc_autoupdate::ensure_candidate_engine_sidecar_abi_for_update(
+            candidate_exe,
+            candidate_version,
+            &self.paths,
+            &ctx.home,
+            &ctx.gpus,
+            self.has_manual_strassen_override(),
+            &ctx.runtime,
+        )
+        .map_err(|e| {
+            io::Error::other(Coded {
+                code: e.code,
+                message: e.message,
+            })
+        })
     }
 
     /// Flushes the latest completed job timestamp into `Lifecycle`'s durable ledger before a
@@ -1645,6 +1758,7 @@ impl Updates {
     }
 }
 
+#[derive(Debug)]
 pub(super) struct StrassenSwapItem {
     pub(super) name: String,
     pub(super) kind: platform::release::StrassenFileKind,

@@ -329,6 +329,7 @@ fn run_machine(
     if let Some(broken) = &broken {
         lifecycle.broken(&broken.message);
     }
+    updates.set_sidecar_context(grant.home.clone(), gpus.clone(), runtime.handle().clone());
     if rental {
         boot.at("rc-autoupdate");
         crate::machine::rc_autoupdate::sync_strassen_on_boot(
