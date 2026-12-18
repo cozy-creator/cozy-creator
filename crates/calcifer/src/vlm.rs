@@ -804,7 +804,16 @@ async fn stream_calcifer_run(
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).expect("OS provides randomness");
         let key = format!("vlm-{}", hex::encode(nonce));
-        let submitted = crate::runs::request(api, &key, ask.clone()).await?;
+        // Owner decision (2026-12-17, xs-262): live user-blocked VLM requests (Prompt Enhancer
+        // `Expand prompt`, auto-route, live captioning) run at `RequestPriority::Interactive`
+        // ahead of queued background generation renders and eligible for Tier 1 shared-GPU lanes.
+        let submitted = crate::runs::request_with_priority(
+            api,
+            &key,
+            ask.clone(),
+            ::api::machine::RequestPriority::Interactive,
+        )
+        .await?;
         match prepare_state.on_submitted(submitted.preparing) {
             PrepareStep::Ready => break (submitted, tail),
             PrepareStep::Exhausted => {

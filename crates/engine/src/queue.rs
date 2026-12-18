@@ -32,6 +32,11 @@ pub(crate) fn job(record: &Execution) -> bool {
     record.invocation.parent.is_empty() || (record.invocation.degree > 0 && record.invocation.family.is_empty())
 }
 
+/// Whether `record` is a live user-blocked interactive request (`xs-262`, Owner decision 2026-12-17).
+fn is_interactive(record: &Execution) -> bool {
+    record.invocation.priority.is_interactive()
+}
+
 pub(crate) struct Queue {
     turn: Option<Turn>,
     /// Most recently started model and its consecutive served count (used so an unstarted cold
@@ -200,9 +205,34 @@ impl Queue {
             }
         };
 
-        // 1. Hard fairness floor: starved jobs always go first, ahead of warm promotions.
+        // 0. Interactive priority (xs-262, Owner decision 2026-12-17): live user-blocked
+        //    interactive requests (e.g. Prompt Enhancer `qwen4/ask`, auto-route, live captioning)
+        //    ALWAYS admit ahead of queued background renders (both when a GPU is free and when all
+        //    GPUs are busy, so Tier 1 shared-GPU admission and high-priority claims run first).
+        let mut interactive_indices: Vec<usize> = jobs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, rec)| is_interactive(rec).then_some(idx))
+            .collect();
+        interactive_indices.sort_by_key(|&idx| {
+            let m = &models[&jobs[idx].id].1;
+            let warm_on_free = avail_gpus
+                .iter()
+                .any(|d| warm_by_gpu.get(d).is_some_and(|w| w.contains(m)));
+            !warm_on_free
+        });
+        for idx in interactive_indices {
+            picked[idx] = true;
+            selected.push(idx);
+            let m = models[&jobs[idx].id].1.clone();
+            picked_models.insert(m.clone());
+            let need = (jobs[idx].invocation.degree as usize).max(1);
+            consume_gpus(&mut avail_gpus, need, &m);
+        }
+
+        // 1. Hard fairness floor: starved background jobs go next, ahead of warm promotions.
         for (idx, rec) in jobs.iter().enumerate() {
-            if is_starved(&rec.id) {
+            if !picked[idx] && is_starved(&rec.id) {
                 picked[idx] = true;
                 selected.push(idx);
                 let m = &models[&rec.id].1;
@@ -344,6 +374,7 @@ impl Queue {
 
         let roots: Vec<(&str, u64, &String)> = ready
             .iter()
+            .filter(|r| !is_interactive(r))
             .filter_map(|r| {
                 let (seq, m) = models.get(&r.id)?;
                 Some((r.id.as_str(), *seq, m))
@@ -447,9 +478,10 @@ impl Queue {
 
         let turn_model = self.turn.as_ref().map(|t| t.model.as_str());
         ready.sort_by_key(|record| match models.get(&record.id) {
-            None => 0,
-            Some((_, m)) if Some(m.as_str()) == turn_model => 1,
-            Some(_) => 2,
+            None => (0u8, false),
+            Some((_, m)) if is_interactive(record) => (1u8, !warm.contains(m.as_str())),
+            Some((_, m)) if Some(m.as_str()) == turn_model => (2u8, false),
+            Some(_) => (3u8, false),
         });
         self.models = models;
         ready
@@ -458,6 +490,11 @@ impl Queue {
     /// Job `run` started: advance its turn counter and charge one skip against any older waiting
     /// job of a different model so starvation caps trigger deterministically.
     pub(crate) fn started(&mut self, run: &Execution) {
+        if is_interactive(run) {
+            self.skips.remove(&run.id);
+            self.waiting_since.remove(&run.id);
+            return;
+        }
         let Some((started_seq, started_model)) = self.models.get(&run.id).cloned() else {
             return;
         };
@@ -911,6 +948,60 @@ mod tests {
         assert_eq!(
             pass3[0].id, "1",
             "waiting cold job C must not starve past max_coalesce_batch on multi-GPU"
+        );
+    }
+
+    fn make_interactive_job(seq: u64, model: &str) -> Execution {
+        let mut exec = make_job(seq, model);
+        exec.invocation.priority = api::machine::RequestPriority::Interactive;
+        exec
+    }
+
+    #[test]
+    fn interactive_requests_jump_ahead_of_queued_background_runs() {
+        // Single-GPU: active background turn A, warm A2 + cold B1 queued, interactive VLM arrives.
+        // Non-job family child stays first; interactive VLM beats both warm A2 and cold B1
+        // without corrupting A's background coalescing turn.
+        let mut q = Queue::default();
+        let warm = HashSet::from(["A".to_owned()]);
+        let ready = vec![
+            make_job(1, "B"),
+            make_job(2, "A"),
+            make_interactive_job(3, "qwen4"),
+            make_child_on_ancestor_gpu("child-1", 0),
+        ];
+        let ordered = q.order(ready, &warm, model_of);
+        let ids: Vec<&str> = ordered.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["child-1", "3", "2", "1"]);
+        q.started(&ordered[1]); // starting interactive must not disrupt background turn
+
+        // Multi-GPU with 1 free GPU warm on B: interactive VLM still jumps ahead of warm B.
+        let mut q_multi = Queue::default();
+        let warm_by_gpu = BTreeMap::from([
+            (0usize, HashSet::from(["A".to_owned()])),
+            (1usize, HashSet::from(["B".to_owned()])),
+        ]);
+        let multi = q_multi.order_multi_gpu(
+            vec![make_job(10, "A"), make_job(11, "B"), make_interactive_job(12, "qwen4")],
+            2,
+            &[1],
+            &warm_by_gpu,
+            model_of,
+        );
+        let multi_ids: Vec<&str> = multi.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(multi_ids[0], "12", "interactive request must lead multi-GPU dispatch");
+
+        // Multi-GPU with 0 free GPUs (all busy): interactive VLM still leads for Tier 1 shared-GPU.
+        let busy = q_multi.order_multi_gpu(
+            vec![make_job(20, "A"), make_interactive_job(21, "qwen4")],
+            2,
+            &[],
+            &warm_by_gpu,
+            model_of,
+        );
+        assert_eq!(
+            busy[0].id, "21",
+            "interactive request must lead even when all GPUs are busy"
         );
     }
 }

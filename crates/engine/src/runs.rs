@@ -86,6 +86,8 @@ pub(crate) struct Spec {
     /// The main model's lane; empty, and every other slot: the Hub's pick for the hardware. A
     /// model-only upload's commit lane.
     pub lane: String,
+    /// Scheduling priority class (`xs-262`, Owner decision 2026-12-17).
+    pub priority: api::machine::RequestPriority,
     /// The Hub the run reads, under its signer's newest capability there when its request carried one.
     pub hub: Option<hub::Source>,
     /// Provider tokens for source models, held in memory only.
@@ -331,6 +333,7 @@ pub(crate) struct RunContext {
     pub(crate) attention_capture: String,
     pub(crate) gpus: u32,
     pub(crate) lane: String,
+    pub(crate) priority: api::machine::RequestPriority,
     pub(crate) models: Vec<stored::ModelChoice>,
     /// What its weights come under before its call's executor reads them (`Fetch::ahead`).
     pub(crate) ahead: Option<Arc<crate::access::Fetch>>,
@@ -937,6 +940,7 @@ impl Runs {
             parent: spec.parent.clone(),
             prepares: spec.warm || spec.remove,
             background: crate::ahead::hidden(id),
+            priority: spec.priority,
             ..Default::default() // root and family: stamped at acceptance
         };
         Ok(Drafted::New(Box::new(draft), references))
@@ -1899,6 +1903,7 @@ impl Runs {
                 attention_capture: spec.attention_capture.clone(),
                 gpus: runtime_gpus,
                 lane: spec.lane.clone(),
+                priority: spec.priority,
                 models: spec.models.clone(),
                 guessing: ahead.as_ref().filter(|_| plan.is_none()).map(Arc::downgrade),
                 ahead,
@@ -1925,6 +1930,7 @@ impl Runs {
                 attention_capture: spec.attention_capture,
                 gpus: runtime_gpus,
                 lane: spec.lane.clone(),
+                priority: spec.priority,
                 inputs: spec.inputs,
                 degree,
                 widths,
@@ -2640,6 +2646,7 @@ impl Runs {
             // The asked lane follows the main model into the package's own children (long_form's
             // segments); another package's model (qwen-image-2 for references) takes its default.
             lane: if installed.package == caller { context.lane.clone() } else { String::new() },
+            priority: context.priority,
             hub: context.hub,
             providers: context.providers,
             tensorfs: context.tensorfs,

@@ -728,6 +728,31 @@ pub struct WarmSet {
     pub items: Vec<WarmItem>,
 }
 
+/// Scheduling priority class for a run (`xs-262`, Owner decision 2026-12-17):
+/// live user-blocked interactive requests (e.g. Prompt Enhancer `Expand prompt`, auto-route,
+/// live captioning) take priority over long-running background renders.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestPriority {
+    /// Standard generation / batch render (default for backward compatibility).
+    #[default]
+    Background,
+    /// Live user-blocked interactive request (`qwen4/ask`, prompt enhancer, auto-route, caption).
+    Interactive,
+}
+
+impl RequestPriority {
+    /// Returns `true` when this priority is the default (`Background`), for compact wire serialization.
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Background)
+    }
+
+    /// Returns `true` when this request is live user-blocked interactive work.
+    pub fn is_interactive(self) -> bool {
+        matches!(self, Self::Interactive)
+    }
+}
+
 /// What a run runs and how: its kind, source, function, payload, inputs, models, Hub and GPUs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -777,6 +802,10 @@ pub struct RunSpec {
     /// (its run identity, `sha256` of the spec as sent, access aside) adopts what the item made ready.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub predicted: Option<String>,
+    /// Scheduling priority class (`xs-262`, Owner decision 2026-12-17). Default `Background`
+    /// preserves full backward compatibility over wire and persisted state.
+    #[serde(default, skip_serializing_if = "RequestPriority::is_default")]
+    pub priority: RequestPriority,
 }
 
 /// The caller's provider tokens, for models a run makes from a provider source.
@@ -2490,5 +2519,33 @@ mod tests {
         let lease_wire = serde_json::to_value(&lease).unwrap();
         let parsed_lease: ArtifactLease = serde_json::from_value(lease_wire).unwrap();
         assert_eq!(parsed_lease, lease);
+    }
+
+    #[test]
+    fn run_spec_priority_defaults_to_background_and_roundtrips_interactive() {
+        // Omitted on wire for backward compatibility when Background (default).
+        let bg = RunSpec::default();
+        assert_eq!(bg.priority, RequestPriority::Background);
+        let wire_bg = serde_json::to_value(&bg).unwrap();
+        assert!(wire_bg.get("priority").is_none());
+
+        // Legacy payload missing `priority` deserializes as Background.
+        let legacy: RunSpec = serde_json::from_value(serde_json::json!({
+            "kind": "call",
+            "entrypoint": "generate"
+        }))
+        .unwrap();
+        assert_eq!(legacy.priority, RequestPriority::Background);
+
+        // Interactive serializes explicitly and round-trips cleanly.
+        let interactive = RunSpec {
+            priority: RequestPriority::Interactive,
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&interactive).unwrap();
+        assert_eq!(wire["priority"], serde_json::json!("interactive"));
+        let parsed: RunSpec = serde_json::from_value(wire).unwrap();
+        assert_eq!(parsed.priority, RequestPriority::Interactive);
+        assert!(parsed.priority > bg.priority);
     }
 }
