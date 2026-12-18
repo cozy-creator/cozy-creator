@@ -801,7 +801,8 @@ fn score_identity_frames_internal<D: FaceDetector, E: FaceEmbedder>(
     };
 
     let mut samples = Vec::with_capacity(outputs.len());
-    for (label, &out_img) in outputs {
+    for (label, out_img) in outputs {
+        let out_img: &RgbImage = *out_img;
         let (out_faces, out_embs) = scorer.extract_face_embeddings(out_img)?;
         let detected_faces = out_faces.len();
 

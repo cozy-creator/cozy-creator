@@ -2792,7 +2792,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
     //    before waking `cozy-llama`.
     let default_ref_short_edge = match req.profile {
         InferenceProfile::Quality | InferenceProfile::Exact => H3_REFERENCE_IMAGE_SHORT_EDGE,
-        InferenceProfile::Fast | InferenceProfile::Aggressive => H3_DEFAULT_REF_IMAGE_SHORT_EDGE,
+        _ => H3_DEFAULT_REF_IMAGE_SHORT_EDGE,
     };
     let decoded_refs = decode_all_reference_media(
         &req.references,
