@@ -174,7 +174,7 @@ pub(super) async fn upgrade(State(api): State<Arc<Api>>, ConnectInfo(peer): Conn
     // The proxy is a native client of the fixed Vite backend: omit all browser headers and
     // queries, including Vite's own non-Cozy token. Incoming Host/Origin already passed guard.
     let upstream = builder.body(Body::empty()).map_err(|_| unavailable())?;
-    let socket = connect_vite(address).await?;
+    let socket = connect_vite(*address).await?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket)).await.map_err(|_| unavailable())?;
     tokio::spawn(async move { let _ = connection.with_upgrades().await; });
     let mut response = sender.send_request(upstream).await.map_err(|_| unavailable())?;
