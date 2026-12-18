@@ -1,6 +1,7 @@
 import { signal } from "../ui/signal"
 import type { AssetPatch } from "./calcifer"
 import { ApiError } from "./client"
+import { isProjectRetired, projectRetired } from "./transport"
 
 /** One thing a person did. The page already shows it; this is its way to Calcifer. */
 export interface Action<T = unknown> {
@@ -41,7 +42,7 @@ const HELD = "file_held"
 
 /** A try that didn't reach Calcifer, or whose answer never came back: the same ask goes again. */
 export function lost(error: unknown): boolean {
-  return (error instanceof ApiError && LOST.has(error.status)) || (error instanceof DOMException && error.name === "AbortError")
+  return (error instanceof ApiError && LOST.has(error.status)) || (error instanceof DOMException && error.name === "AbortError" && !isProjectRetired(error))
 }
 
 /**
@@ -71,7 +72,7 @@ export class Outbox {
     const current = () => {
       const now = project()
       if (now) owner = now
-      if (!now && owner) throw new DOMException("Project view retired", "AbortError")
+      if (!now && owner) throw projectRetired()
       return now
     }
     return {
@@ -95,7 +96,7 @@ export class Outbox {
     const discarded = new Set([...this.queue, ...this.active.keys()].filter((action) => action.project === project))
     for (const action of discarded) {
       this.cancelled.add(action)
-      this.active.get(action)?.abort()
+      this.active.get(action)?.abort(projectRetired())
       this.active.delete(action)
       action.refused?.(error)
     }
