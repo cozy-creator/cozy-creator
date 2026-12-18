@@ -229,8 +229,16 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
   const items = orderTakes({ waiting, pending, making, versions: asset.prefixes ?? [], minNumber, drafts })
   const canDraft = canDraftNewTake(asset)
   if (!shouldShowTakesRail(view, drafts.length)) return null
-  // A picture's tile is its shape at a height of 100; one on its way is the shape its frame is (cl-1072), else its newest's.
-  const tileOf = (ratio: number) => ({ height: 100, width: Math.min(220, 100 * ratio), aspectRatio: "auto" })
+  const isImage = asset.kind === "image"
+  const isVideo = asset.kind === "video"
+  const hasMediaRail = isImage || isVideo
+  // Responsive media preview ratio (Owner decision 2026-12-18): CSS `--take-tile-h` and `--take-ratio`
+  // keep video previews compact and scale both image and video tiles smoothly across window sizes.
+  const clampRatio = (ratio: number) => Math.max(isVideo ? 0.5 : 0.45, Math.min(2.4, Number.isFinite(ratio) && ratio > 0 ? ratio : isVideo ? 16 / 9 : 1.5))
+  const tileOf = (ratio: number): CSSProperties & Record<`--${string}`, string> => ({
+    "--take-ratio": clampRatio(ratio).toFixed(4),
+  })
+  const isPortraitRatio = (ratio: number) => clampRatio(ratio) < 0.85
   let measured: MainFile | undefined
   for (const item of items) {
     if (item.kind === "version" && item.version.main?.width && item.version.main.height) {
@@ -238,8 +246,12 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
       break
     }
   }
-  const coming = asset.kind === "image" ? makingShape(view) ?? (measured ? measured.width! / measured.height! : undefined) : undefined
-  const comingTile = coming ? tileOf(coming) : undefined
+  const defaultMediaRatio = isVideo ? 16 / 9 : 1.5
+  const comingRatio = hasMediaRail
+    ? makingShape(view) ?? (measured ? measured.width! / measured.height! : defaultMediaRatio)
+    : undefined
+  const comingTile = comingRatio !== undefined ? tileOf(comingRatio) : undefined
+  const comingPortrait = comingRatio !== undefined && isPortraitRatio(comingRatio)
   const hasNonDraftTakes = Boolean(items.some((item) => item.kind !== "draft") || asset.sha256 || view.ui.joining)
   const pick = (number: number) => {
     store.pickTake(name, number)
@@ -252,8 +264,9 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
     }
     store.selectDraftTake(name, draftId)
   }
+  const rowEntryClass = `${hasMediaRail ? "media-version-entry" : ""} ${isImage ? "image-version-entry" : ""}`.trim()
   return (
-    <div ref={list} className={`here-side ${asset.kind === "image" ? "image-history" : ""} canvas-control`}>
+    <div ref={list} className={`here-side ${isImage ? "image-history" : ""} ${isVideo ? "video-history" : ""} ${hasMediaRail ? "media-history" : ""} canvas-control`}>
     <div className="takes canvas-control">
       {canDraft && (
         <button
@@ -283,10 +296,10 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
           return (
             <span
               key={`draft:${draft.id}`}
-              className={`take-at take-draft-entry ${asset.kind === "image" ? "image-version-entry" : ""}`}
+              className={`take-at take-draft-entry ${rowEntryClass}`}
               data-draft-entry={draft.id}
             >
-              {asset.kind === "image" && (
+              {hasMediaRail && (
                 <span className={`variant-number draft ${isSelected ? "on" : ""}`} aria-hidden="true">
                   {versionTag}
                 </span>
@@ -318,7 +331,7 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
                 onClick={() => selectDraft(draft.id)}
               >
                 <span className="take-draft-head">
-                  <span className="take-draft-title">{asset.kind === "image" ? "Draft" : `${versionTag} · Draft`}</span>
+                  <span className="take-draft-title">{hasMediaRail ? "Draft" : `${versionTag} · Draft`}</span>
                   {toolLabel && <span className="take-draft-tool">{toolLabel}</span>}
                 </span>
                 {pendingRender ? (
@@ -348,7 +361,7 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
                 >
                   <Icon name="close" />
                 </button>
-              ) : asset.kind === "image" ? (
+              ) : hasMediaRail ? (
                 <span className="take-draft-spacer" aria-hidden="true" />
               ) : null}
             </span>
@@ -357,12 +370,13 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
         if (item.kind === "waiting") {
           const takeLabel = item.number !== undefined ? `v${item.number}` : undefined
           return (
-            <span key="waiting" className={`take-at ${asset.kind === "image" ? "image-version-entry" : ""}`}>
-              {asset.kind === "image" && <span className="variant-number making" aria-hidden="true">{takeLabel ?? ""}</span>}
+            <span key="waiting" className={`take-at ${rowEntryClass}`}>
+              {hasMediaRail && <span className="variant-number making" aria-hidden="true">{takeLabel ?? ""}</span>}
               <button
                 type="button"
                 className="take making"
                 data-take-number={item.number}
+                data-portrait={comingPortrait ? "true" : undefined}
                 aria-label={item.number !== undefined ? `${asset.noun} ${item.number}, queued` : "Queued"}
                 title={takeLabel ? `${takeLabel} · Queued` : "Queued"}
                 style={comingTile}
@@ -380,14 +394,15 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
           const takeLabel = item.number !== undefined ? `v${item.number}` : undefined
           const runTitle = take.run !== undefined ? `Run ${store.runName(take.run)}` : "Queued"
           return (
-            <span key={`pending:${take.id}`} className={`take-at ${asset.kind === "image" ? "image-version-entry" : ""}`}>
-              {asset.kind === "image" && <span className="variant-number making" aria-hidden="true">{takeLabel ?? ""}</span>}
+            <span key={`pending:${take.id}`} className={`take-at ${rowEntryClass}`}>
+              {hasMediaRail && <span className="variant-number making" aria-hidden="true">{takeLabel ?? ""}</span>}
               <button
                 type="button"
                 className={`take making ${watch?.id === take.id ? "on" : ""}`}
                 data-take-id={take.id}
                 data-take-number={item.number}
                 data-run={take.run}
+                data-portrait={comingPortrait ? "true" : undefined}
                 aria-label={item.number !== undefined ? `${asset.noun} ${item.number}, ${runTitle.toLowerCase()}` : runTitle}
                 title={takeLabel ? `${takeLabel} · ${runTitle}` : runTitle}
                 style={comingTile}
@@ -406,13 +421,14 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
           const takeLabel = item.number !== undefined ? `v${item.number}` : undefined
           const runTitle = `Run ${store.runName(run)}`
           return (
-            <span key={`making:${run}`} className={`take-at ${asset.kind === "image" ? "image-version-entry" : ""}`}>
-              {asset.kind === "image" && <span className="variant-number making" aria-hidden="true">{takeLabel ?? ""}</span>}
+            <span key={`making:${run}`} className={`take-at ${rowEntryClass}`}>
+              {hasMediaRail && <span className="variant-number making" aria-hidden="true">{takeLabel ?? ""}</span>}
               <button
                 type="button"
                 className="take making"
                 data-take-number={item.number}
                 data-run={run}
+                data-portrait={comingPortrait ? "true" : undefined}
                 aria-label={item.number !== undefined ? `${asset.noun} ${item.number}, ${runTitle.toLowerCase()}` : runTitle}
                 title={takeLabel ? `${takeLabel} · ${runTitle}` : runTitle}
                 style={comingTile}
@@ -430,8 +446,8 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
           const isFailedSelected = viewedFailed?.number === version.number
           const summary = shortFailureSummary(asset.name, version.failure)
           return (
-            <span key={`version:${version.number}`} className={`take-at ${asset.kind === "image" ? "image-version-entry" : ""}`}>
-              {asset.kind === "image" && <span className="variant-number failed" aria-hidden="true">v{version.number}</span>}
+            <span key={`version:${version.number}`} className={`take-at ${rowEntryClass}`}>
+              {hasMediaRail && <span className="variant-number failed" aria-hidden="true">v{version.number}</span>}
               <button
                 type="button"
                 className={`take failed ${isFailedSelected ? "on" : ""}`}
@@ -441,14 +457,14 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
                 data-take={version.number}
                 data-take-id={version.id || undefined}
                 data-failed="true"
-                style={asset.kind === "image" ? (comingTile ?? tileOf(1.5)) : undefined}
+                style={hasMediaRail ? (comingTile ?? tileOf(defaultMediaRatio)) : undefined}
                 onClick={() => pick(version.number)}
               >
                 <span className="take-failed-body">
                   <span className="take-failed-head">
                     <Icon name="warning" />
                     <span>Failed</span>
-                    {asset.kind !== "image" && <span className="take-failed-version">v{version.number}</span>}
+                    {!hasMediaRail && <span className="take-failed-version">v{version.number}</span>}
                   </span>
                   <span className="take-failed-summary">{summary}</span>
                 </span>
@@ -459,9 +475,10 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
             </span>
           )
         }
+        const versionRatio = version.main?.width && version.main.height ? version.main.width / version.main.height : defaultMediaRatio
         return (
-          <span key={`version:${version.number}`} className={`take-at ${asset.kind === "image" ? "image-version-entry" : ""}`}>
-            {asset.kind === "image" && <span className="variant-number" aria-hidden="true">v{version.number}</span>}
+          <span key={`version:${version.number}`} className={`take-at ${rowEntryClass}`}>
+            {hasMediaRail && <span className="variant-number" aria-hidden="true">v{version.number}</span>}
             <button
               type="button"
               className={`take ${shown?.number === version.number ? "on" : ""} ${asset.pinned && version.number === asset.approved ? "approved" : ""} ${view.ui.slid === version.number ? "fresh" : ""}`}
@@ -471,7 +488,8 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
               title={[`${asset.noun} ${version.number}`, version.execution_ms ? took(version.execution_ms) : "", version.pickup ? `picked up from ${version.pickup.take.slice(1, -1)} at frame ${version.pickup.out_frame}` : "", version.number === asset.approved ? "approved" : "", asset.unseen?.includes(version.number) ? "not looked at yet" : ""].filter(Boolean).join(", ")}
               data-take={version.number}
               data-take-id={version.id || undefined}
-              style={asset.kind === "image" ? tileOf(version.main?.width && version.main.height ? version.main.width / version.main.height : 1.5) : undefined}
+              data-portrait={hasMediaRail && isPortraitRatio(versionRatio) ? "true" : undefined}
+              style={hasMediaRail ? tileOf(versionRatio) : undefined}
               onClick={() => pick(version.number)}
               onDoubleClick={() => store.toggleApproved(name, version.number)}
               onContextMenu={(event) => {

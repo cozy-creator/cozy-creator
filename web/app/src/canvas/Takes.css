@@ -68,13 +68,95 @@
   width: 18px;
   height: 18px;
 }
-/* In the image version panel, in-progress rows share the exact 3-column grid ([vN] [tile] [28px action])
+/* Unified compact 3-column ([vN] [preview] [28px action]) media takes rail for both images and videos
+   with resize-responsive preview dimensions (Owner decision 2026-12-18, cl-1417). */
+.here-side.media-history {
+  --take-tile-h: clamp(72px, 11vh, 100px);
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+.here-side.video-history {
+  --take-tile-h: clamp(54px, 7.4vh, 74px);
+}
+.here-side.media-history .takes {
+  align-items: stretch;
+  gap: 8px;
+}
+.here-side.video-history .takes {
+  gap: 7px;
+}
+.here-side.media-history .media-version-entry {
+  display: grid;
+  grid-template-columns: minmax(3ch, auto) minmax(0, 1fr) 28px;
+  gap: 6px;
+  align-items: center;
+  width: 100%;
+  max-width: 100%;
+}
+.here-side.media-history .media-version-entry .variant-number {
+  position: static;
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--mute);
+  font: calc(var(--t-body) * var(--ui)) / 1.3 var(--mono);
+  font-variant-numeric: tabular-nums;
+  min-width: 3ch;
+  text-align: right;
+}
+.here-side.media-history .media-version-entry > .take-off {
+  position: static;
+  align-self: start;
+  justify-self: center;
+  margin-top: 3px;
+}
+.here-side.media-history .media-version-entry > .take:not(.take-draft) {
+  justify-self: start;
+  width: clamp(44px, calc(var(--take-tile-h) * var(--take-ratio, 1.5)), 100%);
+  max-width: 100%;
+  height: auto;
+  max-height: var(--take-tile-h);
+  aspect-ratio: var(--take-ratio, 1.5);
+}
+.here-side.video-history .media-version-entry > .take:not(.take-draft)[data-portrait="true"] {
+  --take-tile-h: clamp(62px, 8.8vh, 84px);
+}
+.here-side.media-history .take img,
+.here-side.media-history .take video {
+  object-fit: cover;
+}
+.here-side.media-history .media-version-entry > .take.making,
+.here-side.media-history .media-version-entry > .take.failed {
+  min-width: min(100%, 96px);
+  min-height: var(--take-tile-h);
+}
+.here-side.video-history .take.making:has(> .take-where) {
+  padding-top: 8px;
+  padding-bottom: calc(var(--tiny) * 1.3 + 4px);
+}
+.here-side.video-history .take.making .take-said {
+  font-size: var(--small);
+}
+.here-side.video-history .take.making .take-phase,
+.here-side.video-history .take.making .take-where {
+  font-size: var(--tiny);
+}
+.here-side.video-history .take-new-btn {
+  min-height: 34px;
+  padding: 6px 10px;
+}
+.here-side.video-history .take.take-draft {
+  min-height: 52px;
+  padding: 6px 8px;
+  gap: 4px;
+}
+/* In image and video history rails, in-progress rows share the exact 3-column grid ([vN] [tile] [28px action])
    as settled and failed rows so vN and the tile never jump when generation finishes. */
-.focus-viewport .focus-card > .here-side.image-history .image-version-entry:has(> .take.making) > .take-off {
+.focus-viewport .focus-card > .here-side.media-history .media-version-entry:has(> .take.making) > .take-off {
   width: 28px;
   height: 28px;
 }
-.focus-viewport .focus-card > .here-side.image-history .image-version-entry:has(> .take.making) > .take-off .icon {
+.focus-viewport .focus-card > .here-side.media-history .media-version-entry:has(> .take.making) > .take-off .icon {
   width: 16px;
   height: 16px;
 }
@@ -117,14 +199,14 @@
   width: 100%;
   max-width: 100%;
 }
-.here-side.image-history .take-draft-entry.image-version-entry {
-  grid-template-columns: auto minmax(0, 1fr) 28px;
+.here-side.media-history .take-draft-entry.media-version-entry {
+  grid-template-columns: minmax(3ch, auto) minmax(0, 1fr) 28px;
 }
-.image-version-entry .variant-number.draft {
+.media-version-entry .variant-number.draft {
   color: var(--mute);
   font-weight: 600;
 }
-.image-version-entry .variant-number.draft.on {
+.media-version-entry .variant-number.draft.on {
   color: var(--ember);
 }
 .here-side .take.take-draft {
@@ -331,7 +413,7 @@
   background: color-mix(in srgb, var(--bad) 20%, var(--card));
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--bad) 55%, transparent);
 }
-.image-version-entry .variant-number.failed {
+.media-version-entry .variant-number.failed {
   color: var(--bad);
   font-weight: 600;
 }
