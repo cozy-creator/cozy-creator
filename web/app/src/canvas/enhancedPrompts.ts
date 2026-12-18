@@ -23,7 +23,22 @@ export function readEnhancedMap(raw: unknown): EnhancedMap {
     if (typeof value.negative_prompt === "string") entry.negative_prompt = value.negative_prompt
     if (value.active === true) entry.active = true
     if (typeof value.basis === "string" && value.basis) entry.basis = value.basis
-    if (entry.prompt !== undefined || entry.negative_prompt !== undefined || entry.active) {
+    if (Array.isArray(value.beats)) {
+      const beats = value.beats.filter((item): item is string => typeof item === "string")
+      if (beats.length > 0) entry.beats = beats
+    }
+    if (typeof value.rewriter === "string" && value.rewriter) entry.rewriter = value.rewriter
+    if (typeof value.rewriter_label === "string" && value.rewriter_label) entry.rewriter_label = value.rewriter_label
+    if (typeof value.checkpoint === "string" && value.checkpoint) entry.checkpoint = value.checkpoint
+    if (typeof value.reused === "boolean") entry.reused = value.reused
+    if (typeof value.timing_ms === "number" && Number.isFinite(value.timing_ms)) entry.timing_ms = value.timing_ms
+    if (value.manual === true) entry.manual = true
+    if (
+      entry.prompt !== undefined ||
+      entry.negative_prompt !== undefined ||
+      entry.active ||
+      (entry.beats && entry.beats.length > 0)
+    ) {
       out[key] = entry
     }
   }
@@ -113,14 +128,41 @@ export function toolSupportsNegativePrompt(fields: ReadonlyArray<{ field: string
   return fields.some((field) => field.field === "negative_prompt")
 }
 
+export interface EnhancedEntryPatch {
+  prompt?: string
+  negative_prompt?: string | undefined
+  active?: boolean
+  basis?: string | null
+  beats?: string[] | null
+  rewriter?: string | null
+  rewriter_label?: string | null
+  checkpoint?: string | null
+  reused?: boolean | null
+  timing_ms?: number | null
+  manual?: boolean
+}
+
+export interface EnhancedEntryFinalMeta {
+  /** Whether to mark the Enhanced side active/shown (default `true` for foreground, `false` for background speculative prep). */
+  active?: boolean
+  beats?: string[] | null
+  rewriter?: string | null
+  rewriter_label?: string | null
+  checkpoint?: string | null
+  reused?: boolean
+  timing_ms?: number
+  manual?: boolean
+}
+
 /**
- * Returns an updated `EnhancedMap` with `patch` merged into `modelKey`, preserving all other model keys.
+ * Returns an updated `EnhancedMap` with `patch` merged into `modelKey`, preserving all other model keys
+ * and any existing provenance fields not overridden by `patch`.
  * Pass `negative_prompt: undefined` to omit/remove `negative_prompt` on that entry.
  */
 export function withEnhancedEntry(
   enhancedRaw: unknown,
   modelKey: string,
-  patch: { prompt?: string; negative_prompt?: string | undefined; active?: boolean; basis?: string | null },
+  patch: EnhancedEntryPatch,
 ): EnhancedMap {
   const map = readEnhancedMap(enhancedRaw)
   if (!modelKey) return map
@@ -142,23 +184,60 @@ export function withEnhancedEntry(
     if (patch.basis) next.basis = patch.basis
     else delete next.basis
   }
+  if ("beats" in patch) {
+    if (Array.isArray(patch.beats) && patch.beats.length > 0) next.beats = [...patch.beats]
+    else delete next.beats
+  }
+  if ("rewriter" in patch) {
+    if (patch.rewriter) next.rewriter = patch.rewriter
+    else delete next.rewriter
+  }
+  if ("rewriter_label" in patch) {
+    if (patch.rewriter_label) next.rewriter_label = patch.rewriter_label
+    else delete next.rewriter_label
+  }
+  if ("checkpoint" in patch) {
+    if (patch.checkpoint) next.checkpoint = patch.checkpoint
+    else delete next.checkpoint
+  }
+  if ("reused" in patch) {
+    if (typeof patch.reused === "boolean") next.reused = patch.reused
+    else delete next.reused
+  }
+  if ("timing_ms" in patch) {
+    if (typeof patch.timing_ms === "number" && Number.isFinite(patch.timing_ms)) next.timing_ms = patch.timing_ms
+    else delete next.timing_ms
+  }
+  if ("manual" in patch) {
+    if (patch.manual) next.manual = true
+    else delete next.manual
+  }
   return { ...map, [modelKey]: next }
 }
 
-/** Returns an updated `EnhancedMap` storing a finished draft for `modelKey`, shown on the box and stamped with what it was written from. */
+/** Returns an updated `EnhancedMap` storing a finished draft for `modelKey`, stamped with its basis and optional provenance. */
 export function withFinalEnhancedEntry(
   enhancedRaw: unknown,
   modelKey: string,
   prompt: string,
   negativePrompt: string | null | undefined,
   basis: string | null | undefined,
+  meta?: EnhancedEntryFinalMeta,
 ): EnhancedMap {
   const map = readEnhancedMap(enhancedRaw)
   if (!modelKey) return map
-  const entry: EnhancedEntry = { prompt, active: true }
+  const entry: EnhancedEntry = { prompt }
+  if (meta?.active !== false) entry.active = true
   const cleanNeg = typeof negativePrompt === "string" ? negativePrompt.trim() : ""
   if (cleanNeg) entry.negative_prompt = cleanNeg
   if (basis) entry.basis = basis
+  if (Array.isArray(meta?.beats) && meta.beats.length > 0) entry.beats = [...meta.beats]
+  if (meta?.rewriter) entry.rewriter = meta.rewriter
+  if (meta?.rewriter_label) entry.rewriter_label = meta.rewriter_label
+  if (meta?.checkpoint) entry.checkpoint = meta.checkpoint
+  if (typeof meta?.reused === "boolean") entry.reused = meta.reused
+  if (typeof meta?.timing_ms === "number" && Number.isFinite(meta.timing_ms)) entry.timing_ms = meta.timing_ms
+  if (meta?.manual) entry.manual = true
   return { ...map, [modelKey]: entry }
 }
 

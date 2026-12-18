@@ -126,7 +126,7 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
       onSave={bound.save}
       onSubmit={submit}
     >
-      {({ editorKey, value: activeValue, label: activeLabel, placeholder: activePlaceholder, onUserDraft, onUserSave, onUserSubmit }) => (
+      {({ editorKey, value: activeValue, label: activeLabel, placeholder: activePlaceholder, onUserDraft, onUserSave, onUserSubmit, onCompositionChange }) => (
         <MentionText
           key={editorKey}
           literal={editorKey.startsWith("enhanced:")}
@@ -142,6 +142,7 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
           onDraft={onUserDraft}
           onSave={onUserSave}
           onSubmit={onUserSubmit}
+          onCompositionChange={onCompositionChange}
         />
       )}
     </PromptRewriteField>

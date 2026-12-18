@@ -9,7 +9,13 @@ import { NSFW, isNsfw, useShowNsfw } from "../ui/Tags"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore, useElement } from "./context"
 import { FACE_IDENTITY_UI_ENABLED } from "./faceIdentity"
-import { activeRewriterOverride, DEFAULT_REWRITER_LABEL, rewriterDisplayLabel } from "./rewrite"
+import {
+  DEFAULT_REWRITER_LABEL,
+  type EnhancementChoice,
+  resolveEnhancementChoice,
+  rewriterDisplayLabel,
+} from "./rewrite"
+import { rewriteStore } from "./rewriteStore"
 import { added, appended, promptOf } from "./triggers"
 import "./ModelPicker.css"
 
@@ -154,7 +160,6 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
   const legacy = adaptersOf(store.valueOf(name, "lora"))
   const nativeRewriter = tool?.native_rewriter ?? null
   const rewriterField = store.valueOf(name, "rewriter")
-  const activeRewriter = activeRewriterOverride(rewriterField, tool)
   const singlePrimary = visiblePrimary.length === 1 && legacy.length === 0 && !nativeRewriter ? visiblePrimary[0] : null
   const [page, setPage] = useState<string | null>(() => singlePrimary?.slot ?? null)
   const [showAdvanced, setShowAdvanced] = useState(false)
@@ -345,7 +350,11 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
               </>
             )}
             {page === "__rewriter" && nativeRewriter && (
-              <RewriterSlot name={name} nativeRewriter={nativeRewriter} active={activeRewriter} />
+              <RewriterSlot
+                name={name}
+                nativeRewriter={nativeRewriter}
+                choice={resolveEnhancementChoice(rewriterField, tool)}
+              />
             )}
             {page === "__legacy" && <section className="model-picker-slot">
               <AdapterList name={name} slot={null} families={slots.flatMap((slot) => slot.family ? [slot.family] : [])} adapters={legacy} />
@@ -540,36 +549,69 @@ function Adapter({ value, families, slot, onRemove, onStrength }: { value: unkno
   </li>
 }
 
-function RewriterSlot({ name, nativeRewriter, active }: { name: string; nativeRewriter: ToolRewriter; active: ToolRewriter | null }) {
+function RewriterSlot({
+  name,
+  nativeRewriter,
+  choice,
+}: {
+  name: string
+  nativeRewriter: ToolRewriter
+  choice: EnhancementChoice
+}) {
   const store = useCanvasStore()
-  const useDefault = () => store.putOn(name, { rewriter: null })
-  const useNative = () => store.putOn(name, { rewriter: nativeRewriter.id })
+  const projectId = store.projectId
+  const nodeId = store.idOf(name) ?? name
+  const draftId = store.activeDraftIdOf(name)
+  const useAuto = () => {
+    rewriteStore.cancelDraft(projectId, nodeId, draftId)
+    store.putOn(name, { rewriter: null })
+  }
+  const useQwen4 = () => {
+    rewriteStore.cancelDraft(projectId, nodeId, draftId)
+    store.putOn(name, { rewriter: "qwen4" })
+  }
+  const useOff = () => {
+    rewriteStore.optOutDraft(projectId, nodeId, draftId)
+    store.putOn(name, { rewriter: "off" })
+  }
+  const isAuto = choice.mode === "auto" || choice.mode === "native"
+  const isQwen4 = choice.mode === "qwen4"
+  const isOff = choice.mode === "off"
   return (
     <section className="model-picker-slot" data-model-slot="__rewriter">
       <ul className="model-picker-choices" role="radiogroup" aria-label="Prompt helper">
         <li>
-          <button type="button" role="radio" aria-checked={!active} onClick={useDefault}>
+          <button type="button" role="radio" aria-checked={isAuto} onClick={useAuto}>
             <span>
-              {DEFAULT_REWRITER_LABEL}
-              <small>Default · Cozy universal prompt enhancer</small>
+              Auto ({nativeRewriter.label})
+              <small>Default · Native{nativeRewriter.description ? ` · ${nativeRewriter.description}` : ""}</small>
             </span>
             <span className="model-picker-choice-mark" aria-hidden="true" />
           </button>
         </li>
         <li>
-          <button type="button" role="radio" aria-checked={Boolean(active)} onClick={useNative}>
+          <button type="button" role="radio" aria-checked={isQwen4} onClick={useQwen4}>
             <span>
-              {nativeRewriter.label}
-              <small>Native{nativeRewriter.description ? ` · ${nativeRewriter.description}` : ""}</small>
+              {DEFAULT_REWRITER_LABEL}
+              <small>Cozy universal prompt enhancer</small>
+            </span>
+            <span className="model-picker-choice-mark" aria-hidden="true" />
+          </button>
+        </li>
+        <li>
+          <button type="button" role="radio" aria-checked={isOff} onClick={useOff}>
+            <span>
+              Off (Raw)
+              <small>Send your Original prompt verbatim with zero enhancement</small>
             </span>
             <span className="model-picker-choice-mark" aria-hidden="true" />
           </button>
         </li>
       </ul>
-      <p className="muted model-picker-note">Used when you click Expand prompt — your prompt stays editable before generating.</p>
-      {active && (
-        <button type="button" className="tb model-picker-reset" title="Use Cozy default Qwen-4 prompt enhancer" onClick={useDefault}>
-          Reset to default
+      <p className="muted model-picker-note">Automatically prepares an enhanced draft as you write — your Original prompt stays editable.</p>
+      {!isAuto && (
+        <button type="button" className="tb model-picker-reset" title="Use Auto default prompt enhancer" onClick={useAuto}>
+          Reset to Auto
         </button>
       )}
     </section>

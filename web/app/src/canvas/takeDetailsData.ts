@@ -22,7 +22,7 @@ import {
   stripRelease,
 } from "./autoRoute"
 import { readEnhancedMap } from "./enhancedPrompts"
-import { activeRewriterOverride, DEFAULT_REWRITER_LABEL, enhancedModelKey } from "./rewrite"
+import { DEFAULT_REWRITER_LABEL, enhancedModelKey, resolveEnhancementChoice } from "./rewrite"
 
 export interface TakeLoraDetail {
   ref: string
@@ -379,15 +379,27 @@ function extractEnhancedPrompt(
   if (!prompt) return null
 
   const negativePrompt = entry.negative_prompt?.trim() || null
-  const native = activeRewriterOverride(fields.rewriter, toolObj)
-  let label: string = DEFAULT_REWRITER_LABEL
-  if (native) {
-    label = native.label
-  } else if (typeof fields.rewriter === "string") {
-    const raw = fields.rewriter.trim()
-    const lower = raw.toLowerCase()
-    if (raw && lower !== "default" && lower !== "qwen4" && lower !== "qwen-4") {
-      label = raw.replace(/[_-]+/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase())
+  let label: string = entry.rewriter_label?.trim() || ""
+  if (!label) {
+    const choice = resolveEnhancementChoice(fields.rewriter, toolObj)
+    label = choice.mode !== "off" ? choice.label : DEFAULT_REWRITER_LABEL
+    if (typeof fields.rewriter === "string") {
+      const raw = fields.rewriter.trim()
+      const lower = raw.toLowerCase()
+      if (
+        raw &&
+        lower !== "default" &&
+        lower !== "auto" &&
+        lower !== "native" &&
+        lower !== "qwen4" &&
+        lower !== "qwen-4" &&
+        lower !== "off" &&
+        lower !== "raw" &&
+        lower !== "none" &&
+        (!toolObj?.native_rewriter || lower !== toolObj.native_rewriter.id.toLowerCase())
+      ) {
+        label = raw.replace(/[_-]+/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase())
+      }
     }
   }
 

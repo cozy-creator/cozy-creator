@@ -10,6 +10,11 @@ export type RewriteMode = "auto" | "expand" | "polish" | "shorten"
 
 export const DEFAULT_REWRITER_LABEL = "Qwen-4"
 
+export interface RewriteBeatInput {
+  duration?: number
+  description: string
+}
+
 /** Matches `RewriteHttpRequest` in `crates/calcifer/src/project/vlm_routes.rs`. */
 export interface RewritePromptRequest {
   tool?: string
@@ -23,6 +28,12 @@ export interface RewritePromptRequest {
   include_images?: boolean
   supports_negative?: boolean
   rewriter?: string
+  /** When `true`, runs at `RequestPriority::Speculative` (below active renders, never rents, skips busy GPUs). */
+  speculative?: boolean
+  /** When `true`, bypasses warm `EnhancePrep` cache (explicit Retry / Regenerate). */
+  force?: boolean
+  /** Optional ordered beats for multi-beat video tools (`minimax-h3/generate` / `minimax-h3/edit`). */
+  beats?: RewriteBeatInput[]
 }
 
 export interface EnhancedEntry {
@@ -32,6 +43,20 @@ export interface EnhancedEntry {
   active?: boolean
   /** What it was written from: the box's `basis` then. */
   basis?: string
+  /** Enhanced per-beat descriptions for multi-beat video tools. */
+  beats?: string[]
+  /** Rewriter identifier that produced this entry (`"native"`, `"qwen4"`, etc.). */
+  rewriter?: string
+  /** Human-readable rewriter label (e.g. `"H3 Prompt Upsampler"`, `"Qwen-4"`). */
+  rewriter_label?: string
+  /** Primary checkpoint slug this draft was tailored for. */
+  checkpoint?: string
+  /** Whether this draft came from a warm `EnhancePrep` cache hit. */
+  reused?: boolean
+  /** End-to-end enhancement duration in milliseconds. */
+  timing_ms?: number
+  /** True when the user manually edited or locked this Enhanced draft (blocks automatic overwrite). */
+  manual?: boolean
 }
 
 export type EnhancedMap = Record<string, EnhancedEntry>
@@ -53,6 +78,16 @@ export interface RewriteDoneEvent {
   picture_limit?: number | null
   /** Optional `"W:H"` aspect ratio suggested by the enhancer when `aspect_ratio` is unset and not editing. */
   aspect_ratio?: string | null
+  /** Optional enhanced beat descriptions for multi-beat video tools. */
+  beats?: string[] | null
+  /** Primary checkpoint slug used during enhancement. */
+  checkpoint?: string
+  /** Whether Calcifer served this response from a warm `EnhancePrep` entry. */
+  reused?: boolean
+  /** Whether this call joined an already in-flight `EnhancePrep` request. */
+  joined?: boolean
+  /** End-to-end enhancement duration in milliseconds. */
+  timing_ms?: number
   warnings: string[]
 }
 
@@ -138,6 +173,15 @@ function dispatchRewriteEvent(eventName: string, raw: string): RewriteSseEvent |
     if (typeof obj.aspect_ratio === "string" && /^\d+(?:\.\d+)?:\d+(?:\.\d+)?$/.test(obj.aspect_ratio.trim())) {
       done.aspect_ratio = obj.aspect_ratio.trim()
     }
+    if (obj.beats === null) {
+      done.beats = null
+    } else if (Array.isArray(obj.beats)) {
+      done.beats = obj.beats.filter((item): item is string => typeof item === "string")
+    }
+    if (typeof obj.checkpoint === "string") done.checkpoint = obj.checkpoint
+    if (typeof obj.reused === "boolean") done.reused = obj.reused
+    if (typeof obj.joined === "boolean") done.joined = obj.joined
+    if (typeof obj.timing_ms === "number" && Number.isFinite(obj.timing_ms)) done.timing_ms = obj.timing_ms
     return { type: "done", done }
   }
 
@@ -337,29 +381,170 @@ export function isRewritablePromptField(
   return field.type === "words" && Boolean(mainTextFieldName) && field.field === mainTextFieldName
 }
 
+export type EnhancementChoice =
+  | { mode: "off"; resolved: "off"; label: "Off (Raw)"; native: null }
+  | { mode: "qwen4"; resolved: "qwen4"; label: typeof DEFAULT_REWRITER_LABEL; native: null }
+  | { mode: "native"; resolved: "native"; label: string; native: ToolRewriter }
+  | { mode: "auto"; resolved: "native"; label: string; native: ToolRewriter }
+  | { mode: "auto"; resolved: "qwen4"; label: typeof DEFAULT_REWRITER_LABEL; native: null }
+
+/** Whether a raw `Asset.rewriter` value opts out of automatic prompt enhancement. */
+export function isRewriterOff(rawRewriter: unknown): boolean {
+  if (typeof rawRewriter !== "string") return false
+  const normalized = rawRewriter.trim().toLowerCase()
+  return normalized === "off" || normalized === "raw" || normalized === "none"
+}
+
 /**
- * Returns the active native rewriter metadata when `rewriterField` selects `tool`'s declared
- * `native_rewriter`, or `null` when using Cozy's default Qwen-4 rewriter (or when `tool`
- * declares no native rewriter).
+ * Resolves `Asset.rewriter` + `activeTool` into the effective enhancement mode and label (Owner decision 2026-12-18):
+ * - `"off" | "raw" | "none"` -> Off (Raw)
+ * - `"qwen4" | "qwen-4"` -> explicit generic Qwen-4 (even on tools with a native enhancer)
+ * - `"native"` or `tool.native_rewriter.id` -> explicit native enhancer (when declared)
+ * - `null | "" | "auto" | "default"` -> Auto: uses `tool.native_rewriter` when declared, otherwise Qwen-4.
+ */
+export function resolveEnhancementChoice(
+  rawRewriter: unknown,
+  activeTool: Pick<Tool, "native_rewriter"> | undefined,
+): EnhancementChoice {
+  const native = activeTool?.native_rewriter ?? null
+  const normalized = typeof rawRewriter === "string" ? rawRewriter.trim().toLowerCase() : ""
+
+  if (normalized === "off" || normalized === "raw" || normalized === "none") {
+    return { mode: "off", resolved: "off", label: "Off (Raw)", native: null }
+  }
+  if (normalized === "qwen4" || normalized === "qwen-4") {
+    return { mode: "qwen4", resolved: "qwen4", label: DEFAULT_REWRITER_LABEL, native: null }
+  }
+  if (native && (normalized === "native" || normalized === native.id.toLowerCase())) {
+    return { mode: "native", resolved: "native", label: native.label, native }
+  }
+  if (native) {
+    return { mode: "auto", resolved: "native", label: native.label, native }
+  }
+  return { mode: "auto", resolved: "qwen4", label: DEFAULT_REWRITER_LABEL, native: null }
+}
+
+/** Wire value to send as `RewritePromptRequest.rewriter` for a resolved choice (`undefined` lets Calcifer run Auto). */
+export function rewriterRequestValue(choice: EnhancementChoice): string | undefined {
+  if (choice.mode === "qwen4") return "qwen4"
+  if (choice.mode === "native") return "native"
+  if (choice.mode === "off") return "off"
+  return undefined
+}
+
+/** Whether a saved `EnhancedEntry` was produced by a rewriter compatible with the currently selected `choice`. */
+export function isEnhancedMatchingChoice(
+  entry: EnhancedEntry | undefined,
+  choice: EnhancementChoice,
+): boolean {
+  if (!entry) return false
+  if (choice.mode === "off") return false
+  const raw = entry.rewriter?.trim().toLowerCase()
+  if (!raw) return true
+  if (choice.resolved === "qwen4") return raw === "qwen4" || raw === "qwen-4"
+  return raw === "native" || raw === choice.native.id.toLowerCase()
+}
+
+/**
+ * Returns the active native rewriter metadata when the resolved choice uses `tool`'s declared
+ * `native_rewriter` (either via Auto default or explicit `"native"` / `native.id`), or `null`
+ * when using Qwen-4 or Off (Raw).
  */
 export function activeRewriterOverride(
   rewriterField: unknown,
   tool: Pick<Tool, "native_rewriter"> | undefined,
 ): ToolRewriter | null {
-  const native = tool?.native_rewriter ?? null
-  if (!native || typeof rewriterField !== "string") return null
-  const normalized = rewriterField.trim().toLowerCase()
-  if (!normalized || normalized === "default" || normalized === "qwen4" || normalized === "qwen-4") {
-    return null
-  }
-  return normalized === native.id.toLowerCase() || normalized === "native" ? native : null
+  return resolveEnhancementChoice(rewriterField, tool).native
 }
 
-/** Human-readable label for a node's active prompt rewriter (defaulting to `Qwen-4 (default)`). */
+/** Human-readable label for a node's active prompt enhancer selection. */
 export function rewriterDisplayLabel(
   rewriterField: unknown,
   tool: Pick<Tool, "native_rewriter"> | undefined,
 ): string {
-  const active = activeRewriterOverride(rewriterField, tool)
-  return active ? active.label : `${DEFAULT_REWRITER_LABEL} (default)`
+  const choice = resolveEnhancementChoice(rewriterField, tool)
+  if (choice.mode === "off") return choice.label
+  if (choice.mode === "auto") return `Auto (${choice.label})`
+  return choice.label
+}
+
+/** Whether an error event from a speculative `/rewrite` call is a quiet deferral rather than a user-facing failure. */
+export function isSpeculativeDeferredError(error: { code?: string } | null | undefined): boolean {
+  return error?.code === "speculative_deferred" || error?.code === "speculative_throttled"
+}
+
+const EXCLUDED_EXACT_TOOLS = new Set(["cozy/auto", "cozy/edit", "cozy/frame", "cozy/cut"])
+const EXCLUDED_ENHANCE_SEGMENTS = new Set([
+  "upscale",
+  "upscale_image",
+  "quantize",
+  "think",
+  "retake",
+  "birefnet",
+  "rmbg-3",
+  "rmbg3",
+  "face-identity",
+  "relayvsr",
+  "orbit",
+  "upscale-models",
+])
+
+/**
+ * Whether `tool` is eligible for automatic / speculative prompt enhancement, matching Calcifer's
+ * `enhancement_eligible` policy. Excludes built-in routers/editors (`cozy/auto`, `cozy/edit`, `cozy/frame`),
+ * VLM/text tools (`qwen*` except `qwen-image*`, `gemma*`), and non-generative utilities/post-processors
+ * (`upscale`, `quantize`, `think`, `retake`, `birefnet`, `rmbg-3`, `face-identity`, `relayvsr`, `orbit`, `upscale-models`).
+ */
+export function isToolEnhancementEligible(
+  tool: Pick<Tool, "id" | "package" | "function" | "makes" | "native_rewriter"> | string | null | undefined,
+): boolean {
+  if (!tool) return false
+  const rawId = typeof tool === "string" ? tool : tool.id
+  let plain = stripRelease(rawId).toLowerCase()
+  if (plain.startsWith("_/")) plain = plain.slice(2)
+  else if (plain.startsWith("local/")) plain = plain.slice(6)
+  plain = plain.trim()
+  if (!plain) return false
+
+  if (EXCLUDED_EXACT_TOOLS.has(plain)) return false
+  if (typeof tool !== "string" && tool.makes === "text") return false
+
+  const segments = plain.split("/").filter(Boolean)
+  for (const seg of segments) {
+    if (EXCLUDED_ENHANCE_SEGMENTS.has(seg)) return false
+  }
+
+  const pkgCandidates: string[] = []
+  if (segments.length > 0) {
+    pkgCandidates.push(segments[0] === "cozy" && segments.length > 1 ? segments[1] : segments[0])
+  }
+  if (typeof tool !== "string") {
+    if (tool.package) {
+      const pkgLeaf = stripRelease(tool.package).toLowerCase().split("/").filter(Boolean).at(-1)
+      if (pkgLeaf) pkgCandidates.push(pkgLeaf)
+    }
+    if (tool.function) {
+      for (const seg of stripRelease(tool.function).toLowerCase().split("/").filter(Boolean)) {
+        if (EXCLUDED_ENHANCE_SEGMENTS.has(seg)) return false
+      }
+    }
+  }
+
+  for (const pkg of pkgCandidates) {
+    if (EXCLUDED_ENHANCE_SEGMENTS.has(pkg)) return false
+    if (/^gemma/i.test(pkg)) return false
+    if (/^qwen/i.test(pkg) && !/^qwen[-_]?image/i.test(pkg)) return false
+  }
+
+  return true
+}
+
+/**
+ * Whether speculative background draft preparation should wait rather than fire:
+ * skips during active IME composition, on empty / <3-char drafts, or when ending in an incomplete `<...` mention.
+ */
+export function shouldSkipSpeculativeDraft(text: string, isComposing = false): boolean {
+  if (isComposing) return true
+  if (text.trim().length < 3) return true
+  return /<[^>]*$/.test(text)
 }

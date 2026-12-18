@@ -3389,7 +3389,15 @@ takes?: Array<string>,
 /**
  * With `on` `new[:sku]`, the price its asker agreed to (`POST /v1/projects/{id}/render-quotes`): one rental for all it sends.
  */
-agreed?: Agreed | null, };
+agreed?: Agreed | null,
+/**
+ * Optional prompt rewriter override for this run (`"auto"`, `"native"`, `"qwen4"`, `"off"`, or native rewriter id).
+ */
+rewriter?: string,
+/**
+ * When `true`, skips automatic prompt enhancement for this run (used by explicit "Render Original" recovery).
+ */
+no_enhance?: boolean, };
 
 /**
  * A line a render said, once however often it came: of the assets `names` (a warning's are those whose runs gave it), or of the

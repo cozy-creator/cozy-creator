@@ -638,7 +638,14 @@ export class Client {
 
   /** A new version of each of `names`, on these machines; none: Calcifer's to say (cl-894). A `pickup` goes with this one render of one box.
    *  On `new[:sku]`, `agreed` is the price agreed to (`renderQuote`): Calcifer orders that one rental and renders there (cl-1066). */
-  render(id: string, names: string[], on: string[], key: string, also: Pick<Runs, "pickup" | "takes" | "agreed"> = {}, once?: AbortSignal): Promise<Asked> {
+  render(
+    id: string,
+    names: string[],
+    on: string[],
+    key: string,
+    also: Pick<Runs, "pickup" | "takes" | "agreed" | "rewriter" | "no_enhance"> = {},
+    once?: AbortSignal,
+  ): Promise<Asked> {
     return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, { once })
   }
 
