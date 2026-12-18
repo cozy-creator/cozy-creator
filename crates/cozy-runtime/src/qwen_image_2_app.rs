@@ -188,8 +188,6 @@ pub fn resolve_qwen_image_2_size(
 pub struct QwenImage2RequestExtras {
     pub reference_images: Vec<ImageInputSource>,
     pub reference_keys: Vec<String>,
-    /// Optional per-reference text descriptions (`reference.description`), keyed by reference key.
-    pub reference_descriptions: BTreeMap<String, String>,
     pub init_image: Option<ImageInputSource>,
     pub strength: f64,
     /// `true` strictly when an `<edit:name>` (`role == "edit"`) image reference is present on a
@@ -221,7 +219,6 @@ impl Default for QwenImage2RequestExtras {
         Self {
             reference_images: Vec::new(),
             reference_keys: Vec::new(),
-            reference_descriptions: BTreeMap::new(),
             init_image: None,
             strength: 0.75,
             has_edit_target: false,
@@ -311,47 +308,13 @@ pub fn wrap_qwen_image_2_transparent_prompt(prompt: &str, transparent: bool) -> 
     }
 }
 
-/// Build the effective Qwen3-VL conditioning prompt from the user's raw prompt and parsed
-/// [`QwenImage2RequestExtras`]:
-/// 1. Rewrites `<key>` mentions to 1-based `<imageN>` tags.
-/// 2. Appends any non-empty cached `reference_descriptions` (`<imageN>: <desc>`) so Qwen-Image 2.1
-///    sees character/prop metadata.
-/// 3. When `extras.transparent == true`, wraps with Qwen-Image 2.1's official transparency wrapper.
-///
-/// Per `cm-003`, the runtime never prepends synthetic framing text to reference runs; the user's
-/// prompt reaches Qwen3-VL as written (with only `<key>` -> `<imageN>` label translation).
+/// The text Qwen3-VL reads: the prompt as written, wrapped with Qwen-Image 2.1's official
+/// transparency wrapper only when `extras.transparent`.
 pub fn format_qwen_image_2_effective_prompt(
     prompt: &str,
     extras: &QwenImage2RequestExtras,
 ) -> String {
-    let mut text = prompt.to_owned();
-    if !extras.reference_descriptions.is_empty() && !extras.reference_keys.is_empty() {
-        let mut desc_lines = Vec::new();
-        for (idx, key) in extras.reference_keys.iter().enumerate() {
-            let trimmed_key = key.trim();
-            if trimmed_key.is_empty() {
-                continue;
-            }
-            if let Some(desc) = extras
-                .reference_descriptions
-                .get(key)
-                .or_else(|| extras.reference_descriptions.get(trimmed_key))
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-            {
-                desc_lines.push(format!("<image{}>: {desc}", idx + 1));
-            }
-        }
-        if !desc_lines.is_empty() {
-            if text.trim().is_empty() {
-                text = desc_lines.join("\n");
-            } else {
-                text.push_str("\n\n");
-                text.push_str(&desc_lines.join("\n"));
-            }
-        }
-    }
-    wrap_qwen_image_2_transparent_prompt(&text, extras.transparent)
+    wrap_qwen_image_2_transparent_prompt(prompt, extras.transparent)
 }
 
 impl QwenImage2RequestExtras {
@@ -396,7 +359,6 @@ impl QwenImage2RequestExtras {
                 .unwrap_or(false);
         let mut reference_images = Vec::new();
         let mut reference_keys = Vec::new();
-        let mut reference_descriptions = BTreeMap::new();
         let mut edit_ref_index: Option<usize> = None;
         if let Some(arr_val) = obj
             .get("reference_images")
@@ -424,15 +386,6 @@ impl QwenImage2RequestExtras {
                     })
                     .unwrap_or("")
                     .to_owned();
-                if let Some(desc) = item
-                    .as_object()
-                    .and_then(|m| m.get("description").and_then(Value::as_str))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    && !key.is_empty()
-                {
-                    reference_descriptions.insert(key.clone(), desc.to_owned());
-                }
                 let src = ImageInputSource::from_json(
                     item,
                     staged,
@@ -464,7 +417,6 @@ impl QwenImage2RequestExtras {
             if extracted.promote_edit_to_front() {
                 edit_ref_index = Some(0);
             }
-            reference_descriptions = extracted.reference_descriptions;
             for (key, src) in extracted.image_references {
                 reference_keys.push(key);
                 reference_images.push(src);
@@ -572,7 +524,6 @@ impl QwenImage2RequestExtras {
         Ok(Self {
             reference_images,
             reference_keys,
-            reference_descriptions,
             init_image,
             strength,
             has_edit_target,
@@ -877,9 +828,9 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
             && !extras.upscale
             && !extras.edit_from_init_image
             && (extras.has_edit_target || extras.edit_frame.is_some());
-        if is_primary_edit {
-            let effective_frame =
-                resolve_effective_edit_frame(extras.edit_frame, w, h, params.width, params.height);
+        // Only an explicit `edit_frame` crops or outpaints Picture 1; an `<edit:>` picture whose
+        // shape differs from an asked canvas goes to the model as it is.
+        if is_primary_edit && let Some(effective_frame) = extras.edit_frame {
             let needs_framing = !effective_frame.is_identity()
                 || aspect_ratio_mismatches(w, h, params.width, params.height);
             if needs_framing {
@@ -1003,13 +954,8 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
         None => None,
     };
 
-    // 2. Use the expanded prompt when `prompt_upsampling` succeeded; otherwise rewrite `<key>`
-    //    prompt mentions, append cached `reference_descriptions`, and apply role-aware Reference
-    //    framing on plain `<name>` runs before extracting real Qwen3-VL conditioning.
-    let effective_prompt = match rewritten_prompt.as_ref() {
-        Some(expanded) => wrap_qwen_image_2_transparent_prompt(expanded, extras.transparent),
-        None => format_qwen_image_2_effective_prompt(&params.prompt, extras),
-    };
+    // 2. Encode the prompt as written.
+    let effective_prompt = format_qwen_image_2_effective_prompt(&params.prompt, extras);
     let text_hs = prepare_qwen_image_2_conditioning_cached(
         &effective_prompt,
         &ref_rgb_for_llm,
@@ -2091,9 +2037,8 @@ mod tests {
         let t2i = QwenImage2RequestExtras::from_payload(&serde_json::json!({}), &inputs).unwrap();
         assert!(!t2i.has_edit_target);
 
-        // 2. Plain `<name>` reference-only run (`cm-003`): prompt passes through untouched
-        //    (only `<key>` -> `<imageN>` label translation + optional reference descriptions,
-        //    zero runtime-prepended framing prose).
+        // 2. Plain `<name>` reference-only run: the prompt reaches Qwen3-VL as written; a
+        //    reference's description is never appended.
         let ref_only = QwenImage2RequestExtras::from_payload(
             &serde_json::json!({
                 "prompt": {
@@ -2118,10 +2063,7 @@ mod tests {
             "place <image1> in a sunlit alpine meadow",
             &ref_only,
         );
-        assert_eq!(
-            framed,
-            "place <image1> in a sunlit alpine meadow\n\n<image1>: woman in a cobalt coat"
-        );
+        assert_eq!(framed, "place <image1> in a sunlit alpine meadow");
 
         // 3. `<edit:name>` run (`role == "edit"`) at index 1 promotes to index 0, sets
         //    `has_edit_target == true`, and keeps already-rendered prompt untouched (xs-253).
@@ -2142,7 +2084,7 @@ mod tests {
         assert_eq!(edit_req.reference_keys, vec!["scene", "hat"]);
         let edit_prompt =
             format_qwen_image_2_effective_prompt("add <image2> onto <image1>", &edit_req);
-        assert_eq!(edit_prompt, "add <image2> onto <image1>\n\n<image2>: felt hat");
+        assert_eq!(edit_prompt, "add <image2> onto <image1>");
 
         // 4. Rule-2 retired-key refusal: `keep_unchanged` fails loudly even when `false` or `null`!
         for retired_val in [
