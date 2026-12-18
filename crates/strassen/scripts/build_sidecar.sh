@@ -33,6 +33,7 @@ COMFY_KITCHEN_DIR="${COMFY_KITCHEN_DIR:-}"
 COMFY_KITCHEN_AUTO_CLONE="${COMFY_KITCHEN_AUTO_CLONE:-0}"
 CHECK_SPILLS="${STRASSEN_CHECK_SPILLS:-0}"
 SPILL_ALLOWLIST="${STRASSEN_SPILL_ALLOWLIST:-}"
+BUILD_JOBS="${STRASSEN_BUILD_JOBS:-}"
 
 usage() {
     cat <<'EOF'
@@ -48,6 +49,7 @@ Options:
   --check-spills                                            Add --ptxas-options=-v and enforce scripts/ci/check-kernel-spills.sh (Rule 17)
   --spill-allowlist <FILE>                                  Optional allowlist file passed to check-kernel-spills.sh
   --nvcc <PATH>                                             nvcc binary (default: nvcc)
+  --jobs <N>                                                Max concurrent nvcc -c jobs (default: min(nproc, 4); or STRASSEN_BUILD_JOBS)
   -h, --help                                                Show this help
 
 Environment variables:
@@ -55,6 +57,7 @@ Environment variables:
   COMFY_KITCHEN_AUTO_CLONE=1                                Same as --fetch-comfy-kitchen
   STRASSEN_CHECK_SPILLS=1                                   Same as --check-spills
   STRASSEN_SPILL_ALLOWLIST=<FILE>                           Same as --spill-allowlist
+  STRASSEN_BUILD_JOBS=<N>                                   Same as --jobs
 EOF
 }
 
@@ -95,6 +98,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --nvcc)
             NVCC="$2"
+            shift 2
+            ;;
+        --jobs)
+            BUILD_JOBS="$2"
             shift 2
             ;;
         -h|--help)
@@ -165,13 +172,86 @@ if [[ "${CHECK_SPILLS}" == "1" ]]; then
     fi
 fi
 
+if [[ -z "${BUILD_JOBS}" ]]; then
+    detected_cpus="$(nproc 2>/dev/null || echo 2)"
+    if [[ "${detected_cpus}" -gt 4 ]]; then
+        BUILD_JOBS=4
+    else
+        BUILD_JOBS="${detected_cpus}"
+    fi
+fi
+if ! [[ "${BUILD_JOBS}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: invalid --jobs / STRASSEN_BUILD_JOBS value '${BUILD_JOBS}' (expected positive integer)" >&2
+    exit 2
+fi
+
 PTXAS_LOG="${BUILD_TMP}/ptxas.log"
 : > "${PTXAS_LOG}"
+UNIT_PIDS=()
+UNIT_LOGS=()
+UNIT_DONE=()
+UNIT_DESCS=()
+UNIT_IDX=0
+
 run_nvcc() {
-    if [[ "${CHECK_SPILLS}" == "1" ]]; then
-        "${NVCC}" "$@" 2>&1 | tee -a "${PTXAS_LOG}"
-    else
-        "${NVCC}" "$@"
+    if [[ "${BUILD_JOBS}" -le 1 ]]; then
+        if [[ "${CHECK_SPILLS}" == "1" ]]; then
+            "${NVCC}" "$@" 2>&1 | tee -a "${PTXAS_LOG}"
+        else
+            "${NVCC}" "$@"
+        fi
+        return 0
+    fi
+    while :; do
+        local active=0 i
+        for i in "${!UNIT_DONE[@]}"; do
+            if [[ ! -f "${UNIT_DONE[$i]}" ]]; then
+                active=$((active + 1))
+            fi
+        done
+        if [[ "${active}" -lt "${BUILD_JOBS}" ]]; then
+            break
+        fi
+        sleep 0.2
+    done
+    local idx="${UNIT_IDX}"
+    UNIT_IDX=$((UNIT_IDX + 1))
+    local log="${BUILD_TMP}/unit_${idx}.log"
+    local done_f="${BUILD_TMP}/unit_${idx}.done"
+    UNIT_LOGS+=("${log}")
+    UNIT_DONE+=("${done_f}")
+    UNIT_DESCS+=("$*")
+    (
+        rc=0
+        "${NVCC}" "$@" >"${log}" 2>&1 || rc=$?
+        printf '%d\n' "${rc}" >"${done_f}.tmp"
+        mv "${done_f}.tmp" "${done_f}"
+        exit "${rc}"
+    ) &
+    UNIT_PIDS+=("$!")
+}
+
+wait_all_nvcc() {
+    if [[ "${BUILD_JOBS}" -le 1 ]]; then
+        return 0
+    fi
+    local failed=0 i rc
+    for i in "${!UNIT_PIDS[@]}"; do
+        rc=0
+        wait "${UNIT_PIDS[$i]}" || rc=$?
+        if [[ -s "${UNIT_LOGS[$i]}" ]]; then
+            cat "${UNIT_LOGS[$i]}"
+            if [[ "${CHECK_SPILLS}" == "1" ]]; then
+                cat "${UNIT_LOGS[$i]}" >> "${PTXAS_LOG}"
+            fi
+        fi
+        if [[ "${rc}" -ne 0 ]]; then
+            echo "error: nvcc failed (exit ${rc}): ${NVCC} ${UNIT_DESCS[$i]}" >&2
+            failed=1
+        fi
+    done
+    if [[ "${failed}" -ne 0 ]]; then
+        exit 1
     fi
 }
 
@@ -733,6 +813,8 @@ if [[ -n "${COZY_CSRC}" ]]; then
         -o "${BUILD_TMP}/strassen_cozy_shim.o"
     OBJS+=("${BUILD_TMP}/strassen_cozy_shim.o")
 fi
+
+wait_all_nvcc
 
 echo "[strassen-kernels] linking ${OUT_PATH}..."
 "${NVCC}" "-arch=sm_${ARCH}" --shared -Xcompiler -fPIC \

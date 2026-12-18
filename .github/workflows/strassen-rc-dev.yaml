@@ -43,13 +43,13 @@ on:
         type: boolean
         default: false
       sm_arches:
-        description: "Comma-separated Linux CUDA SM architectures for llama.cpp if rebuilt"
+        description: "Comma-separated Linux CUDA SM architectures for llama.cpp if rebuilt (empty reads crates/strassen/linux-sm.txt)"
         type: string
-        default: '80,86,89,90,100,120'
+        default: ''
 
-concurrency:
-  group: strassen-rc-dev
-  cancel-in-progress: false
+# Split job-level concurrency (xs-259): superseded plan/build jobs cancel immediately, per-SM
+# sidecar shards use per-SM groups so they never cancel each other, and `publish` stays strictly
+# serialized (`cancel-in-progress: false`) to protect atomic manifest + Sigstore swaps.
 
 permissions:
   contents: read
@@ -64,6 +64,9 @@ env:
 
 jobs:
   plan:
+    concurrency:
+      group: strassen-rc-dev-plan
+      cancel-in-progress: true
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -73,6 +76,9 @@ jobs:
       needs_publish: ${{ steps.plan.outputs.needs_publish }}
       sm_arches: ${{ steps.plan.outputs.sm_arches }}
       sm_arches_slug: ${{ steps.plan.outputs.sm_arches_slug }}
+      llama_cuda_arches: ${{ steps.plan.outputs.llama_cuda_arches }}
+      llama_cuda_arches_slug: ${{ steps.plan.outputs.llama_cuda_arches_slug }}
+      kernel_pins_hash: ${{ steps.plan.outputs.kernel_pins_hash }}
       sidecar_sm_arches: ${{ steps.plan.outputs.sidecar_sm_arches }}
       sidecar_sm_matrix: ${{ steps.plan.outputs.sidecar_sm_matrix }}
     steps:
@@ -93,15 +99,6 @@ jobs:
             *) echo "::error::$BRANCH is not an rc/* branch"; exit 1 ;;
           esac
 
-          arches="${INPUT_SM_ARCHES:-80,86,89,90,100,120}"
-          for sm in ${arches//,/ }; do
-            case "$sm" in
-              80|86|89|90|100|103|120|121) ;;
-              *) echo "::error::unsupported SM architecture '$sm'"; exit 1 ;;
-            esac
-          done
-          sm_arches_slug="${arches//,/-}"
-
           sidecar_arches="$(tr -d '[:space:]' < crates/strassen/linux-sm.txt)"
           for sm in ${sidecar_arches//,/ }; do
             case "$sm" in
@@ -110,6 +107,52 @@ jobs:
             esac
           done
           sidecar_sm_matrix="$(python3 -c 'import json, sys; print(json.dumps([s for s in sys.argv[1].split(",") if s]))' "$sidecar_arches")"
+
+          arches="${INPUT_SM_ARCHES:-$sidecar_arches}"
+          for sm in ${arches//,/ }; do
+            case "$sm" in
+              80|86|89|90|100|103|120|121) ;;
+              *) echo "::error::unsupported SM architecture '$sm'"; exit 1 ;;
+            esac
+          done
+          sm_arches_slug="${arches//,/-}"
+
+          # Normalize CMAKE_CUDA_ARCHITECTURES identically to strassen-publish.yaml (103 -> 100 PTX,
+          # 121 -> 120 PTX) so both workflows share the exact same prebuilt llama.cpp and ccache keys (xs-259).
+          IFS=',' read -r -a raw_sm_list <<< "$arches"
+          need_100_ptx=0
+          need_120_ptx=0
+          norm_sm_list=()
+          for sm in "${raw_sm_list[@]}"; do
+            case "$sm" in
+              103) need_100_ptx=1; sm="100" ;;
+              121) need_120_ptx=1; sm="120" ;;
+            esac
+            seen=0
+            if [ "${#norm_sm_list[@]}" -gt 0 ]; then
+              for existing in "${norm_sm_list[@]}"; do
+                if [ "$existing" = "$sm" ]; then
+                  seen=1
+                  break
+                fi
+              done
+            fi
+            if [ "$seen" -eq 0 ]; then
+              norm_sm_list+=("$sm")
+            fi
+          done
+          cuda_arch_list=()
+          last_idx=$(( ${#norm_sm_list[@]} - 1 ))
+          for i in "${!norm_sm_list[@]}"; do
+            sm="${norm_sm_list[$i]}"
+            if [ "$i" -eq "$last_idx" ] || { [ "$sm" = "100" ] && [ "$need_100_ptx" -eq 1 ]; } || { [ "$sm" = "120" ] && [ "$need_120_ptx" -eq 1 ]; }; then
+              cuda_arch_list+=("${sm}")
+            else
+              cuda_arch_list+=("${sm}-real")
+            fi
+          done
+          llama_cuda_arches="$(IFS=';'; echo "${cuda_arch_list[*]}")"
+          llama_cuda_arches_slug="${llama_cuda_arches//;/_}"
 
           # Download prior moving manifest (or .old during a concurrent swap) and list existing assets.
           prev_manifest=""
@@ -290,6 +333,7 @@ jobs:
           runtime_action=$(decide "cozy-runtime" "cozy-runtime" "false")
           llama_action=$(decide "cozy-llama" "cozy-llm" "true")
           sidecars_action=$(decide_sidecars)
+          kernel_pins_hash=$(extract_kernel_pins < .github/workflows/strassen-rc-dev.yaml | sha256sum | cut -c1-16)
 
           needs_publish="false"
           if [ "$runtime_action" != "reuse-rc-dev" ] || [ "$llama_action" != "reuse-rc-dev" ] || [ "$sidecars_action" != "reuse-rc-dev" ]; then
@@ -303,6 +347,9 @@ jobs:
             echo "needs_publish=$needs_publish"
             echo "sm_arches=$arches"
             echo "sm_arches_slug=$sm_arches_slug"
+            echo "llama_cuda_arches=$llama_cuda_arches"
+            echo "llama_cuda_arches_slug=$llama_cuda_arches_slug"
+            echo "kernel_pins_hash=$kernel_pins_hash"
             echo "sidecar_sm_arches=$sidecar_arches"
             echo "sidecar_sm_matrix=$sidecar_sm_matrix"
           } >> "$GITHUB_OUTPUT"
@@ -321,13 +368,16 @@ jobs:
     name: build-native (linux-x86_64)
     needs: [plan]
     if: ${{ needs.plan.outputs.runtime_action == 'build' }}
+    concurrency:
+      group: strassen-rc-dev-build-native
+      cancel-in-progress: true
     runs-on: ubuntu-24.04
     container:
       image: quay.io/pypa/manylinux_2_28_x86_64
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
-      CARGO_BUILD_JOBS: '4'
+      RUSTFLAGS: -C linker-features=+lld
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -352,7 +402,7 @@ jobs:
 
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: strassen-native-x86_64-unknown-linux-gnu
+          key: strassen-native-rc-dev-x86_64-unknown-linux-gnu
           save-if: ${{ startsWith(github.ref, 'refs/heads/rc/') }}
 
       - name: Build changed native Linux CUDA binaries
@@ -366,8 +416,8 @@ jobs:
           mkdir -p "$stage"
 
           if [ "$RUNTIME_ACTION" = "build" ]; then
-            cargo build --release --locked --target "$TARGET" -p cozy-runtime --bin cozy-runtime --features cuda
-            cp "target/$TARGET/release/cozy-runtime" "$stage/cozy-runtime"
+            CARGO_BUILD_JOBS="$(nproc)" cargo build --profile rc-dev --locked --target "$TARGET" -p cozy-runtime --bin cozy-runtime --features cuda
+            cp "target/$TARGET/rc-dev/cozy-runtime" "$stage/cozy-runtime"
             chmod 0755 "$stage/cozy-runtime"
           fi
 
@@ -401,13 +451,15 @@ jobs:
     name: build-llama (linux-x86_64)
     needs: [plan]
     if: ${{ needs.plan.outputs.llama_action == 'build' }}
+    concurrency:
+      group: strassen-rc-dev-build-llama
+      cancel-in-progress: true
     runs-on: ubuntu-24.04
     container:
       image: nvidia/cuda:13.2.0-devel-ubuntu24.04
     timeout-minutes: 120
     env:
       CARGO_TERM_COLOR: always
-      CARGO_BUILD_JOBS: '4'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -440,7 +492,7 @@ jobs:
 
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: strassen-llama-linux-x86_64
+          key: strassen-llama-rc-dev-linux-x86_64
           save-if: ${{ startsWith(github.ref, 'refs/heads/rc/') }}
 
       - name: Restore/save prebuilt patched llama.cpp CUDA libraries
@@ -453,7 +505,7 @@ jobs:
             build-llama/llama.cpp/src
             build-llama/llama.cpp/ggml/include
             build-llama/llama.cpp/tools/mtmd
-          key: llama-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}
+          key: llama-linux-x86_64-cu132-${{ needs.plan.outputs.llama_cuda_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}
 
       - name: Restore ccache for llama.cpp CUDA compilation
         if: ${{ steps.llama-prebuilt-cache.outputs.cache-hit != 'true' }}
@@ -461,15 +513,15 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: build-llama-ccache
-          key: llama-ccache-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: llama-ccache-linux-x86_64-cu132-${{ needs.plan.outputs.llama_cuda_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            llama-ccache-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-
-            llama-ccache-cu132-${{ needs.plan.outputs.sm_arches_slug }}-
+            llama-ccache-linux-x86_64-cu132-${{ needs.plan.outputs.llama_cuda_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-
+            llama-ccache-linux-x86_64-cu132-${{ needs.plan.outputs.llama_cuda_arches_slug }}-
 
       - name: Build cozy-llama (Linux CUDA)
         shell: bash
         env:
-          SM_ARCHES: ${{ needs.plan.outputs.sm_arches }}
+          CUDA_ARCHES: ${{ needs.plan.outputs.llama_cuda_arches }}
           LLAMA_PREBUILT_HIT: ${{ steps.llama-prebuilt-cache.outputs.cache-hit }}
           CCACHE_DIR: ${{ github.workspace }}/build-llama-ccache
           CCACHE_MAXSIZE: 3G
@@ -479,18 +531,7 @@ jobs:
           CCACHE_NOHASHDIR: '1'
         run: |
           set -euo pipefail
-          IFS=',' read -r -a sm_list <<< "$SM_ARCHES"
-          cuda_arch_list=()
-          last_idx=$(( ${#sm_list[@]} - 1 ))
-          for i in "${!sm_list[@]}"; do
-            sm="${sm_list[$i]}"
-            if [ "$i" -lt "$last_idx" ]; then
-              cuda_arch_list+=("${sm}-real")
-            else
-              cuda_arch_list+=("${sm}")
-            fi
-          done
-          CUDA_ARCHES="$(IFS=';'; echo "${cuda_arch_list[*]}")"
+          echo "Using CMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHES} (prebuilt_cache_hit=${LLAMA_PREBUILT_HIT:-false})"
 
           skip_if_built="0"
           if [ "${LLAMA_PREBUILT_HIT:-}" = "true" ]; then
@@ -507,7 +548,7 @@ jobs:
           SKIP_IF_BUILT="$skip_if_built" \
           CMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHES" \
           LLAMA_BUILD_ROOT="$PWD/build-llama" \
-          JOBS=4 \
+          JOBS="$(nproc)" \
           bash ./crates/llm/scripts/build_llama_cuda.sh
 
           LIB_DIR="$PWD/build-llama/build/bin"
@@ -523,10 +564,12 @@ jobs:
             ln -s /usr/local/cuda/lib64/stubs/libcuda.so "$cuda_stub_dir/libcuda.so.1"
           fi
 
+          CARGO_BUILD_JOBS="$(nproc)" \
           LLAMA_SRC_DIR="$PWD/build-llama/llama.cpp" \
           LLAMA_LIB_DIR="$LIB_DIR" \
-          cargo rustc --release --locked --target "$TARGET" \
+          cargo rustc --profile rc-dev --locked --target "$TARGET" \
             -p cozy-llm --bin cozy-llama --features cuda,llama -- \
+            -C linker-features=+lld \
             -C 'link-arg=-Wl,--disable-new-dtags' \
             -C 'link-arg=-Wl,-rpath,$ORIGIN' \
             -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/cozy/strassen' \
@@ -537,7 +580,7 @@ jobs:
           stage="dist/llama"
           rm -rf "$stage"
           mkdir -p "$stage"
-          cp "target/$TARGET/release/cozy-llama" "$stage/cozy-llama"
+          cp "target/$TARGET/rc-dev/cozy-llama" "$stage/cozy-llama"
           chmod 0755 "$stage/cozy-llama"
 
           verify_ld_path="$LIB_DIR:/usr/local/cuda/lib64:$cuda_stub_dir"
@@ -555,7 +598,7 @@ jobs:
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: build-llama-ccache
-          key: llama-ccache-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: llama-ccache-linux-x86_64-cu132-${{ needs.plan.outputs.llama_cuda_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -568,10 +611,13 @@ jobs:
     name: build-sidecars (linux-x86_64 sm${{ matrix.sm }})
     needs: [plan]
     if: ${{ needs.plan.outputs.sidecars_action == 'build' }}
+    concurrency:
+      group: strassen-rc-dev-build-sidecar-sm${{ matrix.sm }}
+      cancel-in-progress: true
     runs-on: ubuntu-24.04
     container:
       image: nvidia/cuda:13.2.0-devel-ubuntu24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -581,7 +627,18 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Cache pinned kernel repositories (cozy-runtime, CUTLASS, comfy-kitchen)
+        id: kernel-repos-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            third_party/cozy-runtime
+            third_party/cutlass
+            third_party/comfy-kitchen
+          key: kernel-repos-Linux-${{ needs.plan.outputs.kernel_pins_hash }}
+
       - name: Checkout pinned cozy-runtime kernels
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: cozy-creator/cozy-runtime
@@ -591,6 +648,7 @@ jobs:
           persist-credentials: false
 
       - name: Checkout pinned NVIDIA CUTLASS (v4.9.0)
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: NVIDIA/cutlass
@@ -600,6 +658,7 @@ jobs:
           persist-credentials: false
 
       - name: Checkout pinned Comfy-Org comfy-kitchen (v0.2.44)
+        if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: Comfy-Org/comfy-kitchen
@@ -612,6 +671,7 @@ jobs:
         shell: bash
         env:
           SM: ${{ matrix.sm }}
+          STRASSEN_BUILD_JOBS: '2'
         run: |
           set -euo pipefail
           nvcc --version
@@ -692,6 +752,9 @@ jobs:
     name: publish (strassen-rc-dev)
     needs: [plan, build-native, build-llama, build-sidecars]
     if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.needs_publish == 'true' && (needs.build-native.result == 'success' || needs.build-native.result == 'skipped') && (needs.build-llama.result == 'success' || needs.build-llama.result == 'skipped') && (needs.build-sidecars.result == 'success' || needs.build-sidecars.result == 'skipped') }}
+    concurrency:
+      group: strassen-rc-dev-publish
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:

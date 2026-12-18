@@ -158,6 +158,17 @@ opt-level = 3
 [profile.release]
 strip = true
 
+# Fast dev RC profile for rc-dev.yaml / dev-build.yaml / strassen-rc-dev.yaml (xs-259):
+# inherits release (`strip = true`), lowers opt-level 3 -> 2, disables per-crate thin-local LTO
+# (`lto = "off"`), and widens `codegen-units = 64` for faster LLVM codegen across workspace crates
+# while keeping release-grade runtime speed (GPU math runs in CUDA/Metal sidecars).
+# `[profile.release]` and `[profile.dist]` (`cozy-publish.yaml` / `strassen-publish.yaml`) stay untouched.
+[profile.rc-dev]
+inherits = "release"
+opt-level = 2
+lto = "off"
+codegen-units = 64
+
 # Memory safety (xs-067): crates without FFI forbid unsafe_code at their root; FFI crates deny it and
 # allow it only in their boundary files. A crate whose every unsafe block
 # carries its SAFETY note denies clippy::undocumented_unsafe_blocks at its root.
