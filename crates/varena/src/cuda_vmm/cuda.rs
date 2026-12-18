@@ -60,6 +60,7 @@ type SetAccess = unsafe extern "system" fn(Pointer, usize, *const Access, usize)
 type Unmap = unsafe extern "system" fn(Pointer, usize) -> Status;
 type Release = unsafe extern "system" fn(Handle) -> Status;
 type CopyHostAsync = unsafe extern "system" fn(Pointer, *const c_void, usize, Object) -> Status;
+type CopyToHostAsync = unsafe extern "system" fn(*mut c_void, Pointer, usize, Object) -> Status;
 type Fill = unsafe extern "system" fn(Pointer, c_uchar, usize, Object) -> Status;
 type StreamCreate = unsafe extern "system" fn(*mut Object, c_uint) -> Status;
 type EventCreate = unsafe extern "system" fn(*mut Object, c_uint) -> Status;
@@ -122,10 +123,12 @@ pub(crate) struct Driver {
     unmap: Unmap,
     release: Release,
     copy_host_async: CopyHostAsync,
+    copy_to_host_async: CopyToHostAsync,
     fill: Fill,
     host_granularity: Granularity,
     stream_create: StreamCreate,
     stream_destroy: EventOp,
+    stream_synchronize: EventOp,
     event_create: EventCreate,
     event_record: EventRecord,
     event_query: EventOp,
@@ -225,10 +228,12 @@ impl Driver {
             unmap: symbol!("cuMemUnmap", Unmap),
             release: symbol!("cuMemRelease", Release),
             copy_host_async: symbol!("cuMemcpyHtoDAsync_v2", CopyHostAsync),
+            copy_to_host_async: symbol!("cuMemcpyDtoHAsync_v2", CopyToHostAsync),
             fill: symbol!("cuMemsetD8Async", Fill),
             host_granularity: granularity,
             stream_create: symbol!("cuStreamCreate", StreamCreate),
             stream_destroy: symbol!("cuStreamDestroy_v2", EventOp),
+            stream_synchronize: symbol!("cuStreamSynchronize", EventOp),
             event_create: symbol!("cuEventCreate", EventCreate),
             event_record: symbol!("cuEventRecord", EventRecord),
             event_query: symbol!("cuEventQuery", EventOp),
@@ -442,6 +447,34 @@ impl Driver {
     pub(crate) fn fill(&self, ptr: u64, value: u8, bytes: usize, stream: usize) -> Result<()> {
         // SAFETY: an owned, mapped range whose owner gave up its contents.
         status("cuMemsetD8Async", unsafe { (self.fill)(ptr, value, bytes, stream as Object) })
+    }
+
+    /// Synchronously copy `dst.len()` bytes from mapped device pointer `src` into host slice `dst`
+    /// using `stream` (waiting only on `stream`, never joining the entire context).
+    ///
+    /// # Safety
+    /// Caller must hold a live `Pin` guaranteeing `[src .. src + dst.len())` remains mapped and
+    /// resident on this device across the entire D2H copy and `cuStreamSynchronize`, and `stream`
+    /// must be a live CUDA stream belonging to this device's primary context (or `0`).
+    pub(crate) unsafe fn copy_to_host_on_stream(
+        &self,
+        dst: &mut [u8],
+        src: u64,
+        stream: u64,
+    ) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let _ctx = self.enter()?;
+        let stream_obj = stream as usize as Object;
+        // SAFETY: caller upholds `[src .. src + dst.len())` residency and `stream` liveness;
+        // `stream_synchronize` completes before `dst` is returned.
+        status("cuMemcpyDtoHAsync_v2", unsafe {
+            (self.copy_to_host_async)(dst.as_mut_ptr().cast(), src, dst.len(), stream_obj)
+        })?;
+        status("cuStreamSynchronize", unsafe {
+            (self.stream_synchronize)(stream_obj)
+        })
     }
 
     pub(crate) fn create_event(&self) -> Result<usize> {

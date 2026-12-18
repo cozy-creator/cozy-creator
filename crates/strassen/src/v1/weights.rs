@@ -40,7 +40,9 @@ use crate::cuda_ffi::varena_bridge::{VarenaUploadContext, map_varena_err};
 #[cfg(feature = "metal")]
 use crate::metal_ffi::map_metal_err;
 #[cfg(feature = "cuda")]
-use crate::raw_weights::varena_bind::{ActiveRegionPin, BoundBlockRegion};
+use crate::raw_weights::varena_bind::BoundBlockRegion;
+#[cfg(feature = "cuda")]
+use crate::v1::engine::{ActiveWeightPin, active_lora_overlay_fingerprint};
 #[cfg(feature = "cuda")]
 use crate::raw_weights::{BlockRegionLayout, BoundPart, BoundTensor};
 
@@ -818,7 +820,7 @@ impl<M> PinnedModule<M> {
     /// `StepGraph` capture would drop at the end of capture while its VA stays baked into
     /// `CUgraphExec`, leaving the region unpinned (`pins == 0`, evictable) on future replays.
     #[cfg(feature = "cuda")]
-    pub fn acquire_pin(&self, ctx: &StepCtx) -> Result<Option<ActiveRegionPin>> {
+    pub fn acquire_pin(&self, ctx: &StepCtx) -> Result<Option<ActiveWeightPin>> {
         if ctx.is_capturing() {
             return Err(Error::Schedule(format!(
                 "PinnedModule '{}' cannot acquire a temporary VMM pin inside an active StepGraph \
@@ -828,7 +830,15 @@ impl<M> PinnedModule<M> {
         }
         if let Some(ref reg) = self.cuda_region {
             let cuda = ctx.engine().cuda_inner()?;
-            return Ok(Some(reg.acquire_pin(cuda.compute_stream())?));
+            let pin = cuda.acquire_group_pin_with_cow_bake(
+                &self.manifest.name,
+                reg,
+                ctx.loras(),
+                ctx.quant_policy(),
+                ctx.engine().arch(),
+                false,
+            )?;
+            return Ok(Some(pin));
         }
         Ok(None)
     }
@@ -866,10 +876,15 @@ impl<M> PinnedModule<M> {
         #[cfg(feature = "cuda")]
         if let (Some(reg), Some(engine)) = (&self.cuda_region, &self._engine)
             && let Ok(cuda) = engine.cuda_inner()
-            && let Some(vr) = reg.varena_region()
         {
             let _ = engine.sync_compute();
-            return varena::reclaim_regions(cuda.device(), &[vr.id()], true).unwrap_or(0);
+            let mut released = cuda.evict_group_overlay(&self.manifest.name);
+            if let Some(vr) = reg.varena_region() {
+                released = released.saturating_add(
+                    varena::reclaim_regions(cuda.device(), &[vr.id()], true).unwrap_or(0),
+                );
+            }
+            return released;
         }
         0
     }
@@ -2602,6 +2617,10 @@ impl WeightLoader {
             };
             Some(CudaStreamedState {
                 plan,
+                baked_plan_fp: 0,
+                last_plan_lora_fp: 0,
+                baked_plan: None,
+                baked_plan_activated: Arc::new(AtomicBool::new(false)),
                 regions,
                 upload: Some(cuda.varena_upload()),
                 plan_activated,
@@ -3874,6 +3893,10 @@ fn should_activate_plan_before_loop(
 #[cfg(feature = "cuda")]
 struct CudaStreamedState {
     plan: Option<Arc<varena::plan::Plan>>,
+    baked_plan_fp: u64,
+    last_plan_lora_fp: u64,
+    baked_plan: Option<Arc<varena::plan::Plan>>,
+    baked_plan_activated: Arc<AtomicBool>,
     regions: Vec<Arc<BoundBlockRegion>>,
     upload: Option<Arc<VarenaUploadContext>>,
     plan_activated: Arc<AtomicBool>,
@@ -3884,21 +3907,98 @@ struct CudaStreamedState {
 impl CudaStreamedState {
     #[inline]
     fn is_plan_active(&self) -> bool {
-        self.plan_activated.load(Ordering::Acquire)
-            && self.plan.as_ref().is_none_or(|p| p.is_active())
+        let base_active = self.plan_activated.load(Ordering::Acquire)
+            && self.plan.as_ref().is_none_or(|p| p.is_active());
+        let baked_active = self.baked_plan_activated.load(Ordering::Acquire)
+            && self.baked_plan.as_ref().is_some_and(|p| p.is_active());
+        base_active || baked_active
+    }
+
+    fn deactivate_all_plans(&mut self) -> Result<()> {
+        if let Some(ref plan) = self.plan
+            && (self.plan_activated.load(Ordering::Acquire) || plan.is_active())
+        {
+            plan.deactivate().map_err(map_varena_err)?;
+        }
+        self.plan_activated.store(false, Ordering::Release);
+        if let Some(ref plan) = self.baked_plan
+            && (self.baked_plan_activated.load(Ordering::Acquire) || plan.is_active())
+        {
+            plan.deactivate().map_err(map_varena_err)?;
+        }
+        self.baked_plan_activated.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn activate_effective_plan(
+        &mut self,
+        manifests: &[BlockGroupManifest],
+        loras: &crate::v1::adapter::LoraSet,
+    ) -> Result<()> {
+        let cuda = self.engine.cuda_inner()?;
+        let group_names: Vec<String> = manifests.iter().map(|m| m.name.clone()).collect();
+        let fp = active_lora_overlay_fingerprint(loras);
+        let has_baked = fp != 0 && cuda.has_any_baked_overlay_for_groups(&group_names, loras);
+        if has_baked {
+            if self.baked_plan_fp != fp || self.baked_plan.is_none() {
+                let _ = self.deactivate_all_plans();
+                let effective_regions: Vec<Arc<varena::Region>> = manifests
+                    .iter()
+                    .zip(self.regions.iter())
+                    .filter_map(|(m, reg)| cuda.effective_region_for_group(&m.name, reg))
+                    .collect();
+                if should_arm_varena_plan(effective_regions.len()) {
+                    let p = varena::plan::Plan::new(
+                        cuda.device(),
+                        vec![("denoise".to_owned(), effective_regions)],
+                    )
+                    .map_err(map_varena_err)?;
+                    cuda.register_vmm_plan(&p, &self.baked_plan_activated);
+                    self.baked_plan = Some(p);
+                    self.baked_plan_fp = fp;
+                } else {
+                    self.baked_plan = None;
+                    self.baked_plan_fp = 0;
+                }
+            }
+            if let Some(ref p) = self.baked_plan {
+                cuda.deactivate_other_vmm_plans(p);
+                p.activate("denoise").map_err(map_varena_err)?;
+                self.baked_plan_activated.store(true, Ordering::Release);
+                self.plan_activated.store(false, Ordering::Release);
+            }
+            self.last_plan_lora_fp = fp;
+            return Ok(());
+        }
+
+        if self.baked_plan.is_some() {
+            if let Some(ref p) = self.baked_plan
+                && (self.baked_plan_activated.load(Ordering::Acquire) || p.is_active())
+            {
+                let _ = p.deactivate();
+            }
+            self.baked_plan_activated.store(false, Ordering::Release);
+            self.baked_plan = None;
+            self.baked_plan_fp = 0;
+        }
+        if let Some(ref plan) = self.plan {
+            cuda.deactivate_other_vmm_plans(plan);
+            plan.activate("denoise").map_err(map_varena_err)?;
+            self.plan_activated.store(true, Ordering::Release);
+        }
+        self.last_plan_lora_fp = fp;
+        Ok(())
     }
 }
 
 #[cfg(feature = "cuda")]
 impl Drop for CudaStreamedState {
     fn drop(&mut self) {
-        if let Some(ref plan) = self.plan {
-            let _ = plan.deactivate();
-        }
-        self.plan_activated.store(false, Ordering::Release);
+        let _ = self.deactivate_all_plans();
         if let Some(ref upload) = self.upload {
             let _ = upload.sync_copy_stream();
         }
+        self.baked_plan = None;
         self.plan = None;
     }
 }
@@ -3992,12 +4092,7 @@ impl<B> StreamedBlocks<B> {
     pub fn deactivate_plan(&mut self) {
         #[cfg(feature = "cuda")]
         if let Some(ref mut cs) = self.cuda_streaming {
-            if let Some(ref plan) = cs.plan
-                && (cs.plan_activated.load(Ordering::Acquire) || plan.is_active())
-            {
-                let _ = plan.deactivate();
-            }
-            cs.plan_activated.store(false, Ordering::Release);
+            let _ = cs.deactivate_all_plans();
             if let Some(ref upload) = cs.upload {
                 upload.set_ahead_enabled(false);
                 let _ = upload.sync_copy_stream();
@@ -4046,12 +4141,25 @@ impl<B> StreamedBlocks<B> {
         if !outer_capturing
             && let Some(ref mut cs) = self.cuda_streaming
         {
+            if let Ok(cuda) = cs.engine.cuda_inner() {
+                cuda.sync_active_lora_fingerprint(ctx.loras(), false);
+            }
+            let lora_fp = active_lora_overlay_fingerprint(ctx.loras());
+            if cs.baked_plan_fp != 0 && cs.baked_plan_fp != lora_fp {
+                let _ = cs.deactivate_all_plans();
+                cs.baked_plan = None;
+                cs.baked_plan_fp = 0;
+            }
+            if cs.last_plan_lora_fp != lora_fp {
+                cs.last_plan_lora_fp = 0;
+            }
             let graphs_enabled = graphs.as_ref().is_some_and(|g| g.is_enabled());
             let current_scratch_gen = cs.engine.graph_scratch_generation();
             // Only activate multi-block `varena-ahead` once all blocks are captured for the active
             // `(geometry_hash, current_scratch_gen)` (so Step-0 scratch high-water is stable and
-            // cannot OOM tight-VRAM cards) or when CUDA Graphs are disabled. During Step-0 warmup
-            // and Step-1 capture, use safe best-effort single-block `try_prefetch_pin` instead.
+            // cannot OOM tight-VRAM cards) or when CUDA Graphs are disabled and any active LoRA
+            // has already baked its CoW overlays. During Step-0 warmup/baking and Step-1 capture,
+            // use safe best-effort single-block `try_prefetch_group_pin` instead.
             let all_captured_before = graphs_enabled
                 && (0..self.blocks.len()).all(|i| {
                     let gid = block_id_offset + i;
@@ -4061,30 +4169,26 @@ impl<B> StreamedBlocks<B> {
                             && g.scratch_gen_of(gid, phase_id) == Some(current_scratch_gen)
                     })
                 });
-            use_single_block_prefetch = graphs_enabled && !all_captured_before;
+            let lora_bake_pending = lora_fp != 0 && cs.last_plan_lora_fp != lora_fp;
+            use_single_block_prefetch = (graphs_enabled && !all_captured_before) || lora_bake_pending;
             let plan_active = cs.is_plan_active();
-            if should_activate_plan_before_loop(graphs_enabled, all_captured_before, plan_active) {
+            if !lora_bake_pending
+                && should_activate_plan_before_loop(graphs_enabled, all_captured_before, plan_active)
+            {
                 if let Some(ref upload) = cs.upload {
                     upload.set_async_enabled(true);
                     upload.set_ahead_enabled(true);
                 }
-                if let Some(ref plan) = cs.plan {
-                    if let Ok(cuda) = cs.engine.cuda_inner() {
-                        cuda.deactivate_other_vmm_plans(plan);
-                    }
-                    plan.activate("denoise").map_err(map_varena_err)?;
-                }
-                cs.plan_activated.store(true, Ordering::Release);
-            } else if !graphs_enabled || all_captured_before {
+                cs.activate_effective_plan(&self.manifests, ctx.loras())?;
+            } else if !lora_bake_pending && (!graphs_enabled || all_captured_before) {
                 if let Some(ref upload) = cs.upload {
                     upload.set_async_enabled(true);
                     upload.set_ahead_enabled(true);
                 }
             } else {
-                // Step-0 warmup or Step-1 capture pass: keep background `varena-ahead` disabled
-                // so it neither races `varena::enter_capture` nor speculatively oversubscribes
-                // VRAM while Step-0 scratch is growing. Single-block `try_prefetch_pin` below
-                // overlaps at most 1 next block on `copy_stream` on a best-effort basis.
+                // Step-0 warmup/baking or Step-1 capture pass: keep background `varena-ahead`
+                // disabled so it neither races `varena::enter_capture` nor speculatively
+                // prefetches shadowed base regions before CoW baking finishes.
                 if let Some(ref upload) = cs.upload {
                     upload.set_ahead_enabled(false);
                     upload.set_async_enabled(false);
@@ -4093,19 +4197,16 @@ impl<B> StreamedBlocks<B> {
                     cuda.deactivate_vmm_plans();
                 }
                 if plan_active {
-                    if let Some(ref plan) = cs.plan {
-                        plan.deactivate().map_err(map_varena_err)?;
-                    }
+                    cs.deactivate_all_plans()?;
                     if let Some(ref upload) = cs.upload {
                         upload.sync_copy_stream()?;
                     }
                 }
-                cs.plan_activated.store(false, Ordering::Release);
             }
         }
 
         #[cfg(feature = "cuda")]
-        let mut next_prefetched_pin: Option<ActiveRegionPin> = None;
+        let mut next_prefetched_pin: Option<ActiveWeightPin> = None;
 
         for (idx, block) in self.blocks.iter().enumerate() {
             ctx.check_cancelled()?;
@@ -4115,7 +4216,14 @@ impl<B> StreamedBlocks<B> {
                 Some(pin)
             } else if let Some(ref cs) = self.cuda_streaming {
                 let cuda = cs.engine.cuda_inner()?;
-                let pin = cs.regions[idx].acquire_pin(cuda.compute_stream())?;
+                let pin = cuda.acquire_group_pin_with_cow_bake(
+                    &self.manifests[idx].name,
+                    &cs.regions[idx],
+                    ctx.loras(),
+                    ctx.quant_policy(),
+                    cs.engine.arch(),
+                    outer_capturing || ctx.is_capturing(),
+                )?;
                 ctx.record_timeline_event("vmm_pin", Some(&self.manifests[idx].name));
                 Some(pin)
             } else {
@@ -4141,59 +4249,59 @@ impl<B> StreamedBlocks<B> {
 
             // Step-1 capture overlap (`cr-373`): capture for block `idx` is now closed and its
             // instantiated `CUgraphExec` is running asynchronously on `compute_stream`. Kick off
-            // async H2D prefetch of block `idx + 1` on `copy_stream` (ordered via hardware event)
-            // so PCIe DMA overlaps with block `idx`'s GPU compute without racing `enter_capture`.
+            // async H2D prefetch of block `idx + 1` (using its active CoW baked overlay if present)
+            // on `copy_stream` (ordered via hardware event) so PCIe DMA overlaps compute.
             #[cfg(feature = "cuda")]
             if use_single_block_prefetch
                 && !outer_capturing
                 && !ctx.is_capturing()
                 && idx + 1 < self.blocks.len()
                 && let Some(ref cs) = self.cuda_streaming
-                && !cs.regions[idx + 1].holds_contents()
             {
                 let cuda = cs.engine.cuda_inner()?;
                 if let Some(ref upload) = cs.upload {
                     upload.set_async_enabled(true);
                 }
-                let prefetch_res = cs.regions[idx + 1].try_prefetch_pin(cuda.compute_stream());
+                let prefetch_res = cuda.try_prefetch_group_pin(
+                    &self.manifests[idx + 1].name,
+                    &cs.regions[idx + 1],
+                    cuda.compute_stream(),
+                );
                 if let Some(ref upload) = cs.upload {
                     upload.set_async_enabled(false);
                 }
-                // Best-effort speculative prefetch: when VRAM is tight while block `idx`'s
-                // captured graph is still draining on `compute_stream`, drop the miss and let
-                // the next iteration's `acquire_pin` wait/evict cleanly rather than failing OOM.
                 next_prefetched_pin = prefetch_res.ok().flatten();
             }
         }
 
         // Deferred `plan.activate("denoise")` immediately AFTER all blocks finish capturing
-        // for the active `geometry_hash`!
+        // (or finish Step-0 eager CoW LoRA baking when graphs are disabled) so `varena` Belady +
+        // `varena-ahead` track the active baked overlays natively on steady-state steps!
         #[cfg(feature = "cuda")]
         if !outer_capturing
             && let Some(ref mut cs) = self.cuda_streaming
             && !cs.is_plan_active()
-            && let Some(ref g) = graphs
-            && g.is_enabled()
         {
-            let post_scratch_gen = cs.engine.graph_scratch_generation();
-            let all_captured = (0..self.blocks.len()).all(|i| {
-                let gid = block_id_offset + i;
-                g.state_of(gid, phase_id) == Some(GraphState::Captured)
-                    && g.geometry_of(gid, phase_id) == Some(geometry_hash)
-                    && g.scratch_gen_of(gid, phase_id) == Some(post_scratch_gen)
-            });
-            if all_captured {
+            let graphs_enabled = graphs.as_ref().is_some_and(|g| g.is_enabled());
+            let should_activate_now = if let Some(ref g) = graphs
+                && graphs_enabled
+            {
+                let post_scratch_gen = cs.engine.graph_scratch_generation();
+                (0..self.blocks.len()).all(|i| {
+                    let gid = block_id_offset + i;
+                    g.state_of(gid, phase_id) == Some(GraphState::Captured)
+                        && g.geometry_of(gid, phase_id) == Some(geometry_hash)
+                        && g.scratch_gen_of(gid, phase_id) == Some(post_scratch_gen)
+                })
+            } else {
+                true
+            };
+            if should_activate_now {
                 if let Some(ref upload) = cs.upload {
                     upload.set_async_enabled(true);
                     upload.set_ahead_enabled(true);
                 }
-                if let Some(ref plan) = cs.plan {
-                    if let Ok(cuda) = cs.engine.cuda_inner() {
-                        cuda.deactivate_other_vmm_plans(plan);
-                    }
-                    plan.activate("denoise").map_err(map_varena_err)?;
-                }
-                cs.plan_activated.store(true, Ordering::Release);
+                cs.activate_effective_plan(&self.manifests, ctx.loras())?;
             }
         }
 
@@ -4369,7 +4477,14 @@ impl<E> ExpertBank<E> {
         #[cfg(feature = "cuda")]
         let active_pin = if let Some(ref bank) = self.cuda_bank {
             let cuda = bank.engine.cuda_inner()?;
-            let pin = bank.regions[idx].acquire_pin(cuda.compute_stream())?;
+            let pin = cuda.acquire_group_pin_with_cow_bake(
+                &self.manifests[idx].name,
+                &bank.regions[idx],
+                ctx.loras(),
+                ctx.quant_policy(),
+                bank.engine.arch(),
+                false,
+            )?;
             ctx.record_timeline_event("vmm_pin", Some(&self.manifests[idx].name));
             Some(pin)
         } else {
@@ -4415,10 +4530,16 @@ impl<E> ExpertBank<E> {
         #[cfg(feature = "cuda")]
         let active_pins = if let Some(ref bank) = self.cuda_bank {
             let cuda = bank.engine.cuda_inner()?;
-            let stream = cuda.compute_stream();
             let mut pins = Vec::with_capacity(indices.len());
             for &(_, idx) in &indices {
-                match bank.regions[idx].acquire_pin(stream) {
+                match cuda.acquire_group_pin_with_cow_bake(
+                    &self.manifests[idx].name,
+                    &bank.regions[idx],
+                    ctx.loras(),
+                    ctx.quant_policy(),
+                    bank.engine.arch(),
+                    false,
+                ) {
                     Ok(pin) => pins.push(pin),
                     Err(_) => {
                         drop(pins);

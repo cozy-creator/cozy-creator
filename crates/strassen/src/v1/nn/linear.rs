@@ -627,7 +627,9 @@ impl Linear {
     /// selects [`crate::v1::adapter::LoraExecutionMode::EagerBake`].
     ///
     /// Base `varena` weight regions are NEVER mutated in place; reverting on LoRA change or clear
-    /// is O(1) lossless with zero ULP drift.
+    /// is O(1) lossless with zero ULP drift. All bound weight groups bake into `varena::Region`
+    /// CoW `BakedBlockOverlay`s (evicting shadowed base slabs immediately for `~0 B` net extra
+    /// VRAM) so `resolve_va` / `resolve_weight_part_va` already return the baked VAs directly.
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]
     fn try_resolve_baked_quant_vas_cuda(
@@ -638,8 +640,8 @@ impl Linear {
         src_w_va: CuDevicePtr,
         src_s_va: CuDevicePtr,
         src_s2_va: Option<CuDevicePtr>,
-        n: usize,
-        k: usize,
+        _n: usize,
+        _k: usize,
     ) -> Result<Option<(CuDevicePtr, CuDevicePtr, Option<CuDevicePtr>)>> {
         if !self.has_active_loras(s.loras()) {
             return Ok(None);
@@ -656,37 +658,30 @@ impl Linear {
             return Ok(None);
         }
         let loras = s.loras();
-        let owned_slices: Vec<(Vec<crate::v1::adapter::LoraDelta<'_>>, usize, usize)> =
-            if let Some(info) = self.weight.concat_info() {
-                info.members
-                    .iter()
-                    .map(|m| {
-                        (
-                            loras.unbaked_deltas_for(&m.lora_target),
-                            m.row_offset,
-                            m.out_features,
-                        )
-                    })
-                    .collect()
-            } else {
-                vec![(loras.unbaked_deltas_for(self.name()), 0, n)]
-            };
-        let slice_refs: Vec<(&[crate::v1::adapter::LoraDelta<'_>], usize, usize)> = owned_slices
-            .iter()
-            .map(|(ds, off, sn)| (ds.as_slice(), *off, *sn))
-            .collect();
-        cuda.get_or_bake_quant_weight(
-            self.weight_key(),
-            effective_lane,
-            loras.fingerprint(),
-            src_w_va,
-            src_s_va,
-            src_s2_va,
-            n,
-            k,
-            &slice_refs,
-            s.is_capturing(),
-        )
+        let all_active_baked = if let Some(info) = self.weight.concat_info() {
+            info.members.iter().all(|m| {
+                !loras.has_unbaked_deltas_for(&m.lora_target)
+                    || cuda.is_tensor_baked_in_group(
+                        &m.weight.group,
+                        &m.weight.key,
+                        effective_lane,
+                        loras,
+                    )
+            })
+        } else {
+            cuda.is_tensor_baked_in_group(
+                &self.weight.group,
+                self.weight_key(),
+                effective_lane,
+                loras,
+            )
+        };
+        if all_active_baked {
+            // `resolve_va` / `resolve_weight_part_va` already resolved `(src_w_va, src_s_va,
+            // src_s2_va)` into the active CoW `varena::Region` `BakedBlockOverlay`.
+            return Ok(Some((src_w_va, src_s_va, src_s2_va)));
+        }
+        Ok(None)
     }
 
     #[cfg(feature = "cuda")]
@@ -1940,6 +1935,19 @@ impl Linear {
         }
         let cuda = ctx.engine().cuda_inner()?;
         let arch = ctx.engine().arch();
+        // Synchronize active CoW `BakedBlockOverlay` state strictly BEFORE resolving any weight,
+        // bias, or prologue VAs so every pointer in this Linear resolves coherently to the baked
+        // `varena::Region` (after shadowed base-slab eviction) and never references an unmapped VA.
+        cuda.sync_active_lora_fingerprint(ctx.loras(), ctx.is_capturing());
+        if self.has_active_loras(ctx.loras()) {
+            let _ = cuda.ensure_block_overlay_for_group(
+                &self.weight.group,
+                ctx.loras(),
+                ctx.quant_policy(),
+                arch,
+                ctx.is_capturing(),
+            )?;
+        }
         let Some(effective_lane) = self.resolved_effective_lane(ctx.quant_policy(), arch) else {
             return self.fallback_concat_cuda_into(ctx, x, prologue, out);
         };
@@ -2558,6 +2566,16 @@ impl Linear {
         act_scales.validate_live()?;
         let cuda = ctx.engine().cuda_inner()?;
         let arch = ctx.engine().arch();
+        cuda.sync_active_lora_fingerprint(ctx.loras(), ctx.is_capturing());
+        if self.has_active_loras(ctx.loras()) {
+            let _ = cuda.ensure_block_overlay_for_group(
+                &self.weight.group,
+                ctx.loras(),
+                ctx.quant_policy(),
+                arch,
+                ctx.is_capturing(),
+            )?;
+        }
         let k = self.in_features;
         let n = self.out_features;
         let m = out.numel() / n;
@@ -2743,6 +2761,16 @@ impl Linear {
         act_scales.validate_live()?;
         let cuda = ctx.engine().cuda_inner()?;
         let arch = ctx.engine().arch();
+        cuda.sync_active_lora_fingerprint(ctx.loras(), ctx.is_capturing());
+        if self.has_active_loras(ctx.loras()) {
+            let _ = cuda.ensure_block_overlay_for_group(
+                &self.weight.group,
+                ctx.loras(),
+                ctx.quant_policy(),
+                arch,
+                ctx.is_capturing(),
+            )?;
+        }
         let k = self.in_features;
         let n = self.out_features;
         let m = out.numel() / n;

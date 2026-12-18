@@ -27,6 +27,16 @@ pub trait Source: Send + Sync + 'static {
 
     /// Stop a fill the worker is running, soon, from any thread. Never waits.
     fn stop(&self) {}
+
+    /// Persist this region's live GPU contents to host RAM before `varena` unmaps and evicts its
+    /// physical pages.
+    ///
+    /// Invoked strictly outside all `varena` locks while `pin` guarantees the region's GPU pages
+    /// remain mapped and untouched. Only called for regions with
+    /// [`Region::set_evict_capture_needed`] set to `true` (e.g. copy-on-write GPU-baked overlays).
+    fn capture_before_evict(&self, _pin: &Pin) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Default)]

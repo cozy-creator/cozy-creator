@@ -230,6 +230,8 @@ struct Uses {
     submission: Mutex<Option<Arc<async_fill::Control>>>,
     // Filled ahead, evicted unused: no second guess until a use asks for it.
     unused: AtomicBool,
+    // Live GPU contents require `Source::capture_before_evict` before physical eviction.
+    evict_capture: AtomicBool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -252,6 +254,7 @@ impl Uses {
             generation: AtomicU64::new(0),
             submission: Mutex::new(None),
             unused: AtomicBool::new(false),
+            evict_capture: AtomicBool::new(false),
         }
     }
     fn waits(&self) -> MutexGuard<'_, Waits> {
@@ -318,6 +321,12 @@ impl Uses {
     }
     fn pins(&self) -> usize {
         self.pins.load(Ordering::Acquire)
+    }
+    pub(crate) fn needs_evict_capture(&self) -> bool {
+        self.evict_capture.load(Ordering::Acquire)
+    }
+    pub(crate) fn set_evict_capture(&self, needed: bool) {
+        self.evict_capture.store(needed, Ordering::Release);
     }
 }
 
@@ -588,6 +597,10 @@ impl Entry {
         self.uses.pins() == 0
             && self.handle.is_some()
             && !matches!(self.uses.state(), Contents::Loading | Contents::Published)
+    }
+
+    pub(crate) fn needs_evict_capture_ready(&self) -> bool {
+        self.uses.state() == Contents::Ready && self.uses.needs_evict_capture()
     }
 }
 
@@ -1514,6 +1527,24 @@ impl Device {
         }
     }
 
+    /// Pin a completed, idle region requiring `Source::capture_before_evict` while holding `state`.
+    ///
+    /// Pushes the upgraded `Arc<Region>` onto `drop_outside` (declared strictly before the `state`
+    /// guard) so `Region::drop` can never run while `state` is locked.
+    pub(crate) fn pin_for_evict_capture(
+        &self,
+        state: &mut State,
+        id: u64,
+        drop_outside: &mut Vec<Arc<Region>>,
+    ) -> Result<Option<Pin>> {
+        let Some(region) = state.entries.get(&id).and_then(|e| e.region.upgrade()) else {
+            return Ok(None);
+        };
+        let pin = region.pin_locked(state)?;
+        drop_outside.push(region);
+        Ok(Some(pin))
+    }
+
     /// Evict every idle, completed region in `targets` using `evict_fn`, leaving all non-target
     /// regions completely untouched. Returns `(released_bytes, pending_ids, has_unjoined)`.
     pub(crate) fn reclaim_target_regions_with<F>(
@@ -2083,6 +2114,17 @@ impl Region {
     /// be evicted while pinned.
     pub fn is_pinned_ready(&self) -> bool {
         self.uses.pins.load(Ordering::Acquire) > 0 && self.uses.state() == Contents::Ready
+    }
+
+    /// Mark whether this region's live GPU contents require [`Source::capture_before_evict`]
+    /// before `varena` unmaps its physical pages (used by copy-on-write GPU-baked overlays).
+    pub fn set_evict_capture_needed(&self, needed: bool) {
+        self.uses.set_evict_capture(needed);
+    }
+
+    /// Lock-free check whether this region currently requires pre-eviction host capture.
+    pub fn needs_evict_capture(&self) -> bool {
+        self.uses.needs_evict_capture()
     }
 
     /// High: idle, it goes only once owner caches and peers were asked. Metadata only.
@@ -2748,6 +2790,49 @@ impl Pin {
         }
     }
 
+    /// Synchronously copy `dst.len()` bytes from this pinned region's GPU memory into `dst`
+    /// on `stream` (waiting only on `stream`, never joining the entire CUDA context).
+    ///
+    /// Safe because `&self` guarantees physical GPU pages remain mapped and resident across the
+    /// entire D2H transfer and stream synchronization.
+    #[allow(unsafe_code)]
+    pub fn copy_to_host_on_stream(&self, dst: &mut [u8], stream: u64) -> Result<()> {
+        if dst.len() > self.len() {
+            return Err(Error::Invalid(
+                "copy_to_host_on_stream destination exceeds region length",
+            ));
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: `self` pins `[self.ptr() .. self.ptr() + self.len())` resident and `dst.len() <= self.len()`.
+        unsafe {
+            self.region()
+                .gpu
+                .driver()
+                .copy_to_host_on_stream(dst, self.ptr(), stream)
+        }
+    }
+
+    /// Run `Source::capture_before_evict` while holding this pin, clear the pending capture flag
+    /// (guaranteeing forward progress on reclamation even if host RAM declined capture), and
+    /// release the pin as completed without an unjoined context-join mark.
+    #[allow(unsafe_code)]
+    pub(crate) fn run_evict_capture(self) -> Result<()> {
+        let res = self.region().source.capture_before_evict(&self);
+        self.region().uses.set_evict_capture(false);
+        // SAFETY: `capture_before_evict` completed its D2H synchronization before returning.
+        drop(unsafe { self.into_completed_region() });
+        res
+    }
+
+    /// Release an unused temporary pin (never submitted to GPU) without marking `unjoined`.
+    #[allow(unsafe_code)]
+    pub(crate) fn release_unused(self) {
+        // SAFETY: caller never handed this pin's address to any GPU stream or kernel.
+        drop(unsafe { self.into_completed_region() });
+    }
+
     pub fn try_clone(&self) -> Result<Self> {
         let mut state = self.region().gpu.lock()?;
         let mut pin = self.region().pin_locked(&mut state)?;
@@ -3407,5 +3492,39 @@ mod tests {
         assert!(state.entries[&201].uses.state() == Contents::Ready);
         assert_eq!(state.entries[&202].handle, Some(2002));
         assert!(state.entries[&202].uses.state() == Contents::Ready);
+    }
+
+    #[test]
+    fn evict_capture_flag_gates_only_ready_entries() {
+        let uses = Arc::new(Uses::new());
+        let entry = Entry {
+            ptr: 0x4000_0000,
+            bytes: 16 * MIB,
+            handle: Some(4001),
+            content_sha: None,
+            shared_slab: None,
+            packed: None,
+            uses: Arc::clone(&uses),
+            region: Weak::new(),
+            next: None,
+            period: 0,
+            prefetched: false,
+            last_use: 1,
+            filled: 1,
+            high: false,
+            retained: false,
+        };
+
+        assert!(!entry.needs_evict_capture_ready());
+        uses.set_evict_capture(true);
+        // Cold region with flag set still must not trigger pre-eviction capture.
+        assert!(!entry.needs_evict_capture_ready());
+
+        uses.set(Contents::Ready);
+        assert!(entry.needs_evict_capture_ready());
+
+        // Clearing after capture immediately allows normal eviction.
+        uses.set_evict_capture(false);
+        assert!(!entry.needs_evict_capture_ready());
     }
 }
