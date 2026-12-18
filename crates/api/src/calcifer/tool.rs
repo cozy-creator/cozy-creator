@@ -788,7 +788,7 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
         .filter(|(key, _)| seen.insert((*key).clone()))
         .map(|(key, slot)| model_slot(key, slot)).collect();
     let package_title = title(&package, summary);
-    let native_rewriter = native_rewriter_of(&package, &package_title, &models);
+    let native_rewriter = native_rewriter_of(&package, &package_title, &callable.name, &models);
     Some(Tool {
         id: format!("{package}/{}", callable.name),
         name: box_name(&package, callable),
@@ -815,6 +815,7 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
 pub fn native_rewriter_of(
     package: &str,
     package_title: &str,
+    callable_name: &str,
     models: &[ToolModel],
 ) -> Option<ToolRewriter> {
     let pkg = canonical_package_name(package).to_ascii_lowercase();
@@ -868,7 +869,9 @@ pub fn native_rewriter_of(
             description: Some("Ideogram 4.6 native Qwen3-VL + Magic Prompt LoRA".to_owned()),
             slots: present_slots(&["magic_prompt_lora", "text_encoder"]),
         }),
-        "ltx-2.5" | "ltx-2-5" if has_slot("text_encoder") => {
+        "ltx-2.5" | "ltx-2-5"
+            if has_slot("text_encoder") && !callable_name.eq_ignore_ascii_case("retake") =>
+        {
             Some(ToolRewriter {
                 id: "native".to_owned(),
                 label: "LTX-2.5 Gemma-4 Upsampler".to_owned(),
@@ -876,7 +879,9 @@ pub fn native_rewriter_of(
                 slots: present_slots(&["text_encoder"]),
             })
         }
-        "kandinsky-6" if has_slot("text_encoder") => {
+        "kandinsky-6"
+            if has_slot("text_encoder") && !callable_name.eq_ignore_ascii_case("upscale") =>
+        {
             Some(ToolRewriter {
                 id: "native".to_owned(),
                 label: "Kandinsky 6.0 Expander".to_owned(),
