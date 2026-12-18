@@ -11,7 +11,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 #[cfg(not(target_os = "windows"))]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, RwLock, RwLockReadGuard};
+use std::sync::{Mutex, OnceLock, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use libloading::Library;
@@ -285,6 +285,87 @@ impl NcclLib {
         let rc = unsafe { (self.nccl_group_end)() };
         self.check("ncclGroupEnd", rc)
     }
+}
+
+/// Cached startup probe describing whether `libnccl.so.2` loaded cleanly and exports
+/// `ncclCommRevoke` (NCCL >= 2.28, required for deadlock-free multi-GPU gang cancellation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NcclProbe {
+    /// True if `libnccl.so.2` loaded cleanly and resolved all required core NCCL symbols.
+    pub available: bool,
+    /// Linked NCCL version integer reported by `ncclGetVersion` (e.g. `22803` for 2.28.3).
+    pub version: Option<i32>,
+    /// True if the loaded `libnccl.so.2` exports `ncclCommRevoke` (NCCL >= 2.28).
+    pub has_comm_revoke: bool,
+    /// Library name or path from which `libnccl.so.2` was loaded, if available.
+    pub loaded_from: Option<String>,
+    /// Human-readable reason why NCCL multi-GPU is unavailable or lacks `ncclCommRevoke`.
+    pub unavailable_reason: Option<String>,
+}
+
+impl NcclProbe {
+    /// True iff NCCL loaded cleanly AND exports `ncclCommRevoke`.
+    #[inline]
+    pub fn supports_multi_gpu(&self) -> bool {
+        self.available && self.has_comm_revoke
+    }
+}
+
+/// Cheap, process-wide cached startup probe of NVIDIA NCCL (`libnccl.so.2`) and `ncclCommRevoke`.
+///
+/// On non-Linux platforms (Windows/macOS), returns an unavailable [`NcclProbe`] cleanly without error.
+pub fn probe_nccl() -> &'static NcclProbe {
+    static PROBE: OnceLock<NcclProbe> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        #[cfg(not(target_os = "linux"))]
+        {
+            NcclProbe {
+                available: false,
+                version: None,
+                has_comm_revoke: false,
+                loaded_from: None,
+                unavailable_reason: Some("NCCL multi-GPU Ulysses is Linux-only".to_owned()),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match NcclLib::load() {
+                Ok(lib) => {
+                    let loaded_from = Some(lib.loaded_from().to_owned());
+                    let version = lib.version().ok();
+                    let has_comm_revoke = lib.has_comm_revoke();
+                    let unavailable_reason = if has_comm_revoke {
+                        None
+                    } else {
+                        Some(match version {
+                            Some(v) => format!(
+                                "loaded {} (NCCL version {v}) lacks ncclCommRevoke (requires NCCL >= 2.28 for safe multi-GPU cancellation)",
+                                lib.loaded_from()
+                            ),
+                            None => format!(
+                                "loaded {} lacks ncclCommRevoke (requires NCCL >= 2.28 for safe multi-GPU cancellation)",
+                                lib.loaded_from()
+                            ),
+                        })
+                    };
+                    NcclProbe {
+                        available: true,
+                        version,
+                        has_comm_revoke,
+                        loaded_from,
+                        unavailable_reason,
+                    }
+                }
+                Err(err) => NcclProbe {
+                    available: false,
+                    version: None,
+                    has_comm_revoke: false,
+                    loaded_from: None,
+                    unavailable_reason: Some(err.to_string()),
+                },
+            }
+        }
+    })
 }
 
 /// Owns a single-process multi-GPU NCCL communicator clique created via `ncclCommInitAll`.

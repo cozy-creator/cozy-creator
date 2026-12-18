@@ -644,7 +644,7 @@ pub struct ParallelCapability {
     /// Supported entrypoints within `family` (e.g. `["generate", "fl2va_segment", "ref2va_segment"]`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub entrypoints: Vec<String>,
-    /// Exact degrees this compiled runtime can execute (e.g. `[1, 2, 3, 4, 7, 8]`).
+    /// Exact degrees this compiled runtime can execute (e.g. `[1, 2, 4, 7, 8]`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub supported_degrees: Vec<u32>,
     /// Minimum total sequence tokens before Ulysses is worthwhile on NVLink/NVSwitch.

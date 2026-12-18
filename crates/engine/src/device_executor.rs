@@ -1040,6 +1040,9 @@ impl DeviceExecutor {
                 }
             }
         }
+        // Bind single-node intra-process NCCL bootstrap/proxy sockets strictly to loopback so
+        // multi-GPU cliques never open unauthenticated listeners on LAN/public interfaces (`cr-395`).
+        environment.insert("NCCL_SOCKET_IFNAME".into(), "lo".into());
         command
             .args(&args)
             .env_clear()

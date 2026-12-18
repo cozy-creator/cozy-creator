@@ -7,6 +7,7 @@
 //! Ulysses SP inside `nn::Attention`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -887,6 +888,10 @@ struct UlyssesAttnBuffers {
     k: Tensor,
     v: Tensor,
     out: Tensor,
+    /// Exact zero-based sampling `step_idx` stored right before each eager or CUDA-Graph-replayed
+    /// denoising step so distributed `no_graph` attention matches single-GPU `step_idx` exactly
+    /// across cold runs, mid-loop rebuilds, and warm graph replays.
+    live_step: Arc<AtomicUsize>,
 }
 
 impl MinimaxH3Block {
@@ -970,8 +975,9 @@ impl MinimaxH3Block {
                     let k_u = ub.k.clone();
                     let v_u = ub.v.clone();
                     let out_u = ub.out.clone();
+                    let step_counter = Arc::clone(&ub.live_step);
                     s_attn.no_graph(move |ec| {
-                        let live_step = ec.step_index().saturating_sub(1) as usize;
+                        let live_step = step_counter.load(Ordering::Acquire);
                         let mut dst = out_u.clone();
                         ec.scope(|sc| {
                             attn_mod.forward_into(
@@ -2097,6 +2103,7 @@ impl MinimaxH3Pipeline {
                 k: ctx.alloc_persistent([1, s_r, heads, hd], DType::Bf16)?,
                 v: ctx.alloc_persistent([1, s_r, heads, hd], DType::Bf16)?,
                 out: ctx.alloc_persistent([1, s_r, heads, hd], DType::Bf16)?,
+                live_step: Arc::new(AtomicUsize::new(0)),
             })
         } else {
             None
@@ -2249,6 +2256,9 @@ impl MinimaxH3Pipeline {
                 }
             });
             let mut active_hidden = packed_hidden.narrow(0, 0, s_r)?;
+            if let Some(ref ub) = ulysses_bufs {
+                ub.live_step.store(step_idx, Ordering::Release);
+            }
             self.weights.blocks.for_each_with_geometry(
                 &mut ctx,
                 gh,
@@ -3124,6 +3134,9 @@ impl MinimaxH3Pipeline {
                 let adaln_backing_ref = warm.adaln_block_backing.as_ref();
                 let rope_local_ref = &warm.rope_local;
                 let ulysses_bufs_ref = warm.ulysses_bufs.as_ref();
+                if let Some(ub) = ulysses_bufs_ref {
+                    ub.live_step.store(step_idx, Ordering::Release);
+                }
                 let active_graph = warm.graphs.active_mut(regime);
                 self.weights.blocks.for_each_with_geometry(
                     &mut ctx,
@@ -3829,6 +3842,7 @@ impl Ref2VaWarmGraphState {
                 k: ctx.alloc_persistent([1, key.s_len, heads, hd], DType::Bf16)?,
                 v: ctx.alloc_persistent([1, key.s_len, heads, hd], DType::Bf16)?,
                 out: ctx.alloc_persistent([1, key.s_len, heads, hd], DType::Bf16)?,
+                live_step: Arc::new(AtomicUsize::new(0)),
             })
         } else {
             None

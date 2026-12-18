@@ -79,9 +79,10 @@ use ltx_2_5::read_ic_lora_metadata_from_component;
 use ltx_2_5::runner::{
     ConditionedDenoiseOutput, Ltx25MultiRankDriver, Ltx25Weights, MaskedDenoiseOutput,
 };
+use ltx_2_5::Ltx25Error;
 #[cfg(feature = "cuda")]
 use ltx_2_5::{
-    Ltx25AudioVaeConfig, Ltx25Config, Ltx25ConnectorsConfig, Ltx25Error, Ltx25ExtendedVideoState,
+    Ltx25AudioVaeConfig, Ltx25Config, Ltx25ConnectorsConfig, Ltx25ExtendedVideoState,
     Ltx25LatentUpsamplerConfig, Ltx25VideoVaeConfig, Ltx25VocoderWithBweConfig,
 };
 #[cfg(feature = "cuda")]
@@ -1960,22 +1961,42 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
     if let Some(io_err) = cbs.take_io_error() {
         return Err(Error::Io(io_err));
     }
-    if cancel_flag.load(Ordering::Acquire) {
-        return Ok(Ltx25Output {
-            mp4_bytes: Vec::new(),
-            width: req.width,
-            height: req.height,
-            num_frames: effective_num_frames,
-            fps: req.fps,
-            has_audio: false,
-            audio_sample_rate: LTX25_VOCODER_OUTPUT_SAMPLE_RATE,
-            seed: req.seed,
-            cancelled: true,
-            peak_vram_bytes: 0,
-            effective_prompt: encoded_prompt,
-        });
-    }
-    let ts_out = ts_res.map_err(|err| Error::Config(err.to_string()))?;
+    let ts_out = match ts_res.map_err(ltx25_err_to_strassen) {
+        Ok(out) => {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Ok(Ltx25Output {
+                    mp4_bytes: Vec::new(),
+                    width: req.width,
+                    height: req.height,
+                    num_frames: effective_num_frames,
+                    fps: req.fps,
+                    has_audio: false,
+                    audio_sample_rate: LTX25_VOCODER_OUTPUT_SAMPLE_RATE,
+                    seed: req.seed,
+                    cancelled: true,
+                    peak_vram_bytes: 0,
+                    effective_prompt: encoded_prompt,
+                });
+            }
+            out
+        }
+        Err(Error::Cancelled) => {
+            return Ok(Ltx25Output {
+                mp4_bytes: Vec::new(),
+                width: req.width,
+                height: req.height,
+                num_frames: effective_num_frames,
+                fps: req.fps,
+                has_audio: false,
+                audio_sample_rate: LTX25_VOCODER_OUTPUT_SAMPLE_RATE,
+                seed: req.seed,
+                cancelled: true,
+                peak_vram_bytes: 0,
+                effective_prompt: encoded_prompt,
+            });
+        }
+        Err(err) => return Err(err),
+    };
 
     let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
     let mux_t0 = Instant::now();
@@ -2326,7 +2347,7 @@ fn execute_ltx25_retake<W: Write + Send + ?Sized>(
             Arc::clone(&cancel_flag),
             writer,
         );
-        let canvas_out = run_canvas_av(
+        let canvas_res = run_canvas_av(
             connectors,
             pipeline,
             video_vae,
@@ -2341,11 +2362,11 @@ fn execute_ltx25_retake<W: Write + Send + ?Sized>(
             attn_policy.clone(),
             64 * 1024 * 1024,
             &mut cbs,
-        )
-        .map_err(|e| Error::Config(e.to_string()))?;
+        );
         if let Some(io_err) = cbs.take_io_error() {
             return Err(Error::Io(io_err));
         }
+        let canvas_out = canvas_res.map_err(ltx25_err_to_strassen)?;
         if let Some((used, _)) = engine.mem_info() {
             peak_vram_bytes = peak_vram_bytes.max(used);
         }
@@ -2606,7 +2627,7 @@ fn execute_ltx25_pickup<W: Write + Send + ?Sized>(
         Arc::clone(&cancel_flag),
         writer,
     );
-    let canvas_out = run_canvas_av(
+    let canvas_res = run_canvas_av(
         connectors,
         pipeline,
         video_vae,
@@ -2621,27 +2642,47 @@ fn execute_ltx25_pickup<W: Write + Send + ?Sized>(
         attn_policy,
         64 * 1024 * 1024,
         &mut cbs,
-    )
-    .map_err(|e| Error::Config(e.to_string()))?;
+    );
     if let Some(io_err) = cbs.take_io_error() {
         return Err(Error::Io(io_err));
     }
     let out_sr = vocoder.config().output_sampling_rate;
-    if cancel_flag.load(Ordering::Acquire) {
-        return Ok(Ltx25Output {
-            mp4_bytes: Vec::new(),
-            width: canvas_w,
-            height: canvas_h,
-            num_frames: piece.frames.saturating_sub(carry) as u32,
-            fps,
-            has_audio: false,
-            audio_sample_rate: out_sr,
-            seed: req.seed,
-            cancelled: true,
-            peak_vram_bytes: 0,
-            effective_prompt: encoded_prompt,
-        });
-    }
+    let canvas_out = match canvas_res.map_err(ltx25_err_to_strassen) {
+        Ok(out) => {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Ok(Ltx25Output {
+                    mp4_bytes: Vec::new(),
+                    width: canvas_w,
+                    height: canvas_h,
+                    num_frames: piece.frames.saturating_sub(carry) as u32,
+                    fps,
+                    has_audio: false,
+                    audio_sample_rate: out_sr,
+                    seed: req.seed,
+                    cancelled: true,
+                    peak_vram_bytes: 0,
+                    effective_prompt: encoded_prompt,
+                });
+            }
+            out
+        }
+        Err(Error::Cancelled) => {
+            return Ok(Ltx25Output {
+                mp4_bytes: Vec::new(),
+                width: canvas_w,
+                height: canvas_h,
+                num_frames: piece.frames.saturating_sub(carry) as u32,
+                fps,
+                has_audio: false,
+                audio_sample_rate: out_sr,
+                seed: req.seed,
+                cancelled: true,
+                peak_vram_bytes: 0,
+                effective_prompt: encoded_prompt,
+            });
+        }
+        Err(err) => return Err(err),
+    };
     let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
 
     let dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
@@ -2862,7 +2903,6 @@ impl RunCallbacks for FollowerCancelCallbacks {
     }
 }
 
-#[cfg(feature = "cuda")]
 fn ltx25_err_to_strassen(err: Ltx25Error) -> Error {
     match err {
         Ltx25Error::Dit(e) => e,
@@ -3362,7 +3402,7 @@ impl ModelApp for Ltx25App {
             family: Self::FAMILY,
             entrypoints: LTX25_ENTRYPOINTS,
             supports_host_ram_demotion: true,
-            parallel_degrees: &[1, 2, 3, 4, 7, 8],
+            parallel_degrees: &[1, 2, 4, 7, 8],
             latent_space: None,
         }
     }

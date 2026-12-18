@@ -277,7 +277,7 @@ pub const DEFAULT_TE_RECLAIM_PENALTY_MS: f64 = 20_000.0;
 /// between Calcifer quoting (`api::estimate::quote`) and Engine scheduling (`engine::estimate`).
 #[derive(Clone, Debug)]
 pub struct AutoWidthInput<'a> {
-    /// Truthful supported degrees from `Hello::parallel_capabilities` (e.g. `[1]` or `[1,2,3,4,7,8]`).
+    /// Truthful supported degrees from `Hello::parallel_capabilities` (e.g. `[1]` or `[1,2,4,7,8]`).
     pub supported_degrees: &'a [u32],
     /// Estimated total packed sequence tokens for this request.
     pub workload_tokens: usize,
