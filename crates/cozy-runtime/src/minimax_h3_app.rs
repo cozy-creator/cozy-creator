@@ -419,8 +419,10 @@ pub const H3_DEFAULT_TURBO_STEPS: usize = 8;
 /// Default reference image short edge for Ref2VA standard/draft profiles (`h3.py`).
 pub const H3_DEFAULT_REF_IMAGE_SHORT_EDGE: u32 = 1024;
 /// Qwen3-VL multimodal conditioner vision-token budget (`official.py::MAX_CONDITIONER_VISION_TOKENS`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 const H3_MAX_CONDITIONER_VISION_TOKENS: usize = 32_768;
 /// Step-down ladder for Ref2VA picture reference short edges (`h3.py::_SHORT_EDGE_LADDER`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 const H3_REF_SHORT_EDGE_LADDER: [u32; 6] = [2048, 1536, 1024, 768, 512, 256];
 
 /// Input media source accepted in MiniMax-H3 requests (staged Engine asset input, or internal
@@ -2822,6 +2824,13 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
         if let Some(ref src_vid) = retake.source_video {
             let source = decode_video_source(src_vid, req.width, req.height, true, true)?;
             let total_f = source.num_frames as u32;
+            if start_f >= total_f {
+                return Err(Error::Config(format!(
+                    "invalid retake window: start {:.2}s (frame {start_f}) is at or past source \
+                     video end ({total_f} frames at {H3_FPS} fps)",
+                    retake.start_s
+                )));
+            }
             let plan = RetakePlan::plan(start_f, end_f, total_f, false, None)
                 .map_err(|e| Error::Config(format!("invalid retake window: {e}")))?;
             if plan.lengths.len() > 1 {
@@ -2834,7 +2843,10 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
                     plan.end.saturating_sub(plan.start)
                 )));
             }
-            let prefix_frames = RETAKE_PREFIX_FRAMES;
+            let prefix_frames = req
+                .continuation
+                .as_ref()
+                .map_or(RETAKE_PREFIX_FRAMES, |c| c.carry_frames);
             let replacement_frames = plan.end.saturating_sub(plan.start).max(1);
             let suffix_frames = if plan.suffix { RETAKE_SUFFIX_FRAMES } else { 0 };
             let raw_sample = align_num_frames(prefix_frames + replacement_frames + suffix_frames)
@@ -4303,8 +4315,11 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
     //   the plate (`VD-3`).
     let fps_scale = (out_fps / H3_FPS).max(1) as usize;
     let (deliver_start_frame, deliver_end_frame) = if let Some(ref rexec) = retake_exec {
-        let lo = (rexec.prefix_frames as usize) * fps_scale;
-        let hi = ((rexec.prefix_frames + rexec.replacement_frames) as usize) * fps_scale;
+        let actual_prefix = carried_context
+            .as_ref()
+            .map_or(rexec.prefix_frames, |c| c.carry().frames);
+        let lo = (actual_prefix as usize) * fps_scale;
+        let hi = ((actual_prefix + rexec.replacement_frames) as usize) * fps_scale;
         let clamped_hi = hi.min(out_num_frames as usize);
         (lo.min(clamped_hi), clamped_hi)
     } else if let Some(plate_n) = plate_num_frames
@@ -4409,7 +4424,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
             (
                 rexec.plan.start,
                 rexec.plan.end,
-                rexec.source.num_frames as u32,
+                (rexec.source.num_frames as u32).saturating_mul(fps_scale as u32),
             )
         } else {
             let sf = (retake.start_s * f64::from(H3_FPS)).round() as u32;
@@ -4422,7 +4437,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
             &spliced_path,
             start_f,
             end_f,
-            out_fps,
+            H3_FPS,
         )
         .map_err(|e| Error::Config(format!("splice_retake_mp4 failed: {e}")))?;
         (spliced_path, total_spliced_frames)

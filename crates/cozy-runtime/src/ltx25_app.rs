@@ -1064,7 +1064,7 @@ fn rgb8_to_5d_tensor(
 
 /// Default H.264 CRF applied to LTX-2.5 conditioning stills (`first_frame`, `last_frame`,
 /// `keyframes`), matching Diffusers `ltx2/utils.py:269-311` (`apply_image_conditioning_crf`).
-const LTX25_IMAGE_CONDITIONING_CRF: u32 = 18;
+const LTX25_IMAGE_CONDITIONING_CRF: u8 = 18;
 
 fn ffmpeg_safe_file_arg(path: &Path) -> String {
     let s = path.to_string_lossy();
@@ -1075,137 +1075,8 @@ fn ffmpeg_safe_file_arg(path: &Path) -> String {
     }
 }
 
-/// Round-trip a single RGB8 conditioning still through `libx264 -preset veryfast -crf 18 -pix_fmt yuv420p`
-/// (matching Diffusers `ltx2/utils.py:269-311` `apply_image_conditioning_crf`) so I2V / keyframe
-/// conditioning matches the H.264 compression distribution LTX-2.5 was trained on.
-/// Local helper that can be unified with `strassen-media`'s shared helper once available.
-fn apply_ltx25_image_conditioning_crf(
-    work_dir: &Path,
-    rgb: &[u8],
-    width: u32,
-    height: u32,
-) -> Result<Vec<u8>> {
-    let expected_len = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|v| v.checked_mul(3))
-        .ok_or_else(|| Error::Media("LTX-2.5 conditioning still dimensions overflow".into()))?;
-    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-        return Err(Error::Media(format!(
-            "LTX-2.5 CRF-18 conditioning still requires positive even dimensions, got {width}x{height}"
-        )));
-    }
-    if rgb.len() != expected_len {
-        return Err(Error::Media(format!(
-            "LTX-2.5 CRF-18 conditioning still byte len {} != expected {expected_len} ({width}x{height}x3)",
-            rgb.len()
-        )));
-    }
-
-    fs::create_dir_all(work_dir)?;
-    let tmp_mp4 = work_dir.join(format!("ltx25_cond_crf_{width}x{height}.mp4"));
-    let tmp_arg = ffmpeg_safe_file_arg(&tmp_mp4);
-
-    let mut enc = Command::new("ffmpeg");
-    enc.args([
-        "-y",
-        "-loglevel",
-        "error",
-        "-protocol_whitelist",
-        "file,pipe",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-s:v",
-        &format!("{width}x{height}"),
-        "-r",
-        "24",
-        "-i",
-        "pipe:0",
-        "-frames:v",
-        "1",
-        "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        &LTX25_IMAGE_CONDITIONING_CRF.to_string(),
-        "-pix_fmt",
-        "yuv420p",
-    ])
-    .arg(&tmp_arg)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped());
-
-    let mut child = enc.spawn().map_err(|e| {
-        Error::Media(format!(
-            "failed to spawn ffmpeg for LTX-2.5 CRF-18 conditioning encode: {e}"
-        ))
-    })?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(rgb).map_err(|e| {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_file(&tmp_mp4);
-            Error::Media(format!(
-                "failed to write RGB frame to ffmpeg for LTX-2.5 CRF-18 conditioning encode: {e}"
-            ))
-        })?;
-    }
-    let enc_out = child.wait_with_output().map_err(|e| {
-        let _ = fs::remove_file(&tmp_mp4);
-        Error::Media(format!(
-            "failed waiting on ffmpeg for LTX-2.5 CRF-18 conditioning encode: {e}"
-        ))
-    })?;
-    if !enc_out.status.success() {
-        let _ = fs::remove_file(&tmp_mp4);
-        let stderr = String::from_utf8_lossy(&enc_out.stderr);
-        return Err(Error::Media(format!(
-            "ffmpeg CRF-18 conditioning encode failed ({}): {}",
-            enc_out.status,
-            stderr.trim()
-        )));
-    }
-
-    let dec_out = Command::new("ffmpeg")
-        .args(["-loglevel", "error", "-protocol_whitelist", "file,pipe", "-i"])
-        .arg(&tmp_arg)
-        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
-    let _ = fs::remove_file(&tmp_mp4);
-
-    let dec_out = dec_out.map_err(|e| {
-        Error::Media(format!(
-            "failed to invoke ffmpeg for LTX-2.5 CRF-18 conditioning decode: {e}"
-        ))
-    })?;
-    if !dec_out.status.success() {
-        let stderr = String::from_utf8_lossy(&dec_out.stderr);
-        return Err(Error::Media(format!(
-            "ffmpeg CRF-18 conditioning decode failed ({}): {}",
-            dec_out.status,
-            stderr.trim()
-        )));
-    }
-    if dec_out.stdout.len() != expected_len {
-        return Err(Error::Media(format!(
-            "ffmpeg CRF-18 conditioning decode returned {} bytes != expected {expected_len}",
-            dec_out.stdout.len()
-        )));
-    }
-    Ok(dec_out.stdout)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn prepare_ltx25_conditioning_still_tensor(
     ctx: &StepCtx,
-    work_dir: &Path,
     irgb: &[u8],
     iw: u32,
     ih: u32,
@@ -1215,7 +1086,13 @@ fn prepare_ltx25_conditioning_still_tensor(
 ) -> Result<Tensor> {
     let covered = strassen_media::fit::cover(irgb, iw, ih, dst_w, dst_h)
         .map_err(|e| Error::Media(format!("LTX-2.5 {label} cover-crop failed: {e}")))?;
-    let crf_rgb = apply_ltx25_image_conditioning_crf(work_dir, &covered, dst_w, dst_h)?;
+    let crf_rgb = strassen_media::apply_image_conditioning_crf_rgb8(
+        &covered,
+        dst_w,
+        dst_h,
+        LTX25_IMAGE_CONDITIONING_CRF,
+    )
+    .map_err(|e| Error::Media(format!("LTX-2.5 {label} CRF-18 conditioning failed: {e}")))?;
     rgb8_to_5d_tensor(ctx, &crf_rgb, dst_w, dst_h)
 }
 
@@ -1585,6 +1462,7 @@ fn mux_ltx25_sound_retake_mp4(
         ))
     })?;
     if !out.status.success() {
+        let _ = fs::remove_file(&out_mp4);
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(Error::Media(format!(
             "ffmpeg sound-only retake stream-copy mux failed ({}): {}",
@@ -1798,7 +1676,6 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
     let (first_low, first_s2, first_epi) = if let Some((iw, ih, ref irgb)) = decoded_first_frame {
         let low_t = prepare_ltx25_conditioning_still_tensor(
             &ctx,
-            work_dir,
             irgb,
             iw,
             ih,
@@ -1808,7 +1685,6 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
         )?;
         let s2_t = prepare_ltx25_conditioning_still_tensor(
             &ctx,
-            work_dir,
             irgb,
             iw,
             ih,
@@ -1819,7 +1695,6 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
         let epi_t = if let Some((ew, eh)) = epi_dims {
             Some(prepare_ltx25_conditioning_still_tensor(
                 &ctx,
-                work_dir,
                 irgb,
                 iw,
                 ih,
@@ -1853,7 +1728,6 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
         let (iw, ih, irgb) = kf.image.decode_rgb()?;
         let s1_t = prepare_ltx25_conditioning_still_tensor(
             &ctx,
-            work_dir,
             &irgb,
             iw,
             ih,
@@ -1863,7 +1737,6 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
         )?;
         let s2_t = prepare_ltx25_conditioning_still_tensor(
             &ctx,
-            work_dir,
             &irgb,
             iw,
             ih,
@@ -1874,7 +1747,6 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
         let epi_t = if let Some((ew, eh)) = epi_dims {
             Some(prepare_ltx25_conditioning_still_tensor(
                 &ctx,
-                work_dir,
                 &irgb,
                 iw,
                 ih,
@@ -1898,7 +1770,6 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
         let (iw, ih, irgb) = last_src.decode_rgb()?;
         let s1_t = prepare_ltx25_conditioning_still_tensor(
             &ctx,
-            work_dir,
             &irgb,
             iw,
             ih,
@@ -1908,7 +1779,6 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
         )?;
         let s2_t = prepare_ltx25_conditioning_still_tensor(
             &ctx,
-            work_dir,
             &irgb,
             iw,
             ih,
@@ -1919,7 +1789,6 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
         let epi_t = if let Some((ew, eh)) = epi_dims {
             Some(prepare_ltx25_conditioning_still_tensor(
                 &ctx,
-                work_dir,
                 &irgb,
                 iw,
                 ih,
