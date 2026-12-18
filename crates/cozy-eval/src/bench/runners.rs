@@ -405,7 +405,7 @@ impl CozyRunner {
 
         if arm == "qwen4" {
             if let Some(rw) = rewriter {
-                match rw.rewrite(model, case, "default", self.cfg.machine.as_deref()) {
+                match rw.rewrite(model, case, "qwen4", self.cfg.machine.as_deref()) {
                     Ok(out) => {
                         prompt_sent = out.rewritten_prompt;
                         rewrite_s = Some(out.rewrite_s);
@@ -547,8 +547,9 @@ impl CozyRunner {
             .tempdir()?;
         init_scratch_project(&self.cfg.cozy_bin, scratch_proj.path())?;
 
-        // Build request payload JSON.
+        // Build request payload JSON and matching `--file NAME=PATH` attachments.
         let payload = build_cozy_bench_payload(model, case, arm, &prompt_sent);
+        let file_args = build_cozy_bench_file_args(model, case, &prompt_sent, cache);
         let req_path = scratch_proj.path().join("request.json");
         fs::write(&req_path, serde_json::to_string_pretty(&payload)?)?;
 
@@ -589,9 +590,13 @@ impl CozyRunner {
                     .arg(model.cozy_target_for_case(case))
                     .arg("--input")
                     .arg(&req_path)
+                    .arg("--no-enhance")
                     .arg("-o")
                     .arg(&export_dir)
                     .arg("-y");
+                for file_arg in &file_args {
+                    cmd.arg("--file").arg(file_arg);
+                }
                 if let Some(ref m) = self.cfg.machine {
                     cmd.arg("--on").arg(m);
                 }
@@ -614,17 +619,18 @@ impl CozyRunner {
             let (mut output, mut elapsed) = run_once(active_cli_lane.as_deref())?;
             let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
             let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            let mut combined_diag = combine_run_diagnostics(&stdout, &stderr);
 
             // If a matched-precision `--lane` (e.g. `fp8` for FLUX.2) is unavailable on the
             // checkpoint, fall back once to the checkpoint's default lane and record it loudly.
             if !output.status.success()
                 && iter == 0
                 && let Some(req_lane) = active_cli_lane.clone()
-                && is_unavailable_lane_error(&stderr)
+                && is_unavailable_lane_error(&combined_diag)
             {
                 let reason = format!(
                     "requested lane `{req_lane}` unavailable ({}); fell back to default lane",
-                    stderr.trim().chars().take(180).collect::<String>()
+                    tail_chars(&combined_diag, 220)
                 );
                 eprintln!("[cozy] {}/{}: {reason}", model.id, case.id);
                 fallback_reason = Some(reason);
@@ -635,12 +641,13 @@ impl CozyRunner {
                 elapsed = retry_elapsed;
                 stdout = String::from_utf8_lossy(&output.stdout).into_owned();
                 stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                combined_diag = combine_run_diagnostics(&stdout, &stderr);
             }
             if !output.status.success() {
                 last_err = Some(format!(
                     "cozy run exited {:?}: {}",
                     output.status.code(),
-                    stderr.trim().chars().take(400).collect::<String>()
+                    tail_chars(&combined_diag, 600)
                 ));
                 break;
             }
@@ -984,6 +991,58 @@ fn resolve_megapixels_value(
     Some(json!(rounded))
 }
 
+fn uses_inline_prompt_references(
+    callable: Option<&api::interface::Callable>,
+    case: &PromptCase,
+    prompt_sent: &str,
+) -> bool {
+    if case.ref_paths.is_empty() {
+        return false;
+    }
+    let Some(c) = callable else {
+        return false;
+    };
+    let has_video_input = c.field("video").is_some_and(|f| {
+        matches!(
+            f.ty.plain(),
+            api::interface::Type::Asset(k) | api::interface::Type::Media { kind: k, .. }
+                if k == "video"
+        )
+    });
+    if has_video_input || c.field("pictures").is_some() || !callable_has_prompt_type(c) {
+        return false;
+    }
+    let mentions_ref = prompt_sent.contains("<ref1>") || prompt_sent.contains("<edit:ref1>");
+    !(c.field("first_frame").is_some()
+        && case.media_kind.eq_ignore_ascii_case("video")
+        && !mentions_ref)
+}
+
+pub(crate) fn build_cozy_bench_file_args(
+    model: &ModelBenchSpec,
+    case: &PromptCase,
+    prompt_sent: &str,
+    cache: &BenchCache,
+) -> Vec<String> {
+    if case.ref_paths.is_empty() {
+        return Vec::new();
+    }
+    let target = model.cozy_target_for_case(case);
+    let callable = lookup_builtin_callable(target);
+    if uses_inline_prompt_references(callable.as_ref(), case, prompt_sent) {
+        return case
+            .ref_paths
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let abs = cache.blob_abs_path(p);
+                format!("ref{}={}", idx + 1, abs.display())
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
 pub(crate) fn build_cozy_bench_payload(
     model: &ModelBenchSpec,
     case: &PromptCase,
@@ -993,20 +1052,45 @@ pub(crate) fn build_cozy_bench_payload(
     let target = model.cozy_target_for_case(case);
     let callable = lookup_builtin_callable(target);
     let has_field = |name: &str| callable.as_ref().is_some_and(|c| c.field(name).is_some());
-    let has_prompt_type = callable.as_ref().is_some_and(callable_has_prompt_type);
+    let inline_prompt_refs = uses_inline_prompt_references(callable.as_ref(), case, prompt_sent);
+
+    let prompt_value = if inline_prompt_refs {
+        let refs: Vec<Value> = case
+            .ref_paths
+            .iter()
+            .enumerate()
+            .map(|(idx, _)| {
+                let name = format!("ref{}", idx + 1);
+                let is_edit = case
+                    .ref_roles
+                    .get(idx)
+                    .is_some_and(|r| r.eq_ignore_ascii_case("edit"))
+                    || (idx == 0 && case.category.eq_ignore_ascii_case("edit"));
+                json!({
+                    "key": name,
+                    "type": "image",
+                    "file": name,
+                    "role": if is_edit { "edit" } else { "reference" },
+                })
+            })
+            .collect();
+        json!({
+            "text": prompt_sent,
+            "references": refs,
+        })
+    } else {
+        Value::String(prompt_sent.to_owned())
+    };
 
     let mut map = Map::new();
 
     // 1. Primary prompt / structured timeline fields matching the builtin schema.
     if let Some(ref c) = callable {
         if c.field("instructions").is_some() {
-            map.insert(
-                "instructions".to_owned(),
-                Value::String(prompt_sent.to_owned()),
-            );
+            map.insert("instructions".to_owned(), prompt_value);
         } else if c.field("beats").is_some() {
             if c.field("summary").is_some() {
-                map.insert("summary".to_owned(), Value::String(prompt_sent.to_owned()));
+                map.insert("summary".to_owned(), prompt_value.clone());
             }
             let beat_dur = case
                 .duration_s
@@ -1016,14 +1100,14 @@ pub(crate) fn build_cozy_bench_payload(
                 "beats".to_owned(),
                 json!([{
                     "duration": beat_dur,
-                    "description": prompt_sent,
+                    "description": prompt_value,
                 }]),
             );
         } else if c.field("prompt").is_some() {
-            map.insert("prompt".to_owned(), Value::String(prompt_sent.to_owned()));
+            map.insert("prompt".to_owned(), prompt_value);
         }
     } else {
-        map.insert("prompt".to_owned(), Value::String(prompt_sent.to_owned()));
+        map.insert("prompt".to_owned(), prompt_value);
     }
 
     // 2. Seed (only when declared, or for unknown external targets).
@@ -1078,8 +1162,10 @@ pub(crate) fn build_cozy_bench_payload(
         }
     }
 
-    // 6. Reference media inputs (`video`, `pictures`, `first_frame`, inline `references`, or `image`).
-    if !case.ref_paths.is_empty() {
+    // 6. Non-prompt reference media inputs (`video`, `pictures`, `first_frame`, or `image`).
+    //    Prompt-type callables bind references inline inside the prompt object and attach the
+    //    backing files via `--file refN=<path>` on the `cozy run` CLI.
+    if !case.ref_paths.is_empty() && !inline_prompt_refs {
         if let Some(ref c) = callable {
             let has_video_input = c.field("video").is_some_and(|f| {
                 matches!(
@@ -1098,38 +1184,11 @@ pub(crate) fn build_cozy_bench_payload(
                     .map(|(idx, p)| json!({ "name": format!("ref{}", idx + 1), "image": p }))
                     .collect();
                 map.insert("pictures".to_owned(), Value::Array(pics));
-            } else if has_prompt_type {
-                let mentions_ref =
-                    prompt_sent.contains("<ref1>") || prompt_sent.contains("<edit:ref1>");
-                if c.field("first_frame").is_some()
-                    && case.media_kind.eq_ignore_ascii_case("video")
-                    && !mentions_ref
-                {
-                    map.insert(
-                        "first_frame".to_owned(),
-                        Value::String(case.ref_paths[0].clone()),
-                    );
-                } else {
-                    let refs: Vec<Value> = case
-                        .ref_paths
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, p)| {
-                            let name = format!("ref{}", idx + 1);
-                            let is_edit = case
-                                .ref_roles
-                                .get(idx)
-                                .is_some_and(|r| r.eq_ignore_ascii_case("edit"))
-                                || (idx == 0 && case.category.eq_ignore_ascii_case("edit"));
-                            if is_edit {
-                                json!({ "name": name, "image": p, "role": "edit" })
-                            } else {
-                                json!({ "name": name, "image": p })
-                            }
-                        })
-                        .collect();
-                    map.insert("references".to_owned(), Value::Array(refs));
-                }
+            } else if c.field("first_frame").is_some() && case.media_kind.eq_ignore_ascii_case("video") {
+                map.insert(
+                    "first_frame".to_owned(),
+                    Value::String(case.ref_paths[0].clone()),
+                );
             } else if c.field("image").is_some() {
                 map.insert("image".to_owned(), Value::String(case.ref_paths[0].clone()));
             }
@@ -2326,12 +2385,35 @@ fn shell_safe(s: &str) -> String {
         .collect()
 }
 
-fn is_unavailable_lane_error(stderr: &str) -> bool {
-    let lower = stderr.to_ascii_lowercase();
+fn combine_run_diagnostics(stdout: &str, stderr: &str) -> String {
+    let out = stdout.trim();
+    let err = stderr.trim();
+    match (out.is_empty(), err.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => out.to_owned(),
+        (true, false) => err.to_owned(),
+        (false, false) => format!("{out}\n{err}"),
+    }
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        trimmed.to_owned()
+    } else {
+        trimmed.chars().skip(count - max_chars).collect()
+    }
+}
+
+fn is_unavailable_lane_error(diag: &str) -> bool {
+    let lower = diag.to_ascii_lowercase();
     lower.contains("lane")
-        && (lower.contains("not available")
+        && (lower.contains("has no lane")
+            || lower.contains("not available")
             || lower.contains("unavailable")
             || lower.contains("not found")
+            || lower.contains("not_found")
             || lower.contains("no matching")
             || lower.contains("unsupported")
             || lower.contains("unknown lane"))
@@ -2543,9 +2625,6 @@ mod tests {
                     }
 
                     for key in obj.keys() {
-                        if key == "references" && has_prompt_type {
-                            continue;
-                        }
                         assert!(
                             allowed_fields.contains(&key.as_str()),
                             "model `{}` (`{target}`) arm `{arm}` case `{}` emitted undeclared field `{key}` not in {allowed_fields:?}: {payload}",
@@ -2554,10 +2633,24 @@ mod tests {
                         );
                     }
 
+                    // Helper to extract the prompt text & optional inline references from either a
+                    // plain string prompt or a structured `{ text, references }` prompt object.
+                    fn extract_prompt(val: Option<&Value>) -> (Option<&str>, Option<&Vec<Value>>) {
+                        match val {
+                            Some(Value::String(s)) => (Some(s.as_str()), None),
+                            Some(Value::Object(m)) => (
+                                m.get("text").and_then(Value::as_str),
+                                m.get("references").and_then(Value::as_array),
+                            ),
+                            _ => (None, None),
+                        }
+                    }
+
                     // Verify prompt text is ALWAYS placed into the callable's declared prompt field.
-                    if allowed_fields.contains(&"instructions") {
+                    let prompt_refs = if allowed_fields.contains(&"instructions") {
+                        let (txt, refs) = extract_prompt(obj.get("instructions"));
                         assert_eq!(
-                            obj.get("instructions").and_then(Value::as_str),
+                            txt,
                             Some(prompt_sent),
                             "model `{}` (`{target}`) must place prompt into `instructions`",
                             spec.id
@@ -2567,43 +2660,50 @@ mod tests {
                             "model `{}` (`{target}`) must NOT emit undeclared `prompt`",
                             spec.id
                         );
+                        refs
                     } else if allowed_fields.contains(&"beats") {
+                        let (sum_txt, sum_refs) = extract_prompt(obj.get("summary"));
                         assert_eq!(
-                            obj.get("summary").and_then(Value::as_str),
+                            sum_txt,
                             Some(prompt_sent),
                             "model `{}` (`{target}`) must place prompt into `summary`",
                             spec.id
                         );
-                        assert_eq!(
+                        let (beat_txt, _) = extract_prompt(
                             obj.get("beats")
                                 .and_then(Value::as_array)
                                 .and_then(|arr| arr.first())
-                                .and_then(|b| b.get("description"))
-                                .and_then(Value::as_str),
+                                .and_then(|b| b.get("description")),
+                        );
+                        assert_eq!(
+                            beat_txt,
                             Some(prompt_sent),
                             "model `{}` (`{target}`) must place prompt into `beats[0].description`",
                             spec.id
                         );
+                        sum_refs
                     } else if allowed_fields.contains(&"prompt") {
+                        let (txt, refs) = extract_prompt(obj.get("prompt"));
                         assert_eq!(
-                            obj.get("prompt").and_then(Value::as_str),
+                            txt,
                             Some(prompt_sent),
                             "model `{}` (`{target}`) must place prompt into `prompt`",
                             spec.id
                         );
-                    }
+                        refs
+                    } else {
+                        None
+                    };
 
-                    // Verify reference images are bound cleanly for edit / multi_char / same_subject cases.
+                    // Verify reference images are bound inline inside the structured prompt object
+                    // for edit / multi_char / same_subject cases (paired with `--file refN=<path>`).
                     if !case.ref_paths.is_empty() && has_prompt_type {
-                        let refs = obj
-                            .get("references")
-                            .and_then(Value::as_array)
-                            .unwrap_or_else(|| {
-                                panic!(
-                                    "model `{}` (`{target}`) case `{}` missing bound `references`: {payload}",
-                                    spec.id, case.id
-                                )
-                            });
+                        let refs = prompt_refs.unwrap_or_else(|| {
+                            panic!(
+                                "model `{}` (`{target}`) case `{}` missing inline prompt `references`: {payload}",
+                                spec.id, case.id
+                            )
+                        });
                         assert_eq!(
                             refs.len(),
                             case.ref_paths.len(),
@@ -2611,12 +2711,11 @@ mod tests {
                             spec.id,
                             case.id
                         );
-                        for (idx, expected_path) in case.ref_paths.iter().enumerate() {
-                            assert_eq!(
-                                refs[idx]["name"].as_str(),
-                                Some(format!("ref{}", idx + 1)).as_deref()
-                            );
-                            assert_eq!(refs[idx]["image"].as_str(), Some(expected_path.as_str()));
+                        for idx in 0..case.ref_paths.len() {
+                            let expected_key = format!("ref{}", idx + 1);
+                            assert_eq!(refs[idx]["key"].as_str(), Some(expected_key.as_str()));
+                            assert_eq!(refs[idx]["type"].as_str(), Some("image"));
+                            assert_eq!(refs[idx]["file"].as_str(), Some(expected_key.as_str()));
                         }
                     }
 
@@ -2692,12 +2791,18 @@ mod tests {
         // 2. flux-2 & fibo-2 use `instructions` + `aspect_ratio` + `megapixels` (never `prompt`/`width`/`height`/`steps`).
         let flux2 = find_model_spec("flux-2").unwrap();
         let flux2_payload = build_cozy_bench_payload(&flux2, edit, "raw", edit.cozy_prompt.as_deref().unwrap());
-        assert_eq!(flux2_payload["instructions"], json!(edit.cozy_prompt.as_deref().unwrap()));
+        assert_eq!(
+            flux2_payload["instructions"]["text"],
+            json!(edit.cozy_prompt.as_deref().unwrap())
+        );
+        assert_eq!(flux2_payload["instructions"]["references"][0]["key"], json!("ref1"));
+        assert_eq!(flux2_payload["instructions"]["references"][0]["file"], json!("ref1"));
+        assert_eq!(flux2_payload["instructions"]["references"][0]["type"], json!("image"));
+        assert_eq!(flux2_payload["instructions"]["references"][0]["role"], json!("edit"));
+        assert!(flux2_payload.get("references").is_none());
         assert_eq!(flux2_payload["turbo"], json!(true));
         assert_eq!(flux2_payload["aspect_ratio"], json!("3:2"));
         assert_eq!(flux2_payload["megapixels"], json!(1));
-        assert_eq!(flux2_payload["references"][0]["name"], json!("ref1"));
-        assert_eq!(flux2_payload["references"][0]["role"], json!("edit"));
         assert!(flux2_payload.get("prompt").is_none());
         assert!(flux2_payload.get("width").is_none());
         assert!(flux2_payload.get("height").is_none());
@@ -2705,6 +2810,9 @@ mod tests {
         assert!(flux2_payload.get("prompt_upsampling").is_none());
         assert!(flux2_payload.get("image").is_none());
         assert!(flux2_payload.get("images").is_none());
+        assert!(is_unavailable_lane_error(
+            "Run X failed [model_resolution_failed]: REF_NOT_FOUND: POST https://tensorhub.com/v1/models/grants: not_found: black-forest-labs/flux-2-klein-9b@0.1.0 has no lane fp8"
+        ));
 
         let fibo2 = find_model_spec("fibo-2").unwrap();
         let fibo2_payload = build_cozy_bench_payload(&fibo2, t2i, "raw", &t2i.prompt);
