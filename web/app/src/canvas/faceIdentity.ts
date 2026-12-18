@@ -109,11 +109,6 @@ export function isMatchFacesOn(mode: FaceIdentityMode): boolean {
   return mode === "refine" || mode === "lock"
 }
 
-/** Whether strict post-generation face swap lock is active (`"lock"`). */
-export function isStrongLockOn(mode: FaceIdentityMode): boolean {
-  return mode === "lock"
-}
-
 function acceptsImagePrompt(field: ToolField): boolean {
   return !NEGATIVE_FIELD.test(field.field) && field.type === "prompt" && (!field.takes || field.takes.includes("image"))
 }

@@ -3,6 +3,7 @@ import { clampCardBox, type Viewport } from "./board/Camera"
 import { ApiError, type Client, type Write } from "../api/client"
 import { type Action, keepLastWord, type LastWord, lastWordsOf, lost, type OutboxPort } from "../api/outbox"
 import { nextProjectOrder } from "../api/projectOrder"
+import { newerRun } from "../api/queries"
 import { isProjectRetired, projectRetired } from "../api/transport"
 import type {
   Ahead,
@@ -33,7 +34,7 @@ import type {
 import type { Entity, Project } from "../types"
 import { bodyDiagnostics } from "../ui/CopyError"
 import { formatRenderFailure } from "../ui/errorCopy"
-import { dismiss, say } from "../ui/notes"
+import { dismiss, say, type SayOffer } from "../ui/notes"
 import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
@@ -212,8 +213,6 @@ export {
   type RenderOverlay,
 }
 
-/** The body width in this geometry publication; the node width may be an opened envelope. */
-export type ElementData = { name: string; width: number }
 export type ElementNode = CanvasNode
 
 /** A box that takes elements dragged onto it, at a point: a text at its caret, a slot. */
@@ -536,6 +535,12 @@ export class CanvasStore {
 
   get hasRead() {
     return this.seen
+  }
+
+  /** Emits a notification tagged with this store's project, suppressed once the project view is retired. */
+  private note(message: string, error?: unknown, offer?: SayOffer): number {
+    if (this.retired || isProjectRetired(error)) return 0
+    return say(message, error, { ...offer, project: offer?.project ?? this.projectId ?? undefined })
   }
 
   get empty() {
@@ -1427,18 +1432,21 @@ export class CanvasStore {
   applyRun(run: Run) {
     if (this.retired) return
     if (!this.projectId || run.project_id !== this.projectId) return
-    const ownerId = this.owners.get(run.number) ?? this.byRun.get(run.number)?.values().next().value
+    const prev = this.runs.get(run.number)
+    const next = newerRun(prev, run)
+    if (next === prev) return
+    const ownerId = this.owners.get(next.number) ?? this.byRun.get(next.number)?.values().next().value
     if (!ownerId) {
       // Prune settled unowned runs so `runs` does not grow without bound over long sessions (cl-1399 WL-8).
-      if (settled(run)) this.runs.delete(run.number)
-      else this.runs.set(run.number, run)
+      if (settled(next)) this.runs.delete(next.number)
+      else this.runs.set(next.number, next)
       return
     }
-    this.runs.set(run.number, run)
+    this.runs.set(next.number, next)
     const rec = this.getById(ownerId)
     if (!rec) return
 
-    const res = reconcileRenderFromRun(rec.render, run, {
+    const res = reconcileRenderFromRun(rec.render, next, {
       making: rec.asset?.making ?? [],
       watchedRun: watched(rec)?.run,
       shownAbsent: Boolean(shownOf(rec)?.absent),
@@ -1451,8 +1459,8 @@ export class CanvasStore {
         ...(res.updateRun ? { run: res.nextRun } : {}),
       }))
     }
-    if (settled(run) && !this.owners.has(run.number) && !this.byRun.has(run.number)) {
-      this.runs.delete(run.number)
+    if (settled(next) && !this.owners.has(next.number) && !this.byRun.has(next.number)) {
+      this.runs.delete(next.number)
     }
   }
 
@@ -1632,12 +1640,12 @@ export class CanvasStore {
     for (const failure of state.unsent ?? []) {
       if (this.unsentSaid.has(failure.message)) continue
       this.unsentSaid.add(failure.message)
-      say(failure.message, new ApiError(0, failure))
+      this.note(failure.message, new ApiError(0, failure))
     }
     for (const job of state.board?.jobs ?? []) {
       if (!stood(job) || this.stoodSaid.has(job.id)) continue
       this.stoodSaid.add(job.id)
-      if (this.seen) say(`${job.asset}: nothing new to render: ${job.why}`)
+      if (this.seen) this.note(`${job.asset}: nothing new to render: ${job.why}`)
     }
   }
 
@@ -1872,7 +1880,7 @@ export class CanvasStore {
       readSeq = read.seq
       cards = read.cards
     } catch (error) {
-      if (!this.retired && !lost(error) && !isProjectRetired(error)) say("Couldn't load where the boxes are", error)
+      if (!this.retired && !lost(error) && !isProjectRetired(error)) this.note("Couldn't load where the boxes are", error)
     }
     const rows = this.serverRows
     const state = this.state
@@ -2414,7 +2422,7 @@ export class CanvasStore {
       }))
       this.focusing = now.localName
     } catch (error) {
-      say("Couldn't load this video's prompts", error)
+      this.note("Couldn't load this video's prompts", error)
     }
   }
 
@@ -2427,7 +2435,7 @@ export class CanvasStore {
     const fps = file.fps ?? FPS
     const last = framesIn(file.duration_ms, fps)
     const end = pickupAt(last, last, snap)
-    if (end === null) return say(`Take ${number} of ${from} is too short for this tool to continue from`)
+    if (end === null) return this.note(`Take ${number} of ${from} is too short for this tool to continue from`)
     this.updateRecord(rec.id, (cur) => ({
       ...cur,
       render: clearWatchOverlay(cur.render),
@@ -2488,7 +2496,7 @@ export class CanvasStore {
 
   private sayLeftOut(name: string, asset: Asset) {
     const lines = new Set((asset.unused ?? []).map((one) => one.why))
-    if (lines.size) say(`${name}: ${[...lines].join("; ")}`)
+    if (lines.size) this.note(`${name}: ${[...lines].join("; ")}`)
   }
 
   seek(name: string, at: number) {
@@ -2562,7 +2570,7 @@ export class CanvasStore {
       },
       refused: (error) => {
         settle()
-        say(`Couldn't render ${name}`, error)
+        this.note(`Couldn't render ${name}`, error)
       },
     })
   }
@@ -2615,7 +2623,7 @@ export class CanvasStore {
         : formatted.retryable
           ? { label: "Retry", run: retryTarget }
           : { label: "View", run: jump }
-    say(formatted.headline, undefined, {
+    this.note(formatted.headline, undefined, {
       action,
       remedy: formatted.remedy,
       technical: formatted.technical,
@@ -2628,7 +2636,7 @@ export class CanvasStore {
     if (!rec?.asset) return
     if (!this.ports.machines().length) {
       this.patchUiById(rec.id, { waiting: {} })
-      say(`No machine is up to render ${name} on: rent one, and it renders there`, undefined, {
+      this.note(`No machine is up to render ${name} on: rent one, and it renders there`, undefined, {
         action: { label: "Rent", run: () => this.ports.rent() },
       })
       return
@@ -2653,7 +2661,7 @@ export class CanvasStore {
       },
       refused: (error) => {
         settle()
-        say(`Couldn't put ${name}'s video together`, error)
+        this.note(`Couldn't put ${name}'s video together`, error)
       },
     })
   }
@@ -2751,7 +2759,7 @@ export class CanvasStore {
       refused: (error) => {
         shown?.drop()
         if (edit) this.history.forget(edit)
-        say(`Couldn't ${what} ${name}`, error)
+        this.note(`Couldn't ${what} ${name}`, error)
         then?.refused?.()
       },
       gone: () => {
@@ -2892,7 +2900,7 @@ export class CanvasStore {
     const key = rec.localName
     const next = nextVersion(asset, file)
     if (!next) {
-      say(`${name} already has that image`)
+      this.note(`${name} already has that image`)
       return false
     }
     const edit = merged ?? this.step(`Added ${what} to ${key}`, [key])
@@ -2953,7 +2961,7 @@ export class CanvasStore {
         const next = cur?.asset && nextVersion(cur.asset, { sha256: source.slice("sha256:".length), field })
         if (!cur || !next) {
           releaseOwed()
-          say(cur ? `${cur.localName} already has that image` : `Couldn't add ${what} to ${key}: the box is gone`)
+          this.note(cur ? `${cur.localName} already has that image` : `Couldn't add ${what} to ${key}: the box is gone`)
           return
         }
         const edit = this.step(`Added ${what} to ${cur.localName}`, [cur.localName])
@@ -2978,7 +2986,7 @@ export class CanvasStore {
             gone: () => {
               failed = true
               dismiss(note)
-              say(`Couldn't add ${what} to ${key}: the box is gone`)
+              this.note(`Couldn't add ${what} to ${key}: the box is gone`)
             },
           },
         )
@@ -2991,7 +2999,7 @@ export class CanvasStore {
       (error) => {
         end()
         releaseOwed()
-        if (!this.retired && !isProjectRetired(error)) say(`Couldn't add to ${key}`, error)
+        if (!this.retired && !isProjectRetired(error)) this.note(`Couldn't add to ${key}`, error)
       },
     )
   }
@@ -3002,7 +3010,7 @@ export class CanvasStore {
     if (!rec || !asset || asset.timeline || madeHere(asset.tool)) return false
     const key = rec.localName
     if (!asset.tool && asset.kind !== file.field) {
-      say(`${key} is ${an(asset.kind)} ${asset.kind} box, so it can't take ${an(file.field)} ${file.field}`)
+      this.note(`${key} is ${an(asset.kind)} ${asset.kind} box, so it can't take ${an(file.field)} ${file.field}`)
       return true
     }
     const own = file.from !== undefined && nameKey(file.from) === nameKey(key)
@@ -3026,7 +3034,7 @@ export class CanvasStore {
     const key = rec.localName
     if (rec.asset.tool === tool.id) return
     const wont = wontGoOn(tool, rec.asset, key)
-    if (wont) return void say(wont)
+    if (wont) return void this.note(wont)
     if (readsBox(tool, rec.asset)) return void this.madeFrom(key, rec.asset, tool)
     rewriteStore.abortNode(this.projectId, rec.id)
     void this.save(key)
@@ -3086,9 +3094,9 @@ export class CanvasStore {
           },
           write,
         ),
-      (error) => say(`Couldn't make a box from ${from}`, error),
+      (error) => this.note(`Couldn't make a box from ${from}`, error),
     )
-    if (this.focusedName.get()) say(`Made ${name} from ${from}`)
+    if (this.focusedName.get()) this.note(`Made ${name} from ${from}`)
     else this.ports.openHere(name)
   }
 
@@ -3121,7 +3129,7 @@ export class CanvasStore {
       {
         done: (answer) => {
           pruneTyped()
-          answer.warnings?.forEach((line) => say(line))
+          answer.warnings?.forEach((line) => this.note(line))
         },
         refused: () => dismiss(note),
       },
@@ -3236,7 +3244,7 @@ export class CanvasStore {
       },
     }
     if (landed.length > 1) {
-      return void say(
+      return void this.note(
         `${landed.length} renders are ready: ${[...new Set(landed.map((one) => this.getById(one.id)?.localName ?? one.name))].join(", ")}`,
         undefined,
         { action: viewAction },
@@ -3244,7 +3252,7 @@ export class CanvasStore {
     }
     const target = currentName()
     const noun = this.get(target)?.asset?.noun ?? "take"
-    say(`${noun.charAt(0).toUpperCase()}${noun.slice(1)} ${number} of ${target} is ready`, undefined, {
+    this.note(`${noun.charAt(0).toUpperCase()}${noun.slice(1)} ${number} of ${target} is ready`, undefined, {
       action: viewAction,
       picture: sha256 && this.projectId ? { project: this.projectId, sha256 } : undefined,
     })
@@ -3378,7 +3386,7 @@ export class CanvasStore {
         }
         this.readAfter([id])
         const currentName = this.getById(id)?.localName ?? name
-        say(`Canceled ${name}'s render`, undefined, { action: { label: "Undo", run: () => this.run(currentName) } })
+        this.note(`Canceled ${name}'s render`, undefined, { action: { label: "Undo", run: () => this.run(currentName) } })
       },
       refused: (error) => {
         const current = this.getById(id)
@@ -3392,7 +3400,7 @@ export class CanvasStore {
           render: clearCancelingOverlay(cur.render),
           ...(restoreRun && priorRun ? { run: priorRun } : {}),
         }))
-        say(`Couldn't cancel ${name}`, error)
+        this.note(`Couldn't cancel ${name}`, error)
       },
     })
   }
@@ -3761,7 +3769,7 @@ export class CanvasStore {
         done: () => keepLastWord(project, null, word.action),
         refused: (error) => {
           keepLastWord(project, null, word.action)
-          say(`Couldn't save what you typed in ${word.name}`, error)
+          this.note(`Couldn't save what you typed in ${word.name}`, error)
         },
       })
     }
@@ -3830,7 +3838,7 @@ export class CanvasStore {
           this.typedAnswered(id, answer, fields, Boolean(opts.typed))
           const ackSeq = nextProjectOrder()
           this.applyOverlayEvent(id, { type: "server_ack", op: "write", ackSeq, etag: answer.etag })
-          for (const warning of answer.warnings ?? []) say(warning)
+          for (const warning of answer.warnings ?? []) this.note(warning)
           this.readAfter([id])
           this.keepWords(id)
           settledPromise(true)
@@ -3846,7 +3854,7 @@ export class CanvasStore {
               failedFields: fields,
               fallbackSeq: nextProjectOrder(),
             })
-            say(`Couldn't ${what}`, error)
+            this.note(`Couldn't ${what}`, error)
           }
           this.keepWords(id)
           this.history.forget(edit)
@@ -3955,7 +3963,7 @@ export class CanvasStore {
       {
         done: (answer) => {
           pruneTyped()
-          answer.warnings?.forEach((line) => say(line))
+          answer.warnings?.forEach((line) => this.note(line))
         },
       },
     )
@@ -4005,8 +4013,8 @@ export class CanvasStore {
       {
         done: (answer) => {
           pruneTyped()
-          answer.warnings?.forEach((line) => say(line))
-          say(`Pinned ${label} setup`)
+          answer.warnings?.forEach((line) => this.note(line))
+          this.note(`Pinned ${label} setup`)
         },
       },
     )
@@ -4274,7 +4282,7 @@ export class CanvasStore {
     if (asset.timeline) {
       const clips = asset.timeline.tracks[0]?.clips ?? []
       const taken = given.flatMap((name) => clipOf(this, name, asset.timeline?.fps ?? 24) ?? [])
-      if (taken.length < given.length) say("Only videos and images can go in an Edit for now")
+      if (taken.length < given.length) this.note("Only videos and images can go in an Edit for now")
       if (!taken.length) return
       void this.setFields(target, { timeline: wire([...clips, ...taken]) })
       this.join(target)
@@ -4295,7 +4303,7 @@ export class CanvasStore {
     if (!slot) return
     const wrong = given.find((name) => slot.accept && this.kindOf(name, target) !== slot.accept)
     if (wrong) {
-      return void say(
+      return void this.note(
         `${slot.label} takes ${slot.accept === "image" ? "an image" : slot.accept === "video" ? "a video" : "audio"}, and ${wrong} isn't ${slot.accept === "audio" ? "audio" : "one"}`,
       )
     }
@@ -4419,7 +4427,7 @@ export class CanvasStore {
           this.ports.readAgain([targetName], true)
           this.history.forget(edit)
           dismiss(note)
-          say(`Couldn't delete ${name}`, error)
+          this.note(`Couldn't delete ${name}`, error)
         },
       })
     }
@@ -4502,7 +4510,7 @@ export class CanvasStore {
   }
 
   private offer(edit: string, message: string): number {
-    const note = say(message, undefined, { action: { label: "Undo", run: () => this.undo({ edit }) } })
+    const note = this.note(message, undefined, { action: { label: "Undo", run: () => this.undo({ edit }) } })
     this.offers.set(edit, note)
     return note
   }
@@ -4545,7 +4553,7 @@ export class CanvasStore {
     this.typing = null
     const verb = back ? "undo" : "redo"
     dismiss(this.stepped)
-    const note = say(`${back ? "Undone" : "Redone"}: ${taken.length} ${taken.length === 1 ? "edit" : "edits"}`)
+    const note = this.note(`${back ? "Undone" : "Redone"}: ${taken.length} ${taken.length === 1 ? "edit" : "edits"}`)
     this.stepped = note
     this.outbox.add<HistoryStepped>({
       send: (once, action) => this.client[verb](id, { to: entry }, { once, action }),
@@ -4553,18 +4561,18 @@ export class CanvasStore {
         shown.forEach((one) => one.settle())
         if (answer.lost?.length) {
           dismiss(note)
-          this.stepped = say(
+          this.stepped = this.note(
             `${back ? "Undone" : "Redone"}: ${taken.length} ${taken.length === 1 ? "edit" : "edits"}. ${lostSaid(answer.lost)}`,
           )
         }
-        if (answer.stopped) say(`Couldn't ${verb} them all`, new ApiError(409, answer.stopped))
+        if (answer.stopped) this.note(`Couldn't ${verb} them all`, new ApiError(409, answer.stopped))
         this.history.read()
       },
       refused: (error) => {
         shown.forEach((one) => one.release())
         for (const target of listed) this.history.unmark(target)
         dismiss(note)
-        say(`Couldn't ${verb} them`, error)
+        this.note(`Couldn't ${verb} them`, error)
         this.history.read()
       },
     })
@@ -4580,7 +4588,7 @@ export class CanvasStore {
     const verb = back ? "undo" : "redo"
     for (const edit of this.history.editsOf(target)) dismiss(this.offers.get(edit) ?? 0)
     dismiss(this.stepped)
-    const note = say(`${back ? "Undone" : "Redone"}: ${words}`, undefined, {
+    const note = this.note(`${back ? "Undone" : "Redone"}: ${words}`, undefined, {
       action: { label: back ? "Redo" : "Undo", run: () => (back ? this.redo(target) : this.undo(target)) },
     })
     this.stepped = note
@@ -4590,7 +4598,7 @@ export class CanvasStore {
         shown.settle()
         if (answer.lost?.length) {
           dismiss(note)
-          this.stepped = say(`${back ? "Undone" : "Redone"}: ${words}. ${lostSaid(answer.lost)}`, undefined, {
+          this.stepped = this.note(`${back ? "Undone" : "Redone"}: ${words}. ${lostSaid(answer.lost)}`, undefined, {
             action: { label: back ? "Redo" : "Undo", run: () => (back ? this.redo(target) : this.undo(target)) },
           })
         }
@@ -4603,7 +4611,7 @@ export class CanvasStore {
         if (error instanceof ApiError && error.body.code === "history_unknown" && target.edit) {
           this.history.forget(target.edit)
         } else {
-          say(`Couldn't ${verb} ${words}`, error)
+          this.note(`Couldn't ${verb} ${words}`, error)
         }
         this.history.read()
       },
@@ -5804,7 +5812,7 @@ export class CanvasStore {
       },
       refused: (error) => {
         this.movesOwed = false
-        say("Couldn't save that move", error)
+        this.note("Couldn't save that move", error)
         for (const [id, { target }] of sent) {
           const rec = this.getById(id)
           if (!rec) continue
@@ -5884,7 +5892,7 @@ export class CanvasStore {
       landed: (error) => (error.status === 404 ? { from, to: free, versions: 0 } : undefined),
       refused: (error) => {
         this.history.forget(edit)
-        say(`Couldn't rename ${from}`, error)
+        this.note(`Couldn't rename ${from}`, error)
         const cur = this.getById(id)
         const revertTo = cur?.serverName ?? from
         const effects = this.applyOverlayEvent(id, {

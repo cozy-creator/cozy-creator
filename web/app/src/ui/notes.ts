@@ -14,6 +14,8 @@ export interface Note {
   copy?: string
   /** A small picture of what it's about: a take's thumbnail, by its project and file (cl-937). */
   picture?: { project: string; sha256: string }
+  /** The project this note belongs to, so locking/retiring an encrypted project purges it from history too. */
+  project?: string
 }
 
 /** Notes the pointer is on. While it's on any, none goes: one gone from under it moves the rest, and the one reached for stays put. */
@@ -33,7 +35,13 @@ export const unread = signal(0)
 /** What's open over the notes: the history, or one note in full (`back`: Esc goes back to the history). */
 export const opened = signal<{ history: true } | { note: number; back: boolean } | null>(null)
 let last = 0
+let activeProject: string | undefined
 const timers = new Map<number, ReturnType<typeof setTimeout>>()
+
+/** Sets the currently open project so project-scoped notes created without an explicit `offer.project` are still tagged. */
+export function setNoteProject(project: string | undefined) {
+  activeProject = project
+}
 
 /** Every note goes by itself (Paul, 11-16): after this long, or `OFFERED_MS` with something to press. */
 const SAID_MS = 6_000
@@ -61,6 +69,7 @@ export interface SayOffer {
   remedy?: string
   technical?: string
   copy?: string
+  project?: string
 }
 
 export function say(message: string, error?: unknown, offer?: SayOffer): number {
@@ -69,8 +78,9 @@ export function say(message: string, error?: unknown, offer?: SayOffer): number 
   const technical = offer?.technical ?? formatted?.technical
   const remedy = offer?.remedy ?? formatted?.remedy
   const copy = offer?.copy ?? formatted?.copy ?? technical
+  const project = offer?.project ?? offer?.picture?.project ?? activeProject
   const id = ++last
-  const note: Note = { id, message: text, remedy, technical, action: offer?.action, copy, picture: offer?.picture }
+  const note: Note = { id, message: text, remedy, technical, action: offer?.action, copy, picture: offer?.picture, project }
   const live = notes.get()
   const overflow = live.length - 7
   if (overflow > 0) {
@@ -167,6 +177,46 @@ export function clearHistory() {
   markAllViewed()
   const open = opened.get()
   if (open && "note" in open) close()
+}
+
+/** Drops every live toast, history entry, unread count, and timer belonging to `project` (used when locking/retiring a project). */
+export function purgeProjectNotes(project: string) {
+  const purged = new Set<number>()
+  const curNotes = notes.get()
+  const nextNotes = curNotes.filter((note) => {
+    if (note.project === project) {
+      purged.add(note.id)
+      return false
+    }
+    return true
+  })
+  const curPast = past.get()
+  const nextPast = curPast.filter((note) => {
+    if (note.project === project) {
+      purged.add(note.id)
+      return false
+    }
+    return true
+  })
+  if (purged.size === 0) return
+  for (const id of purged) {
+    clearTimer(id)
+    held.delete(id)
+    expanded.delete(id)
+    acted.delete(id)
+  }
+  if (nextNotes.length !== curNotes.length) notes.set(nextNotes)
+  if (nextPast.length !== curPast.length) past.set(nextPast)
+  const curUnviewed = unviewed.get()
+  let removedUnviewed = false
+  const nextUnviewed = new Set<number>()
+  for (const id of curUnviewed) {
+    if (purged.has(id)) removedUnviewed = true
+    else nextUnviewed.add(id)
+  }
+  if (removedUnviewed) setUnviewed(nextUnviewed)
+  const open = opened.get()
+  if (open && "note" in open && purged.has(open.note)) close()
 }
 
 /** What its one line leaves out, beyond words cut short: technical diagnostics when separated, else the error's text past its message and remedy. */

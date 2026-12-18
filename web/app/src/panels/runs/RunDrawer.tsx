@@ -1,9 +1,8 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import type { RunList } from "../../api/calcifer"
-import type { RunFilter } from "../../api/client"
+import type { Run } from "../../api/calcifer"
 import { CopyError, runText } from "../../ui/CopyError"
 import { Link, Navigate, useParams } from "react-router-dom"
-import { runFullQuery, runQuery, runsAfter } from "../../api/queries"
+import { applyRunsToLists, newerRun, runFullQuery, runQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useTo } from "../../app/Shell"
 import { useProjectHref, useProjectId } from "../../app/project"
@@ -80,11 +79,8 @@ function NumberedRun() {
                 void cancel.run(async () => {
                   if (!project) return
                   const updated = await client.cancelRun({ project, run: run.id })
-                  queries.setQueryData(["project-run", project, updated.number], updated)
-                  for (const [key, list] of queries.getQueriesData<RunList>({ queryKey: ["project-runs"] })) {
-                    if (!list || key[1] !== project) continue
-                    queries.setQueryData<RunList>(key, runsAfter(list, key[2] as RunFilter, [updated]).list)
-                  }
+                  queries.setQueryData<Run>(["project-run", project, updated.number], (prev) => newerRun(prev, updated))
+                  applyRunsToLists(queries, project, [updated])
                   return updated
                 })
               }

@@ -1,7 +1,5 @@
 /**
  * Pure state and CRDT helpers for the Original <-> Enhanced prompt accordion (#4502).
- *
- * Zero DOM or React dependencies so every invariant can be unit-tested directly under Node 24.
  */
 import type { EnhancedEntry, EnhancedMap } from "./rewrite"
 
@@ -77,20 +75,6 @@ export function showEnhancedFallbackCue(
   streaming: boolean,
 ): boolean {
   return viewMode === "enhanced" && !streaming && !hasActiveEnhanced(entry)
-}
-
-/**
- * Whether to show the subtle `"Using original prompt"` hint while viewing Original:
- * true whenever Original has non-empty text, no active Enhanced positive prompt will override it,
- * and a rewrite is not actively streaming.
- */
-export function showUsingOriginalHint(
-  viewMode: PromptViewMode,
-  entry: EnhancedEntry | undefined,
-  originalPrompt: string,
-  streaming: boolean,
-): boolean {
-  return viewMode === "original" && !streaming && originalPrompt.trim().length > 0 && !hasActiveEnhanced(entry)
 }
 
 /** Matches `Cmd/Ctrl+Shift+E` for triggering live prompt rewrite / regenerate from inside a prompt box. */

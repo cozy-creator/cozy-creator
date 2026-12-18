@@ -1,8 +1,7 @@
-import type { Asset, Card, NoGpu, NoRoom, Standing } from "../../api/calcifer"
+import type { Asset, NoGpu, NoRoom, Standing } from "../../api/calcifer"
 import type { Entity } from "../../types"
 import { transitionOverlay, type OverlayEffect } from "./nodeOverlay"
 import {
-  QUIET_RENDER,
   deriveEffectiveAsset,
   deriveEffectiveEntity,
   type MutationSeq,
@@ -146,22 +145,6 @@ function sameStringList(a?: readonly string[], b?: readonly string[]): boolean {
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
   return true
 }
-
-export function createIdleRecord(id: NodeId, asset: Asset, card: Card): NodeRecord {
-  return {
-    id,
-    localName: asset.name,
-    serverName: asset.name,
-    serverAsset: asset,
-    serverCard: card,
-    asset,
-    overlay: { kind: "idle" },
-    pose: { kind: "synced", card },
-    render: QUIET_RENDER,
-    ui: {},
-  }
-}
-
 /**
  * Pure snapshot reconciliation over `Map<NodeId, NodeRecord>`.
  * Runs every tracked node through ONE exhaustive `transitionOverlay()` switch and collects genuinely fresh server elements.

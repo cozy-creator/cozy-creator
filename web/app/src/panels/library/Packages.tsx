@@ -10,6 +10,9 @@ import { Confirm, Failure, Section, useAsk, useDevMode, useSignedIn } from "../c
 import { shown, stamp } from "../format"
 import { OnMachine } from "../machines/OnMachine"
 import { LibraryFrame } from "./Library"
+import { useOffsetList } from "./usePagedList"
+
+const BROWSE_PAGE = 50
 
 type PackagesTab = "installed" | "browse"
 
@@ -128,15 +131,18 @@ function BrowseInstallTab() {
   const dev = useDevMode()
   const [typed, setTyped] = useState("")
   const q = useDeferredValue(typed.trim())
-  const [limit, setLimit] = useState(50)
   const [localPackage, setLocalPackage] = useState("")
   const [localWasmPath, setLocalWasmPath] = useState("")
   const [localInterfacePath, setLocalInterfacePath] = useState("")
   const [localVersion, setLocalVersion] = useState("")
-  const { data, error } = useQuery({
-    queryKey: ["tools-browse", q, limit],
-    queryFn: ({ signal }) => client.browseTools(q, limit, signal),
-    staleTime: 60_000,
+  const { items: browsed, loaded, error, remaining, hasMore, loadingMore, loadMore } = useOffsetList({
+    queryKey: ["tools-browse", q],
+    pageSize: BROWSE_PAGE,
+    fetchPage: (offset, signal) => client.browseTools(q, BROWSE_PAGE, signal, offset),
+    itemsOf: (page) => page.packages,
+    remainingOf: (page) => page.older,
+    keyOf: (pkg) => pkg.package,
+    fixedStep: true,
   })
 
   const refresh = () => {
@@ -147,8 +153,8 @@ function BrowseInstallTab() {
 
   // Filter out legacy non-WASM Python packages: only `.wasm` packages are installable.
   const wasmCatalog = useMemo(
-    () => (data?.packages ?? []).filter((pkg) => pkg.wasm),
-    [data],
+    () => browsed.filter((pkg) => pkg.wasm),
+    [browsed],
   )
 
   const installHub = (pkg: BrowsedPackage) =>
@@ -226,7 +232,7 @@ function BrowseInstallTab() {
             ))}
           </ul>
         ) : (
-          data && (
+          loaded && (
             <p className="muted">
               {q
                 ? dev
@@ -238,13 +244,14 @@ function BrowseInstallTab() {
             </p>
           )
         )}
-        {Boolean(data?.older) && (
+        {hasMore && (
           <button
             type="button"
             className="tb"
-            onClick={() => setLimit(Math.min(200, limit + 50))}
+            disabled={loadingMore}
+            onClick={loadMore}
           >
-            Show {data?.older} more
+            {loadingMore ? "Loading…" : `Show ${remaining} more`}
           </button>
         )}
       </Section>

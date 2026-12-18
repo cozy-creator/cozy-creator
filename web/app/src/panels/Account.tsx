@@ -213,11 +213,20 @@ export function Account() {
   if (channel) return <Navigate replace to={to()} />
 
   const changed = () => {
-    void queries.invalidateQueries({ queryKey: ["account"] })
-    void queries.invalidateQueries({ queryKey: ["status"] })
-    void queries.invalidateQueries({ queryKey: ["machines"] })
-    void queries.invalidateQueries({ queryKey: ["packages"] })
-    void queries.invalidateQueries({ queryKey: ["models"] })
+    for (const key of [
+      "account",
+      "status",
+      "machines",
+      "packages",
+      "package",
+      "tools-browse",
+      "models",
+      "model",
+      "datasets",
+      "dataset",
+    ]) {
+      void queries.invalidateQueries({ queryKey: [key] })
+    }
   }
 
   const signedIn = who?.logged_in && who.account

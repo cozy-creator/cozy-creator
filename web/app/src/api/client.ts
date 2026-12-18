@@ -221,7 +221,7 @@ export interface DatasetSummary {
 
 export interface DatasetSearch {
   datasets: DatasetSummary[]
-  search: { total: number; limit: number; offset: number }
+  search: { total: number; limit: number; capped: boolean }
 }
 
 export interface DatasetRelease {
@@ -231,12 +231,17 @@ export interface DatasetRelease {
   file_count: number
   total_bytes: number
   created_at: string
+  warnings?: string[]
 }
 
 export interface DatasetSnapshot {
   id: string
+  length: number
   file_count: number
   total_bytes: number
+  source?: unknown
+  splits?: unknown
+  metadata?: unknown
   releases: string[]
   created_at: string
 }
@@ -743,9 +748,10 @@ export class Client {
   }
 
   /** The Hub's packages that make media, for the separate Browse & Install menu. */
-  browseTools(q: string, limit: number, signal?: AbortSignal): Promise<Browsed> {
+  browseTools(q: string, limit: number, signal?: AbortSignal, offset?: number): Promise<Browsed> {
     const asked = new URLSearchParams({ limit: String(limit) })
     if (q) asked.set("q", q)
+    if (offset) asked.set("offset", String(offset))
     return this.json(`/v1/tools/browse?${asked}`, { signal })
   }
 
@@ -810,9 +816,10 @@ export class Client {
 
   // Runs
 
-  runs(id: string, filter: RunFilter, limit: number, signal?: AbortSignal): Promise<RunList> {
+  runs(id: string, filter: RunFilter, limit: number, signal?: AbortSignal, before?: number): Promise<RunList> {
     const query = new URLSearchParams({ limit: String(limit) })
     for (const [name, value] of Object.entries(filter)) if (value) query.set(name, value)
+    if (before !== undefined) query.set("before", String(before))
     return this.json(`${project(id)}/runs?${query}`, { signal })
   }
 
@@ -927,7 +934,6 @@ export class Client {
     return this.opened(`${machine(name)}/logs/${log}?lines=${lines}${place}`, signal)
   }
 
-  /** Its GPUs' use, a reading each second while the stream is read (cl-1100). */
   // Packages
 
   packages(q: string, limit: number, signal?: AbortSignal): Promise<PackageSearch> {
@@ -953,12 +959,13 @@ export class Client {
   // Models
 
   /** The Hub's models: of `family` and `role` only when said, and with no `noTag` (`nsfw` leaves out models that make sexual or nude images). */
-  models(q: string, limit: number, signal?: AbortSignal, only: { family?: string; role?: "model" | "lora"; noTag?: string } = {}): Promise<ModelSearch> {
+  models(q: string, limit: number, signal?: AbortSignal, only: { family?: string; role?: "model" | "lora"; noTag?: string; offset?: number } = {}): Promise<ModelSearch> {
     const asked = new URLSearchParams({ limit: String(limit) })
     if (q) asked.set("q", q)
     if (only.family) asked.set("family", only.family)
     if (only.role) asked.set("role", only.role)
     if (only.noTag) asked.set("no_tag", only.noTag)
+    if (only.offset) asked.set("offset", String(only.offset))
     return this.json(`/v1/models?${asked}`, { signal })
   }
 
@@ -977,9 +984,10 @@ export class Client {
 
   // Datasets
 
-  datasets(q: string, limit: number, signal?: AbortSignal): Promise<DatasetSearch> {
+  datasets(q: string, limit: number, signal?: AbortSignal, offset?: number): Promise<DatasetSearch> {
     const asked = new URLSearchParams({ limit: String(limit) })
     if (q) asked.set("q", q)
+    if (offset) asked.set("offset", String(offset))
     return this.json(`/v1/datasets?${asked}`, { signal })
   }
 

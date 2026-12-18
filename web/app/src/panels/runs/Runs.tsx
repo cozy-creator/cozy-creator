@@ -1,7 +1,7 @@
-import { useQuery } from "@tanstack/react-query"
-import { useState } from "react"
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query"
+import { useMemo } from "react"
 import { Link, useSearchParams } from "react-router-dom"
-import { machinesQuery, projectQuery, runsQuery } from "../../api/queries"
+import { machinesQuery, projectQuery, runsInfiniteQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useProjectId, useTo } from "../../app/Shell"
 import type { Run } from "../../api/calcifer"
@@ -64,12 +64,31 @@ export function Runs() {
   const { data: project } = useQuery({ ...projectQuery(client, stream, id ?? ""), enabled: Boolean(id) })
   const boxes = boxesOf(project)
   const [params, setParams] = useSearchParams()
-  const [limit, setLimit] = useState(PAGE)
   const status = params.get("status") ?? ""
   const machine = params.get("machine") ?? ""
-  const { data, error } = useQuery({ ...runsQuery(client, id ?? "", { status, machine }, limit), enabled: Boolean(id) })
+  const { data, error, hasNextPage, isFetchingNextPage, fetchNextPage } = useInfiniteQuery({
+    ...runsInfiniteQuery(client, id ?? "", { status, machine }, PAGE),
+    enabled: Boolean(id),
+  })
   const { data: machines } = useQuery(machinesQuery(client))
-  const runs = data?.runs ?? []
+  const runs = useMemo(() => {
+    if (!data) return []
+    const seen = new Set<string>()
+    const out: Run[] = []
+    for (const page of data.pages) {
+      for (const run of page.runs) {
+        if (seen.has(run.id)) continue
+        seen.add(run.id)
+        out.push(run)
+      }
+    }
+    return out
+  }, [data])
+  const older = data?.pages.at(-1)?.older ?? 0
+  const unreadable = useMemo(
+    () => [...new Set(data?.pages.flatMap((page) => page.unreadable ?? []) ?? [])],
+    [data],
+  )
   const now = useNow(runs.some((run) => !settled(run)))
 
   const set = (name: string, value: string | null) => {
@@ -133,14 +152,14 @@ export function Runs() {
           )}
         </p>
       )}
-      {data?.unreadable?.map((line) => (
+      {unreadable.map((line) => (
         <p className="muted" key={line}>
           Couldn't read {line}
         </p>
       ))}
-      {Boolean(data?.older) && (
-        <button type="button" className="tb" onClick={() => setLimit(Math.min(1000, limit + 200))}>
-          Show {data?.older} older
+      {hasNextPage && older > 0 && (
+        <button type="button" className="tb" disabled={isFetchingNextPage} onClick={() => void fetchNextPage()}>
+          {isFetchingNextPage ? "Loading…" : `Show ${older} older`}
         </button>
       )}
     </DrawerFrame>

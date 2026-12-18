@@ -431,6 +431,8 @@ pub(crate) async fn change(
 pub(crate) struct Browsing {
     q: Option<String>,
     limit: Option<u32>,
+    #[serde(default)]
+    offset: u32,
     hub: Option<String>,
 }
 
@@ -447,10 +449,10 @@ pub(crate) async fn browse(
     let limit = asked.limit.unwrap_or(LISTED).clamp(1, MOST_BROWSED);
     let reader = api.machines.hubs.reader(&hub).map_err(Refusal)?;
     let found = reader
-        .search_packages(q, limit)
+        .search_packages_page(q, limit, asked.offset)
         .await
         .map_err(|why| Refusal(cards::refusal(why)))?;
-    let older = (found.search.total - found.packages.len() as i64).max(0);
+    let older = (found.search.total - asked.offset as i64 - found.packages.len() as i64).max(0);
     let root = api.machines.hubs.home().root();
     let installed_wasm = Arc::new(api.packages.installed_package_names());
     let rows = found

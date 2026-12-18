@@ -1,16 +1,16 @@
 /**
  * Universal Live Prompt Rewriter (`POST /v1/projects/{id}/rewrite` SSE) and
  * Asset Auto-Description (`POST /v1/projects/{id}/assets/{name}/caption`) helpers.
- *
- * Pure module with zero DOM or React dependencies so it can be unit-tested directly under Node 24.
  */
 import type { Tool, ToolRewriter } from "../api/calcifer"
+import { readEvents } from "../api/events"
 import { isAutoTool, isAuxiliaryModelSlot, PRIMARY_MODEL_SLOTS, slotLeaf, stripRelease } from "./autoRoute"
 
 export type RewriteMode = "auto" | "expand" | "polish" | "shorten"
 
 export const DEFAULT_REWRITER_LABEL = "Qwen-4"
 
+/** Matches `RewriteHttpRequest` in `crates/calcifer/src/project/vlm_routes.rs`. */
 export interface RewritePromptRequest {
   tool?: string
   asset?: string
@@ -21,6 +21,7 @@ export interface RewritePromptRequest {
   mode?: RewriteMode
   aspect_ratio?: string
   include_images?: boolean
+  supports_negative?: boolean
   rewriter?: string
 }
 
@@ -49,17 +50,11 @@ export interface RewriteErrorEvent {
   message: string
 }
 
-export type RewriteSseEvent =
+type RewriteSseEvent =
   | { type: "delta"; text: string }
   | { type: "negative_delta"; text: string }
   | { type: "done"; done: RewriteDoneEvent }
   | { type: "error"; error: RewriteErrorEvent }
-
-export interface RewriteSseState {
-  buffer: string
-  event: string
-  data: string[]
-}
 
 export interface RewriteStreamHandlers {
   onDelta?: (text: string) => void
@@ -69,6 +64,7 @@ export interface RewriteStreamHandlers {
   signal?: AbortSignal
 }
 
+/** Matches `CaptionAssetRequest` in `crates/calcifer/src/project/vlm_routes.rs`. */
 export interface CaptionAssetRequest {
   version?: number
   dry_run?: boolean
@@ -78,13 +74,7 @@ export interface CaptionAssetResponse {
   description: string
 }
 
-export function createRewriteSseState(): RewriteSseState {
-  return { buffer: "", event: "", data: [] }
-}
-
-function dispatchFrame(eventName: string, dataLines: string[]): RewriteSseEvent | null {
-  if (!dataLines.length) return null
-  const raw = dataLines.join("\n")
+function dispatchRewriteEvent(eventName: string, raw: string): RewriteSseEvent | null {
   let parsed: unknown
   try {
     parsed = JSON.parse(raw)
@@ -108,33 +98,14 @@ function dispatchFrame(eventName: string, dataLines: string[]): RewriteSseEvent 
   }
   const obj = parsed as Record<string, unknown>
 
-  if (eventName === "negative_delta") {
-    const text =
-      typeof obj.negative_delta === "string"
-        ? obj.negative_delta
-        : typeof obj.delta === "string"
-          ? obj.delta
-          : typeof obj.text === "string"
-            ? obj.text
-            : null
-    return text !== null ? { type: "negative_delta", text } : null
-  }
-
-  if (
-    eventName === "delta" ||
-    (eventName === "" && (typeof obj.delta === "string" || typeof obj.negative_delta === "string"))
-  ) {
+  if (eventName === "delta") {
     if (typeof obj.negative_delta === "string") {
       return { type: "negative_delta", text: obj.negative_delta }
     }
-    const text = typeof obj.delta === "string" ? obj.delta : typeof obj.text === "string" ? obj.text : null
-    return text !== null ? { type: "delta", text } : null
+    return typeof obj.delta === "string" ? { type: "delta", text: obj.delta } : null
   }
 
-  if (
-    eventName === "done" ||
-    (eventName === "" && (typeof obj.text === "string" || typeof obj.prompt === "string") && typeof obj.profile === "string")
-  ) {
+  if (eventName === "done") {
     const text = typeof obj.text === "string" ? obj.text : typeof obj.prompt === "string" ? obj.prompt : ""
     const profile = typeof obj.profile === "string" ? obj.profile : ""
     const profile_label = typeof obj.profile_label === "string" && obj.profile_label ? obj.profile_label : profile
@@ -162,131 +133,48 @@ function dispatchFrame(eventName: string, dataLines: string[]): RewriteSseEvent 
   return null
 }
 
-function processLine(state: RewriteSseState, rawLine: string, out: RewriteSseEvent[]) {
-  const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine
-  if (line === "") {
-    const event = dispatchFrame(state.event, state.data)
-    if (event) out.push(event)
-    state.event = ""
-    state.data = []
-    return
-  }
-  if (line.startsWith(":")) return
-  const colon = line.indexOf(":")
-  const field = colon < 0 ? line : line.slice(0, colon)
-  let value = colon < 0 ? "" : line.slice(colon + 1)
-  if (value.startsWith(" ")) value = value.slice(1)
-  if (field === "event") state.event = value
-  else if (field === "data") state.data.push(value)
-}
-
-/**
- * Incrementally parses text chunks from `POST /v1/projects/{id}/rewrite` (`text/event-stream`).
- * Handles split lines, `\r\n` endings, multi-line `data:` payloads, keepalive comments (`: ...`),
- * malformed JSON safety, and trailing buffer flushing when `flush` is true.
- */
-export function parseRewriteSseChunk(state: RewriteSseState, chunk: string, flush = false): RewriteSseEvent[] {
-  const events: RewriteSseEvent[] = []
-  state.buffer += chunk
-
-  for (let end = state.buffer.indexOf("\n"); end >= 0; end = state.buffer.indexOf("\n")) {
-    const line = state.buffer.slice(0, end)
-    state.buffer = state.buffer.slice(end + 1)
-    processLine(state, line, events)
-  }
-
-  if (flush) {
-    if (state.buffer.length > 0) {
-      const tail = state.buffer
-      state.buffer = ""
-      processLine(state, tail, events)
-    }
-    if (state.data.length > 0) {
-      const event = dispatchFrame(state.event, state.data)
-      if (event) events.push(event)
-    }
-    state.event = ""
-    state.data = []
-  }
-
-  return events
-}
-
-/** Consumes a `ReadableStream<Uint8Array<ArrayBuffer>>` from `POST /v1/projects/{id}/rewrite` and dispatches SSE callbacks. */
+/** Consumes a `ReadableStream<Uint8Array<ArrayBuffer>>` from `POST /v1/projects/{id}/rewrite` via `readEvents`. */
 export async function consumeRewriteStream(
   body: ReadableStream<Uint8Array<ArrayBuffer>>,
   handlers: RewriteStreamHandlers,
 ): Promise<RewriteDoneEvent | null> {
-  const reader = body.getReader()
-  const decoder = new TextDecoder()
-  const state = createRewriteSseState()
   let doneEvent: RewriteDoneEvent | null = null
   let errorSeen = false
 
-  const emit = (events: RewriteSseEvent[]): boolean => {
-    for (const event of events) {
-      if (handlers.signal?.aborted || doneEvent !== null || errorSeen) return true
+  await readEvents(
+    body,
+    (raw, eventName) => {
+      if (handlers.signal?.aborted || doneEvent !== null || errorSeen) return false
+      const event = dispatchRewriteEvent(eventName, raw)
+      if (!event) return true
       if (event.type === "delta") {
         handlers.onDelta?.(event.text)
-      } else if (event.type === "negative_delta") {
+        return true
+      }
+      if (event.type === "negative_delta") {
         handlers.onNegativeDelta?.(event.text)
-      } else if (event.type === "done") {
+        return true
+      }
+      if (event.type === "done") {
         doneEvent = event.done
         handlers.onDone?.(event.done)
-        return true
-      } else {
-        errorSeen = true
-        handlers.onError?.(event.error)
-        return true
+        return false
       }
-    }
-    return false
-  }
+      errorSeen = true
+      handlers.onError?.(event.error)
+      return false
+    },
+    undefined,
+    handlers.signal,
+  )
 
-  const onAbort = () => {
-    void reader.cancel(handlers.signal?.reason).catch(() => {})
+  if (!doneEvent && !errorSeen && !handlers.signal?.aborted) {
+    handlers.onError?.({
+      code: "rewrite_stream_incomplete",
+      message: "The prompt enhancer stream ended before finishing.",
+    })
   }
-  if (handlers.signal) {
-    if (handlers.signal.aborted) {
-      onAbort()
-      throw handlers.signal.reason ?? new DOMException("The operation was aborted.", "AbortError")
-    }
-    handlers.signal.addEventListener("abort", onAbort, { once: true })
-  }
-
-  try {
-    for (;;) {
-      const { value, done } = await reader.read()
-      if (handlers.signal?.aborted) {
-        throw handlers.signal.reason ?? new DOMException("The operation was aborted.", "AbortError")
-      }
-      if (done) {
-        const tail = decoder.decode()
-        emit(parseRewriteSseChunk(state, tail, true))
-        break
-      }
-      if (value) {
-        const terminal = emit(parseRewriteSseChunk(state, decoder.decode(value, { stream: true }), false))
-        if (terminal) {
-          if (handlers.signal?.aborted) {
-            throw handlers.signal.reason ?? new DOMException("The operation was aborted.", "AbortError")
-          }
-          void reader.cancel().catch(() => {})
-          break
-        }
-      }
-    }
-    if (!doneEvent && !errorSeen && !handlers.signal?.aborted) {
-      handlers.onError?.({
-        code: "rewrite_stream_incomplete",
-        message: "The prompt enhancer stream ended before finishing.",
-      })
-    }
-    return doneEvent
-  } finally {
-    handlers.signal?.removeEventListener("abort", onAbort)
-    reader.releaseLock()
-  }
+  return doneEvent
 }
 
 function modelRefOf(entry: unknown): string | undefined {

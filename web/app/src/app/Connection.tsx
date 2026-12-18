@@ -1,13 +1,13 @@
 import { QueryClient } from "@tanstack/react-query"
 import { createContext, useContext } from "react"
-import { Client, type RunFilter } from "../api/client"
+import { Client } from "../api/client"
 import { EventStream } from "../api/events"
 import { Outbox } from "../api/outbox"
 import { nextProjectOrder } from "../api/projectOrder"
-import { isCursorAtOrPast, machinesQuery, projectsQuery, runsAfter, withAssets } from "../api/queries"
+import { applyRunsToLists, isCursorAtOrPast, machinesQuery, newerRun, projectsQuery, withAssets } from "../api/queries"
 import { heardThumb } from "../api/thumbs"
 import { sameOrigin } from "../api/transport"
-import type { Asset, Machine, MachineList, ProjectState, Run, RunList, StreamEvent, CalciferStatus, ProjectEventCursor } from "../api/calcifer"
+import type { Asset, Machine, MachineList, ProjectState, Run, StreamEvent, CalciferStatus, ProjectEventCursor } from "../api/calcifer"
 import type { Project } from "../types"
 import { revokeProjectMedia } from "../canvas/Media"
 import { clearSteady } from "../canvas/RunFace"
@@ -15,7 +15,7 @@ import { rewriteStore } from "../canvas/rewriteStore"
 import type { CanvasStore } from "../canvas/CanvasStore"
 import { signal } from "../ui/signal"
 import { forgetProjectView, protectProjectView } from "./view"
-import { notes } from "../ui/notes"
+import { purgeProjectNotes } from "../ui/notes"
 
 const READ_GAP_MS = 250
 /** More than this changing at once is read whole. */
@@ -329,21 +329,22 @@ class Bridge {
     const batch = [...this.runs.values()].filter((run) => !run.project_id || !this.privateBlocked.has(run.project_id))
     this.runs.clear()
     for (const run of batch) {
-      if (run.project_id) this.queries.setQueryData(["project-run", run.project_id, run.number], run)
-      else this.jobMoved(run)
+      if (run.project_id) {
+        this.queries.setQueryData<Run>(["project-run", run.project_id, run.number], (prev) => newerRun(prev, run))
+      } else this.jobMoved(run)
       for (const listener of this.runListeners) listener(run)
     }
     const ended = batch.some((run) => run.status !== "queued" && run.status !== "in_progress")
     // A list shows a run it holds as it changes; one it doesn't hold may be new to it, so it's read again.
-    for (const [key, list] of this.queries.getQueriesData<RunList>({ queryKey: ["project-runs"] })) {
-      if (!list) continue
-      const scoped = batch.filter((run) => run.project_id === key[1])
-      if (!scoped.length) continue
-      const after = runsAfter(list, key[2] as RunFilter, scoped)
-      this.queries.setQueryData<RunList>(key, after.list)
-      // A read begun before a run ended answers with it still going, and nothing after it says otherwise.
-      const stale = ended && this.queries.isFetching({ queryKey: key, exact: true }) > 0
-      if (after.again || stale) void this.queries.invalidateQueries({ queryKey: key, exact: true }, { cancelRefetch: stale })
+    const byProject = new Map<string, Run[]>()
+    for (const run of batch) {
+      if (!run.project_id) continue
+      const list = byProject.get(run.project_id)
+      if (list) list.push(run)
+      else byProject.set(run.project_id, [run])
+    }
+    for (const [project, scoped] of byProject) {
+      applyRunsToLists(this.queries, project, scoped, { invalidateOnNew: true, ended })
     }
   }
 
@@ -427,7 +428,8 @@ class Bridge {
             this.completedRuns.delete(oldest)
           }
         }
-        this.runs.set(`${event.run.project_id ?? "job"}\0${event.run.id}`, event.run)
+        const runKey = `${event.run.project_id ?? "job"}\0${event.run.id}`
+        this.runs.set(runKey, newerRun(this.runs.get(runKey), event.run))
         if (event.run.status !== "queued" && event.run.status !== "in_progress") {
           // Terminal run updates (completed / failed / canceled) and local export landings flush immediately.
           if (this.flushTimer !== undefined) {
@@ -557,7 +559,8 @@ class Bridge {
           }
           if (event.runs?.length) {
             for (const run of event.runs) {
-              this.runs.set(`${run.project_id ?? "job"}\0${run.id}`, run)
+              const runKey = `${run.project_id ?? "job"}\0${run.id}`
+              this.runs.set(runKey, newerRun(this.runs.get(runKey), run))
             }
             this.flushRuns()
           }
@@ -611,7 +614,8 @@ export function isPrivateProjectQuery(id: string, queryKey: readonly unknown[]):
       kind !== "project-vault" &&
       kind !== "project-reference" &&
       (["canvas", "history", "asset-versions"].includes(String(kind)) || String(kind).startsWith("project"))) ||
-    (kind === "tools" && tools === id)
+    (kind === "tools" && tools === id) ||
+    kind === "named-run"
   )
 }
 
@@ -668,7 +672,7 @@ export async function connect(): Promise<Boot> {
     void queries.cancelQueries({ predicate: privateData })
     void queries.resetQueries({ predicate: privateData })
     queries.removeQueries({ predicate: privateData })
-    notes.set([])
+    purgeProjectNotes(id)
     privateViewEpoch.set(privateViewEpoch.get() + 1)
   }
   const bridge = new Bridge(queries, client, stream, canvases, (id, state) => {

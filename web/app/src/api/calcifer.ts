@@ -2247,7 +2247,11 @@ project?: string | null,
 /**
  * True when every waiter is speculative (`cozy:prepare:*`: never counts as activity against the idle timer).
  */
-speculative?: boolean, };
+speculative?: boolean,
+/**
+ * Human-readable label for a speculative preload (e.g. `Qwen-4`, or a model/package name).
+ */
+label?: string, };
 
 /**
  * `POST /v1/orgs/{org}/claim` (`{hub}`): the org is the caller's once a handle it lists shows
