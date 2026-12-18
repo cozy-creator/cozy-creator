@@ -8,7 +8,7 @@ import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { CopyPromptButton } from "./CopyPromptButton"
 import { useClosesInPlace } from "./RenderOnNew"
-import { canHaveTakeDetails, extractTakeDetails } from "./takeDetails"
+import { canHaveTakeDetails, extractTakeDetails } from "./takeDetailsData"
 import "./TakeDetails.css"
 
 /**
