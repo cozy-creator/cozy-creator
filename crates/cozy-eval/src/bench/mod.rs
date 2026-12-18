@@ -4,8 +4,8 @@
 //! - Persistent content-addressed caching (`fal`, `cozy`, `comfyui`, `eval`, `blobs`) with
 //!   idempotent seeding from verified v0.1.0 live & perf runs ([`cache`]).
 //! - 7-GPU target matrix (`B200`, `H100`, `RTX 5090`, `RTX 4090`, `RTX 5070 Ti`, `RTX 3090`,
-//!   `RTX 3060`) plus `RTX PRO 6000`, 14 model benchmark specs, canonical 5 hard image scenes +
-//!   `h3_turbo_15s` video+audio scene, [`KernelTelemetry`], and [`BenchEvalScore`] ([`schema`]).
+//!   `RTX 3060`) plus `RTX PRO 6000`, 14 model benchmark specs, TensorHub dataset suite resolution
+//!   ([`resolve_hub_bench_suite`]), [`KernelTelemetry`], and [`BenchEvalScore`] ([`schema`]).
 //! - Real isolated `cozy run` execution (`COZY_HOME` unset, disposable scratch projects), Calcifer
 //!   SSE prompt rewriting (`"default"` Qwen-4 & `"native"` Official PE), secret-safe fal.ai runner
 //!   with HTTP 410 handling, safe RAII GPU pod rental (`PodManager` / `RentedPod`), and
@@ -30,14 +30,15 @@ pub use report::{
 };
 pub use runners::{
     ComfyRunner, CozyRunner, CozyRunnerConfig, DEFAULT_POD_COMFY_DIR, FalRunner, PodManager,
-    PodRentOutcome, PromptRewriter, RentedPod, RewriteOutcome,
+    PodRentOutcome, PromptRewriter, RentedPod, RewriteOutcome, detect_machine_gpu,
 };
 pub use schema::{
-    BenchEvalScore, CacheRecord, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID, GPU_PROFILES,
-    GpuProfile, KERNEL_SETTINGS, KernelRefComparison, KernelSettingSpec, KernelTelemetry,
-    LOSSY_QUALITY_FLOOR_SSIM, LOSSY_QUALITY_FLOOR_VIE_DELTA, ModelBenchSpec, PromptCase,
-    TARGET_GPU_IDS, default_model_specs, default_prompt_cases, fallback_ref_paths_for_case,
-    find_kernel_setting, find_model_spec, gpu_profile, kernel_settings_for_arch, load_prompt_suite,
-    normalize_gpu_id, normalize_kernel_setting_id,
+    BenchEvalScore, CacheRecord, DEFAULT_BENCH_DATASET, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID,
+    GPU_PROFILES, GpuProfile, KERNEL_SETTINGS, KernelRefComparison, KernelSettingSpec,
+    KernelTelemetry, LOSSY_QUALITY_FLOOR_SSIM, LOSSY_QUALITY_FLOOR_VIE_DELTA, ModelBenchSpec,
+    PromptCase, TARGET_GPU_IDS, default_model_specs, find_kernel_setting, find_model_spec,
+    gpu_profile, kernel_settings_for_arch, load_prompt_suite, normalize_gpu_id,
+    normalize_kernel_setting_id, resolve_hub_bench_suite, resolve_hub_bench_suite_with_calcifer,
+    validate_prompt_suite_assets,
 };
 pub use serve::{DiscoveredReport, discover_reports, serve_reports};

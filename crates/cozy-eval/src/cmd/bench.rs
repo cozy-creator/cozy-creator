@@ -1,4 +1,4 @@
-//! `cozy-eval bench` CLI subcommand (`seed-cache`, `status`, `run`, `kernel-sweep`, `report`, `serve`).
+//! `cozy-eval bench` CLI subcommand (`rc`, `seed-cache`, `status`, `run`, `kernel-sweep`, `report`, `serve`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -7,17 +7,68 @@ use clap::{Args, Subcommand};
 
 use cozy_eval::bench::{
     BenchCache, BenchReportConfig, BenchScorers, ComfyRunner, CozyRunner, CozyRunnerConfig,
-    DEFAULT_POD_COMFY_DIR, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID, FalRunner, GPU_PROFILES,
-    KERNEL_SETTINGS, KernelSettingSpec, ModelBenchSpec, PodManager, PodRentOutcome, PromptCase,
-    PromptRewriter, TARGET_GPU_IDS, compute_kernel_ref_comparison, default_model_specs,
-    default_prompt_cases, find_kernel_setting, find_model_spec, generate_report, gpu_profile,
-    kernel_settings_for_arch, load_prompt_suite, normalize_gpu_id, score_record_if_needed,
-    serve_reports,
+    DEFAULT_BENCH_DATASET, DEFAULT_POD_COMFY_DIR, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID,
+    FalRunner, GPU_PROFILES, KERNEL_SETTINGS, KernelSettingSpec, ModelBenchSpec, PodManager,
+    PodRentOutcome, PromptCase, PromptRewriter, TARGET_GPU_IDS, compute_kernel_ref_comparison,
+    default_model_specs, detect_machine_gpu, find_kernel_setting, find_model_spec, generate_report,
+    gpu_profile, kernel_settings_for_arch, load_prompt_suite, normalize_gpu_id,
+    resolve_hub_bench_suite, score_record_if_needed, serve_reports, validate_prompt_suite_assets,
 };
-use cozy_eval::metrics::vlm_judge::VieScoreJudge;
+use cozy_eval::metrics::vlm_judge::{
+    CozyLlamaJudge, DEFAULT_COZY_VLM_BATCH_SIZE, DEFAULT_COZY_VLM_TARGET, MAX_COZY_RUN_BATCH_SIZE,
+    VieScoreJudge, VlmRubricPreset, validate_vlm_machine, validate_vlm_target,
+};
 use cozy_eval::{EvalError, Result};
 
 use super::{NativeScorerArgs, VlmBackendArgs, load_optional_face_id_scorer, parse_csv_list};
+
+const DEFAULT_CACHE_DIR: &str = "benchmarks/cache";
+const DEFAULT_OLD_VERSION: &str = "v0.1.0";
+const DEFAULT_FALLBACK_GPU: &str = "h100-sxm5-80gb";
+
+#[derive(Debug, Args)]
+struct BenchSuiteArgs {
+    /// TensorHub benchmark dataset (`<org>/<name>[@<rev>]`) containing `suite.json` and reference assets.
+    #[arg(long, default_value = DEFAULT_BENCH_DATASET, value_name = "ORG/NAME[@REV]")]
+    dataset: String,
+    /// Optional local JSON prompt suite override (`PromptCase[]` or `{ "cases": [...] }`), bypassing `--dataset`.
+    #[arg(long)]
+    suite: Option<PathBuf>,
+    /// Retired flag (fails loudly: use `--dataset <org/name[@rev]>` or `--suite <path.json>`).
+    #[arg(long, hide = true)]
+    refs_dir: Option<PathBuf>,
+}
+
+impl BenchSuiteArgs {
+    fn load(&self) -> Result<Vec<PromptCase>> {
+        if self.refs_dir.is_some() {
+            return Err(EvalError::Config(format!(
+                "`--refs-dir` has been retired: benchmark prompts and reference images are loaded from Cozy datasets (zero hardcoded refs). Use `--dataset <org/name[@rev]>` (default: `{DEFAULT_BENCH_DATASET}`) or `--suite <path.json>`."
+            )));
+        }
+        if let Some(path) = self.suite.as_deref() {
+            let cases = load_prompt_suite(path)?;
+            validate_prompt_suite_assets(&cases)?;
+            return Ok(cases);
+        }
+        let (cases, dir, pulled) = resolve_hub_bench_suite(&self.dataset, None)?;
+        eprintln!(
+            "Dataset {}{} ({}) materialized at {} ({} files, {} downloaded, {} cached)",
+            pulled.dataset,
+            pulled
+                .release
+                .as_deref()
+                .map(|r| format!("@{r}"))
+                .unwrap_or_default(),
+            pulled.snapshot,
+            dir.display(),
+            pulled.total_files,
+            pulled.downloaded_objects,
+            pulled.cached_objects,
+        );
+        Ok(cases)
+    }
+}
 
 #[derive(Debug, Args)]
 pub(crate) struct BenchArgs {
@@ -28,7 +79,9 @@ pub(crate) struct BenchArgs {
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum BenchCommand {
-    /// Import verified v0.1.0 live & perf outputs into the persistent content-addressed cache.
+    /// All-in-one RC benchmark: pull dataset, run Cozy on a pod, judge all outputs via VLM, and build the HTML report.
+    Rc(BenchRcArgs),
+    /// Import verified v0.1.0 live outputs into the persistent content-addressed cache.
     SeedCache(SeedCacheArgs),
     /// Inspect cached benchmark counts, Cozy versions, ComfyUI SHAs, and covered GPUs.
     Status(StatusArgs),
@@ -43,19 +96,97 @@ enum BenchCommand {
 }
 
 #[derive(Debug, Args)]
+struct BenchRcArgs {
+    /// Cozy GPU machine/pod name to run benchmarks and VLM judging on (`--on <machine>`).
+    #[arg(long)]
+    machine: String,
+    /// Cozy release/RC version label stamped onto new cache records (e.g. `rc/0.29.0`).
+    #[arg(long)]
+    version: String,
+    /// Output directory for `index.html`, `report-data.json`, and `assets/` (defaults to `reports/benchmark-<version>`).
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Persistent benchmark cache directory.
+    #[arg(long, default_value = DEFAULT_CACHE_DIR)]
+    cache_dir: PathBuf,
+    /// Target GPU SKU override (auto-detected via `cozy machine show <machine>` if omitted).
+    #[arg(long)]
+    gpu: Option<String>,
+    /// Cozy baseline version ("Old Cozy") compared in Tab 3.
+    #[arg(long, default_value = DEFAULT_OLD_VERSION)]
+    old_version: String,
+    /// Optional comma-separated model IDs (defaults to built-in model catalog).
+    #[arg(long)]
+    models: Option<String>,
+    /// Optional comma-separated case IDs (defaults to all cases in `--dataset` / `--suite`).
+    #[arg(long)]
+    cases: Option<String>,
+    #[command(flatten)]
+    suite_args: BenchSuiteArgs,
+    /// Comma-separated regression/PE arms (`raw`, `official`, `qwen4`).
+    #[arg(long, default_value = "raw")]
+    arms: String,
+    /// Optional Calcifer HTTP base URL for `official`/`qwen4` prompt rewriting.
+    #[arg(long)]
+    calcifer_url: Option<String>,
+    /// Path to the `cozy` CLI binary.
+    #[arg(long, default_value = "cozy")]
+    cozy_bin: PathBuf,
+    /// Optional Cozy worker/engine SHA override.
+    #[arg(long)]
+    worker_sha: Option<String>,
+    /// Optional execution/precision lane forwarded via `--lane <lane>`.
+    #[arg(long)]
+    lane: Option<String>,
+    /// Number of warm runs executed after the initial cold run.
+    #[arg(long, default_value_t = 2)]
+    warm_runs: usize,
+    /// Per-invocation timeout in seconds.
+    #[arg(long, default_value_t = 600)]
+    timeout_secs: u64,
+    /// Optional Cozy machine override for VLM judging (defaults to `--machine`).
+    #[arg(long)]
+    vlm_machine: Option<String>,
+    /// Built-in Cozy VLM entrypoint used for automatic VLM judging.
+    #[arg(long, default_value = DEFAULT_COZY_VLM_TARGET)]
+    vlm_target: String,
+    /// Prompts packed per `cozy run <vlm-target>` judging batch (clamped `1..=16`).
+    #[arg(long, default_value_t = DEFAULT_COZY_VLM_BATCH_SIZE)]
+    vlm_batch_size: usize,
+    /// VLM evaluation rubric preset (`viescore`, `vlm-reward-rubric`, `vlm-aesthetic-rubric`).
+    #[arg(long, default_value = "viescore")]
+    vlm_preset: String,
+    /// Isolated scratch Cozy project directory for VLM judging.
+    #[arg(long)]
+    project_dir: Option<PathBuf>,
+    /// Ignore cached Cozy records and re-run Cozy jobs.
+    #[arg(long)]
+    refresh: bool,
+    /// Recompute `cozy-eval` scores even when already cached in `cache/eval/`.
+    #[arg(long)]
+    rescore: bool,
+    /// Plan runs without executing remote GPU jobs or VLM judging.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Args)]
 struct SeedCacheArgs {
     /// Persistent benchmark cache directory.
-    #[arg(long)]
+    #[arg(long, default_value = DEFAULT_CACHE_DIR)]
     cache_dir: PathBuf,
     /// Directory containing verified v0.1.0 `{live/contract.json,perf/live-tables.md}`.
     #[arg(long)]
     v010_dir: PathBuf,
+    /// Also import text-only `NO_BLOB` rows from `perf/live-tables.md` (disabled by default).
+    #[arg(long)]
+    include_text_only_perf: bool,
 }
 
 #[derive(Debug, Args)]
 struct StatusArgs {
     /// Persistent benchmark cache directory.
-    #[arg(long)]
+    #[arg(long, default_value = DEFAULT_CACHE_DIR)]
     cache_dir: PathBuf,
     /// Emit machine-readable JSON.
     #[arg(long)]
@@ -76,20 +207,16 @@ struct BenchRunArgs {
     /// Optional comma-separated model IDs (defaults to built-in model catalog).
     #[arg(long)]
     models: Option<String>,
-    /// Optional comma-separated case IDs (defaults to canonical suite or `--suite`).
+    /// Optional comma-separated case IDs (defaults to all cases in `--dataset` / `--suite`).
     #[arg(long)]
     cases: Option<String>,
-    /// Optional path to a custom JSON prompt suite (`PromptCase[]` or `{ "cases": [...] }`).
-    #[arg(long)]
-    suite: Option<PathBuf>,
-    /// Optional directory containing reference images for built-in default prompt cases.
-    #[arg(long)]
-    refs_dir: Option<PathBuf>,
+    #[command(flatten)]
+    suite_args: BenchSuiteArgs,
     /// Optional path to a file containing the fal.ai API key (used if `FAL_API_KEY` is unset).
     #[arg(long)]
     fal_key_file: Option<PathBuf>,
     /// Persistent benchmark cache directory.
-    #[arg(long)]
+    #[arg(long, default_value = DEFAULT_CACHE_DIR)]
     cache_dir: PathBuf,
     /// Path to the `cozy` CLI binary.
     #[arg(long, default_value = "cozy")]
@@ -141,7 +268,7 @@ struct BenchRunArgs {
 #[derive(Debug, Args)]
 struct KernelSweepArgs {
     /// Persistent benchmark cache directory.
-    #[arg(long)]
+    #[arg(long, default_value = DEFAULT_CACHE_DIR)]
     cache_dir: PathBuf,
     /// Existing Cozy machine/pod name to execute on (`--on <machine>`).
     #[arg(long)]
@@ -152,15 +279,11 @@ struct KernelSweepArgs {
     /// Optional comma-separated model IDs (defaults to built-in model catalog).
     #[arg(long)]
     models: Option<String>,
-    /// Optional comma-separated case IDs (defaults to canonical suite or `--suite`).
+    /// Optional comma-separated case IDs (defaults to all cases in `--dataset` / `--suite`).
     #[arg(long)]
     cases: Option<String>,
-    /// Optional path to a custom JSON prompt suite (`PromptCase[]` or `{ "cases": [...] }`).
-    #[arg(long)]
-    suite: Option<PathBuf>,
-    /// Optional directory containing reference images for built-in default prompt cases.
-    #[arg(long)]
-    refs_dir: Option<PathBuf>,
+    #[command(flatten)]
+    suite_args: BenchSuiteArgs,
     /// Optional comma-separated kernel setting IDs (defaults to all settings supported on target GPU arch).
     #[arg(long)]
     kernels: Option<String>,
@@ -203,24 +326,20 @@ struct KernelSweepArgs {
 
 #[derive(Debug, Args)]
 struct BenchReportArgs {
-    /// Output directory for `index.html`, `report-data.json`, and `assets/`.
+    /// Output directory for `index.html`, `report-data.json`, and `assets/` (defaults to `reports/benchmark-<version>`).
     #[arg(long)]
-    out: PathBuf,
+    out: Option<PathBuf>,
     /// Persistent benchmark cache directory.
-    #[arg(long)]
+    #[arg(long, default_value = DEFAULT_CACHE_DIR)]
     cache_dir: PathBuf,
-    /// Optional custom prompt suite JSON for case titles, references, and OCR targets.
-    #[arg(long)]
-    suite: Option<PathBuf>,
-    /// Optional directory containing reference images for built-in default prompt cases.
-    #[arg(long)]
-    refs_dir: Option<PathBuf>,
+    #[command(flatten)]
+    suite_args: BenchSuiteArgs,
     /// Cozy version treated as the current candidate in report comparisons.
     #[arg(long)]
     current_version: Option<String>,
     /// Cozy version treated as the baseline ("Old Cozy") in Tab 3.
-    #[arg(long)]
-    old_version: Option<String>,
+    #[arg(long, default_value = DEFAULT_OLD_VERSION)]
+    old_version: String,
     /// Report page title.
     #[arg(
         long,
@@ -273,6 +392,7 @@ struct BenchServeArgs {
 impl BenchArgs {
     pub(crate) fn run(self) -> Result<ExitCode> {
         match self.command {
+            BenchCommand::Rc(args) => args.run(),
             BenchCommand::SeedCache(args) => args.run(),
             BenchCommand::Status(args) => args.run(),
             BenchCommand::Run(args) => args.run(),
@@ -283,10 +403,153 @@ impl BenchArgs {
     }
 }
 
+impl BenchRcArgs {
+    fn run(self) -> Result<ExitCode> {
+        let parsed_preset: VlmRubricPreset = self.vlm_preset.parse()?;
+        let vlm_machine = self.vlm_machine.unwrap_or_else(|| self.machine.clone());
+        validate_vlm_machine(&vlm_machine)?;
+        validate_vlm_target(&self.vlm_target)?;
+
+        let all_cases = self.suite_args.load()?;
+        let cases = filter_cases(all_cases, self.cases.as_deref())?;
+        let models = resolve_bench_models(self.models.as_deref())?;
+        let arms: Vec<String> = parse_csv_list(&self.arms)
+            .into_iter()
+            .map(|a| a.to_ascii_lowercase())
+            .collect();
+
+        let gpu_sku = match self.gpu {
+            Some(explicit) => normalize_gpu_id(&explicit),
+            None => match detect_machine_gpu(&self.cozy_bin, &self.machine) {
+                Some(detected) => {
+                    println!("[bench rc] Auto-detected GPU `{detected}` on machine `{}`", self.machine);
+                    detected
+                }
+                None => {
+                    eprintln!(
+                        "warning: could not auto-detect GPU from `cozy machine show {} --json`; defaulting to `{DEFAULT_FALLBACK_GPU}` (override with `--gpu`)",
+                        self.machine
+                    );
+                    DEFAULT_FALLBACK_GPU.to_owned()
+                }
+            },
+        };
+
+        let out_dir = self
+            .out
+            .unwrap_or_else(|| default_report_out_dir(Some(&self.version)));
+        let cache = BenchCache::open(&self.cache_dir)?;
+
+        let needs_rewriter = arms.iter().any(|a| a == "qwen4" || a == "official");
+        let rewriter = if needs_rewriter && !self.dry_run {
+            match PromptRewriter::connect(self.calcifer_url.clone(), None, self.timeout_secs) {
+                Ok(rw) => Some(rw),
+                Err(err) => {
+                    eprintln!(
+                        "warning: Calcifer rewriter unavailable ({err}); proceeding with raw prompts"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let cozy = CozyRunner::new(CozyRunnerConfig {
+            cozy_bin: self.cozy_bin.clone(),
+            cozy_version: self.version.clone(),
+            worker_sha: self.worker_sha.clone(),
+            machine: Some(self.machine.clone()),
+            gpu_sku: Some(gpu_sku.clone()),
+            lane: self.lane.clone(),
+            kernel_setting: None,
+            warm_runs: self.warm_runs,
+            timeout_secs: self.timeout_secs,
+            refresh: self.refresh,
+            dry_run: self.dry_run,
+        });
+
+        let mut cozy_done = 0usize;
+        for model in &models {
+            for case in &cases {
+                if !model.supports_case(&case.id) {
+                    continue;
+                }
+                for arm in &arms {
+                    if arm == "official" && !model.supports_official_pe {
+                        continue;
+                    }
+                    if arm == "qwen4" && !model.supports_qwen4_pe {
+                        continue;
+                    }
+                    match cozy.run_case(&cache, model, case, arm, rewriter.as_ref()) {
+                        Ok(rec) => {
+                            cozy_done += 1;
+                            println!(
+                                "[rc:{arm}] {}/{} ({gpu_sku}) -> status={} key={} warm_median={:?}",
+                                model.id, case.id, rec.status, rec.cache_key, rec.warm_median_s
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "warning: rc {}/{}/{} failed: {err}",
+                                model.id, case.id, arm
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let scorers = if self.dry_run {
+            BenchScorers::none()
+        } else {
+            let proj_dir = self
+                .project_dir
+                .unwrap_or_else(|| std::env::temp_dir().join("cozy_eval_vlm_proj"));
+            let batch_size = self.vlm_batch_size.clamp(1, MAX_COZY_RUN_BATCH_SIZE);
+            let backend = CozyLlamaJudge::from_cozy_run(
+                self.cozy_bin.clone(),
+                vlm_machine,
+                self.vlm_target.clone(),
+                proj_dir,
+            )
+            .with_batch_size(batch_size);
+            BenchScorers {
+                vlm_judge: Some(VieScoreJudge::new(backend).with_preset(parsed_preset)),
+                face_id: None,
+                clip: None,
+                dinov2: None,
+            }
+        };
+
+        let cfg = BenchReportConfig {
+            title: format!("Cozy Creator {} — Release Benchmark Report", self.version),
+            current_version: Some(self.version.clone()),
+            old_version: Some(self.old_version.clone()),
+            skip_eval: self.dry_run,
+            rescore: self.rescore,
+            cases,
+        };
+        let summary = generate_report(&cache, &out_dir, &cfg, &scorers)?;
+        println!(
+            "RC benchmark complete | version={} gpu={} runs={} report={} evals_computed={} assets={} integrity_warnings={}",
+            self.version,
+            gpu_sku,
+            cozy_done,
+            summary.index_html.display(),
+            summary.evals_computed,
+            summary.assets_copied,
+            summary.integrity_warnings.len(),
+        );
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
 impl SeedCacheArgs {
     fn run(self) -> Result<ExitCode> {
         let cache = BenchCache::open(&self.cache_dir)?;
-        let summary = cache.seed_from_v010(&self.v010_dir)?;
+        let summary = cache.seed_from_v010(&self.v010_dir, self.include_text_only_perf)?;
         println!(
             "Seeded cache at {} from {} | +{} fal, +{} cozy, +{} comfyui, +{} blobs ({} updated, {} skipped existing)",
             cache.root().display(),
@@ -352,39 +615,9 @@ impl BenchRunArgs {
             .map(|a| a.to_ascii_lowercase())
             .collect();
 
-        let all_cases: Vec<PromptCase> = match self.suite.as_deref() {
-            Some(path) => load_prompt_suite(path)?,
-            None => default_prompt_cases(self.refs_dir.as_deref()),
-        };
-        let cases: Vec<PromptCase> = match self.cases.as_deref() {
-            Some(csv) => {
-                let wanted = parse_csv_list(csv);
-                all_cases
-                    .into_iter()
-                    .filter(|c| wanted.iter().any(|w| w == &c.id))
-                    .collect()
-            }
-            None => all_cases,
-        };
-        if cases.is_empty() {
-            return Err(EvalError::Config(
-                "no benchmark cases matched `--cases` / `--suite`".into(),
-            ));
-        }
-
-        let models: Vec<ModelBenchSpec> = match self.models.as_deref() {
-            Some(csv) => {
-                let mut out = Vec::new();
-                for name in parse_csv_list(csv) {
-                    let spec = find_model_spec(&name).ok_or_else(|| {
-                        EvalError::Config(format!("unknown benchmark model `{name}`"))
-                    })?;
-                    out.push(spec);
-                }
-                out
-            }
-            None => default_model_specs(),
-        };
+        let all_cases = self.suite_args.load()?;
+        let cases = filter_cases(all_cases, self.cases.as_deref())?;
+        let models = resolve_bench_models(self.models.as_deref())?;
 
         let mut fal_done = 0usize;
         let mut cozy_done = 0usize;
@@ -666,39 +899,9 @@ impl KernelSweepArgs {
             selected_kernels.insert(0, ref_spec);
         }
 
-        let all_cases: Vec<PromptCase> = match self.suite.as_deref() {
-            Some(path) => load_prompt_suite(path)?,
-            None => default_prompt_cases(self.refs_dir.as_deref()),
-        };
-        let cases: Vec<PromptCase> = match self.cases.as_deref() {
-            Some(csv) => {
-                let wanted = parse_csv_list(csv);
-                all_cases
-                    .into_iter()
-                    .filter(|c| wanted.iter().any(|w| w == &c.id))
-                    .collect()
-            }
-            None => all_cases,
-        };
-        if cases.is_empty() {
-            return Err(EvalError::Config(
-                "no benchmark cases matched `--cases` / `--suite`".into(),
-            ));
-        }
-
-        let models: Vec<ModelBenchSpec> = match self.models.as_deref() {
-            Some(csv) => {
-                let mut out = Vec::new();
-                for name in parse_csv_list(csv) {
-                    let spec = find_model_spec(&name).ok_or_else(|| {
-                        EvalError::Config(format!("unknown benchmark model `{name}`"))
-                    })?;
-                    out.push(spec);
-                }
-                out
-            }
-            None => default_model_specs(),
-        };
+        let all_cases = self.suite_args.load()?;
+        let cases = filter_cases(all_cases, self.cases.as_deref())?;
+        let models = resolve_bench_models(self.models.as_deref())?;
 
         let cache = BenchCache::open(&self.cache_dir)?;
 
@@ -1010,10 +1213,10 @@ impl BenchReportArgs {
         let parsed_preset = self.vlm.parse_preset()?;
         let cache = BenchCache::open(&self.cache_dir)?;
 
-        let cases = match self.suite.as_deref() {
-            Some(path) => load_prompt_suite(path)?,
-            None => default_prompt_cases(self.refs_dir.as_deref()),
-        };
+        let cases = self.suite_args.load()?;
+        let out_dir = self
+            .out
+            .unwrap_or_else(|| default_report_out_dir(self.current_version.as_deref()));
 
         let scorers = if self.skip_eval {
             BenchScorers::none()
@@ -1041,15 +1244,15 @@ impl BenchReportArgs {
         let cfg = BenchReportConfig {
             title: self.title,
             current_version: self.current_version,
-            old_version: self.old_version,
+            old_version: Some(self.old_version),
             skip_eval: self.skip_eval,
             rescore: self.rescore,
             cases,
         };
 
-        let summary = generate_report(&cache, &self.out, &cfg, &scorers)?;
+        let summary = generate_report(&cache, &out_dir, &cfg, &scorers)?;
         println!(
-            "Generated benchmark report at {} | fal_pairs={} reg_cases={} comfy_cells={} (wins={} losses={}) kernel_groups={} kernel_runs={} alerts={} evals_computed={} assets={}",
+            "Generated benchmark report at {} | fal_pairs={} reg_cases={} comfy_cells={} (wins={} losses={}) kernel_groups={} kernel_runs={} alerts={} integrity_warnings={} evals_computed={} assets={}",
             summary.index_html.display(),
             summary.fal_pairs,
             summary.regression_cases,
@@ -1059,6 +1262,7 @@ impl BenchReportArgs {
             summary.kernel_sweep_groups,
             summary.kernel_sweep_runs,
             summary.kernel_alerts,
+            summary.integrity_warnings.len(),
             summary.evals_computed,
             summary.assets_copied,
         );
@@ -1071,6 +1275,49 @@ impl BenchServeArgs {
         serve_reports(&self.reports_dir, &self.bind, self.port)?;
         Ok(ExitCode::SUCCESS)
     }
+}
+
+fn filter_cases(all_cases: Vec<PromptCase>, cases_csv: Option<&str>) -> Result<Vec<PromptCase>> {
+    let cases: Vec<PromptCase> = match cases_csv {
+        Some(csv) => {
+            let wanted = parse_csv_list(csv);
+            all_cases
+                .into_iter()
+                .filter(|c| wanted.iter().any(|w| w == &c.id))
+                .collect()
+        }
+        None => all_cases,
+    };
+    if cases.is_empty() {
+        return Err(EvalError::Config(
+            "no benchmark cases matched `--cases` / `--dataset` / `--suite`".into(),
+        ));
+    }
+    Ok(cases)
+}
+
+fn resolve_bench_models(models_csv: Option<&str>) -> Result<Vec<ModelBenchSpec>> {
+    match models_csv {
+        Some(csv) => {
+            let mut out = Vec::new();
+            for name in parse_csv_list(csv) {
+                let spec = find_model_spec(&name)
+                    .ok_or_else(|| EvalError::Config(format!("unknown benchmark model `{name}`")))?;
+                out.push(spec);
+            }
+            Ok(out)
+        }
+        None => Ok(default_model_specs()),
+    }
+}
+
+fn default_report_out_dir(version: Option<&str>) -> PathBuf {
+    let suffix = version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace(['/', '\\', ' '], "-"))
+        .unwrap_or_else(|| "report".to_owned());
+    PathBuf::from(format!("reports/benchmark-{suffix}"))
 }
 
 fn join_or_dash(items: &[String]) -> String {

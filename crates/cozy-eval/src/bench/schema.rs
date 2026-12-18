@@ -1,15 +1,21 @@
-//! Core data types, 7-GPU target matrix, canonical benchmark prompts, model specs,
+//! Core data types, 7-GPU target matrix, TensorHub dataset suite resolution, model specs,
 //! kernel dispatch telemetry, normalized `cozy-eval` quality scores, and cache records.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::manifest::{EvalItem, EvalTrack, ReferenceAsset};
+use crate::manifest::{
+    EvalItem, EvalTrack, ReferenceAsset, discover_calcifer_base_and_token,
+    pull_hub_dataset_via_calcifer,
+};
 use crate::{EvalError, Result};
+
+/// Default TensorHub benchmark suite dataset (`suite.json` + reference assets).
+pub const DEFAULT_BENCH_DATASET: &str = "fidika/cozy-bench-suite@1.0.0";
 
 /// Target GPU specification in the Cozy benchmark matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -158,7 +164,27 @@ pub fn normalize_gpu_id(raw: &str) -> String {
         | "rtx-pro-6000-wk"
         | "rtx-pro-6000-maxq"
         | "rtx-pro-6000-blackwell" => "rtx-pro-6000".to_owned(),
-        other => other.to_owned(),
+        other => {
+            if other.contains("b200") {
+                "b200".to_owned()
+            } else if other.contains("h100") {
+                "h100-sxm5-80gb".to_owned()
+            } else if other.contains("5070-ti") || other.contains("5070ti") {
+                "rtx-5070-ti".to_owned()
+            } else if other.contains("5090") {
+                "rtx-5090".to_owned()
+            } else if other.contains("4090") {
+                "rtx-4090".to_owned()
+            } else if other.contains("3090") {
+                "rtx-3090".to_owned()
+            } else if other.contains("3060") {
+                "rtx-3060".to_owned()
+            } else if other.contains("pro-6000") {
+                "rtx-pro-6000".to_owned()
+            } else {
+                other.to_owned()
+            }
+        }
     }
 }
 
@@ -388,6 +414,15 @@ pub struct PromptCase {
     /// Exact text strings expected to appear in the output (for OCR grading).
     #[serde(default)]
     pub expected_text: Vec<String>,
+    /// Optional desired/expected output image paths to grade generated outputs against
+    /// (resolved relative to the suite or materialized dataset directory).
+    #[serde(
+        default,
+        alias = "target_paths",
+        alias = "desired_outputs",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub expected_outputs: Vec<String>,
 }
 
 fn default_media_kind() -> String {
@@ -468,158 +503,25 @@ impl PromptCase {
             source_id: self.id.clone(),
         }
     }
+    /// Whether this case's category or prompt tags require at least one input reference image.
+    pub fn requires_references(&self) -> bool {
+        let base_prompt = self.cozy_prompt.as_deref().unwrap_or(&self.prompt);
+        matches!(
+            self.category.to_ascii_lowercase().as_str(),
+            "edit" | "ref" | "multi_ref" | "character_sheet"
+        ) || base_prompt.contains("<ref1>")
+            || base_prompt.contains("<edit:ref1>")
+    }
 }
 
-/// Built-in canonical benchmark suite: 5 hard image scenes + `h3_turbo_15s` video+audio scene.
-///
-/// When `refs_dir` is `Some(dir)`, reference image paths resolve under `dir`; when `None`,
-/// reference paths are left empty so callers must pass `--refs-dir` or `--suite` explicitly
-/// instead of pointing at a hardcoded home directory (LE-6).
-pub fn default_prompt_cases(refs_dir: Option<&Path>) -> Vec<PromptCase> {
-    let ref_path = |file: &str| -> Vec<String> {
-        refs_dir
-            .map(|dir| vec![dir.join(file).to_string_lossy().into_owned()])
-            .unwrap_or_default()
-    };
-    let ref_paths_two = |a: &str, b: &str| -> Vec<String> {
-        refs_dir
-            .map(|dir| {
-                vec![
-                    dir.join(a).to_string_lossy().into_owned(),
-                    dir.join(b).to_string_lossy().into_owned(),
-                ]
-            })
-            .unwrap_or_default()
-    };
-    vec![
-        PromptCase {
-            id: "t2i".to_owned(),
-            title: "Attic Clockmaker Mirror & 3-Legged Cat".to_owned(),
-            category: "t2i".to_owned(),
-            media_kind: "image".to_owned(),
-            prompt: "Low three-quarter editorial photograph inside a cramped attic workshop: on the left, a left-handed elderly Japanese clockmaker wearing brass flip-down jeweler's loupes over round spectacles carefully tightens a tiny copper gear inside a translucent hand-blown glass-bellied mechanical octopus resting on a scarred oak workbench scattered with watch springs; on the right edge of the bench, an angled antique brass hand-mirror clearly reflects a sleeping three-legged calico cat curled atop a stack of forest-green clothbound ledgers behind the camera. Harsh warm 2700K gooseneck desk-lamp rim light from above-left collides with cold blue twilight snow-light through a frosted dormer window on the right; crisp glass caustics, authentic skin texture, 35mm film grain, no text.".to_owned(),
-            cozy_prompt: None,
-            ref_paths: Vec::new(),
-            ref_roles: Vec::new(),
-            seed: 42,
-            width: Some(1024),
-            height: Some(1024),
-            aspect_ratio: Some("1:1".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            is_human: true,
-            expect_scene_change: false,
-            expected_text: Vec::new(),
-        },
-        PromptCase {
-            id: "poster".to_owned(),
-            title: "Kyoto Observatory Woodblock Poster (OCR)".to_owned(),
-            category: "ocr".to_owned(),
-            media_kind: "image".to_owned(),
-            prompt: "Bold 1970s Swiss-Constructivist woodblock travel poster on textured cream rag paper in deep indigo, vermilion red, and ochre ink. Top headline in heavy condensed uppercase sans-serif: \"NOCTURNE 04\". Centered geometric composition of a stark total lunar eclipse ring directly above a stepped brutalist observatory telescope tower framed by diagonal radar gridlines. Beneath the tower in crisp medium uppercase: \"KYOTO OBSERVATORY\", and on a smaller line below: \"19.11.1974 · ¥850\". In the bottom-right corner, a small 12-degree rotated vermilion rectangular stamp badge reading exactly \"ENTRY GATE B\". Crisp ink registration, subtle woodgrain texture, strictly those exact words and zero extra text.".to_owned(),
-            cozy_prompt: None,
-            ref_paths: Vec::new(),
-            ref_roles: Vec::new(),
-            seed: 42,
-            width: Some(1024),
-            height: Some(1024),
-            aspect_ratio: Some("1:1".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            is_human: false,
-            expect_scene_change: false,
-            expected_text: vec![
-                "NOCTURNE 04".to_owned(),
-                "KYOTO OBSERVATORY".to_owned(),
-                "19.11.1974 · ¥850".to_owned(),
-                "ENTRY GATE B".to_owned(),
-            ],
-        },
-        PromptCase {
-            id: "edit".to_owned(),
-            title: "Rain-Streaked Night Portrait Beard Shave (1-Ref Edit)".to_owned(),
-            category: "edit".to_owned(),
-            media_kind: "image".to_owned(),
-            prompt: "Edit the input image: cleanly shave his entire beard and mustache completely off so his jawline and chin are smooth bare skin; change his expression to an intense furrowed-brow side glance looking sharply to the left with tense lips; replace his white t-shirt with a rain-damp charcoal wool peacoat with upturned collar; and transform the lighting and setting to a dark rain-streaked night street with harsh cyan and amber wet windshield neon reflections across his wet face and coat. Keep his exact facial identity, eyes, nose, and hair unchanged.".to_owned(),
-            cozy_prompt: Some("Edit <edit:ref1>: cleanly shave his entire beard and mustache completely off so his jawline and chin are smooth bare skin; change his expression to an intense furrowed-brow side glance looking sharply to the left with tense lips; replace his white t-shirt with a rain-damp charcoal wool peacoat with upturned collar; and transform the lighting and setting to a dark rain-streaked night street with harsh cyan and amber wet windshield neon reflections across his wet face and coat. Keep his exact facial identity, eyes, nose, and hair unchanged.".to_owned()),
-            ref_paths: ref_path("gedit_ps_human_ccffdca80bf93b14a3533eb46829300f_ref1.jpg"),
-            ref_roles: vec!["edit".to_owned()],
-            seed: 42,
-            width: Some(1248),
-            height: Some(832),
-            aspect_ratio: Some("3:2".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            is_human: true,
-            expect_scene_change: true,
-            expected_text: Vec::new(),
-        },
-        PromptCase {
-            id: "multi_char".to_owned(),
-            title: "Tokyo Arcade Claw Machine (2-Ref Multi-Character)".to_owned(),
-            category: "multi_ref".to_owned(),
-            media_kind: "image".to_owned(),
-            prompt: "Dynamic low-angle 28mm wide candid photograph inside a crowded Tokyo arcade at night, crouching side-by-side on a rain-slicked checkered floor in front of a glowing magenta-and-cyan glass UFO claw machine packed with capsule plushies: the young man from <image1>, wearing a worn mustard canvas utility jacket over a dark knit top, leans forward intently pointing her finger at a yellow plush inside the glass, while the blonde toddler from <image2> in his crisp white collared shirt presses both palms curiously against the glass looking upward at the descending metal claw. Harsh mixed neon rim light, wet floor reflections, shallow depth of field. Preserve both subjects' exact faces, hair, and identities unchanged.".to_owned(),
-            cozy_prompt: Some("Dynamic low-angle 28mm wide candid photograph inside a crowded Tokyo arcade at night, crouching side-by-side on a rain-slicked checkered floor in front of a glowing magenta-and-cyan glass UFO claw machine packed with capsule plushies: the young man from <ref1>, wearing a worn mustard canvas utility jacket over a dark knit top, leans forward intently pointing his finger at a yellow plush inside the glass, while the blonde toddler from <ref2> in his crisp white collared shirt presses both palms curiously against the glass looking upward at the descending metal claw. Harsh mixed neon rim light, wet floor reflections, shallow depth of field. Preserve both subjects' exact faces, hair, and identities unchanged.".to_owned()),
-            ref_paths: ref_paths_two(
-                "oc_multi_character_0103_ref1.jpg",
-                "oc_multi_character_0103_ref2.jpg",
-            ),
-            ref_roles: vec!["ref".to_owned(), "ref".to_owned()],
-            seed: 42,
-            width: Some(832),
-            height: Some(1248),
-            aspect_ratio: Some("2:3".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            is_human: true,
-            expect_scene_change: true,
-            expected_text: Vec::new(),
-        },
-        PromptCase {
-            id: "same_subject".to_owned(),
-            title: "5-View Character Turnaround & Expressions (1-Ref)".to_owned(),
-            category: "character_sheet".to_owned(),
-            media_kind: "image".to_owned(),
-            prompt: "Realistic natural studio photography character turnaround and expression reference sheet of the exact same person from the input image on a completely empty plain seamless white studio background, evenly lit with soft diffused neutral daylight. Uncluttered single-frame layout: on the left, a full-body standing neutral front view from head to shoes in plain dark fitted athletic basics; in the center, a full-body standing neutral back view showing hair and silhouette from behind; stacked vertically on the right, three tight facial expression close-ups of the same person showing (top) a furious angry scowl with deeply furrowed brows, (middle) a deadpan serious neutral gaze, and (bottom) a confident lopsided smirk. Crisp 85mm studio realism, consistent identity across all five views, strictly ZERO text labels, ZERO borders, and ZERO captions.".to_owned(),
-            cozy_prompt: Some("Realistic natural studio photography character turnaround and expression reference sheet of the exact same person from <ref1> on a completely empty plain seamless white studio background, evenly lit with soft diffused neutral daylight. Uncluttered single-frame layout: on the left, a full-body standing neutral front view from head to shoes in plain dark fitted athletic basics; in the center, a full-body standing neutral back view showing hair and silhouette from behind; stacked vertically on the right, three tight facial expression close-ups of the same person showing (top) a furious angry scowl with deeply furrowed brows, (middle) a deadpan serious neutral gaze, and (bottom) a confident lopsided smirk. Crisp 85mm studio realism, consistent identity across all five views, strictly ZERO text labels, ZERO borders, and ZERO captions.".to_owned()),
-            ref_paths: ref_path("oc_single_character_0001_ref1.jpg"),
-            ref_roles: vec!["ref".to_owned()],
-            seed: 42,
-            width: Some(896),
-            height: Some(1200),
-            aspect_ratio: Some("3:4".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            is_human: true,
-            expect_scene_change: true,
-            expected_text: Vec::new(),
-        },
-        PromptCase {
-            id: "h3_turbo_15s".to_owned(),
-            title: "MiniMax H3 Turbo 15s Rainy Izakaya Video+Audio".to_owned(),
-            category: "video".to_owned(),
-            media_kind: "video".to_owned(),
-            prompt: "Cinematic handheld 35mm tracking shot down a narrow rain-soaked Kyoto back-alley at night: red paper lanterns sway gently in the breeze outside a warm timber izakaya while steam rises from an outdoor oden counter; a chef ladles simmering broth into a ceramic bowl as rain patters audibly on corrugated awnings, distant wooden clacks and soft muffled jazz drift through the sliding door.".to_owned(),
-            cozy_prompt: None,
-            ref_paths: Vec::new(),
-            ref_roles: Vec::new(),
-            seed: 42,
-            width: Some(1280),
-            height: Some(720),
-            aspect_ratio: Some("16:9".to_owned()),
-            duration_s: Some(15.0),
-            expect_audio: true,
-            is_human: true,
-            expect_scene_change: false,
-            expected_text: Vec::new(),
-        },
-    ]
-}
-
-/// Load a custom prompt suite from JSON (accepts a JSON array of [`PromptCase`], `{ "cases": [...] }`,
-/// or `{ "items": [...] }`). Relative `ref_paths` are resolved against the suite file's parent dir.
+/// Load a prompt suite from JSON (accepts a JSON array of [`PromptCase`], `{ "cases": [...] }`,
+/// or `{ "items": [...] }`). Relative `ref_paths` and `expected_outputs` are resolved against the
+/// suite file's parent directory.
 pub fn load_prompt_suite(path: &Path) -> Result<Vec<PromptCase>> {
+    load_prompt_suite_inner(path, true)
+}
+
+fn load_prompt_suite_inner(path: &Path, allow_absolute_paths: bool) -> Result<Vec<PromptCase>> {
     let raw = fs::read_to_string(path)?;
     let val: Value = serde_json::from_str(&raw)?;
     let mut cases: Vec<PromptCase> = if val.is_array() {
@@ -635,15 +537,116 @@ pub fn load_prompt_suite(path: &Path) -> Result<Vec<PromptCase>> {
         )));
     };
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let resolve_list = |case_id: &str, field: &str, list: &mut [String]| -> Result<()> {
+        for raw_path in list.iter_mut() {
+            let p = Path::new(raw_path.as_str());
+            if p.is_absolute() {
+                if !allow_absolute_paths {
+                    return Err(EvalError::Manifest(format!(
+                        "case `{case_id}` has absolute {field} path `{raw_path}` inside a dataset suite"
+                    )));
+                }
+            } else {
+                if !allow_absolute_paths {
+                    api::hub::datasets::validate_dataset_path(raw_path).map_err(|e| {
+                        EvalError::Manifest(format!(
+                            "case `{case_id}` has unsafe {field} path `{raw_path}`: {e}"
+                        ))
+                    })?;
+                }
+                *raw_path = base_dir.join(p).to_string_lossy().into_owned();
+            }
+        }
+        Ok(())
+    };
     for case in &mut cases {
-        for ref_path in &mut case.ref_paths {
-            let p = Path::new(ref_path);
-            if !p.is_absolute() {
-                *ref_path = base_dir.join(p).to_string_lossy().into_owned();
+        resolve_list(&case.id, "ref_paths", &mut case.ref_paths)?;
+        resolve_list(&case.id, "expected_outputs", &mut case.expected_outputs)?;
+    }
+    Ok(cases)
+}
+
+/// Verify that all declared `ref_paths` and `expected_outputs` exist on disk and that any
+/// edit/reference case supplies at least one reference path.
+pub fn validate_prompt_suite_assets(cases: &[PromptCase]) -> Result<()> {
+    for case in cases {
+        if case.requires_references() && case.ref_paths.is_empty() {
+            return Err(EvalError::Manifest(format!(
+                "case `{}` (category `{}`) requires reference images, but `ref_paths` is empty",
+                case.id, case.category
+            )));
+        }
+        for rp in &case.ref_paths {
+            if !Path::new(rp).is_file() {
+                return Err(EvalError::Manifest(format!(
+                    "case `{}` reference image missing on disk: `{rp}`",
+                    case.id
+                )));
+            }
+        }
+        for ep in &case.expected_outputs {
+            if !Path::new(ep).is_file() {
+                return Err(EvalError::Manifest(format!(
+                    "case `{}` expected output image missing on disk: `{ep}`",
+                    case.id
+                )));
             }
         }
     }
-    Ok(cases)
+    Ok(())
+}
+
+/// Pull and materialize a TensorHub benchmark suite dataset (`<org>/<name>[@<rev>]`) via
+/// Calcifer, load `suite.json` (or `manifest.json`, or `suite_override`), resolve relative
+/// `ref_paths` and `expected_outputs` against the materialized snapshot directory, and verify
+/// every referenced file exists on disk.
+pub async fn resolve_hub_bench_suite_with_calcifer(
+    base_url: &str,
+    token: Option<&str>,
+    cas: &api::hub::datasets::LocalDatasetCas,
+    spec: &str,
+    suite_override: Option<&Path>,
+) -> Result<(Vec<PromptCase>, PathBuf, api::hub::datasets::PullResult)> {
+    let pulled = pull_hub_dataset_via_calcifer(base_url, token, cas, spec).await?;
+    let mat_dir = pulled.materialized_dir.clone();
+    let cases = match suite_override {
+        Some(path) => load_prompt_suite_inner(path, true)?,
+        None => {
+            let suite_json = mat_dir.join("suite.json");
+            let manifest_json = mat_dir.join("manifest.json");
+            if suite_json.is_file() {
+                load_prompt_suite_inner(&suite_json, false)?
+            } else if manifest_json.is_file() {
+                load_prompt_suite_inner(&manifest_json, false)?
+            } else {
+                return Err(EvalError::Manifest(format!(
+                    "dataset `{spec}` contains neither `suite.json` nor `manifest.json` at {}; publish a suite manifest with the dataset or pass `--suite <path.json>`",
+                    mat_dir.display()
+                )));
+            }
+        }
+    };
+    validate_prompt_suite_assets(&cases)?;
+    Ok((cases, mat_dir, pulled))
+}
+
+/// Synchronous CLI entrypoint wrapping [`resolve_hub_bench_suite_with_calcifer`] via local
+/// Calcifer (`calcifer.lock.holder`) and the default local dataset CAS.
+pub fn resolve_hub_bench_suite(
+    spec: &str,
+    suite_override: Option<&Path>,
+) -> Result<(Vec<PromptCase>, PathBuf, api::hub::datasets::PullResult)> {
+    let (base_url, token) = discover_calcifer_base_and_token()?;
+    let cas = api::hub::datasets::LocalDatasetCas::default_cache();
+    let rt = tokio::runtime::Runtime::new()
+        .map_err(|e| EvalError::Config(format!("failed to create async runtime: {e}")))?;
+    rt.block_on(resolve_hub_bench_suite_with_calcifer(
+        &base_url,
+        token.as_deref(),
+        &cas,
+        spec,
+        suite_override,
+    ))
 }
 
 /// Model benchmark specification mapping a canonical model ID to Cozy CLI targets, fal.ai endpoints,
@@ -788,32 +791,6 @@ impl ModelBenchSpec {
         };
         flags.extend(self.comfy_recipe_flags.iter().cloned());
         (effective_dtype, flags, fallback_applied)
-    }
-}
-
-/// Canonical fallback reference image paths for built-in edit / reference cases when caller
-/// supplies an explicit `v010_dir` or `refs_dir` (LE-6: never falls back to hardcoded paths).
-pub fn fallback_ref_paths_for_case(
-    case_id: &str,
-    v010_dir: Option<&Path>,
-    refs_dir: Option<&Path>,
-) -> Vec<String> {
-    if let Some(case) = default_prompt_cases(refs_dir)
-        .into_iter()
-        .find(|c| c.id == case_id)
-        && !case.ref_paths.is_empty()
-    {
-        return case.ref_paths;
-    }
-    match (case_id, v010_dir) {
-        ("perf_fibo2_turbo_ref_edit" | "fibo2_edit", Some(base)) => {
-            vec![
-                base.join("perf/fixtures/ref_portrait.jpg")
-                    .to_string_lossy()
-                    .into_owned(),
-            ]
-        }
-        _ => Vec::new(),
     }
 }
 
@@ -1732,6 +1709,15 @@ pub struct BenchEvalScore {
     /// PSNR (dB) against primary reference.
     #[serde(default)]
     pub psnr_db: Option<f64>,
+    /// Luminance windowed SSIM against desired/expected output image (`expected_outputs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ssim: Option<f64>,
+    /// 5-scale MS-SSIM against desired/expected output image (`expected_outputs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ms_ssim: Option<f64>,
+    /// PSNR (dB) against desired/expected output image (`expected_outputs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_psnr: Option<f64>,
     /// Exact OCR phrase match fraction (`[0, 1]`).
     #[serde(default)]
     pub ocr_exact: Option<f64>,
@@ -1882,5 +1868,248 @@ impl CacheRecord {
     /// then `execution_s`.
     pub fn primary_time_s(&self) -> Option<f64> {
         self.warm_median_s.or(self.wall_s).or(self.execution_s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use api::hub::datasets::{DatasetTree, DatasetTreeFile, LocalDatasetCas};
+    use serde_json::json;
+    use sha2::{Digest as _, Sha256};
+    use std::io::{BufRead as _, Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn resolve_hub_bench_suite_pulls_refs_and_expected_outputs_and_caches_locally() {
+        let ref1 = b"SYNTHETIC-REF-ONE";
+        let ref2a = b"SYNTHETIC-REF-TWO-A";
+        let ref2b = b"SYNTHETIC-REF-TWO-B";
+        let desired = b"SYNTHETIC-DESIRED-OUTPUT";
+        let sha = |b: &[u8]| hex::encode(Sha256::digest(b));
+
+        let suite_json = serde_json::to_vec_pretty(&json!({
+            "cases": [
+                {
+                    "id": "t2i",
+                    "title": "T2I with desired output",
+                    "category": "t2i",
+                    "prompt": "synthetic t2i prompt",
+                    "expected_outputs": ["targets/t2i_expected.png"]
+                },
+                {
+                    "id": "edit",
+                    "title": "1-Ref Edit",
+                    "category": "edit",
+                    "prompt": "edit input image",
+                    "cozy_prompt": "edit <edit:ref1>",
+                    "ref_paths": ["refs/edit_ref.jpg"],
+                    "ref_roles": ["edit"]
+                },
+                {
+                    "id": "multi_char",
+                    "title": "2-Ref Multi",
+                    "category": "multi_ref",
+                    "prompt": "combine subjects",
+                    "cozy_prompt": "combine <ref1> and <ref2>",
+                    "ref_paths": ["refs/multi_1.jpg", "refs/multi_2.jpg"],
+                    "ref_roles": ["ref", "ref"]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let entries: Vec<(&str, &[u8], &str)> = vec![
+            ("suite.json", &suite_json, "application/json"),
+            ("targets/t2i_expected.png", desired, "image/png"),
+            ("refs/edit_ref.jpg", ref1, "image/jpeg"),
+            ("refs/multi_1.jpg", ref2a, "image/jpeg"),
+            ("refs/multi_2.jpg", ref2b, "image/jpeg"),
+        ];
+
+        let mut files = BTreeMap::new();
+        let mut blobs = BTreeMap::new();
+        let mut total_bytes = 0u64;
+        for (rel, bytes, mt) in &entries {
+            let digest = sha(bytes);
+            files.insert(
+                (*rel).to_owned(),
+                DatasetTreeFile {
+                    sha256: digest.clone(),
+                    length: bytes.len() as i64,
+                    media_type: Some((*mt).to_owned()),
+                },
+            );
+            blobs.insert(digest, bytes.to_vec());
+            total_bytes += bytes.len() as u64;
+        }
+        let tree = DatasetTree::new(files);
+        let (tree_sha, _) = tree.digest_and_bytes().unwrap();
+
+        let blob_gets = Arc::new(AtomicUsize::new(0));
+        let blob_gets_srv = Arc::clone(&blob_gets);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let tree_sha_srv = tree_sha.clone();
+        let tree_srv = tree.clone();
+        let total_files = entries.len();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut discard = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut discard);
+                }
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let (status, content_type, body) =
+                    if method == "POST" && path == "/v1/datasets/acme/bench-suite/pull" {
+                        let body = serde_json::to_vec(&json!({
+                            "dataset": "acme/bench-suite",
+                            "release": "1.0.0",
+                            "snapshot": format!("sha256:{tree_sha_srv}"),
+                            "snapshot_sha256": tree_sha_srv,
+                            "tree": tree_srv,
+                            "total_files": total_files,
+                            "total_bytes": total_bytes,
+                            "downloaded_objects": total_files,
+                            "downloaded_bytes": total_bytes,
+                            "cached_objects": 0,
+                        }))
+                        .unwrap();
+                        ("200 OK", "application/json", body)
+                    } else if method == "GET" && path.starts_with("/v1/datasets/blobs/") {
+                        blob_gets_srv.fetch_add(1, Ordering::SeqCst);
+                        let digest = path.trim_start_matches("/v1/datasets/blobs/");
+                        if let Some(bytes) = blobs.get(digest) {
+                            ("200 OK", "application/octet-stream", bytes.clone())
+                        } else {
+                            ("404 Not Found", "text/plain", b"not found".to_vec())
+                        }
+                    } else {
+                        ("404 Not Found", "text/plain", b"unknown route".to_vec())
+                    };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cas = LocalDatasetCas::new(cache_dir.path());
+        let (cases, mat_dir, pulled) = resolve_hub_bench_suite_with_calcifer(
+            &origin,
+            None,
+            &cas,
+            "acme/bench-suite@1.0.0",
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(pulled.dataset, "acme/bench-suite");
+        assert_eq!(cases.len(), 3);
+        assert_eq!(blob_gets.load(Ordering::SeqCst), entries.len());
+
+        let t2i = cases.iter().find(|c| c.id == "t2i").unwrap();
+        assert_eq!(t2i.expected_outputs.len(), 1);
+        let desired_path = Path::new(&t2i.expected_outputs[0]);
+        assert!(desired_path.starts_with(&mat_dir));
+        assert!(desired_path.is_file());
+        assert_eq!(sha(&fs::read(desired_path).unwrap()), sha(desired));
+
+        let edit = cases.iter().find(|c| c.id == "edit").unwrap();
+        assert_eq!(edit.ref_paths.len(), 1);
+        assert!(Path::new(&edit.ref_paths[0]).is_file());
+        assert_eq!(sha(&fs::read(&edit.ref_paths[0]).unwrap()), sha(ref1));
+
+        let multi = cases.iter().find(|c| c.id == "multi_char").unwrap();
+        assert_eq!(multi.ref_paths.len(), 2);
+        assert_eq!(sha(&fs::read(&multi.ref_paths[0]).unwrap()), sha(ref2a));
+        assert_eq!(sha(&fs::read(&multi.ref_paths[1]).unwrap()), sha(ref2b));
+
+        // Second pull must reuse verified local materialized files with zero HTTP blob fetches.
+        let (cases2, _, _) = resolve_hub_bench_suite_with_calcifer(
+            &origin,
+            None,
+            &cas,
+            "acme/bench-suite@1.0.0",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cases2.len(), 3);
+        assert_eq!(blob_gets.load(Ordering::SeqCst), entries.len());
+    }
+
+    #[test]
+    fn validate_prompt_suite_assets_fails_fast_on_missing_ref_or_expected_output() {
+        let missing_ref = PromptCase {
+            id: "edit".to_owned(),
+            title: "Edit".to_owned(),
+            category: "edit".to_owned(),
+            media_kind: "image".to_owned(),
+            prompt: "edit <edit:ref1>".to_owned(),
+            cozy_prompt: None,
+            ref_paths: Vec::new(),
+            ref_roles: Vec::new(),
+            seed: 42,
+            width: None,
+            height: None,
+            aspect_ratio: None,
+            duration_s: None,
+            expect_audio: false,
+            is_human: false,
+            expect_scene_change: true,
+            expected_text: Vec::new(),
+            expected_outputs: Vec::new(),
+        };
+        assert!(validate_prompt_suite_assets(&[missing_ref]).is_err());
+
+        let missing_expected = PromptCase {
+            id: "t2i".to_owned(),
+            title: "T2I".to_owned(),
+            category: "t2i".to_owned(),
+            media_kind: "image".to_owned(),
+            prompt: "a test scene".to_owned(),
+            cozy_prompt: None,
+            ref_paths: Vec::new(),
+            ref_roles: Vec::new(),
+            seed: 42,
+            width: None,
+            height: None,
+            aspect_ratio: None,
+            duration_s: None,
+            expect_audio: false,
+            is_human: false,
+            expect_scene_change: false,
+            expected_text: Vec::new(),
+            expected_outputs: vec!["/nonexistent/desired_output.png".to_owned()],
+        };
+        assert!(validate_prompt_suite_assets(&[missing_expected]).is_err());
     }
 }

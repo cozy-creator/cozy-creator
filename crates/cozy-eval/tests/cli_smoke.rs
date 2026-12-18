@@ -1609,3 +1609,63 @@ fn cli_retired_pickscore_and_clip_text_flags_fail_loudly() {
         );
     }
 }
+
+#[test]
+fn cli_bench_rc_help_defaults_and_retired_refs_dir_refusal() {
+    let bin = env!("CARGO_BIN_EXE_cozy-eval");
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. `cozy-eval bench rc --help` advertises dataset + cache defaults and hides `--refs-dir`.
+    let rc_help = Command::new(bin)
+        .current_dir(dir.path())
+        .args(["bench", "rc", "--help"])
+        .output()
+        .expect("run cozy-eval bench rc --help");
+    assert!(
+        rc_help.status.success(),
+        "bench rc --help failed: {}",
+        String::from_utf8_lossy(&rc_help.stderr)
+    );
+    let rc_out = String::from_utf8_lossy(&rc_help.stdout);
+    for expected in [
+        "--machine",
+        "--version",
+        "--dataset",
+        "fidika/cozy-bench-suite@1.0.0",
+        "benchmarks/cache",
+        "v0.1.0",
+        "qwen3.6/ask",
+    ] {
+        assert!(
+            rc_out.contains(expected),
+            "expected `{expected}` in `cozy-eval bench rc --help`:\n{rc_out}"
+        );
+    }
+    assert!(
+        !rc_out.contains("--refs-dir"),
+        "retired `--refs-dir` must be hidden from `cozy-eval bench rc --help`:\n{rc_out}"
+    );
+
+    // 2. Passing retired `--refs-dir` fails loudly across `bench rc`, `bench run`, `bench report`, `bench kernel-sweep`.
+    for argv in [
+        vec!["bench", "rc", "--machine", "test-pod", "--version", "rc/0.29.0", "--refs-dir", "/tmp/old-refs"],
+        vec!["bench", "run", "--refs-dir", "/tmp/old-refs", "--dry-run"],
+        vec!["bench", "report", "--refs-dir", "/tmp/old-refs", "--skip-eval"],
+        vec!["bench", "kernel-sweep", "--gpu", "h100", "--refs-dir", "/tmp/old-refs", "--dry-run"],
+    ] {
+        let out = Command::new(bin)
+            .current_dir(dir.path())
+            .args(&argv)
+            .output()
+            .expect("run cozy-eval bench with retired --refs-dir");
+        assert!(
+            !out.status.success(),
+            "retired `--refs-dir` must fail loudly for {argv:?}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("retired") && stderr.contains("--dataset"),
+            "expected retired `--refs-dir` refusal pointing to `--dataset` for {argv:?}, got:\n{stderr}"
+        );
+    }
+}
