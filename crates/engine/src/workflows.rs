@@ -984,6 +984,7 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
 /// Internal per-workflow RAM-only state and event ring buffer.
 struct WorkflowRecord {
     owner_actor: String,
+    vault_scope: Option<String>,
     state: WorkflowState,
     events: VecDeque<WorkflowEvent>,
     next_seq: u64,
@@ -1062,17 +1063,20 @@ fn release_evicted_records(evicted: Vec<Arc<Mutex<WorkflowRecord>>>) {
     }
     let work = move || {
         for rec in evicted {
-            let (children, dispatcher) = {
+            let (children, dispatcher, vault_scope) = {
                 let guard = rec.lock().unwrap_or_else(|e| e.into_inner());
                 (
                     guard.state.child_runs.clone(),
                     Arc::clone(&guard.dispatcher),
+                    guard.vault_scope.clone(),
                 )
             };
-            for child_id in children {
-                dispatcher.purge_child_run(&child_id);
-            }
-            dispatcher.release_all_leases();
+            crate::sealed_vault::within_optional_scope(vault_scope, || {
+                for child_id in children {
+                    dispatcher.purge_child_run(&child_id);
+                }
+                dispatcher.release_all_leases();
+            });
         }
     };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -1179,9 +1183,11 @@ impl WorkflowManager {
             machine: None,
         };
 
+        let vault_scope = crate::sealed_vault::current_scope();
         let (tx, _) = broadcast::channel(512);
         let mut rec = WorkflowRecord {
             owner_actor,
+            vault_scope: vault_scope.clone(),
             state: state.clone(),
             events: VecDeque::new(),
             next_seq: 0,
@@ -1227,7 +1233,7 @@ impl WorkflowManager {
         let dispatcher_bg = Arc::clone(&dispatcher);
         let spawned = std::thread::Builder::new()
             .name(format!("cozy-wf-{id}"))
-            .spawn(move || {
+            .spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || {
                 // Keep the rental/local `Lifecycle::Admission` lease alive until execution AND
                 // child-run cleanup finish so a rental pod never idle-releases mid-workflow.
                 let _admission = admission;
@@ -1325,7 +1331,7 @@ impl WorkflowManager {
                 } else {
                     dispatcher_bg.release_all_leases();
                 }
-            });
+            }));
 
         if let Err(e) = spawned {
             dispatcher.release_all_leases();
@@ -2615,9 +2621,10 @@ mod runtime {
         ) -> Result<Self, WorkflowRunError> {
             let done = Arc::new(AtomicBool::new(false));
             let done_bg = Arc::clone(&done);
+            let vault_scope = crate::sealed_vault::current_scope();
             let handle = std::thread::Builder::new()
                 .name("cozy-wf-epoch".into())
-                .spawn(move || {
+                .spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || {
                     while !done_bg.load(Ordering::Relaxed) {
                         let expired = deadline.is_some_and(|dl| Instant::now() >= dl);
                         if expired {
@@ -2638,7 +2645,7 @@ mod runtime {
                         }
                         std::thread::sleep(poll_interval);
                     }
-                })
+                }))
                 .map_err(|e| WorkflowRunError::Failed {
                     code: "wasm_io_error",
                     message: format!("failed to spawn epoch watchdog: {e}"),
@@ -4107,6 +4114,7 @@ mod tests {
         let (tx, _) = broadcast::channel(8);
         let record = Arc::new(Mutex::new(WorkflowRecord {
             owner_actor: actor_id(actor_a),
+            vault_scope: None,
             state,
             events: VecDeque::new(),
             next_seq: 0,
@@ -4329,7 +4337,15 @@ mod tests {
             owner: false,
         };
         let owner = actor_id(actor_a);
+        let scope_id = "scratch:1234567890abcdef1234567890abcdef";
+        runs.service
+            .engine
+            .sealed_vault()
+            .unwrap()
+            .unlock_scope(scope_id, [0x77u8; 32], &owner)
+            .unwrap();
 
+        crate::sealed_vault::within_scope(scope_id.to_owned(), || {
         // Upload a shared input artifact (without a user lease).
         let shared_bytes = b"\x89PNG\r\n\x1a\nshared-workflow-input";
         let shared_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(shared_bytes));
@@ -4433,6 +4449,7 @@ mod tests {
         let (tx, _) = broadcast::channel(4);
         let mut rec = WorkflowRecord {
             owner_actor: owner.clone(),
+            vault_scope: Some(scope_id.to_owned()),
             state: WorkflowState {
                 id: wf_id.into(),
                 status: WorkflowStatus::Running,
@@ -4479,6 +4496,7 @@ mod tests {
         dispatcher.purge_child_run(step2_req);
         dispatcher.release_all_leases();
         assert!(runs.objects.stat(&owner, &final_digest).unwrap().is_none());
+        });
     }
 
     #[test]

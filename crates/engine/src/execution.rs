@@ -428,6 +428,20 @@ impl Engine {
             .active_unlocked()
     }
 
+    /// Resolves the unlocked sealed-vault scope owning execution `id`, if sealed vaults are active.
+    pub(crate) fn vault_scope_for_run(&self, id: &str) -> Option<String> {
+        let vault = self.sealed_vault.as_ref()?;
+        for scope_id in vault.unlocked_scopes() {
+            let found = crate::sealed_vault::within_scope(scope_id.clone(), || {
+                self.read_journal(|j| j.get(id)).is_ok()
+            });
+            if found {
+                return Some(scope_id);
+            }
+        }
+        None
+    }
+
     /// Root directory for transient per-run working files (`staging/`, `scratch/`, `tmp/`, `executors/`).
     pub(crate) fn run_data_root(&self) -> &Path {
         self.sealed_vault
@@ -1160,6 +1174,19 @@ impl Engine {
 
     /// Every run ready to dispatch, by its root's acceptance, then its own.
     pub(crate) fn ready(&self) -> io::Result<Vec<Execution>> {
+        if crate::sealed_vault::current_scope().is_none() {
+            if let Some(vault) = &self.sealed_vault {
+                let mut out = Vec::new();
+                for scope_id in vault.unlocked_scopes() {
+                    if let Ok(records) = crate::sealed_vault::within_scope(scope_id, || {
+                        self.read_journal(|j| j.ready())
+                    }) {
+                        out.extend(records);
+                    }
+                }
+                return Ok(out);
+            }
+        }
         self.read_journal(|j| j.ready())
     }
     pub(crate) fn gpu_births_after(
@@ -2736,7 +2763,14 @@ mod tests {
 
         let actor = "actor-zero-trace";
         let req_id = "req-canary-1";
+        let scope_id = "scratch:11112222333344445555666677778888";
+        engine
+            .sealed_vault()
+            .unwrap()
+            .unlock_scope(scope_id, [0x33u8; 32], actor)
+            .unwrap();
 
+        crate::sealed_vault::within_scope(scope_id.to_owned(), || {
         // 1. Upload canary input blob into the run-objects store (separate from weights store).
         let objects = Arc::new(crate::objects::Objects::new(engine.clone()));
         engine.hold_memos(&objects);
@@ -2906,6 +2940,7 @@ mod tests {
         );
         assert!(engine.triage(&exec_id).unwrap().is_none());
         assert!(engine.open_run_part(Some(&exec_id), &output_obj).is_err());
+        });
 
         // 5. Wipe ephemeral root (as shutdown/rental release does) and assert zero traces anywhere.
         let ephemeral_path = engine.run_data_root().to_path_buf();
@@ -2934,7 +2969,19 @@ mod tests {
         let store_b = crate::storage::open(&dir_b.path().join("store")).unwrap();
         let engine_a = Engine::open_with_zero_trace(&dir_a.path().join("engine"), store_a, true, false).unwrap();
         let engine_b = Engine::open_with_zero_trace(&dir_b.path().join("engine"), store_b, true, false).unwrap();
+        let scope_id = "scratch:aaaabbbbccccddddeeeeffff00001111";
+        engine_a
+            .sealed_vault()
+            .unwrap()
+            .unlock_scope(scope_id, [0x61u8; 32], "actor")
+            .unwrap();
+        engine_b
+            .sealed_vault()
+            .unwrap()
+            .unlock_scope(scope_id, [0x62u8; 32], "actor")
+            .unwrap();
 
+        crate::sealed_vault::within_scope(scope_id.to_owned(), || {
         let accepting = crate::journal::Accepting {
             id: "req-a",
             digest: "sha256:a",
@@ -2948,6 +2995,7 @@ mod tests {
             engine_b.get_public(Some("actor"), "req-a").unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+        });
 
         // Shared-URI reader connection sees writer's workspace_id and rows.
         let uri = format!(

@@ -1033,7 +1033,10 @@ pub(crate) fn meter(engine: Arc<Engine>, id: String, fetch: &Arc<Fetch>) {
     }
     let (store, fetch, began) = (fetch.store().clone(), Arc::downgrade(fetch), std::time::Instant::now());
     let began_ms = crate::machine::lifecycle::now_ms() as u64;
+    let vault_scope = crate::sealed_vault::current_scope();
+    let private = crate::private_io::current();
     let started = std::thread::Builder::new().name("weights-meter".into()).spawn(move || {
+        crate::sealed_vault::within_optional_scope(vault_scope, || crate::private_io::within(private, || {
         let (mut last, mut said) = (None, Awaited::new());
         // A call's weights show on its root's progress too, the box a person watches (cl-921: H3's segment downloaded 2.5 min
         // with no bytes on its shot): over its own stage, until they're here.
@@ -1111,6 +1114,7 @@ pub(crate) fn meter(engine: Arc<Engine>, id: String, fetch: &Arc<Fetch>) {
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
+        }));
     });
     if let Err(error) = started {
         tracing::warn!("its weights' progress: {error}");

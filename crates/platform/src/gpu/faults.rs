@@ -72,9 +72,15 @@ pub fn watch_faults(on: Arc<dyn Fn(Fault) + Send + Sync>) {
                 Ok(watching) => watching,
                 Err(error) => return tracing::warn!("GPU {index}'s faults are not watched: {error}"),
             };
+            const WAIT_TIMEOUT_MS: u32 = 5_000;
+            const FAST_TIMEOUT_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(250);
+            const FAST_TIMEOUT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
             loop {
-                // NVML's wait takes a limit; one that passes is waited again, never a verdict.
-                match set.wait(i32::MAX as u32) {
+                // Use a bounded finite wait (never i32::MAX, which can overflow NVML's internal
+                // timeout arithmetic and return Timeout immediately in a 100% CPU busy loop), and
+                // back off if the driver returns Timeout faster than requested.
+                let began = std::time::Instant::now();
+                match set.wait(WAIT_TIMEOUT_MS) {
                     Ok(event) => {
                         let xid = match event.event_data {
                             Some(XidError::Value(xid)) => xid,
@@ -82,7 +88,11 @@ pub fn watch_faults(on: Arc<dyn Fn(Fault) + Send + Sync>) {
                         };
                         on(Fault { index, uuid: uuid.clone(), xid: Some(xid) });
                     }
-                    Err(NvmlError::Timeout) => (),
+                    Err(NvmlError::Timeout) => {
+                        if began.elapsed() < FAST_TIMEOUT_THRESHOLD {
+                            std::thread::sleep(FAST_TIMEOUT_BACKOFF);
+                        }
+                    }
                     Err(NvmlError::GpuLost) => return on(Fault { index, uuid, xid: None }),
                     Err(error) => return tracing::warn!("GPU {index}'s faults are no longer watched: {error}"),
                 }

@@ -193,21 +193,25 @@ struct Held {
     renew_at: i64,
 }
 
+/// Key for a served run: `(private_project_id, sealed_vault_scope, caller_id)`.
+type ServedKey = (Option<String>, Option<String>, String);
+
 /// The runs a capability serves: renewed while one of them is not over.
 #[derive(Default)]
 struct Served {
-    /// Each keyed by `(project_id, caller_id)` with the private scope it was sent in: two projects can share a
-    /// caller run key (`PRO-1`), and a project's run is journaled and found only within its own scope.
-    runs: BTreeMap<(Option<String>, String), Option<api::machine::LocalPrivateStorage>>,
+    /// Each keyed by `(project_id, vault_scope, caller_id)` with the private scope it was sent in:
+    /// two projects or vault scopes can share a caller run key (`PRO-1`), and each run is journaled
+    /// and found only within its own scope.
+    runs: BTreeMap<ServedKey, Option<api::machine::LocalPrivateStorage>>,
     /// Runs being accepted, which the engine knows of only once they are: live meanwhile.
-    accepting: BTreeSet<(Option<String>, String)>,
+    accepting: BTreeSet<ServedKey>,
     /// A renewal runs for them.
     renewing: bool,
 }
 
 /// A run being accepted under a capability: live to its renewal until it is dropped, once the
 /// engine holds the run (or refused it).
-pub(crate) struct Accepting(Arc<Capability>, (Option<String>, String));
+pub(crate) struct Accepting(Arc<Capability>, ServedKey);
 
 impl Drop for Accepting {
     fn drop(&mut self) {
@@ -372,7 +376,8 @@ impl Capability {
     /// at once): it is renewed until every run it serves is over.
     pub(crate) fn serves(self: &Arc<Self>, run: &str, engine: &Arc<crate::execution::Engine>) -> Accepting {
         let scope = crate::private_io::current();
-        let key = (scope.as_ref().map(|s| s.project_id.clone()), run.to_string());
+        let vault_scope = crate::sealed_vault::current_scope();
+        let key = (scope.as_ref().map(|s| s.project_id.clone()), vault_scope, run.to_string());
         let mut runs = self.runs.lock().unwrap();
         runs.runs.insert(key.clone(), scope);
         runs.accepting.insert(key.clone());
@@ -422,7 +427,10 @@ impl Capability {
                 runs.retain(|key, scope| {
                     accepting.contains(key)
                         || engine.as_ref().is_some_and(|engine| {
-                            crate::private_io::within(scope.clone(), || engine.get_public(Some(&self.actor), &key.1)).is_ok_and(|run| !run.state.terminal())
+                            crate::sealed_vault::within_optional_scope(key.1.clone(), || {
+                                crate::private_io::within(scope.clone(), || engine.get_public(Some(&self.actor), &key.2))
+                            })
+                            .is_ok_and(|run| !run.state.terminal())
                         })
                 });
                 if served.runs.is_empty() {

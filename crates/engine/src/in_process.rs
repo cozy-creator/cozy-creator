@@ -1086,10 +1086,13 @@ impl InProcessMachine {
         if fresh {
             let runs = self.runs.clone();
             let scope = descriptor.clone();
+            let vault_scope = crate::sealed_vault::current_scope();
             tokio::task::spawn_blocking(move || {
-                crate::private_io::within(Some(scope.clone()), || {
-                    runs.service.engine.reconcile()?;
-                    crate::runs::resume_private(&runs, &scope.project_id)
+                crate::sealed_vault::within_optional_scope(vault_scope, || {
+                    crate::private_io::within(Some(scope.clone()), || {
+                        runs.service.engine.reconcile()?;
+                        crate::runs::resume_private(&runs, &scope.project_id)
+                    })
                 })
             })
             .await
@@ -1809,29 +1812,32 @@ impl InProcessMachine {
             let landing = upload.clone();
             let runs = self.runs.clone();
             let private = crate::private_io::current();
+            let vault_scope = crate::sealed_vault::current_scope();
             let writer = tokio::task::spawn_blocking(move || {
-                crate::private_io::within(private, || -> Result<Vec<(u64, u64)>, crate::objects::Refused> {
-                    let mut at = 0_u64;
-                    let mut writer = landing.writer()?;
-                    let mut wrote = Ok(());
-                    while let Some(chunk) = receiver.blocking_recv() {
-                        if at + chunk.len() as u64 > length {
-                            wrote = Err(crate::objects::Refused {
-                                code: "object_length_exceeded",
-                                message: "the file grew past its expected length".into(),
-                                locked: None,
-                            });
-                            break;
+                crate::sealed_vault::within_optional_scope(vault_scope, || {
+                    crate::private_io::within(private, || -> Result<Vec<(u64, u64)>, crate::objects::Refused> {
+                        let mut at = 0_u64;
+                        let mut writer = landing.writer()?;
+                        let mut wrote = Ok(());
+                        while let Some(chunk) = receiver.blocking_recv() {
+                            if at + chunk.len() as u64 > length {
+                                wrote = Err(crate::objects::Refused {
+                                    code: "object_length_exceeded",
+                                    message: "the file grew past its expected length".into(),
+                                    locked: None,
+                                });
+                                break;
+                            }
+                            if let Err(error) = landing.write_at(&mut writer, at, &chunk) {
+                                wrote = Err(error);
+                                break;
+                            }
+                            at += chunk.len() as u64;
                         }
-                        if let Err(error) = landing.write_at(&mut writer, at, &chunk) {
-                            wrote = Err(error);
-                            break;
-                        }
-                        at += chunk.len() as u64;
-                    }
-                    drop(receiver);
-                    let (held, _) = runs.objects.settled(&landing)?;
-                    wrote.map(|()| held)
+                        drop(receiver);
+                        let (held, _) = runs.objects.settled(&landing)?;
+                        wrote.map(|()| held)
+                    })
                 })
             });
             let mut buf = vec![0_u8; READ_CHUNK];

@@ -2209,8 +2209,13 @@ impl Publisher {
         // Each slot on a thread of its own: a cold call's names and headers come in one round, not one after another.
         // Each thread works in the run's project, as this one does.
         let private = crate::private_io::current();
+        let vault_scope = crate::sealed_vault::current_scope();
         let bound: Vec<_> = std::thread::scope(|scope| {
-            let each: Vec<_> = slots.iter().map(|slot| scope.spawn(|| crate::private_io::within(private.clone(), || bind(slot)))).collect();
+            let each: Vec<_> = slots.iter().map(|slot| scope.spawn(|| {
+                crate::sealed_vault::within_optional_scope(vault_scope.clone(), || {
+                    crate::private_io::within(private.clone(), || bind(slot))
+                })
+            })).collect();
             each.into_iter().map(|slot| slot.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
         });
         for (slot, bound) in slots.iter().zip(bound) {

@@ -507,13 +507,15 @@ impl Pool {
                 .saturating_sub(i64::try_from(cached).unwrap_or(i64::MAX))
         };
         let (pool_live, engine_live, live_run_id) = (Arc::downgrade(self), Arc::downgrade(engine), run_id.clone());
+        let vault_scope = crate::sealed_vault::current_scope();
         let live = move || {
             let Some(pool) = pool_live.upgrade() else { return false };
             let Some(engine) = engine_live.upgrade() else { return false };
             !pool.active_gpu_loading()
-                && engine
-                    .get(&live_run_id)
-                    .is_ok_and(|now| now.state == State::Queued && now.cancel_actor.is_none())
+                && crate::sealed_vault::within_optional_scope(vault_scope.clone(), || {
+                    engine.get(&live_run_id)
+                })
+                .is_ok_and(|now| now.state == State::Queued && now.cancel_actor.is_none())
         };
         let (pool_end, caller_end, construction_end) = (Arc::downgrade(self), caller.clone(), construction.clone());
         let ended = move |stage: &crate::stage::Stage| {
