@@ -234,7 +234,9 @@ impl SdxlConfig {
         let (mut max_tb1, mut max_tb2, mut max_tbm) = (None, None, None);
 
         for t in &component.tensors {
-            match (t.key.as_str(), t.shape.as_slice()) {
+            let key = strassen::internal::weights::canonical_component_tensor_key(component, &t.key);
+            let key: &str = &key;
+            match (key, t.shape.as_slice()) {
                 ("conv_in.weight", &[c0, ic, _, _]) => {
                     cfg.block_out_channels[0] = c0;
                     cfg.in_channels = ic;
@@ -336,13 +338,13 @@ impl SdxlConfig {
 
 /// Quick structural check identifying an SDXL `UNet2DConditionModel` component.
 pub fn looks_like_sdxl_unet(component: &Component) -> bool {
-    let has = |k: &str| component.tensors.iter().any(|t| t.key == k);
+    let has = |k: &str| {
+        strassen::internal::weights::resolve_component_tensor(component, k).is_some()
+    };
     has("add_embedding.linear_1.weight")
         && has("down_blocks.2.attentions.0.transformer_blocks.9.attn2.to_k.weight")
-        && component
-            .tensors
-            .iter()
-            .any(|t| t.key == "conv_in.weight" && t.shape.len() == 4)
+        && strassen::internal::weights::resolve_component_tensor(component, "conv_in.weight")
+            .is_some_and(|t| t.shape.len() == 4)
 }
 
 /// One sequential streamed execution stage in the SDXL UNet (`0..13`).

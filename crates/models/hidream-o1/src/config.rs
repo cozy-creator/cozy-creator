@@ -398,50 +398,58 @@ impl HiDreamO1Config {
 
     /// Infer [`HiDreamO1Config`] from a `cozytensors/1` `"model"` [`Component`].
     pub fn from_component(component: &Component) -> Result<Self> {
+        let is_composed = component
+            .assets
+            .contains_key(strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET);
         let mut shapes: BTreeMap<&str, &[u64]> = BTreeMap::new();
         for t in &component.tensors {
             shapes.insert(t.key.as_str(), t.shape.as_slice());
         }
+        let get_shape = |key: &str| {
+            if let Some(&s) = shapes.get(key) {
+                return Some(s);
+            }
+            if is_composed
+                && let Some(alias) = strassen::internal::weights::base_layer_alias_key(key)
+            {
+                return shapes.get(alias.as_str()).copied();
+            }
+            None
+        };
 
         let mut cfg = Self::full();
 
-        if let Some(&[vocab, hidden]) = shapes.get("model.language_model.embed_tokens.weight").copied() {
+        if let Some(&[vocab, hidden]) = get_shape("model.language_model.embed_tokens.weight") {
             cfg.text.vocab_size = vocab as usize;
             cfg.text.hidden_size = hidden as usize;
             cfg.vision.out_hidden_size = hidden as usize;
         }
-        if let Some(&[q_out, _]) = shapes
-            .get("model.language_model.layers.0.self_attn.q_proj.weight")
-            .copied()
-            && let Some(&[k_out, _]) = shapes
-                .get("model.language_model.layers.0.self_attn.k_proj.weight")
-                .copied()
-            && let Some(&[hd]) = shapes
-                .get("model.language_model.layers.0.self_attn.q_norm.weight")
-                .copied()
+        if let Some(&[q_out, _]) = get_shape("model.language_model.layers.0.self_attn.q_proj.weight")
+            && let Some(&[k_out, _]) =
+                get_shape("model.language_model.layers.0.self_attn.k_proj.weight")
+            && let Some(&[hd]) = get_shape("model.language_model.layers.0.self_attn.q_norm.weight")
             && hd > 0
         {
             cfg.text.head_dim = hd as usize;
             cfg.text.num_attention_heads = (q_out / hd) as usize;
             cfg.text.num_key_value_heads = (k_out / hd) as usize;
         }
-        if let Some(&[inter, _]) = shapes
-            .get("model.language_model.layers.0.mlp.gate_proj.weight")
-            .copied()
-        {
+        if let Some(&[inter, _]) = get_shape("model.language_model.layers.0.mlp.gate_proj.weight") {
             cfg.text.intermediate_size = inter as usize;
         }
         let mut num_layers = 0usize;
-        while shapes.contains_key(
+        while get_shape(
             format!("model.language_model.layers.{num_layers}.input_layernorm.weight").as_str(),
-        ) {
+        )
+        .is_some()
+        {
             num_layers += 1;
         }
         if num_layers > 0 {
             cfg.text.num_hidden_layers = num_layers;
         }
 
-        if let Some(&[bn, patch_dim]) = shapes.get("model.x_embedder.proj1.weight").copied() {
+        if let Some(&[bn, patch_dim]) = get_shape("model.x_embedder.proj1.weight") {
             cfg.x_bottleneck_dim = bn as usize;
             if (patch_dim as usize).is_multiple_of(3) {
                 let side = ((patch_dim as usize) / 3).isqrt();
@@ -450,36 +458,33 @@ impl HiDreamO1Config {
                 }
             }
         }
-        if let Some(&[_, t_freq]) = shapes.get("model.t_embedder1.mlp.0.weight").copied() {
+        if let Some(&[_, t_freq]) = get_shape("model.t_embedder1.mlp.0.weight") {
             cfg.timestep_frequencies = t_freq as usize;
         }
 
         // Vision tower dims
         if let Some(&[v_hid, in_c, t_p, p_h, _p_w]) =
-            shapes.get("model.visual.patch_embed.proj.weight").copied()
+            get_shape("model.visual.patch_embed.proj.weight")
         {
             cfg.vision.hidden_size = v_hid as usize;
             cfg.vision.in_channels = in_c as usize;
             cfg.vision.temporal_patch_size = t_p as usize;
             cfg.vision.patch_size = p_h as usize;
         }
-        if let Some(&[num_pos, _]) = shapes.get("model.visual.pos_embed.weight").copied() {
+        if let Some(&[num_pos, _]) = get_shape("model.visual.pos_embed.weight") {
             cfg.vision.num_position_embeddings = num_pos as usize;
         }
-        if let Some(&[v_inter, _]) = shapes
-            .get("model.visual.blocks.0.mlp.linear_fc1.weight")
-            .copied()
-        {
+        if let Some(&[v_inter, _]) = get_shape("model.visual.blocks.0.mlp.linear_fc1.weight") {
             cfg.vision.intermediate_size = v_inter as usize;
         }
         let mut v_depth = 0usize;
-        while shapes.contains_key(format!("model.visual.blocks.{v_depth}.norm1.weight").as_str()) {
+        while get_shape(format!("model.visual.blocks.{v_depth}.norm1.weight").as_str()).is_some() {
             v_depth += 1;
         }
         if v_depth > 0 {
             cfg.vision.depth = v_depth;
         }
-        if let Some(&[merged, _]) = shapes.get("model.visual.merger.linear_fc1.weight").copied()
+        if let Some(&[merged, _]) = get_shape("model.visual.merger.linear_fc1.weight")
             && cfg.vision.hidden_size > 0
             && (merged as usize).is_multiple_of(cfg.vision.hidden_size)
         {
@@ -490,8 +495,10 @@ impl HiDreamO1Config {
             }
         }
         let mut ds_count = 0usize;
-        while shapes
-            .contains_key(format!("model.visual.deepstack_merger_list.{ds_count}.norm.weight").as_str())
+        while get_shape(
+            format!("model.visual.deepstack_merger_list.{ds_count}.norm.weight").as_str(),
+        )
+        .is_some()
         {
             ds_count += 1;
         }
@@ -590,7 +597,9 @@ impl HiDreamO1Config {
 
 /// Structural heuristic identifying a HiDream-O1-Image `"model"` component.
 pub fn looks_like_hidream_o1_component(component: &Component) -> bool {
-    let has = |key: &str| component.tensors.iter().any(|t| t.key == key);
+    let has = |key: &str| {
+        strassen::internal::weights::resolve_component_tensor(component, key).is_some()
+    };
     has("model.x_embedder.proj1.weight")
         && has("model.t_embedder1.mlp.0.weight")
         && has("model.final_layer2.linear.weight")

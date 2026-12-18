@@ -483,7 +483,7 @@ impl HyNomasConfig {
 /// Structural heuristic identifying a `HyNomasTransformer3DModel` / `CPTHYNomasDiffusionTransformer`
 /// component inside a `cozytensors/1` checkpoint.
 pub fn looks_like_hy_nomas_component(comp: &Component) -> bool {
-    let has = |k: &str| comp.tensors.iter().any(|t| t.key == k);
+    let has = |k: &str| strassen::internal::weights::resolve_component_tensor(comp, k).is_some();
     let has_double_attn = has("double_blocks.0.attn.img_attn_q.weight")
         || has("double_blocks.0.img_attn_q.weight");
     let has_refiner_attn = has("txt_in.individual_token_refiner.blocks.0.attn.self_attn_qkv.weight")

@@ -89,8 +89,6 @@ pub struct PH3ImageRequest {
     pub width: u32,
     pub height: u32,
     pub explicit_dimensions: bool,
-    /// `megapixels` was given (not the default).
-    pub explicit_megapixels: bool,
     pub megapixels: f64,
     pub aspect_ratio: Option<String>,
     pub references: Vec<ImageInputSource>,
@@ -175,7 +173,6 @@ impl PH3ImageRequest {
             }
         };
 
-        let explicit_megapixels = obj.get("megapixels").is_some_and(|v| !v.is_null());
         let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
             None => {
                 if upscale {
@@ -363,7 +360,6 @@ impl PH3ImageRequest {
             width,
             height,
             explicit_dimensions,
-            explicit_megapixels,
             megapixels,
             aspect_ratio,
             references,
@@ -578,25 +574,15 @@ pub fn prepare_p_h3_image_conditioning_cached(
     )
 }
 
-impl PH3ImageRequest {
-    /// Picture 1 is encoded at the canvas: always on `upscale`, and on an edit (`<edit:name>` or
-    /// `edit_frame`) that asked for no aspect ratio, size or megapixels (`xs-261`, Owner decision
-    /// 2026-12-17). Plain reference-only generations keep Picture 1 at its native aspect ratio via
-    /// `size_in_range` so a non-square reference is never center-cropped to a `1:1` canvas.
-    fn picture1_at_canvas(&self) -> bool {
-        self.upscale
-            || ((self.has_edit_target || self.edit_frame.is_some())
-                && !(self.aspect_ratio.is_some()
-                    || self.explicit_dimensions
-                    || self.explicit_megapixels))
-    }
-}
-
-/// VAE input `(width, height)` for reference picture `ref_idx`, as Pruna's pipeline sizes it:
-/// Picture 1 at the canvas when `picture1_at_canvas`, every other picture held to `1..=8` MP on
-/// `PH3_IMAGE_GRID` (or snapped to `vae_grid` for synthetic test VAEs).
+/// Compute the VAE input `(width, height)` for reference picture `ref_idx`.
+///
+/// - For `upscale`, Picture 1 (`ref_idx == 0`) is resized directly to the target canvas
+///   `(target_width, target_height)` (even above 8 MP, up to 16 MP) so it is VAE-encoded once
+///   and reused both as `conditions[0]` and as the `start` latent.
+/// - Otherwise, each reference picture is held to `1..=8` MP on `PH3_IMAGE_GRID` (or snapped
+///   to `vae_grid` for synthetic test VAEs).
 fn resolve_ph3_reference_vae_size(
-    picture1_at_canvas: bool,
+    upscale: bool,
     ref_idx: usize,
     src_w: u32,
     src_h: u32,
@@ -604,7 +590,7 @@ fn resolve_ph3_reference_vae_size(
     target_height: u32,
     vae_grid: u32,
 ) -> Result<(u32, u32)> {
-    if picture1_at_canvas && ref_idx == 0 {
+    if upscale && ref_idx == 0 {
         return Ok((target_width, target_height));
     }
     if vae_grid == PH3_IMAGE_GRID {
@@ -815,12 +801,13 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send + ?Sized>(
         )));
     }
 
-    // Size reference pictures for the VAE encoder. On `upscale`, Picture 1 at the canvas is also
-    // reused as `start`.
+    // Size reference pictures for the VAE encoder. For `upscale`, Picture 1 is resized ONCE to
+    // `(target_width, target_height)` so it can be VAE-encoded once into `conditions[0]` and
+    // reused directly as `start`.
     let mut ref_vae_resized: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(ref_decoded.len());
     for (ref_idx, (w, h, rgb)) in ref_decoded.iter().enumerate() {
         let (vw, vh) = resolve_ph3_reference_vae_size(
-            req.picture1_at_canvas(),
+            req.upscale,
             ref_idx,
             *w,
             *h,
@@ -1884,25 +1871,10 @@ mod tests {
         assert!(req.aspect_ratio.is_none());
         assert!(!req.explicit_dimensions);
         assert!(!req.has_edit_target);
-        assert!(!req.picture1_at_canvas());
 
         // 2a. Plain reference-only keeps neutral 1:1 canvas (never inherits ref 1 AR or crops ref 1).
         let (rw, rh) = resolve_ph3_target_canvas(&req, Some((1920, 1080)), PH3_IMAGE_GRID).unwrap();
         assert_eq!(rw, rh, "plain reference-only must stay neutral 1:1, got {rw}x{rh}");
-
-        // Plain reference-only with omitted megapixels also keeps `picture1_at_canvas() == false`.
-        let req_plain_default_mp = PH3ImageRequest::from_payload(
-            &json!({
-                "instructions": {
-                    "text": "put <Picture 1> in a sunlit studio",
-                    "references": [{"key": "hero.1", "type": "image", "file": "in0"}]
-                }
-            }),
-            "image",
-            &inputs,
-        )
-        .unwrap();
-        assert!(!req_plain_default_mp.picture1_at_canvas());
 
         // 2b. Explicit `<edit:name>` (`role: "edit"`) inherits Picture 1's 16:9 aspect ratio.
         let req_edit = PH3ImageRequest::from_payload(
@@ -1925,20 +1897,6 @@ mod tests {
             resolve_ph3_target_canvas(&req_edit, Some((1920, 1080)), PH3_IMAGE_GRID).unwrap();
         assert!(tw > th, "expected landscape 16:9 canvas, got {tw}x{th}");
         assert_eq!((tw, th), (3872, 2176));
-
-        // Edit target with omitted megapixels encodes Picture 1 at the canvas.
-        let req_edit_default_mp = PH3ImageRequest::from_payload(
-            &json!({
-                "instructions": {
-                    "text": "change sky on <Picture 1>",
-                    "references": [{"key": "hero.1", "type": "image", "file": "in0", "role": "edit"}]
-                }
-            }),
-            "image",
-            &inputs,
-        )
-        .unwrap();
-        assert!(req_edit_default_mp.picture1_at_canvas());
 
         // 3. Explicit `aspect_ratio` overrides Picture 1's aspect ratio.
         let req_explicit_ar = PH3ImageRequest::from_payload(
@@ -2314,7 +2272,6 @@ mod tests {
             width: 2720,
             height: 1536,
             explicit_dimensions: false,
-            explicit_megapixels: false,
             megapixels: 4.0,
             aspect_ratio: Some("16:9".into()),
             references: Vec::new(),

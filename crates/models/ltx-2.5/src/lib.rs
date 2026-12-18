@@ -401,13 +401,15 @@ impl Ltx25Config {
             (false, false, false, false, false, false);
 
         for t in &component.tensors {
-            if let Some(rest) = t.key.strip_prefix("transformer_blocks.")
+            let key = strassen::internal::weights::canonical_component_tensor_key(component, &t.key);
+            let key: &str = &key;
+            if let Some(rest) = key.strip_prefix("transformer_blocks.")
                 && let Some((idx_s, _)) = rest.split_once('.')
                 && let Ok(idx) = idx_s.parse::<usize>()
             {
                 max_blk = Some(max_blk.map_or(idx, |m: usize| m.max(idx)));
             }
-            match t.key.as_str() {
+            match key {
                 "proj_in.weight" if t.shape.len() == 2 => {
                     v_dim = Some(t.shape[0]);
                     cfg.in_channels = t.shape[1];
@@ -590,7 +592,9 @@ impl Ltx25Config {
 }
 
 pub fn looks_like_ltx25_component(component: &Component) -> bool {
-    let has = |k: &str| component.tensors.iter().any(|t| t.key == k);
+    let has = |k: &str| {
+        strassen::internal::weights::resolve_component_tensor(component, k).is_some()
+    };
     has("audio_proj_in.weight")
         && has("transformer_blocks.0.audio_to_video_attn.to_q.weight")
         && has("transformer_blocks.0.video_to_audio_attn.to_q.weight")

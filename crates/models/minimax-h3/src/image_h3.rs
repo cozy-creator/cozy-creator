@@ -1390,22 +1390,14 @@ impl H3ImageVaeBridge {
 /// Structural heuristic identifying a `MiniMaxH3ImageTransformer2DModel` component
 /// (disjoint from `minimax-h3` video: has `pdd_proj_out.0.weight`, no `audio_proj_in.weight`).
 pub fn looks_like_minimax_h3_image_component(component: &Component) -> bool {
-    let has_audio_in = component
-        .tensors
-        .iter()
-        .any(|t| t.key == "audio_proj_in.weight");
-    let has_pdd_head0 = component
-        .tensors
-        .iter()
-        .any(|t| t.key == "pdd_proj_out.0.weight");
-    let has_refiner = component
-        .tensors
-        .iter()
-        .any(|t| t.key == "token_refiner.final_norm.weight");
-    let has_adaln = component.tensors.iter().any(|t| {
-        t.key == "transformer_blocks.0.adaln_proj.linear.weight"
-            || t.key == "transformer_blocks.0.adaln_proj.table"
-    });
+    let has = |k: &str| {
+        strassen::internal::weights::resolve_component_tensor(component, k).is_some()
+    };
+    let has_audio_in = has("audio_proj_in.weight");
+    let has_pdd_head0 = has("pdd_proj_out.0.weight");
+    let has_refiner = has("token_refiner.final_norm.weight");
+    let has_adaln = has("transformer_blocks.0.adaln_proj.linear.weight")
+        || has("transformer_blocks.0.adaln_proj.table");
     !has_audio_in && has_pdd_head0 && has_refiner && has_adaln
 }
 

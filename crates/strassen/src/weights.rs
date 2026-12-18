@@ -1505,11 +1505,22 @@ impl CheckpointResolver {
             ))
         })?;
 
+        let is_composed_view = component
+            .assets
+            .contains_key(COMPOSED_ADAPTER_GRAPH_ASSET);
         let by_key: BTreeMap<&str, &Tensor> = component
             .tensors
             .iter()
             .map(|t| (t.key.as_str(), t))
             .collect();
+        let mut alias_by_key: BTreeMap<String, &Tensor> = BTreeMap::new();
+        if is_composed_view {
+            for t in &component.tensors {
+                if let Some(canonical) = strip_base_layer_alias_key(&t.key) {
+                    alias_by_key.entry(canonical).or_insert(t);
+                }
+            }
+        }
 
         let expected = arch.expected_tensors();
         let expected_by_key: BTreeMap<&str, &ExpectedTensor> =
@@ -1518,7 +1529,11 @@ impl CheckpointResolver {
         // Validate every expected tensor exists and matches shape + lane constraints.
         let mut validated: BTreeMap<String, BoundTensor> = BTreeMap::new();
         for exp in &expected {
-            let Some(tensor) = by_key.get(exp.key.as_str()).copied() else {
+            let Some(tensor) = by_key
+                .get(exp.key.as_str())
+                .copied()
+                .or_else(|| alias_by_key.get(exp.key.as_str()).copied())
+            else {
                 if exp.optional {
                     continue;
                 }
@@ -1640,7 +1655,7 @@ fn validate_tensor(
     }
 
     Ok(BoundTensor {
-        key: tensor.key.clone(),
+        key: expected.key.clone(),
         logical_dtype: tensor.dtype.name().to_owned(),
         logical_shape: tensor.shape.clone(),
         lane,
@@ -2555,6 +2570,21 @@ pub fn resolve_component_tensor<'a>(
         return comp.tensors.iter().find(|t| t.key == alias);
     }
     None
+}
+
+/// Return the canonical base tensor key for `key` inside `comp`, stripping the composed PEFT
+/// `.base_layer` infix when `comp` is a Cozy composed adapter view (`model_adapters.json`).
+#[inline]
+pub fn canonical_component_tensor_key<'a>(
+    comp: &tensorfs::format::Component,
+    key: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    if comp.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET)
+        && let Some(canonical) = strip_base_layer_alias_key(key)
+    {
+        return std::borrow::Cow::Owned(canonical);
+    }
+    std::borrow::Cow::Borrowed(key)
 }
 
 /// Compute a canonical immutable [`ChunkSha256`] identifying the exact packed byte image of
